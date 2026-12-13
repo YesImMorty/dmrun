@@ -1,0 +1,32 @@
+/datum/args_probe
+    var/n = 7
+
+/proc/show_extra_args()
+    var/dummy = 1
+    world.log << "extra [args[1].n] [refcount(args[1])]"
+    sleep(2)
+    world.log << "sleeping extra [args[1].n]"
+
+/proc/show_parameter(datum/args_probe/P)
+    world.log << "param [P.n] [refcount(P)]"
+    world.log << "param later [refcount(P)]"
+
+/proc/trigger_arg_collection()
+    var/datum/args_probe/T = new
+    T = null
+    return 1
+
+/proc/default_with_extra(x = trigger_arg_collection())
+    world.log << "default extra [args[2].n]"
+
+/proc/take_later_args(datum/args_probe/a, b)
+    world.log << "later arg [a.n] [b]"
+
+/world/New()
+    show_extra_args(new /datum/args_probe)
+    show_parameter(new /datum/args_probe)
+    default_with_extra(null, new /datum/args_probe)
+    world.log << "literal [refcount(list(new /datum/args_probe)[1])]"
+    take_later_args(new /datum/args_probe, trigger_arg_collection())
+    sleep(3)
+    del(world)

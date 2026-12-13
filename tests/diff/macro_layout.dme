@@ -1,0 +1,7 @@
+#define DEFINE_MESSAGE_PROC(Name) /proc/Name(){\
+	world.log << "macro layout";\
+}
+DEFINE_MESSAGE_PROC(show_message)
+/world/New()
+	show_message()
+	del world

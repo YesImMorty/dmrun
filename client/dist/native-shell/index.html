@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>DMRun Native Shell</title>
+<link rel="stylesheet" href="/native-shell.css">
+<script type="module" src="/native-shell.js"></script>
+</head>
+<body data-native-mode="ingame" data-window-frameless="true" data-window-fullscreen="false" data-window-maximized="false">
+<script>
+try {
+  var _m = new URLSearchParams(location.search).get('mode');
+  if (_m === 'launcher' || _m === 'ingame') document.body.dataset.nativeMode = _m;
+} catch (_) {}
+</script>
+<!-- Invisible 5px outer frameless resize strips (auto-hidden when maximized/fullscreen/non-frameless) -->
+<div id="window-resize-edges" aria-hidden="true">
+  <div class="win-resize-edge n" data-resize-dir="n"></div>
+  <div class="win-resize-edge s" data-resize-dir="s"></div>
+  <div class="win-resize-edge e" data-resize-dir="e"></div>
+  <div class="win-resize-edge w" data-resize-dir="w"></div>
+  <div class="win-resize-edge nw" data-resize-dir="nw"></div>
+  <div class="win-resize-edge ne" data-resize-dir="ne"></div>
+  <div class="win-resize-edge sw" data-resize-dir="sw"></div>
+  <div class="win-resize-edge se" data-resize-dir="se"></div>
+</div>
+
+<!-- Unified Launcher UI mount (visible only in data-native-mode="launcher") -->
+<div id="launcher-root" data-shell-control></div>
+
+<!-- Fullscreen top-edge hover hotzone to reveal #game-titlebar in F11 fullscreen -->
+<div id="fullscreen-hotzone" aria-hidden="true"></div>
+
+<!-- Ultra-slim 30px dark custom frameless titlebar for Game Window mode (hover-revealed in F11 fullscreen) -->
+<header id="game-titlebar" data-shell-control>
+  <div class="gtb-brand" data-drag-region="true">
+    <svg class="gtb-mark" viewBox="0 0 24 24" width="15" height="15" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="4.2" fill="var(--accent)"/>
+      <ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-24 12 12)" stroke="var(--accent)" stroke-width="1.7"/>
+      <circle cx="19.2" cy="8.7" r="1.5" fill="var(--accent-warm)"/>
+    </svg>
+    <span class="dot" id="gtb-conn" aria-hidden="true"></span>
+    <span id="gtb-title">DMRun</span>
+    <button id="gtb-metrics" type="button" class="gtb-metrics" title="点击切换性能监控 (F3)" hidden>GPU · — fps</button>
+  </div>
+  <div id="gtb-drag" class="gtb-drag" data-drag-region="true"></div>
+  <div class="gtb-actions">
+    <button id="gtb-launcher" type="button" class="icon-btn gtb-icon" title="启动器" aria-label="启动器">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.2" y="2.2" width="4.6" height="4.6" rx="1"/>
+        <rect x="9.2" y="2.2" width="4.6" height="4.6" rx="1"/>
+        <rect x="2.2" y="9.2" width="4.6" height="4.6" rx="1"/>
+        <rect x="9.2" y="9.2" width="4.6" height="4.6" rx="1"/>
+      </svg>
+    </button>
+    <button id="gtb-reconnect" type="button" class="icon-btn gtb-icon" title="重连" aria-label="重连">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5M13.2 2.8v2.7h-2.7"/>
+      </svg>
+    </button>
+    <div id="gtb-locale-wrap" class="gtb-locale-wrap">
+      <button id="gtb-locale" type="button" class="icon-btn gtb-icon" aria-haspopup="menu" aria-expanded="false" aria-controls="gtb-locale-menu" title="语言" aria-label="语言">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 8l6 6"/>
+          <path d="M4 14l6-6 2-3"/>
+          <path d="M2 5h12"/>
+          <path d="M7 2h1"/>
+          <path d="M22 22l-5-10-5 10"/>
+          <path d="M14 18h6"/>
+        </svg>
+      </button>
+      <div id="gtb-locale-menu" class="gtb-locale-menu" role="menu" hidden></div>
+    </div>
+    <button id="gtb-settings" type="button" class="icon-btn gtb-icon" title="游戏设置" aria-label="游戏设置">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2 4h3.3M8.3 4H14M2 8h6.9M11.9 8H14M2 12h1.9M6.9 12H14"/>
+        <circle cx="6.8" cy="4" r="1.5"/>
+        <circle cx="10.4" cy="8" r="1.5"/>
+        <circle cx="5.4" cy="12" r="1.5"/>
+      </svg>
+    </button>
+    <button id="gtb-fullscreen" type="button" class="icon-btn gtb-icon" aria-pressed="false" title="全屏" aria-label="全屏">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>
+      </svg>
+    </button>
+    <span class="gtb-sep" aria-hidden="true"></span>
+    <div class="gtb-win-ctrls">
+      <button id="gtb-win-min" type="button" class="dm-win-btn" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2 6h8"/></svg>
+      </button>
+      <button id="gtb-win-max" type="button" class="dm-win-btn" title="最大化" aria-label="最大化">
+        <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>
+      </button>
+      <button id="gtb-win-close" type="button" class="dm-win-btn close" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div id="game" class="on">
+  <div id="stage">
+    <div id="view" tabindex="0" role="application" aria-label="Game viewport"></div>
+    <div id="overlays"></div>
+    <div id="performance-hud" hidden aria-live="off"></div>
+    <div id="maptext" aria-hidden="true"></div>
+  </div>
+  <div id="vsplit" class="splitter v" role="separator" aria-orientation="vertical" aria-label="Resize side panel" tabindex="0" data-shell-control></div>
+  <aside id="side" aria-label="Side panel">
+    <header id="side-head" data-shell-control>
+      <div id="side-primary" class="side-row">
+        <div class="side-identity">
+          <span class="dot" id="conn" aria-hidden="true"></span>
+          <span id="who">DMRun</span>
+          <span id="conn-text"></span>
+        </div>
+        <span id="player-rtt" class="latency unknown">— ms</span>
+        <span id="input-mode" title="输入模式">游戏宏</span>
+        <button id="btn-center-windows" type="button" class="icon-btn compact-icon" disabled title="窗口居中" aria-label="窗口居中">
+          <svg viewBox="0 0 14 14" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4.5" width="6" height="5" rx="1"/>
+            <path d="M7 1.5v1.5M7 11v1.5M1.5 7H3M11 7h1.5"/>
+          </svg>
+        </button>
+        <button id="quick-mute" type="button" class="icon-btn compact-icon" aria-pressed="false" title="静音" aria-label="静音">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 6h3l4-3v10l-4-3H2zM12 6a3 3 0 0 1 0 4"/>
+          </svg>
+        </button>
+        <button id="help-toggle" type="button" class="icon-btn compact-icon" aria-haspopup="dialog" aria-controls="controls-help" aria-expanded="false" aria-keyshortcuts="F1" title="操作速查" aria-label="操作速查">?</button>
+        <button id="side-toggle" type="button" class="icon-btn compact-icon" aria-expanded="true" title="收起侧边栏" aria-label="收起侧边栏">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 3.5 10.5 8 6 12.5"/>
+          </svg>
+        </button>
+      </div>
+      <div id="frameless-actions" class="side-row" hidden>
+        <span id="frameless-title"></span>
+        <button id="frameless-center" type="button" class="icon-btn compact-icon" title="居中窗口" aria-label="居中窗口">⌖</button>
+        <button id="frameless-minimize" type="button" class="icon-btn compact-icon" title="最小化" aria-label="最小化">−</button>
+        <button id="frameless-close" type="button" class="icon-btn compact-icon" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div id="window-shelf" aria-label="Minimized windows"></div>
+    </header>
+    <div id="side-panes">
+      <section id="stat-pane" aria-label="Status">
+        <div id="verbs"></div>
+      </section>
+      <div id="hsplit" class="splitter h" role="separator" aria-orientation="horizontal" aria-label="Resize status and chat" tabindex="0" data-shell-control></div>
+      <section id="chat-pane" aria-label="Chat">
+        <div id="out" role="log" aria-live="polite"></div>
+      </section>
+    </div>
+    <div id="cmdbar" data-shell-control>
+      <input id="cmd" type="text" autocomplete="off" spellcheck="false" placeholder="输入命令或对话…" aria-label="Command input">
+    </div>
+  </aside>
+</div>
+<dialog id="controls-help" data-shell-control aria-labelledby="controls-title" aria-describedby="controls-note">
+  <div class="controls-card">
+    <header class="controls-head">
+      <h2 id="controls-title">操作速查</h2>
+      <button id="help-close" type="button" class="icon-btn compact-icon" autofocus title="关闭操作速查" aria-label="关闭操作速查">×</button>
+    </header>
+    <p id="controls-note" class="controls-note"></p>
+    <dl class="controls-list">
+      <dt data-help-i18n="controlsMove"></dt><dd><kbd>WASD</kbd> / <kbd>↑ ← ↓ →</kbd></dd>
+      <dt data-help-i18n="controlsExamine"></dt><dd><kbd>Shift</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
+      <dt data-help-i18n="controlsPull"></dt><dd><kbd>Ctrl</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
+      <dt data-help-i18n="controlsTile"></dt><dd><kbd>Alt</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
+      <dt data-help-i18n="controlsPopup"></dt><dd data-help-i18n="controlsPopupKeys"></dd>
+      <dt data-help-i18n="controlsDrag"></dt><dd data-help-i18n="controlsLeftDrag"></dd>
+      <dt data-help-i18n="controlsSwap"></dt><dd><kbd>X</kbd></dd>
+      <dt data-help-i18n="controlsDrop"></dt><dd><kbd>Q</kbd></dd>
+      <dt data-help-i18n="controlsThrow"></dt><dd><kbd>R</kbd></dd>
+      <dt data-help-i18n="controlsMenu"></dt><dd><kbd>Esc</kbd></dd>
+      <dt data-help-i18n="controlsChat"></dt><dd><kbd>T</kbd> / <kbd>Tab</kbd></dd>
+      <dt data-native-i18n="controlsFullscreen"></dt><dd><kbd>F11</kbd></dd>
+      <dt data-native-i18n="controlsTelemetry"></dt><dd><kbd>F3</kbd> / <kbd>Alt+F3</kbd></dd>
+      <dt data-native-i18n="controlsGiToggle"></dt><dd><kbd>Ctrl+Alt+F8</kbd></dd>
+    </dl>
+  </div>
+</dialog>
+<div id="toast" role="status" aria-live="polite" data-shell-control>
+  <div id="toast-message">
+    <span id="toast-text"></span>
+    <div id="toast-countdown" hidden></div>
+  </div>
+  <div id="toast-actions">
+    <button id="toast-action" type="button" class="shell-btn" hidden></button>
+    <button id="toast-cancel" type="button" class="shell-btn" hidden></button>
+    <button id="toast-launcher" type="button" class="shell-btn" data-native-i18n="launcher" hidden>启动器</button>
+    <button id="toast-close" type="button" class="toast-close" title="关闭提示" aria-label="关闭提示">×</button>
+  </div>
+</div>
+<!-- Slide-over WebView Settings & Hardware Telemetry Drawer (replaces legacy egui drawer) -->
+<div id="settings-overlay-root"></div>
+</body>
+</html>

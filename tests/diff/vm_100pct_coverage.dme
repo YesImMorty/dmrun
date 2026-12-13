@@ -1,0 +1,201 @@
+// Track E2: 100% Bytecode VM coverage differential test against stock BYOND 516.1689.
+// Covers: >260 locals in one proc, in a to b / in (a to b), :: static member reads/writes,
+// ?. safe navigation writes/vars/increments, new() implied constructor, proc references,
+// conflicting scoped local types, pointer lvalues (& and *p++), indexed shift ops,
+// bare/member vars[k] compound/incr, parenthesized lvalues, and for(k, v in L).
+
+/datum/box
+	var/val = 10
+	var/datum/box/child
+	var/static/counter = 100
+
+/datum/box/New(v = 10)
+	val = v
+
+/datum/box/proc/describe()
+	return "box:[val]"
+
+/datum/box/proc/test_self_proc_ref()
+	var/p = .proc/describe
+	return "[call(src, p)()]|[nameof(.proc/describe)]"
+
+/datum/box/proc/test_bare_vars()
+	vars["val"] += 5
+	var/before = vars["val"]++
+	vars["val"] ||= 999
+	return "[before]->[val]"
+
+/datum/t1
+	var/tag_name = "T1"
+
+/datum/t2
+	var/tag_name = "T2"
+
+/datum/holder
+	var/datum/box/slot
+
+/proc/global_helper(x)
+	return x * 3
+
+/proc/side_inc(list/counter_box)
+	counter_box[1] += 1
+	return 777
+
+// Conflicting scoped local types in disjoint blocks + loops + catch
+/proc/test_conflicting_scopes()
+	var/out = ""
+	if(1)
+		var/datum/t1/item = new()
+		out += "[item.tag_name]:[istype(item)]|"
+		item = new()
+		out += "[item.tag_name]|"
+	if(1)
+		var/datum/t2/item = new()
+		out += "[item.tag_name]:[istype(item)]|"
+		item = new()
+		out += "[item.tag_name]|"
+	if(1)
+		var/item = 42
+		out += "untyped:[item]|"
+	var/list/mixed = list(new /datum/t1(), new /datum/t2(), new /datum/t1(), "str")
+	var/c1 = 0
+	var/c2 = 0
+	for(var/datum/t1/it in mixed)
+		c1 += 1
+	for(var/datum/t2/it in mixed)
+		c2 += 1
+	out += "loops:[c1],[c2]|"
+	for(var/round in 1 to 2)
+		if(round == 1)
+			var/datum/t1/x = new()
+			out += "[x.tag_name]"
+		else
+			var/datum/t2/x = new()
+			out += "[x.tag_name]"
+	try
+		throw EXCEPTION("boom")
+	catch(var/exception/e)
+		out += "|catch:[istype(e)]:[e.name]"
+	return out
+
+// More than 260 locals in a single proc (tests slots 0..127 and extra_declared 128..269)
+/proc/test_many_locals()
+	var/v001 = 1, v002 = 2, v003 = 3, v004 = 4, v005 = 5, v006 = 6, v007 = 7, v008 = 8, v009 = 9, v010 = 10
+	var/v011 = 11, v012 = 12, v013 = 13, v014 = 14, v015 = 15, v016 = 16, v017 = 17, v018 = 18, v019 = 19, v020 = 20
+	var/v021 = 21, v022 = 22, v023 = 23, v024 = 24, v025 = 25, v026 = 26, v027 = 27, v028 = 28, v029 = 29, v030 = 30
+	var/v031 = 31, v032 = 32, v033 = 33, v034 = 34, v035 = 35, v036 = 36, v037 = 37, v038 = 38, v039 = 39, v040 = 40
+	var/v041 = 41, v042 = 42, v043 = 43, v044 = 44, v045 = 45, v046 = 46, v047 = 47, v048 = 48, v049 = 49, v050 = 50
+	var/v051 = 51, v052 = 52, v053 = 53, v054 = 54, v055 = 55, v056 = 56, v057 = 57, v058 = 58, v059 = 59, v060 = 60
+	var/v061 = 61, v062 = 62, v063 = 63, v064 = 64, v065 = 65, v066 = 66, v067 = 67, v068 = 68, v069 = 69, v070 = 70
+	var/v071 = 71, v072 = 72, v073 = 73, v074 = 74, v075 = 75, v076 = 76, v077 = 77, v078 = 78, v079 = 79, v080 = 80
+	var/v081 = 81, v082 = 82, v083 = 83, v084 = 84, v085 = 85, v086 = 86, v087 = 87, v088 = 88, v089 = 89, v090 = 90
+	var/v091 = 91, v092 = 92, v093 = 93, v094 = 94, v095 = 95, v096 = 96, v097 = 97, v098 = 98, v099 = 99, v100 = 100
+	var/v101 = 101, v102 = 102, v103 = 103, v104 = 104, v105 = 105, v106 = 106, v107 = 107, v108 = 108, v109 = 109, v110 = 110
+	var/v111 = 111, v112 = 112, v113 = 113, v114 = 114, v115 = 115, v116 = 116, v117 = 117, v118 = 118, v119 = 119, v120 = 120
+	var/v121 = 121, v122 = 122, v123 = 123, v124 = 124, v125 = 125, v126 = 126, v127 = 127, v128 = 128, v129 = 129, v130 = 130
+	var/v131 = 131, v132 = 132, v133 = 133, v134 = 134, v135 = 135, v136 = 136, v137 = 137, v138 = 138, v139 = 139, v140 = 140
+	var/v141 = 141, v142 = 142, v143 = 143, v144 = 144, v145 = 145, v146 = 146, v147 = 147, v148 = 148, v149 = 149, v150 = 150
+	var/v151 = 151, v152 = 152, v153 = 153, v154 = 154, v155 = 155, v156 = 156, v157 = 157, v158 = 158, v159 = 159, v160 = 160
+	var/v161 = 161, v162 = 162, v163 = 163, v164 = 164, v165 = 165, v166 = 166, v167 = 167, v168 = 168, v169 = 169, v170 = 170
+	var/v171 = 171, v172 = 172, v173 = 173, v174 = 174, v175 = 175, v176 = 176, v177 = 177, v178 = 178, v179 = 179, v180 = 180
+	var/v181 = 181, v182 = 182, v183 = 183, v184 = 184, v185 = 185, v186 = 186, v187 = 187, v188 = 188, v189 = 189, v190 = 190
+	var/v191 = 191, v192 = 192, v193 = 193, v194 = 194, v195 = 195, v196 = 196, v197 = 197, v198 = 198, v199 = 199, v200 = 200
+	var/v201 = 201, v202 = 202, v203 = 203, v204 = 204, v205 = 205, v206 = 206, v207 = 207, v208 = 208, v209 = 209, v210 = 210
+	var/v211 = 211, v212 = 212, v213 = 213, v214 = 214, v215 = 215, v216 = 216, v217 = 217, v218 = 218, v219 = 219, v220 = 220
+	var/v221 = 221, v222 = 222, v223 = 223, v224 = 224, v225 = 225, v226 = 226, v227 = 227, v228 = 228, v229 = 229, v230 = 230
+	var/v231 = 231, v232 = 232, v233 = 233, v234 = 234, v235 = 235, v236 = 236, v237 = 237, v238 = 238, v239 = 239, v240 = 240
+	var/v241 = 241, v242 = 242, v243 = 243, v244 = 244, v245 = 245, v246 = 246, v247 = 247, v248 = 248, v249 = 249, v250 = 250
+	var/v251 = 251, v252 = 252, v253 = 253, v254 = 254, v255 = 255, v256 = 256, v257 = 257, v258 = 258, v259 = 259, v260 = 260
+	var/v261 = 261, v262 = 262, v263 = 263, v264 = 264, v265 = 265, v266 = 266, v267 = 267, v268 = 268, v269 = 269, v270 = 270
+	v260 += 10
+	v265++
+	++v270
+	var/p = &v268
+	*p += 2
+	return "[v001]|[v127]|[v128]|[v255]|[v256]|[v260]|[v265]|[v268]|[v270]"
+
+/world/New()
+	world.log << "many_locals: [test_many_locals()]"
+	world.log << "conflicting: [test_conflicting_scopes()]"
+
+	// in a to b range expressions
+	var/x = 5
+	var/lo = 1
+	var/hi = 10
+	var/nv = null
+	world.log << "in_range: [x in lo to hi] [x in (lo + 0) to (hi + 0)] [0 in lo to hi] [10 in lo to hi] [nv in 0 to 5] [nv in 1 to 5] [-3 in -5 to -1]"
+
+	// :: static member reads/writes + issaved
+	world.log << "static_init: [/datum/box::counter] [issaved(/datum/box::counter)]"
+	/datum/box::counter = 110
+	/datum/box::counter += 15
+	/datum/box::counter ||= 999
+	var/datum/box/B = new(20)
+	world.log << "static_after: [/datum/box::counter] [B::counter]"
+
+	// ?. safe nav writes, vars, static member, increments
+	var/list/side = list(0)
+	var/datum/box/N = null
+	N?.val = side_inc(side)
+	N?.vars["val"] = side_inc(side)
+	N?.counter = side_inc(side)
+	N?.val += side_inc(side)
+	N?.val ||= side_inc(side)
+	var/inc_null = N?.child.val++
+	world.log << "safe_null: side=[side[1]] inc_null=[isnull(inc_null)] counter=[/datum/box::counter]"
+
+	B.child = new(30)
+	B?.val = 25
+	B?.vars["val"] = 26
+	B?.counter = 130
+	B?.val += 4
+	var/inc_live = B?.child.val++
+	world.log << "safe_live: val=[B.val] child=[B.child.val] inc_live=[inc_live] counter=[/datum/box::counter]"
+
+	// vars[k] bare & member compound / incr
+	world.log << "bare_vars: [B.test_bare_vars()]"
+	B.vars["val"] += 2
+	var/bv_pre = ++B.vars["val"]
+	B.vars["val"] ||= 999
+	world.log << "member_vars: [bv_pre] [B.val]"
+
+	// new() implied constructors
+	var/datum/box/imp1 = new()
+	var/datum/box/imp2
+	imp2 ||= new(88)
+	var/datum/holder/H = new()
+	H.slot = new(99)
+	world.log << "implied_new: [imp1.val] [imp2.val] [H.slot.val]"
+
+	// proc refs & nameof
+	var/pr1 = /datum/box/proc/describe
+	var/pr2 = /proc/global_helper
+	world.log << "proc_refs: [call(B, pr1)()] [call(pr2)(7)] [B.test_self_proc_ref()] [nameof(/datum/box.proc/describe)]"
+
+	// pointers: &field, &list[i], &obj.vars[k], (*p) +=, (*p) =
+	var/list/L = list(10, 20, 30)
+	var/pf = &B.val
+	var/pl = &L[2]
+	var/pv = &B.vars["val"]
+	(*pf) += 1
+	(*pl) += 1
+	(*pv) = (*pv) + 1
+	world.log << "ptrs: B=[B.val] L2=[L[2]] deref=[*pf],[*pl],[*pv]"
+
+	// indexed shifts & rshift on locals/lists
+	var/list/nums = list(3, 64)
+	var/sh = 48
+	world.log << "shifts: [nums[1] << 2] [sh >> 3] [nums[2] >> 2]"
+
+	// parenthesized lvalue & for(var/k, v in L) & for(init; test; inc)
+	var/par = 5
+	(par) = 12
+	(par) += 3
+	var/kv_out = ""
+	for(var/k, v in list("a" = 1, "b" = 2))
+		kv_out += "[k]=[v];"
+	var/for_sum = 0
+	for(var/i = 1; i <= 4; i++)
+		for_sum += i
+	world.log << "misc: par=[par] kv=[kv_out] for=[for_sum]"
+	del(world)

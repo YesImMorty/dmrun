@@ -1,0 +1,23 @@
+/world/New()
+ var/list/L = list("a", "b")
+ var/N = null
+ var/R = N & L
+ var/count = 0
+ for(var/item in R)
+  count++
+ world.log << "and [islist(R)] [R == 0] [count] [N & N] [N & 3] [3 & N]"
+ var/number = 3
+ var/text = "text"
+ var/path = /datum
+ for(var/item in number)
+  count++
+ for(var/item in text)
+  count++
+ for(var/item in path)
+  count++
+ world.log << "noncontainers [count]"
+ var/list/U = N | L
+ world.log << "or [islist(U)] [U.len] [("a" in U)] [N | 3] [3 | N]"
+ var/list/X = N ^ L
+ world.log << "xor [islist(X)] [X.len] [("a" in X)] [N ^ 3] [3 ^ N]"
+ del(world)

@@ -1,0 +1,2177 @@
+import { serverPath } from './server-path.js';
+import { parseParams, type MapControl } from './skin.js';
+import { fitWindowBounds, type WindowBounds } from './window-manager.js';
+
+// Also used by the iframe to predict the host's next bounds before it
+// receives the layout acknowledgement.
+export function browserGeometry(props: Record<string, string>): Partial<WindowBounds> {
+  const out: Partial<WindowBounds> = {};
+  if (props.pos) {
+    const [x, y] = props.pos.split(',').map(Number);
+    if (Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 20000 && Math.abs(y) <= 20000) {
+      Object.assign(out, { x, y });
+    }
+  }
+  if (props.size) {
+    const [width, height] = props.size.split('x').map(Number);
+    if (Number.isFinite(width) && width > 0 && width <= 10000) out.width = width;
+    if (Number.isFinite(height) && height > 0 && height <= 10000) out.height = height;
+  }
+  return out;
+}
+
+/** Keep utility geometry out of the floating window manager's viewport fitting. */
+export function hiddenBrowserGeometry(props: Record<string, string>, width: number, height: number, frameless: boolean): boolean {
+  const [w, h] = (props.size ?? '').toLowerCase().split('x').map(Number);
+  if (w >= 0 && w <= 1 && h >= 0 && h <= 1) return true;
+  if (!frameless || !props.pos) return false;
+  const [x, y] = props.pos.split(',').map(Number);
+  return x >= width || y >= height || (w > 0 && x + w <= 0) || (h > 0 && y + h <= 0);
+}
+
+/** Derive a canonical local-cache image retry URL by normalizing malformed secondary `?`
+ * delimiters (e.g. `tgui-core/Image.js` appending `?attempt=N` onto `?state=...&frame=1`)
+ * and stripping `attempt` and `__dmrun_retry` query parameters. */
+export function normalizeCacheImageUrl(rawUrl: string): string | null {
+  try {
+    const hashIdx = rawUrl.indexOf('#');
+    const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+    const qIdx = beforeHash.indexOf('?');
+    const fixed = qIdx >= 0
+      ? beforeHash.slice(0, qIdx + 1) + beforeHash.slice(qIdx + 1).replace(/\?/g, '&') + hash
+      : rawUrl;
+    const url = new URL(fixed);
+    url.searchParams.delete('attempt');
+    url.searchParams.delete('__dmrun_retry');
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/** After validating the frame and generation, use this on either bridge route. */
+export function isDockedBrowserReadyMessage(message: { dmrunCall?: unknown; dmrunTopic?: unknown }): boolean {
+  const href = typeof message.dmrunCall === 'string' ? message.dmrunCall.replace(/^byond:\/\//i, '') : message.dmrunTopic;
+  if (typeof href !== 'string' || !href.startsWith('?')) return false;
+  const p = parseParams(href.slice(1));
+  return (p.tgui === '1' && p.type === 'ready') ||
+    (p.action === 'ehjax' && p.type === 'datum' && p.datum === 'chatOutput' && p.proc === 'doneLoading');
+}
+
+// Serialized into the frame as well as used on inline HTML scripts. Rewrite
+// the navigation target, so the JS engine still parses the entire RHS (which
+// can be a variable, a multiline expression, or a template literal).
+export function rewriteBrowseNavigation(source: string): string {
+  const comments = /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/;
+  const strings = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`/;
+  const regexLiterals = /(?:^|[=(,:;!?{\[])\s*\/(?![/*])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/[\\\r\n])+\/[a-z]*/;
+  const target = /(?<![\w$.])((window\s*\.\s*)?location)(?=\s*(?:=(?!=|>)|\.\s*(?:href\s*=(?!=)|(?:assign|replace)\s*\()))/;
+  const tokens = new RegExp([comments, strings, regexLiterals, target].map((part) => part.source).join('|'), 'g');
+  return source.replace(tokens, (token: string, locationTarget: string | undefined, qualifier: string | undefined, offset: number) => {
+    if (!locationTarget) return token;
+    const before = source.slice(0, offset).trimEnd();
+    if (before.endsWith('.') || (!qualifier && /\b(?:let|const|var)$/.test(before))) return token;
+    const suffix = source.slice(offset + token.length).trimStart();
+    // Keep assignment expressions' return values and native Location reads.
+    return 'window.__dmrunLocation' + (suffix.startsWith('=') ? '.href' : '');
+  });
+}
+
+function installCookieFallback() {
+  let owner: object | null = document;
+  let native: PropertyDescriptor | undefined;
+  while (owner && !native) {
+    native = Object.getOwnPropertyDescriptor(owner, 'cookie');
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (!native?.get || !native.set) return;
+  const read = native.get.bind(document), write = native.set.bind(document);
+  let blocked = false;
+  // Each opaque document gets its own jar, independent of HTTP cookies and
+  // the parent page. Keep native behavior where the browser permits it.
+  const cookies = new Map<string, { value: string; expires: number }>();
+  Object.defineProperty(document, 'cookie', {
+    configurable: true,
+    get() {
+      if (!blocked) {
+        try { return read(); } catch (error) {
+          if ((error as Error).name !== 'SecurityError') throw error;
+          blocked = true;
+        }
+      }
+      for (const [name, cookie] of cookies) {
+        if (cookie.expires <= Date.now()) cookies.delete(name);
+      }
+      return Array.from(cookies, ([name, cookie]) => name + '=' + cookie.value).join('; ');
+    },
+    set(raw: string) {
+      if (!blocked) {
+        try { write(raw); return; } catch (error) {
+          if ((error as Error).name !== 'SecurityError') throw error;
+          blocked = true;
+        }
+      }
+      const [pair, ...attributes] = String(raw).split(';');
+      const equals = pair.indexOf('=');
+      const name = pair.slice(0, equals).trim(), value = pair.slice(equals + 1).trim();
+      if (equals < 1 || !name || /[\s\x00-\x1f\x7f]/.test(name) || /[\x00-\x1f\x7f]/.test(value)) return;
+      let expires = Infinity, maxAge: number | undefined;
+      for (const attribute of attributes) {
+        const [key, val = ''] = attribute.trim().split('=');
+        if (key.toLowerCase() === 'max-age' && /^-?\d+$/.test(val)) maxAge = Number(val);
+        if (key.toLowerCase() === 'expires' && Number.isFinite(Date.parse(val))) expires = Date.parse(val);
+      }
+      if (maxAge !== undefined) expires = Date.now() + maxAge * 1000;
+      if (expires <= Date.now()) cookies.delete(name);
+      else cookies.set(name, { value, expires });
+    },
+  });
+}
+
+function resolveOutputCallback(root: object, path: unknown) {
+  if (typeof path !== 'string') return;
+  const parts = path.split('.');
+  if (parts.some((part) => !part || part === '__proto__' || part === 'constructor' || part === 'prototype')) return;
+  let receiver = root;
+  for (const key of parts.slice(0, -1)) {
+    const next: unknown = Reflect.get(receiver, key);
+    if (next === null || (typeof next !== 'object' && typeof next !== 'function')) return;
+    receiver = next;
+  }
+  const callback: unknown = Reflect.get(receiver, parts[parts.length - 1]);
+  if (typeof callback === 'function') return { receiver, callback };
+}
+
+function normalizeTguiChatMessage(message: string): string {
+  if (!message.includes('"chat/message"') || !message.includes('sequence')) return message;
+  let packet: { type?: unknown; payload?: unknown } | null;
+  try { packet = JSON.parse(message); }
+  catch { return message; }
+  if (packet?.type !== 'chat/message' || typeof packet.payload !== 'string') return message;
+  // Some tgui versions interpolate the unset first chat sequence as empty
+  // text and increment it to 1 for the next message.
+  const payload = packet.payload.replace(/^(\{\s*"sequence"\s*:\s*)(?=,\s*"content"\s*:)/, prefix => prefix + '0');
+  return payload === packet.payload ? message : JSON.stringify({ ...packet, payload });
+}
+
+// Injected into every browse() window. BYOND's embedded browser turns
+// byond:// navigations into calls to the game; here they go to the parent page:
+// links become Topic() calls, `cef_to_byond` (what tgui's helpers use when
+// present) carries Topic/winset/winget calls, and output(x, "win:func")
+// calls func with the decoded params, like BYOND does.
+const COOKIE_FALLBACK = installCookieFallback.toString();
+const RESOLVE_OUTPUT = resolveOutputCallback.toString();
+const REWRITE_NAVIGATION = rewriteBrowseNavigation.toString();
+export const BRIDGE = `<script>
+(${COOKIE_FALLBACK})();
+// Legacy game scripts use unload for teardown. Chromium blocks unload in
+// browse frames, so register the same listeners for pagehide instead.
+(function () {
+  function withPageHide(method) {
+    return function (type, ...args) {
+      return method.call(this, type === 'unload' ? 'pagehide' : type, ...args);
+    };
+  }
+  var target = EventTarget.prototype;
+  for (var method of ['addEventListener', 'removeEventListener']) {
+    if (window[method] !== target[method]) window[method] = withPageHide(window[method]);
+    target[method] = withPageHide(target[method]);
+  }
+})();
+var dmrunResolveOutput = ${RESOLVE_OUTPUT};
+var dmrunNormalizeTguiChat = ${normalizeTguiChatMessage.toString()};
+if (window.__dmrunUtility) (function () {
+  // Offscreen utility controls still run scripts and receive output, but
+  // their inputs cannot receive focus in the shell's inert window.
+  var focus = HTMLElement.prototype.focus;
+  var hidden = true;
+  HTMLElement.prototype.focus = function (...args) {
+    if (!hidden) return focus.apply(this, args);
+  };
+  window.addEventListener('message', function (e) {
+    if (e.source === parent && e.data?.generation === window.__dmrunDocument
+        && typeof e.data.dmrunUtility === 'boolean') hidden = e.data.dmrunUtility;
+  });
+})();
+if (window.__dmrunDockedChat) (function () {
+  var input = null, reported;
+  function scan() {
+    if (!input?.isConnected) input = document.querySelector('input.CommandBar__input');
+    if (reported === !!input) return;
+    reported = !!input;
+    parent.postMessage({ dmrunCommandInput: reported, generation: window.__dmrunDocument }, '*');
+  }
+  new MutationObserver(scan).observe(document, { childList: true, subtree: true });
+  scan();
+})();
+// A browse document has a scoped HTTP base, but srcdoc exposes an opaque
+// location.href. Games also use that explicit href as a URL constructor base.
+if (location.href === 'about:srcdoc') {
+  window.URL = new Proxy(URL, {
+    construct: function (target, args, newTarget) {
+      if (args[1] === 'about:srcdoc') args[1] = document.baseURI;
+      return Reflect.construct(target, args, newTarget);
+    }
+  });
+}
+var dmrunGeometryRequest = function () {};
+var dmrunSubMapTracker = (function () {
+  var tracked = new Map();
+  var ro = null, mo = null, rafId = 0, watching = false, settleTimers = [];
+  function clearSettleTimers() {
+    if (typeof clearTimeout === 'function') {
+      for (var i = 0; i < settleTimers.length; i++) clearTimeout(settleTimers[i]);
+    }
+    settleTimers.length = 0;
+  }
+  function scheduleSettle(delayMs) {
+    if (typeof setTimeout !== 'function') return;
+    var timer = setTimeout(function () {
+      var idx = settleTimers.indexOf(timer);
+      if (idx >= 0) settleTimers.splice(idx, 1);
+      schedule();
+    }, delayMs);
+    settleTimers.push(timer);
+  }
+  function isByondUiMarker(el) {
+    if (!el || el.tagName !== 'DIV') return false;
+    var first = el.firstElementChild;
+    return el.children.length === 1 && first && first.tagName === 'DIV' &&
+      first.style && first.style.minHeight === '22px';
+  }
+  function domDepth(el) {
+    var d = 0;
+    for (var cur = el; cur && cur.parentElement; cur = cur.parentElement) d++;
+    return d;
+  }
+  function findPlaceholder(px, py, sw, sh, selfId) {
+    if (!document.body || typeof document.querySelectorAll !== 'function') return null;
+    var claimed = new Set();
+    for (var [tid, entry] of tracked) {
+      if (tid !== selfId && entry.el && entry.el.isConnected) claimed.add(entry.el);
+    }
+    var dpr = window.devicePixelRatio || 1;
+    var best = null, bestMarker = false, bestErr = Infinity, bestDepth = -1;
+    var divs = document.querySelectorAll('div');
+    for (var i = 0; i < divs.length; i++) {
+      var el = divs[i];
+      if (claimed.has(el)) continue;
+      var r = el.getBoundingClientRect();
+      var err = Math.abs(r.left * dpr - px) + Math.abs(r.top * dpr - py) +
+        Math.abs((r.right - r.left) * dpr - sw) + Math.abs((r.bottom - r.top) * dpr - sh);
+      if (err > 4) continue;
+      var marker = isByondUiMarker(el);
+      var depth = domDepth(el);
+      if (!best || (marker && !bestMarker) ||
+          (marker === bestMarker && (err + 0.25 < bestErr || (Math.abs(err - bestErr) <= 0.25 && depth > bestDepth)))) {
+        best = el; bestMarker = marker; bestErr = err; bestDepth = depth;
+      }
+    }
+    if (best) return best;
+    if (sw <= 1 && sh <= 1 && Math.abs(px) <= 1 && Math.abs(py) <= 1) {
+      for (var j = 0; j < divs.length; j++) {
+        if (!claimed.has(divs[j]) && isByondUiMarker(divs[j])) return divs[j];
+      }
+    }
+    return null;
+  }
+  function computeVisibleClip(el, r) {
+    var vw = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0;
+    var vh = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || 0;
+    var vl = vw > 0 ? Math.max(0, r.left) : r.left;
+    var vt = vh > 0 ? Math.max(0, r.top) : r.top;
+    var vr = vw > 0 ? Math.min(vw, r.right) : r.right;
+    var vb = vh > 0 ? Math.min(vh, r.bottom) : r.bottom;
+    if (typeof getComputedStyle === 'function') {
+      var clipRe = /^(?:hidden|clip|scroll|auto)$/;
+      for (var cur = el.parentElement; cur && cur !== document.documentElement; cur = cur.parentElement) {
+        var cs = getComputedStyle(cur);
+        var ox = cs.overflowX || cs.overflow || '';
+        var oy = cs.overflowY || cs.overflow || '';
+        if (clipRe.test(ox) || clipRe.test(oy)) {
+          var cr = cur.getBoundingClientRect();
+          if (clipRe.test(ox)) {
+            vl = Math.max(vl, cr.left);
+            vr = Math.min(vr, cr.right);
+          }
+          if (clipRe.test(oy)) {
+            vt = Math.max(vt, cr.top);
+            vb = Math.min(vb, cr.bottom);
+          }
+        }
+      }
+    }
+    var visible = r.width > 0.5 && r.height > 0.5 && vr - vl > 0.5 && vb - vt > 0.5;
+    var ct = Math.max(0, vt - r.top);
+    var cr2 = Math.max(0, r.right - vr);
+    var cb = Math.max(0, r.bottom - vb);
+    var cl = Math.max(0, vl - r.left);
+    var hasClip = ct > 0.5 || cr2 > 0.5 || cb > 0.5 || cl > 0.5;
+    return { visible: visible, clip: hasClip ? [ct, cr2, cb, cl] : null };
+  }
+  function syncAll() {
+    rafId = 0;
+    if (!tracked.size) return;
+    for (var [id, entry] of tracked) {
+      if (!entry.el || !entry.el.isConnected) {
+        entry.el = findPlaceholder(entry.initPos[0], entry.initPos[1], entry.initSize[0], entry.initSize[1], id);
+        if (entry.el && ro) { try { ro.observe(entry.el); } catch (_) {} }
+      }
+      if (!entry.el || !entry.el.isConnected) continue;
+      var r = entry.el.getBoundingClientRect();
+      var dpr = window.devicePixelRatio || 1;
+      var x = r.left * dpr, y = r.top * dpr;
+      var w = (r.right - r.left) * dpr, h = (r.bottom - r.top) * dpr;
+      var vis = computeVisibleClip(entry.el, r);
+      var clip = vis.clip ? vis.clip.map(function (v) { return Math.round(v * dpr); }) : null;
+      var key = Math.round(x) + ',' + Math.round(y) + '|' + Math.round(w) + 'x' + Math.round(h) + '|' +
+        (vis.visible ? '1' : '0') + '|' + (clip ? clip.join(',') : '');
+      if (key === entry.lastKey) continue;
+      entry.lastKey = key;
+      parent.postMessage({
+        dmrunSubmap: {
+          id: entry.rawId,
+          pos: [x, y],
+          size: [w, h],
+          visible: vis.visible,
+          clip: clip,
+        },
+        generation: window.__dmrunDocument,
+      }, '*');
+    }
+  }
+  function schedule() {
+    if (!tracked.size || rafId) return;
+    if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(syncAll);
+    else rafId = setTimeout(syncAll, 0);
+  }
+  function onPageHide() {
+    tracked.clear();
+    stopWatching();
+  }
+  function startWatching() {
+    if (watching) return;
+    watching = true;
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(schedule);
+      if (document.documentElement) ro.observe(document.documentElement);
+      if (document.body) ro.observe(document.body);
+    }
+    if (typeof MutationObserver === 'function' && (document.body || document.documentElement)) {
+      mo = new MutationObserver(schedule);
+      mo.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+    }
+    document.addEventListener('scroll', schedule, true);
+    window.addEventListener('resize', schedule);
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('load', schedule, true);
+    if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+      document.fonts.ready.then(schedule);
+    }
+  }
+  function stopWatching() {
+    if (!watching) return;
+    watching = false;
+    clearSettleTimers();
+    if (rafId) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      else clearTimeout(rafId);
+      rafId = 0;
+    }
+    if (ro) { ro.disconnect(); ro = null; }
+    if (mo) { mo.disconnect(); mo = null; }
+    document.removeEventListener('scroll', schedule, true);
+    window.removeEventListener('resize', schedule);
+    window.removeEventListener('pagehide', onPageHide);
+    document.removeEventListener('load', schedule, true);
+  }
+  return {
+    onWinset: function (url) {
+      if (!url.startsWith('byond://winset?')) return;
+      var p = new URLSearchParams(url.slice(15).replace(/;/g, '&'));
+      var rawId = p.get('id') || '';
+      var id = rawId.toLowerCase();
+      if (!id) return;
+      var par = p.get('parent');
+      if (par !== null && (par === '' || par === 'null' || par === 'none')) {
+        tracked.delete(id);
+        if (!tracked.size) stopWatching();
+        return;
+      }
+      var isMap = (p.get('type') || '').toLowerCase() === 'map' || tracked.has(id);
+      if (!isMap) {
+        if (tracked.size && (p.get('is-visible') === 'true' || p.get('size') || p.get('pos'))) {
+          schedule();
+          scheduleSettle(60);
+        }
+        return;
+      }
+      var posParts = (p.get('pos') || '').split(',').map(Number);
+      var sizeParts = (p.get('size') || '').split('x').map(Number);
+      if (posParts.length < 2 || sizeParts.length < 2 ||
+          !Number.isFinite(posParts[0]) || !Number.isFinite(posParts[1]) ||
+          !Number.isFinite(sizeParts[0]) || !Number.isFinite(sizeParts[1])) return;
+      var el = findPlaceholder(posParts[0], posParts[1], sizeParts[0], sizeParts[1], id);
+      var initKey = Math.round(posParts[0]) + ',' + Math.round(posParts[1]) + '|' +
+        Math.round(sizeParts[0]) + 'x' + Math.round(sizeParts[1]) + '|1|';
+      var existing = tracked.get(id);
+      var entry = {
+        rawId: rawId,
+        el: el || (existing && existing.el && existing.el.isConnected ? existing.el : null),
+        initPos: [posParts[0], posParts[1]],
+        initSize: [sizeParts[0], sizeParts[1]],
+        lastKey: initKey,
+      };
+      tracked.set(id, entry);
+      startWatching();
+      if (entry.el && ro) { try { ro.observe(entry.el); } catch (_) {} }
+      schedule();
+      scheduleSettle(50);
+      scheduleSettle(200);
+    },
+    schedule: schedule,
+  };
+})();
+window.cef_to_byond = function (url) {
+  url = String(url);
+  if (dmrunShouldSuppressDragWinset(url)) return;
+  var seq = dmrunGeometryRequest(url);
+  parent.postMessage({ dmrunCall: url, generation: window.__dmrunDocument, ...(seq && { geometrySequence: seq }) }, '*');
+  dmrunSubMapTracker.onWinset(url);
+};
+if (window.__dmrunOverlay) window.addEventListener('keydown', function (e) {
+  if (e.key !== 'Escape' || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+  if (e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable], dialog[open]')) return;
+  queueMicrotask(function () {
+    if (!e.defaultPrevented) parent.postMessage({ dmrunEscape: true, generation: window.__dmrunDocument }, '*');
+  });
+});
+// The embedded WebView2 API and the legacy URL API use the same skin controls.
+(function () {
+  var next = 0, waiting = new Map();
+  function wireProperty(name) { return name.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); }); }
+  function call(proc, params) {
+    var query = Object.entries(params).map(function (entry) {
+      return encodeURIComponent(entry[0]) + '=' + encodeURIComponent(entry[1]);
+    }).join('&');
+    window.cef_to_byond('byond://' + proc + '?' + query);
+  }
+  window.BYOND = {
+    winset: function (id, props) {
+      var params = { id: id || '' };
+      for (var [name, value] of Object.entries(props)) params[wireProperty(name)] = value;
+      call('winset', params);
+    },
+    winget: function (id, props) {
+      var keys = (Array.isArray(props) ? props : [props]).map(wireProperty).join(',');
+      var name = 'BYOND.winget:' + (++next);
+      return new Promise(function (resolve) {
+        waiting.set(name, resolve);
+        call('winget', { id: id || '', property: keys, callback: name });
+      });
+    },
+    command: function (command) { call('winset', { command: command }); }
+  };
+  window.addEventListener('message', function (e) {
+    if (e.source !== parent || !e.data || e.data.generation !== window.__dmrunDocument) return;
+    var reply = e.data.dmrunCallback, resolve = reply && waiting.get(reply.name);
+    if (resolve) { waiting.delete(reply.name); resolve(dmrunGeometryReply(e.data)); }
+  });
+})();
+function dmrunFrameFocus() {
+  parent.postMessage({ dmrunFocus: true, generation: window.__dmrunDocument }, '*');
+}
+document.addEventListener('pointerdown', dmrunFrameFocus, true);
+window.addEventListener('focus', dmrunFrameFocus);
+// TGUI handles its own chrome through winset. Keep its mouse events in the
+// frame if the pointer moves faster than the parent can apply that geometry.
+var dmrunGesture = false;
+var dmrunAfterGesture = [];
+var dmrunCommittedBox = window.__dmrunBox || { x: 0, y: 0, vw: 1280, vh: 720 };
+var dmrunDragKind = '';
+var dmrunResizeBox = null;
+var dmrunInFlight = false;
+var dmrunInFlightSeq = 0;
+var dmrunInFlightTimer = 0;
+var dmrunParentDragging = false;
+var dmrunDragRequested = false;
+var dmrunOnParentDragEnd = null;
+var dmrunNativeScreenXDesc = typeof MouseEvent === 'function' && MouseEvent.prototype
+  ? Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'screenX') : null;
+var dmrunNativeScreenYDesc = typeof MouseEvent === 'function' && MouseEvent.prototype
+  ? Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'screenY') : null;
+function dmrunReadNativeScreen(e) {
+  if (!e) return null;
+  var x = NaN, y = NaN;
+  try {
+    if (dmrunNativeScreenXDesc && typeof dmrunNativeScreenXDesc.get === 'function') {
+      x = dmrunNativeScreenXDesc.get.call(e);
+    }
+  } catch (_) {}
+  try {
+    if (dmrunNativeScreenYDesc && typeof dmrunNativeScreenYDesc.get === 'function') {
+      y = dmrunNativeScreenYDesc.get.call(e);
+    }
+  } catch (_) {}
+  if (!Number.isFinite(x) && typeof e.screenX === 'number') x = e.screenX;
+  if (!Number.isFinite(y) && typeof e.screenY === 'number') y = e.screenY;
+  return Number.isFinite(x) && Number.isFinite(y) ? { x: x, y: y } : null;
+}
+function dmrunShouldSuppressDragWinset(url) {
+  if ((!dmrunParentDragging && !dmrunDragRequested) || !Array.isArray(window.__dmrunBrowserIds)) return false;
+  if (!url.startsWith('byond://winset?')) return false;
+  var p = new URLSearchParams(url.slice(15).replace(/;/g, '&'));
+  var id = (p.get('id') || '').toLowerCase();
+  if (!window.__dmrunBrowserIds.includes(id)) return false;
+  var sawPos = false;
+  for (var entry of p.entries()) {
+    if (entry[0] === 'id') continue;
+    if (entry[0] === 'pos') { sawPos = true; continue; }
+    return false;
+  }
+  return sawPos;
+}
+function dmrunClearInFlight() {
+  dmrunInFlight = false;
+  if (dmrunInFlightTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(dmrunInFlightTimer);
+    dmrunInFlightTimer = 0;
+  }
+}
+if (window.__dmrunTgui) (function () {
+  var styleHost = document.head || document.documentElement;
+  if (styleHost && typeof styleHost.appendChild === 'function' && typeof document.createElement === 'function') {
+    var style = document.createElement('style');
+    style.textContent = '.Dropdown__menu{overscroll-behavior:contain;}.ImageButton__image img{display:block;}';
+    styleHost.appendChild(style);
+  }
+  // Clicking/dragging a Dropdown__menu scrollbar lands on the menu container
+  // itself, which would bubble into Floating's closeAfterInteract onClick.
+  document.addEventListener('click', function (e) {
+    var target = e.target;
+    if (typeof Element === 'function' && target instanceof Element && target.classList.contains('Dropdown__menu')) {
+      e.stopPropagation();
+    }
+  }, true);
+  // Capture programmatic .focus() targets (e.g. KeyComboModal's 0x0 focusRef
+  // div focused while the pooled TGUI window is still hidden), restore focus
+  // when the host reveals the window, and protect hidden focus sinks from
+  // non-focusable background or disabled-button clicks.
+  var dmrunLastFocusTarget = null;
+  var dmrunNativeFocus = typeof HTMLElement === 'function' && HTMLElement.prototype && typeof HTMLElement.prototype.focus === 'function'
+    ? HTMLElement.prototype.focus : null;
+  if (dmrunNativeFocus) {
+    HTMLElement.prototype.focus = function () {
+      if (this instanceof HTMLElement && this !== document.body && this !== document.documentElement) {
+        dmrunLastFocusTarget = this;
+      }
+      return dmrunNativeFocus.apply(this, arguments);
+    };
+  }
+  function dmrunRestoreTargetFocus() {
+    var target = dmrunLastFocusTarget && dmrunLastFocusTarget.isConnected
+      ? dmrunLastFocusTarget
+      : (typeof document.querySelector === 'function' ? document.querySelector('[autofocus]') : null);
+    if (target && dmrunNativeFocus) {
+      try { dmrunNativeFocus.call(target, { preventScroll: true }); } catch (_) {}
+    }
+  }
+  window.addEventListener('message', function (e) {
+    if (e.source !== parent || !e.data || e.data.generation !== window.__dmrunDocument || e.data.dmrunRestoreFocus !== true) return;
+    var prevTarget = dmrunLastFocusTarget;
+    dmrunRestoreTargetFocus();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(function () {
+        var active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement ||
+            (dmrunLastFocusTarget && dmrunLastFocusTarget !== prevTarget && active !== dmrunLastFocusTarget)) {
+          dmrunRestoreTargetFocus();
+        }
+      });
+    }
+  });
+  function dmrunIsHiddenFocusSink(el) {
+    if (!el || !el.isConnected || el.tagName !== 'DIV' || el.tabIndex !== -1) return false;
+    if (el.textContent) return false;
+    if (typeof el.getBoundingClientRect !== 'function') return false;
+    var rect = el.getBoundingClientRect();
+    return rect.width === 0 && rect.height === 0;
+  }
+  document.addEventListener('click', function (e) {
+    if (!dmrunNativeFocus || !dmrunIsHiddenFocusSink(dmrunLastFocusTarget)) return;
+    if (document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement) return;
+    var sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed) return;
+    var target = e.target;
+    var el = target && typeof target.closest === 'function' ? target : (target && target.parentElement) || null;
+    if (el && typeof el.closest === 'function' &&
+        el.closest('input, textarea, select, button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"]), [contenteditable]')) {
+      return;
+    }
+    try { dmrunNativeFocus.call(dmrunLastFocusTarget, { preventScroll: true }); } catch (_) {}
+  });
+  var pointer = null;
+  var handle = null;
+  var last = null;
+  var sawButtons = false;
+  var dragStartClientX = 0;
+  var dragStartClientY = 0;
+  var dragStartScreenX = NaN;
+  var dragStartScreenY = NaN;
+  var dragStartParentX = NaN;
+  var dragStartParentY = NaN;
+  var dragScreenVerified = false;
+  var dragClientLocked = false;
+  var dragClientSeq = 0;
+  var lastSentDx = NaN;
+  var lastSentDy = NaN;
+  var lastSentClientX = NaN;
+  var lastSentClientY = NaN;
+  var lastSentClientSeq = -1;
+  var hasDragStartClient = false;
+  var dragRequested = false;
+  function resetDragTracking() {
+    dragStartScreenX = NaN;
+    dragStartScreenY = NaN;
+    dragStartParentX = NaN;
+    dragStartParentY = NaN;
+    dragScreenVerified = false;
+    dragClientLocked = false;
+    dragClientSeq = 0;
+    lastSentDx = NaN;
+    lastSentDy = NaN;
+    lastSentClientX = NaN;
+    lastSentClientY = NaN;
+    lastSentClientSeq = -1;
+  }
+  function scheduleGestureClear() {
+    if (dmrunGesture) setTimeout(function () {
+      if (pointer !== null || dmrunParentDragging) return;
+      dmrunGesture = false;
+      for (var resume of dmrunAfterGesture.splice(0)) resume();
+    }, 0);
+  }
+  function forwardParentDragMove(e) {
+    var cx = typeof e.clientX === 'number' && Number.isFinite(e.clientX) ? e.clientX : NaN;
+    var cy = typeof e.clientY === 'number' && Number.isFinite(e.clientY) ? e.clientY : NaN;
+    var hasClient = Number.isFinite(cx) && Number.isFinite(cy);
+    // 1) Same-origin synchronous hook: pass raw iframe client coordinates directly
+    //    into the parent's rAF-coalesced drag handle (zero postMessage race, zero screenX).
+    if (hasClient) {
+      try {
+        if (parent && typeof parent.__dmrunIframeDragSample === 'function') {
+          parent.__dmrunIframeDragSample(window.__dmrunDocument, cx, cy);
+          return;
+        }
+      } catch (_) {}
+    }
+    // 2) Same-origin frameElement fallback (e.g. partial host mock without parent hook):
+    //    derive parent viewport delta from frameElement rect rather than Wayland screenX.
+    if (hasClient && Number.isFinite(dragStartParentX) && Number.isFinite(dragStartParentY)) {
+      try {
+        var fe = window.frameElement;
+        if (fe && typeof fe.getBoundingClientRect === 'function') {
+          var frect = fe.getBoundingClientRect();
+          if (Number.isFinite(frect.left) && Number.isFinite(frect.top)) {
+            var fdx = Math.round(frect.left + cx - dragStartParentX);
+            var fdy = Math.round(frect.top + cy - dragStartParentY);
+            if (fdx !== lastSentDx || fdy !== lastSentDy) {
+              lastSentDx = fdx;
+              lastSentDy = fdy;
+              parent.postMessage({
+                dmrunDragMove: { dx: fdx, dy: fdy },
+                generation: window.__dmrunDocument,
+              }, '*');
+            }
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+    // 3) Opaque-origin sandboxed iframe path: only trust native screenX/Y when it
+    //    moves independently of iframe-local clientX/Y (ruling out Wayland/WebKitGTK/Brave
+    //    screenX === clientX feedback loops and frozen/zeroed screenX).
+    var ns = dmrunReadNativeScreen(e);
+    if (!dragClientLocked && !dragScreenVerified && ns && hasClient &&
+        Number.isFinite(dragStartScreenX) && Number.isFinite(dragStartScreenY)) {
+      var dsx0 = ns.x - dragStartScreenX;
+      var dsy0 = ns.y - dragStartScreenY;
+      var dcx0 = cx - dragStartClientX;
+      var dcy0 = cy - dragStartClientY;
+      if (Math.hypot(dsx0, dsy0) >= 2.5 && Math.hypot(dsx0 - dcx0, dsy0 - dcy0) >= 2.5) {
+        dragScreenVerified = true;
+      }
+    }
+    if (dragScreenVerified && ns && Number.isFinite(dragStartScreenX) && Number.isFinite(dragStartScreenY)) {
+      var rx = Math.round(ns.x - dragStartScreenX);
+      var ry = Math.round(ns.y - dragStartScreenY);
+      if (rx === lastSentDx && ry === lastSentDy) return;
+      lastSentDx = rx;
+      lastSentDy = ry;
+      parent.postMessage({
+        dmrunDragMove: { dx: rx, dy: ry },
+        generation: window.__dmrunDocument,
+      }, '*');
+      return;
+    }
+    // 4) Opaque-origin Wayland / broken-screenX path: forward raw iframe clientX/Y
+    //    tagged with the committed move epoch so parent computes rect.left + clientX - offsetX
+    //    inside its single rAF paint callback with zero screenX dependency or oscillation.
+    if (hasClient && dmrunParentDragging) {
+      if (cx === lastSentClientX && cy === lastSentClientY && dragClientSeq === lastSentClientSeq) return;
+      lastSentClientX = cx;
+      lastSentClientY = cy;
+      lastSentClientSeq = dragClientSeq;
+      parent.postMessage({
+        dmrunDragMove: { clientX: cx, clientY: cy, seq: dragClientSeq },
+        generation: window.__dmrunDocument,
+      }, '*');
+    }
+  }
+  function requestParentDrag(e) {
+    if (dragRequested || dmrunParentDragging || dmrunDragKind !== 'move' || pointer === null || !hasDragStartClient) return;
+    var cx = typeof e.clientX === 'number' && Number.isFinite(e.clientX) ? e.clientX : dragStartClientX;
+    var cy = typeof e.clientY === 'number' && Number.isFinite(e.clientY) ? e.clientY : dragStartClientY;
+    var dcx = cx - dragStartClientX;
+    var dcy = cy - dragStartClientY;
+    lastSentDx = Math.round(dcx);
+    lastSentDy = Math.round(dcy);
+    dragScreenVerified = false;
+    dragClientLocked = false;
+    dragClientSeq = 0;
+    lastSentClientX = NaN;
+    lastSentClientY = NaN;
+    lastSentClientSeq = -1;
+    dragRequested = true;
+    dmrunDragRequested = true;
+    // Keep pointer capture on the iframe handle: browsers keep implicit mouse-down
+    // capture on the originating iframe anyway. Drive the parent via rAF-coalesced
+    // iframe client coords instead of trusting Wayland iframe-local screenX/movementX.
+    parent.postMessage({
+      dmrunDragStart: {
+        offsetX: dragStartClientX,
+        offsetY: dragStartClientY,
+        clientX: cx,
+        clientY: cy,
+      },
+      generation: window.__dmrunDocument,
+    }, '*');
+  }
+  window.addEventListener('message', function (e) {
+    if (e.source !== parent || !e.data || e.data.generation !== window.__dmrunDocument) return;
+    if (e.data.dmrunDragActive === true && dragRequested && pointer !== null && dmrunDragKind === 'move') {
+      dmrunParentDragging = true;
+      dragClientSeq = 0;
+      dragClientLocked = false;
+      lastSentClientX = NaN;
+      lastSentClientY = NaN;
+      lastSentClientSeq = -1;
+      dmrunClearInFlight();
+    } else if (typeof e.data.dmrunDragSeq === 'number' && Number.isFinite(e.data.dmrunDragSeq) &&
+        dmrunParentDragging && e.data.dmrunDragSeq > dragClientSeq) {
+      dragClientSeq = e.data.dmrunDragSeq;
+      dragClientLocked = true;
+      lastSentClientX = NaN;
+      lastSentClientY = NaN;
+      lastSentClientSeq = -1;
+    }
+  });
+  dmrunOnParentDragEnd = function (end) {
+    var wasDragging = dmrunParentDragging || (dragRequested && pointer !== null);
+    var captured = pointer;
+    var prevHandle = handle;
+    dmrunParentDragging = false;
+    dragRequested = false;
+    dmrunDragRequested = false;
+    hasDragStartClient = false;
+    resetDragTracking();
+    pointer = null;
+    dmrunDragKind = '';
+    dmrunResizeBox = null;
+    dmrunClearInFlight();
+    handle = last = null;
+    if (captured !== null && prevHandle && typeof prevHandle.hasPointerCapture === 'function' &&
+        prevHandle.hasPointerCapture(captured)) {
+      prevHandle.releasePointerCapture(captured);
+    }
+    if (wasDragging) {
+      var ox = typeof end.offsetX === 'number' && Number.isFinite(end.offsetX) ? end.offsetX : dragStartClientX;
+      var oy = typeof end.offsetY === 'number' && Number.isFinite(end.offsetY) ? end.offsetY : dragStartClientY;
+      var sx = typeof end.x === 'number' && Number.isFinite(end.x)
+        ? Math.round(end.x + ox) : Math.round(dmrunCommittedBox.x + ox);
+      var sy = typeof end.y === 'number' && Number.isFinite(end.y)
+        ? Math.round(end.y + oy) : Math.round(dmrunCommittedBox.y + oy);
+      var ev = new MouseEvent('mouseup', {
+        bubbles: true,
+        screenX: sx,
+        screenY: sy,
+        clientX: ox,
+        clientY: oy,
+      });
+      ev.__dmrunUseCommittedScreen = true;
+      document.dispatchEvent(ev);
+      scheduleGestureClear();
+    }
+  };
+  document.addEventListener('pointerdown', function (e) {
+    if (pointer !== null || dmrunParentDragging || e.button !== 0 || e.pointerType !== 'mouse') return;
+    var target = e.target;
+    var onResize = !!target.closest?.('[class*="Window__resizeHandle__"]');
+    var onDragZone = onResize || !!target.closest?.('.TitleBar__dragZone, .TguiSay__drag') ||
+      (Array.isArray(window.__dmrunBrowserIds) && window.__dmrunBrowserIds.includes('tgui_say') && !!target.closest?.('.window'));
+    var onAltDrag = !!e.altKey && !!target.closest?.('.Window__content');
+    if (!onDragZone && !onAltDrag) return;
+    if (!onResize && !onAltDrag && typeof Element === 'function' && target instanceof Element &&
+        target.closest('button, input, a, select, textarea')) return;
+    handle = target;
+    handle.setPointerCapture(e.pointerId);
+    last = e;
+    pointer = e.pointerId;
+    sawButtons = typeof e.buttons === 'number' && (e.buttons & 1) !== 0;
+    hasDragStartClient = typeof e.clientX === 'number' && Number.isFinite(e.clientX) &&
+      typeof e.clientY === 'number' && Number.isFinite(e.clientY);
+    dragStartClientX = hasDragStartClient ? e.clientX : 0;
+    dragStartClientY = hasDragStartClient ? e.clientY : 0;
+    resetDragTracking();
+    var startScreen = dmrunReadNativeScreen(e);
+    dragStartScreenX = startScreen ? startScreen.x : NaN;
+    dragStartScreenY = startScreen ? startScreen.y : NaN;
+    if (hasDragStartClient) {
+      try {
+        var fe = window.frameElement;
+        if (fe && typeof fe.getBoundingClientRect === 'function') {
+          var frect = fe.getBoundingClientRect();
+          if (Number.isFinite(frect.left) && Number.isFinite(frect.top)) {
+            dragStartParentX = frect.left + dragStartClientX;
+            dragStartParentY = frect.top + dragStartClientY;
+          }
+        }
+      } catch (_) {}
+    }
+    dragRequested = false;
+    dmrunDragRequested = false;
+    dmrunParentDragging = false;
+    dmrunGesture = !!window.__dmrunBrowserIds;
+    dmrunDragKind = onResize ? 'resize' : 'move';
+    dmrunResizeBox = onResize ? { ...dmrunCommittedBox } : null;
+    dmrunClearInFlight();
+  }, true);
+  document.addEventListener('pointermove', function (e) {
+    if (pointer !== e.pointerId) return;
+    if (dmrunParentDragging || dragRequested) {
+      if (sawButtons && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+        if (dmrunParentDragging) {
+          parent.postMessage({ dmrunDragCancel: { notify: true }, generation: window.__dmrunDocument }, '*');
+        } else {
+          finished(e);
+        }
+        return;
+      }
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      last = e;
+      forwardParentDragMove(e);
+      return;
+    }
+    if (sawButtons && typeof e.buttons === 'number' && (e.buttons & 1) === 0) { finished(e); return; }
+    last = e;
+    if (dmrunDragKind === 'move' && !dragRequested && hasDragStartClient &&
+        typeof e.clientX === 'number' && Number.isFinite(e.clientX) &&
+        typeof e.clientY === 'number' && Number.isFinite(e.clientY) &&
+        Math.hypot(e.clientX - dragStartClientX, e.clientY - dragStartClientY) >= 3) {
+      requestParentDrag(e);
+    }
+  }, true);
+  function onPointerLeave(e) {
+    if (dmrunParentDragging || pointer === null || dmrunDragKind !== 'move' || dragRequested || !hasDragStartClient) return;
+    if (e.pointerId !== undefined && e.pointerId !== pointer) return;
+    if (typeof e.buttons !== 'number' || (e.buttons & 1) === 0) return;
+    requestParentDrag(e);
+  }
+  document.addEventListener('pointerleave', onPointerLeave);
+  window.addEventListener('pointerleave', onPointerLeave);
+  document.addEventListener('mousemove', function (e) {
+    if (dmrunParentDragging || dragRequested) {
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      if (dmrunParentDragging && e.isTrusted && sawButtons && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+        parent.postMessage({ dmrunDragCancel: { notify: true }, generation: window.__dmrunDocument }, '*');
+      }
+      return;
+    }
+    if (pointer !== null && sawButtons && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+      finished({ type: 'blur' });
+      return;
+    }
+    if (pointer !== null && e.isTrusted && dmrunDragKind === 'move' && dmrunInFlight &&
+        typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  }, true);
+  document.addEventListener('mouseup', function (e) {
+    if (dmrunParentDragging && !e.__dmrunUseCommittedScreen &&
+        typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  }, true);
+  function finished(e) {
+    if (dmrunParentDragging) {
+      if (e.type === 'pointerup' && (e.pointerId === undefined || e.pointerId === pointer)) {
+        parent.postMessage({ dmrunDragCancel: { notify: true }, generation: window.__dmrunDocument }, '*');
+      }
+      return;
+    }
+    if (pointer === null || (e.type !== 'blur' && e.type !== 'mousemove' && pointer !== e.pointerId)) return;
+    if (dragRequested) {
+      parent.postMessage({ dmrunDragCancel: { notify: false }, generation: window.__dmrunDocument }, '*');
+    }
+    var cancelled = e.type !== 'pointerup';
+    var captured = pointer;
+    pointer = null;
+    dragRequested = false;
+    dmrunDragRequested = false;
+    hasDragStartClient = false;
+    resetDragTracking();
+    dmrunDragKind = '';
+    dmrunResizeBox = null;
+    dmrunClearInFlight();
+    if (handle && typeof handle.hasPointerCapture === 'function' && handle.hasPointerCapture(captured)) {
+      handle.releasePointerCapture(captured);
+    }
+    if (cancelled && last) document.dispatchEvent(new MouseEvent('mouseup', {
+      bubbles: true, screenX: last.screenX, screenY: last.screenY, clientX: last.clientX, clientY: last.clientY
+    }));
+    handle = last = null;
+    // The compatibility mouseup follows pointerup. Let TGUI flush its last
+    // bounds and write its saved geometry before resuming storage reads.
+    scheduleGestureClear();
+  }
+  document.addEventListener('pointerup', finished, true);
+  document.addEventListener('pointercancel', finished, true);
+  window.addEventListener('blur', finished);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) finished({ type: 'blur' });
+  });
+})();
+// BYOND windows live on the screen; ours live in the page. tgui centers,
+// drags and clamps windows with screen coordinates, so the "screen" is the
+// page viewport and the window's screen position is its place in the page.
+// Window sizes are CSS pixels (no devicePixelRatio scaling).
+var dmrunGeometryReply = function (data) { return data.dmrunCallback.value; };
+(function () {
+  var box = window.__dmrunBox || { x: 0, y: 0, vw: 1280, vh: 720 };
+  dmrunCommittedBox = box;
+  var sequence = 0, revision = 0;
+  var fit = ${fitWindowBounds.toString()};
+  var parseGeometry = ${browserGeometry.toString()};
+  var fitLocally = window.__dmrunTgui && window.__dmrunBrowserIds;
+  var sampledBox;
+  var sampledReads = new Map();
+  if (fitLocally) {
+    dmrunGeometryRequest = function (url) {
+      var reading = url.startsWith('byond://winget?');
+      if (!reading && !url.startsWith('byond://winset?')) return;
+      var p = new URLSearchParams(url.slice(15).replace(/;/g, '&'));
+      var id = (p.get('id') || '').toLowerCase();
+      if (!window.__dmrunBrowserIds.includes(id)) return;
+      if (reading) {
+        // Keep TGUI screenOffset at [0, 0] regardless of frame/async timing
+        // so setupDrag never introduces a phantom window-position jump.
+        if (p.get('property') === 'pos' && p.has('callback')) {
+          var currentBox = sampledBox || box;
+          sampledReads.set(p.get('callback'), { x: Math.round(currentBox.x), y: Math.round(currentBox.y) });
+        }
+        return;
+      }
+      var change = parseGeometry({ pos: p.get('pos'), size: p.get('size') });
+      if (!Object.keys(change).length) return;
+      var prevX = Math.round(box.x), prevY = Math.round(box.y);
+      var requested = { x: box.x, y: box.y, width: box.requestedWidth, height: box.requestedHeight, ...change };
+      var fitted = fit(requested, { width: box.vw, height: box.vh, top: box.top });
+      box = { ...box, ...fitted, requestedWidth: requested.width, requestedHeight: requested.height };
+      var nextSeq = ++sequence;
+      if (dmrunDragKind === 'move' && (Math.round(box.x) !== prevX || Math.round(box.y) !== prevY)) {
+        dmrunInFlight = true;
+        dmrunInFlightSeq = nextSeq;
+        if (dmrunInFlightTimer && typeof clearTimeout === 'function') clearTimeout(dmrunInFlightTimer);
+        dmrunInFlightTimer = typeof setTimeout === 'function' ? setTimeout(function () {
+          if (dmrunInFlight && dmrunInFlightSeq === nextSeq) dmrunClearInFlight();
+        }, 120) : 0;
+      }
+      return nextSeq;
+    };
+    dmrunGeometryReply = function (data) {
+      var value = data.dmrunCallback.value;
+      var name = data.dmrunCallback.name;
+      if (sampledReads.has(name)) {
+        var pos = sampledReads.get(name);
+        sampledReads.delete(name);
+        return { ...value, pos };
+      }
+      if (typeof data.geometrySequence !== 'number' || data.geometrySequence >= sequence) return value;
+      // A later local move may already have overtaken this reply.
+      return {
+        ...value,
+        ...(value.pos && { pos: { x: Math.round(box.x), y: Math.round(box.y) } }),
+        ...(value.size && { size: { x: Math.round(box.width), y: Math.round(box.height) } })
+      };
+    };
+  }
+  window.addEventListener('message', function (e) {
+    if (e.source !== parent || e.data?.generation !== window.__dmrunDocument) return;
+    if (e.data.dmrunSyncSubmaps) {
+      dmrunSubMapTracker.schedule();
+      return;
+    }
+    if (e.data.dmrunDragEnd) {
+      if (typeof e.data.geometryRevision === 'number' && e.data.geometryRevision > revision) {
+        revision = e.data.geometryRevision;
+      }
+      if (typeof e.data.geometrySequence === 'number' && e.data.geometrySequence > sequence) {
+        sequence = e.data.geometrySequence;
+      }
+      if (e.data.dmrunBox) box = e.data.dmrunBox;
+      dmrunCommittedBox = e.data.dmrunBoxCommitted || box;
+      if (typeof dmrunOnParentDragEnd === 'function') dmrunOnParentDragEnd(e.data.dmrunDragEnd);
+      dmrunSubMapTracker.schedule();
+      return;
+    }
+    if (e.data.dmrunBoxCommitted) {
+      if (typeof e.data.geometrySequence !== 'number' || e.data.geometrySequence >= sequence) {
+        dmrunCommittedBox = e.data.dmrunBoxCommitted;
+      }
+      if (dmrunInFlight && typeof e.data.geometrySequence === 'number' && e.data.geometrySequence >= dmrunInFlightSeq) {
+        dmrunClearInFlight();
+      }
+      dmrunSubMapTracker.schedule();
+      return;
+    }
+    if (!e.data.dmrunBox) return;
+    if (dmrunGesture && e.data.geometrySequence <= sequence) return;
+    if (e.data.geometrySequence < sequence || e.data.geometryRevision <= revision) return;
+    revision = e.data.geometryRevision;
+    box = e.data.dmrunBox;
+    if (!dmrunGesture) dmrunCommittedBox = box;
+    dmrunSubMapTracker.schedule();
+  });
+  function getter(target, name, read) {
+    try { Object.defineProperty(target, name, { get: read, configurable: true }); } catch (_) {}
+  }
+  if (fitLocally && typeof MouseEvent === 'function' && MouseEvent.prototype) {
+    var nativeScreenX = dmrunNativeScreenXDesc;
+    var nativeScreenY = dmrunNativeScreenYDesc;
+    getter(MouseEvent.prototype, 'screenX', function () {
+      if ((this?.isTrusted || this?.__dmrunUseCommittedScreen) &&
+          typeof this.clientX === 'number' && Number.isFinite(this.clientX)) {
+        var origin = dmrunDragKind === 'resize' && dmrunResizeBox ? dmrunResizeBox : dmrunCommittedBox;
+        return Math.round(origin.x + this.clientX);
+      }
+      return nativeScreenX && typeof nativeScreenX.get === 'function' ? nativeScreenX.get.call(this) : 0;
+    });
+    getter(MouseEvent.prototype, 'screenY', function () {
+      if ((this?.isTrusted || this?.__dmrunUseCommittedScreen) &&
+          typeof this.clientY === 'number' && Number.isFinite(this.clientY)) {
+        var origin = dmrunDragKind === 'resize' && dmrunResizeBox ? dmrunResizeBox : dmrunCommittedBox;
+        return Math.round(origin.y + this.clientY);
+      }
+      return nativeScreenY && typeof nativeScreenY.get === 'function' ? nativeScreenY.get.call(this) : 0;
+    });
+  }
+  getter(window, 'screenLeft', function () {
+    if (fitLocally && !dmrunGesture) {
+      if (!sampledBox) queueMicrotask(function () { sampledBox = undefined; });
+      sampledBox = box;
+    }
+    return Math.round(box.x);
+  });
+  getter(window, 'screenX', function () { return Math.round(box.x); });
+  getter(window, 'screenTop', function () { return Math.round(box.y); });
+  getter(window, 'screenY', function () { return Math.round(box.y); });
+  if (fitLocally) {
+    getter(window, 'innerWidth', function () { return Math.round(box.width); });
+    getter(window, 'innerHeight', function () { return Math.round(box.height); });
+  }
+  getter(window, 'devicePixelRatio', function () { return 1; });
+  getter(screen, 'availWidth', function () { return box.vw; });
+  getter(screen, 'width', function () { return box.vw; });
+  getter(screen, 'availHeight', function () { return box.vh; });
+  getter(screen, 'height', function () { return box.vh; });
+})();
+// Window console output and errors show up in the page's console (debugging).
+['log', 'warn', 'error'].forEach(function (k) {
+  var orig = console[k];
+  console[k] = function () {
+    try {
+      parent.postMessage({ dmrunLog: { level: k, text: Array.prototype.map.call(arguments, function (a) {
+        if (a instanceof Error) return a.stack || String(a);
+        try { return typeof a === 'string' ? a : JSON.stringify(a); } catch (_) { return String(a); }
+      }).join(' ').slice(0, 2000) } }, '*');
+    } catch (_) {}
+    return orig.apply(console, arguments);
+  };
+});
+var dmrunExecutingScript = '';
+function dmrunReportError(message, filename, lineno, colno, error, scriptUrl) {
+  var stack = error && typeof error.stack === 'string' ? error.stack : '';
+  var stackUrl = (stack.match(/https?:\\/\\/[^\\s)]+/) || [''])[0].replace(/:\\d+:\\d+$/, '');
+  var source = filename || scriptUrl || stackUrl;
+  var text = String(message) + (source ? ' @' + source + ':' + lineno + ':' + colno : '') + (stack ? '\\n' + stack : '');
+  parent.postMessage({ dmrunLog: {
+    level: 'error', text: text, message: String(message), filename: filename,
+    lineno: lineno, colno: colno, stack: stack, scriptUrl: scriptUrl || source
+  }, generation: window.__dmrunDocument }, '*');
+}
+window.addEventListener('error', function (e) {
+  var target = e.target;
+  if (target && target.tagName === 'SCRIPT') {
+    dmrunReportError('Failed to load script', '', 0, 0, null, target.src);
+  } else if (typeof e.message === 'string') {
+    dmrunReportError(e.message, e.filename, e.lineno, e.colno, e.error, dmrunExecutingScript);
+  }
+}, true);
+window.addEventListener('unhandledrejection', function (e) {
+  var r = e.reason;
+  dmrunReportError('unhandled rejection: ' + String(r && r.message || r),
+    r && (r.fileName || r.sourceURL) || '', r && r.lineNumber || 0, r && r.columnNumber || 0, r);
+});
+// Goon ships navigation writes in classic scripts. Load them in source order
+// through CORS so we can rewrite the writes and keep their source URLs.
+var dmrunScripts = Promise.resolve();
+(function () {
+  var rewrite = ${REWRITE_NAVIGATION};
+  window.__dmrunLoadScript = function (src, charset) {
+    var url = new URL(src, document.baseURI).href;
+    dmrunScripts = dmrunScripts.then(async function () {
+      var source;
+      try {
+        var response = await fetch(url, { credentials: 'omit' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        source = await response.text();
+      } catch (error) {
+        dmrunReportError('Could not read script for navigation rewriting: ' + error.message, '', 0, 0, error, url);
+      }
+      var script = document.createElement('script');
+      if (charset) script.charset = charset;
+      if (source !== undefined) {
+        script.text = rewrite(source) + '\\n//# sourceURL=' + url;
+        dmrunExecutingScript = url;
+        try { document.head.append(script); }
+        finally { dmrunExecutingScript = ''; script.remove(); }
+      } else {
+        // A CDN may allow ordinary classic scripts but deny CORS reads.
+        await new Promise(function (resolve) {
+          script.onload = script.onerror = resolve;
+          script.src = url;
+          document.head.append(script);
+        });
+      }
+    }).catch(function (error) {
+      dmrunReportError(error.message || String(error), '', 0, 0, error, url);
+    });
+  };
+})();
+// A game can open a window before publishing its images via browse_rsc().
+// Give a failed local image a bounded chance to arrive without reloading the
+// window or rerunning its scripts.
+(function () {
+  var retries = new WeakMap();
+  var normalizeRetryUrl = ${normalizeCacheImageUrl.toString()};
+  document.addEventListener('error', function (e) {
+    var img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.src || img.srcset ||
+        (img.parentElement && img.parentElement.tagName === 'PICTURE')) return;
+    var canonical = normalizeRetryUrl(img.src);
+    if (!canonical) return;
+    var url, base;
+    try { url = new URL(canonical); base = new URL(document.baseURI); } catch (_) { return; }
+    if (url.origin !== base.origin || !/\\/cache(?:\\/|$)/.test(base.pathname) ||
+        !url.pathname.startsWith(base.pathname)) return;
+    var previous = retries.get(img);
+    var attempt = previous && previous.canonical === canonical ? previous.attempt + 1 : 1;
+    if (attempt > 6) return;
+    if (previous && previous.timer && typeof clearTimeout === 'function') clearTimeout(previous.timer);
+    url.searchParams.set('__dmrun_retry', String(attempt));
+    var nextHref = url.href;
+    var entry = { canonical: canonical, attempt: attempt, timer: 0 };
+    retries.set(img, entry);
+    entry.timer = setTimeout(function () {
+      entry.timer = 0;
+      if (img.isConnected && !img.naturalWidth && normalizeRetryUrl(img.src) === canonical) img.src = nextHref;
+    }, 150 * Math.pow(2, attempt - 1));
+  }, true);
+})();
+// Count update() calls per message type (debugging).
+window.__dmrunSeen = {};
+// BYOND's per-server browser storage, kept by the parent page (this frame has
+// an opaque origin and no storage of its own).
+(function () {
+  var seq = 0, waiting = {};
+  var ask = function (op, key, value) {
+    var id = ++seq;
+    var send = function () {
+      parent.postMessage({ dmrunStorage: { id: id, op: op, key: key, value: value }, generation: window.__dmrunDocument }, '*');
+    };
+    return new Promise(function (resolve) {
+      waiting[id] = function (reply) {
+        if (op === 'get' && dmrunGesture) dmrunAfterGesture.push(send);
+        else { delete waiting[id]; resolve(reply); }
+      };
+      if (op === 'get' && dmrunGesture) dmrunAfterGesture.push(send);
+      else send();
+    });
+  };
+  window.addEventListener('message', function (e) {
+    var r = e.source === parent && e.data?.generation === window.__dmrunDocument && e.data.dmrunStorageReply;
+    if (r && waiting[r.id]) waiting[r.id](r.value);
+  });
+  window.hubStorage = {
+    getItem: function (k) { return ask('get', k); },
+    setItem: function (k, v) { ask('set', k, String(v)); },
+    removeItem: function (k) { ask('remove', k); },
+    clear: function () { ask('clear'); },
+  };
+})();
+// A BYOND browser can issue a one-way Topic using a query-only XHR as well as
+// an anchor. Scoped cache reads can precede the first publication.
+(function () {
+  var topics = new WeakMap(), cacheReads = new WeakSet();
+  var proto = XMLHttpRequest.prototype, open = proto.open, send = proto.send;
+  var status = Object.getOwnPropertyDescriptor(proto, 'status');
+  function cacheMiss(request) { return cacheReads.has(request) && status.get.call(request) === 204; }
+  function exposeCacheMiss(property, missing) {
+    var descriptor = Object.getOwnPropertyDescriptor(proto, property);
+    Object.defineProperty(proto, property, {
+      configurable: descriptor.configurable, enumerable: descriptor.enumerable,
+      get: function () { return cacheMiss(this) ? missing : descriptor.get.call(this); }
+    });
+  }
+  exposeCacheMiss('status', 404);
+  exposeCacheMiss('statusText', 'Not Found');
+  proto.open = function (method, url) {
+    var args = Array.prototype.slice.call(arguments);
+    var href = String(url).replace(/^byond:\\/\\//i, '');
+    topics.delete(this);
+    cacheReads.delete(this);
+    if (String(method).toUpperCase() === 'GET' && /^\\?(?:action|src|tgui|asset_cache_preload_data)=/i.test(href)) {
+      topics.set(this, href);
+      args[1] = 'data:text/plain,';
+    } else if (String(method).toUpperCase() === 'GET') {
+      try {
+        var base = new URL(document.baseURI), file = new URL(String(url), base);
+        if (/\\/cache\\/[^/]+\\/$/.test(base.pathname) && file.origin === base.origin &&
+            file.pathname.startsWith(base.pathname) && file.pathname !== base.pathname) {
+          cacheReads.add(this);
+          file.search += (file.search ? '&' : '?') + '__dmrun_cache_xhr=1';
+          args[1] = file.href;
+        }
+      } catch (_) {} // Let native XHR handle invalid URLs.
+    }
+    return open.apply(this, args);
+  };
+  proto.send = function () {
+    var href = topics.get(this);
+    var result = send.apply(this, arguments);
+    if (href) {
+      topics.delete(this);
+      parent.postMessage({ dmrunTopic: href, generation: window.__dmrunDocument }, '*');
+    }
+    return result;
+  };
+})();
+window.addEventListener('load', function () {
+  dmrunScripts.then(function () {
+    parent.postMessage({ dmrunDocumentLoaded: window.__dmrunDocument }, '*');
+  });
+}, { once: true });
+function bridgeUrl(url) {
+  var u = String(url).trim();
+  if (/^byond:\\/\\//i.test(u)) return 'byond://' + u.slice(8);
+  return u.startsWith('?') ? u : '';
+}
+function forwardByondUrl(url) {
+  var u = bridgeUrl(url);
+  if (u.indexOf('byond://') === 0) {
+    window.cef_to_byond(u);
+    return true;
+  }
+  if (u.indexOf('?') === 0) {
+    parent.postMessage({ dmrunTopic: u, generation: window.__dmrunDocument }, '*');
+    return true;
+  }
+  return false;
+}
+window.__dmrunLocation = {
+  set href(url) { if (!forwardByondUrl(url)) location.href = url; },
+  assign: function (url) { if (!forwardByondUrl(url)) location.assign(url); },
+  replace: function (url) { if (!forwardByondUrl(url)) location.replace(url); }
+};
+(function () {
+  var origOpen = window.open;
+  window.open = function (url) {
+    if (url !== undefined && forwardByondUrl(url)) return null;
+    return origOpen ? origOpen.apply(window, arguments) : null;
+  };
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function (e) {
+      var dest = e && e.destination && e.destination.url ? String(e.destination.url) : '';
+      var route = bridgeUrl(dest);
+      if (!route && dest) {
+        var target = new URL(dest, document.baseURI);
+        var base = new URL(document.baseURI);
+        if ((target.origin === base.origin && target.pathname === base.pathname || target.href.startsWith('about:srcdoc?')) &&
+            /^\\?(?:action|src|tgui|asset_cache_preload_data)=/i.test(target.search)) route = target.search;
+      }
+      if (route && e.cancelable) {
+        e.preventDefault();
+        forwardByondUrl(route);
+      }
+    });
+  }
+  function wrapRunByond() {
+    var fn = window.runByond;
+    if (typeof fn !== 'function' || fn.__dmrunWrapped) return;
+    var wrapped = function (uri) {
+      if (uri !== undefined && forwardByondUrl(uri)) return;
+      return fn.apply(this, arguments);
+    };
+    wrapped.__dmrunWrapped = true;
+    window.runByond = wrapped;
+  }
+  document.addEventListener('DOMContentLoaded', wrapRunByond);
+  window.addEventListener('load', wrapRunByond);
+})();
+function byondFormAction(form, submitter) {
+  if (!form || typeof form.getAttribute !== 'function') return '';
+  var override = submitter && submitter.getAttribute('formaction');
+  return bridgeUrl(override ?? form.getAttribute('action') ?? '');
+}
+function forwardByondForm(form, submitter) {
+  var action = byondFormAction(form, submitter);
+  if (!action) return false;
+  var params = new URLSearchParams();
+  if (typeof FormData !== 'undefined') {
+    var data = submitter ? new FormData(form, submitter) : new FormData(form);
+    data.forEach(function (val, key) {
+      if (typeof val === 'string') params.append(key, val);
+    });
+  }
+  var extra = params.toString();
+  var sep = action.indexOf('?') < 0 ? '?' : (action.slice(-1) === '?' || action.slice(-1) === '&' || action.slice(-1) === ';' ? '' : '&');
+  return forwardByondUrl(extra ? action + sep + extra : action);
+}
+// Sandboxed forms can be blocked before the browser fires a submit event.
+// Handle BYOND submit buttons and requestSubmit without enabling native forms.
+var dmrunSyntheticSubmits = new WeakSet();
+function requestByondSubmit(form, submitter) {
+  if (!byondFormAction(form, submitter)) return false;
+  if (form.noValidate || (submitter && submitter.formNoValidate) || form.reportValidity()) {
+    var event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter });
+    dmrunSyntheticSubmits.add(event);
+    if (form.dispatchEvent(event)) forwardByondForm(form, submitter);
+  }
+  return true;
+}
+function isSubmitControl(control) {
+  return !!control && (control.type === 'submit' || control.type === 'image');
+}
+window.addEventListener('submit', function (e) {
+  if (!e.defaultPrevented && !dmrunSyntheticSubmits.has(e) && forwardByondForm(e.target, e.submitter)) e.preventDefault();
+});
+window.addEventListener('click', function (e) {
+  if (e.defaultPrevented) return;
+  var control = e.target.closest && e.target.closest('button, input');
+  if (isSubmitControl(control) && !control.matches(':disabled') && requestByondSubmit(control.form, control)) e.preventDefault();
+});
+// With no submit button, Enter in a single text field submits the form.
+window.addEventListener('keydown', function (e) {
+  if (e.defaultPrevented || e.isComposing || e.key !== 'Enter') return;
+  var field = e.target, form = field.form;
+  if (field.tagName !== 'INPUT' || !form || !byondFormAction(form)) return;
+  var implicit = /^(?:text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/;
+  var controls = Array.from(form.elements);
+  if (implicit.test(field.type) && !controls.some(isSubmitControl) &&
+      controls.filter(function (item) { return item.tagName === 'INPUT' && implicit.test(item.type); }).length === 1 &&
+      requestByondSubmit(form)) e.preventDefault();
+});
+// Bubble-phase browser shortcut shield & F1-F12 hotkey forwarding. Must stay
+// bubble-phase so document-level TGUI hotkeys.js / React handlers run first
+// with defaultPrevented === false.
+(function () {
+  var fKeyRe = /^F(?:[1-9]|1[0-2])$/;
+  var browserNavCodes = { BrowserBack: 1, BrowserForward: 1, BrowserRefresh: 1, BrowserSearch: 1 };
+  var blockedCtrlCodes = {
+    KeyF: 1, KeyG: 1, KeyH: 1, KeyJ: 1, KeyL: 1, KeyN: 1, KeyO: 1, KeyP: 1,
+    KeyR: 1, KeyS: 1, KeyT: 1, KeyU: 1, KeyW: 1,
+    Equal: 1, Minus: 1, Digit0: 1, NumpadAdd: 1, NumpadSubtract: 1, Numpad0: 1
+  };
+  var forwarded = new Set();
+  function fKeyCode(e) {
+    var code = e.code || '';
+    if (fKeyRe.test(code)) return code;
+    var key = e.key || '';
+    return fKeyRe.test(key) ? key : '';
+  }
+  function isBlockedShortcut(e, fCode) {
+    if (fCode) return true;
+    var code = e.code || '', key = e.key || '';
+    if (browserNavCodes[code] || browserNavCodes[key]) return true;
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (code === 'ArrowLeft' || code === 'ArrowRight' || key === 'ArrowLeft' || key === 'ArrowRight')) return true;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (blockedCtrlCodes[code]) return true;
+      if (!code && key.length === 1 && 'fghjlnoprstuw=+-0'.indexOf(key.toLowerCase()) >= 0) return true;
+    }
+    return false;
+  }
+  function isTextInputFocused(e) {
+    var el = document.activeElement || e.target;
+    if (!el || !el.tagName) return false;
+    var tag = String(el.tagName).toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA';
+  }
+  function shouldForwardFKey(e, fCode) {
+    if (!fCode) return false;
+    if (!window.__dmrunTgui) return true;
+    if (fCode === 'F5') return true;
+    return isTextInputFocused(e);
+  }
+  window.addEventListener('keydown', function (e) {
+    var wasPrevented = !!e.defaultPrevented;
+    var fCode = fKeyCode(e);
+    if (!e.isComposing && e.keyCode !== 229 && isBlockedShortcut(e, fCode)) {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+    }
+    if (!wasPrevented && !e.isComposing && e.keyCode !== 229 && shouldForwardFKey(e, fCode)) {
+      forwarded.add(fCode);
+      parent.postMessage({
+        dmrunHotkey: {
+          kind: 'down',
+          code: fCode,
+          key: e.key || fCode,
+          shift: !!e.shiftKey,
+          ctrl: !!e.ctrlKey,
+          alt: !!e.altKey,
+          repeat: !!e.repeat,
+        },
+        generation: window.__dmrunDocument,
+      }, '*');
+    }
+  });
+  window.addEventListener('keyup', function (e) {
+    var fCode = fKeyCode(e);
+    if (!fCode || e.isComposing || e.keyCode === 229) return;
+    if (forwarded.delete(fCode)) {
+      parent.postMessage({
+        dmrunHotkey: {
+          kind: 'up',
+          code: fCode,
+          key: e.key || fCode,
+          shift: !!e.shiftKey,
+          ctrl: !!e.ctrlKey,
+          alt: !!e.altKey,
+          repeat: false,
+        },
+        generation: window.__dmrunDocument,
+      }, '*');
+    }
+  });
+  window.addEventListener('blur', function () {
+    if (!forwarded.size) return;
+    forwarded.forEach(function (fCode) {
+      parent.postMessage({
+        dmrunHotkey: {
+          kind: 'up',
+          code: fCode,
+          key: fCode,
+          shift: false,
+          ctrl: false,
+          alt: false,
+          repeat: false,
+        },
+        generation: window.__dmrunDocument,
+      }, '*');
+    });
+    forwarded.clear();
+  });
+  document.addEventListener('contextmenu', function (e) {
+    if (e.defaultPrevented) return;
+    var target = e.target;
+    var el = target && typeof target.closest === 'function' ? target : (target && target.parentElement) || null;
+    if (el && typeof el.closest === 'function' && el.closest('input, textarea, [contenteditable]')) return;
+    var sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    if (sel && String(sel.toString()).length > 0) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+  });
+  document.addEventListener('dragover', function (e) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+  });
+  document.addEventListener('drop', function (e) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+  });
+  document.addEventListener('auxclick', function (e) {
+    if ((e.button === 3 || e.button === 4) && typeof e.preventDefault === 'function') e.preventDefault();
+  });
+})();
+if (typeof HTMLFormElement !== 'undefined') {
+  var dmrunNativeSubmit = HTMLFormElement.prototype.submit;
+  var dmrunNativeRequestSubmit = HTMLFormElement.prototype.requestSubmit;
+  HTMLFormElement.prototype.submit = function () {
+    if (!forwardByondForm(this)) return dmrunNativeSubmit.call(this);
+  };
+  if (typeof dmrunNativeRequestSubmit === 'function') {
+    HTMLFormElement.prototype.requestSubmit = function (submitter) {
+      var valid = !submitter || (isSubmitControl(submitter) && submitter.form === this);
+      if (!valid || !requestByondSubmit(this, submitter)) return dmrunNativeRequestSubmit.apply(this, arguments);
+    };
+  }
+}
+document.addEventListener('click', function (e) {
+  var a = e.target.closest && e.target.closest('a');
+  if (!a) return;
+  var h = a.getAttribute('href') || '';
+  if (forwardByondUrl(h)) {
+    e.preventDefault();
+  } else if (h.indexOf('#') === 0) {
+    // In-page links ("#" on tg's statpanel verbs): with the <base> below they
+    // would navigate the whole window to the resource cache.
+    e.preventDefault();
+    var target = h.length > 1 && document.getElementById(decodeURIComponent(h.slice(1)));
+    if (target) target.scrollIntoView();
+  }
+}, true);
+window.addEventListener('message', function (e) {
+  if (e.source !== parent) return;
+  var o = e.data && e.data.dmrunOutput;
+  var resolved = o && e.data.generation === window.__dmrunDocument && dmrunResolveOutput(window, o.func);
+  if (resolved) {
+    if (o.func === 'update') {
+      var t = /%22type%22%3a%22([^%]+)%22/i.exec(o.text);
+      if (t) { var k = decodeURIComponent(t[1]); window.__dmrunSeen[k] = (window.__dmrunSeen[k] || 0) + 1;
+        if (window.__dmrunSeen[k] <= 2) console.log('update ' + k); }
+    }
+    var args = (o.single ? [String(o.text)] : String(o.text).split('&')).map(function (p) {
+      try { return decodeURIComponent(o.single ? p : p.replace(/\\+/g, ' ')); } catch (_) { return p; }
+    });
+    if (o.func === 'update') args[0] = dmrunNormalizeTguiChat(args[0]);
+    Reflect.apply(resolved.callback, resolved.receiver, args);
+  }
+  // Debugging from the page's devtools: frame.contentWindow.postMessage({ dmrunEval: 'expr' }).
+  if (e.data && typeof e.data.dmrunEval === 'string') {
+    try { console.log('eval: ' + String((0, eval)(e.data.dmrunEval))); } catch (err) { console.error(err); }
+  }
+  var c = e.data && e.data.generation === window.__dmrunDocument && e.data.dmrunCallback;
+  if (c) {
+    var m = /^Byond\\.__callbacks__\\[(\\d+)\\]$/.exec(c.name);
+    if (m) {
+      var callback = window.Byond && Byond.__callbacks__ && Byond.__callbacks__[+m[1]];
+      if (typeof callback === 'function') callback(dmrunGeometryReply(e.data));
+    } else {
+      var named = dmrunResolveOutput(window, c.name);
+      if (named) Reflect.apply(named.callback, named.receiver, [dmrunGeometryReply(e.data)]);
+    }
+  }
+});
+<\/script>`;
+
+/** A map control inside a browser window: a canvas laid over that window at `pos`. */
+export interface SubMap {
+  parent: string;
+  canvas: HTMLCanvasElement;
+  pos: [number, number];
+  size: [number, number];
+  clip?: [number, number, number, number];
+  hidden?: boolean;
+  background?: string;
+}
+
+export interface SubMapSyncPayload {
+  id: string;
+  pos: [number, number];
+  size: [number, number];
+  visible?: boolean;
+  clip?: [number, number, number, number] | null;
+}
+
+export function isSubMapSyncPayload(value: unknown): value is SubMapSyncPayload {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<SubMapSyncPayload>;
+  return typeof v.id === 'string' && v.id.length > 0 &&
+    Array.isArray(v.pos) && v.pos.length >= 2 && Number.isFinite(v.pos[0]) && Number.isFinite(v.pos[1]) &&
+    Array.isArray(v.size) && v.size.length >= 2 && Number.isFinite(v.size[0]) && Number.isFinite(v.size[1]);
+}
+
+export interface IframeHotkeyPayload {
+  kind: 'down' | 'up';
+  code: string;
+  key: string;
+  shift: boolean;
+  ctrl: boolean;
+  alt: boolean;
+  repeat: boolean;
+}
+
+export function isIframeHotkeyPayload(value: unknown): value is IframeHotkeyPayload {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<IframeHotkeyPayload>;
+  return (v.kind === 'down' || v.kind === 'up') &&
+    typeof v.code === 'string' && /^F(?:[1-9]|1[0-2])$/.test(v.code) &&
+    typeof v.key === 'string';
+}
+
+export interface IframeDragStartPayload {
+  offsetX: number;
+  offsetY: number;
+  clientX: number;
+  clientY: number;
+}
+
+export function isIframeDragStartPayload(value: unknown): value is IframeDragStartPayload {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<IframeDragStartPayload>;
+  return typeof v.offsetX === 'number' && Number.isFinite(v.offsetX) &&
+    typeof v.offsetY === 'number' && Number.isFinite(v.offsetY) &&
+    typeof v.clientX === 'number' && Number.isFinite(v.clientX) &&
+    typeof v.clientY === 'number' && Number.isFinite(v.clientY);
+}
+
+export interface IframeDragMovePayload {
+  dx?: number;
+  dy?: number;
+  clientX?: number;
+  clientY?: number;
+  seq?: number;
+}
+
+export function isIframeDragMovePayload(value: unknown): value is IframeDragMovePayload {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<IframeDragMovePayload>;
+  const hasDelta = typeof v.dx === 'number' && Number.isFinite(v.dx) &&
+    typeof v.dy === 'number' && Number.isFinite(v.dy);
+  const hasClient = typeof v.clientX === 'number' && Number.isFinite(v.clientX) &&
+    typeof v.clientY === 'number' && Number.isFinite(v.clientY) &&
+    (v.seq === undefined || (typeof v.seq === 'number' && Number.isFinite(v.seq)));
+  return hasDelta || hasClient;
+}
+
+export interface IframeMoveDragHandle {
+  readonly windowId: string;
+  moveByDelta: (dx: number, dy: number) => void;
+  moveByIframeClient: (clientX: number, clientY: number, seq?: number) => void;
+  stop: (notifyFrame?: boolean) => void;
+}
+
+export interface IframeMoveDragOptions {
+  doc: Document;
+  win: Window;
+  windowId: string;
+  frame?: HTMLIFrameElement;
+  generation?: number;
+  chromeHeight: number;
+  startX?: number;
+  startY?: number;
+  payload: IframeDragStartPayload;
+  onMove: (x: number, y: number) => void;
+  onEnd: (notifyFrame: boolean, offsetX: number, offsetY: number) => void;
+}
+
+type DragSampleWindow = Window & {
+  __dmrunIframeDragSample?: (gen: number, clientX: number, clientY: number) => void;
+};
+
+/**
+ * Mount a full-viewport transparent drag shield on the parent page and coalesce
+ * iframe/parent pointer samples into a single parent `requestAnimationFrame`
+ * update so floating TGUI windows move cleanly in parent viewport CSS pixels
+ * with zero Wayland `screenX` dependency and zero layout-commit oscillation.
+ */
+export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveDragHandle {
+  const { doc, win, windowId, frame, generation, chromeHeight, payload, onMove, onEnd } = options;
+  const startX = typeof options.startX === 'number' && Number.isFinite(options.startX) ? options.startX : 0;
+  const startY = typeof options.startY === 'number' && Number.isFinite(options.startY) ? options.startY : 0;
+  const { offsetX, offsetY } = payload;
+  const shield = doc.createElement('div');
+  shield.className = 'dmrun-drag-shield';
+  shield.dataset.dmrunDragShield = windowId;
+  Object.assign(shield.style, {
+    position: 'fixed',
+    inset: '0',
+    zIndex: '2147483647',
+    cursor: 'grabbing',
+    userSelect: 'none',
+    touchAction: 'none',
+    background: 'transparent',
+  });
+  (doc.body || doc.documentElement).append(shield);
+
+  let active = true;
+  let capturedPointerId: number | null = null;
+  let lastEvent: Event | null = null;
+  let rafId: number | null = null;
+  let pendingParentClient: { x: number; y: number } | null = null;
+  let pendingIframeClient: { x: number; y: number; seq?: number } | null = null;
+  let pendingDelta: { dx: number; dy: number } | null = null;
+  let expectedClientSeq = 0;
+  let ackTimer: ReturnType<typeof setTimeout> | null = null;
+  let ackChannel: MessageChannel | null = null;
+
+  const postSeqAck = (seq: number) => {
+    if (!active || !frame) return;
+    try {
+      frame.contentWindow?.postMessage({ dmrunDragSeq: seq, generation }, '*');
+    } catch {
+      // Ignore detached frames.
+    }
+  };
+
+  const scheduleSeqAck = (seq: number) => {
+    if (!active || !frame) return;
+    if (typeof win.requestAnimationFrame !== 'function') {
+      postSeqAck(seq);
+      return;
+    }
+    if (typeof MessageChannel === 'function') {
+      if (!ackChannel) {
+        ackChannel = new MessageChannel();
+        ackChannel.port2.onmessage = (ev) => {
+          if (typeof ev.data === 'number') postSeqAck(ev.data);
+        };
+      }
+      ackChannel.port1.postMessage(seq);
+      return;
+    }
+    if (ackTimer !== null) clearTimeout(ackTimer);
+    ackTimer = setTimeout(() => {
+      ackTimer = null;
+      postSeqAck(seq);
+    }, 0);
+  };
+
+  const flushMove = () => {
+    rafId = null;
+    if (!active) return;
+    const parentClient = pendingParentClient;
+    const iframeClient = pendingIframeClient;
+    const delta = pendingDelta;
+    pendingParentClient = null;
+    pendingIframeClient = null;
+    pendingDelta = null;
+
+    if (parentClient) {
+      const prevRect = iframeClient?.seq !== undefined && frame && typeof frame.getBoundingClientRect === 'function'
+        ? frame.getBoundingClientRect() : null;
+      const targetX = Math.round(parentClient.x - offsetX);
+      const targetY = Math.round(parentClient.y - offsetY - chromeHeight);
+      onMove(targetX, targetY);
+      if (prevRect && frame) {
+        const after = frame.getBoundingClientRect();
+        if (Math.round(after.left) !== Math.round(prevRect.left) ||
+            Math.round(after.top) !== Math.round(prevRect.top)) {
+          expectedClientSeq++;
+          scheduleSeqAck(expectedClientSeq);
+        }
+      }
+      return;
+    }
+    if (iframeClient && frame && typeof frame.getBoundingClientRect === 'function') {
+      const rect = frame.getBoundingClientRect();
+      const targetX = Math.round(rect.left + iframeClient.x - offsetX);
+      const targetY = Math.round(rect.top + iframeClient.y - offsetY - chromeHeight);
+      onMove(targetX, targetY);
+      if (iframeClient.seq !== undefined) {
+        const after = frame.getBoundingClientRect();
+        if (Math.round(after.left) !== Math.round(rect.left) ||
+            Math.round(after.top) !== Math.round(rect.top)) {
+          expectedClientSeq++;
+          scheduleSeqAck(expectedClientSeq);
+        }
+      }
+      return;
+    }
+    if (delta) {
+      onMove(Math.round(startX + delta.dx), Math.round(startY + delta.dy));
+    }
+  };
+
+  const scheduleFlush = () => {
+    if (!active) return;
+    if (typeof win.requestAnimationFrame === 'function') {
+      if (rafId !== null) return;
+      rafId = win.requestAnimationFrame(flushMove);
+    } else {
+      flushMove();
+    }
+  };
+
+  const sampleHook = (gen: number, clientX: number, clientY: number) => {
+    if (!active || !frame) return;
+    if (generation !== undefined && gen !== generation) return;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+    pendingIframeClient = { x: clientX, y: clientY };
+    pendingDelta = null;
+    scheduleFlush();
+  };
+
+  const sampleWin = win as DragSampleWindow;
+  if (frame) {
+    sampleWin.__dmrunIframeDragSample = sampleHook;
+  }
+
+  const stop = (notifyFrame = true) => {
+    if (!active) return;
+    active = false;
+    if (rafId !== null && typeof win.cancelAnimationFrame === 'function') {
+      win.cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    pendingParentClient = null;
+    pendingIframeClient = null;
+    pendingDelta = null;
+    if (ackChannel) {
+      ackChannel.port2.onmessage = null;
+      ackChannel.port1.close();
+      ackChannel.port2.close();
+      ackChannel = null;
+    }
+    if (ackTimer !== null) {
+      clearTimeout(ackTimer);
+      ackTimer = null;
+    }
+    if (sampleWin.__dmrunIframeDragSample === sampleHook) {
+      sampleWin.__dmrunIframeDragSample = undefined;
+      try { delete sampleWin.__dmrunIframeDragSample; } catch { /* ignore */ }
+    }
+    shield.removeEventListener('pointermove', onPointerMove);
+    shield.removeEventListener('pointerup', onPointerUp);
+    shield.removeEventListener('pointercancel', onPointerUp);
+    win.removeEventListener('pointermove', onPointerMove);
+    win.removeEventListener('pointerup', onPointerUp);
+    win.removeEventListener('pointercancel', onPointerUp);
+    win.removeEventListener('blur', onBlur);
+    doc.removeEventListener('visibilitychange', onVisibilityChange);
+    if (capturedPointerId !== null && typeof shield.hasPointerCapture === 'function' &&
+        typeof shield.releasePointerCapture === 'function') {
+      try {
+        if (shield.hasPointerCapture(capturedPointerId)) shield.releasePointerCapture(capturedPointerId);
+      } catch {
+        // Ignore capture release failures on detached nodes or synthetic pointers.
+      }
+    }
+    capturedPointerId = null;
+    shield.remove();
+    onEnd(notifyFrame, offsetX, offsetY);
+  };
+
+  const onPointerMove = (e: Event) => {
+    if (!active || e === lastEvent) return;
+    lastEvent = e;
+    const pe = e as PointerEvent;
+    if (capturedPointerId !== null && typeof pe.pointerId === 'number' && pe.pointerId !== capturedPointerId) return;
+    if (typeof pe.buttons === 'number' && (pe.buttons & 1) === 0) {
+      stop(true);
+      return;
+    }
+    if (capturedPointerId === null && typeof pe.pointerId === 'number' &&
+        typeof shield.setPointerCapture === 'function') {
+      try {
+        shield.setPointerCapture(pe.pointerId);
+        capturedPointerId = pe.pointerId;
+      } catch {
+        // Synthetic events or browsers without capture on non-down pointermove.
+      }
+    }
+    if (typeof pe.clientX !== 'number' || !Number.isFinite(pe.clientX) ||
+        typeof pe.clientY !== 'number' || !Number.isFinite(pe.clientY)) return;
+    if (typeof pe.preventDefault === 'function') pe.preventDefault();
+    pendingParentClient = { x: pe.clientX, y: pe.clientY };
+    scheduleFlush();
+  };
+
+  const onPointerUp = (e: Event) => {
+    if (!active || e === lastEvent) return;
+    lastEvent = e;
+    const pe = e as PointerEvent;
+    if (capturedPointerId !== null && typeof pe.pointerId === 'number' && pe.pointerId !== capturedPointerId) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    stop(true);
+  };
+
+  const onBlur = () => stop(true);
+  const onVisibilityChange = () => {
+    if (doc.hidden) stop(true);
+  };
+
+  shield.addEventListener('pointermove', onPointerMove);
+  shield.addEventListener('pointerup', onPointerUp);
+  shield.addEventListener('pointercancel', onPointerUp);
+  win.addEventListener('pointermove', onPointerMove);
+  win.addEventListener('pointerup', onPointerUp);
+  win.addEventListener('pointercancel', onPointerUp);
+  win.addEventListener('blur', onBlur);
+  doc.addEventListener('visibilitychange', onVisibilityChange);
+
+  const moveByDelta = (dx: number, dy: number) => {
+    if (!active || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    pendingDelta = { dx, dy };
+    pendingIframeClient = null;
+    scheduleFlush();
+  };
+
+  const moveByIframeClient = (clientX: number, clientY: number, seq?: number) => {
+    if (!active || !frame) return;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+    if (seq !== undefined) {
+      if (!Number.isFinite(seq) || seq !== expectedClientSeq) return;
+    }
+    pendingIframeClient = { x: clientX, y: clientY, ...(seq !== undefined ? { seq } : {}) };
+    pendingDelta = null;
+    scheduleFlush();
+  };
+
+  return { windowId, moveByDelta, moveByIframeClient, stop };
+}
+
+export interface Win {
+  box: HTMLDivElement;
+  frame: HTMLIFrameElement;
+  selfManaged?: boolean;
+  /** Command to run when the player closes it (winset on-close). */
+  onClose?: string;
+  /** Docked in the side panel (a skin browser control), not floating. */
+  docked?: 'stat' | 'chat';
+  /** Drawn by its own page (titlebar=0); hiding keeps it loaded for reuse. */
+  keep?: boolean;
+  /** The game asked to focus it while it was hidden. */
+  wantFocus?: boolean;
+  /** It has a position (centered on open, or set by the game). */
+  placed?: boolean;
+  /** A skin browser control laid over the map (tg's lobby menu, escape menu). */
+  overlay?: MapControl;
+  /** A hidden control that runs its game script without taking input. */
+  utility?: boolean;
+  chrome?: { width: number; height: number };
+}
+
+/** Keep floating browser documents and pointer labels on CSS-pixel origins. */
+export function floatingPosition(x: number, y: number): { left: string; top: string } {
+  return { left: `${Math.round(x)}px`, top: `${Math.round(y)}px` };
+}
+
+/** Where a window sits in the page, as its document sees "the screen". */
+export function windowBox(w: Win, bounds?: WindowBounds, preferred = bounds, top = 0) {
+  const rect = bounds ? { left: bounds.x, top: bounds.y } : w.box.getBoundingClientRect();
+  const frame = bounds ?? w.frame.getBoundingClientRect();
+  const width = frame.width - (bounds ? w.chrome?.width ?? 0 : 0);
+  const height = frame.height - (bounds ? w.chrome?.height ?? 0 : 0);
+  return {
+    x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(Math.max(0, width)),
+    height: Math.round(Math.max(0, height)), vw: innerWidth, vh: innerHeight, top,
+    requestedWidth: preferred?.width ?? width, requestedHeight: preferred?.height ?? height,
+  };
+}
+
+/**
+ * Create a fresh `<iframe>` copying persistent host attributes and dimensions
+ * from an existing window frame before swapping it into the DOM on reload.
+ *
+ * In Chromium / WebView2, rewriting `srcdoc` on an existing sandboxed
+ * opaque-origin `<iframe>` while a prior `about:srcdoc` navigation is still
+ * in-flight (for example when TG/SPLURT's `refresh_tgui` and
+ * `stat_panel.initialize()` send two `browse()` packets back-to-back during
+ * initial startup flush or reconnect) can commit the superseded document and
+ * silently drop the newer navigation, leaving the frame stuck on a stale
+ * generation forever. Swapping in a fresh `<iframe>` destroys the superseded
+ * browsing context immediately so its in-flight navigation cannot clobber the
+ * new document.
+ */
+export function createReplacementFrame(
+  doc: Document,
+  oldFrame: HTMLIFrameElement,
+  onFocus?: () => void,
+): HTMLIFrameElement {
+  const frame = doc.createElement('iframe');
+  const allow = oldFrame.getAttribute('allow') || oldFrame.allow;
+  if (allow) {
+    frame.setAttribute('allow', allow);
+    frame.allow = allow;
+  }
+  for (const attr of ['aria-label', 'title']) {
+    const value = oldFrame.getAttribute(attr);
+    if (value !== null) frame.setAttribute(attr, value);
+  }
+  if (oldFrame.className) frame.className = oldFrame.className;
+  if (oldFrame.style.width) frame.style.width = oldFrame.style.width;
+  if (oldFrame.style.height) frame.style.height = oldFrame.style.height;
+  frame.tabIndex = oldFrame.tabIndex;
+  if (onFocus) frame.addEventListener('focus', onFocus);
+  return frame;
+}
+
+/** Strip accidental leading single-line DM `// ...` macro comments before `<html`/`<!doctype`. */
+export function stripLeadingMacroComment(html: string): string {
+  return html.replace(/^\s*\/\/[^\r\n]*(?:\r?\n)+(?=\s*(?:<!doctype\b|<html\b))/i, '');
+}
+
+function decodeBasicEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function extractHtmlTitle(html: string): string | undefined {
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html);
+  const title = titleMatch?.[1] ? decodeBasicEntities(titleMatch[1]).trim() : '';
+  return title || undefined;
+}
+
+/**
+ * Detect single-iframe external wrapper documents (e.g. TG's `WIKI_PAGE_IFRAME` and
+ * `space_law_book.dm`) so they load cleanly in a properly sandboxed frame instead of
+ * failing or rendering raw macro comments inside an opaque `srcdoc` iframe.
+ */
+export function extractExternalIframe(
+  html: string,
+  upgradeHttpOnHttps = false,
+): { url: string; title?: string } | null {
+  if (!/<iframe\b/i.test(html)) return null;
+  const cleaned = stripLeadingMacroComment(html);
+  const iframes = [...cleaned.matchAll(/<iframe\b([^>]*)>/gi)];
+  if (iframes.length !== 1) return null;
+  const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(iframes[0][1] ?? '');
+  const rawUrl = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').replace(/&amp;/gi, '&').trim();
+  if (!/^https?:\/\//i.test(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (upgradeHttpOnHttps && parsed.protocol === 'http:') {
+      parsed.protocol = 'https:';
+    }
+    const stripped = cleaned
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<(?:style|script)\b[^>]*>[\s\S]*?<\/\s*(?:style|script)\s*>/gi, '')
+      .replace(/<head\b[^>]*>[\s\S]*?<\/\s*head\s*>/gi, '')
+      .replace(/<iframe\b[\s\S]*?(?:\/>|<\/iframe\s*>)/gi, '')
+      .replace(/<\/?(?:html|body|p|div|span)\b[^>]*>/gi, '')
+      .trim();
+    if (stripped.length > 400) return null;
+    const title = extractHtmlTitle(cleaned);
+    return { url: parsed.href, ...(title ? { title } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detect lightweight external-URL redirect shims sent via `browse()` (such as
+ * `<body onLoad="parent.location='https://...'">`, `window.location.replace(...)`,
+ * or `<meta http-equiv="refresh" content="0;url=https://...">`), which fail inside
+ * opaque sandboxed `srcdoc` iframes and should open directly in an external browser.
+ */
+export function extractExternalRedirect(html: string): { url: string; title?: string } | null {
+  const cleaned = stripLeadingMacroComment(html);
+  if (/<(?:iframe|form|input|textarea|select)\b/i.test(cleaned)) return null;
+
+  let rawUrl = '';
+  const metaMatch = /<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*content\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(cleaned)
+    ?? /<meta\b[^>]*content\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)/i.exec(cleaned);
+  if (metaMatch) {
+    const content = metaMatch[1] ?? metaMatch[2] ?? '';
+    const urlPart = /\burl\s*=\s*['"]?([^'";\s>]+)/i.exec(content);
+    if (urlPart?.[1]) rawUrl = urlPart[1];
+  }
+  if (!rawUrl) {
+    const locAssign = /\b(?:parent|top|window)\.location(?:\.href)?\s*=\s*(?:"(https?:\/\/[^"]+)"|'(https?:\/\/[^']+)')/i.exec(cleaned)
+      ?? /\b(?:(?:parent|top|window)\.)?location\.replace\(\s*(?:"(https?:\/\/[^"]+)"|'(https?:\/\/[^']+)')\s*\)/i.exec(cleaned);
+    if (locAssign) {
+      rawUrl = locAssign[1] ?? locAssign[2] ?? '';
+    }
+  }
+  rawUrl = decodeBasicEntities(rawUrl).trim();
+  if (!/^https?:\/\//i.test(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const stripped = cleaned
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<(?:style|script)\b[^>]*>[\s\S]*?<\/\s*(?:style|script)\s*>/gi, '')
+      .replace(/<head\b[^>]*>[\s\S]*?<\/\s*head\s*>/gi, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (stripped.length > 240) return null;
+    const title = extractHtmlTitle(cleaned);
+    return { url: parsed.href, ...(title ? { title } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/** Make a browse() document load inside our sandboxed iframe. */
+export function prepareDocument(
+  html: string, w?: Win, generation = 0, cacheScope = '', geometry?: ReturnType<typeof windowBox>, browserIds?: string[], tooltipCss?: string,
+): string {
+  html = stripLeadingMacroComment(html);
+  // Relative URLs (browse_rsc'd assets) resolve against the server's cache.
+  const origin = typeof location !== 'undefined' ? location.origin : 'http://127.0.0.1';
+  const ids = JSON.stringify(browserIds ?? null).replace(/</g, '\\u003c');
+  const box = w ? `<script>
+window.__dmrunBox=${JSON.stringify(geometry ?? windowBox(w))};
+window.__dmrunTgui=${!!w.selfManaged};
+window.__dmrunOverlay=${!!w.overlay};
+window.__dmrunUtility=${!!w.utility};
+window.__dmrunBrowserIds=${ids};
+window.__dmrunDockedChat=${w.docked === 'chat'};
+</script>` : '';
+  const cachePath = serverPath(cacheScope ? `/cache/${encodeURIComponent(cacheScope)}/` : '/cache/');
+  const tooltip = tooltipCss === undefined ? '' : `<style id="dmrun-tooltip-fonts">${tooltipCss}</style><script>
+addEventListener('message', function(e) {
+  if (e.source === parent && e.data?.generation === window.__dmrunDocument && typeof e.data.dmrunTooltipFonts === 'string') {
+    document.getElementById('dmrun-tooltip-fonts').textContent = e.data.dmrunTooltipFonts;
+  }
+});
+</script>`;
+  const head = `<base href="${origin}${cachePath}"><style>html{-webkit-font-smoothing:antialiased}</style><script>window.__dmrunDocument=${generation}</script>${box}${tooltip}${BRIDGE}`;
+  html = rewriteBrowseScripts(html, origin + cachePath);
+  // tgui's helpers only talk to the game when served from BYOND's local
+  // web server; our bridge stands in for it.
+  html = html.replace('location.hostname==="127.0.0.1"', 'true');
+  // tgui prefers a third-party iframe storage (Byond.storageCdn) and falls
+  // back to hubStorage after a 5 s timeout. Our frames have an opaque origin
+  // and get hubStorage from this page, so skip the iframe storage entirely:
+  // otherwise every tgui window and the chat panel wait out that timeout.
+  html = html.replace(/(<meta id="tgui:storagecdn" content=")[^"]*"/, '$1"');
+  return /<head\b[^>]*>/i.test(html) ? html.replace(/<head\b[^>]*>/i, (m) => m + head) : head + html;
+}
+
+function rewriteBrowseScripts(html: string, base: string): string {
+  const scripts = /<!--[\s\S]*?-->|<(style|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>|<script\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
+  return html.replace(scripts, (full, _raw, attrs: string | undefined, body: string | undefined) => {
+    if (attrs === undefined) return full;
+    const attributes = new Map<string, string>();
+    for (const [, name, double, single, bare] of attrs.matchAll(/(?:^|\s)([^\s="'<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+      const key = name.toLowerCase();
+      if (!attributes.has(key)) attributes.set(key, double ?? single ?? bare ?? '');
+    }
+    const type = (attributes.get('type') ?? '').trim().toLowerCase();
+    const classic = !type || /^(?:text|application)\/(?:java|ecma)script$/.test(type);
+    if (!classic && type !== 'module') return full;
+    const src = attributes.get('src');
+    if (!src) return '<script' + attrs + '>' + rewriteBrowseNavigation(body ?? '') + '</script>';
+    let url: URL;
+    try {
+      url = new URL(src.replace(/&amp;/gi, '&'), base);
+    } catch {
+      return full;
+    }
+    const localCache = url.origin === new URL(base).origin && url.pathname.startsWith(serverPath('/cache/'));
+    // The Goon asset pipeline can append a content hash to the filename.
+    if (classic && !attributes.has('integrity') && /^https?:$/.test(url.protocol) &&
+        /\/(?:browserOutput|errorHandler|tooltip)(?:[.-][\da-f]{6,})?\.js$/i.test(url.pathname)) {
+      const args = JSON.stringify([url.href, attributes.get('charset') ?? '']).slice(1, -1).replace(/</g, '\\u003c');
+      return '<script>window.__dmrunLoadScript(' + args + ')</script>';
+    }
+    return localCache && !attributes.has('crossorigin')
+      ? '<script crossorigin="anonymous"' + attrs + '>' + body + '</script>'
+      : full;
+  });
+}

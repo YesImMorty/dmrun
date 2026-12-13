@@ -1,0 +1,186 @@
+// Track E2: Modern bytecode compiler optimizations differential test against stock BYOND 516.1689.
+// Covers: constant folding (arithmetic, 24-bit bitwise, comparisons, string concat, short-circuit,
+// in-range, switch tables), non-folding of runtime errors (1/0, 5%0, -"abc"), dead-branch elimination
+// with reachable goto labels, fused compare-jumps, IncrSlotPop, SlotAddConst, AddSlotField,
+// operator overload parity under fused ops, GC temporary root safety, and upgraded pure_leaf procs.
+
+/datum/vec
+	var/x = 0
+	var/y = 0
+	var/z = 0
+
+/datum/vec/New(a = 0, b = 0, c = 0)
+	x = a
+	y = b
+	z = c
+
+/datum/vec/proc/operator+(datum/vec/other)
+	return new /datum/vec(x + other.x, y + other.y, z + other.z)
+
+/datum/vec/proc/operator<(datum/vec/other)
+	return (x + y + z) < (other.x + other.y + other.z)
+
+/datum/vec/proc/operator++(post)
+	x += 1
+	return src
+
+/datum/vec/proc/sum_leaf()
+	return x + y + z
+
+/datum/vec/proc/gt_leaf(limit)
+	if(x > limit)
+		return x - limit
+	return 0
+
+/proc/list_pick_leaf(list/L, idx)
+	return L[idx]
+
+/proc/arith_leaf(a, b)
+	if(a == b)
+		return a * 2
+	if(a < b)
+		return b - a
+	return (a + b) & 255
+
+/proc/boom(list/flag)
+	flag[1] += 1
+	return 999
+
+/datum/tmp_gc
+	var/n = 0
+
+/datum/tmp_gc/New(v)
+	n = v
+
+/proc/make_tmp(v)
+	return new /datum/tmp_gc(v)
+
+/proc/test_switch_folded(v)
+	switch(v)
+		if(-1)
+			return "neg1"
+		if(1 | 2)
+			return "three"
+		if(1 << 3)
+			return "eight"
+		if("he" + "llo")
+			return "hi"
+		if(null)
+			return "null"
+		else
+			return "other"
+
+/world/New()
+	// 1. Constant folding: arithmetic, bitwise, boolean, comparisons, strings, in-range
+	var/c_arith = "[1 + 2 * 3]|[(10 - 4) / 2]|[17 % 5]|[-7.5 %% 2]|[2 ** 8]|[-(-5)]|[isnull(null + null)]|[null - null]|[null + 5]"
+	world.log << "fold_arith: [c_arith]"
+	var/c_bits = "[1 | 2 | 4 | (1 << 5)]|[(255 & 15) ^ 5]|[~0]|[~1]|[256 >> 3]|[1 << 23]"
+	world.log << "fold_bits: [c_bits]"
+	var/c_bool = "[!0]|[!1]|[!""]|[!"hi"]|[!null]|[3 == 3]|[3 != 4]|[null == 0]|[null != 0]|[2 < 3]|[3 <= 3]|[5 > 2]|[2 >= 3]|[3 <=> 5]|[5 <=> 5]|[7 <=> 5]"
+	world.log << "fold_bool: [c_bool]"
+	var/c_str = "["hel" + "lo" + " " + "world"]|["hi" + null]|[null + "hi"]|["abc" == "abc"]|["a" < "b"]|[5 in 1 to 10]|[0 in 1 to 10]|[null in 0 to 5]"
+	world.log << "fold_str: [c_str]"
+
+	// 2. Short-circuit & ternary constant folding must skip side effects
+	var/list/flag = list(0)
+	var/sc1 = 0 && boom(flag)
+	var/sc2 = 1 || boom(flag)
+	var/sc3 = 1 ? "yes" : boom(flag)
+	var/sc4 = 0 ? boom(flag) : "no"
+	var/sc5 = 1 && 42
+	var/sc6 = 0 || 99
+	world.log << "fold_sc: [sc1]|[sc2]|[sc3]|[sc4]|[sc5]|[sc6]|boom=[flag[1]]"
+
+	// 3. Runtime errors must NOT be folded away (and NaN / zero divisors)
+	var/errs = 0
+	var/zero = 0
+	try
+		var/d0 = 1 / zero
+		world.log << "bad_div0=[d0]"
+	catch(var/exception/e1)
+		if(e1)
+			errs += 1
+	try
+		var/m0 = 5 % zero
+		world.log << "bad_mod0=[m0]"
+	catch(var/exception/e2)
+		if(e2)
+			errs += 1
+	try
+		var/datum/tmp_gc/bad_obj = new(1)
+		var/ns = 1 + bad_obj
+		world.log << "bad_add=[ns]"
+	catch(var/exception/e3)
+		if(e3)
+			errs += 1
+	world.log << "fold_errors_caught: [errs]"
+
+	// 4. Dead-branch elimination + goto/while(1) safety
+	var/db = ""
+	if(0)
+		boom(flag)
+	else if(1)
+		db += "A"
+	else
+		boom(flag)
+	if(1)
+		db += "B"
+	else
+		boom(flag)
+	if(0)
+		boom(flag)
+	var/wcnt = 0
+	while(1)
+		wcnt += 1
+		if(wcnt >= 3)
+			break
+	db += "[wcnt]"
+	goto after_dead
+	if(0)
+		boom(flag)
+	after_dead:
+	db += "G"
+	world.log << "dead_branch: [db]|boom=[flag[1]]"
+
+	// 5. Constant-folded O(1) switch table
+	world.log << "switch: [test_switch_folded(-1)]|[test_switch_folded(3)]|[test_switch_folded(8)]|[test_switch_folded("hello")]|[test_switch_folded(null)]|[test_switch_folded(7)]"
+
+	// 6. Fused superinstructions: compare-jumps, IncrSlotPop, SlotAddConst, AddSlotField
+	var/datum/vec/V1 = new(3, 4, 5)
+	var/datum/vec/V2 = new(10, 20, 30)
+	var/total = 0
+	var/cmp_hits = 0
+	for(var/i = 1; i <= 20; i++)
+		total += 3
+		total += V1.x + V1.y + V1.z
+		if(i == 10)
+			cmp_hits += 1
+		if(i != 10)
+			cmp_hits += 2
+		if(i < 5)
+			cmp_hits += 4
+		if(i <= 5)
+			cmp_hits += 8
+		if(i > 15)
+			cmp_hits += 16
+		if(i >= 15)
+			cmp_hits += 32
+	world.log << "fused_loops: total=[total] cmp=[cmp_hits]"
+
+	// 7. Operator overloads must still work under fused ops (AddSlotField, JumpIfNotLess, IncrSlotPop)
+	var/datum/vec/Vsum = V1 + V2
+	var/ov_lt = 0
+	if(V1 < V2)
+		ov_lt += 1
+	if(V2 < V1)
+		ov_lt += 10
+	V1++
+	world.log << "overloads: sum=[Vsum.x],[Vsum.y],[Vsum.z] lt=[ov_lt] inc=[V1.x]"
+
+	// 8. Upgraded pure_leaf procs + GC temporary safety
+	var/list/arr = list(11, 22, 33)
+	var/leaf_out = "[V2.sum_leaf()]|[V2.gt_leaf(4)]|[V2.gt_leaf(99)]|[list_pick_leaf(arr, 2)]|[arith_leaf(5, 5)]|[arith_leaf(3, 8)]|[arith_leaf(300, 10)]"
+	world.log << "pure_leaf: [leaf_out]"
+	var/gc_sum = make_tmp(7).n + make_tmp(8).n + list(make_tmp(9))[1]:n
+	world.log << "gc_temps: [gc_sum]"
+	del(world)

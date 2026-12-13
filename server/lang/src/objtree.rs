@@ -1,0 +1,1635 @@
+//! Stable, source-ordered DreamMaker object tree.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::{Deref, Index, IndexMut, Range};
+
+use crate::ast::{
+    AssignOp, BinaryOp, Block, Expression, Follow, Ident, Ident2, InputType, Parameter, PathOp,
+    ProcDeclKind, Term, UnaryOp, VarType, VarTypeFlags,
+};
+use crate::constants::{Arguments, Constant, Pop};
+use crate::{Context, DMError, Location, Severity};
+
+/// An insertion-ordered map with the small API used by the runtime.
+///
+/// Keys are allocated once. Replacing a value never changes its position.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OrderedMap<V> {
+    entries: Vec<(Ident2, V)>,
+}
+
+impl<V> OrderedMap<V> {
+    pub fn new() -> Self { Self { entries: Vec::new() } }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.entries.iter().map(|(key, value)| (key.as_string(), value))
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut V)> {
+        self.entries.iter_mut().map(|(key, value)| (key.as_string(), value))
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &String> { self.entries.iter().map(|(key, _)| key.as_string()) }
+    pub fn values(&self) -> impl Iterator<Item = &V> { self.entries.iter().map(|(_, value)| value) }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> { self.entries.iter_mut().map(|(_, value)| value) }
+    pub fn contains_key(&self, name: &str) -> bool { self.position(name).is_some() }
+    pub fn get(&self, name: &str) -> Option<&V> {
+        self.position(name).map(|index| &self.entries[index].1)
+    }
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut V> {
+        let index = self.position(name)?;
+        Some(&mut self.entries[index].1)
+    }
+    pub fn get_key_value(&self, name: &str) -> Option<(&String, &V)> {
+        self.position(name).map(|index| {
+            let (key, value) = &self.entries[index];
+            (key.as_string(), value)
+        })
+    }
+    pub fn insert(&mut self, name: String, value: V) -> Option<V> {
+        if let Some(index) = self.position(&name) {
+            return Some(std::mem::replace(&mut self.entries[index].1, value));
+        }
+        self.entries.push((name.into(), value));
+        None
+    }
+    pub fn get_or_insert_with(&mut self, name: String, make: impl FnOnce() -> V) -> &mut V {
+        let index = match self.position(&name) {
+            Some(index) => index,
+            None => {
+                self.entries.push((name.into(), make()));
+                self.entries.len() - 1
+            }
+        };
+        &mut self.entries[index].1
+    }
+    fn compact(&mut self, names: &mut crate::body_store::Names) {
+        self.entries.shrink_to_fit();
+        for (key, _) in &mut self.entries {
+            *key = names.intern(key);
+        }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|(key, _)| key == name)
+    }
+}
+
+impl<V> Index<&str> for OrderedMap<V> {
+    type Output = V;
+    fn index(&self, name: &str) -> &V { self.get(name).expect("ordered-map key not found") }
+}
+impl<V> IndexMut<&str> for OrderedMap<V> {
+    fn index_mut(&mut self, name: &str) -> &mut V { self.get_mut(name).expect("ordered-map key not found") }
+}
+impl<'a, V> IntoIterator for &'a OrderedMap<V> {
+    type Item = (&'a String, &'a V);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (Ident2, V)>, fn(&(Ident2, V)) -> (&String, &V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        fn split<V>((key, value): &(Ident2, V)) -> (&String, &V) { (key.as_string(), value) }
+        self.entries.iter().map(split::<V>)
+    }
+}
+impl<'a, V> IntoIterator for &'a mut OrderedMap<V> {
+    type Item = (&'a String, &'a mut V);
+    type IntoIter = std::iter::Map<std::slice::IterMut<'a, (Ident2, V)>, fn(&mut (Ident2, V)) -> (&String, &mut V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        fn split<V>((key, value): &mut (Ident2, V)) -> (&String, &mut V) { (key.as_string(), value) }
+        self.entries.iter_mut().map(split::<V>)
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize)]
+pub struct SymbolId(u32);
+
+#[derive(Copy, Clone, Debug)]
+pub enum SymbolIdCategory { ObjectTree = 0, Preprocessor = 1, LocalVars = 2 }
+
+#[derive(Debug)]
+pub struct SymbolIdSource(SymbolId);
+
+impl SymbolIdSource {
+    pub fn new(category: SymbolIdCategory) -> Self {
+        Self(SymbolId((category as u32) << 30))
+    }
+    pub fn allocate(&mut self) -> SymbolId {
+        let result = self.0;
+        self.0.0 = self.0.0.checked_add(1).expect("symbol id space exhausted");
+        result
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DocCollection {
+    pub lines: Box<[String]>,
+}
+impl DocCollection {
+    pub fn extend(&mut self, other: Self) {
+        if !other.lines.is_empty() {
+            let mut lines = std::mem::take(&mut self.lines).into_vec();
+            lines.extend(other.lines.into_vec());
+            self.lines = lines.into_boxed_slice();
+        }
+    }
+    pub fn is_empty(&self) -> bool { self.lines.is_empty() }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VarDeclaration {
+    pub var_type: VarType,
+    pub location: Location,
+    pub id: SymbolId,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VarValue {
+    pub location: Location,
+    pub source_order: u64,
+    pub declaration_order: usize,
+    pub expression: Option<Expression>,
+    pub constant: Option<Constant>,
+    pub being_evaluated: bool,
+    pub docs: DocCollection,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TypeVar {
+    pub value: VarValue,
+    pub declaration: Option<Box<VarDeclaration>>,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ProcFlags(u8);
+impl ProcFlags {
+    pub const FINAL: Self = Self(1);
+    pub fn from_name(name: &str) -> Option<Self> { (name == "final").then_some(Self::FINAL) }
+    pub fn is_final(self) -> bool { self == Self::FINAL }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ProcReturnType {
+    InputType(InputType),
+    TypePath(Vec<Ident>),
+}
+impl Default for ProcReturnType {
+    fn default() -> Self { Self::InputType(InputType::empty()) }
+}
+impl ProcReturnType {
+    pub fn is_empty(&self) -> bool { matches!(self, Self::InputType(kind) if kind.is_empty()) }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProcDeclBuilder {
+    pub kind: ProcDeclKind,
+    pub flags: ProcFlags,
+}
+impl ProcDeclBuilder {
+    pub fn new(kind: ProcDeclKind, flags: Option<ProcFlags>) -> Self {
+        Self { kind, flags: flags.unwrap_or_default() }
+    }
+    pub fn is_final(self) -> bool { self.flags.is_final() }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProcDeclaration {
+    pub location: Location,
+    pub kind: ProcDeclKind,
+    pub return_type: ProcReturnType,
+    pub flags: ProcFlags,
+    pub id: SymbolId,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProcValue {
+    pub declaration_order: usize,
+    pub location: Location,
+    pub parameters: Box<[Parameter]>,
+    pub docs: DocCollection,
+    pub code: Option<Block>,
+    pub body_range: Option<Box<Range<Location>>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TypeProc {
+    pub value: Vec<ProcValue>,
+    pub declaration: Option<Box<ProcDeclaration>>,
+}
+impl TypeProc {
+    pub fn main_value(&self) -> &ProcValue { self.value.last().expect("proc has no definitions") }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Type {
+    /// End of this type's lexical declaration group. Types supplied only by
+    /// the engine become available after the first pass over user source.
+    pub declaration_end: usize,
+    pub path: String,
+    path_last_slash: usize,
+    pub location: Location,
+    location_specificity: usize,
+    pub vars: OrderedMap<TypeVar>,
+    pub procs: OrderedMap<TypeProc>,
+    parent_path: NodeIndex,
+    parent_type: NodeIndex,
+    pub docs: DocCollection,
+    pub id: SymbolId,
+    // Sorted by child name. Each name is already a suffix of the child's path.
+    children: Vec<NodeIndex>,
+}
+
+impl Type {
+    pub fn name(&self) -> &str {
+        if self.is_root() { "" } else { &self.path[self.path_last_slash + 1..] }
+    }
+    pub fn parent_path_str(&self) -> &str { &self.path[..self.path_last_slash] }
+    pub fn parent_type_index(&self) -> Option<NodeIndex> {
+        (self.parent_type != NodeIndex::end()).then_some(self.parent_type)
+    }
+    pub fn is_root(&self) -> bool { self.path.is_empty() }
+    pub fn pretty_path(&self) -> &str { if self.is_root() { "(global)" } else { &self.path } }
+    pub fn is_subpath_of(&self, parent: &str) -> bool { ispath(&self.path, parent) }
+
+    pub(crate) fn get_value<'a>(&'a self, name: &str, tree: &'a ObjectTree) -> Option<&'a VarValue> {
+        let mut current = Some(self);
+        while let Some(ty) = current {
+            if let Some(var) = ty.vars.get(name) { return Some(&var.value); }
+            current = tree.parent_of(ty);
+        }
+        None
+    }
+    pub(crate) fn get_var_declaration<'a>(&'a self, name: &str, tree: &'a ObjectTree) -> Option<&'a VarDeclaration> {
+        let mut current = Some(self);
+        while let Some(ty) = current {
+            if let Some(declaration) = ty.vars.get(name).and_then(|var| var.declaration.as_ref()) {
+                return Some(declaration);
+            }
+            current = tree.parent_of(ty);
+        }
+        None
+    }
+}
+
+pub fn ispath(path: &str, parent: &str) -> bool {
+    if path.is_empty() { return parent.is_empty() || parent == "/"; }
+    let parent = parent.trim_end_matches('/');
+    match path.strip_prefix(parent) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct TypeRef<'a> { tree: &'a ObjectTree, idx: NodeIndex }
+impl<'a> TypeRef<'a> {
+    fn new(tree: &'a ObjectTree, idx: NodeIndex) -> Self { Self { tree, idx } }
+    pub fn get(self) -> &'a Type { &self.tree[self.idx] }
+    pub fn tree(self) -> &'a ObjectTree { self.tree }
+    pub fn index(self) -> NodeIndex { self.idx }
+    pub fn parent_path(&self) -> Option<Self> {
+        (!self.is_root()).then(|| Self::new(self.tree, self.parent_path))
+    }
+    pub fn parent_type(&self) -> Option<Self> {
+        self.parent_type_index().map(|idx| Self::new(self.tree, idx))
+    }
+    pub fn parent_type_without_root(&self) -> Option<Self> {
+        self.parent_type().filter(|parent| !parent.is_root())
+    }
+    pub fn child(&self, name: &str) -> Option<Self> {
+        let pos = self.tree.child_position(self.idx, name).ok()?;
+        Some(Self::new(self.tree, self.children[pos]))
+    }
+    pub fn children(&self) -> impl Iterator<Item = TypeRef<'a>> + '_ {
+        self.children.iter().map(|&idx| Self::new(self.tree, idx))
+    }
+    pub fn recurse(&self, visit: &mut impl FnMut(TypeRef<'a>)) {
+        visit(*self);
+        for child in self.children() { child.recurse(visit); }
+    }
+    pub fn visit_parent_types(&self, visit: &mut impl FnMut(TypeRef<'a>)) {
+        let mut current = Some(*self);
+        while let Some(ty) = current { visit(ty); current = ty.parent_type(); }
+    }
+    pub fn iter_parent_types(&self) -> impl Iterator<Item = TypeRef<'a>> {
+        let mut next = Some(*self);
+        std::iter::from_fn(move || {
+            let current = next?;
+            next = current.parent_type();
+            Some(current)
+        })
+    }
+    pub fn visit_parent_paths(&self, visit: &mut impl FnMut(TypeRef<'a>)) {
+        let mut current = Some(*self);
+        while let Some(ty) = current { visit(ty); current = ty.parent_path(); }
+    }
+    pub fn navigate(self, op: PathOp, name: &str) -> Option<Self> {
+        match op {
+            PathOp::Slash => self.child(name),
+            PathOp::Dot => {
+                let mut current = Some(self);
+                while let Some(ty) = current {
+                    if let Some(child) = ty.child(name) { return Some(child); }
+                    current = ty.parent_path();
+                }
+                None
+            }
+            PathOp::Colon => self.child(name).or_else(|| {
+                self.children().find_map(|child| child.navigate(PathOp::Colon, name))
+            }),
+        }
+    }
+    pub fn navigate_path<S: AsRef<str>>(self, pieces: &[(PathOp, S)]) -> Option<NavigatePathResult<'a>> {
+        let mut current = if matches!(pieces.first(), Some((PathOp::Slash, _))) { self.tree.root() } else { self };
+        let mut iter = pieces.iter();
+        while let Some((op, piece)) = iter.next() {
+            let name = piece.as_ref();
+            if let Some(kind) = proc_kind(name) {
+                if let Some((_, proc_name)) = iter.next() {
+                    return current.get_proc(proc_name.as_ref()).map(|proc| NavigatePathResult::ProcPath(proc, kind));
+                }
+                return Some(NavigatePathResult::ProcGroup(current, kind));
+            }
+            current = current.navigate(*op, name)?;
+        }
+        Some(NavigatePathResult::Type(current))
+    }
+    pub fn is_subtype_of(self, parent: &Type) -> bool {
+        let mut current = Some(self);
+        while let Some(ty) = current {
+            if std::ptr::eq(ty.get(), parent) { return true; }
+            current = ty.parent_type();
+        }
+        false
+    }
+    pub fn get_value(self, name: &str) -> Option<&'a VarValue> { self.get().get_value(name, self.tree) }
+    pub fn get_var_declaration(self, name: &str) -> Option<&'a VarDeclaration> {
+        self.get().get_var_declaration(name, self.tree)
+    }
+    pub fn get_proc(self, name: &str) -> Option<ProcRef<'a>> {
+        let mut current = Some(self);
+        while let Some(ty) = current {
+            if let Some((key, proc)) = ty.get().procs.get_key_value(name) {
+                if !proc.value.is_empty() {
+                    return Some(ProcRef { ty, list: &proc.value, name: key, idx: proc.value.len() - 1 });
+                }
+            }
+            current = ty.parent_type();
+        }
+        None
+    }
+    pub fn get_proc_declaration(self, name: &str) -> Option<&'a ProcDeclaration> {
+        let mut current = Some(self);
+        while let Some(ty) = current {
+            if let Some(declaration) = ty.get().procs.get(name).and_then(|proc| proc.declaration.as_ref()) {
+                return Some(declaration);
+            }
+            current = ty.parent_type();
+        }
+        None
+    }
+    pub fn iter_self_procs(self) -> impl Iterator<Item = ProcRef<'a>> {
+        self.get().procs.iter().flat_map(move |(name, proc)| {
+            (0..proc.value.len()).map(move |idx| ProcRef { ty: self, list: &proc.value, name, idx })
+        })
+    }
+}
+impl<'a> Deref for TypeRef<'a> {
+    type Target = Type;
+    fn deref(&self) -> &Type { self.get() }
+}
+impl fmt::Debug for TypeRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}({})", self.path, self.idx.index()) }
+}
+impl fmt::Display for TypeRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.pretty_path()) }
+}
+impl PartialEq for TypeRef<'_> {
+    fn eq(&self, other: &Self) -> bool { std::ptr::eq(self.tree, other.tree) && self.idx == other.idx }
+}
+impl Eq for TypeRef<'_> {}
+impl Hash for TypeRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.idx.hash(state); }
+}
+
+#[derive(Debug, Copy, Clone)]
+pub enum NavigatePathResult<'a> {
+    Type(TypeRef<'a>),
+    ProcGroup(TypeRef<'a>, ProcDeclKind),
+    ProcPath(ProcRef<'a>, ProcDeclKind),
+}
+impl<'a> NavigatePathResult<'a> {
+    pub fn ty(self) -> TypeRef<'a> {
+        match self {
+            Self::Type(ty) | Self::ProcGroup(ty, _) => ty,
+            Self::ProcPath(proc, _) => proc.ty(),
+        }
+    }
+    pub fn to_path(self) -> Vec<Ident> {
+        let mut path: Vec<_> = self.ty().path.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
+        match self {
+            Self::Type(_) => {}
+            Self::ProcGroup(_, kind) => path.push(proc_kind_name(kind).into()),
+            Self::ProcPath(proc, kind) => {
+                path.push(proc_kind_name(kind).into());
+                path.push(proc.name().to_owned());
+            }
+        }
+        path
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ProcRef<'a> {
+    ty: TypeRef<'a>,
+    list: &'a [ProcValue],
+    name: &'a str,
+    idx: usize,
+}
+impl<'a> ProcRef<'a> {
+    pub fn get(self) -> &'a ProcValue { &self.list[self.idx] }
+    pub fn ty(self) -> TypeRef<'a> { self.ty }
+    pub fn name(&self) -> &str { self.name }
+    pub fn index(self) -> usize { self.idx }
+    pub fn tree(self) -> &'a ObjectTree { self.ty.tree() }
+    pub fn is_builtin(self) -> bool { self.get().location.is_builtins() }
+    pub fn parent_proc(self) -> Option<Self> {
+        if let Some(idx) = self.idx.checked_sub(1) {
+            Some(Self { idx, ..self })
+        } else {
+            self.ty.parent_type().and_then(|ty| ty.get_proc(self.name))
+        }
+    }
+    pub fn is_externally_visible(self) -> bool { self.idx + 1 == self.list.len() }
+    pub fn is_varargs(self) -> bool { self.parameters.iter().any(|parameter| parameter.name == "...") }
+    pub fn get_declaration(self) -> Option<&'a ProcDeclaration> { self.ty.get_proc_declaration(self.name) }
+    pub fn recurse_children(self, visit: &mut impl FnMut(ProcRef<'a>)) {
+        self.ty.recurse(&mut |ty| {
+            if let Some(proc) = ty.get().procs.get(self.name) {
+                if !proc.value.is_empty() {
+                    visit(ProcRef { ty, list: &proc.value, name: self.name, idx: proc.value.len() - 1 });
+                }
+            }
+        });
+    }
+}
+impl<'a> Deref for ProcRef<'a> {
+    type Target = ProcValue;
+    fn deref(&self) -> &ProcValue { self.get() }
+}
+impl fmt::Debug for ProcRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}/proc/{}[{}/{}]", self.ty, self.name, self.idx, self.list.len())
+    }
+}
+impl fmt::Display for ProcRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/proc/{}", self.ty.path, self.name)?;
+        if self.list.len() > 1 { write!(f, "[{}/{}]", self.idx, self.list.len())?; }
+        Ok(())
+    }
+}
+impl PartialEq for ProcRef<'_> {
+    fn eq(&self, other: &Self) -> bool { self.ty == other.ty && self.name == other.name && self.idx == other.idx }
+}
+impl Eq for ProcRef<'_> {}
+impl Hash for ProcRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.ty.hash(state); self.name.hash(state); self.idx.hash(state); }
+}
+
+#[derive(Debug)]
+pub struct ObjectTree {
+    graph: Vec<Type>,
+    types: HashMap<String, NodeIndex>,
+    pragmas: crate::PragmaState,
+}
+impl Default for ObjectTree {
+    fn default() -> Self { ObjectTreeBuilder::default().skip_finish() }
+}
+impl ObjectTree {
+    /// Pragma settings recorded during compilation of this environment.
+    pub fn pragmas(&self) -> &crate::PragmaState {
+        &self.pragmas
+    }
+    /// After folding, the runtime evaluates mutable initializers from source.
+    /// Keep their executable expression and release the unused folded copy.
+    /// Plain instance literals, conversely, can use their folded scalar alone.
+    pub fn compact_runtime_initializers(&mut self) {
+        for (index, ty) in self.graph.iter_mut().enumerate() {
+            for var in ty.vars.values_mut() {
+                let value = &mut var.value;
+                let Some(expr) = value.expression.as_ref() else { continue };
+                if matches!(value.constant, Some(Constant::List(_) | Constant::Call(..) | Constant::New { .. })) {
+                    value.constant = None;
+                    continue;
+                }
+                if index == 0 || var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_static()) {
+                    continue;
+                }
+                let identical = match (expr.as_term(), &value.constant) {
+                    (Some(Term::Null), Some(Constant::Null(_))) => true,
+                    (Some(Term::Int(a)), Some(Constant::Float(b))) => (*a as f32).to_bits() == b.to_bits(),
+                    (Some(Term::Float(a)), Some(Constant::Float(b))) => a.to_bits() == b.to_bits(),
+                    (Some(Term::String(a)), Some(Constant::String(b))) => !a.is_raw() && a == b,
+                    _ => false,
+                };
+                if identical { value.expression = None; }
+            }
+        }
+    }
+
+    pub fn with_builtins() -> Self {
+        let mut builder = ObjectTreeBuilder::default();
+        builder.register_builtins();
+        builder.assign_parent_types(&Context::default());
+        builder.skip_finish()
+    }
+    pub fn type_count(&self) -> usize { self.graph.len() }
+    fn child_position(&self, parent: NodeIndex, name: &str) -> Result<usize, usize> {
+        self[parent].children.binary_search_by(|idx| self[*idx].name().cmp(name))
+    }
+    pub fn node_indices(&self) -> impl Iterator<Item = NodeIndex> { (0..self.graph.len()).map(NodeIndex::new) }
+    pub fn iter_types(&self) -> impl Iterator<Item = TypeRef<'_>> {
+        self.node_indices().map(move |idx| TypeRef::new(self, idx))
+    }
+    pub fn root(&self) -> TypeRef<'_> { TypeRef::new(self, NodeIndex::new(0)) }
+    pub fn find(&self, path: &str) -> Option<TypeRef<'_>> {
+        if path.is_empty() { Some(self.root()) } else { self.types.get(path).map(|&idx| TypeRef::new(self, idx)) }
+    }
+    pub fn expect(&self, path: &str) -> TypeRef<'_> { self.find(path).unwrap_or_else(|| panic!("type not found: {path:?}")) }
+    pub fn parent_of(&self, ty: &Type) -> Option<&Type> {
+        self.graph.get(ty.parent_type.index())
+    }
+    pub fn type_by_path<I>(&self, path: I) -> Option<TypeRef<'_>>
+    where I: IntoIterator, I::Item: AsRef<str> {
+        let (exact, ty) = self.type_by_path_approx(path);
+        exact.then_some(ty)
+    }
+    pub fn type_by_path_approx<I>(&self, path: I) -> (bool, TypeRef<'_>)
+    where I: IntoIterator, I::Item: AsRef<str> {
+        let mut current = NodeIndex::new(0);
+        let mut first = true;
+        for part in path {
+            let name = part.as_ref();
+            let ty = TypeRef::new(self, current);
+            let Some(child) = ty.child(name) else { return (false, ty) };
+            current = child.idx;
+            if first && name == "list" { break; }
+            first = false;
+        }
+        (true, TypeRef::new(self, current))
+    }
+    pub fn type_by_constant(&self, constant: &Constant) -> Option<TypeRef<'_>> {
+        match constant {
+            Constant::String(path) => self.find(path),
+            Constant::Prefab(pop) => self.type_by_path(pop.path.iter()),
+            _ => None,
+        }
+    }
+    pub fn drop_code(&mut self) {
+        for ty in &mut self.graph {
+            for proc in ty.procs.values_mut() {
+                for value in &mut proc.value { value.code = None; }
+            }
+        }
+    }
+}
+impl Index<NodeIndex> for ObjectTree {
+    type Output = Type;
+    fn index(&self, idx: NodeIndex) -> &Type { self.graph.get(idx.index()).expect("node index out of range") }
+}
+impl IndexMut<NodeIndex> for ObjectTree {
+    fn index_mut(&mut self, idx: NodeIndex) -> &mut Type { self.graph.get_mut(idx.index()).expect("node index out of range") }
+}
+
+pub struct ObjectTreeBuilder {
+    inner: ObjectTree,
+    symbols: SymbolIdSource,
+    next_var_order: u64,
+    // DreamMaker visits the lexical declaration tree depth first. Keep this
+    // separate from inheritance and from the source order of field writes.
+    pub(crate) declaration_node: usize,
+    declaration_children: Vec<Vec<usize>>,
+    declaration_names: HashMap<(usize, String), usize>,
+}
+impl Default for ObjectTreeBuilder {
+    fn default() -> Self {
+        let mut symbols = SymbolIdSource::new(SymbolIdCategory::ObjectTree);
+        let root = Type {
+            declaration_end: 0, path: String::new(), path_last_slash: usize::MAX, location: Location::builtins(),
+            location_specificity: 0, vars: OrderedMap::new(), procs: OrderedMap::new(),
+            parent_path: NodeIndex::end(), parent_type: NodeIndex::end(), docs: DocCollection::default(),
+            id: symbols.allocate(), children: Vec::new(),
+        };
+        Self {
+            inner: ObjectTree { graph: vec![root], types: HashMap::new(), pragmas: crate::PragmaState::default() },
+            symbols,
+            next_var_order: 1,
+            declaration_node: 0,
+            // The explicit /var group already exists before user source.
+            declaration_children: vec![vec![1], vec![]],
+            declaration_names: HashMap::from([((0, "var".to_owned()), 1)]),
+        }
+    }
+}
+impl ObjectTreeBuilder {
+    pub(crate) fn resolve_relative_prefabs(&mut self, names: &mut crate::body_store::Names) {
+        let type_count = self.inner.graph.len();
+        for idx in 0..type_count {
+            let owner = NodeIndex::new(idx);
+            let var_names: Vec<String> = self.inner[owner].vars.keys().cloned().collect();
+            for name in var_names {
+                let mut expr = self.inner[owner].vars.get_mut(&name).and_then(|v| v.value.expression.take());
+                if let Some(expr) = &mut expr {
+                    resolve_prefabs_in_expr(&self.inner, owner, expr);
+                }
+                if let Some(v) = self.inner[owner].vars.get_mut(&name) {
+                    v.value.expression = expr;
+                }
+            }
+            let proc_names: Vec<String> = self.inner[owner].procs.keys().cloned().collect();
+            for name in proc_names {
+                let proc_len = self.inner[owner].procs.get(&name).map_or(0, |p| p.value.len());
+                for p_idx in 0..proc_len {
+                    let mut params = std::mem::take(&mut self.inner[owner].procs[name.as_str()].value[p_idx].parameters);
+                    for param in params.iter_mut() {
+                        if let Some(expr) = &mut param.default {
+                            resolve_prefabs_in_expr(&self.inner, owner, expr);
+                        }
+                        if let Some(expr) = &mut param.in_list {
+                            resolve_prefabs_in_expr(&self.inner, owner, expr);
+                        }
+                    }
+                    self.inner[owner].procs[name.as_str()].value[p_idx].parameters = params;
+
+                    let mut code = self.inner[owner].procs[name.as_str()].value[p_idx].code.take();
+                    if let Some(block) = &mut code {
+                        let mut visited = HashSet::new();
+                        resolve_prefabs_in_block(&self.inner, owner, block, names, &mut visited);
+                    }
+                    self.inner[owner].procs[name.as_str()].value[p_idx].code = code;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn compact(&mut self, names: &mut crate::body_store::Names) {
+        self.inner.graph.shrink_to_fit();
+        for ty in &mut self.inner.graph {
+            ty.children.shrink_to_fit();
+            ty.vars.compact(names);
+            ty.procs.compact(names);
+            for proc in ty.procs.values_mut() {
+                proc.value.shrink_to_fit();
+            }
+        }
+    }
+
+    pub(crate) fn enter_declaration(&mut self, name: Option<&str>) {
+        let parent = self.declaration_node;
+        let next = self.declaration_children.len();
+        let node = match name {
+            Some(name) => *self.declaration_names.entry((parent, name.to_owned())).or_insert(next),
+            None => next,
+        };
+        if node == next {
+            self.declaration_children.push(Vec::new());
+            self.declaration_children[parent].push(node);
+        }
+        self.declaration_node = node;
+    }
+
+    fn number_declarations(&mut self) {
+        let mut ranks = vec![0; self.declaration_children.len()];
+        let mut stack = vec![0];
+        let mut rank = 0;
+        while let Some(node) = stack.pop() {
+            ranks[node] = rank;
+            rank += 1;
+            stack.extend(self.declaration_children[node].iter().rev());
+        }
+        let mut ends = ranks.clone();
+        for (node, children) in self.declaration_children.iter().enumerate().rev() {
+            if let Some(&last) = children.last() { ends[node] = ends[last]; }
+        }
+        for ty in &mut self.inner.graph {
+            let node = ty.path.split('/').filter(|s| !s.is_empty()).try_fold(0, |parent, part|
+                self.declaration_names.get(&(parent, part.to_owned())).copied());
+            ty.declaration_end = node.map_or(usize::MAX, |node| ends[node]);
+            for (_, var) in &mut ty.vars {
+                var.value.declaration_order = ranks[var.value.declaration_order];
+            }
+            for (_, proc) in &mut ty.procs {
+                for def in &mut proc.value {
+                    def.declaration_order = ranks[def.declaration_order];
+                }
+            }
+        }
+    }
+
+    pub fn get_path(&self, index: NodeIndex) -> &str { &self.inner[index].path }
+    pub fn extend_docs(&mut self, index: NodeIndex, docs: DocCollection) { self.inner[index].docs.extend(docs); }
+    pub fn root_index(&self) -> NodeIndex { NodeIndex::new(0) }
+    pub fn register_builtins(&mut self) { crate::builtins::register_builtins(self); }
+
+    pub fn require_type(&mut self, location: Location, path: &str) -> NodeIndex {
+        if path.is_empty() || path == "/" { return self.root_index(); }
+        let mut current = self.root_index();
+        let specificity = path.split('/').filter(|part| !part.is_empty()).count() + 1;
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            current = self.subtype_or_add(location, current, part, specificity);
+        }
+        current
+    }
+
+    pub fn add_type<'a>(&mut self, location: Location, path: impl IntoIterator<Item = &'a str>, docs: DocCollection) -> Result<&mut Type, DMError> {
+        let parts: Vec<_> = path.into_iter().collect();
+        if parts.is_empty() { return Err(DMError::new(location, "cannot declare root as a type")); }
+        let full = format!("/{}", parts.join("/"));
+        let idx = self.require_type(location, &full);
+        self.inner[idx].docs.extend(docs);
+        Ok(&mut self.inner[idx])
+    }
+
+    pub fn finish(mut self, context: &Context, parser_fatal_errored: bool) -> ObjectTree {
+        self.inner.pragmas = context.pragmas().clone();
+        self.number_declarations();
+        drop(std::mem::take(&mut self.declaration_names));
+        drop(std::mem::take(&mut self.declaration_children));
+        self.assign_parent_types(context);
+        if !parser_fatal_errored {
+            apply_world_icon_size(&mut self.inner);
+            evaluate_all(context, &mut self.inner);
+        }
+        self.inner
+    }
+    pub fn skip_finish(self) -> ObjectTree { self.inner }
+
+    fn assign_parent_types(&mut self, context: &Context) {
+        for idx in self.inner.node_indices().skip(1) {
+            let path = self.inner[idx].path.as_str();
+            let no_parent = matches!(path,
+                "/datum" | "/list" | "/alist" | "/savefile" | "/world" | "/vector" | "/pixloc" | "/callee");
+            let override_value = self.inner[idx].vars.get("parent_type").and_then(|var| {
+                let value = (var.value.location, var.value.constant.clone(), var.value.expression.clone());
+                (value.1.is_some() || value.2.is_some()).then_some(value)
+            });
+            if no_parent {
+                if override_value.as_ref().is_some_and(|(_, constant, expression)| constant.is_some() || expression.is_some()) {
+                    let location = override_value.as_ref().unwrap().0;
+                    context.register_error(DMError::new(location, format!("not allowed to change {path}/parent_type")));
+                }
+                self.inner[idx].parent_type = NodeIndex::end();
+                continue;
+            }
+            let mut parent = if path == "/atom" { "/datum".to_owned() }
+                else if path == "/turf" || path == "/area" { "/atom".to_owned() }
+                else if path == "/obj" || path == "/mob" { "/atom/movable".to_owned() }
+                else if path == "/client" { String::new() }
+                else if let Some(slash) = path.rfind('/') {
+                    if slash == 0 { "/datum".to_owned() } else { path[..slash].to_owned() }
+                } else { "/datum".to_owned() };
+            let mut location = self.inner[idx].location;
+            if let Some((var_location, constant, expression)) = override_value {
+                location = var_location;
+                match parent_constant(constant.as_ref(), expression.as_ref()) {
+                    Some(value) if value.is_empty() && path == "/client" => parent.clear(),
+                    Some(value) if !value.is_empty() => parent = value,
+                    _ => {
+                        context.register_error(DMError::new(location, format!("invalid parent type for {path}")));
+                        self.inner[idx].parent_type = NodeIndex::new(0);
+                        continue;
+                    }
+                }
+            }
+            if parent.is_empty() {
+                self.inner[idx].parent_type = NodeIndex::end();
+            } else if let Some(&parent_idx) = self.inner.types.get(&parent) {
+                self.inner[idx].parent_type = parent_idx;
+            } else {
+                context.register_error(DMError::new(location, format!("bad parent type for {path}: {parent}")));
+                self.inner[idx].parent_type = NodeIndex::new(0);
+            }
+        }
+        // Invalid source must not leave the runtime with an infinite parent walk.
+        for start in self.inner.node_indices() {
+            let mut seen = HashSet::new();
+            let mut current = Some(start);
+            while let Some(idx) = current {
+                if !seen.insert(idx) {
+                    self.inner[idx].parent_type = NodeIndex::new(0);
+                    context.register_error(DMError::new(self.inner[idx].location, format!("parent_type cycle involving {}", self.inner[idx].path)));
+                    break;
+                }
+                current = self.inner[idx].parent_type_index();
+            }
+        }
+    }
+
+    pub(crate) fn subtype_or_add(&mut self, location: Location, parent: NodeIndex, child: &str, specificity: usize) -> NodeIndex {
+        let insert_at = match self.inner.child_position(parent, child) {
+            Ok(pos) => {
+                let target = self.inner[parent].children[pos];
+                let ty = &mut self.inner[target];
+                if specificity < ty.location_specificity {
+                    ty.location = location;
+                    ty.location_specificity = specificity;
+                }
+                return target;
+            }
+            Err(pos) => pos,
+        };
+        let path = format!("{}/{}", self.inner[parent].path, child);
+        let idx = NodeIndex::new(self.inner.graph.len());
+        let ty = Type {
+            declaration_end: 0, path: path.clone(), path_last_slash: self.inner[parent].path.len(), location,
+            location_specificity: specificity, vars: OrderedMap::new(), procs: OrderedMap::new(),
+            parent_path: parent, parent_type: NodeIndex::end(), docs: DocCollection::default(),
+            id: self.symbols.allocate(), children: Vec::new(),
+        };
+        self.inner.graph.push(ty);
+        self.inner[parent].children.insert(insert_at, idx);
+        self.inner.types.insert(path, idx);
+        idx
+    }
+
+    fn insert_var(&mut self, ty: NodeIndex, name: &str, mut value: VarValue, declaration: Option<VarDeclaration>) -> &mut TypeVar {
+        let declaration = declaration.map(Box::new);
+        value.declaration_order = self.declaration_node;
+        value.source_order = self.next_var_order;
+        self.next_var_order = self.next_var_order.checked_add(1).expect("variable source order exhausted");
+        if self.inner[ty].vars.contains_key(name) {
+            let var = self.inner[ty].vars.get_mut(name).expect("existing variable");
+            var.value = value;
+            if declaration.is_some() { var.declaration = declaration; }
+            return var;
+        }
+        self.inner[ty].vars.insert(name.to_owned(), TypeVar { value, declaration });
+        self.inner[ty].vars.get_mut(name).expect("inserted variable")
+    }
+
+    pub fn declare_var(&mut self, ty: NodeIndex, name: &str, location: Location, docs: DocCollection, var_type: VarType, expression: Option<Expression>) -> &mut TypeVar {
+        let declaration = VarDeclaration { var_type, location, id: self.symbols.allocate() };
+        self.insert_var(ty, name, VarValue {
+            location, declaration_order: 0, source_order: 0, expression, constant: None, being_evaluated: false, docs,
+        }, Some(declaration))
+    }
+    pub fn override_var(&mut self, ty: NodeIndex, name: &str, location: Location, docs: DocCollection, expression: Expression) -> &mut TypeVar {
+        self.insert_var(ty, name, VarValue {
+            location, declaration_order: 0, source_order: 0, expression: Some(expression), constant: None, being_evaluated: false, docs,
+        }, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_proc(&mut self, context: &Context, location: Location, parent: NodeIndex, name: &str,
+        declaration: Option<ProcDeclBuilder>, parameters: Vec<Parameter>, return_type: ProcReturnType,
+        code: Option<Block>, body_range: Option<Range<Location>>) -> Result<(usize, &mut ProcValue), DMError> {
+        let late_declaration = declaration.is_some() && self.inner[parent].procs.get(name).is_some_and(|proc| !proc.value.is_empty());
+        let owner_path = late_declaration.then(|| self.inner[parent].path.clone());
+        let proc = self.inner[parent].procs.get_or_insert_with(name.to_owned(), TypeProc::default);
+        if let Some(builder) = declaration {
+            if let Some(previous) = &proc.declaration {
+                DMError::new(location, format!("duplicate definition of {}", name))
+                    .with_note(previous.location, "previous definition").register(context);
+            } else {
+                proc.declaration = Some(Box::new(ProcDeclaration {
+                    location, kind: builder.kind, return_type, flags: builder.flags, id: self.symbols.allocate(),
+                }));
+            }
+        }
+        let value = ProcValue { declaration_order: self.declaration_node, location, parameters: parameters.into_boxed_slice(), docs: DocCollection::default(), code, body_range: body_range.map(Box::new) };
+        let len = proc.value.len();
+        if declaration.is_some() && len != 0 {
+            DMError::new(proc.value[0].location, format!("override of {}/{} precedes definition", owner_path.as_deref().unwrap_or(""), name))
+                .set_severity(Severity::Hint).register(context);
+            proc.value.insert(0, value);
+            Ok((len, proc.value.first_mut().expect("inserted proc")))
+        } else {
+            proc.value.push(value);
+            Ok((len, proc.value.last_mut().expect("pushed proc")))
+        }
+    }
+
+    pub fn add_builtin_type(&mut self, elems: &[&str]) -> &mut Type {
+        let path = format!("/{}", elems.join("/"));
+        let idx = self.require_type(Location::builtins(), &path);
+        &mut self.inner[idx]
+    }
+
+    pub fn add_builtin_var(&mut self, elems: &[&str], value: Option<Constant>) -> &mut VarValue {
+        assert!(elems.len() >= 2, "builtin var must have a type and name");
+        let location = Location::builtins();
+        let name = elems.last().copied().expect("var name");
+        let Some(type_end) = elems.iter().position(|part| *part == "var") else {
+            let ty = self.require_type(location, &format!("/{}", elems[..elems.len() - 1].join("/")));
+            return &mut self.insert_var(ty, name, VarValue {
+                location, declaration_order: 0, source_order: 0, expression: None, constant: value,
+                being_evaluated: false, docs: DocCollection::default(),
+            }, None).value;
+        };
+        let ty = self.require_type(location, &format!("/{}", elems[..type_end].join("/")));
+        let mut flags = VarTypeFlags::empty();
+        let mut type_path = Vec::new();
+        for part in &elems[type_end + 1..elems.len() - 1] {
+            match *part {
+                "const" => flags |= VarTypeFlags::CONST,
+                "static" | "global" => flags |= VarTypeFlags::STATIC,
+                "tmp" => flags |= VarTypeFlags::TMP,
+                "final" => flags |= VarTypeFlags::FINAL,
+                other => type_path.push(other.to_owned()),
+            }
+        }
+        let var = self.declare_var(ty, name, location, DocCollection::default(), VarType {
+            flags, type_path: type_path.into(), input_type: InputType::empty(),
+        }, None);
+        var.value.constant = value;
+        &mut var.value
+    }
+
+    pub fn add_builtin_proc(&mut self, elems: &[&str], params: &[&str]) -> &mut ProcValue {
+        let location = Location::builtins();
+        let kind_pos = elems.iter().position(|part| matches!(*part, "proc" | "verb"));
+        let (kind_pos, kind) = match kind_pos {
+            Some(pos) => (pos, proc_kind(elems[pos]).expect("proc kind")),
+            None => (elems.len() - 1, ProcDeclKind::Proc),
+        };
+        let owner = if kind_pos == 0 { self.root_index() } else {
+            self.require_type(location, &format!("/{}", elems[..kind_pos].join("/")))
+        };
+        let name = elems.last().expect("builtin proc name");
+        let parameters = params.iter().map(|name| Parameter {
+            var_type: VarType::default(), name: (*name).to_owned(), default: None,
+            input_type: None, in_list: None, location,
+        }).collect();
+        self.register_proc(&Context::default(), location, owner, name,
+            Some(ProcDeclBuilder::new(kind, None)), parameters, ProcReturnType::default(), None, None)
+            .expect("valid builtin proc").1
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize)]
+pub struct NodeIndex(u32);
+impl NodeIndex {
+    pub fn new(index: usize) -> Self {
+        assert!(index < u32::MAX as usize, "object tree exceeds NodeIndex capacity");
+        Self(index as u32)
+    }
+    pub fn index(self) -> usize { self.0 as usize }
+    pub fn end() -> Self { Self(u32::MAX) }
+}
+
+fn proc_kind(name: &str) -> Option<ProcDeclKind> {
+    match name { "proc" => Some(ProcDeclKind::Proc), "verb" => Some(ProcDeclKind::Verb), _ => None }
+}
+fn proc_kind_name(kind: ProcDeclKind) -> &'static str {
+    match kind { ProcDeclKind::Proc => "proc", ProcDeclKind::Verb => "verb" }
+}
+
+pub fn parent_constant(constant: Option<&Constant>, expression: Option<&Expression>) -> Option<String> {
+    fn prefab_path(pop: &Pop) -> Option<String> {
+        if !pop.vars.is_empty() { return None; }
+        Some(format!("/{}", pop.path.join("/")))
+    }
+    if let Some(constant) = constant {
+        return match constant {
+            Constant::String(path) => Some(path.as_str().to_owned()),
+            Constant::Prefab(pop) => prefab_path(pop),
+            Constant::Null(_) => Some(String::new()),
+            _ => None,
+        };
+    }
+    let term = expression?.as_term()?;
+    match term {
+        Term::String(path) => Some(path.as_str().to_owned()),
+        Term::Null => Some(String::new()),
+        Term::Prefab(prefab) if prefab.vars.is_empty() => {
+            let mut path = String::new();
+            for (op, part) in &prefab.path {
+                path.push(match op { PathOp::Slash => '/', PathOp::Dot | PathOp::Colon => '.' });
+                path.push_str(part);
+            }
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constant folding
+
+#[derive(Debug)]
+enum FoldFailure { Dynamic, Recursive(Location, String) }
+type FoldResult = Result<Constant, FoldFailure>;
+
+fn parse_icon_size_constant(c: &Constant) -> Option<(f32, f32)> {
+    match c {
+        Constant::Float(n) if n.is_finite() && *n > 0.0 => Some((*n, *n)),
+        Constant::String(s) => {
+            let (w, h) = s.split_once(['x', 'X'])?;
+            let w: f32 = w.trim().parse().ok()?;
+            let h: f32 = h.trim().parse().ok()?;
+            (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn apply_world_icon_size(tree: &mut ObjectTree) {
+    let Some(&world_ty) = tree.types.get("/world") else { return };
+    let Ok(val) = fold_identifier(tree, world_ty, "icon_size", false) else { return };
+    let Some((w, h)) = parse_icon_size_constant(&val) else { return };
+    if w == 32.0 && h == 32.0 { return; }
+    for (path, vars) in [
+        ("/atom", &[("maptext_width", w), ("maptext_height", h)][..]),
+        ("/atom/movable", &[("bound_width", w), ("bound_height", h), ("step_size", w)][..]),
+        ("/image", &[("maptext_width", w), ("maptext_height", h)][..]),
+    ] {
+        let Some(&ty) = tree.types.get(path) else { continue };
+        for &(name, value) in vars {
+            if let Some(tv) = tree[ty].vars.get_mut(name) {
+                if tv.value.location.is_builtins() {
+                    tv.value.constant = Some(Constant::Float(value));
+                }
+            }
+        }
+    }
+}
+
+fn evaluate_all(context: &Context, tree: &mut ObjectTree) {
+    for ty in tree.node_indices() {
+        let names: Vec<String> = tree[ty].vars.keys().cloned().collect();
+        for name in names {
+            let evaluable = tree[ty].get_var_declaration(&name, tree).is_none_or(|declaration| {
+                let flags = declaration.var_type.flags;
+                let const_evaluable = flags.is_const() || flags.bits() & (VarTypeFlags::STATIC | VarTypeFlags::PROTECTED).bits() == 0;
+                const_evaluable && (flags.is_const() || ty != tree.root().index())
+            });
+            if !evaluable { continue; }
+            match fold_identifier(tree, ty, &name, false) {
+                Ok(_) | Err(FoldFailure::Dynamic) => {}
+                Err(FoldFailure::Recursive(location, name)) => {
+                    tree[ty].vars.get_mut(&name).map(|var| var.value.being_evaluated = false);
+                    context.register_error(DMError::new(location, format!("recursive constant reference: {name}")));
+                }
+            }
+        }
+    }
+}
+
+fn fold_identifier(tree: &mut ObjectTree, ty: NodeIndex, name: &str, require_const: bool) -> FoldResult {
+    let mut owner = Some(ty);
+    let mut found = None;
+    while let Some(idx) = owner {
+        if tree[idx].vars.contains_key(name) {
+            found = Some(idx);
+            break;
+        }
+        owner = tree[idx].parent_type_index();
+    }
+    if found.is_none() && ty != tree.root().index() && tree.root().vars.contains_key(name) {
+        found = Some(tree.root().index());
+    }
+    let Some(idx) = found else { return Err(FoldFailure::Dynamic); };
+    let declaration = tree[idx].get_var_declaration(name, tree).cloned();
+    let Some(declaration) = declaration else { return Err(FoldFailure::Dynamic); };
+    if require_const && !declaration.var_type.flags.is_const() { return Err(FoldFailure::Dynamic); }
+    let flags = declaration.var_type.flags;
+    if !flags.is_const() && flags.bits() & (VarTypeFlags::STATIC | VarTypeFlags::PROTECTED).bits() != 0 {
+        return Err(FoldFailure::Dynamic);
+    }
+    if let Some(value) = tree[idx].vars.get(name).and_then(|var| var.value.constant.clone()) { return Ok(value); }
+    let expression = {
+        let var = &mut tree[idx].vars.get_mut(name).expect("looked up variable").value;
+        if var.being_evaluated { return Err(FoldFailure::Recursive(var.location, name.to_owned())); }
+        let Some(expression) = var.expression.clone() else {
+            let value = Constant::Null((!declaration.var_type.type_path.is_empty()).then(|| declaration.var_type.type_path.to_vec().into_boxed_slice()));
+            var.constant = Some(value.clone());
+            return Ok(value);
+        };
+        var.being_evaluated = true;
+        expression
+    };
+    let type_hint = declaration.var_type.type_path.clone();
+    let result = Folder { tree, ty: idx, type_hint: &type_hint }.expression(&expression);
+    let var = &mut tree[idx].vars.get_mut(name).expect("folded variable").value;
+    var.being_evaluated = false;
+    if let Ok(value) = &result { var.constant = Some(value.clone()); }
+    result
+}
+
+struct Folder<'a> {
+    tree: &'a mut ObjectTree,
+    ty: NodeIndex,
+    type_hint: &'a [Ident],
+}
+impl Folder<'_> {
+    fn expression(&mut self, expression: &Expression) -> FoldResult {
+        match expression {
+            Expression::Base { term, follow } => {
+                let mut value = self.term(&term.elem)?;
+                for part in follow.iter() {
+                    value = match &part.elem {
+                        Follow::Unary(op) => unary(*op, value)?,
+                        Follow::StaticField(name) => self.static_field(&value, name)?,
+                        Follow::Field(_, _) | Follow::Call(_, _, _) | Follow::Index(_, _) | Follow::ProcReference(_) => return Err(FoldFailure::Dynamic),
+                    };
+                }
+                Ok(value)
+            }
+            Expression::BinaryOp { op, lhs, rhs } => {
+                let left = self.expression(lhs)?;
+                let right = self.expression(rhs)?;
+                binary(*op, left, right)
+            }
+            Expression::TernaryOp { cond, if_, else_ } => {
+                if truthy(&self.expression(cond)?) { self.expression(if_) } else { self.expression(else_) }
+            }
+            Expression::AssignOp { .. } => Err(FoldFailure::Dynamic),
+        }
+    }
+
+    fn term(&mut self, term: &Term) -> FoldResult {
+        match term {
+            Term::Null => Ok(Constant::Null((!self.type_hint.is_empty()).then(|| self.type_hint.to_vec().into_boxed_slice()))),
+            Term::Int(value) => Ok(Constant::Float(*value as f32)),
+            Term::Float(value) => Ok(Constant::Float(*value)),
+            Term::String(value) => Ok(Constant::String(value.as_str().into())),
+            Term::Resource(value) => Ok(Constant::Resource(value.as_str().into())),
+            Term::As(input) => Ok(Constant::Float(input.bits() as f32)),
+            Term::Ident(name) if name == "type" => Ok(type_constant(&self.tree[self.ty].path)),
+            Term::Ident(name) if name == "parent_type" => Ok(match self.tree[self.ty].parent_type_index() {
+                Some(parent) => type_constant(&self.tree[parent].path), None => Constant::Null(None),
+            }),
+            Term::Ident(name) => fold_identifier(self.tree, self.ty, name, false),
+            Term::GlobalIdent(name) => {
+                let root = self.tree.root().index();
+                fold_identifier(self.tree, root, name, true)
+            },
+            Term::Expr(inner) => self.expression(inner),
+            Term::Prefab(prefab) => Ok(Constant::Prefab(Box::new(self.pop(prefab)?))),
+            Term::InterpString(lead, pieces) => {
+                let mut text = lead.as_str().to_owned();
+                for (expression, suffix) in pieces.iter() {
+                    if let Some(expression) = expression { text.push_str(&constant_text(&self.expression(expression)?)); }
+                    text.push_str(suffix);
+                }
+                Ok(Constant::String(text.into()))
+            }
+            Term::Call(name, args) | Term::GlobalCall(name, args) => self.call(name, args),
+            Term::NewImplicit { args } => Ok(Constant::New {
+                type_: (!self.type_hint.is_empty()).then(|| Box::new(Pop {
+                    path: self.type_hint.to_vec().into_boxed_slice(), vars: Box::new([]),
+                })),
+                args: args.as_ref().map(|args| self.arguments(args)).transpose()?,
+            }),
+            Term::NewPrefab { prefab, args } => Ok(Constant::New {
+                type_: Some(Box::new(self.pop(prefab)?)),
+                args: args.as_ref().map(|args| self.arguments(args)).transpose()?,
+            }),
+            Term::NewMiniExpr { .. } => Err(FoldFailure::Dynamic),
+            Term::List(expressions) => Ok(Constant::List(self.arguments(expressions)?)),
+            Term::__TYPE__ => Ok(type_constant(&self.tree[self.ty].path)),
+            Term::__IMPLIED_TYPE__ if !self.type_hint.is_empty() => Ok(Constant::Prefab(Box::new(Pop {
+                path: self.type_hint.to_vec().into_boxed_slice(), vars: Box::new([]),
+            }))),
+            _ => Err(FoldFailure::Dynamic),
+        }
+    }
+
+    fn pop(&mut self, prefab: &crate::ast::Prefab) -> Result<Pop, FoldFailure> {
+        let mut path = Vec::with_capacity(prefab.path.len());
+        for (_, part) in &prefab.path { path.push(part.clone()); }
+        let mut vars = Vec::with_capacity(prefab.vars.len());
+        for (name, expression) in &prefab.vars { vars.push((name.as_str().to_owned(), self.expression(expression)?)); }
+        Ok(Pop { path: path.into_boxed_slice(), vars: vars.into_boxed_slice() })
+    }
+
+    fn arguments(&mut self, expressions: &[Expression]) -> Result<Box<Arguments>, FoldFailure> {
+        let mut result = Vec::with_capacity(expressions.len());
+        for expression in expressions {
+            if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = expression {
+                let key = match lhs.as_term() {
+                    Some(Term::Ident(name)) => Constant::String(name.as_str().into()),
+                    _ => self.expression(lhs)?,
+                };
+                result.push((key, Some(self.expression(rhs)?)));
+            } else {
+                result.push((self.expression(expression)?, None));
+            }
+        }
+        Ok(result.into_boxed_slice())
+    }
+
+    fn call(&mut self, name: &str, args: &[Expression]) -> FoldResult {
+        use crate::constants::ConstFn;
+        if name == "rgb" {
+            let args = self.arguments(args)?;
+            if !(3..=5).contains(&args.len()) || args.iter().any(|(_, value)| value.is_some()) {
+                return Err(FoldFailure::Dynamic);
+            }
+            let mut components = [0.0; 5];
+            for (index, (value, _)) in args.iter().enumerate() {
+                components[index] = number(value)?;
+            }
+            if args.len() == 5 && components[4] != 0.0 { return Err(FoldFailure::Dynamic); }
+            let byte = |value: f32| value as u8;
+            let text = if args.len() >= 4 {
+                format!("#{:02x}{:02x}{:02x}{:02x}", byte(components[0]), byte(components[1]), byte(components[2]), byte(components[3]))
+            } else {
+                format!("#{:02x}{:02x}{:02x}", byte(components[0]), byte(components[1]), byte(components[2]))
+            };
+            return Ok(Constant::String(text.into()));
+        }
+        let function = match name {
+            "icon" => ConstFn::Icon, "matrix" => ConstFn::Matrix, "newlist" => ConstFn::Newlist,
+            "sound" => ConstFn::Sound, "filter" => ConstFn::Filter, "file" => ConstFn::File,
+            "generator" => ConstFn::Generator, _ => return Err(FoldFailure::Dynamic),
+        };
+        Ok(Constant::Call(function, self.arguments(args)?))
+    }
+
+    fn static_field(&mut self, value: &Constant, name: &str) -> FoldResult {
+        match value {
+            Constant::Prefab(pop) => {
+                let path = format!("/{}", pop.path.join("/"));
+                let ty = self.tree.find(&path).ok_or(FoldFailure::Dynamic)?.index();
+                fold_identifier(self.tree, ty, name, true)
+            }
+            _ => Err(FoldFailure::Dynamic),
+        }
+    }
+}
+
+fn type_constant(path: &str) -> Constant {
+    if path.is_empty() { return Constant::Null(None); }
+    Constant::Prefab(Box::new(Pop {
+        path: path.trim_start_matches('/').split('/').map(str::to_owned).collect::<Vec<_>>().into_boxed_slice(),
+        vars: Box::new([]),
+    }))
+}
+fn truthy(value: &Constant) -> bool {
+    match value {
+        Constant::Null(_) => false,
+        Constant::Float(number) => *number != 0.0,
+        Constant::String(text) => !text.is_empty(),
+        _ => true,
+    }
+}
+fn constant_text(value: &Constant) -> String {
+    match value {
+        Constant::Null(_) => String::new(), Constant::Float(value) => value.to_string(),
+        Constant::String(value) => value.as_str().to_owned(),
+        Constant::Resource(value) => value.as_str().to_owned(),
+        Constant::Prefab(pop) => format!("/{}", pop.path.join("/")), _ => String::new(),
+    }
+}
+fn number(value: &Constant) -> Result<f32, FoldFailure> {
+    match value { Constant::Float(value) => Ok(*value), _ => Err(FoldFailure::Dynamic) }
+}
+fn unary(op: UnaryOp, value: Constant) -> FoldResult {
+    match op {
+        UnaryOp::Neg => Ok(Constant::Float(-number(&value)?)),
+        UnaryOp::Not => Ok(Constant::Float((!truthy(&value)) as i32 as f32)),
+        UnaryOp::BitNot => Ok(Constant::Float((!(number(&value)? as i32) & 0xFF_FFFF) as f32)),
+        _ => Err(FoldFailure::Dynamic),
+    }
+}
+fn binary(op: BinaryOp, left: Constant, right: Constant) -> FoldResult {
+    use BinaryOp::*;
+    if matches!(op, And | Or) {
+        return Ok(match op {
+            And if truthy(&left) => right,
+            And => left,
+            Or if truthy(&left) => left,
+            Or => right,
+            _ => unreachable!(),
+        });
+    }
+    if matches!(op, Eq | NotEq | Equiv | NotEquiv | Less | Greater | LessEq | GreaterEq | LessOrGreater) {
+        let ordering = match (&left, &right) {
+            (Constant::Float(a), Constant::Float(b)) => a.partial_cmp(b),
+            (Constant::String(a), Constant::String(b)) => {
+                if matches!(op, Equiv | NotEquiv) { Some(a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())) } else { Some(a.as_str().cmp(b.as_str())) }
+            }
+            (Constant::Null(_), Constant::Null(_)) => Some(std::cmp::Ordering::Equal),
+            _ => None,
+        };
+        let result = match op {
+            Eq | Equiv => ordering == Some(std::cmp::Ordering::Equal),
+            NotEq | NotEquiv => ordering != Some(std::cmp::Ordering::Equal),
+            Less => ordering == Some(std::cmp::Ordering::Less),
+            Greater => ordering == Some(std::cmp::Ordering::Greater),
+            LessEq => matches!(ordering, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)),
+            GreaterEq => matches!(ordering, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
+            LessOrGreater => return ordering.map(|order| Constant::Float(match order {
+                std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0,
+            })).ok_or(FoldFailure::Dynamic),
+            _ => unreachable!(),
+        };
+        return Ok(Constant::Float(result as i32 as f32));
+    }
+    if op == Add {
+        if let (Constant::String(a), Constant::String(b)) = (&left, &right) {
+            return Ok(Constant::String(format!("{}{}", a.as_str(), b.as_str()).into()));
+        }
+    }
+    if op == In {
+        if let Constant::List(items) = right {
+            let found = items.iter().any(|(item, _)| constants_equal(item, &left));
+            return Ok(Constant::Float(found as i32 as f32));
+        }
+        return Err(FoldFailure::Dynamic);
+    }
+    let a = number(&left)?;
+    let b = number(&right)?;
+    if b == 0.0 && matches!(op, Div | Mod | FloatMod) { return Err(FoldFailure::Dynamic); }
+    let value = match op {
+        Add => a + b, Sub => a - b, Mul => a * b, Div => a / b, Pow => a.powf(b),
+        Mod => ((a as i64) % (b as i64)) as f32, FloatMod => a % b,
+        BitAnd => (((a as i64 as i32) & (b as i64 as i32)) & 0xFF_FFFF) as f32,
+        BitXor => (((a as i64 as i32) ^ (b as i64 as i32)) & 0xFF_FFFF) as f32,
+        BitOr => (((a as i64 as i32) | (b as i64 as i32)) & 0xFF_FFFF) as f32,
+        LShift => (((a as i32) << (b as u32 & 31)) & 0xFF_FFFF) as f32,
+        RShift => (((a as i32) >> (b as u32 & 31)) & 0xFF_FFFF) as f32,
+        _ => return Err(FoldFailure::Dynamic),
+    };
+    Ok(Constant::Float(value))
+}
+fn constants_equal(left: &Constant, right: &Constant) -> bool {
+    match (left, right) {
+        (Constant::Null(_), Constant::Null(_)) => true,
+        (Constant::Float(a), Constant::Float(b)) => a == b,
+        (Constant::String(a), Constant::String(b)) => a == b,
+        (Constant::Resource(a), Constant::Resource(b)) => a == b,
+        (Constant::Prefab(a), Constant::Prefab(b)) => a == b,
+        _ => false,
+    }
+}
+
+impl ObjectTree {
+    /// Save declaration order, folded initializers and the still-packed procedure arenas.
+    pub fn compiled_image(&self) -> anyhow::Result<Vec<u8>> {
+        crate::body_store::image::encode(&self.graph, &self.pragmas)
+    }
+
+    pub fn from_compiled_image(bytes: &[u8]) -> anyhow::Result<Self> {
+        let (graph, pragmas) = crate::body_store::image::decode(bytes)?;
+        anyhow::ensure!(graph.first().is_some_and(Type::is_root), "missing global type");
+        let types = graph.iter().enumerate().skip(1)
+            .map(|(index, ty)| (ty.path.clone(), NodeIndex::new(index))).collect();
+        Ok(Self { graph, types, pragmas })
+    }
+}
+
+fn resolve_prefab_path(tree: &ObjectTree, owner: NodeIndex, prefab: &mut crate::ast::Prefab) {
+    let has_rel = prefab.path.iter().any(|(op, name)| {
+        *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
+    });
+    if has_rel && !prefab.path.iter().any(|(_, name)| matches!(name.as_str(), "proc" | "verb")) {
+        let pieces: Vec<(PathOp, &str)> = prefab.path.iter().map(|(op, s)| (*op, s.as_str())).collect();
+        if let Some(NavigatePathResult::Type(resolved)) = TypeRef::new(tree, owner).navigate_path(&pieces) {
+            if !resolved.is_root() {
+                prefab.path = resolved
+                    .path
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (PathOp::Slash, s.to_owned()))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+            }
+        }
+    }
+    for (_, val) in prefab.vars.iter_mut() {
+        resolve_prefabs_in_expr(tree, owner, val);
+    }
+}
+
+fn resolve_prefabs_in_expr(tree: &ObjectTree, owner: NodeIndex, expr: &mut Expression) {
+    match expr {
+        Expression::Base { term, follow } => {
+            match &mut term.elem {
+                Term::Prefab(prefab) => resolve_prefab_path(tree, owner, prefab),
+                Term::NewPrefab { prefab, args } => {
+                    resolve_prefab_path(tree, owner, prefab);
+                    if let Some(args) = args {
+                        for arg in args.iter_mut() {
+                            resolve_prefabs_in_expr(tree, owner, arg);
+                        }
+                    }
+                }
+                Term::NewImplicit { args: Some(args) } | Term::NewMiniExpr { args: Some(args), .. } => {
+                    for arg in args.iter_mut() {
+                        resolve_prefabs_in_expr(tree, owner, arg);
+                    }
+                }
+                Term::Expr(inner) => resolve_prefabs_in_expr(tree, owner, inner),
+                Term::InterpString(_, parts) => {
+                    for (part, _) in parts.iter_mut() {
+                        if let Some(e) = part {
+                            resolve_prefabs_in_expr(tree, owner, e);
+                        }
+                    }
+                }
+                Term::Call(_, args)
+                | Term::GlobalCall(_, args)
+                | Term::SelfCall(args)
+                | Term::ParentCall(args)
+                | Term::List(args) => {
+                    for arg in args.iter_mut() {
+                        resolve_prefabs_in_expr(tree, owner, arg);
+                    }
+                }
+                Term::Pick(choices) => {
+                    for (w, v) in choices.iter_mut() {
+                        if let Some(w) = w {
+                            resolve_prefabs_in_expr(tree, owner, w);
+                        }
+                        resolve_prefabs_in_expr(tree, owner, v);
+                    }
+                }
+                Term::Input { args, in_list, .. } | Term::Locate { args, in_list } => {
+                    for arg in args.iter_mut() {
+                        resolve_prefabs_in_expr(tree, owner, arg);
+                    }
+                    if let Some(e) = in_list {
+                        resolve_prefabs_in_expr(tree, owner, e);
+                    }
+                }
+                Term::DynamicCall(callee, args) => {
+                    for a in callee.iter_mut() {
+                        resolve_prefabs_in_expr(tree, owner, a);
+                    }
+                    for a in args.iter_mut() {
+                        resolve_prefabs_in_expr(tree, owner, a);
+                    }
+                }
+                Term::ExternalCall { library, function, args } => {
+                    if let Some(lib) = library {
+                        resolve_prefabs_in_expr(tree, owner, lib);
+                    }
+                    resolve_prefabs_in_expr(tree, owner, function);
+                    for a in args.iter_mut() {
+                        resolve_prefabs_in_expr(tree, owner, a);
+                    }
+                }
+                _ => {}
+            }
+            for f in follow.iter_mut() {
+                match &mut f.elem {
+                    Follow::Index(_, idx) => resolve_prefabs_in_expr(tree, owner, idx),
+                    Follow::Call(_, _, args) => {
+                        for arg in args.iter_mut() {
+                            resolve_prefabs_in_expr(tree, owner, arg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
+            resolve_prefabs_in_expr(tree, owner, lhs);
+            resolve_prefabs_in_expr(tree, owner, rhs);
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            resolve_prefabs_in_expr(tree, owner, cond);
+            resolve_prefabs_in_expr(tree, owner, if_);
+            resolve_prefabs_in_expr(tree, owner, else_);
+        }
+    }
+}
+
+fn resolve_prefabs_in_block(
+    tree: &ObjectTree,
+    owner: NodeIndex,
+    block: &mut Block,
+    names: &mut crate::body_store::Names,
+    visited: &mut HashSet<usize>,
+) {
+    for stmt in block.iter_mut() {
+        resolve_prefabs_in_stmt(tree, owner, &mut stmt.elem, names, visited);
+    }
+}
+
+fn resolve_prefabs_in_stmt(
+    tree: &ObjectTree,
+    owner: NodeIndex,
+    stmt: &mut crate::ast::Statement,
+    names: &mut crate::body_store::Names,
+    visited: &mut HashSet<usize>,
+) {
+    use crate::ast::{Case, Statement};
+    fn rewrite_body(
+        tree: &ObjectTree,
+        owner: NodeIndex,
+        b: &crate::body_store::BodyExpr,
+        names: &mut crate::body_store::Names,
+        visited: &mut HashSet<usize>,
+    ) {
+        b.rewrite_arena(names, visited, &mut |e| resolve_prefabs_in_expr(tree, owner, e));
+    }
+    match stmt {
+        Statement::Expr(b) | Statement::Throw(b) | Statement::Del(b) => {
+            rewrite_body(tree, owner, b, names, visited);
+        }
+        Statement::Return(Some(b)) | Statement::Crash(Some(b)) => {
+            rewrite_body(tree, owner, b, names, visited);
+        }
+        Statement::While { condition, block } => {
+            rewrite_body(tree, owner, condition, names, visited);
+            resolve_prefabs_in_block(tree, owner, block, names, visited);
+        }
+        Statement::DoWhile { block, condition } => {
+            resolve_prefabs_in_block(tree, owner, block, names, visited);
+            rewrite_body(tree, owner, &condition.elem, names, visited);
+        }
+        Statement::If { arms, else_arm } => {
+            for (cond, block) in arms.iter_mut() {
+                rewrite_body(tree, owner, &cond.elem, names, visited);
+                resolve_prefabs_in_block(tree, owner, block, names, visited);
+            }
+            if let Some(block) = else_arm {
+                resolve_prefabs_in_block(tree, owner, block, names, visited);
+            }
+        }
+        Statement::ForInfinite { block } | Statement::Label { block, .. } => {
+            resolve_prefabs_in_block(tree, owner, block, names, visited);
+        }
+        Statement::ForLoop { init, test, inc, block } => {
+            if let Some(init) = init {
+                resolve_prefabs_in_stmt(tree, owner, init, names, visited);
+            }
+            if let Some(test) = test {
+                resolve_prefabs_in_expr(tree, owner, test);
+            }
+            if let Some(inc) = inc {
+                resolve_prefabs_in_stmt(tree, owner, inc, names, visited);
+            }
+            resolve_prefabs_in_block(tree, owner, block, names, visited);
+        }
+        Statement::ForList(fl) => {
+            if let Some(expr) = &mut fl.in_list {
+                resolve_prefabs_in_expr(tree, owner, expr);
+            }
+            resolve_prefabs_in_block(tree, owner, &mut fl.block, names, visited);
+        }
+        Statement::ForKeyValue(fkv) => {
+            if let Some(expr) = &mut fkv.in_list {
+                resolve_prefabs_in_expr(tree, owner, expr);
+            }
+            resolve_prefabs_in_block(tree, owner, &mut fkv.block, names, visited);
+        }
+        Statement::ForRange(fr) => {
+            rewrite_body(tree, owner, &fr.start, names, visited);
+            rewrite_body(tree, owner, &fr.end, names, visited);
+            if let Some(step) = &fr.step {
+                rewrite_body(tree, owner, step, names, visited);
+            }
+            resolve_prefabs_in_block(tree, owner, &mut fr.block, names, visited);
+        }
+        Statement::Var(v) => {
+            if let Some(expr) = &mut v.value {
+                resolve_prefabs_in_expr(tree, owner, expr);
+            }
+        }
+        Statement::Vars(vs) => {
+            for v in vs.iter_mut() {
+                if let Some(expr) = &mut v.value {
+                    resolve_prefabs_in_expr(tree, owner, expr);
+                }
+            }
+        }
+        Statement::Setting { value, .. } => resolve_prefabs_in_expr(tree, owner, value),
+        Statement::Spawn { delay, block } => {
+            if let Some(d) = delay {
+                rewrite_body(tree, owner, d, names, visited);
+            }
+            resolve_prefabs_in_block(tree, owner, block, names, visited);
+        }
+        Statement::Switch { input, cases, default } => {
+            resolve_prefabs_in_expr(tree, owner, input);
+            for (case_vals, block) in cases.iter_mut() {
+                for c in case_vals.elem.iter() {
+                    match c {
+                        Case::Exact(b) => rewrite_body(tree, owner, b, names, visited),
+                        Case::Range(a, b) => {
+                            rewrite_body(tree, owner, a, names, visited);
+                            rewrite_body(tree, owner, b, names, visited);
+                        }
+                    }
+                }
+                resolve_prefabs_in_block(tree, owner, block, names, visited);
+            }
+            if let Some(block) = default {
+                resolve_prefabs_in_block(tree, owner, block, names, visited);
+            }
+        }
+        Statement::TryCatch { try_block, catch_block, .. } => {
+            resolve_prefabs_in_block(tree, owner, try_block, names, visited);
+            resolve_prefabs_in_block(tree, owner, catch_block, names, visited);
+        }
+        Statement::Return(None)
+        | Statement::Crash(None)
+        | Statement::Continue(_)
+        | Statement::Break(_)
+        | Statement::Goto(_) => {}
+    }
+}

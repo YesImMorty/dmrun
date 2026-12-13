@@ -1,0 +1,60 @@
+// The displayed direction of an image and the direction stored when that
+// image becomes a child layer are distinct in DD 516.1689.
+/image/east
+    dir = EAST
+/image/east/sub
+/image/south
+    dir = SOUTH
+/image/zero
+    dir = 0
+
+/proc/show_layer(label, image/I)
+    var/image/A = I.appearance
+    var/image/C = image(A)
+    var/mutable_appearance/M = new(I)
+    var/obj/O = new
+    O.overlays += I
+    O.underlays = list(A)
+    var/image/L = O.overlays[1]
+    var/image/U = O.underlays[1]
+    var/image/ctor = image(null, dir=I.dir)
+    var/image/write = image(null)
+    write.dir = I.dir
+    world.log << "[label] dirs=[I.dir],[A.dir],[L.dir],[U.dir] same=[A==L],[L==U],[ctor.appearance==A],[write.appearance==A] copies=[C.appearance==A],[M.appearance==A]"
+
+/world/New()
+    var/image/I = image(null)
+    show_layer("omitted", I)
+    var/image/bare = I.appearance
+    I.dir = SOUTH
+    show_layer("write south", I)
+    I.vars["dir"] = EAST
+    show_layer("write east", I)
+    var/image/written = I.appearance
+    I = image(null, dir=SOUTH)
+    show_layer("ctor south", I)
+    I.dir = EAST
+    show_layer("pinned write east", I)
+    var/image/pinned = I.appearance
+    I.dir = 0
+    show_layer("pinned write zero", I)
+    show_layer("ctor zero", image(null,dir=0))
+    show_layer("ctor null", image(null,dir=null))
+    show_layer("ctor positional", new /image(null,null,null,null,EAST))
+    var/obj/owner = new
+    owner.overlays = list(bare, written, pinned)
+    world.log << "snapshot dirs [bare.dir],[written.dir],[pinned.dir] layers [owner.overlays[1]:dir],[owner.overlays[2]:dir],[owner.overlays[3]:dir]"
+    owner.overlays -= written
+    world.log << "remove snapshot [owner.overlays.len] [owner.overlays[1]==bare] [owner.overlays[2]==pinned]"
+    for(var/t in list(/image/east/sub, /image/south, /image/zero))
+        var/image/T = new t()
+        owner.overlays = list(t)
+        world.log << "type [t] [T.dir] [owner.overlays[1]:dir] [T.appearance==owner.overlays[1]]"
+    for(var/srcapp in list(bare, written, pinned, I.appearance))
+        var/image/target = image(null,dir=NORTH)
+        target.appearance = srcapp
+        show_layer("assign appearance", target)
+        var/mutable_appearance/target_mutable = new
+        target_mutable.appearance = srcapp
+        world.log << "mutable copy [target_mutable.dir] [target_mutable.appearance==srcapp]"
+    del world

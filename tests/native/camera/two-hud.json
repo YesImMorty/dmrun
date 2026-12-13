@@ -1,0 +1,249 @@
+{
+  "case": "screen membership and four perspectives",
+  "fixture_patch": "two-hud.patch",
+  "server_sha256": "78589d327fad630cd98c08d3f35d7d9867584b13cdf9210afd826bbf41d59fc5",
+  "stages": [
+    {
+      "stage": 0,
+      "pixels": {
+        "floor": 89305,
+        "body": 364,
+        "beacon": 0,
+        "hud": 198,
+        "occluded": 0
+      },
+      "stock_png_sha256": "557bb04696898e4783319a0fe37ecb2bef337f0140f831327aa663ed345001e6",
+      "dmrt_png_sha256": "557bb04696898e4783319a0fe37ecb2bef337f0140f831327aa663ed345001e6",
+      "stock_updates": [
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100000402ea01000000436f6d6d616e647300ff9806000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "020e000202000000050009000000"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 59,
+          "body_hex": "010001010001000002000000042100000402ea01000000436f6d6d616e647300ff9906000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "020e000205010000010003000000"
+        }
+      ]
+    },
+    {
+      "stage": 1,
+      "pixels": {
+        "floor": 0,
+        "body": 0,
+        "beacon": 0,
+        "hud": 414,
+        "occluded": 0
+      },
+      "stock_png_sha256": "8e46732ff1f611439db951c089d90eb2e81aea8f8b1e874d86564f539fab878b",
+      "dmrt_png_sha256": "8e46732ff1f611439db951c089d90eb2e81aea8f8b1e874d86564f539fab878b",
+      "stock_updates": [
+        {
+          "kind": 118,
+          "body_hex": "020e00020300000006000a000000"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 118,
+          "body_hex": "020e000206010000010005000000"
+        }
+      ]
+    },
+    {
+      "stage": 2,
+      "pixels": {
+        "floor": 89292,
+        "body": 364,
+        "beacon": 0,
+        "hud": 216,
+        "occluded": 0
+      },
+      "stock_png_sha256": "179d284e81b38812c31b27480c46ddd0164cfd246c1140617ef048f13fa91949",
+      "dmrt_png_sha256": "179d284e81b38812c31b27480c46ddd0164cfd246c1140617ef048f13fa91949",
+      "stock_updates": [
+        {
+          "kind": 118,
+          "body_hex": "010900000000000100"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 118,
+          "body_hex": "010900000000000100"
+        }
+      ]
+    },
+    {
+      "stage": 3,
+      "pixels": {
+        "floor": 69327,
+        "body": 0,
+        "beacon": 50,
+        "hud": 414,
+        "occluded": 0
+      },
+      "stock_png_sha256": "8cdce70e03612d494481ecc3109fceee79840256055443ea92f188618457bcdf",
+      "dmrt_png_sha256": "8cdce70e03612d494481ecc3109fceee79840256055443ea92f188618457bcdf",
+      "stock_updates": [
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100080402ea01000000436f6d6d616e647300ff9806000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "0109000000000001000217000202000000050009000000022500020300000006000a000000"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 59,
+          "body_hex": "010001010001000002000000042100080402ea01000000436f6d6d616e647300ff9906000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "01090000000000010002170002050100000100070000000225000206010000010005000000"
+        }
+      ]
+    },
+    {
+      "stage": 4,
+      "pixels": {
+        "floor": 0,
+        "body": 0,
+        "beacon": 0,
+        "hud": 0,
+        "occluded": 0
+      },
+      "stock_png_sha256": "6b576e1cb7571fbe951bd10a06b4b5d2aa6e883f94da90211015c6f650b9e3f9",
+      "dmrt_png_sha256": "6b576e1cb7571fbe951bd10a06b4b5d2aa6e883f94da90211015c6f650b9e3f9",
+      "stock_updates": [
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100000402ea01000000436f6d6d616e647300ff9806000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "010900000000000100011200000000000100"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 59,
+          "body_hex": "010001010001000002000000042100000402ea01000000436f6d6d616e647300ff9906000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "010900000000000100011200000000000100"
+        }
+      ]
+    },
+    {
+      "stage": 5,
+      "pixels": {
+        "floor": 89045,
+        "body": 364,
+        "beacon": 0,
+        "hud": 414,
+        "occluded": 0
+      },
+      "stock_png_sha256": "83c544c07c2ea4c4c72c118cfa46812e5e1e53fd2dc7f79e52040a343f199352",
+      "dmrt_png_sha256": "83c544c07c2ea4c4c72c118cfa46812e5e1e53fd2dc7f79e52040a343f199352",
+      "stock_updates": [
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100000402ea01000000436f6d6d616e647300ff9806000004020000"
+        },
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100080402ea01000000436f6d6d616e647300ff9806000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "020e00020300000006000a000000021c000202000000050009000000"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 59,
+          "body_hex": "010001010001000002000000042100080402ea01000000436f6d6d616e647300ff9906000004020000"
+        },
+        {
+          "kind": 118,
+          "body_hex": "020e000206010000010003000000021c000205010000010006000000"
+        }
+      ]
+    },
+    {
+      "stage": 6,
+      "pixels": {
+        "floor": 69327,
+        "body": 0,
+        "beacon": 50,
+        "hud": 414,
+        "occluded": 0
+      },
+      "stock_png_sha256": "8cdce70e03612d494481ecc3109fceee79840256055443ea92f188618457bcdf",
+      "dmrt_png_sha256": "8cdce70e03612d494481ecc3109fceee79840256055443ea92f188618457bcdf",
+      "stock_updates": [
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100080402ea01000000436f6d6d616e647300ff9806000004020000"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 59,
+          "body_hex": "010001010001000002000000042100080402ea01000000436f6d6d616e647300ff9906000004020000"
+        }
+      ]
+    },
+    {
+      "stage": 7,
+      "pixels": {
+        "floor": 79227,
+        "body": 0,
+        "beacon": 40,
+        "hud": 414,
+        "occluded": 0
+      },
+      "stock_png_sha256": "ac3c7fbddf8dbe51284708f21f0617c482c3e91416c1a2ff0d8fbca962bbd2f8",
+      "dmrt_png_sha256": "ac3c7fbddf8dbe51284708f21f0617c482c3e91416c1a2ff0d8fbca962bbd2f8",
+      "stock_updates": [],
+      "dmrt_updates": []
+    },
+    {
+      "stage": 8,
+      "pixels": {
+        "floor": 89045,
+        "body": 364,
+        "beacon": 0,
+        "hud": 414,
+        "occluded": 0
+      },
+      "stock_png_sha256": "83c544c07c2ea4c4c72c118cfa46812e5e1e53fd2dc7f79e52040a343f199352",
+      "dmrt_png_sha256": "83c544c07c2ea4c4c72c118cfa46812e5e1e53fd2dc7f79e52040a343f199352",
+      "stock_updates": [
+        {
+          "kind": 59,
+          "body_hex": "000001010001000003000000002100000402ea01000000436f6d6d616e647300ff9806000004020000"
+        }
+      ],
+      "dmrt_updates": [
+        {
+          "kind": 59,
+          "body_hex": "010001010001000002000000042100000402ea01000000436f6d6d616e647300ff9906000004020000"
+        }
+      ]
+    }
+  ]
+}

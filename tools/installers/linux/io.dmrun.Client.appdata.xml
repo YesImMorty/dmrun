@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.dmrun.Client</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>DMRun Native Client</name>
+  <name xml:lang="zh-Hans">DMRun 原生客户端</name>
+  <summary>Cross-platform Vulkan / wgpu native desktop client for DMRun and Space Station 13</summary>
+  <summary xml:lang="zh-Hans">面向 DMRun 与 13 号空间站的跨平台 Vulkan / wgpu 原生桌面客户端</summary>
+  <description>
+    <p>
+      DMRun Native Client is a high-performance Rust desktop client for DMRun / Space Station 13
+      worlds featuring hardware-accelerated 2D GPU rendering, optional 2D Radiance Cascades global
+      illumination, unified WebView TGUI integration, spatial audio, and native dmrun:// / dmruns://
+      URI protocol launch support.
+    </p>
+  </description>
+  <launchable type="desktop-id">dmrun-client.desktop</launchable>
+  <url type="homepage">https://github.com/dmrun/dmrun</url>
+  <provides>
+    <binary>dmrun-client</binary>
+    <mediatype>x-scheme-handler/dmrun</mediatype>
+    <mediatype>x-scheme-handler/dmruns</mediatype>
+  </provides>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>

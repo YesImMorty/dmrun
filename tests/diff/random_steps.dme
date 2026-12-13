@@ -1,0 +1,125 @@
+/world/maxx = 5
+/world/maxy = 5
+/world/maxz = 1
+
+/obj/random_walker
+	density = 1
+	var/calls = 0
+	var/reject = 0
+	var/last_args
+	Move(turf/destination, direction, sx, sy)
+		calls++
+		last_args = "[destination.x],[destination.y] [direction] [sx],[sy]"
+		if(reject)
+			return 0
+		return ..()
+
+/obj/random_blocker
+	density = 1
+	var/crosses = 0
+	Cross(atom/movable/walker)
+		crosses++
+		return 1
+
+/proc/check_open(obj/random_walker/walker, turf/origin)
+	var/same_bearing = 0
+	var/saw_diagonal = 0
+	var/invalid = 0
+	for(var/i = 1, i <= 512, ++i)
+		var/turf/target = get_step_rand(walker)
+		if(!target)
+			invalid++
+			continue
+		var/bearing = get_dir(origin, target)
+		if(bearing == NORTH)
+			same_bearing++
+		if(bearing == NORTHEAST || bearing == NORTHWEST)
+			saw_diagonal = 1
+	world.log << "open: [same_bearing > 384] [same_bearing < 512] [saw_diagonal] [invalid <= 1]"
+
+/proc/check_corridor(obj/random_walker/walker, turf/origin, turf/exit)
+	var/saw_target = 0
+	var/saw_move = 0
+	var/invalid = 0
+	var/over_calls = 0
+	for(var/i = 1, i <= 256, ++i)
+		walker.loc = origin
+		walker.dir = NORTH
+		var/turf/target = get_step_rand(walker)
+		if(target == exit)
+			saw_target = 1
+		else if(target)
+			invalid++
+		walker.calls = 0
+		if(step_rand(walker))
+			saw_move = 1
+			if(walker.loc != exit)
+				invalid++
+		if(walker.calls > 1)
+			over_calls++
+	world.log << "corridor: [saw_target] [saw_move] [invalid] [over_calls]"
+	walker.loc = origin
+
+/world/New()
+	rand_seed(5161689)
+	var/turf/origin = locate(3, 3, 1)
+	var/turf/north = get_step(origin, NORTH)
+	var/turf/diagonal = get_step(origin, NORTHEAST)
+	var/obj/random_walker/walker = new(origin)
+	walker.dir = NORTH
+	check_open(walker, origin)
+	for(var/turf/tile in orange(1, origin))
+		tile.density = 1
+	diagonal.density = 0
+	check_corridor(walker, origin, diagonal)
+	diagonal.density = 1
+	north.density = 0
+	check_corridor(walker, origin, north)
+	var/obj/random_blocker/blocker = new(north)
+	walker.calls = 0
+	var/seen_from_turf = 0
+	var/invalid = 0
+	for(var/i = 1, i <= 256, ++i)
+		if(get_step_rand(origin) == north)
+			seen_from_turf = 1
+		if(get_step_rand(walker) || step_rand(walker))
+			invalid++
+	world.log << "dense object: [seen_from_turf] [invalid] [walker.calls] [blocker.crosses]"
+	del blocker
+	walker.reject = 1
+	var/saw_override = 0
+	for(var/i = 1, i <= 256, ++i)
+		walker.calls = 0
+		if(step_rand(walker) || walker.calls > 1)
+			invalid++
+		if(walker.calls)
+			saw_override = 1
+	world.log << "refused move: [saw_override] [invalid]"
+	walker.reject = 0
+	walker.density = 0
+	north.density = 1
+	check_corridor_nondense(walker, origin)
+	for(var/turf/tile in orange(1, origin))
+		tile.density = 0
+	walker.density = 1
+	walker.loc = origin
+	walker.dir = NORTH
+	walker.step_size = 8
+	walker.step_y = 30
+	world.log << "pixel target: [get_step_rand(walker) == north]"
+	var/moved = step_rand(walker, -4)
+	world.log << "pixel move: [moved] [walker.loc == north] [walker.step_x],[walker.step_y] [walker.last_args]"
+	world.log << "invalid: [isnull(get_step_rand(null))] [isnull(get_step_rand(1))] [step_rand(null)]"
+	try
+		var/result = step_rand(origin)
+		world.log << result
+	catch(var/exception/e)
+		world.log << "[trimtext(e.name)] [length(e.name)]"
+	del world
+
+/proc/check_corridor_nondense(obj/random_walker/walker, turf/origin)
+	walker.loc = origin
+	walker.dir = NORTH
+	var/turf/target = get_step_rand(walker)
+	var/moved = step_rand(walker)
+	world.log << "nondense: [target && target.density] [moved && walker.loc:density]"

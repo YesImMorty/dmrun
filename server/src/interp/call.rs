@@ -1,0 +1,1098 @@
+use super::*;
+
+const MAX_DEPTH: usize = 400;
+
+pub(crate) enum CallArgs<'a> {
+    Pos(&'a [Value]),
+    Named(Vec<(Option<String>, Value)>),
+}
+
+impl CallArgs<'_> {
+    pub(super) fn first_value(&self) -> Option<&Value> {
+        match self {
+            Self::Pos(values) => values.first(),
+            Self::Named(values) => values.first().map(|(_, value)| value),
+        }
+    }
+
+    pub(super) fn into_values(self) -> Vec<Value> {
+        match self {
+            Self::Pos(values) => values.to_vec(),
+            Self::Named(values) => values.into_iter().map(|(_, value)| value).collect(),
+        }
+    }
+
+    pub(super) fn into_named(self) -> Vec<(Option<String>, Value)> {
+        match self {
+            CallArgs::Pos(s) => s.iter().cloned().map(|v| (None, v)).collect(),
+            CallArgs::Named(v) => v,
+        }
+    }
+}
+
+const VALUE_VEC_POOL_CAP: usize = 64;
+const VALUE_VEC_MAX_RETAIN: usize = 256;
+
+/// Operators whose implicit return variable `.` defaults to `src` in BYOND.
+#[inline]
+fn operator_defaults_dot_to_src(name: &str) -> bool {
+    matches!(
+        name,
+        "operator+=" | "operator-=" | "operator*=" | "operator/=" | "operator%=" | "operator%%="
+            | "operator|=" | "operator&=" | "operator^=" | "operator<<=" | "operator>>="
+            | "operator:=" | "operator++" | "operator--"
+    )
+}
+
+impl Vm {
+    #[inline]
+    pub(crate) fn take_value_vec(&mut self, min_cap: usize) -> Vec<Value> {
+        if let Some(mut v) = self.value_vec_pool.pop() {
+            debug_assert!(v.is_empty());
+            if v.capacity() < min_cap {
+                v.reserve(min_cap);
+            }
+            v
+        } else {
+            Vec::with_capacity(min_cap)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn recycle_value_vec(&mut self, mut v: Vec<Value>) {
+        v.clear();
+        if v.capacity() > 0
+            && v.capacity() <= VALUE_VEC_MAX_RETAIN
+            && self.value_vec_pool.len() < VALUE_VEC_POOL_CAP
+        {
+            self.value_vec_pool.push(v);
+        }
+    }
+    pub(crate) fn register_live_frame(&mut self, frame: &mut Frame) {
+        self.gc_retain_frame(frame);
+        let task = self.yielders.last().map(|context| context.identity());
+        let args_backing = frame.args_backing.clone();
+        self.live_frames.insert(frame.id, LiveFrame {
+            ptr: frame,
+            task,
+            args_backing,
+        });
+        self.frame_stack.push(frame.id);
+    }
+
+    pub(crate) fn unregister_live_frame(&mut self, id: u64) {
+        self.gc_release_frame(id);
+        if self.frame_stack.last() == Some(&id) {
+            self.frame_stack.pop();
+        } else if let Some(i) = self.frame_stack.iter().rposition(|frame| *frame == id) {
+            self.frame_stack.remove(i);
+        }
+    }
+
+    /// The coroutine has unwound, so its frame addresses must not be read.
+    pub(crate) fn discard_task_frames(&mut self, task: u64) {
+        self.gc_invalidate();
+        self.live_frames.retain(|_, frame| frame.task != Some(task));
+        self.frame_stack.retain(|id| self.live_frames.contains_key(id));
+        self.gc_finish_task(task);
+    }
+
+    /// A /callee for the proc call at `depth` in the frame stack.
+    pub(crate) fn make_callee(&mut self, depth: usize) -> RtResult<Value> {
+        let Some(&fid) = self.frame_stack.get(depth) else { return Ok(Value::Null) };
+        let Some(fp) = self.live_frames.get(&fid).map(|live| live.ptr) else { return Ok(Value::Null) };
+        // SAFETY: a frame in frame_stack is alive (see pointer_read).
+        let fr: &Frame = unsafe { &*fp };
+        let (src, usr, args, proc) = (fr.src.clone(), fr.usr.clone(), self.current_arguments(fr), fr.proc);
+        let Some(ty) = self.find_type("/callee") else { return Ok(Value::Null) };
+        let id = self.instantiate(ty)?;
+        let (proc_ref, name) = match proc {
+            Some((t, _, n)) if t == self.tree.root().index() => (Value::proc_ref(None, n, true), n),
+            Some((t, _, n)) => (Value::proc_ref(Some(t), n, false), n),
+            None => (Value::Null, ""),
+        };
+        self.gc_retain(&src);
+        self.gc_retain(&usr);
+        let args = Value::list(args);
+        self.gc_retain(&args);
+        let o = self.obj_mut(id).unwrap();
+        o.vars.insert_sym(sym::PROC, proc_ref);
+        o.vars.insert_sym(sym::NAME, Value::str(name));
+        o.vars.insert_sym(sym::SRC, src);
+        o.vars.insert_sym(sym::USR, usr);
+        o.vars.insert_sym(sym::ARGS, args);
+        self.callee_depth.insert(id, depth);
+        self.gc_queue_candidate(id);
+        Ok(Value::Ref(id))
+    }
+
+    /// Call `src.name(args)`, falling back to the native implementation.
+    pub fn call_proc(&mut self, src: Value, name: &str, args: Vec<(Option<String>, Value)>, usr: Value) -> RtResult<Value> {
+        let sym = self.intern(name);
+        self.call_proc_args(src, sym, name, CallArgs::Named(args), usr)
+    }
+
+    pub(crate) fn call_proc_pos(&mut self, src: Value, sym: Sym, name: &str, args: &[Value], usr: Value) -> RtResult<Value> {
+        self.call_proc_args(src, sym, name, CallArgs::Pos(args), usr)
+    }
+
+    pub(crate) fn call_proc_args(&mut self, src: Value, sym: Sym, name: &str, args: CallArgs<'_>, usr: Value) -> RtResult<Value> {
+        let ty = match &src {
+            Value::Ref(id) => match self.obj(*id) {
+                Some(o) => o.ty,
+                None => return err(format!("Cannot call {name}() on deleted object")),
+            },
+            Value::Null => return err(format!("Cannot execute null.{name}().")),
+            other => {
+                let a = match args {
+                    CallArgs::Pos(s) => s.to_vec(),
+                    CallArgs::Named(v) => v.into_iter().map(|a| a.1).collect(),
+                };
+                return self.call_value_method(other.clone(), name, a);
+            }
+        };
+        match self.resolve_proc_dispatch(ty, sym, name) {
+            Some(proc_id) => self.invoke_proc_entry_args(proc_id, src, usr, args),
+            None => match args {
+                CallArgs::Pos(s) => self.native_method_pos(&src, name, s, usr),
+                CallArgs::Named(v) => self.native_method(&src, name, v.into_iter().map(|a| a.1).collect(), usr),
+            },
+        }
+    }
+
+    pub(crate) fn resolve_proc_dispatch(&mut self, ty: NodeIndex, sym: Sym, name: &str) -> Option<u32> {
+        let ty = self.method_layout(ty);
+        if let Some(&cached) = self.proc_dispatch.get(&(ty, sym)) {
+            return cached;
+        }
+        let res = if let Some((pt, idx)) = self.find_proc_sym(ty, sym) {
+            let tree: &'static ObjectTree = self.tree;
+            let (pname, _) = tree[pt].procs.get_key_value(name).unwrap();
+            Some(self.resolve_proc_entry(pt, idx, sym, pname.as_str()))
+        } else {
+            None
+        };
+        self.proc_dispatch.insert((ty, sym), res);
+        res
+    }
+
+    pub fn invoke(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &str,
+        src: Value,
+        usr: Value,
+        args: Vec<(Option<String>, Value)>,
+    ) -> RtResult<Value> {
+        self.invoke_args(ty, idx, name, src, usr, CallArgs::Named(args))
+    }
+
+    pub(crate) fn invoke_pos(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &str,
+        src: Value,
+        usr: Value,
+        args: &[Value],
+    ) -> RtResult<Value> {
+        self.invoke_args(ty, idx, name, src, usr, CallArgs::Pos(args))
+    }
+
+    pub(crate) fn active_proc(&self, original: &'static dm::objtree::ProcValue) -> &'static dm::objtree::ProcValue {
+        if self.hot_procs.is_empty() { return original; }
+        self.hot_procs.get(&(original as *const _ as usize)).copied().unwrap_or(original)
+    }
+
+    pub(crate) fn install_proc(&mut self, ty: NodeIndex, idx: usize, name: &'static str, value: dm::objtree::ProcValue) -> bool {
+        let original = &self.tree[ty].procs[name].value[idx];
+        let boot = super::vars::static_sites(original);
+        let next = super::vars::static_sites(&value);
+        if boot.len() != next.len() || boot.iter().zip(&next).any(|(a,b)| a.name != b.name || a.var_type != b.var_type) {
+            return false;
+        }
+        for (a,b) in boot.into_iter().zip(next) {
+            self.hot_statics.insert(b as *const _ as usize,a as *const _ as usize);
+        }
+        // AST addresses are also cache keys and may be held by queued spawns.
+        // Keep accepted generations for this round, as for the boot tree.
+        self.hot_procs.insert(original as *const _ as usize, Box::leak(Box::new(value)));
+        self.compiled_procs.remove(&(ty, idx, name));
+        true
+    }
+
+    pub(crate) fn invalidate_proc_settings(&mut self, names: &HashSet<&'static str>) {
+        self.no_wait_cache.clear();
+        // Inline caches, including ones in sleeping callers, retain stable
+        // entry IDs. Descendants may inherit a patched waitfor setting.
+        for entry in &mut self.proc_entries {
+            if names.contains(entry.pname) { entry.stale = true; }
+        }
+        self.caches.verb_settings.get_mut().clear();
+        self.caches.type_verbs.get_mut().clear();
+        self.caches.resolved_verbs.get_mut().clear();
+        self.builtin_overridden.retain(|name,_| !names.contains(name));
+        self.world_tick_cache = None;
+        self.stat_defined = None;
+    }
+
+    #[inline]
+    fn refresh_entry(&mut self, id: u32) {
+        if !self.proc_entries[id as usize].stale { return; }
+        self.refresh_entry_slow(id);
+    }
+
+    #[cold]
+    fn refresh_entry_slow(&mut self, id: u32) {
+        let entry = &self.proc_entries[id as usize];
+        let (ty, idx, name) = (entry.ty, entry.idx, entry.pname);
+        let pv = self.active_proc(&self.tree[ty].procs[name].value[idx]);
+        let has_code = pv.code.is_some();
+        let no_wait = has_code && self.no_wait(ty, idx, name);
+        let compiled = if has_code && self.vm_enabled { self.get_or_compile_proc(ty, idx, name) } else { None };
+        let entry = &mut self.proc_entries[id as usize];
+        entry.stale = false;
+        entry.has_code = has_code;
+        entry.is_user_empty = !has_code && !pv.location.is_builtins();
+        entry.no_wait = no_wait;
+        entry.compiled = compiled;
+    }
+
+    pub(crate) fn resolve_proc_entry(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        sym: Sym,
+        pname: &'static str,
+    ) -> u32 {
+        if let Some(&id) = self.proc_ids.get(&(ty, idx, sym)) {
+            return id;
+        }
+        let tree: &'static ObjectTree = self.tree;
+        let pv = self.active_proc(&tree[ty].procs[pname].value[idx]);
+        let has_code = pv.code.is_some();
+        let is_user_empty = !has_code && !pv.location.is_builtins();
+        let is_mob_new = !has_code && !is_user_empty && pname == "New" && self.type_path(ty) == "/mob";
+        let has_override = !self.overrides.is_empty() && self.overrides.contains_key(&(ty, sym));
+        let no_wait = if has_code { self.no_wait(ty, idx, pname) } else { false };
+        let compiled = if has_code && self.vm_enabled {
+            self.get_or_compile_proc(ty, idx, pname)
+        } else {
+            None
+        };
+        let id = self.proc_entries.len() as u32;
+        self.proc_entries.push(CompiledProcEntry {
+            ty,
+            idx,
+            sym,
+            pname,
+            stale: false,
+            has_code,
+            is_user_empty,
+            is_mob_new,
+            no_wait,
+            has_override,
+            compiled,
+        });
+        self.proc_ids.insert((ty, idx, sym), id);
+        id
+    }
+
+    #[inline]
+    pub(crate) fn invoke_resolved_pos(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        sym: Sym,
+        pname: &'static str,
+        src: Value,
+        usr: Value,
+        args: &[Value],
+    ) -> RtResult<Value> {
+        let id = self.resolve_proc_entry(ty, idx, sym, pname);
+        self.invoke_proc_entry_pos(id, src, usr, args)
+    }
+
+    #[inline]
+    pub(crate) fn invoke_proc_entry_pos(
+        &mut self,
+        proc_id: u32,
+        src: Value,
+        usr: Value,
+        pos: &[Value],
+    ) -> RtResult<Value> {
+        self.refresh_entry(proc_id);
+        let (ty, idx, pname, has_code, is_user_empty, is_mob_new, no_wait, has_override, compiled) = {
+            let e = &self.proc_entries[proc_id as usize];
+            (e.ty, e.idx, e.pname, e.has_code, e.is_user_empty, e.is_mob_new, e.no_wait, e.has_override, e.compiled.clone())
+        };
+        if !has_code {
+            if has_override || trace_active() {
+                return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
+            }
+            if is_user_empty {
+                return Ok(Value::Null);
+            }
+            if is_mob_new {
+                return self.invoke_pos(ty, idx, pname, src, usr, pos);
+            }
+            return self.native_method_pos(&src, pname, pos, usr);
+        }
+        if has_override || trace_active() || proc_stats_enabled() {
+            return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
+        }
+        if no_wait && self.in_task() {
+            if let Some(cp) = compiled {
+                if self.vm_enabled {
+                    let owned = pos.to_vec();
+                    return Ok(match self.run_task(move |vm| {
+                        vm.export_dot_next = true;
+                        vm.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, &owned)
+                    }) {
+                        Some(r) => r?,
+                        None => {
+                            let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                            self.gc_release(&dot);
+                            dot
+                        }
+                    });
+                }
+            }
+            return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
+        }
+        if let Some(cp) = compiled {
+            if self.vm_enabled {
+                return self.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, pos);
+            }
+        }
+        self.invoke_body_args(ty, idx, pname, src, usr, CallArgs::Pos(pos))
+    }
+
+    pub(crate) fn invoke_proc_entry_args(
+        &mut self,
+        proc_id: u32,
+        src: Value,
+        usr: Value,
+        args: CallArgs<'_>,
+    ) -> RtResult<Value> {
+        self.refresh_entry(proc_id);
+        let (ty, idx, pname, has_code, is_user_empty, is_mob_new, no_wait, has_override, compiled) = {
+            let e = &self.proc_entries[proc_id as usize];
+            (e.ty, e.idx, e.pname, e.has_code, e.is_user_empty, e.is_mob_new, e.no_wait, e.has_override, e.compiled.clone())
+        };
+        if !has_code {
+            if has_override || trace_active() {
+                return self.invoke_args(ty, idx, pname, src, usr, args);
+            }
+            if is_user_empty {
+                return Ok(Value::Null);
+            }
+            if is_mob_new {
+                return self.invoke_args(ty, idx, pname, src, usr, args);
+            }
+            return match args {
+                CallArgs::Pos(s) => self.native_method_pos(&src, pname, s, usr),
+                CallArgs::Named(v) => self.native_method_named(&src, pname, v, usr),
+            };
+        }
+        if has_override || trace_active() || proc_stats_enabled() {
+            return self.invoke_args(ty, idx, pname, src, usr, args);
+        }
+        if no_wait && self.in_task() {
+            if let Some(cp) = compiled {
+                if self.vm_enabled {
+                    let named = args.into_named();
+                    return Ok(match self.run_task(move |vm| {
+                        vm.export_dot_next = true;
+                        vm.invoke_compiled_args(proc_id, ty, idx, pname, cp, src, usr, CallArgs::Named(named))
+                    }) {
+                        Some(r) => r?,
+                        None => {
+                            let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                            self.gc_release(&dot);
+                            dot
+                        }
+                    });
+                }
+            }
+            return self.invoke_args(ty, idx, pname, src, usr, args);
+        }
+        if let Some(cp) = compiled {
+            if self.vm_enabled {
+                return self.invoke_compiled_args(proc_id, ty, idx, pname, cp, src, usr, args);
+            }
+        }
+        self.invoke_body_args(ty, idx, pname, src, usr, args)
+    }
+
+    fn invoke_args(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &str,
+        src: Value,
+        usr: Value,
+        args: CallArgs<'_>,
+    ) -> RtResult<Value> {
+        // DMRUN_TRACE=orbit,ui_interact: log calls of procs whose name or type matches,
+        // and what they return.
+        if let Some(full) = traced(|| format!("{}/{}", self.type_path(ty).trim_end_matches('/'), name)) {
+            let a: Vec<String> = match &args {
+                CallArgs::Pos(s) => s.iter().map(|v| format!("{v:?}").chars().take(80).collect()).collect(),
+                CallArgs::Named(v) => v.iter().map(|(_, v)| format!("{v:?}").chars().take(80).collect()).collect(),
+            };
+            eprintln!("[trace] {full} src={} usr={} args=[{}] depth={}", self.flat(&src), self.flat(&usr), a.join(", "), self.depth);
+            let depth = self.depth;
+            let r = self.invoke_untraced_args(ty, idx, name, src, usr, args);
+            match &r {
+                Ok(v) => eprintln!("[trace] <- {full} = {} depth={depth}", format!("{v:?}").chars().take(80).collect::<String>()),
+                Err(e) => eprintln!("[trace] <- {full} error: {} depth={depth}", e.msg),
+            }
+            return r;
+        }
+        self.invoke_untraced_args(ty, idx, name, src, usr, args)
+    }
+
+    fn invoke_untraced_args(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &str,
+        src: Value,
+        usr: Value,
+        args: CallArgs<'_>,
+    ) -> RtResult<Value> {
+        let tree: &'static ObjectTree = self.tree;
+        let (pname, _) = tree[ty].procs.get_key_value(name).unwrap();
+        if !self.overrides.is_empty() {
+            let sym = self.intern(pname.as_str());
+            if let Some(native) = self.overrides.get(&(ty, sym)).copied() {
+                let named = args.into_named();
+                if let Some(v) = native(self, &named)? {
+                    return Ok(v);
+                }
+                return self.invoke_untraced_after_override(ty, idx, pname.as_str(), src, usr, CallArgs::Named(named));
+            }
+        }
+        self.invoke_untraced_after_override(ty, idx, pname.as_str(), src, usr, args)
+    }
+
+    fn invoke_untraced_after_override(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        src: Value,
+        usr: Value,
+        args: CallArgs<'_>,
+    ) -> RtResult<Value> {
+        let tree: &'static ObjectTree = self.tree;
+        let pv = self.active_proc(&tree[ty].procs[pname].value[idx]);
+        if pv.code.is_none() {
+            if !pv.location.is_builtins() {
+                return Ok(Value::Null);
+            }
+            // BYOND's built-in /mob/New continues to /atom/New. Without this,
+            // a user-defined /mob/New calling ..() stops at the native stub.
+            if pname == "New" && self.type_path(ty) == "/mob" {
+                if let Some((parent, index)) = self.parent_proc(ty, idx, pname) {
+                    return self.invoke_args(parent, index, pname, src, usr, args);
+                }
+            }
+            return match args {
+                CallArgs::Pos(s) => self.native_method_pos(&src, pname, s, usr),
+                CallArgs::Named(v) => self.native_method_named(&src, pname, v, usr),
+            };
+        }
+        if self.in_task() && self.no_wait(ty, idx, pname) {
+            let named = args.into_named();
+            // `set waitfor = FALSE`: if the callee sleeps, the caller resumes now.
+            // If it sleeps, the caller gets its `.` as of that moment.
+            return Ok(match self.run_task(move |vm| vm.invoke_body_exporting_dot(ty, idx, pname, src, usr, named)) {
+                Some(r) => r?,
+                None => {
+                    let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                    self.gc_release(&dot);
+                    dot
+                }
+            });
+        }
+        self.invoke_body_args(ty, idx, pname, src, usr, args)
+    }
+
+    /// The closest explicit waitfor setting applies through proc overrides.
+    pub(crate) fn no_wait(&mut self, ty: NodeIndex, idx: usize, name: &'static str) -> bool {
+        if let Some(b) = self.no_wait_cache.get(&(ty, idx, name)) {
+            return *b;
+        }
+        let tree: &'static ObjectTree = self.tree;
+        let mut body = Some((ty, idx));
+        let mut found = false;
+        while let Some((owner, index)) = body {
+            if let Some(value) = self.active_proc(&tree[owner].procs[name].value[index]).code.as_ref()
+                .and_then(|code| code.iter().find_map(|st| match &st.elem {
+                    Statement::Setting { name, value, .. } if name.as_str() == "waitfor" => {
+                        Some(matches!(value.as_term(), Some(Term::Int(0)) | Some(Term::Null)))
+                    }
+                    _ => None,
+                }))
+            {
+                found = value;
+                break;
+            }
+            body = self.parent_proc(owner, index, name);
+        }
+        self.no_wait_cache.insert((ty, idx, name), found);
+        found
+    }
+
+    pub(super) fn invoke_body_exporting_dot(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        src: Value,
+        usr: Value,
+        args: Vec<(Option<String>, Value)>,
+    ) -> RtResult<Value> {
+        self.export_dot_next = true;
+        self.invoke_body_args(ty, idx, pname, src, usr, CallArgs::Named(args))
+    }
+
+    fn invoke_compiled_pos(
+        &mut self,
+        proc_id: u32,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        cp: Rc<crate::vm_code::CProc>,
+        src: Value,
+        usr: Value,
+        pos: &[Value],
+    ) -> RtResult<Value> {
+        if self.depth >= MAX_DEPTH {
+            return err("Maximum recursion level reached");
+        }
+        if (cp.field_getter.is_some() || cp.numeric_leaf) && pos.is_empty() && !self.export_dot_next
+            && !operator_defaults_dot_to_src(pname)
+            && !self.profile.enabled && !proc_stats_enabled() && !native_stats_enabled()
+            && !self.has_gc_pending() && self.budget < 1_999_999_936 && self.budget % 65_536 < 65_472
+        {
+            let direct = src.as_ref().and_then(|id| self.obj(id)).filter(|o| matches!(src, Value::Ref(_))
+                && o.kind != Kind::World && !self.has_type_flag(o.ty, tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR));
+            if let Some(obj) = direct {
+                let result = if let Some(name) = cp.field_getter {
+                    obj.vars.get_sym(name).filter(|v| !matches!(v, Value::LazyEmptyList)).map(|v| (self.live(v.clone()), 1))
+                } else {
+                    self.numeric_leaf_result(&cp, obj)
+                };
+                if let Some((value, statements)) = result {
+                    let _ = Frame::next_id();
+                    self.budget += statements;
+                    self.vm_stats.vm_calls += 1;
+                    self.gc_retain(&src);
+                    self.gc_retain(&usr);
+                    self.gc_retain(&value);
+                    self.gc_release(&src);
+                    self.gc_release(&usr);
+                    self.gc_release(&value);
+                    return Ok(value);
+                }
+            }
+        }
+        if cp.pure_leaf
+            && pos.len() <= cp.fixed_params
+            && !operator_defaults_dot_to_src(pname)
+            && !self.profile.enabled
+            && !proc_stats_enabled()
+            && !self.export_dot_next
+            && !self.has_gc_pending()
+            && self.budget < 1_999_999_936
+            && self.budget % 65_536 < 65_472
+        {
+            if let Some((value, statements)) = self.pure_leaf_result(&cp, &src, &usr, pos) {
+                let _ = Frame::next_id();
+                self.budget += statements;
+                self.vm_stats.vm_calls += 1;
+                if value.is_gc() {
+                    self.gc_retain(&value);
+                    self.gc_release(&value);
+                }
+                return Ok(value);
+            }
+        }
+        let mut f = Frame::new(src, usr);
+        f.proc = Some((ty, idx, pname));
+        if operator_defaults_dot_to_src(pname) {
+            f.dot = f.src.clone();
+        }
+        let fixed_count = cp.fixed_params;
+        if cp.pure_leaf
+            && pos.len() <= fixed_count
+            && !operator_defaults_dot_to_src(pname)
+            && !self.profile.enabled
+            && !proc_stats_enabled()
+            && !self.export_dot_next
+            && !self.has_gc_pending()
+        {
+            if cp.num_slots > 0 {
+                let mut slots = self.take_value_vec(cp.num_slots as usize);
+                for i in 0..fixed_count {
+                    slots.push(pos.get(i).cloned().unwrap_or(Value::Null));
+                }
+                if slots.len() < cp.num_slots as usize {
+                    slots.resize(cp.num_slots as usize, Value::Null);
+                }
+                f.slot_locals = slots;
+            }
+            for i in 0..fixed_count {
+                f.set_slot_declared(i);
+            }
+            f.cproc = Some(cp.clone());
+            self.depth += 1;
+            self.call_stack.push((ty, pname));
+            let r = self.exec_cproc(&mut f, &cp);
+            self.call_stack.pop();
+            self.depth -= 1;
+            self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
+            self.gc_release(&f.dot);
+            return match r {
+                Ok(_) => Ok(f.dot),
+                Err(error) if error.deleted_src_return => Ok(f.dot),
+                Err(error) => Err(error),
+            };
+        }
+        if cp.num_slots > 0 {
+            let mut slots = self.take_value_vec(cp.num_slots as usize);
+            slots.resize(cp.num_slots as usize, Value::Null);
+            f.slot_locals = slots;
+        }
+        if !cp.param_has_code && pos.len() <= fixed_count {
+            // Slots own fixed arguments. Only calls with extra arguments or
+            // executable defaults need a separate incoming argument vector.
+            for (i, default) in cp.param_defaults.iter().enumerate() {
+                let value = pos.get(i).unwrap_or(&Value::Null);
+                f.slot_locals[i] = match (value, default) {
+                    (Value::Null, Some(crate::vm_code::ParamDefault::Literal(v))) => v.clone(),
+                    (value, _) => value.clone(),
+                };
+                f.set_slot_declared(i);
+            }
+            f.arg_params = fixed_count;
+        } else if fixed_count > 0 || !pos.is_empty() {
+            let need = fixed_count.max(pos.len());
+            let mut all_args = self.take_value_vec(need);
+            for i in 0..fixed_count {
+                all_args.push(pos.get(i).cloned().unwrap_or(Value::Null));
+            }
+            if pos.len() > fixed_count {
+                all_args.extend(pos[fixed_count..].iter().cloned());
+            }
+            f.args = all_args;
+        }
+        f.cproc = Some(cp.clone());
+        self.run_compiled_frame(proc_id, ty, pname, f, cp)
+    }
+
+    fn invoke_compiled_args(
+        &mut self,
+        proc_id: u32,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        cp: Rc<crate::vm_code::CProc>,
+        src: Value,
+        usr: Value,
+        args: CallArgs<'_>,
+    ) -> RtResult<Value> {
+        match args {
+            CallArgs::Pos(pos) => self.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, pos),
+            CallArgs::Named(named_args) => {
+                if self.depth >= MAX_DEPTH {
+                    return err("Maximum recursion level reached");
+                }
+                let mut f = Frame::new(src, usr);
+                f.proc = Some((ty, idx, pname));
+                if operator_defaults_dot_to_src(pname) {
+                    f.dot = f.src.clone();
+                }
+                let fixed_count = cp.fixed_params;
+                if cp.num_slots > 0 {
+                    let mut slots = self.take_value_vec(cp.num_slots as usize);
+                    slots.resize(cp.num_slots as usize, Value::Null);
+                    f.slot_locals = slots;
+                }
+                let mut values = self.take_value_vec(fixed_count.max(named_args.len()));
+                let mut named = HashMap::default();
+                for (name, value) in named_args {
+                    match name {
+                        Some(name) => { named.insert(name, value); }
+                        None => values.push(value),
+                    }
+                }
+                if values.len() < fixed_count {
+                    values.resize(fixed_count, Value::Null);
+                }
+                if !named.is_empty() {
+                    for (slot, sym) in values.iter_mut().zip(cp.slot_syms.iter()).take(fixed_count) {
+                        if let Some(value) = named.remove(self.sym_str(*sym)) {
+                            *slot = value;
+                        }
+                    }
+                    if let Some((bad, _)) = named.into_iter().next() {
+                        self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
+                        self.recycle_value_vec(values);
+                        return err(format!("bad arg name '{bad}'"));
+                    }
+                }
+                f.args = values;
+                f.cproc = Some(cp.clone());
+                self.run_compiled_frame(proc_id, ty, pname, f, cp)
+            }
+        }
+    }
+
+    fn run_compiled_frame(
+        &mut self,
+        proc_id: u32,
+        ty: NodeIndex,
+        pname: &'static str,
+        mut f: Frame,
+        cp: Rc<crate::vm_code::CProc>,
+    ) -> RtResult<Value> {
+        if std::mem::take(&mut self.export_dot_next) {
+            // `waitfor = FALSE`: expose the pinned `f.dot` in the frame that runs `exec_cproc`.
+            let ptr: *const Value = &f.dot;
+            if let Some(ctx) = self.yielders.last_mut() {
+                ctx.set_dot(ptr);
+            }
+        }
+        let fixed_count = cp.fixed_params;
+        if f.arg_params == fixed_count {
+            self.register_live_frame(&mut f);
+        } else if !cp.param_has_code {
+            // Literals cannot observe a partially initialized frame or suspend.
+            // Move arguments directly into their owning slots before rooting them.
+            for (i, default) in cp.param_defaults.iter().enumerate() {
+                let given = std::mem::replace(&mut f.args[i], Value::Null);
+                f.slot_locals[i] = match (given, default) {
+                    (Value::Null, Some(crate::vm_code::ParamDefault::Literal(v))) => v.clone(),
+                    (value, _) => value,
+                };
+                f.set_slot_declared(i);
+            }
+            f.arg_params = fixed_count;
+            self.register_live_frame(&mut f);
+        } else {
+            self.register_live_frame(&mut f);
+            for i in 0..fixed_count {
+                let given = f.args[i].clone();
+                f.set_slot_declared(i);
+                if matches!(given, Value::Null) {
+                    if let Some(default) = &cp.param_defaults[i] {
+                        f.implied = cp.slot_types[i];
+                        let result = self.vm_default_arg(&mut f, &cp, default);
+                        f.implied = None;
+                        match result {
+                            Ok(v) => {
+                                f.args[i] = v.clone();
+                                self.sync_arg_item(&f, i, &v);
+                                self.gc_retain(&v);
+                                f.slot_locals[i] = v;
+                            }
+                            Err(error) => {
+                                self.unregister_live_frame(f.id);
+                                self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
+                                self.recycle_value_vec(std::mem::take(&mut f.args));
+                                if error.deleted_src_return { return Ok(f.dot); }
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        f.slot_locals[i] = given;
+                    }
+                } else {
+                    f.slot_locals[i] = given;
+                }
+                f.arg_params = i + 1;
+            }
+        }
+        self.depth += 1;
+        self.call_stack.push((ty, pname));
+        let r = if self.profile.enabled || proc_stats_enabled() {
+            self.measure_proc_id(proc_id, ty, pname, |vm| vm.exec_cproc(&mut f, &cp))
+        } else {
+            self.exec_cproc(&mut f, &cp)
+        };
+        self.unregister_live_frame(f.id);
+        self.call_stack.pop();
+        self.depth -= 1;
+        self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
+        self.recycle_value_vec(std::mem::take(&mut f.args));
+        match r {
+            Ok(_) => Ok(f.dot),
+            Err(mut e) => {
+                if e.trace.is_empty() {
+                    let mut frames: Vec<(NodeIndex, &str)> = self.call_stack.clone();
+                    frames.push((ty, pname));
+                    e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), n)).collect();
+                    e.origin = self.error_origin(ty, pname, &f.src, &f.usr);
+                }
+                if self.try_depth > 0 {
+                    return Err(e);
+                }
+                self.runtime_error(&e, ty, pname, &f.src, &f.usr);
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    pub(super) fn invoke_body_args(
+        &mut self,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        src: Value,
+        usr: Value,
+        args: CallArgs<'_>,
+    ) -> RtResult<Value> {
+        let tree: &'static ObjectTree = self.tree;
+        let name = pname;
+        let pv = self.active_proc(&tree[ty].procs[name].value[idx]);
+        let code = pv.code.as_ref().unwrap();
+        if self.depth >= MAX_DEPTH {
+            return err("Maximum recursion level reached");
+        }
+        let compiled = if self.vm_enabled {
+            self.get_or_compile_proc(ty, idx, pname)
+        } else {
+            None
+        };
+        let mut f = Frame::new(src, usr);
+        f.proc = Some((ty, idx, pname));
+        f.proc_version = Some(pv);
+        if operator_defaults_dot_to_src(pname) {
+            f.dot = f.src.clone();
+        }
+        if let Some(cp) = compiled {
+            f.cproc = Some(cp.clone());
+            let fixed_count = cp.fixed_params;
+            if cp.num_slots > 0 {
+                let mut slots = self.take_value_vec(cp.num_slots as usize);
+                slots.resize(cp.num_slots as usize, Value::Null);
+                f.slot_locals = slots;
+            }
+            match args {
+                CallArgs::Pos(pos) => {
+                    if fixed_count > 0 || !pos.is_empty() {
+                        let mut all_args = self.take_value_vec(fixed_count.max(pos.len()));
+                        for i in 0..fixed_count {
+                            all_args.push(pos.get(i).cloned().unwrap_or(Value::Null));
+                        }
+                        if pos.len() > fixed_count {
+                            all_args.extend(pos[fixed_count..].iter().cloned());
+                        }
+                        f.args = all_args;
+                    }
+                }
+                CallArgs::Named(named_args) => {
+                    let mut positional = Vec::new();
+                    let mut named = HashMap::default();
+                    for (n, v) in named_args {
+                        match n {
+                            Some(n) => { named.insert(n, v); }
+                            None => positional.push(v),
+                        }
+                    }
+                    let parameters = pv.parameters.iter().take_while(|p| p.name != "...");
+                    let mut all_args: Vec<Value> = self.take_value_vec(fixed_count.max(positional.len()));
+                    for p in parameters {
+                        let index = all_args.len();
+                        all_args.push(match named.remove(&p.name) {
+                            Some(v) => v,
+                            None => positional.get(index).cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                    if let Some((bad, _)) = named.into_iter().next() {
+                        self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
+                        self.recycle_value_vec(all_args);
+                        return err(format!("bad arg name '{bad}'"));
+                    }
+                    all_args.extend(positional.iter().skip(fixed_count).cloned());
+                    f.args = all_args;
+                }
+            }
+            return self.run_compiled_frame(u32::MAX, ty, pname, f, cp);
+        }
+        if self.vm_enabled {
+            self.vm_stats.count("ast-context", "interpreted proc call");
+        }
+        if std::mem::take(&mut self.export_dot_next) {
+            // This frame is the body of a `waitfor = FALSE` task: expose `.`.
+            let ptr: *const Value = &f.dot;
+            if let Some(ctx) = self.yielders.last_mut() {
+                ctx.set_dot(ptr);
+            }
+        }
+
+        let mut positional = Vec::new();
+        let mut named = HashMap::default();
+        for (n, v) in args.into_named() {
+            match n {
+                Some(n) => {
+                    named.insert(n, v);
+                }
+                None => positional.push(v),
+            }
+        }
+        // `...` marks variadic arguments; it is not itself a parameter slot.
+        let parameters = pv.parameters.iter().take_while(|p| p.name != "...");
+        let fixed_count = parameters.clone().count();
+        let mut all_args: Vec<Value> = Vec::with_capacity(fixed_count.max(positional.len()));
+        for p in parameters.clone() {
+            let index = all_args.len();
+            all_args.push(match named.remove(&p.name) {
+                Some(v) => v,
+                None => positional.get(index).cloned().unwrap_or(Value::Null),
+            });
+        }
+        if let Some((bad, _)) = named.into_iter().next() {
+            return err(format!("bad arg name '{bad}'"));
+        }
+        all_args.extend(positional.iter().skip(fixed_count).cloned());
+        // Before a parameter is bound, its slot in args is the reference root.
+        // Afterwards arg_params skips that slot and the local owns the count.
+        f.args = all_args;
+        f.arg_params = 0;
+        // Default expressions execute in the new frame and may call or sleep.
+        // Register it before evaluating them so pointers to earlier arguments
+        // and suspended-frame scans can find it.
+        self.register_live_frame(&mut f);
+        for (i, p) in parameters.enumerate() {
+            let sym = self.intern(p.name.as_str());
+            let given = f.args[i].clone();
+            let declared = self.tree_path_type(&p.var_type.type_path);
+            // A null argument, given or not, takes the default (BYOND). The
+            // parameter is already in scope: `proc(x = x)` reads it (null).
+            let v = match (&given, &p.default) {
+                (Value::Null, Some(d)) => {
+                    f.locals.insert(sym, Value::Null);
+                    f.implied = declared;
+                    let result = self.eval(&mut f, d);
+                    f.implied = None;
+                    match result {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.unregister_live_frame(f.id);
+                            if error.deleted_src_return { return Ok(f.dot); }
+                            return Err(error);
+                        }
+                    }
+                }
+                _ => given.clone(),
+            };
+            if let Some(t) = declared {
+                f.local_types.insert(sym, t);
+            }
+            f.args[i] = v.clone();
+            self.sync_arg_item(&f, i, &v);
+            f.locals.insert(sym, v.clone());
+            self.gc_release(&given);
+            self.gc_retain(&v);
+            f.arg_params = i + 1;
+        }
+        self.depth += 1;
+        self.call_stack.push((ty, pname));
+        let r = if self.profile.enabled || proc_stats_enabled() {
+            self.measure_proc(ty, pname, |vm| vm.exec_block(&mut f, code))
+        } else {
+            self.exec_block(&mut f, code)
+        };
+        self.unregister_live_frame(f.id);
+        self.call_stack.pop();
+        self.depth -= 1;
+        match r {
+            Ok(_) => Ok(f.dot),
+            Err(mut e) => {
+                if e.trace.is_empty() {
+                    // Innermost frame: remember the DM call stack for the report.
+                    let mut frames: Vec<(NodeIndex, &str)> = self.call_stack.clone();
+                    frames.push((ty, name));
+                    e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), n)).collect();
+                    e.origin = self.error_origin(ty, name, &f.src, &f.usr);
+                }
+                if self.try_depth > 0 {
+                    return Err(e);
+                }
+                // BYOND: a runtime error ends only this proc; the caller
+                // continues and receives null.
+                self.runtime_error(&e, ty, name, &f.src, &f.usr);
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    pub fn call_global_pub(&mut self, f: &mut Frame, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
+        self.call_global_on(f, Value::Null, name, args)
+    }
+
+    pub(crate) fn call_global_pos(&mut self, f: &mut Frame, sym: Sym, name: &str, args: &[Value]) -> RtResult<Value> {
+        if let Some(&(idx, pname, mut proc_id)) = self.root_user_procs.get(&sym) {
+            if proc_id == u32::MAX {
+                let root = self.tree.root().index();
+                proc_id = self.resolve_proc_entry(root, idx, sym, pname);
+                if let Some(entry) = self.root_user_procs.get_mut(&sym) {
+                    entry.2 = proc_id;
+                }
+            }
+            return self.invoke_proc_entry_pos(proc_id, Value::Null, f.usr.clone(), args);
+        }
+        if let Some(value) = case_passthrough(name, args.first()) { return Ok(value); }
+        if native_stats_enabled() {
+            let t0 = std::time::Instant::now();
+            let r = self.native_global_pos(f, name, args);
+            let e = self.native_stats.entry(name.to_string()).or_default();
+            e.0 += 1;
+            e.1 += t0.elapsed();
+            return r;
+        }
+        self.native_global_pos(f, name, args)
+    }
+
+    pub(super) fn call_global(&mut self, f: &mut Frame, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
+        self.call_global_on(f, Value::Null, name, args)
+    }
+
+    pub(super) fn call_global_on(&mut self, f: &mut Frame, src: Value, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
+        let sym = self.intern(name);
+        if let Some(&(idx, pname, mut proc_id)) = self.root_user_procs.get(&sym) {
+            if proc_id == u32::MAX {
+                let root = self.tree.root().index();
+                proc_id = self.resolve_proc_entry(root, idx, sym, pname);
+                if let Some(entry) = self.root_user_procs.get_mut(&sym) {
+                    entry.2 = proc_id;
+                }
+            }
+            return self.invoke_proc_entry_args(proc_id, src, f.usr.clone(), CallArgs::Named(args));
+        }
+        if let Some(value) = case_passthrough(name, args.first().map(|(_, v)| v)) { return Ok(value); }
+        if native_stats_enabled() {
+            let t0 = std::time::Instant::now();
+            let r = self.native_global(f, name, args);
+            let e = self.native_stats.entry(name.to_string()).or_default();
+            e.0 += 1;
+            e.1 += t0.elapsed();
+            return r;
+        }
+        self.native_global(f, name, args)
+    }
+
+}
+
+fn case_passthrough(name: &str, first: Option<&Value>) -> Option<Value> {
+    if matches!(name, "lowertext" | "uppertext") {
+        return first.filter(|v| !matches!(v, Value::Text(_))).cloned();
+    }
+    None
+}

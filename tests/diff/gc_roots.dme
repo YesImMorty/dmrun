@@ -1,0 +1,55 @@
+// References that a collector must preserve, including suspended proc frames.
+/datum/probe
+    var/datum/probe/link
+    var/n = 0
+
+/datum/probe/Del()
+    world.log << "Del [n]"
+    return ..()
+
+/proc/wait_with_local(datum/probe/P, ref_text)
+    set waitfor = FALSE
+    sleep(2)
+    world.log << "sleeping local [P.n] [locate(ref_text) == P]"
+    del(P)
+
+/world/New()
+    var/datum/probe/A = new
+    A.n = 1
+    A.link = A
+    var/cycle_ref = "\ref[A]"
+    A = null
+    A = locate(cycle_ref)
+    world.log << "self cycle [A.n] [A.link == A]"
+    del(A)
+    world.log << "cycle deleted [isnull(locate(cycle_ref))]"
+
+    var/datum/probe/B = new
+    B.n = 2
+    var/list/inner = list("key" = B)
+    var/list/outer = list(inner)
+    var/list_ref = "\ref[B]"
+    B = null
+    B = outer[1]["key"]
+    world.log << "nested list [B.n] [locate(list_ref) == B]"
+    del(B)
+    world.log << "list deleted [isnull(inner["key"])] [isnull(locate(list_ref))]"
+
+    var/datum/probe/C = new
+    C.n = 3
+    C.tag = "gc-root-tag"
+    var/tag_ref = "\ref[C]"
+    C = null
+    C = locate("gc-root-tag")
+    world.log << "tag root [C.n] [locate(tag_ref) == C]"
+    del(C)
+    world.log << "tag deleted [isnull(locate("gc-root-tag"))]"
+
+    var/datum/probe/D = new
+    D.n = 4
+    var/sleep_ref = "\ref[D]"
+    wait_with_local(D, sleep_ref)
+    D = null
+    sleep(4)
+    world.log << "sleep deleted [isnull(locate(sleep_ref))]"
+    del(world)

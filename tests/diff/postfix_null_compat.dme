@@ -1,0 +1,24 @@
+/datum/counter
+    var/value
+
+/world/New()
+    var/local
+    var/list/items = list(null)
+    var/datum/counter/holder = new
+    var/old = local++
+    world.log << "local++ [isnull(old)] [local]"
+    old = items[1]++
+    world.log << "item++ [isnull(old)] [items[1]]"
+    old = holder.value++
+    world.log << "field++ [isnull(old)] [holder.value]"
+
+    local = null
+    items[1] = null
+    holder.value = null
+    old = local--
+    world.log << "local-- [isnull(old)] [local]"
+    old = items[1]--
+    world.log << "item-- [isnull(old)] [items[1]]"
+    old = holder.value--
+    world.log << "field-- [isnull(old)] [holder.value]"
+    del(world)

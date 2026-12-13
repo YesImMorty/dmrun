@@ -1,0 +1,36 @@
+/proc/out(t)
+	world.log << t
+/datum/box
+	var/list/items = list("a" = 1)
+	var/datum/box/inner
+/datum/box/proc/hello()
+	return "hello"
+/world/New()
+	..()
+	var/datum/box/B = new
+	var/datum/box/N
+	out("[isnull(N?.items)] [isnull(N?.items["a"])] [isnull(N?.inner?.items)] [!N?.items] [isnull(N?.hello())]")
+	out("[B?.items["a"]] [B?.hello()] [isnull(B.inner?.items)] [isnull(B?.inner?.items["a"])]")
+	N?.items = list()
+	N?.items += "x"
+	B.inner?.items += "y"
+	out("[length(B.items)]")
+	var/list/L
+	out("[isnull(L?[1])]")
+	var/alist/AL = alist(4 = "four", 2 = "two", "k" = "kay")
+	out("[AL[4]] [AL[2]] [AL["k"]] [length(AL)] [isnull(AL[1])]")
+	AL[7] = "seven"
+	out("[AL[7]] [length(AL)]")
+	var/s = ""
+	for(var/k, v in AL)
+		s += "[k]=[v];"
+	out(s)
+	var/list/R = list(1, null, 2, null, null)
+	out("[R.RemoveAll(null)] [length(R)]")
+	// A compound assignment through ?. on null is skipped entirely.
+	var/client/C = null
+	var/datum/D = new
+	C?.screen -= D
+	C?.screen += D
+	out("safe compound ok")
+	del(world)

@@ -1,0 +1,79 @@
+/world
+    maxx = 21
+    maxy = 7
+    maxz = 1
+    view = 2
+
+/turf
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+
+var/arrivals = 0
+
+/mob
+    name = "hand wearer"
+    icon = 'equipment.dmi'
+    icon_state = "body"
+    var/icon/red_hand
+    var/icon/blue_hand
+    var/obj/private_hud
+    var/hud_clicks = 0
+
+/mob/Login()
+    ..()
+    arrivals++
+    loc = locate((arrivals % 2) ? 4 : 18, 4, 1)
+
+/mob/Logout()
+    loc = null
+    if(private_hud)
+        del(private_hud)
+    ..()
+
+/mob/proc/make_hand(tint)
+    var/icon/I = icon('equipment.dmi', "body", SOUTH)
+    I.DrawBox(null, 1, 1, 32, 32)
+    I.DrawBox(tint, 21, 11, 28, 19)
+    return I
+
+/mob/verb/equipred()
+    if(!red_hand)
+        red_hand = make_hand("#f42c37")
+    overlays.Cut()
+    overlays += image(red_hand)
+    src << "done red"
+
+/mob/verb/equipblue()
+    if(!blue_hand)
+        blue_hand = make_hand("#256df6")
+    overlays.Cut()
+    overlays += image(blue_hand)
+    src << "done blue"
+
+/mob/verb/stow()
+    overlays.Cut()
+    src << "done stow"
+
+/mob/verb/privategreen()
+    private_hud = new
+    private_hud.name = "private hand"
+    private_hud.screen_loc = "1,1"
+    var/icon/I = make_hand("#10b060")
+    // The runner uses these fixture bytes to identify the HUD-only resource
+    // even on gateways that do not yet export native HUD membership.
+    fcopy(I, "oracle/green.dmi")
+    private_hud.icon = fcopy_rsc("oracle/green.dmi")
+    client.screen += private_hud
+    src << "done green"
+
+/client/Click(atom/object, location, control, params)
+    var/list/p = params2list(params)
+    mob.hud_clicks++
+    src << "click [object == mob.private_hud] [object.name] [isnull(location)] [control] [p["screen-loc"]]"
+
+/mob/verb/removehud()
+    client.screen -= private_hud
+    src << "done remove"
+
+/mob/verb/clickcount()
+    src << "done count [hud_clicks]"

@@ -1,0 +1,6 @@
+/world/New()
+    for(var/obj/item as() in list(2, 4))
+        world.log << item
+    for(var/i = 0, i < 2)
+        world.log << i++
+    shutdown()

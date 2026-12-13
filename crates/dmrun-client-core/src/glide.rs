@@ -1,0 +1,890 @@
+//! Smooth BYOND step & throw glide interpolation shared by Native and Web clients.
+//!
+//! Enforces exact BYOND semantics:
+//! - `glide_size < 0.0` (`NO_STEPS = -1.0`): immediate snap (`None`), zero backwards lag.
+//! - Single-tile movement (`dist <= 1.5`): smooth linear interpolation with perpendicular turn
+//!   detection so 90° turns don't rubber-band.
+//! - Multi-tile throws (`1.5 < dist <= 8.0` with `glide_size > 0.0`) and coalesced TCP-retransmit
+//!   walk bursts (`1.5 < dist <= 4.0` with `glide_size == 0.0`): smooth multi-tile glide.
+//! - Long teleports (`dist > 8.0`, or `dist > 4.0` when `glide_size == 0.0`): instant snap.
+
+use crate::screen_loc::TILE_SIZE_PX;
+use serde::{Deserialize, Serialize};
+
+/// Upper bound on a single step glide duration in milliseconds.
+pub const MAX_STEP_INTERVAL_MS: f64 = 1000.0;
+/// Maximum distance (in tiles) eligible for multi-tile throw gliding (`glide_size > 0.0`).
+pub const MAX_THROW_GLIDE_TILES: f32 = 8.0;
+/// Maximum distance (in tiles) eligible for default-speed (`glide_size == 0.0`) TCP-burst gliding
+/// before treating the jump as an instant teleport.
+pub const MAX_BURST_GLIDE_TILES: f32 = 4.0;
+
+/// Linear or C1-continuous Cubic Hermite glide state for a moving atom or camera eye.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StepGlide {
+    /// Initial pixel offset from target position at `t0_ms` (decays to 0).
+    pub ox: f32,
+    pub oy: f32,
+    /// Duration of glide in milliseconds.
+    pub duration_ms: f64,
+    /// Start timestamp in milliseconds.
+    pub t0_ms: f64,
+    /// Step direction delta X in tiles (`old_x - new_x`).
+    pub dx: f32,
+    /// Step direction delta Y in tiles (`old_y - new_y`).
+    pub dy: f32,
+    /// Normalized Cubic Hermite initial tangent `dP/du` at `u = 0` (pixels per duration).
+    #[serde(default)]
+    pub mx: f32,
+    #[serde(default)]
+    pub my: f32,
+    /// When `true`, [`Self::sample`] evaluates a C1-continuous Cubic Hermite curve
+    /// (`P(0) = (ox, oy)`, `P(1) = (0, 0)`, `P'(0) = (mx, my)`, `P'(1) = (0, 0)`).
+    /// When `false`, evaluates exact linear BYOND step interpolation.
+    #[serde(default)]
+    pub curved: bool,
+    /// Smoothed inter-step arrival interval in milliseconds (for adaptive item cadence).
+    #[serde(default)]
+    pub cadence_ms: f64,
+    /// `true` when this glide originates purely from a within-tile visual `pixel_x`/`pixel_y`
+    /// offset change rather than tile or `step_x`/`step_y` movement (must not trigger DMI
+    /// `movement = 1` sprite states or compound oscillating in-place shakes).
+    #[serde(default)]
+    pub pixel_only: bool,
+    /// Server authoritative timestamp in milliseconds (`view.wt * 100.0`) for this step.
+    #[serde(default)]
+    pub authority_time_ms: Option<f64>,
+    /// Smoothed authoritative inter-step interval in milliseconds derived from repeated
+    /// same-direction server timestamps (immune to client network arrival jitter).
+    #[serde(default)]
+    pub authority_interval_ms: Option<f64>,
+    /// Exponentially smoothed step length in pixels along a continuous run (mirrors Web `avgStepPx`).
+    #[serde(default)]
+    pub avg_step_px: Option<f64>,
+}
+
+impl StepGlide {
+    /// Sample the remaining pixel offset `[dx_px, dy_px]` at timestamp `now_ms`.
+    #[inline]
+    pub fn sample(&self, now_ms: f64) -> [f32; 2] {
+        if self.duration_ms <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let u = ((now_ms - self.t0_ms) / self.duration_ms).clamp(0.0, 1.0) as f32;
+        if self.curved {
+            let inv = 1.0 - u;
+            let inv2 = inv * inv;
+            let h00 = inv2 * (1.0 + 2.0 * u);
+            let h10 = u * inv2;
+            [self.ox * h00 + self.mx * h10, self.oy * h00 + self.my * h10]
+        } else {
+            let rem = 1.0 - u;
+            [self.ox * rem, self.oy * rem]
+        }
+    }
+
+    /// Instantaneous visual velocity `[vx, vy]` in pixels per millisecond at `now_ms`.
+    #[inline]
+    pub fn velocity_px_per_ms(&self, now_ms: f64) -> [f32; 2] {
+        if self.duration_ms <= 0.0 || now_ms < self.t0_ms || now_ms >= self.t0_ms + self.duration_ms {
+            return [0.0, 0.0];
+        }
+        let inv_d = 1.0 / (self.duration_ms as f32);
+        if self.curved {
+            let u = ((now_ms - self.t0_ms) / self.duration_ms).clamp(0.0, 1.0) as f32;
+            let dh00 = 6.0 * u * (u - 1.0);
+            let dh10 = (1.0 - u) * (1.0 - 3.0 * u);
+            [
+                (self.ox * dh00 + self.mx * dh10) * inv_d,
+                (self.oy * dh00 + self.my * dh10) * inv_d,
+            ]
+        } else {
+            [-self.ox * inv_d, -self.oy * inv_d]
+        }
+    }
+
+    /// Returns `true` while the glide has remaining duration at `now_ms`.
+    #[inline]
+    pub fn is_active(&self, now_ms: f64) -> bool {
+        self.duration_ms > 0.0 && now_ms - self.t0_ms < self.duration_ms
+    }
+}
+
+/// Retarget a single-tile step, sub-tile pixel step, or multi-tile throw/burst glide smoothly
+/// without visual overshooting.
+///
+/// Delegates to [`compute_step_glide_with_authority`] with `authority_time_ms = None`.
+pub fn compute_step_glide(
+    previous: Option<StepGlide>,
+    dx_tiles: f32,
+    dy_tiles: f32,
+    glide_size: f32,
+    tick_ms: f64,
+    now_ms: f64,
+) -> Option<StepGlide> {
+    compute_step_glide_with_authority(previous, dx_tiles, dy_tiles, glide_size, tick_ms, now_ms, None)
+}
+
+#[inline]
+fn same_axis_dir(a: f32, b: f32) -> bool {
+    (a.abs() < 1e-4 && b.abs() < 1e-4)
+        || (a.abs() >= 1e-4 && b.abs() >= 1e-4 && a.signum() == b.signum())
+}
+
+/// Retarget a single-tile step, sub-tile pixel step, or multi-tile throw/burst glide with
+/// optional server authoritative timestamp (`view.wt * 100.0`) cadence tracking.
+///
+/// Arguments:
+/// - `previous`: any prior glide for the same atom or eye (may be recently expired for cadence).
+/// - `dx_tiles`, `dy_tiles`: displacement in tiles from new position back to previous position
+///   (`old_tile - new_tile + (old_step - new_step) / 32.0`).
+/// - `glide_size`: BYOND `atom.glide_size` (`< 0` = `NO_STEPS` snap, `0` = default 4 px/tick,
+///   `> 0` = explicit pixels per tick).
+/// - `tick_ms`: server tick duration in milliseconds (`world.tick_lag * 100.0`).
+/// - `now_ms`: monotonic client clock in milliseconds.
+/// - `authority_time_ms`: optional server `world.time * 100.0` in milliseconds (immune to TCP
+///   arrival jitter, mirroring Web `client/src/movement-glide.ts`).
+pub fn compute_step_glide_with_authority(
+    previous: Option<StepGlide>,
+    dx_tiles: f32,
+    dy_tiles: f32,
+    glide_size: f32,
+    tick_ms: f64,
+    now_ms: f64,
+    authority_time_ms: Option<f64>,
+) -> Option<StepGlide> {
+    let tile = TILE_SIZE_PX;
+    if !dx_tiles.is_finite()
+        || !dy_tiles.is_finite()
+        || !glide_size.is_finite()
+        || !tick_ms.is_finite()
+        || tick_ms <= 0.0
+        || !now_ms.is_finite()
+    {
+        return None;
+    }
+    if glide_size < 0.0 {
+        // BYOND NO_STEPS (-1): snap immediately.
+        return None;
+    }
+    let dist_tiles = dx_tiles.abs().max(dy_tiles.abs());
+    if dist_tiles < 1e-4 {
+        return None;
+    }
+    let auth_ms = authority_time_ms.filter(|t| t.is_finite());
+    let speed = if glide_size > 0.0 { glide_size } else { 4.0 };
+    let tile_ms = f64::from(tile / speed) * tick_ms;
+
+    let prev_active = previous.filter(|p| p.is_active(now_ms));
+    let prev_rem = prev_active.map_or([0.0, 0.0], |p| p.sample(now_ms));
+    let fast_step = tile_ms <= tick_ms * 1.25;
+
+    if dist_tiles > 1.5 {
+        // Multi-tile throw glide (`glide_size > 0`, up to `MAX_THROW_GLIDE_TILES = 8`), or
+        // coalesced TCP-retransmit walk burst (`glide_size == 0`, up to `MAX_BURST_GLIDE_TILES = 4`);
+        // longer jumps are real teleports and snap immediately.
+        let max_tiles = if glide_size > 0.0 {
+            MAX_THROW_GLIDE_TILES
+        } else {
+            MAX_BURST_GLIDE_TILES
+        };
+        if dist_tiles > max_tiles {
+            return None;
+        }
+        let max_span = max_tiles * tile;
+        let ox = (dx_tiles * tile + prev_rem[0]).clamp(-max_span, max_span);
+        let oy = (dy_tiles * tile + prev_rem[1]).clamp(-max_span, max_span);
+        if ox.abs() < 1e-3 && oy.abs() < 1e-3 {
+            return None;
+        }
+        let span_tiles = f64::from(ox.abs().max(oy.abs()) / tile);
+        let max_ms = if glide_size > 0.0 {
+            tick_ms * 2.5
+        } else {
+            (tick_ms * 4.0).min(MAX_STEP_INTERVAL_MS)
+        };
+        let ms = (span_tiles * tile_ms).clamp(tick_ms * 0.85, max_ms);
+        return Some(StepGlide {
+            ox,
+            oy,
+            duration_ms: ms.max(1.0),
+            t0_ms: now_ms,
+            dx: dx_tiles,
+            dy: dy_tiles,
+            mx: 0.0,
+            my: 0.0,
+            curved: false,
+            cadence_ms: 0.0,
+            pixel_only: false,
+            authority_time_ms: auth_ms,
+            authority_interval_ms: None,
+            avg_step_px: None,
+        });
+    }
+
+    // Preserve collinear residual momentum along active movement axes (continuing or reversing
+    // along X/Y, including NE -> E heading adjustments), while zeroing orthogonal remnants on
+    // 90-degree turns so corners never cut diagonally or rubber-band.
+    let keep_x = prev_active.is_some() && dx_tiles.abs() > 1e-4;
+    let keep_y = prev_active.is_some() && dy_tiles.abs() > 1e-4;
+    let max_offset = if fast_step { 2.0 * tile } else { 1.5 * tile };
+    let ox =
+        (dx_tiles * tile + if keep_x { prev_rem[0] } else { 0.0 }).clamp(-max_offset, max_offset);
+    let oy =
+        (dy_tiles * tile + if keep_y { prev_rem[1] } else { 0.0 }).clamp(-max_offset, max_offset);
+    if ox.abs() < 1e-3 && oy.abs() < 1e-3 {
+        return None;
+    }
+
+    let distance = f64::from(dist_tiles * tile);
+    let sub_tile = dist_tiles < 0.95;
+    let prev_dist = previous.map_or(0.0, |p| f64::from(p.dx.abs().max(p.dy.abs()) * tile));
+    let same_direction = previous.is_some_and(|p| {
+        same_axis_dir(dx_tiles, p.dx)
+            && same_axis_dir(dy_tiles, p.dy)
+            && prev_dist > 0.0
+            && (distance - prev_dist).abs() <= 2.5_f64.max(prev_dist * 0.35)
+    });
+    let avg_step_px = match previous
+        .filter(|_| same_direction)
+        .and_then(|p| p.avg_step_px)
+    {
+        Some(prev_avg) => prev_avg * 0.8 + distance * 0.2,
+        None => distance,
+    };
+
+    // Maintain constant linear velocity (`total_dist / speed`) across early/late network
+    // packets (matching Web `movement-glide.ts`), using server `authority_time_ms` cadence when
+    // available and giving continuous sub-tile pixel movement ("不走格子") and 1-tick fast moves
+    // a smooth jitter reserve so 20-35 ms WAN arrival jitter never stalls the stride.
+    let total_dist = f64::from(ox.abs().max(oy.abs()));
+    let prior_dist = f64::from(
+        (if keep_x { prev_rem[0].abs() } else { 0.0 }).max(if keep_y {
+            prev_rem[1].abs()
+        } else {
+            0.0
+        }),
+    );
+    let base = (tile_ms * f64::from(dist_tiles)).clamp(tick_ms, MAX_STEP_INTERVAL_MS);
+    let cushion = tick_ms.min(base / 3.0);
+    let nominal_speed = f64::from(tile) / tile_ms.max(1.0);
+    let linear_ms = total_dist / nominal_speed;
+
+    let authority_interval = match (auth_ms, previous.and_then(|p| p.authority_time_ms)) {
+        (Some(cur), Some(prev_auth)) if same_direction => {
+            let dt = cur - prev_auth;
+            if dt >= tick_ms - 1.0 && dt <= MAX_STEP_INTERVAL_MS {
+                Some(dt)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let (Some(auth_dt), Some(prior)) = (
+        authority_interval,
+        previous.and_then(|p| p.authority_interval_ms),
+    ) {
+        // Read cadence from repeated authoritative server timestamps (`view.wt * 100.0`).
+        // A single long gap can be a pause at a wall, so only trust a repeated interval.
+        let tolerance = 1.0_f64.max(tick_ms.min(auth_dt.max(prior) * 0.35));
+        if (auth_dt - prior).abs() <= tolerance {
+            let duration = auth_dt.min(prior) * 0.4 + auth_dt.max(prior) * 0.6;
+            let confirmed_speed = avg_step_px.max(1.0) / duration;
+            let px_per_ms = if (confirmed_speed - nominal_speed).abs() <= nominal_speed * 0.15 {
+                nominal_speed
+            } else {
+                confirmed_speed
+            };
+            let is_every_tick = duration <= tick_ms + 1.0;
+            let auth_linear_ms = total_dist / px_per_ms;
+            let ms = if sub_tile {
+                // Continuous sub-tile pixel movement: keep a bounded jitter cushion (~60% of a
+                // tick, max +75%) so 20-35 ms WAN jitter absorbs smoothly without freezing or
+                // bloating latency, while allowing immediate snappy reversals.
+                let reserve = tick_ms * if is_every_tick { 0.6 } else { 0.5 };
+                let max_span = (duration + tick_ms * 0.75).min(MAX_STEP_INTERVAL_MS);
+                let floor_ms = (duration + reserve).min(max_span);
+                if total_dist >= distance - 0.5 {
+                    auth_linear_ms.clamp(floor_ms, max_span)
+                } else {
+                    auth_linear_ms.clamp(tick_ms * 0.85, max_span)
+                }
+            } else {
+                let reserve = tick_ms
+                    * if is_every_tick {
+                        0.35
+                    } else if duration > base + cushion {
+                        0.125
+                    } else {
+                        0.25
+                    };
+                let max_span = (if is_every_tick {
+                    duration + tick_ms * 0.65
+                } else {
+                    duration + reserve
+                })
+                .min(MAX_STEP_INTERVAL_MS);
+                if prior_dist < 0.5 {
+                    (auth_linear_ms + reserve).min(max_span)
+                } else {
+                    auth_linear_ms.clamp(tick_ms * 0.85, max_span)
+                }
+            }
+            .clamp(1.0, MAX_STEP_INTERVAL_MS);
+
+            return Some(StepGlide {
+                ox,
+                oy,
+                duration_ms: ms,
+                t0_ms: now_ms,
+                dx: dx_tiles,
+                dy: dy_tiles,
+                mx: 0.0,
+                my: 0.0,
+                curved: false,
+                cadence_ms: duration,
+                pixel_only: false,
+                authority_time_ms: auth_ms,
+                authority_interval_ms: Some(duration),
+                avg_step_px: Some(avg_step_px),
+            });
+        }
+    }
+
+    let ms = if sub_tile {
+        // Sub-tile pixel movement ("不走格子", e.g. 20 Hz step_x/step_y = 8 px/tick):
+        // provide a smooth jitter cushion (`tick_ms * 0.6`, capped at `base + tick_ms * 0.75`)
+        // so 20-35 ms WAN packet jitter never causes hard start-stop freezes while still
+        // catching up smoothly on early packet bursts.
+        let reserve = tick_ms * 0.6;
+        let max_span = (base + tick_ms * 0.75).min(MAX_STEP_INTERVAL_MS);
+        let floor_ms = (base + reserve).min(max_span);
+        if total_dist >= distance - 0.5 {
+            linear_ms.clamp(floor_ms, max_span)
+        } else {
+            linear_ms.clamp(tick_ms * 0.85, max_span)
+        }
+    } else if fast_step {
+        let reserve = tick_ms * 0.35;
+        let max_span = base + tick_ms * 0.65;
+        if prior_dist < 0.5 {
+            (linear_ms + reserve).min(max_span)
+        } else {
+            linear_ms.clamp(tick_ms * 0.85, max_span)
+        }
+    } else if prior_dist < 0.5 {
+        (base + cushion * 0.5).min(base + cushion)
+    } else {
+        linear_ms.clamp(tick_ms * 0.85, base + cushion)
+    }
+    .clamp(1.0, MAX_STEP_INTERVAL_MS);
+
+    Some(StepGlide {
+        ox,
+        oy,
+        duration_ms: ms,
+        t0_ms: now_ms,
+        dx: dx_tiles,
+        dy: dy_tiles,
+        mx: 0.0,
+        my: 0.0,
+        curved: false,
+        cadence_ms: 0.0,
+        pixel_only: false,
+        authority_time_ms: auth_ms,
+        authority_interval_ms: authority_interval,
+        avg_step_px: Some(avg_step_px),
+    })
+}
+
+/// SS14-style continuous simulated trajectory interpolation for moving items & movables.
+///
+/// Unlike strict grid-corner BYOND step gliding:
+/// - Smoothly glides multi-tile moves (`<= MAX_THROW_GLIDE_TILES`) even when `glide_size == 0.0`
+///   (only `glide_size < 0.0` `NO_STEPS` or long teleports `> 8` tiles snap).
+/// - Preserves exact visual position and inherits velocity across Bresenham diagonal stair-steps
+///   and turns via a C1-continuous Cubic Hermite spline (`P(1) = 0`, `P'(1) = 0`), eliminating
+///   rigid L-shaped grid corner snaps.
+/// - Clamps target-axis launch tangent to `<= 1.85 * L` (mathematically guaranteed zero overshoot
+///   past the authoritative tile) and lateral tangent to `<= 0.65 * L` (tight corridor arcs),
+///   while damping >90° reversals cleanly for crisp wall bounces.
+/// - Adapts duration smoothly to observed server step cadence when `glide_size == 0.0`.
+pub fn compute_trajectory_glide(
+    previous: Option<StepGlide>,
+    dx_tiles: f32,
+    dy_tiles: f32,
+    glide_size: f32,
+    tick_ms: f64,
+    now_ms: f64,
+) -> Option<StepGlide> {
+    let tile = TILE_SIZE_PX;
+    if !dx_tiles.is_finite()
+        || !dy_tiles.is_finite()
+        || !glide_size.is_finite()
+        || !tick_ms.is_finite()
+        || tick_ms <= 0.0
+        || !now_ms.is_finite()
+    {
+        return None;
+    }
+    if glide_size < 0.0 {
+        return None;
+    }
+    let dist_tiles = dx_tiles.abs().max(dy_tiles.abs());
+    if dist_tiles < 1e-4 || dist_tiles > MAX_THROW_GLIDE_TILES {
+        return None;
+    }
+
+    let prev_active = previous.filter(|p| p.is_active(now_ms));
+    // Rapid back-and-forth sub-tile pixel oscillation (e.g. vibrating machinery, tick-by-tick
+    // manual DM shake loops) must snap cleanly instead of compounding Hermite lag & keeping
+    // `has_active_glides` permanently active.
+    if dist_tiles < 0.5 {
+        if let Some(p) = prev_active {
+            let prev_dist = p.dx.abs().max(p.dy.abs());
+            if prev_dist < 0.5 && (dx_tiles * p.dx + dy_tiles * p.dy) < 0.0 {
+                return None;
+            }
+        }
+    }
+    let prev_rem = prev_active.map_or([0.0, 0.0], |p| p.sample(now_ms));
+    let prev_vel = prev_active.map_or([0.0, 0.0], |p| p.velocity_px_per_ms(now_ms));
+
+    // Preserve exact C0 visual position across corners & diagonal Bresenham steps.
+    let max_span = if dist_tiles > 1.5 {
+        MAX_THROW_GLIDE_TILES * tile
+    } else {
+        2.5 * tile
+    };
+    let ox = (dx_tiles * tile + prev_rem[0]).clamp(-max_span, max_span);
+    let oy = (dy_tiles * tile + prev_rem[1]).clamp(-max_span, max_span);
+    let span_px = ox.hypot(oy);
+    if span_px < 1e-3 {
+        return None;
+    }
+
+    // Track observed arrival cadence for responsive auto-speed (`glide_size == 0`) items.
+    // Ignore stale previous glides older than 550ms so an unrelated past move never skews duration.
+    let recent_prev = previous.filter(|p| {
+        let dt = now_ms - p.t0_ms;
+        dt >= 0.0 && dt <= 550.0
+    });
+    let observed_dt = recent_prev
+        .map(|p| now_ms - p.t0_ms)
+        .filter(|&dt| dt >= tick_ms * 0.6);
+    let cadence_ms = match (
+        recent_prev.map(|p| p.cadence_ms).filter(|&c| c > 0.0),
+        observed_dt,
+    ) {
+        (Some(prev_c), Some(dt)) => prev_c * 0.6 + dt * 0.4,
+        (None, Some(dt)) => dt,
+        (Some(prev_c), None) => prev_c,
+        (None, None) => 0.0,
+    };
+
+    let ms = if dist_tiles > 1.5 {
+        // Multi-tile throw / knockback / conveyor jump (supports both authored and default glide_size).
+        let speed = if glide_size > 0.0 { glide_size } else { 12.0 };
+        let tile_ms = f64::from(tile / speed) * tick_ms;
+        let span_tiles = f64::from(ox.abs().max(oy.abs()) / tile);
+        let min_ms = if glide_size > 0.0 { tick_ms * 0.9 } else { tick_ms * 1.1 };
+        let max_ms = if glide_size > 0.0 { tick_ms * 3.0 } else { tick_ms * 3.5 };
+        (span_tiles * tile_ms).clamp(min_ms, max_ms)
+    } else if dist_tiles < 0.95 && glide_size == 0.0 {
+        // Gentle within-tile drop / nudge / fractional pixel slide.
+        let base = f64::from(span_px / tile) * 180.0;
+        base.clamp(tick_ms * 1.1, 180.0)
+    } else if glide_size > 0.0 {
+        // Respect authored DM glide speed while covering tick boundaries cleanly.
+        let tile_ms = f64::from(tile / glide_size) * tick_ms;
+        let base = (tile_ms * f64::from(dist_tiles)).clamp(tick_ms, MAX_STEP_INTERVAL_MS);
+        let cushion = tick_ms.min(base / 3.0);
+        (base + cushion * 0.5).clamp(tick_ms, MAX_STEP_INTERVAL_MS)
+    } else {
+        // Default `glide_size == 0`: responsive 6.4 px/tick (~250ms/tile at 50ms ticks),
+        // smoothly adapting to real conveyor / pulling / throwing cadence.
+        let default_tile_ms = (f64::from(tile / 6.4) * tick_ms).clamp(tick_ms * 1.2, 280.0);
+        let target = if cadence_ms > 0.0 {
+            (cadence_ms * 1.12).clamp(tick_ms * 1.05, 340.0)
+        } else {
+            default_tile_ms
+        };
+        let lag_ratio = f64::from((span_px / tile).clamp(0.85, 1.5));
+        (target * lag_ratio.min(1.25)).clamp(tick_ms, 380.0)
+    };
+    let duration_ms = ms.max(1.0);
+
+    // Compute C1-continuous Cubic Hermite initial tangent M0 = dP/du at u = 0.
+    // Default launch from rest: M0 = -1.25 * P0 (snappy immediate response, strict monotonic ease-out).
+    let rest_mx = -1.25 * ox;
+    let rest_my = -1.25 * oy;
+
+    let (mx, my) = if prev_vel[0].abs() + prev_vel[1].abs() > 1e-4 {
+        let pmx = prev_vel[0] * (duration_ms as f32);
+        let pmy = prev_vel[1] * (duration_ms as f32);
+        let pm_len = pmx.hypot(pmy);
+        // Unit vector pointing from P0 toward target (0, 0).
+        let tx = -ox / span_px;
+        let ty = -oy / span_px;
+        let cos_theta = if pm_len > 1e-4 {
+            (pmx * tx + pmy * ty) / pm_len
+        } else {
+            -1.0
+        };
+        if cos_theta >= 0.0 {
+            // Forward or diagonal/corner turn (0°..90°): blend inherited velocity into smooth arc.
+            let scale = if pm_len > 1.5 * span_px {
+                (1.5 * span_px) / pm_len
+            } else {
+                1.0
+            };
+            let bx = 0.75 * pmx * scale + 0.25 * rest_mx;
+            let by = 0.75 * pmy * scale + 0.25 * rest_my;
+            // Decompose into target-axis and perpendicular components to guarantee zero overshoot
+            // past target (`along <= 1.85 * L`) and tight corridor curving (`|perp| <= 0.65 * L`).
+            let along = (bx * tx + by * ty).clamp(0.55 * span_px, 1.85 * span_px);
+            let px_vec = -ty;
+            let py_vec = tx;
+            let perp = (bx * px_vec + by * py_vec).clamp(-0.65 * span_px, 0.65 * span_px);
+            (tx * along + px_vec * perp, ty * along + py_vec * perp)
+        } else {
+            // Sharp reversal (>90°, e.g., wall bounce): reset cleanly with zero backwards loop.
+            (rest_mx, rest_my)
+        }
+    } else {
+        (rest_mx, rest_my)
+    };
+
+    Some(StepGlide {
+        ox,
+        oy,
+        duration_ms,
+        t0_ms: now_ms,
+        dx: dx_tiles,
+        dy: dy_tiles,
+        mx,
+        my,
+        curved: true,
+        cadence_ms,
+        pixel_only: false,
+        authority_time_ms: None,
+        authority_interval_ms: None,
+        avg_step_px: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_steps_negative_glide_size_snaps_immediately() {
+        assert!(compute_step_glide(None, -1.0, 0.0, -1.0, 50.0, 1000.0).is_none());
+        assert!(compute_step_glide(None, 0.0, 0.0, 8.0, 50.0, 1000.0).is_none());
+    }
+
+    #[test]
+    fn single_step_interpolates_linearly_to_zero() {
+        let g = compute_step_glide(None, -1.0, 0.0, 8.0, 50.0, 100.0).expect("glide");
+        assert!((g.ox + 32.0).abs() < 1e-4);
+        assert_eq!(g.oy, 0.0);
+        assert!(g.is_active(100.0));
+        assert_eq!(g.sample(100.0), [-32.0, 0.0]);
+        let mid = g.sample(100.0 + g.duration_ms * 0.5);
+        assert!((mid[0] + 16.0).abs() < 1e-3);
+        assert_eq!(g.sample(100.0 + g.duration_ms), [0.0, 0.0]);
+        assert!(!g.is_active(100.0 + g.duration_ms));
+    }
+
+    #[test]
+    fn perpendicular_turn_drops_residual_offset_while_straight_run_blends() {
+        let first = compute_step_glide(None, -1.0, 0.0, 8.0, 50.0, 100.0).unwrap();
+        // Same axis continuation at half duration adds remaining -16px (clamped to -48px).
+        let straight = compute_step_glide(
+            Some(first),
+            -1.0,
+            0.0,
+            8.0,
+            50.0,
+            100.0 + first.duration_ms * 0.5,
+        )
+        .unwrap();
+        assert!((straight.ox + 48.0).abs() < 1e-3);
+
+        // 90° turn drops previous X residual cleanly.
+        let turned = compute_step_glide(
+            Some(first),
+            0.0,
+            -1.0,
+            8.0,
+            50.0,
+            100.0 + first.duration_ms * 0.5,
+        )
+        .unwrap();
+        assert_eq!(turned.ox, 0.0);
+        assert!((turned.oy + 32.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn throw_glide_clamps_duration_and_long_teleport_snaps() {
+        // Multi-tile throw with glide_size > 0 glides smoothly.
+        let throw = compute_step_glide(None, -4.0, 0.0, 16.0, 50.0, 500.0).expect("throw");
+        assert!((throw.ox + 128.0).abs() < 1e-3);
+        assert!(throw.duration_ms >= 50.0 * 0.85 - 1e-6);
+        assert!(throw.duration_ms <= 50.0 * 2.5 + 1e-6);
+
+        // Multi-tile TCP burst with glide_size == 0 up to 4 tiles glides smoothly;
+        // longer teleports (>4 when glide_size == 0, >8 when glide_size > 0) and NO_STEPS snap.
+        let burst = compute_step_glide(None, -3.0, 0.0, 0.0, 50.0, 500.0).expect("tcp burst");
+        assert!((burst.ox + 96.0).abs() < 1e-3);
+        assert!(burst.duration_ms >= 50.0 * 0.85 - 1e-6);
+        assert!(burst.duration_ms <= 50.0 * 4.0 + 1e-6);
+
+        let burst4 = compute_step_glide(None, -4.0, 0.0, 0.0, 50.0, 500.0).expect("4-tile burst");
+        assert!((burst4.ox + 128.0).abs() < 1e-3);
+
+        assert!(compute_step_glide(None, -5.0, 0.0, 0.0, 50.0, 500.0).is_none());
+        assert!(compute_step_glide(None, -3.0, 0.0, -1.0, 50.0, 500.0).is_none());
+        assert!(compute_step_glide(None, -10.0, 0.0, 16.0, 50.0, 500.0).is_none());
+    }
+
+    #[test]
+    fn trajectory_glide_glides_multi_tile_default_speed_and_snaps_no_steps() {
+        assert!(compute_trajectory_glide(None, -1.0, 0.0, -1.0, 50.0, 100.0).is_none());
+        assert!(compute_trajectory_glide(None, -10.0, 0.0, 0.0, 50.0, 100.0).is_none());
+
+        // Multi-tile knockback / throw with glide_size == 0 glides smoothly instead of snapping!
+        let g = compute_trajectory_glide(None, -3.0, -1.0, 0.0, 50.0, 100.0).expect("throw");
+        assert!(g.curved);
+        assert!((g.ox + 96.0).abs() < 1e-3);
+        assert!((g.oy + 32.0).abs() < 1e-3);
+        assert_eq!(g.sample(100.0), [g.ox, g.oy]);
+        assert_eq!(g.sample(100.0 + g.duration_ms), [0.0, 0.0]);
+        // Monotonic non-overshooting launch from rest: x stays in [-96, 0] for every sample.
+        let mut prev_x = g.ox;
+        for step in 1..=20 {
+            let t = 100.0 + g.duration_ms * (step as f64 / 20.0);
+            let [sx, sy] = g.sample(t);
+            assert!(sx >= prev_x - 1e-4 && sx <= 1e-4, "overshoot x={sx} prev={prev_x}");
+            assert!(sy <= 1e-4, "overshoot y={sy}");
+            prev_x = sx;
+        }
+    }
+
+    #[test]
+    fn trajectory_glide_preserves_diagonal_continuity_without_corner_snapping() {
+        // Bresenham diagonal throw/pull: East then North mid-glide.
+        let step1 = compute_trajectory_glide(None, -1.0, 0.0, 0.0, 50.0, 0.0).unwrap();
+        let mid_t = step1.duration_ms * 0.45;
+        let before_turn = step1.sample(mid_t);
+        assert!(before_turn[0] < -5.0, "still moving east before turn");
+
+        // Second step North arrives at mid_t: visual world position MUST be C0 continuous
+        // (no X jump to 0!) and arc smoothly diagonally toward target.
+        let step2 = compute_trajectory_glide(Some(step1), 0.0, -1.0, 0.0, 50.0, mid_t).unwrap();
+        let at_turn = step2.sample(mid_t);
+        assert!(
+            (at_turn[0] - before_turn[0]).abs() < 1e-3,
+            "corner snap detected: before={} after={}",
+            before_turn[0],
+            at_turn[0]
+        );
+        assert!((at_turn[1] + 32.0).abs() < 1e-3);
+        // Curve remains curved and lands cleanly at (0, 0).
+        let quarter = step2.sample(mid_t + step2.duration_ms * 0.25);
+        assert!(quarter[0] > at_turn[0] && quarter[0] < 1.0);
+        assert!(quarter[1] > at_turn[1] && quarter[1] < 0.0);
+        assert_eq!(step2.sample(mid_t + step2.duration_ms), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn trajectory_glide_damps_sharp_reversal_with_zero_backwards_overshoot() {
+        let east = compute_trajectory_glide(None, -1.0, 0.0, 0.0, 50.0, 0.0).unwrap();
+        let mid_t = east.duration_ms * 0.3;
+        // Sudden 180° bounce back West (dx = +1.0 => target is West, ox > 0).
+        let bounce = compute_trajectory_glide(Some(east), 1.0, 0.0, 0.0, 50.0, mid_t).unwrap();
+        let start_x = bounce.ox;
+        assert!(start_x > 0.0);
+        for step in 1..=20 {
+            let t = mid_t + bounce.duration_ms * (step as f64 / 20.0);
+            let [sx, _] = bounce.sample(t);
+            assert!(
+                sx <= start_x + 1e-3 && sx >= -1e-3,
+                "reversal looped backwards or overshot: sx={sx} start={start_x}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_and_invalid_inputs_snap_without_poisoning_glides() {
+        assert!(compute_step_glide(None, f32::NAN, 0.0, 8.0, 50.0, 100.0).is_none());
+        assert!(compute_step_glide(None, -1.0, f32::INFINITY, 8.0, 50.0, 100.0).is_none());
+        assert!(compute_step_glide(None, -1.0, 0.0, 8.0, 0.0, 100.0).is_none());
+        assert!(compute_trajectory_glide(None, f32::NAN, 0.0, 0.0, 50.0, 100.0).is_none());
+        assert!(compute_trajectory_glide(None, -1.0, 0.0, f32::NAN, 50.0, 100.0).is_none());
+        assert!(compute_trajectory_glide(None, -1.0, 0.0, 0.0, -5.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn step_glide_zero_offset_reversal_returns_none_with_no_phantom_active_glide() {
+        let east = compute_step_glide(None, -1.0, 0.0, 32.0, 50.0, 100.0).unwrap();
+        // Immediate same-timestamp reversal cancels ox = +32 + (-32) = 0 -> must snap to None.
+        assert!(compute_step_glide(Some(east), 1.0, 0.0, 32.0, 50.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn trajectory_glide_snaps_rapid_subtile_pixel_oscillation_and_ignores_stale_cadence() {
+        // Sub-tile shake (+2px then -2px within active glide window) must snap instead of flickering.
+        let shake1 = compute_trajectory_glide(None, -2.0 / 32.0, 0.0, 0.0, 50.0, 100.0)
+            .expect("initial one-shot nudge glides");
+        assert!(shake1.is_active(140.0));
+        assert!(
+            compute_trajectory_glide(Some(shake1), 4.0 / 32.0, 0.0, 0.0, 50.0, 140.0).is_none(),
+            "opposing sub-tile oscillation must snap cleanly instead of compounding Hermite lag"
+        );
+
+        // Stale cadence (>550ms old) must not pollute a fresh step's duration.
+        let fast_prev = StepGlide {
+            ox: -32.0,
+            oy: 0.0,
+            duration_ms: 60.0,
+            t0_ms: 0.0,
+            dx: -1.0,
+            dy: 0.0,
+            mx: 40.0,
+            my: 0.0,
+            curved: true,
+            cadence_ms: 52.0,
+            pixel_only: false,
+            authority_time_ms: None,
+            authority_interval_ms: None,
+            avg_step_px: None,
+        };
+        let fresh = compute_trajectory_glide(Some(fast_prev), -1.0, 0.0, 0.0, 50.0, 5000.0)
+            .expect("fresh move");
+        assert_eq!(fresh.cadence_ms, 0.0);
+        let cold = compute_step_glide(None, -1.0, 0.0, 0.0, 50.0, 5000.0);
+        let _ = cold;
+        let cold_t = compute_trajectory_glide(None, -1.0, 0.0, 0.0, 50.0, 5000.0).unwrap();
+        assert!((fresh.duration_ms - cold_t.duration_ms).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fast_ghost_flight_maintains_constant_velocity_and_absorbs_wan_jitter() {
+        // Ghost moving East at 1 tile / 50ms (`glide_size = 32`, `tick_ms = 50`).
+        let g1 = compute_step_glide(None, -1.0, 0.0, 32.0, 50.0, 0.0).unwrap();
+        assert!(
+            g1.duration_ms >= 65.0,
+            "initial ghost step needs jitter reserve above 50ms, got {}",
+            g1.duration_ms
+        );
+        // Late packet arriving at 62ms (12ms WAN jitter) must still be gliding smoothly (no dead freeze!).
+        assert!(g1.is_active(62.0));
+        // Early follow-up packet arriving 35ms after g1: remaining offset chains cleanly AND
+        // velocity stays locked to nominal 32px / 50ms = 0.64 px/ms (no speed-up burst!).
+        let g2 = compute_step_glide(Some(g1), -1.0, 0.0, 32.0, 50.0, 35.0).unwrap();
+        let vel = (g2.ox.abs() as f64) / g2.duration_ms;
+        assert!(
+            (vel - 0.64).abs() < 0.05,
+            "ghost velocity must stay constant near 0.64 px/ms, got {vel:.3} (ox={}, ms={})",
+            g2.ox,
+            g2.duration_ms
+        );
+        // Heading adjustment NE -> E keeps East momentum without corner-cutting Y.
+        let ne = compute_step_glide(None, -1.0, -1.0, 32.0, 50.0, 100.0).unwrap();
+        let turn_e = compute_step_glide(Some(ne), -1.0, 0.0, 32.0, 50.0, 130.0).unwrap();
+        assert!(turn_e.ox < -32.0, "must preserve East residual momentum");
+        assert!(turn_e.oy.abs() < 1e-4, "must drop orthogonal North remnant");
+    }
+
+    #[test]
+    fn authority_time_tracks_true_server_cadence_across_jittery_arrival_timestamps() {
+        // Server steps 1 tile every 200 ms (`wt * 100 = 1000, 1200, 1400, 1600`), while
+        // `glide_size = 0` defaults to 400 ms/tile and WAN arrival times jitter wildly
+        // (dt = 260 ms late, then 140 ms early, then 220 ms late).
+        let g1 = compute_step_glide_with_authority(None, -1.0, 0.0, 0.0, 50.0, 1000.0, Some(1000.0))
+            .expect("step 1");
+        assert_eq!(g1.authority_time_ms, Some(1000.0));
+        assert_eq!(g1.authority_interval_ms, None);
+
+        let g2 =
+            compute_step_glide_with_authority(Some(g1), -1.0, 0.0, 0.0, 50.0, 1260.0, Some(1200.0))
+                .expect("step 2");
+        assert_eq!(g2.authority_time_ms, Some(1200.0));
+        assert_eq!(g2.authority_interval_ms, Some(200.0));
+
+        // Step 3 repeats the 200 ms authoritative interval -> locks onto true 200 ms cadence
+        // (32 px / 200 ms = 0.16 px/ms) instead of default 400 ms/tile despite 140 ms arrival gap.
+        let g3 =
+            compute_step_glide_with_authority(Some(g2), -1.0, 0.0, 0.0, 50.0, 1400.0, Some(1400.0))
+                .expect("step 3");
+        assert_eq!(g3.authority_interval_ms, Some(200.0));
+        assert!(
+            g3.duration_ms <= 220.0,
+            "confirmed 200ms authority cadence must not stay sluggish at 400ms, got {}",
+            g3.duration_ms
+        );
+
+        let g4 =
+            compute_step_glide_with_authority(Some(g3), -1.0, 0.0, 0.0, 50.0, 1620.0, Some(1600.0))
+                .expect("step 4");
+        assert_eq!(g4.authority_interval_ms, Some(200.0));
+        assert!(
+            g4.duration_ms >= 195.0 && g4.duration_ms <= 220.0,
+            "steady authority-paced glide should stay near 200ms + reserve, got {}",
+            g4.duration_ms
+        );
+    }
+
+    #[test]
+    fn sub_tile_pixel_movement_stays_active_across_25ms_wan_jitter() {
+        // Continuous 20 Hz sub-tile pixel movement (`dx = -0.25` = 8 px/tick, `glide_size = 8`,
+        // `tick_ms = 50`). Previously had only ~8.3 ms cushion (58.3 ms duration) and froze on
+        // every 25 ms WAN jitter spike.
+        let g1 = compute_step_glide_with_authority(None, -0.25, 0.0, 8.0, 50.0, 0.0, Some(0.0))
+            .expect("sub-tile step 1");
+        assert!(
+            g1.duration_ms >= 75.0 && g1.duration_ms <= 90.0,
+            "sub-tile step needs >=25ms jitter reserve without bloating latency, got {}",
+            g1.duration_ms
+        );
+        // Packet delayed by 25 ms WAN jitter (arriving at 75 ms instead of 50 ms): MUST still glide!
+        assert!(
+            g1.is_active(75.0),
+            "sub-tile glide stalled before 25ms WAN jitter window (dur={})",
+            g1.duration_ms
+        );
+
+        // Follow-up late packet at t=75 ms, then another at t=150 ms (back-to-back 25 ms jitter):
+        let g2 =
+            compute_step_glide_with_authority(Some(g1), -0.25, 0.0, 8.0, 50.0, 75.0, Some(50.0))
+                .expect("sub-tile step 2");
+        assert!(
+            g2.is_active(75.0 + 75.0),
+            "continuing sub-tile step must remain active across 25ms WAN jitter (dur={})",
+            g2.duration_ms
+        );
+
+        let g3 =
+            compute_step_glide_with_authority(Some(g2), -0.25, 0.0, 8.0, 50.0, 150.0, Some(100.0))
+                .expect("sub-tile step 3");
+        assert_eq!(g3.authority_interval_ms, Some(50.0));
+        assert!(
+            g3.is_active(150.0 + 75.0),
+            "confirmed 20 Hz sub-tile cadence must remain active across 25ms jitter (dur={})",
+            g3.duration_ms
+        );
+
+        // Early packet burst (arriving 15 ms after g3) clamps duration so lag never bloats.
+        let g4 =
+            compute_step_glide_with_authority(Some(g3), -0.25, 0.0, 8.0, 50.0, 165.0, Some(150.0))
+                .expect("sub-tile catch-up burst");
+        assert!(
+            g4.duration_ms <= 50.0 + 50.0 * 0.75 + 1e-6,
+            "burst catch-up duration must stay bounded, got {}",
+            g4.duration_ms
+        );
+    }
+}

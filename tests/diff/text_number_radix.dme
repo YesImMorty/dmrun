@@ -1,0 +1,17 @@
+/proc/invalid_radix(value, radix)
+	try
+		world.log << text2num(value, radix)
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	world.log << "[text2num("+ff!", 16)] [text2num("-0x20", 16)] [text2num("z", 36)] [text2num("0x", 16)]"
+	world.log << "[text2num("10.1", 2)] [text2num("1e-2", 2)] [text2num("0x10.8", 16)] [text2num("0x1000000000000", 16)]"
+	world.log << "[text2num("  -0x10.8")] [text2num("0x10p-1")] [text2num("1.25e+2tail")] [text2num("1e+")]"
+	world.log << "[isnull(text2num("Infinity"))] [isnull(text2num("NaN"))] [isnull(text2num("1e39"))]"
+	invalid_radix("10", 1)
+	invalid_radix("10", 37)
+	invalid_radix("10", null)
+	invalid_radix("10", "16")
+	invalid_radix(42, 0)
+	del world

@@ -1,0 +1,16 @@
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/obj/switch_fixture
+/world/New()
+    var/turf/T = locate(1,1,1)
+    var/area/A = T.loc
+    var/obj/O = new /obj/switch_fixture(T)
+    O.tag = "switch_fixture"
+    var/obj/nested = new /obj(O)
+    nested.tag = "nested"
+    world.log << "type [(locate(/obj/switch_fixture) in A) == O] explicit [locate(/obj/switch_fixture,A) == O]"
+    world.log << "tag [(locate("switch_fixture") in A) == O] ref [(locate("\ref[O]") in A) == O]"
+    world.log << "nested [isnull(locate("nested") in A)]"
+    shutdown()

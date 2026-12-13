@@ -1,0 +1,36 @@
+#define ICON 'icons/walls.dmi'
+
+/obj/target
+	name = "tgt"
+	dir = NORTH
+	layer = 5
+	icon = ICON
+	icon_state = "base"
+
+/image/sub
+	layer = 12
+
+/world/New()
+	var/obj/target/T = new
+	var/image/I0 = image(T)
+	world.log << "I0: loc=[I0.loc] name=[I0.name] dir=[I0.dir] layer=[I0.layer] icon=[I0.icon == ICON] st=[I0.icon_state]"
+	var/image/I1 = new(T)
+	world.log << "I1: loc=[I1.loc] name=[I1.name] dir=[I1.dir] layer=[I1.layer] icon=[I1.icon == ICON] st=[I1.icon_state]"
+	var/image/I2 = new(ICON, T, "st1", 7, EAST)
+	world.log << "I2: loc=[I2.loc] icon=[I2.icon == ICON] state=[I2.icon_state] layer=[I2.layer] dir=[I2.dir]"
+	var/image/I3 = new(null, "st2", 8, dir = WEST)
+	world.log << "I3: loc=[isnull(I3.loc)] icon=[isnull(I3.icon)] state=[I3.icon_state] layer=[I3.layer] dir=[I3.dir]"
+	var/image/I4 = new(ICON, "st3")
+	world.log << "I4: loc=[isnull(I4.loc)] icon=[I4.icon == ICON] state=[I4.icon_state]"
+	var/image/sub/I6 = new(ICON, T, "st6", dir = EAST)
+	world.log << "I6: type=[I6.type == /image/sub] loc=[I6.loc] layer=[I6.layer] dir=[I6.dir]"
+	var/mutable_appearance/M1 = new(ICON, "st4", 9, SOUTH)
+	world.log << "M1: icon=[M1.icon == ICON] state=[M1.icon_state] layer=[M1.layer] dir=[M1.dir]"
+	var/mutable_appearance/M2 = new(T)
+	world.log << "M2: name=[M2.name] dir=[M2.dir] layer=[M2.layer] icon=[M2.icon == ICON]"
+	var/datum/D = new
+	var/image/I5 = new(null, D, "st5")
+	world.log << "I5: loc=[I5.loc] state=[I5.icon_state] refc=[refcount(D)]"
+	I5 = null
+	world.log << "after clear refc=[refcount(D)]"
+	del(world)

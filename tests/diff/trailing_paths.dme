@@ -1,0 +1,5 @@
+/datum/mood_event/wellfed
+/datum/mood_event/too_wellfed
+/world/New()
+	world.log << "paths [ispath(/atom/)] [ispath(TRUE ? /datum/mood_event/wellfed : /datum/mood_event/too_wellfed)]"
+	del world

@@ -1,0 +1,37 @@
+// SPLURT's spawn helpers keep a selected type in the return slot.
+/datum/package
+    var/label
+    New(text = "default")
+        label = text
+
+/proc/build_package(text)
+    . = /datum/package
+    if(text)
+        . = new .(text)
+    else
+        . = new .
+
+/obj/marker
+
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+/world/New()
+    var/datum/package/p = build_package("delivered")
+    var/datum/package/q = build_package(null)
+    world.log << "constructed [p.label] [q.label] [p != q]"
+    var/obj/marker/placed = new(locate(1,1,1))
+    var/obj/marker/unplaced = new
+    var/obj/other = new(locate(2,1,1))
+    var/seen_placed = 0
+    var/seen_unplaced = 0
+    var/seen_world_turf = 0
+    var/seen_other = 0
+    for(var/obj/marker/item as anything)
+        seen_placed |= (item == placed)
+        seen_unplaced |= (item == unplaced)
+        seen_world_turf |= (item == locate(1,1,1))
+        seen_other |= (item == other)
+    world.log << "implicit [seen_placed] [seen_unplaced] [seen_world_turf] [seen_other]"
+    shutdown()

@@ -1,0 +1,108 @@
+// /savefile: paths, cd, dir (Add/Remove), buffers and eof, lists, paths, objects (type, Write skips tmp/initial), ExportText/ImportText, files on disk.
+/obj/thing
+	var/power = 3
+	var/tmp/cache = 7
+	var/list/stuff
+	var/datum/thing2/friend
+/datum/thing2
+	var/n = 1
+/proc/sortList(list/L)
+	. = L.Copy()
+	for(var/i in 1 to length(.))
+		for(var/j in 1 to length(.) - i)
+			if(sorttext(.[j], .[j + 1]) < 0)
+				var/t = .[j]
+				.[j] = .[j + 1]
+				.[j + 1] = t
+/proc/dirlist(savefile/F)
+	var/t = ""
+	var/list/L = sortList(F.dir)
+	for(var/d in L) t += "[d],"
+	return t
+/world/New()
+	fdel("t.sav")
+	var/savefile/F = new("t.sav")
+	world.log << "cd=[F.cd] name=[F.name] eof=[F.eof] dir=[dirlist(F)]"
+	F["num"] << 5
+	F["text"] << "hi"
+	F["list"] << list(1, "a", list(2))
+	F["assoc"] << list("k" = 3, "j" = null)
+	F["path"] << /obj/thing
+	F["sub/deep/x"] << 9
+	world.log << "dir=[dirlist(F)] cd=[F.cd]"
+	F.cd = "sub"
+	world.log << "cd=[F.cd] dir=[dirlist(F)]"
+	F.cd = "deep"
+	var/x
+	F["x"] >> x
+	world.log << "cd=[F.cd] x=[x]"
+	F.cd = ".."
+	world.log << "cd=[F.cd]"
+	F.cd = "/"
+	F.cd = "buf"
+	F << 1
+	F << "two"
+	F << 3
+	world.log << "eof after write=[F.eof]"
+	F.cd = "/buf"
+	var/a
+	var/b
+	var/c
+	var/d
+	F >> a
+	world.log << "eof mid=[F.eof]"
+	F >> b
+	F >> c
+	world.log << "eof end=[F.eof]"
+	F >> d
+	world.log << "buf [a] [b] [c] [d]"
+	F.eof = 0
+	F >> a
+	world.log << "rewind [a]"
+	F.cd = "/"
+	var/list/L
+	F["list"] >> L
+	world.log << "list [L.len] [L[1]] [L[2]] [islist(L[3])]"
+	F["assoc"] >> L
+	world.log << "assoc [L["k"]] [("j" in L)]"
+	var/p
+	F["path"] >> p
+	world.log << "path [p] [ispath(p)]"
+	F["missing"] >> p
+	world.log << "missing [p] dir=[dirlist(F)]"
+	var/obj/thing/T = new
+	T.power = 9
+	T.cache = 99
+	T.stuff = list(1,2)
+	T.name = "bob"
+	T.friend = new
+	T.friend.n = 5
+	F["obj"] << T
+	F.cd = "/obj"
+	world.log << "objdir=[dirlist(F)]"
+	F.cd = "/"
+	var/obj/thing/T2
+	F["obj"] >> T2
+	world.log << "read [T2.type] [T2.power] [T2.cache] [T2.stuff.len] [T2.name] [T2.friend.n] [T2.loc] same=[T2 == T]"
+	F.dir.Remove("num")
+	world.log << "removed dir=[dirlist(F)]"
+	F.dir.Add("made")
+	world.log << "added dir=[dirlist(F)]"
+	world.log << F.ExportText("/obj")
+	var/savefile/G = new("t.sav")
+	var/n2
+	del F
+	del G
+	var/savefile/H = new("t.sav")
+	H["sub/deep/x"] >> n2
+	world.log << "reopen [n2] [dirlist(H)]"
+	var/savefile/I = new
+	I.ImportText("/", "a = 1\nb = \"x\"\nc\n\td = list(1,2)\n")
+	var/q
+	I["a"] >> q
+	var/r
+	I["c/d"] >> r
+	world.log << "import [q] [dirlist(I)] [length(r)] name=[I.name ? 1 : 0]"
+	world.log << I.ExportText()
+	fdel("t.sav")
+	del world

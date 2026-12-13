@@ -1,0 +1,33 @@
+// Three connections from the same player: fresh, returning, then after a transfer.
+var/mob/original_body
+var/mob/observer/ghost
+var/connections = 0
+
+/mob/observer
+
+/world/New()
+    ..()
+    world.log << "SESSION ready [byond_version].[byond_build]"
+
+/client
+    var/mob/entry_usr
+    var/mob/entry_mob
+    var/mob/parent_result
+
+/client/New()
+    connections++
+    entry_usr = usr
+    entry_mob = mob
+    . = ..()
+    parent_result = .
+    world.log << "SESSION [connections] entry-null=[isnull(entry_usr)] entry-body=[!!entry_usr && entry_usr == original_body] entry-ghost=[!!entry_usr && entry_usr == ghost] before-null=[isnull(entry_mob)] same=[entry_usr == mob] parent=[parent_result == mob]"
+    if (connections == 1)
+        original_body = mob
+    if (connections == 2)
+        ghost = new
+        mob = ghost
+    world.log << "SESSION done [connections]"
+
+/mob/Logout()
+    ..()
+    world.log << "SESSION logout [connections]"

@@ -1,0 +1,42 @@
+/datum/loop_probe
+    var/index = 88
+    proc/check()
+        for(index in 3 to 1)
+            world.log << "unexpected"
+        world.log << "empty [index]"
+        for(index in 3 to 1 step -1)
+            world.log << "down [index]"
+        world.log << "downend [index]"
+        for(index in 1 to 5)
+            world.log << "iteration [index]"
+            if(index == 2)
+                index = 4
+        world.log << "mutated [index]"
+        for(index in 1 to 4)
+            if(index == 2)
+                index--
+                break
+        world.log << "break [index]"
+        var/local_index = 88
+        for(local_index in 1 to 2)
+            continue
+        world.log << "local [local_index]"
+    proc/drain(list/queue)
+        index = 0
+        for(index in 1 to length(queue))
+            world.log << "timer [queue[index]]"
+        if(index)
+            queue.Cut(1, index + 1)
+        world.log << "remaining [queue.len]"
+        index = 0
+        for(index in 1 to length(queue))
+            world.log << "unexpected timer"
+        if(index)
+            queue.Cut(1, index + 1)
+        world.log << "empty remaining [queue.len]"
+/world/New()
+    var/datum/loop_probe/P = new
+    P.check()
+    world.log << "field [P.index]"
+    P.drain(list("a", "b"))
+    shutdown()

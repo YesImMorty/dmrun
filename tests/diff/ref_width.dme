@@ -1,0 +1,7 @@
+/world/New()
+	var/datum/a = new
+	var/reference = ref(a)
+	var/tail = copytext(reference, -7, -1)
+	var/regex/hex = regex(@"^[a-f0-9]{6}$")
+	world.log << "[length(reference)] [length(tail)] [!!hex.Find(tail)] [locate(reference) == a]"
+	del world

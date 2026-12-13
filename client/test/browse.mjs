@@ -1,0 +1,1531 @@
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import {
+  BRIDGE,
+  createReplacementFrame,
+  extractExternalIframe,
+  extractExternalRedirect,
+  isDockedBrowserReadyMessage,
+  isIframeDragMovePayload,
+  isIframeDragStartPayload,
+  isIframeHotkeyPayload,
+  normalizeCacheImageUrl,
+  prepareDocument,
+  rewriteBrowseNavigation,
+  startIframeMoveDrag,
+  stripLeadingMacroComment,
+} from '../dist/browse.js';
+import { parseWinsetParams } from '../dist/skin.js';
+
+assert.deepEqual(
+  parseWinsetParams('parent=default&name=East%2bUP&command=KeyUp+%22East%22+%5b%5bmap.mouse-pos%5d%5d+%5b%5bmap.size%5d%5d'),
+  { parent: 'default', name: 'East+UP', command: 'KeyUp "East" [[map.mouse-pos]] [[map.size]]' },
+);
+assert.deepEqual(
+  parseWinsetParams('parent=default;name=East+UP;command="KeyUp East"'),
+  { parent: 'default', name: 'East+UP', command: 'KeyUp East' },
+);
+
+const doc = prepareDocument(`
+<html><head><title>Lobby</title></head><body>
+<script>
+  function focusMap() {
+    location = 'byond://winset?id=mapwindow.map&focus=true';
+    window.location.href = "byond://?src=0x1;action=loaded";
+    window.location.assign('byond://winset?command=.send-lobby-text');
+    location.replace("byond://winget?id=map&property=size&callback=Byond.__callbacks__[0]");
+  }
+</script>
+<script>var note = "literal location = 'byond://ignored'";</script>
+</body></html>`, undefined, 3, 'scope-1');
+
+assert.ok(doc.includes("window.__dmrunLocation.href = 'byond://winset?id=mapwindow.map&focus=true'"));
+assert.ok(doc.includes('window.__dmrunLocation.href = "byond://?src=0x1;action=loaded"'));
+assert.ok(doc.includes("window.__dmrunLocation.assign('byond://winset?command=.send-lobby-text')"));
+assert.ok(doc.includes('window.__dmrunLocation.replace("byond://winget?id=map&property=size&callback=Byond.__callbacks__[0]")'));
+assert.ok(doc.includes(`var note = "literal location = 'byond://ignored'"`));
+
+const ready = '?action=ehjax&type=datum&datum=chatOutput&proc=doneLoading';
+assert.equal(isDockedBrowserReadyMessage({ dmrunTopic: ready }), true);
+assert.equal(isDockedBrowserReadyMessage({ dmrunCall: 'byond://' + ready.replaceAll('&', ';') }), true);
+assert.equal(isDockedBrowserReadyMessage({ dmrunCall: 'byond://?tgui=1&type=ready' }), true);
+assert.equal(isDockedBrowserReadyMessage({ dmrunTopic: '?tgui=1;type=ready' }), true);
+assert.equal(isDockedBrowserReadyMessage({ dmrunTopic: ready.replace('doneLoading', 'ping') }), false);
+assert.equal(isDockedBrowserReadyMessage({ dmrunTopic: ready.replace('chatOutput', 'other') }), false);
+assert.equal(isDockedBrowserReadyMessage({ dmrunCall: 'byond://winset?tgui=1&type=ready' }), false);
+
+const scripts = prepareDocument(`
+<head data-chat>
+  <script src="jquery.min.js" data-note="a > b"></script>
+  <script src='https://cdn.example/jquery.js'></script>
+  <script src="keep.js" crossorigin="use-credentials"></script>
+  <script src="errorHandler.js"></script>
+  <script src="https://cdn.example/js/browserOutput.1234abcd.js"></script>
+  <script type="application/json">{"example":"location = 1"}</script>
+  <!-- <script src="not-a-script.js"></script> -->
+</head>
+`, undefined, 7, 'scope');
+assert.ok(scripts.trimStart().startsWith('<head data-chat><base href="http://127.0.0.1/cache/scope/">'));
+assert.ok(scripts.includes('<script crossorigin="anonymous" src="jquery.min.js" data-note="a > b">'));
+assert.ok(scripts.includes("<script src='https://cdn.example/jquery.js'>"));
+assert.ok(scripts.includes('<script src="keep.js" crossorigin="use-credentials">'));
+assert.ok(scripts.includes('window.__dmrunLoadScript("http://127.0.0.1/cache/scope/errorHandler.js","")'));
+assert.ok(scripts.includes('window.__dmrunLoadScript("https://cdn.example/js/browserOutput.1234abcd.js","")'));
+assert.ok(scripts.includes('<script type="application/json">{"example":"location = 1"}</script>'));
+assert.ok(scripts.includes('<!-- <script src="not-a-script.js"></script> -->'));
+
+// Verify BRIDGE runtime hooks in a sandboxed VM context (window.open, navigation, form submit, runByond).
+const match = BRIDGE.match(/<script>([\s\S]*)<\/script>/i);
+assert.ok(match, 'BRIDGE must contain <script>');
+const posted = [];
+const listeners = { window: {}, document: {}, navigation: {} };
+const windowEvents = new EventTarget();
+const timers = [];
+const nativeNavigations = [];
+const scriptSources = new Map();
+const scriptLoads = [];
+const sandbox = {
+  EventTarget: class extends EventTarget {},
+  URL,
+  URLSearchParams,
+  location: {
+    get href() { return 'about:srcdoc'; },
+    set href(url) { nativeNavigations.push(['href', url]); },
+    assign(url) { nativeNavigations.push(['assign', url]); },
+    replace(url) { nativeNavigations.push(['replace', url]); },
+  },
+  document: {
+    baseURI: 'http://127.0.0.1/cache/',
+    get cookie() { throw new DOMException('opaque origin', 'SecurityError'); },
+    set cookie(_) { throw new DOMException('opaque origin', 'SecurityError'); },
+    createElement() { return { remove() {} }; },
+    head: {
+      append(script) { new vm.Script(script.text).runInContext(context); },
+    },
+    addEventListener(type, fn) { (listeners.document[type] ??= []).push(fn); },
+    dispatchEvent(event) { (listeners.document[event.type] ?? []).forEach(fn => fn(event)); },
+  },
+  screen: {},
+  console: { log() {}, warn() {}, error() {} },
+  parent: { postMessage(data) { posted.push(data); } },
+  XMLHttpRequest: function () {},
+  MouseEvent: class extends Event {
+    constructor(type, { bubbles, ...coords }) { super(type, { bubbles }); Object.assign(this, coords); }
+  },
+  SubmitEvent: class extends Event {
+    constructor(type, options) {
+      super(type, options);
+      this.submitter = options.submitter ?? null;
+    }
+  },
+  HTMLFormElement: class extends EventTarget {
+    entries = [['one', 'two']];
+    elements = [];
+    getAttribute(name) { return name === 'action' ? ready : null; }
+    reportValidity() { return true; }
+    submit() { throw new Error('Native BYOND form submission'); }
+    requestSubmit() { throw new Error('Native BYOND form submission'); }
+  },
+  async fetch(url, options) {
+    assert.equal(options.credentials, 'omit');
+    scriptLoads.push(url);
+    return { ok: true, text: () => scriptSources.get(url) };
+  },
+  HTMLImageElement: class {
+    constructor(src) {
+      Object.assign(this, { src, isConnected: true, naturalWidth: 0, srcset: '' });
+    }
+  },
+  setTimeout(fn) { timers.push(fn); },
+  navigation: { addEventListener(type, fn) { (listeners.navigation[type] ??= []).push(fn); } },
+  addEventListener(type, fn, options) {
+    (listeners.window[type] ??= []).push(fn);
+    windowEvents.addEventListener(type, fn, options);
+  },
+  removeEventListener(type, fn, options) { windowEvents.removeEventListener(type, fn, options); },
+  open() { return { orig: true }; },
+  FormData: class { constructor(form) { this.entries = form.entries; } forEach(cb) { for (const [k, v] of this.entries) cb(v, k); } },
+};
+const xhrPrototype = () => ({
+  open(method, url) { this.request = {method, url}; },
+  send() {},
+  get status() { return this.rawStatus ?? 0; },
+  get statusText() { return this.rawStatusText ?? ''; },
+});
+sandbox.XMLHttpRequest.prototype = xhrPrototype();
+sandbox.window = sandbox;
+sandbox.__dmrunDocument = 7;
+sandbox.__dmrunTgui = true;
+const context = vm.createContext(sandbox);
+vm.runInContext(match[1], context);
+const run = (source) => vm.runInContext(rewriteBrowseNavigation(source), context);
+
+// Frame focus identifies its document, and TGUI chrome retains its own mouse stream.
+const focusSignals = () => posted.filter(message => message.dmrunFocus);
+windowEvents.dispatchEvent(new Event('focus'));
+assert.equal(focusSignals().at(-1)?.generation, 7);
+const eventFor = (type, fields) => sandbox.document.dispatchEvent({ type, ...fields });
+let captured = null, mouseup = null;
+const handle = {
+  closest: () => true,
+  setPointerCapture: id => { captured = id; },
+  hasPointerCapture: id => id === captured,
+  releasePointerCapture: () => { captured = null; },
+};
+sandbox.document.addEventListener('mouseup', event => { mouseup = event; });
+eventFor('pointerdown', { target: handle, button: 0, pointerType: 'mouse', pointerId: 21, screenX: 10 });
+assert.equal(captured, 21);
+assert.equal(focusSignals().length, 2);
+eventFor('pointermove', { pointerId: 21, screenX: 50 });
+eventFor('pointercancel', { pointerId: 3 });
+assert.equal(captured, 21);
+eventFor('pointercancel', { pointerId: 21 });
+assert.equal(captured, null);
+assert.equal(mouseup?.screenX, 50);
+mouseup = null;
+eventFor('pointerdown', { target: handle, button: 0, pointerType: 'mouse', pointerId: 22 });
+eventFor('pointerup', { pointerId: 22 });
+assert.equal(captured, null);
+assert.equal(mouseup, null, 'a physical mouseup should be the only normal drag end');
+posted.length = 0;
+
+const unloadEvents = [];
+sandbox.onLegacyUnload = event => unloadEvents.push(event.type);
+run("window.addEventListener('unload', onLegacyUnload)");
+assert.equal(listeners.window.unload, undefined);
+assert.deepEqual(listeners.window.pagehide, [sandbox.onLegacyUnload]);
+windowEvents.dispatchEvent(new Event('pagehide'));
+run("window.removeEventListener('unload', onLegacyUnload)");
+windowEvents.dispatchEvent(new Event('pagehide'));
+assert.deepEqual(unloadEvents, ['pagehide']);
+
+const target = new sandbox.EventTarget();
+target.addEventListener('unload', sandbox.onLegacyUnload, { once: true });
+target.dispatchEvent(new Event('unload'));
+target.dispatchEvent(new Event('pagehide'));
+target.dispatchEvent(new Event('pagehide'));
+assert.deepEqual(unloadEvents, ['pagehide', 'pagehide']);
+
+assert.equal(sandbox.document.cookie, '');
+sandbox.document.cookie = 'theme=dark; Path=/; Expires=Fri, 31 Dec 2099 23:59:59 GMT';
+sandbox.document.cookie = '__proto__=safe=value';
+assert.equal(sandbox.document.cookie, 'theme=dark; __proto__=safe=value');
+sandbox.document.cookie = 'theme=light; Max-Age=0; Expires=Fri, 31 Dec 2099 23:59:59 GMT';
+sandbox.document.cookie = 'old=gone; expires=Sat, 01 Jan 2000 00:00:00 GMT';
+assert.equal(sandbox.document.cookie, '__proto__=safe=value');
+sandbox.document.cookie = '__proto__=gone; Max-Age=-1';
+assert.equal(sandbox.document.cookie, '');
+const writeBlocked = {
+  ...sandbox,
+  EventTarget: class extends EventTarget {},
+  addEventListener() {},
+  navigation: undefined,
+  XMLHttpRequest: function () {},
+  HTMLFormElement: undefined,
+  console: { ...sandbox.console },
+  document: {
+    ...sandbox.document,
+    addEventListener() {},
+    get cookie() { return 'native=value'; },
+    set cookie(_) { throw new DOMException('opaque write', 'SecurityError'); },
+  },
+};
+writeBlocked.window = writeBlocked;
+writeBlocked.XMLHttpRequest.prototype = xhrPrototype();
+vm.runInNewContext(match[1], writeBlocked);
+assert.equal(writeBlocked.document.cookie, 'native=value');
+writeBlocked.document.cookie = 'session=local';
+assert.equal(writeBlocked.document.cookie, 'session=local');
+assert.equal(sandbox.document.cookie, '');
+
+const localImage = new sandbox.HTMLImageElement('http://127.0.0.1/cache/card.gif');
+const externalImage = new sandbox.HTMLImageElement('https://example.com/cache/card.gif');
+const imageError = (target) => listeners.document.error.forEach(fn => fn({ target }));
+imageError(externalImage);
+assert.equal(timers.length, 0, 'external images must not be retried');
+for (let attempt = 1; attempt <= 6; attempt++) {
+  imageError(localImage);
+  timers.shift()();
+  assert.equal(new URL(localImage.src).searchParams.get('__dmrun_retry'), String(attempt));
+}
+imageError(localImage);
+assert.equal(timers.length, 0, 'stop retrying after the limit');
+const changedImage = new sandbox.HTMLImageElement('http://127.0.0.1/cache/first.png');
+imageError(changedImage);
+changedImage.src = 'http://127.0.0.1/cache/second.png';
+timers.shift()();
+assert.equal(changedImage.src, 'http://127.0.0.1/cache/second.png');
+
+// Mobile TGUI DmIcon retry-storm fix: tgui-core/Image.js appends malformed `?attempt=N` onto
+// URLs that already have a query string (`?state=foo&frame=1?attempt=1`). Verify canonical
+// normalization strips `attempt` & `__dmrun_retry`, rewrites cleanly, and caps at 6 attempts.
+assert.equal(
+  normalizeCacheImageUrl('http://127.0.0.1/cache/icon.png?state=foo&frame=1?attempt=2'),
+  'http://127.0.0.1/cache/icon.png?state=foo&frame=1',
+);
+assert.equal(
+  normalizeCacheImageUrl('http://127.0.0.1/cache/icon.png?state=foo&frame=1&__dmrun_retry=3?attempt=4'),
+  'http://127.0.0.1/cache/icon.png?state=foo&frame=1',
+);
+assert.equal(
+  normalizeCacheImageUrl('http://127.0.0.1/cache/card.gif?attempt=1'),
+  'http://127.0.0.1/cache/card.gif',
+);
+const dmIconImg = new sandbox.HTMLImageElement('http://127.0.0.1/cache/icons/dm.png?state=bar&frame=1');
+for (let attempt = 1; attempt <= 6; attempt++) {
+  imageError(dmIconImg);
+  // Simulate tgui-core/Image.js mutating src in bubble phase before browse.ts's timer fires.
+  dmIconImg.src += `?attempt=${attempt}`;
+  timers.shift()();
+  assert.equal(dmIconImg.src, `http://127.0.0.1/cache/icons/dm.png?state=bar&frame=1&__dmrun_retry=${attempt}`);
+}
+imageError(dmIconImg);
+assert.equal(timers.length, 0, 'Image.js ?attempt=N mutations must never reset browse.ts retry counter');
+assert.ok(BRIDGE.includes('.ImageButton__image img{display:block;}'), 'TGUI frames prevent collapsed inline img boxes');
+
+const takePosted = () => JSON.parse(JSON.stringify(posted.pop()));
+
+// WebView2's skin API shares the existing URL bridge. A reply from a
+// replaced document must stay separate from this document's pending reads.
+sandbox.BYOND.winset('tooltip', { isVisible: false, pos: '101,102' });
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://winset?id=tooltip&is-visible=false&pos=101%2C102', generation: 7 });
+sandbox.BYOND.command('say hello');
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://winset?command=say%20hello', generation: 7 });
+const mapSizes = sandbox.BYOND.winget('map', ['size', 'viewSize']);
+const winget = new URL(takePosted().dmrunCall);
+assert.equal(winget.searchParams.get('property'), 'size,view-size');
+const name = winget.searchParams.get('callback');
+function replyWinget(generation, value) {
+  for (const fn of listeners.window.message) fn({ source: sandbox.parent, data: {
+    dmrunCallback: { name, value }, generation,
+  } });
+}
+replyWinget(6, null);
+const size = { size: { x: 640, y: 480 }, 'view-size': { x: 512, y: 480 } };
+replyWinget(7, size);
+assert.deepEqual(await mapSizes, size);
+
+assert.equal(sandbox.open('byond://winset?command=.reconnect'), null);
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://winset?command=.reconnect', generation: 7 });
+
+let navPrevented = false;
+for (const fn of listeners.navigation.navigate ?? []) {
+  fn({ cancelable: true, destination: { url: 'byond://?src=0x2;ping=1' }, preventDefault() { navPrevented = true; } });
+}
+assert.equal(navPrevented, true);
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://?src=0x2;ping=1', generation: 7 });
+
+let formPrevented = false;
+for (const fn of listeners.window.submit ?? []) {
+  fn({
+    target: {
+      getAttribute(name) { return name === 'action' ? 'byond://?src=0x3' : null; },
+      entries: [['msg', 'hi there']],
+    },
+    preventDefault() { formPrevented = true; },
+  });
+}
+assert.equal(formPrevented, true);
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://?src=0x3&msg=hi+there', generation: 7 });
+
+let origRunByondCalled = 0;
+sandbox.runByond = () => { origRunByondCalled++; };
+for (const fn of listeners.document.DOMContentLoaded ?? []) fn();
+sandbox.runByond('byond://winset?mainwindow.input.focus=true');
+assert.equal(origRunByondCalled, 0);
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://winset?mainwindow.input.focus=true', generation: 7 });
+sandbox.runByond('http://example.com');
+assert.equal(origRunByondCalled, 1);
+
+const preload = new sandbox.XMLHttpRequest();
+preload.open('GET', '?asset_cache_preload_data=%7B%7D', true);
+preload.send(null);
+assert.deepEqual(takePosted(), { dmrunTopic: '?asset_cache_preload_data=%7B%7D', generation: 7 });
+
+// Early optional cache reads must still look missing to game code. Once the
+// file is published the same URL returns the real contents and status.
+sandbox.document.baseURI = 'http://127.0.0.1/cache/session/';
+const manifest = new sandbox.XMLHttpRequest();
+manifest.open('GET', 'manifest.json?version=current%20build', true);
+assert.equal(manifest.request.url, sandbox.document.baseURI + 'manifest.json?version=current%20build&__dmrun_cache_xhr=1');
+Object.assign(manifest, {rawStatus: 204, rawStatusText: 'No Content'});
+assert.equal(manifest.status, 404);
+assert.equal(manifest.statusText, 'Not Found');
+Object.assign(manifest, {rawStatus: 200, rawStatusText: 'OK'});
+assert.equal(manifest.status, 200);
+assert.equal(manifest.statusText, 'OK');
+for (const url of ['https://example.com/cache/session/manifest.json', '../peer/manifest.json', '/status']) {
+  manifest.open('GET', url, true);
+  Object.assign(manifest, {rawStatus: 204, rawStatusText: 'No Content'});
+  assert.equal(manifest.request.url, url);
+  assert.equal(manifest.status, 204);
+}
+sandbox.document.baseURI = 'http://127.0.0.1/cache/';
+
+sandbox.readyUrl = ready;
+assert.equal(run('var assignmentResult = (window.location = readyUrl); assignmentResult'), ready);
+assert.deepEqual(takePosted(), { dmrunTopic: ready, generation: 7 });
+run('if (true) window.location.href = readyUrl + "&window=browseroutput";');
+assert.deepEqual(takePosted(), { dmrunTopic: ready + '&window=browseroutput', generation: 7 });
+run("location.assign(`byond://?${'action=test'}`);");
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://?action=test', generation: 7 });
+run("window.location.replace('BYOND://?src=0x8');");
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://?src=0x8', generation: 7 });
+run("if (location.href === 'about:srcdoc') location = '/native'; location.assign('/other'); location.replace('/last');");
+assert.deepEqual(nativeNavigations, [['href', '/native'], ['assign', '/other'], ['replace', '/last']]);
+assert.equal(rewriteBrowseNavigation('let location = 1; obj.location = 2; location === 1;'), 'let location = 1; obj.location = 2; location === 1;');
+const literals = 'var regex = /window.location = foo/; // location = ignored';
+assert.equal(rewriteBrowseNavigation(literals), literals);
+
+const emit = (group, event, payload) => listeners[group][event].forEach(fn => fn(payload));
+let clickPrevented = false;
+emit('document', 'click', {
+  target: { closest: () => ({ getAttribute: () => ready }) },
+  preventDefault() { clickPrevented = true; },
+});
+assert.equal(clickPrevented, true);
+assert.deepEqual(takePosted(), { dmrunTopic: ready, generation: 7 });
+new sandbox.HTMLFormElement().submit();
+assert.deepEqual(takePosted(), { dmrunTopic: ready + '&one=two', generation: 7 });
+const form = new sandbox.HTMLFormElement();
+const submitter = {
+  form, type: 'submit', matches: () => false,
+  getAttribute: name => name === 'formaction' ? 'byond://?src=0x2' : null,
+};
+let cancelled = false;
+emit('window', 'click', {
+  target: { closest: () => submitter },
+  preventDefault() { cancelled = true; },
+});
+assert.equal(cancelled, true);
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://?src=0x2&one=two', generation: 7 });
+form.addEventListener('submit', event => event.preventDefault(), { once: true });
+form.requestSubmit(submitter);
+assert.deepEqual(posted, []);
+form.requestSubmit(submitter);
+assert.deepEqual(takePosted(), { dmrunCall: 'byond://?src=0x2&one=two', generation: 7 });
+const field = { tagName: 'INPUT', type: 'text', form };
+form.elements.push(field);
+cancelled = false;
+emit('window', 'keydown', { key: 'Enter', target: field, preventDefault() { cancelled = true; } });
+assert.equal(cancelled, true);
+assert.deepEqual(takePosted(), { dmrunTopic: ready + '&one=two', generation: 7 });
+emit('document', 'pointerdown', {});
+assert.deepEqual(takePosted(), { dmrunFocus: true, generation: 7 });
+
+navPrevented = false;
+emit('navigation', 'navigate', {
+  cancelable: true, destination: { url: 'http://127.0.0.1/cache/' + ready },
+  preventDefault() { navPrevented = true; },
+});
+assert.equal(navPrevented, true);
+assert.deepEqual(takePosted(), { dmrunTopic: ready, generation: 7 });
+
+const deliver = (func, text, generation = 7, source = sandbox.parent) => {
+  emit('window', 'message', { source, data: { dmrunOutput: { func, text }, generation } });
+};
+const outputs = [];
+sandbox.outputs = outputs;
+run(`
+  class Tooltip {
+    init(...args) { this.history = [args]; }
+    update(...args) { this.history.push(args); }
+    hide() { this.history.push(['hidden']); }
+  }
+  window.tooltip = new Tooltip();
+  window.outputBatch = function (json) { outputs.push(JSON.parse(json)); };
+`);
+for (const callback of ['__proto__.init', 'constructor.init', 'tooltip.__proto__.init',
+  'tooltip.constructor.prototype.init', 'tooltip.prototype.init', 'tooltip..init', 'missing.init']) {
+  deliver(callback, 'blocked');
+}
+deliver('tooltip.init', 'wrong-document', 6);
+deliver('tooltip.init', 'wrong-source', 7, {});
+assert.equal(sandbox.tooltip.history, undefined);
+deliver('tooltip.init', 'hello+world&%E4%B8%AD%E6%96%87');
+deliver('tooltip.update', 'x%26y&bad%');
+deliver('tooltip.hide', '');
+assert.deepEqual(JSON.parse(JSON.stringify(sandbox.tooltip.history)), [['hello world', '中文'], ['x&y', 'bad%'], ['hidden']]);
+deliver('outputBatch', encodeURIComponent(JSON.stringify([{ message: 'a & b', group: 'say' }])));
+assert.deepEqual(JSON.parse(JSON.stringify(outputs)), [[{ message: 'a & b', group: 'say' }]]);
+
+const paneMessages = [];
+sandbox.update = message => paneMessages.push(message);
+const chat = payload => JSON.stringify({ type: 'chat/message', payload });
+const firstChat = '{"sequence":,"content":{"html":"hello & goodbye"}}';
+const nextChat = chat('{"sequence":1,"content":{"html":"next"}}');
+const unrelated = JSON.stringify({ type: 'other', payload: firstChat });
+for (const packet of [chat(firstChat), nextChat, unrelated]) {
+  deliver('update', encodeURIComponent(packet));
+}
+assert.deepEqual(paneMessages, [chat(firstChat.replace(':,', ':0,')), nextChat, unrelated]);
+assert.deepEqual(takePosted(), { dmrunLog: { text: 'update other', level: 'log' } });
+
+const errorScript = 'http://127.0.0.1/cache/errorHandler.js';
+const chatScript = 'http://127.0.0.1/cache/browserOutput.js';
+scriptSources.set(errorScript, `
+  window.onerror = function (message) {
+    window.location = '?action=debugFileOutput&message=' + encodeURIComponent(message);
+  };
+`);
+scriptSources.set(chatScript, `
+  function runByond(uri) { window.location = uri; }
+  if (!window.onerror) throw new Error('errorHandler must load first');
+  runByond(readyUrl);
+`);
+sandbox.__dmrunLoadScript('errorHandler.js');
+sandbox.__dmrunLoadScript('browserOutput.js');
+emit('window', 'load', {});
+assert.deepEqual(posted, []);
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(scriptLoads, [errorScript, chatScript]);
+assert.deepEqual(takePosted(), { dmrunDocumentLoaded: 7 });
+assert.deepEqual(takePosted(), { dmrunTopic: ready, generation: 7 });
+sandbox.onerror('bad value');
+assert.deepEqual(takePosted(), { dmrunTopic: '?action=debugFileOutput&message=bad%20value', generation: 7 });
+
+const stack = 'TypeError: bad value\n    at fn (' + chatScript + ':12:4)';
+emit('window', 'error', {
+  message: 'bad value', filename: chatScript, lineno: 12, colno: 4, error: { stack },
+});
+assert.deepEqual(takePosted(), {
+  dmrunLog: {
+    level: 'error', text: 'bad value @' + chatScript + ':12:4\n' + stack, message: 'bad value',
+    filename: chatScript, lineno: 12, colno: 4, stack, scriptUrl: chatScript,
+  },
+  generation: 7,
+});
+emit('window', 'error', { target: { tagName: 'SCRIPT', src: chatScript } });
+assert.equal(takePosted().dmrunLog.scriptUrl, chatScript);
+emit('window', 'unhandledrejection', { reason: { message: 'bad value', stack, sourceURL: chatScript } });
+assert.equal(takePosted().dmrunLog.message, 'unhandled rejection: bad value');
+
+// Verify synthetic MouseEvent.screenX/Y + in-flight move gating eliminate
+// Wayland/Brave screen coordinate farbling and layout-lag drag oscillation.
+{
+  const tguiListeners = { window: {}, document: {} };
+  const tguiPosted = [];
+  class ProtoMouseEvent extends Event {
+    constructor(type, { bubbles = true, clientX = 0, clientY = 0, buttons = 1, isTrusted = true } = {}) {
+      super(type, { bubbles });
+      this.clientX = clientX;
+      this.clientY = clientY;
+      this.buttons = buttons;
+      this.__dmrunUseCommittedScreen = true;
+      if (isTrusted) Object.defineProperty(this, 'isTrusted', { value: true });
+    }
+    get screenX() { return 9999; }
+    get screenY() { return -9999; }
+  }
+  const tguiDoc = {
+    baseURI: 'http://127.0.0.1/cache/',
+    hidden: false,
+    head: { append() {} },
+    createElement() { return { remove() {} }; },
+    addEventListener(type, fn) { (tguiListeners.document[type] ??= []).push(fn); },
+    dispatchEvent(event) {
+      let stopped = false;
+      event.stopImmediatePropagation = () => { stopped = true; };
+      for (const fn of tguiListeners.document[event.type] ?? []) {
+        if (stopped) break;
+        fn(event);
+      }
+    },
+  };
+  const winTarget = new EventTarget();
+  const tguiSandbox = {
+    EventTarget: class extends EventTarget {},
+    URL,
+    URLSearchParams,
+    location: { href: 'about:srcdoc', assign() {}, replace() {} },
+    document: tguiDoc,
+    screen: {},
+    console: { log() {}, warn() {}, error() {} },
+    parent: { postMessage(data) { tguiPosted.push(data); } },
+    XMLHttpRequest: function () {},
+    MouseEvent: ProtoMouseEvent,
+    SubmitEvent: class extends Event {},
+    HTMLFormElement: undefined,
+    setTimeout,
+    clearTimeout,
+    navigation: undefined,
+    addEventListener(type, fn, opts) { winTarget.addEventListener(type, fn, opts); },
+    removeEventListener(type, fn, opts) { winTarget.removeEventListener(type, fn, opts); },
+    dispatchWindowMessage(data) {
+      const ev = new Event('message');
+      ev.source = tguiSandbox.parent;
+      ev.data = data;
+      winTarget.dispatchEvent(ev);
+    },
+    __dmrunDocument: 9,
+    __dmrunTgui: true,
+    __dmrunBrowserIds: ['tgui-window-1'],
+    __dmrunBox: { x: 100, y: 80, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+  };
+  tguiSandbox.XMLHttpRequest.prototype = xhrPrototype();
+  tguiSandbox.window = tguiSandbox;
+  const tguiCtx = vm.createContext(tguiSandbox);
+  vm.runInContext(match[1], tguiCtx);
+
+  let moveEventsSeenByTgui = 0;
+  tguiDoc.addEventListener('mousemove', () => { moveEventsSeenByTgui++; });
+
+  const probeEv = new ProtoMouseEvent('mousemove', { clientX: 25, clientY: 14 });
+  assert.equal(probeEv.screenX, 125);
+  assert.equal(probeEv.screenY, 94);
+
+  const titlebarHandle = {
+    closest: (sel) => sel.includes('TitleBar__dragZone'),
+    setPointerCapture() {},
+    hasPointerCapture() { return false; },
+    releasePointerCapture() {},
+  };
+  tguiDoc.dispatchEvent({ type: 'pointerdown', isTrusted: true, target: titlebarHandle, button: 0, pointerType: 'mouse', pointerId: 1, buttons: 1, clientX: 20, clientY: 10 });
+  tguiSandbox.cef_to_byond('byond://winset?id=tgui-window-1;pos=140,110');
+  // Uncommitted mousemove must be suppressed during in-flight move so stale clientX cannot bounce.
+  tguiDoc.dispatchEvent(new ProtoMouseEvent('mousemove', { clientX: 60, clientY: 40, buttons: 1 }));
+  assert.equal(moveEventsSeenByTgui, 0);
+
+  const callMsg = tguiPosted.find(m => typeof m.geometrySequence === 'number');
+  tguiSandbox.dispatchWindowMessage({
+    dmrunBoxCommitted: { x: 140, y: 110, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+    generation: 9,
+    geometrySequence: callMsg.geometrySequence,
+    geometryRevision: 1,
+  });
+  const afterCommit = new ProtoMouseEvent('mousemove', { clientX: 20, clientY: 10, buttons: 1 });
+  assert.equal(afterCommit.screenX, 160);
+  assert.equal(afterCommit.screenY, 120);
+  tguiDoc.dispatchEvent(afterCommit);
+  assert.equal(moveEventsSeenByTgui, 1);
+
+  tguiDoc.dispatchEvent({ type: 'pointerup', pointerId: 1 });
+  await new Promise(r => setTimeout(r, 10));
+}
+
+{
+  const attrs = new Map([
+    ['allow', 'focus-without-user-activation *'],
+    ['aria-label', 'statbrowser'],
+    ['title', 'Status'],
+    ['sandbox', 'allow-scripts allow-modals'],
+  ]);
+  const oldFrame = {
+    className: 'custom-frame',
+    style: { width: '320px', height: '240px' },
+    tabIndex: 0,
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+  };
+  let focusBound = 0;
+  const createdAttrs = new Map();
+  const fakeDoc = {
+    createElement(tag) {
+      assert.equal(tag, 'iframe');
+      return {
+        className: '',
+        style: { width: '', height: '' },
+        tabIndex: -1,
+        setAttribute(k, v) { createdAttrs.set(k, v); },
+        addEventListener(type, fn) { if (type === 'focus' && typeof fn === 'function') focusBound++; },
+      };
+    },
+  };
+  const next = createReplacementFrame(fakeDoc, oldFrame, () => {});
+  assert.equal(createdAttrs.get('allow'), 'focus-without-user-activation *');
+  assert.equal(createdAttrs.get('aria-label'), 'statbrowser');
+  assert.equal(createdAttrs.get('title'), 'Status');
+  assert.equal(createdAttrs.has('sandbox'), false);
+  assert.equal(next.className, 'custom-frame');
+  assert.equal(next.style.width, '320px');
+  assert.equal(next.style.height, '240px');
+  assert.equal(next.tabIndex, 0);
+  assert.equal(focusBound, 1);
+}
+
+// Wiki manual iframe extraction (with leading DM macro comment + nested <style> inside <head>)
+// and top-level redirect shim detection (`parent.location='...'` / `<meta http-equiv="refresh">`).
+{
+  const wikiManualHtml = ` // ZH EDIT CHANGE - I18N - ORIGINAL: #define WIKI_PAGE_IFRAME(title, wikiurl, link_identifier) {"
+<html>
+  <head>
+    <meta http-equiv='Content-Type' content='text/html; charset=UTF-8'>
+    <title>Chemistry Textbook</title>
+    <style>body{margin:0}iframe{display:none}</style>
+  </head>
+  <body>
+    <p>You start skimming through the manual...</p>
+    <iframe src="https://wiki.example.org/index.php?title=Guide_to_chemistry&amp;useskin=vector" onload="document.body.classList.add('loaded')"></iframe>
+  </body>
+</html>`;
+  assert.deepEqual(extractExternalIframe(wikiManualHtml, true), {
+    url: 'https://wiki.example.org/index.php?title=Guide_to_chemistry&useskin=vector',
+    title: 'Chemistry Textbook',
+  });
+  assert.equal(stripLeadingMacroComment(wikiManualHtml).startsWith('<html>'), true);
+  assert.equal(prepareDocument(wikiManualHtml).includes('ZH EDIT CHANGE'), false);
+
+  const spaceLawHtml = `<html><head><style>iframe{display:none}</style></head><body><script>function p(){}</script><p>You start skimming...</p><iframe src="http://wiki.splurt.space/?title=Space_Law&remove_links=1"></iframe></body></html>`;
+  assert.deepEqual(extractExternalIframe(spaceLawHtml, true), {
+    url: 'https://wiki.splurt.space/?title=Space_Law&remove_links=1',
+  });
+
+  const guideShim = `<html><head><meta charset='utf-8'></head><body onLoad="parent.location='https://wiki.example.org/wiki/%E5%A4%AA%E7%A9%BA%E6%B3%95'"></body></html>`;
+  assert.deepEqual(extractExternalRedirect(guideShim), {
+    url: 'https://wiki.example.org/wiki/%E5%A4%AA%E7%A9%BA%E6%B3%95',
+  });
+
+  const metaRefresh = `<html><head><title>Wiki</title><meta http-equiv="refresh" content="0;url=https://wiki.example.org/index.php?title=Surgery"></head><body></body></html>`;
+  assert.deepEqual(extractExternalRedirect(metaRefresh), {
+    url: 'https://wiki.example.org/index.php?title=Surgery',
+    title: 'Wiki',
+  });
+
+  // Interactive pages with forms or rich content must NOT be misclassified as redirects.
+  const formPage = `<html><body><form><input name="q"><script>window.location='https://example.com'</script></form></body></html>`;
+  assert.equal(extractExternalRedirect(formPage), null);
+}
+
+// Verify TGUI KeyComboModal focus restoration, 0x0 focus-sink click protection,
+// bubble-phase browser shortcut shield, and dmrunHotkey forwarding in real JSDOM.
+{
+  const makeFrame = (selfManaged, html, gen = 11) => {
+    const postedMsgs = [];
+    const vc = new VirtualConsole();
+    const errs = [];
+    vc.on('jsdomError', err => errs.push(err));
+    const prepared = prepareDocument(html, { selfManaged, box: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 240 }) }, frame: { getBoundingClientRect: () => ({ width: 320, height: 240 }) } }, gen, 'scope-1', { x: 0, y: 0, width: 320, height: 240, vw: 1280, vh: 720, top: 0, requestedWidth: 320, requestedHeight: 240 }, ['tgui-window-1']);
+    const dom = new JSDOM(prepared, {
+      runScripts: 'dangerously',
+      pretendToBeVisual: true,
+      virtualConsole: vc,
+      beforeParse(w) {
+        w.postMessage = (data) => postedMsgs.push(data);
+      },
+    });
+    return {
+      dom,
+      w: dom.window,
+      doc: dom.window.document,
+      postedMsgs,
+      errs,
+      deliver(data) {
+        dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data, source: dom.window }));
+      },
+    };
+  };
+
+  // 1) TGUI KeyComboModal focus capture, dmrunRestoreFocus, and 0x0 focus-sink click protection.
+  const tguiFrame = makeFrame(true, `
+    <html><body>
+      <div id="modal">
+        <div id="sink" tabindex="-1"></div>
+        <div id="backdrop">Press a key...</div>
+        <button id="disabled-btn" disabled>Awaiting input...</button>
+        <button id="confirm-btn">Confirm</button>
+        <input id="text-in" type="text" />
+      </div>
+    </body></html>
+  `, 11);
+  try {
+    const { w, doc, postedMsgs, errs, deliver } = tguiFrame;
+    const sink = doc.getElementById('sink');
+    const backdrop = doc.getElementById('backdrop');
+    const disabledBtn = doc.getElementById('disabled-btn');
+    const confirmBtn = doc.getElementById('confirm-btn');
+    const textIn = doc.getElementById('text-in');
+    sink.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 });
+
+    // KeyComboModal useEffect calls focusRef.current.focus() while window was hidden.
+    sink.focus();
+    sink.blur();
+    assert.equal(doc.activeElement, doc.body);
+
+    // Parent reveals window and sends dmrunRestoreFocus -> refocuses sink.
+    deliver({ dmrunRestoreFocus: true, generation: 11 });
+    assert.equal(doc.activeElement, sink);
+
+    // Clicking non-focusable modal background restores focus back to the 0x0 sink.
+    sink.blur();
+    assert.equal(doc.activeElement, doc.body);
+    backdrop.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(doc.activeElement, sink);
+
+    // Clicking disabled button restores focus back to the 0x0 sink.
+    sink.blur();
+    assert.equal(doc.activeElement, doc.body);
+    disabledBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(doc.activeElement, sink);
+
+    // Clicking an enabled focusable button does NOT steal focus back to sink.
+    confirmBtn.focus();
+    confirmBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(doc.activeElement, confirmBtn);
+
+    // Bubble-phase shortcut shield: document-level TGUI hotkeys.js runs BEFORE window sees F3!
+    let docSawPrevented = null;
+    doc.addEventListener('keydown', (e) => {
+      if (e.code === 'F3') docSawPrevented = e.defaultPrevented;
+    });
+    const fireKey = (target, type, init) => {
+      const ev = new w.KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+      target.dispatchEvent(ev);
+      return ev;
+    };
+
+    postedMsgs.length = 0;
+    const f3Ev = fireKey(doc.body, 'keydown', { code: 'F3', key: 'F3' });
+    assert.equal(docSawPrevented, false, 'document-level hotkeys.js must see defaultPrevented === false');
+    assert.equal(f3Ev.defaultPrevented, true, 'window bubble shield must prevent F3 browser find');
+    assert.equal(postedMsgs.some(m => m.dmrunHotkey), false, 'normal TGUI F3 should not double-post dmrunHotkey');
+
+    // Ctrl+S, Ctrl+F, Alt+ArrowLeft, BrowserBack prevented; Ctrl+C/V/A/Z/Y preserved.
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyS', key: 's', ctrlKey: true }).defaultPrevented, true);
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyF', key: 'f', ctrlKey: true }).defaultPrevented, true);
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'ArrowLeft', key: 'ArrowLeft', altKey: true }).defaultPrevented, true);
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'BrowserBack', key: 'BrowserBack' }).defaultPrevented, true);
+    for (const [code, key] of [['KeyC', 'c'], ['KeyV', 'v'], ['KeyX', 'x'], ['KeyA', 'a'], ['KeyZ', 'z'], ['KeyY', 'y']]) {
+      assert.equal(fireKey(textIn, 'keydown', { code, key, ctrlKey: true }).defaultPrevented, false, `Ctrl+${key} must not be blocked`);
+    }
+
+    // F5 in TGUI IS forwarded via dmrunHotkey (hotkeys.js ignores F5).
+    postedMsgs.length = 0;
+    const f5Down = fireKey(doc.body, 'keydown', { code: 'F5', key: 'F5' });
+    const f5Up = fireKey(doc.body, 'keyup', { code: 'F5', key: 'F5' });
+    assert.equal(f5Down.defaultPrevented, true);
+    assert.equal(f5Up.type, 'keyup');
+    const f5Hotkeys = postedMsgs.filter(m => isIframeHotkeyPayload(m.dmrunHotkey)).map(m => [m.dmrunHotkey.kind, m.dmrunHotkey.code]);
+    assert.deepEqual(f5Hotkeys, [['down', 'F5'], ['up', 'F5']]);
+
+    // Inside a TGUI <input>, F3 IS forwarded via dmrunHotkey (hotkeys.js pauses on inputs).
+    textIn.focus();
+    postedMsgs.length = 0;
+    const inputF3 = fireKey(textIn, 'keydown', { code: 'F3', key: 'F3' });
+    fireKey(textIn, 'keyup', { code: 'F3', key: 'F3' });
+    assert.equal(inputF3.defaultPrevented, true);
+    assert.deepEqual(
+      postedMsgs.filter(m => isIframeHotkeyPayload(m.dmrunHotkey)).map(m => [m.dmrunHotkey.kind, m.dmrunHotkey.code]),
+      [['down', 'F3'], ['up', 'F3']],
+    );
+
+    // If KeyComboModal prevents F5 on document, dmrunHotkey must NOT be forwarded!
+    const modalPrevent = (e) => { if (e.code === 'F5') e.preventDefault(); };
+    doc.addEventListener('keydown', modalPrevent);
+    postedMsgs.length = 0;
+    fireKey(sink, 'keydown', { code: 'F5', key: 'F5' });
+    fireKey(sink, 'keyup', { code: 'F5', key: 'F5' });
+    doc.removeEventListener('keydown', modalPrevent);
+    assert.equal(postedMsgs.some(m => m.dmrunHotkey), false);
+
+    // Contextmenu blocked on non-editable without selection, allowed on <input>.
+    const ctxBackdrop = new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    backdrop.dispatchEvent(ctxBackdrop);
+    assert.equal(ctxBackdrop.defaultPrevented, true);
+    const ctxInput = new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    textIn.dispatchEvent(ctxInput);
+    assert.equal(ctxInput.defaultPrevented, false);
+
+    // dragover / drop / auxclick(3, 4) prevented.
+    const dragEv = new w.Event('dragover', { bubbles: true, cancelable: true });
+    doc.body.dispatchEvent(dragEv);
+    assert.equal(dragEv.defaultPrevented, true);
+    const dropEv = new w.Event('drop', { bubbles: true, cancelable: true });
+    doc.body.dispatchEvent(dropEv);
+    assert.equal(dropEv.defaultPrevented, true);
+    const backBtnEv = new w.MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 3 });
+    doc.body.dispatchEvent(backBtnEv);
+    assert.equal(backBtnEv.defaultPrevented, true);
+
+    // Detached sink no longer steals clicks.
+    sink.remove();
+    textIn.blur();
+    backdrop.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(doc.activeElement, doc.body);
+    assert.deepEqual(errs, []);
+  } finally {
+    tguiFrame.dom.window.close();
+  }
+
+  // 2) Non-TGUI iframe (e.g. browseroutput chat / statbrowser) forwards F1-F12 via dmrunHotkey.
+  const chatFrame = makeFrame(false, '<html><body><div id="chat">Hello</div></body></html>', 12);
+  try {
+    const { w, doc, postedMsgs, errs } = chatFrame;
+    const chat = doc.getElementById('chat');
+    postedMsgs.length = 0;
+    const evDown = new w.KeyboardEvent('keydown', { code: 'F3', key: 'F3', bubbles: true, cancelable: true });
+    chat.dispatchEvent(evDown);
+    const evUp = new w.KeyboardEvent('keyup', { code: 'F3', key: 'F3', bubbles: true, cancelable: true });
+    chat.dispatchEvent(evUp);
+    assert.equal(evDown.defaultPrevented, true);
+    assert.deepEqual(
+      postedMsgs.filter(m => isIframeHotkeyPayload(m.dmrunHotkey)).map(m => [m.dmrunHotkey.kind, m.dmrunHotkey.code, m.generation]),
+      [['down', 'F3', 12], ['up', 'F3', 12]],
+    );
+    assert.deepEqual(errs, []);
+  } finally {
+    chatFrame.dom.window.close();
+  }
+}
+
+// Parent-driven zero-jitter TGUI drag handoff, < 3px click preservation,
+// pointerleave fast-flick handoff, resize isolation, and startIframeMoveDrag shield.
+{
+  const tguiListeners = { window: {}, document: {} };
+  const tguiPosted = [];
+  class ProtoMouseEvent extends Event {
+    constructor(type, { bubbles = true, clientX = 0, clientY = 0, screenX = 0, screenY = 0, buttons = 1, isTrusted = false } = {}) {
+      super(type, { bubbles });
+      this.clientX = clientX;
+      this.clientY = clientY;
+      this._screenX = screenX;
+      this._screenY = screenY;
+      this.buttons = buttons;
+      if (isTrusted) Object.defineProperty(this, 'isTrusted', { value: true });
+    }
+    get screenX() { return this._screenX; }
+    get screenY() { return this._screenY; }
+  }
+  const tguiDoc = {
+    baseURI: 'http://127.0.0.1/cache/',
+    hidden: false,
+    head: { append() {} },
+    createElement() { return { remove() {} }; },
+    addEventListener(type, fn) { (tguiListeners.document[type] ??= []).push(fn); },
+    removeEventListener(type, fn) {
+      const list = tguiListeners.document[type];
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      let stopped = false;
+      event.stopImmediatePropagation = () => { stopped = true; };
+      for (const fn of [...(tguiListeners.document[event.type] ?? [])]) {
+        if (stopped) break;
+        fn(event);
+      }
+    },
+  };
+  const winTarget = new EventTarget();
+  const tguiSandbox = {
+    EventTarget: class extends EventTarget {},
+    URL,
+    URLSearchParams,
+    location: { href: 'about:srcdoc', assign() {}, replace() {} },
+    document: tguiDoc,
+    screen: {},
+    console: { log() {}, warn() {}, error() {} },
+    parent: { postMessage(data) { tguiPosted.push(data); } },
+    XMLHttpRequest: function () {},
+    MouseEvent: ProtoMouseEvent,
+    SubmitEvent: class extends Event {},
+    HTMLFormElement: undefined,
+    setTimeout,
+    clearTimeout,
+    navigation: undefined,
+    addEventListener(type, fn, opts) { winTarget.addEventListener(type, fn, opts); },
+    removeEventListener(type, fn, opts) { winTarget.removeEventListener(type, fn, opts); },
+    dispatchWindowEvent(event) { winTarget.dispatchEvent(event); },
+    dispatchWindowMessage(data) {
+      const ev = new Event('message');
+      ev.source = tguiSandbox.parent;
+      ev.data = data;
+      winTarget.dispatchEvent(ev);
+    },
+    __dmrunDocument: 15,
+    __dmrunTgui: true,
+    __dmrunBrowserIds: ['tgui-window-drag'],
+    __dmrunBox: { x: 100, y: 80, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+  };
+  tguiSandbox.XMLHttpRequest.prototype = xhrPrototype();
+  tguiSandbox.window = tguiSandbox;
+  vm.runInContext(match[1], vm.createContext(tguiSandbox));
+
+  let moveSeen = 0;
+  let lastMouseUp = null;
+  tguiDoc.addEventListener('mousemove', () => { moveSeen++; });
+  tguiDoc.addEventListener('mouseup', (e) => {
+    lastMouseUp = { clientX: e.clientX, clientY: e.clientY, screenX: e.screenX, screenY: e.screenY, useCommitted: !!e.__dmrunUseCommittedScreen };
+  });
+
+  const makeHandle = (matchSel) => {
+    let cap = null;
+    return {
+      get captured() { return cap; },
+      closest: (sel) => sel.includes(matchSel),
+      setPointerCapture(id) { cap = id; },
+      hasPointerCapture(id) { return cap === id; },
+      releasePointerCapture(id) { if (cap === id) cap = null; },
+    };
+  };
+
+  // 1) Clicking (< 3px movement) on .TitleBar__dragZone must NOT trigger dmrunDragStart.
+  const titleHandle = makeHandle('TitleBar__dragZone');
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent({ type: 'pointerdown', target: titleHandle, button: 0, pointerType: 'mouse', pointerId: 1, buttons: 1, clientX: 20, clientY: 10 });
+  assert.equal(titleHandle.captured, 1);
+  tguiDoc.dispatchEvent({ type: 'pointermove', pointerId: 1, buttons: 1, clientX: 21, clientY: 11 });
+  assert.equal(tguiPosted.some(m => m.dmrunDragStart), false, '< 3px move must not request parent drag');
+  assert.equal(titleHandle.captured, 1);
+  tguiDoc.dispatchEvent({ type: 'pointerup', pointerId: 1, buttons: 0, clientX: 21, clientY: 11 });
+  assert.equal(titleHandle.captured, null);
+  assert.equal(tguiPosted.some(m => m.dmrunDragStart || m.dmrunDragCancel), false);
+  assert.equal(lastMouseUp, null, 'normal click release must not synthesize mouseup');
+
+  // 2) Moving >= 3px on .TitleBar__dragZone hands off to parent drag, retains iframe
+  //    pointer capture, forwards immutable native screenX/Y deltas via dmrunDragMove,
+  //    suppresses iframe mousemove / stale pos-only winset / pre-end compatibility mouseup,
+  //    ignores iframe blur/pointercancel, and dispatches synthetic mouseup at final coordinates.
+  tguiPosted.length = 0;
+  moveSeen = 0;
+  lastMouseUp = null;
+  const makePointerEv = (type, init) => {
+    const { target, screenX, screenY, isTrusted, ...rest } = init;
+    const ev = new ProtoMouseEvent(type, init);
+    Object.assign(ev, rest);
+    if (target !== undefined) Object.defineProperty(ev, 'target', { value: target, configurable: true });
+    return ev;
+  };
+  tguiDoc.dispatchEvent(makePointerEv('pointerdown', { target: titleHandle, button: 0, pointerType: 'mouse', pointerId: 2, buttons: 1, clientX: 20, clientY: 10, screenX: 520, screenY: 390, isTrusted: true }));
+  assert.equal(titleHandle.captured, 2);
+  tguiDoc.dispatchEvent(makePointerEv('pointermove', { pointerId: 2, buttons: 1, clientX: 24, clientY: 11, screenX: 524, screenY: 391, isTrusted: true }));
+  assert.equal(titleHandle.captured, 2, 'iframe must retain pointer capture so browser keeps delivering drag pointermove');
+  const startMsg = tguiPosted.find(m => m.dmrunDragStart);
+  assert.deepEqual(JSON.parse(JSON.stringify(startMsg)), {
+    dmrunDragStart: { offsetX: 20, offsetY: 10, clientX: 24, clientY: 11 },
+    generation: 15,
+  });
+
+  tguiSandbox.dispatchWindowMessage({ dmrunDragActive: true, generation: 15 });
+  // Subsequent pointermove inside iframe forwards native screen deltas even when clientX/Y stays noisy/jittered.
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent(makePointerEv('pointermove', { pointerId: 2, buttons: 1, clientX: 18, clientY: 12, screenX: 740, screenY: 520, isTrusted: true }));
+  assert.deepEqual(JSON.parse(JSON.stringify(tguiPosted.find(m => m.dmrunDragMove))), {
+    dmrunDragMove: { dx: 220, dy: 130 },
+    generation: 15,
+  });
+
+  tguiDoc.dispatchEvent(new ProtoMouseEvent('mousemove', { clientX: 35, clientY: 20, buttons: 1, isTrusted: true }));
+  tguiDoc.dispatchEvent(new ProtoMouseEvent('mousemove', { clientX: 50, clientY: 25, buttons: 1, isTrusted: false }));
+  assert.equal(moveSeen, 0, 'all iframe mousemove events must be suppressed while parent drag is active');
+
+  // Stale TGUI rAF pos-only winset must be suppressed during active parent drag; size winset passes through.
+  tguiPosted.length = 0;
+  tguiSandbox.cef_to_byond('byond://winset?id=tgui-window-drag&pos=100%2C80');
+  assert.equal(tguiPosted.some(m => m.dmrunCall), false, 'stale pos-only winset must be suppressed during parent drag');
+  tguiSandbox.cef_to_byond('byond://winset?id=tgui-window-drag&size=420x310');
+  assert.equal(tguiPosted.some(m => m.dmrunCall?.includes('size=420x310')), true);
+
+  // Iframe blur / pointercancel must NOT prematurely terminate a parent-owned drag.
+  tguiDoc.dispatchEvent({ type: 'pointercancel', pointerId: 2 });
+  tguiSandbox.dispatchWindowEvent(new Event('blur'));
+  assert.equal(lastMouseUp, null, 'iframe blur/pointercancel must not end parent drag prematurely');
+
+  // pointerup requests parent drag end; the browser's immediate pre-end mouseup is suppressed until dmrunDragEnd.
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent(makePointerEv('pointerup', { pointerId: 2, buttons: 0, clientX: 18, clientY: 12, screenX: 740, screenY: 520, isTrusted: true }));
+  assert.deepEqual(JSON.parse(JSON.stringify(tguiPosted.find(m => m.dmrunDragCancel))), {
+    dmrunDragCancel: { notify: true },
+    generation: 15,
+  });
+  tguiDoc.dispatchEvent(new ProtoMouseEvent('mouseup', { clientX: 18, clientY: 12, buttons: 0, isTrusted: true }));
+  assert.equal(lastMouseUp, null, 'stale compatibility mouseup before dmrunDragEnd must be suppressed');
+
+  // Parent finishes drag at (320, 210): iframe releases capture, updates screenLeft/Top and fires synthetic mouseup.
+  tguiSandbox.dispatchWindowMessage({
+    dmrunBox: { x: 320, y: 210, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+    dmrunBoxCommitted: { x: 320, y: 210, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+    dmrunDragEnd: { x: 320, y: 210, offsetX: 20, offsetY: 10 },
+    generation: 15,
+    geometrySequence: 2,
+    geometryRevision: 5,
+  });
+  assert.equal(titleHandle.captured, null, 'iframe must release pointer capture when dmrunDragEnd arrives');
+  assert.equal(tguiSandbox.screenLeft, 320);
+  assert.equal(tguiSandbox.screenTop, 210);
+  assert.deepEqual(lastMouseUp, {
+    clientX: 20,
+    clientY: 10,
+    screenX: 340,
+    screenY: 220,
+    useCommitted: true,
+  });
+  // Subsequent mousemove after drag end flows normally again.
+  tguiDoc.dispatchEvent(new ProtoMouseEvent('mousemove', { clientX: 22, clientY: 12, buttons: 0, isTrusted: true }));
+  assert.equal(moveSeen, 1);
+  await new Promise(r => setTimeout(r, 10));
+
+  // 3) Fast flick pointerleave on document with buttons&1 immediately hands off to parent.
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent({ type: 'pointerdown', target: titleHandle, button: 0, pointerType: 'mouse', pointerId: 3, buttons: 1, clientX: 15, clientY: 4 });
+  tguiDoc.dispatchEvent({ type: 'pointerleave', pointerId: 3, buttons: 0, clientX: 15, clientY: -2 });
+  assert.equal(tguiPosted.some(m => m.dmrunDragStart), false, 'pointerleave without LMB held must not start drag');
+  tguiDoc.dispatchEvent({ type: 'pointerleave', pointerId: 3, buttons: 1, clientX: 16, clientY: -6 });
+  assert.deepEqual(JSON.parse(JSON.stringify(tguiPosted.find(m => m.dmrunDragStart))), {
+    dmrunDragStart: { offsetX: 15, offsetY: 4, clientX: 16, clientY: -6 },
+    generation: 15,
+  });
+  tguiSandbox.dispatchWindowMessage({ dmrunDragActive: true, generation: 15 });
+  tguiSandbox.dispatchWindowMessage({
+    dmrunBox: { x: 110, y: 70, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+    dmrunBoxCommitted: { x: 110, y: 70, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+    dmrunDragEnd: { x: 110, y: 70, offsetX: 15, offsetY: 4 },
+    generation: 15,
+    geometrySequence: 3,
+    geometryRevision: 6,
+  });
+  await new Promise(r => setTimeout(r, 10));
+
+  // 4) .TguiSay__drag and Alt+.Window__content hand off to parent; resize handles do NOT.
+  const sayHandle = makeHandle('TguiSay__drag');
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent({ type: 'pointerdown', target: sayHandle, button: 0, pointerType: 'mouse', pointerId: 4, buttons: 1, clientX: 10, clientY: 8 });
+  tguiDoc.dispatchEvent({ type: 'pointermove', pointerId: 4, buttons: 1, clientX: 15, clientY: 8 });
+  assert.equal(!!tguiPosted.find(m => m.dmrunDragStart), true, '.TguiSay__drag must hand off to parent');
+  tguiDoc.dispatchEvent({ type: 'pointerup', pointerId: 4, buttons: 0 });
+  await new Promise(r => setTimeout(r, 10));
+
+  const contentHandle = makeHandle('Window__content');
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent({ type: 'pointerdown', target: contentHandle, button: 0, pointerType: 'mouse', pointerId: 5, buttons: 1, altKey: true, clientX: 40, clientY: 30 });
+  tguiDoc.dispatchEvent({ type: 'pointermove', pointerId: 5, buttons: 1, clientX: 45, clientY: 30 });
+  assert.equal(!!tguiPosted.find(m => m.dmrunDragStart), true, 'Alt+.Window__content must hand off to parent');
+  tguiDoc.dispatchEvent({ type: 'pointerup', pointerId: 5, buttons: 0 });
+  await new Promise(r => setTimeout(r, 10));
+
+  const resizeHandle = makeHandle('Window__resizeHandle__');
+  tguiPosted.length = 0;
+  tguiDoc.dispatchEvent({ type: 'pointerdown', target: resizeHandle, button: 0, pointerType: 'mouse', pointerId: 6, buttons: 1, clientX: 398, clientY: 298 });
+  tguiDoc.dispatchEvent({ type: 'pointermove', pointerId: 6, buttons: 1, clientX: 430, clientY: 330 });
+  assert.equal(tguiPosted.some(m => m.dmrunDragStart), false, 'resize handles must stay on iframe resize path');
+  assert.equal(resizeHandle.captured, 6);
+  tguiDoc.dispatchEvent({ type: 'pointerup', pointerId: 6, buttons: 0 });
+  await new Promise(r => setTimeout(r, 10));
+
+  // 5) Direct unit verification of isIframeDragStartPayload, isIframeDragMovePayload,
+  //    and startIframeMoveDrag shield + moveByDelta lifecycle.
+  assert.equal(isIframeDragStartPayload({ offsetX: 10, offsetY: 5, clientX: 14, clientY: 5 }), true);
+  assert.equal(isIframeDragStartPayload({ offsetX: NaN, offsetY: 5, clientX: 14, clientY: 5 }), false);
+  assert.equal(isIframeDragStartPayload(null), false);
+  assert.equal(isIframeDragMovePayload({ dx: 220, dy: -45 }), true);
+  assert.equal(isIframeDragMovePayload({ dx: Infinity, dy: 0 }), false);
+  assert.equal(isIframeDragMovePayload({ clientX: 42, clientY: 14, seq: 0 }), true);
+  assert.equal(isIframeDragMovePayload({ clientX: 42, clientY: 14, seq: NaN }), false);
+  assert.equal(isIframeDragMovePayload(null), false);
+
+  const shieldDom = new JSDOM('<!doctype html><html><body></body></html>');
+  try {
+    const sDoc = shieldDom.window.document;
+    const sWin = shieldDom.window;
+    const moved = [];
+    const ended = [];
+    let shieldCap = null;
+    const drag = startIframeMoveDrag({
+      doc: sDoc,
+      win: sWin,
+      windowId: 'tgui-window-1',
+      chromeHeight: 0,
+      startX: 100,
+      startY: 80,
+      payload: { offsetX: 20, offsetY: 10, clientX: 24, clientY: 10 },
+      onMove: (x, y) => moved.push([x, y]),
+      onEnd: (notify, ox, oy) => ended.push({ notify, ox, oy }),
+    });
+    const shield = sDoc.querySelector('.dmrun-drag-shield');
+    assert.ok(shield, 'drag shield must be mounted');
+    assert.equal(shield.style.position, 'fixed');
+    assert.equal(shield.style.zIndex, '2147483647');
+    shield.setPointerCapture = (id) => { shieldCap = id; };
+    shield.hasPointerCapture = (id) => shieldCap === id;
+    shield.releasePointerCapture = (id) => { if (shieldCap === id) shieldCap = null; };
+
+    // Iframe-forwarded native screen delta moves relative to startX/startY cleanly.
+    drag.moveByDelta(220, 130);
+    assert.deepEqual(moved, [[320, 210]]);
+    moved.length = 0;
+
+    const move1 = new sWin.Event('pointermove', { bubbles: true, cancelable: true });
+    Object.assign(move1, { pointerId: 7, buttons: 1, clientX: 220, clientY: 150 });
+    shield.dispatchEvent(move1);
+    assert.equal(shieldCap, 7);
+    assert.deepEqual(moved, [[200, 140]]);
+
+    // Released outside viewport -> buttons & 1 === 0 finishes drag immediately.
+    const moveReleased = new sWin.Event('pointermove', { bubbles: true, cancelable: true });
+    Object.assign(moveReleased, { pointerId: 7, buttons: 0, clientX: 250, clientY: 160 });
+    shield.dispatchEvent(moveReleased);
+    assert.equal(shieldCap, null);
+    assert.equal(sDoc.querySelector('.dmrun-drag-shield'), null);
+    assert.deepEqual(ended, [{ notify: true, ox: 20, oy: 10 }]);
+    assert.equal(drag.windowId, 'tgui-window-1');
+  } finally {
+    shieldDom.window.close();
+  }
+}
+
+// Wayland broken-screenX oscillation regression tests:
+// Simulate MouseEvent.prototype.screenX === e.clientX (resets back toward
+// dragStartClientX every time the iframe moves) and broken movementX across
+// both (A) same-origin synchronous __dmrunIframeDragSample and (B) real
+// opaque-origin sandboxed iframes (where parent.__dmrunIframeDragSample throws
+// SecurityError and window.frameElement === null), plus (C) frameElement fallback.
+for (const mode of ['same-origin', 'opaque-origin']) {
+  const parentDom = new JSDOM('<!doctype html><html><body></body></html>');
+  try {
+    const pDoc = parentDom.window.document;
+    const pWin = parentDom.window;
+    let nextRafId = 1;
+    const rafQueue = new Map();
+    pWin.requestAnimationFrame = (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    pWin.cancelAnimationFrame = (id) => {
+      rafQueue.delete(id);
+    };
+    const flushRaf = () => {
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(0);
+    };
+
+    const startX = 100, startY = 80;
+    let boxX = startX, boxY = startY;
+    const moveHistory = [];
+    const toIframe = [];
+    const fakeFrame = {
+      getBoundingClientRect: () => ({ left: boxX, top: boxY, width: 400, height: 300, right: boxX + 400, bottom: boxY + 300 }),
+      contentWindow: { postMessage(data) { toIframe.push(data); } },
+    };
+
+    const iframeListeners = { document: {} };
+    const toParent = [];
+    class WaylandMouseEvent extends Event {
+      constructor(type, { bubbles = true, clientX = 0, clientY = 0, movementX = 0, movementY = 0, buttons = 1, isTrusted = true } = {}) {
+        super(type, { bubbles });
+        this.clientX = clientX;
+        this.clientY = clientY;
+        this.movementX = movementX;
+        this.movementY = movementY;
+        this.buttons = buttons;
+        if (isTrusted) Object.defineProperty(this, 'isTrusted', { value: true });
+      }
+      // Linux Wayland bug: native screenX/Y equals iframe-local clientX/Y!
+      get screenX() { return this.clientX; }
+      get screenY() { return this.clientY; }
+    }
+    const iframeDoc = {
+      baseURI: 'http://127.0.0.1/cache/',
+      hidden: false,
+      head: { append() {} },
+      createElement() { return { remove() {} }; },
+      addEventListener(type, fn) { (iframeListeners.document[type] ??= []).push(fn); },
+      removeEventListener(type, fn) {
+        const list = iframeListeners.document[type];
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(event) {
+        let stopped = false;
+        event.stopImmediatePropagation = () => { stopped = true; };
+        for (const fn of [...(iframeListeners.document[event.type] ?? [])]) {
+          if (stopped) break;
+          fn(event);
+        }
+      },
+    };
+    const iframeWinTarget = new EventTarget();
+    const parentBridge = mode === 'same-origin'
+      ? {
+          get __dmrunIframeDragSample() { return pWin.__dmrunIframeDragSample; },
+          postMessage(data) { toParent.push(data); },
+        }
+      : {
+          get __dmrunIframeDragSample() { throw new Error('SecurityError: Blocked a frame with origin "null"'); },
+          postMessage(data) { toParent.push(data); },
+        };
+    const gen = mode === 'same-origin' ? 17 : 18;
+    const iframeSandbox = {
+      EventTarget: class extends EventTarget {},
+      URL,
+      URLSearchParams,
+      location: { href: 'about:srcdoc', assign() {}, replace() {} },
+      document: iframeDoc,
+      screen: {},
+      console: { log() {}, warn() {}, error() {} },
+      parent: parentBridge,
+      frameElement: null,
+      XMLHttpRequest: function () {},
+      MouseEvent: WaylandMouseEvent,
+      SubmitEvent: class extends Event {},
+      HTMLFormElement: undefined,
+      setTimeout,
+      clearTimeout,
+      navigation: undefined,
+      addEventListener(type, fn, opts) { iframeWinTarget.addEventListener(type, fn, opts); },
+      removeEventListener(type, fn, opts) { iframeWinTarget.removeEventListener(type, fn, opts); },
+      dispatchWindowMessage(data) {
+        const ev = new Event('message');
+        ev.source = parentBridge;
+        ev.data = data;
+        iframeWinTarget.dispatchEvent(ev);
+      },
+      __dmrunDocument: gen,
+      __dmrunTgui: true,
+      __dmrunBrowserIds: ['tgui-window-wayland'],
+      __dmrunBox: { x: startX, y: startY, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+    };
+    iframeSandbox.XMLHttpRequest.prototype = xhrPrototype();
+    iframeSandbox.window = iframeSandbox;
+    vm.runInContext(match[1], vm.createContext(iframeSandbox));
+
+    let captured = null;
+    const handle = {
+      closest: (sel) => sel.includes('TitleBar__dragZone'),
+      setPointerCapture(id) { captured = id; },
+      hasPointerCapture(id) { return captured === id; },
+      releasePointerCapture(id) { if (captured === id) captured = null; },
+    };
+    const fireWaylandPointer = (type, ptrX, ptrY, extra = {}) => {
+      const { target, ...rest } = extra;
+      const cx = ptrX - boxX;
+      const cy = ptrY - boxY;
+      const ev = new WaylandMouseEvent(type, {
+        clientX: cx,
+        clientY: cy,
+        // Intentionally hostile Wayland movementX/Y jump on iframe move.
+        movementX: -999,
+        movementY: 999,
+        buttons: type === 'pointerup' ? 0 : 1,
+        isTrusted: true,
+      });
+      Object.assign(ev, { pointerId: 9, pointerType: 'mouse', button: 0, ...rest });
+      if (target !== undefined) Object.defineProperty(ev, 'target', { value: target, configurable: true });
+      iframeDoc.dispatchEvent(ev);
+    };
+
+    let activeDrag = null;
+    const pumpParentMessages = () => {
+      for (const msg of toParent.splice(0)) {
+        if (msg.generation !== gen) continue;
+        if (msg.dmrunDragStart) {
+          activeDrag = startIframeMoveDrag({
+            doc: pDoc,
+            win: pWin,
+            windowId: 'tgui-window-wayland',
+            frame: fakeFrame,
+            generation: gen,
+            chromeHeight: 0,
+            startX: boxX,
+            startY: boxY,
+            payload: msg.dmrunDragStart,
+            onMove: (x, y) => {
+              boxX = x;
+              boxY = y;
+              moveHistory.push([x, y]);
+            },
+            onEnd: (notify, ox, oy) => {
+              activeDrag = null;
+              if (notify) {
+                toIframe.push({
+                  dmrunBox: { x: boxX, y: boxY, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+                  dmrunBoxCommitted: { x: boxX, y: boxY, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+                  dmrunDragEnd: { x: boxX, y: boxY, offsetX: ox, offsetY: oy },
+                  generation: gen,
+                  geometrySequence: 1,
+                  geometryRevision: 1,
+                });
+              }
+            },
+          });
+          const initialX = Math.round(boxX + (msg.dmrunDragStart.clientX - msg.dmrunDragStart.offsetX));
+          const initialY = Math.round(boxY + (msg.dmrunDragStart.clientY - msg.dmrunDragStart.offsetY));
+          if (initialX !== boxX || initialY !== boxY) {
+            boxX = initialX;
+            boxY = initialY;
+            moveHistory.push([boxX, boxY]);
+          }
+          toIframe.push({ dmrunDragActive: true, generation: gen });
+        } else if (msg.dmrunDragMove && activeDrag) {
+          const m = msg.dmrunDragMove;
+          if (typeof m.clientX === 'number' && typeof m.clientY === 'number') {
+            activeDrag.moveByIframeClient(m.clientX, m.clientY, m.seq);
+          } else if (typeof m.dx === 'number' && typeof m.dy === 'number') {
+            activeDrag.moveByDelta(m.dx, m.dy);
+          }
+        } else if (msg.dmrunDragCancel && activeDrag) {
+          activeDrag.stop(!!msg.dmrunDragCancel.notify);
+        }
+      }
+    };
+    const pumpIframeMessages = () => {
+      for (const msg of toIframe.splice(0)) iframeSandbox.dispatchWindowMessage(msg);
+    };
+
+    // Grab titlebar at offset (20, 10) -> true pointer starts at (120, 90).
+    const offsetX = 20, offsetY = 10;
+    const startPtrX = startX + offsetX, startPtrY = startY + offsetY;
+    fireWaylandPointer('pointerdown', startPtrX, startPtrY, { target: handle });
+    assert.equal(captured, 9);
+    // Initial >= 3px move triggers parent drag handoff.
+    fireWaylandPointer('pointermove', startPtrX + 4, startPtrY + 1);
+    pumpParentMessages();
+    pumpIframeMessages();
+    assert.ok(activeDrag !== null, `${mode}: parent drag must start`);
+    assert.equal(typeof pWin.__dmrunIframeDragSample, 'function');
+    assert.deepEqual([boxX, boxY], [startX + 4, startY + 1]);
+
+    // Drag 250px right and 150px down across 10 animation frames with 3 pointermove
+    // events arriving inside EACH animation frame (simulating high-polling mouse + Wayland).
+    let prevX = boxX, prevY = boxY;
+    for (let frameIdx = 1; frameIdx <= 10; frameIdx++) {
+      const movesBeforeFrame = moveHistory.length;
+      const stepEndX = startPtrX + frameIdx * 25;
+      const stepEndY = startPtrY + frameIdx * 15;
+      for (let sub = 1; sub <= 3; sub++) {
+        const subX = startPtrX + (frameIdx - 1) * 25 + Math.round((25 * sub) / 3);
+        const subY = startPtrY + (frameIdx - 1) * 15 + Math.round((15 * sub) / 3);
+        fireWaylandPointer('pointermove', subX, subY);
+      }
+      if (mode === 'same-origin') {
+        assert.equal(toParent.some(m => m.dmrunDragMove), false, 'same-origin hook must bypass postMessage');
+      }
+      pumpParentMessages();
+      // Coalescing guarantee: onMove MUST NOT run before rAF flushes!
+      assert.equal(moveHistory.length, movesBeforeFrame, `${mode}: pointermove must coalesce into parent rAF`);
+      assert.equal(rafQueue.size, 1, `${mode}: multiple pointermoves in one frame must schedule only one rAF`);
+
+      flushRaf();
+      assert.equal(moveHistory.length, movesBeforeFrame + 1, `${mode}: flushMove must call onMove exactly once per frame`);
+      assert.equal(boxX, stepEndX - offsetX, `${mode}: frame ${frameIdx} X must match exact cursor without oscillation`);
+      assert.equal(boxY, stepEndY - offsetY, `${mode}: frame ${frameIdx} Y must match exact cursor without oscillation`);
+      assert.ok(boxX >= prevX && boxY >= prevY, `${mode}: frame ${frameIdx} must advance monotonically without snapback`);
+      prevX = boxX;
+      prevY = boxY;
+
+      if (mode === 'opaque-origin') {
+        // Inject a stale previous-epoch sample arriving AFTER rAF already moved boxX
+        // (simulating Chromium OOPIF / cross-frame postMessage lag): must be dropped!
+        activeDrag.moveByIframeClient(offsetX + 90, offsetY + 90, frameIdx - 1);
+        flushRaf();
+        assert.equal(boxX, prevX, 'stale previous-epoch postMessage must never cause overshoot/oscillation');
+        assert.equal(boxY, prevY);
+        // Let post-paint MessageChannel deliver dmrunDragSeq back to iframe before next frame.
+        await new Promise(r => setTimeout(r, 0));
+        pumpIframeMessages();
+      }
+    }
+
+    assert.equal(boxX, startX + 250, `${mode}: final X must reach startX + 250`);
+    assert.equal(boxY, startY + 150, `${mode}: final Y must reach startY + 150`);
+
+    // Queue one more move then release before rAF fires: stop() must cancel pending rAF,
+    // remove drag shield, clear __dmrunIframeDragSample, and release iframe capture.
+    fireWaylandPointer('pointermove', startPtrX + 260, startPtrY + 160);
+    pumpParentMessages();
+    assert.equal(rafQueue.size, 1);
+    fireWaylandPointer('pointerup', startPtrX + 250, startPtrY + 150);
+    pumpParentMessages();
+    assert.equal(rafQueue.size, 0, `${mode}: stop() must cancel pending rAF`);
+    assert.equal(pWin.__dmrunIframeDragSample, undefined, `${mode}: stop() must clean up __dmrunIframeDragSample`);
+    assert.equal(pDoc.querySelector('.dmrun-drag-shield'), null, `${mode}: stop() must remove drag shield`);
+    pumpIframeMessages();
+    assert.equal(captured, null, `${mode}: dmrunDragEnd must release iframe pointer capture`);
+    assert.equal(boxX, startX + 250);
+    assert.equal(boxY, startY + 150);
+  } finally {
+    parentDom.window.close();
+  }
+}
+
+// Same-origin window.frameElement fallback (when parent hook is absent, e.g. partial host mock):
+// derives parent delta from frameElement.getBoundingClientRect() instead of Wayland screenX.
+{
+  const listeners = { document: {} };
+  const posted = [];
+  let frameLeft = 100, frameTop = 80;
+  class WaylandMouseEvent extends Event {
+    constructor(type, { bubbles = true, clientX = 0, clientY = 0, buttons = 1 } = {}) {
+      super(type, { bubbles });
+      this.clientX = clientX;
+      this.clientY = clientY;
+      this.buttons = buttons;
+    }
+    get screenX() { return this.clientX; }
+    get screenY() { return this.clientY; }
+  }
+  const doc = {
+    baseURI: 'http://127.0.0.1/cache/',
+    hidden: false,
+    head: { append() {} },
+    createElement() { return { remove() {} }; },
+    addEventListener(type, fn) { (listeners.document[type] ??= []).push(fn); },
+    dispatchEvent(event) {
+      let stopped = false;
+      event.stopImmediatePropagation = () => { stopped = true; };
+      for (const fn of [...(listeners.document[event.type] ?? [])]) {
+        if (stopped) break;
+        fn(event);
+      }
+    },
+  };
+  const winTarget = new EventTarget();
+  const feSandbox = {
+    EventTarget: class extends EventTarget {},
+    URL,
+    URLSearchParams,
+    location: { href: 'about:srcdoc', assign() {}, replace() {} },
+    document: doc,
+    screen: {},
+    console: { log() {}, warn() {}, error() {} },
+    parent: { postMessage(data) { posted.push(data); } },
+    frameElement: {
+      getBoundingClientRect: () => ({ left: frameLeft, top: frameTop, width: 400, height: 300 }),
+    },
+    XMLHttpRequest: function () {},
+    MouseEvent: WaylandMouseEvent,
+    SubmitEvent: class extends Event {},
+    HTMLFormElement: undefined,
+    setTimeout,
+    clearTimeout,
+    navigation: undefined,
+    addEventListener(type, fn, opts) { winTarget.addEventListener(type, fn, opts); },
+    removeEventListener(type, fn, opts) { winTarget.removeEventListener(type, fn, opts); },
+    __dmrunDocument: 19,
+    __dmrunTgui: true,
+    __dmrunBrowserIds: ['tgui-window-fe'],
+    __dmrunBox: { x: 100, y: 80, width: 400, height: 300, vw: 1280, vh: 720, top: 0 },
+  };
+  feSandbox.XMLHttpRequest.prototype = xhrPrototype();
+  feSandbox.window = feSandbox;
+  vm.runInContext(match[1], vm.createContext(feSandbox));
+
+  const handle = {
+    closest: (sel) => sel.includes('TitleBar__dragZone'),
+    setPointerCapture() {},
+    hasPointerCapture() { return false; },
+    releasePointerCapture() {},
+  };
+  const fire = (type, ptrX, ptrY, extra = {}) => {
+    const { target, ...rest } = extra;
+    const ev = new WaylandMouseEvent(type, { clientX: ptrX - frameLeft, clientY: ptrY - frameTop, buttons: 1 });
+    Object.assign(ev, { pointerId: 11, pointerType: 'mouse', button: 0, ...rest });
+    if (target !== undefined) Object.defineProperty(ev, 'target', { value: target, configurable: true });
+    doc.dispatchEvent(ev);
+  };
+  fire('pointerdown', 120, 90, { target: handle });
+  fire('pointermove', 125, 92);
+  frameLeft = 105; frameTop = 82;
+  posted.length = 0;
+  // Pointer moves to (270, 190): clientX is 165 (and broken Wayland screenX is 165),
+  // but frameElement rect yields exact delta (105 + 165 - 120 = 150, 82 + 108 - 90 = 100).
+  fire('pointermove', 270, 190);
+  assert.deepEqual(JSON.parse(JSON.stringify(posted.find(m => m.dmrunDragMove))), {
+    dmrunDragMove: { dx: 150, dy: 100 },
+    generation: 19,
+  });
+}
+
+console.log('PASS browse bridge routing, callbacks, cookies, scripts, and error reporting');

@@ -1,0 +1,40 @@
+// Edge cases for step / get_step / get_step_towards / step_towards / get_step_to / get_step_away / step_away.
+
+/obj/walker
+/obj/blocker
+	density = 1
+
+/world/New()
+	..()
+	world.maxx = 10
+	world.maxy = 6
+	world.maxz = 2
+
+	var/turf/t = locate(2, 2, 1)
+	var/turf/tz_same = locate(2, 2, 2)
+	var/turf/tz_diag = locate(4, 4, 2)
+	var/turf/edge = locate(10, 6, 1)
+	var/obj/walker/A = new(t)
+
+	world.log << "get_step_0=[get_step(t, 0) == t]"
+	world.log << "get_step_edge_null=[isnull(get_step(edge, NORTHEAST))]"
+	world.log << "get_step_towards_same=[get_step_towards(t, t) == t]"
+	world.log << "get_step_towards_diffz_samexy=[get_step_towards(t, tz_same) == t]"
+	world.log << "get_step_towards_diffz_diag=[get_step_towards(t, tz_diag) == locate(3, 3, 1)]"
+	world.log << "get_step_to_same_null=[isnull(get_step_to(t, t))]"
+
+	var/turf/away_same = get_step_away(t, t)
+	world.log << "get_step_away_same_ok=[isturf(away_same) && away_same != t && get_dist(t, away_same) == 1]"
+	world.log << "get_step_away_dist7_0_null=[isnull(get_step_away(locate(2, 2, 1), locate(9, 2, 1), 0))]"
+	world.log << "get_step_away_dist2_1_null=[isnull(get_step_away(locate(2, 2, 1), locate(4, 2, 1), 1))]"
+	var/turf/away_22 = get_step_away(locate(2, 2, 1), locate(4, 2, 1), 2)
+	world.log << "get_step_away_dist2_2=[away_22 == locate(1, 2, 1)]"
+
+	world.log << "step_0=[step(A, 0)] loc_unchanged=[A.loc == t]"
+	world.log << "step_towards_same=[step_towards(A, A)] loc_unchanged=[A.loc == t]"
+	world.log << "step_towards_diffz_samexy=[step_towards(A, tz_same)] loc_unchanged=[A.loc == t]"
+	world.log << "step_to_same=[step_to(A, t)] loc_unchanged=[A.loc == t]"
+	world.log << "step_away_same=[step_away(A, t)] moved=[A.loc != t && get_dist(A, t) == 1]"
+
+	del(A)
+	del(world)

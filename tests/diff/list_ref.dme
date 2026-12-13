@@ -1,0 +1,11 @@
+// Lists have their own references: distinct lists differ, the same list matches.
+/world/New()
+	var/list/a = list(1)
+	var/list/b = list(1)
+	var/list/c = a
+	world.log << "[ref(a) == ref(b)] [ref(a) == ref(c)] [ref(a) == "\ref[a]"] [length(ref(a)) > 3]"
+	world.log << "[a]"
+	var/list/ids = list()
+	for(var/i in 1 to 5)
+		ids["\ref[list()]"] = TRUE
+	del world

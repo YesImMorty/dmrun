@@ -1,0 +1,81 @@
+// Assorted syntax: macros (## on numbers, #, variadic, #if), loop forms, switch ranges, list and assignment operators, safe navigation, defaults, call() forms, strings, numbers.
+#define SQ(x) ((x)*(x))
+#define CAT(a,b) a##b
+#define STR(x) #x
+#define VARARGS(x...) list(x)
+#if DM_VERSION >= 515
+#define NEWER 1
+#else
+#define NEWER 0
+#endif
+/datum/thing
+	var/n = 1
+	var/list/L = list()
+	proc/get()
+		return n
+/proc/defaults(a, b = 5, c = a + b)
+	return "[a] [b] [c]"
+/proc/vargs()
+	return args.len
+/world/New()
+	world.log << "macros [SQ(3)] [CAT(1,2)] [STR(hello)] [length(VARARGS(1,2,3))] [NEWER] [__LINE__] [findtext(__FILE__, ".dme") > 0]"
+	var/t = ""
+	for(var/i = 1, i <= 3, i++)
+		t += "[i]"
+	for(var/j in 1 to 10 step 3)
+		t += "-[j]"
+	for(var/k = 10 to 1 step -4)
+		t += "+[k]"
+	world.log << "loops [t]"
+	t = ""
+	var/i = 0
+	do
+		i++
+		t += "[i]"
+	while(i < 3)
+	while(i < 6)
+		i++
+		if(i == 5) continue
+		t += "w[i]"
+	world.log << "do [t]"
+	for(var/x in list(1, 5, 7, 12, "a", null))
+		switch(x)
+			if(1, 12) t = "one/twelve"
+			if(2 to 6) t = "range"
+			if("a") t = "text"
+			if(null) t = "null"
+			else t = "else"
+		world.log << "switch [x] [t]"
+	var/list/A = list(1, 2, 3)
+	var/list/B = list(3, 4)
+	world.log << "lists [jointext(A + B, ",")] [jointext(A - B, ",")] [jointext(A | B, ",")] [jointext(A & B, ",")] [jointext(A ^ B, ",")]"
+	A += 9
+	A -= 1
+	A |= list(2, 10)
+	A &= list(2, 3, 10)
+	world.log << "listops [jointext(A, ",")] [A.len] [2 in A] [(5 in 1 to 10)]"
+	var/list/assoc = list("a" = 1, b = 2, 3)
+	assoc["c"] += 5
+	assoc["a"]++
+	world.log << "assoc [assoc["a"]] [assoc["b"]] [assoc["c"]] [assoc.len] [assoc[3]]"
+	world.log << "ops [2 ** 10] [7 % 3] [-7 % 3] [7.5 %% 2] [~0 & 0xFF] [1 << 4] [256 >> 2] [5 ^ 3] [!0] [!!"x"]"
+	var/v = null
+	v ||= 4
+	v &&= 6
+	v ^= 2
+	v <<= 1
+	world.log << "assignops [v]"
+	world.log << "ternary [1 ? "y" : "n"] [0 ? "y" : "n"] [isnull(v) ? 1 : 2]"
+	var/datum/thing/D = new
+	var/datum/thing/N
+	world.log << "safe [D?.n] [N?.n] [N?:n] [D:n] [D.get()] [N?.get()] [length(N?.L)]"
+	world.log << "defaults [defaults(1)] [defaults(1, 2)] [defaults(1, c = 9)] [vargs(1, 2, 3)] [call(/proc/defaults)(2)]"
+	var/ml = {"multi
+line"}
+	world.log << "strings [ml] [length("\n")] [ascii2text(65)]"
+	var/raw = @"raw\n"
+	var/raw2 = @{"raw2\t"}
+	world.log << "raw [raw] [raw2] [length(raw)]"
+	world.log << "numbers [1e3] [0x1F] [1.5e-2] [100000000] [1/3] [round(2.5)] [-0.0] [1#INF]"
+	world.log << "text macros [text("[] and []", 1, 2)] [num2text(3.14159, 3)] [num2text(255, 0, 16)] [num2text(1234567)] [num2text(1e7)]"
+	del world

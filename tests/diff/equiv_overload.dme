@@ -1,0 +1,17 @@
+// Equivalence overloads: use the result of the matching or opposing comparison.
+/datum/v
+	var/x = 0
+/datum/v/proc/operator~=(o)
+	return o
+/datum/w/proc/operator~!(o)
+	return o
+/datum/u/proc/operator<(o)
+	return o
+/world/New()
+	var/datum/v/a = new
+	var/datum/w/b = new
+	var/datum/u/c = new
+	world.log << "~= 1:[a ~= 1] 0:[a ~= 0] ~! 1:[a ~! 1] 0:[a ~! 0]"
+	world.log << "w ~= 1:[b ~= 1] 0:[b ~= 0] ~! 1:[b ~! 1] 0:[b ~! 0]"
+	world.log << "u < 1:[c < 1] 0:[c < 0] >= 1:[c >= 1] 0:[c >= 0]"
+	del world

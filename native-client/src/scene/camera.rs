@@ -1,0 +1,3102 @@
+use crate::protocol::{App, AtomRow, DecodedView, WireColor};
+use crate::scene::animate_state::{
+    AnimationState, app_has_any_tracks, protocol_tracks_to_core, sample_core_tracks_for_app,
+};
+use crate::scene::assets::DecodedSpriteSheet;
+use crate::scene::color::{apply_color_matrix_rgba, parse_color};
+use crate::scene::dmi::{dir_to_slot, lookup_state, select_frame_index_with_loop};
+use crate::scene::flatten::{
+    DrawOp, FlattenAnimCtx, PLANE_MASTER, PlaneHitMode, compute_plane_hit_modes,
+    flatten_atom_animated, flatten_atom_with_side_map, is_secondary_map_screen_loc,
+    parse_screen_positions,
+};
+use crate::scene::layer::{SIDE_MAP, compare_draw_ops, infer_side_map, order_grouped_ops};
+use crate::scene::transform::{Affine2D, inverse_point};
+use crate::scene::units::{LogicalPx, LogicalVec2, TILE_LOGICAL};
+use dmrun_client_core::animate::{CoreAnimTrack, tracks_end_time};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Re-exported from `dmrun-client-core` so Native and Web WASM share the exact same
+/// step/throw/trajectory glide interpolation (including `NO_STEPS = -1.0` snap).
+pub use dmrun_client_core::glide::{
+    StepGlide, compute_step_glide, compute_step_glide_with_authority, compute_trajectory_glide,
+};
+
+/// BYOND `map.zoom-mode` presentation filtering mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ZoomMode {
+    /// Crisp nearest-neighbor scaling (BYOND default `"normal"`).
+    #[default]
+    Normal,
+    /// Stretched / aspect-free scaling (`"distort"`).
+    Distort,
+    /// Bilinear smoothed scaling (`"blur"`).
+    Blur,
+}
+
+impl ZoomMode {
+    pub fn from_dmf(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "distort" => Self::Distort,
+            "blur" => Self::Blur,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_dmf_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Distort => "distort",
+            Self::Blur => "blur",
+        }
+    }
+}
+
+/// BYOND `MAP` viewport scaling configuration (`icon-size`, `zoom`, `zoom-mode`, `letterbox`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ViewportConfig {
+    /// Target pixels per tile (`0` = automatic fit to stage; otherwise explicit tile size, e.g. 32/64).
+    pub icon_size: u32,
+    /// Explicit zoom multiplier (`0.0` = automatic fit to stage; e.g. `1.0`, `2.0`).
+    pub zoom: f32,
+    pub zoom_mode: ZoomMode,
+    /// Preserve aspect ratio with black letterbox bars (`true` = BYOND default).
+    pub letterbox: bool,
+    /// Snap automatic scale down to nearest integer (`1x`, `2x`, `3x`, ...) when crisp-pixel mode is active.
+    pub integer_crisp: bool,
+}
+
+impl Default for ViewportConfig {
+    fn default() -> Self {
+        Self {
+            icon_size: 0,
+            zoom: 0.0,
+            zoom_mode: ZoomMode::Normal,
+            letterbox: true,
+            integer_crisp: false,
+        }
+    }
+}
+
+/// Compute the physical presentation sub-rectangle `[x, y, width, height]` inside a `#stage`
+/// bounding rect `[stage_x, stage_y, stage_w, stage_h]` honoring BYOND `icon-size`, `zoom`,
+/// `zoom-mode`, `letterbox`, and optional crisp integer scaling.
+pub fn compute_stage_present_rect(
+    stage_px: [u32; 4],
+    logical_size: [f32; 2],
+    cfg: &ViewportConfig,
+) -> [u32; 4] {
+    let [sx, sy, sw, sh] = stage_px;
+    let lw = logical_size[0].max(1.0);
+    let lh = logical_size[1].max(1.0);
+    if sw == 0 || sh == 0 {
+        return [sx, sy, 0, 0];
+    }
+
+    // `Distort` or `letterbox == false` stretches to fill the stage rectangle completely.
+    if cfg.zoom_mode == ZoomMode::Distort || !cfg.letterbox {
+        return [sx, sy, sw, sh];
+    }
+
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
+    let fit_scale = (sw_f / lw).min(sh_f / lh);
+
+    // Explicit `zoom > 0` or `icon_size > 0` takes precedence; otherwise auto-fit to stage.
+    let raw_scale = if cfg.zoom > 0.0 && cfg.zoom.is_finite() {
+        cfg.zoom.min(fit_scale.max(cfg.zoom))
+    } else if cfg.icon_size > 0 {
+        cfg.icon_size as f32 / TILE_LOGICAL.get()
+    } else {
+        fit_scale
+    };
+
+    let scale = if cfg.integer_crisp && raw_scale >= 1.0 && cfg.zoom <= 0.0 && cfg.icon_size == 0 {
+        raw_scale.floor().max(1.0)
+    } else {
+        raw_scale.max(0.05)
+    };
+
+    let dst_w = (lw * scale).round().clamp(1.0, sw_f) as u32;
+    let dst_h = (lh * scale).round().clamp(1.0, sh_f) as u32;
+    let ox = sx + (sw.saturating_sub(dst_w)) / 2;
+    let oy = sy + (sh.saturating_sub(dst_h)) / 2;
+    [ox, oy, dst_w, dst_h]
+}
+
+/// Preserve the departing camera strip from the previous view while the camera glides smoothly,
+/// matching `client/src/view.ts::departingViewEdge` 1:1.
+///
+/// Requires at least one shared turf between `prev_atoms` and `next.atoms` so z-level transitions
+/// never leak stale tiles from the previous z-level.
+pub fn departing_view_edge(
+    prev_atoms: &[AtomRow],
+    next: &DecodedView,
+    ox: f32,
+    oy: f32,
+    edge_forget: &[(i32, i32)],
+) -> Vec<AtomRow> {
+    if prev_atoms.is_empty() || (ox.abs() < 1e-3 && oy.abs() < 1e-3) {
+        return Vec::new();
+    }
+    let current: HashSet<u64> = next.atoms.iter().map(|a| a.id).collect();
+    let has_shared_turf = prev_atoms
+        .iter()
+        .any(|a| a.rank == 0 && a.loc.is_none() && current.contains(&a.id));
+    if !has_shared_turf {
+        return Vec::new();
+    }
+
+    let tile = TILE_LOGICAL.get();
+    let left = next.cx - next.rx;
+    let right = next.cx + next.rx;
+    let bottom = next.cy - next.ry;
+    let top = next.cy + next.ry;
+
+    let old_left = left - (ox.max(0.0) / tile).ceil() as i32;
+    let old_right = right + ((-ox).max(0.0) / tile).ceil() as i32;
+    let old_bottom = bottom - (oy.max(0.0) / tile).ceil() as i32;
+    let old_top = top + ((-oy).max(0.0) / tile).ceil() as i32;
+
+    let revoked: HashSet<(i32, i32)> = edge_forget.iter().copied().collect();
+    let mut seen: HashSet<u64> = HashSet::with_capacity(prev_atoms.len().min(128));
+    prev_atoms
+        .iter()
+        .filter(|a| {
+            !current.contains(&a.id)
+                && !revoked.contains(&(a.x, a.y))
+                && (a.x < left || a.x > right || a.y < bottom || a.y > top)
+                && a.x >= old_left
+                && a.x <= old_right
+                && a.y >= old_bottom
+                && a.y <= old_top
+                && seen.insert(a.id)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Tracks per-atom glides and smooth camera follow for the player's eye.
+#[derive(Debug)]
+pub struct CameraFollow {
+    pub cx: i32,
+    pub cy: i32,
+    pub cz: Option<i32>,
+    pub rx: i32,
+    pub ry: i32,
+    pub eye_step: [f32; 2],
+    /// Static `client.pixel_x + pixel_w`, `client.pixel_y + pixel_z` camera offset (peering / camera shake).
+    pub eye_pixel: [f32; 2],
+    pub eye_glide: Option<StepGlide>,
+    pub smooth_camera: bool,
+    initialized: bool,
+    eye_id: Option<u64>,
+    mob_id: Option<u64>,
+    /// Active `animate(client, pixel_x=..., pixel_y=..., ...)` tracks from the latest view frame.
+    client_anim: Vec<CoreAnimTrack>,
+    last_view_wt: Option<f64>,
+    anchor_wt: Option<f64>,
+    anchor_now_ms: f64,
+    /// Tracked per-atom position `(x, y, step, vis_px, vis_py, has_anim)`.
+    atom_positions: HashMap<u64, (i32, i32, [f32; 2], f32, f32, bool)>,
+    atom_glides: HashMap<u64, StepGlide>,
+    atom_moved_until_ms: HashMap<u64, f64>,
+    prev_atoms: Vec<AtomRow>,
+    departing_atoms: Vec<AtomRow>,
+}
+
+impl Default for CameraFollow {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl CameraFollow {
+    pub fn new(smooth_camera: bool) -> Self {
+        Self {
+            cx: 0,
+            cy: 0,
+            cz: None,
+            rx: 7,
+            ry: 7,
+            eye_step: [0.0, 0.0],
+            eye_pixel: [0.0, 0.0],
+            eye_glide: None,
+            smooth_camera,
+            initialized: false,
+            eye_id: None,
+            mob_id: None,
+            client_anim: Vec::new(),
+            last_view_wt: None,
+            anchor_wt: None,
+            anchor_now_ms: 0.0,
+            atom_positions: HashMap::new(),
+            atom_glides: HashMap::new(),
+            atom_moved_until_ms: HashMap::new(),
+            prev_atoms: Vec::new(),
+            departing_atoms: Vec::new(),
+        }
+    }
+
+    /// Update camera & atom glide tracks from a newly arrived `DecodedView`.
+    ///
+    /// Matches `client/src/main.ts::startGlides`: when `eye_id` (or `mob_id`) is
+    /// present in `view.atoms`, the camera adopts the exact same `StepGlide` as
+    /// the eye atom so `gx - cam.x == 0` at every instant (zero backwards sliding
+    /// on both gliding mobs and `NO_STEPS == -1` ghosts).
+    pub fn on_view(&mut self, view: &DecodedView, now_ms: f64) {
+        self.on_view_with_edge_forget(view, now_ms, &[]);
+    }
+
+    /// Extended [`on_view`] accepting optional `edge_forget` tile coordinates so
+    /// [`departing_view_edge`] drops newly occluded border tiles cleanly.
+    pub fn on_view_with_edge_forget(
+        &mut self,
+        view: &DecodedView,
+        now_ms: f64,
+        edge_forget: &[(i32, i32)],
+    ) {
+        let tick_ms = (view.tl * 100.0).clamp(16.0, 250.0);
+        let authority_time_ms = view.wt.filter(|w| w.is_finite()).map(|w| w * 100.0);
+        let tile = TILE_LOGICAL.get();
+        let new_rx = view.rx.max(1);
+        let new_ry = view.ry.max(1);
+        let new_eye_step = view.eye_step.unwrap_or([0.0, 0.0]);
+
+        let z_changed = self.cz.is_some() && view.cz.is_some() && self.cz != view.cz;
+        let eye_changed =
+            self.initialized && (self.eye_id != view.eye_id || self.mob_id != view.mob_id);
+        let view_resized = self.initialized && (self.rx != new_rx || self.ry != new_ry);
+        let target_eye_id_pre = view.eye_id.or(view.mob_id);
+        let eye_fast_glide = view.eye_glide.is_some_and(|g| g >= 16.0)
+            || target_eye_id_pre.is_some_and(|eid| {
+                view.atoms
+                    .iter()
+                    .find(|a| a.id == eid && a.loc.is_none())
+                    .and_then(|a| a.glide)
+                    .is_some_and(|g| g >= 16.0)
+            });
+        // On high-RTT WAN links (~450 ms), TCP retransmit bursts frequently coalesce 2-3 walking
+        // tiles (or up to 4 tiles during fast ghost movement) into a single delivered view delta on
+        // the same Z-level and eye. Glide those bursts smoothly while keeping real teleports (>3/4
+        // tiles, cross-Z, eye switch, or NO_STEPS = -1) snapping immediately.
+        let same_eye_same_z =
+            view.cz == self.cz && self.eye_id == view.eye_id && self.mob_id == view.mob_id;
+        let max_smooth_step = if same_eye_same_z {
+            if eye_fast_glide { 4 } else { 3 }
+        } else if eye_fast_glide {
+            2
+        } else {
+            1
+        };
+        let teleported = self.initialized
+            && ((view.cx - self.cx).abs() > max_smooth_step
+                || (view.cy - self.cy).abs() > max_smooth_step);
+        let snap = !self.initialized
+            || !self.smooth_camera
+            || z_changed
+            || eye_changed
+            || view_resized
+            || teleported
+            || view.atoms.is_empty();
+
+        let prev_cx = self.cx;
+        let prev_cy = self.cy;
+        let prev_eye_step = self.eye_step;
+
+        if snap {
+            self.eye_glide = None;
+            self.atom_glides.clear();
+            self.atom_positions.clear();
+            self.atom_moved_until_ms.clear();
+            self.departing_atoms.clear();
+        }
+
+        let target_eye_id = view.eye_id.or(view.mob_id);
+        let mount_id = if view.eye_id.is_some() && view.eye_id == view.mob_id {
+            view.eye_mount
+        } else {
+            None
+        };
+
+        let mut next_positions = HashMap::with_capacity(view.atoms.len());
+        let mut eye_atom_present = false;
+        for atom in &view.atoms {
+            // Skip image-attached rows (their position follows their `loc` target).
+            if atom.loc.is_some() {
+                continue;
+            }
+            if target_eye_id == Some(atom.id) {
+                eye_atom_present = true;
+            }
+            let step = atom.app.step.unwrap_or([0.0, 0.0]);
+            // `app.x` / `app.y` already include `step`; subtract `step` to isolate pure visual pixel offset.
+            let vis_px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0) - step[0];
+            let vis_py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0) - step[1];
+            let has_anim = atom.app.an.as_ref().is_some_and(|tracks| !tracks.is_empty());
+            let is_eye = target_eye_id == Some(atom.id);
+            if !snap && mount_id != Some(atom.id) {
+                if atom.glide.is_some_and(|g| g < 0.0) {
+                    // BYOND NO_STEPS (-1): snap immediately (ghosts, projectiles, etc.).
+                    self.atom_glides.remove(&atom.id);
+                } else if let Some(&(old_x, old_y, old_step, old_vpx, old_vpy, old_anim)) =
+                    self.atom_positions.get(&atom.id)
+                {
+                    let world_dx = (old_x - atom.x) as f32 + (old_step[0] - step[0]) / tile;
+                    let world_dy = (old_y - atom.y) as f32 + (old_step[1] - step[1]) / tile;
+                    let world_moved = world_dx.abs() > 1e-4 || world_dy.abs() > 1e-4;
+                    let mut dx = world_dx;
+                    let mut dy = world_dy;
+                    // For non-eye movables (items, crates, furniture, other mobs) without an active
+                    // DM `animate()` track, smoothly glide small within-tile `pixel_x`/`pixel_y`
+                    // drops and nudges alongside tile movement.
+                    let use_trajectory = !is_eye && atom.rank > 0;
+                    let dpx = old_vpx - vis_px;
+                    let dpy = old_vpy - vis_py;
+                    let vis_changed = dpx.abs() > 1e-4 || dpy.abs() > 1e-4;
+                    if use_trajectory && !old_anim && !has_anim {
+                        if dpx.abs() <= tile && dpy.abs() <= tile {
+                            dx += dpx / tile;
+                            dy += dpy / tile;
+                        } else if !world_moved {
+                            // Large visual pixel snap (>1 tile) on a stationary atom: clear stale glide.
+                            self.atom_glides.remove(&atom.id);
+                        }
+                    } else if !world_moved && vis_changed && has_anim {
+                        // DM `animate()` took ownership of this stationary atom's visual offsets.
+                        self.atom_glides.remove(&atom.id);
+                    }
+                    if world_moved {
+                        self.atom_moved_until_ms
+                            .insert(atom.id, now_ms + tick_ms * 1.6);
+                    }
+                    if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                        let prev = self.atom_glides.get(&atom.id).copied();
+                        let gsize = atom.glide.unwrap_or(0.0);
+                        let next_glide = if use_trajectory {
+                            compute_trajectory_glide(prev, dx, dy, gsize, tick_ms, now_ms).map(
+                                |mut g| {
+                                    g.pixel_only = !world_moved;
+                                    g
+                                },
+                            )
+                        } else {
+                            compute_step_glide_with_authority(
+                                prev,
+                                dx,
+                                dy,
+                                gsize,
+                                tick_ms,
+                                now_ms,
+                                authority_time_ms,
+                            )
+                        };
+                        if let Some(g) = next_glide {
+                            self.atom_glides.insert(atom.id, g);
+                        } else {
+                            self.atom_glides.remove(&atom.id);
+                        }
+                    }
+                }
+            }
+            next_positions.insert(atom.id, (atom.x, atom.y, step, vis_px, vis_py, has_anim));
+        }
+
+        if !snap {
+            // Bind ridden vehicle (`eye_mount`) to the exact same active glide as the eye.
+            if let (Some(mid), Some(eid)) = (mount_id, target_eye_id) {
+                if next_positions.contains_key(&mid) {
+                    if let Some(&rider_glide) =
+                        self.atom_glides.get(&eid).filter(|g| g.is_active(now_ms))
+                    {
+                        self.atom_glides.insert(mid, rider_glide);
+                    } else {
+                        self.atom_glides.remove(&mid);
+                    }
+                }
+            }
+
+            if let Some(eid) = target_eye_id.filter(|_| eye_atom_present) {
+                // Lock camera glide directly to the eye atom's active glide (never copy expired state).
+                self.eye_glide = self
+                    .atom_glides
+                    .get(&eid)
+                    .copied()
+                    .filter(|g| g.is_active(now_ms));
+            } else {
+                // Eye atom omitted from `view.atoms`: compute camera glide from view center delta.
+                let dx = (prev_cx - view.cx) as f32 + (prev_eye_step[0] - new_eye_step[0]) / tile;
+                let dy = (prev_cy - view.cy) as f32 + (prev_eye_step[1] - new_eye_step[1]) / tile;
+                if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                    let glide_size = view.eye_glide.unwrap_or(0.0);
+                    self.eye_glide = compute_step_glide_with_authority(
+                        self.eye_glide,
+                        dx,
+                        dy,
+                        glide_size,
+                        tick_ms,
+                        now_ms,
+                        authority_time_ms,
+                    );
+                } else if self.eye_glide.is_some_and(|g| {
+                    now_ms - g.t0_ms
+                        > g.duration_ms + dmrun_client_core::glide::MAX_STEP_INTERVAL_MS
+                }) {
+                    self.eye_glide = None;
+                }
+            }
+
+            // Retain departing edge strip while the camera is actively gliding.
+            //
+            // Sign convention (matching `client/src/main.ts::updateGlides` + `view.ts::departingViewEdge`):
+            // `cam_off = eye_glide + new_eye_step` is the camera's offset *from* the new center
+            // toward the old center (e.g. stepping South `cy: 100 -> 99` gives `cam_y = +32`,
+            // meaning the old TOP row `top + 1 = 107` is still visible). `departing_view_edge`
+            // takes world-shift `(-cam_x, -cam_y)` so `old_top = top + ceil(max(0, +cam_y) / 32)`.
+            // Also chain existing `self.departing_atoms` with `self.prev_atoms` so non-moving
+            // server ticks arriving mid-glide (every 50ms) never wipe the departing strip early!
+            let [gx, gy] = self.eye_glide.map_or([0.0, 0.0], |g| g.sample(now_ms));
+            let cam_x = gx + new_eye_step[0];
+            let cam_y = gy + new_eye_step[1];
+            if cam_x.abs() > 1e-3 || cam_y.abs() > 1e-3 {
+                if self.departing_atoms.is_empty() {
+                    self.departing_atoms = departing_view_edge(
+                        &self.prev_atoms,
+                        view,
+                        -cam_x,
+                        -cam_y,
+                        edge_forget,
+                    );
+                } else {
+                    let mut combined =
+                        Vec::with_capacity(self.prev_atoms.len() + self.departing_atoms.len());
+                    combined.extend_from_slice(&self.prev_atoms);
+                    combined.extend_from_slice(&self.departing_atoms);
+                    self.departing_atoms =
+                        departing_view_edge(&combined, view, -cam_x, -cam_y, edge_forget);
+                }
+            } else {
+                self.departing_atoms.clear();
+            }
+        }
+
+        self.initialized = true;
+        self.cx = view.cx;
+        self.cy = view.cy;
+        self.cz = view.cz;
+        self.rx = new_rx;
+        self.ry = new_ry;
+        self.eye_id = view.eye_id;
+        self.mob_id = view.mob_id;
+        self.eye_step = new_eye_step;
+        self.eye_pixel = view.eye_pixel;
+        self.client_anim = view
+            .client_anim
+            .as_deref()
+            .map(protocol_tracks_to_core)
+            .unwrap_or_default();
+        if let Some(wt) = view.wt.filter(|w| w.is_finite()) {
+            if self.last_view_wt != Some(wt) {
+                self.last_view_wt = Some(wt);
+                self.anchor_wt = Some(wt);
+                self.anchor_now_ms = now_ms;
+            }
+        }
+        self.atom_positions = next_positions;
+        // Retain recently finished glides for up to `MAX_STEP_INTERVAL_MS` so server
+        // `authority_time_ms` cadence history survives minor WAN jitter & non-moving intermediate
+        // ticks; all active-state queries (`is_active`, `has_active_glides`, `sample`) ignore
+        // expired glides cleanly.
+        let cadence_keep_ms = dmrun_client_core::glide::MAX_STEP_INTERVAL_MS;
+        self.atom_glides.retain(|id, g| {
+            self.atom_positions.contains_key(id) && now_ms - g.t0_ms <= g.duration_ms + cadence_keep_ms
+        });
+        self.atom_moved_until_ms
+            .retain(|id, until| self.atom_positions.contains_key(id) && *until > now_ms);
+        self.prev_atoms = view.atoms.clone();
+    }
+
+    /// Atoms retained along the departing viewport edge during smooth camera glides.
+    pub fn departing_atoms(&self, now_ms: f64) -> &[AtomRow] {
+        if self.smooth_camera && self.eye_glide.is_some_and(|g| g.is_active(now_ms)) {
+            &self.departing_atoms
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns `true` while `id` is actively gliding due to world movement or moved within the
+    /// recent tick window (drives BYOND DMI `movement = 1` sprite states). Pure within-tile
+    /// `pixel_x`/`pixel_y` nudges (`pixel_only == true`) never trigger `movement = 1` flicker.
+    #[inline]
+    pub fn is_atom_moving(&self, id: u64, now_ms: f64) -> bool {
+        if self.smooth_camera
+            && self
+                .atom_glides
+                .get(&id)
+                .is_some_and(|g| !g.pixel_only && g.is_active(now_ms))
+        {
+            return true;
+        }
+        self.atom_moved_until_ms
+            .get(&id)
+            .is_some_and(|&until| now_ms < until)
+    }
+
+    /// Logical view dimensions `(2*rx+1) * 32 × (2*ry+1) * 32`.
+    pub fn logical_view_size(&self) -> LogicalVec2 {
+        let tile = TILE_LOGICAL.get();
+        LogicalVec2::new(
+            (2 * self.rx + 1) as f32 * tile,
+            (2 * self.ry + 1) as f32 * tile,
+        )
+    }
+
+    /// Synchronize the camera's interpolated `world.time` clock anchor from a `clock` packet.
+    pub fn sync_clock(&mut self, wt: f64, now_ms: f64) {
+        if wt.is_finite() {
+            self.last_view_wt = Some(wt);
+            self.anchor_wt = Some(wt);
+            self.anchor_now_ms = now_ms;
+        }
+    }
+
+    /// Estimate the server `world.time` (deciseconds) corresponding to client monotonic `now_ms`.
+    #[inline]
+    pub fn estimated_world_time(&self, now_ms: f64) -> f64 {
+        if let Some(wt) = self.anchor_wt {
+            wt + (now_ms - self.anchor_now_ms).max(0.0) / 100.0
+        } else {
+            now_ms / 100.0
+        }
+    }
+
+    /// Sample the current `client.pixel_x`/`pixel_y` peering offset at `time_ds` (deciseconds),
+    /// smoothly evaluating any active `animate(client, ...)` tracks (e.g. `SINE_EASING` peering).
+    pub fn sample_client_pixel(&self, time_ds: f64) -> [f32; 2] {
+        if self.client_anim.is_empty() {
+            return self.eye_pixel;
+        }
+        let mut has_x = false;
+        let mut has_y = false;
+        let mut has_w = false;
+        let mut has_z = false;
+        for tr in &self.client_anim {
+            for step in &tr.st {
+                for (key, _, _) in &step.v {
+                    match key.as_str() {
+                        "x" => has_x = true,
+                        "y" => has_y = true,
+                        "w" => has_w = true,
+                        "z" => has_z = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let base_x = if has_w && !has_x { 0.0 } else { self.eye_pixel[0] };
+        let base_y = if has_z && !has_y { 0.0 } else { self.eye_pixel[1] };
+        let base_w = if has_w && !has_x { self.eye_pixel[0] } else { 0.0 };
+        let base_z = if has_z && !has_y { self.eye_pixel[1] } else { 0.0 };
+        let base_app = App {
+            x: Some(base_x),
+            y: Some(base_y),
+            w: Some(base_w),
+            z: Some(base_z),
+            ..Default::default()
+        };
+        let Some(sampled) = sample_core_tracks_for_app(&self.client_anim, None, &base_app, time_ds)
+        else {
+            return self.eye_pixel;
+        };
+        let px = sampled.pixel_x.unwrap_or(base_x);
+        let py = sampled.pixel_y.unwrap_or(base_y);
+        let pw = sampled.pixel_w.unwrap_or(base_w);
+        let pz = sampled.pixel_z.unwrap_or(base_z);
+        [px + pw, py + pz]
+    }
+
+    /// Returns `true` while `client.pixel_x`/`pixel_y` has an active `animate(client, ...)` track.
+    #[inline]
+    pub fn has_active_client_anim(&self, time_ds: f64) -> bool {
+        !self.client_anim.is_empty() && tracks_end_time(&self.client_anim, None) > time_ds
+    }
+
+    /// Eye movement glide + `eye_step` offset (excluding `client.pixel_x`/`pixel_y` peering shift).
+    #[inline]
+    pub fn eye_movement_offset(&self, now_ms: f64) -> LogicalVec2 {
+        if !self.smooth_camera {
+            return LogicalVec2::new(self.eye_step[0], self.eye_step[1]);
+        }
+        let [gx, gy] = self.eye_glide.map_or([0.0, 0.0], |g| g.sample(now_ms));
+        LogicalVec2::new(gx + self.eye_step[0], gy + self.eye_step[1])
+    }
+
+    /// Effective world camera offset in logical pixels at `(now_ms, time_ds)`:
+    /// `eye_glide + eye_step + sample_client_pixel(time_ds)`. World sprites shift by `(-x, -y)`.
+    pub fn camera_offset_at(&self, now_ms: f64, time_ds: f64) -> LogicalVec2 {
+        let mov = self.eye_movement_offset(now_ms);
+        let [cpx, cpy] = self.sample_client_pixel(time_ds);
+        LogicalVec2::new(mov.x.get() + cpx, mov.y.get() + cpy)
+    }
+
+    /// Current camera sub-pixel glide + peering offset in logical pixels at `now_ms`.
+    pub fn camera_offset(&self, now_ms: f64) -> LogicalVec2 {
+        self.camera_offset_at(now_ms, self.estimated_world_time(now_ms))
+    }
+
+    /// Current glide pixel offset for a given atom ID.
+    #[inline]
+    pub fn atom_offset(&self, id: u64, now_ms: f64) -> [f32; 2] {
+        if !self.smooth_camera || self.atom_glides.is_empty() {
+            return [0.0, 0.0];
+        }
+        self.atom_glides
+            .get(&id)
+            .map_or([0.0, 0.0], |g| g.sample(now_ms))
+    }
+
+    /// Returns `true` if either the camera eye or any visible atom is actively gliding at `now_ms`.
+    #[inline]
+    pub fn has_active_glides(&self, now_ms: f64) -> bool {
+        if !self.smooth_camera {
+            return false;
+        }
+        if self.eye_glide.is_some_and(|g| g.is_active(now_ms)) {
+            return true;
+        }
+        self.atom_glides.values().any(|g| g.is_active(now_ms))
+    }
+
+    /// Convert a logical bottom-left canvas coordinate (`+Y` up) into BYOND world pixel position
+    /// using an explicit `time_ds` for `client_anim` sampling. HUD (`op.abs`) remains pinned.
+    pub fn sprite_logical_pos_at(&self, op: &DrawOp, now_ms: f64, time_ds: f64) -> [f32; 2] {
+        if let Some([ax, ay]) = op.abs {
+            return [ax + op.px, ay + op.py];
+        }
+        let tile = TILE_LOGICAL.get();
+        let cam = self.camera_offset_at(now_ms, time_ds);
+        let [gx, gy] = self.atom_offset(op.id, now_ms);
+        let x = ((op.tx - (self.cx - self.rx)) as f32) * tile + op.px + gx - cam.x.get();
+        let y = ((op.ty - (self.cy - self.ry)) as f32) * tile + op.py + gy - cam.y.get();
+        [x, y]
+    }
+
+    /// Convert a logical bottom-left canvas coordinate (`+Y` up) into BYOND world pixel position.
+    pub fn sprite_logical_pos(&self, op: &DrawOp, now_ms: f64) -> [f32; 2] {
+        self.sprite_logical_pos_at(op, now_ms, self.estimated_world_time(now_ms))
+    }
+
+    /// Interpolated eye center in grid tile coordinates (`[0..2*rx+1, 0..2*ry+1]`).
+    /// Tracks smooth eye & camera step glides at sub-pixel precision (never shifted by peering `client.pixel_x/y`).
+    #[inline]
+    pub fn eye_grid_pos(&self, now_ms: f64) -> [f32; 2] {
+        let tile = TILE_LOGICAL.get();
+        let mov = self.eye_movement_offset(now_ms);
+        [
+            (self.rx as f32) + 0.5 + mov.x.get() / tile,
+            (self.ry as f32) + 0.5 + mov.y.get() / tile,
+        ]
+    }
+
+    /// Interpolated eye center in normalized viewport UV `[0..1, 0..1]` (`+Y` up).
+    /// Stays locked to the actual smoothly-gliding eye sprite position rather than snapping by `-cam_off`.
+    #[inline]
+    pub fn eye_viewport_uv(&self, view: Option<&DecodedView>, now_ms: f64) -> [f32; 2] {
+        let logical = self.logical_view_size();
+        let lw = logical.x.get().max(1.0);
+        let lh = logical.y.get().max(1.0);
+        let tile = TILE_LOGICAL.get();
+        let cam = self.camera_offset(now_ms);
+        if let Some(v) = view {
+            if let Some(eid) = v.eye_id.or(v.mob_id) {
+                if let Some(atom) = v.atoms.iter().find(|a| a.id == eid && a.loc.is_none()) {
+                    let [gx, gy] = self.atom_offset(atom.id, now_ms);
+                    let step = atom.app.step.unwrap_or([0.0, 0.0]);
+                    let px = ((atom.x - (self.cx - self.rx)) as f32) * tile
+                        + step[0]
+                        + gx
+                        - cam.x.get()
+                        + tile * 0.5;
+                    let py = ((atom.y - (self.cy - self.ry)) as f32) * tile
+                        + step[1]
+                        + gy
+                        - cam.y.get()
+                        + tile * 0.5;
+                    return [(px / lw).clamp(0.0, 1.0), (py / lh).clamp(0.0, 1.0)];
+                }
+            }
+        }
+        let [cpx, cpy] = self.sample_client_pixel(self.estimated_world_time(now_ms));
+        [
+            (((self.rx as f32 + 0.5) * tile - cpx) / lw).clamp(0.0, 1.0),
+            (((self.ry as f32 + 0.5) * tile - cpy) / lh).clamp(0.0, 1.0),
+        ]
+    }
+}
+
+/// BYOND `mob.sight` vision bitmask flags matching `client/src/sight-shade.ts`.
+pub const SEE_MOBS: u32 = 4;
+pub const SEE_OBJS: u32 = 8;
+pub const SEE_TURFS: u32 = 16;
+pub const SEE_THRU: u32 = 512;
+
+/// Returns `true` when the eye has full X-ray vision (all walls/turfs/mobs/objs visible).
+#[inline]
+pub fn is_full_xray(flags: u32) -> bool {
+    (flags & SEE_THRU) != 0
+        || (flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) == (SEE_MOBS | SEE_OBJS | SEE_TURFS)
+}
+
+/// Decoded sight-shade / opaque-cell grid for the GPU 2D DDA Fog-of-War shader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FogGrid {
+    pub cols: u32,
+    pub rows: u32,
+    /// Bottom-up RGBA8 texture (`R = any_opaque`, `G = turf_opaque`, `B = sight_shade`, `A = 255`).
+    pub rgba: Vec<u8>,
+}
+
+/// Unpack DMRun's bottom-up hex-nibble `sightShade`, `sightOpaque`, and optional
+/// `sightTurfOpaque` strings into a `FogGrid`.
+///
+/// Channel layout (identical to WebGPU/WebGL2 FoW texture):
+/// - `R`: `any_opaque` (`sight_opaque` — solid walls + opaque movables such as smoke/airlocks)
+/// - `G`: `turf_opaque` (`sight_turf_opaque`, falling back to `sight_opaque` when absent)
+/// - `B`: `sight_shade` (server Bresenham unseen mask if present, else `0`)
+/// - `A`: `255`
+pub fn build_fog_grid(
+    sight_shade: Option<&str>,
+    sight_opaque: Option<&str>,
+    sight_turf_opaque: Option<&str>,
+    rx: i32,
+    ry: i32,
+) -> Option<FogGrid> {
+    let opaque = sight_opaque?;
+    let cols = (2 * rx + 1).max(1) as usize;
+    let rows = (2 * ry + 1).max(1) as usize;
+    let total = cols * rows;
+    let expected_hex = total.div_ceil(4);
+    if opaque.len() != expected_hex {
+        return None;
+    }
+    let shade_bytes = sight_shade
+        .filter(|s| s.len() == expected_hex)
+        .map(str::as_bytes);
+    if sight_shade.is_some() && shade_bytes.is_none() {
+        return None;
+    }
+
+    let opq_bytes = opaque.as_bytes();
+    let turf_bytes = sight_turf_opaque
+        .filter(|s| s.len() == expected_hex)
+        .map(str::as_bytes)
+        .unwrap_or(opq_bytes);
+    let mut rgba = vec![0u8; total * 4];
+
+    for i in 0..total {
+        let nib_idx = i >> 2;
+        let bit = 1u8 << (i & 3);
+        let o_nib = hex_nibble(opq_bytes[nib_idx]);
+        let t_nib = hex_nibble(turf_bytes[nib_idx]);
+        let s_nib = shade_bytes.map_or(0, |b| hex_nibble(b[nib_idx]));
+        let off = i * 4;
+        rgba[off] = if (o_nib & bit) != 0 { 255 } else { 0 };
+        rgba[off + 1] = if (t_nib & bit) != 0 { 255 } else { 0 };
+        rgba[off + 2] = if (s_nib & bit) != 0 { 255 } else { 0 };
+        rgba[off + 3] = 255;
+    }
+
+    Some(FogGrid {
+        cols: cols as u32,
+        rows: rows as u32,
+        rgba,
+    })
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+/// Pixel-accurate hit-testing result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitResult {
+    pub id: u64,
+    /// Icon-local X (`0..icon_w`, 0-based; add 1 for BYOND `icon-x`).
+    pub ix: i32,
+    /// Icon-local Y (`0..icon_h`, 0-based bottom-up; add 1 for BYOND `icon-y`).
+    pub iy: i32,
+    pub screen: bool,
+    pub plane: i32,
+    pub layer: f32,
+}
+
+/// Build depth-sorted `DrawOp`s covering BOTH world `view.atoms` AND HUD `view.screen`
+/// elements (skipping `PLANE_MASTER` objects and secondary-map overlays; keeping omitted `p`
+/// on BYOND default plane `0` so plane-0 screen objects & relays match server/Web semantics).
+pub fn build_hit_test_ops(view: &DecodedView) -> Vec<DrawOp> {
+    build_hit_test_ops_animated(view, None)
+}
+
+/// Convenience wrapper for [`build_hit_test_ops_animated`] taking an [`AnimationState`] directly
+/// so animated transforms, pixel offsets, and active `flick()` overrides are always honored.
+pub fn build_hit_test_ops_with_anim(
+    view: &DecodedView,
+    anim: &AnimationState,
+    world_time: f64,
+    now_sec: f64,
+) -> Vec<DrawOp> {
+    let ctx = FlattenAnimCtx {
+        world_time,
+        now_sec,
+        anim,
+    };
+    build_hit_test_ops_animated(view, Some(ctx))
+}
+
+/// Animation-aware variant of [`build_hit_test_ops`] applying active `animate()` transforms/offsets
+/// and `flick()` overrides so clicking moving HUD elements or orbiting ghosts stays pixel-accurate.
+pub fn build_hit_test_ops_animated(
+    view: &DecodedView,
+    anim_ctx: Option<FlattenAnimCtx<'_>>,
+) -> Vec<DrawOp> {
+    let mut ops = Vec::with_capacity(view.atoms.len().saturating_mul(2) + view.screen.len());
+    let mut maptext = Vec::new();
+    let mut seq = 1u64;
+
+    let side_map = infer_side_map(view);
+    for atom in &view.atoms {
+        flatten_atom_with_side_map(atom, &mut ops, &mut maptext, &mut seq, None, anim_ctx, side_map);
+    }
+
+    let cols = 2 * view.rx.max(1) + 1;
+    let rows = 2 * view.ry.max(1) + 1;
+    for scr in &view.screen {
+        if is_secondary_map_screen_loc(&scr.screen_loc) {
+            continue;
+        }
+        let flags = scr.app.f.unwrap_or(0);
+        if (flags & PLANE_MASTER) != 0 {
+            continue;
+        }
+        let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+        if positions.is_empty() {
+            continue;
+        }
+        // Keep omitted `p` at BYOND default plane 0 (server omits `p` when plane == 0).
+        let screen_app = Arc::clone(&scr.app);
+        for abs in positions {
+            let fake_atom = AtomRow {
+                id: scr.id,
+                x: 0,
+                y: 0,
+                rank: 2,
+                name: scr.name.clone(),
+                app: Arc::clone(&screen_app),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            };
+            flatten_atom_animated(&fake_atom, &mut ops, &mut maptext, &mut seq, Some(abs), anim_ctx);
+        }
+    }
+
+    // Apply BYOND plane-master mouse opacity / offscreen `*` render-target clickability rules.
+    // A `PLANE_MASTER` with `mouse_opacity == 0` (e.g. `O_LIGHTING_VISUAL_PLANE`, `LIGHTING_PLANE`,
+    // `EMISSIVE_PLANE`, `FULLSCREEN_PLANE`) or an un-relayed/transparent offscreen `*` plane makes
+    // every sprite on that plane click-through, even when attached as an overlay/underlay on an
+    // interactive mob or item.
+    let plane_modes = compute_plane_hit_modes(view, anim_ctx);
+    apply_plane_hit_modes(&mut ops, &plane_modes);
+
+    order_grouped_ops(ops)
+}
+
+#[inline]
+fn apply_plane_hit_modes(ops: &mut [DrawOp], plane_modes: &HashMap<i32, PlaneHitMode>) {
+    if plane_modes.is_empty() {
+        return;
+    }
+    for op in ops {
+        if let Some(&mode) = plane_modes.get(&op.plane) {
+            match mode {
+                PlaneHitMode::Transparent => op.mouse_opacity = 0,
+                PlaneHitMode::OpaqueBoxOnly => {
+                    if op.mouse_opacity == 1 {
+                        op.mouse_opacity = 0;
+                    }
+                }
+                PlaneHitMode::Clickable => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DynamicHitEntry {
+    atom: AtomRow,
+    abs: Option<[f32; 2]>,
+    base_seq: u64,
+}
+
+#[inline]
+fn effective_mouse_opacity(
+    op: &DrawOp,
+    plane_modes: Option<&HashMap<i32, PlaneHitMode>>,
+) -> u8 {
+    let Some(pm) = plane_modes else {
+        return op.mouse_opacity;
+    };
+    match pm.get(&op.plane) {
+        Some(PlaneHitMode::Transparent) => 0,
+        Some(PlaneHitMode::OpaqueBoxOnly) if op.mouse_opacity == 1 => 0,
+        _ => op.mouse_opacity,
+    }
+}
+
+/// Compute each op's top-level root sort-unit index for a slice produced by `order_grouped_ops`.
+///
+/// Ungrouped ops map to themselves; top-level `KEEP_TOGETHER` group anchors and all their
+/// nested children map to the outermost anchor index so two disjoint pre-sorted partitions
+/// (`static` and `dynamic`) can be hit-tested independently with zero static-op cloning and
+/// merged identically to `order_grouped_ops(static ∪ dynamic)`.
+fn compute_root_indices(ops: &[DrawOp]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut active_groups: HashSet<u64> = HashSet::new();
+    let mut current_root = 0usize;
+    for (i, op) in ops.iter().enumerate() {
+        let Some(gid) = op.group else {
+            active_groups.clear();
+            out.push(i);
+            continue;
+        };
+        if op.group_anchor {
+            let nested = op.parent_group.is_some_and(|p| active_groups.contains(&p));
+            if !nested {
+                active_groups.clear();
+                current_root = i;
+            }
+            active_groups.insert(gid);
+            out.push(current_root);
+        } else if active_groups.contains(&gid) {
+            out.push(current_root);
+        } else {
+            active_groups.clear();
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Cached depth-sorted hit-test op builder keyed by `(view_rev, anim.flick_rev())`.
+///
+/// Partitions static atoms/screen elements (flattened and sorted once per view revision) from
+/// the small subset of animated/flicking atoms. [`HitTestCache::hit_test`] tests the dynamic
+/// and static partitions independently without cloning or re-sorting 3,000–5,000 static
+/// `DrawOp`s on every pointer move, while staying bit-identical to
+/// `hit_test(&build_hit_test_ops_with_anim(...), ...)`.
+#[derive(Default)]
+pub struct HitTestCache {
+    cached_key: Option<(u64, u64)>,
+    cached_dynamic_time_key: Option<(i64, i64)>,
+    cached_combined_time_key: Option<(i64, i64)>,
+    static_ops: Vec<DrawOp>,
+    static_root_indices: Vec<usize>,
+    static_has_groups: bool,
+    dynamic_entries: Vec<DynamicHitEntry>,
+    ordered_dynamic_ops: Vec<DrawOp>,
+    dynamic_root_indices: Vec<usize>,
+    dynamic_has_groups: bool,
+    static_plane_modes: HashMap<i32, PlaneHitMode>,
+    dynamic_plane_modes: bool,
+    cached_dynamic_plane_modes: HashMap<i32, PlaneHitMode>,
+    ordered_ops: Vec<DrawOp>,
+    rebuild_count: u64,
+    map_format: Option<i32>,
+    cached_side_map: bool,
+}
+
+impl HitTestCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_map_format(&mut self, format: Option<i32>) {
+        if self.map_format != format {
+            self.map_format = format;
+            self.cached_key = None;
+            self.cached_dynamic_time_key = None;
+            self.cached_combined_time_key = None;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.cached_key = None;
+        self.cached_dynamic_time_key = None;
+        self.cached_combined_time_key = None;
+        self.map_format = None;
+        self.cached_side_map = false;
+        self.static_ops.clear();
+        self.static_root_indices.clear();
+        self.static_has_groups = false;
+        self.dynamic_entries.clear();
+        self.ordered_dynamic_ops.clear();
+        self.dynamic_root_indices.clear();
+        self.dynamic_has_groups = false;
+        self.static_plane_modes.clear();
+        self.dynamic_plane_modes = false;
+        self.cached_dynamic_plane_modes.clear();
+        self.ordered_ops.clear();
+    }
+
+    /// Number of full static partition rebuilds performed so far (useful for tests/diagnostics).
+    #[inline]
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
+    }
+
+    fn ensure_static(&mut self, view: &DecodedView, view_rev: u64, anim: &AnimationState) {
+        let key = (view_rev, anim.flick_rev());
+        if self.cached_key != Some(key) {
+            self.rebuild_static(view, anim);
+            self.cached_key = Some(key);
+            self.cached_dynamic_time_key = None;
+            self.cached_combined_time_key = None;
+        }
+    }
+
+    fn ensure_dynamic(
+        &mut self,
+        view: &DecodedView,
+        anim: &AnimationState,
+        world_time: f64,
+        now_sec: f64,
+    ) -> (i64, i64) {
+        let wt_milli = (world_time * 1000.0).round() as i64;
+        let now_milli = (now_sec * 1000.0).round() as i64;
+        let time_key = (wt_milli, now_milli);
+        if self.cached_dynamic_time_key == Some(time_key) {
+            return time_key;
+        }
+
+        let anim_ctx = FlattenAnimCtx {
+            world_time,
+            now_sec,
+            anim,
+        };
+        let side_map = self.cached_side_map;
+        let mut dyn_ops = Vec::with_capacity(self.dynamic_entries.len().saturating_mul(2));
+        let mut maptext = Vec::new();
+        for entry in &self.dynamic_entries {
+            let mut seq = entry.base_seq;
+            flatten_atom_with_side_map(
+                &entry.atom,
+                &mut dyn_ops,
+                &mut maptext,
+                &mut seq,
+                entry.abs,
+                Some(anim_ctx),
+                side_map,
+            );
+        }
+        if self.dynamic_plane_modes {
+            self.cached_dynamic_plane_modes = compute_plane_hit_modes(view, Some(anim_ctx));
+            apply_plane_hit_modes(&mut dyn_ops, &self.cached_dynamic_plane_modes);
+        } else {
+            self.cached_dynamic_plane_modes.clear();
+            apply_plane_hit_modes(&mut dyn_ops, &self.static_plane_modes);
+        }
+        self.ordered_dynamic_ops = order_grouped_ops(dyn_ops);
+        self.dynamic_root_indices = compute_root_indices(&self.ordered_dynamic_ops);
+        self.dynamic_has_groups = self.ordered_dynamic_ops.iter().any(|op| op.group_anchor);
+        self.cached_dynamic_time_key = Some(time_key);
+        time_key
+    }
+
+    /// Zero-clone partitioned hit-test matching `hit_test(&build_hit_test_ops_with_anim(...), ...)`.
+    ///
+    /// Tests the small dynamic partition first, then early-stops the pre-sorted static partition
+    /// as soon as static ops fall below any dynamic hit, without cloning or re-sorting static ops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test<F>(
+        &mut self,
+        view: &DecodedView,
+        view_rev: u64,
+        anim: &AnimationState,
+        world_time: f64,
+        now_sec: f64,
+        camera: &CameraFollow,
+        cursor_logical: LogicalVec2,
+        now_ms: f64,
+        time_ds: f64,
+        mut sheet_lookup: F,
+    ) -> Option<HitResult>
+    where
+        F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
+    {
+        self.ensure_static(view, view_rev, anim);
+
+        if self.dynamic_entries.is_empty() && !self.dynamic_plane_modes {
+            let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+            return hit_test_slice_with_rank(
+                &self.static_ops,
+                None,
+                self.static_has_groups,
+                None,
+                None,
+                camera,
+                cursor_logical,
+                now_ms,
+                time_ds,
+                &mut sheet_cache,
+                &mut sheet_lookup,
+            )
+            .map(|(hit, _)| hit);
+        }
+
+        self.ensure_dynamic(view, anim, world_time, now_sec);
+        let static_plane_override = self
+            .dynamic_plane_modes
+            .then_some(&self.cached_dynamic_plane_modes);
+
+        let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+        let dyn_hit = if !self.ordered_dynamic_ops.is_empty() {
+            hit_test_slice_with_rank(
+                &self.ordered_dynamic_ops,
+                Some(&self.dynamic_root_indices),
+                self.dynamic_has_groups,
+                None,
+                None,
+                camera,
+                cursor_logical,
+                now_ms,
+                time_ds,
+                &mut sheet_cache,
+                &mut sheet_lookup,
+            )
+        } else {
+            None
+        };
+
+        let dyn_root_op = dyn_hit
+            .as_ref()
+            .map(|(_, root_idx)| &self.ordered_dynamic_ops[*root_idx]);
+        let static_hit = if !self.static_ops.is_empty() {
+            hit_test_slice_with_rank(
+                &self.static_ops,
+                Some(&self.static_root_indices),
+                self.static_has_groups,
+                static_plane_override,
+                dyn_root_op,
+                camera,
+                cursor_logical,
+                now_ms,
+                time_ds,
+                &mut sheet_cache,
+                &mut sheet_lookup,
+            )
+        } else {
+            None
+        };
+
+        match (static_hit, dyn_hit) {
+            (Some((sh, s_root)), Some((dh, d_root))) => {
+                if compare_draw_ops(&self.static_ops[s_root], &self.ordered_dynamic_ops[d_root])
+                    == Ordering::Greater
+                {
+                    Some(sh)
+                } else {
+                    Some(dh)
+                }
+            }
+            (Some((sh, _)), None) => Some(sh),
+            (None, Some((dh, _))) => Some(dh),
+            (None, None) => None,
+        }
+    }
+
+    /// Return cached depth-sorted hit-test `DrawOp`s matching `build_hit_test_ops_with_anim`.
+    pub fn get_ops(
+        &mut self,
+        view: &DecodedView,
+        view_rev: u64,
+        anim: &AnimationState,
+        world_time: f64,
+        now_sec: f64,
+    ) -> &[DrawOp] {
+        self.ensure_static(view, view_rev, anim);
+
+        if self.dynamic_entries.is_empty() && !self.dynamic_plane_modes {
+            return &self.static_ops;
+        }
+
+        let time_key = self.ensure_dynamic(view, anim, world_time, now_sec);
+        if self.cached_combined_time_key == Some(time_key) {
+            return &self.ordered_ops;
+        }
+
+        let mut combined =
+            Vec::with_capacity(self.static_ops.len() + self.ordered_dynamic_ops.len());
+        combined.extend(self.static_ops.iter().cloned());
+        let static_len = combined.len();
+        if self.dynamic_plane_modes {
+            apply_plane_hit_modes(&mut combined[..static_len], &self.cached_dynamic_plane_modes);
+        }
+        combined.extend(self.ordered_dynamic_ops.iter().cloned());
+        self.ordered_ops = order_grouped_ops(combined);
+        self.cached_combined_time_key = Some(time_key);
+        &self.ordered_ops
+    }
+
+    fn rebuild_static(&mut self, view: &DecodedView, anim: &AnimationState) {
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
+        self.static_ops.clear();
+        self.static_root_indices.clear();
+        self.static_has_groups = false;
+        self.dynamic_entries.clear();
+        self.ordered_dynamic_ops.clear();
+        self.dynamic_root_indices.clear();
+        self.dynamic_has_groups = false;
+        self.static_plane_modes.clear();
+        self.dynamic_plane_modes = false;
+        self.cached_dynamic_plane_modes.clear();
+        self.ordered_ops.clear();
+
+        let side_map = self
+            .map_format
+            .map_or_else(|| infer_side_map(view), |mf| mf == SIDE_MAP);
+        self.cached_side_map = side_map;
+        let mut maptext = Vec::new();
+        let mut seq = 1u64;
+        const DYNAMIC_SEQ_STRIDE: u64 = 4096;
+
+        for atom in &view.atoms {
+            let is_dynamic = app_has_any_tracks(&atom.app)
+                || anim.has_flick_for(atom.id)
+                || anim.has_standalone_for(atom.id);
+            if is_dynamic {
+                self.dynamic_entries.push(DynamicHitEntry {
+                    atom: atom.clone(),
+                    abs: None,
+                    base_seq: seq,
+                });
+                seq = seq.saturating_add(DYNAMIC_SEQ_STRIDE);
+            } else {
+                flatten_atom_with_side_map(
+                    atom,
+                    &mut self.static_ops,
+                    &mut maptext,
+                    &mut seq,
+                    None,
+                    None,
+                    side_map,
+                );
+            }
+        }
+
+        let cols = 2 * view.rx.max(1) + 1;
+        let rows = 2 * view.ry.max(1) + 1;
+        for scr in &view.screen {
+            if is_secondary_map_screen_loc(&scr.screen_loc) {
+                continue;
+            }
+            let flags = scr.app.f.unwrap_or(0);
+            if (flags & PLANE_MASTER) != 0 {
+                if app_has_any_tracks(&scr.app) {
+                    self.dynamic_plane_modes = true;
+                }
+                continue;
+            }
+            if scr.app.rs.as_deref().is_some_and(|s| !s.is_empty()) && app_has_any_tracks(&scr.app)
+            {
+                self.dynamic_plane_modes = true;
+            }
+            let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+            if positions.is_empty() {
+                continue;
+            }
+            let is_dynamic = app_has_any_tracks(&scr.app)
+                || anim.has_flick_for(scr.id)
+                || anim.has_standalone_for(scr.id);
+            let screen_app = Arc::clone(&scr.app);
+            for abs in positions {
+                let fake_atom = AtomRow {
+                    id: scr.id,
+                    x: 0,
+                    y: 0,
+                    rank: 2,
+                    name: scr.name.clone(),
+                    app: Arc::clone(&screen_app),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                };
+                if is_dynamic {
+                    self.dynamic_entries.push(DynamicHitEntry {
+                        atom: fake_atom,
+                        abs: Some(abs),
+                        base_seq: seq,
+                    });
+                    seq = seq.saturating_add(DYNAMIC_SEQ_STRIDE);
+                } else {
+                    flatten_atom_animated(
+                        &fake_atom,
+                        &mut self.static_ops,
+                        &mut maptext,
+                        &mut seq,
+                        Some(abs),
+                        None,
+                    );
+                }
+            }
+        }
+
+        if !self.dynamic_plane_modes {
+            self.static_plane_modes = compute_plane_hit_modes(view, None);
+            apply_plane_hit_modes(&mut self.static_ops, &self.static_plane_modes);
+        }
+
+        let raw_static = std::mem::take(&mut self.static_ops);
+        self.static_ops = order_grouped_ops(raw_static);
+        self.static_has_groups = self.static_ops.iter().any(|op| op.group_anchor);
+        if !self.dynamic_entries.is_empty() || self.dynamic_plane_modes {
+            self.static_root_indices = compute_root_indices(&self.static_ops);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GroupHitMeta {
+    parent_group: Option<u64>,
+    alpha: f32,
+    transform: Option<Affine2D>,
+    pivot_op_pos: [f32; 2],
+    colors: Vec<WireColor>,
+}
+
+/// Pixel-accurate hit-test over depth-sorted `DrawOp`s (walking front-to-back).
+///
+/// Honors `mouse_opacity` (`0 = click-through`, `1 = pixel alpha > 0`, `2 = whole bounding box`),
+/// `KEEP_TOGETHER` group anchor transforms/alpha/colors, inverse 2D affine transforms,
+/// DMI `movement = 1` states & finite `loop` counts, and per-sprite color matrices affecting alpha.
+pub fn hit_test<F>(
+    ops: &[DrawOp],
+    camera: &CameraFollow,
+    cursor_logical: LogicalVec2,
+    now_ms: f64,
+    time_ds: f64,
+    mut sheet_lookup: F,
+) -> Option<HitResult>
+where
+    F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
+{
+    let has_groups = ops.iter().any(|op| op.group_anchor);
+    let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+    hit_test_slice_with_rank(
+        ops,
+        None,
+        has_groups,
+        None,
+        None,
+        camera,
+        cursor_logical,
+        now_ms,
+        time_ds,
+        &mut sheet_cache,
+        &mut sheet_lookup,
+    )
+    .map(|(hit, _)| hit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_slice_with_rank<'a, F>(
+    ops: &'a [DrawOp],
+    root_indices: Option<&[usize]>,
+    has_groups: bool,
+    plane_modes: Option<&HashMap<i32, PlaneHitMode>>,
+    early_stop_below: Option<&DrawOp>,
+    camera: &CameraFollow,
+    cursor_logical: LogicalVec2,
+    now_ms: f64,
+    time_ds: f64,
+    sheet_cache: &mut HashMap<&'a str, Option<Arc<DecodedSpriteSheet>>>,
+    sheet_lookup: &mut F,
+) -> Option<(HitResult, usize)>
+where
+    F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
+{
+    let cx = cursor_logical.x.get();
+    let cy = cursor_logical.y.get();
+
+    // Collect `KEEP_TOGETHER` group anchor metadata only if any groups exist.
+    let mut group_meta: HashMap<u64, GroupHitMeta> = HashMap::new();
+    if has_groups {
+        for op in ops {
+            if op.group_anchor {
+                if let Some(gid) = op.group {
+                    let pos = camera.sprite_logical_pos(op, now_ms);
+                    group_meta.insert(
+                        gid,
+                        GroupHitMeta {
+                            parent_group: op.parent_group,
+                            alpha: op.alpha,
+                            transform: op.transform,
+                            pivot_op_pos: pos,
+                            colors: op.colors.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    for (idx, op) in ops.iter().enumerate().rev() {
+        let root_idx = root_indices.map_or(idx, |roots| roots[idx]);
+        if let Some(floor_root) = early_stop_below {
+            if compare_draw_ops(&ops[root_idx], floor_root) == Ordering::Less {
+                break;
+            }
+        }
+        let mouse_opacity = effective_mouse_opacity(op, plane_modes);
+        if op.group_anchor || mouse_opacity == 0 || op.alpha <= 0.0 {
+            continue;
+        }
+        // Offscreen `*`-prefixed render targets are not drawn directly to the viewport.
+        if op.target.as_deref().is_some_and(|rt| rt.starts_with('*')) {
+            continue;
+        }
+        // Icon-less atoms (including `render_source` plane relays and empty HUD containers)
+        // have no opaque sprite pixels under `mouse_opacity == 1`; only `mouse_opacity == 2` hits.
+        if op.icon.is_empty() && mouse_opacity != 2 {
+            continue;
+        }
+        let target_id = op.hit_id.unwrap_or(op.id);
+        if target_id == 0 {
+            continue;
+        }
+
+        // Unwind any enclosing `KEEP_TOGETHER` group anchor transforms/alpha/colors (outermost -> innermost).
+        let (mut cur_x, mut cur_y) = (cx, cy);
+        let mut group_alpha = 1.0f32;
+        let mut group_colors: Vec<WireColor> = Vec::new();
+        if !group_meta.is_empty() {
+            if let Some(mut gid) = op.group {
+                let mut chain = Vec::with_capacity(4);
+                let mut guard = 0usize;
+                while let Some(meta) = group_meta.get(&gid) {
+                    chain.push(meta);
+                    guard += 1;
+                    if guard >= 16 {
+                        break;
+                    }
+                    match meta.parent_group {
+                        Some(p) => gid = p,
+                        None => break,
+                    }
+                }
+                let mut transform_ok = true;
+                for meta in chain.into_iter().rev() {
+                    group_alpha *= meta.alpha;
+                    if !meta.colors.is_empty() {
+                        group_colors.extend(meta.colors.iter().cloned());
+                    }
+                    if let Some(gtr) = meta.transform {
+                        let px = meta.pivot_op_pos[0] + 16.0;
+                        let py = meta.pivot_op_pos[1] + 16.0;
+                        let Some([ix, iy]) = inverse_point(gtr, cur_x - px, cur_y - py) else {
+                            transform_ok = false;
+                            break;
+                        };
+                        cur_x = ix + px;
+                        cur_y = iy + py;
+                    }
+                }
+                if !transform_ok || group_alpha <= 0.0 {
+                    continue;
+                }
+            }
+        }
+
+        let [sx, sy] = camera.sprite_logical_pos(op, now_ms);
+        // Fast exact pre-rejection for untransformed sprites before acquiring any sheet lookup:
+        // sprite bottom-left is `(sx, sy)` with positive dimensions, so negative local coordinates
+        // can never intersect regardless of icon dimensions.
+        if op.transform.is_none() && (cur_x < sx || cur_y < sy) {
+            continue;
+        }
+
+        let sheet = if !op.icon.is_empty() {
+            sheet_cache
+                .entry(op.icon.as_str())
+                .or_insert_with(|| sheet_lookup(op.icon.as_str()))
+                .as_ref()
+        } else {
+            None
+        };
+        let (icon_w, icon_h) =
+            sheet.map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32));
+
+        // Transform cursor into icon-local space (+Y up, origin at bottom-left of sprite).
+        let (local_x, local_y) = if let Some(tr) = op.transform {
+            let rel_x = cur_x - (sx + icon_w * 0.5);
+            let rel_y = cur_y - (sy + icon_h * 0.5);
+            let Some([inv_x, inv_y]) = inverse_point(tr, rel_x, rel_y) else {
+                continue;
+            };
+            (inv_x + icon_w * 0.5, inv_y + icon_h * 0.5)
+        } else {
+            (cur_x - sx, cur_y - sy)
+        };
+
+        if local_x < 0.0 || local_y < 0.0 || local_x >= icon_w || local_y >= icon_h {
+            continue;
+        }
+
+        let ix = local_x.floor() as i32;
+        let iy = local_y.floor() as i32;
+
+        if mouse_opacity == 2 {
+            return Some((
+                HitResult {
+                    id: target_id,
+                    ix,
+                    iy,
+                    screen: op.screen,
+                    plane: op.plane,
+                    layer: op.layer,
+                },
+                root_idx,
+            ));
+        }
+
+        // `mouse_opacity == 1`: inspect pixel alpha in decoded sprite sheet.
+        if let Some(sheet) = sheet {
+            let moving = !op.screen && camera.is_atom_moving(op.id, now_ms);
+            let frame_slot = if sheet.meta.states.is_empty() {
+                0
+            } else {
+                let Some(st) = lookup_state(&sheet.meta, &op.state, moving) else {
+                    continue;
+                };
+                let dir_slot = dir_to_slot(op.dir, st.dirs);
+                let fidx = select_frame_index_with_loop(st, time_ds, op.flick_elapsed_ds);
+                st.first_frame + fidx * usize::from(st.dirs.max(1)) + dir_slot
+            };
+
+            let cols = (sheet.width / sheet.meta.width.max(1)).max(1) as usize;
+            let cell_x = (frame_slot % cols) as u32 * sheet.meta.width;
+            let cell_y = (frame_slot / cols) as u32 * sheet.meta.height;
+            // PNG rows are top-down while BYOND `iy` is bottom-up.
+            let px_x = cell_x + ix as u32;
+            let px_y = cell_y + (sheet.meta.height.saturating_sub(1)).saturating_sub(iy as u32);
+            if px_x < sheet.width && px_y < sheet.height {
+                let idx = ((px_y * sheet.width + px_x) * 4) as usize;
+                if idx + 3 < sheet.rgba.len() {
+                    let mut pixel = [
+                        sheet.rgba[idx],
+                        sheet.rgba[idx + 1],
+                        sheet.rgba[idx + 2],
+                        sheet.rgba[idx + 3],
+                    ];
+                    for color in op.colors.iter().chain(group_colors.iter()) {
+                        if let Some(mat) = parse_color(color) {
+                            apply_color_matrix_rgba(&mut pixel, &mat);
+                        }
+                    }
+                    if pixel[3] > 0 {
+                        return Some((
+                            HitResult {
+                                id: target_id,
+                                ix,
+                                iy,
+                                screen: op.screen,
+                                plane: op.plane,
+                                layer: op.layer,
+                            },
+                            root_idx,
+                        ));
+                    }
+                }
+            }
+        } else {
+            // Sheet not yet loaded: fall back to bounding box so clicks remain responsive.
+            return Some((
+                HitResult {
+                    id: target_id,
+                    ix,
+                    iy,
+                    screen: op.screen,
+                    plane: op.plane,
+                    layer: op.layer,
+                },
+                root_idx,
+            ));
+        }
+    }
+    None
+}
+
+/// Helper to format a BYOND screen-loc click parameter (`"tileX:pxX,tileY:pxY"`).
+pub fn format_click_screen_loc(cursor_logical: LogicalVec2) -> String {
+    let tile = TILE_LOGICAL.get();
+    let tx = (cursor_logical.x.get() / tile).floor() as i32 + 1;
+    let px = (cursor_logical.x.get().rem_euclid(tile)).floor() as i32 + 1;
+    let ty = (cursor_logical.y.get() / tile).floor() as i32 + 1;
+    let py = (cursor_logical.y.get().rem_euclid(tile)).floor() as i32 + 1;
+    format!("{tx}:{px},{ty}:{py}")
+}
+
+/// Helper converting LogicalPx coordinates to tile coords.
+pub fn logical_to_tile(p: LogicalPx) -> i32 {
+    (p.get() / TILE_LOGICAL.get()).floor() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{App, DecodedView, ScreenObjRow};
+    use crate::scene::dmi::DmiMetadata;
+    use std::sync::Arc;
+
+    fn empty_view(cx: i32, cy: i32, rx: i32, ry: i32) -> DecodedView {
+        DecodedView {
+            is_delta: false,
+            mob_id: None,
+            eye_id: None,
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx,
+            cy,
+            cz: Some(1),
+            rx,
+            ry,
+            wt: Some(0.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms: Vec::new(),
+            screen: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn plane_zero_screen_objects_stay_on_plane_zero_in_hit_test() {
+        let mut view = empty_view(10, 10, 7, 7);
+        view.screen.push(ScreenObjRow {
+            id: 700,
+            screen_loc: "1,1".into(),
+            name: "lobby_title".into(),
+            app: Arc::new(App {
+                i: Some("icons/title.png".into()),
+                p: None, // Server omits `"p"` when plane == 0!
+                ..Default::default()
+            }),
+        });
+        let ops = build_hit_test_ops(&view);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            ops[0].plane, 0,
+            "omitted screen plane must remain 0, not HUD_PLANE=40"
+        );
+    }
+
+    #[test]
+    fn keep_together_rotated_group_hit_test_unwinds_anchor_transform() {
+        // 90° CCW rotation `[0, -1, 0, 1, 0, 0]` around center (16, 16) maps offset overlay
+        // at (+16, 0) to (0, +16) relative to anchor center!
+        let atom = AtomRow {
+            id: 88,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "lying_mob".into(),
+            app: Arc::new(App {
+                i: Some("mob.dmi".into()),
+                s: Some("base".into()),
+                f: Some(32), // KEEP_TOGETHER
+                tr: Some([0.0, -1.0, 0.0, 1.0, 0.0, 0.0]),
+                m: Some(2),
+                o: Some(vec![App {
+                    i: Some("hat.dmi".into()),
+                    x: Some(16.0),
+                    m: Some(2),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let mut view = empty_view(10, 10, 2, 2);
+        view.atoms.push(atom);
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "hat.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+
+        // Tile (10,10) with origin (8,8) sits at logical (64,64), center (80,80).
+        // Unrotated hat spans x=[80..112], y=[64..96]; after 90° CCW around (80,80),
+        // point (80, 104) maps back to local (104, 80) which is inside the hat!
+        let hit = hit_test(&ops, &cam, LogicalVec2::new(80.0, 104.0), 0.0, 0.0, |_| {
+            Some(Arc::clone(&sheet))
+        })
+        .expect("rotated KEEP_TOGETHER overlay should register click");
+        assert_eq!(hit.id, 88);
+    }
+
+    #[test]
+    fn compute_stage_present_rect_respects_zoom_letterbox_and_integer_crisp() {
+        let cfg = ViewportConfig {
+            icon_size: 0,
+            zoom: 0.0,
+            zoom_mode: ZoomMode::Normal,
+            letterbox: true,
+            integer_crisp: true,
+        };
+        // 480x480 logical inside 1000x1000 stage -> integer crisp zoom 2x -> 960x960 centered at (20,20)
+        let r = compute_stage_present_rect([0, 0, 1000, 1000], [480.0, 480.0], &cfg);
+        assert_eq!(r, [20, 20, 960, 960]);
+
+        // Fixed zoom=1.5 -> 720x720 centered at (140, 140)
+        let cfg_fixed = ViewportConfig {
+            zoom: 1.5,
+            integer_crisp: false,
+            ..cfg
+        };
+        let r2 = compute_stage_present_rect([0, 0, 1000, 1000], [480.0, 480.0], &cfg_fixed);
+        assert_eq!(r2, [140, 140, 720, 720]);
+
+        // Distort mode fills full stage even when non-square.
+        let cfg_distort = ViewportConfig {
+            zoom_mode: ZoomMode::Distort,
+            letterbox: false,
+            integer_crisp: false,
+            ..cfg
+        };
+        let r3 = compute_stage_present_rect([10, 20, 1200, 800], [480.0, 480.0], &cfg_distort);
+        assert_eq!(r3, [10, 20, 1200, 800]);
+    }
+
+    #[test]
+    fn departing_view_edge_preserves_exiting_strip_and_honors_edge_forget() {
+        let mk_turf = |id: u64, x: i32, y: i32| AtomRow {
+            id,
+            x,
+            y,
+            rank: 0,
+            name: "floor".into(),
+            app: Arc::new(App {
+                i: Some("turf.dmi".into()),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        // Previous view centered at (10,10) rx=2 ry=2 -> x=[8..12].
+        // Camera moves east to (11,10) -> x=[9..13], gliding from ox=-32 (Wait: ox=+32 means old_left = left - 1 = 8).
+        let prev_atoms = vec![mk_turf(1, 8, 10), mk_turf(2, 9, 10), mk_turf(3, 8, 11)];
+        let mut next = empty_view(11, 10, 2, 2);
+        next.atoms = vec![mk_turf(2, 9, 10), mk_turf(4, 13, 10)];
+
+        // Without edge_forget, both departing edge turfs at x=8 are preserved during glide.
+        let dep = departing_view_edge(&prev_atoms, &next, 32.0, 0.0, &[]);
+        let dep_ids: Vec<u64> = dep.iter().map(|a| a.id).collect();
+        assert_eq!(dep_ids, vec![1, 3]);
+
+        // Revoking (8, 11) via `edge_forget` drops tile 3 while preserving tile 1!
+        let dep2 = departing_view_edge(&prev_atoms, &next, 32.0, 0.0, &[(8, 11)]);
+        let dep_ids2: Vec<u64> = dep2.iter().map(|a| a.id).collect();
+        assert_eq!(dep_ids2, vec![1]);
+    }
+
+    #[test]
+    fn camera_follow_default_enables_smooth_camera_and_standard_radius() {
+        let cam = CameraFollow::default();
+        assert!(cam.smooth_camera);
+        assert_eq!(cam.rx, 7);
+        assert_eq!(cam.ry, 7);
+        assert_eq!(cam.cx, 0);
+        assert_eq!(cam.cy, 0);
+    }
+
+    #[test]
+    fn camera_follow_retains_departing_edge_on_all_four_directions_and_mid_glide_ticks() {
+        let mk_grid = |cx: i32, cy: i32, rx: i32, ry: i32| -> DecodedView {
+            let mut v = empty_view(cx, cy, rx, ry);
+            v.tl = 0.5;
+            v.eye_glide = Some(8.0);
+            for y in (cy - ry)..=(cy + ry) {
+                for x in (cx - rx)..=(cx + rx) {
+                    let id = ((y as u64) << 16) | (x as u64);
+                    v.atoms.push(AtomRow {
+                        id,
+                        x,
+                        y,
+                        rank: 0,
+                        name: "floor".into(),
+                        app: Arc::new(App {
+                            i: Some("turf.dmi".into()),
+                            ..Default::default()
+                        }),
+                        glide: None,
+                        loc: None,
+                        anchor_x: None,
+                        anchor_y: None,
+                        loc_mouse: None,
+                        loc_plane: None,
+                    });
+                }
+            }
+            v
+        };
+
+        // Check all 4 cardinal directions:
+        // South (cy: 100->99) must retain TOP row y=102 (prev_top),
+        // North (cy: 100->101) must retain BOTTOM row y=98 (prev_bottom),
+        // West  (cx: 100->99) must retain RIGHT col x=102 (prev_right),
+        // East  (cx: 100->101) must retain LEFT col x=98 (prev_left).
+        for (label, dx, dy, expect_x, expect_y) in [
+            ("south", 0, -1, 100, 102),
+            ("north", 0, 1, 100, 98),
+            ("west", -1, 0, 102, 100),
+            ("east", 1, 0, 98, 100),
+        ] {
+            let mut cam = CameraFollow::new(true);
+            let v0 = mk_grid(100, 100, 2, 2);
+            cam.on_view(&v0, 0.0);
+
+            let v1 = mk_grid(100 + dx, 100 + dy, 2, 2);
+            cam.on_view(&v1, 50.0);
+            let dep1 = cam.departing_atoms(60.0);
+            assert!(
+                dep1.iter().any(|a| a.x == expect_x && a.y == expect_y),
+                "{label}: expected departing tile ({expect_x},{expect_y}) right after move, got {:?}",
+                dep1.iter().map(|a| (a.x, a.y)).collect::<Vec<_>>()
+            );
+
+            // A non-moving server tick arriving mid-glide (100ms) MUST NOT wipe the departing strip!
+            cam.on_view(&v1, 100.0);
+            let dep2 = cam.departing_atoms(110.0);
+            assert!(
+                dep2.iter().any(|a| a.x == expect_x && a.y == expect_y),
+                "{label}: mid-glide tick wiped departing tile ({expect_x},{expect_y})!"
+            );
+        }
+    }
+
+    #[test]
+    fn camera_follow_applies_continuous_trajectory_to_items_including_throws_and_pixel_nudges() {
+        let mk_view = |item_x: i32, item_y: i32, px: f32, py: f32| -> DecodedView {
+            let mut v = empty_view(50, 50, 5, 5);
+            v.tl = 0.5;
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: 50,
+                y: 50,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App::default()),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v.atoms.push(AtomRow {
+                id: 99,
+                x: item_x,
+                y: item_y,
+                rank: 1,
+                name: "toolbox".into(),
+                app: Arc::new(App {
+                    x: Some(px),
+                    y: Some(py),
+                    ..Default::default()
+                }),
+                glide: Some(0.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&mk_view(50, 50, 0.0, 0.0), 0.0);
+
+        // 1. Multi-tile glide_size=0 throw glides smoothly (curved Hermite trajectory).
+        cam.on_view(&mk_view(53, 50, 0.0, 0.0), 50.0);
+        let off1 = cam.atom_offset(99, 50.0);
+        assert!((off1[0] + 96.0).abs() < 1e-3, "expected -96px throw start, got {off1:?}");
+        assert!(cam.has_active_glides(75.0));
+
+        // 2. Mid-glide diagonal turn North preserves X residual instead of snapping onto grid corner.
+        let before_turn = cam.atom_offset(99, 90.0);
+        assert!(before_turn[0] < -10.0);
+        cam.on_view(&mk_view(53, 51, 0.0, 0.0), 90.0);
+        let after_turn = cam.atom_offset(99, 90.0);
+        assert!(
+            (after_turn[0] - before_turn[0]).abs() < 1e-3,
+            "item snapped X at corner: before={before_turn:?} after={after_turn:?}"
+        );
+        assert!((after_turn[1] + 32.0).abs() < 1e-3);
+
+        // 3. After settling, within-tile pixel_x/pixel_y drop/nudge glides smoothly too,
+        //    without falsely toggling `is_atom_moving` (DMI `movement = 1`)!
+        cam.on_view(&mk_view(53, 51, 8.0, -6.0), 600.0);
+        let nudge_start = cam.atom_offset(99, 600.0);
+        assert!((nudge_start[0] + 8.0).abs() < 1e-3);
+        assert!((nudge_start[1] - 6.0).abs() < 1e-3);
+        assert!(
+            !cam.is_atom_moving(99, 600.0),
+            "pure pixel nudge on stationary atom must not trigger DMI movement=1 state"
+        );
+        let nudge_mid = cam.atom_offset(99, 630.0);
+        assert!(nudge_mid[0] > -8.0 && nudge_mid[0] < 0.0);
+    }
+
+    #[test]
+    fn disabling_smooth_camera_mid_glide_immediately_zeroes_all_offsets_and_active_flags() {
+        let mk_view = |eye_x: i32, item_x: i32| -> DecodedView {
+            let mut v = empty_view(eye_x, 50, 3, 3);
+            v.tl = 0.5;
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: eye_x,
+                y: 50,
+                rank: 2,
+                name: "observer".into(),
+                app: Arc::new(App::default()),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v.atoms.push(AtomRow {
+                id: 42,
+                x: item_x,
+                y: 50,
+                rank: 1,
+                name: "crate".into(),
+                app: Arc::new(App::default()),
+                glide: Some(0.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&mk_view(50, 50), 0.0);
+        cam.on_view(&mk_view(51, 52), 50.0);
+        assert!(cam.has_active_glides(60.0));
+        assert!(cam.atom_offset(42, 60.0)[0].abs() > 1.0);
+        assert!(cam.camera_offset(60.0).x.get().abs() > 1.0);
+
+        // Toggle `smooth_camera` off mid-glide (before next `on_view` arrives).
+        cam.smooth_camera = false;
+        assert!(!cam.has_active_glides(60.0));
+        assert_eq!(cam.atom_offset(42, 60.0), [0.0, 0.0]);
+        assert_eq!(cam.camera_offset(60.0), LogicalVec2::new(0.0, 0.0));
+        assert!(cam.departing_atoms(60.0).is_empty());
+    }
+
+    #[test]
+    fn stationary_pixel_oscillation_and_large_pixel_snaps_do_not_flicker_or_linger() {
+        let mk_view = |px: f32, py: f32, has_anim: bool| -> DecodedView {
+            let mut v = empty_view(142, 83, 7, 7);
+            v.tl = 0.5;
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: 142,
+                y: 83,
+                rank: 2,
+                name: "observer".into(),
+                app: Arc::new(App::default()),
+                glide: Some(32.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v.atoms.push(AtomRow {
+                id: 777,
+                x: 144,
+                y: 86,
+                rank: 1,
+                name: "vent".into(),
+                app: Arc::new(App {
+                    x: Some(px),
+                    y: Some(py),
+                    an: if has_anim {
+                        Some(vec![crate::protocol::AnimTrack {
+                            s: 0.0,
+                            st: Vec::new(),
+                            l: None,
+                            parallel: None,
+                            mode: None,
+                        }])
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                }),
+                glide: Some(0.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&mk_view(0.0, 0.0, false), 0.0);
+
+        // 1. Rapid back-and-forth +/-2px oscillation snaps cleanly without compounding Hermite jitter.
+        cam.on_view(&mk_view(2.0, 0.0, false), 50.0);
+        assert!(!cam.is_atom_moving(777, 60.0));
+        cam.on_view(&mk_view(-2.0, 0.0, false), 90.0);
+        assert_eq!(cam.atom_offset(777, 90.0), [0.0, 0.0]);
+        assert!(!cam.has_active_glides(90.0));
+
+        // 2. Large (>32px) visual pixel snap clears any active pixel glide immediately.
+        cam.on_view(&mk_view(4.0, 0.0, false), 300.0);
+        assert!(cam.atom_offset(777, 310.0)[0].abs() > 0.5);
+        cam.on_view(&mk_view(-64.0, 0.0, false), 330.0);
+        assert_eq!(cam.atom_offset(777, 330.0), [0.0, 0.0]);
+
+        // 3. Starting a DM `animate()` track clears any stale client pixel glide on that atom.
+        cam.on_view(&mk_view(-60.0, 0.0, false), 500.0);
+        assert!(cam.atom_offset(777, 510.0)[0].abs() > 0.5);
+        cam.on_view(&mk_view(-56.0, 0.0, true), 520.0);
+        assert_eq!(cam.atom_offset(777, 520.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn departing_view_edge_deduplicates_ids_and_excludes_interior_chamber_tiles() {
+        let mk_atom = |id: u64, x: i32, y: i32, rank: u8| AtomRow {
+            id,
+            x,
+            y,
+            rank,
+            name: "atom".into(),
+            app: Arc::new(App::default()),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        // Next view centered at (143, 83) rx=5 ry=5 -> x=[138..148], y=[78..88].
+        // Chamber tiles (143, 86) and (144, 86) are strictly interior; departing edge is x=137.
+        let prev = vec![
+            mk_atom(1, 137, 83, 0),
+            mk_atom(1, 137, 83, 0), // duplicate ID from chained prev + departing
+            mk_atom(2, 143, 86, 0), // interior space chamber tile (dropped from next)
+            mk_atom(3, 140, 83, 0), // shared turf
+        ];
+        let mut next = empty_view(143, 83, 5, 5);
+        next.atoms = vec![mk_atom(3, 140, 83, 0), mk_atom(4, 148, 83, 0)];
+
+        let dep = departing_view_edge(&prev, &next, 32.0, 0.0, &[]);
+        let ids: Vec<u64> = dep.iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec![1], "must deduplicate IDs and never retain interior tiles");
+    }
+
+    #[test]
+    fn light_overlay_on_o_lighting_visual_plane_does_not_expand_mob_hitbox() {
+        let pm = |id: u64, plane: i32, m: Option<u8>, rt: Option<&str>| ScreenObjRow {
+            id,
+            screen_loc: "CENTER".into(),
+            name: format!("pm_{plane}"),
+            app: Arc::new(App {
+                f: Some(PLANE_MASTER),
+                p: Some(plane),
+                m,
+                rt: rt.map(str::to_string),
+                ..Default::default()
+            }),
+        };
+        let relay = |id: u64, dst_plane: i32, rs: &str, m: Option<u8>| ScreenObjRow {
+            id,
+            screen_loc: "1,1".into(),
+            name: format!("relay_{rs}"),
+            app: Arc::new(App {
+                f: Some(1024 | 32), // PASS_MOUSE | KEEP_TOGETHER
+                p: Some(dst_plane),
+                rs: Some(rs.to_string()),
+                m,
+                ..Default::default()
+            }),
+        };
+
+        // 7×7 grid centered at (10, 10) -> tiles (7..=13, 7..=13), logical origin (7, 7).
+        let mut view = empty_view(10, 10, 3, 3);
+        view.mob_id = Some(500);
+        view.eye_id = Some(500);
+
+        // Floor tiles across the grid on FLOOR_PLANE (-6).
+        for ty in 7..=13 {
+            for tx in 7..=13 {
+                view.atoms.push(AtomRow {
+                    id: 1000 + (ty as u64) * 100 + (tx as u64),
+                    x: tx,
+                    y: ty,
+                    rank: 0,
+                    name: "floor".into(),
+                    app: Arc::new(App {
+                        i: Some("floor.dmi".into()),
+                        s: Some("tile".into()),
+                        p: Some(-6), // FLOOR_PLANE
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                });
+            }
+        }
+
+        // Player mob at center (10, 10) on GAME_PLANE (-4), carrying a 256×256 light overlay
+        // AND directional cone on O_LIGHTING_VISUAL_PLANE (11) just like TG/Nova light_overlay.dm!
+        view.atoms.push(AtomRow {
+            id: 500,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "PlayerWithLantern".into(),
+            app: Arc::new(App {
+                i: Some("mob.dmi".into()),
+                s: Some("human".into()),
+                p: Some(-4), // GAME_PLANE
+                m: Some(1),
+                u: Some(vec![
+                    App {
+                        i: Some("icons/effects/light_overlays/light_256.dmi".into()),
+                        s: Some("light".into()),
+                        p: Some(11), // O_LIGHTING_VISUAL_PLANE
+                        f: Some(2 | 4 | 8), // RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM
+                        a: Some(230.0),
+                        b: Some(2), // BLEND_ADD
+                        tr: Some([1.0, 0.0, -112.0, 0.0, 1.0, -112.0]),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("icons/effects/light_overlays/light_cone.dmi".into()),
+                        s: Some("light".into()),
+                        p: Some(11), // O_LIGHTING_VISUAL_PLANE
+                        f: Some(2 | 4 | 8),
+                        a: Some(110.0),
+                        b: Some(2),
+                        tr: Some([1.0, 0.0, -32.0, 0.0, 1.0, -32.0]),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        // Adjacent enemy mob at (11, 10) on GAME_PLANE (-4) (inside the 256×256 light radius!).
+        view.atoms.push(AtomRow {
+            id: 600,
+            x: 11,
+            y: 10,
+            rank: 2,
+            name: "SyndicateAgent".into(),
+            app: Arc::new(App {
+                i: Some("mob.dmi".into()),
+                s: Some("human".into()),
+                p: Some(-4),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        // Dropped floor item 2 tiles away at (8, 10) on GAME_PLANE (-4) (also inside light radius!).
+        view.atoms.push(AtomRow {
+            id: 700,
+            x: 8,
+            y: 10,
+            rank: 1,
+            name: "Wrench".into(),
+            app: Arc::new(App {
+                i: Some("item.dmi".into()),
+                s: Some("wrench".into()),
+                p: Some(-4),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        // TG/Nova plane master graph + HUD button at top-left (1,1) on HUD_PLANE (40).
+        view.screen = vec![
+            pm(1, -6, None, Some("*floor")),
+            relay(2, 20, "*floor", None),
+            pm(3, -4, None, Some("*game")),
+            relay(4, -1, "*game", None),
+            pm(5, -1, None, Some("*game_world")),
+            relay(6, 20, "*game_world", None),
+            pm(7, 20, None, Some("*unlit_game")),
+            relay(8, 50, "*unlit_game", None),
+            pm(9, 50, None, Some("*game_plate")),
+            relay(10, 57, "*game_plate", None),
+            pm(11, 57, None, None),
+            pm(12, 40, None, Some("*hud")),
+            relay(13, 55, "*hud", None),
+            pm(14, 55, None, Some("*non_game")),
+            relay(15, 57, "*non_game", None),
+            // O_LIGHTING_VISUAL_PLANE (11): mouse_opacity = 0!
+            pm(20, 11, Some(0), Some("*o_light_visual")),
+            relay(21, 21, "*o_light_visual", Some(0)),
+            pm(22, 21, Some(0), Some("*o_light_plate")),
+            relay(23, 22, "*o_light_plate", Some(0)),
+            pm(24, 22, Some(0), Some("*lighting_plate")),
+            relay(25, 50, "*lighting_plate", Some(0)),
+            // Clickable HUD button at bottom-left tile (1,1) -> logical [0..32, 0..32]
+            ScreenObjRow {
+                id: 900,
+                screen_loc: "1,1".into(),
+                name: "IntentButton".into(),
+                app: Arc::new(App {
+                    i: Some("hud.dmi".into()),
+                    s: Some("btn".into()),
+                    p: Some(40),
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+
+        let mk_sheet = |path: &str, w: u32, h: u32| {
+            Arc::new(DecodedSpriteSheet {
+                path: path.into(),
+                width: w,
+                height: h,
+                rgba: vec![255; (w * h * 4) as usize],
+                meta: DmiMetadata {
+                    version: "4.0".into(),
+                    width: w,
+                    height: h,
+                    states: Default::default(),
+                    total_frames: 1,
+                },
+            })
+        };
+        let sheet_32 = mk_sheet("32.dmi", 32, 32);
+        let sheet_96 = mk_sheet("light_cone.dmi", 96, 96);
+        let sheet_256 = mk_sheet("light_256.dmi", 256, 256);
+        let lookup = |p: &str| {
+            if p.contains("light_256") {
+                Some(Arc::clone(&sheet_256))
+            } else if p.contains("light_cone") {
+                Some(Arc::clone(&sheet_96))
+            } else {
+                Some(Arc::clone(&sheet_32))
+            }
+        };
+
+        // Helper: center of tile (tx, ty) in logical coords (origin = (7, 7)).
+        let tile_center = |tx: i32, ty: i32| {
+            LogicalVec2::new((tx - 7) as f32 * 32.0 + 16.0, (ty - 7) as f32 * 32.0 + 16.0)
+        };
+
+        // 1. Clicking player's own tile (10, 10) hits player (500).
+        let hit_self = hit_test(&ops, &cam, tile_center(10, 10), 0.0, 0.0, lookup)
+            .expect("clicking player tile must hit player");
+        assert_eq!(hit_self.id, 500);
+        assert_eq!(hit_self.plane, -4);
+
+        // 2. Clicking adjacent enemy at (11, 10) hits enemy (600), NEVER self (#185)!
+        let hit_enemy = hit_test(&ops, &cam, tile_center(11, 10), 0.0, 0.0, lookup)
+            .expect("clicking adjacent enemy must hit enemy");
+        assert_eq!(hit_enemy.id, 600);
+
+        // 3. Clicking dropped floor item 2 tiles away at (8, 10) hits item (700), NEVER player (#177)!
+        let hit_item = hit_test(&ops, &cam, tile_center(8, 10), 0.0, 0.0, lookup)
+            .expect("clicking floor item inside light circle must hit item");
+        assert_eq!(hit_item.id, 700);
+
+        // 4. Clicking empty floor tiles 1, 2, and 3 tiles away inside the 256×256 light overlay
+        //    MUST hit those floor turfs, NEVER the light-holding player (#179)!
+        for (fx, fy) in [(10, 11), (10, 12), (12, 12), (7, 10), (13, 10), (10, 7)] {
+            let expected_floor_id = 1000 + (fy as u64) * 100 + (fx as u64);
+            let hit_floor = hit_test(&ops, &cam, tile_center(fx, fy), 0.0, 0.0, lookup)
+                .expect("empty floor inside light overlay must be clickable");
+            assert_eq!(
+                hit_floor.id, expected_floor_id,
+                "tile ({fx},{fy}) hit wrong atom {} (expected floor {expected_floor_id})",
+                hit_floor.id
+            );
+        }
+
+        // 5. HUD button at bottom-left (1,1) remains clickable on HUD_PLANE (40).
+        let hit_hud = hit_test(&ops, &cam, LogicalVec2::new(16.0, 16.0), 0.0, 0.0, lookup)
+            .expect("HUD button must remain clickable");
+        assert_eq!(hit_hud.id, 900);
+        assert!(hit_hud.screen);
+    }
+
+    #[test]
+    fn pushed_movable_glides_smoothly_for_both_simultaneous_and_stationary_pushes() {
+        let mk_view = |player_x: i32, crate_x: i32, crate_glide: Option<f32>| -> DecodedView {
+            let mut v = empty_view(player_x, 50, 5, 5);
+            v.tl = 0.5;
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: player_x,
+                y: 50,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App::default()),
+                glide: Some(16.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v.atoms.push(AtomRow {
+                id: 42,
+                x: crate_x,
+                y: 50,
+                rank: 1,
+                name: "crate".into(),
+                app: Arc::new(App::default()),
+                glide: crate_glide,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        // Case 1: PushAM (player walks East into crate: both player and crate move 1 tile East).
+        for crate_glide in [None, Some(0.0), Some(8.0), Some(16.0)] {
+            let mut cam = CameraFollow::new(true);
+            cam.on_view(&mk_view(50, 51, crate_glide), 0.0);
+            cam.on_view(&mk_view(51, 52, crate_glide), 50.0);
+            assert!(
+                cam.has_active_glides(60.0),
+                "crate_glide={crate_glide:?}: expected active glide after push"
+            );
+            let crate_start = cam.atom_offset(42, 50.0);
+            let crate_mid = cam.atom_offset(42, 85.0);
+            assert!((crate_start[0] + 32.0).abs() < 1e-3);
+            assert!(
+                crate_mid[0] > -32.0 && crate_mid[0] < 0.0,
+                "crate_glide={crate_glide:?}: crate snapped instead of gliding smoothly (mid={crate_mid:?})"
+            );
+        }
+
+        // Case 2: Stationary push (Move_Pulled: player stays at x=50, crate pushed from 51 -> 52).
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&mk_view(50, 51, Some(16.0)), 0.0);
+        cam.on_view(&mk_view(50, 52, Some(16.0)), 50.0);
+        assert!(cam.has_active_glides(70.0));
+        let mid = cam.atom_offset(42, 85.0);
+        assert!(mid[0] > -32.0 && mid[0] < 0.0);
+    }
+
+    #[test]
+    fn peering_eye_pixel_and_client_anim_shift_world_hit_test_while_keeping_hud_pinned() {
+        use crate::protocol::{AnimStep, AnimTrack};
+
+        let mut view = empty_view(10, 10, 3, 3);
+        view.wt = Some(100.0);
+        // Peer East by 64px (2 tiles) and North by 32px (1 tile) via SINE_EASING over 4 ds.
+        view.eye_pixel = [64.0, 32.0];
+        view.client_anim = Some(vec![AnimTrack {
+            s: 100.0,
+            st: vec![AnimStep {
+                t: 4.0,
+                e: 2, // SINE_EASING
+                f: None,
+                v: vec![
+                    serde_json::json!(["x", 0.0, 64.0]),
+                    serde_json::json!(["y", 0.0, 32.0]),
+                ],
+            }],
+            l: Some(1),
+            parallel: None,
+            mode: None,
+        }]);
+
+        // World crate at (12, 11) -> unshifted relative to origin (7,7) is (5*32, 4*32) = (160, 128).
+        // After peering [64, 32], it shifts to (96, 96) — right in the center of the viewport!
+        view.atoms.push(AtomRow {
+            id: 500,
+            x: 12,
+            y: 11,
+            rank: 1,
+            name: "distant_crate".into(),
+            app: Arc::new(App {
+                i: Some("crate.dmi".into()),
+                m: Some(2),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // HUD button at bottom-left "1,1" -> logical (0..32, 0..32), must stay 100% pinned!
+        view.screen.push(ScreenObjRow {
+            id: 901,
+            screen_loc: "1,1".into(),
+            name: "hud_btn".into(),
+            app: Arc::new(App {
+                i: Some("hud.dmi".into()),
+                p: Some(40),
+                m: Some(2),
+                ..Default::default()
+            }),
+        });
+
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "crate.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        let lookup = |_: &str| Some(Arc::clone(&sheet));
+
+        // 1. Mid-animation (now_ms = 200ms -> wt = 102.0ds, halfway through SINE_EASING):
+        //    client_anim is active and offset is halfway [32, 16]!
+        assert!(cam.has_active_client_anim(102.0));
+        let mid_off = cam.camera_offset(200.0);
+        assert!((mid_off.x.get() - 32.0).abs() < 1e-2, "mid x={}", mid_off.x.get());
+        assert!((mid_off.y.get() - 16.0).abs() < 1e-2, "mid y={}", mid_off.y.get());
+        // World crate center at mid-animation: (160 + 16 - 32, 128 + 16 - 16) = (144, 128).
+        let mid_hit = hit_test(&ops, &cam, LogicalVec2::new(144.0, 128.0), 200.0, 102.0, lookup)
+            .expect("world crate should hit at mid-peering position");
+        assert_eq!(mid_hit.id, 500);
+        // Physical eye_grid_pos stays anchored at (rx+0.5, ry+0.5) = (3.5, 3.5) for FoW rays!
+        assert_eq!(cam.eye_grid_pos(200.0), [3.5, 3.5]);
+
+        // 2. After animation finishes (now_ms = 500ms -> wt = 105.0ds):
+        //    settled at eye_pixel = [64, 32], so crate is at (96..128, 96..128), center (112, 112).
+        assert!(!cam.has_active_client_anim(105.0));
+        let end_off = cam.camera_offset(500.0);
+        assert!((end_off.x.get() - 64.0).abs() < 1e-3);
+        assert!((end_off.y.get() - 32.0).abs() < 1e-3);
+        let settled_hit =
+            hit_test(&ops, &cam, LogicalVec2::new(112.0, 112.0), 500.0, 105.0, lookup)
+                .expect("world crate should hit at settled peering position");
+        assert_eq!(settled_hit.id, 500);
+        // Old unshifted spot (176, 144) no longer hits the crate.
+        assert!(
+            hit_test(&ops, &cam, LogicalVec2::new(176.0, 144.0), 500.0, 105.0, lookup).is_none(),
+            "old unshifted screen position must not hit peered crate"
+        );
+
+        // 3. HUD button at (16, 16) stays 100% pinned at both mid-animation and settled peering!
+        let hud_mid = hit_test(&ops, &cam, LogicalVec2::new(16.0, 16.0), 200.0, 102.0, lookup)
+            .expect("HUD must remain pinned mid-peering");
+        assert_eq!(hud_mid.id, 901);
+        assert!(hud_mid.screen);
+        let hud_end = hit_test(&ops, &cam, LogicalVec2::new(16.0, 16.0), 500.0, 105.0, lookup)
+            .expect("HUD must remain pinned after peering settles");
+        assert_eq!(hud_end.id, 901);
+        assert!(hud_end.screen);
+    }
+
+    #[test]
+    fn lavaland_ash_storm_area_overlay_does_not_block_clicking_game_plane_mob() {
+        let mut view = empty_view(10, 10, 2, 2);
+
+        // Floor turf on FLOOR_PLANE (-2).
+        view.atoms.push(AtomRow {
+            id: 100,
+            x: 10,
+            y: 10,
+            rank: 0,
+            name: "asteroid_sand".into(),
+            app: Arc::new(App {
+                i: Some("turf.dmi".into()),
+                p: Some(-2),
+                l: Some(2.0),
+                m: Some(1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        // Target mob on GAME_PLANE (-4).
+        view.atoms.push(AtomRow {
+            id: 200,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "ash_walker".into(),
+            app: Arc::new(App {
+                i: Some("mob.dmi".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                m: Some(1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        // Lavaland `/area` carrying ash-storm & emberfall overlays with `m: Some(0)` on higher
+        // planes `1`, `2`, and `26` (above GAME_PLANE = -4).
+        view.atoms.push(AtomRow {
+            id: 300,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "lavaland_area".into(),
+            app: Arc::new(App {
+                i: None,
+                p: Some(0),
+                m: Some(1),
+                o: Some(vec![
+                    App {
+                        i: Some("weather.dmi".into()),
+                        s: Some("ash_storm".into()),
+                        p: Some(1),
+                        l: Some(10.0),
+                        m: Some(0),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("weather.dmi".into()),
+                        s: Some("emberfall".into()),
+                        p: Some(2),
+                        l: Some(10.0),
+                        m: Some(0),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("weather.dmi".into()),
+                        s: Some("ash_veil".into()),
+                        p: Some(26),
+                        l: Some(10.0),
+                        m: Some(0),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+
+        let opaque_sheet = Arc::new(DecodedSpriteSheet {
+            path: "opaque.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        let lookup = |_: &str| Some(Arc::clone(&opaque_sheet));
+        // Tile (10, 10) at center of rx=2, ry=2 is at logical pixel (64..96, 64..96), center (80, 80).
+        let center = LogicalVec2::new(80.0, 80.0);
+
+        // Both direct `build_hit_test_ops` and `HitTestCache` must click through planes 1/2/26
+        // and hit the turf/mob properly without being blocked by the area weather overlays.
+        let direct_ops = build_hit_test_ops(&view);
+        for op in &direct_ops {
+            if matches!(op.plane, 1 | 2 | 26) {
+                assert_eq!(
+                    op.mouse_opacity, 0,
+                    "Lavaland weather overlay on plane {} must stay click-through",
+                    op.plane
+                );
+            }
+        }
+        // Put the mob on plane -4 with turf on plane -2 transparent at center so mob is selected.
+        let mut turf_transparent = vec![0u8; 32 * 32 * 4];
+        turf_transparent[0..4].copy_from_slice(&[255, 255, 255, 255]);
+        let turf_sheet = Arc::new(DecodedSpriteSheet {
+            path: "turf.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: turf_transparent,
+            meta: opaque_sheet.meta.clone(),
+        });
+        let lookup_mob = |path: &str| {
+            if path == "turf.dmi" {
+                Some(Arc::clone(&turf_sheet))
+            } else {
+                Some(Arc::clone(&opaque_sheet))
+            }
+        };
+        let hit_direct =
+            hit_test(&direct_ops, &cam, center, 0.0, 0.0, lookup_mob).expect("should hit mob");
+        assert_eq!(hit_direct.id, 200);
+        assert_eq!(hit_direct.plane, -4);
+
+        let anim = AnimationState::new();
+        let mut cache = HitTestCache::new();
+        let cached_ops = cache.get_ops(&view, 1, &anim, 0.0, 0.0);
+        let hit_cached =
+            hit_test(cached_ops, &cam, center, 0.0, 0.0, lookup_mob).expect("cached should hit mob");
+        assert_eq!(hit_cached.id, 200);
+        assert_eq!(hit_cached.plane, -4);
+        assert_eq!(lookup("weather.dmi").unwrap().width, 32);
+    }
+
+    #[test]
+    fn hit_test_cache_matches_build_hit_test_ops_and_reuses_static_partition() {
+        use crate::protocol::{AnimStep, AnimTrack};
+
+        let mut view = empty_view(10, 10, 2, 2);
+        view.atoms.push(AtomRow {
+            id: 10,
+            x: 10,
+            y: 10,
+            rank: 0,
+            name: "floor".into(),
+            app: Arc::new(App {
+                i: Some("floor.dmi".into()),
+                p: Some(-4),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        view.atoms.push(AtomRow {
+            id: 20,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "animated_item".into(),
+            app: Arc::new(App {
+                i: Some("item.dmi".into()),
+                p: Some(-4),
+                l: Some(3.0),
+                an: Some(vec![AnimTrack {
+                    s: 0.0,
+                    l: Some(1),
+                    parallel: None,
+                    mode: None,
+                    st: vec![AnimStep {
+                        t: 10.0,
+                        e: 1,
+                        f: None,
+                        v: vec![serde_json::json!(["x", 16.0])],
+                    }],
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        view.screen.push(ScreenObjRow {
+            id: 30,
+            screen_loc: "1,1".into(),
+            name: "hud_btn".into(),
+            app: Arc::new(App {
+                i: Some("hud.dmi".into()),
+                p: Some(20),
+                l: Some(5.0),
+                ..Default::default()
+            }),
+        });
+
+        let anim = AnimationState::new();
+        let mut cache = HitTestCache::new();
+        let expected = build_hit_test_ops_with_anim(&view, &anim, 5.0, 0.5);
+        let actual = cache.get_ops(&view, 7, &anim, 5.0, 0.5);
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.id, e.id);
+            assert_eq!(a.plane, e.plane);
+            assert_eq!(a.layer, e.layer);
+            assert_eq!(a.mouse_opacity, e.mouse_opacity);
+            assert!((a.px - e.px).abs() < 1e-4);
+            assert!((a.py - e.py).abs() < 1e-4);
+        }
+        assert_eq!(cache.rebuild_count(), 1);
+
+        // Subsequent mouse moves on the same `(view_rev, flick_rev)` reuse the static partition!
+        let _ = cache.get_ops(&view, 7, &anim, 5.0, 0.5);
+        let _ = cache.get_ops(&view, 7, &anim, 8.0, 0.8);
+        assert_eq!(cache.rebuild_count(), 1);
+
+        // Zero-clone partitioned `HitTestCache::hit_test` must match `hit_test(build_hit_test_ops_with_anim)`
+        // across floor, animated item, and HUD coordinates while memoizing `sheet_lookup` per unique icon.
+        let mut cam = CameraFollow::new(false);
+        cam.on_view(&view, 0.0);
+        for probe in [
+            LogicalVec2::new(80.0, 80.0), // tile (10,10) center: animated item above floor
+            LogicalVec2::new(16.0, 16.0), // HUD button at screen_loc 1,1
+            LogicalVec2::new(5.0, 5.0),   // HUD button corner
+            LogicalVec2::new(140.0, 140.0), // empty tile
+        ] {
+            let mut direct_calls = 0usize;
+            let direct_ops = build_hit_test_ops_with_anim(&view, &anim, 5.0, 0.5);
+            let expected_hit = hit_test(&direct_ops, &cam, probe, 0.0, 5.0, |_| {
+                direct_calls += 1;
+                None
+            });
+            let mut cached_calls = 0usize;
+            let cached_hit =
+                cache.hit_test(&view, 7, &anim, 5.0, 0.5, &cam, probe, 0.0, 5.0, |_| {
+                    cached_calls += 1;
+                    None
+                });
+            assert_eq!(cached_hit, expected_hit, "mismatch at probe {probe:?}");
+            assert!(
+                cached_calls <= 3,
+                "memoized sheet_lookup must query at most once per unique icon, got {cached_calls}"
+            );
+            assert!(direct_calls <= 3);
+        }
+        assert_eq!(cache.rebuild_count(), 1);
+    }
+
+    #[test]
+    fn tcp_burst_two_to_three_tiles_glides_smoothly_while_real_teleport_and_no_steps_snap() {
+        let mk_view = |cx: i32, cz: i32, wt: f64, glide: Option<f32>| -> DecodedView {
+            let mut v = empty_view(cx, 50, 5, 5);
+            v.cz = Some(cz);
+            v.tl = 0.5;
+            v.wt = Some(wt);
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.eye_glide = glide;
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: cx,
+                y: 50,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App::default()),
+                glide,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        // 1. Same-Z 3-tile TCP retransmit burst with default `glide_size = 0.0` glides smoothly!
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&mk_view(50, 1, 10.0, Some(0.0)), 0.0);
+        cam.on_view(&mk_view(53, 1, 13.0, Some(0.0)), 100.0);
+        assert!(
+            cam.has_active_glides(110.0),
+            "3-tile same-Z TCP burst must glide smoothly instead of teleport-snapping"
+        );
+        let start = cam.camera_offset(100.0);
+        assert!(
+            (start.x.get() + 96.0).abs() < 1e-3,
+            "expected -96px initial burst offset, got {}",
+            start.x.get()
+        );
+        let mid = cam.camera_offset(150.0);
+        assert!(
+            mid.x.get() > -96.0 && mid.x.get() < 0.0,
+            "burst must progress smoothly, got {}",
+            mid.x.get()
+        );
+
+        // 2. Fast-glide (`glide_size = 32.0`) 4-tile burst also glides smoothly on same Z.
+        let mut fast_cam = CameraFollow::new(true);
+        fast_cam.on_view(&mk_view(50, 1, 10.0, Some(32.0)), 0.0);
+        fast_cam.on_view(&mk_view(54, 1, 12.0, Some(32.0)), 100.0);
+        assert!(
+            fast_cam.has_active_glides(110.0),
+            "4-tile same-Z fast-glide burst must glide smoothly"
+        );
+
+        // 3. Real teleport (>4 tiles, e.g. 5 tiles) snaps immediately even on same Z.
+        let mut tp_cam = CameraFollow::new(true);
+        tp_cam.on_view(&mk_view(50, 1, 10.0, Some(32.0)), 0.0);
+        tp_cam.on_view(&mk_view(55, 1, 10.5, Some(32.0)), 50.0);
+        assert!(
+            !tp_cam.has_active_glides(50.0),
+            "5-tile jump must snap immediately as a real teleport"
+        );
+        assert_eq!(tp_cam.camera_offset(50.0).x.get(), 0.0);
+
+        // 4. Cross-Z 2-tile jump snaps immediately (never glides across z-levels).
+        let mut z_cam = CameraFollow::new(true);
+        z_cam.on_view(&mk_view(50, 1, 10.0, Some(8.0)), 0.0);
+        z_cam.on_view(&mk_view(52, 2, 10.5, Some(8.0)), 50.0);
+        assert!(!z_cam.has_active_glides(50.0));
+        assert_eq!(z_cam.camera_offset(50.0).x.get(), 0.0);
+
+        // 5. BYOND `NO_STEPS` (`glide_size = -1.0`) snaps immediately even for a 2-tile jump.
+        let mut no_steps_cam = CameraFollow::new(true);
+        no_steps_cam.on_view(&mk_view(50, 1, 10.0, Some(-1.0)), 0.0);
+        no_steps_cam.on_view(&mk_view(52, 1, 10.5, Some(-1.0)), 50.0);
+        assert!(!no_steps_cam.has_active_glides(50.0));
+        assert_eq!(no_steps_cam.camera_offset(50.0).x.get(), 0.0);
+    }
+
+    #[test]
+    fn camera_follow_passes_authority_time_and_buffers_sub_tile_pixel_movement() {
+        let mk_subtile = |cx: i32, step_x: f32, wt: f64| -> DecodedView {
+            let mut v = empty_view(cx, 50, 5, 5);
+            v.cz = Some(1);
+            v.tl = 0.5;
+            v.wt = Some(wt);
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.eye_step = Some([step_x, 0.0]);
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: cx,
+                y: 50,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App {
+                    step: Some([step_x, 0.0]),
+                    ..Default::default()
+                }),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        let mut cam = CameraFollow::new(true);
+        cam.on_view(&mk_subtile(50, 0.0, 10.0), 0.0);
+        // Step 1: 8 px East (dx = -0.25) at wt = 10.5 (50 ms server tick).
+        cam.on_view(&mk_subtile(50, 8.0, 10.5), 50.0);
+        // 25 ms WAN arrival jitter (now = 125 ms = 75 ms after step 1): still smoothly gliding!
+        assert!(
+            cam.has_active_glides(125.0),
+            "sub-tile camera glide must remain active across 25ms WAN arrival jitter"
+        );
+        // Step 2 arrives late at 125 ms (wt = 11.0), Step 3 at 195 ms (wt = 11.5):
+        cam.on_view(&mk_subtile(50, 16.0, 11.0), 125.0);
+        cam.on_view(&mk_subtile(50, 24.0, 11.5), 195.0);
+        assert_eq!(
+            cam.eye_glide.and_then(|g| g.authority_interval_ms),
+            Some(50.0),
+            "CameraFollow must track 50ms authoritative server cadence via view.wt"
+        );
+        assert!(cam.has_active_glides(195.0 + 75.0));
+    }
+
+    #[test]
+    fn side_map_hit_test_prefers_southern_airlock_over_overhanging_northern_mob() {
+        let mut view = empty_view(10, 10, 2, 2);
+        // Northern mob at (10, 11), MOB_LAYER=4.0, with negative pixel_y=-16 overhanging into tile (10, 10).
+        view.atoms.push(AtomRow {
+            id: 701,
+            x: 10,
+            y: 11,
+            rank: 2,
+            name: "Naga".into(),
+            app: Arc::new(App {
+                i: Some("human.dmi".into()),
+                p: Some(0),
+                l: Some(4.0),
+                f: Some(32), // KEEP_TOGETHER
+                o: Some(vec![App {
+                    i: Some("tail.dmi".into()),
+                    l: Some(-170.0),
+                    y: Some(-16.0),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Southern closed airlock at (10, 10), CLOSED_DOOR_LAYER=3.1.
+        view.atoms.push(AtomRow {
+            id: 702,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "Glass Airlock".into(),
+            app: Arc::new(App {
+                i: Some("door.dmi".into()),
+                p: Some(0),
+                l: Some(3.1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "test.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+
+        // Origin is (8,8), so tile (10,10) spans [64..96, 64..96] and mob tail at (10,11) y=-16 spans [64..96, 80..112].
+        // Overlap point (80, 88) hits BOTH the airlock and the mob's overhanging tail!
+        let anim = AnimationState::default();
+        let mut cache = HitTestCache::new();
+        cache.set_map_format(Some(crate::scene::SIDE_MAP));
+        let ops = cache.get_ops(&view, 1, &anim, 0.0, 0.0);
+        let hit_side = hit_test(ops, &cam, LogicalVec2::new(80.0, 88.0), 0.0, 0.0, |_| {
+            Some(Arc::clone(&sheet))
+        })
+        .expect("should hit airlock under SIDE_MAP");
+        assert_eq!(
+            hit_side.id, 702,
+            "under SIDE_MAP, clicking the overlap must select the southern airlock drawn in front"
+        );
+
+        // Under explicit TOPDOWN_MAP (0), the higher-layer mob (4.0) wins the overlap click.
+        cache.set_map_format(Some(0));
+        let ops_top = cache.get_ops(&view, 2, &anim, 0.0, 0.0);
+        let hit_top = hit_test(ops_top, &cam, LogicalVec2::new(80.0, 88.0), 0.0, 0.0, |_| {
+            Some(Arc::clone(&sheet))
+        })
+        .expect("should hit mob under TOPDOWN_MAP");
+        assert_eq!(hit_top.id, 701);
+    }
+}

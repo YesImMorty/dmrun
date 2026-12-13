@@ -1,0 +1,1127 @@
+//! End-to-end HTTP, SSE, Git, Config Editor, Process Supervisor, Webhook,
+//! Developer Proxy & Repro, Atelier Hook, and SPA integration tests for `dmrun-studio`.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use dmrun_studio::auth::sign_github_webhook;
+use dmrun_studio::{spawn_for_test, StudioConfig, StudioResponse};
+use serde_json::{json, Value};
+
+fn http_json(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    let mut req = agent.request(method, url);
+    if let Some(tok) = token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    for (k, v) in extra_headers {
+        req = req.set(k, v);
+    }
+    let result = if let Some(b) = body {
+        req.set("Content-Type", "application/json")
+            .send_string(&b.to_string())
+    } else {
+        req.call()
+    };
+    let resp = match result {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("HTTP {method} {url} transport error: {e}"),
+    };
+    let status = resp.status();
+    let text = resp.into_string().unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| json!({ "_raw": text }));
+    (status, parsed)
+}
+
+fn http_raw(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (u16, String, String) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    let mut req = agent.request(method, url);
+    for (k, v) in extra_headers {
+        req = req.set(k, v);
+    }
+    let result = if let Some(b) = body {
+        req.send_bytes(b)
+    } else {
+        req.call()
+    };
+    let resp = match result {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("HTTP {method} {url} transport error: {e}"),
+    };
+    let status = resp.status();
+    let ctype = resp.header("Content-Type").unwrap_or("").to_string();
+    let text = resp.into_string().unwrap_or_default();
+    (status, ctype, text)
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "user.name=Test Author",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "init.defaultBranch=master",
+    ])
+    .args(args)
+    .current_dir(dir)
+    .env("GIT_TERMINAL_PROMPT", "0");
+    let out = cmd.output().expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn workspace_root_dir() -> PathBuf {
+    // CARGO_MANIFEST_DIR is `<workspace>/crates/dmrun-studio`.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn auth_modes_bearer_no_auth_origin_rejection_and_github_webhook() {
+    let data = tempfile::tempdir().unwrap();
+
+    // 1. Auto-generated 32-hex Bearer token mode.
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.path().join("bearer"),
+        workspace_root: workspace_root_dir(),
+        token: None,
+        no_auth: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let base = handle.base_url();
+    let tok = handle.token().expect("auto-generated token").to_string();
+    assert_eq!(tok.len(), 32);
+
+    // Health is public.
+    let (st, health) = http_json("GET", &format!("{base}/api/v1/health"), None, &[], None);
+    assert_eq!(st, 200);
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["auth_required"], true);
+
+    // Unauthenticated API call rejected 401.
+    let (st, _) = http_json("GET", &format!("{base}/api/v1/instances"), None, &[], None);
+    assert_eq!(st, 401);
+
+    // Wrong Bearer rejected 401.
+    let (st, _) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances"),
+        Some("wrong-token"),
+        &[],
+        None,
+    );
+    assert_eq!(st, 401);
+
+    // Valid Bearer accepted 200.
+    let (st, list) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances"),
+        Some(&tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(list["ok"], true);
+
+    // Query ?token= accepted (for EventSource SSE).
+    let (st, _) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances?token={tok}"),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+
+    // POST /api/v1/auth/verify works with JSON token body & rejects invalid token.
+    let (st, v) = http_json(
+        "POST",
+        &format!("{base}/api/v1/auth/verify"),
+        None,
+        &[],
+        Some(&json!({ "token": tok })),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(v["authenticated"], true);
+
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/auth/verify"),
+        None,
+        &[],
+        Some(&json!({ "token": "bad" })),
+    );
+    assert_eq!(st, 401);
+
+    // Create an instance to test GitHub Webhook HMAC-SHA256 verification.
+    let (st, created) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances"),
+        Some(&tok),
+        &[],
+        Some(&json!({
+            "id": "hook-inst",
+            "name": "Webhook Station"
+        })),
+    );
+    assert_eq!(st, 201);
+    let secret = created["instance"]["webhook_secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(secret.len(), 32);
+
+    let webhook_url = format!("{base}/api/v1/webhooks/github/hook-inst");
+    let ping_body = br#"{"zen":"Keep it logically awesome."}"#;
+    let valid_sig = sign_github_webhook(&secret, ping_body);
+
+    // Missing signature -> 401.
+    let (st, _, _) = http_raw(
+        "POST",
+        &webhook_url,
+        &[("X-GitHub-Event", "ping")],
+        Some(ping_body),
+    );
+    assert_eq!(st, 401);
+
+    // Tampered signature -> 401.
+    let (st, _, _) = http_raw(
+        "POST",
+        &webhook_url,
+        &[
+            ("X-GitHub-Event", "ping"),
+            (
+                "X-Hub-Signature-256",
+                "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ],
+        Some(ping_body),
+    );
+    assert_eq!(st, 401);
+
+    // Valid HMAC-SHA256 signature -> 200 pong!
+    let (st, _, body_txt) = http_raw(
+        "POST",
+        &webhook_url,
+        &[
+            ("X-GitHub-Event", "ping"),
+            ("X-Hub-Signature-256", &valid_sig),
+        ],
+        Some(ping_body),
+    );
+    assert_eq!(st, 200, "unexpected webhook reply: {body_txt}");
+    let v: Value = serde_json::from_str(&body_txt).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "pong");
+
+    drop(handle);
+
+    // 2. --no-auth mode refuses non-loopback bind.
+    assert!(spawn_for_test(StudioConfig {
+        bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        http_port: 0,
+        data_dir: data.path().join("bad-no-auth"),
+        no_auth: true,
+        ..Default::default()
+    })
+    .is_err());
+
+    // 3. --no-auth mode on loopback allows same-origin/no-Origin, rejects cross-origin Origin.
+    let noauth = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: data.path().join("no-auth"),
+        workspace_root: workspace_root_dir(),
+        no_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let nb = noauth.base_url();
+
+    let (st, _) = http_json("GET", &format!("{nb}/api/v1/instances"), None, &[], None);
+    assert_eq!(st, 200);
+
+    // Same-origin Origin matches Host -> allowed.
+    let (st, _) = http_json(
+        "GET",
+        &format!("{nb}/api/v1/instances"),
+        None,
+        &[("Origin", &nb)],
+        None,
+    );
+    assert_eq!(st, 200);
+
+    // Cross-origin attacker Origin -> REJECTED 401!
+    let (st, _) = http_json(
+        "GET",
+        &format!("{nb}/api/v1/instances"),
+        None,
+        &[("Origin", "https://evil.example")],
+        None,
+    );
+    assert_eq!(st, 401);
+
+    // Cross-port localhost Origin -> REJECTED 401!
+    let (st, _) = http_json(
+        "GET",
+        &format!("{nb}/api/v1/instances"),
+        None,
+        &[("Origin", "http://127.0.0.1:9999")],
+        None,
+    );
+    assert_eq!(st, 401);
+}
+
+#[test]
+fn operator_e2e_git_test_merge_rollback_config_editor_supervisor_and_sse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    // Prepare local bare git repo with base commits + clean PR #42 + conflicting PR #99.
+    git_in(&bare, &["init", "--bare"]);
+    git_in(&seed, &["init"]);
+    fs::create_dir_all(seed.join("config")).unwrap();
+    fs::write(seed.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+    fs::write(
+        seed.join("config/config.txt"),
+        "# Station config\nSERVERNAME Alpha\nMAX_POP 60\nALLOW_WEBCLIENT\n",
+    )
+    .unwrap();
+    fs::write(seed.join("shared.dm"), "// base\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "initial"]);
+    let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+    let bare_url = format!("file://{}", bare.display());
+    git_in(&seed, &["remote", "add", "origin", &bare_url]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    // PR #42: clean addition.
+    git_in(&seed, &["checkout", "-b", "pr42", &c1]);
+    fs::write(seed.join("pr42.dm"), "// clean feature\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "PR 42"]);
+    git_in(&seed, &["push", "origin", "HEAD:refs/pull/42/head"]);
+
+    // PR #99: conflicting edit on shared.dm.
+    git_in(&seed, &["checkout", "-b", "pr99", &c1]);
+    fs::write(seed.join("shared.dm"), "// pr99 version\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "PR 99"]);
+    git_in(&seed, &["push", "origin", "HEAD:refs/pull/99/head"]);
+
+    // Advance master on shared.dm so PR #99 conflicts.
+    git_in(&seed, &["checkout", "master"]);
+    fs::write(seed.join("shared.dm"), "// master v2\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "master v2"]);
+    let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    // Create a fast mock `dmrun` executable script that emits stdout/stderr and traps SIGTERM.
+    let mock_dmrun = tmp.path().join("mock-dmrun.sh");
+    fs::write(
+        &mock_dmrun,
+        "#!/usr/bin/env sh\n\
+         echo \"[dmrun-mock] boot args: $*\"\n\
+         echo \"[dmrun-mock] stderr ready\" >&2\n\
+         if echo \"$*\" | grep -q -- \"--ticks 0\"; then\n\
+           echo \"[dmrun-mock] prewarm done\"\n\
+           exit 0\n\
+         fi\n\
+         trap 'echo \"[dmrun-mock] caught TERM\"; exit 0' TERM INT\n\
+         i=0\n\
+         while [ \"$i\" -lt 200 ]; do\n\
+           i=$((i+1))\n\
+           echo \"[dmrun-mock] tick $i\"\n\
+           sleep 0.1\n\
+         done\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_dmrun, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-data"),
+        workspace_root: workspace_root_dir(),
+        token: Some("e2e-secret-token".into()),
+        dmrun_bin: Some(mock_dmrun),
+        ..Default::default()
+    })
+    .unwrap();
+    let base = handle.base_url();
+    let tok = Some("e2e-secret-token");
+
+    // 1. Create instance via HTTP.
+    let (st, created) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances"),
+        tok,
+        &[],
+        Some(&json!({
+            "id": "ss13-alpha",
+            "name": "SS13 Alpha",
+            "repo_url": bare_url,
+            "branch": "master",
+            "dme_path": "tgstation.dme",
+            "http_port": 18390,
+            "defines": ["CBT"]
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    let worktree = PathBuf::from(
+        created["instance"]["resolved_worktree_dir"]
+            .as_str()
+            .unwrap(),
+    );
+
+    // 2. Sync Git (clone -> c2).
+    let (st, sync1) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{sync1}");
+    assert_eq!(sync1["commit"], c2);
+    assert_eq!(sync1["has_conflicts"], false);
+
+    // 3. Add PR #42 (clean) and PR #99 (conflict) test-merges & sync again.
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/test-merges"),
+        tok,
+        &[],
+        Some(&json!({ "pr_number": 42, "title": "Clean PR", "enabled": true })),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/test-merges"),
+        tok,
+        &[],
+        Some(&json!({ "pr_number": 99, "title": "Conflict PR", "enabled": true })),
+    );
+    assert_eq!(st, 200);
+
+    let (st, sync2) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{sync2}");
+    assert_eq!(sync2["has_conflicts"], true);
+    let merges = sync2["merge_results"].as_array().unwrap();
+    assert_eq!(merges[0]["status"], "merged");
+    assert_eq!(merges[1]["status"], "conflict");
+    assert!(worktree.join("pr42.dm").is_file());
+
+    // 4. Rollback to c1 via HTTP!
+    let (st, rb) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/git/rollback"),
+        tok,
+        &[],
+        Some(&json!({ "commit": c1 })),
+    );
+    assert_eq!(st, 200, "{rb}");
+    assert_eq!(rb["commit"], c1);
+    assert!(!worktree.join("pr42.dm").exists());
+
+    // 5. Sandboxed Config Editor: traversal rejected, read parsed entries, atomic save + backup + diff!
+    let (st, _) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ss13-alpha/configs/file?path=../../etc/passwd"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 400);
+
+    let (st, cfg_list) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ss13-alpha/configs"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(cfg_list["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["path"] == "config/config.txt" && f["exists"] == true));
+
+    let (st, cfg_file) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ss13-alpha/configs/file?path=config/config.txt"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{cfg_file}");
+    assert_eq!(cfg_file["entries"].as_array().unwrap().len(), 4);
+
+    let (st, saved) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/instances/ss13-alpha/configs/file"),
+        tok,
+        &[],
+        Some(&json!({
+            "path": "config/config.txt",
+            "raw": "# Station config\nSERVERNAME Beta Station\nMAX_POP 120\nALLOW_WEBCLIENT\n"
+        })),
+    );
+    assert_eq!(st, 200, "{saved}");
+    assert_eq!(saved["ok"], true);
+    assert!(saved["backup_path"].as_str().is_some());
+    assert!(saved["diff"].as_str().unwrap().contains("+SERVERNAME Beta Station"));
+
+    let (st, backups) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ss13-alpha/configs/backups"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(backups["backups"].as_array().unwrap().len(), 1);
+
+    // 6. Prewarm + Start + Live SSE log stream + Runtime log read + Stop!
+    let (st, prewarm) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/prewarm"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{prewarm}");
+    assert_eq!(prewarm["ok"], true);
+
+    // Write a sample runtime.log to verify `?source=runtime`.
+    fs::create_dir_all(worktree.join("data/logs")).unwrap();
+    fs::write(
+        worktree.join("data/logs/runtime.log"),
+        "Runtime in /mob/Life: null dereference\n",
+    )
+    .unwrap();
+
+    let (st, started) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/start"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{started}");
+    assert!(started["pid"].as_u64().unwrap() > 0);
+
+    // Wait briefly so mock script prints lines.
+    thread::sleep(Duration::from_millis(250));
+
+    // Read buffered process logs.
+    let (st, proc_logs) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ss13-alpha/logs?tail=50"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let lines = proc_logs["lines"].as_array().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["text"].as_str().unwrap_or("").contains("[dmrun-mock] boot args:")),
+        "expected mock stdout in process logs: {proc_logs}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["stream"] == "stderr" && l["text"].as_str().unwrap_or("").contains("stderr ready")),
+        "expected mock stderr in process logs: {proc_logs}"
+    );
+
+    // Read runtime.log via `?source=runtime`.
+    let (st, rt_logs) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ss13-alpha/logs?source=runtime"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(rt_logs["lines"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("null dereference"));
+
+    // Connect directly to SSE stream using `?token=` and verify `event: log` AND `event: telemetry`!
+    let mut stream = TcpStream::connect(handle.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req_raw = format!(
+        "GET /api/v1/instances/ss13-alpha/logs/stream?tail=10&token=e2e-secret-token HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+        handle.addr()
+    );
+    stream.write_all(req_raw.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut header_line = String::new();
+    reader.read_line(&mut header_line).unwrap();
+    assert!(
+        header_line.contains("200 OK"),
+        "expected SSE 200 OK, got: {header_line}"
+    );
+
+    let mut saw_sse_ctype = false;
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).unwrap();
+        if h.to_ascii_lowercase().contains("text/event-stream") {
+            saw_sse_ctype = true;
+        }
+        if h == "\r\n" || h == "\n" || h.is_empty() {
+            break;
+        }
+    }
+    assert!(saw_sse_ctype, "missing text/event-stream header");
+
+    let mut saw_log_event = false;
+    let mut saw_telemetry_event = false;
+    for _ in 0..80 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.trim() == "event: log" {
+            saw_log_event = true;
+        }
+        if line.trim() == "event: telemetry" {
+            saw_telemetry_event = true;
+        }
+        if saw_log_event && saw_telemetry_event {
+            break;
+        }
+    }
+    assert!(saw_log_event, "expected SSE event: log");
+    assert!(saw_telemetry_event, "expected SSE event: telemetry");
+    drop(reader);
+
+    // Stop instance cleanly.
+    let (st, stopped) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ss13-alpha/stop"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{stopped}");
+    assert_eq!(stopped["was_running"], true);
+    assert_eq!(stopped["instance"]["runtime"]["state"], "stopped");
+}
+
+#[test]
+fn developer_toolchain_repro_admin_proxy_atelier_hook_and_spa_hosting() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Create a mini SPA dist directory to test static file hosting & SPA fallback.
+    let web_dir = tmp.path().join("web-dist");
+    fs::create_dir_all(web_dir.join("assets")).unwrap();
+    fs::write(web_dir.join("index.html"), "<!doctype html><div id=\"app\">Studio</div>").unwrap();
+    fs::write(web_dir.join("assets/app.js"), "console.log('studio');").unwrap();
+
+    // 2. Spin up a tiny mock DMRun `/admin/*` server to verify proxy + Bearer admin_token forwarding!
+    let mock_admin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mock_admin_addr = mock_admin.server_addr().to_ip().unwrap();
+    let admin_thread = thread::spawn(move || {
+        for req in mock_admin.incoming_requests().take(5) {
+            let auth_hdr = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            let url = req.url().to_string();
+            if auth_hdr.as_deref() != Some("Bearer inst-admin-999") {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":false,"error":"forbidden"}"#)
+                        .with_status_code(403),
+                );
+                continue;
+            }
+            if url == "/admin/hot-reload/status" {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":true,"enabled":true,"reload_count":3}"#)
+                        .with_status_code(200),
+                );
+            } else if url == "/admin/reload" {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":true,"reloaded":2}"#)
+                        .with_status_code(200),
+                );
+            } else if url == "/admin/profile/status" {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":true,"active":false}"#)
+                        .with_status_code(200),
+                );
+            } else if url == "/admin/profile/start" {
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":true,"active":true}"#)
+                        .with_status_code(200),
+                );
+            } else if url.starts_with("/admin/profile/stop") {
+                let _ = req.respond(
+                    tiny_http::Response::from_string("tick;vm 420\n")
+                        .with_status_code(200)
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "text/plain; charset=utf-8")
+                                .unwrap(),
+                        ),
+                );
+            }
+        }
+    });
+
+    // 3. Test pluggable Atelier hook (first with handler wired!).
+    let atelier_hook = Arc::new(
+        |method: &str, path: &str, _query: &str, _body: &[u8], _root: &Path| {
+            if method == "GET" && path == "/api/v1/atelier/ping" {
+                Some(StudioResponse::json(200, json!({ "ok": true, "atelier": "wired" })))
+            } else {
+                None
+            }
+        },
+    );
+
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-dev-data"),
+        workspace_root: workspace_root_dir(),
+        web_dir,
+        token: Some("dev-tok".into()),
+        atelier_handler: Some(atelier_hook),
+        ..Default::default()
+    })
+    .unwrap();
+    let base = handle.base_url();
+    let tok = Some("dev-tok");
+
+    // Static SPA hosting checks.
+    let (st, ctype, html) = http_raw("GET", &format!("{base}/"), &[], None);
+    assert_eq!(st, 200);
+    assert!(ctype.contains("text/html"));
+    assert!(html.contains("Studio"));
+
+    let (st, ctype, js) = http_raw("GET", &format!("{base}/assets/app.js"), &[], None);
+    assert_eq!(st, 200);
+    assert!(ctype.contains("javascript"));
+    assert!(js.contains("studio"));
+
+    // Client-side SPA route falls back to index.html.
+    let (st, ctype, spa) = http_raw("GET", &format!("{base}/instances/tg-main"), &[], None);
+    assert_eq!(st, 200);
+    assert!(ctype.contains("text/html"));
+    assert!(spa.contains("Studio"));
+
+    // Missing static file with extension returns 404.
+    let (st, _, _) = http_raw("GET", &format!("{base}/assets/missing.js"), &[], None);
+    assert_eq!(st, 404);
+
+    // Wired Atelier hook responds cleanly.
+    let (st, at) = http_json("GET", &format!("{base}/api/v1/atelier/ping"), tok, &[], None);
+    assert_eq!(st, 200);
+    assert_eq!(at["atelier"], "wired");
+
+    // Register instance pointing to our mock admin server with its admin_token.
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances"),
+        tok,
+        &[],
+        Some(&json!({
+            "id": "dev-target",
+            "name": "Dev Target",
+            "http_port": mock_admin_addr.port(),
+            "bind_addr": "127.0.0.1",
+            "admin_token": "inst-admin-999"
+        })),
+    );
+    assert_eq!(st, 201);
+
+    // Proxy hot-reload status + trigger + profiler status/start/stop!
+    let (st, hr) = http_json(
+        "GET",
+        &format!("{base}/api/v1/dev/hot-reload?target=dev-target"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{hr}");
+    assert_eq!(hr["reload_count"], 3);
+
+    let (st, hr_post) = http_json(
+        "POST",
+        &format!("{base}/api/v1/dev/hot-reload"),
+        tok,
+        &[],
+        Some(&json!({ "target": "dev-target", "paths": ["code/foo.dm"] })),
+    );
+    assert_eq!(st, 200, "{hr_post}");
+    assert_eq!(hr_post["reloaded"], 2);
+
+    let (st, ps) = http_json(
+        "GET",
+        &format!("{base}/api/v1/dev/profile/status?target=dev-target"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{ps}");
+    assert_eq!(ps["active"], false);
+
+    let (st, pstart) = http_json(
+        "POST",
+        &format!("{base}/api/v1/dev/profile/start"),
+        tok,
+        &[],
+        Some(&json!({ "target": "dev-target", "max_ticks": 50 })),
+    );
+    assert_eq!(st, 200, "{pstart}");
+    assert_eq!(pstart["active"], true);
+
+    let (st, ctype, folded) = http_raw(
+        "POST",
+        &format!("{base}/api/v1/dev/profile/stop?format=folded"),
+        &[
+            ("Authorization", "Bearer dev-tok"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(br#"{"target":"dev-target","format":"folded"}"#),
+    );
+    assert_eq!(st, 200, "{folded}");
+    assert!(ctype.contains("text/plain"));
+    assert!(folded.contains("tick;vm 420"));
+
+    admin_thread.join().unwrap();
+
+    // 4. Developer toolchain detection.
+    let (st, tc) = http_json("GET", &format!("{base}/api/v1/dev/toolchain"), tok, &[], None);
+    assert_eq!(st, 200, "{tc}");
+    assert_eq!(tc["ok"], true);
+    assert!(tc["dme_files"].is_array());
+
+    // 5. Real inline DM repro (runs against real `dmrun` binary if built in workspace, and BYOND if installed).
+    if tc["dmrun"]["available"] == true {
+        let (st, repro) = http_json(
+            "POST",
+            &format!("{base}/api/v1/dev/repro"),
+            tok,
+            &[],
+            Some(&json!({
+                "code": "world.log << 1 + 2",
+                "vs_byond": true,
+                "ticks": 2
+            })),
+        );
+        assert_eq!(st, 200, "{repro}");
+        assert_eq!(repro["ok"], true, "{repro}");
+        assert_eq!(repro["dmrun_log"], "3\n");
+        if repro["byond_available"] == true {
+            assert_eq!(repro["byond_log"], "3\n");
+            assert_eq!(repro["match"], true);
+        }
+    }
+
+    drop(handle);
+
+    // 6. Built-in `dmrun-atelier` + real Codex-built `studio/dist/` full-stack E2E check!
+    let repo_root = workspace_root_dir();
+    let built_in = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("builtin-atelier"),
+        workspace_root: repo_root.clone(),
+        web_dir: repo_root.join("studio/dist"),
+        no_auth: true,
+        atelier_handler: None,
+        ..Default::default()
+    })
+    .unwrap();
+    let abase = built_in.base_url();
+
+    // Real Codex-built SPA & artwork served directly over HTTP 200.
+    let (st, ctype, idx) = http_raw("GET", &format!("{abase}/"), &[], None);
+    assert_eq!(st, 200);
+    assert!(ctype.contains("text/html"));
+    assert!(idx.contains("app.js"));
+    let (st, ctype, _) = http_raw("GET", &format!("{abase}/app.js"), &[], None);
+    assert_eq!(st, 200);
+    assert!(ctype.contains("javascript"));
+    let (st, ctype, _) = http_raw("GET", &format!("{abase}/assets/hero-orbital-blueprint.png"), &[], None);
+    assert_eq!(st, 200);
+    assert!(ctype.contains("image/png"));
+
+    // Real DMI inspection over HTTP against repo's `tests/native/live_qa_world/sprites.dmi`.
+    let (st, tree) = http_json(
+        "GET",
+        &format!("{abase}/api/v1/atelier/dmi/tree?q=sprites.dmi"),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{tree}");
+    assert!(tree["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["path"] == "tests/native/live_qa_world/sprites.dmi"));
+
+    let (st, meta) = http_json(
+        "GET",
+        &format!("{abase}/api/v1/atelier/dmi/meta?path=tests/native/live_qa_world/sprites.dmi"),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{meta}");
+    assert_eq!(meta["width"], 32);
+    assert_eq!(meta["height"], 32);
+    assert!(meta["states"].as_array().unwrap().len() >= 5);
+
+    // Real DMM map inspection over HTTP against repo's `tests/diff/map_startup.dmm`.
+    let (st, dmm) = http_json(
+        "GET",
+        &format!("{abase}/api/v1/atelier/dmm/summary?path=tests/diff/map_startup.dmm&z=1"),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{dmm}");
+    assert!(dmm["width"].as_u64().unwrap() >= 1);
+    assert!(!dmm["minimap_png_base64"].as_str().unwrap_or("").is_empty());
+
+    // Path traversal strictly blocked with 403.
+    let (st, _) = http_json(
+        "GET",
+        &format!("{abase}/api/v1/atelier/dmi/meta?path=../../etc/passwd"),
+        None,
+        &[],
+        None,
+    );
+    assert_eq!(st, 403);
+}
+
+#[test]
+fn webhook_push_triggers_round_end_deploy_and_structured_config_entries_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    git_in(&bare, &["init", "--bare"]);
+    git_in(&seed, &["init"]);
+    fs::create_dir_all(seed.join("config")).unwrap();
+    fs::write(seed.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+    fs::write(
+        seed.join("config/game_options.txt"),
+        "# Options\nROUND_DURATION 90\nDYNAMIC_MODE true\n",
+    )
+    .unwrap();
+    fs::write(seed.join("dmrun.json"), "{\"defines\":[\"CBT\"]}\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v1"]);
+    let bare_url = format!("file://{}", bare.display());
+    git_in(&seed, &["remote", "add", "origin", &bare_url]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    // Mock `dmrun` that succeeds immediately on prewarm and stays alive on normal run.
+    let mock_dmrun = tmp.path().join("mock-dmrun-deploy.sh");
+    fs::write(
+        &mock_dmrun,
+        "#!/usr/bin/env sh\n\
+         if echo \"$*\" | grep -q -- \"--ticks 0\"; then\n\
+           echo \"prewarm ok\"\n\
+           exit 0\n\
+         fi\n\
+         trap 'exit 0' TERM INT\n\
+         sleep 30\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_dmrun, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-webhook-deploy"),
+        workspace_root: workspace_root_dir(),
+        token: Some("wh-tok".into()),
+        dmrun_bin: Some(mock_dmrun),
+        ..Default::default()
+    })
+    .unwrap();
+    let base = handle.base_url();
+    let tok = Some("wh-tok");
+
+    let (st, created) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances"),
+        tok,
+        &[],
+        Some(&json!({
+            "id": "deploy-inst",
+            "name": "Deploy Station",
+            "repo_url": bare_url,
+            "branch": "master",
+            "auto_deploy_mode": "round_end",
+            "http_port": 18399
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    let secret = created["instance"]["webhook_secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // First sync & start the instance.
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/deploy-inst/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/deploy-inst/start"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+
+    // Push a new commit to origin master.
+    fs::write(seed.join("new_patch.dm"), "// hotfix\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v2"]);
+    let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    // Fire signed GitHub `push` webhook -> triggers sync + prewarm + arm_upgrade (`pending_deploy=true`)!
+    let push_payload = format!(r#"{{"ref":"refs/heads/master","after":"{c2}"}}"#);
+    let sig = sign_github_webhook(&secret, push_payload.as_bytes());
+    let (st, _, resp_txt) = http_raw(
+        "POST",
+        &format!("{base}/api/v1/webhooks/github/deploy-inst"),
+        &[
+            ("X-GitHub-Event", "push"),
+            ("X-Hub-Signature-256", &sig),
+            ("Content-Type", "application/json"),
+        ],
+        Some(push_payload.as_bytes()),
+    );
+    assert_eq!(st, 200, "{resp_txt}");
+    let reply: Value = serde_json::from_str(&resp_txt).unwrap();
+    assert_eq!(reply["action"], "deployed");
+    assert_eq!(reply["deploy"]["mode"], "round_end");
+    assert_eq!(reply["deploy"]["sync"]["commit"], c2);
+    assert_eq!(reply["deploy"]["prewarm"]["ok"], true);
+    assert_eq!(reply["deploy"]["arm_upgrade"]["pending_deploy"], true);
+
+    // Verify structured `entries` save works for SS13 config AND `dmrun.json`.
+    let (st, saved_entries) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/instances/deploy-inst/configs/file"),
+        tok,
+        &[],
+        Some(&json!({
+            "path": "config/game_options.txt",
+            "entries": [
+                { "line": 1, "key": "", "value": "", "comment": "Updated Options", "kind": "comment" },
+                { "line": 2, "key": "ROUND_DURATION", "value": "120", "comment": "", "kind": "number" },
+                { "line": 3, "key": "DYNAMIC_MODE", "value": "false", "comment": "", "kind": "bool" }
+            ]
+        })),
+    );
+    assert_eq!(st, 200, "{saved_entries}");
+    assert!(saved_entries["raw"]
+        .as_str()
+        .unwrap()
+        .contains("ROUND_DURATION 120"));
+    assert!(saved_entries["diff"]
+        .as_str()
+        .unwrap()
+        .contains("-ROUND_DURATION 90"));
+
+    // Invalid JSON rejected when saving dmrun.json.
+    let (st, _) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/instances/deploy-inst/configs/file"),
+        tok,
+        &[],
+        Some(&json!({
+            "path": "dmrun.json",
+            "raw": "{not valid json"
+        })),
+    );
+    assert_eq!(st, 400);
+
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/deploy-inst/stop"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+}
+

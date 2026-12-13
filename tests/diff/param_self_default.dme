@@ -1,0 +1,20 @@
+// A parameter whose default names itself, or a var of src with the same name.
+/datum/w
+	var/dir_var = 7
+/datum/w/proc/a(x = x)
+	return isnull(x) ? "null" : "[x]"
+/datum/w/proc/b(dir_var = dir_var)
+	return "[dir_var]"
+/datum/w/proc/c(p = 3, q = p + 1)
+	return "[p] [q]"
+/world/New()
+	var/datum/w/W = new
+	world.log << W.a()
+	world.log << W.a(null)
+	world.log << W.a(5)
+	world.log << W.b()
+	world.log << W.b(null)
+	world.log << W.b(2)
+	world.log << W.c()
+	world.log << W.c(10)
+	del world

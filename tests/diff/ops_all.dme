@@ -1,0 +1,113 @@
+/datum/vec
+	var/x = 0
+	var/y = 0
+/datum/vec/New(x, y)
+	src.x = x
+	src.y = y
+/datum/vec/proc/operator+(datum/vec/o)
+	return new /datum/vec(x + o.x, y + o.y)
+/datum/vec/proc/operator-(datum/vec/o)
+	if(isnull(o))
+		return new /datum/vec(-x, -y)
+	return new /datum/vec(x - o.x, y - o.y)
+/datum/vec/proc/operator*(n)
+	return new /datum/vec(x * n, y * n)
+/datum/vec/proc/operator+=(datum/vec/o)
+	x += o.x
+	y += o.y
+/datum/vec/proc/operator""()
+	return "([x],[y])"
+/datum/vec/proc/operator[](i)
+	return i == 1 ? x : y
+/datum/vec/proc/operator[]=(i, v)
+	if(i == 1)
+		x = v
+	else
+		y = v
+/datum/vec/proc/operator~=(datum/vec/o)
+	return abs(o.x - x) < 1 && abs(o.y - y) < 1
+/datum/vec/proc/operator<(datum/vec/o)
+	return x < o.x
+/datum/vec/proc/operator_turn(angle)
+	return new /datum/vec(-y, x)
+/datum/vec/proc/operator:=(datum/vec/o)
+	x = o.x
+	y = o.y
+/datum/vec/proc/operator++()
+	x++
+	return src
+/proc/inc(p)
+	*p += 1
+/proc/t(label, v)
+	world.log << "[label]: [v]"
+/world/New()
+	t("%%", 7.5 %% 2)
+	t("%% neg", -7.5 %% 2)
+	var/m = 10
+	m %%= 3
+	t("%%=", m)
+	t("**", 2 ** 10)
+	t("<>", 1 <> 2)
+	t("~= text", "abc" ~= "ABC")
+	t("~! text", "abc" ~! "abd")
+	t("~= list", list(1,2) ~= list(1,2))
+	t("~= num", 1 ~= 1)
+	var/n = 5
+	var/p = &n
+	*p = 9
+	t("pointer", n)
+	inc(&n)
+	t("pointer arg", n)
+	var/list/L = list(1, 2, 3)
+	var/q = &L[2]
+	*q = 20
+	t("list pointer", L[2])
+	var/datum/vec/a = new(1, 2)
+	var/datum/vec/b = new(3, 4)
+	t("overload +", a + b)
+	t("overload -", b - a)
+	t("overload unary -", -a)
+	t("overload *", a * 3)
+	a += b
+	t("overload +=", a)
+	t("overload >=", a >= b)
+	t("overload ~!", a ~! b)
+	t("<=>", 1 <=> 2)
+	t("<=> text", "b" <=> "a")
+	t("overload []", a[2])
+	a[1] = 7
+	t("overload []=", a)
+	t("overload ~=", a ~= new /datum/vec(7.5, 6.2))
+	t("overload <", a < b)
+	a++
+	t("overload ++", a)
+	var/datum/vec/nothing
+	t("?.", nothing?.x)
+	var/list/nl
+	t("?[]", nl?[1])
+	t("?:", isnull(nothing?:x))
+	t("::", /datum/vec::x)
+	var/s = "abc"
+	s := "def"
+	t(":=", s)
+	var/datum/vec/c = new(0, 0)
+	c := b
+	t("overload :=", c)
+	t("in", 2 in list(1,2,3))
+	t("ternary", 1 ? "y" : "n")
+	t("^", 5 ^ 3)
+	t("~", ~0 & 0xFF)
+	t("<<", 1 << 4)
+	t(">>", 256 >> 4)
+	var/z = 6
+	z &= 3
+	z |= 8
+	z ^= 1
+	z <<= 1
+	z >>= 2
+	t("bit assign", z)
+	var/w = null
+	w ||= 4
+	w &&= 7
+	t("||= &&=", w)
+	del world

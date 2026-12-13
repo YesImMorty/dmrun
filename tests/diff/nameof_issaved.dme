@@ -1,0 +1,20 @@
+// nameof() gives a name, issaved() tells whether a var is saved.
+/obj/thing
+	var/plain = 1
+	var/tmp/temp = 2
+	var/const/fixed = 3
+	var/global/shared = 4
+/obj/thing/proc/check()
+	world.log << "[issaved(plain)] [issaved(temp)] [issaved(fixed)] [issaved(shared)] [issaved(src.plain)] [issaved(name)] [issaved(loc)]"
+/proc/helper()
+	return 1
+/world/New()
+	var/obj/thing/T = new
+	T.check()
+	var/local = 5
+	world.log << nameof(local)
+	world.log << nameof(T.plain)
+	world.log << nameof(/obj/thing)
+	world.log << nameof(/proc/helper)
+	world.log << nameof(/obj/thing::plain)
+	del world

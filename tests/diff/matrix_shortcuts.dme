@@ -1,0 +1,28 @@
+/proc/show(matrix/M)
+	return "[round(M.a, 0.001)] [round(M.b, 0.001)] [round(M.c, 0.001)] [round(M.d, 0.001)] [round(M.e, 0.001)] [round(M.f, 0.001)]"
+
+/proc/invert(matrix/M)
+	try
+		world.log << show(M.Invert())
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	world.log << show(matrix(2, MATRIX_SCALE))
+	world.log << show(matrix(2, 3, MATRIX_SCALE))
+	world.log << show(matrix(2, 3, MATRIX_TRANSLATE))
+	world.log << show(matrix(90, MATRIX_ROTATE))
+	var/matrix/M = matrix(2, 0, 5, 0, 3, 6)
+	world.log << show(matrix(M, MATRIX_INVERT))
+	world.log << show(matrix(M, MATRIX_TRANSLATE))
+	world.log << show(matrix(M, 3, MATRIX_MULTIPLY))
+	world.log << show(matrix(M, M, MATRIX_ADD))
+	var/matrix/modified = matrix(M, 1, -1, MATRIX_TRANSLATE | MATRIX_MODIFY)
+	world.log << "[modified == M] [show(M)]"
+	world.log << show(matrix().Translate(3, null))
+	invert(matrix(1, 2, 3, 2, 4, 6))
+	try
+		matrix(4)
+	catch(var/exception/wrong_count)
+		world.log << wrong_count.name
+	del world

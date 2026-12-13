@@ -1,0 +1,1114 @@
+use std::cell::RefCell;
+use crate::fast::{HashMap, HashSet};
+use std::rc::Rc;
+
+use dm::objtree::NodeIndex;
+
+use crate::text::Text;
+
+/// A shared name stored behind a thin pointer.
+/// The extra indirection can be shared across instances and procedure values.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SharedName(Rc<Box<str>>);
+
+impl AsRef<str> for SharedName {
+    fn as_ref(&self) -> &str { self.0.as_ref().as_ref() }
+}
+
+impl std::borrow::Borrow<str> for SharedName {
+    fn borrow(&self) -> &str { self.as_ref() }
+}
+
+impl std::ops::Deref for SharedName {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_ref() }
+}
+
+impl std::fmt::Display for SharedName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_ref()) }
+}
+
+impl From<&str> for SharedName {
+    fn from(name: &str) -> Self { Self(Rc::new(name.into())) }
+}
+
+impl From<String> for SharedName {
+    fn from(name: String) -> Self { Self(Rc::new(name.into_boxed_str())) }
+}
+
+impl From<std::borrow::Cow<'_, str>> for SharedName {
+    fn from(name: std::borrow::Cow<'_, str>) -> Self { Self(Rc::new(name.into_owned().into_boxed_str())) }
+}
+
+/// Cached entries keep their identity when passed to fcopy_rsc. A file()
+/// handle with the same spelling still denotes the current filesystem file.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ResourceFile {
+    Cached(SharedName),
+    Filesystem(SharedName),
+}
+
+impl<T: Into<SharedName>> From<T> for ResourceFile {
+    fn from(path: T) -> Self { Self::Filesystem(path.into()) }
+}
+
+impl ResourceFile {
+    pub fn normalized(&self) -> Self {
+        if !self.contains('\\') { return self.clone(); }
+        let path = self.replace('\\', "/").into();
+        match self {
+            Self::Cached(_) => Self::Cached(path),
+            Self::Filesystem(_) => Self::Filesystem(path),
+        }
+    }
+}
+
+// Keep DMRUN_TRACE resource arguments and return values readable by existing parsers.
+impl std::fmt::Debug for ResourceFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Cached(path) | Self::Filesystem(path) => path.fmt(f) }
+    }
+}
+
+impl AsRef<str> for ResourceFile {
+    fn as_ref(&self) -> &str {
+        match self { Self::Cached(path) | Self::Filesystem(path) => path }
+    }
+}
+
+impl std::ops::Deref for ResourceFile {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_ref() }
+}
+
+impl std::fmt::Display for ResourceFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct ObjId(pub u32);
+
+pub type ListRef = Rc<RefCell<DmList>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProcRef {
+    pub ty: Option<NodeIndex>,
+    pub name: SharedName,
+    pub global: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EmptyListInitializer {
+    Literal,
+    Constructor,
+}
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Null,
+    Num(f32),
+    Text(Text),
+    Ref(ObjId),
+    /// src in a catch reached through an already deleted receiver.
+    /// A copy stays falsy but is distinct from null on stock BYOND.
+    DeletedSrc(ObjId),
+    List(ListRef),
+    Path(NodeIndex),
+    Resource(ResourceFile),
+    /// An icon value produced by arithmetic on a file icon, distinct from
+    /// both a file resource and an /icon datum.
+    Icon(ObjId),
+    /// `world.log`
+    WorldLog,
+    /// The `global` pseudo-object.
+    Global,
+    /// `/type/proc/name`, `.proc/name`, `/proc/name`: (owner type or None for
+    /// "resolve on the callee object" / global, name, is_global)
+    ProcRef(Rc<ProcRef>),
+    External(Rc<(String, String)>),
+    /// `&x`: a pointer to a var, list element or a proc's local.
+    Pointer(Rc<crate::interp::PointerTarget>),
+    /// An instance field's empty list, pending its first read. Only VarStore
+    /// may hold this marker. Each instance materializes its own identity.
+    LazyEmptyList,
+    /// The compile-time value returned by initial() for an empty-list field.
+    EmptyListInitializer(EmptyListInitializer),
+}
+
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
+
+/// Plain keys reuse their text node (and its cached hash). A rich key keeps
+/// only its flattened string, so appearance and association indexes cannot
+/// pin an interpolation tree after the original DM value is released.
+#[derive(Clone, Debug)]
+pub struct TextKey(Text);
+
+impl TextKey {
+    pub fn as_str(&self) -> &str { self.0.as_str() }
+
+    pub(crate) fn as_text(&self) -> &Text {
+        &self.0
+    }
+}
+
+impl PartialEq for TextKey {
+    fn eq(&self, other: &Self) -> bool { self.0.dm_eq(&other.0) }
+}
+
+impl Eq for TextKey {}
+
+impl std::hash::Hash for TextKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.flat_hashed().hash(state);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Key {
+    Null,
+    Num(u32),
+    Text(TextKey),
+    Ref(ObjId),
+    List(usize),
+    Path(usize),
+    Res(ResourceFile),
+    Icon(ObjId),
+    /// A proc path: owner type (none for global procs), name, global marker.
+    Proc(Rc<ProcRef>),
+    External(usize),
+    Log,
+    LazyEmptyList,
+    EmptyListInitializer(EmptyListInitializer),
+}
+
+const _: () = assert!(std::mem::size_of::<Key>() == 16);
+
+#[derive(Default, Debug)]
+pub struct DmList {
+    storage: ListStorage,
+}
+
+#[derive(Default, Debug)]
+pub struct ListStorage {
+    pub items: smallvec::SmallVec<[Value; 1]>,
+    pub assoc: Associations,
+    properties: Option<Box<ListProperties>>,
+}
+
+/// Most lists only need their items and associations. Allocate the flags and
+/// owner ID together for live views, argument lists and alists.
+#[derive(Default, Debug)]
+pub struct ListProperties {
+    /// `alist()`: numbers index by key, not position.
+    pub alist: bool,
+    view_watchers: Option<Box<ListWatchers>>,
+    numeric_sum: Option<f32>,
+    owner_kind: ListOwner,
+    owner_id: u32,
+    extra: Option<Box<ListSpecial>>,
+    /// A live view of global variables.
+    pub global_vars: bool,
+}
+
+/// A proof can depend on several aliased lists. Any mutable access invalidates
+/// the whole proof, including native edits to the item vector. A dead list
+/// invalidates its proofs as well. Ordinary lists allocate no watcher state.
+#[derive(Debug, Default)]
+struct ListWatchers(Vec<std::rc::Weak<std::cell::Cell<bool>>>);
+
+impl Drop for ListWatchers {
+    fn drop(&mut self) {
+        for watcher in self.0.drain(..).filter_map(|w| w.upgrade()) {
+            watcher.set(false);
+        }
+    }
+}
+
+impl DmList {
+    fn uncached_values_sum(&self) -> f32 {
+        let entries = match self.assoc.0.as_deref() {
+            None => return std::iter::empty::<f32>().sum(),
+            Some(AssocStorage::One(entry)) => std::slice::from_ref(entry),
+            Some(AssocStorage::Small(entries)) => entries.as_slice(),
+            Some(AssocStorage::Table(_) | AssocStorage::Membership(_)) => {
+                let mut seen = HashSet::default();
+                return self.items.iter().filter_map(|item| {
+                    let key = item.key();
+                    let Value::Num(n) = self.assoc.get(&key)? else { return None };
+                    seen.insert(key).then_some(*n)
+                }).sum();
+            }
+        };
+        const _: () = assert!(Associations::SMALL_LIMIT <= u8::BITS as usize);
+        let mut seen = 0u8;
+        self.items.iter().filter_map(|item| {
+            let key = item.key();
+            let i = entries.iter().position(|(k, _)| *k == key)?;
+            let bit = 1u8 << i;
+            if seen & bit != 0 { return None; }
+            seen |= bit;
+            match entries[i].1 { Value::Num(n) => Some(n), _ => None }
+        }).sum()
+    }
+
+    pub(crate) fn watch_items(&mut self, valid: &Rc<std::cell::Cell<bool>>) {
+        let props = self.storage.properties.get_or_insert_with(Default::default);
+        let watchers = &mut props.view_watchers.get_or_insert_with(Default::default).0;
+        if watchers.len() == watchers.capacity() {
+            watchers.retain(|w| w.upgrade().is_some_and(|v| v.get()));
+        }
+        watchers.push(Rc::downgrade(valid));
+    }
+
+    pub(crate) fn entries_mut(&mut self) -> (&mut smallvec::SmallVec<[Value; 1]>, &mut Associations) {
+        let storage = std::ops::DerefMut::deref_mut(self);
+        (&mut storage.items, &mut storage.assoc)
+    }
+}
+
+impl std::ops::Deref for DmList {
+    type Target = ListStorage;
+    fn deref(&self) -> &Self::Target { &self.storage }
+}
+
+impl std::ops::DerefMut for DmList {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let Some(props) = &mut self.storage.properties {
+            props.view_watchers = None;
+            props.numeric_sum = None;
+        }
+        &mut self.storage
+    }
+}
+
+impl std::ops::Deref for ListStorage {
+    type Target = ListProperties;
+
+    fn deref(&self) -> &Self::Target {
+        const PLAIN: &ListProperties = &ListProperties {
+            alist: false, view_watchers: None, numeric_sum: None, owner_kind: ListOwner::None, owner_id: 0, extra: None, global_vars: false,
+        };
+        self.properties.as_deref().unwrap_or(PLAIN)
+    }
+}
+
+impl std::ops::DerefMut for ListStorage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.properties.get_or_insert_with(Default::default)
+    }
+}
+
+/// Allocate on first insertion. Copies can share the table until either list writes.
+#[derive(Default, Debug, Clone)]
+pub struct Associations(Option<Rc<AssocStorage>>);
+
+#[derive(Clone, Debug)]
+enum AssocStorage {
+    One((Key, Value)),
+    Small(Vec<(Key, Value)>),
+    Table(Box<HashMap<Key, Value>>),
+    Membership(Box<Membership>),
+}
+
+/// Type and object membership lists often map every key to the same number.
+/// Keep the original item order in DmList. Only the lookup index is compact.
+#[derive(Clone, Debug)]
+struct Membership {
+    objects: bool,
+    keys: HashSet<u32>,
+    value: Value,
+}
+
+impl Membership {
+    fn index(objects: bool, key: &Key) -> Option<u32> {
+        match (objects, key) {
+            (true, Key::Ref(id)) => Some(id.0),
+            (false, Key::Path(i)) => u32::try_from(*i).ok(),
+            _ => None,
+        }
+    }
+
+    fn same_number(a: &Value, b: &Value) -> bool {
+        matches!((a, b), (Value::Num(a), Value::Num(b)) if a.to_bits() == b.to_bits())
+    }
+
+    fn from_pairs(pairs: &[(Key, Value)], key: &Key, value: &Value) -> Option<Self> {
+        let objects = matches!(key, Key::Ref(_));
+        let index = Self::index(objects, key)?;
+        if !pairs.iter().all(|(k, v)| Self::index(objects, k).is_some() && Self::same_number(v, value)) {
+            return None;
+        }
+        let mut keys = HashSet::with_capacity_and_hasher(pairs.len() + 1, Default::default());
+        keys.extend(pairs.iter().map(|(k, _)| Self::index(objects, k).unwrap()));
+        keys.insert(index);
+        Some(Self { objects, keys, value: value.clone() })
+    }
+
+    fn expand(&self) -> HashMap<Key, Value> {
+        self.keys.iter().map(|&i| {
+            let key = if self.objects { Key::Ref(ObjId(i)) } else { Key::Path(i as usize) };
+            (key, self.value.clone())
+        }).collect()
+    }
+}
+
+impl Associations {
+    const SMALL_LIMIT: usize = 8;
+
+    pub fn get(&self, key: &Key) -> Option<&Value> {
+        match self.0.as_deref()? {
+            AssocStorage::One((k, v)) => (k == key).then_some(v),
+            AssocStorage::Small(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            AssocStorage::Table(map) => map.get(key),
+            AssocStorage::Membership(set) => set.keys.contains(&Membership::index(set.objects, key)?).then_some(&set.value),
+        }
+    }
+
+    pub fn contains_key(&self, key: &Key) -> bool { self.get(key).is_some() }
+
+    pub fn is_empty(&self) -> bool { self.0.is_none() }
+
+    pub fn len(&self) -> usize {
+        match self.0.as_deref() {
+            None => 0,
+            Some(AssocStorage::One(_)) => 1,
+            Some(AssocStorage::Small(v)) => v.len(),
+            Some(AssocStorage::Table(map)) => map.len(),
+            Some(AssocStorage::Membership(set)) => set.keys.len(),
+        }
+    }
+
+    pub fn insert(&mut self, key: Key, value: Value) -> Option<Value> {
+        let Some(shared) = &mut self.0 else {
+            self.0 = Some(Rc::new(AssocStorage::One((key, value))));
+            return None;
+        };
+        let storage = Rc::make_mut(shared);
+        match storage {
+            AssocStorage::One((k, v)) if *k == key => return Some(std::mem::replace(v, value)),
+            AssocStorage::One(_) => {
+                let first = std::mem::replace(storage, AssocStorage::Small(Vec::new()));
+                let AssocStorage::One(first) = first else { unreachable!() };
+                *storage = AssocStorage::Small(vec![first, (key, value)]);
+            }
+            AssocStorage::Small(entries) => {
+                if let Some((_, old)) = entries.iter_mut().find(|(k, _)| k == &key) {
+                    return Some(std::mem::replace(old, value));
+                }
+                if entries.len() < Self::SMALL_LIMIT {
+                    if matches!(entries.len(), 4 | 6) && entries.len() == entries.capacity() {
+                        entries.reserve_exact(2);
+                    }
+                    entries.push((key, value));
+                } else if let Some(set) = Membership::from_pairs(entries, &key, &value) {
+                    *storage = AssocStorage::Membership(Box::new(set));
+                } else {
+                    let mut map = HashMap::with_capacity_and_hasher(entries.len() + 1, Default::default());
+                    map.extend(entries.drain(..));
+                    map.insert(key, value);
+                    *storage = AssocStorage::Table(Box::new(map));
+                }
+            }
+            AssocStorage::Table(map) => return map.insert(key, value),
+            AssocStorage::Membership(set) => {
+                if let Some(i) = Membership::index(set.objects, &key) {
+                    if Membership::same_number(&set.value, &value) {
+                        return (!set.keys.insert(i)).then(|| set.value.clone());
+                    }
+                }
+                let mut map = set.expand();
+                let old = map.insert(key, value);
+                *storage = AssocStorage::Table(Box::new(map));
+                return old;
+            }
+        }
+        None
+    }
+
+    pub fn remove(&mut self, key: &Key) -> Option<Value> {
+        let shared = self.0.as_mut()?;
+        if let AssocStorage::One((k, _)) = shared.as_ref() {
+            if k != key { return None; }
+            let AssocStorage::One((_, v)) = Rc::unwrap_or_clone(self.0.take().unwrap()) else { unreachable!() };
+            return Some(v);
+        }
+        // A missing key in a shared copy is a read; avoid copying the entire table.
+        if Rc::strong_count(shared) > 1 && !self.contains_key(key) { return None; }
+        let (removed, empty) = match Rc::make_mut(self.0.as_mut().unwrap()) {
+            AssocStorage::Small(v) => {
+                let pos = v.iter().position(|(k, _)| k == key)?;
+                (v.swap_remove(pos).1, v.is_empty())
+            }
+            AssocStorage::Table(map) => (map.remove(key)?, map.is_empty()),
+            AssocStorage::Membership(set) => {
+                let removed = Membership::index(set.objects, key)
+                    .filter(|i| set.keys.remove(i)).map(|_| set.value.clone());
+                (removed?, set.keys.is_empty())
+            }
+            AssocStorage::One(_) => unreachable!(),
+        };
+        if empty { self.0 = None; }
+        Some(removed)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        let repeated = match self.0.as_deref() {
+            Some(AssocStorage::Membership(set)) => Some(std::iter::repeat_n(&set.value, set.keys.len())),
+            _ => None,
+        };
+        self.stored_pairs().map(|(_, v)| v).chain(repeated.into_iter().flatten())
+    }
+
+    pub(crate) fn stored_pairs(&self) -> impl Iterator<Item = (&Key, &Value)> {
+        let (entries, table): (&[(Key, Value)], _) = match self.0.as_deref() {
+            None => (&[], None),
+            Some(AssocStorage::One(pair)) => (std::slice::from_ref(pair), None),
+            Some(AssocStorage::Small(entries)) => (entries, None),
+            Some(AssocStorage::Table(map)) => (&[], Some(map.as_ref())),
+            Some(AssocStorage::Membership(_)) => (&[], None),
+        };
+        entries.iter().map(|(k, v)| (k, v)).chain(table.into_iter().flatten())
+    }
+
+    pub fn clear(&mut self) { self.0 = None; }
+
+    pub(crate) fn heap_identity(&self) -> Option<usize> {
+        self.0.as_ref().map(|storage| Rc::as_ptr(storage) as usize)
+    }
+
+    /// Includes the shared Rc allocation and any storage it owns.
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |storage| {
+            let pair = std::mem::size_of::<(Key, Value)>();
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<AssocStorage>() + match storage.as_ref() {
+                AssocStorage::One(_) => 0,
+                AssocStorage::Small(entries) => entries.capacity() * pair,
+                AssocStorage::Table(map) => std::mem::size_of_val(&**map) + map.capacity() * (pair + 1),
+                AssocStorage::Membership(set) => std::mem::size_of_val(&**set) + set.keys.capacity() * 5,
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum ListOwner {
+    Appearances,
+    Filters,
+    Contents,
+    VisContents,
+    VisLocs,
+    ClientScreen,
+    ClientImages,
+    Vars,
+    Savedir,
+    #[default]
+    None,
+}
+
+#[derive(Default, Debug)]
+struct ListSpecial {
+    other_owners: [Option<ObjId>; ListOwner::None as usize],
+    args_of: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientList {
+    Screen,
+    Images,
+}
+
+impl Value {
+    pub fn cached_resource(path: impl Into<SharedName>) -> Self {
+        Self::Resource(ResourceFile::Cached(path.into()))
+    }
+
+    pub fn str(s: &str) -> Value {
+        Value::Text(Text::plain(s))
+    }
+
+    pub fn bool(b: bool) -> Value {
+        Value::Num(if b { 1.0 } else { 0.0 })
+    }
+
+    pub fn list(mut items: Vec<Value>) -> Value {
+        if items.len() <= 3 && items.capacity() > items.len() {
+            items.shrink_to_fit();
+        }
+        Value::List(Rc::new(RefCell::new(DmList { storage: ListStorage { items: items.into(), ..Default::default() } })))
+    }
+
+    #[inline]
+    pub fn proc_ref(ty: Option<NodeIndex>, name: impl Into<SharedName>, global: bool) -> Value {
+        Value::ProcRef(Rc::new(ProcRef { ty, name: name.into(), global }))
+    }
+
+    #[inline(always)]
+    pub fn is_gc(&self) -> bool {
+        matches!(self, Value::Ref(_) | Value::Icon(_) | Value::List(_) | Value::Pointer(_))
+    }
+
+    pub fn key(&self) -> Key {
+        match self {
+            Value::Null => Key::Null,
+            Value::LazyEmptyList => Key::LazyEmptyList,
+            Value::EmptyListInitializer(init) => Key::EmptyListInitializer(*init),
+            Value::Num(n) => Key::Num(n.to_bits()),
+            Value::Text(t) => Key::Text(TextKey(t.flattened())),
+            Value::Ref(r) | Value::DeletedSrc(r) => Key::Ref(*r),
+            Value::List(l) => Key::List(Rc::as_ptr(l) as usize),
+            Value::Path(p) => Key::Path(p.index()),
+            Value::Resource(r) => Key::Res(r.clone()),
+            Value::Icon(id) => Key::Icon(*id),
+            Value::WorldLog | Value::Global => Key::Log,
+            Value::ProcRef(p) => Key::Proc(p.clone()),
+            Value::External(r) => Key::External(Rc::as_ptr(r) as usize),
+            // Pointers compare by identity.
+            Value::Pointer(p) => Key::List(Rc::as_ptr(p) as *const u8 as usize | 1),
+        }
+    }
+
+    /// Sum numeric associations in positional order, counting a repeated key
+    /// only once. Small association tables need just one bit per table slot.
+    pub(crate) fn values_sum(&self) -> f32 {
+        let Value::List(list) = self else { return 0.0 };
+        let borrowed = list.borrow();
+        if let Some(sum) = borrowed.numeric_sum { return sum; }
+        let sum = borrowed.uncached_values_sum();
+        if borrowed.items.len() > 1 && !borrowed.assoc.is_empty() {
+            drop(borrowed);
+            if let Ok(mut list) = list.try_borrow_mut() {
+                list.storage.properties.get_or_insert_with(Default::default).numeric_sum = Some(sum);
+            }
+        }
+        sum
+    }
+
+    pub fn truthy(&self) -> bool {
+        match self {
+            Value::Null | Value::DeletedSrc(_) => false,
+            Value::Num(n) => *n != 0.0,
+            Value::Text(t) => !t.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub fn as_num(&self) -> Option<f32> {
+        match self {
+            Value::Num(n) => Some(*n),
+            Value::Null => Some(0.0),
+            _ => None,
+        }
+    }
+
+    pub fn as_ref(&self) -> Option<ObjId> {
+        match self {
+            Value::Ref(r) => Some(*r),
+            _ => None,
+        }
+    }
+
+    /// DM `==`. Text compares by canonical English, so translation can never
+    /// change program behaviour.
+    #[inline]
+    pub fn dm_eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Null, Value::Null) => true,
+            (Value::EmptyListInitializer(a), Value::EmptyListInitializer(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Text(a), Value::Text(b)) => a.dm_eq(b),
+            (Value::Ref(a), Value::Ref(b)) | (Value::DeletedSrc(a), Value::DeletedSrc(b)) => a == b,
+            (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
+            (Value::Path(a), Value::Path(b)) => a == b,
+            (Value::Resource(a), Value::Resource(b)) => a == b,
+            (Value::Icon(a), Value::Icon(b)) => a == b,
+            (Value::WorldLog, Value::WorldLog) | (Value::Global, Value::Global) => true,
+            (Value::External(a), Value::External(b)) => Rc::ptr_eq(a, b),
+            (Value::ProcRef(a), Value::ProcRef(b)) => Rc::ptr_eq(a, b) || (a.ty == b.ty && a.name == b.name && a.global == b.global),
+            _ => false,
+        }
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
+            Value::EmptyListInitializer(_) => "initializer",
+            Value::Num(_) => "num",
+            Value::Text(_) => "text",
+            Value::Ref(_) => "ref",
+            Value::DeletedSrc(_) => "",
+            Value::List(_) => "list",
+            Value::Path(_) => "path",
+            Value::Resource(_) => "resource",
+            Value::Icon(_) => "icon",
+            Value::WorldLog => "world.log",
+            Value::Global => "global",
+            Value::ProcRef(..) => "proc",
+            Value::Pointer(_) => "pointer",
+            Value::External(_) => "external",
+        }
+    }
+}
+
+// Optional capacity audit of the same lists visited by the heap census.
+// Accumulates across censuses and emits once on normal thread shutdown.
+#[derive(Default)]
+struct ListHistogram {
+    lengths: [u64; 6],
+    capacities: [u64; 6],
+    spare_slots: [u64; 6],
+}
+
+impl Drop for ListHistogram {
+    fn drop(&mut self) {
+        eprintln!("[list-histogram] bins=0,1,2,3,4,5+ lengths={:?} capacities={:?} spare_slots_by_length={:?}",
+            self.lengths, self.capacities, self.spare_slots);
+    }
+}
+
+thread_local! {
+    static HISTOGRAM: RefCell<Option<ListHistogram>> = RefCell::new(
+        crate::settings::env_var_os("DMRUN_LIST_HISTOGRAM").map(|_| ListHistogram::default())
+    );
+}
+
+impl DmList {
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        HISTOGRAM.with_borrow_mut(|hist| {
+            if let Some(hist) = hist {
+                let (len, cap) = (self.items.len(), self.items.capacity());
+                hist.lengths[len.min(5)] += 1;
+                hist.capacities[cap.min(5)] += 1;
+                hist.spare_slots[len.min(5)] += (cap - len) as u64;
+            }
+        });
+        usize::from(self.items.spilled()) * self.items.capacity() * std::mem::size_of::<Value>()
+            + self.properties.as_deref().map_or(0, std::mem::size_of_val)
+            + self.extra.as_deref().map_or(0, std::mem::size_of_val)
+    }
+
+    #[inline]
+    pub fn is_plain(&self) -> bool {
+        !self.alist && !self.has_index_hooks()
+    }
+
+    pub fn has_index_hooks(&self) -> bool {
+        self.owner_kind != ListOwner::None || self.global_vars || self.extra.is_some()
+    }
+
+    fn owner(&self, kind: ListOwner) -> Option<ObjId> {
+        if self.owner_kind == kind { Some(ObjId(self.owner_id)) } else {
+            self.extra.as_ref().and_then(|e| e.other_owners[kind as usize])
+        }
+    }
+
+    fn set_owner(&mut self, kind: ListOwner, id: ObjId) {
+        if self.owner_kind == ListOwner::None || self.owner_kind == kind {
+            self.owner_kind = kind;
+            self.owner_id = id.0;
+        } else {
+            self.extra.get_or_insert_with(Default::default).other_owners[kind as usize] = Some(id);
+        }
+    }
+
+    pub fn appearances(&self) -> Option<ObjId> { self.owner(ListOwner::Appearances) }
+    pub fn set_appearances(&mut self, id: ObjId) { self.set_owner(ListOwner::Appearances, id); }
+    pub fn filters_of(&self) -> Option<ObjId> { self.owner(ListOwner::Filters) }
+    pub fn set_filters_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Filters, id); }
+    pub fn contents_of(&self) -> Option<ObjId> { self.owner(ListOwner::Contents) }
+    pub fn set_contents_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Contents, id); }
+    pub fn vis_contents_of(&self) -> Option<ObjId> { self.owner(ListOwner::VisContents) }
+    pub fn set_vis_contents_of(&mut self, id: ObjId) { self.set_owner(ListOwner::VisContents, id); }
+    pub fn vis_locs_of(&self) -> Option<ObjId> { self.owner(ListOwner::VisLocs) }
+    pub fn set_vis_locs_of(&mut self, id: ObjId) { self.set_owner(ListOwner::VisLocs, id); }
+    pub(crate) fn client_list(&self) -> Option<ClientList> {
+        if self.owner(ListOwner::ClientScreen).is_some() {
+            Some(ClientList::Screen)
+        } else if self.owner(ListOwner::ClientImages).is_some() {
+            Some(ClientList::Images)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn set_client_list(&mut self, id: ObjId, kind: ClientList) {
+        self.set_owner(match kind {
+            ClientList::Screen => ListOwner::ClientScreen,
+            ClientList::Images => ListOwner::ClientImages,
+        }, id);
+    }
+    pub fn vars_of(&self) -> Option<ObjId> { self.owner(ListOwner::Vars) }
+    pub fn set_vars_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Vars, id); }
+    pub fn savedir_of(&self) -> Option<ObjId> { self.owner(ListOwner::Savedir) }
+    pub fn set_savedir_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Savedir, id); }
+    pub fn args_of(&self) -> Option<u64> { self.extra.as_ref().and_then(|e| e.args_of) }
+    pub fn set_args_of(&mut self, frame: u64) {
+        self.extra.get_or_insert_with(Default::default).args_of = Some(frame);
+    }
+
+    /// Iteration order. BYOND enumerates an alist's keys sorted (text before
+    /// numbers); a normal list in insertion order.
+    pub fn iter_order(&self) -> Vec<Value> {
+        if !self.alist {
+            return self.items.to_vec();
+        }
+        let mut v = self.items.to_vec();
+        v.sort_by(|a, b| match (a, b) {
+            (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+            (Value::Num(_), _) => std::cmp::Ordering::Greater,
+            (_, Value::Num(_)) => std::cmp::Ordering::Less,
+            (Value::Text(x), Value::Text(y)) => x.as_str().cmp(y.as_str()),
+            _ => std::cmp::Ordering::Equal,
+        });
+        v
+    }
+
+    pub fn contains(&self, v: &Value) -> bool {
+        if !self.assoc.is_empty() {
+            if self.assoc.contains_key(&v.key()) {
+                return true;
+            }
+            // Every item has an association, so the assoc map is a full index.
+            if self.assoc.len() == self.items.len() {
+                return false;
+            }
+        }
+        self.items.iter().any(|i| i.dm_eq(v))
+    }
+
+    pub fn find(&self, v: &Value) -> usize {
+        self.items.iter().position(|i| i.dm_eq(v)).map_or(0, |p| p + 1)
+    }
+
+    pub fn remove_one(&mut self, v: &Value) -> bool {
+        self.remove_one_collecting(v, None)
+    }
+
+    pub fn remove_one_collecting(&mut self, v: &Value, mut removed: Option<&mut Vec<Value>>) -> bool {
+        // DM removes the *last* matching element.
+        let pos = match v {
+            Value::Ref(id) => self.items.iter().rposition(|i| matches!(i, Value::Ref(x) if x == id)),
+            Value::Num(n) => self.items.iter().rposition(|i| matches!(i, Value::Num(x) if x == n)),
+            Value::Null => self.items.iter().rposition(|i| matches!(i, Value::Null)),
+            Value::Path(p) => self.items.iter().rposition(|i| matches!(i, Value::Path(x) if x == p)),
+            _ => self.items.iter().rposition(|i| i.dm_eq(v)),
+        };
+        if let Some(p) = pos {
+            let item = self.items.remove(p);
+            if let Some(out) = removed.as_deref_mut() {
+                if item.is_gc() {
+                    out.push(item);
+                }
+            }
+            // Only associations need duplicate-key checks. Ordinary lists
+            // otherwise scan all remaining items even when removing the tail.
+            if !self.assoc.is_empty() {
+                let key = v.key();
+                if self.assoc.contains_key(&key) {
+                    let any_left = match v {
+                        Value::Ref(id) => self.items.iter().any(|i| matches!(i, Value::Ref(x) if x == id)),
+                        Value::Num(n) => self.items.iter().any(|i| matches!(i, Value::Num(x) if x == n)),
+                        Value::Null => self.items.iter().any(|i| matches!(i, Value::Null)),
+                        Value::Path(p) => self.items.iter().any(|i| matches!(i, Value::Path(x) if x == p)),
+                        _ => self.items.iter().any(|i| i.dm_eq(v)),
+                    };
+                    if !any_left {
+                        if let Some(assoc) = self.assoc.remove(&key) {
+                            if let Some(out) = removed {
+                                if assoc.is_gc() {
+                                    out.push(assoc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `L += L` / `L.Add(L)`: snapshot a list operand that may be the target itself.
+    pub fn detach(target: &ListRef, v: &Value) -> Value {
+        match v {
+            Value::List(o) if std::rc::Rc::ptr_eq(target, o) => {
+                Value::List(std::rc::Rc::new(std::cell::RefCell::new(o.borrow().copy())))
+            }
+            other => other.clone(),
+        }
+    }
+
+    pub fn add_all(&mut self, v: &Value) {
+        self.add_all_collecting(v, None, None);
+    }
+
+    /// Append all items (and associated values) from `v`, optionally recording
+    /// newly inserted values and any previous association values overwritten.
+    pub fn add_all_collecting(
+        &mut self,
+        v: &Value,
+        retained: Option<&mut Vec<Value>>,
+        replaced: Option<&mut Vec<Value>>,
+    ) {
+        self.append::<false>(v, retained, replaced);
+    }
+
+    pub(crate) fn add_all_gc(&mut self, v: &Value, retained: &mut Vec<Value>, replaced: &mut Vec<Value>) {
+        self.append::<true>(v, Some(retained), Some(replaced));
+    }
+
+    fn append<const GC_ONLY: bool>(
+        &mut self, v: &Value, mut retained: Option<&mut Vec<Value>>, mut replaced: Option<&mut Vec<Value>>,
+    ) {
+        let is_alist = self.alist;
+        match v {
+            Value::List(l) => {
+                let other = l.borrow();
+                if is_alist {
+                    for item in &other.items {
+                        if self.contains(item) {
+                            continue;
+                        }
+                        self.items.push(item.clone());
+                        if !GC_ONLY || item.is_gc() {
+                            if let Some(ret) = &mut retained { ret.push(item.clone()); }
+                        }
+                        let k = item.key();
+                        if let Some(a) = other.assoc.get(&k) {
+                            if !GC_ONLY || a.is_gc() {
+                                if let Some(ret) = &mut retained { ret.push(a.clone()); }
+                            }
+                            if let Some(old) = self.assoc.insert(k, a.clone()) {
+                                if !GC_ONLY || old.is_gc() {
+                                    if let Some(rep) = &mut replaced { rep.push(old); }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if other.assoc.is_empty() {
+                    if let Some(ref mut ret) = retained {
+                        ret.extend(other.items.iter().filter(|v| !GC_ONLY || v.is_gc()).cloned());
+                    }
+                    self.items.extend(other.items.iter().cloned());
+                } else {
+                    for item in &other.items {
+                        self.items.push(item.clone());
+                        if !GC_ONLY || item.is_gc() {
+                            if let Some(ret) = &mut retained { ret.push(item.clone()); }
+                        }
+                        let k = item.key();
+                        if let Some(a) = other.assoc.get(&k) {
+                            if !GC_ONLY || a.is_gc() {
+                                if let Some(ret) = &mut retained { ret.push(a.clone()); }
+                            }
+                            if let Some(old) = self.assoc.insert(k, a.clone()) {
+                                if !GC_ONLY || old.is_gc() {
+                                    if let Some(rep) = &mut replaced { rep.push(old); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                if is_alist && self.contains(other) {
+                    return;
+                }
+                if !GC_ONLY || other.is_gc() {
+                    if let Some(ret) = &mut retained { ret.push(other.clone()); }
+                }
+                self.items.push(other.clone());
+            }
+        }
+    }
+
+    pub fn remove_all(&mut self, v: &Value) {
+        self.remove_all_collecting(v, None);
+    }
+
+    pub fn remove_all_collecting(&mut self, v: &Value, removed: Option<&mut Vec<Value>>) {
+        match v {
+            Value::List(l) => {
+                let other = l.borrow().items.to_vec();
+                self.remove_all_slice(&other, removed);
+            }
+            other => {
+                if let Some(out) = removed {
+                    self.remove_one_collecting(other, Some(out));
+                } else {
+                    self.remove_one(other);
+                }
+            }
+        }
+    }
+
+    pub fn remove_all_slice(&mut self, items: &[Value], mut removed: Option<&mut Vec<Value>>) {
+        if items.len() >= 4 && self.items.len() >= 8 && items.iter().all(|v| matches!(v, Value::Ref(_))) {
+            let mut counts: HashMap<ObjId, usize> =
+                HashMap::with_capacity_and_hasher(items.len(), Default::default());
+            for v in items {
+                if let Value::Ref(id) = v {
+                    *counts.entry(*id).or_default() += 1;
+                }
+            }
+            let len = self.items.len();
+            let mut remove_flags = vec![false; len];
+            let mut any_removed = false;
+            let track_assoc = !self.assoc.is_empty();
+            let mut removed_ids = if track_assoc {
+                HashSet::with_capacity_and_hasher(counts.len(), Default::default())
+            } else {
+                HashSet::default()
+            };
+            let mut kept_ids = HashSet::default();
+            for i in (0..len).rev() {
+                if let Value::Ref(id) = self.items[i] {
+                    if let Some(c) = counts.get_mut(&id) {
+                        if *c > 0 {
+                            *c -= 1;
+                            remove_flags[i] = true;
+                            any_removed = true;
+                            if track_assoc {
+                                removed_ids.insert(id);
+                            }
+                            continue;
+                        }
+                        if track_assoc {
+                            kept_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            if !any_removed {
+                return;
+            }
+            let first_rem = remove_flags.iter().position(|&b| b).unwrap();
+            let mut write = first_rem;
+            for read in first_rem..len {
+                if remove_flags[read] {
+                    let item = std::mem::replace(&mut self.items[read], Value::Null);
+                    if let Some(out) = removed.as_deref_mut() {
+                        if item.is_gc() {
+                            out.push(item);
+                        }
+                    }
+                } else {
+                    if write != read {
+                        self.items.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            self.items.truncate(write);
+            if track_assoc {
+                for id in removed_ids {
+                    if !kept_ids.contains(&id) {
+                        let key = Key::Ref(id);
+                        if let Some(assoc) = self.assoc.remove(&key) {
+                            if let Some(out) = removed.as_deref_mut() {
+                                if assoc.is_gc() {
+                                    out.push(assoc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for item in items {
+            self.remove_one_collecting(item, removed.as_deref_mut());
+        }
+    }
+
+    pub fn copy(&self) -> DmList {
+        let mut copy = DmList { storage: ListStorage { items: self.items.clone(), assoc: self.assoc.clone(), ..Default::default() } };
+        if self.alist { copy.alist = true; }
+        copy
+    }
+}
+
+#[cfg(test)]
+mod compact_list_tests {
+    use super::*;
+
+    #[test]
+    fn values_sum_follows_item_and_association_edits_through_aliases() {
+        let value = Value::list(vec![Value::Num(1.0), Value::Num(1.0), Value::Num(2.0)]);
+        let Value::List(alias) = &value else { unreachable!() };
+        alias.borrow_mut().assoc.insert(Value::Num(1.0).key(), Value::Num(3.0));
+        alias.borrow_mut().assoc.insert(Value::Num(2.0).key(), Value::Num(4.0));
+        assert_eq!(value.values_sum(), 7.0);
+        alias.borrow_mut().items.pop();
+        assert_eq!(value.values_sum(), 3.0);
+        alias.borrow_mut().assoc.insert(Value::Num(1.0).key(), Value::Num(2.0));
+        assert_eq!(value.values_sum(), 2.0);
+    }
+
+    #[test]
+    fn membership_copies_detach_on_removal_and_mixed_values() {
+        let mut assoc = Associations::default();
+        for i in 0..12 { assoc.insert(Key::Path(i), Value::Num(0.0)); }
+        let mut copy = assoc.clone();
+        assert!(copy.remove(&Key::Ref(ObjId(2))).is_none());
+        assert!(copy.remove(&Key::Path(2)).is_some());
+        copy.insert(Key::Path(3), Value::Num(-0.0));
+        copy.insert(Key::Ref(ObjId(4)), Value::str("mixed"));
+        assert_eq!(assoc.len(), 12);
+        assert_eq!(assoc.get(&Key::Path(3)).unwrap().as_num().unwrap().to_bits(), 0);
+        assert_eq!(copy.get(&Key::Path(3)).unwrap().as_num().unwrap().to_bits(), (-0.0f32).to_bits());
+        assert!(copy.get(&Key::Path(2)).is_none());
+        assert_eq!(copy.values().count(), 12);
+    }
+
+    #[test]
+    fn associations_detach_across_promotion_removal_and_clear() {
+        let mut map = Associations::default();
+        map.insert(Key::Null, Value::Num(1.0));
+        let singleton = map.clone();
+        for i in 1..Associations::SMALL_LIMIT {
+            map.insert(Key::Num(i as u32), Value::Null);
+        }
+        let small = map.clone();
+        map.insert(Key::Log, Value::WorldLog);
+        let large = map.clone();
+        assert_eq!(map.remove(&Key::Null).unwrap().as_num(), Some(1.0));
+        assert_eq!(map.insert(Key::Log, Value::Null).unwrap().type_name(), "world.log");
+        map.clear();
+        assert_eq!(map.values().count(), 0);
+        assert_eq!(singleton.len(), 1);
+        assert_eq!(small.len(), Associations::SMALL_LIMIT);
+        assert!(!small.contains_key(&Key::Log));
+        assert!(large.contains_key(&Key::Null));
+        assert!(matches!(large.get(&Key::Log), Some(Value::WorldLog)));
+    }
+
+    #[test]
+    fn plain_and_interpolated_text_use_the_same_association_key() {
+        let plain = Value::str("ab").key();
+        let rich = Text::concat(&Text::plain("a"), &Text::plain("b"));
+        assert!(rich.is_rich());
+        let rich = Value::Text(rich).key();
+        let mut map = HashMap::default();
+        map.insert(plain.clone(), 1);
+        assert_eq!(map.insert(rich, 2), Some(1));
+        assert_eq!(map.get(&plain), Some(&2));
+    }
+
+    #[test]
+    fn attached_lists_preserve_multiple_owners_and_detach_on_copy() {
+        let mut list = DmList::default();
+        list.set_appearances(ObjId(7));
+        list.set_contents_of(ObjId(0));
+        list.set_args_of(u64::MAX);
+        list.set_appearances(ObjId(9));
+        assert_eq!(list.appearances(), Some(ObjId(9)));
+        assert_eq!(list.contents_of(), Some(ObjId(0)));
+        assert_eq!(list.args_of(), Some(u64::MAX));
+        assert!(list.copy().is_plain());
+    }
+}

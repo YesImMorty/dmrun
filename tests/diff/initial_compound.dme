@@ -1,0 +1,10 @@
+/obj
+    pixel_x = 12
+/world/New()
+    var/obj/O = new
+    O.pixel_x = 30
+    var/out = (initial(O.pixel_x) += 5)
+    world.log << "value [out] actual [O.pixel_x] initial [initial(O.pixel_x)]"
+    O.pixel_x = initial(O.pixel_x) += 2
+    world.log << "assigned [O.pixel_x] initial [initial(O.pixel_x)]"
+    shutdown()

@@ -1,0 +1,13 @@
+#define AS_LIST(x) list(x)
+#define ENABLED
+/world/New()
+    var/list/L = AS_LIST(list(
+        "a",
+        #ifdef UNUSED
+        "disabled",
+        #elif defined(ENABLED)
+        "enabled",
+        #endif
+        "b"))
+    world.log << jointext(L[1], ",")
+    shutdown()

@@ -1,0 +1,93 @@
+// BYOND 516 /pixloc: pixloc(), bound_pixloc(), atom.pixloc, vars, operators, math procs, get_dir/get_dist.
+/world/maxx = 5
+/world/maxy = 5
+/world/maxz = 1
+/obj/thing
+/proc/main()
+	var/turf/T = locate(2,3,1)
+	var/obj/thing/o = new(T)
+	o.step_x = 5
+	world.log << "o.pixloc=[o.pixloc] T.pixloc=[T.pixloc]"
+	var/pixloc/p = o.pixloc
+	world.log << "x=[p.x] y=[p.y] z=[p.z] loc=[p.loc] sx=[p.step_x] sy=[p.step_y] type=[p.type]"
+	var/pixloc/q = pixloc(550, 907, 1)
+	world.log << "q=[q] [q && q.x]"
+	q = pixloc(40, 70, 1)
+	world.log << "q=[q] x=[q.x] y=[q.y] loc=[q.loc] [q.loc:x],[q.loc:y] sx=[q.step_x] sy=[q.step_y]"
+	var/pixloc/r = pixloc(o, 3, 4)
+	world.log << "r x=[r.x] y=[r.y] sx=[r.step_x] sy=[r.step_y]"
+	r = pixloc(r, vector(40, -2))
+	world.log << "r x=[r.x] y=[r.y] sx=[r.step_x] sy=[r.step_y] [r.loc:x],[r.loc:y]"
+	var/vector/v = r - p
+	world.log << "v=[v.x],[v.y] len=[v.len]"
+	var/pixloc/s = p + vector(1.5, 2)
+	world.log << "s x=[s.x] y=[s.y] sx=[s.step_x]"
+	var/vector/m = s % 32
+	world.log << "m=[m.x],[m.y]"
+	m = s %% 32
+	world.log << "mm=[m.x],[m.y]"
+	world.log << "bp sw=[bound_pixloc(o, SOUTHWEST):x] c=[bound_pixloc(o, 0):x],[bound_pixloc(o,0):y] ne=[bound_pixloc(o, NORTHEAST):x],[bound_pixloc(o, NORTHEAST):y]"
+	o.pixloc = pixloc(100, 40, 1)
+	world.log << "o at [o.x],[o.y] [o.step_x],[o.step_y]"
+	o.pixloc += vector(3, 0)
+	world.log << "o at [o.x],[o.y] [o.step_x],[o.step_y]"
+	p = o.pixloc
+	p.x = 10
+	world.log << "p [p.x] [p.loc:x] [p.step_x] o [o.step_x]"
+	p.step_x = 40
+	world.log << "p [p.x] [p.loc:x] [p.step_x]"
+	world.log << "eq [pixloc(5,5,1) == pixloc(5,5,1)] [pixloc(5,5,1) ~= pixloc(5,5,1)] istype [istype(p, /pixloc)] [ispath(/pixloc)]"
+	world.log << "round [round(pixloc(5.6,5.2,1)):x] floor [floor(pixloc(5.6,5.2,1)):x]"
+	var/obj/in_o = new(o)
+	world.log << "in [in_o.pixloc] [pixloc(in_o)] [pixloc(999,1,1)]"
+	world.log << "dir [get_dir(pixloc(5,5,1), pixloc(50,5,1))] dist [get_dist(pixloc(5,5,1), pixloc(50,5,1))]"
+	world.log << "list [json_encode(list(p))]"
+/proc/more()
+	var/pixloc/a = pixloc(10.5, 20, 1)
+	var/pixloc/b = pixloc(30, 5.25, 1)
+	world.log << "min [min(a,b)] max [max(a,b)] clamp [clamp(pixloc(100,1,1), a, b)]"
+	var/vector/f = fract(a)
+	world.log << "fract [f] [f.x],[f.y] ceil [ceil(a)] trunc [trunc(b)] round2 [round(b, 2)]"
+	world.log << "vec [vector(1,2)] [vector(1,2,3)] [vector(1.5,0)]"
+	var/pixloc/o = pixloc(999, 1, 1)
+	world.log << "o loc=[o.loc] sx=[o.step_x] sy=[o.step_y]"
+	var/pixloc/c = pixloc(33, 33, 1)
+	c.loc = locate(3,4,1)
+	world.log << "c [c] [c.step_x] [c.step_y]"
+	c.step_y = -3
+	world.log << "c [c] [c.step_y] [c.loc:y]"
+	world.log << "eqv [a ~= pixloc(10.5,20,1)] [a ~! b] [a == a]"
+	var/list/L = list(a)
+	world.log << "in [a in L] [pixloc(10.5,20,1) in L]"
+	var/pixloc/z = pixloc(-5, -40, 1)
+	world.log << "neg loc [z.loc:x],[z.loc:y] [z.step_x] [z.step_y]"
+	var/pixloc/n = new(1,2,1)
+	world.log << "new [n]"
+	n = new /pixloc(locate(2,2,1))
+	world.log << "new2 [n]"
+/proc/dirs()
+	var/list/pts = list(list(50,5), list(5,50), list(50,50), list(-40,5), list(5,-40), list(30,40), list(5,5), list(6,5), list(5,6), list(70,10))
+	for(var/list/p in pts)
+		var/pixloc/b = pixloc(p[1], p[2], 1)
+		world.log << "[p[1]],[p[2]]: dir [get_dir(pixloc(5,5,1), b)] dist [get_dist(pixloc(5,5,1), b)]"
+	world.log << "turf [get_dir(locate(1,1,1), pixloc(50,5,1))] [get_dist(locate(1,1,1), pixloc(50,5,1))] [get_dir(pixloc(50,5,1), locate(1,1,1))]"
+/proc/errors()
+	try
+		pixloc(5, 5, 0)
+	catch(var/exception/e)
+		world.log << "error: [e.name]"
+	var/pixloc/p = pixloc(5, 5, 1)
+	try
+		p.z = 9
+	catch(var/exception/e2)
+		world.log << "error: [e2.name]"
+	try
+		world.log << "[p * 2]"
+	catch(var/exception/e3)
+		world.log << "error: [e3.name]"
+/world/New()
+	main()
+	more()
+	dirs()
+	errors()
+	del world

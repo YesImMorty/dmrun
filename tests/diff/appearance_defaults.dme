@@ -1,0 +1,19 @@
+// Immutable appearances must retain defaults and copy changed scalar fields.
+/world/New()
+    var/image/I = image(null)
+    var/image/default_appearance = I.appearance
+    world.log << "default [default_appearance.alpha] [default_appearance.plane] [default_appearance.layer] [default_appearance.pixel_x] [isnull(default_appearance.color)] [default_appearance.overlays.len] [default_appearance.underlays.len]"
+
+    I.alpha = 0
+    I.plane = 4
+    I.layer = 3
+    I.pixel_x = -7
+    I.color = "#ff0000"
+    var/image/changed_appearance = I.appearance
+    world.log << "changed [changed_appearance.alpha] [changed_appearance.plane] [changed_appearance.layer] [changed_appearance.pixel_x] [changed_appearance.color]"
+    world.log << "snapshot [default_appearance.alpha] [default_appearance.plane] [default_appearance.layer] [default_appearance.pixel_x] [isnull(default_appearance.color)]"
+    var/image/J = image(null)
+    world.log << "identity [default_appearance == J.appearance] [default_appearance == changed_appearance]"
+    J.pixel_x = 1
+    world.log << "offset [default_appearance == J.appearance]"
+    del(world)

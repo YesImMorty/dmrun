@@ -1,0 +1,269 @@
+{
+  "body": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491000000001000000000805626f6479004000ffff",
+    "reference": "result-body.dmi"
+  },
+  "floor": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491100000001000000000805666c6f6f72004000ffff",
+    "reference": "result-floor.dmi"
+  },
+  "partial": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491e00000001000000000805626f6479004000ffff0311223399490200030009000a00",
+    "reference": "result-partial.dmi"
+  },
+  "reversed": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491e00000001000000000805626f6479004000ffff03112233994909000a0002000300",
+    "reference": "result-partial.dmi"
+  },
+  "clipped": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491e00000001000000000805626f6479004000ffff031122339949ffff000022001e00",
+    "reference": "result-clipped.dmi"
+  },
+  "red": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d492c00000001000000000805626f6479004000ffff030000000049010001002000200003f42c37ff4915000b001c001300",
+    "reference": "result-red.dmi"
+  },
+  "blue": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d492c00000001000000000805626f6479004000ffff030000000049010001002000200003256df6ff4915000b001c001300",
+    "reference": "result-blue.dmi"
+  },
+  "overlap": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d494800000001000000000805626f6479004000ffff03ff6644ff490200020018001b00035a22c09049080009001c001e000300000000490c000e00110014000330a555ff490f00120016001900",
+    "reference": "result-overlap.dmi"
+  },
+  "padded": {
+    "archive": [
+      "room.dmf",
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491e00000001010000000805626f6479004000ffff0311223399490200030009000a00",
+    "reference": "result-partial.dmi"
+  },
+  "alternate": {
+    "archive": [
+      "alternate.dmi"
+    ],
+    "ddmi": "44444d491e00000001000000000805626f6479004000ffff0311223399490200030009000a00",
+    "reference": "result-alternate.dmi"
+  },
+  "crop": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491900000001000000000805626f6479004000ffff4cfeff120015002300",
+    "reference": "result-crop.dmi"
+  },
+  "crop_rev": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491900000001000000000805626f6479004000ffff4c030016000a001d00",
+    "reference": "result-crop_rev.dmi"
+  },
+  "scale": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff4b10001800",
+    "reference": "result-scale.dmi"
+  },
+  "scale_up": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff4b40003000",
+    "reference": "result-scale_up.dmi"
+  },
+  "turn": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff450000b442",
+    "reference": "result-turn.dmi"
+  },
+  "turn_minus": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff450000b4c2",
+    "reference": "result-turn_minus.dmi"
+  },
+  "flip_n": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491200000001000000000805626f6479004000ffff4401",
+    "reference": "result-flip_n.dmi"
+  },
+  "flip_ne": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491200000001000000000805626f6479004000ffff4406",
+    "reference": "result-turn_minus.dmi"
+  },
+  "shift_n": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff4701030000",
+    "reference": "result-shift_n.dmi"
+  },
+  "shift_w_wrap": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff4703040001",
+    "reference": "result-shift_w_wrap.dmi"
+  },
+  "shift_ne_negative": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d491500000001000000000805626f6479004000ffff4706feff01",
+    "reference": "result-shift_ne_negative.dmi"
+  },
+  "combo": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493f00000001000000000805626f6479004000ffff44024701030000450000b4c24cfeff130011001f004b220016000310203070420403fe4400ff490200030004000500",
+    "reference": "result-combo.dmi"
+  },
+  "alpha_add": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854200",
+    "reference": "result-alpha_add.dmi"
+  },
+  "alpha_subtract": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854201",
+    "reference": "result-alpha_subtract.dmi"
+  },
+  "alpha_multiply": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854204",
+    "reference": "result-alpha_multiply.dmi"
+  },
+  "alpha_overlay": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854207",
+    "reference": "result-alpha_overlay.dmi"
+  },
+  "alpha_underlay": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854208",
+    "reference": "result-alpha_underlay.dmi"
+  },
+  "alpha_and": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854203",
+    "reference": "result-alpha_add.dmi"
+  },
+  "alpha_or": {
+    "archive": [
+      "equipment.dmi"
+    ],
+    "ddmi": "44444d493300000001000000000805626f6479004000ffff0365a5e5ca490100010001000100030ed7a17249020001000200010003291779854202",
+    "reference": "result-alpha_or.dmi"
+  },
+  "select_e2": {
+    "archive": [
+      "facings_cardinal.dmi"
+    ],
+    "ddmi": "44444d491300000001000000000805666163696e677300400201ff",
+    "reference": "result-select_e2.dmi"
+  },
+  "select_w1": {
+    "archive": [
+      "facings_cardinal.dmi"
+    ],
+    "ddmi": "44444d491300000001000000000805666163696e677300400300ff",
+    "reference": "result-select_w1.dmi"
+  },
+  "select_n_auto": {
+    "archive": [
+      "facings_cardinal.dmi"
+    ],
+    "ddmi": "44444d491300000001000000000805666163696e6773004001ffff",
+    "reference": "result-select_n_auto.dmi"
+  },
+  "select_default2": {
+    "archive": [
+      "facings_cardinal.dmi"
+    ],
+    "ddmi": "44444d491300000001000000000805666163696e67730040ff01ff",
+    "reference": "result-select_default2.dmi"
+  },
+  "select_ne2": {
+    "archive": [
+      "facings_square.dmi"
+    ],
+    "ddmi": "44444d491300000001000000000805666163696e677300400601ff",
+    "reference": "result-select_ne2.dmi"
+  },
+  "select_no_direction": {
+    "archive": [
+      "facings_cardinal.dmi"
+    ],
+    "ddmi": "44444d491300000001000000000805666163696e67730040ffffff",
+    "reference": "result-select_no_direction.dmi"
+  },
+  "move_still": {
+    "archive": [
+      "moving.dmi"
+    ],
+    "ddmi": "44444d491000000001000000000805706169720040ffff00",
+    "reference": "result-body.dmi"
+  },
+  "move_animated": {
+    "archive": [
+      "moving.dmi"
+    ],
+    "ddmi": "44444d491000000001000000000805706169720040ffff01",
+    "reference": "result-move_animated.dmi"
+  },
+  "move_second": {
+    "archive": [
+      "moving.dmi"
+    ],
+    "ddmi": "44444d491000000001000000000805706169720040000101",
+    "reference": "result-move_second.dmi"
+  }
+}

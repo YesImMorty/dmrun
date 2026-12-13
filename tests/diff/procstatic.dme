@@ -1,0 +1,32 @@
+// Proc statics run before world/New and before their proc is called.
+var/global/list/events = list()
+var/global/global_init = record("global")
+
+/proc/record(s)
+ events += s
+ return s
+
+/proc/global_context()
+ var/static/result = context(__TYPE__, __PROC__, /proc/global_context)
+ return result
+
+/datum/sample/proc/first()
+ var/static/one = record("one")
+ var/static/two = record("two")
+ return "[one] [two]"
+
+/datum/sample/verb/example()
+ var/static/result = context(__TYPE__, __PROC__, /datum/sample/verb/example)
+ return result
+
+/proc/context(owner, path, expected)
+ return "[isnull(owner) ? "global" : owner == /datum/sample] [path == expected]"
+
+/world/New()
+ world.log << "before-call [events.len] [events[1]] [events[2]] [events[3]]"
+ var/datum/sample/S = new
+ world.log << S.first()
+ world.log << S.first()
+ world.log << "context [global_context()] [S.example()]"
+ world.log << "after-call [events.len]"
+ del(world)

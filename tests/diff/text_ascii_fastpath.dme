@@ -1,0 +1,31 @@
+// Compare the native ASCII paths and Unicode fallback against BYOND.
+/world/New()
+	var/ascii = "Ab-aB-AB"
+	world.log << "find ASCII [findtext(ascii, "ab")] [findtextEx(ascii, "ab")] [findtext(ascii, "ab", 2)] [findtext(ascii, "ab", -2)] [findtext(ascii, "ab", 0)]"
+	world.log << "find ranges [findtext(ascii, "ab", 1, 2)] [findtext(ascii, "ab", 1, 3)] [findtext(ascii, "ab", 2, -1)] [findtext_char(ascii, "ab", -2, 0)]"
+	world.log << "find empty [findtext("", "")] [findtext("", "a")] [findtext(ascii, "", 0)] [findtext(ascii, "", 2, 2)] [findtext(ascii, "", 10)]"
+	world.log << "last ASCII [findlasttext(ascii, "ab")] [findlasttext(ascii, "ab", -3)] [findlasttext(ascii, "ab", 4, 4)] [findlasttext(ascii, "ab", 4, 5)] [findlasttextEx(ascii, "AB", 7, 7)]"
+	world.log << "last empty [findlasttext("", "")] [findlasttext(ascii, "", 0, 0)] [findlasttext(ascii, "", -2, -1)]"
+
+	var/mixed = "中AbéÉa文"
+	world.log << "find mixed [findtext(mixed, "ab", 2)] [findtextEx(mixed, "Ab", 3)] [findtext(mixed, "文", 1, -1)] [findtext(mixed, "文", 11)] [findtext(mixed, "", 2)]"
+	world.log << "find Unicode bounds [findtext(mixed, "é", 1, 7)] [findtext(mixed, "é", 1, 8)] [findtext(mixed, "É", -7)] [findtext_char(mixed, "é", 1, 5)] [findtextEx_char(mixed, "É", -3)]"
+	world.log << "last mixed [findlasttext(mixed, "a")] [findlasttext(mixed, "É", 8, 6)] [findlasttext(mixed, "é", 7, 6)] [findlasttextEx(mixed, "É", 8, 8)]"
+	world.log << "fold search [findtext("Σ中σ", "ς")] [findtext("Σ中σ", "σ")] [findlasttext("Σ中σ", "ς")] [findtext("K中K", "k")] [findtext_char("ß中", "ẞ")]"
+
+	world.log << "cmp ASCII [cmptext("A-b", "a-B", "A-B")] [cmptextEx("A-b", "a-B")] [cmptextEx("", "")] [cmptext("", "a")]"
+	world.log << "cmp Unicode [cmptext("É中", "é中")] [cmptextEx("É中", "é中")] [cmptext("Σ", "ς")] [cmptext("ß", "SS")] [cmptext("A中", "a文")]"
+	world.log << "sort ASCII [sorttext("z", "_")] [sorttext("a", "B", "c")] [sorttext("a", "c", "B")] [sorttextEx("z", "_")] [sorttextEx("A", "A", "a")]"
+	world.log << "sort Unicode [sorttext("É中", "é中")] [sorttext("é", "z")] [sorttext("ß", "ss")] [sorttextEx("中", "文")]"
+
+	world.log << "replace ASCII |[replacetext("cat Cat CAT cAt", "cat", "dog")]| |[replacetext("aAa", "A", "x")]| |[replacetextEx("aAa", "A", "x")]|"
+	world.log << "replace bounds |[replacetext(ascii, "ab", "x", 0)]| |[replacetext(ascii, "ab", "x", -2)]| |[replacetext_char(ascii, "ab", "x", 2, -1)]|"
+	world.log << "replace empty |[replacetext("ABCD", "", "-", 2, 2)]| |[replacetext_char("ABCD", "", "-", 2, 3)]| |[replacetext("", "", "-")]|"
+	world.log << "replace mixed |[replacetext(mixed, "ab", "x", 2, 6)]| |[replacetext(mixed, "é", "x", 1, 7)]| |[replacetext(mixed, "é", "x", -7)]| |[replacetext_char(mixed, "é", "x", -3)]|"
+	world.log << "replace case |[replacetext("你 AA Aa", "aa", "éabc")]| |[replacetext("éÉ", "é", "éß")]| |[replacetextEx_char("中Éé", "é", "文")]|"
+
+	world.log << "case ASCII |[lowertext(ascii)]| |[uppertext(ascii)]| |[lowertext("already lower 123")]| |[uppertext("ALREADY UPPER 123")]| |[lowertext("")]|"
+	world.log << "case Unicode |[lowertext("É中STRAßE")]| |[uppertext("é中σ")]| |[uppertext("中文")]|"
+	world.log << "slice and length [length(mixed)] [length_char(mixed)] |[copytext(mixed, 4, -3)]| |[copytext_char(mixed, 2, -2)]| |[copytext(ascii, 0)]|"
+	world.log << "split and join |[jointext(splittext("中::É::::A", "::", 1, 0, 1), "|")]| |[jointext(splittext("AbC", ""), ",")]| |[jointext(list("中", 2, "é", "A"), ",", 2, -1)]|"
+	del(world)

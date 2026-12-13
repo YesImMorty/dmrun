@@ -1,0 +1,16 @@
+/proc/show(matrix/M)
+	return "[round(M.a, 0.001)] [round(M.b, 0.001)] [round(M.c, 0.001)] [round(M.d, 0.001)] [round(M.e, 0.001)] [round(M.f, 0.001)]"
+
+/world/New()
+	var/matrix/M = matrix()
+	var/matrix/R = matrix(0, 1, 0, -1, 0, 0)
+	var/matrix/result = M.Interpolate(R, 0.5)
+	world.log << "[M == result] [show(result)] [show(M)] [show(R)]"
+	world.log << show(M.Interpolate(R))
+	world.log << show(M.Interpolate(R, 2))
+	world.log << show(M.Interpolate(matrix(-1, 0, 0, 0, -1, 0), 0.5))
+	world.log << show(M.Interpolate(matrix(1, 2, 0, 4, 5, 0), 0.5))
+	world.log << show(matrix(M, matrix(2, 0, 4, 0, 3, 8), 0.25, MATRIX_INTERPOLATE))
+	var/matrix/T = turn(matrix(), 135)
+	world.log << show(T.Interpolate(turn(matrix(), -90), 0.5))
+	del world

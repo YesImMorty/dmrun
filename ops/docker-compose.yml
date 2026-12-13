@@ -1,0 +1,105 @@
+# ==============================================================================
+# DMRun 5-Minute Community Deployment Template (Docker Compose)
+# ==============================================================================
+# Quick start:
+#   1. Place your DM codebase (e.g. tgstation / NovaSector / SPLURT) in ./game
+#      so ./game/tgstation.dme exists (or adjust DMRUN_DME below).
+#   2. Create writable runtime directories:
+#        mkdir -p ./data ./cache
+#        chown -R 10001:10001 ./data ./cache
+#   3. Start DMRun (built locally from repo root):
+#        docker compose -f ops/docker-compose.yml up -d --build
+#   4. Open http://<your-host>:8380/ in a browser!
+#
+# Optional MariaDB (for tgstation/NovaSector SQL):
+#   docker compose -f ops/docker-compose.yml --profile db up -d
+# ==============================================================================
+
+services:
+  dmrun:
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile
+    # Or use a prebuilt registry image instead of building locally:
+    # image: ghcr.io/sernseek/dmrun:latest
+    container_name: dmrun-server
+    restart: unless-stopped
+    stop_grace_period: 45s
+    ports:
+      # Browser HTTP + WebSocket port (shared on 8380).
+      - "8380:8380"
+      # Optional: expose stock DreamSeeker native + BYOND topic port.
+      # - "8382:8382"
+    volumes:
+      # Mount your DM codebase read-only for safety...
+      - ./game:/game:ro
+      # ...while keeping game saves, configs, and logs writable.
+      - ./data:/game/data
+      # Persistent compiled world & GAGS icon cache across container restarts.
+      - ./cache:/data/cache
+    environment:
+      # Entry `.dme` path inside the container.
+      DMRUN_DME: /game/tgstation.dme
+      DMRUN_HTTP_PORT: "8380"
+      DMRUN_CACHE_DIR: /data/cache
+      # Add `--byond-native 8382 --byond-topic 8382` to enable DreamSeeker interop.
+      DMRUN_ARGS: "--lenient -D CBT --behind-proxy --max-players 100 --max-conns-per-ip 32"
+
+      # --- Self-Describing Community Branding (exposed in lobby & Hub directory) ---
+      DMRUN_SERVER_NAME: "[CN][MRP] My DMRun Station"
+      DMRUN_SERVER_TAGLINE: "5-minute containerized DMRun community server"
+      DMRUN_SERVER_CODEBASE: "tg"
+      DMRUN_SERVER_LANGUAGE: "zh-Hans"
+      DMRUN_SERVER_TAGS: "MRP,CN,DMRun"
+      # DMRUN_SERVER_BANNER_URL: "https://example.com/banner.webp"
+      # DMRUN_SSO_LABEL: "社区通行证"
+
+      # --- Offline Ed25519 Passport & Serverless CF Hub Directory (optional) ---
+      # Paste the 64-char hex public key from `GET https://hub.yourdomain.com/api/v1/pubkey`
+      # so this game server verifies `dmrp1` Passports offline without calling the Hub!
+      # DMRUN_HUB_PUBLIC_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      # DMRUN_HUB_URL: "https://hub.yourdomain.com"
+      # DMRUN_HUB_HEARTBEAT_SECRET: "replace-with-your-hub-heartbeat-secret"
+      # DMRUN_AUTH_MODE: "email-verify"
+
+      # --- Optional Operations Tokens ---
+      # DMRUN_METRICS_TOKEN: "replace-with-random-metrics-token"
+      # DMRUN_ADMIN_TOKEN: "replace-with-random-admin-token"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8380/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # ----------------------------------------------------------------------------
+  # Optional MariaDB database for tgstation / NovaSector SQL round & ban tables.
+  # Enable with: docker compose -f ops/docker-compose.yml --profile db up -d
+  # ----------------------------------------------------------------------------
+  mariadb:
+    image: mariadb:11.4
+    container_name: dmrun-mariadb
+    profiles: ["db"]
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: tgstation
+      MARIADB_USER: dmrun
+      MARIADB_PASSWORD: change-me-strong-password
+      MARIADB_ROOT_PASSWORD: change-me-root-password
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mariadb_data:

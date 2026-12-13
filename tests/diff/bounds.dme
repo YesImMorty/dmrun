@@ -1,0 +1,22 @@
+// bounds(), obounds() and bounds_dist() on tile-sized atoms.
+/world
+	maxx = 5
+	maxy = 5
+/obj/box
+/proc/names(list/L)
+	var/out = list()
+	for(var/atom/A in L)
+		out += "[A.type]@[A.x],[A.y]"
+	return jointext(out, " ")
+/world/New()
+	var/obj/box/a = new(locate(2, 2, 1))
+	var/obj/box/b = new(locate(4, 2, 1))
+	var/obj/box/c = new(locate(2, 3, 1))
+	world.log << "[bounds_dist(a, b)] [bounds_dist(a, c)] [bounds_dist(a, a)] [bounds_dist(a, locate(3,2,1))]"
+	world.log << names(bounds(a))
+	world.log << names(obounds(a))
+	world.log << names(obounds(a, 1))
+	world.log << names(bounds(33, 33, 32, 64, 1))
+	b.step_x = -20
+	world.log << "[bounds_dist(a, b)]"
+	del world

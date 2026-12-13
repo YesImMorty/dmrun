@@ -1,0 +1,10 @@
+// Runtime-error exceptions: without DEBUG no file/line; desc names the proc as BYOND does.
+
+/proc/f()
+	CRASH("x")
+/world/New()
+	try
+		f()
+	catch(var/exception/e)
+		world.log << "nodebug [isnull(e.line)] [isnull(e.file)] [e.line] [e.file] [e.desc]"
+	del world

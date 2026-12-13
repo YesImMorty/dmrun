@@ -1,0 +1,21 @@
+/proc/show_block(list/L)
+    var/list/out = list()
+    for(var/turf/T as anything in L)
+        out += "[T.x],[T.y],[T.z]"
+    return "[L.len]:[jointext(out, ";")]"
+
+/world/New()
+    ..()
+    world.maxx = 4
+    world.maxy = 3
+    world.maxz = 2
+    world.log << "six [show_block(block(1, 1, 1, 2, 2, 2))]"
+    world.log << "reversed [show_block(block(3, 2, 1, 1, 1, 1))]"
+    world.log << "clipped [show_block(block(0, 0, 1, 2, 2, 1))]"
+    world.log << "default [show_block(block(2, 2, 1))]"
+    world.log << "partial [show_block(block(1, 1, 1, 2, null, null))]"
+    world.log << "zero-end [show_block(block(2, 2, 1, 0, 0, 0))]"
+    world.log << "clipped-large [block(2, 2, 1, 100000, 100000, 1).len]"
+    world.log << "objects [show_block(block(locate(1, 1, 1), locate(2, 2, 1)))]"
+    world.log << "fractional [show_block(block(1.9, 1.9, 1, 2.9, 2.9, 1))]"
+    del(world)

@@ -1,0 +1,19 @@
+/turf/t
+/area/ar
+/obj/x
+/obj/y
+/mob/m
+#include "worldorder.dmm"
+/world/New()
+ var/turf/a = locate(1, 1, 1)
+ var/turf/b = locate(2, 1, 1)
+ var/mob/near = new /mob(a)
+ var/mob/far = new /mob(b)
+ var/list/zero = hearers(0, near)
+ var/list/one = hearers(1, near)
+ var/list/others = ohearers(1, near)
+ var/list/ov = oviewers(1, near)
+ var/list/v = viewers(1, near)
+ world.log << "viewers [near in v] [far in v] oviewers [near in ov] [far in ov]"
+ world.log << "[near in zero] [far in zero] [near in one] [far in one] [near in others] [far in others]"
+ del(world)

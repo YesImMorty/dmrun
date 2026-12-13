@@ -1,0 +1,70 @@
+// BYOND 516 vector conversions and directional arithmetic. Print aliases as
+// well as results so an in-place operation cannot pass by allocating a copy.
+/world/maxz = 2
+
+/proc/show(value)
+	if(istype(value, /matrix))
+		var/matrix/m = value
+		return "matrix([m.a],[m.b],[m.c],[m.d],[m.e],[m.f])"
+	if(isnull(value))
+		return "null"
+	return "[value]"
+
+/proc/construct(label, value)
+	try
+		var/vector/v = vector(value)
+		world.log << "[label] = [show(v)] len [v.len]"
+	catch(var/exception/e)
+		world.log << "[label] = [e.name]"
+
+/proc/operate(op, lhs, rhs)
+	var/alias = lhs
+	try
+		var/result
+		switch(op)
+			if("+")  result = lhs + rhs
+			if("-")  result = lhs - rhs
+			if("*")  result = lhs * rhs
+			if("/")  result = lhs / rhs
+			if("==") result = lhs == rhs
+			if("!=") result = lhs != rhs
+			if("+=") result = (lhs += rhs)
+			if("-=") result = (lhs -= rhs)
+			if("*=") result = (lhs *= rhs)
+			if("/=") result = (lhs /= rhs)
+		world.log << "[op] [show(result)] alias [show(alias)] same [lhs == alias]"
+	catch(var/exception/e)
+		world.log << "[op] [e.name] alias [show(alias)]"
+
+/world/New()
+	for(var/s in list("1,2,3", "1x2", "1, 2", " +.5 X -2e1,3 ", "1,2,", "1,2,3x", "0x10,2", "1 2", "1;2", "", "42", "1,,2", "3,4,5,6", "1,bad", "1,2zz", "nan(foo),3", "inf,0", "nan(x),2", "　1,2"))
+		construct("text '[s]'", s)
+	var/i = 0
+	for(var/input in list(list(), list(2), list(2,4), list(2,4,8), list(2,4,8,16), list("1",2), list(1,null), list(1,2,null), list(1,2,"cat"), list(1,list(2)), null, 5, new /datum))
+		construct("input [++i]", input)
+	construct("assoc keys", list("x" = 2, "y" = 4))
+	construct("pixloc", pixloc(33.5, 24, 2))
+	var/vector/v = vector(3,4,5)
+	var/vector/copy = vector(v)
+	copy.x = 18
+	world.log << "copy [v] [copy] equal [v == copy]"
+	world.log << "unary [-v] [~v]"
+	var/nullable
+	world.log << "null z [vector(1,2,nullable)]"
+	for(var/op in list("+","-","*","/","==","!=","+=","-=","*=","/="))
+		operate(op, vector(v), 2)
+		operate(op, 2, vector(v))
+		operate(op, vector(v), null)
+		operate(op, null, vector(v))
+	for(var/op in list("*", "/", "*=", "/="))
+		operate(op, matrix(), vector(0, 2))
+		operate(op, vector(1, 2, 3), vector(1, 2))
+		operate(op, vector(2, 3), 0)
+	world.log << "literal scalar first [2 * vector(3,4,5)]"
+	for(var/matrix/m in list(matrix(), matrix().Translate(7,-9), matrix().Turn(90), matrix().Scale(2,4), matrix(1,2,3,4,5,6), matrix(1,2,3,2,4,6)))
+		for(var/vector/input in list(vector(2,4),vector(2,4,5)))
+			world.log << "[show(m)] and [input]"
+			for(var/op in list("*","/","*=","/="))
+				operate(op, vector(input), matrix(m))
+				operate(op, matrix(m), vector(input))
+	del world

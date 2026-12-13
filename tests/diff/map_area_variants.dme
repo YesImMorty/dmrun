@@ -1,0 +1,23 @@
+/area/test
+    name = "Default"
+    var/list/values
+    var/initial_name
+
+/area/test/New()
+    initial_name = name
+
+#include "map_area_variants.dmm"
+
+/world/New()
+    var/list/distinct = list()
+    for(var/x in 1 to world.maxx)
+        var/turf/t = locate(x,1,1)
+        var/area/test/a = t.loc
+        distinct |= a
+        world.log << "[distinct.Find(a)] [a.initial_name] [a.values?["x"]]"
+    var/area/test/first = distinct[1]
+    first.values["x"] = 9
+    var/turf/second_turf = locate(2,1,1)
+    var/area/test/second = second_turf.loc
+    world.log << "[second.values["x"]]"
+    shutdown()

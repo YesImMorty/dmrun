@@ -1,0 +1,46 @@
+//! Built-in procs. `GLOBAL_NATIVES` / `METHOD_NATIVES` are also what the
+//! coverage report compares against.
+//!
+//! Time, files, json, hashing, regex, colours, geometry helpers, appearance
+//! placeholders, and an in-process subset of rust_g (`call_ext`) live here too.
+//! tg's natives are 32-bit BYOND plugins; a separate engine implements them
+//! directly instead of loading them.
+
+pub(crate) mod appearance;
+mod client;
+mod color;
+mod dispatch_ext;
+mod dispatch_global;
+mod dispatch_method;
+mod encoding;
+mod http;
+mod io;
+mod json;
+mod lists;
+pub(crate) mod math;
+mod matrix;
+mod messaging;
+mod method_ext;
+mod movement;
+mod net;
+mod rand;
+mod regex;
+mod rust_g;
+mod rustg_ext;
+mod sound;
+mod state;
+mod sticky_bans;
+mod world_bans;
+mod system;
+mod tables;
+mod text;
+mod time;
+mod types;
+mod util;
+mod vector;
+
+pub use encoding::*;
+pub use rand::*;
+pub use state::*;
+pub use tables::*;
+pub use time::*;

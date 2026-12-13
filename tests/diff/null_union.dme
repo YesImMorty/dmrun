@@ -1,0 +1,18 @@
+// Forensic components repeatedly merge optional associative lists.
+/proc/probe(a, b)
+    var/x = a
+    var/y = a
+    x |= b
+    y ^= b
+    world.log << "union [isnull(a | b)] xor [isnull(a ^ b)] assignments [isnum(x)] [isnum(y)]"
+
+/proc/merge(existing, incoming)
+    return existing | incoming
+
+/world/New()
+    probe(null, null)
+    probe(0, null)
+    var/prints = merge(null, null)
+    prints = merge(prints, list("key" = "blood"))
+    world.log << "merged [length(prints)] [prints["key"]]"
+    shutdown()

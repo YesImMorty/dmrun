@@ -1,0 +1,14 @@
+/world/New()
+	var/datum/d = new
+	var/obj/o = new
+	for(var/value in list(null, 123, /datum, list(1), d, o, ""))
+		var/trimmed = trimtext(value)
+		world.log << "[istext(trimmed)] [length(trimmed)]"
+	var/nbsp = ascii2text(160)
+	var/zero_width_space = ascii2text(8203)
+	var/bom = ascii2text(65279)
+	var/control = ascii2text(1)
+	world.log << json_encode(trimtext(" \n\t中文  abc [nbsp][zero_width_space][bom][control]"))
+	world.log << json_encode(trimtext("[control][nbsp][zero_width_space][bom] \t"))
+	world.log << "[trimtext("text")]"
+	del world

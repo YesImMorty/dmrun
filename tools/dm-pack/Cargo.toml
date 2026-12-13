@@ -1,0 +1,26 @@
+[package]
+name = "dmrun-pack"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Deterministic portable world bundler (.dmrunpkg) and stock BYOND .rsc inspector backed by dmrun-lang"
+
+[lib]
+name = "dmrun_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dmrun-pack"
+path = "src/main.rs"
+
+[dependencies]
+dm = { package = "dmrun-lang", path = "../../server/lang" }
+anyhow = "1"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,26 @@
+var/global/log_text = ""
+/proc/mark(value)
+    log_text += "[value]"
+    return value
+
+/datum/collector
+    var/list/options = list("x" = 1, "y" = 2)
+    proc/take(a, b = 7)
+        return "[a]-[b]"
+    proc/nested()
+        return take(b = mark(3), a = take("b" = mark(4), "a" = mark(5)))
+
+/datum/collector/child/take(a, b = 7)
+    return "child [..()]"
+
+/world/New()
+    var/datum/collector/C = new /datum/collector/child
+    var/datum/collector/other = new
+    world.log << "[C.take(b = mark(1), a = mark(2))] [C.nested()] [log_text]"
+    var/list/A = list("b" = 8, "a" = 9)
+    world.log << "[C.take(arglist(A))] [other.take(a = C.take(b = 2, a = 1))]"
+    var/list/copied = C.options.Copy()
+    copied["x"] = 8
+    C.options -= "y"
+    world.log << "[copied["x"]] [copied["y"]] [C.options["x"]] [C.options.len] [other.options.len]"
+    shutdown()

@@ -1,0 +1,9 @@
+/proc/report_endpoint(stage)
+    world.log << "ENDPOINT [stage] port=[world.port] address=[world.address] internet_null=[isnull(world.internet_address)] url_null=[isnull(world.url)] join=byond://[world.address]:[world.port]"
+
+/world/New()
+    ..()
+    report_endpoint("New")
+    sleep(2)
+    report_endpoint("tick")
+    del(world)

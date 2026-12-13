@@ -1,0 +1,492 @@
+use super::*;
+
+type Coord = (i32, i32, i32);
+
+pub(super) struct Candidate {
+    pub id: ObjId,
+    pub x: i32,
+    pub y: i32,
+    pub rank: u8,
+    pub kind: Kind,
+    pub multi: bool,
+    pub stamp: proof::Stamp,
+    pub invisibility: f32,
+    pub glide: f32,
+    pub row_pass: u64,
+    pub row: Option<(Option<std::num::NonZeroU64>, Option<Handle>)>,
+}
+
+impl Candidate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn visible_row<'a>(
+        &'a mut self,
+        vm: &mut Vm,
+        builder: &mut rows::Builder,
+        client: ObjId,
+        catalog: Option<std::num::NonZeroU64>,
+        z: i32,
+        tile_pass: u64,
+        icon_size: (u16, u16),
+        budget: &Rc<Budget>,
+    ) -> Option<&'a Handle> {
+        if self.row_pass != tile_pass || self.row.as_ref().is_none_or(|(lang, _)| *lang != catalog) {
+            let placement = Placement::World {
+                x: self.x,
+                y: self.y,
+                z,
+                rank: self.rank,
+                glide: (self.rank > 0 && self.glide != 0.0).then(|| self.glide.to_bits()),
+            };
+            let hint = self.row.as_ref().and_then(|(lang, r)| (*lang == catalog).then_some(r.as_ref()).flatten());
+            let built = builder.world_row(vm, self.id, placement, client, catalog, self.stamp, icon_size, hint, budget);
+            self.row = Some((catalog, built));
+            self.row_pass = tile_pass;
+        }
+        self.row.as_ref()?.1.as_ref().filter(|r| !r.json.is_empty())
+    }
+}
+
+pub(super) struct Tile {
+    turf: ObjId,
+    pass: u64,
+    atoms_rev: u64,
+    rev: u64,
+    pub atoms: Vec<Candidate>,
+    pub multi: bool,
+    drawn_pass: u64,
+    drawn_atoms_rev: u64,
+    drawn_for: Option<(Option<std::num::NonZeroU64>, u32)>,
+    drawn_icon_size: (u16, u16),
+    drawn_z: i32,
+    drawn_has_omitted: bool,
+    flat_valid: bool,
+    flat_interned_epoch: Option<u64>,
+    flat_lists: Vec<Rc<std::cell::Cell<bool>>>,
+    flat_children: Vec<(ObjId, proof::Stamp)>,
+    drawn: Vec<Handle>,
+}
+
+impl Tile {
+    #[inline]
+    pub fn pass(&self) -> u64 {
+        self.pass
+    }
+
+    /// Expose flat dependency vectors when this tile's drawn rows are cleanly
+    /// flat-validatable without omitted rows, animations, or dynamic icons.
+    #[inline]
+    pub fn flat_deps(
+        &self,
+    ) -> Option<(Option<u64>, &[Rc<std::cell::Cell<bool>>], &[(ObjId, proof::Stamp)])> {
+        (self.flat_valid && !self.drawn_has_omitted)
+            .then_some((self.flat_interned_epoch, self.flat_lists.as_slice(), self.flat_children.as_slice()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drawn(
+        &mut self,
+        vm: &mut Vm,
+        builder: &mut rows::Builder,
+        client: ObjId,
+        catalog: Option<std::num::NonZeroU64>,
+        z: i32,
+        see: f32,
+        icon_size: (u16, u16),
+        budget: &Rc<Budget>,
+    ) -> &[Handle] {
+        let key = (catalog, see.to_bits());
+        if self.drawn_pass == self.pass && self.drawn_for == Some(key) {
+            return &self.drawn;
+        }
+        if self.drawn_atoms_rev == self.atoms_rev
+            && self.drawn_for == Some(key)
+            && self.drawn_icon_size == icon_size
+            && self.drawn_z == z
+            && !self.drawn_has_omitted
+        {
+            if self.flat_valid {
+                let interned_ok = self.flat_interned_epoch
+                    .is_none_or(|e| e == vm.interned_appearance_changes && e != u64::MAX);
+                if interned_ok
+                    && self.flat_lists.iter().all(|v| v.get())
+                    && self.flat_children.iter().all(|&(id, stamp)| {
+                        vm.obj(id).is_some_and(|o| stamp.current_non_turf(o))
+                    })
+                {
+                    self.drawn_pass = self.pass;
+                    return &self.drawn;
+                }
+            } else if self.drawn.iter().all(|row| row.world_deps_valid(vm, icon_size, &mut builder.inputs)) {
+                self.drawn_pass = self.pass;
+                return &self.drawn;
+            }
+        }
+        let tile_pass = self.pass;
+        let mut idx = 0usize;
+        let mut changed = false;
+        let mut has_omitted = false;
+        for a in &mut self.atoms {
+            if a.invisibility <= 0.0 || a.invisibility <= see {
+                if let Some(row) = a.visible_row(vm, builder, client, catalog, z, tile_pass, icon_size, budget) {
+                    if let Some(slot) = self.drawn.get_mut(idx) {
+                        if !Rc::ptr_eq(slot, row) {
+                            *slot = row.clone();
+                            changed = true;
+                        }
+                    } else {
+                        self.drawn.push(row.clone());
+                        changed = true;
+                    }
+                    idx += 1;
+                } else {
+                    has_omitted = true;
+                }
+            }
+        }
+        if self.drawn.len() != idx {
+            self.drawn.truncate(idx);
+            changed = true;
+        }
+        self.drawn_pass = tile_pass;
+        self.drawn_atoms_rev = self.atoms_rev;
+        self.drawn_for = Some(key);
+        self.drawn_icon_size = icon_size;
+        self.drawn_z = z;
+        self.drawn_has_omitted = has_omitted;
+        self.flat_lists.clear();
+        self.flat_children.clear();
+        let mut has_interned = false;
+        let mut flat_ok = !has_omitted;
+        if flat_ok {
+            for row in &self.drawn {
+                if !row.extract_flat_deps(vm, icon_size, &mut self.flat_lists, &mut self.flat_children, &mut has_interned) {
+                    flat_ok = false;
+                    self.flat_lists.clear();
+                    self.flat_children.clear();
+                    break;
+                }
+            }
+        }
+        self.flat_valid = flat_ok;
+        self.flat_interned_epoch = (flat_ok && has_interned).then_some(vm.interned_appearance_changes);
+        if changed {
+            self.rev = self.rev.wrapping_add(1).max(1);
+        }
+        &self.drawn
+    }
+}
+
+// Neighboring viewports overlap even when their camera columns differ.
+// Cache only fully covered runs, so offscreen atoms are never serialized.
+pub(super) const WIDTH: i32 = 4;
+
+#[derive(Default)]
+pub(super) struct Strip {
+    built: bool,
+    pass: u64,
+    locale: Option<std::num::NonZeroU64>,
+    see: u32,
+    icon_size: (u16, u16),
+    turfs: [u32; WIDTH as usize],
+    revs: [u64; WIDTH as usize],
+    fallback: bool,
+    ends: [u16; WIDTH as usize],
+    rows: Vec<Handle>,
+}
+
+// One grid lookup per tile. The index can contain holes left by deleted or
+// offscreen turfs; checking the dense entry's ID makes those misses harmless.
+#[derive(Default)]
+pub(super) struct Tiles {
+    indices: Vec<u32>,
+    tiles: Vec<Tile>,
+    strips: HashMap<Coord, Strip>,
+    pass: u64,
+}
+
+impl Tiles {
+    pub fn clear(&mut self) {
+        self.strips.retain(|_, s| s.pass == self.pass);
+        let mut next = 0;
+        self.tiles.retain(|tile| {
+            if tile.pass != self.pass {
+                return false;
+            }
+            self.indices[tile.turf.0 as usize] = next;
+            next += 1;
+            true
+        });
+        self.pass = self.pass.checked_add(1).expect("view pass overflow");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn strip(
+        &mut self,
+        vm: &mut Vm,
+        builder: &mut rows::Builder,
+        client: ObjId,
+        locale: Option<std::num::NonZeroU64>,
+        see: f32,
+        pos: Coord,
+        covered: std::ops::Range<usize>,
+        icon_size: (u16, u16),
+        budget: &Rc<Budget>,
+    ) -> Option<&[Handle]> {
+        let pass = self.pass;
+        let see_bits = see.to_bits();
+        let needs_build = self.strips.get(&pos).is_none_or(|s| {
+            !s.built || s.pass != pass || s.locale != locale || s.see != see_bits || s.icon_size != icon_size
+        });
+        if needs_build {
+            // A neighbor may already have rendered this entire strip. Only
+            // build it ourselves if every tile is actually in this viewport.
+            if covered != (0..WIDTH as usize) {
+                return None;
+            }
+            // Limit auxiliary storage for exceptionally large or sparse views.
+            if self.strips.len() >= 4096 && !self.strips.contains_key(&pos) {
+                return None;
+            }
+            let (x, y, z) = pos;
+            let mut turfs = [0u32; WIDTH as usize];
+            {
+                let row_slice = vm.grid.row_slice(y, z);
+                for (offset, slot) in turfs.iter_mut().enumerate() {
+                    if let Some(turf) = vm.grid.get_in_row(row_slice, x + offset as i32, y, z) {
+                        *slot = turf.0;
+                    }
+                }
+            }
+            let mut tile_indices = [None; WIDTH as usize];
+            let mut revs = [0u64; WIDTH as usize];
+            let mut fallback = false;
+            let mut total_rows = 0usize;
+            for (offset, &turf_raw) in turfs.iter().enumerate() {
+                if turf_raw != 0 {
+                    let tx = x + offset as i32;
+                    if let Some(ti) = Self::at_turf_idx(&mut self.indices, &mut self.tiles, pass, vm, ObjId(turf_raw), (tx, y, z)) {
+                        let tile = &mut self.tiles[ti];
+                        if tile.multi {
+                            fallback = true;
+                            break;
+                        }
+                        let rows = tile.drawn(vm, builder, client, locale, z, see, icon_size, budget);
+                        total_rows += rows.len();
+                        if total_rows > 256 {
+                            fallback = true;
+                            break;
+                        }
+                        tile_indices[offset] = Some(ti);
+                        revs[offset] = tile.rev;
+                    }
+                }
+            }
+            let strip = self.strips.entry(pos).or_default();
+            let reuse = !fallback
+                && !strip.fallback
+                && strip.built
+                && strip.locale == locale
+                && strip.see == see_bits
+                && strip.icon_size == icon_size
+                && strip.turfs == turfs
+                && strip.revs == revs;
+            strip.built = true;
+            strip.pass = pass;
+            if !reuse {
+                strip.locale = locale;
+                strip.see = see_bits;
+                strip.icon_size = icon_size;
+                strip.turfs = turfs;
+                strip.revs = revs;
+                strip.fallback = fallback;
+                strip.rows.clear();
+                if !fallback {
+                    for (offset, ti) in tile_indices.into_iter().enumerate() {
+                        if let Some(i) = ti {
+                            strip.rows.extend_from_slice(&self.tiles[i].drawn);
+                        }
+                        strip.ends[offset] = strip.rows.len() as u16;
+                    }
+                }
+            }
+        }
+        let strip = self.strips.get(&pos).filter(|s| !s.fallback)?;
+        let from = covered.start.checked_sub(1).map_or(0, |i| strip.ends[i]);
+        Some(&strip.rows[usize::from(from)..usize::from(strip.ends[covered.end - 1])])
+    }
+
+    #[inline]
+    pub fn at(&mut self, vm: &Vm, pos: Coord) -> Option<&mut Tile> {
+        let &turf = vm.grid.get(&pos)?;
+        self.at_turf(vm, turf, pos)
+    }
+
+    #[inline]
+    pub fn at_turf(&mut self, vm: &Vm, turf: ObjId, pos: Coord) -> Option<&mut Tile> {
+        let i = Self::at_turf_idx(&mut self.indices, &mut self.tiles, self.pass, vm, turf, pos)?;
+        Some(&mut self.tiles[i])
+    }
+
+    fn at_turf_idx(
+        indices: &mut Vec<u32>,
+        tiles: &mut Vec<Tile>,
+        pass: u64,
+        vm: &Vm,
+        turf: ObjId,
+        pos: Coord,
+    ) -> Option<usize> {
+        let slot = turf.0 as usize;
+        let index = indices
+            .get(slot)
+            .map(|&i| i as usize)
+            .filter(|&i| tiles.get(i).is_some_and(|entry| entry.turf == turf));
+        let index = match index {
+            Some(i) if tiles[i].pass == pass => return Some(i),
+            Some(i) => i,
+            None => {
+                if indices.len() <= slot {
+                    indices.resize(slot + 1, u32::MAX);
+                }
+                let i = tiles.len();
+                indices[slot] = i as u32;
+                tiles.push(Tile {
+                    turf,
+                    pass,
+                    atoms_rev: 1,
+                    rev: 1,
+                    atoms: Vec::new(),
+                    multi: false,
+                    drawn_pass: u64::MAX,
+                    drawn_atoms_rev: 0,
+                    drawn_for: None,
+                    drawn_icon_size: (0, 0),
+                    drawn_z: 0,
+                    drawn_has_omitted: false,
+                    flat_valid: false,
+                    flat_interned_epoch: None,
+                    flat_lists: Vec::new(),
+                    flat_children: Vec::new(),
+                    drawn: Vec::new(),
+                });
+                i
+            }
+        };
+        let entry = &mut tiles[index];
+        entry.pass = pass;
+        let Some(tile) = vm.obj(turf) else {
+            entry.atoms.clear();
+            entry.drawn.clear();
+            entry.drawn_for = None;
+            entry.flat_valid = false;
+            entry.multi = false;
+            entry.atoms_rev = entry.atoms_rev.wrapping_add(1).max(1);
+            entry.rev = entry.rev.wrapping_add(1).max(1);
+            return None;
+        };
+        let has_multi = !vm.ext.bound_locs.is_empty();
+        let mut same = !entry.atoms.is_empty();
+        let mut multi_any = false;
+
+        // First atom is the turf itself (needs area stamp).
+        {
+            let stamp = proof::Stamp::of(vm, tile);
+            let a = entry.atoms.get_mut(0);
+            if a.as_ref().is_some_and(|old| old.id == turf && stamp.reusable() && old.stamp == stamp) {
+                let cached = a.unwrap();
+                if cached.multi || cached.x != pos.0 || cached.y != pos.1 {
+                    same = false;
+                    cached.multi = false;
+                    cached.x = pos.0;
+                    cached.y = pos.1;
+                    cached.row = None;
+                    cached.row_pass = 0;
+                }
+            } else {
+                same = false;
+                let kind = tile.kind;
+                let rank = match kind {
+                    Kind::Turf => 0,
+                    Kind::Obj => 1,
+                    _ => 2,
+                };
+                let invisibility = tile.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                let new = Candidate {
+                    id: turf,
+                    x: pos.0,
+                    y: pos.1,
+                    rank,
+                    kind,
+                    multi: false,
+                    stamp,
+                    invisibility,
+                    glide: if rank > 0 { wire_glide(tile) } else { 0.0 },
+                    row_pass: 0,
+                    row: None,
+                };
+                match a {
+                    Some(cached) => *cached = new,
+                    None => entry.atoms.push(new),
+                }
+            }
+        }
+        let mut n = 1;
+
+        // Remaining atoms are movables in `tile.contents` (never turfs).
+        for id in tile.contents.iter() {
+            let Some(o) = vm.obj(id) else { continue };
+            let stamp = proof::Stamp::of_non_turf(o);
+            let multi = has_multi && vm.ext.bound_locs.contains_key(&id);
+            multi_any |= multi;
+            let (ax, ay, _) = if multi { vm.coords(id).unwrap_or(pos) } else { pos };
+            let a = entry.atoms.get_mut(n);
+            if a.as_ref().is_some_and(|old| old.id == id && stamp.reusable() && old.stamp == stamp) {
+                let cached = a.unwrap();
+                if cached.multi != multi || cached.x != ax || cached.y != ay {
+                    same = false;
+                    cached.multi = multi;
+                    cached.x = ax;
+                    cached.y = ay;
+                    cached.row = None;
+                    cached.row_pass = 0;
+                }
+            } else {
+                same = false;
+                let kind = o.kind;
+                let rank = match kind {
+                    Kind::Turf => 0,
+                    Kind::Obj => 1,
+                    _ => 2,
+                };
+                let invisibility = o.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                let new = Candidate {
+                    id,
+                    x: ax,
+                    y: ay,
+                    rank,
+                    kind,
+                    multi,
+                    stamp,
+                    invisibility,
+                    glide: if rank > 0 { wire_glide(o) } else { 0.0 },
+                    row_pass: 0,
+                    row: None,
+                };
+                match a {
+                    Some(cached) => *cached = new,
+                    None => entry.atoms.push(new),
+                }
+            }
+            n += 1;
+        }
+        if entry.atoms.len() != n {
+            same = false;
+            entry.atoms.truncate(n);
+        }
+        entry.multi = multi_any;
+        if !same {
+            entry.atoms_rev = entry.atoms_rev.wrapping_add(1).max(1);
+            entry.drawn_for = None;
+        }
+        Some(index)
+    }
+}

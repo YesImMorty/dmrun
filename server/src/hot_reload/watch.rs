@@ -1,0 +1,499 @@
+//! All filesystem traversal and frontend work runs off the world thread.
+use super::sources::{ParseError, Sources};
+use super::{now_epoch_ms, Action, Admin, Batch, Command, Diagnostic};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Source,
+    Skin,
+    Media,
+    Catalog,
+    Client,
+    Environment,
+}
+
+type Stamp = (SystemTime, u64);
+
+pub(super) struct Watch {
+    root: PathBuf,
+    client: PathBuf,
+    fixed: BTreeMap<PathBuf, Kind>,
+    entries: HashMap<PathBuf, Option<Stamp>>,
+    directories: HashMap<(PathBuf, bool), (SystemTime, Vec<PathBuf>, Vec<PathBuf>)>,
+    failed: HashSet<PathBuf>,
+    active_errors: BTreeMap<String, Vec<Diagnostic>>,
+    pending_sources: HashSet<PathBuf>,
+    boot: SystemTime,
+    sources: Sources,
+    fonts: serde_json::Value,
+    skins: Vec<PathBuf>,
+    admin: Option<Arc<Admin>>,
+}
+
+impl Watch {
+    pub fn new(
+        dme: &Path,
+        files: &dm::FileList,
+        skins: Vec<PathBuf>,
+        sources: Sources,
+        fonts: serde_json::Value,
+        boot: SystemTime,
+    ) -> Self {
+        let root = dme.parent().unwrap().to_owned();
+        let mut fixed = BTreeMap::new();
+        files.for_each(|p| {
+            if p.extension().is_some_and(|ext| ext == "dm") {
+                fixed.insert(root.join(p), Kind::Source);
+            }
+        });
+        fixed.insert(dme.into(), Kind::Environment);
+        for p in &skins {
+            fixed.insert(p.clone(), Kind::Skin);
+        }
+        Self {
+            root,
+            client: crate::net::client_dir(),
+            fixed,
+            entries: HashMap::new(),
+            directories: HashMap::new(),
+            failed: HashSet::new(),
+            active_errors: BTreeMap::new(),
+            pending_sources: HashSet::new(),
+            boot,
+            sources,
+            fonts,
+            skins,
+            admin: None,
+        }
+    }
+
+    pub fn with_admin(mut self, admin: Arc<Admin>) -> Self {
+        self.admin = Some(admin);
+        self
+    }
+
+    /// Cache directory listings. Unchanged polls stat tracked files and
+    /// directories without reopening or decoding any source or media.
+    fn discover(&mut self, dir: &Path, client: bool, found: &mut BTreeMap<PathBuf, Kind>) {
+        let Ok(time) = dir.metadata().and_then(|m| m.modified()) else {
+            return;
+        };
+        let key = (dir.to_owned(), client);
+        if !self
+            .directories
+            .get(&key)
+            .is_some_and(|(t, _, _)| *t == time)
+        {
+            let Ok(entries) = dir.read_dir() else { return };
+            let (mut dirs, mut files) = (Vec::new(), Vec::new());
+            for e in entries.flatten() {
+                let path = e.path();
+                let Ok(ty) = e.file_type() else { continue };
+                if ty.is_dir() || (ty.is_symlink() && dir == self.root && path.is_dir()) {
+                    if !client && dir == self.root && matches!(e.file_name().to_str(), Some("data" | "tmp")) {
+                        continue;
+                    }
+                    if !matches!(
+                        e.file_name().to_str(),
+                        Some(".git" | "node_modules" | "target" | "dmrun-cache" | "dmrun-rsc")
+                    ) {
+                        dirs.push(path);
+                    }
+                } else if client || crate::net::is_media(&path) || self.catalog(&path) {
+                    files.push(path);
+                }
+            }
+            self.directories.insert(key.clone(), (time, dirs, files));
+        }
+        let (_, dirs, files) = &self.directories[&key];
+        for path in files {
+            found.insert(
+                path.clone(),
+                if client {
+                    Kind::Client
+                } else if self.catalog(path) {
+                    Kind::Catalog
+                } else {
+                    Kind::Media
+                },
+            );
+        }
+        for sub in dirs.clone() {
+            self.discover(&sub, client, found);
+        }
+    }
+
+    fn catalog(&self, p: &Path) -> bool {
+        p.parent() == Some(self.root.join("i18n").as_path())
+            && p.extension().is_some_and(|e| e == "json")
+    }
+
+    fn scan(&mut self, explicit: Option<Vec<String>>, automatic: bool) -> Batch {
+        let had_active_errors = !self.active_errors.is_empty();
+        let mut batch = Batch {
+            started_at: Some(Instant::now()),
+            is_scan: true,
+            ..Batch::default()
+        };
+        let mut paths = BTreeMap::new();
+        let force = explicit.is_some();
+        if let Some(names) = explicit {
+            for name in names {
+                let path = Path::new(&name);
+                let rel = path.strip_prefix(&self.root).unwrap_or(path);
+                if rel
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    let message = format!("invalid game-relative path {name}");
+                    batch.report.errors.push(message.clone());
+                    batch.report.diagnostics.push(Diagnostic {
+                        file: name,
+                        line: 0,
+                        column: 0,
+                        message,
+                        timestamp_ms: now_epoch_ms(),
+                    });
+                    continue;
+                }
+                let p = self.root.join(rel);
+                let kind = self.fixed.get(&p).copied().or_else(|| {
+                    if self.catalog(&p) {
+                        Some(Kind::Catalog)
+                    } else if crate::net::is_media(&p)
+                        && crate::net::safe_join(&self.root, &rel.to_string_lossy(), true).is_some()
+                    {
+                        Some(Kind::Media)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(kind) = kind {
+                    paths.insert(p, kind);
+                } else {
+                    let message = format!("untracked reload path {name}");
+                    batch.report.errors.push(message.clone());
+                    batch.report.diagnostics.push(Diagnostic {
+                        file: name,
+                        line: 0,
+                        column: 0,
+                        message,
+                        timestamp_ms: now_epoch_ms(),
+                    });
+                }
+            }
+        } else {
+            self.discover(&self.root.clone(), false, &mut paths);
+            if automatic {
+                self.discover(&self.client.join("dist"), true, &mut paths);
+                paths.insert(self.client.join("index.html"), Kind::Client);
+            }
+            paths.extend(self.fixed.clone());
+            for p in self.entries.keys() {
+                if !paths.contains_key(p) {
+                    let kind = if p.starts_with(&self.client) {
+                        if !automatic {
+                            continue;
+                        }
+                        Kind::Client
+                    } else if self.catalog(p) {
+                        Kind::Catalog
+                    } else {
+                        Kind::Media
+                    };
+                    paths.insert(p.clone(), kind);
+                }
+            }
+            let watched_count = paths.len();
+            batch.watched_files = Some(watched_count);
+            if let Some(admin) = self.admin.as_ref() {
+                admin.set_watched_files(watched_count);
+            }
+        }
+        let mut parse_sources = false;
+        let mut changed_skins = Vec::new();
+        for (p, kind) in paths {
+            let stamp = p
+                .metadata()
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            // An explicit reload of generated media must not enroll it in future polls.
+            let runtime_path = p.strip_prefix(&self.root).is_ok_and(|rel| rel.starts_with("data") || rel.starts_with("tmp"));
+            let mut previous = if runtime_path && !self.fixed.contains_key(&p) {
+                None
+            } else {
+                self.entries.insert(p.clone(), stamp)
+            };
+            if previous.is_none() && matches!(kind, Kind::Source) {
+                match self
+                    .sources
+                    .boot_stamp(p.strip_prefix(&self.root).unwrap_or(&p))
+                {
+                    Ok(Some(boot_stamp)) => previous = Some(Some(boot_stamp)),
+                    Err(error) => {
+                        let rel_str = p
+                            .strip_prefix(&self.root)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        batch.report.errors.push(error.to_string());
+                        batch.report.diagnostics.push(Diagnostic {
+                            file: rel_str,
+                            line: 0,
+                            column: 0,
+                            message: error.to_string(),
+                            timestamp_ms: now_epoch_ms(),
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+            }
+            let changed = previous.map_or_else(
+                || {
+                    stamp.is_some_and(|(t, _)| t >= self.boot)
+                        || (stamp.is_none() && self.fixed.contains_key(&p))
+                },
+                |last| last != stamp,
+            );
+            if !force && !changed && (automatic || !self.failed.contains(&p)) {
+                continue;
+            }
+            let rel = p.strip_prefix(&self.root).unwrap_or(&p);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            batch.changed_files.insert(rel_str.clone());
+            let result = match kind {
+                Kind::Source if stamp.is_some() => {
+                    self.pending_sources.insert(p.clone());
+                    parse_sources = true;
+                    Ok(())
+                }
+                Kind::Source | Kind::Environment => {
+                    self.pending_sources.remove(&p);
+                    batch
+                        .report
+                        .needs_reboot
+                        .push(format!("include graph changed: {}", rel.display()));
+                    Ok(())
+                }
+                Kind::Media => {
+                    batch.assets.insert(rel_str.clone());
+                    Ok(())
+                }
+                Kind::Skin => {
+                    changed_skins.push(p.clone());
+                    Ok(())
+                }
+                Kind::Catalog => crate::i18n::read_catalog(&p).map(|cat| {
+                    batch
+                        .catalogs
+                        .push((p.file_stem().unwrap().to_string_lossy().into_owned(), cat));
+                }),
+                Kind::Client => {
+                    batch.client = true;
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                self.failed.insert(p.clone());
+                let diag = Diagnostic {
+                    file: rel_str.clone(),
+                    line: 0,
+                    column: 0,
+                    message: error.to_string(),
+                    timestamp_ms: now_epoch_ms(),
+                };
+                self.active_errors.insert(rel_str.clone(), vec![diag.clone()]);
+                batch.report.diagnostics.push(diag);
+                batch
+                    .report
+                    .errors
+                    .push(format!("{}: {error}", rel.display()));
+            } else if !matches!(kind, Kind::Source | Kind::Skin) {
+                self.failed.remove(&p);
+                self.active_errors.remove(&rel_str);
+            }
+        }
+        if !changed_skins.is_empty() {
+            match crate::skin::load_payload(&self.skins, &self.fonts) {
+                Ok(skin) => {
+                    for p in &changed_skins {
+                        self.failed.remove(p);
+                        let rel_str = p
+                            .strip_prefix(&self.root)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        self.active_errors.remove(&rel_str);
+                    }
+                    batch.skin = Some(skin);
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    for p in &changed_skins {
+                        let rel_str = p
+                            .strip_prefix(&self.root)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let diag = Diagnostic {
+                            file: rel_str.clone(),
+                            line: 0,
+                            column: 0,
+                            message: message.clone(),
+                            timestamp_ms: now_epoch_ms(),
+                        };
+                        self.active_errors.insert(rel_str, vec![diag.clone()]);
+                        batch.report.diagnostics.push(diag);
+                    }
+                    self.failed.extend(changed_skins);
+                    batch.report.errors.push(format!("skin: {message}"));
+                }
+            }
+        }
+        if parse_sources {
+            let mut valid = true;
+            for p in &self.pending_sources {
+                let rel = p.strip_prefix(&self.root).unwrap_or(p);
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                match self.sources.parse(rel, &mut batch.report.needs_reboot) {
+                    Ok(patches) => {
+                        self.active_errors.remove(&rel_str);
+                        batch.procs.extend(patches);
+                    }
+                    Err(ParseError::Diagnostics(diags)) => {
+                        valid = false;
+                        self.failed.insert(p.clone());
+                        for d in &diags {
+                            batch.report.errors.push(format!(
+                                "{}: line {}:{}: {}",
+                                d.file, d.line, d.column, d.message
+                            ));
+                        }
+                        self.active_errors.insert(rel_str, diags.clone());
+                        batch.report.diagnostics.extend(diags);
+                    }
+                    Err(ParseError::Fatal(error)) => {
+                        valid = false;
+                        self.failed.insert(p.clone());
+                        let diag = Diagnostic {
+                            file: rel_str.clone(),
+                            line: 0,
+                            column: 0,
+                            message: error.to_string(),
+                            timestamp_ms: now_epoch_ms(),
+                        };
+                        self.active_errors.insert(rel_str, vec![diag.clone()]);
+                        batch.report.diagnostics.push(diag);
+                        batch
+                            .report
+                            .errors
+                            .push(format!("{}: {error}", rel.display()));
+                    }
+                }
+            }
+            if valid {
+                for p in self.pending_sources.drain() {
+                    self.failed.remove(&p);
+                }
+            } else {
+                // Atomic rollback: discard every pending proc patch when any source fails to compile.
+                batch.procs.clear();
+            }
+        }
+        let current_diagnostics: Vec<Diagnostic> = self
+            .active_errors
+            .values()
+            .flat_map(|diags| diags.iter().cloned())
+            .collect();
+        batch.errors_cleared = had_active_errors && current_diagnostics.is_empty();
+        batch.active_diagnostics = Some(current_diagnostics);
+        batch
+    }
+
+    pub fn run(
+        mut self,
+        interval: Option<Duration>,
+        commands: Receiver<Command>,
+        world: SyncSender<(Batch, Option<super::Reply>)>,
+    ) {
+        // Establish the initial baseline before the first interval elapses.
+        let mut next = Instant::now();
+        loop {
+            let cmd = if interval.is_some() && Instant::now() >= next {
+                None
+            } else if interval.is_some() {
+                match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match commands.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => break,
+                }
+            };
+            let timer = cmd.is_none();
+            let (action, reply) = cmd.unwrap_or((Action::Scan(None), None));
+            let batch = match action {
+                Action::Scan(paths) => self.scan(paths, timer),
+                Action::Client => Batch {
+                    refresh_clients: true,
+                    ..Batch::default()
+                },
+                Action::Arm => Batch {
+                    arm: true,
+                    ..Batch::default()
+                },
+                Action::Reboot => Batch {
+                    reboot: true,
+                    ..Batch::default()
+                },
+            };
+            if timer {
+                next = Instant::now() + interval.unwrap();
+            }
+            if (reply.is_some() || !batch.empty()) && world.send((batch, reply)).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_media_only_reloads_when_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dme = root.join("game.dme");
+        std::fs::write(&dme, "/world/name = \"test\"").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let files = ctx.clone_file_list();
+        let sources = Sources::new(dm::Context::from_files(files.clone()), tree, dme.clone(),
+            crate::compiled_cache::BootHistory::Ready(Default::default()));
+        let mut watch = Watch::new(&dme, &files, vec![], sources, serde_json::Value::Null, SystemTime::UNIX_EPOCH);
+        watch.client = root.join("no-client");
+        watch.scan(None, true);
+        for sub in ["data/spritesheets", "tmp", "icons/data"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for path in ["data/spritesheets/ui.png", "data/spritesheets/atlas.dmi", "tmp/render.dmi", "icons/data/real.dmi"] {
+            std::fs::write(root.join(path), [1]).unwrap();
+        }
+        let auto = watch.scan(None, true);
+        assert_eq!(auto.assets.into_iter().collect::<Vec<_>>(), ["icons/data/real.dmi"]);
+        let path = "data/spritesheets/ui.png";
+        assert!(watch.scan(Some(vec![path.into()]), false).assets.contains(path));
+        std::fs::write(root.join(path), [1, 2]).unwrap();
+        assert!(watch.scan(None, true).assets.is_empty());
+    }
+}

@@ -1,0 +1,44 @@
+/world
+	maxx = 3
+	maxy = 2
+	maxz = 1
+
+/obj/probe
+
+/var/input_order = ""
+
+/proc/axis(label, value)
+	input_order += label
+	return value
+
+/proc/coordinate_probe(x, y, z)
+	if(locate(axis("x", x), axis("y", y), axis("z", z)))
+		return TRUE
+	return FALSE
+
+/proc/container_probe(container)
+	if(locate(/obj/probe) in container)
+		return TRUE
+	return FALSE
+
+/proc/tag_probe()
+	return !isnull(locate("vm_locate_tag"))
+
+/proc/implied_probe(container, obj/probe/expected)
+	var/obj/probe/found = locate() in container
+	var/obj/probe/implied_arg = locate(__IMPLIED_TYPE__) in container
+	return found == expected && implied_arg == expected
+
+/world/New()
+	var/turf/spot = locate(3, 2, 1)
+	var/obj/probe/target = new(spot)
+	target.tag = "vm_locate_tag"
+	var/found = coordinate_probe(3, 2, 1)
+	world.log << "coordinate hit [found] [input_order]"
+	input_order = ""
+	found = coordinate_probe(5, 2, 1)
+	world.log << "coordinate miss [found] [input_order]"
+	world.log << "container [container_probe(spot)] [container_probe(locate(2, 2, 1))]"
+	world.log << "tag [tag_probe()]"
+	world.log << "implied [implied_probe(spot, target)]"
+	del world

@@ -1,0 +1,55 @@
+/datum/base
+    var/count = 1
+/datum/base/b
+    count = 2
+/datum/base/c
+    count = 3
+
+/datum/base/proc/inspect(datum/base/x)
+    var/before = src.count
+    if(x.count)
+        x.count = x.count + 1
+    return before * 10 + x.count
+
+/datum/base/proc/pause_and_read()
+    . = count
+    sleep(3)
+    world.log << "resumed [src.count]"
+
+/proc/use_alias(x, list/a)
+    a = args
+    x = 9
+    var/before = a[1]
+    world.log << "callee argument [callee.args[1]]"
+    a[1] = 4
+    return x * 10 + before
+
+/proc/delayed_default(x)
+    sleep(1)
+    return x + 1
+
+/proc/defaults(x = 3, list/values = list(x), y = delayed_default(values[1]))
+    values[1]++
+    return "[x],[values[1]],[y]"
+
+/world/New()
+    world.log << "defaults [defaults()] [defaults(5)]"
+    var/list/values = list(new /datum/base, new /datum/base/b, new /datum/base/c)
+    var/datum/base/B = values[1]
+    var/sum = 0
+    for(var/i in 1 to 5)
+        for(var/datum/base/X in values)
+            sum += B.inspect(X)
+    world.log << "fields [sum] alias [use_alias(3)]"
+    var/word = "abCD"
+    world.log << "case [lowertext(word)] [uppertext(word)] [lowertext("fixed")] [uppertext("FIXED")]"
+    var/list/L = list(1)
+    var/number = 42
+    world.log << "case inputs [lowertext(L) == L] [isnum(uppertext(number))] [isnull(uppertext(null))]"
+    spawn(0)
+        world.log << "returned [B.pause_and_read()]"
+    sleep(1)
+    del(B)
+    sleep(5)
+    world.log << "finished"
+    del(world)

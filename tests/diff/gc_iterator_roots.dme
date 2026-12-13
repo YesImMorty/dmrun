@@ -1,0 +1,28 @@
+/datum/iter_probe
+    var/n
+
+/datum/iter_probe/Del()
+    world.log << "deleted [n]"
+    return ..()
+
+/world/New()
+    var/datum/iter_probe/A = new
+    var/datum/iter_probe/B = new
+    A.n = 1
+    B.n = 2
+    var/ref_a = "\ref[A]"
+    var/ref_b = "\ref[B]"
+    var/list/L = list(A, B)
+    A = null
+    B = null
+    for(var/datum/iter_probe/P in L)
+        world.log << "item [P.n]"
+        if(P.n == 1)
+            L.Cut()
+            sleep(1)
+            world.log << "pending alive [!isnull(locate(ref_b))]"
+        else
+            del(P)
+    // Also release the first item on runtimes without automatic collection.
+    del(locate(ref_a))
+    del(world)

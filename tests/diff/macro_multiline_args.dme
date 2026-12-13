@@ -1,0 +1,9 @@
+#define IDENTITY(X) X
+/proc/get_values()
+	return IDENTITY(list(
+		1, 2, 3
+	))
+/world/New()
+	var/list/L = get_values()
+	world.log << "args [L.len]"
+	del world

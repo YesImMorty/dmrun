@@ -1,0 +1,29 @@
+/datum/animal
+/datum/animal/dog
+/datum/other
+var/datum/animal/global_animal
+/datum/tester
+ var/datum/animal/animal
+ var/datum/tester/nested
+ var/untyped
+/datum/tester/proc/check(datum/animal/parameter)
+ world.log << "field [istype(animal)] [istype(src.animal)] [istype(global_animal)] [istype(parameter)]"
+ world.log << "chain [istype(nested.animal)] [istype(global.global_animal)]"
+ var/datum/animal/local = parameter
+ world.log << "local [istype(local)]"
+/datum/tester/proc/shadow()
+ var/datum/other/animal = new
+ world.log << "shadow [istype(animal)] [istype(src.animal)]"
+/world/New()
+ global_animal = new /datum/animal/dog
+ var/datum/tester/T = new
+ T.animal = new /datum/animal/dog
+ T.nested = T
+ T.untyped = T.animal
+ T.check(T.animal)
+ T.shadow()
+ T.animal = new /datum/other
+ T.check(global_animal)
+ T.animal = null
+ T.check(global_animal)
+ del(world)

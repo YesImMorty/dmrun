@@ -1,0 +1,27 @@
+/world/New()
+	// The optional 32-bit rust_g library lets this test compare the extension
+	// itself; the rest of the suite does not require an installed rust_g.
+	var/lib = "out/librust_g.so"
+	if(!fexists(lib))
+		world.log << "rust_g unavailable"
+		del(world)
+		return
+	world.log << "legacy version matches [call("out/librust_g.so", "get_version")() == call_ext(lib, "get_version")()]"
+	fdel("out/iconforge-test.png")
+	fdel("out/iconforge-sheet_32x32.png")
+	var/list/entry = list("icon_file" = "icons/walls.dmi", "icon_state" = "riveted", "dir" = 2, "frame" = 1, "transform" = list())
+	var/sprites = json_encode(list("sample" = entry))
+	var/list/result = json_decode(call_ext(lib, "iconforge_generate_headless")("out/iconforge-test.png", sprites, "1"))
+	world.log << "headless [result["width"]] [result["height"]] [isnull(result["error"])] [fexists("out/iconforge-test.png")]"
+	var/data = call_ext(lib, "iconforge_generate")("out/", "iconforge-sheet", sprites, "0", "0", "1")
+	var/list/sheet = json_decode(data)
+	var/list/one = sheet["sprites"]["sample"]
+	world.log << "sheet [sheet["sizes"][1]] [one["size_id"]] [one["position"]] [fexists("out/iconforge-sheet_32x32.png")]"
+	world.log << "finished [call_ext(lib, "iconforge_check")("missing")]"
+	fdel("out/strip-test.png")
+	fcopy('icons/walls.dmi', "out/strip-test.png")
+	var/strip_error = call_ext(lib, "dmi_strip_metadata")("out/strip-test.png")
+	var/icon/stripped = icon(file("out/strip-test.png"))
+	world.log << "strip [isnull(strip_error)] [stripped.Width()] [stripped.Height()]"
+	fdel("out/strip-test.png")
+	del(world)

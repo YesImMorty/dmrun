@@ -1,0 +1,11 @@
+/proc/report(which)
+    world.log << "evaluated [which]"
+    return which
+var/evaluations = 0
+/proc/count_one()
+    return ++evaluations
+/world/New()
+    world.log << "chosen [pick(0;report(1), 100;report(2), 0;report(3))]"
+    pick(count_one(), count_one(), count_one())
+    world.log << "unweighted [evaluations]"
+    shutdown()

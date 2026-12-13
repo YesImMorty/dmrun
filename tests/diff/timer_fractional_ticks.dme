@@ -1,0 +1,50 @@
+// Positive delays use whole world updates and never wake in the current tick.
+/world
+	fps = 20
+
+/proc/check_sleep(delay, label = "sleep")
+	var/start = world.time
+	sleep(delay)
+	world.log << "[label] [delay] [world.time - start]"
+
+/proc/check_spawn(delay)
+	var/start = world.time
+	spawn(delay)
+		world.log << "spawn [delay] [world.time - start]"
+	sleep(2)
+
+/world/New()
+	..()
+	for(var/rate in list(20, 10))
+		world.fps = rate
+		sleep(3)
+		for(var/delay in list(0.001, 0.49, 0.5, 0.5001, 0.9999, 1, 1.001, 1.49, 1.5, 1.9999, 2))
+			check_sleep(delay)
+		for(var/delay in list(0.001, 0.5, 0.95, 1, 1.001, 1.9, 2))
+			check_spawn(delay)
+
+	// When positive sleep and spawn land on the same tick, their
+	// original fractional delay does not reorder their work.
+	spawn(1.9)
+		world.log << "first"
+	spawn(-1)
+		check_sleep(1.8, "second")
+	spawn(1.2)
+		world.log << "third"
+	spawn(-1)
+		check_sleep(1.1, "fourth")
+	sleep(4)
+
+	// A rate change moves a timer's real-time wake while preserving
+	// the remaining number of world updates.
+	spawn(-1)
+		check_sleep(3.8, "faster fps")
+	sleep(1)
+	world.fps = 20
+	sleep(8)
+	spawn(-1)
+		check_sleep(2.9, "slower fps")
+	sleep(0.5)
+	world.fps = 10
+	sleep(8)
+	shutdown()

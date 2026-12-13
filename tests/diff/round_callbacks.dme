@@ -1,0 +1,26 @@
+// Object-bound global callbacks, typed argument defaults, and credits appearances.
+/datum/example/proc/report()
+    return "member"
+
+/proc/report()
+    return istype(src, /datum/example) ? "bound" : "unbound"
+
+/proc/default_arg(datum/example/value = new)
+    return value
+
+/world/New()
+    var/datum/example/receiver = new
+    var/path = /proc/report
+    world.log << "calls [call(receiver, path)()] [call(path)()] [call(receiver, "report")()]"
+    var/datum/example/first = default_arg()
+    world.log << "default [istype(first)] [first != default_arg(null)] [default_arg(receiver) == receiver]"
+    var/obj/screen = new
+    screen.icon_state = "original"
+    screen.overlays += "marker"
+    screen.appearance = list("player" = list("title" = "Tapster"))
+    world.log << "screen [screen.icon_state] [screen.overlays.len]"
+    var/image/I = new
+    I.icon_state = "old"
+    I.appearance = list("icon_state" = "new")
+    world.log << "image [I.icon_state]"
+    shutdown()

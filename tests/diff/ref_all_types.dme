@@ -1,0 +1,56 @@
+/datum/alpha
+/datum/beta
+
+/proc/fn_a()
+	return 1
+
+/proc/fn_b()
+	return 2
+
+/world/New()
+	..()
+	var/n = null
+	var/num0 = 0
+	var/num42 = 42
+	var/str = "hello"
+	var/resA = 'list_ref.dme'
+	var/resB = 'locate.dme'
+	var/pathA = /datum/alpha
+	var/pathB = /datum/beta
+	var/list/LA = list(1, 2)
+	var/list/LB = list(1, 2)
+	var/datum/alpha/DA = new()
+	var/datum/beta/DB = new()
+	var/procA = /proc/fn_a
+	var/procB = /proc/fn_b
+	var/icon/IA = new()
+	var/icon/IB = new()
+
+	world.log << "eq null [ref(n) == "\ref[n]"] [ref(n) == "[0x0]"]"
+	world.log << "eq num [ref(num0) == "\ref[num0]"] [ref(num42) == "\ref[num42]"] [ref(num0) != ref(n)] [ref(num42) != ref(num0)]"
+	world.log << "eq str [ref(str) == "\ref[str]"] [ref(str) != ref(num42)]"
+	world.log << "eq res [ref(resA) == "\ref[resA]"] [ref(resB) == "\ref[resB]"] [ref(resA) != ref(resB)] [ref(resA) != ref(n)]"
+	world.log << "eq path [ref(pathA) == "\ref[pathA]"] [ref(pathB) == "\ref[pathB]"] [ref(pathA) != ref(pathB)]"
+	world.log << "eq list [ref(LA) == "\ref[LA]"] [ref(LB) == "\ref[LB]"] [ref(LA) != ref(LB)]"
+	world.log << "eq datum [ref(DA) == "\ref[DA]"] [ref(DB) == "\ref[DB]"] [ref(DA) != ref(DB)]"
+	world.log << "eq proc [ref(procA) == "\ref[procA]"] [ref(procB) == "\ref[procB]"] [ref(procA) != ref(procB)]"
+	world.log << "eq icon [ref(IA) == "\ref[IA]"] [ref(IB) == "\ref[IB]"] [ref(IA) != ref(IB)]"
+
+	world.log << "loc null [isnull(locate(ref(n)))] [isnull(locate("[0x0]"))] [isnull(locate(ref(num42)))]"
+	world.log << "loc res [locate(ref(resA)) == resA] [locate("\ref[resB]") == resB] [locate(ref(resA)) != resB]"
+	world.log << "loc path [locate(ref(pathA)) == pathA] [locate("\ref[pathB]") == pathB] [locate(ref(pathA)) != pathB]"
+	world.log << "loc list [locate(ref(LA)) == LA] [locate("\ref[LB]") == LB] [locate(ref(LA)) != LB]"
+	world.log << "loc datum [locate(ref(DA)) == DA] [locate("\ref[DB]") == DB]"
+	world.log << "loc proc [locate(ref(procA)) == procA] [locate("\ref[procB]") == procB] [locate(ref(procA)) != procB]"
+	world.log << "loc icon [locate(ref(IA)) == IA] [locate("\ref[IB]") == IB] [locate(ref(IA)) != IB]"
+
+	var/list/bag = list(resA, pathA, LA, DA, procA, IA)
+	world.log << "bag hit [locate(ref(resA)) in bag == resA] [locate(ref(pathA)) in bag == pathA] [locate(ref(LA)) in bag == LA] [locate(ref(DA)) in bag == DA] [locate(ref(procA)) in bag == procA] [locate(ref(IA)) in bag == IA]"
+	world.log << "bag miss [isnull(locate(ref(resB)) in bag)] [isnull(locate(ref(pathB)) in bag)] [isnull(locate(ref(LB)) in bag)] [isnull(locate(ref(DB)) in bag)] [isnull(locate(ref(procB)) in bag)] [isnull(locate(ref(IB)) in bag)]"
+
+	var/list/overlay_cache = list()
+	overlay_cache["\ref[resA]_closed"] = "rA"
+	overlay_cache["\ref[resB]_closed"] = "rB"
+	world.log << "cache [overlay_cache["\ref[resA]_closed"]] [overlay_cache["\ref[resB]_closed"]]"
+	world.log << "text_show [resA] [pathA] [LA] [DA] [procA]"
+	Del()

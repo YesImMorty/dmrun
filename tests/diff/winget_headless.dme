@@ -1,0 +1,9 @@
+/world/New()
+    ..()
+    var/mob/player = new
+    try
+        var/result = winget(player, "mainwindow", "title")
+        world.log << "winget returned null: [isnull(result)]"
+    catch(var/exception/e)
+        world.log << "winget raised: [istype(e)]"
+    shutdown()

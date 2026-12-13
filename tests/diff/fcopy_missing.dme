@@ -1,0 +1,9 @@
+/world/New()
+    var/target = "dmrun-copy-target.txt"
+    for(var/source in list("dmrun-absent.txt", file("dmrun-absent.txt")))
+        fdel(target)
+        world.log << "[fcopy(source, target)] [fexists(target)] [length(file2text(target))]"
+        text2file("old", target)
+        world.log << "[fcopy(source, target)] [fexists(target)] [length(file2text(target))]"
+    fdel(target)
+    shutdown()

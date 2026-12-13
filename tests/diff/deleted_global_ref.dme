@@ -1,0 +1,17 @@
+var/datum/holder/session
+/datum/holder
+    var/name = "fixture"
+
+/world/New()
+    ..()
+    session = new
+    world.log << "before [session?.name] [global.session?.name]"
+    del(session)
+    try
+        var/a = session?.name
+        var/b = global.session?.name
+        var/datum/holder/c = global.vars["session"]
+        world.log << "after [isnull(a)] [isnull(b)] [isnull(c?.name)]"
+    catch
+        world.log << "deleted read threw"
+    shutdown()

@@ -1,0 +1,887 @@
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use crate::interp::*;
+use crate::text::{self, Text};
+use crate::value::*;
+use super::util::{arg, num};
+
+fn text_arg<'a>(vm: &Vm, value: Option<&'a Value>) -> Cow<'a, Text> {
+    match value {
+        Some(Value::Text(text)) => Cow::Borrowed(text),
+        Some(value) => Cow::Owned(vm.to_text(value)),
+        None => Cow::Owned(Text::plain("")),
+    }
+}
+
+fn text_only(value: &Value) -> &str {
+    match value {
+        Value::Text(text) => text.as_str(),
+        _ => "",
+    }
+}
+
+/// Convert BYOND's 1-based offsets, with zero at the end, to slice bounds.
+fn text_bounds(len: usize, start: f32, end: f32) -> Range<usize> {
+    let offset = |n: f32| {
+        let n = n as i64;
+        let n = if n <= 0 { n + len as i64 + 1 } else { n };
+        (n.max(1) - 1) as usize
+    };
+    offset(start)..offset(end).min(len)
+}
+
+fn char_offset(s: &str, index: usize) -> usize {
+    s.char_indices().nth(index).map_or(s.len(), |(i, _)| i)
+}
+
+fn span_text(hay: &str, needles: &str, start: f32, chars: bool, matching: bool) -> usize {
+    let len = if chars { hay.chars().count() } else { hay.len() };
+    let start = text_bounds(len, start, 0.0).start.min(len);
+    let start = if chars { char_offset(hay, start) } else { start };
+    let boundary = hay.ceil_char_boundary(start);
+    // A byte index inside a character exposes the remaining continuation bytes
+    // as nonmatches before the next complete character.
+    if start != boundary && matching {
+        return 0;
+    }
+    let bytes = boundary - start + hay[boundary..].chars()
+        .take_while(|c| needles.contains(*c) == matching)
+        .map(char::len_utf8)
+        .sum::<usize>();
+    // BYOND converts the byte count to a character count from the original
+    // string's beginning, including a partially covered character.
+    if chars { hay[..hay.ceil_char_boundary(bytes)].chars().count() } else { bytes }
+}
+
+fn splice_text(hay: &str, start: f32, end: f32, insert: &str, chars: bool) -> RtResult<Value> {
+    let chars = chars && !hay.is_ascii();
+    let len = if chars { hay.chars().count() } else { hay.len() };
+    let range = text_bounds(len, start, end);
+    let from = range.start.min(len);
+    let mut to = range.end;
+    if from > to {
+        if chars && start as i64 > 0 && end as i64 > 1 {
+            // BYOND's forward character scan reaches the end for a reversed
+            // pair of positive indexes in a multibyte string.
+            to = len;
+        } else {
+            return err("bad text or out of bounds");
+        }
+    }
+    if from == to && insert.is_empty() {
+        return Ok(Value::str(hay));
+    }
+    let (from, to) = if chars {
+        (char_offset(hay, from), char_offset(hay, to))
+    } else {
+        (from, to)
+    };
+    let left = hay.floor_char_boundary(from);
+    let right = hay.ceil_char_boundary(to);
+    let mut result = String::with_capacity(left + insert.len() + hay.len() - right);
+    result.push_str(&hay[..left]);
+    if left != from {
+        result.push('\u{fffd}');
+    }
+    result.push_str(insert);
+    if right != to {
+        result.push('\u{fffd}');
+    }
+    result.push_str(&hay[right..]);
+    Ok(Value::str(&result))
+}
+
+fn number_exponent(text: &str) -> Option<(i32, usize)> {
+    let sign = usize::from(text.starts_with(['+', '-']));
+    let count = text[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    let end = sign + count;
+    (count != 0).then(|| (text[..end].parse().unwrap_or(if text.starts_with('-') { i32::MIN } else { i32::MAX }), end))
+}
+
+fn parse_text_number(text: &str, radix: u32) -> Option<f32> {
+    let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let sign = usize::from(text.starts_with(['+', '-']));
+    let body = &text[sign..];
+    let hex = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"));
+    if radix == 10 && hex.is_none() {
+        let integer = body.bytes().take_while(u8::is_ascii_digit).count();
+        let mut end = integer;
+        if let Some(fraction) = body[end..].strip_prefix('.') {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if integer == 0 && digits == 0 { return None; }
+            end += 1 + digits;
+        } else if integer == 0 {
+            return None;
+        }
+        if let Some(exponent) = body[end..].strip_prefix(['e', 'E']) {
+            if let Some((_, len)) = number_exponent(exponent) {
+                end += 1 + len;
+            }
+        }
+        let parsed = text[..sign + end].parse::<f32>().ok()?;
+        return parsed.is_finite().then_some(parsed);
+    }
+
+    let hex_float = radix == 10;
+    let base = if hex_float { 16 } else { radix };
+    let prefixed = hex.filter(|s| hex_float || (base == 16 && s.starts_with(|c: char| c.is_ascii_hexdigit())));
+    let body = prefixed.unwrap_or(body);
+    let mut end = 0;
+    let (mut whole, mut decimal) = (0u32, 0.0f64);
+    for c in body.chars() {
+        let Some(digit) = c.to_digit(base) else { break };
+        end += 1;
+        if hex_float {
+            decimal = decimal * base as f64 + digit as f64;
+        } else {
+            whole = whole.saturating_mul(base).saturating_add(digit);
+        }
+    }
+    if end == 0 && !hex_float { return None; }
+    let mut value = if hex_float { decimal } else { whole as f64 };
+    if let Some(fraction) = body[end..].strip_prefix('.') {
+        end += 1;
+        let mut place = 1.0 / base as f64;
+        for c in fraction.chars() {
+            let Some(digit) = c.to_digit(base) else { break };
+            end += 1;
+            value += place * digit as f64;
+            place /= base as f64;
+        }
+    }
+    let marker = if hex_float { ['p', 'P'] } else { ['e', 'E'] };
+    if let Some((exponent, _)) = body[end..].strip_prefix(marker).and_then(number_exponent) {
+        let exponent_base = if hex_float { 2.0 } else { base as f64 };
+        value *= exponent_base.powi(exponent);
+    }
+    let value = if text.starts_with('-') { -value } else { value } as f32;
+    (!hex_float || value.is_finite()).then_some(value)
+}
+
+fn copy_slice(s: &str, start: f32, end: f32, chars: bool) -> Cow<'_, str> {
+    let bounds = if chars && !s.is_ascii() {
+        let indices = text_bounds(s.chars().count(), start, end);
+        char_offset(s, indices.start)..char_offset(s, indices.end)
+    } else {
+        text_bounds(s.len(), start, end)
+    };
+    // BYOND can return partial UTF-8 bytes. Keep the existing lossy conversion
+    // for those slices while borrowing slices that are already valid text.
+    match s.as_bytes().get(bounds) {
+        Some(bytes) => String::from_utf8_lossy(bytes),
+        None => Cow::Borrowed(""),
+    }
+}
+
+fn ascii_case_matches<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl DoubleEndedIterator<Item = usize> + 'a {
+    let first = needle[0].to_ascii_lowercase();
+    hay.windows(needle.len()).enumerate().filter_map(move |(index, candidate)| {
+        (candidate[0].to_ascii_lowercase() == first && candidate[1..].eq_ignore_ascii_case(&needle[1..]))
+            .then_some(index)
+    })
+}
+
+/// Match Unicode characters at their original UTF-8 offsets. Forward search
+/// folds lowercase per character, including when a fold changes its byte width.
+fn unicode_match(hay: &str, needle: &str) -> Option<usize> {
+    let mut chars = hay.chars();
+    let mut bytes = 0;
+    for expected in needle.chars() {
+        let actual = chars.next()?;
+        if actual != expected && text::simple_lowercase(actual) != text::simple_lowercase(expected) {
+            return None;
+        }
+        bytes += actual.len_utf8();
+    }
+    Some(bytes)
+}
+
+fn find_text(hay: &str, needle: &str, start: f32, end: f32, chars: bool, case_sensitive: bool) -> usize {
+    let hay_ascii = hay.is_ascii();
+    let char_positions = chars && !hay_ascii;
+    let len = if char_positions { hay.chars().count() } else { hay.len() };
+    let bounds = text_bounds(len, start, end);
+    if bounds.start > bounds.end {
+        return 0;
+    }
+    if needle.is_empty() {
+        return bounds.start + 1;
+    }
+    let (from, to) = if char_positions {
+        (char_offset(hay, bounds.start), char_offset(hay, bounds.end))
+    } else {
+        (hay.ceil_char_boundary(bounds.start), hay.floor_char_boundary(bounds.end))
+    };
+    let Some(span) = hay.get(from..to) else { return 0 };
+    let relative = if case_sensitive {
+        span.find(needle)
+    } else if hay_ascii && needle.is_ascii() {
+        ascii_case_matches(span.as_bytes(), needle.as_bytes()).next()
+    } else {
+        span.char_indices().find_map(|(i, _)| unicode_match(&span[i..], needle).map(|_| i))
+    };
+    relative.map_or(0, |index| {
+        let byte = from + index;
+        if char_positions { hay[..byte].chars().count() + 1 } else { byte + 1 }
+    })
+}
+
+fn caseless_cmp(left: &str, right: &str) -> Ordering {
+    // BYOND orders punctuation relative to the uppercase form of letters.
+    if left.is_ascii() && right.is_ascii() {
+        left.bytes().map(|b| b.to_ascii_uppercase()).cmp(right.bytes().map(|b| b.to_ascii_uppercase()))
+    } else {
+        left.chars().map(text::simple_uppercase).cmp(right.chars().map(text::simple_uppercase))
+    }
+}
+
+fn caseless_eq(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        caseless_cmp(left, right) == Ordering::Equal
+    }
+}
+
+fn change_case(input: &Text, upper: bool) -> Text {
+    let s = input.as_str();
+    if s.is_ascii() {
+        let changes = if upper { u8::is_ascii_lowercase } else { u8::is_ascii_uppercase };
+        if !s.as_bytes().iter().any(changes) {
+            return input.clone();
+        }
+        let mapped = if upper { s.to_ascii_uppercase() } else { s.to_ascii_lowercase() };
+        return Text::plain(&mapped);
+    }
+    // Match the Unicode conversion used by the bytecode VM.
+    let mapped = if upper { s.to_uppercase() } else { s.to_lowercase() };
+    Text::plain(&mapped)
+}
+
+fn push_replacement(out: &mut String, found: &str, replacement: &str, adjust_case: bool) {
+    if !adjust_case {
+        out.push_str(replacement);
+        return;
+    }
+    if found.is_ascii() {
+        if found.as_bytes().iter().any(u8::is_ascii_uppercase) && !found.as_bytes().iter().any(u8::is_ascii_lowercase) {
+            out.extend(replacement.chars().map(|c| c.to_ascii_uppercase()));
+        } else if found.as_bytes()[0].is_ascii_uppercase() {
+            let mut chars = replacement.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+            }
+            out.push_str(chars.as_str());
+        } else {
+            out.push_str(replacement);
+        }
+    } else if found.chars().any(char::is_uppercase) && !found.chars().any(char::is_lowercase) {
+        out.extend(replacement.chars().map(text::simple_uppercase));
+    } else if found.starts_with(char::is_uppercase) {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            out.push(text::simple_uppercase(first));
+        }
+        out.push_str(chars.as_str());
+    } else {
+        out.push_str(replacement);
+    }
+}
+
+fn replace_text<'a>(hay: &'a str, needle: &str, replacement: &str, start: f32, end: f32, chars: bool, case_sensitive: bool) -> Cow<'a, str> {
+    let bounds = if chars && !hay.is_ascii() {
+        let indices = text_bounds(hay.chars().count(), start, end);
+        char_offset(hay, indices.start)..char_offset(hay, indices.end)
+    } else {
+        text_bounds(hay.len(), start, end)
+    };
+    if bounds.start > bounds.end {
+        return Cow::Borrowed(hay);
+    }
+    if needle.is_empty() {
+        // An empty needle inserts at interior boundaries, including End.
+        let from = hay.ceil_char_boundary(bounds.start.max(1).min(hay.len()));
+        let to = bounds.end.min(hay.len().saturating_sub(1));
+        if from > to || replacement.is_empty() {
+            return Cow::Borrowed(hay);
+        }
+        let mut out = String::with_capacity(hay.len());
+        out.push_str(&hay[..from]);
+        let mut last = from;
+        for (i, _) in hay[from..].char_indices().take_while(|(i, _)| from + i <= to) {
+            let i = from + i;
+            out.push_str(&hay[last..i]);
+            out.push_str(replacement);
+            last = i;
+        }
+        out.push_str(&hay[last..]);
+        return Cow::Owned(out);
+    }
+    let from = hay.ceil_char_boundary(bounds.start);
+    let to = hay.floor_char_boundary(bounds.end);
+    let Some(span) = hay.get(from..to) else { return Cow::Borrowed(hay) };
+    let ascii = hay.is_ascii() && needle.is_ascii();
+    let adjust_case = !case_sensitive && needle.chars().any(char::is_lowercase) && !needle.chars().any(char::is_uppercase);
+    let mut result = None;
+    let mut copied = 0;
+    let mut replace = |i: usize, len: usize| {
+        let i = from + i;
+        if i >= copied {
+            let out = result.get_or_insert_with(|| String::with_capacity(hay.len()));
+            out.push_str(&hay[copied..i]);
+            push_replacement(out, &hay[i..i + len], replacement, adjust_case);
+            copied = i + len;
+        }
+    };
+    if case_sensitive {
+        for (i, _) in span.match_indices(needle) {
+            replace(i, needle.len());
+        }
+    } else if ascii {
+        for i in ascii_case_matches(span.as_bytes(), needle.as_bytes()) {
+            replace(i, needle.len());
+        }
+    } else {
+        for (i, _) in span.char_indices() {
+            if let Some(len) = unicode_match(&span[i..], needle).filter(|&len| len == needle.len()) {
+                replace(i, len);
+            }
+        }
+    }
+    match result {
+        Some(mut out) => {
+            out.push_str(&hay[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(hay),
+    }
+}
+
+impl Vm {
+
+    pub(crate) fn global_text(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
+        Ok(Some(match name {
+            "length" | "lentext" | "length_char" => match a.first().unwrap_or(&Value::Null) {
+                Value::Text(t) => {
+                    let flat = t.as_str();
+                    let len = if flat.is_ascii() {
+                        flat.len()
+                    } else if name == "length_char" {
+                        flat.chars().filter(|&c| c != text::IMPROPER && c != text::PROPER).count()
+                    } else {
+                        // The proper and improper markers take three UTF-8 bytes each.
+                        flat.len() - 3 * flat.matches([text::IMPROPER, text::PROPER]).count()
+                    };
+                    Value::Num(len as f32)
+                }
+                Value::List(l) => Value::Num(self.list_len(l) as f32),
+                Value::Resource(file) => self.resource_byte_len(file)
+                    .map_or(Value::Null, |len| Value::Num(len as f32)),
+                v if self.is_vector(v) => self.get_var(v, "len")?,
+                _ => Value::Num(0.0),
+            },
+            "findtext" | "findtextEx" | "findtext_char" | "findtextEx_char" if self.regex_id(&arg(&a, 1)).is_some() => {
+                let id = self.regex_id(&arg(&a, 1)).unwrap();
+                let hay = s(self, 0);
+                let start = match a.get(2) { Some(Value::Num(n)) => Some(*n), _ => None };
+                self.regex_find_rc(id, &hay, start.or(Some(1.0)), num(&a, 3, 0.0), name.ends_with("_char"))?
+            }
+            "replacetext" | "replacetextEx" | "replacetext_char" | "replacetextEx_char" if self.regex_id(&arg(&a, 1)).is_some() => {
+                let id = self.regex_id(&arg(&a, 1)).unwrap();
+                // replacetext() with a regex always replaces every match.
+                let was_global = self.ext.regexes.get(&id).map(|r| r.is_global()).unwrap_or(false);
+                self.ext.regexes.get_mut(&id).unwrap().set_global(true);
+                let start = match a.get(3) { Some(Value::Num(n)) => *n, _ => 1.0 };
+                let r = self.regex_replace(id, &arg(&a, 0), &arg(&a, 2), f.usr.clone(), start, num(&a, 4, 0.0), name.ends_with("_char"));
+                self.ext.regexes.get_mut(&id).unwrap().set_global(was_global);
+                r?
+            }
+            "splittext" | "splittext_char" if self.regex_id(&arg(&a, 1)).is_some() => {
+                let id = self.regex_id(&arg(&a, 1)).unwrap();
+                Value::list(super::regex::split_regex(self, id, &s(self, 0)))
+            }
+            "findtext" | "findtextEx" | "findtext_char" | "findtextEx_char" => {
+                let (Some(Value::Text(hay)), Some(Value::Text(needle))) = (a.first(), a.get(1)) else {
+                    return Ok(Some(Value::Num(0.0)));
+                };
+                Value::Num(find_text(
+                    hay.as_str(), needle.as_str(), num(a, 2, 1.0), num(a, 3, 0.0),
+                    name.ends_with("_char"), name.contains("Ex"),
+                ) as f32)
+            }
+            "copytext" | "copytext_char" => {
+                let input = text_arg(self, a.first());
+                let s = input.as_str();
+                let slice = copy_slice(s, num(a, 1, 1.0), num(a, 2, 0.0), name == "copytext_char");
+                if !input.is_rich() && slice.len() == s.len() && matches!(slice, Cow::Borrowed(_)) {
+                    Value::Text(input.into_owned())
+                } else {
+                    Value::str(&slice)
+                }
+            }
+            "uppertext" | "lowertext" => {
+                Value::Text(change_case(&text_arg(self, a.first()), name == "uppertext"))
+            }
+            "replacetext" | "replacetextEx" | "replacetext_char" | "replacetextEx_char" => {
+                let hay = a.first().map(text_only).unwrap_or_default();
+                let needle = a.get(1).map(text_only).unwrap_or_default();
+                let replacement = text_arg(self, a.get(2));
+                let result = replace_text(
+                    hay, needle, replacement.as_str(), num(a, 3, 1.0), num(a, 4, 0.0),
+                    name.ends_with("_char"), name.contains("Ex"),
+                );
+                match a.first() {
+                    Some(Value::Text(t)) if !t.is_rich() && matches!(result, Cow::Borrowed(_)) => Value::Text(t.clone()),
+                    _ => Value::str(&result),
+                }
+            }
+            // num2text(n, digits = 6 significant, radix): with a radix, the integer
+            // part in that base, zero-padded to `digits`.
+            "num2text" => Value::str(&match (a.get(1), a.get(2)) {
+                (_, Some(Value::Num(radix))) => {
+                    let radix = (*radix as u32).clamp(2, 36);
+                    let n = num(&a, 0, 0.0).trunc();
+                    let mut v = n.abs() as u64;
+                    let mut digits = Vec::new();
+                    loop {
+                        digits.push(std::char::from_digit((v % radix as u64) as u32, radix).unwrap());
+                        v /= radix as u64;
+                        if v == 0 {
+                            break;
+                        }
+                    }
+                    let width = num(&a, 1, 0.0).max(0.0) as usize;
+                    while digits.len() < width {
+                        digits.push('0');
+                    }
+                    let body: String = digits.into_iter().rev().collect();
+                    if n < 0.0 { format!("-{body}") } else { body }
+                }
+                (Some(Value::Num(d)), _) => text::fmt_num_prec(num(&a, 0, 0.0), *d as usize),
+                _ => text::fmt_num_prec(num(&a, 0, 0.0), 6),
+            }),
+            "text2num" => match &arg(&a, 0) {
+                Value::Num(n) => Value::Num(*n),
+                v => {
+                    let radix = num(a, 1, if a.len() > 1 { 0.0 } else { 10.0 }) as u32;
+                    if !(2..=36).contains(&radix) {
+                        return err("invalid radix");
+                    }
+                    parse_text_number(text_only(v), radix).map_or(Value::Null, Value::Num)
+                }
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn global_identity(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "text" => arg(&a, 0),
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn global_more(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "ckey" | "ckeyEx" => match a.first() {
+                Some(Value::Text(key)) if !key.as_str().is_empty() => {
+                    let canonical = if name == "ckeyEx" {
+                        crate::world::ckey_ex(key.as_str())
+                    } else {
+                        crate::world::ckey(key.as_str())
+                    };
+                    Value::str(&canonical)
+                }
+                _ => Value::Null,
+            },
+            "cmptext" => {
+                let mut strings = a.iter().map(text_only);
+                let first = strings.next().unwrap_or_default();
+                Value::bool(strings.all(|s| caseless_eq(first, s)))
+            }
+            "sorttext" | "sorttextEx" => {
+                let mut direction = Ordering::Equal;
+                for pair in a.windows(2) {
+                    let (left, right) = (text_only(&pair[0]), text_only(&pair[1]));
+                    let order = if name == "sorttextEx" { left.cmp(right) } else { caseless_cmp(left, right) };
+                    if order != Ordering::Equal {
+                        if direction != Ordering::Equal && direction != order {
+                            return Ok(Some(Value::Num(0.0)));
+                        }
+                        direction = order;
+                    }
+                }
+                Value::Num(match direction {
+                    Ordering::Less => 1.0,
+                    Ordering::Greater => -1.0,
+                    Ordering::Equal => 0.0,
+                })
+            }
+            "ascii2text" => {
+                let code = num(a, 0, 0.0) as u32;
+                Value::str(&char::from_u32(code).filter(|&c| c != '\0').map(String::from).unwrap_or_default())
+            }
+            "text2ascii" => {
+                let input = text_arg(self, a.first());
+                let t = input.as_str();
+                let i = (num(a, 1, 1.0) as usize).saturating_sub(1);
+                let Some(&byte) = t.as_bytes().get(i) else {
+                    return Ok(Some(Value::Num(0.0)));
+                };
+                // ASCII and UTF-8 continuation bytes give their own value.
+                let code = if byte == text::LEGACY_ESCAPE as u8 {
+                    65533
+                } else if byte < 0xc0 {
+                    u32::from(byte)
+                } else {
+                    t[i..].chars().next().unwrap() as u32
+                };
+                Value::Num(code as f32)
+            }
+            "jointext" => {
+                let Value::List(l) = arg(&a, 0) else { return err("jointext() needs a list") };
+                let glue = text_arg(self, a.get(1));
+                let start = if num(a, 2, 1.0) as i64 == 0 { 1.0 } else { num(a, 2, 1.0) };
+                let end = num(a, 3, 0.0);
+                // Attached contents lists use a snapshot; other lists can be borrowed.
+                let fast_or_owned: Result<Value, Vec<Value>> = {
+                    let contents;
+                    let backing;
+                    let list;
+                    let items = if l.borrow().contents_of().is_some() {
+                        contents = self.list_items_vec(&l);
+                        &contents[..]
+                    } else {
+                        backing = self.resolve_args_list(&l);
+                        list = backing.as_ref().unwrap_or(&l).borrow();
+                        &list.items
+                    };
+                    let range = text_bounds(items.len(), start, end);
+                    let items = items.get(range).unwrap_or_default();
+                    if items.iter().any(|v| self.overload(v, "operator\"\"")) {
+                        Err(items.to_vec())
+                    } else {
+                        Ok(Value::Text(Text::join(items.iter().map(|v| self.to_text(v)), &glue)))
+                    }
+                };
+                match fast_or_owned {
+                    Ok(v) => v,
+                    Err(owned) => {
+                        let mut rendered = Vec::with_capacity(owned.len());
+                        for v in &owned {
+                            if let Value::Ref(id) = *v {
+                                if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                                    if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                        let t = self.invoke(pt, idx, "operator\"\"", v.clone(), Value::Null, Vec::new())?;
+                                        if let Value::Text(txt) = t {
+                                            rendered.push(txt);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            rendered.push(self.to_text(v));
+                        }
+                        Value::Text(Text::join(rendered.into_iter(), &glue))
+                    }
+                }
+            }
+            // Split at delimiters beginning at or before End, even if they
+            // extend past it. Empty delimiters split between characters.
+            "splittext" => {
+                let t = text_arg(self, a.first());
+                let d = text_arg(self, a.get(1));
+                let (t, d) = (t.as_str(), d.as_str());
+                if t.is_empty() {
+                    return Ok(Some(Value::list(Vec::new())));
+                }
+                let start = num(a, 2, 1.0);
+                let start = if start as i64 == 0 { 1.0 } else { start };
+                let bounds = text_bounds(t.len(), start, num(a, 3, 0.0));
+                let keep = a.get(4).is_some_and(Value::truthy);
+                let mut parts = Vec::new();
+                let mut last = 0;
+                if d.is_empty() {
+                    for (i, _) in t.char_indices().skip(1).filter(|(i, _)| *i > bounds.start).take_while(|(i, _)| *i <= bounds.end) {
+                        parts.push(Value::str(&t[last..i]));
+                        last = i;
+                    }
+                } else if let Some(tail) = t.get(bounds.start..) {
+                    let delimiter = keep.then(|| Value::str(d));
+                    for (i, _) in tail.match_indices(d).take_while(|(i, _)| bounds.start + i <= bounds.end) {
+                        let cut = bounds.start + i;
+                        parts.push(Value::str(&t[last..cut]));
+                        if let Some(delimiter) = &delimiter {
+                            parts.push(delimiter.clone());
+                        }
+                        last = cut + d.len();
+                    }
+                }
+                parts.push(Value::str(&t[last..]));
+                Value::list(parts)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_path(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
+        Ok(Some(match name {
+            "text2path" => {
+                let path = s(self, 0);
+                self.find_type(&path)
+                    .filter(|t| t.index() != 0)
+                    .map(Value::Path)
+                    .or_else(|| {
+                        use dm::ast::ProcDeclKind::{Proc, Verb};
+                        let (prefix, name) = path.rsplit_once('/')?;
+                        let (owner, kind) = prefix.rsplit_once('/')?;
+                        let kind = match kind {
+                            "proc" => Proc,
+                            "verb" => Verb,
+                            _ => return None,
+                        };
+                        let global = owner.is_empty();
+                        let ty = if global { self.tree.root().index() } else { self.find_type(owner)? };
+                        let declaration = self.ty(ty).procs.get(name)?.declaration.as_deref()?;
+                        (declaration.kind == kind && !declaration.location.is_builtins())
+                            .then(|| Value::proc_ref((!global).then_some(ty), name, global))
+                    })
+                    .unwrap_or(Value::Null)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_text(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
+        Ok(Some(match name {
+            "findlasttext" | "findlasttextEx" => {
+                let hay = text_arg(self, a.first());
+                let needle = text_arg(self, a.get(1));
+                let h = hay.as_str().as_bytes();
+                let n = needle.as_str().as_bytes();
+                let len = h.len() as i64;
+                // Both limits are inclusive positions of the start of a match.
+                let position = |value: f32| {
+                    let value = value as i64;
+                    if value <= 0 { len + 1 + value } else { value }
+                };
+                let start = position(num(a, 2, 0.0)).min(len + 1);
+                let end = position(num(a, 3, 1.0)).max(1);
+                let insensitive = name == "findlasttext";
+                let result = if start < end {
+                    0
+                } else if n.is_empty() {
+                    start
+                } else {
+                    let lo = (end - 1) as usize;
+                    let hi = ((start - 1) as usize).saturating_add(n.len()).min(h.len());
+                    h.get(lo..hi).and_then(|span| {
+                        let index = if !insensitive {
+                            span.windows(n.len()).rposition(|candidate| candidate == n)
+                        } else if h.is_ascii() && n.is_ascii() {
+                            ascii_case_matches(span, n).next_back()
+                        } else {
+                            span.windows(n.len()).rposition(|candidate| {
+                                if candidate.eq_ignore_ascii_case(n) {
+                                    return true;
+                                }
+                                if candidate.is_ascii() || n.is_ascii() {
+                                    return false;
+                                }
+                                std::str::from_utf8(candidate).is_ok_and(|s| caseless_cmp(s, needle.as_str()) == Ordering::Equal)
+                            })
+                        };
+                        index.map(|i| (lo + i + 1) as i64)
+                    }).unwrap_or(0)
+                };
+                Value::Num(result as f32)
+            }
+            "trimtext" => Value::str(a.first().map(text_only).unwrap_or_default().trim_matches(|c: char| {
+                c <= ' ' || c.is_whitespace() || matches!(c, '\u{180e}' | '\u{200b}' | '\u{feff}')
+            })),
+            "spantext" | "nonspantext" | "spantext_char" | "nonspantext_char" => {
+                let (t, set) = (s(self, 0), s(self, 1));
+                Value::Num(span_text(&t, &set, num(a, 2, 1.0), name.ends_with("_char"), name.starts_with("span")) as f32)
+            }
+            "splicetext" | "splicetext_char" => splice_text(
+                text_only(&arg(a, 0)), num(a, 1, 1.0), num(a, 2, 0.0),
+                text_only(&arg(a, 3)), name == "splicetext_char",
+            )?,
+            // Character-position versions.
+            "text2ascii_char" => {
+                let pos = num(a, 1, 1.0) as i64;
+                let input = text_arg(self, a.first());
+                let mut chars = input.as_str().chars();
+                let code = match pos {
+                    0 => None,
+                    p if p < 0 => chars.nth_back((p.unsigned_abs() - 1) as usize),
+                    p => chars.nth((p - 1) as usize),
+                };
+                Value::Num(code.map_or(0, |c| if c == text::LEGACY_ESCAPE { 65533 } else { c as u32 }) as f32)
+            }
+            "addtext" => {
+                let mut out = String::new();
+                for value in a {
+                    out.push_str(text_arg(self, Some(value)).as_str());
+                }
+                Value::str(&out)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_cmptext(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "cmptextEx" => Value::bool(a.first().is_none_or(|first| a[1..].iter().all(|value| first.dm_eq(value)))),
+            _ => return Ok(None),
+        }))
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct CountingAllocator;
+
+    impl CountingAllocator {
+        fn record() {
+            let _ = ALLOCATIONS.try_with(|count| {
+                if let Some(n) = count.get() {
+                    count.set(Some(n + 1));
+                }
+            });
+        }
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            Self::record();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            Self::record();
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATIONS.with(|count| {
+            count.set(Some(0));
+            let result = run();
+            (result, count.replace(None).unwrap())
+        })
+    }
+
+    #[test]
+    fn text2path_resolves_declared_proc_and_verb_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("paths.dme");
+        std::fs::write(&dme, "\
+/proc/global_test()
+    return 1
+/mob/proc/local_test()
+    return 2
+/mob/verb/say_verb(message as text)
+    return message
+/mob/child
+").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        let mob = vm.find_type("/mob").unwrap();
+        let cases = [
+            ("/proc/global_test", Value::proc_ref(None, "global_test", true)),
+            ("/mob/proc/local_test", Value::proc_ref(Some(mob), "local_test", false)),
+            ("/mob/verb/say_verb", Value::proc_ref(Some(mob), "say_verb", false)),
+            ("/mob", Value::Path(mob)),
+            ("/mob/proc/say_verb", Value::Null),
+            ("/mob/verb/local_test", Value::Null),
+            ("/mob/child/verb/say_verb", Value::Null),
+            ("/mob/verb/missing", Value::Null),
+            ("/mob/say_verb", Value::Null),
+            ("/verb/global_test", Value::Null),
+            ("/proc/abs", Value::Null),
+            ("/", Value::Null),
+        ];
+        for (path, expected) in cases {
+            let actual = vm.ext_path("text2path", &[Value::str(path)]).unwrap().unwrap();
+            assert!(actual.dm_eq(&expected), "unexpected text2path result for {path}");
+            if !matches!(expected, Value::Null) {
+                assert_eq!(&*vm.flat(&actual), path);
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_text_has_no_case_folding_allocations() {
+        let hay = "Command: Open Airlock";
+        let needle = "aIRLOCK";
+        let (_, old_allocs) = allocations(|| {
+            black_box(hay).to_lowercase().find(&black_box(needle).to_lowercase())
+        });
+        assert_eq!(old_allocs, 2);
+
+        let original = Text::plain("already lowercase");
+        let ((pos, last, equal, order, unchanged, missing), allocs) = allocations(|| {
+            let hay = black_box(hay);
+            let needle = black_box(needle);
+            (
+                find_text(hay, needle, 1.0, 0.0, false, false),
+                ascii_case_matches(hay.as_bytes(), needle.as_bytes()).next_back(),
+                caseless_eq("Airlock", needle),
+                caseless_cmp("OPEN", "open"),
+                change_case(&original, false),
+                replace_text(hay, "missing", "x", 1.0, 0.0, false, false),
+            )
+        });
+        assert_eq!(pos, 15);
+        assert_eq!(last, Some(14));
+        assert!(equal);
+        assert_eq!(order, Ordering::Equal);
+        assert!(unchanged.same_node(&original));
+        assert!(matches!(missing, Cow::Borrowed(_)));
+        assert_eq!(allocs, 0);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark, run manually in release mode"]
+    fn ascii_text_microbenchmark() {
+        const ITERATIONS: u32 = 500_000;
+        fn measure<T>(label: &str, mut run: impl FnMut() -> T) {
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                black_box(run());
+            }
+            eprintln!("{label}: {:.1} ns/op", start.elapsed().as_nanos() as f64 / f64::from(ITERATIONS));
+        }
+
+        let hay = "Command: Open Airlock";
+        let needle = "aIRLOCK";
+        measure("find lowercase copies", || black_box(hay).to_lowercase().find(&black_box(needle).to_lowercase()));
+        measure("find ASCII", || find_text(black_box(hay), black_box(needle), 1.0, 0.0, false, false));
+        measure("compare lowercase copies", || black_box("Airlock").to_lowercase() == black_box(needle).to_lowercase());
+        measure("compare ASCII", || caseless_eq(black_box("Airlock"), black_box(needle)));
+    }
+}

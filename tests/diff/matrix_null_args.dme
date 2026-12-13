@@ -1,0 +1,55 @@
+/proc/show_mat(matrix/M)
+	return "[round(M.a, 0.001)] [round(M.b, 0.001)] [round(M.c, 0.001)] [round(M.d, 0.001)] [round(M.e, 0.001)] [round(M.f, 0.001)]"
+
+/proc/show_raw(matrix/M)
+	return "[M.a],[M.b],[M.c],[M.d],[M.e],[M.f]"
+
+/proc/try_case(code)
+	try
+		switch(code)
+			if(1) return show_mat(matrix(, 0, 0, 0, 0.8, 0))
+			if(2) return show_mat(matrix(1, , 0, 0, 0.8, 0))
+			if(3) return show_mat(matrix(1, 0, 0, 0, 0.8, ))
+			if(4) return show_mat(matrix(1, 0, 0, 0, 0.8, 0))
+			if(5) return show_mat(matrix(null, 0))
+			if(6) return show_mat(matrix(null))
+			if(7) return show_mat(matrix(0))
+			if(8) return show_mat(matrix(1))
+			if(9) return show_mat(matrix(null, MATRIX_COPY | MATRIX_MODIFY))
+			if(10)
+				var/matrix/M = matrix(2, 0, 3, 0, 4, 5)
+				return show_mat(matrix(M, 0, 0, 0, 0.8, 0))
+			if(11) return show_mat(matrix(null, MATRIX_INVERT))
+			if(12) return show_mat(matrix(null, MATRIX_INVERT | MATRIX_MODIFY))
+			if(13)
+				var/matrix/A = matrix(2, 0, 1, 0, 3, 2)
+				return show_mat(matrix(null, A, 0.5, MATRIX_INTERPOLATE))
+			if(14)
+				var/matrix/A = matrix(2, 0, 1, 0, 3, 2)
+				return show_mat(matrix(A, null, 0.5, MATRIX_INTERPOLATE))
+			if(15)
+				var/matrix/A = matrix(2, 0, 1, 0, 3, 2)
+				return show_mat(matrix(1, A, 0.5, MATRIX_INTERPOLATE))
+			if(16)
+				var/matrix/A = matrix(2, 0, 1, 0, 3, 2)
+				var/matrix/R = matrix(A, null, MATRIX_COPY | MATRIX_MODIFY)
+				return "[R == A] [show_mat(A)]"
+			if(17)
+				var/matrix/A = matrix(2, 0, 1, 0, 3, 2)
+				return show_mat(matrix(null, A, MATRIX_COPY | MATRIX_MODIFY))
+			if(18) return show_mat(matrix(null, 2, MATRIX_SCALE))
+			if(19) return show_mat(matrix(2, null, MATRIX_SCALE))
+			if(20) return show_mat(matrix(null, 5, MATRIX_TRANSLATE))
+			if(21)
+				var/matrix/m4 = new /matrix(, 0, 0, 0, 0.8, 0)
+				return show_raw(m4)
+			if(22)
+				var/matrix/m5 = new /matrix(null, null, null, null, null, null)
+				return show_raw(m5)
+	catch(var/exception/e)
+		return "ERR"
+
+/world/New()
+	for(var/i in 1 to 22)
+		world.log << "[i]: [try_case(i)]"
+	del world

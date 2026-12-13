@@ -1,0 +1,10 @@
+/world/New()
+ var/text = "a b c"
+ for(var/start = -8 to 8)
+  world.log << "start [start] [findlasttext(text, " ", start)] [findlasttextEx(text, "b ", start)] [findlasttext(text, "", start)]"
+ for(var/end = -8 to 8)
+  world.log << "end [end] [findlasttext(text, " ", 0, end)] [findlasttextEx(text, "b ", 0, end)]"
+ world.log << "case [findlasttext("AbAB", "ab")] [findlasttextEx("AbAB", "ab")] [findlasttextEx("AbAB", "AB")]"
+ world.log << "unicode [findlasttextEx("éé", "é")] [findlasttextEx("éé", "é", 2)] [findlasttextEx("éé", "é", 3)] [findlasttext("Ää", "ä")]"
+ world.log << "limits [findlasttext("ababa", "aba", 2, 3)] [findlasttext("ababa", "aba", 4, 3)] [findlasttext("abc", "", 0, 0)]"
+ del(world)

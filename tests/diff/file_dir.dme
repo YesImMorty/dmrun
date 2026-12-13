@@ -1,0 +1,16 @@
+#define FILE_DIR "file_dir/first"
+#define FILE_DIR file_dir/second
+#include "file_dir/included.dm"
+
+/world/New()
+#ifdef FILE_DIR
+	world.log << "defined 1"
+#else
+	world.log << "defined 0"
+#endif
+	world.log << "local [file2text('file-dir-local.txt')]"
+	world.log << "order [file2text('file-dir-shared.txt')]"
+	world.log << "second [file2text('file-dir-second.txt')]"
+	world.log << "included [file_dir_included()]"
+	world.log << "case [file2text('FILE-DIR-CASE.TXT')]"
+	del(world)

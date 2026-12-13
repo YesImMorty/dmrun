@@ -1,0 +1,13 @@
+/world/New()
+    var/regex/a = regex("(x)", "ig")
+    var/regex/b = regex("(x)", "gi")
+    var/regex/sensitive = regex("(x)", "g")
+    var/regex/once = regex("(x)", "i")
+    var/text = "XxX"
+    world.log << "[a.Find(text)] [a.Find(text)] [b.Find(text)] [sensitive.Find(text)] [once.Replace(text, "-")]"
+    world.log << "[a.next] [a.group[1]] [b.next] [b.group[1]]"
+    for(var/i in 1 to 80)
+        var/regex/churn = regex("item[i]", "ig")
+        churn.Find("item", 1)
+    world.log << "[a.Find(text)] [b.Find(text)] [sensitive.Find(text)]"
+    shutdown()

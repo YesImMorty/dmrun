@@ -1,0 +1,77 @@
+// Captured local pointers retain the right frame through async calls and
+// nested spawns, even when reached through a shared list.
+/proc/bump_async(p)
+    set waitfor = FALSE
+    sleep(1)
+    *p += 2
+    world.log << "async pointer [*p]"
+
+/proc/check_async()
+    var/x = 50
+    var/p = &x
+    var/list/L = list(p)
+    spawn(-1)
+        bump_async(L[1])
+        sleep(2)
+        world.log << "async child [x]"
+    sleep(3)
+    world.log << "async parent [x]"
+
+/proc/check_nested()
+    var/x = 60
+    var/p = &x
+    spawn(-1)
+        spawn(1)
+            *p += 2
+            world.log << "nested child [x] [*p]"
+        sleep(2)
+        world.log << "nested middle [x] [*p]"
+    world.log << "nested parent [x]"
+    sleep(4)
+
+/proc/check_delayed()
+    var/x = 70
+    var/p = &x
+    spawn(1)
+        *p += 2
+        world.log << "delayed child [x] [*p]"
+    sleep(3)
+    world.log << "delayed parent [x] [*p]"
+
+/proc/check_nested_immediate()
+    var/x = 80
+    var/p = &x
+    spawn(-1)
+        spawn(-1)
+            *p += 2
+            world.log << "immediate inner [x] [*p]"
+        world.log << "immediate middle [x] [*p]"
+    world.log << "immediate parent [x] [*p]"
+
+/proc/check_zero_delay()
+    var/x = 90
+    var/p = &x
+    spawn(0)
+        *p += 2
+        world.log << "zero child [x] [*p]"
+    sleep(2)
+    world.log << "zero parent [x] [*p]"
+
+/proc/check_returned()
+    var/x = 100
+    var/p = &x
+    spawn(1)
+        world.log << "returned read [isnull(*p)]"
+        *p = 10
+        *p += 2
+        world.log << "returned write [isnull(*p)] [x]"
+
+/world/New()
+    check_async()
+    check_nested()
+    check_delayed()
+    check_nested_immediate()
+    check_zero_delay()
+    check_returned()
+    sleep(3)
+    del(world)

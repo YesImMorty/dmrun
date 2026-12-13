@@ -1,0 +1,45 @@
+/world
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+/proc/try_export(label, addr, file_arg, persist, clients, method)
+	try
+		var/r = world.Export(addr, file_arg, persist, clients, method)
+		if(isnull(r))
+			world.log << "[label] => null"
+		else if(islist(r))
+			world.log << "[label] => list(len=[length(r)],status=[r["STATUS"]],content_null=[isnull(r["CONTENT"])])"
+		else
+			world.log << "[label] => [r]"
+	catch(var/exception/e)
+		world.log << "[label] => ERR: [trimtext(e.name)]"
+
+/world/New()
+	..()
+	// HTTP POST requires a non-empty associative list in BYOND 516.1689.
+	try_export("post_null", "http://127.0.0.1:1/p", null, 0, null, "POST")
+	try_export("post_empty", "http://127.0.0.1:1/p", list(), 0, null, "POST")
+	try_export("post_nonassoc", "http://127.0.0.1:1/p", list("a", "b"), 0, null, "POST")
+	try_export("post_num", "http://127.0.0.1:1/p", 42, 0, null, "POST")
+	try_export("post_str", "http://127.0.0.1:1/p", "hello", 0, null, "POST")
+	try_export("post_rsc", "http://127.0.0.1:1/p", 'icons/facings_rect.dmi', 0, null, "POST")
+	try_export("post_file", "http://127.0.0.1:1/p", file("icons/facings_rect.dmi"), 0, null, "POST")
+
+	// Associative lists (even with null values or mixed non-assoc entries) pass validation.
+	try_export("post_nullval", "http://127.0.0.1:1/p", list("a" = null), 0, null, "POST")
+	try_export("post_mixed", "http://127.0.0.1:1/p", list("a" = "1", "b"), 0, null, "POST")
+	try_export("post_lower", "http://127.0.0.1:1/p", null, 0, null, "post")
+
+	// GET/HEAD/DELETE/PUT and Clients with offline mobs return structured transport status on ECONNREFUSED.
+	var/mob/M = new
+	try_export("http_get", "http://127.0.0.1:1/g", null, 0, null, null)
+	try_export("http_get_list", "http://127.0.0.1:1/g", list("k" = "v"), 0, null, "GET")
+	try_export("http_head", "http://127.0.0.1:1/h", null, 0, null, "HEAD")
+	try_export("http_put_rsc", "http://127.0.0.1:1/u", 'icons/facings_rect.dmi', 0, null, "PUT")
+	try_export("http_delete", "http://127.0.0.1:1/d", null, 0, null, "DELETE")
+	try_export("http_clients_mob", "http://127.0.0.1:1/c", null, 0, M, null)
+	try_export("http_clients_list", "http://127.0.0.1:1/c", null, 0, list(M, null), null)
+
+	world.log << "import_outside=[isnull(world.Import())]"
+	shutdown()

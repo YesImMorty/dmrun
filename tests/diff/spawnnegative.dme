@@ -1,0 +1,10 @@
+/world/New()
+ var/x = 0
+ spawn(-1)
+  world.log << "spawn start [x]"
+  x = 1
+  sleep(1)
+  world.log << "spawn resumed [x]"
+ world.log << "caller [x]"
+ sleep(2)
+ del(world)

@@ -1,0 +1,91 @@
+/proc/out(t)
+	world.log << t
+/proc/show(list/L)
+	if(!L)
+		return "null"
+	var/t = "("
+	for(var/x in L)
+		t += "[x]"
+		if(!isnum(x) && !isnull(L[x]))
+			t += "=[L[x]]"
+		t += ","
+	return t + ")"
+
+/world/New()
+	..()
+	var/list/L = list(1, 2, 3)
+	L += 4
+	L += list(5, 6)
+	out(show(L) + " [L.len] [length(L)]")
+	L -= 2
+	L -= list(5, 6)
+	out(show(L))
+	L.Add(7, 8)
+	out("[L.Remove(7)] [L.Remove(99)] " + show(L))
+	out("[L.Find(3)] [L.Find(99)] [L[1]] [L[L.len]]")
+	L.Insert(2, "x", "y")
+	out(show(L))
+	L.Cut(2, 4)
+	out(show(L))
+	var/list/C = L.Copy(2)
+	out(show(C) + " " + show(L.Copy()))
+	L.Cut()
+	out("[L.len]")
+	var/list/A = list("a" = 1, "b" = 2)
+	A["c"] = 3
+	A["a"] = 10
+	out(show(A) + " [A["b"]] [A["zz"]] [A.len]")
+	A -= "b"
+	out(show(A))
+	var/list/D = list(1, 2, 2, 3, 2)
+	D -= 2
+	out(show(D))
+	D.Remove(2)
+	out(show(D))
+	D |= 3
+	D |= 9
+	out(show(D))
+	var/list/E = list(1, 2, 3, 4)
+	E &= list(2, 4, 6)
+	out(show(E))
+	out("[2 in E] [3 in E] [("a" in A)] [(10 in A)]")
+	var/list/F = new /list(3)
+	out("[F.len] [isnull(F[1])]")
+	F.len = 5
+	out("[F.len]")
+	F.len = 1
+	out("[F.len]")
+	var/list/G = list(3, 1, 2)
+	G.Swap(1, 3)
+	out(show(G))
+	var/list/S = list("x", "y")
+	var/list/T = S
+	T += "z"
+	out(show(S) + " [S == T] [list(1) == list(1)]")
+	var/list/U = S + "w"
+	out(show(S) + show(U))
+	var/list/N = list(list(1, 2), list(3))
+	var/list/inner = N[1]
+	out("[N.len] [inner.len] [length(N[2])]")
+	var/total = 0
+	for(var/i in 1 to 5)
+		total += i
+	out("[total]")
+	var/k = ""
+	for(var/key, value in A)
+		k += "[key]:[value];"
+	out(k)
+	out(jointext(list("a", 1, null, "b"), "-"))
+	var/list/RM = list(1, 2, 3, 4, 2)
+	out("[RM.Remove(list(2, 4, 9))] [jointext(RM, ",")] [RM.Remove(list(7))] [RM.Add(list(5, 6))] [jointext(RM, ",")]")
+	var/list/AA = list("x" = 1, "y" = 2, "z" = 3)
+	var/list/BB = list("y", "z", "w")
+	out(show(AA & BB) + " " + show(AA ^ BB) + " " + show(list(1, 2, 3) & list(2, 3, 4)) + " " + show(list(1, 2) | list(2, 3)))
+	var/list/pk = list(1, 2, 3)
+	out("[pk.Join(",")]")
+	// Multi-dimensional lists.
+	var/list/md = new /list(3, 0)
+	var/list/md2[2][3]
+	var/list/md3 = new /list(2, 2, 1)
+	out("md [md.len] [islist(md[1])] [length(md[1])] [md2.len] [length(md2[2])] [isnull(md2[1][1])] [length(md3[2][1])]")
+	del(world)

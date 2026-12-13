@@ -1,0 +1,42 @@
+// contents lists: adding moves things in (an area takes turfs), removing moves them out.
+/area/a
+/area/b
+/obj/box
+/obj/item
+
+/world/New()
+	world.maxx = 3
+	world.maxy = 3
+	world.maxz = 1
+	var/turf/T = locate(1, 1, 1)
+	var/turf/T2 = locate(2, 1, 1)
+	var/area/A = new /area/a
+	A.contents += T
+	A.contents.Add(T2)
+	world.log << "area [T.loc == A] [T2.loc == A] [A.contents.len] [(T in A.contents)] [(T in A)]"
+	var/area/B = new /area/b
+	B.contents |= T
+	world.log << "moved [T.loc == B] [(T in A.contents)] [A.contents.len]"
+	var/obj/box/X = new(T)
+	var/obj/item/I = new
+	X.contents += I
+	world.log << "obj [I.loc == X] [X.contents.len]"
+	X.contents -= I
+	world.log << "removed [isnull(I.loc)] [X.contents.len]"
+	X.contents.Add(I)
+	X.contents.Remove(I)
+	world.log << "add/remove [isnull(I.loc)]"
+	var/list/L = X.contents
+	L += I
+	world.log << "via var [I.loc == X]"
+	var/image/IM = new
+	IM.loc = X
+	var/image/IM2 = image('icons/walls.dmi', X)
+	world.log << "image loc [IM.loc == X] [IM2.loc == X] [(IM in X.contents)] [(IM2 in X.contents)] [X.contents.len]"
+	var/atom/movable/M = new(T)
+	world.log << "movable [M.loc == T] [(M in T.contents)] [ismovable(M)] [isobj(M)] [istype(M, /obj)] [M.x] [M.y]"
+	M.loc = T2
+	world.log << "movable moved [M.loc == T2] [(M in T.contents)] [(M in T2.contents)] [M.x]"
+	X.contents += M
+	world.log << "movable contained [M.loc == X] [(M in X.contents)] [(M in T2.contents)]"
+	del(world)

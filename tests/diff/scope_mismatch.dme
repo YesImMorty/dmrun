@@ -1,0 +1,19 @@
+/obj
+ var/icon_preview = "objdefault"
+ var/static/global_preview = "shared"
+/turf/test
+ icon_state = "rock"
+/datum/other
+ var/static/icon_preview = "otherpreview"
+ var/icon_state = "other"
+ var/static/global_preview = "otherstatic"
+/world/New()
+ var/obj/P = /turf/test
+ world.log << "path [P::icon_preview] [P::icon_state] [P::global_preview]"
+ P = new /datum/other
+ world.log << "object [P::icon_preview] [P::icon_state] [P::global_preview]"
+ P = 5
+ world.log << "number [P::icon_preview] [P::global_preview]"
+ P = null
+ world.log << "null [P::icon_preview] [P::global_preview]"
+ del(world)

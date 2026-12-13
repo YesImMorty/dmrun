@@ -1,0 +1,46 @@
+// A spawned block has its own locals, including across sleep and proc calls.
+/proc/bump(p)
+    *p += 2
+
+/proc/start_child()
+    var/x = 10
+    spawn(1)
+        sleep(1)
+        bump(&x)
+        world.log << "child local [x]"
+    return
+
+/proc/start_immediate()
+    var/x = 20
+    spawn(-1)
+        bump(&x)
+        world.log << "immediate child [x]"
+    world.log << "immediate parent [x]"
+
+/proc/parent_stays()
+    var/x = 30
+    spawn(1)
+        bump(&x)
+        world.log << "later child [x]"
+    sleep(3)
+    world.log << "later parent [x]"
+
+/proc/captured_pointer()
+    var/x = 40
+    var/p = &x
+    var/list/L = list(p)
+    spawn(-1)
+        var/q = L[1]
+        bump(q)
+        world.log << "captured child [x] [*p] [*q]"
+    var/q = L[1]
+    world.log << "captured parent [x] [*p] [*q]"
+
+/world/New()
+    start_immediate()
+    captured_pointer()
+    start_child()
+    parent_stays()
+    sleep(5)
+    world.log << "done"
+    del(world)

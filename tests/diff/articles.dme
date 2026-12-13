@@ -1,0 +1,62 @@
+// Differential test: which names count as proper (no "the"/"a") when embedded in text.
+/obj/thing
+
+/world/New()
+	..()
+	var/list/names = list("李雷", "\improper 李雷", "\proper zoe", "いろは", "한국", "zoe kaider", "Zoe", "иван", "Иван", "αβ", "é", "É", "ß", "ª", "ǆ", "ǅ", "ⅰ", "ｚoe", "Ｚoe", "1st", "_x", " zoe", "'zoe", "(zoe", "-", "")
+	for(var/n in names)
+		var/obj/thing/a = new
+		a.name = n
+		world.log << "<[n]> [a] says|\The [a] says|see \the [a]|\A [a]|see \a [a]"
+	// Implicit "the" is capitalized at the start of a sentence, judged from the literal text.
+	var/obj/thing/a = new
+	a.name = "zoe"
+	var/e = ""
+	var/t = "Hi."
+	var/n = 5
+	world.log << "<b>[a]</b> says|1"
+	world.log << "<span class='x'>[a]</span>|2"
+	world.log << " [a]|3"
+	world.log << "\"[a]\"|4"
+	world.log << "'[a]|5"
+	world.log << "([a]|6"
+	world.log << "&nbsp;[a]|7"
+	world.log << "[e][a]|8"
+	world.log << "[t][a]|9"
+	world.log << "<>[a]|10"
+	world.log << "< [a]|11"
+	world.log << "<br>[a]|12"
+	world.log << "<b>\the [a]</b>|13"
+	world.log << "<b x='>'>[a]|14"
+	world.log << "\t[a]|15"
+	world.log << "<!-- c -->[a]|16"
+	world.log << "x>[a]|17"
+	world.log << "x> [a]|18"
+	world.log << "x>> [a]|19"
+	world.log << "x<b>>[a]|20"
+	world.log << "a>b<c>[a]|21"
+	world.log << "<i [a]>|22"
+	world.log << "Hi. [a]|23"
+	world.log << "Hi.[a]|24"
+	world.log << "Hi! [a]|25"
+	world.log << "Hi? [a]|26"
+	world.log << "Hi, [a]|27"
+	world.log << "Hi.) [a]|28"
+	world.log << "Hi.\" [a]|29"
+	world.log << "Hi. <b>[a]|30"
+	world.log << "Hi.</b> [a]|31"
+	world.log << "Hi.~[a]|32"
+	world.log << "Hi.&nbsp;[a]|33"
+	world.log << "Hi. [n] [a]|34"
+	world.log << "[e]. [a]|35"
+	world.log << "[t] [a]|36"
+	world.log << "\the [a]|37"
+	world.log << "\a [a]|38"
+	world.log << "\A [a]|39"
+	world.log << "Hi. \the [a]|40"
+	world.log << "\the [a]. [a]|41"
+	world.log << "[a] [a]|42"
+	world.log << "[a]. [a]|43"
+	world.log << "a<b .>[a]|44"
+	world.log << "。[a]|45"
+	del(src)

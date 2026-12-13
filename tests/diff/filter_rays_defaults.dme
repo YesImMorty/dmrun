@@ -1,0 +1,19 @@
+// BYOND 516 rays filter defaults: flags defaults to FILTER_OVERLAY|FILTER_UNDERLAY (3)
+// when omitted, 0 when explicitly passed null; size defaults to world.icon_size / 2.
+/datum/filter_field_names
+	var/density
+	var/threshold
+	var/factor
+
+/world/New()
+	var/R = filter(type = "rays")
+	world.log << "default: x=[R:x] y=[R:y] size=[R:size] offset=[R:offset] density=[R:density] threshold=[R:threshold] flags=[R:flags]"
+	var/R2 = filter(type = "rays", size = 40, color = "#33ff66", density = 5, threshold = 0.2)
+	world.log << "custom: x=[R2:x] y=[R2:y] size=[R2:size] offset=[R2:offset] density=[R2:density] threshold=[R2:threshold] flags=[R2:flags]"
+	var/R3 = filter(type = "rays", flags = 0)
+	world.log << "zero_flags: [R3:flags]"
+	var/R4 = filter(type = "rays", flags = null)
+	world.log << "null_flags: [R4:flags]"
+	var/R5 = filter(type = "rays", size = null, density = null, threshold = null, offset = null)
+	world.log << "null_fields: size=[R5:size] density=[R5:density] threshold=[R5:threshold] offset=[R5:offset] flags=[R5:flags]"
+	del(world)

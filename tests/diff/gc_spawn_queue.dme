@@ -1,0 +1,14 @@
+// A due spawn remains queued while an earlier task triggers collection.
+/datum/queued_probe
+    var/n = 7
+
+/world/New()
+    spawn(1)
+        var/datum/queued_probe/temporary = new
+        temporary = null
+    var/datum/queued_probe/D = new
+    spawn(1)
+        world.log << "queued [D.n]"
+    D = null
+    sleep(3)
+    del(world)

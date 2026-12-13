@@ -1,0 +1,14 @@
+/* prelude */ #define GUARD 9
+#define ONE 1 /* cross
+*/
+#define /* middle */ THREE 3
+#if 0
+/* hidden
+*/ #endif
+/proc/f()
+	return 1
+/* note */ /proc/g()
+	return 2
+/world/New()
+	world.log << "[GUARD][ONE][THREE][g()]"
+	del world

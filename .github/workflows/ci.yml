@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-workspace
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+  native-client:
+    name: Native Client Tests (headless)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-native-client
+          workspaces: |
+            native-client
+
+      - name: Run native-client unit tests
+        run: cargo test --manifest-path native-client/Cargo.toml --no-default-features --lib
+
+  web-and-services:
+    name: Web Client, Studio, CF Hub & VS Code Ext
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install web client dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Build & test web client + native-shell + launcher-web
+        working-directory: client
+        run: |
+          npm run typecheck
+          npm run build
+          npm run build:native-shell
+          npm run build:launcher-web
+          npm test
+
+      - name: Build & test DMRun Studio frontend
+        run: |
+          node studio/build.mjs
+          node --test studio/test/studio.test.mjs
+
+      - name: Typecheck & test Serverless Hub (cf-hub)
+        run: |
+          ./client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
+          node --test services/cf-hub/test/hub.test.mjs
+
+      - name: Build & test VS Code extension
+        working-directory: tools/vscode-dmrun
+        run: |
+          node build.mjs
+          node test/extension.test.mjs

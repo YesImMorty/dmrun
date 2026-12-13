@@ -1,0 +1,33 @@
+/world/New()
+	var/f_miss = file("length_file_definitely_missing_xyz.bin")
+	world.log << "miss: [isnull(length(f_miss))] [isnull(length_char(f_miss))] [isnull(lentext(f_miss))]"
+
+	fdel("tmp_length_zero.bin")
+	fdel("tmp_length_data.bin")
+	fdel("tmp_length_t2f.bin")
+
+	fcopy("length_file_definitely_missing_xyz.bin", "tmp_length_zero.bin")
+	var/f_zero = file("tmp_length_zero.bin")
+	world.log << "zero: [isnull(length(f_zero))] [length(f_zero)] [length_char(f_zero)] [lentext(f_zero)]"
+
+	text2file("hello", "tmp_length_t2f.bin")
+	var/f_t2f = file("tmp_length_t2f.bin")
+	world.log << "t2f: [length(f_t2f)] [length_char(f_t2f)] [lentext(f_t2f)]"
+
+	var/f_write = file("tmp_length_data.bin")
+	f_write << "abc"
+	world.log << "data: [length(f_write)] [length_char(f_write)] [lentext(f_write)]"
+
+	var/f_rsc = fcopy_rsc(f_write)
+	world.log << "rsc: [length(f_rsc)] [length_char(f_rsc)] [lentext(f_rsc)]"
+
+	var/f_lit = 'length_file.dme'
+	world.log << "lit_gt0: [length(f_lit) > 0] [length_char(f_lit) == length(f_lit)] [lentext(f_lit) == length(f_lit)]"
+
+	var/icon/I = icon()
+	world.log << "icon: [length(I)] [length_char(I)] [lentext(I)]"
+
+	fdel("tmp_length_zero.bin")
+	fdel("tmp_length_data.bin")
+	fdel("tmp_length_t2f.bin")
+	del world

@@ -1,0 +1,1464 @@
+//! DreamMaker lexical analysis.
+//!
+//! Strings deliberately retain their escape sequences: the runtime, rather
+//! than the lexer, implements DM's text escape semantics. Raw strings have a
+//! distinct payload so they never need an in-band sentinel.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::io::Read;
+use std::path::Path;
+
+use crate::ast::Ident2;
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
+
+pub(crate) type LexerNames = Rc<RefCell<HashSet<Ident2>>>;
+use crate::{Context, DMError, FileId, HasLocation, Location, Severity};
+
+/// String literal contents and the processing mode required by the runtime.
+#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum StrLit {
+    /// A quoted or block string whose backslash escapes are still source text.
+    Cooked(Box<str>),
+    /// An `@` string. Its contents are verbatim and cannot be interpolated.
+    Raw(Box<str>),
+}
+
+impl StrLit {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Cooked(text) | Self::Raw(text) => text,
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Cooked(text) | Self::Raw(text) => text.into_string(),
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        matches!(self, Self::Raw(_))
+    }
+}
+
+impl From<StrLit> for String {
+    fn from(value: StrLit) -> Self {
+        value.into_string()
+    }
+}
+
+/// A punctuation token recognized by DreamMaker.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Punctuation {
+    Tab,
+    Newline,
+    Space,
+    Not,
+    NotEq,
+    DoubleQuote,
+    Hash,
+    TokenPaste,
+    TokenRepeat,
+    Mod,
+    FloatMod,
+    FloatModAssign,
+    ModAssign,
+    BitAnd,
+    And,
+    AndAssign,
+    BitAndAssign,
+    SingleQuote,
+    LParen,
+    RParen,
+    Mul,
+    Pow,
+    MulAssign,
+    Add,
+    PlusPlus,
+    AddAssign,
+    Comma,
+    Sub,
+    MinusMinus,
+    SubAssign,
+    Dot,
+    Super,
+    Ellipsis,
+    Slash,
+    BlockComment,
+    LineComment,
+    DivAssign,
+    Colon,
+    CloseColon,
+    Scope,
+    AssignInto,
+    Semicolon,
+    Less,
+    LShift,
+    LShiftAssign,
+    LessEq,
+    LessOrGreater,
+    LessGreater,
+    Assign,
+    Eq,
+    Greater,
+    GreaterEq,
+    RShift,
+    RShiftAssign,
+    QuestionMark,
+    SafeDot,
+    SafeColon,
+    SafeLBracket,
+    LBracket,
+    RBracket,
+    BitXor,
+    BitXorAssign,
+    LBrace,
+    BlockString,
+    BitOr,
+    BitOrAssign,
+    Or,
+    OrAssign,
+    RBrace,
+    BitNot,
+    NotEquiv,
+    Equiv,
+    In,
+}
+
+impl Punctuation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tab => "\t",
+            Self::Newline => "\n",
+            Self::Space => " ",
+            Self::Not => "!",
+            Self::NotEq => "!=",
+            Self::DoubleQuote => "\"",
+            Self::Hash => "#",
+            Self::TokenPaste => "##",
+            Self::TokenRepeat => "###",
+            Self::Mod => "%",
+            Self::FloatMod => "%%",
+            Self::FloatModAssign => "%%=",
+            Self::ModAssign => "%=",
+            Self::BitAnd => "&",
+            Self::And => "&&",
+            Self::AndAssign => "&&=",
+            Self::BitAndAssign => "&=",
+            Self::SingleQuote => "'",
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::Mul => "*",
+            Self::Pow => "**",
+            Self::MulAssign => "*=",
+            Self::Add => "+",
+            Self::PlusPlus => "++",
+            Self::AddAssign => "+=",
+            Self::Comma => ",",
+            Self::Sub => "-",
+            Self::MinusMinus => "--",
+            Self::SubAssign => "-=",
+            Self::Dot => ".",
+            Self::Super => "..",
+            Self::Ellipsis => "...",
+            Self::Slash => "/",
+            Self::BlockComment => "/*",
+            Self::LineComment => "//",
+            Self::DivAssign => "/=",
+            Self::Colon | Self::CloseColon => ":",
+            Self::Scope => "::",
+            Self::AssignInto => ":=",
+            Self::Semicolon => ";",
+            Self::Less => "<",
+            Self::LShift => "<<",
+            Self::LShiftAssign => "<<=",
+            Self::LessEq => "<=",
+            Self::LessOrGreater => "<=>",
+            Self::LessGreater => "<>",
+            Self::Assign => "=",
+            Self::Eq => "==",
+            Self::Greater => ">",
+            Self::GreaterEq => ">=",
+            Self::RShift => ">>",
+            Self::RShiftAssign => ">>=",
+            Self::QuestionMark => "?",
+            Self::SafeDot => "?.",
+            Self::SafeColon => "?:",
+            Self::SafeLBracket => "?[",
+            Self::LBracket => "[",
+            Self::RBracket => "]",
+            Self::BitXor => "^",
+            Self::BitXorAssign => "^=",
+            Self::LBrace => "{",
+            Self::BlockString => "{\"",
+            Self::BitOr => "|",
+            Self::BitOrAssign => "|=",
+            Self::Or => "||",
+            Self::OrAssign => "||=",
+            Self::RBrace => "}",
+            Self::BitNot => "~",
+            Self::NotEquiv => "~!",
+            Self::Equiv => "~=",
+            Self::In => "in",
+        }
+    }
+
+    pub fn single_quoted(self) -> &'static str {
+        match self {
+            Self::Tab => "'\t'",
+            Self::Newline => "'\n'",
+            Self::Space => "' '",
+            Self::Not => "'!'",
+            Self::NotEq => "'!='",
+            Self::DoubleQuote => "'\"'",
+            Self::Hash => "'#'",
+            Self::TokenPaste => "'##'",
+            Self::TokenRepeat => "'###'",
+            Self::Mod => "'%'",
+            Self::FloatMod => "'%%'",
+            Self::FloatModAssign => "'%%='",
+            Self::ModAssign => "'%='",
+            Self::BitAnd => "'&'",
+            Self::And => "'&&'",
+            Self::AndAssign => "'&&='",
+            Self::BitAndAssign => "'&='",
+            Self::SingleQuote => "'''",
+            Self::LParen => "'('",
+            Self::RParen => "')'",
+            Self::Mul => "'*'",
+            Self::Pow => "'**'",
+            Self::MulAssign => "'*='",
+            Self::Add => "'+'",
+            Self::PlusPlus => "'++'",
+            Self::AddAssign => "'+='",
+            Self::Comma => "','",
+            Self::Sub => "'-'",
+            Self::MinusMinus => "'--'",
+            Self::SubAssign => "'-='",
+            Self::Dot => "'.'",
+            Self::Super => "'..'",
+            Self::Ellipsis => "'...'",
+            Self::Slash => "'/'",
+            Self::BlockComment => "'/*'",
+            Self::LineComment => "'//'",
+            Self::DivAssign => "'/='",
+            Self::Colon | Self::CloseColon => "':'",
+            Self::Scope => "'::'",
+            Self::AssignInto => "':='",
+            Self::Semicolon => "';'",
+            Self::Less => "'<'",
+            Self::LShift => "'<<'",
+            Self::LShiftAssign => "'<<='",
+            Self::LessEq => "'<='",
+            Self::LessOrGreater => "'<=>'",
+            Self::LessGreater => "'<>'",
+            Self::Assign => "'='",
+            Self::Eq => "'=='",
+            Self::Greater => "'>'",
+            Self::GreaterEq => "'>='",
+            Self::RShift => "'>>'",
+            Self::RShiftAssign => "'>>='",
+            Self::QuestionMark => "'?'",
+            Self::SafeDot => "'?.'",
+            Self::SafeColon => "'?:'",
+            Self::SafeLBracket => "'?['",
+            Self::LBracket => "'['",
+            Self::RBracket => "']'",
+            Self::BitXor => "'^'",
+            Self::BitXorAssign => "'^='",
+            Self::LBrace => "'{'",
+            Self::BlockString => "'{\"'",
+            Self::BitOr => "'|'",
+            Self::BitOrAssign => "'|='",
+            Self::Or => "'||'",
+            Self::OrAssign => "'||='",
+            Self::RBrace => "'}'",
+            Self::BitNot => "'~'",
+            Self::NotEquiv => "'~!'",
+            Self::Equiv => "'~='",
+            Self::In => "'in'",
+        }
+    }
+}
+
+impl fmt::Display for Punctuation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Longest forms precede their prefixes.
+const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
+    (b"...", Punctuation::Ellipsis),
+    (b"<<=", Punctuation::LShiftAssign),
+    (b">>=", Punctuation::RShiftAssign),
+    (b"&&=", Punctuation::AndAssign),
+    (b"||=", Punctuation::OrAssign),
+    (b"%%=", Punctuation::FloatModAssign),
+    (b"<=>", Punctuation::LessOrGreater),
+    (b"\t", Punctuation::Tab),
+    (b"\n", Punctuation::Newline),
+    (b" ", Punctuation::Space),
+    (b"!=", Punctuation::NotEq),
+    (b"!", Punctuation::Not),
+    (b"\"", Punctuation::DoubleQuote),
+    (b"###", Punctuation::TokenRepeat),
+    (b"##", Punctuation::TokenPaste),
+    (b"#", Punctuation::Hash),
+    (b"%%", Punctuation::FloatMod),
+    (b"%=", Punctuation::ModAssign),
+    (b"%", Punctuation::Mod),
+    (b"&&", Punctuation::And),
+    (b"&=", Punctuation::BitAndAssign),
+    (b"&", Punctuation::BitAnd),
+    (b"'", Punctuation::SingleQuote),
+    (b"(", Punctuation::LParen),
+    (b")", Punctuation::RParen),
+    (b"**", Punctuation::Pow),
+    (b"*=", Punctuation::MulAssign),
+    (b"*", Punctuation::Mul),
+    (b"++", Punctuation::PlusPlus),
+    (b"+=", Punctuation::AddAssign),
+    (b"+", Punctuation::Add),
+    (b",", Punctuation::Comma),
+    (b"--", Punctuation::MinusMinus),
+    (b"-=", Punctuation::SubAssign),
+    (b"-", Punctuation::Sub),
+    (b"..", Punctuation::Super),
+    (b".", Punctuation::Dot),
+    (b"/*", Punctuation::BlockComment),
+    (b"//", Punctuation::LineComment),
+    (b"/=", Punctuation::DivAssign),
+    (b"/", Punctuation::Slash),
+    (b"::", Punctuation::Scope),
+    (b":=", Punctuation::AssignInto),
+    (b":", Punctuation::Colon),
+    (b";", Punctuation::Semicolon),
+    (b"<<", Punctuation::LShift),
+    (b"<=", Punctuation::LessEq),
+    (b"<>", Punctuation::LessGreater),
+    (b"<", Punctuation::Less),
+    (b"==", Punctuation::Eq),
+    (b"=", Punctuation::Assign),
+    (b">=", Punctuation::GreaterEq),
+    (b">>", Punctuation::RShift),
+    (b">", Punctuation::Greater),
+    (b"?.", Punctuation::SafeDot),
+    (b"?:", Punctuation::SafeColon),
+    (b"?[", Punctuation::SafeLBracket),
+    (b"?", Punctuation::QuestionMark),
+    (b"[", Punctuation::LBracket),
+    (b"]", Punctuation::RBracket),
+    (b"^=", Punctuation::BitXorAssign),
+    (b"^", Punctuation::BitXor),
+    (b"{\"", Punctuation::BlockString),
+    (b"{", Punctuation::LBrace),
+    (b"||", Punctuation::Or),
+    (b"|=", Punctuation::BitOrAssign),
+    (b"|", Punctuation::BitOr),
+    (b"}", Punctuation::RBrace),
+    (b"~!", Punctuation::NotEquiv),
+    (b"~=", Punctuation::Equiv),
+    (b"~", Punctuation::BitNot),
+];
+
+/// A documentation comment's target item.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum DocTarget {
+    FollowingItem,
+    EnclosingItem,
+}
+
+/// Line and block documentation comments.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum CommentKind {
+    Block,
+    Line,
+}
+
+/// A documentation comment, without its opening and closing delimiters.
+#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DocComment {
+    pub kind: CommentKind,
+    pub target: DocTarget,
+    pub text: Box<str>,
+}
+
+impl DocComment {
+    pub fn new(kind: CommentKind, target: DocTarget) -> Self {
+        Self { kind, target, text: Box::default() }
+    }
+
+    pub fn describe_type(&self) -> &'static str {
+        match (self.kind, self.target) {
+            (CommentKind::Block, DocTarget::FollowingItem) => "/**",
+            (CommentKind::Block, DocTarget::EnclosingItem) => "/*!",
+            (CommentKind::Line, DocTarget::FollowingItem) => "///",
+            (CommentKind::Line, DocTarget::EnclosingItem) => "//!",
+        }
+    }
+}
+
+impl fmt::Display for DocComment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.describe_type())?;
+        f.write_str(&self.text)?;
+        if self.kind == CommentKind::Block {
+            f.write_str("*/")?;
+        }
+        Ok(())
+    }
+}
+
+/// A single lexical token.
+#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Token {
+    /// Convenience value for parsers. The lexer itself does not emit this.
+    Eof,
+    Punct(Punctuation),
+    /// Identifier text and whether a space or tab immediately followed it.
+    Ident(#[serde(with = "macro_ident")] Ident2, bool),
+    /// A non-interpolated string. Raw and cooked contents are explicit.
+    String(StrLit),
+    InterpStringBegin(String),
+    InterpStringPart(String),
+    InterpStringEnd(String),
+    Resource(String),
+    Int(i32),
+    Float(f32),
+    DocComment(DocComment),
+    /// In-band syntax pragma transition emitted by `Preprocessor` for `Parser`.
+    Pragma(crate::SyntaxState),
+}
+
+// Lexer tokens in a directive journal are independent of the compiled
+// object tree's AST identifier dictionary.
+mod macro_ident {
+    use super::Ident2;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(name: &Ident2, serializer: S) -> Result<S::Ok,S::Error> {
+        serializer.serialize_str(name.as_str())
+    }
+    pub fn deserialize<'de,D: Deserializer<'de>>(deserializer: D) -> Result<Ident2,D::Error> {
+        Ok(String::deserialize(deserializer)?.into())
+    }
+}
+
+impl Token {
+    pub fn is_whitespace(&self) -> bool {
+        matches!(
+            self,
+            Self::DocComment(_)
+                | Self::Eof
+                | Self::Punct(Punctuation::Tab)
+                | Self::Punct(Punctuation::Newline)
+                | Self::Punct(Punctuation::Space)
+        )
+    }
+
+    pub fn is_ident(&self, ident: &str) -> bool {
+        matches!(self, Self::Ident(candidate, _) if candidate == ident)
+    }
+
+    /// Whether pretty-printing should insert a separator before this token.
+    pub fn separate_from(&self, previous: &Token) -> bool {
+        use Punctuation::*;
+        const SPACED: &[Punctuation] = &[
+            In, Eq, NotEq, Mod, FloatMod, And, BitAndAssign, AndAssign, Mul, Pow,
+            MulAssign, Add, AddAssign, Sub, SubAssign, DivAssign, Colon, AssignInto,
+            Less, LShift, LShiftAssign, LessEq, LessOrGreater, LessGreater, Assign,
+            Greater, GreaterEq, RShift, RShiftAssign, QuestionMark, BitXorAssign,
+            BitOrAssign, OrAssign, Or,
+        ];
+        if [self, previous].into_iter().any(|token| {
+            matches!(token, Token::Punct(punctuation) if SPACED.contains(punctuation))
+        }) {
+            return true;
+        }
+
+        if matches!(previous, Token::Ident(_, true) | Token::Punct(Comma)) {
+            return true;
+        }
+        match (previous, self) {
+            (Token::Ident(_, _), Token::Punct(_))
+            | (Token::Ident(_, _), Token::InterpStringEnd(_))
+            | (Token::Ident(_, _), Token::InterpStringPart(_))
+            | (Token::Punct(_), Token::Ident(_, _))
+            | (Token::InterpStringBegin(_), Token::Ident(_, _))
+            | (Token::InterpStringPart(_), Token::Ident(_, _)) => false,
+            (Token::Ident(_, _), _) | (_, Token::Ident(_, _)) => true,
+            _ => false,
+        }
+    }
+
+    pub fn single_quoted(&self) -> Cow<'static, str> {
+        match self {
+            Self::Eof => Cow::Borrowed("EOF"),
+            Self::Punct(punctuation) => Cow::Borrowed(punctuation.single_quoted()),
+            _ => Cow::Owned(format!("'{self}'")),
+        }
+    }
+}
+
+/// Format a raw string without changing its contents.
+fn format_raw(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    if !text.contains('"') && !text.contains('\r') && !text.contains('\n') {
+        return write!(f, "@\"{text}\"");
+    }
+    if !text.contains("\"}") {
+        return write!(f, "@{{\"{text}\"}}");
+    }
+    let mut salt = 0usize;
+    loop {
+        let delimiter = if salt == 0 { "dmrun".to_owned() } else { format!("dmrun{salt}") };
+        if !text.contains(&delimiter) {
+            return write!(f, "@({delimiter}){text}{delimiter}");
+        }
+        salt += 1;
+    }
+}
+
+impl fmt::Display for StrLit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cooked(text) => Quote(text).fmt(f),
+            Self::Raw(text) => format_raw(f, text),
+        }
+    }
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("__EOF__"),
+            Self::Punct(punctuation) => punctuation.fmt(f),
+            Self::Ident(ident, _) => f.write_str(ident),
+            Self::String(string) => string.fmt(f),
+            Self::InterpStringBegin(text) => write!(f, "\"{text}["),
+            Self::InterpStringPart(text) => write!(f, "]{text}["),
+            Self::InterpStringEnd(text) => write!(f, "]{text}\""),
+            Self::Resource(path) => write!(f, "'{path}'"),
+            Self::Int(value) => FormatFloat(*value as f32).fmt(f),
+            Self::Float(value) => FormatFloat(*value).fmt(f),
+            Self::DocComment(comment) => comment.fmt(f),
+            Self::Pragma(_) => Ok(()),
+        }
+    }
+}
+
+/// Quote source text whose escapes have not yet been interpreted.
+pub struct Quote<'a>(pub &'a str);
+
+impl fmt::Display for Quote<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.contains("\"}") {
+            format_raw(f, self.0)
+        } else if self.0.contains('"') || self.0.contains('\n') {
+            write!(f, "{{\"{}\"}}", self.0)
+        } else {
+            write!(f, "\"{}\"", self.0)
+        }
+    }
+}
+
+/// Format a number using DM's ordinary six-significant-digit presentation.
+pub struct FormatFloat(pub f32);
+
+impl fmt::Display for FormatFloat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = self.0;
+        if value.is_nan() {
+            return f.write_str(if value.is_sign_negative() { "-1.#IND" } else { "1.#IND" });
+        }
+        if value.is_infinite() {
+            return f.write_str(if value.is_sign_negative() { "-1.#INF" } else { "1.#INF" });
+        }
+        if value == 0.0 {
+            return f.write_str("0");
+        }
+
+        let exponent = value.abs().log10().floor();
+        let factor = 10.0f32.powf(5.0 - exponent);
+        if exponent >= 6.0 || exponent <= -5.0 {
+            let mantissa = (value * factor).round() * 1.0e-5;
+            let mut precision = 0;
+            while precision < 5
+                && (mantissa * 10.0f32.powi(precision))
+                    != (mantissa * 10.0f32.powi(precision)).round()
+            {
+                precision += 1;
+            }
+            write!(f, "{:.*}e{:+04}", precision as usize, mantissa, exponent)
+        } else {
+            write!(f, "{}", (value * factor).round() / factor)
+        }
+    }
+}
+
+/// A token and its source position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocatedToken {
+    pub location: Location,
+    pub token: Token,
+}
+
+impl LocatedToken {
+    pub const fn new(location: Location, token: Token) -> Self {
+        Self { location, token }
+    }
+}
+
+fn from_latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| byte as char).collect()
+}
+
+/// Decode source as UTF-8, using one Unicode scalar per byte for legacy files.
+pub fn from_utf8_or_latin1(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => from_latin1(error.as_bytes()),
+    }
+}
+
+/// Borrow valid UTF-8 and allocate only for legacy source bytes.
+pub fn from_utf8_or_latin1_borrowed(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(from_latin1(bytes)),
+    }
+}
+
+/// Byte cursor with DM's one-byte-per-column source locations.
+pub struct LocationTracker<'a> {
+    inner: Cow<'a, [u8]>,
+    offset: usize,
+    location: Location,
+    at_line_end: bool,
+}
+
+impl<'a> LocationTracker<'a> {
+    pub fn new(file: FileId, inner: Cow<'a, [u8]>) -> Self {
+        let offset = if inner.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
+        Self {
+            inner,
+            offset,
+            location: Location { file, line: 0, column: 0 },
+            at_line_end: true,
+        }
+    }
+
+    pub fn from_location(location: Location, inner: Cow<'a, [u8]>) -> Self {
+        let at_line_end = location.column == u16::MAX;
+        Self { inner, offset: 0, location: location.pred(), at_line_end }
+    }
+
+    pub fn count_location<'b>(file: FileId, content: &'b [u8]) -> Location {
+        let mut tracker = LocationTracker::<'b>::new(file, Cow::Borrowed(content));
+        tracker.by_ref().for_each(drop);
+        tracker.location()
+    }
+
+    pub fn location(&self) -> Location {
+        self.location
+    }
+
+    pub fn remaining(&self) -> &[u8] {
+        &self.inner[self.offset..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.remaining().first().copied()
+    }
+}
+
+impl fmt::Debug for LocationTracker<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocationTracker")
+            .field("offset", &self.offset)
+            .field("location", &self.location)
+            .field("at_line_end", &self.at_line_end)
+            .finish()
+    }
+}
+
+impl Iterator for LocationTracker<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        let &byte = self.inner.get(self.offset)?;
+        if self.at_line_end {
+            self.at_line_end = false;
+            self.location.line = self.location.line.checked_add(1)
+                .expect("per-file source line limit exceeded");
+            self.location.column = 0;
+        }
+        self.offset += 1;
+        self.location.column = self.location.column.checked_add(1)
+            .expect("per-line source column limit exceeded");
+        if byte == b'\n' {
+            self.at_line_end = true;
+        }
+        Some(byte)
+    }
+}
+
+fn buffer_read<R: Read>(file: FileId, mut reader: R) -> Result<Vec<u8>, DMError> {
+    let mut bytes = Vec::new();
+    if let Err(error) = reader.read_to_end(&mut bytes) {
+        return Err(DMError::new(LocationTracker::count_location(file, &bytes), "i/o error reading file").with_cause(error));
+    }
+    Ok(bytes)
+}
+
+/// Read a complete source file, retaining the partial-read location on error.
+pub fn buffer_file(file: FileId, path: &Path) -> Result<Vec<u8>, DMError> {
+    let mut bytes = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| Vec::with_capacity(metadata.len() as usize + 1))
+        .unwrap_or_default();
+    let mut file_handle = std::fs::File::open(path).map_err(|error| {
+        DMError::new(Location { file, line: 1, column: 1 }, "i/o error opening file").with_cause(error)
+    })?;
+    if let Err(error) = file_handle.read_to_end(&mut bytes) {
+        return Err(DMError::new(LocationTracker::count_location(file, &bytes), "i/o error reading file").with_cause(error));
+    }
+    Ok(bytes)
+}
+
+#[derive(Copy, Clone, Debug)]
+enum StringEnd {
+    Quote,
+    Block,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Interpolation {
+    end: StringEnd,
+    brackets: usize,
+    parentheses: usize,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Directive {
+    None,
+    Hash,
+    Ordinary,
+    Stringy,
+}
+
+/// Streaming lexer. Diagnostics are registered on the compilation context.
+pub struct Lexer<'ctx> {
+    context: &'ctx Context,
+    pub(crate) names: LexerNames,
+    input: LocationTracker<'ctx>,
+    last_token_start: usize,
+    final_newline: bool,
+    at_line_head: bool,
+    close_allowed: bool,
+    directive: Directive,
+    interpolations: Vec<Interpolation>,
+}
+
+impl fmt::Debug for Lexer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lexer")
+            .field("input", &self.input)
+            .field("final_newline", &self.final_newline)
+            .field("at_line_head", &self.at_line_head)
+            .field("close_allowed", &self.close_allowed)
+            .field("directive", &self.directive)
+            .field("interpolations", &self.interpolations)
+            .finish()
+    }
+}
+
+impl HasLocation for Lexer<'_> {
+    fn location(&self) -> Location {
+        self.input.location()
+    }
+}
+
+impl<'ctx> Lexer<'ctx> {
+    pub fn new<I: Into<Cow<'ctx, [u8]>>>(context: &'ctx Context, file: FileId, input: I) -> Self {
+        Self::from_input(context, LocationTracker::new(file, input.into()))
+    }
+
+    pub fn from_input(context: &'ctx Context, input: LocationTracker<'ctx>) -> Self {
+        Self {
+            context,
+            input,
+            names: Default::default(),
+            last_token_start: 0,
+            final_newline: false,
+            at_line_head: true,
+            close_allowed: true,
+            directive: Directive::None,
+            interpolations: Vec::new(),
+        }
+    }
+
+    /// Verbatim source slice covered by the most recently emitted token.
+    pub(crate) fn last_token_raw(&self) -> Cow<'_, str> {
+        let start = self.last_token_start.min(self.input.offset);
+        from_utf8_or_latin1_borrowed(&self.input.inner[start..self.input.offset])
+    }
+
+    pub fn from_read<R: Read>(context: &'ctx Context, file: FileId, reader: R) -> Result<Self, DMError> {
+        Ok(Self::new(context, file, buffer_read(file, reader)?))
+    }
+
+    pub fn from_file(context: &'ctx Context, file: FileId, path: &Path) -> Result<Self, DMError> {
+        Ok(Self::new(context, file, buffer_file(file, path)?))
+    }
+
+    pub fn remaining(&self) -> &[u8] {
+        self.input.remaining()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.peek()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let previous_line = self.input.location().line;
+        let byte = self.input.next();
+        if self.input.location().line > previous_line {
+            self.at_line_head = true;
+            self.directive = Directive::None;
+        }
+        if let Some(byte) = byte {
+            if byte != b' ' && byte != b'\t' {
+                self.at_line_head = false;
+            }
+        }
+        byte
+    }
+
+    fn error(&self, location: Location, message: impl Into<String>) {
+        DMError::new(location, message).register(self.context);
+    }
+
+    /// Skip insignificant horizontal layout, or one continued physical line.
+    fn skip_layout(&mut self, continuation: bool) {
+        let mut continuation = if continuation { 2 } else { 0 };
+        loop {
+            match self.peek() {
+                Some(b'\r') => {
+                    self.next_byte();
+                }
+                Some(b' ' | b'\t') if !self.at_line_head || continuation > 0 => {
+                    self.next_byte();
+                    self.close_allowed = false;
+                }
+                Some(b'\n') if continuation == 2 => {
+                    self.next_byte();
+                    continuation = 1;
+                    self.close_allowed = true;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn read_punctuation(&mut self, first: u8) -> Option<Punctuation> {
+        for &(literal, punctuation) in PUNCTUATION_TABLE {
+            if literal[0] == first && self.input.remaining().starts_with(&literal[1..]) {
+                for _ in 1..literal.len() {
+                    self.next_byte();
+                }
+                return Some(punctuation);
+            }
+        }
+        None
+    }
+
+    fn read_identifier(&mut self) -> (Ident2, bool) {
+        let start = self.input.offset - 1;
+        while self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            self.next_byte();
+        }
+        let text = std::str::from_utf8(&self.input.inner[start..self.input.offset]).expect("ASCII identifier");
+        let mut names = self.names.borrow_mut();
+        let name = if let Some(shared) = names.get(text) {
+            shared.clone()
+        } else {
+            let name = Ident2::from(text);
+            names.insert(name.clone());
+            name
+        };
+        (name, matches!(self.peek(), Some(b' ' | b'\t')))
+    }
+
+    fn read_resource(&mut self, start: Location) -> Token {
+        let mut bytes = Vec::new();
+        while let Some(byte) = self.next_byte() {
+            match byte {
+                b'\'' => return Token::Resource(from_utf8_or_latin1(bytes)),
+                b'\\' => match self.next_byte() {
+                    Some(escaped) => bytes.push(escaped),
+                    None => {
+                        bytes.push(b'\\');
+                        break;
+                    }
+                },
+                other => bytes.push(other),
+            }
+        }
+        self.error(start, "unterminated resource literal");
+        Token::Resource(from_utf8_or_latin1(bytes))
+    }
+
+    fn skip_line_continuation_layout(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r')) {
+            self.next_byte();
+        }
+    }
+
+    /// Read the raw message payload of `#warn` / `#error` to end of line
+    /// (supporting `\` line continuations, without `[...]` string interpolation).
+    fn read_directive_message(&mut self, first: u8) -> Token {
+        let mut bytes = Vec::new();
+        let mut next = Some(first);
+        loop {
+            let Some(byte) = next.take().or_else(|| self.next_byte()) else {
+                break;
+            };
+            match byte {
+                b'\n' => break,
+                b'\r' => {
+                    if self.peek() == Some(b'\n') {
+                        self.next_byte();
+                        break;
+                    }
+                }
+                b'\\' => match self.peek() {
+                    Some(b'\n') => {
+                        self.next_byte();
+                    }
+                    Some(b'\r') => {
+                        self.next_byte();
+                        if self.peek() == Some(b'\n') {
+                            self.next_byte();
+                        }
+                    }
+                    _ => bytes.push(b'\\'),
+                },
+                other => bytes.push(other),
+            }
+        }
+        Token::String(StrLit::Raw(from_utf8_or_latin1(bytes).into_boxed_str()))
+    }
+
+    fn read_cooked_string(
+        &mut self,
+        start: Location,
+        end: StringEnd,
+        closing_interpolation: bool,
+        first: Option<u8>,
+    ) -> Token {
+        let mut bytes = Vec::new();
+        let mut escaped = false;
+        let mut opening_interpolation = false;
+        let mut next = first;
+
+        loop {
+            let byte = match next.take() {
+                Some(byte) => Some(byte),
+                None => self.next_byte(),
+            };
+            let Some(byte) = byte else {
+                if escaped {
+                    bytes.push(b'\\');
+                }
+                self.error(start, "unterminated string literal");
+                break;
+            };
+
+            if !escaped {
+                match end {
+                    StringEnd::Quote if byte == b'"' => break,
+                    StringEnd::Block if byte == b'"' && self.peek() == Some(b'}') => {
+                        self.next_byte();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            match byte {
+                b'\r' | b'\n' if escaped => {
+                    escaped = false;
+                    if byte == b'\r' && self.peek() == Some(b'\n') {
+                        self.next_byte();
+                    }
+                    self.skip_line_continuation_layout();
+                }
+                _ if escaped => {
+                    bytes.push(b'\\');
+                    bytes.push(byte);
+                    escaped = false;
+                }
+                b'[' => {
+                    self.interpolations.push(Interpolation { end, brackets: 1, parentheses: 0 });
+                    opening_interpolation = true;
+                    break;
+                }
+                b'\\' => escaped = true,
+                other => bytes.push(other),
+            }
+        }
+
+        let text = from_utf8_or_latin1(bytes);
+        match (opening_interpolation, closing_interpolation) {
+            (true, true) => Token::InterpStringPart(text),
+            (true, false) => Token::InterpStringBegin(text),
+            (false, true) => Token::InterpStringEnd(text),
+            (false, false) => Token::String(StrLit::Cooked(text.into_boxed_str())),
+        }
+    }
+
+    fn read_raw_contents(&mut self, start: Location, terminator: &[u8], complex: bool) -> StrLit {
+        let mut bytes = Vec::new();
+        let mut simple_newline_reported = false;
+        loop {
+            let Some(byte) = self.next_byte() else {
+                self.error(start, "unterminated raw string");
+                break;
+            };
+            bytes.push(byte);
+            if bytes.ends_with(terminator) {
+                bytes.truncate(bytes.len() - terminator.len());
+                break;
+            }
+            if !complex && matches!(byte, b'\r' | b'\n') && !simple_newline_reported {
+                self.error(start, "line break in simple raw string");
+                simple_newline_reported = true;
+            }
+        }
+        if complex {
+            if bytes.starts_with(b"\r\n") {
+                bytes.drain(..2);
+            } else if matches!(bytes.first(), Some(b'\r' | b'\n')) {
+                bytes.drain(..1);
+            }
+            if bytes.ends_with(b"\r\n") {
+                bytes.truncate(bytes.len() - 2);
+            } else if matches!(bytes.last(), Some(b'\r' | b'\n')) {
+                bytes.pop();
+            }
+        }
+        StrLit::Raw(from_utf8_or_latin1(bytes).into_boxed_str())
+    }
+
+    fn read_raw_string(&mut self, start: Location) -> Token {
+        let string = match self.next_byte() {
+            None | Some(b'\n' | b'\r') => {
+                self.error(start, "unterminated raw string");
+                StrLit::Raw(Box::default())
+            }
+            Some(b'(') => {
+                let mut terminator = Vec::new();
+                loop {
+                    match self.next_byte() {
+                        Some(b')') => break,
+                        Some(byte) => terminator.push(byte),
+                        None => {
+                            self.error(start, "unterminated raw string terminator");
+                            return Token::String(StrLit::Raw(Box::default()));
+                        }
+                    }
+                }
+                if terminator.is_empty() {
+                    self.error(start, "empty raw string terminator");
+                    StrLit::Raw(Box::default())
+                } else {
+                    self.read_raw_contents(start, &terminator, true)
+                }
+            }
+            Some(b'{') if self.peek() == Some(b'"') => {
+                self.next_byte();
+                self.read_raw_contents(start, b"\"}", true)
+            }
+            Some(delimiter) => self.read_raw_contents(start, &[delimiter], false),
+        };
+        Token::String(string)
+    }
+
+    fn read_number(&mut self, start: Location, first: u8) -> Token {
+        let mut text = String::from(first as char);
+        let mut radix = 10u32;
+        let mut prefixed = false;
+        let mut integer = first != b'.';
+
+        if first == b'0' {
+            radix = 8;
+            let marker = self.peek();
+            let selected = match marker {
+                Some(b'x' | b'X') => Some(16),
+                Some(b'b' | b'B') => Some(2),
+                Some(b'o' | b'O') => Some(8),
+                _ => None,
+            };
+            if let Some(selected) = selected {
+                radix = selected;
+                prefixed = true;
+                text.push(self.next_byte().unwrap() as char);
+            }
+        }
+
+        let mut exponent_marker = false;
+        loop {
+            let Some(byte) = self.peek() else { break };
+            match byte {
+                b'_' => {
+                    self.next_byte();
+                }
+                b'.' if integer && radix != 16 && !prefixed => {
+                    integer = false;
+                    text.push(self.next_byte().unwrap() as char);
+                }
+                b'e' | b'E' if radix != 16 && !matches!(radix, 2) => {
+                    integer = false;
+                    exponent_marker = true;
+                    text.push(self.next_byte().unwrap() as char);
+                }
+                b'+' | b'-' if exponent_marker => {
+                    exponent_marker = false;
+                    text.push(self.next_byte().unwrap() as char);
+                }
+                b'#' if (text == "1" || text == "1.")
+                    && (self.input.remaining().starts_with(b"#INF")
+                        || self.input.remaining().starts_with(b"#IND")) =>
+                {
+                    text.push(self.next_byte().unwrap() as char);
+                    for _ in 0..3 {
+                        match self.next_byte() {
+                            Some(byte) => text.push(byte as char),
+                            None => break,
+                        }
+                    }
+                    return match text.as_str() {
+                        "1#INF" | "1.#INF" => Token::Float(f32::INFINITY),
+                        "1#IND" | "1.#IND" => Token::Float(f32::NAN),
+                        _ => {
+                            self.error(start, format!("bad float \"{text}\""));
+                            Token::Float(0.0)
+                        }
+                    };
+                }
+                _ if byte.is_ascii_digit() || (radix == 16 && byte.is_ascii_hexdigit()) => {
+                    exponent_marker = false;
+                    text.push(self.next_byte().unwrap() as char);
+                }
+                _ => break,
+            }
+        }
+
+        if integer {
+            let digits = if prefixed { &text[2..] } else { &text };
+            match i32::from_str_radix(digits, radix) {
+                Ok(value) => Token::Int(value),
+                Err(error) if radix == 10 => match text.parse::<f32>() {
+                    Ok(value) => {
+                        if value.to_string() != text {
+                            DMError::new(start, format!("precision loss of integer constant: \"{text}\" to {value}"))
+                                .set_severity(Severity::Warning)
+                                .register(self.context);
+                        }
+                        Token::Float(value)
+                    }
+                    Err(_) => {
+                        self.error(start, format!("bad base-{radix} integer \"{text}\": {error}"));
+                        Token::Int(0)
+                    }
+                },
+                Err(error) => {
+                    self.error(start, format!("bad base-{radix} integer \"{text}\": {error}"));
+                    Token::Int(0)
+                }
+            }
+        } else {
+            match text.parse::<f32>() {
+                Ok(value) => Token::Float(value),
+                Err(error) => {
+                    self.error(start, format!("bad float \"{text}\": {error}"));
+                    Token::Float(0.0)
+                }
+            }
+        }
+    }
+
+    fn skip_block_comment(&mut self, start: Location) -> Option<Token> {
+        let mut target = None;
+        match self.peek() {
+            Some(b'*') => {
+                self.next_byte();
+                target = Some(DocTarget::FollowingItem);
+            }
+            Some(b'!') => {
+                self.next_byte();
+                target = Some(DocTarget::EnclosingItem);
+            }
+            _ => {}
+        }
+
+        let mut depth = 1usize;
+        let mut bytes = Vec::new();
+        loop {
+            if self.input.remaining().starts_with(b"/*") {
+                self.next_byte();
+                self.next_byte();
+                depth += 1;
+                bytes.extend_from_slice(b"/*");
+                continue;
+            }
+            if self.input.remaining().starts_with(b"*/") {
+                self.next_byte();
+                self.next_byte();
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(b"*/");
+                continue;
+            }
+            match self.next_byte() {
+                Some(byte) => bytes.push(byte),
+                None => {
+                    self.error(start, "unterminated block comment");
+                    break;
+                }
+            }
+        }
+
+        Some(Token::DocComment(DocComment {
+            kind: CommentKind::Block,
+            target: target.unwrap_or(DocTarget::FollowingItem),
+            text: from_utf8_or_latin1(bytes).into_boxed_str(),
+        }))
+    }
+
+    fn skip_line_comment(&mut self) -> Option<Token> {
+        let mut target = None;
+        match self.peek() {
+            Some(b'/') => {
+                self.next_byte();
+                target = Some(DocTarget::FollowingItem);
+            }
+            Some(b'!') => {
+                self.next_byte();
+                target = Some(DocTarget::EnclosingItem);
+            }
+            _ => {}
+        }
+
+        let mut bytes = Vec::new();
+        let mut backslash = false;
+        loop {
+            match self.peek() {
+                None => break,
+                Some(b'\n') if !backslash => break,
+                Some(b'\r') if !backslash && self.input.remaining().get(1) == Some(&b'\n') => break,
+                Some(byte) => {
+                    let location = self.location();
+                    self.next_byte();
+                    if byte == b'\r' {
+                        continue;
+                    }
+                    if byte != b'\n' {
+                        bytes.push(byte);
+                    }
+                    if backslash {
+                        if byte == b'\n' {
+                            DMError::new(location, "backslash in line comment may be commenting out the following line")
+                                .set_severity(Severity::Warning)
+                                .register(self.context);
+                        }
+                        backslash = false;
+                    } else if byte == b'\\' {
+                        backslash = true;
+                    }
+                }
+            }
+        }
+
+        target.map(|target| {
+            Token::DocComment(DocComment {
+                kind: CommentKind::Line,
+                target,
+                text: from_utf8_or_latin1(bytes).into_boxed_str(),
+            })
+        })
+    }
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = LocatedToken;
+
+    fn next(&mut self) -> Option<LocatedToken> {
+        use Punctuation as P;
+        use Token as T;
+
+        let mut continuation = false;
+        let mut preserved_start: Option<usize> = None;
+        let mut illegal_reported = false;
+        loop {
+            // Horizontal whitespace is significant to the indenter even when
+            // it has no syntactic role in expressions or macro arguments.
+            if let Some(byte @ (b' ' | b'\t')) = self.peek() {
+                let location = self.location();
+                self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
+                self.next_byte();
+                self.close_allowed = false;
+                return Some(LocatedToken::new(location, T::Punct(if byte == b'\t' { P::Tab } else { P::Space })));
+            }
+            self.skip_layout(continuation);
+            continuation = false;
+            self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
+            let Some(first) = self.next_byte() else {
+                if self.final_newline {
+                    return None;
+                }
+                self.final_newline = true;
+                let mut location = self.location();
+                if !self.interpolations.is_empty() {
+                    self.error(location, "unterminated string interpolation");
+                    self.interpolations.clear();
+                }
+                location.column = location.column.saturating_add(1);
+                return Some(LocatedToken::new(location, T::Punct(P::Newline)));
+            };
+            let location = self.location();
+            let locate = |token| LocatedToken::new(location, token);
+
+            if self.directive == Directive::Stringy {
+                self.directive = Directive::None;
+                return Some(locate(self.read_directive_message(first)));
+            }
+
+            if first.is_ascii_digit() || (first == b'.' && self.peek().is_some_and(|byte| byte.is_ascii_digit())) {
+                self.close_allowed = false;
+                return Some(locate(self.read_number(location, first)));
+            }
+
+            let punctuation = self.read_punctuation(first).map(|punctuation| {
+                if punctuation == P::Colon
+                    && self.close_allowed
+                    && !matches!(self.peek(), None | Some(b'\r' | b'\n' | b' ' | b'\t'))
+                {
+                    P::CloseColon
+                } else {
+                    punctuation
+                }
+            });
+
+            return match punctuation {
+                Some(P::Hash) if self.directive == Directive::None => {
+                    self.directive = Directive::Hash;
+                    Some(locate(T::Punct(P::Hash)))
+                }
+                Some(P::BlockComment) => match self.skip_block_comment(location) {
+                    Some(comment) => Some(locate(comment)),
+                    None => continue,
+                },
+                Some(P::LineComment) => match self.skip_line_comment() {
+                    Some(comment) => Some(locate(comment)),
+                    None => continue,
+                },
+                Some(P::SingleQuote) => Some(locate(self.read_resource(location))),
+                Some(P::DoubleQuote) => Some(locate(self.read_cooked_string(location, StringEnd::Quote, false, None))),
+                Some(P::BlockString) => Some(locate(self.read_cooked_string(location, StringEnd::Block, false, None))),
+                Some(open @ (P::LBracket | P::SafeLBracket)) => {
+                    if let Some(interpolation) = self.interpolations.last_mut() {
+                        interpolation.brackets += 1;
+                    }
+                    Some(locate(T::Punct(open)))
+                }
+                Some(P::RBracket) => {
+                    let resumes_string = self.interpolations.last().is_some_and(|interpolation| {
+                        interpolation.brackets == 1 && interpolation.parentheses == 0
+                    });
+                    if resumes_string {
+                        let end = self.interpolations.pop().unwrap().end;
+                        return Some(locate(self.read_cooked_string(location, end, true, None)));
+                    }
+                    if let Some(interpolation) = self.interpolations.last_mut() {
+                        interpolation.brackets = interpolation.brackets.saturating_sub(1);
+                    }
+                    self.close_allowed = true;
+                    Some(locate(T::Punct(P::RBracket)))
+                }
+                Some(P::LParen) => {
+                    if let Some(interpolation) = self.interpolations.last_mut() {
+                        interpolation.parentheses += 1;
+                    }
+                    Some(locate(T::Punct(P::LParen)))
+                }
+                Some(P::RParen) => {
+                    if let Some(interpolation) = self.interpolations.last_mut() {
+                        interpolation.parentheses = interpolation.parentheses.saturating_sub(1);
+                    }
+                    self.close_allowed = true;
+                    Some(locate(T::Punct(P::RParen)))
+                }
+                Some(punctuation) => {
+                    self.close_allowed = false;
+                    Some(locate(T::Punct(punctuation)))
+                }
+                None => match first {
+                    b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                        let (ident, whitespace) = self.read_identifier();
+                        if self.directive == Directive::Hash {
+                            self.directive = if ident == "warn" || ident == "error" {
+                                Directive::Stringy
+                            } else {
+                                Directive::Ordinary
+                            };
+                        }
+                        if ident == "in" {
+                            return Some(locate(T::Punct(P::In)));
+                        }
+                        self.close_allowed = true;
+                        Some(locate(T::Ident(ident, whitespace)))
+                    }
+                    b'\\' => {
+                        let is_eol_continuation = self
+                            .input
+                            .remaining()
+                            .iter()
+                            .skip_while(|&&b| b == b' ' || b == b'\t')
+                            .next()
+                            .is_some_and(|&b| b == b'\r' || b == b'\n');
+                        if !is_eol_continuation && preserved_start.is_none() {
+                            preserved_start = Some(self.input.offset.saturating_sub(1));
+                        }
+                        self.at_line_head = false;
+                        continuation = is_eol_continuation;
+                        continue;
+                    }
+                    b'@' => Some(locate(self.read_raw_string(location))),
+                    _ => {
+                        if !illegal_reported {
+                            let mut message = format!("illegal byte 0x{first:x}");
+                            if first.is_ascii_graphic() || first == b' ' {
+                                use std::fmt::Write;
+                                let _ = write!(message, " ({:?})", first as char);
+                            }
+                            self.error(location, message);
+                            illegal_reported = true;
+                        }
+                        continue;
+                    }
+                },
+            };
+        }
+    }
+}

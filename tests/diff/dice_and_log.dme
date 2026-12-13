@@ -1,0 +1,34 @@
+/proc/dice(expression)
+	try
+		world.log << roll(expression)
+	catch(var/exception/e)
+		world.log << e.name
+
+/proc/log_of(number)
+	try
+		world.log << log(number)
+	catch(var/exception/e)
+		world.log << e.name
+
+/proc/log_base(base, number)
+	try
+		world.log << log(base, number)
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	dice("3d1+5")
+	dice("3d1-2")
+	dice("0d1+5")
+	dice("2d1+-2")
+	dice("2d1+")
+	dice("3D1+5")
+	dice("1d1junk")
+	dice("2d1-")
+	world.log << "[roll(3, 1)] [roll(3, 0)] [roll(-3, 1)] [roll(1)]"
+	log_of(1)
+	log_of(0)
+	log_base(2, 8)
+	log_base(1, 10)
+	log_base(2, -1)
+	del world

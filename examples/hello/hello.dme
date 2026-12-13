@@ -1,0 +1,6 @@
+// Demo world for the dmrun prototype. Plain DM: no engine-specific syntax.
+#include "code/helpers.dm"
+#include "code/world.dm"
+#include "code/mobs.dm"
+#include "code/objs.dm"
+#include "maps/hello.dmm"

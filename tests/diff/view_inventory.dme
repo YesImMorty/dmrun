@@ -1,0 +1,63 @@
+#include "view_inventory2.dmm"
+/world/New()
+ var/mob/M = new(locate(2,2,1))
+ var/obj/held = new(M)
+ var/obj/nested = new(held)
+ var/obj/sibling = new(M)
+ var/obj/sibling_nested = new(sibling)
+ var/obj/box = new(locate(3,2,1))
+ var/obj/boxed = new(box)
+ var/obj/boxed2 = new(boxed)
+ var/mob/other = new(locate(3,2,1))
+ var/obj/theirs = new(other)
+ var/obj/void = new
+ var/obj/void_child = new(void)
+ var/list/void_view = view(1, void)
+ var/list/void_oview = oview(1, void)
+ world.log << "void [void in void_view] [void_child in void_view] [void in void_oview] [void_child in void_oview]"
+ M.name = "mobcenter"
+ held.name = "held"
+ sibling.name = "sibling"
+ var/ordered = ""
+ for(var/atom/A in view(0, M))
+  ordered += "[A.name],"
+ world.log << "order [ordered]"
+ var/list/L = view(1, M)
+ var/ordered1 = ""
+ for(var/atom/A in L)
+  ordered1 += "[A.name],"
+ world.log << "order1 [ordered1]"
+ var/list/R = range(1, M)
+ var/list/O = oview(1, M)
+ var/turf/T = M.loc
+ var/area/ar = T.loc
+ var/turf_order = ""
+ for(var/atom/A in view(0, T))
+  turf_order += "[A.name],"
+ var/turf_other_order = ""
+ for(var/atom/A in oview(0, T))
+  turf_other_order += "[A.name],"
+ var/list/turf_o = oview(1, T)
+ world.log << "turfexcludes [T in turf_o] [ar in turf_o] [M in turf_o] [box in turf_o]"
+ world.log << "turfview [turf_order]"
+ world.log << "turfoview [turf_other_order]"
+ world.log << "area [ar in L] [L.len]"
+ world.log << "view [M in L] [held in L] [nested in L] [box in L] [boxed in L] [boxed2 in L] [other in L] [theirs in L]"
+ world.log << "range [M in R] [held in R] [nested in R] [box in R] [boxed in R] [boxed2 in R] [other in R] [theirs in R]"
+ world.log << "oview [M in O] [held in O] [nested in O] [box in O] [boxed in O] [other in O] [theirs in O]"
+ var/list/box_view = view(1, box)
+ var/list/held_view = view(1, held)
+ var/list/box_oview = oview(1, box)
+ world.log << "boxview [box in box_view] [boxed in box_view] [boxed2 in box_view] [M in box_view] [held in box_view]"
+ world.log << "heldview [M in held_view] [held in held_view] [nested in held_view] [box in held_view]"
+ var/list/held_o = oview(1, held)
+ var/list/nested_view = view(1, nested)
+ var/nested_order = ""
+ for(var/atom/A in held_view)
+  nested_order += "[A.name],"
+ world.log << "heldorder [nested_order]"
+ world.log << "held siblings [sibling in held_view] [sibling_nested in held_view] [sibling in held_o] [M in held_o] [nested in held_o]"
+ world.log << "nestedview [M in nested_view] [held in nested_view] [nested in nested_view] [sibling in nested_view] [box in nested_view]"
+ world.log << "boxoview [box in box_oview] [boxed in box_oview] [M in box_oview] [held in box_oview]"
+ world.log << "dist [get_dist(M, held)] [get_dist(M, nested)] [get_dist(M, box)]"
+ del(world)

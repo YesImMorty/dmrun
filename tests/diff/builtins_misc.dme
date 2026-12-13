@@ -1,0 +1,20 @@
+// trunc, cmptextEx, ispointer, newlist, values_product, values_cut_over.
+/obj/scroll
+/obj/book
+/world/New()
+	world.log << "[trunc(2.7)] [trunc(-2.7)] [trunc(5)]"
+	world.log << "[cmptextEx("a", "a", "a")] [cmptextEx("a", "A")] [cmptext("a", "A")]"
+	var/x = 1
+	world.log << "[ispointer(&x)] [ispointer(x)] [ispointer(null)]"
+	var/list/L = newlist(/obj/scroll, /obj/book)
+	world.log << "[L.len] [L[1]:type] [L[2]:type]"
+	var/list/A = list("a" = 2, "b" = 3, "c" = "x", "d" = 4)
+	world.log << values_product(A)
+	world.log << values_product(list())
+	var/list/B = list("a" = 1, "b" = 5, "c" = 10, "d" = "z", "e" = 5)
+	world.log << "[values_cut_over(B, 5)] [B.len] [B[1]] [B[B.len]]"
+	var/list/C = list("a" = 1, "b" = 5, "c" = 10)
+	world.log << "[values_cut_over(C, 5, 1)] [C.len]"
+	var/list/D = list("a" = 2, "a" = 3)
+	world.log << "[values_product(D)] [values_sum(D)]"
+	del world

@@ -1,0 +1,8 @@
+/* leading block comment */ /datum/comment_indent
+	var/a = 1
+			/// Extra indentation in a comment does not open a block.
+	var/b = 2
+/world/New()
+	var/datum/comment_indent/D = new
+	world.log << "comment [D.a][D.b]"
+	del world

@@ -1,0 +1,16 @@
+/datum/folder
+	var/list/contents = list("initial")
+
+/world/New()
+	var/datum/folder/a = new
+	var/datum/folder/b = new
+	a.contents = list("one", "two")
+	world.log << "[a.contents.len] [a.contents[1]] [b.contents.len] [b.contents[1]]"
+	a.contents += "three"
+	world.log << "[a.contents.len] [b.contents.len]"
+	var/obj/container = new
+	var/obj/item = new(container)
+	world.log << "[container.contents.len] [item.loc == container]"
+	container.contents = list()
+	world.log << "[container.contents.len] [isnull(item.loc)]"
+	del world

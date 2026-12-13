@@ -1,0 +1,11 @@
+// With DEBUG defined, runtime-error exceptions carry the absolute source file and line.
+#define DEBUG
+
+/proc/f()
+	CRASH("x")
+/world/New()
+	try
+		f()
+	catch(var/exception/e)
+		world.log << "debug [isnull(e.line)] [isnull(e.file)] [e.line] [e.file] [e.desc]"
+	del world

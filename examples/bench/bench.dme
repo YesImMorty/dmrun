@@ -1,0 +1,25 @@
+// Same file runs on BYOND and on dmrun: proc calls, datum vars, lists, strings.
+/proc/add(a, b)
+	return a + b
+
+/datum/thing
+	var/n = 0
+
+/datum/thing/proc/bump(x)
+	n += x
+
+/world/New()
+	..()
+	var/total = 0
+	var/datum/thing/T = new
+	var/list/L = list()
+	var/s = ""
+	for(var/i = 1 to 1000000)
+		total = add(total, i % 7)
+		T.bump(1)
+		if(i % 100 == 0)
+			L += i
+		if(i % 1000 == 0)
+			s = "[s][i % 10]"
+	world.log << "total=[total] n=[T.n] len=[length(L)] s=[length(s)]"
+	del(world)

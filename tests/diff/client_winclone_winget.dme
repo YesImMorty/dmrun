@@ -1,0 +1,54 @@
+/world
+	maxx = 2
+	maxy = 2
+	maxz = 1
+
+/client/AllowUpload(filename, filelength)
+	return ..()
+
+/client/Export(file)
+	return ..()
+
+/client/SendPage(msg, recipient, options)
+	return ..()
+
+/world/New()
+	..()
+	var/mob/player = new
+	var/obj/thing = new
+	var/list/bad_receivers = list(null, player, thing, world, list(), list(player, null), 12, "player", /mob)
+
+	for(var/i = 1 to bad_receivers.len)
+		var/r = bad_receivers[i]
+		try
+			winclone(r, "template", "copy")
+			world.log << "winclone([i]) => ok"
+		catch(var/exception/e1)
+			world.log << "winclone([i]) => [e1.name]"
+
+		try
+			winset(r, "copy", "is-visible=true")
+			world.log << "winset([i]) => ok"
+		catch(var/exception/e2)
+			world.log << "winset([i]) => [e2.name]"
+
+		try
+			winshow(r, "copy", 1)
+			world.log << "winshow([i]) => ok"
+		catch(var/exception/e3)
+			world.log << "winshow([i]) => [e3.name]"
+
+		try
+			winget(r, "copy", "is-visible")
+			world.log << "winget([i]) => ok"
+		catch(var/exception/e4)
+			world.log << "winget([i]) => [e4.name]"
+
+		try
+			winexists(r, "copy")
+			world.log << "winexists([i]) => ok"
+		catch(var/exception/e5)
+			world.log << "winexists([i]) => [e5.name]"
+
+	world.log << "world_repop=[isnull(world.Repop())]"
+	shutdown()

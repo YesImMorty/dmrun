@@ -1,0 +1,6 @@
+"a" = (/obj/x,/turf/t,/area/ar)
+"b" = (/mob/m,/obj/y,/turf/t,/area/ar)
+
+(1,1,1) = {"
+ab
+"}

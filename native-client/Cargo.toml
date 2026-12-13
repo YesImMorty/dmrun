@@ -1,0 +1,126 @@
+[workspace]
+
+[package]
+name = "dmrun-client"
+version = "0.1.20"
+edition = "2024"
+description = "Cross-platform native Rust desktop client for DMRun / Space Station 13"
+license = "MIT"
+repository = "https://github.com/sernseek/dmrun"
+homepage = "https://dmrun.org"
+default-run = "dmrun-client"
+
+[[bin]]
+name = "dmrun-webview-host"
+path = "src/bin/dmrun-webview-host.rs"
+
+[[bin]]
+name = "dmrun-delta"
+path = "src/bin/dmrun-delta.rs"
+
+[features]
+default = ["webview", "audio"]
+# Enable native OS hardware-composited single-WebView host (DirectComposition + WebView2 on Windows,
+# GTK3 Overlay + WebKitGTK 4.1 on Linux; legacy wry kept wired until Phase 2B removes webview.rs)
+webview = [
+    "dep:wry",
+    "dep:gtk",
+    "dep:webkit2gtk",
+    "dep:webview2-com",
+    "dep:windows",
+    "dep:windows-core",
+]
+# Enable native audio playback via rodio + symphonia (requires ALSA/PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS)
+audio = ["dep:rodio", "dep:symphonia"]
+
+[dependencies]
+# Shared pure-Rust client core (Native + Web WASM single source of truth)
+dmrun-client-core = { path = "../crates/dmrun-client-core" }
+
+# Windowing, GPU & immediate-mode UI
+winit = "0.30"
+wgpu = "24"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+bytemuck = { version = "1", features = ["derive"] }
+
+# Async networking & DMRun wire protocol
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip", "json"] }
+url = "2"
+
+# Compression, imaging, cryptography, serialization & concurrency
+brotli = { version = "9", default-features = false, features = ["std"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+lru = "0.16"
+parking_lot = "0.12"
+pollster = "0.4"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Optional desktop platform features
+wry = { version = "0.51", optional = true }
+rodio = { version = "0.20", optional = true, default-features = false, features = ["symphonia-all"] }
+symphonia = { version = "0.5", optional = true, features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+webkit2gtk = { version = "2.0.1", features = ["v2_40"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+webview2-com = { version = "0.37", optional = true }
+windows-core = { version = "0.61", optional = true }
+windows = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+codegen-units = 256
+
+[profile.dev-fast.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

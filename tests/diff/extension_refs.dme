@@ -1,0 +1,18 @@
+/proc/try_symbol(lib, name, resolve)
+    try
+        if(resolve)
+            var/ref = load_ext(lib, name)
+            return !isnull(ref)
+        call_ext(lib, name)()
+        return 1
+    catch(var/exception/e)
+        return 0
+/world/New()
+    world.log << "unknown library [try_symbol("./no-such.so","uuid_v4",0)] [try_symbol("./no-such.so","uuid_v4",1)]"
+    if(fexists("out/librust_g.so"))
+        var/lib = "out/librust_g.so"
+        var/r = load_ext(lib,"uuid_v4")
+        world.log << "reference [istext(r)] [isnum(r)] [isnull(r)] <[r]> [r == load_ext(lib,"uuid_v4")]"
+        world.log << "invoked [length(call_ext(r)())]"
+        world.log << "unknown symbol [try_symbol(lib,"absent_dmrun_test_symbol",0)] [try_symbol(lib,"absent_dmrun_test_symbol",1)]"
+    shutdown()

@@ -1,0 +1,258 @@
+#pragma push
+#pragma ignore unused_var, init_proc
+#pragma warn unused_var
+#pragma error init_proc
+#pragma math fast
+#pragma math accurate
+#pragma pop
+
+#   define SPACE_AFTER_HASH 42
+#   ifdef SPACE_AFTER_HASH
+#       define HASH_OK 1
+#   endif
+
+#define STACK_VAL 10
+#define STACK_VAL 20
+#undef STACK_VAL
+
+#define PLIST(x, y...) list(x, 99, ##y)
+#define VLIST(x, ...) list(x, 88, ##__VA_ARGS__)
+#define MID(a, b...) list(a, ##b, 99)
+#define ONLY(b...) list(10, ##b)
+
+#define PASTE2(a, b) a##b
+#define PASTE3(a, b, c) a##b##c
+#define PREF_VAR(k) var/pre_##k = 7
+
+#define REP0(x) 0###x
+#define REP1(x) 1###x
+#define REP2(x) 2###x
+#define REPS(x) 2 ### x
+#define REPN(n, x) n###x
+
+#define STR(x) #x
+#define ONE 1
+#define FUNC_OR_VAR(x) ((x) + 1)
+
+#define MULTILINE_CALC(a, b) /* outer /* nested */ comment */ \
+	((a) + \
+	(b))
+
+#if 0
+#warn [unterminated bracket in disabled branch
+#error must not trigger
+#include "definitely_missing_file_xyz.dm"
+#pragma compatibility 515
+#pragma syntax C
+#endif
+
+#warn [TODO] pragma and preprocessor probe [ok]
+
+/datum/MacroProbe
+	var/const/CASE_CONST = 2
+
+	proc/check_pseudo()
+		var/datum/MacroProbe/self_copy = new()
+		var/t = __TYPE__
+		var/p = __PROC__
+		var/datum/MacroProbe/implied_target
+		implied_target = __IMPLIED_TYPE__
+		return "[istype(self_copy, /datum/MacroProbe)],[t],[ispath(p)],[implied_target]"
+
+	proc/check_c_switch()
+		var/out = ""
+		for(var/x in list(1, 2, 3, 5, 9))
+#pragma push
+#pragma syntax C switch
+			switch(x)
+				case 1:
+					out += "a"
+				case CASE_CONST :
+					out += "b,"
+					break
+				case 3, 4:
+					out += "c,"
+					break
+				case 5 to 7:
+					out += "d,"
+					break
+				default:
+					out += "z,"
+#pragma pop
+		var/loop_out = ""
+		for(var/i in 1 to 4)
+#pragma push
+#pragma syntax C switch
+			switch(i)
+				case 1:
+					loop_out += "1"
+				case 2:
+					loop_out += "2,"
+					break
+				case 3:
+					loop_out += "3s,"
+					continue
+				default:
+					loop_out += "d,"
+#pragma pop
+			loop_out += "after[i];"
+		var/mid_def = ""
+		for(var/v in list(1, 2, 9))
+#pragma push
+#pragma syntax C switch
+			switch(v)
+				case 1:
+					mid_def += "1"
+					break
+				default:
+					mid_def += "D"
+				case 2:
+					mid_def += "2,"
+					break
+#pragma pop
+		var/braced = ""
+		for(var/b in list(1, 2, 3))
+#pragma push
+#pragma syntax C switch
+			switch(b) {
+				case 1:
+				case 2:
+					braced += "12,"
+					break
+				case 3: braced += "3,"; break
+			}
+#pragma pop
+		var/nested = ""
+#pragma push
+#pragma syntax C switch
+		switch(1)
+			case 1:
+				nested += "A"
+				switch(2)
+					case 2:
+						nested += "B"
+						break
+					default:
+						nested += "X"
+				nested += "C"
+			case 2:
+				nested += "D"
+				break
+#pragma pop
+		return "[out]|[loop_out]|[mid_def]|[braced]|[nested]"
+
+	proc/check_c_for()
+		var/s = ""
+#pragma push
+#pragma syntax C for
+		for(var/i = 0, j = 10; i < 3; i++, j -= 2)
+			s += "[i]:[j],"
+		var/a = 0
+		var/b = 5
+		for(a = 1, b = 10; a <= 3; a++, b--)
+			s += "[a]-[b],"
+		var/inf = 0
+		for(;;)
+			inf++
+			if(inf >= 2)
+				break
+#pragma pop
+		var/dm_s = ""
+		for(var/k = 0, k < 3, k++)
+			dm_s += "[k]"
+		var/both = ""
+#pragma syntax C
+		for(var/p = 0, q = 2; p < 2; p++, q--)
+			switch(p)
+				case 0:
+					both += "0"
+				case 1:
+					both += "[p]:[q],"
+					break
+#pragma syntax DM
+		return "[s]|[inf]|[dm_s]|[both]"
+
+/world/New()
+	world.log << "compat_def=[DM_VERSION],[DM_BUILD]"
+#pragma push
+#pragma compatibility 515
+	var/c515 = DM_VERSION
+	var/if515 = 0
+#if DM_VERSION == 515
+	if515 = 1
+#endif
+#pragma compatibility 999
+	var/c999 = DM_VERSION
+#pragma compatibility 0
+	var/c0 = DM_VERSION
+#pragma pop
+	world.log << "compat=[c515],[if515],[c999],[c0],[DM_VERSION]"
+
+	world.log << "hash=[SPACE_AFTER_HASH],[HASH_OK],stack=[STACK_VAL]"
+
+	var/main_def = 0
+#ifdef __MAIN__
+	main_def = 1
+#endif
+	var/pseudo_defs = ""
+#if defined(__MAIN__)
+	pseudo_defs += "M1"
+#else
+	pseudo_defs += "M0"
+#endif
+#if defined(__FILE__) || defined(__LINE__) || defined(__TYPE__) || defined(__PROC__) || defined(__IMPLIED_TYPE__) || defined(DEBUG)
+	pseudo_defs += ",P1"
+#else
+	pseudo_defs += ",P0"
+#endif
+	world.log << "main=[main_def],[pseudo_defs],line=[__LINE__ > 0]"
+
+	var/if_ops = ""
+#if 1 <> 2 && (2 <=> 1) == 1 && (1 <=> 1) == 0 && (1 <=> 2) == -1
+	if_ops += "cmp1,"
+#endif
+#if 010 == 8 && 0x10 == 16 && 1.5 > 1
+	if_ops += "num1,"
+#endif
+#if fexists("dm_preprocessor_pragmas.dme") && !fexists("__missing_probe_xyz__.dm")
+	if_ops += "fe1"
+#endif
+	world.log << "if_ops=[if_ops]"
+
+	var/list/L1 = PLIST(1, 2, 3)
+	var/list/L2 = PLIST(4)
+	var/list/L3 = VLIST(5, 6)
+	var/list/L4 = VLIST(7)
+	var/list/L5 = MID(1)
+	var/list/L6 = MID(1, 2, 3)
+	var/list/L7 = ONLY()
+	var/list/L8 = ONLY(20)
+	world.log << "va=[jointext(L1, ",")]|[jointext(L2, ",")]|[jointext(L3, ",")]|[jointext(L4, ",")]|[L5.len]:[jointext(L5, ",")]|[L6.len]:[jointext(L6, ",")]|[L7.len]:[jointext(L7, ",")]|[L8.len]:[jointext(L8, ",")]"
+
+	var/ab = 11
+	var/abc = 22
+	PREF_VAR(item)
+	var/r0 = 0
+	var/r1 = 0
+	var/r2 = 0
+	var/rs = 0
+	var/rn = 0
+	REP0(r0++;)
+	REP1(r1++;)
+	REP2(r2++;)
+	REPS(rs++;)
+	REPN(4, rn++;)
+	world.log << "paste=[PASTE2(a, b)],[PASTE3(a, b, c)],[pre_item],rep=[r0],[r1],[r2],[rs],[rn]"
+
+	world.log << "str1=[STR(hello   world)]|str2=[STR(a /* comment */ b)]|str3=[STR(ONE)]"
+	world.log << "str4=[STR(10000000)]|str5=[STR(0x20)]|str6=[STR(a[1])]|str7=[STR(foo\bar)]"
+	world.log << "str8=[STR("quoted")]|str9=[STR("a\"b")]|str10=[STR('foo.dmi')]|str11=[STR(a == b && c != d)]"
+
+	var/FUNC_OR_VAR = 10
+	world.log << "fov=[FUNC_OR_VAR + 5],[FUNC_OR_VAR(5)],ml=[MULTILINE_CALC(13, 29)]"
+
+	var/datum/MacroProbe/mp = new
+	world.log << "pseudo=[mp.check_pseudo()]"
+	world.log << "cswitch=[mp.check_c_switch()]"
+	world.log << "cfor=[mp.check_c_for()]"
+	del(world)

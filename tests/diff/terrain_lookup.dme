@@ -1,0 +1,24 @@
+// Cross the direct/sparse grid boundary and grow the same world a second time.
+/turf
+    var/mark = 4
+
+/proc/check_neighbor(turf/T)
+    var/turf/N = get_step(T, EAST)
+    world.log << "[T.x] [T.mark] east=[N?.x] west=[get_step(N, WEST) == T]"
+
+/world/New()
+    world.maxx = 1024
+    world.maxy = 1
+    world.maxz = 1
+    var/turf/T = locate(1024, 1, 1)
+    check_neighbor(T)
+    T.mark = 7
+    world.maxx = 1026
+    check_neighbor(T)
+    var/turf/S = locate(1025, 1, 1)
+    check_neighbor(S)
+    world.maxy = 2
+    world.maxz = 2
+    var/turf/H = get_step(S, UP)
+    world.log << "vertical [H.x],[H.y],[H.z] down=[get_step(H, DOWN) == S] north=[get_step(S, NORTH) == locate(1025, 2, 1)]"
+    shutdown()

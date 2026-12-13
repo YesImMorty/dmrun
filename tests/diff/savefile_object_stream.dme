@@ -1,0 +1,20 @@
+// Goonstation keeps a stream of computer ID datums in each player's directory.
+/datum/record
+    var/n
+/world/New()
+    var/savefile/F = new
+    F.cd = "/records"
+    for(var/i in 1 to 3)
+        var/datum/record/R = new
+        R.n = i
+        F << R
+    F.cd = "/"
+    F.cd = "/records"
+    for(var/i in 1 to 4)
+        if(F.eof)
+            break
+        var/datum/record/R
+        F >> R
+        world.log << "[R.n] [F.cd]"
+    world.log << "eof=[F.eof]"
+    shutdown()

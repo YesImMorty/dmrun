@@ -1,0 +1,9 @@
+#define VAR_PRIVATE var
+/datum/screen_object_holder
+	VAR_PRIVATE
+		client/client
+		list/screen_objects = list()
+/world/New()
+	var/datum/screen_object_holder/H = new
+	world.log << "var block [H.screen_objects.len]"
+	del world

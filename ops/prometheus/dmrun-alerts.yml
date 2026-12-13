@@ -1,0 +1,138 @@
+groups:
+  - name: dmrun_production_alerts
+    interval: 15s
+    rules:
+      - alert: DMRunServerDown
+        expr: up{job=~"dmrun.*"} == 0 or dmrun_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: dmrun
+        annotations:
+          summary: "DMRun server {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} or dmrun_up reported 0 for over 1 minute."
+
+      - alert: DMRunTickOverrunRateWarning
+        expr: |
+          (
+            rate(dmrun_tick_overruns_total[5m])
+            / clamp_min(rate(dmrun_ticks_total[5m]), 0.001)
+          ) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "DMRun tick overrun ratio > 5% on {{ $labels.instance }}"
+          description: "Tick overrun ratio is {{ $value | humanizePercentage }} over the last 5 minutes (P95/tick budget exceeded)."
+
+      - alert: DMRunTickOverrunRateCritical
+        expr: |
+          (
+            rate(dmrun_tick_overruns_total[5m])
+            / clamp_min(rate(dmrun_ticks_total[5m]), 0.001)
+          ) > 0.20
+        for: 2m
+        labels:
+          severity: critical
+          component: dmrun
+        annotations:
+          summary: "DMRun tick overrun ratio > 20% on {{ $labels.instance }}"
+          description: "Severe tick starvation on {{ $labels.instance }}: {{ $value | humanizePercentage }} of ticks overran budget."
+
+      - alert: DMRunTickP95LatencyHigh
+        expr: dmrun_tick_duration_ms_p95 > 44
+        for: 3m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "DMRun tick P95 latency exceeds 44 ms SLO on {{ $labels.instance }}"
+          description: "Current tick P95 is {{ printf \"%.2f\" $value }} ms (20 fps budget is 50 ms, production SLO is <= 44 ms)."
+
+      - alert: DMRunTickMaxSpike
+        expr: dmrun_tick_duration_ms_max > 250
+        for: 2m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "DMRun single-tick stall > 250 ms on {{ $labels.instance }}"
+          description: "Maximum tick duration in the recent ring buffer reached {{ printf \"%.2f\" $value }} ms."
+
+      - alert: DMRunMemoryRssSpike
+        expr: delta(dmrun_process_rss_bytes[15m]) > 536870912
+        for: 5m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "DMRun RSS grew by > 512 MiB in 15m on {{ $labels.instance }}"
+          description: "Process RSS increased by {{ $value | humanize1024 }}B in 15 minutes; check for datum/list leak or runaway spawn."
+
+      - alert: DMRunMemoryRssCritical
+        expr: dmrun_process_rss_bytes > 4294967296
+        for: 5m
+        labels:
+          severity: critical
+          component: dmrun
+        annotations:
+          summary: "DMRun RSS exceeded 4 GiB on {{ $labels.instance }}"
+          description: "Current RSS on {{ $labels.instance }} is {{ $value | humanize1024 }}B; risk of OOM kill."
+
+      - alert: DMRunFdLeakSuspected
+        expr: |
+          dmrun_process_open_fds > 4096
+          or (
+            dmrun_process_open_fds > 512
+            and predict_linear(dmrun_process_open_fds[1h], 4 * 3600) > 32768
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "Possible file descriptor leak on {{ $labels.instance }}"
+          description: "Open file descriptors count is {{ $value }} and trending upward toward LimitNOFILE=65536."
+
+      - alert: DMRunThreadCountHigh
+        expr: dmrun_process_threads > 512
+        for: 5m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "DMRun OS thread count > 512 on {{ $labels.instance }}"
+          description: "Current thread count is {{ $value }}; check for stalled WebSocket or BYOND native session readers."
+
+      - alert: DMRunSuddenPlayerDrop
+        expr: |
+          (dmrun_players_online offset 5m) >= 20
+          and (dmrun_players_online / clamp_min(dmrun_players_online offset 5m, 1)) < 0.5
+        for: 2m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "Sudden > 50% player drop on {{ $labels.instance }}"
+          description: "Connected players fell sharply in 5 minutes; check network path, reverse proxy, or unplanned reboot."
+
+      - alert: DMRunRuntimeErrorBurst
+        expr: increase(dmrun_runtime_errors_total[5m]) > 50
+        for: 2m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "High DM runtime error rate on {{ $labels.instance }}"
+          description: "{{ printf \"%.0f\" $value }} DM runtime errors recorded in the last 5 minutes."
+
+      - alert: DMRunFrequentReboots
+        expr: changes(dmrun_boot_timestamp_seconds[30m]) >= 3
+        for: 1m
+        labels:
+          severity: warning
+          component: dmrun
+        annotations:
+          summary: "DMRun rebooted >= 3 times in 30 minutes on {{ $labels.instance }}"
+          description: "Investigate crash loop or repeated world.Reboot() calls on {{ $labels.instance }}."

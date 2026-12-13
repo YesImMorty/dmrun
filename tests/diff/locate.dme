@@ -1,0 +1,39 @@
+// locate(): by type, implied type (from the var declaration), coordinates-free forms.
+/obj/a
+/obj/b
+/obj/b/c
+
+/world/New()
+	var/obj/holder = new
+	new /obj/a(holder)
+	new /obj/b/c(holder)
+	var/obj/b/found = locate() in holder
+	var/obj/a/fa = locate() in holder
+	var/obj/b/c/fc = locate(/obj/b/c) in holder
+	var/list/L = list(1, "x", holder)
+	var/obj/fo = locate() in L
+	var/obj/b/none = locate() in list(1, 2)
+	world.log << "[found ? found.type : "null"] [fa ? fa.type : "null"] [fc ? fc.type : "null"] [fo == holder] [isnull(none)]"
+	var/obj/b/assigned
+	assigned = locate() in holder
+	world.log << "assign [assigned ? assigned.type : "null"]"
+	var/obj/a/T = new
+	T.tag = "thing_1"
+	var/obj/other = new
+	var/obj/a/elsewhere = new(other)
+	world.log << "container [locate(/obj/a, holder) == fa] [locate(/obj/a, other) == elsewhere] [isnull(locate(/obj/a, null))] [locate(/obj/a, list(elsewhere, fa)) == elsewhere] [isnull(locate(/obj/a, list(1)))]"
+	var/reftext = "\ref[T]"
+	var/tagtext = "thing_1"
+	world.log << "scoped text [locate(tagtext, world) == T] [locate(tagtext, list(T)) == T] [isnull(locate(tagtext, holder))] [isnull(locate(tagtext, null))] [locate(reftext, list(T)) == T] [isnull(locate(reftext, holder))]"
+	var/obj/a/T2 = locate("thing_1")
+	world.log << "tag [T2 == T] [isnull(locate("nope"))] [locate("\[thing_1\]") == T] [isnull(locate("\[nope\]"))]"
+	T.tag = "thing_2"
+	world.log << "retag [isnull(locate("thing_1"))] [locate("thing_2") == T]"
+	del(T)
+	world.log << "deleted [isnull(locate("thing_2"))]"
+	var/obj/b/sample = new
+	var/list/L2 = list("two")
+	var/list/prototypes = list(fo, fc, sample, L2, 8, 3, L)
+	world.log << "instance [locate(sample) in prototypes == fc] [locate(sample) in holder == fc] [isnull(locate(sample))] [isnull(locate(sample) in world)]"
+	world.log << "list and number [locate(L) in prototypes == L2] [locate(3) in prototypes] [isnull(locate(15) in prototypes)]"
+	del(world)

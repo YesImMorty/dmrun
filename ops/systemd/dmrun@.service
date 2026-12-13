@@ -1,0 +1,77 @@
+# Hardened systemd template unit for DMRun production instances.
+#
+# Install:
+#   sudo install -m 0644 ops/systemd/dmrun@.service /etc/systemd/system/dmrun@.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dmrun@tgstation.service
+#
+# Per-instance overrides live in /etc/dmrun/<instance>.env, for example:
+#   DMRUN_DME=/srv/dmrun/tgstation/tgstation.dme
+#   DMRUN_ARGS="--lenient -D CBT --http 8380 --byond-native 8382 --byond-topic 8382 --behind-proxy --max-players 120 --max-conns-per-ip 32"
+#   DMRUN_METRICS_TOKEN=replace-with-random-token
+#   DMRUN_ADMIN_TOKEN=replace-with-random-token
+
+[Unit]
+Description=DMRun Game Server (%i)
+Documentation=https://github.com/sernseek/dmrun
+After=network-online.target local-fs.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=dmrun
+Group=dmrun
+
+# Separate instance working directory, runtime data, and log directories.
+WorkingDirectory=/srv/dmrun/%i
+StateDirectory=dmrun/%i
+StateDirectoryMode=0750
+LogsDirectory=dmrun/%i
+LogsDirectoryMode=0750
+
+# jemalloc transparent huge pages tuning (both standard and tikv-jemallocator prefixed).
+Environment=MALLOC_CONF=thp:always,metadata_thp:always
+Environment=_RJEM_MALLOC_CONF=thp:always,metadata_thp:always
+Environment=DMRUN_BIN=/opt/dmrun/dmrun
+Environment=DMRUN_DME=/srv/dmrun/%i/tgstation.dme
+Environment="DMRUN_ARGS=--lenient -D CBT --http 8380 --behind-proxy --max-players 100 --max-conns-per-ip 32"
+Environment=DMRUN_CACHE_DIR=/var/lib/dmrun/%i/cache
+EnvironmentFile=-/etc/dmrun/%i.env
+
+ExecStart=/bin/sh -c 'exec "$DMRUN_BIN" run "$DMRUN_DME" $DMRUN_ARGS'
+
+# File descriptor and process resource limits for 100+ mixed WS/BYOND players.
+LimitNOFILE=65536
+LimitCORE=0
+
+# Clean shutdown allowing savefile flushes and client disconnect notifications.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5s
+
+# Separate per-instance append logs (rotated via ops/logrotate/dmrun with copytruncate).
+StandardOutput=append:/var/log/dmrun/%i/stdout.log
+StandardError=append:/var/log/dmrun/%i/stderr.log
+
+# Filesystem and kernel sandboxing.
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/srv/dmrun/%i/data /srv/dmrun/%i/tmp /var/lib/dmrun/%i /var/log/dmrun/%i
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,53 @@
+/client/authenticate = 0
+var/new_finished = FALSE
+var/mob/selected
+var/client/observed
+/world
+    name = "Client constructor result"
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/world/New()
+    ..()
+    world.log << "FLOW ready"
+    while(!new_finished)
+        sleep(1)
+    sleep(8)
+    var/count = 0
+    for(var/client/C)
+        count++
+    world.log << "FLOW settled clients=[count] attached=[!!observed?.mob] selected=[!!selected && observed?.mob == selected]"
+
+/client/New()
+    observed = src
+    var/mode = world.GetConfig("env", "DMRUN_CLIENT_RESULT")
+    if(mode in list("parent-null", "parent-other", "parent", "parent-zero"))
+        . = ..()
+    if(mode == "late-parent")
+        sleep(3)
+        . = ..()
+    else if(mode != "sync-null" && mode != "sync-other")
+        sleep(2)
+    if(mode == "manual")
+        selected = new /mob/pick
+        mob = selected
+    new_finished = TRUE
+    world.log << "FLOW returning"
+    if(mode in list("other", "parent-other", "sync-other"))
+        selected = new /mob/pick
+        return selected
+    if(mode == "parent-zero")
+        return 0
+    if(mode in list("parent", "late-parent"))
+        return .
+    return null
+/client/Del()
+    world.log << "FLOW del"
+    ..()
+/mob/Login()
+    ..()
+    world.log << "FLOW login pick=[istype(src,/mob/pick)]"
+/mob/Logout()
+    ..()
+    world.log << "FLOW logout"
+/mob/pick

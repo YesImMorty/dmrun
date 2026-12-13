@@ -1,0 +1,20 @@
+// `in world` order: mobs, objs, areas, turfs (tg initializes in this order).
+/turf/t
+/obj/x
+/obj/y
+/mob/m
+/area/ar
+#include "worldorder.dmm"
+/world/New()
+	var/t = ""
+	for(var/atom/A in world)
+		t += "[A.type] "
+	world.log << t
+	var/u = ""
+	for(var/atom/movable/M in world)
+		u += "[M.type] "
+	world.log << u
+	var/obj/first_obj = locate(/obj, world)
+	world.log << "locate [first_obj.type] [isnull(locate(/mob/missing))]"
+	del(world)
+/mob/missing

@@ -1,0 +1,1488 @@
+import { spatialDamage, type SurfaceWrite } from './plane-damage.js';
+import { sharpScale, type MapSize } from './graphics-quality.js';
+import { colorMatrix } from './color.js';
+import { classifyGpuTier, WebGPUUnavailable, type GpuInfo } from './gpu-info.js';
+import {
+  blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry,
+  IDENTITY_COLOR,
+  SPRITE_FLOATS,
+  SPRITE_STRIDE,
+  hardwareAdapter,
+  displacementRegion,
+  type GPUTextureRegion,
+  packSpriteVertices,
+  sameSpriteClip,
+  spriteScissor,
+  type GPUBackend,
+  type GPUPlaneFilter,
+  type GPUSprite,
+  type GPUSurface,
+} from './gpu-types.js';
+import { WebGPULocalFilters, type LocalFilterEntry } from './wgpu-local-filters.js';
+import { postModuleWGSL } from './ultra-wgsl.js';
+import { COMPOSITE_WGSL, COMPUTE_WGSL, SPRITE_WGSL } from './wgpu-shaders.js';
+import {
+  expandSpriteBounds, finishSpriteBounds, isEmptyBounds, relayBoundsClip, relayContentBounds, scaledRelayContentBounds,
+  type SurfaceBounds,
+} from './gpu-sprite-bounds.js';
+
+export interface WGPUSurface extends GPUSurface {
+  tex: GPUTexture;
+  view: GPUTextureView;
+  hdr?: boolean;
+  contentBounds?: SurfaceBounds;
+  pendingClear?: [number, number, number, number] | null;
+}
+
+interface WorldShadow {
+  signature: string;
+  origin: readonly [number, number];
+  input: GPUBuffer;
+  output: GPUBuffer;
+  dirty: GPUBuffer;
+  group: GPUBindGroup;
+}
+
+const FILTER_UNIFORM_STRIDE = 256; // Min uniform buffer offset alignment in WebGPU
+// WebGPU flag values are stable spec constants. Avoid reading the browser's
+// GPUTextureUsage global at module load: browsers without WebGPU must still
+// reach the login screen and select the WebGL/Canvas fallback.
+const TEX_USAGE = 0x1f;
+
+export class WebGPUCompositor implements GPUBackend {
+  readonly kind = 'webgpu' as const;
+  readonly canvas: HTMLCanvasElement;
+  lastGpuMs?: number;
+  private trackPresentations = false;
+  private pendingPresentations = 0;
+
+  deviceLost = false;
+  lossReason?: string;
+  private device: GPUDevice;
+  private ctx: GPUCanvasContext;
+  private format: GPUTextureFormat;
+  private nearestSampler: GPUSampler;
+  private linearSampler: GPUSampler;
+  private dummyTex: GPUTexture;
+  private dummyView: GPUTextureView;
+
+  regionLighting = false;
+  worldShadowReuse = false;
+  get supportsWorldShadow(): boolean {
+    return this.hardware && /^intel gen-12lp(?: 0x4688)?$/i.test(this.gpuInfo.renderer);
+  }
+  efficientPostFX = false;
+  private shadowCompareOrigin: [number, number] = [0, 0];
+  private readonly writes = new WeakMap<GPUSurface, SurfaceWrite>();
+  private nextContentRevision = 0;
+  private regionClearPipeline?: GPURenderPipeline;
+
+  surfaceWrite(surface: GPUSurface): SurfaceWrite {
+    return this.writes.get(surface) ?? { revision: 0, previous: 0 };
+  }
+
+  surfaceBounds(surface: GPUSurface): SurfaceBounds | undefined {
+    return (surface as WGPUSurface).contentBounds;
+  }
+
+  private markWritten(surface: GPUSurface, region?: SurfaceBounds): void {
+    if (!this.regionLighting) return;
+    this.writes.set(surface, { revision: ++this.nextContentRevision, previous: this.surfaceWrite(surface).revision, region });
+  }
+
+  private spritePipelines = new Map<number, GPURenderPipeline>();
+  private ultraPipelines = new Map<string, GPURenderPipeline>();
+  private ultraModule?: GPUShaderModule;
+  private compLayout: GPUPipelineLayout;
+  private postPipeline: GPURenderPipeline;
+  private hdrPipeline: GPURenderPipeline;
+  private offscreenPipeline: GPURenderPipeline;
+  private presentPipeline: GPURenderPipeline;
+  private computePipelines = new Map<string, GPUComputePipeline>();
+  private computeModule?: GPUShaderModule;
+  private computeLayout: GPUPipelineLayout;
+  private worldShadowBinding?: GPUBindGroupLayout;
+  private worldShadowLayout?: GPUPipelineLayout;
+  private readonly worldShadows = new Map<string, WorldShadow>();
+  private localFilters?: WebGPULocalFilters;
+  private localLayout?: GPUPipelineLayout;
+  private recordLayout?: GPUPipelineLayout;
+  private filterRegions?: SurfaceBounds[];
+  private regionBloomGlow?: WGPUSurface;
+  private fogVisSurface?: WGPUSurface;
+  private activeFilter?: LocalFilterEntry;
+  private spriteBgl: GPUBindGroupLayout;
+  private compBgl: GPUBindGroupLayout;
+  private computeBgl: GPUBindGroupLayout;
+  private smoothSpriteBgCache = new WeakMap<GPUTextureView, GPUBindGroup>();
+  private spriteBgCache = new WeakMap<GPUTextureView, GPUBindGroup>();
+  private compBgCache = new WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>();
+  private computeBgCache = new WeakMap<GPUTextureView, WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>>();
+  private encoderSurfaces = new Set<WGPUSurface>();
+  private lastTimestampAt = 0;
+
+  private encoder: GPUCommandEncoder | null = null;
+  private batchCompute = false;
+  private computeBatchPass?: GPUComputePassEncoder;
+  private pendingDestroy: (GPUTexture | GPUBuffer)[] = [];
+  private disposed = false;
+
+  private vertexBuffer: GPUBuffer;
+  private readonly scissor: [number, number, number, number] = [0, 0, 0, 0];
+  private vertexBytes = 0;
+  private vertexStaging = new Float32Array(8192 * SPRITE_FLOATS);
+
+  private uniformBuffer: GPUBuffer;
+  private uniformOffset = 0;
+  private uniformCapacity = 1024 * FILTER_UNIFORM_STRIDE;
+  private uniformStaging = new Float32Array(this.uniformCapacity >> 2);
+  private paramFloats = new Float32Array(44);
+  private paramInts = new Int32Array(this.paramFloats.buffer);
+
+  private scratchPool: WGPUSurface[] = [];
+  private uploadCanvas: HTMLCanvasElement | null = null;
+  private uploadCtx: CanvasRenderingContext2D | null = null;
+  private timestampQuery: GPUQuerySet | null = null;
+  private timestampResolve: GPUBuffer | null = null;
+  private timestampRead: GPUBuffer | null = null;
+  private timestampBusy = false;
+  private timestampOpen = false;
+  private configuredSize = '';
+
+  private constructor(device: GPUDevice, format: GPUTextureFormat, public hardware: boolean, readonly gpuInfo: GpuInfo) {
+    this.device = device;
+    void device.lost.then(info => { this.deviceLost = true; this.hardware = false; this.lossReason ??= info.message || info.reason; });
+    device.onuncapturederror = event => {
+      if (!this.deviceLost && !this.disposed) console.warn('WebGPU rendering failed', event.error.message);
+      this.lossReason = event.error.message;
+      this.deviceLost = true;
+    };
+    this.format = format;
+    this.canvas = document.createElement('canvas');
+    const ctx = this.canvas.getContext('webgpu') as unknown as GPUCanvasContext | null;
+    if (!ctx) throw new Error('WebGPU canvas context unavailable');
+    this.ctx = ctx;
+
+    this.nearestSampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+    this.linearSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+
+    this.dummyTex = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm', usage: TEX_USAGE });
+    this.dummyView = this.dummyTex.createView();
+
+    this.vertexBuffer = device.createBuffer({
+      size: 8192 * SPRITE_FLOATS * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.uniformBuffer = device.createBuffer({
+      size: this.uniformCapacity,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const spriteMod = device.createShaderModule({ code: SPRITE_WGSL });
+    const spriteBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 2, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
+      ],
+    });
+    this.spriteBgl = spriteBgl;
+    const spriteLayout = device.createPipelineLayout({ bindGroupLayouts: [spriteBgl] });
+    const blendStateFor = (mode: number) => {
+      if (mode === 2) {
+        return {
+          color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+          alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+        };
+      }
+      if (mode === 3) {
+        return {
+          color: { operation: 'reverse-subtract', srcFactor: 'one', dstFactor: 'one' },
+          alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+        };
+      }
+      if (mode === 4) {
+        return {
+          color: { operation: 'add', srcFactor: 'dst', dstFactor: 'one-minus-src-alpha' },
+          alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+        };
+      }
+      if (mode === 5) {
+        return {
+          color: { operation: 'add', srcFactor: 'dst-alpha', dstFactor: 'one-minus-src-alpha' },
+          alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+        };
+      }
+      return {
+        color: { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+        alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+      };
+    };
+    const spriteAttribs = [
+      { shaderLocation: 0, offset: 0, format: 'float32x3' },
+      { shaderLocation: 1, offset: 12, format: 'float32x2' },
+      { shaderLocation: 2, offset: 20, format: 'float32' },
+      { shaderLocation: 3, offset: 24, format: 'float32' },
+      { shaderLocation: 4, offset: 28, format: 'float32x4' },
+      { shaderLocation: 5, offset: 44, format: 'float32x4' },
+      { shaderLocation: 6, offset: 60, format: 'float32x4' },
+      { shaderLocation: 7, offset: 76, format: 'float32x4' },
+      { shaderLocation: 8, offset: 92, format: 'float32x4' },
+      { shaderLocation: 9, offset: 108, format: 'float32x3' },
+    ];
+    for (const mode of [0, 2, 3, 4, 5]) {
+      this.spritePipelines.set(mode, device.createRenderPipeline({
+        layout: spriteLayout,
+        vertex: {
+          module: spriteMod,
+          entryPoint: 'vs_main',
+          buffers: [{ arrayStride: SPRITE_STRIDE * 4, attributes: spriteAttribs }],
+        },
+        fragment: {
+          module: spriteMod,
+          entryPoint: 'fs_main',
+          targets: [{ format: 'rgba8unorm', blend: blendStateFor(mode) }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }));
+    }
+
+    const compMod = device.createShaderModule({ code: COMPOSITE_WGSL });
+    const compBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 2, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: 2, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: 2, sampler: { type: 'filtering' } },
+        { binding: 3, visibility: 2, sampler: { type: 'filtering' } },
+        { binding: 4, visibility: 2, buffer: { type: 'uniform', hasDynamicOffset: true } },
+      ],
+    });
+    this.compBgl = compBgl;
+    const compLayout = device.createPipelineLayout({ bindGroupLayouts: [compBgl] });
+    this.compLayout = compLayout;
+    this.offscreenPipeline = device.createRenderPipeline({
+      layout: compLayout,
+      vertex: { module: compMod, entryPoint: 'vs_offscreen' },
+      fragment: { module: compMod, entryPoint: 'fs_main', targets: [{ format: 'rgba8unorm' }] },
+      primitive: { topology: 'triangle-strip', cullMode: 'none' },
+    });
+    this.postPipeline = device.createRenderPipeline({
+      layout: compLayout,
+      vertex: { module: compMod, entryPoint: 'vs_offscreen' },
+      fragment: { module: compMod, entryPoint: 'fs_post', targets: [{ format: 'rgba8unorm' }] },
+      primitive: { topology: 'triangle-strip', cullMode: 'none' },
+    });
+    this.hdrPipeline = device.createRenderPipeline({
+      layout: compLayout,
+      vertex: { module: compMod, entryPoint: 'vs_offscreen' },
+      fragment: { module: compMod, entryPoint: 'fs_post', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-strip', cullMode: 'none' },
+    });
+    this.presentPipeline = device.createRenderPipeline({
+      layout: compLayout,
+      vertex: { module: compMod, entryPoint: 'vs_present' },
+      fragment: { module: compMod, entryPoint: 'fs_post', targets: [{ format }] },
+      primitive: { topology: 'triangle-strip', cullMode: 'none' },
+    });
+
+    const computeBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 4, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: 4, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: 4, storageTexture: { access: 'write-only', format: 'rgba8unorm' } },
+        { binding: 3, visibility: 4, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        { binding: 4, visibility: 4, sampler: { type: 'filtering' } },
+      ],
+    });
+    this.computeBgl = computeBgl;
+    this.computeLayout = device.createPipelineLayout({ bindGroupLayouts: [computeBgl] });
+
+    if (device.features.has('timestamp-query') && device.createQuerySet) {
+      try {
+        this.timestampQuery = device.createQuerySet({ type: 'timestamp', count: 2 });
+        this.timestampResolve = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.QUERY_RESOLVE });
+        this.timestampRead = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      } catch {
+        this.timestampQuery = null;
+      }
+    }
+  }
+
+  static async create(allowSoftware = true, isCurrent?: () => boolean): Promise<WebGPUCompositor> {
+    if (!navigator.gpu) throw new Error('WebGPU unavailable');
+    const gpu = navigator.gpu;
+    let adapter: GPUAdapter | null = null;
+    try {
+      adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+    } catch {
+      // Some implementations cannot honor the preference. Retry with their default.
+    }
+    if (isCurrent && !isCurrent()) throw new Error('WebGPU selection cancelled');
+    if (!adapter || WebGPUCompositor.describeAdapter(adapter).hardware === false) {
+      try { adapter = await gpu.requestAdapter() ?? adapter; }
+      catch (error) { if (!adapter) throw error; }
+    }
+    if (!adapter) throw new WebGPUUnavailable('noAdapter', 'No WebGPU adapter available');
+    const { hardware, gpuInfo } = WebGPUCompositor.describeAdapter(adapter);
+    if (!allowSoftware && hardware === false) throw new WebGPUUnavailable('software', 'Only software WebGPU adapter available');
+    if (isCurrent && !isCurrent()) throw new Error('WebGPU selection cancelled');
+    const device = await WebGPUCompositor.requestDevice(adapter, isCurrent);
+    if (isCurrent && !isCurrent()) {
+      device.destroy();
+      throw new Error('WebGPU selection cancelled');
+    }
+    return WebGPUCompositor.fromDevice(gpu, device, hardware ?? false, gpuInfo);
+  }
+
+  private static isFallback(adapter: GPUAdapter): boolean | undefined {
+    return adapter.info?.isFallbackAdapter ?? adapter.isFallbackAdapter;
+  }
+
+  private static describeAdapter(adapter: GPUAdapter): { hardware: boolean | undefined; gpuInfo: GpuInfo } {
+    const info = adapter.info;
+    const renderer = info?.description || [info?.vendor, info?.architecture, info?.device].filter(Boolean).join(' ');
+    const identity = [info?.vendor, info?.architecture, info?.device, info?.description].join(' ');
+    const fallback = WebGPUCompositor.isFallback(adapter);
+    return {
+      hardware: hardwareAdapter(identity, fallback),
+      gpuInfo: { backend: 'webgpu', renderer, tier: classifyGpuTier(identity, fallback) },
+    };
+  }
+
+  private static async requestDevice(adapter: GPUAdapter, isCurrent?: () => boolean): Promise<GPUDevice> {
+    if (adapter.features.has('timestamp-query')) {
+      try {
+        return await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] });
+      } catch (error) {
+        if (isCurrent && !isCurrent()) throw error;
+      }
+    }
+    return adapter.requestDevice();
+  }
+
+  private static fromDevice(gpu: GPU, device: GPUDevice, hardware: boolean, info: GpuInfo): WebGPUCompositor {
+    try {
+      return new WebGPUCompositor(device, gpu.getPreferredCanvasFormat(), hardware, info);
+    } catch (error) {
+      device.destroy();
+      throw error;
+    }
+  }
+
+  private measureFrame?: boolean;
+
+  beginFrame(): void {
+    this.timestampOpen = false;
+    this.measureFrame = !!this.timestampQuery && !this.timestampBusy && performance.now() - this.lastTimestampAt >= 250;
+  }
+
+  // A frame can span multiple command buffers. Mark its first actual GPU pass
+  // and the end of presentation, even if staging buffers flushed in between.
+  private timestampWrites(present = false) {
+    if (this.measureFrame === undefined) this.beginFrame();
+    if (!this.measureFrame || !this.timestampQuery) return undefined;
+    const begin = !this.timestampOpen;
+    this.timestampOpen = true;
+    if (!begin && !present) return undefined;
+    return { querySet: this.timestampQuery, beginningOfPassWriteIndex: begin ? 0 : undefined,
+      endOfPassWriteIndex: present ? 1 : undefined };
+  }
+
+  private getEncoder(): GPUCommandEncoder {
+    if (!this.encoder) {
+      this.encoder = this.device.createCommandEncoder();
+    }
+    return this.encoder;
+  }
+
+  private flush(): void {
+    if (!this.encoder) return;
+    this.endComputeBatchPass();
+    if (this.vertexBytes > 0) {
+      this.device.queue.writeBuffer(this.vertexBuffer, 0, this.vertexStaging, 0, this.vertexBytes >> 2);
+    }
+    if (this.uniformOffset > 0) {
+      this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformStaging, 0, this.uniformOffset >> 2);
+    }
+    const cmd = this.encoder.finish();
+    this.encoder = null;
+    this.device.queue.submit([cmd]);
+    this.vertexBytes = 0;
+    this.uniformOffset = 0;
+    this.encoderSurfaces.clear();
+    while (this.pendingDestroy.length) {
+      this.pendingDestroy.pop()!.destroy();
+    }
+  }
+
+  private getSpriteBindGroup(view: GPUTextureView, smooth: boolean): GPUBindGroup {
+    const cache = smooth ? this.smoothSpriteBgCache : this.spriteBgCache;
+    let bg = cache.get(view);
+    if (!bg) {
+      bg = this.device.createBindGroup({
+        layout: this.spriteBgl,
+        entries: [
+          { binding: 0, resource: view },
+          { binding: 1, resource: smooth ? this.linearSampler : this.nearestSampler },
+        ],
+      });
+      cache.set(view, bg);
+    }
+    return bg;
+  }
+
+  private getCompBindGroup(srcView: GPUTextureView, dstView: GPUTextureView): GPUBindGroup {
+    let byDst = this.compBgCache.get(srcView);
+    if (!byDst) {
+      byDst = new WeakMap();
+      this.compBgCache.set(srcView, byDst);
+    }
+    let bg = byDst.get(dstView);
+    if (!bg) {
+      bg = this.device.createBindGroup({
+        layout: this.compBgl,
+        entries: [
+          { binding: 0, resource: srcView },
+          { binding: 1, resource: dstView },
+          { binding: 2, resource: this.nearestSampler },
+          { binding: 3, resource: this.linearSampler },
+          { binding: 4, resource: { buffer: this.uniformBuffer, offset: 0, size: 176 } },
+        ],
+      });
+      byDst.set(dstView, bg);
+    }
+    return bg;
+  }
+
+  private getComputeBindGroup(srcView: GPUTextureView, auxView: GPUTextureView, dstView: GPUTextureView): GPUBindGroup {
+    let byAux = this.computeBgCache.get(srcView);
+    if (!byAux) {
+      byAux = new WeakMap();
+      this.computeBgCache.set(srcView, byAux);
+    }
+    let byDst = byAux.get(auxView);
+    if (!byDst) {
+      byDst = new WeakMap();
+      byAux.set(auxView, byDst);
+    }
+    let bg = byDst.get(dstView);
+    if (!bg) {
+      bg = this.device.createBindGroup({
+        layout: this.computeBgl,
+        entries: [
+          { binding: 0, resource: srcView },
+          { binding: 1, resource: auxView },
+          { binding: 2, resource: dstView },
+          { binding: 3, resource: { buffer: this.uniformBuffer, offset: 0, size: 96 } },
+          { binding: 4, resource: this.linearSampler },
+        ],
+      });
+      byDst.set(dstView, bg);
+    }
+    return bg;
+  }
+
+  private flushClear(ws: WGPUSurface): void {
+    const rgba = ws.pendingClear;
+    if (!rgba) return;
+    this.endComputeBatchPass();
+    ws.pendingClear = null;
+    const enc = this.getEncoder();
+    const pass = enc.beginRenderPass({
+      timestampWrites: this.timestampWrites(),
+      colorAttachments: [{ view: ws.view, clearValue: { r: rgba[0], g: rgba[1], b: rgba[2], a: rgba[3] }, loadOp: 'clear', storeOp: 'store' }],
+    });
+    pass.end();
+    this.encoderSurfaces.add(ws);
+  }
+
+  private allocUniform(floats = 44): number {
+    if (this.uniformOffset + FILTER_UNIFORM_STRIDE > this.uniformCapacity) {
+      this.flush();
+    }
+    const offset = this.uniformOffset;
+    this.uniformOffset += FILTER_UNIFORM_STRIDE;
+    this.uniformStaging.set(this.paramFloats.subarray(0, floats), offset >> 2);
+    return offset;
+  }
+
+  private takeScratch(w: number, h: number): WGPUSurface {
+    const idx = this.scratchPool.findIndex(s => s.width === w && s.height === h);
+    if (idx >= 0) return this.scratchPool.splice(idx, 1)[0];
+    return this.create(w, h);
+  }
+
+  private releaseScratch(s: WGPUSurface): void {
+    if (this.scratchPool.length >= 16) this.destroy(s);
+    else this.scratchPool.push(s);
+  }
+
+  create(width: number, height: number, hdr = false): WGPUSurface {
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+      throw new Error('Invalid surface size');
+    }
+    const tex = this.device.createTexture({ size: [width, height, 1], format: hdr ? 'rgba16float' : 'rgba8unorm', usage: TEX_USAGE });
+    return { tex, view: tex.createView(), width, height, hdr, premultiplied: false };
+  }
+
+  destroy(surface: GPUSurface): void {
+    const ws = surface as WGPUSurface;
+    if (this.encoder) this.pendingDestroy.push(ws.tex);
+    else ws.tex.destroy();
+  }
+
+  clear(surface: GPUSurface, rgba: [number, number, number, number] = [0, 0, 0, 0]): void {
+    const ws = surface as WGPUSurface;
+    this.markWritten(ws);
+    ws.pendingClear = rgba;
+    ws.contentBounds = rgba.every(v => v === 0) ? [0, 0, 0, 0] : undefined;
+    ws.premultiplied = false;
+  }
+
+  upload(surface: GPUSurface, pixels: Uint8Array, region?: readonly [number, number, number, number]): void {
+    const [x, y, width, height] = region ?? [0, 0, surface.width, surface.height];
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > surface.width || y + height > surface.height
+      || pixels.length !== width * height * 4) throw new Error('Invalid surface size');
+    const ws = surface as WGPUSurface;
+    if (this.encoderSurfaces.has(ws)) this.flush();
+    this.markWritten(ws);
+    ws.pendingClear = null;
+    ws.contentBounds = undefined;
+    this.device.queue.writeTexture(
+      { texture: ws.tex, origin: [x, y, 0] },
+      pixels,
+      { bytesPerRow: width * 4, rowsPerImage: height },
+      [width, height, 1],
+    );
+    ws.premultiplied = false;
+  }
+
+  uploadImage(surface: GPUSurface, image: HTMLCanvasElement | HTMLImageElement, premultiply = false): void {
+    const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
+    const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
+    if (width !== surface.width || height !== surface.height) throw new Error('Invalid image size');
+    const ws = surface as WGPUSurface;
+    if (this.encoderSurfaces.has(ws)) this.flush();
+    this.markWritten(ws);
+    ws.pendingClear = null;
+    ws.contentBounds = undefined;
+    try {
+      this.device.queue.copyExternalImageToTexture(
+        { source: image, flipY: true },
+        { texture: ws.tex, premultipliedAlpha: premultiply },
+        [width, height, 1],
+      );
+      ws.premultiplied = premultiply;
+      return;
+    } catch {}
+    if (!this.uploadCanvas || !this.uploadCtx) {
+      this.uploadCanvas = document.createElement('canvas');
+      this.uploadCtx = this.uploadCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this.uploadCtx) throw new Error('2D canvas unavailable for WebGPU upload');
+    if (this.uploadCanvas.width !== width) this.uploadCanvas.width = width;
+    if (this.uploadCanvas.height !== height) this.uploadCanvas.height = height;
+    this.uploadCtx.globalCompositeOperation = 'copy';
+    this.uploadCtx.drawImage(image, 0, 0);
+    this.uploadCtx.globalCompositeOperation = 'source-over';
+    try {
+      this.device.queue.copyExternalImageToTexture(
+        { source: this.uploadCanvas, flipY: true },
+        { texture: ws.tex, premultipliedAlpha: premultiply },
+        [width, height, 1],
+      );
+      ws.premultiplied = premultiply;
+      return;
+    } catch {}
+    const rgba = this.uploadCtx.getImageData(0, 0, width, height).data;
+    const flipped = new Uint8Array(width * height * 4);
+    const row = width * 4;
+    for (let y = 0; y < height; y++) {
+      const from = (height - 1 - y) * row;
+      flipped.set(rgba.subarray(from, from + row), y * row);
+    }
+    if (premultiply) {
+      for (let i = 0; i < flipped.length; i += 4) {
+        const alpha = flipped[i + 3] / 255;
+        for (let c = 0; c < 3; c++) flipped[i + c] = Math.round(flipped[i + c] * alpha);
+      }
+    }
+    this.upload(ws, flipped);
+    ws.premultiplied = premultiply;
+  }
+
+  sprites(target: GPUSurface, sprites: readonly GPUSprite[], clear = true, sx = 1, sy = 1, damage?: SurfaceBounds): void {
+    const wt = target as WGPUSurface;
+    if (sprites.some(s => (s.image as WGPUSurface).tex === wt.tex)) throw new Error('Cannot sample the render target');
+    if (!clear && !wt.premultiplied) throw new Error('Sprite destination must be premultiplied');
+
+    const totalFloats = sprites.length * SPRITE_FLOATS;
+    if (!sprites.length && !damage) {
+      if (clear) this.clear(target, [0, 0, 0, 0]);
+      wt.premultiplied = true;
+      return;
+    }
+
+    const totalBytes = totalFloats * 4;
+    if (totalBytes > this.vertexBuffer.size) {
+      this.flush();
+      this.vertexBuffer.destroy();
+      const newBytes = Math.max(totalBytes, this.vertexBuffer.size * 2);
+      this.vertexBuffer = this.device.createBuffer({
+        size: newBytes,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      this.vertexStaging = new Float32Array(newBytes >> 2);
+    } else if (this.vertexBytes + totalBytes > this.vertexBuffer.size) {
+      this.flush();
+    }
+
+    // Inspect only small full-plane relay batches. Their source bounds also
+    // describe empty margins in higher-density HUD targets.
+    const native = sx === 1 && sy === 1;
+    const cropRelays = sprites.length <= 12 && wt.width >= 480 && wt.height >= 480 && sx >= 1 && sy >= 1;
+    const relayBounds = cropRelays ? sprites.map(sprite => {
+      const bounds = (sprite.image as WGPUSurface).contentBounds;
+      return native ? relayContentBounds(sprite, bounds)
+        : scaledRelayContentBounds(sprite, bounds, sx, sy, wt.width, wt.height);
+    }) : undefined;
+    for (let index = 0; index < sprites.length; index++) {
+      const sprite = sprites[index];
+      const bound = relayBounds?.[index];
+      if (bound && isEmptyBounds(bound)) continue;
+      const sim = sprite.image as WGPUSurface;
+      if (sim.pendingClear) this.flushClear(sim);
+      this.encoderSurfaces.add(sim);
+    }
+    this.markWritten(wt, damage);
+    const clearRgba = clear && !damage ? ([0, 0, 0, 0] as const) : wt.pendingClear;
+    let canTrackBounds = !!damage || !!clearRgba && clearRgba.every(v => v === 0);
+    const paintedBounds: SurfaceBounds = [wt.width, wt.height, 0, 0];
+    wt.contentBounds = undefined;
+
+    wt.pendingClear = null;
+    this.encoderSurfaces.add(wt);
+
+    const vdata = this.vertexStaging;
+    const enc = this.getEncoder();
+    const pass = enc.beginRenderPass({
+      timestampWrites: this.timestampWrites(),
+      colorAttachments: [{
+        view: wt.view,
+        clearValue: clearRgba ? { r: clearRgba[0], g: clearRgba[1], b: clearRgba[2], a: clearRgba[3] } : { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: clearRgba ? 'clear' : 'load',
+        storeOp: 'store',
+      }],
+    });
+
+    const setClip = (clip?: GPUSprite['clip']) => {
+      const [x, y, w, h] = clip ? spriteScissor(clip, wt.width, wt.height, sx, sy, this.scissor)
+        : [0, 0, wt.width, wt.height];
+      if (!damage) {
+        pass.setScissorRect(x, y, w, h);
+        return;
+      }
+      // Offscreen render targets use y-up coordinates, including their scissors.
+      const left = Math.max(x, damage[0]), bottom = Math.max(y, damage[1]);
+      const rw = Math.max(0, Math.min(x + w, damage[2]) - left);
+      const rh = Math.max(0, Math.min(y + h, damage[3]) - bottom);
+      pass.setScissorRect(rw && rh ? left : 0, rw && rh ? bottom : 0, rw, rh);
+    };
+    if (damage) {
+      if (!this.regionClearPipeline) {
+        const module = this.device.createShaderModule({ code: `
+          @vertex fn wholeTarget(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+            return vec4f(f32(i & 1u) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0, 0, 1);
+          }
+          @fragment fn clearPixel() -> @location(0) vec4f { return vec4f(0); }
+        ` });
+        this.regionClearPipeline = this.device.createRenderPipeline({
+          layout: this.device.createPipelineLayout({ bindGroupLayouts: [] }),
+          vertex: { module, entryPoint: 'wholeTarget' },
+          fragment: { module, entryPoint: 'clearPixel', targets: [{ format: 'rgba8unorm' }] },
+          primitive: { topology: 'triangle-strip' },
+        });
+      }
+      setClip();
+      pass.setPipeline(this.regionClearPipeline);
+      pass.draw(4);
+    }
+    pass.setVertexBuffer(0, this.vertexBuffer);
+    const invW2 = 2 / wt.width, invH2 = 2 / wt.height;
+    let floatPos = this.vertexBytes >> 2;
+    let runStart = floatPos;
+    let curTex: GPUTexture | null = null;
+    let curView: GPUTextureView | null = null;
+    let curBlend = -1;
+    let boundBlend = -1;
+    let smooth = false;
+    let curClip: GPUSprite['clip'];
+    let hasClip = false;
+
+    const emitBatch = () => {
+      const verts = floatPos - runStart;
+      if (verts <= 0 || !curView) return;
+      if (curBlend !== boundBlend) {
+        pass.setPipeline(this.spritePipelines.get(curBlend)!);
+        boundBlend = curBlend;
+      }
+      pass.setBindGroup(0, this.getSpriteBindGroup(curView, smooth));
+      pass.draw(verts / SPRITE_STRIDE, 1, runStart / SPRITE_STRIDE);
+      runStart = floatPos;
+    };
+
+    for (let i = 0; i < sprites.length; i++) {
+      const sprite = sprites[i];
+      const simg = sprite.image as WGPUSurface;
+      const bound = relayBounds?.[i];
+      if (bound && isEmptyBounds(bound)) continue;
+      const nextClip = bound ? relayBoundsClip(bound, sprite, sx, sy) : sprite.clip;
+      if (nextClip && (nextClip[2] <= 0 || nextClip[3] <= 0)) continue;
+      if (canTrackBounds) canTrackBounds = expandSpriteBounds(paintedBounds, sprite, sx, sy, bound);
+      if (damage && !sprite.transform && !sprite.corners && sprite.width >= 0 && sprite.height >= 0) {
+        const coverage = bound ?? [Math.floor(sprite.x * sx) - 1, Math.floor(sprite.y * sy) - 1,
+          Math.ceil((sprite.x + sprite.width) * sx) + 1, Math.ceil((sprite.y + sprite.height) * sy) + 1];
+        if (coverage[2] <= damage[0] || coverage[3] <= damage[1] ||
+            coverage[0] >= damage[2] || coverage[1] >= damage[3]) continue;
+      }
+      const clipChanged = (hasClip || !!nextClip) && !sameSpriteClip(curClip, nextClip);
+      const mode = sprite.blend === 2 || sprite.blend === 3 || sprite.blend === 4 || sprite.blend === 5 ? sprite.blend : 0;
+      if (curTex !== null && (curTex !== simg.tex || curBlend !== mode || smooth !== !!simg.smooth || clipChanged)) {
+        emitBatch();
+      }
+      if (clipChanged) {
+        if (nextClip) {
+          setClip(nextClip);
+          hasClip = true;
+        } else {
+          setClip();
+          hasClip = false;
+        }
+        curClip = nextClip;
+      }
+      curTex = simg.tex;
+      curView = simg.view;
+      smooth = !!simg.smooth;
+      curBlend = mode;
+
+      const coloredFlag = (sprite.matrix ? 1 : 0) + (simg.premultiplied ? 2 : 0);
+      floatPos = packSpriteVertices(vdata, floatPos, sprite, coloredFlag, invW2, invH2, undefined, sx, sy);
+    }
+    emitBatch();
+    pass.end();
+    this.vertexBytes = floatPos * 4;
+    if (canTrackBounds) wt.contentBounds = finishSpriteBounds(paintedBounds, wt.width, wt.height);
+    wt.premultiplied = true;
+  }
+
+  private ultraPipeline(op: PostPass, format: GPUTextureFormat, present: boolean): GPURenderPipeline {
+    const key = op + '/' + format + '/' + present;
+    let pipeline = this.ultraPipelines.get(key);
+    if (!pipeline) {
+      if (!this.ultraModule) {
+        this.ultraModule = this.device.createShaderModule({ code: postModuleWGSL() });
+      }
+      pipeline = this.device.createRenderPipeline({
+        layout: this.compLayout,
+        vertex: { module: this.ultraModule, entryPoint: present ? 'vs_present' : 'vs_offscreen' },
+        fragment: { module: this.ultraModule, entryPoint: 'fs_' + ultraEntry[op], targets: [{ format }] },
+        primitive: { topology: 'triangle-strip', cullMode: 'none' },
+      });
+      this.ultraPipelines.set(key, pipeline);
+    }
+    return pipeline;
+  }
+
+  private runFilter(
+    target: WGPUSurface,
+    source: WGPUSurface,
+    destination: WGPUSurface,
+    op: number,
+    mode: number,
+    preserveTransparent = 0,
+    space = 0,
+    flags = 0,
+    isPlane = 0,
+    damage?: SurfaceBounds,
+  ): void {
+    if (target.tex === source.tex || target.tex === destination.tex) {
+      throw new Error('Cannot sample the render target');
+    }
+    this.paramInts[28] = op;
+    this.paramInts[29] = mode;
+    this.paramInts[30] = postEncoding(source);
+    this.paramInts[31] = postEncoding(destination);
+    this.paramInts[32] = preserveTransparent;
+    this.paramInts[33] = space;
+    this.paramInts[34] = flags;
+    this.paramInts[35] = isPlane;
+
+    this.flushClear(source);
+    this.flushClear(destination);
+    this.markWritten(target, damage);
+    target.pendingClear = null;
+    target.contentBounds = undefined;
+    const uOff = this.allocUniform(44);
+    this.encoderSurfaces.add(source);
+    this.encoderSurfaces.add(destination);
+    this.encoderSurfaces.add(target);
+    const enc = this.getEncoder();
+    const pass = enc.beginRenderPass({
+      timestampWrites: this.timestampWrites(),
+      colorAttachments: [{ view: target.view, loadOp: damage ? 'load' : 'clear', clearValue: { r: 0, g: 0, b: 0, a: 0 }, storeOp: 'store' }],
+    });
+    pass.setPipeline(op >= PostPass.Plate ? this.ultraPipeline(op, target.hdr ? 'rgba16float' : 'rgba8unorm', false)
+      : target.hdr ? this.hdrPipeline : op >= PostPass.Extract ? this.postPipeline : this.offscreenPipeline);
+    pass.setBindGroup(0, this.getCompBindGroup(source.view, destination.view), [uOff]);
+    if (damage) pass.setScissorRect(damage[0], damage[1], damage[2] - damage[0], damage[3] - damage[1]);
+    pass.draw(4);
+    pass.end();
+    target.premultiplied = op === 4;
+  }
+
+  private setMatrix(values: readonly number[]): void {
+    for (let i = 0; i < 20; i++) this.paramFloats[i] = values[i];
+  }
+
+  color(
+    target: GPUSurface,
+    source: GPUSurface,
+    values: readonly number[],
+    bounds: [number, number, number, number] = [0, 0, 1, 1],
+    preserveTransparent = false,
+    space = 0,
+    damage?: SurfaceBounds,
+  ): void {
+    if (values.length !== 20) throw new Error('Invalid color matrix');
+    this.paramFloats.fill(0);
+    this.setMatrix(values);
+    this.paramFloats[20] = bounds[0];
+    this.paramFloats[21] = bounds[1];
+    this.paramFloats[22] = bounds[2] - bounds[0];
+    this.paramFloats[23] = bounds[3] - bounds[1];
+    this.runFilter(target as WGPUSurface, source as WGPUSurface, source as WGPUSurface, 0, 0, preserveTransparent ? 1 : 0, space, 0, 0, damage);
+  }
+
+  blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha = 1): void {
+    this.paramFloats.fill(0);
+    this.paramFloats[36] = alpha;
+    this.runFilter(target as WGPUSurface, source as WGPUSurface, destination as WGPUSurface, 1, mode);
+  }
+
+  blendOpaque(target: GPUSurface, source: GPUSurface, mode: number): void {
+    // The output is already opaque. Fixed-function blending can load it as
+    // the destination and avoids a second full-screen texture and sample.
+    target.premultiplied = true;
+    this.sprites(target, [{ image: source, x: 0, y: 0, width: target.width, height: target.height, alpha: 1, blend: mode }], false);
+    target.premultiplied = false;
+  }
+
+  unpremultiply(target: GPUSurface, source: GPUSurface): void {
+    this.paramFloats.fill(0);
+    this.runFilter(target as WGPUSurface, source as WGPUSurface, source as WGPUSurface, 3, 0);
+  }
+
+  premultiply(target: GPUSurface, source: GPUSurface): void {
+    this.paramFloats.fill(0);
+    this.runFilter(target as WGPUSurface, source as WGPUSurface, source as WGPUSurface, 4, 0);
+  }
+
+  mask(target: GPUSurface, mask: GPUSurface, destination: GPUSurface, x = 0, y = 0, inverse = false, swap = false, damage?: SurfaceBounds): void {
+    this.paramFloats.fill(0);
+    this.paramFloats[20] = ((target.width - mask.width) / 2 + x) / target.width;
+    this.paramFloats[21] = ((target.height - mask.height) / 2 + y) / target.height;
+    this.paramFloats[22] = mask.width / target.width;
+    this.paramFloats[23] = mask.height / target.height;
+    const flags = (inverse ? 1 : 0) | (swap ? 2 : 0);
+    this.runFilter(target as WGPUSurface, mask as WGPUSurface, destination as WGPUSurface, 2, inverse ? 1 : 0, 0, 0, flags, 0, damage);
+  }
+
+  displace(target: GPUSurface, map: GPUSurface, destination: GPUSurface, x: number, y: number, size: number, flags = 0, mapUV?: GPUTextureRegion['uv']): void {
+    const [sx, sy, w, h] = displacementRegion(map, mapUV);
+    this.paramFloats.fill(0);
+    this.paramFloats[20] = (target.width - w) / 2 + x;
+    this.paramFloats[21] = (target.height - h) / 2 + y;
+    this.paramFloats[22] = w;
+    this.paramFloats[23] = h;
+    this.paramFloats[40] = sx;
+    this.paramFloats[41] = sy;
+    this.paramFloats[36] = size;
+    this.runFilter(target as WGPUSurface, map as WGPUSurface, destination as WGPUSurface, 11, 0, 0, 0, flags);
+  }
+
+  private dispatchCompute(entry: string, src: WGPUSurface, aux: WGPUSurface, dst: WGPUSurface, history?: GPUBindGroup): void {
+    this.flushClear(src);
+    this.flushClear(aux);
+    const region = this.filterRegions?.shift();
+    if (region && isEmptyBounds(region)) return;
+    const groupSize = entry === 'bloom_extract_cross_small' ? 8 : 16;
+    let groupsX = Math.ceil(dst.width / groupSize), groupsY = Math.ceil(dst.height / groupSize);
+    if (region) {
+      this.paramFloats[17] = Math.floor(region[0] / groupSize);
+      this.paramFloats[18] = Math.floor(region[1] / groupSize);
+      groupsX = Math.ceil(region[2] / groupSize) - this.paramFloats[17];
+      groupsY = Math.ceil(region[3] / groupSize) - this.paramFloats[18];
+    } else {
+      this.paramFloats[17] = 0;
+      this.paramFloats[18] = 0;
+    }
+    if (entry === 'shadow_compare') {
+      groupsX++;
+      groupsY++;
+      this.paramFloats[17] = this.shadowCompareOrigin[0];
+      this.paramFloats[18] = this.shadowCompareOrigin[1];
+    }
+    if (entry === 'shadow_classify') {
+      groupsX = Math.ceil(groupsX * groupsY / 64);
+      groupsY = 1;
+    }
+    this.markWritten(dst, region);
+    dst.pendingClear = null;
+    dst.contentBounds = undefined;
+    const uOff = this.allocUniform(24); // ComputeParams is 6 vec4 = 96 bytes
+    this.encoderSurfaces.add(src);
+    this.encoderSurfaces.add(aux);
+    this.encoderSurfaces.add(dst);
+    const local = this.activeFilter;
+    const recording = local && (entry === 'bloom_extract_cross' || entry === 'shadow_alpha_grow_h');
+    const partial = local && (entry === 'bloom_blur_h' || entry === 'bloom_blur_v');
+    if (recording) entry += '_record';
+    else if (partial) entry += '_checked';
+    let pipeline = this.computePipelines.get(entry);
+    if (!pipeline) {
+      this.computeModule ??= this.device.createShaderModule({ code: COMPUTE_WGSL });
+      const constants = history && (entry === 'shadow_horizontal_changed' || entry === 'shadow_vertical_changed') ? { shadowRadius: 6, shadowRatio: gaussianRatio(2) } : undefined;
+      pipeline = this.device.createComputePipeline({
+        layout: history ? this.worldShadowLayout! : recording ? this.recordLayout! : partial ? this.localLayout! : this.computeLayout,
+        compute: { module: this.computeModule, entryPoint: entry, constants },
+      });
+      this.computePipelines.set(entry, pipeline);
+    }
+    const enc = this.getEncoder();
+    const pass = this.computeBatchPass ?? enc.beginComputePass({ timestampWrites: this.timestampWrites() });
+    if (this.batchCompute) this.computeBatchPass = pass;
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.getComputeBindGroup(src.view, aux.view, dst.view), [uOff]);
+    if (history) pass.setBindGroup(1, history);
+    if (recording) pass.setBindGroup(2, local.recordGroup);
+    if (partial) pass.setBindGroup(1, local.directGroup);
+    pass.dispatchWorkgroups(groupsX, groupsY);
+    if (!this.batchCompute) pass.end();
+    dst.premultiplied = false;
+  }
+
+  private computeSequence(encode: () => void): void {
+    if (this.batchCompute) {
+      encode();
+      return;
+    }
+    this.batchCompute = true;
+    try { encode(); }
+    finally {
+      this.endComputeBatchPass();
+      this.batchCompute = false;
+    }
+  }
+
+  private endComputeBatchPass(): void {
+    this.computeBatchPass?.end();
+    this.computeBatchPass = undefined;
+  }
+
+  regionSpatial(surfaces: readonly GPUSurface[], source: GPUSurface,
+    filter: Extract<GPUPlaneFilter, { type: 'shadow' | 'bloom' | 'blur' }>,
+    damage?: SurfaceBounds, fieldOnly = false): void {
+    if (damage && isEmptyBounds(damage)) return;
+    const [target, first, second, glow] = surfaces;
+    if (damage) this.filterRegions = spatialDamage(damage, source.width, source.height, filter);
+    try {
+      if (filter.type === 'shadow') {
+        this.shadow(target, first, source, filter.blur, filter.x, filter.y, filter.color, filter.offset, second, fieldOnly);
+      } else if (filter.type === 'bloom') {
+        this.regionBloomGlow = glow as WGPUSurface;
+        this.bloom(target, source, first, second, filter.threshold, filter.size, filter.offset, filter.alpha, fieldOnly);
+      } else {
+        this.blur(target, first, source, filter.size);
+      }
+    } finally {
+      this.regionBloomGlow = undefined;
+      this.filterRegions = undefined;
+    }
+  }
+
+  worldShadow(target: GPUSurface, scratch: GPUSurface, source: GPUSurface,
+    filter: Extract<GPUPlaneFilter, { type: 'shadow' }>, key: string, origin: readonly [number, number],
+    fieldOnly: boolean): boolean {
+    const src = source as WGPUSurface;
+    const { width, height } = src;
+    // Paired hardware taps can round differently after a viewport shift.
+    // Enable the station's validated AO kernel and native viewport only.
+    if (src.hdr || src.smooth || width !== 672 || height !== 480 ||
+        !this.supportsWorldShadow || fieldOnly ||
+        (filter.offset ?? 0) !== 0 || filter.blur !== 4 || filter.x !== 0 || filter.y !== -2 ||
+        ![4, 8, 15, 170].every((channel, i) => filter.color[i] === channel / 255)) return false;
+    if (!this.worldShadowBinding) {
+      this.worldShadowBinding = this.device.createBindGroupLayout({
+        entries: [2, 3, 4].map(binding => ({ binding, visibility: 4, buffer: { type: 'storage' } })),
+      });
+      this.worldShadowLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.computeBgl, this.worldShadowBinding] });
+    }
+    const signature = JSON.stringify([width, height, source.premultiplied, fieldOnly, filter]);
+    let history = this.worldShadows.get(key);
+    if (history && history.signature !== signature) {
+      this.releaseWorldShadow(history);
+      this.worldShadows.delete(key);
+      history = undefined;
+    }
+    if (!history) {
+      // Limit retained histories even when plane definitions are user-authored.
+      if (this.worldShadows.size >= 4) return false;
+      const allocate = (size: number) => this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const input = allocate((width / 2 + 1) * (height / 2 + 1) * 4);
+      const output = allocate(width * height * 4);
+      const columns = width / 16, rows = height / 16;
+      const dirty = allocate(((columns + 1) * (rows + 1) + 2 * columns * rows) * 4);
+      const group = this.device.createBindGroup({
+        layout: this.worldShadowBinding,
+        entries: [input, output, dirty].map((buffer, i) => ({ binding: 2 + i, resource: { buffer } })),
+      });
+      history = { signature, origin: [origin[0] - width, origin[1]], input, output, dirty, group };
+      this.worldShadows.set(key, history);
+    }
+    this.paramFloats.fill(0);
+    this.paramFloats.set(filter.color, 0);
+    this.paramFloats[8] = filter.x;
+    this.paramFloats[9] = filter.y;
+    this.paramFloats[11] = gaussianRatio(filter.blur / 2);
+    this.paramInts[12] = Math.min(Math.ceil(filter.blur * 1.5), Math.max(width, height));
+    this.paramInts[13] = 1;
+    this.paramInts[14] = Number(source.premultiplied);
+    this.paramInts[15] = Number(fieldOnly);
+    this.paramInts[20] = (origin[0] % width + width) % width;
+    this.paramInts[21] = (origin[1] % height + height) % height;
+    this.paramInts[22] = Math.max(-width, Math.min(width, origin[0] - history.origin[0]));
+    this.paramInts[23] = Math.max(-height, Math.min(height, origin[1] - history.origin[1]));
+    history.origin = [origin[0], origin[1]];
+    const columns = width / 2 + 1, rows = height / 2 + 1;
+    this.shadowCompareOrigin[0] = ((Math.floor(origin[0] / 2) % columns) + columns) % columns;
+    this.shadowCompareOrigin[1] = ((Math.floor(origin[1] / 2) % rows) + rows) % rows;
+    const intermediate = scratch as WGPUSurface, dst = target as WGPUSurface;
+    this.computeSequence(() => {
+      this.dispatchCompute('shadow_compare', src, src, intermediate, history.group);
+      this.dispatchCompute('shadow_classify', src, src, intermediate, history.group);
+      this.dispatchCompute('shadow_horizontal_changed', src, src, intermediate, history.group);
+      this.paramInts[13] = 1;
+      this.dispatchCompute('shadow_vertical_changed', intermediate, src, dst, history.group);
+    });
+    return true;
+  }
+
+  private releaseWorldShadow(history: WorldShadow): void {
+    for (const buffer of [history.input, history.output, history.dirty]) {
+      if (this.encoder) this.pendingDestroy.push(buffer);
+      else buffer.destroy();
+    }
+  }
+
+  localFilter?: GPUBackend['localFilter'];
+
+  get localLightingBytes(): number { return this.localFilters?.allocatedBytes ?? 0; }
+
+  enableLocalLighting(): void {
+    this.localFilter = this.renderLocalFilter;
+  }
+
+  private renderLocalFilter(target: GPUSurface, source: GPUSurface, filter: Extract<GPUPlaneFilter, { type: 'shadow' | 'bloom' }>,
+    key: string, fieldOnly = false): boolean {
+    const src = source as WGPUSurface, dst = target as WGPUSurface;
+    if (src.hdr || dst.hdr || src.width !== dst.width || src.height !== dst.height ||
+        src.width * src.height < 256 * 256) return false;
+    let radius: number;
+    if (filter.type === 'shadow') {
+      if ((filter.offset ?? 0) !== 0 || filter.blur <= 0 || filter.blur > 32 ||
+          Math.abs(filter.x) > 32 || Math.abs(filter.y) > 32) return false;
+      radius = Math.ceil(filter.blur * 1.5);
+    } else {
+      radius = blurKernel(filter.size, src.width, src.height).radius;
+      if (Math.ceil(filter.offset) !== 1 || filter.size <= 0 || radius > 8) return false;
+    }
+    if (!this.localFilters) {
+      const tileLayout = this.device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: 4, buffer: { type: 'read-only-storage' } },
+        { binding: 1, visibility: 4, buffer: { type: 'uniform' } },
+      ] });
+      this.localLayout = this.device.createPipelineLayout({ bindGroupLayouts: [this.computeBgl, tileLayout] });
+      const record = this.device.createBindGroupLayout({ entries: [0, 1].map(binding => ({ binding, visibility: 4, buffer: { type: 'storage' } })) });
+      this.recordLayout = this.device.createPipelineLayout({ bindGroupLayouts: [
+        this.computeBgl, this.device.createBindGroupLayout({ entries: [] }), record,
+      ] });
+      this.localFilters = new WebGPULocalFilters(this.device, tileLayout, record, (w, h) => this.create(w, h),
+        resource => { if (this.encoder) this.pendingDestroy.push(resource); else resource.destroy(); });
+    }
+    this.flushClear(src);
+    const signature = JSON.stringify([src.width, src.height, src.premultiplied, fieldOnly, filter]);
+    const state = this.localFilters.prepare(key, signature, src.width, src.height, radius, filter.type === 'shadow');
+    if (!state) return false;
+    const [first, second] = state.intermediates;
+    this.activeFilter = state;
+    try {
+      if (filter.type === 'shadow') {
+        this.shadow(dst, first, src, filter.blur, filter.x, filter.y, filter.color, 0, undefined, fieldOnly);
+      } else {
+        this.bloom(dst, src, first, second, filter.threshold, filter.size, filter.offset, filter.alpha, fieldOnly);
+      }
+    } finally { this.activeFilter = undefined; }
+    return true;
+  }
+
+  clearLocalFilters(): void {
+    this.localFilters?.dispose();
+    for (const history of this.worldShadows.values()) this.releaseWorldShadow(history);
+    this.worldShadows.clear();
+  }
+
+  outline(target: GPUSurface, source: GPUSurface, radius: number, square: boolean, color: readonly number[], sharp = false, intermediate?: GPUSurface): void {
+    if (!Number.isInteger(radius) || radius < 1 || radius > 16 || color.length !== 4 || target.width !== source.width || target.height !== source.height) {
+      throw new Error('Invalid outline');
+    }
+    const ws = source as WGPUSurface, wt = target as WGPUSurface;
+    if (wt.tex === ws.tex) throw new Error('Cannot sample the render target');
+    this.paramFloats.fill(0);
+    this.paramFloats[0] = color[0]; this.paramFloats[1] = color[1]; this.paramFloats[2] = color[2]; this.paramFloats[3] = color[3];
+    this.paramInts[12] = radius;
+    this.paramInts[13] = square ? 1 : 0;
+    this.paramInts[14] = ws.premultiplied ? 1 : 0;
+    this.paramInts[15] = sharp ? 1 : 0;
+    if (square && radius >= 2) {
+      const scratch = (intermediate as WGPUSurface | undefined) ?? this.takeScratch(ws.width, ws.height);
+      try {
+        this.paramInts[13] = 2;
+        this.dispatchCompute('outline_main', ws, ws, scratch);
+        this.paramInts[13] = 3;
+        this.dispatchCompute('outline_main', ws, scratch, wt);
+      } finally { if (!intermediate) this.releaseScratch(scratch); }
+      return;
+    }
+    this.dispatchCompute('outline_main', ws, ws, wt);
+  }
+
+  shadow(
+    target: GPUSurface,
+    scratch: GPUSurface,
+    source: GPUSurface,
+    blur: number,
+    x: number,
+    y: number,
+    color: readonly number[],
+    offset = 0,
+    scratch2?: GPUSurface,
+    fieldOnly = false,
+  ): void {
+    const wt = target as WGPUSurface, w1 = scratch as WGPUSurface, ws = source as WGPUSurface;
+    if (!Number.isFinite(blur) || blur < 0 || blur > 32 || color.length !== 4 ||
+        wt.width !== ws.width || wt.height !== ws.height || w1.width !== ws.width || w1.height !== ws.height) {
+      throw new Error('Invalid shadow');
+    }
+    const sigma = blur / 2;
+    const radius = sigma > 0 ? Math.min(Math.ceil(sigma * 3), Math.max(ws.width, ws.height)) : 0;
+    const growOffset = Math.max(0, Math.min(16, Math.ceil(offset)));
+    let alphaSrc = ws;
+    let temp: WGPUSurface | null = null;
+    if (growOffset > 0) {
+      temp = (scratch2 as WGPUSurface | undefined) ?? this.takeScratch(ws.width, ws.height);
+      this.paramFloats.fill(0);
+      this.paramInts[13] = growOffset;
+      this.dispatchCompute('shadow_grow_alpha', ws, ws, temp);
+      alphaSrc = temp;
+    }
+    this.paramFloats.fill(0);
+    this.paramFloats[0] = color[0]; this.paramFloats[1] = color[1]; this.paramFloats[2] = color[2]; this.paramFloats[3] = color[3];
+    this.paramFloats[8] = x; this.paramFloats[9] = y; this.paramFloats[11] = gaussianRatio(sigma);
+    this.paramInts[12] = radius;
+    this.paramInts[14] = ws.premultiplied ? 1 : 0;
+    this.paramInts[13] = 1; // Horizontal taps always land on texel centers.
+    this.dispatchCompute('shadow_alpha_grow_h', alphaSrc, ws, w1);
+    this.paramInts[15] = Number(fieldOnly);
+    this.paramInts[13] = Number(Number.isInteger(x) && Number.isInteger(y));
+    this.dispatchCompute('shadow_comp_v', w1, ws, wt);
+    if (temp && temp !== scratch2) this.releaseScratch(temp);
+  }
+
+  blur(target: GPUSurface, scratch: GPUSurface, source: GPUSurface, size: number): void {
+    const wt = target as WGPUSurface, w1 = scratch as WGPUSurface, ws = source as WGPUSurface;
+    const { radius, ratio, total } = blurKernel(size, ws.width, ws.height);
+    if (size <= 0) {
+      this.color(target, source, IDENTITY_COLOR);
+      return;
+    }
+    this.paramFloats.fill(0);
+    this.paramFloats[11] = ratio;
+    this.paramFloats[16] = total;
+    this.paramInts[12] = radius;
+    this.paramInts[14] = ws.premultiplied ? 1 : 0;
+    const specialized = this.efficientPostFX && radius === 1 && ws.width === 672 && ws.height === 480;
+    const encode = () => {
+      this.dispatchCompute(specialized ? 'blur_rgba_h_radius_one' : 'blur_rgba_h', ws, ws, w1);
+      this.paramInts[14] = 0; // w1 is straight
+      this.dispatchCompute(specialized ? 'blur_rgba_v_radius_one' : 'blur_rgba_v', w1, w1, wt);
+    };
+    if (specialized) this.computeSequence(encode);
+    else encode();
+  }
+
+  bloom(
+    target: GPUSurface,
+    source: GPUSurface,
+    scratchA: GPUSurface,
+    scratchB: GPUSurface,
+    threshold: readonly [number, number, number],
+    size: number,
+    offset: number,
+    alpha: number,
+    fieldOnly = false,
+  ): void {
+    const wt = target as WGPUSurface, ws = source as WGPUSurface, wA = scratchA as WGPUSurface, wB = scratchB as WGPUSurface;
+    const grow = Math.min(32, Math.max(0, Math.ceil(offset)));
+    const specialized = this.efficientPostFX && !this.activeFilter && !this.filterRegions && grow === 1 &&
+      ws.width === 672 && ws.height === 480 && threshold.every(value => value === 0);
+    const encode = () => {
+      this.paramFloats.fill(0);
+      this.paramFloats[4] = threshold[0];
+      this.paramFloats[5] = threshold[1];
+      this.paramFloats[6] = threshold[2];
+      this.paramInts[12] = grow;
+      this.paramInts[14] = ws.premultiplied ? 1 : 0;
+      this.dispatchCompute(specialized ? 'bloom_extract_cross_small' : grow === 1 ? 'bloom_extract_cross' : 'bloom_extract_grow', ws, ws, wA);
+
+      let glow = wA;
+      const { radius, ratio, total } = blurKernel(size, ws.width, ws.height);
+      if (size > 0) {
+        this.paramFloats.fill(0);
+        this.paramFloats[11] = ratio;
+        this.paramFloats[16] = total;
+        this.paramInts[12] = radius;
+        this.paramInts[14] = 0;
+        const sparse = grow === 1 && radius <= 8;
+        this.dispatchCompute(sparse ? 'bloom_blur_h' : 'blur_rgba_h', wA, wA, wB);
+        glow = this.regionBloomGlow ?? this.activeFilter?.intermediates.at(-1) ?? wA;
+        this.dispatchCompute(sparse ? 'bloom_blur_v' : 'blur_rgba_v', wB, wB, glow);
+      }
+
+      this.paramFloats.fill(0);
+      this.paramFloats[10] = Math.max(0, Math.min(255, alpha)) / 255;
+      this.paramInts[14] = ws.premultiplied ? 1 : 0;
+      this.paramInts[15] = Number(fieldOnly);
+      this.dispatchCompute('bloom_add_main', ws, glow, wt);
+    };
+    if (specialized) this.computeSequence(encode);
+    else encode();
+  }
+
+  effect(target: GPUSurface, source: GPUSurface, filter: GPUPlaneFilter, isPlane = true): void {
+    const wt = target as WGPUSurface, ws = source as WGPUSurface;
+    this.paramFloats.fill(0);
+    let op = 5;
+    if (filter.type === 'wave') {
+      op = 5;
+      this.paramFloats[36] = filter.x;
+      this.paramFloats[37] = filter.y;
+      this.paramFloats[38] = filter.size;
+      this.paramFloats[39] = filter.offset;
+      this.runFilter(wt, ws, ws, op, 0, 0, 0, filter.flags, isPlane ? 1 : 0);
+    } else if (filter.type === 'ripple') {
+      op = 6;
+      this.paramFloats[36] = filter.x;
+      this.paramFloats[37] = filter.y;
+      this.paramFloats[38] = filter.size;
+      this.paramFloats[39] = filter.repeat;
+      this.paramFloats[40] = filter.radius;
+      this.paramFloats[41] = filter.falloff;
+      this.runFilter(wt, ws, ws, op, 0, 0, 0, filter.flags, isPlane ? 1 : 0);
+    } else if (filter.type === 'rays') {
+      op = 7;
+      this.paramFloats[24] = filter.color[0];
+      this.paramFloats[25] = filter.color[1];
+      this.paramFloats[26] = filter.color[2];
+      this.paramFloats[27] = filter.color[3];
+      this.paramFloats[36] = filter.x;
+      this.paramFloats[37] = filter.y;
+      this.paramFloats[38] = filter.size;
+      this.paramFloats[39] = filter.offset;
+      this.paramFloats[40] = filter.density;
+      this.paramFloats[41] = filter.threshold;
+      this.paramFloats[42] = filter.factor;
+      this.runFilter(wt, ws, ws, op, 0, 0, 0, filter.flags, isPlane ? 1 : 0);
+    } else if (filter.type === 'angular_blur' || filter.type === 'radial_blur' || filter.type === 'motion_blur') {
+      op = filter.type === 'angular_blur' ? 8 : filter.type === 'radial_blur' ? 9 : 10;
+      this.paramFloats[36] = filter.x;
+      this.paramFloats[37] = filter.y;
+      this.paramFloats[38] = 'size' in filter ? filter.size : 1;
+      this.runFilter(wt, ws, ws, op, 0, 0, 0, 0, isPlane ? 1 : 0);
+    }
+  }
+
+  post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags = 0, giScale?: number): void {
+    if (pass === PostPass.Transport || pass === PostPass.Plate) {
+      this.paramFloats[36] = giScale ?? (pass === PostPass.Transport ? (flags & 4 ? .5 : 1) : (flags & 2 ? 2 : 1));
+    }
+    if (pass === PostPass.Upscale) {
+      this.paramFloats[36] = sharpScale(source.width, target.width);
+      this.paramFloats[37] = sharpScale(source.height, target.height);
+    }
+    this.runFilter(target as WGPUSurface, source as WGPUSurface, auxiliary as WGPUSurface, pass, flags);
+  }
+
+  fogOfWar(target: GPUSurface, source: GPUSurface, fog: import('./gpu-types.js').GPUFogSpec): void {
+    const logicalW = fog.logicalWidth ?? source.width;
+    const logicalH = fog.logicalHeight ?? source.height;
+    const maskW = Math.max(1, Math.ceil(logicalW / 2));
+    const maskH = Math.max(1, Math.ceil(logicalH / 2));
+    if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
+      if (this.fogVisSurface) this.destroy(this.fogVisSurface);
+      this.fogVisSurface = this.create(maskW, maskH);
+    }
+    // Pass 1: trace soft-aperture DDA visibility into a half-logical-res mask.
+    this.paramFloats.fill(0);
+    this.paramFloats[20] = logicalW;
+    this.paramFloats[21] = logicalH;
+    this.paramFloats[36] = fog.eyeX;
+    this.paramFloats[37] = fog.eyeY;
+    this.paramFloats[38] = fog.padPx;
+    this.paramFloats[39] = fog.padY ?? fog.padPx;
+    this.paramFloats[40] = fog.cols;
+    this.paramFloats[41] = fog.rows;
+    this.paramFloats[42] = fog.mode;
+    this.runFilter(this.fogVisSurface, source as WGPUSurface, fog.grid as WGPUSurface, 12, 0, 1);
+    // Pass 2: bilinearly sample the half-res visibility mask over the full-res world plate.
+    this.runFilter(target as WGPUSurface, source as WGPUSurface, this.fogVisSurface, 12, 1, 1);
+  }
+
+  // Track whole maps only. Two submissions let CPU encoding overlap GPU work
+  // without building a long queue of camera poses the player has already left.
+  canPresentFrame(): boolean {
+    this.trackPresentations = true;
+    return this.pendingPresentations < 2;
+  }
+
+  present(source: GPUSurface, size: MapSize = source, sharp = false, operation?: PostPass, flags = 0, auxiliary?: GPUSurface): void {
+    const ws = source as WGPUSurface;
+    const aux = auxiliary as WGPUSurface | undefined;
+    const sizeKey = `${size.width}:${size.height}`;
+    if (this.canvas.width !== size.width || this.canvas.height !== size.height || this.configuredSize !== sizeKey) {
+      this.flush();
+      this.canvas.width = size.width;
+      this.canvas.height = size.height;
+      this.ctx.configure({
+        device: this.device,
+        format: this.format,
+        alphaMode: 'premultiplied',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      this.configuredSize = sizeKey;
+    }
+
+    this.paramFloats.fill(0);
+    this.setMatrix(IDENTITY_COLOR);
+    this.paramFloats[22] = 1;
+    this.paramFloats[23] = 1;
+    this.paramFloats[36] = sharpScale(source.width, size.width);
+    this.paramFloats[37] = sharpScale(source.height, size.height);
+    this.paramInts[28] = operation ?? (sharp ? 20 : 0);
+    this.paramInts[29] = flags;
+    this.paramInts[30] = postEncoding(ws);
+    this.paramInts[31] = postEncoding(aux ?? ws);
+    const uOff = this.allocUniform(44);
+
+    this.flushClear(ws);
+    this.encoderSurfaces.add(ws);
+    if (aux) { this.flushClear(aux); this.encoderSurfaces.add(aux); }
+    const nowMs = performance.now();
+    const enc = this.getEncoder();
+    const targetView = this.ctx.getCurrentTexture().createView();
+    const passDesc: Parameters<GPUCommandEncoder['beginRenderPass']>[0] = {
+      colorAttachments: [{ view: targetView, loadOp: 'clear', clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: 'store' }],
+    };
+    passDesc.timestampWrites = this.timestampWrites(true);
+    const pass = enc.beginRenderPass(passDesc);
+    pass.setPipeline(operation ? this.ultraPipeline(operation, this.format, true) : this.presentPipeline);
+    pass.setBindGroup(0, this.getCompBindGroup(ws.view, aux?.view ?? this.dummyView), [uOff]);
+    pass.draw(4);
+    pass.end();
+
+    if (this.measureFrame && this.timestampQuery && this.timestampResolve && this.timestampRead && enc.resolveQuerySet) {
+      this.measureFrame = false;
+      this.timestampBusy = true;
+      this.lastTimestampAt = nowMs;
+      enc.resolveQuerySet(this.timestampQuery, 0, 2, this.timestampResolve, 0);
+      enc.copyBufferToBuffer(this.timestampResolve, 0, this.timestampRead, 0, 16);
+      this.flush();
+      this.timestampRead.mapAsync(GPUMapMode.READ).then(() => {
+        if (!this.disposed && this.timestampRead) {
+          const times = new BigUint64Array(this.timestampRead.getMappedRange());
+          const deltaNs = Number(times[1] - times[0]);
+          if (Number.isFinite(deltaNs) && deltaNs >= 0) this.lastGpuMs = deltaNs / 1e6;
+          this.timestampRead.unmap();
+        }
+        this.timestampBusy = false;
+      }).catch(() => { this.timestampBusy = false; });
+    } else {
+      this.flush();
+    }
+    if (this.trackPresentations) {
+      this.pendingPresentations++;
+      const completed = () => { this.pendingPresentations--; };
+      void this.device.queue.onSubmittedWorkDone().then(completed, completed);
+    }
+    if (this.localFilters) this.localFilters.frame++;
+    this.measureFrame = undefined;
+  }
+
+  async readAsync(surface: GPUSurface): Promise<Uint8Array> {
+    const ws = surface as WGPUSurface;
+    this.flushClear(ws);
+    this.flush();
+    const w = ws.width, h = ws.height;
+    const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
+    const readBuf = this.device.createBuffer({
+      size: bytesPerRow * h,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: ws.tex }, { buffer: readBuf, bytesPerRow, rowsPerImage: h }, [w, h, 1]);
+    this.device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const mapped = new Uint8Array(readBuf.getMappedRange());
+    const out = new Uint8Array(w * h * 4);
+    const rowBytes = w * 4;
+    if (bytesPerRow === rowBytes) {
+      out.set(mapped.subarray(0, out.length));
+    } else {
+      for (let y = 0; y < h; y++) {
+        out.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + rowBytes), y * rowBytes);
+      }
+    }
+    readBuf.unmap();
+    readBuf.destroy();
+    return out;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearLocalFilters();
+    this.flush();
+    for (const s of this.scratchPool) s.tex.destroy();
+    this.scratchPool = [];
+    if (this.fogVisSurface) {
+      this.fogVisSurface.tex.destroy();
+      this.fogVisSurface = undefined;
+    }
+    this.dummyTex.destroy();
+    this.vertexBuffer.destroy();
+    this.uniformBuffer.destroy();
+    this.timestampQuery?.destroy();
+    this.timestampResolve?.destroy();
+    this.timestampRead?.destroy();
+    this.device.destroy();
+  }
+}
+
+export { colorMatrix };

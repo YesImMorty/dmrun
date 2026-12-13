@@ -1,0 +1,56 @@
+// Cloudflare Workers configuration template for a community DMRun Regional Edge Mirror.
+// Copy to `wrangler.mirror.jsonc` and replace `mirror.example.org` with your own custom domain.
+// Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dmrun-edge-mirror",
+  "main": "src/mirror-worker.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+
+  // Serves the same Web Launcher bundle with regional `/launcher-presets.json`.
+  "assets": {
+    "directory": "../../client/dist/launcher-web",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/hub/*",
+      "/releases/*",
+      "/dl/*",
+      "/servers.json",
+      "/healthz",
+      "/.well-known/*",
+      "/launcher-presets.json"
+    ]
+  },
+
+  "vars": {
+    "UPSTREAM_HUB_ORIGIN": "https://dmrun.org",
+    "UPSTREAM_DL_ORIGIN": "https://dmrun.org",
+    "GITHUB_RELEASES_REPO": "sernseek/dmrun",
+    "GITHUB_RELEASE_TAG": "latest",
+    "RELEASE_VERSION": "0.1.20",
+    "GLOBAL_DL_ORIGIN": "https://dmrun.org",
+    "CN_DL_ORIGIN": "https://mirror.example.org",
+    "DEFAULT_DOWNLOAD_MIRROR": "cn",
+    "MIRROR_REGION": "CN",
+    "MIRROR_BRAND_NAME": "DMRun Community Mirror",
+    "MIRROR_PORTAL_URL": "https://mirror.example.org"
+  },
+
+  "routes": [
+    { "pattern": "mirror.example.org", "custom_domain": true }
+  ]
+}

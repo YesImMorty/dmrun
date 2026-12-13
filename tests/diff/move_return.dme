@@ -1,0 +1,14 @@
+// Move() returns 32 (pixels) for a step to an adjacent turf, 1 for other moves; step procs return 1.
+/world/maxx = 9
+/world/maxy = 9
+/world/maxz = 2
+/obj/box
+/world/New()
+	var/obj/o = new(locate(1,1,1))
+	world.log << "adj [o.Move(locate(2,1,1), EAST)] diag [o.Move(locate(3,2,1), NORTHEAST)] far [o.Move(locate(6,2,1), EAST)] same [o.Move(o.loc)] z [o.Move(locate(6,2,2))]"
+	world.log << "step [step(o, EAST)] step_to [step_to(o, locate(9,9,2))] towards [step_towards(o, locate(1,1,2))] rand [step_rand(o)]"
+	var/obj/box/b = new(locate(5,5,1))
+	world.log << "into obj [o.Move(b)] out [o.Move(locate(5,5,1))]"
+	o.step_size = 8
+	world.log << "small step [o.Move(locate(6,5,1), EAST)] [o.x]"
+	del world

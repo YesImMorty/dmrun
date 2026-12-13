@@ -1,0 +1,546 @@
+name: Release Desktop Client (Windows & Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/publish (defaults to v<version> from native-client/Cargo.toml)'
+        required: false
+        default: ''
+        type: string
+      previous_tag:
+        description: 'Previous release tag for .dmrpatch delta generation (empty = auto, "none" = skip)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Upload built artifacts to the GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-client-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare metadata & frontend bundles
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      previous_tag: ${{ steps.meta.outputs.previous_tag }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata and previous tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PREV_TAG: ${{ inputs.previous_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION=$(python3 - native-client/Cargo.toml <<'PY'
+          import re, sys
+          in_pkg = False
+          for line in open(sys.argv[1], encoding="utf-8"):
+              s = line.strip()
+              if s.startswith("["):
+                  in_pkg = (s == "[package]")
+                  continue
+              if in_pkg:
+                  m = re.match(r'^version\s*=\s*"([^"]+)"', s)
+                  if m:
+                      print(m.group(1))
+                      sys.exit(0)
+          sys.exit("failed to parse version from native-client/Cargo.toml")
+          PY
+          )
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+            TAG_VER="${TAG#v}"
+            if [[ "$TAG_VER" != "$CARGO_VERSION" ]]; then
+              echo "::error::Tag $TAG does not match native-client/Cargo.toml version $CARGO_VERSION"
+              exit 1
+            fi
+          else
+            TAG="${INPUT_TAG:-v${CARGO_VERSION}}"
+            PUBLISH="${INPUT_PUBLISH:-true}"
+          fi
+
+          PREV_TAG=""
+          if [[ "${INPUT_PREV_TAG:-}" == "none" ]]; then
+            PREV_TAG=""
+          elif [[ -n "${INPUT_PREV_TAG:-}" ]]; then
+            PREV_TAG="${INPUT_PREV_TAG}"
+          else
+            PREV_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" | python3 -c '
+          import json, sys
+          cur = sys.argv[1]
+          rels = json.load(sys.stdin)
+          for r in rels:
+              if r.get("draft") or r.get("prerelease"):
+                  continue
+              t = (r.get("tag_name") or "").strip()
+              if t and t != cur:
+                  print(t)
+                  break
+          ' "$TAG") || true
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "previous_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish_release=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} version=${CARGO_VERSION} previous_tag=${PREV_TAG:-<none>} publish=${PUBLISH}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: client/package-lock.json
+
+      - name: Build native-shell, launcher-web & studio frontend bundles
+        run: |
+          set -euo pipefail
+          (
+            cd client
+            npm ci
+            npm run build
+            npm run build:native-shell
+            npm run build:launcher-web
+          )
+          node studio/build.mjs
+          test -f client/dist/native-shell/index.html
+          test -f client/dist/native-shell/app.js
+          test -f client/dist/native-shell/style.css
+          test -f studio/dist/index.html
+
+      - name: Upload frontend bundles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-assets
+          path: |
+            client/dist/native-shell
+            studio/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  package-windows:
+    name: Build & package Windows x86_64
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-assets
+          path: .
+
+      - name: Verify frontend bundles extracted
+        shell: pwsh
+        run: |
+          foreach ($f in @('client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css', 'studio\dist\index.html')) {
+            if (!(Test-Path -LiteralPath $f -PathType Leaf)) {
+              throw "Missing extracted frontend bundle file: $f"
+            }
+          }
+
+      - name: Setup Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC Developer Command Prompt (cl, link, rc, dumpbin)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: win-msvc-release
+          cache-on-failure: true
+          workspaces: |
+            .
+            native-client
+
+      - name: Ensure NSIS makensis is installed
+        shell: pwsh
+        run: |
+          $makensis = @(
+            'C:\Program Files (x86)\NSIS\makensis.exe',
+            'C:\Program Files\NSIS\makensis.exe'
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (!$makensis) {
+            choco install nsis -y --no-progress
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          if (!(Test-Path -LiteralPath $makensis -PathType Leaf)) {
+            throw "makensis.exe not found after NSIS check"
+          }
+          & $makensis /VERSION
+
+      - name: Download previous Windows release for delta patch
+        id: prev_win
+        if: needs.prepare.outputs.previous_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREV_TAG: ${{ needs.prepare.outputs.previous_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prevDir = Join-Path $env:RUNNER_TEMP 'prev-win'
+          New-Item -ItemType Directory -Path $prevDir -Force | Out-Null
+          $prevZip = Join-Path $prevDir 'dmrun-client-windows-x86_64.zip'
+          gh release download $env:PREV_TAG -p 'dmrun-client-windows-x86_64.zip' -D $prevDir
+          if (Test-Path -LiteralPath $prevZip -PathType Leaf) {
+            $extractDir = Join-Path $prevDir 'extracted'
+            Expand-Archive -LiteralPath $prevZip -DestinationPath $extractDir -Force
+            $prevExe = Join-Path $extractDir 'dmrun-client.exe'
+            if (Test-Path -LiteralPath $prevExe -PathType Leaf) {
+              $prevVer = $env:PREV_TAG.TrimStart('v', 'V')
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "exe=$prevExe"
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$prevVer"
+              Write-Output "Previous Windows exe ready for delta: $prevExe (v$prevVer)"
+            }
+          }
+
+      - name: Build Windows portable ZIP, NSIS setup installer & delta patch
+        shell: pwsh
+        env:
+          PREV_EXE: ${{ steps.prev_win.outputs.exe }}
+          PREV_VER: ${{ steps.prev_win.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgArgs = @{
+            OutDir          = 'dist\client-windows'
+            Profile         = 'release'
+            BuildEngine     = $true
+            BuildInstaller  = $true
+            InstallerOutDir = 'dist\installers'
+            DeltaOutDir     = 'dist\installers'
+          }
+          if ($env:PREV_EXE -and (Test-Path -LiteralPath $env:PREV_EXE -PathType Leaf)) {
+            $pkgArgs['PreviousExe'] = $env:PREV_EXE
+            if ($env:PREV_VER) {
+              $pkgArgs['PreviousVersion'] = $env:PREV_VER
+            }
+          }
+          & .\tools\package-client-windows.ps1 @pkgArgs
+
+      - name: Inspect built Windows binaries and stage release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = 'dist\client-windows\dmrun-client-windows-x86_64'
+          Write-Output '=== dumpbin /dependents dmrun-client.exe ==='
+          dumpbin /dependents (Join-Path $stageDir 'dmrun-client.exe')
+          Write-Output '=== dumpbin /dependents dmrun.exe ==='
+          dumpbin /dependents (Join-Path $stageDir 'dmrun.exe')
+
+          $outDir = 'release-win'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          Copy-Item -LiteralPath 'dist\installers\DMRun-Client-Setup-x86_64.exe' -Destination $outDir
+          Copy-Item -LiteralPath 'dist\client-windows\dmrun-client-windows-x86_64.zip' -Destination $outDir
+          Get-ChildItem -LiteralPath 'dist\installers' -Filter 'dmrun-client-windows-*.dmrpatch*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $outDir }
+
+          Write-Output '=== Staged Windows release assets ==='
+          Get-ChildItem -LiteralPath $outDir | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-win/*
+          if-no-files-found: error
+          retention-days: 7
+
+  package-linux:
+    name: Build & package Linux x86_64
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-assets
+          path: .
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libasound2-dev \
+            patchelf \
+            mold \
+            rpm \
+            zstd
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+          cache-on-failure: true
+          workspaces: |
+            .
+            native-client
+
+      - name: Build Linux portable bundle & installers (.tar.gz, .run, .deb, .rpm)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          set -euo pipefail
+          bash tools/package-client-linux.sh \
+            --out dist/client-linux \
+            --profile release \
+            --features audio,webview \
+            --build-engine
+
+          bash tools/build-installer-linux.sh \
+            --formats run,deb,rpm,tar \
+            --source dist/client-linux/dmrun-client-linux-x86_64 \
+            --out dist/installers
+
+      - name: Generate Linux incremental delta patch against previous release
+        if: needs.prepare.outputs.previous_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREV_TAG: ${{ needs.prepare.outputs.previous_tag }}
+          CUR_VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          PREV_DIR="${RUNNER_TEMP}/prev-linux"
+          NEW_DIR="${RUNNER_TEMP}/new-linux"
+          mkdir -p "$PREV_DIR" "$NEW_DIR"
+          gh release download "$PREV_TAG" -p 'dmrun-client-linux-x86_64.tar.gz' -D "$PREV_DIR"
+          if [[ -f "$PREV_DIR/dmrun-client-linux-x86_64.tar.gz" ]]; then
+            tar -xzf "$PREV_DIR/dmrun-client-linux-x86_64.tar.gz" -C "$PREV_DIR"
+            tar -xzf dist/installers/dmrun-client-linux-x86_64.tar.gz -C "$NEW_DIR"
+            PREV_BIN="$PREV_DIR/bin/dmrun-client"
+            NEW_BIN="$NEW_DIR/bin/dmrun-client"
+            if [[ -f "$PREV_BIN" && -f "$NEW_BIN" ]]; then
+              PREV_VER="${PREV_TAG#v}"
+              cargo build \
+                --manifest-path native-client/Cargo.toml \
+                --no-default-features \
+                --profile fast-release \
+                --bin dmrun-delta
+              DELTA_BIN="native-client/target/fast-release/dmrun-delta"
+              PATCH_NAME="dmrun-client-linux-x86_64-${PREV_VER}-to-${CUR_VER}.dmrpatch"
+              PATCH_PATH="dist/installers/${PATCH_NAME}"
+              DELTA_JSON=$("$DELTA_BIN" create "$PREV_BIN" "$NEW_BIN" "$PATCH_PATH")
+              python3 - "$DELTA_JSON" "${PATCH_PATH}.json" "$PREV_VER" "$CUR_VER" "$PATCH_NAME" <<'PY'
+          import json, sys
+          meta = json.loads(sys.argv[1])
+          out_path, from_ver, to_ver, fname = sys.argv[2:6]
+          sidecar = {
+              "platform": "linux",
+              "arch": "x86_64",
+              "from_version": from_ver,
+              "to_version": to_ver,
+              "from_sha256": meta["from_sha256"],
+              "to_sha256": meta["to_sha256"],
+              "patch_sha256": meta["patch_sha256"],
+              "size": int(meta["size"]),
+              "filename": fname,
+              "format": meta["format"],
+              "codec": meta["codec"],
+              "savings_pct": meta["savings_pct"],
+          }
+          with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(sidecar, fh, indent=2)
+              fh.write("\n")
+          print(f"Linux delta generated: {fname} ({sidecar['size']} bytes, -{sidecar['savings_pct']}%)")
+          PY
+            fi
+          fi
+
+      - name: Stage Linux release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-linux
+          cp -f dist/installers/dmrun-client-linux-x86_64.tar.gz release-linux/
+          cp -f dist/installers/dmrun-client-linux-x86_64-installer.run release-linux/
+          cp -f dist/installers/dmrun-client_*.deb release-linux/
+          cp -f dist/installers/dmrun-client-*.rpm release-linux/
+          shopt -s nullglob
+          for f in dist/installers/dmrun-client-linux-*.dmrpatch*; do
+            cp -f "$f" release-linux/
+          done
+          ls -lh release-linux/
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release-linux/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Assemble checksums, deltas.json & publish GitHub Release
+    needs: [prepare, package-windows, package-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-out
+
+      - name: Download Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release-out
+
+      - name: Assemble deltas.json and SHA256SUMS.txt
+        env:
+          CUR_VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - release-out "$CUR_VER" <<'PY'
+          import glob, hashlib, json, os, sys
+
+          out_dir, version = sys.argv[1], sys.argv[2]
+          sidecars = sorted(glob.glob(os.path.join(out_dir, "*.dmrpatch.json")))
+          if sidecars:
+              platforms = {}
+              all_deltas = []
+              # Order Windows before Linux to match existing manifest conventions.
+              entries = [json.load(open(p, encoding="utf-8")) for p in sidecars]
+              entries.sort(key=lambda d: (0 if d.get("platform") == "windows" else 1, d.get("filename", "")))
+              for entry in entries:
+                  key = f"{entry['platform']}-{entry['arch']}"
+                  platforms.setdefault(key, {"deltas": []})["deltas"].append(entry)
+                  all_deltas.append(entry)
+              deltas_doc = {
+                  "version": version,
+                  "platforms": platforms,
+                  "deltas": all_deltas,
+              }
+              with open(os.path.join(out_dir, "deltas.json"), "w", encoding="utf-8", newline="\n") as fh:
+                  json.dump(deltas_doc, fh, indent=2)
+                  fh.write("\n")
+
+          def sha256_file(path: str) -> str:
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          # Deterministic canonical order matching dmrun-cf-hub / updater expectations.
+          preferred = [
+              "DMRun-Client-Setup-x86_64.exe",
+              "dmrun-client-windows-x86_64.zip",
+              "dmrun-client-linux-x86_64-installer.run",
+              "dmrun-client-linux-x86_64.tar.gz",
+          ]
+          all_files = sorted(os.listdir(out_dir))
+          ordered = []
+          for name in preferred:
+              if name in all_files:
+                  ordered.append(name)
+          for pattern_fn in [
+              lambda n: n.endswith(".deb"),
+              lambda n: n.endswith(".rpm"),
+              lambda n: n.endswith(".dmrpatch") and "windows" in n,
+              lambda n: n.endswith(".dmrpatch") and "linux" in n,
+              lambda n: n == "deltas.json",
+          ]:
+              for name in all_files:
+                  if name not in ordered and pattern_fn(name):
+                      ordered.append(name)
+
+          lines = [f"{sha256_file(os.path.join(out_dir, name))}  {name}" for name in ordered]
+          sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+          with open(sums_path, "w", encoding="utf-8", newline="\n") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+          (cd release-out && sha256sum -c SHA256SUMS.txt)
+          echo "=== Final release-out contents ==="
+          ls -lh release-out/
+          echo "=== SHA256SUMS.txt ==="
+          cat release-out/SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-release-${{ needs.prepare.outputs.tag }}
+          path: release-out/*
+          retention-days: 14
+
+      - name: Publish assets to GitHub Release
+        if: needs.prepare.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — uploading assets with --clobber and preserving release notes."
+            gh release upload "$TAG" -R "$GH_REPO" release-out/* --clobber
+            IS_DRAFT=$(gh release view "$TAG" -R "$GH_REPO" --json isDraft -q .isDraft)
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              gh release edit "$TAG" -R "$GH_REPO" --draft=false --latest
+            fi
+          else
+            echo "Creating new GitHub Release $TAG with built assets."
+            TAG_NOTES=""
+            REF_JSON=$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" 2>/dev/null || true)
+            if [[ -n "$REF_JSON" ]]; then
+              TAG_TYPE=$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("type",""))' 2>/dev/null || true)
+              TAG_SHA=$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("sha",""))' 2>/dev/null || true)
+              if [[ "$TAG_TYPE" == "tag" && -n "$TAG_SHA" ]]; then
+                TAG_NOTES=$(gh api "repos/${GH_REPO}/git/tags/${TAG_SHA}" --jq '.message // ""' 2>/dev/null \
+                  | python3 -c 'import re,sys; s=re.sub(r"\r?\n?-----BEGIN PGP SIGNATURE-----[\s\S]*?-----END PGP SIGNATURE-----\s*", "", sys.stdin.read()); print(s.strip())' \
+                  2>/dev/null || true)
+              fi
+            fi
+            if [[ -n "${TAG_NOTES//[[:space:]]/}" ]]; then
+              printf '%s\n' "$TAG_NOTES" > release-notes.md
+              gh release create "$TAG" -R "$GH_REPO" release-out/* \
+                --title "DMRun ${TAG}" \
+                --notes-file release-notes.md
+            else
+              gh release create "$TAG" -R "$GH_REPO" release-out/* \
+                --title "DMRun ${TAG}" \
+                --generate-notes
+            fi
+          fi

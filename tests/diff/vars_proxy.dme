@@ -1,0 +1,31 @@
+var/gvar = 77
+/datum/example
+	var/foo = 1
+	proc/test()
+		var/list/v = vars
+		vars["foo"] = 2
+		world.log << "[foo] [v["foo"]]"
+		v["foo"] = 3
+		world.log << "[foo] [vars["foo"]]"
+		foo = 4
+		world.log << "[v["foo"]]"
+		vars["foo"] += 10
+		world.log << "[foo]"
+		var/list/c = v.Copy()
+		c["foo"] = 5
+		world.log << "[foo] [c["foo"]]"
+	proc/shadowed()
+		var/list/vars = list("foo" = 99)
+		world.log << "[vars["foo"]] [src.vars["foo"]]"
+		vars["foo"] = 100
+		world.log << "[vars["foo"]] [foo]"
+/world/New()
+	var/datum/example/a = new
+	a.test()
+	a.vars["foo"]++
+	world.log << "[a.vars["foo"]] [a.foo]"
+	a.shadowed()
+	world.log << "[global.vars["gvar"]]"
+	global.vars["gvar"] = 88
+	world.log << "[gvar]"
+	del(world)

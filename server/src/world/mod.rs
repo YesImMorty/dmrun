@@ -1,0 +1,24 @@
+//! Map, movement, view and the client session layer.
+
+mod context_menu;
+mod dirs;
+mod dmm;
+mod eval;
+mod input;
+pub(crate) mod grid;
+mod map;
+mod movement;
+pub(crate) mod move_trace;
+pub(crate) use movement::player_pixel_movement_enabled;
+pub(crate) mod native_view;
+mod session;
+mod stock_visibility;
+pub(crate) mod tick;
+mod topic;
+pub(crate) mod verbs;
+pub(crate) mod view;
+
+pub use dirs::{dir_between, dir_offset};
+pub(crate) use dmrun_core::keys;
+pub use dmrun_core::keys::{clean_key, ckey, ckey_ex};
+pub(crate) use session::{AdmittedGuest, NativeAuthPolicy};

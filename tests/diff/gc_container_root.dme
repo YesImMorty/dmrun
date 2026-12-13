@@ -1,0 +1,15 @@
+/obj/gc_box
+/obj/gc_box/New()
+    new /obj/gc_item(src)
+    return ..()
+
+/obj/gc_item
+
+/proc/make_gc_box()
+    return new /obj/gc_box
+
+/world/New()
+    for(var/obj/gc_item/I in make_gc_box())
+        var/dummy = 1
+        world.log << "container [isnull(I.loc)]"
+    del(world)

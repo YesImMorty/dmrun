@@ -1,0 +1,54 @@
+/turf/t_tag
+	var/datum/tag/held
+	New()
+		..()
+		held = new(99)
+		world.log << "t_tag/New tag=[tag]"
+
+/turf/t_notag
+
+/datum/tag
+	var/n
+	New(x)
+		n = x
+	Del()
+		world.log << "datum Del [n]"
+		..()
+
+/var/turf/g_turf
+
+/world/New()
+	..()
+	world.maxx = 4
+	world.maxy = 4
+	world.maxz = 1
+
+	var/turf/T = locate(2, 2, 1)
+	T.tag = "orig"
+	g_turf = T
+	T = new /turf/t_notag(T)
+	world.log << "after t_notag: tag=[T.tag] same=[T == g_turf]"
+
+	T = new /turf/t_tag{tag = "from_prefab"}(T)
+	var/datum/tag/held_ref = T:held
+	world.log << "after t_tag: tag=[T.tag] refc=[refcount(held_ref)]"
+	held_ref = null
+
+	T = new /turf/t_notag(T)
+	world.log << "after second replace: tag=[T.tag]"
+
+	var/list/L1 = list("a" = new /datum/tag(1), "b" = new /datum/tag(2))
+	L1["a"] = new /datum/tag(3)
+	world.log << "before &=: len=[L1.len] a=[L1["a"]:n] b=[L1["b"]:n]"
+	L1 &= list("b")
+	world.log << "after &=: len=[L1.len] a=[L1["a"]] b=[L1["b"]:n]"
+
+	var/list/L2 = list("a" = new /datum/tag(4), "b" = new /datum/tag(6))
+	L2 += "a"
+	L2["a"] = new /datum/tag(5)
+	L2 &= list("b")
+	world.log << "after dup &=: len=[L2.len] a=[L2["a"]] b=[L2["b"]:n]"
+	L1 = null
+	L2 = null
+	g_turf = null
+	del(world)

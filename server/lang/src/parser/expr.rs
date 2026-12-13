@@ -1,0 +1,733 @@
+//! Expression parsing: prefix/postfix terms, follow chains, and a Pratt
+//! precedence parser for binary, assignment, range, and conditional operators.
+
+use super::*;
+
+const PREC_IN: u8 = 1;
+const PREC_ASSIGN: u8 = 2;
+const PREC_TERNARY: u8 = 3;
+const PREC_OR: u8 = 4;
+const PREC_AND: u8 = 5;
+const PREC_BIT_OR: u8 = 6;
+const PREC_BIT_XOR: u8 = 7;
+const PREC_BIT_AND: u8 = 8;
+const PREC_EQUALITY: u8 = 9;
+const PREC_SHIFT: u8 = 10;
+const PREC_COMPARE: u8 = 11;
+const PREC_TO: u8 = 2;
+const PREC_ADD: u8 = 12;
+const PREC_MUL: u8 = 13;
+const PREC_POW: u8 = 14;
+const PREC_PREFIX: u8 = 15;
+
+impl Parser<'_> {
+    pub(super) fn parse_expression_inner(&mut self) -> Expression {
+        self.parse_expression_precedence(PREC_IN)
+    }
+
+    pub(super) fn parse_expression_precedence(&mut self, minimum: u8) -> Expression {
+        let mut lhs = self.parse_prefix_expression();
+        loop {
+            if self.at_ident("as") {
+                self.parse_as_annotation();
+                continue;
+            }
+            if minimum <= PREC_TERNARY && self.consume_punct(Punctuation::QuestionMark) {
+                self.ternary_depth += 1;
+                self.ternary_bases.push(self.paren_depth);
+                let if_ = self.parse_expression_inner();
+                self.ternary_bases.pop();
+                self.ternary_depth -= 1;
+                if !self.consume_punct(Punctuation::Colon) && !self.consume_punct(Punctuation::CloseColon) {
+                    self.error("expected `:` in conditional expression");
+                }
+                let else_ = self.parse_expression_precedence(PREC_TERNARY);
+                lhs = Expression::TernaryOp { cond: Box::new(lhs), if_: Box::new(if_), else_: Box::new(else_) };
+                continue;
+            }
+
+            let Some((precedence, right_associative, operator)) = self.infix_operator() else { break };
+            if precedence < minimum {
+                break;
+            }
+            self.advance();
+            let rhs = self.parse_expression_precedence(if right_associative { precedence } else { precedence + 1 });
+            lhs = match operator {
+                Infix::Binary(op) => Expression::BinaryOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+                Infix::Assign(op) => Expression::AssignOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            };
+        }
+        lhs
+    }
+
+    fn infix_operator(&self) -> Option<(u8, bool, Infix)> {
+        if self.at_punct(Punctuation::In) {
+            return Some((PREC_IN, false, Infix::Binary(BinaryOp::In)));
+        }
+        if self.at_ident("to") {
+            return Some((PREC_TO, false, Infix::Binary(BinaryOp::To)));
+        }
+        let Token::Punct(punct) = self.token() else { return None };
+        let (precedence, right, operator) = match punct {
+            Punctuation::Assign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::Assign)),
+            Punctuation::AddAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::AddAssign)),
+            Punctuation::SubAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::SubAssign)),
+            Punctuation::MulAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::MulAssign)),
+            Punctuation::DivAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::DivAssign)),
+            Punctuation::ModAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::ModAssign)),
+            Punctuation::FloatModAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::FloatModAssign)),
+            Punctuation::AssignInto => (PREC_ASSIGN, true, Infix::Assign(AssignOp::AssignInto)),
+            Punctuation::BitAndAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::BitAndAssign)),
+            Punctuation::AndAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::AndAssign)),
+            Punctuation::BitOrAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::BitOrAssign)),
+            Punctuation::OrAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::OrAssign)),
+            Punctuation::BitXorAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::BitXorAssign)),
+            Punctuation::LShiftAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::LShiftAssign)),
+            Punctuation::RShiftAssign => (PREC_ASSIGN, true, Infix::Assign(AssignOp::RShiftAssign)),
+            Punctuation::Or => (PREC_OR, false, Infix::Binary(BinaryOp::Or)),
+            Punctuation::And => (PREC_AND, false, Infix::Binary(BinaryOp::And)),
+            Punctuation::BitOr => (PREC_BIT_OR, false, Infix::Binary(BinaryOp::BitOr)),
+            Punctuation::BitXor => (PREC_BIT_XOR, false, Infix::Binary(BinaryOp::BitXor)),
+            Punctuation::BitAnd => (PREC_BIT_AND, false, Infix::Binary(BinaryOp::BitAnd)),
+            Punctuation::Eq => (PREC_EQUALITY, false, Infix::Binary(BinaryOp::Eq)),
+            Punctuation::NotEq => (PREC_EQUALITY, false, Infix::Binary(BinaryOp::NotEq)),
+            Punctuation::Equiv => (PREC_EQUALITY, false, Infix::Binary(BinaryOp::Equiv)),
+            Punctuation::NotEquiv => (PREC_EQUALITY, false, Infix::Binary(BinaryOp::NotEquiv)),
+            Punctuation::LessGreater => (PREC_EQUALITY, false, Infix::Binary(BinaryOp::NotEq)),
+            Punctuation::Less => (PREC_COMPARE, false, Infix::Binary(BinaryOp::Less)),
+            Punctuation::Greater => (PREC_COMPARE, false, Infix::Binary(BinaryOp::Greater)),
+            Punctuation::LessEq => (PREC_COMPARE, false, Infix::Binary(BinaryOp::LessEq)),
+            Punctuation::GreaterEq => (PREC_COMPARE, false, Infix::Binary(BinaryOp::GreaterEq)),
+            Punctuation::LessOrGreater => (PREC_COMPARE, false, Infix::Binary(BinaryOp::LessOrGreater)),
+            Punctuation::LShift => (PREC_SHIFT, false, Infix::Binary(BinaryOp::LShift)),
+            Punctuation::RShift => (PREC_SHIFT, false, Infix::Binary(BinaryOp::RShift)),
+            Punctuation::Add => (PREC_ADD, false, Infix::Binary(BinaryOp::Add)),
+            Punctuation::Sub => (PREC_ADD, false, Infix::Binary(BinaryOp::Sub)),
+            Punctuation::Mul => (PREC_MUL, false, Infix::Binary(BinaryOp::Mul)),
+            Punctuation::Slash => (PREC_MUL, false, Infix::Binary(BinaryOp::Div)),
+            Punctuation::Mod => (PREC_MUL, false, Infix::Binary(BinaryOp::Mod)),
+            Punctuation::FloatMod => (PREC_MUL, false, Infix::Binary(BinaryOp::FloatMod)),
+            Punctuation::Pow => (PREC_POW, false, Infix::Binary(BinaryOp::Pow)),
+            _ => return None,
+        };
+        Some((precedence, right, operator))
+    }
+
+    fn parse_prefix_expression(&mut self) -> Expression {
+        let unary = match self.token() {
+            Token::Punct(Punctuation::Sub) => Some(UnaryOp::Neg),
+            Token::Punct(Punctuation::Not) => Some(UnaryOp::Not),
+            Token::Punct(Punctuation::BitNot) => Some(UnaryOp::BitNot),
+            Token::Punct(Punctuation::PlusPlus) => Some(UnaryOp::PreIncr),
+            Token::Punct(Punctuation::MinusMinus) => Some(UnaryOp::PreDecr),
+            Token::Punct(Punctuation::BitAnd) => Some(UnaryOp::Reference),
+            Token::Punct(Punctuation::Mul) => Some(UnaryOp::Dereference),
+            _ => None,
+        };
+        if let Some(op) = unary {
+            let location = self.location();
+            self.advance();
+            let operand = self.parse_expression_precedence(PREC_PREFIX);
+            return append_unary(operand, op, location);
+        }
+        let location = self.location();
+        let term = self.parse_term();
+        let mut follows = Vec::new();
+        self.parse_follows(&mut follows);
+        Expression::Base { term: Box::new(Spanned { location, elem: term }), follow: follows.into_boxed_slice() }
+    }
+
+    fn parse_term(&mut self) -> Term {
+        let location = self.location();
+        match self.token().clone() {
+            Token::Int(value) => { self.advance(); Term::Int(value) }
+            Token::Float(value) => { self.advance(); Term::Float(value) }
+            Token::Resource(path) => { self.advance(); Term::Resource(path) }
+            Token::String(StrLit::Cooked(text)) => { self.advance(); Term::String(StringLiteral::cooked(text)) }
+            Token::String(StrLit::Raw(text)) => { self.advance(); Term::String(StringLiteral::raw(text)) }
+            Token::InterpStringBegin(lead) => self.parse_interpolated_string(lead),
+            Token::Ident(name, _) => {
+                self.advance();
+                match name.as_str() {
+                    "null" => Term::Null,
+                    "__PROC__" => Term::__PROC__,
+                    "__TYPE__" => Term::__TYPE__,
+                    "__IMPLIED_TYPE__" => Term::__IMPLIED_TYPE__,
+                    "new" => self.parse_new(),
+                    "list" if self.at_punct(Punctuation::LParen) => Term::List(self.parse_arguments()),
+                    "input" if self.at_punct(Punctuation::LParen) => {
+                        let args = self.parse_arguments();
+                        let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
+                        let in_list = if self.consume_punct(Punctuation::In) { Some(Box::new(self.parse_expression_inner())) } else { None };
+                        Term::Input { args: args.into(), input_type, in_list }
+                    }
+                    "locate" if self.at_punct(Punctuation::LParen) => {
+                        self.advance();
+                        let omitted_type = self.at_punct(Punctuation::Comma);
+                        let mut args = self.parse_argument_list();
+                        // An omitted first argument uses the assignment type
+                        // in a container search. Coordinate holes remain null.
+                        if omitted_type && args.len() < 3 {
+                            args[0] = base_expression(location, Term::__IMPLIED_TYPE__);
+                        }
+                        let in_list = if self.consume_punct(Punctuation::In) { Some(Box::new(self.parse_expression_inner())) } else { None };
+                        Term::Locate { args: args.into(), in_list }
+                    }
+                    "pick" if self.at_punct(Punctuation::LParen) => self.parse_pick(),
+                    "call" if self.at_punct(Punctuation::LParen) => {
+                        let source = self.parse_arguments();
+                        let args = if self.at_punct(Punctuation::LParen) { self.parse_arguments() } else { self.error("expected dynamic call arguments"); Box::new([]) };
+                        Term::DynamicCall(source.into(), args)
+                    }
+                    "call_ext" if self.at_punct(Punctuation::LParen) => self.parse_external_call(),
+                    "as" if self.at_punct(Punctuation::LParen) => Term::As(self.parse_as_input_type()),
+                    "operator" => {
+                        if let Some(sym) = self.try_consume_operator_suffix(true) {
+                            let op_name = self.names.intern(&format!("operator{sym}"));
+                            Term::Call(op_name, self.parse_arguments())
+                        } else if self.at_punct(Punctuation::LParen) {
+                            Term::Call(name, self.parse_arguments())
+                        } else {
+                            Term::Ident(name)
+                        }
+                    }
+                    _ if self.at_punct(Punctuation::LParen) => Term::Call(name, self.parse_arguments()),
+                    _ => Term::Ident(name),
+                }
+            }
+            Token::Punct(Punctuation::LParen) => {
+                self.advance();
+                self.paren_depth += 1;
+                let expression = self.parse_expression_inner();
+                self.paren_depth -= 1;
+                self.expect_punct(Punctuation::RParen, "`)` after expression");
+                Term::Expr(Box::new(expression))
+            }
+            Token::Punct(Punctuation::Super) => {
+                self.advance();
+                Term::ParentCall(if self.at_punct(Punctuation::LParen) { self.parse_arguments() } else { Box::new([]) })
+            }
+            Token::Punct(Punctuation::Dot) => {
+                self.advance();
+                if self.at_punct(Punctuation::LParen) {
+                    Term::SelfCall(self.parse_arguments())
+                } else if (self.at_ident("proc") || self.at_ident("verb")) && matches!(self.next_token(), Token::Punct(Punctuation::Slash)) {
+                    Term::Prefab(Box::new(self.parse_prefab(PathOp::Dot)))
+                } else {
+                    Term::Ident(".".into())
+                }
+            }
+            Token::Punct(Punctuation::Slash) => {
+                self.advance();
+                Term::Prefab(Box::new(self.parse_prefab(PathOp::Slash)))
+            }
+            Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => {
+                self.advance();
+                Term::Prefab(Box::new(self.parse_prefab(PathOp::Colon)))
+            }
+            Token::Punct(Punctuation::Scope) => {
+                self.advance();
+                let Some(name) = self.take_shared_ident() else { self.error("expected a global name after `::`"); return Term::Null };
+                if self.at_punct(Punctuation::LParen) { Term::GlobalCall(name, self.parse_arguments()) } else { Term::GlobalIdent(name) }
+            }
+            Token::Punct(Punctuation::SafeLBracket) => {
+                self.error("safe index has no base expression");
+                self.advance();
+                let _ = self.parse_expression_inner();
+                self.consume_punct(Punctuation::RBracket);
+                Term::Null
+            }
+            _ => {
+                self.error("expected an expression");
+                if !self.expression_boundary() { self.advance(); }
+                let _ = location;
+                Term::Null
+            }
+        }
+    }
+
+    fn later_top_level_colon(&mut self) -> bool {
+        let mut parens = 0usize;
+        let mut brackets = 0usize;
+        let mut braces = 0usize;
+        let mut nested_ternaries = 0usize;
+        let mut pos = self.pos + 1;
+        loop {
+            self.tokens.ensure(pos);
+            let Some(token) = self.tokens.get(pos) else { return false };
+            pos += 1;
+            match &token.token {
+                Token::InterpStringBegin(_) | Token::InterpStringPart(_) | Token::InterpStringEnd(_) | Token::Eof
+                    if parens == 0 && brackets == 0 && braces == 0 => return false,
+                Token::Punct(Punctuation::Semicolon | Punctuation::Newline | Punctuation::Comma)
+                    if parens == 0 && brackets == 0 && braces == 0 => return false,
+                Token::Punct(Punctuation::LParen) => parens += 1,
+                Token::Punct(Punctuation::LBracket | Punctuation::SafeLBracket) => brackets += 1,
+                Token::Punct(Punctuation::LBrace) => braces += 1,
+                Token::Punct(Punctuation::RParen) if parens > 0 => parens -= 1,
+                Token::Punct(Punctuation::RBracket) if brackets > 0 => brackets -= 1,
+                Token::Punct(Punctuation::RBrace) if braces > 0 => braces -= 1,
+                Token::Punct(Punctuation::RParen | Punctuation::RBracket | Punctuation::RBrace)
+                    if parens == 0 && brackets == 0 && braces == 0 => return false,
+                Token::Punct(Punctuation::QuestionMark)
+                    if parens == 0 && brackets == 0 && braces == 0 => nested_ternaries += 1,
+                Token::Punct(Punctuation::Colon | Punctuation::CloseColon)
+                    if parens == 0 && brackets == 0 && braces == 0 => {
+                        if nested_ternaries == 0 {
+                            return true;
+                        }
+                        nested_ternaries -= 1;
+                    }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_follows(&mut self, follows: &mut Vec<Spanned<Follow>>) {
+        loop {
+            let location = self.location();
+            let follow = match self.token() {
+                Token::Punct(Punctuation::Dot)
+                    if self.tokens.get(self.pos + 1).is_some_and(|t| matches!(&t.token, Token::Ident(name, _) if name == "proc" || name == "verb"))
+                        && self.tokens.get(self.pos + 2).is_some_and(|t| matches!(t.token, Token::Punct(Punctuation::Slash))) =>
+                {
+                    self.advance(); // '.'
+                    self.advance(); // proc/verb
+                    self.advance(); // '/'
+                    let Some(mut name) = self.take_shared_ident() else { self.error("expected a proc reference name"); break };
+                    if name == "operator" {
+                        if let Some(sym) = self.try_consume_operator_suffix(false) {
+                            name = self.names.intern(&format!("operator{sym}"));
+                        }
+                    }
+                    Follow::ProcReference(name)
+                }
+                Token::Punct(Punctuation::Dot | Punctuation::Colon | Punctuation::CloseColon | Punctuation::SafeDot | Punctuation::SafeColon) => {
+                    if self.ternary_depth > 0 && self.paren_depth == *self.ternary_bases.last().unwrap_or(&0) {
+                        if self.at_punct(Punctuation::Colon)
+                            || (self.at_punct(Punctuation::CloseColon) && !self.later_top_level_colon())
+                        {
+                            break;
+                        }
+                    }
+                    let kind = match self.token() {
+                        Token::Punct(Punctuation::Dot) => PropertyAccessKind::Dot,
+                        Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => PropertyAccessKind::Colon,
+                        Token::Punct(Punctuation::SafeDot) => PropertyAccessKind::SafeDot,
+                        Token::Punct(Punctuation::SafeColon) => PropertyAccessKind::SafeColon,
+                        _ => unreachable!(),
+                    };
+                    self.advance();
+                    let Some(mut name) = self.take_shared_ident() else { self.error("expected a field or proc name"); break };
+                    if name == "operator" {
+                        if let Some(sym) = self.try_consume_operator_suffix(true) {
+                            name = self.names.intern(&format!("operator{sym}"));
+                        }
+                    }
+                    if self.at_punct(Punctuation::LParen) {
+                        Follow::Call(kind, name, self.parse_arguments().into())
+                    } else {
+                        Follow::Field(kind, name)
+                    }
+                }
+                Token::Punct(Punctuation::Scope) => {
+                    self.advance();
+                    let Some(mut name) = self.take_shared_ident() else { self.error("expected a static field name after `::`"); break };
+                    if name == "operator" {
+                        if let Some(sym) = self.try_consume_operator_suffix(true) {
+                            name = self.names.intern(&format!("operator{sym}"));
+                        }
+                    }
+                    if self.at_punct(Punctuation::LParen) {
+                        Follow::Call(PropertyAccessKind::Scope, name, self.parse_arguments().into())
+                    } else {
+                        Follow::StaticField(name)
+                    }
+                }
+                Token::Punct(Punctuation::LBracket | Punctuation::SafeLBracket) => {
+                    let kind = if self.at_punct(Punctuation::SafeLBracket) { ListAccessKind::Safe } else { ListAccessKind::Normal };
+                    self.advance();
+                    let index = if self.at_punct(Punctuation::RBracket) { self.error("empty index"); null_expression() } else { self.parse_expression_inner() };
+                    self.expect_punct(Punctuation::RBracket, "`]` after index");
+                    Follow::Index(kind, Box::new(index))
+                }
+                Token::Punct(Punctuation::PlusPlus) => { self.advance(); Follow::Unary(UnaryOp::PostIncr) }
+                Token::Punct(Punctuation::MinusMinus) => { self.advance(); Follow::Unary(UnaryOp::PostDecr) }
+                _ => break,
+            };
+            follows.push(Spanned { location, elem: follow });
+        }
+    }
+
+    pub(super) fn parse_arguments(&mut self) -> Box<[Expression]> {
+        self.expect_punct(Punctuation::LParen, "`(`");
+        self.parse_argument_list()
+    }
+
+    fn parse_argument_list(&mut self) -> Box<[Expression]> {
+        self.paren_depth += 1;
+        let mut args = Vec::new();
+        if self.consume_punct(Punctuation::RParen) {
+            self.paren_depth -= 1;
+            return args.into_boxed_slice();
+        }
+        loop {
+            if self.at_punct(Punctuation::Comma) {
+                args.push(null_expression());
+            } else if self.at_punct(Punctuation::RParen) {
+                // A comma immediately before ')' is a trailing comma, not an
+                // additional omitted argument.
+                self.advance();
+                break;
+            } else {
+                args.push(self.parse_expression_inner());
+                if self.at_punct(Punctuation::RParen) {
+                    self.advance();
+                    break;
+                }
+            }
+            if self.consume_punct(Punctuation::Comma) {
+                if self.consume_punct(Punctuation::RParen) {
+                    break;
+                }
+                continue;
+            }
+            self.expect_punct(Punctuation::RParen, "`)` after arguments");
+            break;
+        }
+        self.paren_depth -= 1;
+        args.into_boxed_slice()
+    }
+
+    fn parse_new(&mut self) -> Term {
+        if self.at_punct(Punctuation::LParen) {
+            return Term::NewImplicit { args: Some(self.parse_arguments()) };
+        }
+        match self.token() {
+            Token::Punct(Punctuation::Slash) => {
+                self.advance();
+                let prefab = self.parse_prefab(PathOp::Slash);
+                let args = if self.at_punct(Punctuation::LParen) { Some(self.parse_arguments()) } else { None };
+                Term::NewPrefab { prefab: Box::new(prefab), args }
+            }
+            Token::Punct(Punctuation::Dot) => {
+                self.advance();
+                if !matches!(self.token(), Token::Ident(_, _)) {
+                    let args = if self.at_punct(Punctuation::LParen) { Some(self.parse_arguments()) } else { None };
+                    return Term::NewMiniExpr {
+                        expr: Box::new(MiniExpr { ident: ".".into(), fields: Box::default() }),
+                        args,
+                    };
+                }
+                let prefab = self.parse_prefab(PathOp::Dot);
+                let args = if self.at_punct(Punctuation::LParen) { Some(self.parse_arguments()) } else { None };
+                Term::NewPrefab { prefab: Box::new(prefab), args }
+            }
+            Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => {
+                self.advance();
+                let prefab = self.parse_prefab(PathOp::Colon);
+                let args = if self.at_punct(Punctuation::LParen) { Some(self.parse_arguments()) } else { None };
+                Term::NewPrefab { prefab: Box::new(prefab), args }
+            }
+            Token::Ident(_, _) => {
+                let ident = self.take_shared_ident().unwrap();
+                let mut fields = Vec::new();
+                loop {
+                    if self.ternary_depth > 0 && self.paren_depth == *self.ternary_bases.last().unwrap_or(&0) {
+                        if self.at_punct(Punctuation::Colon)
+                            || (self.at_punct(Punctuation::CloseColon) && !self.later_top_level_colon())
+                        {
+                            break;
+                        }
+                    }
+                    let kind = match self.token() {
+                        Token::Punct(Punctuation::Dot) => PropertyAccessKind::Dot,
+                        Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => PropertyAccessKind::Colon,
+                        Token::Punct(Punctuation::SafeDot) => PropertyAccessKind::SafeDot,
+                        Token::Punct(Punctuation::SafeColon) => PropertyAccessKind::SafeColon,
+                        Token::Punct(Punctuation::Scope) => PropertyAccessKind::Scope,
+                        _ => break,
+                    };
+                    self.advance();
+                    let Some(field) = self.take_shared_ident() else { self.error("expected a field in `new` type expression"); break };
+                    fields.push(Field { kind, ident: field });
+                }
+                let args = if self.at_punct(Punctuation::LParen) { Some(self.parse_arguments()) } else { None };
+                Term::NewMiniExpr { expr: Box::new(MiniExpr { ident, fields: fields.into_boxed_slice() }), args }
+            }
+            _ => Term::NewImplicit { args: None },
+        }
+    }
+
+    /// Parse a type/proc path after its initial slash/dot/colon has been
+    /// consumed. Optional prefab initializers are retained in source order.
+    fn parse_prefab(&mut self, first: PathOp) -> Prefab {
+        let mut path = Vec::new();
+        if let Some((name, _)) = self.take_ident() {
+            path.push((first, name));
+        } else {
+            self.error("expected a type path");
+        }
+        loop {
+            if self.at_punct(Punctuation::Slash)
+                && self.next_at_punct(Punctuation::Dot)
+                && self.tokens.get(self.pos + 2).is_some_and(|token| matches!(&token.token, Token::Ident(name, _) if name == "proc" || name == "verb"))
+            {
+                self.advance();
+                continue;
+            }
+            if self.at_punct(Punctuation::Slash) && !matches!(self.next_token(), Token::Ident(_, _)) {
+                self.advance();
+                break;
+            }
+            if self.ternary_depth > 0 && self.paren_depth == *self.ternary_bases.last().unwrap_or(&0) {
+                if self.at_punct(Punctuation::Colon)
+                    || (self.at_punct(Punctuation::CloseColon) && !self.later_top_level_colon())
+                {
+                    break;
+                }
+            }
+            let op = match self.token() {
+                Token::Punct(Punctuation::Slash) => PathOp::Slash,
+                Token::Punct(Punctuation::Dot) if self.tokens.get(self.pos + 1).is_some_and(|t| matches!(t.token, Token::Ident(_, _))) => PathOp::Dot,
+                Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => PathOp::Colon,
+                _ => break,
+            };
+            // `::` is a static-field follow, not a type-path separator.
+            if self.at_punct(Punctuation::Scope) { break; }
+            self.advance();
+            match self.take_ident() {
+                Some((mut name, _)) => {
+                    let after_proc = path.last().is_some_and(|(_, prev)| prev == "proc" || prev == "verb");
+                    if after_proc && name == "operator" {
+                        if let Some(sym) = self.try_consume_operator_suffix(false) {
+                            name.push_str(sym);
+                            path.push((op, name));
+                            break;
+                        }
+                    }
+                    path.push((op, name));
+                }
+                None => { self.error("expected a path component"); break; }
+            }
+        }
+        let vars = if self.consume_punct(Punctuation::LBrace) {
+            let mut vars = Vec::new();
+            while !self.at_punct(Punctuation::RBrace) && !matches!(self.token(), Token::Eof) {
+                self.skip_separators();
+                if self.consume_punct(Punctuation::RBrace) {
+                    return Prefab { path: path.into_boxed_slice(), vars: vars.into_boxed_slice() };
+                }
+                let Some(name) = self.take_shared_ident() else { self.error("expected a prefab variable name"); break };
+                self.expect_punct(Punctuation::Assign, "`=` after prefab variable");
+                let value = self.parse_expression_inner();
+                vars.push((name, value));
+                self.consume_punct(Punctuation::Semicolon);
+                self.consume_punct(Punctuation::Comma);
+            }
+            self.consume_punct(Punctuation::RBrace);
+            vars.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        if path.iter().any(|(op, name)| {
+            *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
+        }) {
+            self.has_relative_prefabs = true;
+        }
+        Prefab { path: path.into_boxed_slice(), vars }
+    }
+
+    fn parse_interpolated_string(&mut self, lead: String) -> Term {
+        self.advance();
+        let mut parts = Vec::new();
+        // Each [...] is its own expression even inside a ternary arm.
+        self.paren_depth += 1;
+        loop {
+            let expression = if matches!(self.token(), Token::InterpStringPart(_) | Token::InterpStringEnd(_)) {
+                None
+            } else {
+                Some(self.parse_expression_inner())
+            };
+            match self.token().clone() {
+                Token::InterpStringPart(text) => {
+                    self.advance();
+                    parts.push((expression, text.into_boxed_str()));
+                }
+                Token::InterpStringEnd(text) => {
+                    self.advance();
+                    parts.push((expression, text.into_boxed_str()));
+                    break;
+                }
+                _ => {
+                    self.error("unterminated interpolated string");
+                    parts.push((expression, String::new().into_boxed_str()));
+                    break;
+                }
+            }
+        }
+        self.paren_depth -= 1;
+        Term::InterpString(lead.into(), parts.into_boxed_slice())
+    }
+
+    fn parse_pick(&mut self) -> Term {
+        self.expect_punct(Punctuation::LParen, "`(` after pick");
+        let mut choices = Vec::new();
+        while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
+            let first = self.parse_expression_inner();
+            let (weight, value) = if self.consume_punct(Punctuation::Semicolon) {
+                (Some(first), self.parse_expression_inner())
+            } else {
+                (None, first)
+            };
+            choices.push((weight, value));
+            if !self.consume_punct(Punctuation::Comma) { break; }
+        }
+        self.expect_punct(Punctuation::RParen, "`)` after pick");
+        Term::Pick(choices.into_boxed_slice())
+    }
+
+    fn parse_external_call(&mut self) -> Term {
+        let source = self.parse_arguments();
+        let args = if self.at_punct(Punctuation::LParen) { self.parse_arguments() } else { self.error("expected external call arguments"); Box::new([]) };
+        let mut source = Vec::from(source);
+        let function = source.pop().map(Box::new).unwrap_or_else(|| Box::new(null_expression()));
+        let library = if source.is_empty() { None } else { Some(Box::new(source.remove(0))) };
+        Term::ExternalCall { library, function, args: args.into() }
+    }
+
+    fn parse_as_annotation(&mut self) {
+        self.advance(); // `as`
+        loop {
+            if self.consume_punct(Punctuation::Slash) {
+                if self.take_ident().is_none() {
+                    self.error("expected a type path after `as`");
+                    break;
+                }
+                while self.consume_punct(Punctuation::Slash) {
+                    if self.take_ident().is_none() {
+                        self.error("expected a type path component");
+                        break;
+                    }
+                }
+            } else if self.take_ident().is_none() {
+                self.error("expected a type after `as`");
+                break;
+            }
+            if !self.consume_punct(Punctuation::BitOr) {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn parse_as_input_type(&mut self) -> InputType {
+        self.consume_ident("as");
+        let parenthesized = self.consume_punct(Punctuation::LParen);
+        if parenthesized && self.consume_punct(Punctuation::RParen) {
+            return InputType::ANYTHING;
+        }
+        let mut result = InputType::empty();
+        loop {
+            match self.take_ident() {
+                Some((name, _)) => {
+                    let flag = input_type_flag(&name);
+                    if flag.is_empty() && name != "null" {
+                        self.error(format!("unknown input type `{name}`"));
+                    }
+                    result |= flag;
+                }
+                None => { self.error("expected an input type"); break; }
+            }
+            if !self.consume_punct(Punctuation::BitOr) { break; }
+        }
+        if parenthesized {
+            self.expect_punct(Punctuation::RParen, "`)` after input type");
+        }
+        result
+    }
+
+    fn try_consume_operator_suffix(&mut self, require_call_paren: bool) -> Option<&'static str> {
+        self.tokens.ensure(self.pos + 3);
+        let (len, sym): (usize, &'static str) = if self.at_punct(Punctuation::LBracket)
+            && self.next_at_punct(Punctuation::RBracket)
+        {
+            if self.tokens.get(self.pos + 2).is_some_and(|t| t.token == Token::Punct(Punctuation::Assign)) {
+                (3, "[]=")
+            } else {
+                (2, "[]")
+            }
+        } else if let Token::String(StrLit::Cooked(s) | StrLit::Raw(s)) = self.token() {
+            if s.is_empty() {
+                (1, "\"\"")
+            } else {
+                return None;
+            }
+        } else if let Token::Punct(p) = self.token() {
+            (1, operator_punctuation(*p)?)
+        } else {
+            return None;
+        };
+        if require_call_paren {
+            self.tokens.ensure(self.pos + len);
+            if !self.tokens.get(self.pos + len).is_some_and(|t| t.token == Token::Punct(Punctuation::LParen)) {
+                return None;
+            }
+        }
+        for _ in 0..len {
+            self.advance();
+        }
+        Some(sym)
+    }
+
+    pub(super) fn expression_boundary(&self) -> bool {
+        matches!(self.token(),
+            Token::Eof | Token::InterpStringPart(_) | Token::InterpStringEnd(_) |
+            Token::Punct(Punctuation::RParen | Punctuation::RBracket | Punctuation::RBrace |
+                Punctuation::Comma | Punctuation::Semicolon))
+    }
+}
+
+enum Infix {
+    Binary(BinaryOp),
+    Assign(AssignOp),
+}
+
+fn append_unary(operand: Expression, op: UnaryOp, location: Location) -> Expression {
+    match operand {
+        Expression::Base { term, mut follow } => {
+            let mut updated = Vec::from(follow);
+            updated.push(Spanned { location, elem: Follow::Unary(op) });
+            follow = updated.into_boxed_slice();
+            Expression::Base { term, follow }
+        }
+        other => Expression::Base {
+            term: Box::new(Spanned { location, elem: Term::Expr(Box::new(other)) }),
+            follow: Box::new([Spanned { location, elem: Follow::Unary(op) }]),
+        },
+    }
+}
+
+fn input_type_flag(name: &str) -> InputType {
+    match name {
+        "mob" => InputType::MOB,
+        "obj" => InputType::OBJ,
+        "text" => InputType::TEXT,
+        "num" => InputType::NUM,
+        "file" => InputType::FILE,
+        "turf" => InputType::TURF,
+        "key" => InputType::KEY,
+        "null" => InputType::NULL,
+        "area" => InputType::AREA,
+        "icon" => InputType::ICON,
+        "sound" => InputType::SOUND,
+        "message" => InputType::MESSAGE,
+        "anything" => InputType::ANYTHING,
+        "password" => InputType::PASSWORD,
+        "command_text" => InputType::COMMAND_TEXT,
+        "color" => InputType::COLOR,
+        "movable" => InputType::MOVABLE,
+        "atom" => InputType::ATOM,
+        "list" => InputType::LIST,
+        _ => InputType::empty(),
+    }
+}

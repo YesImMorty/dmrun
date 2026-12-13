@@ -1,0 +1,1987 @@
+//! Tree-walking DM interpreter over the dmrun-lang AST.
+//!
+//! Deliberate prototype limits (each is a real work item, see README):
+//! - `sleep()` does not suspend: a tree walker has no way to park a Rust stack.
+//!   `spawn()` works by copying the frame and running the block on a later tick.
+//! - one value model, no appearance/overlay/vis_contents system.
+
+use crate::fast::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use dm::ast::*;
+use dm::constants::Constant;
+use dm::objtree::{NodeIndex, ObjectTree, Type};
+use dm::Location;
+
+use crate::i18n::Catalog;
+use crate::text::{self, Arg, AtomSnap, Template, Text};
+use crate::value::*;
+
+mod vm;
+mod types;
+mod objects;
+mod display;
+mod vars;
+mod eval;
+mod exec;
+mod call;
+pub(crate) use call::CallArgs;
+mod error;
+mod profile;
+mod resources;
+pub(crate) use profile::Profile;
+mod bridge;
+
+// Compiled opcodes pass many results through each coroutine frame. Keep the
+// exceptional payload off the success path, including its trace and DM value.
+pub type RtResult<T> = Result<T, Box<RtError>>;
+
+#[derive(Debug, Default)]
+pub struct RtError {
+    /// Internal expression unwind, consumed by the owning frame before DM catch.
+    pub(crate) deleted_src_return: bool,
+    pub msg: String,
+    pub loc: Option<Location>,
+    pub trace: Vec<String>,
+    /// The value of a DM `throw`: what `catch(var/e)` receives.
+    pub thrown: Option<Value>,
+    /// Where it happened, as BYOND's report and exception desc show it:
+    /// "proc name: f (/proc/f)", "  usr: ...", "  src: ...".
+    pub origin: Vec<String>,
+}
+
+pub fn err<T>(msg: impl Into<String>) -> RtResult<T> {
+    Err(Box::new(RtError { msg: msg.into(), ..RtError::default() }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Datum,
+    Atom,
+    Movable,
+    Area,
+    Turf,
+    Obj,
+    Mob,
+    Client,
+    World,
+    /// An immutable, interned appearance (what `x.appearance` and overlay
+    /// lists hold). Its type reads as /image.
+    Appearance,
+}
+
+impl Kind {
+    pub fn is_atom(self) -> bool {
+        matches!(self, Kind::Atom | Kind::Movable | Kind::Area | Kind::Turf | Kind::Obj | Kind::Mob)
+    }
+    pub fn is_movable(self) -> bool {
+        matches!(self, Kind::Movable | Kind::Obj | Kind::Mob)
+    }
+}
+
+pub use crate::sym::{sym, Sym, SymTable};
+
+pub mod tflags {
+    pub const ATOM: u16 = 1 << 0;
+    pub const MOVABLE: u16 = 1 << 1;
+    pub const IMAGE: u16 = 1 << 2;
+    pub const DM_FILTER: u16 = 1 << 3;
+    pub const PIXLOC: u16 = 1 << 4;
+    pub const VECTOR: u16 = 1 << 5;
+    pub const MATRIX: u16 = 1 << 6;
+    pub const SAVEFILE: u16 = 1 << 7;
+    pub const PARTICLES: u16 = 1 << 8;
+    pub const GENERATOR: u16 = 1 << 9;
+    pub const ICON: u16 = 1 << 10;
+    pub const EXCEPTION: u16 = 1 << 11;
+    pub const MUTABLE_APPEARANCE: u16 = 1 << 12;
+}
+
+#[derive(Clone, Default)]
+pub struct TypeDefaults {
+    pub syms: Rc<[Sym]>,
+    layouts: Rc<VarLayouts>,
+    low_slots: Rc<[u16]>,
+    pub(crate) blocks: Box<[Rc<[Value]>]>,
+}
+
+impl TypeDefaults {
+    const BLOCK_LEN: usize = 16;
+
+    pub(crate) fn from_pairs(mut pairs: Vec<(Sym, Value)>, blocks: &mut HashMap<u64, Vec<Rc<[Value]>>>) -> Self {
+        use std::hash::{BuildHasher, Hash, Hasher};
+
+        pairs.sort_unstable_by_key(|(s, _)| *s);
+        let syms = pairs.iter().map(|(s, _)| *s).collect();
+        // A subtype often overrides just one or two inherited fields. Intern
+        // immutable runs so a different default need only own its changed run.
+        let blocks = pairs.chunks(Self::BLOCK_LEN).map(|chunk| {
+            let mut hash = blocks.hasher().build_hasher();
+            for (_, value) in chunk { value.key().hash(&mut hash); }
+            let bucket = blocks.entry(hash.finish()).or_default();
+            if let Some(values) = bucket.iter().find(|v| v.len() == chunk.len() &&
+                v.iter().zip(chunk).all(|(a, (_, b))| a.key() == b.key())) {
+                return values.clone();
+            }
+            let values: Rc<[Value]> = chunk.iter().map(|(_, v)| v.clone()).collect();
+            bucket.push(values.clone());
+            values
+        }).collect();
+        Self { syms, blocks, ..Self::default() }
+    }
+
+    #[inline]
+    pub(crate) fn at(&self, slot: usize) -> &Value {
+        &self.blocks[slot / Self::BLOCK_LEN][slot % Self::BLOCK_LEN]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.syms.len()
+    }
+
+    pub(crate) fn low_slots(&self) -> &Rc<[u16]> {
+        &self.low_slots
+    }
+
+    #[inline]
+    fn index(&self, k: Sym) -> Option<usize> {
+        if let Some(&slot) = self.low_slots.get(k.0 as usize) {
+            return (slot != u16::MAX).then_some(slot as usize);
+        }
+        self.syms.binary_search(&k).ok()
+    }
+
+    #[inline]
+    pub fn get(&self, k: Sym) -> Option<&Value> {
+        self.index(k).map(|i| self.at(i))
+    }
+
+    #[inline]
+    pub fn slot(&self, k: Sym) -> Option<u16> {
+        self.index(k).and_then(|i| u16::try_from(i).ok()).filter(|&i| i != u16::MAX)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, k: Sym) -> bool {
+        self.index(k).is_some()
+    }
+}
+
+/// Instances built by the same DM constructors usually acquire the same names
+/// in the same order. Only the values need private storage.
+#[derive(Default, Clone)]
+pub(crate) struct VarLayout {
+    keys: Vec<Sym>,
+    // Receivers with the same layout tend to read the same few fields. Each
+    // hint is checked against its key, including after a sorted insertion.
+    hints: [std::cell::Cell<u16>; 16],
+}
+
+impl VarLayout {
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.keys.capacity() * std::mem::size_of::<Sym>()
+    }
+
+    #[inline]
+    fn bit(k: Sym) -> u32 {
+        1u32 << (k.0 & 31)
+    }
+
+    #[inline]
+    fn index(&self, k: Sym) -> Result<usize, usize> {
+        if self.keys.len() >= VarStore::SORTED_AT {
+            self.keys.binary_search(&k)
+        } else {
+            self.keys.iter().position(|s| *s == k).ok_or(self.keys.len())
+        }
+    }
+
+    // A slot's low four symbol bits are implicit in its bucket. A high bit
+    // distinguishes a cached absence from a position in the value array.
+    const MISS: u16 = 1 << 15;
+
+    #[inline]
+    fn hint(&self, k: Sym) -> &std::cell::Cell<u16> { &self.hints[k.0 as usize & 15] }
+
+    #[inline]
+    fn cached_position(&self, k: Sym, hint: u16) -> Option<usize> {
+        let i = hint as usize;
+        (hint < Self::MISS && self.keys.get(i) == Some(&k)).then_some(i)
+    }
+
+    #[inline]
+    fn lookup(&self, k: Sym) -> Option<usize> {
+        let slot = self.hint(k);
+        let hint = slot.get();
+        if hint >= Self::MISS && u32::from(hint - Self::MISS) == k.0 >> 4 { return None; }
+        if let Some(i) = self.cached_position(k, hint) { return Some(i); }
+        let pos = self.index(k).ok();
+        if let Some(i) = pos.filter(|&i| i < Self::MISS as usize) {
+            slot.set(i as u16);
+        } else if pos.is_none() && k.0 >> 4 < u32::from(Self::MISS) {
+            slot.set(Self::MISS | (k.0 >> 4) as u16);
+        }
+        pos
+    }
+
+    fn extend(&self, k: Sym, pos: usize) -> Self {
+        let mut keys = Vec::with_capacity(self.keys.len() + 1);
+        keys.extend_from_slice(&self.keys[..pos]);
+        keys.push(k);
+        keys.extend_from_slice(&self.keys[pos..]);
+        if keys.len() == VarStore::SORTED_AT {
+            keys.sort_unstable();
+        }
+        Self { keys, hints: Default::default() }
+    }
+}
+
+struct LayoutTransition {
+    from: Rc<VarLayout>,
+    key: Sym,
+    to: Rc<VarLayout>,
+}
+
+/// Cache only small layouts. A fixed number of transitions bounds retention
+/// even in worlds that construct a different set of vars for every object.
+#[derive(Default)]
+struct VarLayouts {
+    empty: Rc<VarLayout>,
+    transitions: RefCell<Vec<Option<LayoutTransition>>>,
+    appearance_layouts: RefCell<Vec<Option<Rc<VarLayout>>>>,
+}
+
+impl VarLayouts {
+    /// Immutable appearances arrive as complete rows. Reuse their final key
+    /// array directly, without constructing all of the intermediate layouts.
+    fn complete(&self, pairs: &[(Sym, Value)]) -> Rc<VarLayout> {
+        if pairs.is_empty() { return self.empty.clone(); }
+        let mut slots = self.appearance_layouts.borrow_mut();
+        if slots.is_empty() { slots.resize_with(256, || None); }
+        let hash = pairs.iter().fold(0usize, |h, (k, _)| h.wrapping_mul(31) ^ k.0 as usize);
+        let slot = &mut slots[hash % 256];
+        if let Some(layout) = slot {
+            if layout.keys.iter().eq(pairs.iter().map(|(k, _)| k)) { return layout.clone(); }
+        }
+        let layout = Rc::new(VarLayout { keys: pairs.iter().map(|(k, _)| *k).collect(), hints: Default::default() });
+        *slot = Some(layout.clone());
+        layout
+    }
+
+    fn extend(&self, from: &Rc<VarLayout>, key: Sym, pos: usize) -> Rc<VarLayout> {
+        const SLOTS: usize = 8192;
+        let mut slots = self.transitions.borrow_mut();
+        if slots.is_empty() {
+            slots.resize_with(SLOTS, || None);
+        }
+        let hash = (Rc::as_ptr(from) as usize >> 4) ^ (key.0 as usize).wrapping_mul(0x9e3779b1);
+        let slot = &mut slots[hash % SLOTS];
+        if let Some(hit) = slot {
+            if hit.key == key && Rc::ptr_eq(&hit.from, from) {
+                return hit.to.clone();
+            }
+        }
+        let to = Rc::new(from.extend(key, pos));
+        *slot = Some(LayoutTransition { from: from.clone(), key, to: to.clone() });
+        to
+    }
+}
+
+#[inline]
+pub(crate) const fn own_vals_cap(len: usize) -> usize {
+    // Deterministic capacity derived from live `len`, aligned to jemalloc size
+    // classes for 16-byte `Value` slots so `OwnVars` needs only a thin pointer.
+    match len {
+        0 => 0,
+        1..=4 => len,
+        5..=16 => (len + 1) & !1,
+        17..=32 => (len + 3) & !3,
+        33..=64 => (len + 7) & !7,
+        _ => (len + 15) & !15,
+    }
+}
+
+pub(crate) struct OwnVars {
+    layout: Rc<VarLayout>,
+    // Thin pointer to `own_vals_cap(layout.keys.len())` slots of `Value`, of
+    // which `0..layout.keys.len()` are initialized. Dangling when `len == 0`.
+    vals: *mut Value,
+}
+
+impl OwnVars {
+    #[inline]
+    fn empty(layout: Rc<VarLayout>) -> Self {
+        debug_assert!(layout.keys.is_empty());
+        Self { layout, vals: std::ptr::NonNull::dangling().as_ptr() }
+    }
+
+    fn from_values(layout: Rc<VarLayout>, values: Vec<Value>) -> Self {
+        let len = layout.keys.len();
+        debug_assert_eq!(len, values.len());
+        let cap = own_vals_cap(len);
+        if cap == 0 {
+            return Self { layout, vals: std::ptr::NonNull::dangling().as_ptr() };
+        }
+        let al = std::alloc::Layout::array::<Value>(cap).expect("own vars overflow");
+        let ptr = unsafe { std::alloc::alloc(al) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(al);
+        }
+        let vals = ptr.cast::<Value>();
+        for (i, v) in values.into_iter().enumerate() {
+            unsafe { std::ptr::write(vals.add(i), v); }
+        }
+        Self { layout, vals }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize { self.layout.keys.len() }
+
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        let len = self.len();
+        if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.vals, len) }
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &Rc<VarLayout> {
+        &self.layout
+    }
+
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        own_vals_cap(self.len()) * std::mem::size_of::<Value>()
+    }
+
+    pub(crate) fn slack_bytes(&self) -> usize {
+        let len = self.len();
+        (own_vals_cap(len) - len) * std::mem::size_of::<Value>()
+    }
+
+    pub(crate) fn iter(&self) -> std::iter::Zip<std::slice::Iter<'_, Sym>, std::slice::Iter<'_, Value>> {
+        self.layout.keys.iter().zip(self.as_slice().iter())
+    }
+}
+
+impl Drop for OwnVars {
+    fn drop(&mut self) {
+        let len = self.layout.keys.len();
+        let cap = own_vals_cap(len);
+        if cap == 0 {
+            return;
+        }
+        unsafe {
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(self.vals, len));
+            let al = std::alloc::Layout::array::<Value>(cap).unwrap_unchecked();
+            std::alloc::dealloc(self.vals.cast::<u8>(), al);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a OwnVars {
+    type Item = (&'a Sym, &'a Value);
+    type IntoIter = std::iter::Zip<std::slice::Iter<'a, Sym>, std::slice::Iter<'a, Value>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(crate) struct IntoOwnVars {
+    layout: Rc<VarLayout>,
+    values: std::iter::Enumerate<std::vec::IntoIter<Value>>,
+}
+
+impl Iterator for IntoOwnVars {
+    type Item = (Sym, Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (i, v) = self.values.next()?;
+        Some((*self.layout.keys.get(i)?, v))
+    }
+}
+
+impl IntoIterator for OwnVars {
+    type Item = (Sym, Value);
+    type IntoIter = IntoOwnVars;
+
+    fn into_iter(self) -> IntoOwnVars {
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` will not drop; take ownership of `layout` and move all
+        // initialized values into `values` before freeing the backing array.
+        let layout = unsafe { std::ptr::read(&me.layout) };
+        let len = layout.keys.len();
+        let cap = own_vals_cap(len);
+        let mut values = Vec::with_capacity(len);
+        if cap > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(me.vals, values.as_mut_ptr(), len);
+                values.set_len(len);
+                let al = std::alloc::Layout::array::<Value>(cap).unwrap_unchecked();
+                std::alloc::dealloc(me.vals.cast::<u8>(), al);
+            }
+        }
+        IntoOwnVars { layout, values: values.into_iter().enumerate() }
+    }
+}
+
+#[inline]
+fn same_immutable_default(v: &Value, default: &Value) -> bool {
+    match (v, default) {
+        (Value::Null, Value::Null) | (Value::LazyEmptyList, Value::LazyEmptyList) => true,
+        (Value::Num(a), Value::Num(b)) => a.to_bits() == b.to_bits(),
+        (Value::Path(a), Value::Path(b)) => a == b,
+        (Value::Resource(a), Value::Resource(b)) => a == b,
+        (Value::Text(a), Value::Text(b)) => {
+            !a.is_rich() && !b.is_rich() && (a.same_node(b) || a.as_str() == b.as_str())
+        }
+        _ => false,
+    }
+}
+
+pub struct VarStore {
+    pub(crate) own: OwnVars,
+    own_mask: u32,
+    // Low bit selects visual-field writes for atoms and images. Other datums
+    // (including filters and matrices) track every write.
+    rev: u32,
+    pub(crate) defaults: Rc<TypeDefaults>,
+}
+
+impl VarStore {
+    const SORTED_AT: usize = 16;
+
+    pub(crate) fn empty(defaults: Rc<TypeDefaults>) -> Self {
+        let layout = defaults.layouts.empty.clone();
+        Self {
+            own: OwnVars::empty(layout),
+            rev: 0,
+            own_mask: 0,
+            defaults,
+        }
+    }
+
+    fn new(pairs: Vec<(Sym, Value)>, defaults: Rc<TypeDefaults>) -> Self {
+        let layout = defaults.layouts.complete(&pairs);
+        let own_mask = layout.keys.iter().fold(0, |mask, &k| mask | VarLayout::bit(k));
+        let vals: Vec<Value> = pairs.into_iter().map(|(_, v)| v).collect();
+        Self { own: OwnVars::from_values(layout, vals), own_mask, rev: 0, defaults }
+    }
+
+    #[inline]
+    pub fn rev(&self) -> u32 {
+        self.rev >> 1
+    }
+
+    pub(crate) const LAST_REV: u32 = u32::MAX >> 1;
+
+    #[inline]
+    pub fn bump_rev(&mut self) {
+        self.rev = self.rev.saturating_add(2);
+    }
+
+    #[inline]
+    pub fn get_own_sym(&self, k: Sym) -> Option<&Value> {
+        let layout = &self.own.layout;
+        if self.own_mask & VarLayout::bit(k) == 0 { return None; }
+        // SAFETY: `layout.lookup` only returns indices `< layout.keys.len()`,
+        // which are all initialized in `self.own.vals`.
+        layout.lookup(k).map(|i| unsafe { &*self.own.vals.add(i) })
+    }
+
+    #[inline]
+    pub fn get_sym(&self, k: Sym) -> Option<&Value> {
+        self.get_own_sym(k).or_else(|| self.defaults.get(k))
+    }
+
+    #[inline]
+    pub fn get(&self, syms: &SymTable, k: &str) -> Option<&Value> {
+        syms.get(k).and_then(|s| self.get_sym(s))
+    }
+
+    #[inline]
+    pub fn contains_sym(&self, k: Sym) -> bool {
+        self.get_own_sym(k).is_some() || self.defaults.contains_key(k)
+    }
+
+    #[expect(dead_code, reason = "name-based VarStore API")]
+    #[inline]
+    pub fn contains_key(&self, syms: &SymTable, k: &str) -> bool {
+        syms.get(k).is_some_and(|s| self.contains_sym(s))
+    }
+
+    #[inline]
+    pub fn insert_sym(&mut self, k: Sym, v: Value) -> Option<Value> {
+        if self.rev & 1 == 0 || k.0 <= sym::UNDERLAYS.0 || matches!(k, sym::LOC | sym::STEP_X | sym::STEP_Y
+            | sym::APPEARANCE | sym::VIS_CONTENTS | sym::FILTERS | sym::PARTICLES | sym::GLIDE_SIZE | sym::ANIMATE_MOVEMENT) {
+            self.bump_rev();
+        }
+        let len = self.own_len();
+        let bit = VarLayout::bit(k);
+        let pos = if len < Self::SORTED_AT && self.own_mask & bit == 0 {
+            len
+        } else {
+            let layout = &self.own.layout;
+            let hint = layout.hint(k);
+            if let Some(i) = layout.cached_position(k, hint.get()) {
+                return Some(std::mem::replace(unsafe { &mut *self.own.vals.add(i) }, v));
+            }
+            match layout.index(k) {
+                Ok(i) => {
+                    if i < VarLayout::MISS as usize { hint.set(i as u16); }
+                    return Some(std::mem::replace(unsafe { &mut *self.own.vals.add(i) }, v));
+                }
+                Err(i) => i,
+            }
+        };
+        // Elide allocating an own slot when writing an immutable scalar value
+        // that already matches the shared TypeDefaults entry.
+        if self.defaults.get(k).is_some_and(|default| same_immutable_default(&v, default)) {
+            return None;
+        }
+        self.insert_split(len, pos, k, v);
+        self.own_mask |= bit;
+        None
+    }
+
+    fn insert_split(&mut self, len: usize, pos: usize, k: Sym, v: Value) {
+        // Compute the next layout before touching `vals` so an allocation
+        // failure leaves `self.own` intact.
+        let new_layout = if len >= 128 {
+            // Large ad-hoc layouts are outside the cache. Grow the private key
+            // array in place after detaching from the last shared prefix.
+            let mut next = self.own.layout.clone();
+            let inner = Rc::make_mut(&mut next);
+            inner.keys.insert(pos, k);
+            inner.hint(k).set(0);
+            next
+        } else {
+            self.defaults.layouts.extend(&self.own.layout, k, pos)
+        };
+        let old_cap = own_vals_cap(len);
+        let new_cap = own_vals_cap(len + 1);
+        let ptr = if new_cap != old_cap {
+            let new_al = std::alloc::Layout::array::<Value>(new_cap).expect("own vars overflow");
+            let raw = if old_cap == 0 {
+                unsafe { std::alloc::alloc(new_al) }
+            } else {
+                let old_al = std::alloc::Layout::array::<Value>(old_cap).expect("own vars overflow");
+                unsafe { std::alloc::realloc(self.own.vals.cast::<u8>(), old_al, new_al.size()) }
+            };
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(new_al);
+            }
+            raw.cast::<Value>()
+        } else {
+            self.own.vals
+        };
+        if len + 1 == Self::SORTED_AT {
+            // Small layouts have insertion order. Preserve the correspondence
+            // when crossing into sorted layouts for the first time.
+            let mut values = std::array::from_fn::<_, { VarStore::SORTED_AT }, _>(|i| {
+                if i < len {
+                    (self.own.layout.keys[i], unsafe { std::ptr::read(ptr.add(i)) })
+                } else {
+                    (k, Value::Null)
+                }
+            });
+            values[len].1 = v;
+            values.sort_unstable_by_key(|(key, _)| *key);
+            for (i, (_, value)) in values.into_iter().enumerate() {
+                unsafe { std::ptr::write(ptr.add(i), value); }
+            }
+        } else {
+            unsafe {
+                std::ptr::copy(ptr.add(pos), ptr.add(pos + 1), len - pos);
+                std::ptr::write(ptr.add(pos), v);
+            }
+        }
+        self.own.vals = ptr;
+        self.own.layout = new_layout;
+    }
+
+    /// Write through a borrowed name, interning if needed.
+    #[expect(dead_code, reason = "name-based VarStore API")]
+    #[inline]
+    pub fn insert_name(&mut self, syms: &mut SymTable, name: &str, v: Value) -> Option<Value> {
+        let k = syms.intern(name);
+        self.insert_sym(k, v)
+    }
+
+    pub fn own_len(&self) -> usize {
+        self.own.len()
+    }
+}
+
+const CONTENTS_TOMBSTONE: ObjId = ObjId(u32::MAX);
+const CONTENTS_LARGE_THRESHOLD: usize = 64;
+const CONTENTS_TAG_MASK: usize = 0b11;
+const CONTENTS_TAG_ONE: usize = 0b01;
+const CONTENTS_TAG_TWO: usize = 0b11;
+const CONTENTS_MAX_PACKED_ID: u32 = 0x7FFF_FFFF;
+
+#[derive(Default, Clone)]
+struct LargeContents {
+    positions: HashMap<ObjId, u32>,
+    tombstones: usize,
+}
+
+/// Container contents preserving insertion order with O(1) amortized membership
+/// and removal on large containers (e.g. `/area/space`).
+///
+/// Tagged 64-bit word layout:
+/// - `0`: empty
+/// - tag `0b01`: 1 inline `ObjId`
+/// - tag `0b11`: 2 inline `ObjId`s (31 bits each)
+/// - non-null tag `0b00`: `Box<HeapContents>`
+pub struct ObjContents {
+    raw: *mut HeapContents,
+}
+
+impl Default for ObjContents {
+    #[inline]
+    fn default() -> Self {
+        Self { raw: std::ptr::null_mut() }
+    }
+}
+
+impl Clone for ObjContents {
+    fn clone(&self) -> Self {
+        let addr = self.raw.addr();
+        if addr == 0 || (addr & CONTENTS_TAG_MASK) != 0 {
+            Self { raw: self.raw }
+        } else {
+            let heap = unsafe { (*self.raw).clone() };
+            Self { raw: Box::into_raw(Box::new(heap)) }
+        }
+    }
+}
+
+impl Drop for ObjContents {
+    fn drop(&mut self) {
+        let addr = self.raw.addr();
+        if addr != 0 && (addr & CONTENTS_TAG_MASK) == 0 {
+            unsafe { drop(Box::from_raw(self.raw)); }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct HeapContents {
+    items: Vec<ObjId>,
+    large: Option<Box<LargeContents>>,
+}
+
+enum ContentsView<'a> {
+    Inline { items: [ObjId; 2], len: u8 },
+    Heap(&'a HeapContents),
+}
+
+impl ObjContents {
+    #[inline]
+    fn encode_one(id: ObjId) -> *mut HeapContents {
+        std::ptr::without_provenance_mut(((id.0 as usize) << 2) | CONTENTS_TAG_ONE)
+    }
+
+    #[inline]
+    fn encode_two(first: ObjId, second: ObjId) -> *mut HeapContents {
+        std::ptr::without_provenance_mut(
+            ((second.0 as usize) << 33) | ((first.0 as usize) << 2) | CONTENTS_TAG_TWO,
+        )
+    }
+
+    #[inline]
+    fn view(&self) -> ContentsView<'_> {
+        let addr = self.raw.addr();
+        if addr == 0 {
+            return ContentsView::Inline { items: [ObjId(0); 2], len: 0 };
+        }
+        match addr & CONTENTS_TAG_MASK {
+            CONTENTS_TAG_ONE => ContentsView::Inline {
+                items: [ObjId((addr >> 2) as u32), ObjId(0)],
+                len: 1,
+            },
+            CONTENTS_TAG_TWO => ContentsView::Inline {
+                items: [
+                    ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32),
+                    ObjId((addr >> 33) as u32),
+                ],
+                len: 2,
+            },
+            _ => ContentsView::Heap(unsafe { &*self.raw }),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self.view() {
+            ContentsView::Inline { len, .. } => len as usize,
+            ContentsView::Heap(h) => h.items.len() - h.large.as_ref().map_or(0, |l| l.tombstones),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self.view() {
+            ContentsView::Inline { .. } => 0,
+            ContentsView::Heap(h) => std::mem::size_of::<HeapContents>()
+                + h.items.capacity() * std::mem::size_of::<ObjId>()
+                + h.large.as_ref().map_or(0, |l| {
+                    std::mem::size_of::<LargeContents>() + l.positions.capacity() * 10
+                }),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> ObjContentsIter<'_> {
+        match self.view() {
+            ContentsView::Inline { items, len } => ObjContentsIter {
+                inner: ObjContentsIterInner::Inline { items, idx: 0, len },
+                has_tombstones: false,
+            },
+            ContentsView::Heap(h) => ObjContentsIter {
+                inner: ObjContentsIterInner::Slice(h.items.iter()),
+                has_tombstones: h.large.as_ref().is_some_and(|l| l.tombstones != 0),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, id: ObjId) -> bool {
+        match self.view() {
+            ContentsView::Inline { items, len } => items[..len as usize].contains(&id),
+            ContentsView::Heap(h) => match &h.large {
+                None => h.items.contains(&id),
+                Some(l) => l.positions.contains_key(&id),
+            },
+        }
+    }
+
+    pub fn push(&mut self, id: ObjId) {
+        let addr = self.raw.addr();
+        if addr == 0 {
+            self.raw = Self::encode_one(id);
+            return;
+        }
+        match addr & CONTENTS_TAG_MASK {
+            CONTENTS_TAG_ONE => {
+                let first = ObjId((addr >> 2) as u32);
+                if first.0 <= CONTENTS_MAX_PACKED_ID && id.0 <= CONTENTS_MAX_PACKED_ID {
+                    self.raw = Self::encode_two(first, id);
+                } else {
+                    let mut items = Vec::with_capacity(4);
+                    items.push(first);
+                    items.push(id);
+                    self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+                }
+            }
+            CONTENTS_TAG_TWO => {
+                let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
+                let second = ObjId((addr >> 33) as u32);
+                let mut items = Vec::with_capacity(4);
+                items.push(first);
+                items.push(second);
+                items.push(id);
+                self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+            }
+            _ => unsafe { (*self.raw).push(id) },
+        }
+    }
+
+    pub fn remove(&mut self, id: ObjId) -> bool {
+        let addr = self.raw.addr();
+        if addr == 0 {
+            return false;
+        }
+        match addr & CONTENTS_TAG_MASK {
+            CONTENTS_TAG_ONE => {
+                if ObjId((addr >> 2) as u32) == id {
+                    self.raw = std::ptr::null_mut();
+                    true
+                } else {
+                    false
+                }
+            }
+            CONTENTS_TAG_TWO => {
+                let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
+                let second = ObjId((addr >> 33) as u32);
+                if first == id {
+                    self.raw = Self::encode_one(second);
+                    true
+                } else if second == id {
+                    self.raw = Self::encode_one(first);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                let removed = unsafe { (*self.raw).remove(id) };
+                if removed {
+                    let empty = unsafe { (*self.raw).items.is_empty() && (*self.raw).large.is_none() };
+                    if empty {
+                        unsafe { drop(Box::from_raw(self.raw)); }
+                        self.raw = std::ptr::null_mut();
+                    }
+                }
+                removed
+            }
+        }
+    }
+
+    #[inline]
+    pub fn extend_into(&self, out: &mut Vec<ObjId>) {
+        match self.view() {
+            ContentsView::Inline { items, len } => out.extend_from_slice(&items[..len as usize]),
+            ContentsView::Heap(h) => {
+                if h.large.as_ref().is_some_and(|l| l.tombstones != 0) {
+                    out.extend(h.items.iter().copied().filter(|&c| c != CONTENTS_TOMBSTONE));
+                } else {
+                    out.extend_from_slice(&h.items);
+                }
+            }
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<ObjId> {
+        let mut out = Vec::with_capacity(self.len());
+        self.extend_into(&mut out);
+        out
+    }
+
+    #[inline]
+    pub fn nth(&self, idx: usize) -> Option<ObjId> {
+        match self.view() {
+            ContentsView::Inline { items, len } => items[..len as usize].get(idx).copied(),
+            ContentsView::Heap(h) => {
+                if h.large.as_ref().is_some_and(|l| l.tombstones != 0) {
+                    self.iter().nth(idx)
+                } else {
+                    h.items.get(idx).copied()
+                }
+            }
+        }
+    }
+}
+
+impl HeapContents {
+    pub fn push(&mut self, id: ObjId) {
+        debug_assert_ne!(id, CONTENTS_TOMBSTONE);
+        if let Some(l) = &mut self.large {
+            if l.positions.contains_key(&id) {
+                return;
+            }
+            let idx = self.items.len() as u32;
+            self.items.push(id);
+            l.positions.insert(id, idx);
+            return;
+        }
+        self.items.push(id);
+        if self.items.len() >= CONTENTS_LARGE_THRESHOLD {
+            let mut positions = HashMap::with_capacity_and_hasher(self.items.len(), Default::default());
+            for (idx, &item) in self.items.iter().enumerate() {
+                positions.insert(item, idx as u32);
+            }
+            self.large = Some(Box::new(LargeContents { positions, tombstones: 0 }));
+        }
+    }
+
+    pub fn remove(&mut self, id: ObjId) -> bool {
+        let Some(l) = &mut self.large else {
+            if let Some(pos) = self.items.iter().position(|&c| c == id) {
+                self.items.remove(pos);
+                return true;
+            }
+            return false;
+        };
+        let Some(pos) = l.positions.remove(&id) else {
+            return false;
+        };
+        self.items[pos as usize] = CONTENTS_TOMBSTONE;
+        l.tombstones += 1;
+        if l.tombstones * 2 > self.items.len() {
+            self.compact();
+        }
+        true
+    }
+
+    fn compact(&mut self) {
+        self.items.retain(|&c| c != CONTENTS_TOMBSTONE);
+        if self.items.len() < CONTENTS_LARGE_THRESHOLD / 2 {
+            self.large = None;
+            return;
+        }
+        if let Some(l) = &mut self.large {
+            l.positions.clear();
+            for (idx, &item) in self.items.iter().enumerate() {
+                l.positions.insert(item, idx as u32);
+            }
+            l.tombstones = 0;
+        }
+    }
+}
+
+enum ObjContentsIterInner<'a> {
+    Inline { items: [ObjId; 2], idx: u8, len: u8 },
+    Slice(std::slice::Iter<'a, ObjId>),
+}
+
+pub struct ObjContentsIter<'a> {
+    inner: ObjContentsIterInner<'a>,
+    has_tombstones: bool,
+}
+
+impl Iterator for ObjContentsIter<'_> {
+    type Item = ObjId;
+
+    #[inline]
+    fn next(&mut self) -> Option<ObjId> {
+        match &mut self.inner {
+            ObjContentsIterInner::Inline { items, idx, len } => {
+                if *idx < *len {
+                    let item = items[*idx as usize];
+                    *idx += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            ObjContentsIterInner::Slice(inner) => {
+                if !self.has_tombstones {
+                    return inner.next().copied();
+                }
+                for &id in inner.by_ref() {
+                    if id != CONTENTS_TOMBSTONE {
+                        return Some(id);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.inner {
+            ObjContentsIterInner::Inline { idx, len, .. } => {
+                let rem = (*len - *idx) as usize;
+                (rem, Some(rem))
+            }
+            ObjContentsIterInner::Slice(inner) => {
+                let len = inner.len();
+                if self.has_tombstones { (0, Some(len)) } else { (len, Some(len)) }
+            }
+        }
+    }
+}
+
+pub struct Obj {
+    /// The allocation identity follows a replacement turf into its predecessor's slot.
+    pub(crate) birth: ObjId,
+    pub ty: NodeIndex,
+    pub kind: Kind,
+    pub(crate) dir_mode: crate::appearance::AppearanceDir,
+    pub vars: VarStore,
+    pub loc: Option<ObjId>,
+    /// Opt-in signed player offsets with gameplay occupancy limited to loc.
+    pub(crate) cell_step: bool,
+    pub contents: ObjContents,
+    /// Turf coordinates (turfs only).
+    pub xyz: (i32, i32, i32),
+    pub initial_name: Text,
+}
+
+const _: () = assert!(std::mem::size_of::<usize>() == 8);
+const _: () = assert!(std::mem::align_of::<HeapContents>() >= 4);
+const _: () = assert!(std::mem::size_of::<ObjContents>() == 8);
+const _: () = assert!(std::mem::size_of::<VarStore>() == 32);
+const _: () = assert!(std::mem::size_of::<Obj>() == 80);
+
+pub struct ClientConn {
+    pub cache_scope: String,
+    pub out: crate::net::WsOut,
+    /// The last legacy stat panels sent (sent again only when they change),
+    /// and the objects listed there (the only ones a panel click may name).
+    pub last_stat: String,
+    pub stat_ids: crate::fast::HashSet<ObjId>,
+    pub locale: String,
+    pub last_view: String,
+    /// Visible IDs for native sessions. Browser sessions use their row indexes.
+    pub view_ids: crate::fast::HashSet<ObjId>,
+    pub delta_enabled: bool,
+    pub last_snapshot: Option<crate::world::view::ViewSnapshot>,
+    pub spare_snapshot: Option<crate::world::view::ViewSnapshot>,
+    pub(crate) early_observer_view_tick: Option<u64>,
+    pub(crate) early_observer_view_order: Option<u64>,
+    pub(crate) input_observer_view_cost: Option<std::time::Duration>,
+    pub(crate) move_trace_seq: u32,
+    pub(crate) move_trace: Option<Box<crate::world::move_trace::MoveTrace>>,
+    /// Present only for a native DreamSeeker session (`WsOut::is_native`).
+    /// The browser JSON path never touches it.
+    pub native: Option<crate::world::native_view::NativeView>,
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub src: Value,
+    pub(crate) dead_catch: Option<(u64, u64)>,
+    pub usr: Value,
+    pub args: Vec<Value>,
+    /// Prefix of args mirrored by declared parameter locals. Extra positional
+    /// arguments after this prefix are independent references.
+    pub(crate) arg_params: usize,
+    /// The proc's `args` list. Created on first read; it is a live view of
+    /// `args` (and of the parameter locals), not a copy.
+    pub(crate) args_list: std::cell::RefCell<Option<ListRef>>,
+    /// Per-frame contents for an inherited immediate-spawn args identity.
+    pub(crate) args_backing: Option<ListRef>,
+    /// Cheap gate so ordinary parameter writes never borrow `args_list`.
+    pub(crate) args_used: std::cell::Cell<bool>,
+    pub locals: HashMap<Sym, Value>,
+    pub local_types: HashMap<Sym, NodeIndex>,
+    pub slot_locals: Vec<Value>,
+    pub(crate) cproc: Option<Rc<crate::vm_code::CProc>>,
+    pub(crate) declared_mask: u128,
+    pub(crate) extra_declared: Vec<u64>,
+    pub dot: Value,
+    /// Target of the most recent animation sequence in this frame.
+    pub last_animation: Value,
+    /// Proc-level `var/static` names bound in this frame -> storage key.
+    pub statics: HashMap<Sym, usize>,
+    pub(crate) proc_version: Option<&'static dm::objtree::ProcValue>,
+    pub proc: Option<(NodeIndex, usize, &'static str)>,
+    pub(crate) implied: Option<NodeIndex>,
+    /// Global receiving a directly constructed object, published before New().
+    init_global: Option<Sym>,
+    /// Type whose `var/static` initializer is running (src is null there).
+    ctx_ty: Option<NodeIndex>,
+    /// Identifies this call for pointers to its locals (`&x`).
+    pub id: u64,
+}
+
+/// A frame's address remains valid while its coroutine is alive. The task
+/// identity also lets the scheduler remove frames if that coroutine unwinds.
+#[derive(Clone)]
+pub(crate) struct LiveFrame {
+    pub(crate) ptr: *mut Frame,
+    pub(crate) task: Option<u64>,
+    pub(crate) args_backing: Option<ListRef>,
+}
+
+thread_local! {
+    static NEXT_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+impl Frame {
+    fn next_id() -> u64 {
+        NEXT_FRAME.with(|n| {
+            let id = n.get();
+            n.set(id + 1);
+            id
+        })
+    }
+
+    pub fn new(src: Value, usr: Value) -> Frame {
+        Frame {
+            src,
+            dead_catch: None,
+            usr,
+            args: Vec::new(),
+            arg_params: 0,
+            args_list: std::cell::RefCell::new(None),
+            args_backing: None,
+            args_used: std::cell::Cell::new(false),
+            locals: HashMap::default(),
+            local_types: HashMap::default(),
+            slot_locals: Vec::new(),
+            cproc: None,
+            declared_mask: 0,
+            extra_declared: Vec::new(),
+            dot: Value::Null,
+            last_animation: Value::Null,
+            statics: HashMap::default(),
+            proc_version: None,
+            proc: None,
+            implied: None,
+            init_global: None,
+            ctx_ty: None,
+            id: Self::next_id(),
+        }
+    }
+
+    /// Spawn copies the values but has its own local-variable lifetime.
+    fn fork(&self, immediate: bool) -> Frame {
+        let mut frame = self.clone();
+        frame.id = Self::next_id();
+        if immediate {
+            let source = self.args_backing.clone().or_else(|| self.args_list.borrow().clone());
+            frame.args_backing = source.map(|source| {
+                let mut backing = DmList::default();
+                backing.items = source.borrow().items.clone();
+                backing.set_args_of(frame.id);
+                Rc::new(std::cell::RefCell::new(backing))
+            });
+            frame.args_used = std::cell::Cell::new(frame.args_backing.is_some());
+        } else {
+            frame.args_list = std::cell::RefCell::new(None);
+            frame.args_backing = None;
+            frame.args_used = std::cell::Cell::new(false);
+        }
+        frame
+    }
+
+    #[inline]
+    pub(crate) fn is_slot_declared(&self, idx: usize) -> bool {
+        if idx < 128 {
+            ((self.declared_mask >> idx) & 1) != 0
+        } else {
+            let bit_idx = idx - 128;
+            let word = bit_idx >> 6;
+            self.extra_declared.get(word).is_some_and(|w| ((w >> (bit_idx & 63)) & 1) != 0)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_slot_declared(&mut self, idx: usize) {
+        if idx < 128 {
+            self.declared_mask |= 1u128 << idx;
+        } else {
+            let bit_idx = idx - 128;
+            let word = bit_idx >> 6;
+            if word >= self.extra_declared.len() {
+                self.extra_declared.resize(word + 1, 0);
+            }
+            self.extra_declared[word] |= 1u64 << (bit_idx & 63);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_slot_of(&self, sym: Sym) -> Option<u16> {
+        let cp = self.cproc.as_ref()?;
+        cp.slot_syms.iter().position(|s| *s == sym).map(|i| i as u16)
+    }
+
+    #[inline]
+    pub(crate) fn slot_of(&self, sym: Sym) -> Option<u16> {
+        let cp = self.cproc.as_ref()?;
+        cp.slot_syms.iter().enumerate().find(|(i, s)| **s == sym && self.is_slot_declared(*i)).map(|(i, _)| i as u16)
+    }
+
+    #[inline]
+    pub(crate) fn has_local(&self, sym: Sym) -> bool {
+        self.locals.contains_key(&sym) || self.slot_of(sym).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn local_decl_type(&self, sym: Sym) -> Option<NodeIndex> {
+        if let Some(t) = self.local_types.get(&sym) {
+            return Some(*t);
+        }
+        let cp = self.cproc.as_ref()?;
+        let slot = self.slot_of(sym)? as usize;
+        cp.slot_types.get(slot).copied().flatten()
+    }
+}
+
+pub enum Flow {
+    Normal,
+    Return,
+    Break(Option<String>),
+    Continue(Option<String>),
+    /// `goto label`: unwinds to the block that holds the label (BYOND only
+    /// allows labels in the current or an enclosing block).
+    Goto(&'static str),
+}
+
+pub struct Spawned {
+    pub due: crate::tasks::TimerDeadline,
+    pub seq: u64,
+    pub block: &'static Block,
+    pub compiled: Option<(Rc<crate::vm_code::CProc>, u16)>,
+    pub frame: Frame,
+    pub(crate) rebases: Option<crate::tasks::FrameRebase>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Special {
+    Src,
+    Usr,
+    World,
+    Args,
+    Global,
+    /// `callee` / `caller`: the running proc and the one that called it.
+    Callee,
+    Caller,
+}
+
+#[derive(Clone)]
+pub(crate) enum Place {
+    /// Assignment through `?.` on null: reads null, writes are dropped.
+    Void,
+    ProcStatic(usize),
+    /// A `var/static` / `var/global` member reached through a typed reference.
+    Static(NodeIndex, Sym),
+    Local(Sym),
+    LocalSlot(u16, Sym),
+    /// src, usr, world, args, global.
+    Special(Special),
+    Dot,
+    Var(Value, Sym),
+    Global(Sym),
+    ListIdx(ListRef, Value),
+    ListLen(ListRef),
+    /// `*p` as a target.
+    Deref(Rc<PointerTarget>),
+    /// `datum[i]` with operator[] / operator[]= overloads.
+    OverloadIdx(Value, Value),
+}
+
+/// What `&x` points at; `frame` identifies the proc call that owns a local.
+pub struct PointerTarget {
+    pub(crate) place: Place,
+    pub(crate) frame: u64,
+}
+
+impl std::fmt::Debug for PointerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pointer(frame {})", self.frame)
+    }
+}
+
+pub struct VarInit {
+    pub name: Sym,
+    pub value: &'static dm::objtree::VarValue,
+    pub decl_ty: Option<NodeIndex>,
+    pub(crate) lazy_empty_list: bool,
+}
+
+pub(crate) struct PromptState {
+    pub client: ObjId,
+    pub choices: Vec<String>,
+    pub cancelable: bool,
+    /// None while waiting, Some(Null) after an explicit cancellation.
+    pub answer: Option<Value>,
+}
+
+pub struct Vm {
+    pub(crate) headless: bool,
+    pub ctx: &'static dm::Context,
+    pub tree: &'static ObjectTree,
+    /// Interned variable, proc, and global symbol table.
+    pub(crate) syms: SymTable,
+    /// Precomputed bitflags (`tflags`) indexed by `NodeIndex::index()`.
+    pub(crate) type_flags: Vec<u16>,
+    pub(crate) ty_image: Option<NodeIndex>,
+    pub(crate) ty_turf: Option<NodeIndex>,
+    pub(crate) ty_dm_filter: Option<NodeIndex>,
+    pub(crate) ty_mutable_appearance: Option<NodeIndex>,
+    pub(crate) ty_icon: Option<NodeIndex>,
+    pub(crate) ty_particles: Option<NodeIndex>,
+    pub(crate) ty_pixloc: Option<NodeIndex>,
+    pub(crate) ty_vector: Option<NodeIndex>,
+    pub(crate) ty_matrix: Option<NodeIndex>,
+    pub(crate) ty_savefile: Option<NodeIndex>,
+    pub(crate) ty_generator: Option<NodeIndex>,
+    pub(crate) ty_database: Option<NodeIndex>,
+    pub(crate) ty_regex: Option<NodeIndex>,
+    /// Stable IDs index this table; boxing releases the object allocation on
+    /// deletion while retaining a small tombstone for each never-reused ID.
+    pub objs: Vec<Option<Box<Obj>>>,
+    /// Shared initial name for objects that have no atom name.
+    empty_name: Text,
+    /// Deleted slots are never reused; only their count is needed for diagnostics.
+    pub(crate) deleted_count: usize,
+    pub(crate) interned_appearance_changes: u64,
+    /// Number of live atom instances (`Kind::is_atom()`), kept in O(1) for `world.contents.len`.
+    pub(crate) world_atom_count: usize,
+    /// Live atom IDs in allocation order within each kind, for world iteration.
+    pub(crate) world_by_kind: [ObjContents; Kind::Mob as usize + 1],
+    /// Canonical lazy `.contents` live-view proxy lists per owner (`ObjId` of atom/world).
+    pub(crate) contents_lists: HashMap<ObjId, ListRef>,
+    /// Canonical `.vis_contents` proxy lists per holder (strong refs to children, counted in GC).
+    pub(crate) vis_contents_lists: HashMap<ObjId, ListRef>,
+    /// Canonical `.vis_locs` weak proxy lists per child (turf/movable).
+    pub(crate) vis_locs_lists: HashMap<ObjId, ListRef>,
+    /// Reverse holders (`H.vis_contents`) for non-atom items (`/image`) that lack `vis_locs`.
+    pub(crate) vis_image_holders: HashMap<ObjId, Vec<ObjId>>,
+    /// Objects whose stored references may have been released this statement.
+    pub(crate) gc_pending: Vec<ObjId>,
+    pub(crate) gc_heap: std::collections::BinaryHeap<ObjId>,
+    /// Tasks currently running their own Del()/collection chain.
+    pub(crate) gc_collecting: HashSet<u64>,
+    /// Temporary roots that belong to code running outside a coroutine.
+    pub(crate) gc_roots: crate::gc::RootStack,
+    /// Suspended coroutines' temporary root stacks; the currently running task uses `active_roots`.
+    pub(crate) gc_task_roots: HashMap<u64, crate::gc::RootStack>,
+    /// Active coroutine's temporary root stack cached inline to avoid hashing per statement.
+    pub(crate) active_root_task: Option<u64>,
+    pub(crate) active_roots: crate::gc::RootStack,
+    /// Cached DM storage counts; direct edits update it, structural edits clear it.
+    pub(crate) gc_counts: Option<Vec<u32>>,
+    /// Cached expression-stack counts (`roots.expression`), disjoint from `gc_counts`.
+    pub(crate) gc_expr_counts: Option<crate::gc::ExpressionCounts>,
+    /// Number of active soft-deletion batches that defer full census rebuilds.
+    pub(crate) gc_defer_census: usize,
+    /// One machine-word count per list retained in DM storage.
+    pub(crate) gc_lists: crate::gc::StoredLists,
+    pub(crate) gc_list_links: HashMap<usize, std::rc::Weak<RefCell<DmList>>>,
+    /// Number of scanned DM storage references to each pointer identity.
+    pub(crate) gc_pointers: HashMap<usize, usize>,
+    /// Sparse expression aliases: aligned pointer identities and low-bit-tagged list identities.
+    pub(crate) gc_expr_pointers: crate::gc::TemporaryAliases,
+    pub(crate) globals: HashMap<Sym, Value>,
+    pub(crate) proc_statics: HashMap<usize, Value>,
+    pub(crate) statics: HashMap<(NodeIndex, Sym), Value>,
+    /// Root declarations are immutable; hash lookup avoids repeated tree searches.
+    pub(crate) global_decl_names: HashSet<Sym>,
+    /// Names that can resolve to a type-static field anywhere in the tree.
+    pub(crate) static_member_names: HashSet<Sym>,
+    pub world: ObjId,
+    /// Tracks explicit writes to `world.hub_password` even when `VarStore`
+    /// elides a `null` assignment that matches `/world`'s default.
+    pub(crate) hub_password_written: bool,
+    pub grid: crate::world::grid::TurfGrid,
+    /// Monotonically bumped whenever any tile or movable opacity/placement changes.
+    pub(crate) opacity_rev: u64,
+    pub maxx: i32,
+    /// Var overrides of `new /type{var = value}` for the object being created.
+    pub(crate) prefab_overrides: Vec<(Sym, Value)>,
+    /// What the last default turf Enter() refused (Move() bumps it).
+    pub(crate) last_obstacle: Option<ObjId>,
+    /// Built-in procs some type overrides (see `overridden`).
+    pub builtin_overridden: HashMap<&'static str, bool>,
+    pub maxy: i32,
+    pub maxz: i32,
+    pub icon_size: (u16, u16),
+    pub areas: HashMap<NodeIndex, ObjId>,
+    /// Initial values on map turfs and areas are constructed before statics;
+    /// BYOND does not call New on datums constructed by those values.
+    pub(crate) map_preinit: bool,
+    pub time: f32,
+    pub(crate) clock_tick: u64,
+    pub(crate) clock_tick_lag: f32,
+    pub spawns: Vec<Spawned>,
+    #[expect(dead_code, reason = "retained by the scheduler constructor")]
+    spawn_seq: u64,
+    pub(crate) tpl_cache: HashMap<usize, Rc<Template>>,
+    pub(crate) str_cache: HashMap<usize, Text>,
+    res_cache: HashMap<&'static str, SharedName>,
+    compiled_resources: Option<resources::CompiledResources>,
+    file_refs: std::cell::RefCell<RefInterner<SharedName>>,
+    pub(crate) resource_refs: std::cell::RefCell<RefInterner<SharedName>>,
+    pub(crate) proc_refs: std::cell::RefCell<RefInterner<Rc<ProcRef>>>,
+    pub(crate) list_refs: std::cell::RefCell<HashMap<usize, std::rc::Weak<std::cell::RefCell<DmList>>>>,
+    pub(crate) list_refs_gc_at: std::cell::Cell<usize>,
+    pub(crate) var_inits: HashMap<NodeIndex, Rc<Vec<VarInit>>>,
+    pub(crate) type_defaults: HashMap<NodeIndex, Rc<TypeDefaults>>,
+    pub clients: HashMap<ObjId, ClientConn>,
+    /// Source object and location captured when each client presses a mouse button.
+    pub(crate) mouse_down: HashMap<ObjId, (Value, Value)>,
+    pub catalogs: HashMap<String, Catalog>,
+    pub rsc_root: PathBuf,
+    warned: HashSet<String>,
+    pub(crate) depth: usize,
+    /// DM call stack (type, proc) for diagnostics.
+    pub(crate) call_stack: Vec<(NodeIndex, &'static str)>,
+    /// Proc calls in progress by Frame id, for pointers to their locals.
+    pub(crate) live_frames: HashMap<u64, LiveFrame>,
+    /// Frame ids of the proc calls in progress, outermost first.
+    pub(crate) frame_stack: Vec<u64>,
+    pub(crate) world_tick_cache: Option<bool>,
+    /// While a client's Stat() runs: the panel stat() writes to and the panels so far.
+    pub(crate) stat_collect: Option<(String, Vec<(String, Vec<serde_json::Value>)>)>,
+    /// Does the game define Stat() anywhere (legacy stat panels)?
+    pub(crate) stat_defined: Option<bool>,
+    pub(crate) stat_for: Option<ObjId>,
+    /// /callee objects -> their position in frame_stack (for `.caller`).
+    pub(crate) callee_depth: HashMap<ObjId, usize>,
+    /// Ticks run so far (world.time advances by tick_lag per tick).
+    pub tick_count: u64,
+    pub tick_start: std::time::Instant,
+    pub(crate) tick_usage_samples: crate::world::tick::TickUsageSamples,
+    /// Duration of the previous world tick (excluding idle sleep), in milliseconds.
+    pub last_tick_ms: f32,
+    /// Exponential moving average of server tick duration, in milliseconds.
+    pub avg_tick_ms: f32,
+    /// Active `try` blocks in the running task; errors only propagate to them.
+    pub(crate) try_depth: usize,
+    /// Open alert()/input() prompts, indexed by the reply id.
+    pub(crate) prompts: HashMap<u64, PromptState>,
+    /// winget() calls waiting for their client: id -> (client, answer).
+    pub wingets: HashMap<u64, (ObjId, Option<serde_json::Map<String, serde_json::Value>>)>,
+    pub prompt_seq: u64,
+    pub(crate) export_dot_next: bool,
+    pub(crate) suspend_dot: Option<Value>,
+    /// Suspended tasks: wake time and their DM call stack (diagnostics).
+    pub(crate) parked: HashMap<u64, (f32, Vec<(NodeIndex, &'static str)>)>,
+    in_error_handler: bool,
+    slow_mark: (std::time::Instant, u64),
+    pub(crate) yielders: Vec<crate::tasks::YieldCtx>,
+    pub tasks: Vec<crate::tasks::Task>,
+    pub(crate) spare_stacks: Vec<corosensei::stack::DefaultStack>,
+    pub(crate) task_seq: u64,
+    pub task_count: u64,
+    no_wait_cache: HashMap<(NodeIndex, usize, &'static str), bool>,
+    pub budget: u64,
+    /// Unimplemented natives warn and return null instead of erroring.
+    pub lenient: bool,
+    pub compat: crate::compat::Compat,
+    pub overrides: crate::compat::Overrides,
+    pub ext: crate::natives::ExtState,
+    pub root_kinds: [(NodeIndex, Kind); 8],
+    /// Lookup caches: the object tree never changes after load.
+    pub(crate) caches: Caches,
+    pub(crate) native_stats: HashMap<String, (u64, std::time::Duration)>,
+    /// DMRUN_PROC_STATS: (type, proc) -> (calls, self ns).
+    pub(crate) proc_stats: HashMap<(NodeIndex, &'static str), (u64, u64)>,
+    pub(crate) profile: Profile,
+    pub(crate) child_ns: u64,
+    /// Bytecode VM state and compiled proc cache (`DMRUN_VM=off` disables compilation).
+    pub(crate) vm_enabled: bool,
+    pub(crate) user_proc_names: HashSet<Sym>,
+    pub(crate) builtin_method_names: HashSet<Sym>,
+    /// Root global user procs: `(proc_idx, &'static str, proc_entry_id_or_max)`.
+    pub(crate) root_user_procs: HashMap<Sym, (usize, &'static str, u32)>,
+    pub(crate) hot_statics: HashMap<usize,usize>,
+    pub(crate) hot_procs: HashMap<usize, &'static dm::objtree::ProcValue>,
+    pub(crate) compiled_procs: HashMap<(NodeIndex, usize, &'static str), Option<Rc<crate::vm_code::CProc>>>,
+    pub(crate) proc_ids: HashMap<(NodeIndex, usize, Sym), u32>,
+    pub(crate) proc_dispatch: HashMap<(NodeIndex, Sym), Option<u32>>,
+    pub(crate) proc_entries: Vec<CompiledProcEntry>,
+    pub(crate) value_vec_pool: Vec<Vec<Value>>,
+    pub(crate) vm_stats: crate::vm_code::VmStats,
+    /// Interned appearances by content.
+    pub appearance_cache: HashMap<crate::appearance::AppearanceKey, ObjId>,
+    pub(crate) snapshot_stack: Vec<ObjId>,
+    pub(crate) float_fields_cache: Option<Vec<Value>>,
+    pub(crate) appearance_key_buf: Vec<crate::appearance::AKey>,
+    /// Cached serialized JSON for immutable Kind::Appearance objects (non-inherited).
+    pub(crate) appearance_json_cache: HashMap<(ObjId, u8), Option<Rc<str>>>,
+    /// Cached serialized JSON for Kind::Appearance objects that inherit parent icon.
+    pub(crate) appearance_json_inherited_cache: HashMap<(ObjId, u8), Vec<(Option<Box<str>>, Option<Rc<str>>)>>,
+    /// Cached top-level appearance JSON for simple atoms keyed by VarStore + overlay signature.
+    pub(crate) atom_app_cache: HashMap<ObjId, (u64, Option<Rc<str>>)>,
+    /// Objects by `tag`, for locate("tag").
+    pub tags: HashMap<String, ObjId>,
+    /// Optional in-memory sink for `[world.log]` lines (in-process headless runner).
+    pub(crate) log_sink: Option<std::cell::RefCell<Vec<String>>>,
+    /// Optional per-VM GC verification `(stride, fatal)` override.
+    pub(crate) gc_verify_override: Option<(usize, bool)>,
+    pub(crate) gc_verify_seq: usize,
+    pub(crate) gc_last_clean: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledProcEntry {
+    pub(crate) ty: NodeIndex,
+    pub(crate) idx: usize,
+    #[expect(dead_code, reason = "part of the compiled procedure identity")]
+    pub(crate) sym: Sym,
+    pub(crate) pname: &'static str,
+    pub(crate) stale: bool,
+    pub(crate) has_code: bool,
+    pub(crate) is_user_empty: bool,
+    pub(crate) is_mob_new: bool,
+    pub(crate) no_wait: bool,
+    pub(crate) has_override: bool,
+    pub(crate) compiled: Option<Rc<crate::vm_code::CProc>>,
+}
+
+#[inline]
+pub(crate) fn emit_world_log_sink(sink: &Option<std::cell::RefCell<Vec<String>>>, line: &str) {
+    if let Some(buf) = sink {
+        buf.borrow_mut().push(line.to_owned());
+    } else {
+        println!("[world.log] {line}");
+    }
+}
+
+impl Vm {
+    #[inline]
+    pub(crate) fn emit_world_log(&self, line: &str) {
+        emit_world_log_sink(&self.log_sink, line);
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        // Coroutine forced unwinding runs TemporaryRoots destructors. Keep the
+        // object and root fields alive until every suspended task is gone.
+        let tasks = std::mem::take(&mut self.tasks);
+        drop(tasks);
+        self.ext.sf.io_flush_all_on_drop();
+    }
+}
+
+pub fn proc_stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::settings::env_var_os("DMRUN_PROC_STATS").is_some())
+}
+
+pub fn native_stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::settings::env_var_os("DMRUN_NATIVE_STATS").is_some())
+}
+
+#[derive(Default)]
+pub(crate) struct Caches {
+    pub(crate) view_pass: Option<Box<crate::world::view::ViewPass>>,
+    pub(crate) early_observer_budget: crate::world::view::EarlyObserverBudget,
+    pub(crate) input_observer_steps: crate::world::view::InputObserverSteps,
+    pub(crate) view_time: Option<f32>,
+    var_layouts: Rc<VarLayouts>,
+    empty_inits: Rc<Vec<VarInit>>,
+    synthesized_name_types: HashSet<NodeIndex>,
+    default_keys: HashMap<Rc<[Sym]>, Rc<[u16]>>,
+    default_blocks: HashMap<u64, Vec<Rc<[Value]>>>,
+    default_maps: HashMap<u64, Vec<Rc<TypeDefaults>>>,
+    inherited_literals: HashMap<usize, Value>,
+    // Only flat, immutable scalar literals qualify; the list identity is always fresh.
+    literal_lists: HashMap<usize, Option<DmList>>,
+    /// "/obj/item" -> type.
+    type_by_path: HashMap<&'static str, NodeIndex>,
+    method_layout: Vec<NodeIndex>,
+    declaration_layout: Vec<NodeIndex>,
+    /// Type paths written in the code (keyed by the AST node's address).
+    ast_paths: std::cell::RefCell<HashMap<usize, Option<NodeIndex>>>,
+    /// (type, proc name) -> the type and index of its most derived definition.
+    procs: std::cell::RefCell<HashMap<(NodeIndex, Sym), Option<(NodeIndex, usize)>>>,
+    /// Direct subtypes of each type (by index).
+    children: Vec<Vec<NodeIndex>>,
+    /// Inheritance forms a forest. Each subtree occupies one preorder interval.
+    subtree_ranges: Vec<std::ops::Range<u32>>,
+    kinds: Vec<Kind>,
+    /// Only immutable literal defaults and missing fields may be reused.
+    initial_literals: HashMap<(NodeIndex, Sym), Option<Value>>,
+    /// typesof(type): the type and all its subtypes, in type order.
+    subtypes: std::cell::RefCell<HashMap<NodeIndex, Rc<Vec<NodeIndex>>>>,
+    /// (type, var name) -> the type declaring it `static`, if it is static.
+    statics: std::cell::RefCell<HashMap<(NodeIndex, Sym), Option<NodeIndex>>>,
+    /// (type, var name) -> declared type path of the variable, if any.
+    decl_types: std::cell::RefCell<HashMap<(NodeIndex, Sym), Option<NodeIndex>>>,
+    /// Verb `set` metadata per declaring type and static proc name.
+    pub(crate) verb_settings: std::cell::RefCell<HashMap<NodeIndex, HashMap<&'static str, Rc<crate::world::verbs::VerbSettings>>>>,
+    /// Inherited declared verbs per type, computed once from the immutable tree.
+    pub(crate) type_verbs: std::cell::RefCell<HashMap<NodeIndex, Rc<Vec<crate::world::verbs::CachedVerb>>>>,
+    /// Cached `(callee_type, proc_name) -> (defining_owner, verb_settings)` for dynamic `.verbs` lists.
+    pub(crate) resolved_verbs: std::cell::RefCell<HashMap<NodeIndex, HashMap<&'static str, (NodeIndex, Rc<crate::world::verbs::VerbSettings>)>>>,
+}
+
+impl Caches {
+    /// Count layout storage retained by the cache, sharing the instance census's deduplication.
+    pub(crate) fn var_layout_heap_bytes(
+        &self,
+        mut layout_bytes: impl FnMut(&Rc<VarLayout>) -> usize,
+    ) -> usize {
+        use std::mem::size_of;
+
+        let layouts = &self.var_layouts;
+        let transitions = layouts.transitions.borrow();
+        let appearances = layouts.appearance_layouts.borrow();
+        let mut bytes = size_of::<[usize; 2]>()
+            + size_of::<VarLayouts>()
+            + transitions.capacity() * size_of::<Option<LayoutTransition>>()
+            + appearances.capacity() * size_of::<Option<Rc<VarLayout>>>();
+        bytes += layout_bytes(&layouts.empty);
+        for transition in transitions.iter().flatten() {
+            bytes += layout_bytes(&transition.from) + layout_bytes(&transition.to);
+        }
+        bytes + appearances.iter().flatten().map(layout_bytes).sum::<usize>()
+    }
+
+    /// Estimate non-layout cache storage retained by `Caches` for diagnostics.
+    pub(crate) fn approx_extra_heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        fn map_b<K, V>(m: &HashMap<K, V>) -> usize { m.capacity() * (size_of::<(K, V)>() + 1) }
+        fn set_b<T>(s: &HashSet<T>) -> usize { s.capacity() * (size_of::<T>() + 1) }
+
+        let children_inner: usize = self.children.iter().map(|v| v.capacity() * size_of::<NodeIndex>()).sum();
+        let default_blocks_inner: usize = self.default_blocks.values().map(|v| v.capacity() * size_of::<Rc<[Value]>>()).sum();
+        let default_maps_inner: usize = self.default_maps.values().map(|v| v.capacity() * size_of::<Rc<TypeDefaults>>()).sum();
+        let subtypes_inner: usize = self.subtypes.borrow().values().map(|v| size_of::<[usize; 2]>() + size_of::<Vec<NodeIndex>>() + v.capacity() * size_of::<NodeIndex>()).sum();
+        map_b(&self.default_keys)
+            + map_b(&self.default_blocks) + default_blocks_inner
+            + map_b(&self.default_maps) + default_maps_inner
+            + map_b(&self.inherited_literals)
+            + map_b(&self.literal_lists)
+            + map_b(&self.type_by_path)
+            + self.method_layout.capacity() * size_of::<NodeIndex>()
+            + self.declaration_layout.capacity() * size_of::<NodeIndex>()
+            + map_b(&self.ast_paths.borrow())
+            + map_b(&self.procs.borrow())
+            + self.children.capacity() * size_of::<Vec<NodeIndex>>() + children_inner
+            + self.subtree_ranges.capacity() * size_of::<std::ops::Range<u32>>()
+            + self.kinds.capacity() * size_of::<Kind>()
+            + map_b(&self.initial_literals)
+            + map_b(&self.subtypes.borrow()) + subtypes_inner
+            + map_b(&self.statics.borrow())
+            + map_b(&self.decl_types.borrow())
+            + set_b(&self.synthesized_name_types)
+    }
+}
+
+pub(crate) fn trace_write_names() -> Option<&'static Vec<String>> {
+    static N: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    N.get_or_init(|| crate::settings::env_var("DMRUN_TRACE_WRITE").ok().map(|v| v.split(',').map(String::from).collect())).as_ref()
+}
+
+#[inline(always)]
+pub(crate) fn trace_write_active() -> bool {
+    trace_write_names().is_some()
+}
+
+fn trace_read_pattern() -> Option<&'static String> {
+    static PAT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PAT.get_or_init(|| crate::settings::env_var("DMRUN_TRACE_READ").ok()).as_ref()
+}
+
+static TRACE_ACTIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+thread_local! {
+    /// DMRUN_TRACE patterns; DMRUN_TRACE_FILE replaces them while running.
+    static TRACE: std::cell::RefCell<(Option<Vec<String>>, String)> = std::cell::RefCell::new((
+        crate::settings::env_var("DMRUN_TRACE").ok().map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect()),
+        String::new(),
+    ));
+}
+
+#[cold]
+fn init_trace_active() -> bool {
+    let active = TRACE.with(|t| t.borrow().0.is_some());
+    TRACE_ACTIVE.store(if active { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    active
+}
+
+/// Re-read DMRUN_TRACE_FILE (comma or newline separated patterns; empty = off).
+pub fn reload_trace_file() {
+    static TRACE_FILE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let Some(path) = TRACE_FILE.get_or_init(|| crate::settings::env_var_os("DMRUN_TRACE_FILE")).as_ref() else { return };
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.1 != text {
+            let pats: Vec<String> = text.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+            eprintln!("[trace] patterns now {pats:?}");
+            t.0 = (!pats.is_empty()).then_some(pats);
+            t.1 = text;
+            TRACE_ACTIVE.store(if t.0.is_some() { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+#[inline(always)]
+pub(crate) fn trace_active() -> bool {
+    match TRACE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_trace_active(),
+    }
+}
+
+fn traced(full: impl FnOnce() -> String) -> Option<String> {
+    TRACE.with(|t| {
+        let t = t.borrow();
+        let pats = t.0.as_ref()?;
+        let full = full();
+        pats.iter().any(|p| full.contains(p.as_str())).then_some(full)
+    })
+}
+/// One line of BYOND's runtime-error call stack.
+fn stack_frame(type_path: &str, name: &str) -> String {
+    match type_path {
+        "/" | "" => format!("{name}()"),
+        "/world" => format!("world: {name}()"),
+        t => format!("{t}: {name}()"),
+    }
+}
+
+/// `\ref[x]` / `REF(x)` form of an object id.
+/// `"text"[i]`: the character starting at byte i (1-based), U+FFFD inside a
+/// multi-byte character, an error out of range (BYOND).
+pub fn text_index(s: &str, i: &Value) -> RtResult<String> {
+    let n = i.as_num().unwrap_or(0.0) as usize;
+    if n < 1 || n > s.len() {
+        return err("list index out of bounds");
+    }
+    if !s.is_char_boundary(n - 1) {
+        return Ok("\u{FFFD}".into());
+    }
+    Ok(s[n - 1..].chars().next().map(String::from).unwrap_or_default())
+}
+
+pub const REF_NULL: &str = "[0x0]";
+const REF_OBJ_LIMIT: u32 = 0x0800_0000;
+const REF_RESOURCE_BASE: u32 = 0x0c00_0000;
+const REF_RESOURCE_END: u32 = 0x1000_0000;
+const REF_PATH_BASE: u32 = 0x2000_0000;
+const REF_PATH_END: u32 = 0x2400_0000;
+const REF_PROC_BASE: u32 = 0x2600_0000;
+const REF_PROC_END: u32 = 0x2700_0000;
+const REF_FILE_BASE: u32 = 0x2700_0000;
+const REF_ICON_BASE: u32 = 0x2800_0000;
+const REF_ICON_END: u32 = 0x3000_0000;
+
+/// Interns unique DM values (resources, proc refs) to compact hex ref suffixes
+/// matching BYOND's disjoint `ref()` / `\ref[]` type ranges.
+pub struct RefInterner<T: Eq + std::hash::Hash + Clone> {
+    to_id: HashMap<T, u32>,
+    by_id: Vec<T>,
+}
+
+impl<T: Eq + std::hash::Hash + Clone> Default for RefInterner<T> {
+    fn default() -> Self {
+        Self { to_id: HashMap::default(), by_id: Vec::new() }
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone> RefInterner<T> {
+    pub fn intern(&mut self, val: &T) -> u32 {
+        if let Some(&id) = self.to_id.get(val) {
+            return id;
+        }
+        let id = self.by_id.len() as u32;
+        self.to_id.insert(val.clone(), id);
+        self.by_id.push(val.clone());
+        id
+    }
+
+    pub fn get(&self, id: u32) -> Option<&T> {
+        self.by_id.get(id as usize)
+    }
+
+    pub fn values_by_id(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.by_id.iter()
+    }
+}
+
+pub fn ref_string(id: ObjId) -> String {
+    format!("[0x{:08x}]", id.0)
+}
+
+pub fn path_ref_string(ty: NodeIndex) -> String {
+    format!("[0x{:x}]", REF_PATH_BASE + ty.index() as u32)
+}
+
+pub fn icon_ref_string(id: ObjId) -> String {
+    format!("[0x{:x}]", REF_ICON_BASE + id.0)
+}
+
+/// `ref(num)`: non-locateable 0x6a-prefixed float bit tag (never overlaps text).
+pub fn num_ref_string(n: f32) -> String {
+    let n = if n == 0.0 { 0.0 } else { n };
+    format!("[0x6a{:08x}]", n.to_bits())
+}
+
+/// `ref("text")`: BYOND gives every distinct string its own reference
+/// (`0x60..0x67` range so it never overlaps `0x6a` number refs).
+pub fn text_ref_string(s: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for b in s.bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x01000193);
+    }
+    format!("[0x6{:07x}]", h & 0x07ff_ffff)
+}
+
+pub fn parse_ref(s: &str) -> Option<ObjId> {
+    let inner = s.strip_prefix("[0x")?.strip_suffix(']')?;
+    let raw = u32::from_str_radix(inner, 16).ok()?;
+    (raw > 0 && raw < REF_OBJ_LIMIT).then_some(ObjId(raw))
+}
+
+impl Vm {
+    pub fn resource_ref_string(&self, r: &SharedName) -> String {
+        let id = self.resource_refs.borrow_mut().intern(r);
+        format!("[0x{:x}]", REF_RESOURCE_BASE + id)
+    }
+
+    fn file_ref_string(&self, file: &ResourceFile) -> String {
+        match file {
+            ResourceFile::Cached(path) => self.resource_ref_string(path),
+            ResourceFile::Filesystem(path) => {
+                let id = self.file_refs.borrow_mut().intern(path);
+                format!("[0x{:x}]", REF_FILE_BASE + id)
+            }
+        }
+    }
+
+    pub fn proc_ref_string(&self, pr: &Rc<ProcRef>) -> String {
+        let id = self.proc_refs.borrow_mut().intern(pr);
+        format!("[0x{:x}]", REF_PROC_BASE + id)
+    }
+
+    /// `ref(list)`: unique among live lists (BYOND gives each list its own
+    /// reference; tg keys element instances on it). Keeps a weak entry for `locate()`.
+    pub fn list_ref_string(&self, l: &Rc<std::cell::RefCell<DmList>>) -> String {
+        let key = Rc::as_ptr(l) as usize >> 3;
+        let mut refs = self.list_refs.borrow_mut();
+        if refs.len() >= self.list_refs_gc_at.get() && !refs.contains_key(&key) {
+            refs.retain(|_, w| w.strong_count() > 0);
+            self.list_refs_gc_at.set(refs.len().saturating_mul(2).max(4096));
+        }
+        refs.insert(key, Rc::downgrade(l));
+        format!("[0xf{key:x}]")
+    }
+
+    pub fn value_ref_string(&self, v: &Value) -> String {
+        match v {
+            Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
+            Value::EmptyListInitializer(init) => format!("[0x3e00000{}]", *init as u8),
+            Value::Null | Value::Pointer(_) | Value::External(_) | Value::WorldLog | Value::Global => REF_NULL.to_string(),
+            Value::Num(n) => num_ref_string(*n),
+            Value::Text(t) => text_ref_string(&t.flat()),
+            Value::Ref(id) | Value::DeletedSrc(id) => ref_string(*id),
+            Value::List(l) => self.list_ref_string(l),
+            Value::Path(p) => path_ref_string(*p),
+            Value::Resource(r) => self.file_ref_string(r),
+            Value::Icon(id) => icon_ref_string(*id),
+            Value::ProcRef(pr) => self.proc_ref_string(pr),
+        }
+    }
+
+    pub fn locate_ref(&self, s: &str) -> Option<Value> {
+        let inner = s.strip_prefix("[0x")?.strip_suffix(']')?;
+        if let Some(hex) = inner.strip_prefix('f') {
+            let key = usize::from_str_radix(hex, 16).ok()?;
+            let weak = self.list_refs.borrow().get(&key).cloned()?;
+            return weak.upgrade().map(Value::List);
+        }
+        let raw = u32::from_str_radix(inner, 16).ok()?;
+        if raw > 0 && raw < REF_OBJ_LIMIT {
+            return self.obj(ObjId(raw)).map(|_| Value::Ref(ObjId(raw)));
+        }
+        if (REF_RESOURCE_BASE..REF_RESOURCE_END).contains(&raw) {
+            return self.resource_refs.borrow().get(raw - REF_RESOURCE_BASE).cloned().map(Value::cached_resource);
+        }
+        if (REF_FILE_BASE..REF_ICON_BASE).contains(&raw) {
+            let path = self.file_refs.borrow().get(raw - REF_FILE_BASE).cloned()?;
+            return Some(Value::Resource(path.into()));
+        }
+        if (REF_PATH_BASE..REF_PATH_END).contains(&raw) {
+            let idx = (raw - REF_PATH_BASE) as usize;
+            return (idx < self.tree.type_count()).then(|| Value::Path(NodeIndex::new(idx)));
+        }
+        if (REF_PROC_BASE..REF_PROC_END).contains(&raw) {
+            return self.proc_refs.borrow().get(raw - REF_PROC_BASE).cloned().map(Value::ProcRef);
+        }
+        if (REF_ICON_BASE..REF_ICON_END).contains(&raw) {
+            let id = ObjId(raw - REF_ICON_BASE);
+            return self.obj(id).map(|_| Value::Icon(id));
+        }
+        None
+    }
+}
+
+/// Built-in vars that BYOND keeps as special lists.
+pub fn term_name(t: &Term) -> &'static str {
+    match t {
+        Term::Null => "null",
+        Term::Int(_) => "int",
+        Term::Float(_) => "float",
+        Term::Ident(_) => "ident",
+        Term::String(_) => "string",
+        Term::Resource(_) => "resource",
+        Term::As(_) => "as()",
+        Term::__PROC__ => "__PROC__",
+        Term::__TYPE__ => "__TYPE__",
+        Term::__IMPLIED_TYPE__ => "__IMPLIED_TYPE__",
+        Term::Expr(_) => "paren",
+        Term::Prefab(_) => "prefab",
+        Term::InterpString(..) => "interp string",
+        Term::Call(..) => "call",
+        Term::SelfCall(_) => ".()",
+        Term::ParentCall(_) => "..()",
+        Term::NewImplicit { .. } => "new()",
+        Term::NewPrefab { .. } => "new /type()",
+        Term::NewMiniExpr { .. } => "new x.y()",
+        Term::List(_) => "list()",
+        Term::Input { .. } => "input()",
+        Term::Locate { .. } => "locate()",
+        Term::Pick(_) => "pick()",
+        Term::DynamicCall(..) => "call()()",
+        Term::ExternalCall { .. } => "call_ext()",
+        Term::GlobalIdent(_) => "::global",
+        Term::GlobalCall(..) => "::global()",
+    }
+}
+
+#[cfg(test)]
+mod var_store_tests {
+    use super::*;
+
+    #[test]
+    fn shared_prefixes_sorted_insertion_and_borrowed_pairs_stay_in_sync() {
+        let defaults = Rc::new(TypeDefaults::from_pairs(vec![(Sym(90), Value::Num(9.0))], &mut HashMap::default()));
+        let mut a = VarStore::empty(defaults.clone());
+        let mut b = VarStore::empty(defaults.clone());
+        for i in (0..16).rev() {
+            a.insert_sym(Sym(i), Value::Num(i as f32));
+            b.insert_sym(Sym(i), Value::Null);
+        }
+        assert!(Rc::ptr_eq(&a.own.layout, &b.own.layout));
+        assert_eq!(a.get_sym(Sym(90)).unwrap().as_num(), Some(9.0));
+        // Writing a scalar equal to TypeDefaults elides allocating an own slot.
+        assert!(b.insert_sym(Sym(90), Value::Num(9.0)).is_none());
+        assert_eq!(b.own_len(), 16);
+        assert!(b.get_own_sym(Sym(90)).is_none());
+        // Writing a different scalar materializes it.
+        assert!(b.insert_sym(Sym(90), Value::Num(10.0)).is_none());
+        assert_eq!(b.own_len(), 17);
+        assert_eq!(b.get_sym(Sym(90)).unwrap().as_num(), Some(10.0));
+        assert_eq!(*a.own.iter().nth(7).unwrap().0, Sym(7));
+        assert_eq!(a.insert_sym(Sym(7), Value::Num(42.0)).unwrap().as_num(), Some(7.0));
+        assert_eq!(a.own.iter().nth(7).unwrap().1.as_num(), Some(42.0));
+        for i in (16..180).rev() {
+            a.insert_sym(Sym(i), Value::Num(i as f32));
+        }
+        for (i, (k, v)) in a.own.into_iter().enumerate() {
+            assert_eq!(k, Sym(i as u32));
+            assert_eq!(v.as_num(), Some(if i == 7 { 42.0 } else { i as f32 }));
+        }
+    }
+
+    #[test]
+    fn packed_obj_contents_preserves_order_clone_and_large_transitions() {
+        let mut c = ObjContents::default();
+        assert!(c.is_empty());
+        assert_eq!(c.approx_bytes(), 0);
+        c.push(ObjId(10));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.nth(0), Some(ObjId(10)));
+        assert_eq!(c.approx_bytes(), 0);
+        c.push(ObjId(20));
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.to_vec(), vec![ObjId(10), ObjId(20)]);
+        assert_eq!(c.approx_bytes(), 0);
+        assert!(c.contains(ObjId(20)));
+        let cloned = c.clone();
+        assert_eq!(cloned.to_vec(), vec![ObjId(10), ObjId(20)]);
+        assert!(c.remove(ObjId(10)));
+        assert_eq!(c.to_vec(), vec![ObjId(20)]);
+        assert_eq!(c.approx_bytes(), 0);
+        c.push(ObjId(30));
+        c.push(ObjId(40));
+        assert_eq!(c.to_vec(), vec![ObjId(20), ObjId(30), ObjId(40)]);
+        assert!(c.approx_bytes() > 0);
+        for i in 100..200 {
+            c.push(ObjId(i));
+        }
+        assert_eq!(c.len(), 103);
+        let cloned_large = c.clone();
+        assert_eq!(cloned_large.len(), 103);
+        assert!(c.remove(ObjId(150)));
+        assert!(!c.contains(ObjId(150)));
+        assert!(cloned_large.contains(ObjId(150)));
+        for id in c.to_vec() {
+            assert!(c.remove(id));
+        }
+        assert!(c.is_empty());
+        assert_eq!(c.approx_bytes(), 0);
+    }
+}

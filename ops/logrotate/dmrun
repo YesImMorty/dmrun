@@ -1,0 +1,26 @@
+# DMRun logrotate configuration
+# Install: sudo install -m 0644 ops/logrotate/dmrun /etc/logrotate.d/dmrun
+# Test:    sudo logrotate -d /etc/logrotate.d/dmrun
+#
+# Uses copytruncate so systemd's StandardOutput=append: handles and active DM
+# file() loggers continue writing cleanly without restarting an in-progress round.
+
+/var/log/dmrun/*/*.log /srv/dmrun/*/data/logs/*.log {
+    daily
+    rotate 14
+    maxsize 256M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d
+    copytruncate
+    su dmrun dmrun
+    sharedscripts
+    postrotate
+        # Optional: notify external log shippers or record rotation marker.
+        # Do NOT send SIGHUP/SIGTERM to dmrun here; copytruncate preserves live FDs.
+        /bin/true
+    endscript
+}

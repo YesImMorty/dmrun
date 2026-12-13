@@ -1,0 +1,20 @@
+/datum/sleeping_del
+
+/datum/sleeping_del/Del()
+    spawn(1)
+        var/datum/other_del/O = new
+        O = null
+        world.log << "other released"
+    sleep(2)
+    world.log << "sleeper done"
+    return ..()
+
+/datum/other_del/Del()
+    world.log << "other deleted"
+    return ..()
+
+/world/New()
+    var/datum/sleeping_del/S = new
+    S = null
+    sleep(4)
+    del(world)

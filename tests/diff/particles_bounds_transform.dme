@@ -1,0 +1,96 @@
+// Particle bounds, transforms, generator matrix arithmetic, named colors and non-RGB gradients.
+#define COLORSPACE_RGB 0
+#define COLORSPACE_HSV 1
+#define COLORSPACE_HSL 2
+#define COLORSPACE_HCY 3
+
+/proc/fmt(v)
+	if(isnull(v)) return "null"
+	if(islist(v))
+		var/list/L = v
+		var/out = "list("
+		for(var/i in 1 to L.len)
+			if(i > 1) out += ","
+			var/k = L[i]
+			if(istext(k) && !isnull(L[k]))
+				out += "[k]=[fmt(L[k])]"
+			else
+				out += "[fmt(k)]"
+		return out + ")"
+	if(istype(v, /vector))
+		var/vector/V = v
+		return "vec([V.x],[V.y],[V.z],len=[V.len])"
+	if(istype(v, /matrix))
+		var/matrix/M = v
+		return "mat([M.a],[M.b],[M.c],[M.d],[M.e],[M.f])"
+	return "[v]"
+
+/world/New()
+	// 1. Named colors in generator("color", ...)
+	for(var/cn in list("black","silver","gray","grey","white","maroon","red","purple","fuchsia","magenta","green","lime","olive","gold","yellow","navy","blue","teal","aqua","cyan","none","transparent"))
+		world.log << "named [cn]=[generator("color", cn, cn).Rand()]"
+
+	// 2. Color matrix expansion (9, 12, 16, 20 entries) and affine composition
+	var/list/m9 = list(1,0,0, 0,1,0, 0,0,1)
+	var/list/m12 = list(1,0,0, 0,1,0, 0,0,1, 1,2,3)
+	var/list/m16 = list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.5)
+	var/list/m20 = list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.5, 0.1,0.2,0.3,0.4)
+	world.log << "g_m9=[fmt(generator("color", m9, m9).Rand())]"
+	world.log << "g_m12=[fmt(generator("color", m12, m12).Rand())]"
+	world.log << "g_m16=[fmt(generator("color", m16, m16).Rand())]"
+	world.log << "g_m20=[fmt(generator("color", m20, m20).Rand())]"
+
+	var/list/m2 = list(2,0,0, 0,2,0, 0,0,2, 4,5,6)
+	var/generator/gm1 = generator("color", m12, m12)
+	world.log << "gm_add=[fmt((gm1 + m2).Rand())]"
+	world.log << "gm_sub=[fmt((gm1 - m2).Rand())]"
+	world.log << "gm_mul=[fmt((gm1 * m2).Rand())]"
+	world.log << "gm_div_num=[fmt((gm1 / 2).Rand())]"
+	world.log << "gm_sub_num=[fmt((gm1 - 1).Rand())]"
+
+	var/list/ma = list(0,1,0, 1,0,0, 0,0,1, 1,2,3)
+	var/list/mb = list(2,0,0, 0,3,0, 0,0,4, 10,20,30)
+	var/generator/gma = generator("color", ma, ma)
+	world.log << "gm_nondiag_mul=[fmt((gma * mb).Rand())]"
+	world.log << "gm_gen_mul=[fmt((gma * generator("color", mb, mb)).Rand())]"
+	world.log << "gm_affine_mul=[fmt((generator("color", list(1,0,0, 0,1,0, 0,0,1, 0.1,0.2,0.3), list(1,0,0, 0,1,0, 0,0,1, 0.1,0.2,0.3)) * matrix(2,0,1,0,3,2)).Rand())]"
+
+	// 3. Vector generator * 2D /matrix (zeroes z) and 3D RGB/RGBA matrices
+	var/generator/gv = generator("vector", vector(1,2,3), vector(1,2,3))
+	world.log << "gv_affine=[fmt((gv * matrix(1,2,3, 4,5,6)).Rand())]"
+	world.log << "gv_m9=[fmt((gv * list(1,2,3, 4,5,6, 7,8,9)).Rand())]"
+	world.log << "gv_m12=[fmt((gv * list(1,2,3, 4,5,6, 7,8,9, 10,20,30)).Rand())]"
+	world.log << "gv_m16=[fmt((gv * list(1,2,3,0, 4,5,6,0, 7,8,9,0, 0,0,0,1)).Rand())]"
+	world.log << "gv_m20=[fmt((gv * list(1,2,3,0, 4,5,6,0, 7,8,9,0, 0,0,0,1, 10,20,30,0)).Rand())]"
+	world.log << "gv_turn3d=[fmt(gv.Turn(90).Rand())]"
+
+	// 4. Non-RGB gradients (HSV, HSL, HCY) and named colors
+	world.log << "grad_named=[gradient("maroon", "teal", 0.5)]"
+	world.log << "grad_hsv_loop=[gradient(list(0, "#ff0000", 1, "#00ff00", 2, "#0000ff", "loop", "space"=COLORSPACE_HSV), 2.5)]"
+	world.log << "grad_hsl_wrap=[gradient(list("#ff0011", "#ff1100", "space"=COLORSPACE_HSL), 0.5)]"
+	world.log << "grad_hcy_rb=[gradient("#ff0000", "#0000ff", space=COLORSPACE_HCY, 0.5)]"
+	world.log << "grad_hsv_alpha=[gradient("#ff000080", "#00ff00ff", space=COLORSPACE_HSV, 0.5)]"
+	world.log << "grad_hsl_alpha=[gradient("#ff000080", "#00ff00ff", space=COLORSPACE_HSL, 0.5)]"
+	world.log << "grad_rgb_alpha=[gradient("#ff000080", "#00ff00ff", space=COLORSPACE_RGB, 0.5)]"
+
+	// 5. Particles bounds, transform, gradient and owner transform attachment
+	var/particles/P = new
+	P.width = 64
+	P.height = 48
+	P.count = 32
+	P.spawning = 2
+	P.bound1 = list(-10, -20, -30)
+	P.bound2 = vector(10, 20, 30)
+	P.transform = matrix(0, -1, 5, 1, 0, -3)
+	P.gradient = list("#ff0000", "#0000ff", "space"=COLORSPACE_HSV)
+	world.log << "P_state=[P.width] [P.height] [P.count] [P.spawning] [fmt(P.bound1)] [fmt(P.bound2)] [fmt(P.transform)] [fmt(P.gradient)]"
+	P.transform = list(1,0,0,0, 0,1,0,0, 0,0,1,0.01, 0,0,0,1)
+	world.log << "P_tr16=[fmt(P.transform)]"
+
+	var/obj/O = new
+	O.transform = matrix(2, 0, 4, 0, 2, -6)
+	O.particles = P
+	var/obj/copy = new
+	copy.appearance = O.appearance
+	world.log << "owner_tr=[fmt(O.transform)] has_p=[!isnull(O.particles)] copy_p=[isnull(copy.particles)]"
+	del world

@@ -1,0 +1,6 @@
+/world/New()
+	for(var/direction in list(NORTH, NORTHEAST, EAST, SOUTH))
+		world.log << "[direction]: [turn(direction, 44.99)] [turn(direction, 45)] [turn(direction, 89.99)] [turn(direction, 90)]"
+		world.log << "[direction]: [turn(direction, -44.99)] [turn(direction, -45)] [turn(direction, -89.99)] [turn(direction, -90)]"
+	world.log << "[turn(NORTH, 359)] [turn(NORTH, -359)] [turn(NORTH, 360)] [turn(NORTH, -361)]"
+	del world

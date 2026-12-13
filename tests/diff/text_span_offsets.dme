@@ -1,0 +1,6 @@
+/world/New()
+	world.log << "[spantext("abcc", "c", -2)] [nonspantext("abcc", "c", -2)] [nonspantext("abcc", "c", 0)]"
+	world.log << "[spantext("aééz", "é", 2)] [spantext("aééz", "é", 3)] [nonspantext("aééz", "é", 3)]"
+	world.log << "[spantext_char("abc", "abc", 2)] [spantext_char("xxééz", "xéz", 3)] [spantext_char("éxééz", "xéz", 3)]"
+	world.log << "[spantext_char("xxééz", "xéz", -2)] [nonspantext_char("你aééz", "z", 2)] [spantext_char("aééz", "é", 8)]"
+	del world

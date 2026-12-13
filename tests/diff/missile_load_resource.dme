@@ -1,0 +1,174 @@
+/world
+	maxx = 5
+	maxy = 5
+	maxz = 1
+
+var/global/proj_new_count = 0
+
+/obj/proj
+	icon = 'icons/facings_rect.dmi'
+	icon_state = "shot"
+	color = "#ff5500"
+	New()
+		proj_new_count++
+		..()
+
+/obj/plain
+	name = "plain"
+
+/datum/non_atom
+
+/proc/try_call(label, fn)
+	try
+		var/r = call(fn)()
+		world.log << "[label] => [isnull(r) ? "null" : r]"
+	catch(var/exception/e)
+		world.log << "[label] => ERR: [e.name]"
+
+/proc/t_missile_type()
+	missile(/obj/proj, locate(1,1,1), locate(4,3,1))
+	return "ok"
+
+/proc/t_missile_inst()
+	var/obj/proj/p = new
+	missile(p, locate(1,1,1), locate(4,3,1))
+	return "ok"
+
+/proc/t_missile_rsc()
+	missile('icons/facings_rect.dmi', locate(1,1,1), locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_icon()
+	var/icon/I = new('icons/facings_rect.dmi')
+	missile(I, locate(1,1,1), locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_str()
+	missile("shot", locate(1,1,1), locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_null_type()
+	missile(null, locate(1,1,1), locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_datum_type()
+	missile(/datum/non_atom, locate(1,1,1), locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_num_type()
+	missile(42, locate(1,1,1), locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_null_start()
+	missile(/obj/proj, null, locate(3,3,1))
+	return "ok"
+
+/proc/t_missile_null_end()
+	missile(/obj/proj, locate(1,1,1), null)
+	return "ok"
+
+/proc/t_missile_unlocated()
+	var/obj/plain/a = new
+	var/obj/plain/b = new
+	missile(/obj/proj, a, b)
+	return "ok"
+
+/proc/t_missile_datum_start()
+	var/datum/non_atom/x = new
+	missile(/obj/proj, x, locate(2,2,1))
+	return "ok"
+
+/proc/t_lr_world_time()
+	world << load_resource('icons/facings_rect.dmi', 600)
+	return "ok"
+
+/proc/t_lr_world_zero()
+	world << load_resource('icons/facings_rect.dmi', 0)
+	return "ok"
+
+/proc/t_lr_world_neg()
+	world << load_resource('icons/facings_rect.dmi', -1)
+	return "ok"
+
+/proc/t_lr_world_multi()
+	world << load_resource('icons/facings_rect.dmi', 'icons/facings_rect.dmi', 120, 'icons/facings_rect.dmi', -1)
+	return "ok"
+
+/proc/t_lr_file_exists()
+	world << load_resource(file("icons/facings_rect.dmi"), 30)
+	return "ok"
+
+/proc/t_lr_file_missing()
+	world << load_resource(file("does_not_exist_anywhere.dmi"), 30)
+	return "ok"
+
+/proc/t_lr_icon()
+	var/icon/I = new('icons/facings_rect.dmi')
+	world << load_resource(I, 60)
+	return "ok"
+
+/proc/t_lr_str()
+	world << load_resource("icons/facings_rect.dmi", 10)
+	return "ok"
+
+/proc/t_lr_null()
+	world << load_resource(null, 0)
+	return "ok"
+
+/proc/t_lr_num()
+	world << load_resource(123, 10)
+	return "ok"
+
+/proc/t_lr_datum()
+	var/datum/non_atom/x = new
+	world << load_resource(x, 10)
+	return "ok"
+
+/proc/t_lr_world_log()
+	world.log << load_resource('icons/facings_rect.dmi', 0)
+	return "ok"
+
+/proc/t_lr_list()
+	var/list/L = list()
+	L << load_resource('icons/facings_rect.dmi', 0)
+	return "len=[L.len]"
+
+/proc/t_lr_mob_and_targets()
+	var/mob/M = new
+	M << load_resource('icons/facings_rect.dmi', 100)
+	var/list/T = list(M, null, world)
+	T << load_resource('icons/facings_rect.dmi', -1)
+	return "ok"
+
+/world/New()
+	..()
+	try_call("missile_type", /proc/t_missile_type)
+	world.log << "proj_new_count=[proj_new_count]"
+	try_call("missile_inst", /proc/t_missile_inst)
+	world.log << "proj_new_count_after_inst=[proj_new_count]"
+	try_call("missile_rsc", /proc/t_missile_rsc)
+	try_call("missile_icon", /proc/t_missile_icon)
+	try_call("missile_str", /proc/t_missile_str)
+	try_call("missile_null_type", /proc/t_missile_null_type)
+	try_call("missile_datum_type", /proc/t_missile_datum_type)
+	try_call("missile_num_type", /proc/t_missile_num_type)
+	try_call("missile_null_start", /proc/t_missile_null_start)
+	try_call("missile_null_end", /proc/t_missile_null_end)
+	try_call("missile_unlocated", /proc/t_missile_unlocated)
+	try_call("missile_datum_start", /proc/t_missile_datum_start)
+
+	try_call("lr_world_time", /proc/t_lr_world_time)
+	try_call("lr_world_zero", /proc/t_lr_world_zero)
+	try_call("lr_world_neg", /proc/t_lr_world_neg)
+	try_call("lr_world_multi", /proc/t_lr_world_multi)
+	try_call("lr_file_exists", /proc/t_lr_file_exists)
+	try_call("lr_file_missing", /proc/t_lr_file_missing)
+	try_call("lr_icon", /proc/t_lr_icon)
+	try_call("lr_str", /proc/t_lr_str)
+	try_call("lr_null", /proc/t_lr_null)
+	try_call("lr_num", /proc/t_lr_num)
+	try_call("lr_datum", /proc/t_lr_datum)
+	try_call("lr_world_log", /proc/t_lr_world_log)
+	try_call("lr_list", /proc/t_lr_list)
+	try_call("lr_mob_and_targets", /proc/t_lr_mob_and_targets)
+	shutdown()

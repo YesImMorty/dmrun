@@ -1,0 +1,17 @@
+/obj/marker/proc/read_alpha()
+    return alpha
+/proc/read_member(obj/marker/m)
+    return m.alpha
+/world/New()
+    var/obj/marker/m = new()
+    m.alpha = 123
+    for(var/n in list(-0.1,0,0.002,0.1,0.3,0.499,0.5,0.9,1,1.1))
+        m.color = list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,n, 0,0,0,0)
+        world.log << "[n] [m.read_alpha()] [read_member(m)]"
+    for(var/i in list(1,2,4,11,13,16,20))
+        var/list/color = list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.5, 0,0,0,0)
+        color[i] = 0.499
+        m.color = color
+        var/c = m.color
+        world.log << "[i] [m.alpha] [islist(c) ? length(c) : c]"
+    del(world)

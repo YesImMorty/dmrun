@@ -1,0 +1,727 @@
+{
+  "blank": {
+    "archive": [],
+    "programs": [
+      "44444d490600000001ffff000001"
+    ],
+    "reference": "expected/blank.dmi"
+  },
+  "blank_scale": {
+    "archive": [],
+    "programs": [
+      "44444d490b00000001ffff0000014b18001000"
+    ],
+    "reference": "expected/blank_scale.dmi"
+  },
+  "blank_crop": {
+    "archive": [],
+    "programs": [
+      "44444d490f00000001ffff0000014c00000d000c002000"
+    ],
+    "reference": "expected/blank_crop.dmi"
+  },
+  "chain_single_delay": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d491700000001ffff0000010100000000080561004e00000000006040",
+      "44444d49170000000101000000080100000000080561004100020005000000"
+    ],
+    "reference": "expected/chain_single_delay.dmi"
+  },
+  "chain_empty": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d490c00000001000000000805004002ffff",
+      "44444d49080000000101000000084402"
+    ],
+    "reference": "expected/chain_empty.dmi"
+  },
+  "static_single_delay": {
+    "archive": [
+      "single-delay.dmi",
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d49170000000100000000080101000000080561004100020005000000"
+    ],
+    "reference": "expected/static_single_delay.dmi"
+  },
+  "insert_quoted_name": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4921000000010000000008050040ffffff010000000008056122625c630041ffff0000000000"
+    ],
+    "reference": "expected/insert_quoted_name.dmi"
+  },
+  "select_frame_128": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491200000001000000000805706169720040ff7f014402"
+    ],
+    "reference": "expected/select_frame_128.dmi"
+  },
+  "insert_frame_128": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d491d000000010000000008050040ffffff010000000008057a0041007f0001000000"
+    ],
+    "reference": "expected/insert_frame_128.dmi"
+  },
+  "select_frame_129": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491200000001000000000805706169720040ff80014402"
+    ],
+    "reference": "expected/select_frame_129.dmi"
+  },
+  "insert_frame_129": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d491d000000010000000008050040ffffff010000000008057a004100800001000000"
+    ],
+    "reference": "expected/insert_frame_129.dmi"
+  },
+  "select_frame_258": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491200000001000000000805706169720040ff01014402"
+    ],
+    "reference": "expected/select_frame_258.dmi"
+  },
+  "insert_frame_258": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d491d000000010000000008050040ffffff010000000008057a004100010001000000"
+    ],
+    "reference": "expected/insert_frame_258.dmi"
+  },
+  "paired": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491000000001000000000805706169720040ffffff"
+    ],
+    "reference": "expected/paired.dmi"
+  },
+  "moving": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491000000001000000000805706169720040ffff01"
+    ],
+    "reference": "expected/moving.dmi"
+  },
+  "second": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491000000001000000000805706169720040030101"
+    ],
+    "reference": "expected/second.dmi"
+  },
+  "duplicates": {
+    "archive": [
+      "duplicates.dmi"
+    ],
+    "programs": [
+      "44444d49100000000100000000080573616d650040ffffff"
+    ],
+    "reference": "expected/duplicates.dmi"
+  },
+  "no_name": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d490f0000000100000000080400000000400200ff"
+    ],
+    "reference": "expected/no_name.dmi"
+  },
+  "turn_16x16_31": {
+    "archive": [
+      "coords-16x16.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff450000f841"
+    ],
+    "reference": "expected/turn_16x16_31.dmi"
+  },
+  "turn_32x32_-45": {
+    "archive": [
+      "coords-32x32.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff45000034c2"
+    ],
+    "reference": "expected/turn_32x32_-45.dmi"
+  },
+  "turn_32x32_315": {
+    "archive": [
+      "coords-32x32.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff4500809d43"
+    ],
+    "reference": "expected/turn_32x32_315.dmi"
+  },
+  "turn_48x48_79": {
+    "archive": [
+      "coords-48x48.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff4500009e42"
+    ],
+    "reference": "expected/turn_48x48_79.dmi"
+  },
+  "turn_64x64_22.5": {
+    "archive": [
+      "coords-64x64.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff450000b441"
+    ],
+    "reference": "expected/turn_64x64_22.5.dmi"
+  },
+  "turn_48x48_-37.75": {
+    "archive": [
+      "coords-48x48.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff45000017c2"
+    ],
+    "reference": "expected/turn_48x48_-37.75.dmi"
+  },
+  "turn_7x7_405": {
+    "archive": [
+      "coords-7x7.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff450080ca43"
+    ],
+    "reference": "expected/turn_7x7_405.dmi"
+  },
+  "turn_16x32_45": {
+    "archive": [
+      "coords-16x32.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff4500003442"
+    ],
+    "reference": "expected/turn_16x32_45.dmi"
+  },
+  "turn_32x16_-90": {
+    "archive": [
+      "coords-32x16.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff450000b4c2"
+    ],
+    "reference": "expected/turn_32x16_-90.dmi"
+  },
+  "turn_24x48_13.5": {
+    "archive": [
+      "coords-24x48.dmi"
+    ],
+    "programs": [
+      "44444d4911000000010000000008050040ffffff4500005841"
+    ],
+    "reference": "expected/turn_24x48_13.5.dmi"
+  },
+  "blend_add": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d000200ffff"
+    ],
+    "reference": "expected/blend_add.dmi"
+  },
+  "blend_subtract": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d010200ffff"
+    ],
+    "reference": "expected/blend_subtract.dmi"
+  },
+  "blend_and": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d030200ffff"
+    ],
+    "reference": "expected/blend_and.dmi"
+  },
+  "blend_or": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d020200ffff"
+    ],
+    "reference": "expected/blend_or.dmi"
+  },
+  "blend_multiply": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d040200ffff"
+    ],
+    "reference": "expected/blend_multiply.dmi"
+  },
+  "blend_overlay": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d070200ffff"
+    ],
+    "reference": "expected/blend_overlay.dmi"
+  },
+  "blend_underlay": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4922000000010000000008050040ffffff01010000000805706169720040ffff014d080200ffff"
+    ],
+    "reference": "expected/blend_underlay.dmi"
+  },
+  "blend_static": {
+    "archive": [
+      "states.dmi",
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d491800000001000000000805706169720040ffffff0101000000084207"
+    ],
+    "reference": "expected/blend_static.dmi"
+  },
+  "blend_names": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d490e0000000100000000080100000000084204"
+    ],
+    "reference": "expected/blend_names.dmi"
+  },
+  "chain": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491200000001010000000805706169720040ffff014401",
+      "44444d4918000000010000000008050040ffffff0102000000084d07ffff0200"
+    ],
+    "reference": "expected/chain.dmi"
+  },
+  "map_rgb": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d493e000000010000000008050040ffffff4a0ccdcc4c3e9a99993ecdcccc3ecdcccc3dcdcccc3ecdcc4c3ecdcc4c3fcdcccc3d9a99993fcdcc4c3ecdccccbd00000000"
+    ],
+    "reference": "expected/map_rgb.dmi"
+  },
+  "map_strings": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d493e000000010000000008050040ffffff4a0c0000803f8180003f000000008180003d8180803dc1c0c03e8988083ecdcc4c3e8988883e8180003cc1c0403c8180803b"
+    ],
+    "reference": "expected/map_strings.dmi"
+  },
+  "opacity": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d495e000000010000000008050040ffffff4a140000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f00000000000000000000000000000000cdcc0c3f00000000000000000000000000000000"
+    ],
+    "reference": "expected/opacity.dmi"
+  },
+  "intensity": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4919000000010000000008050040ffffff430000003f9a99d93f1f856b3f"
+    ],
+    "reference": "expected/intensity.dmi"
+  },
+  "swap_rgb": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4926000000010000000008050040ffffff03000000004901000100020002000302010aff03aabbccff4800"
+    ],
+    "reference": "expected/swap_rgb.dmi"
+  },
+  "swap_alpha": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4926000000010000000008050040ffffff03000000004901000100020002000302010a7f03123456994801"
+    ],
+    "reference": "expected/swap_alpha.dmi"
+  },
+  "swap_null": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4926000000010000000008050040ffffff0300000000490100010002000200030000000003fedcbaff4801"
+    ],
+    "reference": "expected/swap_null.dmi"
+  },
+  "swap_clear": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4926000000010000000008050040ffffff03000000004901000100020002000302010aff03000000004800"
+    ],
+    "reference": "expected/swap_clear.dmi"
+  },
+  "insert_all": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491f000000010000000008050040ffffff010100000008040000000041ffff0000000000"
+    ],
+    "reference": "expected/insert_all.dmi"
+  },
+  "insert_named": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4921000000010000000008050040ffffff01010000000805616c6961730041ffff0000000000"
+    ],
+    "reference": "expected/insert_named.dmi"
+  },
+  "insert_animated": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d492a000000010000000008050040ffffff01010000000805706169720040ffff0105616e696d0041ffff0000000000"
+    ],
+    "reference": "expected/insert_animated.dmi"
+  },
+  "insert_frame": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d492b000000010000000008050040ffffff01010000000805706169720040ffff01056f74686572004e060201000020c0"
+    ],
+    "reference": "expected/insert_frame.dmi"
+  },
+  "insert_blank": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d493e00000001ffff000001010000000008050040ffffff0577616c6b00410000010200000001010000000805706169720040ffff010577616c6b0041020101fcffffff"
+    ],
+    "reference": "expected/insert_blank.dmi"
+  },
+  "insert_delays": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d493400000001ffff000001010000000008050040ffffff0566004e00000000002040010000000008050040ffffff0566004e000200000090c0"
+    ],
+    "reference": "expected/insert_delays.dmi"
+  },
+  "insert_multistate": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d492a00000001000000000805706169720040ffffff01000000000805706169720040ffffff050041ffff0000000000"
+    ],
+    "reference": "expected/insert_multistate.dmi"
+  },
+  "insert_resize": {
+    "archive": [
+      "tile.dmi",
+      "coords-7x7.dmi"
+    ],
+    "programs": [
+      "44444d4927000000010000000008050040ffffff010100000008050040ffffff056c617267650041ffff0000000000"
+    ],
+    "reference": "expected/insert_resize.dmi"
+  },
+  "insert_omitted_name": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491900000001ffff000001010000000008040000000041ffff0000000000"
+    ],
+    "reference": "expected/insert_omitted_name.dmi"
+  },
+  "insert_all_directions": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4927000000010000000008050040ffffff01010000000805706169720040ffff01056b0041ff0200fbffffff"
+    ],
+    "reference": "expected/insert_all_directions.dmi"
+  },
+  "insert_all_frames": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4927000000010000000008050040ffffff01010000000805706169720040ffff01056b004102ff00fbffffff"
+    ],
+    "reference": "expected/insert_all_frames.dmi"
+  },
+  "insert_grow": {
+    "archive": [
+      "states.dmi",
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d493800000001ffff00000101000000000805706169720040ffff0105660041ffff0000000000010100000008050040ffffff0566004100030000000000"
+    ],
+    "reference": "expected/insert_grow.dmi"
+  },
+  "insert_replace": {
+    "archive": [
+      "states.dmi",
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d493800000001ffff00000101000000000805706169720040ffff0105660041ffff0000000000010100000008050040ffffff05660041ffff0000000000"
+    ],
+    "reference": "expected/insert_replace.dmi"
+  },
+  "select_missing": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4915000000010000000008056d697373696e670040ffffff4401"
+    ],
+    "reference": "expected/select_missing.dmi"
+  },
+  "select_outside": {
+    "archive": [
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4912000000010000000008057061697200400102ff4401"
+    ],
+    "reference": "expected/select_outside.dmi"
+  },
+  "blend_mask": {
+    "archive": [
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d4928000000010000000008050040ffffff010000000008050040ffffff03000000004901000100030003004200"
+    ],
+    "reference": "expected/blend_mask.dmi"
+  },
+  "intensity_ramp": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d4919000000010000000008050040ffffff43cdcccc3d3333d33f3d0ad73e"
+    ],
+    "reference": "expected/intensity_ramp.dmi"
+  },
+  "matrix_ramp": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d495e000000010000000008050040ffffff4a14ae47213fcdccccbd0000003fcdcc4c3e0000003fae47613e295c0f3ecdcc4c3f3333b3becdcc4c3ecdcccc3e0ad7233ccdcccc3d295c8f3d9a99993e3d0a573f3d0ad73d8fc2f53dcdcc4cbd0ad7a33c"
+    ],
+    "reference": "expected/matrix_ramp.dmi"
+  },
+  "opacity_ramp": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d495e000000010000000008050040ffffff4a140000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f0000000000000000000000000000000085eb113f00000000000000000000000000000000"
+    ],
+    "reference": "expected/opacity_ramp.dmi"
+  },
+  "ramp_or": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d491c000000010000000008050040ffffff010000000008050040ffffff44024202"
+    ],
+    "reference": "expected/ramp_or.dmi"
+  },
+  "ramp_add": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d491c000000010000000008050040ffffff010000000008050040ffffff44024200"
+    ],
+    "reference": "expected/ramp_add.dmi"
+  },
+  "ramp_subtract": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d491c000000010000000008050040ffffff010000000008050040ffffff44024201"
+    ],
+    "reference": "expected/ramp_subtract.dmi"
+  },
+  "ramp_multiply": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d491c000000010000000008050040ffffff010000000008050040ffffff44024204"
+    ],
+    "reference": "expected/ramp_multiply.dmi"
+  },
+  "ramp_overlay": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d491c000000010000000008050040ffffff010000000008050040ffffff44024207"
+    ],
+    "reference": "expected/ramp_overlay.dmi"
+  },
+  "ramp_underlay": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d491c000000010000000008050040ffffff010000000008050040ffffff44024208"
+    ],
+    "reference": "expected/ramp_underlay.dmi"
+  },
+  "insert_delay_neighbor": {
+    "archive": [
+      "states.dmi",
+      "tile.dmi"
+    ],
+    "programs": [
+      "44444d492600000001000000000805706169720040ffff01010100000008050040ffffff05004100000000000000"
+    ],
+    "reference": "expected/insert_delay_neighbor.dmi"
+  },
+  "insert_missing_source_frame": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d4926000000010000000008050040ffffff01010000000805706169720040ffff0105004101030000000000"
+    ],
+    "reference": "expected/insert_missing_source_frame.dmi"
+  },
+  "insert_short_source": {
+    "archive": [
+      "wide.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d492a0000000100000000080577616c6b0040ffffff01010000000805706169720040ffff01050041ffff0000000000"
+    ],
+    "reference": "expected/insert_short_source.dmi"
+  },
+  "insert_chained_slot": {
+    "archive": [
+      "tile.dmi",
+      "states.dmi"
+    ],
+    "programs": [
+      "44444d491200000001010000000805706169720040ffff014402",
+      "44444d4920000000010000000008050040ffffff010200000008056974656d0041ffff0000000000"
+    ],
+    "reference": "expected/insert_chained_slot.dmi"
+  },
+  "blend_fallback": {
+    "archive": [
+      "states.dmi",
+      "order.dmi"
+    ],
+    "programs": [
+      "44444d490e0000000100000000080101000000084200"
+    ],
+    "reference": "expected/blend_fallback.dmi"
+  },
+  "png_source": {
+    "archive": [
+      "plain.png"
+    ],
+    "programs": [
+      "44444d490b000000010000000008450000b441"
+    ],
+    "reference": "expected/png_source.dmi"
+  },
+  "map_alpha_strings": {
+    "archive": [
+      "ramp.dmi"
+    ],
+    "programs": [
+      "44444d495e000000010000000008050040ffffff4a140000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f000000000000000000000000000000008180003f00000000000000000000000000000000"
+    ],
+    "reference": "expected/map_alpha_strings.dmi"
+  }
+}

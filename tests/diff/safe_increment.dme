@@ -1,0 +1,11 @@
+/datum/node
+	var/number = 3
+	var/datum/node/parent
+
+/world/New()
+	var/datum/node/n = new
+	world.log << "[isnull(n.parent?.number++)] [isnull(n.parent?.number--)] [isnull(++n.parent?.number)] [isnull(--n.parent?.number)]"
+	world.log << "[n.number]"
+	n.parent = new
+	world.log << "[n.parent?.number++] [++n.parent?.number] [n.parent.number]"
+	del world

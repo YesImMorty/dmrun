@@ -1,0 +1,399 @@
+import { TILE } from './sprites.js';
+import type { InputMode } from './shell.js';
+
+export const KEY_DIR: Record<string, number> = {
+  ArrowUp: 1, ArrowDown: 2, ArrowRight: 4, ArrowLeft: 8, KeyW: 1, KeyS: 2, KeyD: 4, KeyA: 8,
+};
+
+export type MovementBindings = Readonly<Partial<Record<string, number>>>;
+
+/** Repeat direct movement at the advertised tick interval, independently of drawing. */
+export class HeldMovement {
+  private keys = new Map<string, number>();
+  private readonly bindings: MovementBindings;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private dueAt: number | undefined;
+
+  constructor(
+    private readonly send: (dir: number) => void,
+    private readonly tickLag: () => number | undefined,
+    bindings?: MovementBindings,
+    private readonly tickPhase?: () => number | undefined,
+  ) {
+    this.bindings = bindings ? { ...KEY_DIR, ...bindings } : KEY_DIR;
+  }
+
+  press(code: string): boolean {
+    const dir = Object.hasOwn(this.bindings, code) ? this.bindings[code] : undefined;
+    if (!dir) return false;
+    const wasEmpty = this.keys.size === 0;
+    this.keys.set(code, dir);
+    if (wasEmpty) this.repeat();
+    return true;
+  }
+
+  has(code: string): boolean { return this.keys.has(code); }
+  get active(): boolean { return this.keys.size > 0; }
+
+  get direction(): number {
+    let direction = 0;
+    for (const held of this.keys.values()) direction |= held;
+    return direction;
+  }
+
+  release(code: string): boolean {
+    if (!this.keys.delete(code)) return false;
+    if (!this.keys.size) this.clear();
+    return true;
+  }
+
+  clear() {
+    this.keys.clear();
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.dueAt = undefined;
+  }
+
+  private repeat() {
+    const dir = this.direction;
+    const ms = (this.tickLag() ?? 0) * 100;
+    const period = Number.isFinite(ms) && ms > 0 ? Math.min(ms, 0x7fffffff) : 50;
+    const now = performance.now();
+    const lateBy = Math.max(0, now - (this.dueAt ?? now));
+    // Timer rounding should not accumulate. A long stall starts a new interval.
+    let delay = lateBy < period / 2 ? period - lateBy : period;
+    // Aim between server input cutoffs. Retain an immediate first press and
+    // slew later repeats when a fresh clock sample shifts the estimated phase.
+    const phase = this.tickPhase?.();
+    if (phase !== undefined && now >= phase && now - phase < period * 40) {
+      const fraction = ((now + delay - phase) % period) / period;
+      const correction = (.5 - fraction) * period;
+      const limit = this.dueAt === undefined ? period / 2 : period / 8;
+      delay += Math.max(-limit, Math.min(limit, correction));
+    }
+    this.dueAt = now + delay;
+    this.timer = setTimeout(() => this.repeat(), Math.ceil(delay));
+    this.send(dir);
+  }
+}
+
+const CODE_NAMED: Record<string, string> = {
+  Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+  NumpadAdd: 'Add', NumpadSubtract: 'Subtract', NumpadMultiply: 'Multiply',
+  NumpadDivide: 'Divide', NumpadDecimal: 'Decimal', NumpadEnter: 'Return',
+  ArrowUp: 'North', ArrowDown: 'South', ArrowLeft: 'West', ArrowRight: 'East',
+  Enter: 'Return', Backspace: 'Back', Escape: 'Escape', Tab: 'Tab', Space: 'Space',
+  Delete: 'Delete', Insert: 'Insert', Home: 'Northwest', End: 'Southwest',
+  PageUp: 'Northeast', PageDown: 'Southeast',
+  ControlLeft: 'Ctrl', ControlRight: 'Ctrl', ShiftLeft: 'Shift', ShiftRight: 'Shift',
+  AltLeft: 'Alt', AltRight: 'Alt',
+};
+
+const KEY_NAMED: Record<string, string> = {
+  ArrowUp: 'North', ArrowDown: 'South', ArrowLeft: 'West', ArrowRight: 'East', Enter: 'Return',
+  Backspace: 'Back', Escape: 'Escape', Tab: 'Tab', ' ': 'Space', Delete: 'Delete', Insert: 'Insert',
+  Home: 'Northwest', End: 'Southwest', PageUp: 'Northeast', PageDown: 'Southeast', Control: 'Ctrl',
+  Shift: 'Shift', Alt: 'Alt',
+};
+
+// BYOND key names for macros. Physical `e.code` takes priority for letters, digits,
+// numpad, and punctuation so active CJK IMEs (e.g. `；` with `Semicolon`) still match.
+export function byondKeyName(e: Pick<KeyboardEvent, 'code' | 'key'>): string {
+  const code = e.code || '';
+  if (code) {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit\d$/.test(code)) return code.slice(5);
+    if (/^Numpad\d$/.test(code)) return `Numpad${code.slice(6)}`;
+    if (/^F\d+$/.test(code)) return code;
+    if (Object.hasOwn(CODE_NAMED, code)) return CODE_NAMED[code];
+  }
+  const key = e.key || '';
+  if (Object.hasOwn(KEY_NAMED, key)) return KEY_NAMED[key];
+  if (/^F\d+$/.test(key)) return key;
+  return key.length === 1 ? key.toUpperCase() : key;
+}
+
+type Macro = { control: string; command: string };
+type MacroMatch = [command: string, key: string];
+
+export function isCompositionKey(e: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>): boolean {
+  return e.isComposing || e.keyCode === 229;
+}
+
+export function isFunctionKeyCode(code: string | undefined, key = ''): boolean {
+  return /^F(?:[1-9]|1[0-2])$/.test(code || key);
+}
+
+const BLOCKED_CTRL_CODES = new Set([
+  'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyL', 'KeyN', 'KeyO', 'KeyP', 'KeyR', 'KeyS', 'KeyT', 'KeyU', 'KeyW',
+  'Equal', 'Minus', 'Digit0', 'NumpadAdd', 'NumpadSubtract', 'Numpad0',
+]);
+const BLOCKED_BROWSER_CODES = new Set([
+  'BrowserBack', 'BrowserForward', 'BrowserRefresh', 'BrowserSearch',
+]);
+
+/** Browser shortcuts that must never trigger Find/Reload/Print/Save/Back/Zoom inside the client. */
+export function isBlockedBrowserShortcut(
+  e: Pick<KeyboardEvent, 'code' | 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>,
+): boolean {
+  const code = e.code || '';
+  const key = e.key || '';
+  if (isFunctionKeyCode(code, key)) return true;
+  if (BLOCKED_BROWSER_CODES.has(code) || BLOCKED_BROWSER_CODES.has(key)) return true;
+  if (e.altKey && !e.ctrlKey && !e.metaKey &&
+      (code === 'ArrowLeft' || code === 'ArrowRight' || key === 'ArrowLeft' || key === 'ArrowRight')) {
+    return true;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    if (BLOCKED_CTRL_CODES.has(code)) return true;
+    if (!code && key.length === 1 && 'fghjlnoprstuw=+-0'.includes(key.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** Track composition even when a browser omits isComposing from the commit key. */
+export function compositionGuard(control: HTMLElement): (event?: KeyboardEvent) => boolean {
+  let composing = false;
+  control.addEventListener('compositionstart', () => { composing = true; });
+  control.addEventListener('compositionend', () => { composing = false; });
+  control.addEventListener('blur', () => { composing = false; });
+  return event => composing || !!event && isCompositionKey(event);
+}
+
+// The most specific macro: "Ctrl+W", then "W", then "Any" (with "+UP" on release).
+export function macroCommand(
+  macros: ReadonlyMap<string, Macro>,
+  e: KeyboardEvent,
+  up: boolean,
+  any = true,
+  allowComposition = false,
+): MacroMatch | null {
+  if (!allowComposition && isCompositionKey(e)) return null;
+  const key = byondKeyName(e);
+  if (!key || key === 'Process' || key === 'Unidentified' || key === 'Dead') return null;
+  const mods = `${e.altKey && key !== 'Alt' ? 'Alt+' : ''}${e.ctrlKey && key !== 'Ctrl' ? 'Ctrl+' : ''}${e.shiftKey && key !== 'Shift' ? 'Shift+' : ''}`;
+  const suffix = up ? '+UP' : '';
+  const names = new Set([`${mods}${key}${suffix}`, `${key}${suffix}`]);
+  if (any) names.add(`ANY${suffix}`);
+  for (const name of names) {
+    const m = macros.get(name.toUpperCase());
+    if (m) return [m.command, key];
+  }
+  return null;
+}
+
+const chatFocus = '#cmd, #chat-pane iframe';
+const editableFocus = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+const windowFocus = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
+const blockingWindow = '.modal, dialog[open], #player-settings[open]';
+
+function isMapOnlyPopup(el: Element | null): boolean {
+  return !!el?.closest?.('.win[data-map-only="1"]') && !el.closest(editableFocus) && !el.closest('iframe');
+}
+
+function controlMode(target: EventTarget | null): 'chat' | 'window' | undefined {
+  const el = target as Element | null;
+  if (el?.closest?.(chatFocus)) return 'chat';
+  if (isMapOnlyPopup(el)) return undefined;
+  if (el?.closest?.(windowFocus)) return 'window';
+}
+
+interface GameInputOptions {
+  stage: HTMLElement;
+  macros: ReadonlyMap<string, Macro>;
+  move: (dir: number) => void;
+  tickLag: () => number | undefined;
+  tickPhase?: () => number | undefined;
+  runMacro: (command: string, key: string) => void;
+  bindings?: MovementBindings; // Overrides by physical code, with 0 disabling a default.
+  onMode?: (mode: InputMode) => void;
+  shortcut?: (event: KeyboardEvent) => boolean;
+}
+
+/** Own the keys that started on the map, including the release macro chosen at keydown. */
+export class GameInput {
+  private readonly listeners = new AbortController();
+  private readonly doc: Document;
+  private readonly heldMovement: HeldMovement;
+  private heldMacros = new Map<string, MacroMatch | null>();
+  private mode: InputMode | undefined;
+  private composing = false;
+  private lastMovementDirection = 0;
+  movementRevision = 0;
+
+  get walking(): boolean { return this.heldMovement.active; }
+
+  get movementDirection(): number {
+    let direction = this.heldMovement.direction;
+    for (const code of this.heldMacros.keys()) direction |= this.options.bindings?.[code] ?? KEY_DIR[code] ?? 0;
+    return direction && (direction & (direction - 1)) === 0 ? direction : 0;
+  }
+
+  get directionHeld(): boolean {
+    if (this.walking) return true;
+    for (const code of this.heldMacros.keys()) {
+      const dir = this.options.bindings?.[code] ?? KEY_DIR[code];
+      if (dir) return true;
+    }
+    return false;
+  }
+
+  constructor(private readonly options: GameInputOptions) {
+    const { stage, tickLag, bindings } = options;
+    this.doc = stage.ownerDocument;
+    const win = this.doc.defaultView;
+    const { signal } = this.listeners;
+    const capture = { capture: true, signal };
+    this.heldMovement = new HeldMovement(dir => {
+      // A delayed timer can run before the browser delivers a focus or dialog event.
+      if (this.refresh() === 'map' && !this.composing) options.move(dir);
+    }, tickLag, bindings, options.tickPhase);
+    win?.addEventListener('keydown', e => {
+      this.keyDown(e);
+      this.recordDirection();
+    }, { signal });
+    win?.addEventListener('keyup', e => {
+      this.keyUp(e);
+      this.recordDirection();
+    }, capture);
+    win?.addEventListener('blur', () => {
+      this.composing = false;
+      this.updateFocus(this.doc.activeElement, false);
+    }, { signal });
+    win?.addEventListener('focus', () => this.refresh(), { signal });
+    this.doc.addEventListener('visibilitychange', () => {
+      if (this.doc.hidden) this.composing = false;
+      this.refresh();
+    }, { signal });
+    this.doc.addEventListener('focusin', e => this.updateFocus(e.target as Element), capture);
+    this.doc.addEventListener('focusout', e => {
+      this.composing = false;
+      this.updateFocus(e.relatedTarget as Element | null);
+    }, capture);
+    this.doc.addEventListener('compositionstart', () => {
+      this.composing = true;
+      this.releaseAll();
+    }, capture);
+    this.doc.addEventListener('compositionend', () => { this.composing = false; }, capture);
+    this.doc.addEventListener('toggle', e => {
+      if ((e.target as Element | null)?.matches('dialog, #player-settings')) this.refresh();
+    }, capture);
+    this.refresh();
+  }
+
+  get gameMode(): 'map' | 'macros' {
+    const { macros } = this.options;
+    return macros.has('ANY') || macros.has('ANY+UP') ? 'macros' : 'map';
+  }
+
+  /** Call after changing macros or opening/closing a game-owned modal. */
+  refresh(): InputMode {
+    return this.updateFocus(this.doc.activeElement);
+  }
+
+  dispose() {
+    this.listeners.abort();
+    this.refresh();
+  }
+
+  private updateFocus(active: Element | null, focused = this.doc.hasFocus()): InputMode {
+    if (this.listeners.signal.aborted || this.doc.hidden || this.doc.querySelector(blockingWindow)) {
+      return this.setMode('window');
+    }
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    const control = controlMode(active);
+    const bodyFocused = active === null || active === this.doc.body || active === this.doc.documentElement;
+    const onMap = focused && (bodyFocused || this.options.stage.contains(active) || isMapOnlyPopup(active));
+    return this.setMode(control ?? (onMap ? this.gameMode : 'window'));
+  }
+
+  private setMode(mode: InputMode): InputMode {
+    if (mode !== this.mode) {
+      this.mode = mode;
+      this.releaseAll();
+      if (this.mode === mode) this.options.onMode?.(mode);
+    }
+    return this.mode;
+  }
+
+  private recordDirection() {
+    const direction = this.movementDirection;
+    if (direction === this.lastMovementDirection) return;
+    this.lastMovementDirection = direction;
+    this.movementRevision++;
+  }
+
+  private releaseAll() {
+    this.heldMovement.clear();
+    const held = this.heldMacros;
+    if (held.size) this.heldMacros = new Map();
+    this.recordDirection();
+    for (const up of held.values()) if (up) this.options.runMacro(...up);
+  }
+
+  private keyDown(e: KeyboardEvent) {
+    const mode = this.refresh();
+    const target = (e.composedPath()[0] ?? e.target) as Element | null;
+    const blocked = this.doc.hidden || !!this.doc.querySelector(blockingWindow);
+    const inEditable = !!target?.closest?.(editableFocus) || !!target?.closest?.(chatFocus);
+    const onMap = (mode === 'map' || mode === 'macros') && !controlMode(target);
+    // Keep composition-key suppression strictly for editable controls (and active
+    // compositionstart sessions). On the non-editable map stage (#stage/#view or
+    // map-only popups), CJK IMEs often send keyCode=229/isComposing with physical e.code.
+    if (!onMap && isCompositionKey(e)) { this.releaseAll(); return; }
+    if (e.defaultPrevented || this.composing) return;
+    const isFKey = isFunctionKeyCode(e.code, e.key);
+    const isBlockedShortcut = isBlockedBrowserShortcut(e);
+    const inSidebarOrChat = !!target?.closest?.('#cmd, #side, #stat-pane, #chat-pane');
+    const allowFKeyMacro = isFKey && !blocked && (onMap || inSidebarOrChat);
+    const shellEscape = e.key === 'Escape' && !blocked &&
+      !target?.closest?.('.win, iframe') && (target === this.doc.body || !!target?.closest?.('#game'));
+    if (!onMap && !allowFKeyMacro && !shellEscape) {
+      if (!blocked && ((!inEditable && isBlockedShortcut) || (inSidebarOrChat && (isFKey || isBlockedShortcut)))) {
+        e.preventDefault();
+      }
+      return;
+    }
+    const code = e.code || `key:${e.key}`;
+    if (this.heldMacros.has(code) || this.heldMovement.has(code)) { e.preventDefault(); return; }
+    const keyName = byondKeyName(e);
+    if (e.repeat || e.key === 'Dead' || !keyName || keyName === 'Unidentified' || keyName === 'Process' || keyName === 'Dead') {
+      if (isBlockedShortcut) e.preventDefault();
+      return;
+    }
+    if (onMap && this.options.shortcut?.(e)) {
+      e.preventDefault();
+      return;
+    }
+    const { macros, runMacro } = this.options;
+    const down = macroCommand(macros, e, false, onMap || allowFKeyMacro, onMap);
+    const up = macroCommand(macros, e, true, onMap || allowFKeyMacro, onMap);
+    if (down || up) {
+      this.heldMacros.set(code, up);
+      e.preventDefault();
+      if (down) runMacro(...down);
+    } else if (mode === 'map' && !e.ctrlKey && !e.altKey && !e.metaKey && this.heldMovement.press(code)) {
+      e.preventDefault();
+    } else if (isBlockedShortcut) {
+      e.preventDefault();
+    }
+  }
+
+  private keyUp(e: KeyboardEvent) {
+    this.refresh();
+    const code = e.code || `key:${e.key}`;
+    this.heldMovement.release(code);
+    const up = this.heldMacros.get(code);
+    this.heldMacros.delete(code);
+    if (up) this.options.runMacro(...up);
+  }
+}
+
+export function mouseButton(e: MouseEvent): 'left' | 'right' | 'middle' {
+  return e.button === 1 ? 'middle' : e.button === 2 ? 'right' : 'left';
+}
+
+export function screenLoc(mx: number, my: number): string {
+  return `${Math.floor(mx / TILE) + 1}:${Math.floor(mx % TILE) + 1},${Math.floor(my / TILE) + 1}:${Math.floor(my % TILE) + 1}`;
+}

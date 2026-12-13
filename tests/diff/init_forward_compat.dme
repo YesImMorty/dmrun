@@ -1,0 +1,30 @@
+// Direct forward references defer compilation. A read made through a proc
+// sees the value currently stored, including a constant declared later.
+/proc/mark(label, value)
+	world.log << "[label] [isnull(value) ? "null" : value]"
+	return label
+
+/proc/read_first()
+	return first
+
+var/global/first = mark("first", second)
+var/global/number_read = mark("number", fixed)
+var/global/list_read = mark("list", length(items))
+var/global/proc_read = mark("local", late_proc())
+var/global/type_read = mark("member", /datum/storage::later)
+var/global/second = mark("second", read_first())
+var/global/fixed = 15
+var/global/list/items = list(3,4)
+
+/proc/late_proc()
+	var/static/local = mark("proc init", second)
+	return local
+
+/datum/storage/var/static/later = mark("type init", second)
+/datum/builder/New()
+	mark("constructor", second)
+var/global/datum/builder/builder = new
+
+/world/New()
+	world.log << "[first] [second] [late_proc()] [istype(builder)]"
+	del world

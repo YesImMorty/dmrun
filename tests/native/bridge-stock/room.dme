@@ -1,0 +1,140 @@
+#include "room.dmf"
+
+world
+    name = "Stock Bridge Matrix"
+    maxx = 11
+    maxy = 11
+    maxz = 1
+    view = 4
+    fps = 20
+
+#ifdef NAMED
+/client/authenticate = 0
+#endif
+
+/turf
+    icon = 'equipment.dmi'
+    icon_state = "floor"
+
+/mob
+    icon = 'equipment.dmi'
+    icon_state = "body"
+
+/obj/target
+    name = "matrix target"
+    icon = 'garments.dmi'
+    icon_state = "jacket"
+
+    Click(location, control, params)
+        usr << "CLICK [src.name] [control]"
+
+    DblClick(location, control, params)
+        usr << "DOUBLE [src.name] [control]"
+
+    MouseEntered(location, control, params)
+        usr << "HOVER entered"
+
+    MouseExited(location, control, params)
+        usr << "HOVER exited"
+
+/obj/destination
+    name = "matrix destination"
+    icon = 'garments.dmi'
+    icon_state = "pocket"
+
+var/obj/target/target
+
+/world/New()
+    ..()
+    target = new(locate(6, 5, 1))
+    new /obj/destination(locate(6, 6, 1))
+    var/obj/child = new(target)
+    child.icon = 'garments.dmi'
+    child.icon_state = "pack"
+    target.vis_contents += child
+    target.particles = new /particles
+    target.particles.count = 41
+    target.particles.spawning = 2
+    world.log << "MATRIX READY [world.byond_version].[world.byond_build]"
+
+/mob/Login()
+    ..()
+    loc = locate(5, 5, 1)
+
+/mob/Logout()
+    world.log << "MATRIX LOGOUT"
+    ..()
+
+/client/New()
+    . = ..()
+    if(!mob)
+        return
+    var/obj/hud = new
+    hud.icon = 'garments.dmi'
+    hud.icon_state = "badge"
+    hud.screen_loc = "1,1"
+    var/obj/master = new
+    master.appearance_flags = PLANE_MASTER
+    master.plane = 12
+    master.render_target = "*matrix"
+    screen += list(hud, master)
+    images += image('garments.dmi', locate(7, 5, 1), "badge")
+    src << "ENTER [key]"
+
+/client/Del()
+    world.log << "MATRIX DEL"
+    ..()
+
+/client/MouseDrag(atom/source, atom/destination, source_loc, destination_loc, source_control, destination_control, params)
+    src << "DRAG [source.name] [destination.name]"
+
+/client/MouseDrop(atom/source, atom/destination, source_loc, destination_loc, source_control, destination_control, params)
+    src << "DROP [source.name] [destination.name]"
+
+/mob/Stat()
+    if(statpanel("Status"))
+        stat("HP", 100)
+    if(statpanel("Actions"))
+        stat(target)
+
+/client/Topic(href, list/href_list, hsrc)
+    if(href_list["matrix"] == "topic" && hsrc == target)
+        src << "TOPIC reached"
+
+/client/verb/matrix_probe()
+    src << "VERB reached"
+    src << browse("<a href='byond://?src=\ref[target];matrix=topic'>Matrix link</a>", "window=matrix")
+
+/client/verb/matrix_hover_update()
+    target.overlays += "badge"
+
+/client/verb/matrix_effects()
+    var/sound/beep = sound('beep.wav', repeat = 1, wait = 1, channel = 5, volume = 50)
+    beep.frequency = 1.5
+    beep.pan = 30
+    beep.offset = 0.1
+    beep.x = 2
+    beep.y = -1
+    beep.z = 3
+    beep.falloff = 2
+    beep.environment = 1
+    flick("badge", target)
+    animate(target, pixel_x = 16, alpha = 128, time = 10)
+    src << beep
+
+/client/verb/matrix_balloon()
+    var/obj/balloon = new(target.loc)
+    balloon.icon = 'garments.dmi'
+    balloon.icon_state = "badge"
+    balloon.maptext = "Balloon"
+    balloon.alpha = 0
+    sleep(2 * world.tick_lag)
+    animate(balloon, pixel_y = 38, time = 20)
+    animate(alpha = 255, time = 2, flags = ANIMATION_PARALLEL)
+    animate(alpha = 0, time = 18)
+
+/client/verb/matrix_dynamic()
+    var/icon/dynamic = icon('garments.dmi', "jacket")
+    dynamic.DrawBox("#e12a78", 1, 1, 32, 32)
+    var/obj/canvas = new(locate(7, 6, 1))
+    canvas.icon = dynamic

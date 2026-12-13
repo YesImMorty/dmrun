@@ -1,0 +1,27 @@
+// /database and /database/query (SQLite).
+/proc/show(v)
+	return isnull(v) ? "null" : (isnum(v) ? "n:[v]" : "t:[v]")
+/world/New()
+	fdel("difftest.db")
+	var/database/db = new("difftest.db")
+	var/database/query/q = new("CREATE TABLE people (name TEXT, age INTEGER, score REAL)")
+	world.log << "create [q.Execute(db)] [q.Error()]"
+	q.Add("INSERT INTO people VALUES (?, ?, ?)", "Ann", 30, 1.5)
+	world.log << "insert [q.Execute(db)] rows=[q.RowsAffected()]"
+	q.Add("INSERT INTO people VALUES (?, ?, ?), (?, ?, ?)", "Ben's", 25, null, "Cat", 41, 2)
+	world.log << "insert2 [q.Execute(db)] rows=[q.RowsAffected()]"
+	var/database/query/s = new("SELECT name, age, score FROM people WHERE age > ? ORDER BY age", 20)
+	world.log << "select [s.Execute(db)]"
+	world.log << "columns [jointext(s.Columns(), ",")] [s.Columns(0)] [s.Columns(1)]"
+	while(s.NextRow())
+		var/list/row = s.GetRowData()
+		world.log << "row [show(s.GetColumn(0))] [show(s.GetColumn(1))] [show(s.GetColumn(2))] | [show(row["name"])] [show(row["age"])] [show(row["score"])]"
+	s.Reset()
+	world.log << "after reset [s.NextRow()] [show(s.GetColumn(0))]"
+	var/database/query/bad = new("SELECT * FROM missing_table")
+	world.log << "bad [bad.Execute(db)] [bad.Error()] [bad.ErrorMsg()]"
+	var/database/query/e = new("SELECT name FROM people WHERE age > 100")
+	world.log << "empty [e.Execute(db)] [e.NextRow()]"
+	db.Close()
+	fdel("difftest.db")
+	del world

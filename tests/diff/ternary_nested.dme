@@ -1,0 +1,4 @@
+/world/New()
+	world.log << "[TRUE? "LOCKED":"UNLOCKED"]"
+	world.log << "[TRUE?"FAULT":"[TRUE?"DISABLED":"ENABLED"]"]"
+	del world

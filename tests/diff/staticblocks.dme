@@ -1,0 +1,17 @@
+var/global/list/events = list()
+/proc/mark(s)
+ events += s
+ return 1
+/proc/never_called()
+ switch(1)
+  if(1)
+   var/static/a = mark("case")
+  else
+   var/static/b = mark("default")
+ try
+  var/static/c = mark("try")
+ catch
+  var/static/d = mark("catch")
+/world/New()
+ world.log << "[events.len] [events[1]] [events[2]] [events[3]] [events[4]]"
+ del(world)

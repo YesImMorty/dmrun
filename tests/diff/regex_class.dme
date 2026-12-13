@@ -1,0 +1,14 @@
+// Character classes: a literal '[' inside, POSIX classes, doubled punctuation.
+/world/New()
+	var/regex/R = regex(@@[ "'()[\]{}.!?,:;_`~-]@, "g")
+	world.log << R.Replace("a \[b] (c) {d}! e~f-g", "*")
+	var/regex/S = regex(@@^([\s"'()[\]{}.!?,:;_`~-]*\b)([^aeoiuh\d]h|qu|[^\d])(.*)@, "i")
+	if(S.Find("...hello world"))
+		world.log << "[S.group[1]]|[S.group[2]]|[S.group[3]]"
+	var/regex/P = regex("\[\[:digit:]]+")
+	world.log << P.Find("ab123")
+	var/regex/D = regex("\[a&&b]+", "g")
+	world.log << D.Replace("xa&&by", "_")
+	var/regex/T = regex("\[~~]+", "g")
+	world.log << T.Replace("a~~b", "+")
+	del world

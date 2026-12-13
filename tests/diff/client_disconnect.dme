@@ -1,0 +1,56 @@
+// Define DISCONNECT_NETWORK to keep this room open for the socket regression.
+/world
+    mob = /mob/player
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/atom/movable/var/list/client_members
+
+/world/New()
+    ..()
+    var/mob/player/body = new
+    try
+        body.client_members -= body
+        world.log << "null minus mob returned"
+    catch(var/exception/e)
+        world.log << "null minus mob raised: [istype(e)]"
+    body.client_members = list(body)
+    body.client_members -= body
+    world.log << "list minus mob: [length(body.client_members)]"
+    del(body)
+#ifndef DISCONNECT_NETWORK
+    shutdown()
+#endif
+
+/client/var/atom/movable/tracked_eye
+/mob/player
+    var/visits = 0
+    var/list/events = list()
+
+/mob/player/Login()
+    ..()
+    visits++
+    client.tracked_eye = src
+    client_members = list(src)
+    src << "SESSION [visits]:[jointext(events, ",")]"
+    events.Cut()
+
+/mob/player/Logout()
+    events += "Logout([length(client_members)])"
+    // Lobby mob destruction clears this list in Ratwood.
+    client_members = null
+    ..()
+
+/client/Del()
+    var/mob/player/body = mob
+    if(body)
+        body.events += "Del([body in tracked_eye.client_members])"
+        tracked_eye.client_members -= body
+        body.events += "removed"
+        if(body.visits == 3)
+            body.events += "no parent"
+            return
+    . = ..()
+    if(body)
+        body.events += "parent returned"

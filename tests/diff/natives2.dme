@@ -1,0 +1,47 @@
+/proc/out(t)
+	world.log << t
+/datum/thing
+/obj/thing
+/proc/up(m, g1)
+	return uppertext(m)
+
+/world/New()
+	..()
+	var/regex/R = regex("(\\d+)-(\\w+)")
+	out("[R.Find("abc 12-cat 34-dog")] [R.match] [R.group[1]] [R.group[2]] [R.index] [R.next]")
+	var/regex/G = regex("\\d+", "g")
+	var/found = ""
+	while(G.Find("a1b22c333"))
+		found += "[G.match],"
+	out(found)
+	out(replacetext("a1b22c333", regex("\\d+", "g"), "#"))
+	out(regex("(\\w+)@(\\w+)").Replace("bob@site x@y", "$2/$1"))
+	out(regex("o", "g").Replace("foo boo", "0"))
+	out(regex("\[aeiou]", "gi").Replace("HELLO world", /proc/up))
+	out("[findtext("Hello World", regex("w\\w+", "i"))] [length(splittext("a1b2c", regex("\\d")))]")
+	out(json_encode(list(1, "two", null, list(3, 4))))
+	out(json_encode(list("a" = 1, "b" = list("c" = "d"), "e" = 2.5)))
+	var/list/J = json_decode({"{"x":1,"y":\[true,false,null,"s"\],"z":{"w":1.5}}"})
+	out("[J["x"]] [length(J["y"])] [J["y"][1]] [J["y"][2]] [isnull(J["y"][3])] [J["z"]["w"]]")
+	out("[md5("hello")] [sha1("hello")]")
+	out("[rgb(255, 0, 128)] [rgb(1, 2, 3, 4)] [jointext(rgb2num("#ff8000"), ",")]")
+	out("[turn(1, 90)] [turn(1, -90)] [turn(4, 180)] [turn(5, 45)] [turn(2, 270)]")
+	var/list/P = params2list("a=1&b=two+words&c")
+	out("[P.len] [P["a"]] [P["b"]] [("c" in P)] [list2params(list("x" = "1 2", "y" = "&"))]")
+	out("[text2path("/obj/thing")] [isnull(text2path("/no/such"))] [html_decode("&lt;b&gt; &amp; &quot;")]")
+	out("[sign(-5)] [sign(0)] [sign(3)] [findlasttext("abcabc", "b")] [trimtext("  x y  ")]|")
+	out("[spantext("aaab", "a")] [nonspantext("xyz,", ",")] [splicetext("Hello", 2, 4, "EE")]")
+	var/datum/thing/T = new
+	var/obj/thing/O = new
+	out("[locate("\ref[T]") == T] [locate("\ref[O]") == O] [length("\ref[T]") > 3]")
+	fdel("difftest_tmp.txt")
+	text2file("line1", "difftest_tmp.txt")
+	var/F = file("difftest_tmp.txt")
+	F << "line2"
+	out("[fexists("difftest_tmp.txt")] [json_encode(file2text("difftest_tmp.txt"))]")
+	fdel("difftest_tmp.txt")
+	out("[fexists("difftest_tmp.txt")]")
+	out(time2text(123456789, "YYYY-MM-DD hh:mm:ss", 0))
+	out(time2text(987654321, "DDD MMM DD YYYY", 0))
+	out("[url_encode("a b&c/d")] [url_decode("a%20b%26c")]")
+	del(world)

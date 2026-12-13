@@ -1,0 +1,98 @@
+/world
+	maxx = 8
+	maxy = 8
+	maxz = 1
+
+/turf
+	name = "plain"
+/turf/wall
+	name = "wall"
+/turf/floor
+	name = "floor"
+/obj/locker
+/mob/probe
+
+/proc/log_turfs(tag, list/out)
+	world.log << "[tag]: [jointext(out, ",")]"
+
+/world/New()
+	..()
+	new /turf/wall(locate(2, 2, 1))
+	new /turf/wall(locate(3, 3, 1))
+	new /turf/floor(locate(2, 3, 1))
+	var/turf/c = locate(2, 2, 1)
+	var/mob/probe/m = new(c)
+	var/list/acc
+
+	acc = list()
+	for(var/turf/T in range(0, c))
+		acc += "[T.x]:[T.y]"
+	log_turfs("r0", acc)
+
+	acc = list()
+	for(var/turf/T in range(1, c))
+		acc += "[T.x]:[T.y]"
+	log_turfs("r1_edge", acc)
+
+	acc = list()
+	for(var/turf/T in orange(1, c))
+		acc += "[T.x]:[T.y]"
+	log_turfs("o1_turf", acc)
+
+	acc = list()
+	for(var/turf/T in orange(1, m))
+		acc += "[T.x]:[T.y]"
+	log_turfs("o1_mob", acc)
+
+	acc = list()
+	for(var/turf/wall/W in range(2, c))
+		acc += "[W.x]:[W.y]"
+	log_turfs("sub_wall", acc)
+
+	acc = list()
+	for(var/turf/T in range("3x3", locate(3, 3, 1)))
+		acc += "[T.x]:[T.y]"
+	log_turfs("rect_3x3", acc)
+
+	acc = list()
+	usr = m
+	for(var/turf/T in orange(1))
+		acc += "[T.x]:[T.y]"
+	log_turfs("usr_default", acc)
+
+	// Container hides map turfs
+	var/obj/locker/L = new(c)
+	m.loc = L
+	acc = list()
+	for(var/turf/T in range(2, m))
+		acc += "[T.x]:[T.y]"
+	log_turfs("in_locker", acc)
+
+	// break / continue / nested loops / turf mutation
+	acc = list()
+	for(var/turf/T in range(1, locate(3, 3, 1)))
+		if(T.x == 3 && T.y == 3)
+			continue
+		for(var/turf/U in orange(0, T))
+			acc += "u[U.x]:[U.y]"
+		acc += "[T.x]:[T.y]"
+		if(T.x == 4 && T.y == 3)
+			break
+	log_turfs("nested_bc", acc)
+
+	// Existing typed var with `for(T in range(...))`
+	var/turf/wall/W2
+	acc = list()
+	for(W2 in range(2, c))
+		acc += "[W2.x]:[W2.y]"
+	log_turfs("existing_var", acc)
+
+	// Mutation inside loop
+	acc = list()
+	for(var/turf/T in range(1, locate(6, 6, 1)))
+		if(T.x == 6 && T.y == 6)
+			new /turf/floor(T)
+		acc += "[T.x]:[T.y]:[T.name]"
+	log_turfs("mutated", acc)
+
+	del world

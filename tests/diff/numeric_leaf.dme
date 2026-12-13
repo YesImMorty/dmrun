@@ -1,0 +1,33 @@
+/datum/calculator
+    var/scale = 2
+    var/divisor = 4
+    var/list/weights = list("left" = 3, "right" = 5)
+
+/datum/calculator/proc/result()
+    if(divisor)
+        return values_sum(weights) * scale / divisor
+    return 0
+
+/datum/calculator/proc/divide()
+    return scale / divisor
+
+/datum/calculator/proc/read_weights()
+    return weights
+
+/world/New()
+    var/datum/calculator/c = new
+    world.log << "initial [c.result()]"
+    var/list/alias = c.read_weights()
+    alias["right"] = 9
+    world.log << "alias [c.result()]"
+    c.divisor = 0
+    world.log << "branch [c.result()]"
+    try
+        c.divide()
+        world.log << "division completed"
+    catch
+        world.log << "division threw"
+    c.divisor = 2
+    c.scale = null
+    world.log << "null [c.result()]"
+    del(world)

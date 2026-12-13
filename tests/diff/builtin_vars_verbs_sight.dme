@@ -1,0 +1,186 @@
+// Comprehensive built-in vars, initial/issaved, arglist, call()(), defaults/., and sight/invisibility.
+/world/maxx = 11
+/world/maxy = 11
+/world/maxz = 1
+
+/turf/wall
+	opacity = 1
+/obj/item
+	name = "item"
+/obj/inv10
+	name = "inv10"
+	invisibility = 10
+/obj/inv100
+	name = "inv100"
+	invisibility = 100
+/obj/inv101
+	name = "inv101"
+	invisibility = 101
+/mob/watcher
+	name = "watcher"
+/mob/other
+	name = "other"
+/mob/invmob
+	name = "invmob"
+	invisibility = 20
+
+/datum/base
+	var/a = 10
+	var/tmp/t = 20
+	var/const/c = 30
+	var/static/s = 40
+	var/list/E = list()
+	proc/p(x)
+		return "base:[isnull(src) ? "null" : src:type]:[x]"
+
+/datum/sub
+	parent_type = /datum/base
+	a = 99
+	var/extra = "hi"
+	p(x)
+		return "sub:[isnull(src) ? "null" : src:type]:[x]"
+	proc/sub_only(x)
+		return "sub_only:[isnull(src) ? "null" : src:type]:[x]"
+
+/proc/gproc(a = 1, b = 2, c = 3)
+	return "g([isnull(src) ? "null" : src:type]):[a],[b],[c]"
+
+/datum/arg_base
+	proc/work(a, b, c)
+		return "base:[a],[b],[c]|len=[length(args)]"
+
+/datum/arg_sub
+	parent_type = /datum/arg_base
+	work(a, b, c)
+		args[1] = "M1"
+		var/r1 = ..()
+		var/list/L = list("X", "Y", "Z")
+		var/r2 = ..(arglist(L))
+		var/list/N = list("c" = 30, "a" = 10)
+		var/r3 = ..(arglist(N))
+		return "[r1] || [r2] || [r3]"
+
+/datum/def_ctx
+	var/bias = 50
+	proc/calc(x = bias + 1, y = x * 2, z = helper())
+		. = x + y + z
+		world.log << "calc dot=[.]"
+	proc/helper()
+		return bias * 10
+
+/proc/sorted_names(list/L)
+	var/list/out = list()
+	for(var/atom/A in L)
+		if(!istype(A, /turf) && !istype(A, /area))
+			out += A.name
+	// Simple insertion sort for deterministic cross-engine order
+	for(var/i = 2, i <= length(out), i++)
+		var/cur = out[i]
+		var/j = i - 1
+		while(j >= 1 && sorttextEx(out[j], cur) < 0)
+			out[j + 1] = out[j]
+			j--
+		out[j + 1] = cur
+	return jointext(out, ",")
+
+/proc/turf_count(list/L)
+	var/n = 0
+	for(var/turf/T in L) n++
+	return n
+
+/world/New()
+	// 1. Built-in vars
+	var/mob/watcher/M = new
+	world.log << "builtins: infra=[M.see_infrared] init_infra=[initial(M.see_infrared)] saved_infra=[issaved(M.see_infrared)]"
+
+	// 2. initial() & issaved()
+	var/datum/sub/o = new
+	world.log << "saved: a=[issaved(o.a)] t=[issaved(o.t)] c=[issaved(o.c)] s=[issaved(o.s)] E=[issaved(o.E)]"
+	o.a = 777
+	o.extra = "changed"
+	var/iE = initial(o.E)
+	world.log << "init_mod: a=[initial(o.a)] extra=[initial(o.extra)] t=[initial(o.t)] c=[initial(o.c)] s=[initial(o.s)] path=[initial(/datum/sub::a)] iE_null=[isnull(iE)] iE_islist=[islist(iE)]"
+	var/locv = 123
+	locv = 456
+	world.log << "init_loc: loc=[initial(locv)] saved_mod=[issaved(o.a)] saved_loc=[issaved(locv)]"
+
+	// 3. arglist()
+	var/datum/arg_sub/asub = new
+	world.log << "arg_sub: [asub.work(1, 2, 3)]"
+	world.log << "al_list: [gproc(arglist(list(6, 7)))] | [gproc(arglist(list("b" = 99)))]"
+	world.log << "al_nonlist: [gproc(arglist(null))] | [gproc(arglist(5))]"
+
+	// 4. call()()
+	world.log << "call1=[call(/proc/gproc)(1, 2)]"
+	world.log << "call2=[call("/proc/gproc")(3, 4)]"
+	world.log << "call3=[call(o, "p")(5)]"
+	world.log << "call4=[call(o, /datum/base/proc/p)(6)]"
+	world.log << "call5=[call(o, /proc/gproc)(8)]"
+	world.log << "call6=[call(/datum/sub/proc/sub_only)(9)]"
+	world.log << "call7=[call("/datum/sub/proc/sub_only")(10)]"
+	world.log << "call8=[call(null, /proc/gproc)(11)]"
+
+	// 5. Default parameter expressions in callee context & proc/.
+	var/datum/def_ctx/dc = new
+	world.log << "def_ctx: [dc.calc()] | [dc.calc(10)] | [dc.calc(null, 5)]"
+
+	// 6. Sight, invisibility, view/oview/range/orange/viewers/hearers
+	var/turf/c = locate(6, 6, 1)
+	var/mob/watcher/W = new(c)
+	new /turf/wall(locate(7, 5, 1))
+	new /turf/wall(locate(7, 6, 1))
+	new /turf/wall(locate(7, 7, 1))
+	var/obj/item/bo = new(locate(8, 6, 1))
+	bo.name = "bo"
+	var/mob/other/bm = new(locate(8, 6, 1))
+	bm.name = "bm"
+	var/obj/item/oo = new(locate(5, 6, 1))
+	oo.name = "oo"
+	var/mob/other/om = new(locate(5, 6, 1))
+	om.name = "om"
+	var/mob/other/blind_m = new(locate(5, 6, 1))
+	blind_m.name = "blind_m"
+	blind_m.sight = BLIND
+	new /obj/inv10(locate(5, 6, 1))
+	new /obj/inv100(locate(5, 6, 1))
+	new /obj/inv101(locate(5, 6, 1))
+	new /mob/invmob(locate(5, 6, 1))
+
+	world.log << "def view: [sorted_names(view(3, W))] turfs=[turf_count(view(3, W))]"
+	world.log << "def oview: [sorted_names(oview(3, W))] turfs=[turf_count(oview(3, W))]"
+	world.log << "def range: [sorted_names(range(3, W))] turfs=[turf_count(range(3, W))]"
+	world.log << "def orange: [sorted_names(orange(3, W))] turfs=[turf_count(orange(3, W))]"
+
+	W.see_invisible = 25
+	world.log << "si25 view: [sorted_names(view(3, W))]"
+	W.see_invisible = 101
+	world.log << "si101 view: [sorted_names(view(3, W))] range: [sorted_names(range(3, W))]"
+
+	W.see_invisible = 0
+	for(var/s in list(BLIND, BLIND|SEE_SELF, BLIND|SEE_MOBS, BLIND|SEE_THRU, SEE_MOBS, SEE_OBJS, SEE_TURFS, SEE_MOBS|SEE_OBJS, SEE_MOBS|SEE_OBJS|SEE_TURFS, SEE_THRU))
+		W.sight = s
+		world.log << "sight=[s]: [sorted_names(view(3, W))] turfs=[turf_count(view(3, W))]"
+
+	// Invisible self with SEE_SELF
+	W.sight = 0
+	W.invisibility = 20
+	W.see_invisible = 0
+	world.log << "invis_self0: view=[sorted_names(view(3, W))] oview=[sorted_names(oview(3, W))]"
+	W.sight = SEE_SELF
+	world.log << "invis_self1: view=[sorted_names(view(3, W))] oview=[sorted_names(oview(3, W))]"
+
+	// Turf center excludes inv101
+	world.log << "turf_center: view=[sorted_names(view(3, c))] range=[sorted_names(range(3, c))]"
+
+	// viewers / oviewers / hearers / ohearers
+	W.sight = 0
+	W.invisibility = 20
+	om.see_invisible = 0
+	world.log << "vh_si0: viewers=[sorted_names(viewers(3, W))] hearers=[sorted_names(hearers(3, W))]"
+	om.see_invisible = 25
+	bm.sight = SEE_MOBS
+	world.log << "vh_bm_mobs: viewers=[sorted_names(viewers(3, W))] oviewers=[sorted_names(oviewers(3, W))] ohearers=[sorted_names(ohearers(3, W))]"
+	bm.sight = SEE_THRU
+	bm.see_invisible = 25
+	world.log << "vh_bm_thru: viewers=[sorted_names(viewers(3, W))] hearers=[sorted_names(hearers(3, W))]"
+	del world

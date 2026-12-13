@@ -1,0 +1,19 @@
+/datum/retained/Del()
+    world.log << "del"
+    ..()
+/world/New()
+    var/datum/retained/p = new
+    var/list/a = list(p, null)
+    var/list/b = list(a)
+    a[2] = b
+    var/list/c = list(p, null)
+    c[2] = c
+    a = null
+    b = null
+    c = null
+    var/datum/d = new
+    d = null
+    world.log << "held [refcount(p)]"
+    p = null
+    world.log << "end"
+    del(world)

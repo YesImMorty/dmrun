@@ -1,0 +1,34 @@
+#include "view_inventory2.dmm"
+/obj/test
+ var/moves = 0
+ Move()
+  moves++
+  return ..()
+/world/New()
+ var/turf/T = locate(2,2,1)
+ var/area/A = T.loc
+ var/obj/test/O = new(T)
+ var/obj/held = new(O)
+ world.log << "ground [O.x] [O.y] [O.z] held [held.x] [held.y] [held.z] area [A.x] [A.y] [A.z] dist [get_dist(O, held)]"
+ O.x = 3
+ world.log << "move [O.x] [O.y] [O.z] [O.moves] [O.loc == locate(3,2,1)]"
+ held.x = 1
+ world.log << "heldset [held.x] [held.y] [held.z] [held.loc == O] [isnull(held.loc)]"
+ O.x = 0
+ world.log << "zero [O.x] [O.y] [O.z] [isnull(O.loc)]"
+ O.y = 3
+ world.log << "yfromnull [O.x] [O.y] [O.z]"
+ O.z = 2
+ world.log << "zlarge [O.x] [O.y] [O.z] [isnull(O.loc)]"
+ O.y = -1
+ world.log << "negative [O.x] [O.y] [O.z] [isnull(O.loc)]"
+ O.z = 1
+ world.log << "zfromnull [O.x] [O.y] [O.z]"
+ O.x = 2.9
+ world.log << "fraction [O.x] [O.y] [O.z]"
+ O.y = null
+ world.log << "null [O.x] [O.y] [O.z] [isnull(O.loc)]"
+ O.x = 1
+ O.x = "3"
+ world.log << "text [O.x] [O.y] [O.z] [isnull(O.loc)]"
+ del(world)

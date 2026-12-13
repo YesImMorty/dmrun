@@ -1,0 +1,14 @@
+// Named arguments written as strings: f("name" = value).
+/proc/f(a, b = 2, c = 3)
+	return "a=[a] b=[b] c=[c]"
+/datum/thing/proc/g(x, y)
+	return "x=[x] y=[y]"
+/world/New()
+	world.log << f(1, "c" = 9)
+	world.log << f("b" = 5, "a" = 4)
+	var/datum/thing/T = new
+	world.log << T.g("y" = "why", "x" = "ex")
+	world.log << call(T, "g")("y" = 1)
+	var/icon/I = icon("icon" = null, "icon_state" = "s")
+	world.log << isicon(I)
+	del world

@@ -1,0 +1,37 @@
+/datum/gas/o2
+/datum/gas/n2
+/world/New()
+ var/list/moles = list()
+ moles[/datum/gas/o2] = 22
+ moles[/datum/gas/n2] = 82
+ moles.Cut()
+ world.log << "cut [moles.len] [(/datum/gas/o2 in moles)] [isnull(moles[/datum/gas/o2])]"
+ moles[/datum/gas/o2] = 11
+ moles[/datum/gas/n2] = 41
+ world.log << "refill [moles.len] [values_sum(moles)] [(/datum/gas/o2 in moles)] [moles[/datum/gas/o2]]"
+ var/list/duplicates = list("x" = 3, "y" = 4)
+ duplicates += "x"
+ duplicates.Cut(1, 2)
+ world.log << "duplicate [duplicates.len] [("x" in duplicates)] [duplicates["x"]]"
+ duplicates.Cut(2, 3)
+ world.log << "last [duplicates.len] [("x" in duplicates)] [isnull(duplicates["x"])] [duplicates["y"]]"
+ var/list/duplicate_last = list("x" = 3, "y" = 4)
+ duplicate_last += "x"
+ duplicate_last.Cut(3, 4)
+ world.log << "duplicate-last [duplicate_last.len] [("x" in duplicate_last)] [duplicate_last["x"]]"
+ var/list/resized = list("x" = 3, "y" = 4)
+ resized.len = 0
+ world.log << "resize [resized.len] [("x" in resized)] [isnull(resized["x"])]"
+ resized["x"] = 7
+ world.log << "resize-refill [resized.len] [resized["x"]]"
+ var/list/replaced = list("x" = 3, "y" = 4)
+ replaced[1] = "z"
+ world.log << "replace [replaced.len] [("x" in replaced)] [isnull(replaced["x"])] [("z" in replaced)]"
+ var/list/same = list("x" = 3, "y" = 4)
+ same[1] = "x"
+ world.log << "same [("x" in same)] [same["x"]]"
+ var/list/shortened = list("x" = 3, "y" = 4)
+ shortened += "x"
+ shortened.len = 2
+ world.log << "shortened [("x" in shortened)] [shortened["x"]] [shortened["y"]]"
+ del(world)

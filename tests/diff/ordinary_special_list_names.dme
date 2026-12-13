@@ -1,0 +1,22 @@
+/datum/holder
+	var/list/filters
+	var/list/overlays
+	var/screen
+
+/obj/holder
+	var/obj/screen
+
+/world/New()
+	var/datum/holder/d = new
+	var/obj/holder/o = new
+	world.log << "[isnull(d.filters)] [isnull(d.overlays)] [isnull(d.screen)] [isnull(o.screen)]"
+	var/list/items = list(1)
+	d.filters = items
+	items += 2
+	var/obj/target = new
+	o.screen = target
+	world.log << "[d.filters.len] [o.screen == target]"
+	d.filters = null
+	o.screen = null
+	world.log << "[isnull(d.filters)] [isnull(o.screen)]"
+	del world

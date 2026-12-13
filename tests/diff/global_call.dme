@@ -1,0 +1,20 @@
+// global.proc() calls, and path:var reads on type paths.
+var/global/counter = 3
+/proc/f(x)
+	return "f([x])"
+/obj/a
+	var/final/flag = TRUE
+	var/n = 7
+/obj/a/sub
+	n = 8
+/obj/b
+/world/New()
+	world.log << global.f(2)
+	world.log << global.counter
+	global.counter = 4
+	world.log << counter
+	var/p = /obj/a
+	var/q = /obj/b
+	var/r = /obj/a/sub
+	world.log << "[p:flag] [p:n] [r:n] [isnull(q:flag)]"
+	del world

@@ -1,0 +1,18 @@
+/datum/base
+ var/static/shared = 10
+ var/ordinary = 8
+/datum/base/child
+/datum/unrelated
+ var/static/ordinary = 100
+/world/New()
+ var/datum/base/child/item = new
+ world.log << "[/datum/base::shared] [/datum/base/child::shared] [item.shared] [/datum/base::ordinary]"
+ /datum/base::shared = 42
+ world.log << "[/datum/base::shared] [/datum/base/child::shared] [item.shared] [/datum/base::ordinary]"
+ world.log << "dynamic [item::shared]"
+ world.log << "unrelated static [item.ordinary] [/datum/unrelated::ordinary]"
+ item.shared = 63
+ world.log << "[/datum/base::shared] [/datum/base/child::shared] [item.shared]"
+ item = null
+ world.log << "null typed [item::shared]"
+ del(world)

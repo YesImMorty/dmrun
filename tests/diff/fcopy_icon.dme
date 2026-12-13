@@ -1,0 +1,27 @@
+/world/New()
+	var/icon/I = icon('icons/walls.dmi', "riveted")
+	var/path = "out/copy-icon.dmi"
+	fdel(path)
+	world.log << "copy [fcopy(I, path)] [fexists(path)]"
+	var/icon/J = icon(file(path))
+	world.log << "size [J.Width()] [J.Height()] pixel [J.GetPixel(16, 16) == I.GetPixel(16, 16)]"
+	var/icon/old_snapshot = icon(file(path))
+	I = icon('icons/walls.dmi', "iron0")
+	world.log << "replace [fcopy(I, path)]"
+	var/icon/K = icon(file(path))
+	world.log << "new pixel [K.GetPixel(16, 16) == I.GetPixel(16, 16)] old pixel [old_snapshot.GetPixel(16, 16) == J.GetPixel(16, 16)]"
+	var/icon/selected = icon(file(path), "")
+	var/previous = selected.GetPixel(1, 1)
+	var/icon/sibling = icon(file(path), "")
+	sibling.DrawBox("#245678", 1, 1, 1, 1)
+	fcopy(sibling, path)
+	var/icon/reloaded = icon(file(path), "")
+	world.log << "selected [selected.GetPixel(1, 1) == previous] [reloaded.GetPixel(1, 1) == sibling.GetPixel(1, 1)] [previous != reloaded.GetPixel(1, 1)]"
+	fdel(path)
+	var/temp = "out/copy-icon-temp.dmi"
+	fdel(temp)
+	fcopy(I, temp)
+	var/icon/snapshot = icon(file(temp))
+	fdel(temp)
+	world.log << "deleted [snapshot.Width()] [snapshot.GetPixel(16, 16) == I.GetPixel(16, 16)]"
+	del(world)

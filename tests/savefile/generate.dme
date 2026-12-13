@@ -1,0 +1,97 @@
+#include "types.dm"
+/world/New()
+    var/savefile/F = new("corpus.sav")
+    var/image/old = image(icon = 'tile.dmi', icon_state = "legacy", layer = 3, dir = EAST)
+    old.pixel_x = 7
+    old.pixel_y = -12
+    old.pixel_z = 6
+    old.text = "Q"
+    F.byond_version = 514
+    F["old_app"] << old.appearance
+    F.byond_version = 516
+    F.byond_build = 1688
+    F << "root"
+    F << 23
+    F["moved"] << "old"
+    F["gone/child"] << "deleted"
+    F.Flush()
+    F.dir.Add("empty")
+    F["sp ace/test=key"] << 1
+    F["depth/a/b/c/d/e/f/g/h/i/j/k"] << /mob/living/carbon/human
+    F.cd = "stream"
+    F << null
+    F << 0
+    F << -7.25
+    F << 0.1
+    F << 1e30
+    F << 1.#INF
+    F << -1.#INF
+    F << 1.#IND
+    F << "ASCII 中文\n\t\[x\]\\\""
+    F << /obj/item
+    F.cd = "/"
+    var/list/S = list("nested", list(), list("a" = 4))
+    var/list/C = list(null)
+    C[1] = C
+    F["cycle"] << C
+    var/datum/record/A = new
+    var/datum/record/B = new
+    A.label = "left"
+    B.label = "right"
+    A.shared = S
+    B.shared = S
+    A.peer = B
+    B.peer = A
+    var/list/L = list("plain", A, B, A, /obj/item, "nil", list(S,S), "last")
+    L[A] = B
+    L[/obj/item] = 8
+    L["nil"] = null
+    F["objects"] << L
+    F["alist"] << alist(17 = "numeric", "s" = 1, /obj/item = 3, "n" = null)
+    F.cd = "empty_alist"
+    F << alist()
+    F << 42
+    F.cd = "/"
+    F["empty_buffer_seed"] << "xyz"
+    F["terminal_alist"] << alist()
+    F["files"] << list('payload.dat', 'tile.dmi', 'payload.dat')
+    F["proper"] << "\proper house"
+    var/icon/I = icon('tile.dmi')
+    I.Flip(NORTH)
+    F["icon"] << I
+    var/image/J = image(icon = 'tile.dmi', icon_state = "standing")
+    J.overlays += image(icon_state = "inner")
+    J.pixel_x = 7
+    var/obj/item/O = new
+    O.overlays += J
+    O.underlays += image(icon_state = "under")
+    F["atom"] << O
+    F["image"] << J
+    var/list/big = list()
+    for(var/i in 1 to 15) big["key[i]"] = i
+    big += "tail"
+    F["big_list"] << big
+    F["appearance"] << old.appearance
+    F["geometry"] << list(matrix(1,2,3,4,5,6), vector(3,4), vector(1,2,3), pixloc(4.5,6,3))
+    F.Flush()
+    F.dir.Remove("gone")
+    F["moved"] << "the replacement outgrows the original allocation"
+    F["last"] << 9
+    F["temporary"] << "reserved allocation for a deleted value"
+    F["anchor"] << "pins the following block"
+    F.Flush()
+    F.dir.Remove("temporary")
+#ifdef LONG_TEXT
+    var/long_text = "中x"
+    for(var/i in 1 to 15)
+        long_text += long_text
+    F["long"] << long_text
+    // In a fresh file the first value sets the minimum reader version.
+    // A vector first makes stock use its extended-string reader on reopen.
+    var/savefile/G = new("extended.sav")
+    G["vector"] << vector(1,2)
+    G["long"] << long_text
+    G.Flush()
+#endif
+    F.Flush()
+    shutdown()

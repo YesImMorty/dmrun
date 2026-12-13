@@ -1,0 +1,274 @@
+// Comprehensive BYOND 516.1689 operator overloading, <=>, :=, ~=, and []/[]=.
+/datum/numbox
+	var/v = 0
+	New(n)
+		v = n
+	proc/val(x)
+		return istype(x, /datum/numbox) ? x:v : x
+	proc/operator+(x)
+		return new /datum/numbox(v + val(x))
+	proc/operator-(x)
+		if(isnull(x))
+			return new /datum/numbox(-v)
+		return new /datum/numbox(v - val(x))
+	proc/operator*(x)
+		return new /datum/numbox(v * val(x))
+	proc/operator/(x)
+		return new /datum/numbox(v / val(x))
+	proc/operator%(x)
+		return new /datum/numbox(v % val(x))
+	proc/operator%%(x)
+		return new /datum/numbox(v %% val(x))
+	proc/operator**(x)
+		return new /datum/numbox(v ** val(x))
+	proc/operator&(x)
+		return new /datum/numbox(v & val(x))
+	proc/operator|(x)
+		return new /datum/numbox(v | val(x))
+	proc/operator^(x)
+		return new /datum/numbox(v ^ val(x))
+	proc/operator~()
+		return new /datum/numbox(~v)
+	proc/operator<<(x)
+		return new /datum/numbox(v << val(x))
+	proc/operator>>(x)
+		return new /datum/numbox(v >> val(x))
+	proc/operator<=>(x)
+		return v <=> val(x)
+	proc/operator""()
+		return "B([v])"
+
+/datum/mut_ops
+	var/v = 0
+	New(n)
+		v = n
+	proc/operator+=(x)
+		var/dot_ok = (. == src)
+		world.log << "op+= dot=[dot_ok]"
+		if(x == 0) return null
+		if(x == 99) return new /datum/mut_ops(999)
+		v += x
+	proc/operator-=(x)
+		v -= x
+	proc/operator*=(x)
+		v *= x
+	proc/operator/=(x)
+		v /= x
+	proc/operator%=(x)
+		v %= x
+	proc/operator%%=(x)
+		v %%= x
+	proc/operator|=(x)
+		v |= x
+	proc/operator&=(x)
+		v &= x
+	proc/operator^=(x)
+		v ^= x
+	proc/operator<<=(x)
+		v <<= x
+		if(x == 3) return new /datum/mut_ops(777)
+	proc/operator>>=(x)
+		v >>= x
+		if(x == 2) return new /datum/mut_ops(888)
+	proc/operator:=(x)
+		var/dot_ok = (. == src)
+		world.log << "op:= dot=[dot_ok]"
+		if(x == 0) return null
+		if(x == 77) return new /datum/mut_ops(777)
+		v = istype(x, /datum/mut_ops) ? x:v : x
+	proc/operator++(post)
+		if(v == 10)
+			return new /datum/mut_ops(11)
+		if(v == 99)
+			return null
+		v += 1
+	proc/operator--(post)
+		if(v == 20)
+			return new /datum/mut_ops(19)
+		v -= 1
+	proc/operator""()
+		return "M([v])"
+
+/datum/cmp_pair
+	var/v = 0
+	New(n)
+		v = n
+	proc/operator<(x)
+		return (v < x) ? 42 : 0
+	proc/operator<=(x)
+		return v <= x
+	proc/operator~=(x)
+		return v == x
+
+/datum/ship_null
+	proc/operator<=>(x)
+		return null
+
+/datum/plus_only
+	var/v = 0
+	New(n)
+		v = n
+	proc/operator+(x)
+		return new /datum/plus_only(v + x)
+	proc/operator""()
+		return "P([v])"
+
+/datum/idx_map
+	var/list/store = list()
+	proc/operator[](k)
+		return store[k]
+	proc/operator[]=(k, v)
+		store[k] = v
+		return "IGNORED"
+
+/datum/turn_obj
+	proc/operator_turn(angle)
+		return "turned:[angle]"
+
+/datum/art_txt
+	var/s
+	New(x)
+		s = x
+	proc/operator""()
+		return s
+
+/world/New()
+	var/datum/numbox/a = new(10)
+	var/datum/numbox/b = new(3)
+	var/datum/numbox/a2 = new(10)
+	world.log << "arith: [a+b] [a-b] [-a] [a*b] [a/b] [a%b] [a%%b] [a**b]"
+	world.log << "bits: [a&b] [a|b] [a^b] [~b] [a<<1] [a>>1]"
+	world.log << "ship: [a<=>b] [b<=>a] [a<=>a2] [a<=>10]"
+
+	// All 6 comparisons fall back to operator<=>
+	var/lt1 = (a < b)
+	var/lt2 = (b < a)
+	var/lt3 = (a < a2)
+	var/le1 = (a <= b)
+	var/le2 = (b <= a)
+	var/le3 = (a <= a2)
+	var/gt1 = (a > b)
+	var/gt2 = (b > a)
+	var/gt3 = (a > a2)
+	var/ge1 = (a >= b)
+	var/ge2 = (b >= a)
+	var/ge3 = (a >= a2)
+	var/eq1 = (a ~= b)
+	var/eq2 = (a ~= a2)
+	var/ne1 = (a ~! b)
+	var/ne2 = (a ~! a2)
+	world.log << "ship_fb: lt=[lt1],[lt2],[lt3] le=[le1],[le2],[le3] gt=[gt1],[gt2],[gt3] ge=[ge1],[ge2],[ge3] eq=[eq1],[eq2] ne=[ne1],[ne2]"
+
+	var/datum/ship_null/sn1 = new
+	var/datum/ship_null/sn2 = new
+	var/sn_lt = (sn1 < sn2)
+	var/sn_le = (sn1 <= sn2)
+	var/sn_gt = (sn1 > sn2)
+	var/sn_ge = (sn1 >= sn2)
+	var/sn_eq = (sn1 ~= sn2)
+	var/sn_ne = (sn1 ~! sn2)
+	world.log << "ship_null: [sn_lt],[sn_le],[sn_gt],[sn_ge],[sn_eq],[sn_ne]"
+
+	// Opposing comparison pair fallbacks
+	var/datum/cmp_pair/cp = new(5)
+	var/cp_lt = (cp < 10)
+	var/cp_ge = (cp >= 10)
+	var/cp_le = (cp <= 5)
+	var/cp_gt = (cp > 5)
+	var/cp_eq = (cp ~= 5)
+	var/cp_ne = (cp ~! 5)
+	world.log << "cmp_pair: lt=[cp_lt] ge=[cp_ge] le=[cp_le] gt=[cp_gt] eq=[cp_eq] ne=[cp_ne]"
+
+	// Mutating compound assignments: default . = src, return value writeback, <<= / >>= keep src
+	var/datum/mut_ops/m = new(10)
+	var/r_add1 = (m += 5)
+	world.log << "add_default: m=[m] r=[r_add1] same=[m == r_add1]"
+	m -= 3
+	m *= 4
+	m /= 2
+	m %= 10
+	m %%= 3
+	m |= 8
+	m &= 12
+	m ^= 5
+	world.log << "compound_chain: m=[m]"
+	var/r_lsh = (m <<= 3)
+	var/r_rsh = (m >>= 2)
+	world.log << "shift_assign: m=[m] same_l=[m == r_lsh] same_r=[m == r_rsh]"
+	var/r_add2 = (m += 99)
+	world.log << "add_replace: m=[m] r=[r_add2] same=[m == r_add2]"
+	var/r_add3 = (m += 0)
+	world.log << "add_null: m=[isnull(m)] r=[isnull(r_add3)]"
+
+	// operator:=
+	var/datum/mut_ops/c1 = new(1)
+	var/datum/mut_ops/c2 = new(42)
+	var/c_res1 = (c1 := c2)
+	world.log << "assign_into_copy: c1=[c1] res=[c_res1] same=[c1 == c_res1] diff_c2=[c1 != c2]"
+	var/c_res2 = (c1 := 77)
+	world.log << "assign_into_replace: c1=[c1] res=[c_res2] same=[c1 == c_res2]"
+	var/c_res3 = (c1 := 0)
+	world.log << "assign_into_null: c1=[isnull(c1)] res=[isnull(c_res3)]"
+	var/plain_var = 5
+	plain_var := 12
+	world.log << "assign_into_plain: [plain_var]"
+
+	// ++ / -- (in-place and immutable replacement, pre and post)
+	var/datum/mut_ops/i1 = new(5)
+	var/p1 = ++i1
+	var/p2 = i1++
+	var/p3 = --i1
+	var/p4 = i1--
+	world.log << "inc_mut: i1=[i1] same=[i1==p1],[i1==p2],[i1==p3],[i1==p4]"
+
+	var/datum/mut_ops/i2 = new(10)
+	var/pre2 = ++i2
+	world.log << "inc_pre_new: i2=[i2] pre2=[pre2] same=[i2 == pre2]"
+
+	var/datum/mut_ops/i3 = new(10)
+	var/post3 = i3++
+	world.log << "inc_post_new: i3=[i3] post3=[post3] same=[i3 == post3]"
+
+	var/datum/mut_ops/i4 = new(20)
+	var/post4 = i4--
+	world.log << "dec_post_new: i4=[i4] post4=[post4] same=[i4 == post4]"
+
+	var/datum/mut_ops/i5 = new(99)
+	var/pre5 = ++i5
+	world.log << "inc_null: i5=[isnull(i5)] pre5=[isnull(pre5)]"
+
+	// Fallback += -> +
+	var/datum/plus_only/po = new(5)
+	var/po_old = po
+	po += 3
+	world.log << "plus_fb: po=[po] old=[po_old] same=[po == po_old]"
+
+	// operator[] / operator[]= with compound and inc/dec
+	var/datum/idx_map/im = new
+	var/sr = (im["k"] = 10)
+	im["k"] += 5
+	var/ipre = ++im["k"]
+	var/ipost = im["k"]++
+	world.log << "idx: val=[im["k"]] sr=[sr] pre=[ipre] post=[ipost]"
+
+	// operator_turn and operator"" in interp & jointext & articles
+	var/datum/turn_obj/tobj = new
+	world.log << "turn: [turn(tobj, 90)]"
+	var/datum/art_txt/at1 = new("apple")
+	var/datum/art_txt/at2 = new("banana")
+	world.log << "art: \a [at1] | \a [at2] | \the [at1] | join=[jointext(list(at1, at2), ",")]"
+
+	// 516 list ~= list (with assoc values) & matrix ~= matrix & rhs ~=
+	var/list/L1 = list("a" = 1, "b" = 2)
+	var/list/L2 = list("a" = 1, "b" = 2)
+	var/list/L3 = list("a" = 1, "b" = 3)
+	var/list/L4 = list("a", "b")
+	var/list/L5 = list("a" = null, "b" = null)
+	world.log << "list_eq: [L1 ~= L2] [L1 ~= L3] [L1 ~= L4] [L4 ~= L5] [L1 ~! L3]"
+
+	var/matrix/m1 = matrix(1, 2, 3, 4, 5, 6)
+	var/matrix/m2 = matrix(1, 2, 3, 4, 5, 6)
+	var/matrix/m3 = matrix(1, 2, 3, 4, 5, 7)
+	world.log << "mat_eq: [m1 ~= m2] [m1 ~= m3] [m1 == m2] [m1 ~! m3]"
+	world.log << "rhs_eq: [5 ~= cp] [cp ~= 5] [5 ~! cp] [cp ~! 5]"
+	del world

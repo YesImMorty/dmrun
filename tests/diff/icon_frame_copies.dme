@@ -1,0 +1,21 @@
+// Repeated transformations of the same resource still produce independent icons.
+/proc/corner()
+    var/icon/I = icon('icons/walls.dmi', "riveted", SOUTH, 1)
+    I.Scale(8, 8)
+    I.Flip(EAST)
+    return I
+
+/world/New()
+    var/icon/A = corner()
+    var/icon/B = corner()
+    var/icon/C = icon(A)
+    var/icon/alias = A
+    A.DrawBox("#ff0000", 1, 1, 8, 8)
+    world.log << "alias [alias.GetPixel(1, 1)] independent [B.GetPixel(1, 1) == C.GetPixel(1, 1)] [A.GetPixel(1, 1) != B.GetPixel(1, 1)]"
+    var/icon/stamp = icon(A)
+    stamp.Scale(2, 2)
+    B.Blend(stamp, ICON_OVERLAY, 8, 8)
+    C.Blend(stamp, ICON_OVERLAY, 8, 8)
+    B.DrawBox("#00ff00", 8, 8)
+    world.log << "corner [B.GetPixel(8, 8)] [C.GetPixel(8, 8)] stamp [stamp.GetPixel(2, 2)]"
+    shutdown()

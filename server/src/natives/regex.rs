@@ -1,0 +1,464 @@
+use std::ops::Range;
+use crate::interp::*;
+use crate::text::Text;
+use crate::value::*;
+use super::state::RegexState;
+use super::util::{arg, num};
+
+/// Convert DM's one-based, possibly relative regex bounds to byte offsets.
+pub(crate) fn regex_bounds(hay: &str, start: f32, end: f32, chars: bool) -> Option<(usize, usize, bool)> {
+    let length = if chars { hay.chars().count() } else { hay.len() };
+    if start as i64 > length as i64 + 1 { return None; }
+    let offset = |n: f32| {
+        let n = n as i64;
+        let index = if n <= 0 { length as i64 + n } else { n - 1 };
+        let index = index.clamp(0, length as i64) as usize;
+        if chars { hay.char_indices().nth(index).map(|(i, _)| i).unwrap_or(hay.len()) } else { index }
+    };
+    let from = offset(start);
+    let to = offset(end);
+    let allow_end = to == hay.len() && (end == 0.0 || end > length as f32);
+    Some((from, to, allow_end))
+}
+
+// A byte search may start between the bytes of a UTF-8 character. The
+// engine sees those continuation bytes as individual non-word characters.
+// NUL is unavailable in a DM string. One NUL per byte keeps capture offsets
+// relative to the original input and leaves all following characters intact.
+struct RegexSubject<'a> {
+    text: &'a str,
+    split: Option<(String, Range<usize>)>,
+}
+
+impl<'a> RegexSubject<'a> {
+    fn new(text: &'a str) -> Self { Self { text, split: None } }
+
+    fn at(&mut self, pos: usize) -> &str {
+        if self.text.is_char_boundary(pos) { return self.text; }
+        let range = self.text.floor_char_boundary(pos)..self.text.ceil_char_boundary(pos);
+        let (view, previous) = self.split.get_or_insert_with(|| (self.text.to_owned(), 0..0));
+        if *previous != range {
+            view.replace_range(previous.clone(), &self.text[previous.clone()]);
+            view.replace_range(range.clone(), &"\0\0\0\0"[..range.len()]);
+            *previous = range;
+        }
+        view
+    }
+}
+
+impl Vm {
+    pub fn make_regex(&mut self, pattern: &str, flags: &str) -> RtResult<Value> {
+        let r = self.new_builtin("/regex", &[("name", Value::str(pattern)), ("flags", Value::str(flags))])?;
+        self.compile_regex(r.as_ref().unwrap(), pattern, flags)?;
+        Ok(r)
+    }
+
+    pub(crate) fn compile_regex(&mut self, id: ObjId, pattern: &str, flags: &str) -> RtResult<()> {
+        let has = |letter: u8| flags.bytes().any(|c| c.eq_ignore_ascii_case(&letter));
+        let mode = usize::from(has(b'i')) | (usize::from(has(b'm')) << 1);
+        let programs = &mut self.ext.regex_programs[mode];
+        let re = if let Some(compiled) = programs.get(pattern) {
+            compiled.clone()
+        } else {
+            let mut source = String::new();
+            if mode & 1 != 0 { source.push_str("(?i)"); }
+            source.push_str(&translate_dm_regex(pattern, mode & 1 != 0, mode & 2 != 0));
+            let compiled = match fancy_regex::Regex::new(&source) {
+                Ok(re) => std::rc::Rc::new(re),
+                Err(e) => return err(format!("bad regex {pattern:?}: {e}")),
+            };
+            // Bound retention for games which generate patterns from dynamic input.
+            if pattern.len() <= 4096 {
+                if programs.len() >= 32 { programs.clear(); }
+                programs.insert(pattern.to_owned(), compiled.clone());
+            }
+            compiled
+        };
+        self.ext.regexes.insert(id, RegexState { re, global: has(b'g') });
+        Ok(())
+    }
+
+    /// `/regex.Find(text, start, end)`; also used by findtext(text, regex).
+    pub fn regex_find_rc(&mut self, id: ObjId, hay_rc: &std::rc::Rc<str>, start: Option<f32>, end: f32, chars: bool) -> RtResult<Value> {
+        let hay: &str = hay_rc.as_ref();
+        let Some(st) = self.ext.regexes.get(&id) else { return err("regex not compiled") };
+        let global = st.global;
+        let vars = &self.obj(id).unwrap().vars;
+        let same_text = global && matches!(vars.get_sym(sym::STAT_NAME),
+            Some(Value::Text(prev)) if prev.flat_ptr_eq(hay_rc) || prev.flat().as_ref() == hay);
+        let start = if same_text {
+            vars.get_sym(sym::NEXT).and_then(|v| match v {
+                Value::Num(n) => Some(*n), _ => None,
+            }).unwrap_or(1.0)
+        } else {
+            start.unwrap_or(1.0)
+        };
+        let mut subject = RegexSubject::new(hay);
+        let found = match regex_bounds(hay, start, end, chars) {
+            Some((from, to, allow_end)) if from <= to => {
+                st.re.captures_from_pos(subject.at(from), from).ok().flatten().filter(|c| {
+                    let index = c.get(0).unwrap().start();
+                    index < to || (allow_end && index == to)
+                })
+            }
+            _ => None,
+        };
+        let o = self.obj_mut(id).unwrap();
+        if global && !same_text {
+            o.vars.insert_sym(sym::STAT_NAME, Value::Text(Text::plain_rc(hay_rc.clone())));
+        }
+        match found {
+            Some(c) => {
+                let m = c.get(0).unwrap();
+                // Find exposes zero-width captures as null. The whole match
+                // and the arguments to replacement callbacks keep empty text.
+                let groups: Vec<Value> = (1..c.len()).map(|i| {
+                    c.get(i).filter(|g| !g.as_str().is_empty())
+                        .map(|g| Value::Text(Text::from_dm_bytes(&hay.as_bytes()[g.range()]))).unwrap_or(Value::Null)
+                }).collect();
+                o.vars.insert_sym(sym::MATCH, Value::Text(Text::from_dm_bytes(&hay.as_bytes()[m.range()])));
+                let group = Value::list(groups);
+                let old = o.vars.insert_sym(sym::GROUP, group.clone());
+                self.gc_retain(&group);
+                if let Some(old) = old {
+                    self.gc_release(&old);
+                }
+                let o = self.obj_mut(id).unwrap();
+                let index = if chars { hay[..m.start()].chars().count() } else { m.start() };
+                o.vars.insert_sym(sym::INDEX, Value::Num((index + 1) as f32));
+                if global {
+                    let finish = if chars { hay[..m.end()].chars().count() } else { m.end() };
+                    let next = if m.end() == m.start() { finish + 2 } else { finish + 1 };
+                    o.vars.insert_sym(sym::NEXT, Value::Num(next as f32));
+                }
+                Ok(Value::Num((index + 1) as f32))
+            }
+            None => {
+                if global { o.vars.insert_sym(sym::NEXT, Value::Null); }
+                Ok(Value::Num(0.0))
+            }
+        }
+    }
+
+    pub fn regex_replace(&mut self, id: ObjId, input: &Value, rep: &Value, usr: Value, start: f32, end: f32, chars: bool) -> RtResult<Value> {
+        let Some(st) = self.ext.regexes.get(&id) else { return err("regex not compiled") };
+        let re = st.re.clone();
+        let global = st.global;
+        // A zero-width pattern can match null just like an empty haystack.
+        // A failed search, however, returns the original null value.
+        let hay = self.flat(input);
+        let keep_null = matches!(input, Value::Null);
+        let Some((from, to, allow_end)) = regex_bounds(&hay, start, end, chars) else {
+            return Ok(if keep_null { Value::Null } else { Value::str(&hay) });
+        };
+        let mut subject = RegexSubject::new(&hay);
+        let bytes = hay.as_bytes();
+        let mut out = Vec::new();
+        let mut last = 0;
+        let mut pos = from;
+        let mut found = false;
+        let mut matched = None;
+        while pos < to || (allow_end && pos == to) {
+            let Ok(Some(c)) = re.captures_from_pos(subject.at(pos), pos) else { break };
+            let m = c.get(0).unwrap();
+            // End bounds the start of a match; the match may extend past it.
+            if m.start() > to || (m.start() == to && !allow_end) { break; }
+            found = true;
+            out.extend_from_slice(&bytes[last..m.start()]);
+            let group = |i| c.get(i).map(|g| &bytes[g.range()]);
+            let replacement_start = out.len();
+            match rep {
+                Value::ProcRef(pr) => {
+                    let args = (0..c.len()).map(|i| (None, group(i)
+                        .map(|g| Value::Text(Text::from_dm_bytes(g))).unwrap_or(Value::Null))).collect();
+                    let name = pr.name.clone();
+                    let mut f = Frame::new(Value::Null, usr.clone());
+                    let r = self.call_global_pub(&mut f, &name, args)?;
+                    out.extend_from_slice(self.flat(&r).as_bytes());
+                }
+                other => {
+                    let replacement = self.flat(other);
+                    let mut iter = replacement.bytes();
+                    while let Some(b) = iter.next() {
+                        if b != b'$' { out.push(b); continue; }
+                        match iter.next() {
+                            Some(n @ b'0'..=b'9') => out.extend_from_slice(group((n - b'0') as usize).unwrap_or_default()),
+                            Some(b'&') => out.extend_from_slice(&bytes[m.range()]),
+                            Some(b'`') => out.extend_from_slice(&bytes[..m.start()]),
+                            Some(b'\'') => out.extend_from_slice(&bytes[m.end()..]),
+                            Some(b'$') | None => out.push(b'$'),
+                            Some(n) => out.extend_from_slice(&[b'$', n]),
+                        }
+                    }
+                }
+            }
+            if !global {
+                matched = Some((m.start(), out.len() - replacement_start));
+            }
+            last = m.end();
+            if !global { break; }
+            // Even Replace_char advances one byte following an empty match.
+            pos = m.end() + usize::from(m.start() == m.end());
+        }
+        if !found && keep_null { return Ok(Value::Null); }
+        out.extend_from_slice(&bytes[last..]);
+        let result = Value::Text(Text::from_dm_bytes(&out));
+        if let Some((index, replacement_len)) = matched {
+            let o = self.obj_mut(id).unwrap();
+            o.vars.insert_sym(sym::STAT_NAME, result.clone());
+            o.vars.insert_sym(sym::INDEX, Value::Num((index + 1) as f32));
+            o.vars.insert_sym(sym::NEXT, Value::Num((index + replacement_len + 1) as f32));
+        }
+        Ok(result)
+    }
+
+    pub fn regex_id(&self, v: &Value) -> Option<ObjId> {
+        v.as_ref().filter(|id| self.ext.regexes.contains_key(id))
+    }
+    pub(crate) fn ext_regex(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
+        Ok(Some(match name {
+            "regex" => {
+                if let Some(id) = self.regex_id(&arg(a, 0)) {
+                    // regex(existing) copies it
+                    let (pat, flags) = {
+                        let o = self.obj(id).unwrap();
+                        (o.vars.get_sym(sym::NAME).cloned().unwrap_or(Value::Null), o.vars.get_sym(sym::FLAGS).cloned().unwrap_or(Value::Null))
+                    };
+                    let (p, fl) = (self.flat(&pat).to_string(), self.flat(&flags).to_string());
+                    self.make_regex(&p, &fl)?
+                } else {
+                    let (p, fl) = (s(self, 0).to_string(), s(self, 1).to_string());
+                    self.make_regex(&p, &fl)?
+                }
+            }
+            "REGEX_QUOTE" => Value::str(&fancy_regex::escape(&s(self, 0))),
+            "REGEX_QUOTE_REPLACEMENT" => Value::str(&s(self, 0).replace('$', "$$")),
+            _ => return Ok(None),
+        }))
+    }
+
+
+    pub(crate) fn regex_method(&mut self, ty_path: &str, id: ObjId, name: &str, args: &[Value], usr: Value) -> RtResult<Option<Value>> {
+        Ok(Some(match (ty_path, name) {
+            ("/regex", "New") => {
+                let (p, fl) = (self.flat(&arg(args, 0)).to_string(), self.flat(&arg(args, 1)).to_string());
+                let o = self.obj_mut(id).unwrap();
+                o.vars.insert_sym(sym::NAME, Value::str(&p));
+                o.vars.insert_sym(sym::FLAGS, Value::str(&fl));
+                self.compile_regex(id, &p, &fl)?;
+                Value::Null
+            }
+            ("/regex", "Find") | ("/regex", "Find_char") => {
+                let hay = self.flat(&arg(args, 0));
+                let start = match args.get(1) { Some(Value::Num(n)) => Some(*n), _ => None };
+                self.regex_find_rc(id, &hay, start, num(args, 2, 0.0), name == "Find_char")?
+            }
+            ("/regex", "Replace") | ("/regex", "Replace_char") => {
+                let start = match args.get(2) { Some(Value::Num(n)) => *n, _ => 1.0 };
+                self.regex_replace(id, &arg(args, 0), &arg(args, 1), usr, start, num(args, 3, 0.0), name == "Replace_char")?
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+}
+
+
+type PatternChars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+fn shorthand(c: char) -> Option<&'static str> {
+    Some(match c {
+        'w' => "[A-Za-z0-9_]",
+        'W' => r"[^A-Za-z0-9_\r\n]",
+        'l' => "[A-Za-z]",
+        'L' => r"[^A-Za-z\r\n]",
+        'd' => "[0-9]",
+        'D' => r"[^0-9\r\n]",
+        's' => r"[\x01-\x09\x0b\x0c\x0e-\x20]",
+        'S' => r"[^\x01-\x20]",
+        _ => return None,
+    })
+}
+
+fn hex_escape(it: &mut PatternChars, kind: char) -> Option<char> {
+    let digits = match kind { 'x' => 2, 'u' => 4, 'U' => 6, _ => return None };
+    let mut value = 0;
+    for _ in 0..digits {
+        value = value * 16 + it.next_if(char::is_ascii_hexdigit)?.to_digit(16)?;
+    }
+    char::from_u32(value)
+}
+
+fn push_code(out: &mut String, c: char) {
+    use std::fmt::Write as _;
+    write!(out, "\\x{{{:x}}}", c as u32).unwrap();
+}
+
+fn lower(c: char) -> char { c.to_lowercase().next().unwrap() }
+
+fn alternate_case(c: char) -> char {
+    if lower(c) != c { return lower(c); }
+    // DM uses one code point per endpoint (e.g. sharp s never becomes SS).
+    let mut up = c.to_uppercase();
+    let first = up.next().unwrap();
+    if up.next().is_none() { first } else { c }
+}
+
+// Ordinary literals compare their lowercase code points. ASCII and multibyte
+// literals remain distinct, including k and Kelvin sign. A bracket expression
+// instead compiles two concrete endpoints and is handled by translate_class.
+fn push_literal(out: &mut String, c: char, insensitive: bool) {
+    if !insensitive || (c.is_ascii() && !matches!(c, 'k' | 'K' | 's' | 'S')) {
+        push_code(out, c);
+        return;
+    }
+    out.push_str("(?-i:[");
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+        out.push(c.to_ascii_uppercase());
+    } else {
+        static CAPITALS: std::sync::OnceLock<crate::fast::HashMap<char, Vec<char>>> = std::sync::OnceLock::new();
+        let capitals = CAPITALS.get_or_init(|| {
+            let mut result = crate::fast::HashMap::<char, Vec<char>>::default();
+            for u in (128..=0x10ffff).filter_map(char::from_u32) {
+                if lower(u) != u { result.entry(lower(u)).or_default().push(u); }
+            }
+            result
+        });
+        let key = lower(c);
+        if !key.is_ascii() { push_code(out, key); }
+        if let Some(variants) = capitals.get(&key) {
+            for &v in variants { push_code(out, v); }
+        }
+    }
+    out.push_str("])");
+}
+
+enum ClassItem {
+    Literal(char),
+    Dash,
+    Set(String),
+}
+
+fn push_interval(out: &mut String, first: char, last: char, insensitive: bool) {
+    let mut range = |a, b| {
+        push_code(out, a);
+        if a < b || (!insensitive && a != b) {
+            out.push('-');
+            push_code(out, b);
+        }
+    };
+    range(first, last);
+    if insensitive {
+        let (a, b) = (alternate_case(first), alternate_case(last));
+        if (a, b) != (first, last) { range(a, b); }
+    }
+}
+
+fn translate_class(it: &mut PatternChars, out: &mut String, insensitive: bool) {
+    out.push_str("(?-i:[");
+    if it.next_if_eq(&'^').is_some() { out.push('^'); }
+    let mut items = Vec::new();
+    if it.next_if_eq(&']').is_some() { items.push(ClassItem::Literal(']')); }
+    while let Some(c) = it.next() {
+        let item = match c {
+            ']' => {
+                let mut items = items.as_slice();
+                while let Some((item, rest)) = items.split_first() {
+                    match (item, rest) {
+                        (ClassItem::Literal(a), [ClassItem::Dash, ClassItem::Literal(b), tail @ ..]) => {
+                            push_interval(out, *a, *b, insensitive);
+                            items = tail;
+                            continue;
+                        }
+                        (ClassItem::Literal(a), _) => push_interval(out, *a, *a, insensitive),
+                        (ClassItem::Set(s), _) => out.push_str(s),
+                        (ClassItem::Dash, _) => push_code(out, '-'),
+                    }
+                    items = rest;
+                }
+                out.push_str("])");
+                return;
+            }
+            '-' => ClassItem::Dash,
+            '\\' => {
+                let Some(n) = it.next() else { break };
+                if let Some(set) = shorthand(n) { ClassItem::Set(set.into()) }
+                else if matches!(n, 'x' | 'u' | 'U') {
+                    let Some(c) = hex_escape(it, n) else { break };
+                    ClassItem::Literal(c)
+                } else if matches!(n, 'b' | 'B') || !n.is_ascii_alphabetic() { ClassItem::Literal(n) }
+                else { ClassItem::Set(format!("\\{n}")) }
+            }
+            _ => ClassItem::Literal(if insensitive { lower(c) } else { c }),
+        };
+        items.push(item);
+    }
+    // Leave malformed classes unclosed for the compiler to diagnose.
+}
+
+/// Translate DM regular expressions into the UTF-8 backend's dialect.
+fn translate_dm_regex(p: &str, insensitive: bool, multiline: bool) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut it = p.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                let Some(n) = it.next() else { out.push('\\'); break };
+                if matches!(n, 'b' | 'B') {
+                    let word = "[A-Za-z0-9_]";
+                    let (left, right) = if n == 'b' { ("=", "!") } else { ("!", "=") };
+                    out.push_str(&format!("(?-i:(?<{left}{word})(?!{word})|(?<{right}{word})(?={word}))"));
+                } else if let Some(set) = shorthand(n) {
+                    out.push_str("(?-i:");
+                    out.push_str(set);
+                    out.push(')');
+                } else if matches!(n, 'x' | 'u' | 'U') && it.peek().is_some_and(char::is_ascii_hexdigit) {
+                    if let Some(c) = hex_escape(&mut it, n) { push_literal(&mut out, c, insensitive); }
+                    else { out.push_str(r"\x{}"); }
+                } else {
+                    out.push('\\');
+                    out.push(n);
+                }
+            }
+            '[' => translate_class(&mut it, &mut out, insensitive),
+            '.' => out.push_str(r"[^\r\n]"),
+            '^' if multiline => out.push_str(r"(?:\A|(?<=\n)|(?<=\r)(?!\n))"),
+            '$' if multiline => out.push_str(r"(?=[\r\n]|\z)"),
+            // Keep backend group flags and capture names as syntax.
+            '(' if it.next_if_eq(&'?').is_some() => {
+                out.push_str("(?");
+                while let Some(c) = it.next_if(|c| c.is_ascii_alphabetic() || *c == '-') { out.push(c); }
+                if it.peek() == Some(&'<') {
+                    out.push(it.next().unwrap());
+                    while let Some(c) = it.next_if(|c| c.is_alphanumeric() || *c == '_') { out.push(c); }
+                }
+            }
+            'k' | 'K' | 's' | 'S' if insensitive => push_literal(&mut out, c, true),
+            c if insensitive && !c.is_ascii() => push_literal(&mut out, c, true),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Text helpers used by findtext/replacetext/splittext when given a /regex.
+pub fn split_regex(vm: &Vm, id: ObjId, hay: &str) -> Vec<Value> {
+    let Some(st) = vm.ext.regexes.get(&id) else { return vec![Value::str(hay)] };
+    let mut out = Vec::new();
+    let mut last = 0;
+    let mut pos = 0;
+    while pos <= hay.len() {
+        let Ok(Some(m)) = st.re.find_from_pos(hay, pos) else { break };
+        if m.end() == m.start() {
+            pos = m.end() + hay[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            continue;
+        }
+        out.push(Value::str(&hay[last..m.start()]));
+        last = m.end();
+        pos = m.end();
+    }
+    out.push(Value::str(&hay[last.min(hay.len())..]));
+    out
+}

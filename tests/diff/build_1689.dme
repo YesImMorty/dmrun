@@ -1,0 +1,12 @@
+/datum/rot/proc/operator_turn(angle)
+    return angle + 1
+/world/New()
+    var/datum/rot/R = new
+    world.log << "turn [turn(R, 37)] pick [pick(alist(123 = "value"))] weighted [pick(0;"never", 100;"yes")]"
+    var/obj/O = new
+    var/list/M = list(1,0,0,0.1, 0,1,0,0.2, 0,0,1,0.3, 0.4,0.5,0.6,0.5, 0,0,0,0.2)
+    O.color = M
+    world.log << "before [O.alpha] [O.color[16]]"
+    O.alpha = 64
+    world.log << "after [O.alpha] [O.color[4]] [O.color[13]] [O.color[16]] [O.color[20]] original [M[16]]"
+    shutdown()

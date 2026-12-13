@@ -1,0 +1,7 @@
+// world/client vars that read back differently from how they are set.
+/world
+	view = "15x15"
+
+/world/New()
+	world.log << "view [world.view] [isnum(world.view)] [3 - world.view]"
+	del(world)

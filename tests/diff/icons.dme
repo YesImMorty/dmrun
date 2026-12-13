@@ -1,0 +1,96 @@
+// /icon objects: pixel operations, sampled with GetPixel.
+
+/proc/px(icon/I, state)
+	var/t = ""
+	var/w = I.Width()
+	var/h = I.Height()
+	for(var/y in list(1, round(h / 4), round(h / 2), round(h * 3 / 4), h))
+		for(var/x in list(1, round(w / 4), round(w / 2) + 1, round(w * 3 / 4), w))
+			var/p = state == null ? I.GetPixel(x, y) : I.GetPixel(x, y, state)
+			t += "[p ? p : "-"] "
+	return "[w]x[h] [t]"
+
+/world/New()
+	var/icon/A = icon('icons/walls.dmi', "riveted")
+	world.log << "states [jointext(icon_states(A), ",")]/[length(icon_states(A))] [jointext(A.IconStates(), ",")] [isicon(A)] [isicon('icons/walls.dmi')] [isicon("x")]"
+	world.log << "base [px(A)]"
+	var/icon/B = icon(A)
+	B.Blend("#ff000080", ICON_MULTIPLY)
+	world.log << "mulcolor [px(B)]"
+	B = icon(A)
+	B.Blend("#204060", ICON_ADD)
+	world.log << "addcolor [px(B)]"
+	B = icon(A)
+	B.Blend("#204060", ICON_SUBTRACT)
+	world.log << "subcolor [px(B)]"
+	B = icon(A)
+	B.Blend(icon('icons/pets.dmi', "petcollar"), ICON_OVERLAY)
+	world.log << "overlay [px(B)]"
+	B = icon(A)
+	B.Blend(icon('icons/pets.dmi', "petcollar"), ICON_MULTIPLY)
+	world.log << "mulicon [px(B)]"
+	B = icon(A)
+	B.Blend(icon('icons/pets.dmi', "petcollar"), ICON_UNDERLAY)
+	world.log << "underlay [px(B)]"
+	B = icon(A)
+	B.Blend(icon('icons/pets.dmi', "petcollar"), ICON_OVERLAY, 5, 9)
+	world.log << "offset [px(B)]"
+	B = icon(A)
+	B.Scale(16, 8)
+	world.log << "scale [px(B)]"
+	B = icon(A)
+	B.Scale(64, 64)
+	world.log << "scaleup [px(B)]"
+	B = icon(A)
+	B.Crop(5, 3, 20, 30)
+	world.log << "crop [px(B)]"
+	B = icon(A)
+	B.Shift(EAST, 3)
+	world.log << "shift [px(B)]"
+	B = icon(A)
+	B.Shift(NORTH, 5, 1)
+	world.log << "shiftwrap [px(B)]"
+	B = icon(A)
+	B.Flip(EAST)
+	world.log << "flip [px(B)]"
+	B = icon(A)
+	B.Turn(90)
+	world.log << "turn [px(B)]"
+	B = icon(A)
+	B.MapColors(0.3, 0.3, 0.3, 0.59, 0.59, 0.59, 0.11, 0.11, 0.11)
+	world.log << "mapgrey [px(B)]"
+	B = icon(A)
+	B.MapColors("#ff0000", "#00ff00", "#0000ff", "#202020")
+	world.log << "mapstr [px(B)]"
+	B = icon(A)
+	B.DrawBox("#123456", 2, 2, 10, 20)
+	B.DrawBox(null, 20, 20, 25, 25)
+	world.log << "box [px(B)]"
+	B = icon(A)
+	B.SetIntensity(1.5, 0.5, 1)
+	world.log << "intensity [px(B)]"
+	var/c = A.GetPixel(16, 16)
+	B = icon(A)
+	B.SwapColor(c, "#00ff00")
+	world.log << "swap [c] [px(B)]"
+	var/icon/C = icon('icons/pets.dmi', "corgitag")
+	world.log << "dirs [px(icon(C, dir = EAST))] [px(icon(C, dir = NORTH))]"
+	var/icon/D = new
+	D.Insert(icon('icons/walls.dmi', "iron0"), "one")
+	D.Insert(icon('icons/walls.dmi', "iron1"), "two")
+	D.Insert(icon('icons/walls.dmi', "iron2"), "two")
+	world.log << "insert [jointext(D.IconStates(), ",")] [D.Width()] [px(D, "two")]"
+	var/icon/E = new('icons/walls.dmi', "iron3")
+	world.log << "new [px(E)]"
+	var/obj/O = new
+	O.icon = B
+	B.Blend("#000000", ICON_MULTIPLY)
+	var/icon/F = icon(O.icon)
+	world.log << "frozen [px(F)]"
+	// icon2base64() as tg does it: through a savefile's text export.
+	var/savefile/S = new
+	S["dummy"] << icon('icons/walls.dmi', "riveted")
+	var/list/partial = splittext(S.ExportText("dummy"), "{")
+	var/b64 = replacetext(copytext_char(partial[2], 3, -5), "\n", "")
+	world.log << "b64 [length(partial)] [copytext(b64, 1, 6)] [findtext(b64, "\"")] [findtext(b64, "\n")] [S["dummy"] ? 1 : 0] [isicon(S["dummy"])]"
+	del(world)

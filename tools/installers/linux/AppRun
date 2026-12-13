@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# AppImage AppRun entry point for DMRun Client.
+#
+# Supports one-click system integration directly from the AppImage:
+#   ./DMRun-Client-x86_64.AppImage --install     Register desktop icon, PATH/env, and dmrun://
+#   ./DMRun-Client-x86_64.AppImage --uninstall   Cleanly remove desktop icon, PATH/env, and dmrun://
+#   ./DMRun-Client-x86_64.AppImage --check-deps  Check host runtime libraries & print install hint
+#   ./DMRun-Client-x86_64.AppImage [ARGS...]     Launch DMRun Client
+
+set -euo pipefail
+
+resolve_appdir() {
+    local src="${BASH_SOURCE[0]}"
+    while [[ -L "$src" ]]; do
+        local dir target
+        dir=$(cd -P -- "$(dirname -- "$src")" && pwd)
+        target=$(readlink -- "$src")
+        [[ "$target" == /* ]] && src="$target" || src="$dir/$target"
+    done
+    cd -P -- "$(dirname -- "$src")" && pwd
+}
+
+APPDIR=$(resolve_appdir)
+CLIENT_HOME="$APPDIR/usr/lib/dmrun-client"
+INTEGRATE="$CLIENT_HOME/lib/integrate-linux.sh"
+LAUNCHER="$CLIENT_HOME/dmrun-client-launcher.sh"
+BIN="$CLIENT_HOME/bin/dmrun-client"
+
+# When running as a mounted AppImage, $APPIMAGE holds the outer .AppImage file path;
+# when running from an unpacked DMRunClient.AppDir, fall back to $APPDIR/AppRun.
+SELF_EXEC="${APPIMAGE:-$APPDIR/AppRun}"
+META_PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/dmrun-client-appimage"
+
+case "${1:-}" in
+    --install|--integrate)
+        shift
+        mkdir -p -- "$META_PREFIX"
+        exec "$INTEGRATE" install \
+            --user \
+            --prefix "$META_PREFIX" \
+            --launcher "$SELF_EXEC" \
+            --icons-src "$APPDIR/usr/share/icons/hicolor" \
+            --bin "$BIN" \
+            --uninstall-cmd "$SELF_EXEC" \
+            --uninstall-args "--uninstall" \
+            "$@"
+        ;;
+    --uninstall|--unintegrate)
+        shift
+        exec "$INTEGRATE" uninstall \
+            --user \
+            --prefix "$META_PREFIX" \
+            --remove-prefix \
+            "$@"
+        ;;
+    --check-deps)
+        exec "$INTEGRATE" check-deps "$BIN"
+        ;;
+esac
+
+export DMRUN_CLIENT_HOME="$CLIENT_HOME"
+if [[ -z "${DMRUN_BIN:-}" && -x "$CLIENT_HOME/bin/dmrun" ]]; then
+    export DMRUN_BIN="$CLIENT_HOME/bin/dmrun"
+fi
+if [[ -z "${DMRUN_STUDIO_WEB_DIR:-}" && -f "$CLIENT_HOME/studio/dist/index.html" ]]; then
+    export DMRUN_STUDIO_WEB_DIR="$CLIENT_HOME/studio/dist"
+fi
+if [[ -z "${DMRUN_LAUNCHER_PRESETS:-}" && -f "$CLIENT_HOME/launcher-presets.json" ]]; then
+    export DMRUN_LAUNCHER_PRESETS="$CLIENT_HOME/launcher-presets.json"
+fi
+exec "$LAUNCHER" "$@"

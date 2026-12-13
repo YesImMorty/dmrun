@@ -1,0 +1,12 @@
+/proc/range_values(side)
+	var/list/out = list()
+	for(var/i in (side == 1) ? 1 : 2 to 4 step 2)
+		out += i
+	return jointext(out, ",")
+/proc/type_loop()
+	for(var/datum/thing)
+		break
+	return "done"
+/world/New()
+	world.log << "range [range_values(1)] [range_values(0)] [type_loop()]"
+	del world

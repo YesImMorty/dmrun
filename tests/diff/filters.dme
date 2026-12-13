@@ -1,0 +1,34 @@
+/atom/movable/screen
+
+/world/New()
+    ..()
+    var/dm_filter/A = filter(type = "alpha", render_source = "*mask", flags = 1, x = 3, y = -2)
+    world.log << "[A.type] [A.render_source] [A.flags] [A.x] [A.y]"
+    A.x = 5
+    world.log << "[A.x]"
+    var/dm_filter/C = filter(type = "color", color = list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0.2,0,0,0))
+    world.log << "[C.type] [C.color[17]]"
+    var/obj/O = new
+    O.filters += A
+    world.log << "[O.filters.len] [O.filters[1]:type] [O.filters[1]:x]"
+    A.x = 9
+    world.log << "[A.x] [O.filters[1]:x]"
+    var/dm_filter/B = filter(type = "alpha")
+    world.log << "[B.x] [B.y] [B.flags]"
+    var/list/options = list("type" = "alpha", "render_source" = "*other", "flags" = 1)
+    var/dm_filter/D = filter(arglist(options))
+    var/obj/P = new
+    P.filters = list(D)
+    D.flags = 0
+    world.log << "[P.filters[1]:type] [P.filters[1]:render_source] [P.filters[1]:flags]"
+    P.filters[1]:flags = 0
+    world.log << "[P.filters[1]:flags]"
+    var/atom/movable/M = new
+    var/atom/movable/screen/S = new
+    var/image/I = image(null)
+    world.log << "[isloc(M)] [isloc(S)] [isloc(O)] [isloc(I)]"
+    var/dm_filter/DROP = filter(type = "drop_shadow")
+    world.log << "[DROP.x] [DROP.y] [DROP.size] [DROP.offset] [DROP.color]"
+    var/dm_filter/OUTLINE = filter(type = "outline")
+    world.log << "[OUTLINE.size] [OUTLINE.color] [OUTLINE.flags]"
+    del(world)

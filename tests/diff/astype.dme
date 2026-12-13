@@ -1,0 +1,24 @@
+// astype(): explicit and implied types; non-objects give null.
+/datum/a
+/datum/a/b
+/datum/c
+/proc/show(x)
+	return isnull(x) ? "null" : "[x:type]"
+/world/New()
+	var/datum/a/A = new
+	var/datum/a/b/B = new
+	var/datum/c/C = new
+	world.log << show(astype(B, /datum/a))
+	world.log << show(astype(C, /datum/a))
+	var/datum/a/x = astype(B)
+	world.log << show(x)
+	var/datum/a/y = astype(C)
+	world.log << show(y)
+	var/datum/a/z = astype(1)
+	world.log << show(z)
+	var/datum/a/w = astype(A)
+	world.log << show(w)
+	var/datum/a/u
+	u = astype(C)
+	world.log << show(u)
+	del world

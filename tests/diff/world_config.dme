@@ -1,0 +1,16 @@
+// world.GetConfig / world.SetConfig for env and no-hub vs hub ban/admin lists.
+
+/world/New()
+	..()
+	world.log << "env_path=[world.GetConfig("env", "PATH") ? 1 : 0]"
+	world.SetConfig("env", "DMRUN_WORLD_CONFIG_TEST", "ok")
+	world.log << "env_set=[world.GetConfig("env", "DMRUN_WORLD_CONFIG_TEST")]"
+	world.SetConfig("env", "DMRUN_WORLD_CONFIG_TEST", null)
+	world.log << "env_cleared=[isnull(world.GetConfig("env", "DMRUN_WORLD_CONFIG_TEST"))]"
+	world.log << "env_list_null=[isnull(world.GetConfig("env"))]"
+	world.log << "nohub_ban_null=[isnull(world.GetConfig("ban"))]"
+	world.log << "admin_islist=[islist(world.GetConfig("admin"))]"
+	world.hub = "Local.Test"
+	var/list/bans = world.GetConfig("ban")
+	world.log << "hub_ban_islist=[islist(bans)]"
+	del(world)

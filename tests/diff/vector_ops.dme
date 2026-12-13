@@ -1,0 +1,114 @@
+// /vector BYOND 516 semantics: indexing, equiv, unary, len/size, compound mutation, math procs.
+/proc/vfmt(vector/V)
+	return "([round(V.x, 0.001)],[round(V.y, 0.001)][V.len == 3 ? ",[round(V.z, 0.001)]" : ""]) len=[V.len]"
+
+/world/New()
+	var/vector/v = vector(3, 4)
+	var/vector/w = vector(3, 4)
+	var/vector/u = vector(3, 5)
+	var/vector/v3 = vector(1, 2, 3)
+
+	// Identity vs value equivalence.
+	world.log << "eq=[v == v],[v == w],[v != u]"
+	world.log << "equiv=[v ~= w],[v ~= u],[v ~= vector(3,4,0)],[v ~! u],[vector(1,0) ~= 1]"
+
+	// 1-based indexing read & bounds/type errors.
+	world.log << "idx=[v[1]],[v[2]],[v[1.9]],[v3[3]]"
+	var/caught = 0
+	try
+		var/x = v[3]
+		world.log << "bad1=[x]"
+	catch(var/exception/e1)
+		caught += istype(e1)
+	try
+		var/y = v[0]
+		world.log << "bad2=[y]"
+	catch(var/exception/e2)
+		caught += istype(e2)
+	try
+		var/z = v["x"]
+		world.log << "bad3=[z]"
+	catch(var/exception/e3)
+		caught += istype(e3)
+	try
+		v[1] = 10
+	catch(var/exception/e4)
+		caught += istype(e4)
+	try
+		v[2] += 5
+	catch(var/exception/e5)
+		caught += istype(e5)
+	world.log << "idx_errs=[caught]"
+
+	// Unary ops on a fresh vector (avoid relying on v after out/ro error).
+	var/vector/vo = vector(3, 4)
+	var/vector/nv = -vo
+	world.log << "neg=[vfmt(nv)] orig=[vfmt(vo)] diff=[nv != vo]"
+	world.log << "bool=[!vector(0,1)],[!vector(0,0)],[vector(0,0) ? 1 : 0]"
+	world.log << "bitnot=[~v]"
+
+	// len and size assignment.
+	var/vector/lv = vector(5, 6)
+	lv.len = 3
+	world.log << "len3=[vfmt(lv)]"
+	lv.len = 2
+	world.log << "len2=[vfmt(lv)]"
+	var/sz_errs = 0
+	for(var/bad in list(0, 1, 4, -1))
+		try
+			lv.len = bad
+		catch(var/exception/eb)
+			sz_errs += istype(eb)
+	world.log << "len_errs=[sz_errs]"
+	var/vector/sv = vector(1, 2)
+	sv.size = 5
+	world.log << "sv5=[vfmt(sv)] sz=[round(sv.size, 0.001)]"
+	sv.size = -5
+	world.log << "sv_neg=[vfmt(sv)] sz=[round(sv.size, 0.001)]"
+	sv.size = 0
+	world.log << "sv0=[vfmt(sv)]"
+
+	// for(in) yields nothing for vectors.
+	var/iterated = 0
+	for(var/c in v3)
+		iterated++
+	for(var/c as anything in v3)
+		iterated++
+	world.log << "for_in=[iterated]"
+
+	// Compound ops mutate in-place when both cur and result are vectors.
+	var/vector/ca = vector(2, 4)
+	var/vector/cb = ca
+	ca += vector(1, 3)
+	world.log << "c_add=[vfmt(cb)] same=[ca == cb]"
+	ca -= vector(1, 1)
+	world.log << "c_sub=[vfmt(cb)] same=[ca == cb]"
+	ca *= 2
+	world.log << "c_mul=[vfmt(cb)] same=[ca == cb]"
+	ca /= 2
+	world.log << "c_div=[vfmt(cb)] same=[ca == cb]"
+
+	// Componentwise binops & math procs.
+	world.log << "vmul=[vfmt(vector(1, 2) * vector(3, 4))] vdiv=[vfmt(vector(2, 4) / vector(1, 2))]"
+	world.log << "abs=[abs(vector(-3, 4))] len=[length(v3)]"
+	world.log << "round=[vfmt(round(vector(1.7, -2.3)))] [vfmt(round(vector(1.7, -2.3), 0.5))] [vfmt(round(vector(1.7, -2.3), vector(0.5, 1)))]"
+	world.log << "fct=[vfmt(floor(vector(1.7, -2.3)))] [vfmt(ceil(vector(1.2, -2.7)))] [vfmt(trunc(vector(1.7, -2.3)))]"
+	world.log << "sign=[vfmt(sign(vector(-2, 0, 5)))]"
+	world.log << "lerp=[vfmt(lerp(vector(0, 10), vector(10, 20), 0.25))]"
+	world.log << "min_len=[vfmt(min(vector(1, 5), vector(1, 2, 3)))] max_list=[vfmt(max(list(vector(1, 5), vector(3, 2))))]"
+	world.log << "clamp_v=[vfmt(clamp(vector(1, 2), vector(0, 0, 1), vector(5, 5, 5)))]"
+	var/m_errs = 0
+	try
+		clamp(vector(-1, 5), 0, 3)
+	catch(var/exception/em1)
+		m_errs += istype(em1)
+	try
+		min(vector(1, 5), 2)
+	catch(var/exception/em2)
+		m_errs += istype(em2)
+	try
+		lerp(vector(0, 1), vector(2, 3), vector(0.5, 0.5))
+	catch(var/exception/em3)
+		m_errs += istype(em3)
+	world.log << "math_errs=[m_errs]"
+	del(world)

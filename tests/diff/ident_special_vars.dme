@@ -1,0 +1,59 @@
+// Bare identifier reads inside procs for lazy/synthetic engine vars.
+/var/list/overlays = list("global_ov")
+
+/datum/holder
+/datum/holder/proc/check_global()
+	return overlays.len
+
+/obj/box
+	icon_state = "box"
+
+/obj/box/proc/check_bare()
+	var/pl_off = isnull(pixloc)
+	loc = locate(2, 2, 1)
+	var/a = overlays.len
+	var/b = underlays.len
+	var/c = vis_contents.len
+	var/d = filters.len
+	var/e = verbs.len
+	var/matrix/M = transform
+	M.Scale(2, 3)
+	transform = M
+	overlays += "box_ov"
+	underlays += "box_un"
+	vis_contents.Cut()
+	var/obj/kid = new
+	vis_contents += kid
+	var/pl_type = istype(pixloc, /pixloc)
+	var/pl_x = pixloc.x
+	var/vtype = "[type]"
+	return "off=[pl_off],a=[a],b=[b],c=[c],d=[d],e=[e],ov=[overlays.len],un=[underlays.len],vc=[vis_contents.len],vc0=[kid.vis_locs.len],sx=[transform.a],sy=[transform.e],pl=[pl_type],plx=[pl_x],t=[vtype]"
+
+/mutable_appearance/sub
+/mutable_appearance/sub/proc/check_ma()
+	var/a = overlays.len
+	overlays += "ma_ov"
+	var/matrix/M = transform
+	M.Translate(4, -5)
+	transform = M
+	return "a=[a],ov=[overlays.len],tx=[transform.c],ty=[transform.f],app=[istype(appearance, /image)]"
+
+/world
+	maxx = 4
+	maxy = 4
+	maxz = 1
+
+/world/proc/check_world()
+	return "rt=[isnum(realtime)],td=[isnum(timeofday)],st=[istext(system_type)],tz=[isnum(timezone)],mx=[maxx],t=[isnum(time)]"
+
+/world/New()
+	var/datum/holder/H = new
+	world.log << "datum=[H.check_global()]"
+	var/obj/box/B = new
+	world.log << "box=[B.check_bare()]"
+	var/mutable_appearance/sub/MA = new
+	world.log << "ma=[MA.check_ma()]"
+	world.log << "world=[check_world()]"
+	var/vector/V = vector(3, 4)
+	world.log << "vec=[V.len],[V.size],[V.x],[V.y]"
+	del world

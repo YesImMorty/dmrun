@@ -1,0 +1,40 @@
+// Named arguments on icon(), new /icon(), and /icon methods preserve positional slots.
+/world/New()
+    var/icon/base = icon('icons/facings_square.dmi', "facings", SOUTH, 1)
+    var/icon/a = icon(base, "facings", frame = 1)
+    world.log << "a_pos_frame: [a.IconStates().len] px=[a.GetPixel(1,1)]"
+
+    var/icon/b = icon('icons/walls.dmi', "riveted", frame = 1)
+    world.log << "b_walls_frame1: [b.IconStates().len] px=[b.GetPixel(1,1)]"
+
+    var/icon/c = icon(icon = 'icons/facings_square.dmi', icon_state = "facings", dir = NORTH, frame = 1)
+    world.log << "c_icon_state: [c.IconStates().len] px=[c.GetPixel(1,1)]"
+
+    var/icon/e = new /icon(icon = 'icons/walls.dmi', icon_state = "riveted", frame = 1)
+    world.log << "e_new_icon: [e.IconStates().len] px=[e.GetPixel(1,1)]"
+
+    var/icon/reordered = icon(frame = 1, icon_state = "riveted", icon = 'icons/walls.dmi')
+    world.log << "reordered: [reordered.IconStates().len] px=[reordered.GetPixel(1,1)]"
+
+    var/icon/dup = icon('icons/walls.dmi', "riveted", dir = SOUTH, icon_state = "riveted")
+    world.log << "dup: [dup.IconStates().len] px=[dup.GetPixel(1,1)]"
+
+    var/icon/g = icon('icons/facings_square.dmi')
+    var/icon/ins = icon()
+    ins.Insert(g, "out", dir = WEST, frame = 1)
+    world.log << "ins_named: [ins.IconStates().len] px=[ins.GetPixel(1,1,"out",WEST,1)]"
+
+    var/icon/ins2 = icon()
+    ins2.Insert(new_icon = g, icon_state = "out", frame = 2, dir = EAST)
+    world.log << "ins2_named: f1=[ins2.GetPixel(1,1,"out",EAST,1)] f2=[ins2.GetPixel(1,1,"out",EAST,2)]"
+
+    var/icon/pix = icon('icons/facings_square.dmi')
+    world.log << "getpixel_named: [pix.GetPixel(x = 1, y = 1, dir = NORTH, frame = 2, icon_state = "facings")]"
+
+    var/savefile/F = new("icon_named_args.sav")
+    F["dummy"] << b
+    var/txt = F.ExportText("dummy")
+    var/list/p = splittext(txt, "{")
+    var/trimmed = length(p) >= 2 ? replacetext(copytext_char(p[2], 3, -5), "\n", "") : "NONE"
+    world.log << "export_parts=[length(p)] nonempty=[length(trimmed) > 100] png_hdr=[copytext_char(trimmed, 1, 12)]"
+    shutdown()

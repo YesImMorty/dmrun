@@ -1,0 +1,142 @@
+use crate::fast::HashMap;
+use std::time::Instant;
+use crate::value::{ObjId, Value};
+
+pub struct RegexState {
+    pub(crate) re: std::rc::Rc<fancy_regex::Regex>,
+    pub(crate) global: bool,
+}
+
+impl RegexState {
+    pub fn is_global(&self) -> bool {
+        self.global
+    }
+    pub fn set_global(&mut self, g: bool) {
+        self.global = g;
+    }
+}
+
+pub struct RustgJob {
+    pub(super) receiver: std::sync::mpsc::Receiver<String>,
+    pub(super) iconforge_output: Option<String>,
+}
+
+/// One walk*() in progress (BYOND keeps one per movable).
+pub struct Walk {
+    pub mover: ObjId,
+    /// walk, walk_to, walk_towards, walk_away or walk_rand.
+    pub kind: &'static str,
+    pub dir: i32,
+    pub target: Value,
+    /// Min (walk_to) or Max (walk_away).
+    pub range: f32,
+    /// Ticks between steps (at least one).
+    pub lag: f32,
+    /// World time of the next step.
+    pub due: f32,
+}
+
+#[derive(Default)]
+pub struct ExtState {
+    pub byond_api: crate::byond_api::Extensions,
+    pub extension_counts: HashMap<(String, String, &'static str), u64>,
+    /// Player port (native when enabled, otherwise HTTP), zero for an offline VM.
+    pub world_port: u16,
+    pub world_address: Option<crate::text::Text>,
+    pub native_resources: Option<std::sync::Arc<crate::byond_resources::Resources>>,
+    /// /generator datums.
+    pub generators: HashMap<ObjId, crate::generator::Gen>,
+    /// walk*() in progress, in the order they started (they step in that order).
+    pub walks: Vec<Walk>,
+    /// Extra overlapped turfs (`!= loc`) currently holding a movable in their `contents` due to `bound_*`/`step_*`.
+    pub bound_locs: HashMap<ObjId, Vec<ObjId>>,
+    /// Per-world config entries backing `world.GetConfig`/`SetConfig` (`"env"`, `"ban"`, `"admin"`, ...).
+    pub world_configs: HashMap<String, HashMap<String, Option<String>>>,
+    pub(super) world_bans: super::world_bans::WorldBans,
+    pub regexes: HashMap<ObjId, RegexState>,
+    // Compilation flags select a bucket. Match state and the global cursor belong to the datum.
+    pub(crate) regex_programs: [HashMap<String, std::rc::Rc<fancy_regex::Regex>>; 8],
+    pub ac: HashMap<String, (aho_corasick::AhoCorasick, Vec<String>)>,
+    pub timers: HashMap<String, Instant>,
+    /// Resource aliases for each active browser session.
+    pub rsc_cache: crate::net::RscCache,
+    pub(super) resource_pool: std::cell::RefCell<crate::net::ResourcePool>,
+    /// rust_g iconforge's GAGS configs.
+    pub gags: crate::gags::Gags,
+    /// rust_g jobs: results are removed after they are collected.
+    pub jobs: HashMap<String, RustgJob>,
+    pub(super) astar: super::rust_g::AstarGraph,
+    pub(super) redis_rq: super::rust_g::RedisQueue,
+    /// Pixel data of /icon objects.
+    pub cached_icon_files: std::cell::RefCell<HashMap<String, crate::icons::LoadedFile>>,
+    pub icons: HashMap<ObjId, crate::icons::IconObj>,
+    /// Lazy icon objects indexed by their backing file, for preserving snapshots on writes.
+    pub icon_file_refs: HashMap<String, Vec<ObjId>>,
+    /// /savefile handles and their files.
+    pub sf: crate::savefile::Savefiles,
+    pub sql: crate::rustg_sql::Pools,
+    /// animate() timelines by object, for the client to play.
+    pub animations: HashMap<ObjId, Vec<AnimTrack>>,
+    /// Visual events are delivered after the next view, so newly visible
+    /// objects can be animated as well as objects in the previous view.
+    pub flicks: Vec<(ObjId, Flick)>,
+    /// /database connections and /database/query state.
+    pub db: crate::database::Databases,
+    /// Skin control types parsed from `.dmf`, indexed by lowercased control name.
+    pub skin_controls: HashMap<String, String>,
+    /// Optional parsed `.dmf` template skin tree (overrides cached lookup when set).
+    pub skin_tree: Option<crate::skin::SkinTree>,
+    /// Per-client dynamic/cloned control types (`client -> lowercased name -> TYPE`).
+    pub client_controls: HashMap<ObjId, HashMap<String, String>>,
+    /// Per-client live `.dmf` skin control tree backing `winclone`/`winset`/`winshow`/`winget`.
+    pub client_skins: HashMap<ObjId, crate::skin::SkinTree>,
+    /// Per-client exported file storage (`hub:ckey -> (filename, bytes)`) backing `client.Export`/`client.Import`.
+    pub client_exports: HashMap<String, (String, Vec<u8>)>,
+}
+
+pub enum Flick {
+    State { state: String, icon: Option<String> },
+    Icon(String),
+}
+
+/// One animate() sequence: steps run one after another from `start`
+/// (world.time), `loops` times (-1: forever). Parallel animations are tracks
+/// of their own.
+#[derive(Clone, Debug)]
+pub struct AnimTrack {
+    pub parallel: bool,
+    pub start: f32,
+    pub loops: i32,
+    pub steps: Vec<AnimStep>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimStep {
+    /// Duration in deciseconds.
+    pub time: f32,
+    pub easing: i32,
+    /// Appearance keys (as the client names them) -> (from, to).
+    pub vars: Vec<(&'static str, serde_json::Value, serde_json::Value)>,
+}
+
+impl AnimTrack {
+    pub fn duration(&self) -> f32 {
+        self.steps.iter().map(|s| s.time).sum()
+    }
+}
+
+/// The client's appearance key of an animatable var.
+pub fn anim_key(var: &str) -> Option<&'static str> {
+    Some(match var {
+        "alpha" => "a",
+        "pixel_x" => "x",
+        "pixel_y" => "y",
+        "pixel_w" => "w",
+        "pixel_z" => "z",
+        "color" => "c",
+        "transform" => "tr",
+        "maptext_x" => "mx",
+        "maptext_y" => "my",
+        _ => return None,
+    })
+}

@@ -1,0 +1,21 @@
+/obj/box
+/obj/item
+    var/number
+
+/world/New()
+    var/obj/box/B = new
+    var/obj/item/A = new(B)
+    A.number = 1
+    var/obj/item/C = new(B)
+    C.number = 2
+    var/obj/item/D = new(B)
+    D.number = 3
+    var/seen = ""
+    for(var/obj/item/I in B)
+        seen += "[I.number]"
+        if(I == A)
+            C.loc = null
+            var/obj/item/E = new(B)
+            E.number = 4
+    world.log << "snapshot [seen] [B.contents.len]"
+    del(world)

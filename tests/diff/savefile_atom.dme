@@ -1,0 +1,49 @@
+// Which builtin atom vars Write() saves, in BYOND order; tmp/global/const/static vars are skipped.
+/world/maxx = 3
+/world/maxy = 3
+/world/maxz = 1
+/obj/thing
+/mob/guy
+/datum/plain
+	var/a = 1
+	var/global/g = 2
+	var/const/c = 3
+	var/static/s = 4
+/world/New()
+	var/savefile/F = new
+	var/obj/thing/T = new(locate(1,1,1))
+	T.name = "N"
+	T.desc = "D"
+	T.icon_state = "st"
+	T.dir = 4
+	T.density = 1
+	T.layer = 5
+	T.pixel_x = 3
+	T.alpha = 100
+	T.color = "#ff0000"
+	T.tag = "tg"
+	T.verbs += /proc/x
+	T.mouse_opacity = 2
+	T.invisibility = 3
+	T.step_x = 2
+	T.suffix = "sf"
+	T.text = "t"
+	T.gender = "male"
+	T.opacity = 1
+	T.maptext = "mt"
+	T.screen_loc = "1,1"
+	T.plane = 2
+	var/obj/inner = new(T)
+	inner.name = "inner"
+	F["t"] << T
+	var/mob/guy/G = new
+	G.key = "k"
+	G.ckey = "k"
+	G.see_invisible = 5
+	F["g"] << G
+	var/datum/plain/P = new
+	P.a = 5
+	F["p"] << P
+	world.log << F.ExportText("/")
+	del world
+/proc/x()

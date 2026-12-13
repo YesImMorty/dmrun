@@ -1,0 +1,26 @@
+// Goon's TGUI scans the compiled resource table before any explicit ref() calls.
+/proc/unexecuted_asset()
+    return 'icons/walls.dmi'
+
+/proc/unexecuted_again()
+    return 'icons/walls.dmi'
+
+/proc/unexecuted_text()
+    return 'icons/LICENSE.txt'
+
+/world/New()
+    var/icons = 0
+    var/texts = 0
+    var/roundtrips = 0
+    for(var/i = 0 to 30)
+        var/r = locate("\[0xc[num2text(i, 6, 16)]\]")
+        if(isnull(r))
+            break
+        if(r == 'icons/walls.dmi')
+            icons++
+        if(r == 'icons/LICENSE.txt')
+            texts++
+        if(isfile(r) && locate("\ref[r]") == r)
+            roundtrips++
+    world.log << "found [icons] icon [texts] text [roundtrips] file references"
+    shutdown()

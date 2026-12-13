@@ -1,0 +1,131 @@
+// Multi-tile bounds/step_x/step_y -> locs, turf.contents, Cross/Bump, range/view dedup, and GC cleanup.
+
+/area/a
+/area/b
+
+/obj/door2
+	bound_width = 64
+	bound_height = 32
+	density = 1
+	var/open = 0
+	Cross(atom/movable/AM)
+		world.log << "door2.Cross [AM.type] open=[open]"
+		return open
+	Crossed(atom/movable/AM)
+		world.log << "door2.Crossed [AM.type]"
+	Uncross(atom/movable/AM, atom/newloc)
+		world.log << "door2.Uncross [AM.type]"
+		return 1
+	Uncrossed(atom/movable/AM)
+		world.log << "door2.Uncrossed [AM.type]"
+
+/obj/filler
+	density = 1
+	Cross(atom/movable/AM)
+		world.log << "filler.Cross [AM.type]"
+		return 0
+
+/obj/post
+	density = 1
+	Cross(atom/movable/AM)
+		world.log << "post.Cross [AM.type]"
+		return 1
+	Crossed(atom/movable/AM)
+		world.log << "post.Crossed [AM.type]"
+	Uncross(atom/movable/AM, atom/newloc)
+		world.log << "post.Uncross [AM.type]"
+		return 1
+	Uncrossed(atom/movable/AM)
+		world.log << "post.Uncrossed [AM.type]"
+
+/obj/bag
+
+/mob/walker
+	density = 1
+	Bump(atom/A)
+		world.log << "walker.Bump [A.type]"
+
+/mob/wide
+	bound_width = 64
+	bound_height = 32
+	density = 1
+	Bump(atom/A)
+		world.log << "wide.Bump [A.type]"
+
+/proc/count_ref(atom/target, list/L)
+	var/c = 0
+	for(var/x in L)
+		if(x == target) c++
+	return c
+
+/world/New()
+	..()
+	world.maxx = 10
+	world.maxy = 6
+	world.maxz = 1
+
+	var/area/a/A = new
+	var/area/b/B = new
+	var/turf/T3 = locate(3, 3, 1)
+	var/turf/T4 = locate(4, 3, 1)
+	A.contents += T3
+	B.contents += T4
+
+	var/obj/door2/D = new(T3)
+	world.log << "locs=[D.locs.len] inT3=[D in T3.contents] inT4=[D in T4.contents]"
+	world.log << "inA=[D in A] inB=[D in B]"
+	world.log << "range=[count_ref(D, range(5, T4))] view=[count_ref(D, view(5, T4))]"
+
+	// Cut / -= on overlapping turf only drops atoms whose loc is that turf.
+	T4.contents -= D
+	world.log << "after -= inT4=[D in T4.contents] locs=[D.locs.len]"
+	T4.contents.Cut()
+	world.log << "after Cut inT4=[D in T4.contents]"
+
+	// Negative step offsets and map-edge clamping.
+	D.step_x = -33
+	D.step_y = -65
+	world.log << "neg_locs=[D.locs.len] in1_1=[D in locate(1,1,1).contents] in2_1=[D in locate(2,1,1).contents]"
+	D.step_x = 0
+	D.step_y = 0
+
+	// Edge clamping + non-turf container + zero bound_width.
+	var/obj/door2/Edge = new(locate(10, 6, 1))
+	world.log << "edge_locs=[Edge.locs.len]"
+	Edge.bound_width = 0
+	world.log << "bw0_locs=[Edge.locs.len]"
+	var/obj/bag/Bag = new(locate(1, 5, 1))
+	Edge.loc = Bag
+	world.log << "box_locs=[Edge.locs.len] box_is_bag=[Edge.locs[1] == Bag]"
+	Edge.loc = null
+	world.log << "null_locs=[Edge.locs.len]"
+	del(Edge)
+
+	// Blocking & multi-Bump on 2nd tile behind dense filler, then open door traversal.
+	var/obj/filler/F = new(T4)
+	var/mob/walker/W = new(locate(4, 2, 1))
+	world.log << "step_blocked=[step(W, NORTH)] xy=[W.x],[W.y]"
+	del(F)
+	D.open = 1
+	world.log << "step_enter=[step(W, NORTH)] xy=[W.x],[W.y]"
+	D.open = 0
+	world.log << "step_within=[step(W, WEST)] xy=[W.x],[W.y]"
+	D.open = 1
+	world.log << "step_leave=[step(W, NORTH)] xy=[W.x],[W.y]"
+	del(D)
+	world.log << "after_del inT3=[locate(3,3,1).contents.len] inT4=[T4.contents.len]"
+
+	// Multi-tile mover checking extra overlapping tile on entry and exit.
+	var/obj/filler/Wall = new(locate(8, 3, 1))
+	var/mob/wide/M = new(locate(7, 2, 1))
+	world.log << "wide_blocked=[step(M, NORTH)] xy=[M.x],[M.y]"
+	del(Wall)
+	var/obj/post/P = new(locate(8, 3, 1))
+	world.log << "wide_open=[step(M, NORTH)] xy=[M.x],[M.y]"
+	world.log << "wide_leave=[step(M, NORTH)] xy=[M.x],[M.y]"
+	del(P)
+	del(M)
+	del(W)
+	del(Bag)
+
+	del(world)

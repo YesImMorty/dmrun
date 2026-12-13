@@ -1,0 +1,11 @@
+// Downsampling a transparent sample changes coverage; nonzero alpha permits its RGB.
+/world/New()
+    for(var/red in list("#ff000000", "#ff000001", "#ff000080", "#ff0000ff"))
+        for(var/blue in list("#0000ff00", "#0000ff01", "#0000ff40", "#0000ffff"))
+            var/icon/I = icon('icons/facings_cardinal.dmi', "facings", SOUTH, 1)
+            I.Crop(1, 1, 2, 1)
+            I.DrawBox(red, 1, 1)
+            I.DrawBox(blue, 2, 1)
+            I.Scale(1, 1)
+            world.log << "[red] [blue] = [I.GetPixel(1, 1)]"
+    shutdown()

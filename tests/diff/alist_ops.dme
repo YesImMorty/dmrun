@@ -1,0 +1,67 @@
+// BYOND 516.1689 alist() operations: copy, membership, deduplicating add/union,
+// intersection, symmetric difference, sorted Join/json_encode, and removal.
+/world/New()
+	var/alist/A = alist(2 = "two", 1 = "one", "b" = 20, "a" = 10)
+	var/list/keys = list()
+	for(var/k in A)
+		keys += "[k]=[A[k]]"
+	world.log << "iter: [jointext(keys, ",")] len=[A.len]"
+	world.log << "in: [1 in A] [3 in A] ["a" in A] ["z" in A]"
+	world.log << "find: [A.Find(1)] [A.Find("a")] [A.Find(99)]"
+	world.log << "join: [A.Join(",")]"
+	world.log << "json: [json_encode(A)]"
+
+	var/alist/B = A.Copy()
+	B[3] = "three"
+	world.log << "copy: A.len=[A.len] B.len=[B.len] B3=[B[3]]"
+	B -= 2
+	world.log << "sub: len=[B.len] has2=[2 in B]"
+	B -= list(1, "a")
+	world.log << "sublist: len=[B.len] has1=[1 in B] hasa=["a" in B]"
+
+	var/alist/C = alist("x" = 1, "y" = 2)
+	C += alist("y" = 20, "z" = 30)
+	world.log << "add_alist: len=[C.len] x=[C["x"]] y=[C["y"]] z=[C["z"]]"
+	C.Add("w")
+	C.Add("w")
+	world.log << "add_method: len=[C.len] hasw=["w" in C]"
+	C.Remove("x")
+	world.log << "remove_method: len=[C.len] hasx=["x" in C]"
+	C.Cut()
+	world.log << "cut: len=[C.len]"
+
+	var/alist/D = alist(1 = "a", 2 = "b")
+	D.len = 0
+	world.log << "len0: len=[D.len]"
+
+	var/alist/E = alist(1 = "a", 2 = "b")
+	var/alist/F = alist(2 = "B", 3 = "c")
+	var/alist/P = E + F
+	world.log << "plus: len=[P.len] 1=[P[1]] 2=[P[2]] 3=[P[3]]"
+	var/alist/M = E - F
+	world.log << "minus: len=[M.len] 1=[M[1]] 2=[M[2]]"
+	var/alist/U = E | F
+	world.log << "or: len=[U.len] 1=[U[1]] 2=[U[2]] 3=[U[3]]"
+	var/alist/I = E & F
+	world.log << "and: len=[I.len] 1=[I[1]] 2=[I[2]] 3=[I[3]]"
+	var/alist/X = E ^ F
+	world.log << "xor: len=[X.len] 1=[X[1]] 2=[X[2]] 3=[X[3]]"
+
+	var/alist/A1 = E.Copy()
+	A1 |= F
+	world.log << "or_eq: len=[A1.len] 1=[A1[1]] 2=[A1[2]] 3=[A1[3]]"
+	var/alist/A2 = E.Copy()
+	A2 &= F
+	world.log << "and_eq: len=[A2.len] 1=[A2[1]] 2=[A2[2]] 3=[A2[3]]"
+	var/alist/A3 = E.Copy()
+	A3 += list(2, 4)
+	world.log << "add_list: len=[A3.len] 1=[A3[1]] 2=[A3[2]] 4=[A3[4]] has4=[4 in A3]"
+	var/alist/A4 = E.Copy()
+	A4 |= list(2, 4)
+	world.log << "or_list: len=[A4.len] 1=[A4[1]] 2=[A4[2]] 4=[A4[4]] has4=[4 in A4]"
+	var/alist/A5 = E.Copy()
+	A5 &= list(2, 4)
+	world.log << "and_list: len=[A5.len] 1=[A5[1]] 2=[A5[2]] has4=[4 in A5]"
+	var/alist/A6 = E.Copy()
+	world.log << "remall: r=[A6.RemoveAll(2)] len=[A6.len] has2=[2 in A6]"
+	del(world)

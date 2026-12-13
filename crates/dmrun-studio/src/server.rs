@@ -1,0 +1,1255 @@
+//! Multi-threaded HTTP + SSE server and static SPA host for DMRun Studio & Control Plane.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use serde::Deserialize;
+use serde_json::json;
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::auth::{query_param, verify_github_webhook_signature, AuthGuard};
+use crate::developer::{self, ReproRequest};
+use crate::operator::config_files::{self, ConfigEntry};
+use crate::operator::store::{CreateInstanceRequest, UpdateInstanceRequest};
+use crate::operator::OperatorManager;
+use crate::{detect_dmrun_bin, resolve_web_dir, AtelierHandler, StudioConfig, StudioResponse};
+
+const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
+const MAX_ATELIER_BODY: usize = 16 * 1024 * 1024;
+
+struct SharedState {
+    started_at: Instant,
+    auth: AuthGuard,
+    operator: Arc<OperatorManager>,
+    workspace_root: PathBuf,
+    web_dir: PathBuf,
+    dmrun_bin: Option<PathBuf>,
+    atelier_handler: Option<AtelierHandler>,
+    shutdown: Arc<AtomicBool>,
+}
+
+pub(crate) struct RunningServer {
+    addr: SocketAddr,
+    token: Option<String>,
+    data_dir: PathBuf,
+    server: Arc<Server>,
+    operator: Arc<OperatorManager>,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl RunningServer {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn stop(&mut self) {
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            self.server.unblock();
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        self.operator.shutdown_and_join();
+    }
+}
+
+pub(crate) fn start_server(
+    config: StudioConfig,
+    enable_background_loops: bool,
+) -> anyhow::Result<RunningServer> {
+    let auth = AuthGuard::from_config(config.bind, config.token, config.no_auth)?;
+    let workspace_root = fs::canonicalize(&config.workspace_root)
+        .unwrap_or_else(|_| config.workspace_root.clone());
+    let web_dir = resolve_web_dir(&config.web_dir, &workspace_root);
+    let dmrun_bin = detect_dmrun_bin(config.dmrun_bin.as_deref(), &workspace_root);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let operator = OperatorManager::new(
+        config.data_dir.clone(),
+        dmrun_bin.clone(),
+        Arc::clone(&shutdown),
+        enable_background_loops,
+    )?;
+
+    let listener = TcpListener::bind(SocketAddr::new(config.bind, config.http_port))
+        .with_context(|| format!("bind studio HTTP listener on {}:{}", config.bind, config.http_port))?;
+    let addr = listener.local_addr().context("read bound studio addr")?;
+    let server = Arc::new(
+        Server::from_listener(listener, None)
+            .map_err(|e| anyhow::anyhow!("create tiny_http server: {e}"))?,
+    );
+
+    let token_copy = auth.token().map(str::to_string);
+    let shared = Arc::new(SharedState {
+        started_at: Instant::now(),
+        auth,
+        operator: Arc::clone(&operator),
+        workspace_root,
+        web_dir,
+        dmrun_bin,
+        atelier_handler: config.atelier_handler,
+        shutdown: Arc::clone(&shutdown),
+    });
+
+    let server_loop = Arc::clone(&server);
+    let shared_loop = Arc::clone(&shared);
+    let shutdown_loop = Arc::clone(&shutdown);
+    let accept_thread = thread::Builder::new()
+        .name("studio-http-accept".to_string())
+        .spawn(move || {
+            while !shutdown_loop.load(Ordering::Relaxed) {
+                match server_loop.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Some(req)) => {
+                        let st = Arc::clone(&shared_loop);
+                        let _ = thread::Builder::new()
+                            .name("studio-http-req".to_string())
+                            .spawn(move || handle_request(req, st));
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .context("spawn studio HTTP accept thread")?;
+
+    Ok(RunningServer {
+        addr,
+        token: token_copy,
+        data_dir: config.data_dir,
+        server,
+        operator,
+        shutdown,
+        accept_thread: Some(accept_thread),
+    })
+}
+
+fn make_header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid HTTP header")
+}
+
+fn find_header<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(key))
+        .map(|h| h.value.as_str())
+}
+
+fn respond_studio(req: Request, resp: StudioResponse) {
+    let mut http_resp = Response::from_data(resp.body)
+        .with_status_code(resp.status)
+        .with_header(make_header("Content-Type", &resp.content_type))
+        .with_header(make_header("Cache-Control", "no-store"))
+        .with_header(make_header("X-Content-Type-Options", "nosniff"));
+    for (k, v) in resp.extra_headers {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            http_resp = http_resp.with_header(h);
+        }
+    }
+    let _ = req.respond(http_resp);
+}
+
+fn read_body_limited(req: &mut Request, max_bytes: usize) -> Result<Vec<u8>, StudioResponse> {
+    let mut buf = Vec::new();
+    if req
+        .as_reader()
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Err(StudioResponse::error(400, "failed to read request body"));
+    }
+    if buf.len() > max_bytes {
+        return Err(StudioResponse::error(
+            413,
+            format!("request body exceeds {} bytes", max_bytes),
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_json_body<T: for<'de> Deserialize<'de>>(
+    req: &mut Request,
+    max_bytes: usize,
+) -> Result<T, StudioResponse> {
+    let bytes = read_body_limited(req, max_bytes)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| StudioResponse::error(400, format!("invalid JSON body: {e}")))
+}
+
+fn parse_optional_json_body<T: for<'de> Deserialize<'de> + Default>(
+    req: &mut Request,
+    max_bytes: usize,
+) -> Result<T, StudioResponse> {
+    let bytes = read_body_limited(req, max_bytes)?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| StudioResponse::error(400, format!("invalid JSON body: {e}")))
+}
+
+fn method_str(method: &Method) -> &'static str {
+    match method {
+        Method::Get => "GET",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Patch => "PATCH",
+        Method::Delete => "DELETE",
+        Method::Head => "HEAD",
+        Method::Options => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+fn handle_request(mut req: Request, state: Arc<SharedState>) {
+    let (path, query) = {
+        let raw_url = req.url();
+        match raw_url.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (raw_url.to_string(), String::new()),
+        }
+    };
+    let method = req.method().clone();
+
+    // 1. Public health check.
+    if path == "/api/v1/health" {
+        if method != Method::Get && method != Method::Head {
+            respond_studio(req, StudioResponse::error(405, "GET required"));
+            return;
+        }
+        let uptime_secs = (state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        respond_studio(
+            req,
+            StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "service": "dmrun-studio",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "auth_required": state.auth.auth_required(),
+                    "no_auth": state.auth.is_no_auth(),
+                    "uptime_secs": uptime_secs,
+                }),
+            ),
+        );
+        return;
+    }
+
+    // 2. Auth verification endpoint (supports Bearer header, ?token=, or JSON `{ "token": "..." }`).
+    if path == "/api/v1/auth/verify" {
+        if method != Method::Post && method != Method::Get {
+            respond_studio(req, StudioResponse::error(405, "POST or GET required"));
+            return;
+        }
+        let mut authed = state.auth.authorize_request(&req);
+        if !authed && method == Method::Post && !state.auth.is_no_auth() {
+            #[derive(Default, Deserialize)]
+            struct TokenBody {
+                token: Option<String>,
+            }
+            if let Ok(parsed) = parse_optional_json_body::<TokenBody>(&mut req, 4096) {
+                if let Some(tok) = parsed.token.as_deref() {
+                    authed = state.auth.verify_token_value(tok);
+                }
+            }
+        }
+        if authed {
+            respond_studio(
+                req,
+                StudioResponse::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "authenticated": true,
+                        "no_auth": state.auth.is_no_auth(),
+                    }),
+                ),
+            );
+        } else {
+            respond_studio(
+                req,
+                StudioResponse::json(
+                    401,
+                    json!({
+                        "ok": false,
+                        "authenticated": false,
+                        "error": "unauthorized",
+                    }),
+                ),
+            );
+        }
+        return;
+    }
+
+    // 3. GitHub Webhook endpoint (authenticated by per-instance HMAC-SHA256 signature!).
+    if let Some(id) = path.strip_prefix("/api/v1/webhooks/github/") {
+        if id.is_empty() || id.contains('/') {
+            respond_studio(req, StudioResponse::error(404, "unknown webhook target"));
+            return;
+        }
+        if method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "POST required"));
+            return;
+        }
+        let Some(rec) = state.operator.store.get(id) else {
+            respond_studio(req, StudioResponse::error(404, format!("instance '{id}' not found")));
+            return;
+        };
+        let sig_header = find_header(&req, "X-Hub-Signature-256").map(str::to_string);
+        let event_name = find_header(&req, "X-GitHub-Event")
+            .unwrap_or("push")
+            .to_string();
+        let body = match read_body_limited(&mut req, MAX_JSON_BODY) {
+            Ok(b) => b,
+            Err(resp) => {
+                respond_studio(req, resp);
+                return;
+            }
+        };
+        if !verify_github_webhook_signature(
+            &rec.config.webhook_secret,
+            &body,
+            sig_header.as_deref(),
+        ) {
+            respond_studio(req, StudioResponse::error(401, "invalid webhook signature"));
+            return;
+        }
+        let payload: serde_json::Value = if body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond_studio(
+                        req,
+                        StudioResponse::error(400, format!("invalid webhook JSON: {e}")),
+                    );
+                    return;
+                }
+            }
+        };
+        match state
+            .operator
+            .handle_github_webhook_event(id, &event_name, &payload)
+        {
+            Ok(val) => respond_studio(req, StudioResponse::json(200, val)),
+            Err(e) => respond_studio(req, StudioResponse::error(500, format!("{e:#}"))),
+        }
+        return;
+    }
+
+    // 4. Non-API paths -> Static SPA hosting.
+    if !path.starts_with("/api/") {
+        serve_static_spa(req, &path, &state.web_dir);
+        return;
+    }
+
+    // 5. All remaining `/api/*` endpoints require Studio authentication.
+    if !state.auth.authorize_request(&req) {
+        respond_studio(req, StudioResponse::error(401, "unauthorized"));
+        return;
+    }
+
+    // 6. Atelier routes (`/api/v1/atelier` and `/api/v1/atelier/*`):
+    //    Uses custom `config.atelier_handler` if injected, otherwise built-in `dmrun-atelier`.
+    if path == "/api/v1/atelier" || path.starts_with("/api/v1/atelier/") {
+        let body = match read_body_limited(&mut req, MAX_ATELIER_BODY) {
+            Ok(b) => b,
+            Err(resp) => {
+                respond_studio(req, resp);
+                return;
+            }
+        };
+        let mut resp = if let Some(ref handler) = state.atelier_handler {
+            handler(
+                method_str(&method),
+                &path,
+                &query,
+                &body,
+                &state.workspace_root,
+            )
+            .unwrap_or_else(|| StudioResponse::error(404, "atelier endpoint not found"))
+        } else {
+            dmrun_atelier::dispatch_http(
+                method_str(&method),
+                &path,
+                &query,
+                &body,
+                &state.workspace_root,
+            )
+            .map(|r| StudioResponse {
+                status: r.status,
+                content_type: r.content_type.to_string(),
+                body: r.body,
+                extra_headers: Vec::new(),
+            })
+            .unwrap_or_else(|| StudioResponse::error(404, "atelier endpoint not found"))
+        };
+
+        // Optional live in-game hot-push when saving a `.dmi` sprite sheet (`live_push_target`).
+        if method == Method::Post && path == "/api/v1/atelier/dmi/save" && resp.status == 200 {
+            if let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                let target = req_json
+                    .get("live_push_target")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let rel_path = req_json
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(target), Some(rel_path)) = (target, rel_path) {
+                    let reload_json = json!({ "paths": [rel_path] });
+                    let (t_url, t_id) = if target.contains("://") {
+                        (Some(target), None)
+                    } else {
+                        (None, Some(target))
+                    };
+                    let pushed = developer::proxy_admin_request(
+                        &state.operator.store,
+                        t_url,
+                        t_id,
+                        "POST",
+                        "/admin/reload",
+                        Some(&reload_json),
+                        None,
+                    );
+                    let push_result = json!({
+                        "ok": (200..300).contains(&pushed.status),
+                        "status": pushed.status,
+                        "target": target,
+                        "response": serde_json::from_slice::<serde_json::Value>(&pushed.body)
+                            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&pushed.body).to_string())),
+                    });
+                    if let Ok(mut out_json) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                        if let Some(obj) = out_json.as_object_mut() {
+                            obj.insert("live_push".to_string(), push_result);
+                            if let Ok(bytes) = serde_json::to_vec(&out_json) {
+                                resp.body = bytes;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        respond_studio(req, resp);
+        return;
+    }
+
+    // 7. SSE live log stream (takes ownership of `req` for raw HTTP streaming).
+    if method == Method::Get {
+        if let Some(rest) = path.strip_prefix("/api/v1/instances/") {
+            if let Some(id) = rest.strip_suffix("/logs/stream") {
+                if !id.is_empty() && !id.contains('/') {
+                    if state.operator.store.get(id).is_none() {
+                        respond_studio(
+                            req,
+                            StudioResponse::error(404, format!("instance '{id}' not found")),
+                        );
+                        return;
+                    }
+                    let tail = query_param(&query, "tail")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(100);
+                    let since = query_param(&query, "since")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    serve_sse_logs(req, id, tail, since, &state);
+                    return;
+                }
+            }
+        }
+    }
+
+    // 8. Dispatch Operator & Developer JSON APIs.
+    let resp = dispatch_api(&mut req, &method, &path, &query, &state);
+    respond_studio(req, resp);
+}
+
+fn dispatch_api(
+    req: &mut Request,
+    method: &Method,
+    path: &str,
+    query: &str,
+    state: &SharedState,
+) -> StudioResponse {
+    // --- Developer Studio routes ---
+    if path.starts_with("/api/v1/dev/") {
+        return dispatch_dev_api(req, method, path, query, state);
+    }
+
+    // --- Operator Instance Collection ---
+    if path == "/api/v1/instances" {
+        return match method {
+            Method::Get => StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "instances": state.operator.store.list(),
+                }),
+            ),
+            Method::Post => {
+                let body: CreateInstanceRequest = match parse_json_body(req, MAX_JSON_BODY) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                match state.operator.store.create(body) {
+                    Ok(view) => StudioResponse::json(
+                        201,
+                        json!({
+                            "ok": true,
+                            "instance": view,
+                        }),
+                    ),
+                    Err(e) => StudioResponse::error(400, format!("{e:#}")),
+                }
+            }
+            _ => StudioResponse::error(405, "method not allowed"),
+        };
+    }
+
+    // --- Operator Per-Instance routes ---
+    if let Some(rest) = path.strip_prefix("/api/v1/instances/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return StudioResponse::error(404, "not found");
+        }
+        let id = parts[0];
+        let sub = &parts[1..];
+        return dispatch_instance_api(req, method, id, sub, query, state);
+    }
+
+    StudioResponse::error(404, format!("unknown API endpoint: {path}"))
+}
+
+fn dispatch_instance_api(
+    req: &mut Request,
+    method: &Method,
+    id: &str,
+    sub: &[&str],
+    query: &str,
+    state: &SharedState,
+) -> StudioResponse {
+    if state.operator.store.get(id).is_none() {
+        return StudioResponse::error(404, format!("instance '{id}' not found"));
+    }
+
+    match (method, sub) {
+        // CRUD
+        (Method::Get, []) => match state.operator.get_view(id) {
+            Some(view) => StudioResponse::json(200, json!({ "ok": true, "instance": view })),
+            None => StudioResponse::error(404, format!("instance '{id}' not found")),
+        },
+        (Method::Put | Method::Patch, []) => {
+            let patch: UpdateInstanceRequest = match parse_json_body(req, MAX_JSON_BODY) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match state.operator.store.update(id, patch) {
+                Ok(view) => StudioResponse::json(200, json!({ "ok": true, "instance": view })),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+        (Method::Delete, []) => match state.operator.delete_instance(id) {
+            Ok(true) => StudioResponse::json(200, json!({ "ok": true, "deleted": id })),
+            Ok(false) => StudioResponse::error(404, format!("instance '{id}' not found")),
+            Err(e) => StudioResponse::error(500, format!("{e:#}")),
+        },
+
+        // Process lifecycle
+        (Method::Post, ["start"]) => match state.operator.supervisor.start(id) {
+            Ok(pid) => StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "pid": pid,
+                    "instance": state.operator.get_view(id),
+                }),
+            ),
+            Err(e) => StudioResponse::error(400, format!("{e:#}")),
+        },
+        (Method::Post, ["stop"]) => match state.operator.supervisor.stop(id) {
+            Ok(was_running) => StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "was_running": was_running,
+                    "instance": state.operator.get_view(id),
+                }),
+            ),
+            Err(e) => StudioResponse::error(500, format!("{e:#}")),
+        },
+        (Method::Post, ["restart"]) => match state.operator.supervisor.restart(id) {
+            Ok(pid) => StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "pid": pid,
+                    "instance": state.operator.get_view(id),
+                }),
+            ),
+            Err(e) => StudioResponse::error(400, format!("{e:#}")),
+        },
+        (Method::Post, ["prewarm"]) => match state.operator.supervisor.prewarm(id) {
+            Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+            Err(e) => StudioResponse::error(400, format!("{e:#}")),
+        },
+        (Method::Post, ["arm-upgrade"]) => match state.operator.supervisor.arm_upgrade(id) {
+            Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+            Err(e) => StudioResponse::error(500, format!("{e:#}")),
+        },
+        (Method::Post, ["deploy"] | ["deploy-round-end"]) => {
+            #[derive(Default, Deserialize)]
+            struct DeployReq {
+                mode: Option<String>,
+            }
+            let body: DeployReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let explicit_mode = body
+                .mode
+                .as_deref()
+                .or_else(|| (sub == ["deploy-round-end"]).then_some("round_end"));
+            match state.operator.deploy_instance(id, explicit_mode) {
+                Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+
+        // Git & Rollback
+        (Method::Get, ["git"]) => match state.operator.git_status(id) {
+            Ok(status) => StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "status": status,
+                    "instance": state.operator.get_view(id),
+                }),
+            ),
+            Err(e) => StudioResponse::error(500, format!("{e:#}")),
+        },
+        (Method::Post, ["git", "sync"] | ["sync"]) => match state.operator.sync_git(id) {
+            Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+            Err(e) => StudioResponse::error(400, format!("{e:#}")),
+        },
+        (Method::Post, ["git", "rollback"] | ["rollback"]) => {
+            #[derive(Default, Deserialize)]
+            struct RollbackReq {
+                commit: Option<String>,
+            }
+            let body: RollbackReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match state.operator.rollback_git(id, body.commit.as_deref()) {
+                Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+
+        // PR Test-Merges
+        (Method::Get, ["test-merges"]) => {
+            let merges = state
+                .operator
+                .store
+                .get(id)
+                .map(|r| r.test_merges)
+                .unwrap_or_default();
+            StudioResponse::json(200, json!({ "ok": true, "test_merges": merges }))
+        }
+        (Method::Post, ["test-merges"]) => {
+            #[derive(Deserialize)]
+            struct AddTmReq {
+                pr_number: u64,
+                title: Option<String>,
+                enabled: Option<bool>,
+            }
+            let body: AddTmReq = match parse_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match state
+                .operator
+                .store
+                .upsert_test_merge(id, body.pr_number, body.title, body.enabled)
+            {
+                Ok(merges) => {
+                    StudioResponse::json(200, json!({ "ok": true, "test_merges": merges }))
+                }
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+        (Method::Put | Method::Patch, ["test-merges", pr_str]) => {
+            let Ok(pr_number) = pr_str.parse::<u64>() else {
+                return StudioResponse::error(400, "invalid PR number");
+            };
+            #[derive(Default, Deserialize)]
+            struct UpdateTmReq {
+                title: Option<String>,
+                enabled: Option<bool>,
+            }
+            let body: UpdateTmReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match state
+                .operator
+                .store
+                .upsert_test_merge(id, pr_number, body.title, body.enabled)
+            {
+                Ok(merges) => {
+                    StudioResponse::json(200, json!({ "ok": true, "test_merges": merges }))
+                }
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+        (Method::Delete, ["test-merges", pr_str]) => {
+            let Ok(pr_number) = pr_str.parse::<u64>() else {
+                return StudioResponse::error(400, "invalid PR number");
+            };
+            match state.operator.store.remove_test_merge(id, pr_number) {
+                Ok(removed) => {
+                    let merges = state
+                        .operator
+                        .store
+                        .get(id)
+                        .map(|r| r.test_merges)
+                        .unwrap_or_default();
+                    StudioResponse::json(
+                        200,
+                        json!({ "ok": true, "removed": removed, "test_merges": merges }),
+                    )
+                }
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+
+        // Sandboxed Config File Editor
+        (Method::Get, ["configs"]) => {
+            let rec = state.operator.store.get(id).unwrap();
+            let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            match config_files::discover_config_files(&root) {
+                Ok(files) => StudioResponse::json(200, json!({ "ok": true, "files": files })),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+        (Method::Get, ["configs", "backups"]) => {
+            let backups = config_files::list_backups(state.operator.store.data_dir(), id);
+            StudioResponse::json(200, json!({ "ok": true, "backups": backups }))
+        }
+        (Method::Get, ["configs", "file"] | ["config"]) => {
+            let Some(rel) = query_param(query, "path") else {
+                return StudioResponse::error(400, "missing ?path= query parameter");
+            };
+            let rec = state.operator.store.get(id).unwrap();
+            let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            match config_files::read_config_file(&root, &rel) {
+                Ok(payload) => StudioResponse::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "path": payload.path,
+                        "format": payload.format,
+                        "raw": payload.raw,
+                        "entries": payload.entries,
+                        "size_bytes": payload.size_bytes,
+                        "modified_ms": payload.modified_ms,
+                    }),
+                ),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let status = if msg.contains("not found") { 404 } else { 400 };
+                    StudioResponse::error(status, msg)
+                }
+            }
+        }
+        (Method::Put | Method::Post, ["configs", "file"] | ["config"]) => {
+            #[derive(Deserialize)]
+            struct SaveConfigReq {
+                path: Option<String>,
+                raw: Option<String>,
+                entries: Option<Vec<ConfigEntry>>,
+            }
+            let body: SaveConfigReq = match parse_json_body(req, MAX_JSON_BODY) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let Some(rel) = body.path.or_else(|| query_param(query, "path")) else {
+                return StudioResponse::error(400, "missing config 'path' in body or ?path= query");
+            };
+            let rec = state.operator.store.get(id).unwrap();
+            let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            match config_files::save_config_file(
+                &root,
+                state.operator.store.data_dir(),
+                id,
+                &rel,
+                body.raw.as_deref(),
+                body.entries.as_deref(),
+            ) {
+                Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+
+        // Buffered & runtime logs
+        (Method::Get, ["logs"]) => {
+            let tail = query_param(query, "tail")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200);
+            let since = query_param(query, "since")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let source = query_param(query, "source").unwrap_or_else(|| "process".into());
+            if source == "runtime" {
+                match state.operator.supervisor.read_runtime_log(id, tail) {
+                    Ok(lines) => StudioResponse::json(
+                        200,
+                        json!({ "ok": true, "source": "runtime", "lines": lines }),
+                    ),
+                    Err(e) => StudioResponse::error(500, format!("{e:#}")),
+                }
+            } else {
+                let lines = state.operator.supervisor.log_hub(id).snapshot(tail, since);
+                StudioResponse::json(
+                    200,
+                    json!({ "ok": true, "source": "process", "lines": lines }),
+                )
+            }
+        }
+
+        _ => StudioResponse::error(404, "unknown instance operation"),
+    }
+}
+
+fn dispatch_dev_api(
+    req: &mut Request,
+    method: &Method,
+    path: &str,
+    query: &str,
+    state: &SharedState,
+) -> StudioResponse {
+    match (method, path) {
+        (Method::Get, "/api/v1/dev/toolchain") => {
+            let report = developer::detect_toolchain(
+                &state.workspace_root,
+                state.dmrun_bin.as_deref(),
+            );
+            StudioResponse::json(200, serde_json::to_value(report).unwrap_or(json!({})))
+        }
+        (Method::Get, "/api/v1/dev/hot-reload") => {
+            let target = query_param(query, "target");
+            let inst_id = query_param(query, "instance_id");
+            let token = query_param(query, "admin_token");
+            developer::proxy_admin_request(
+                &state.operator.store,
+                target.as_deref(),
+                inst_id.as_deref(),
+                "GET",
+                "/admin/hot-reload/status",
+                None,
+                token.as_deref(),
+            )
+        }
+        (Method::Post, "/api/v1/dev/hot-reload") => {
+            #[derive(Default, Deserialize)]
+            struct HotReloadReq {
+                target: Option<String>,
+                instance_id: Option<String>,
+                admin_token: Option<String>,
+                action: Option<String>,
+                paths: Option<Vec<String>>,
+            }
+            let body: HotReloadReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let target = body.target.or_else(|| query_param(query, "target"));
+            let inst_id = body
+                .instance_id
+                .or_else(|| query_param(query, "instance_id"));
+            let admin_path = match body.action.as_deref().unwrap_or("reload") {
+                "reload" | "hot-reload" => "/admin/reload",
+                "reload-client" => "/admin/reload-client",
+                "arm-upgrade" => "/admin/arm-upgrade",
+                "reboot" => "/admin/reboot",
+                other => {
+                    return StudioResponse::error(
+                        400,
+                        format!("unsupported hot-reload action '{other}'"),
+                    );
+                }
+            };
+            let fwd_body = body.paths.map(|paths| json!({ "paths": paths }));
+            developer::proxy_admin_request(
+                &state.operator.store,
+                target.as_deref(),
+                inst_id.as_deref(),
+                "POST",
+                admin_path,
+                fwd_body.as_ref(),
+                body.admin_token.as_deref(),
+            )
+        }
+        (Method::Get, "/api/v1/dev/profile/status") => {
+            let target = query_param(query, "target");
+            let inst_id = query_param(query, "instance_id");
+            let token = query_param(query, "admin_token");
+            developer::proxy_admin_request(
+                &state.operator.store,
+                target.as_deref(),
+                inst_id.as_deref(),
+                "GET",
+                "/admin/profile/status",
+                None,
+                token.as_deref(),
+            )
+        }
+        (Method::Post, "/api/v1/dev/profile/start") => {
+            #[derive(Default, Deserialize)]
+            struct ProfileStartReq {
+                target: Option<String>,
+                instance_id: Option<String>,
+                admin_token: Option<String>,
+                max_ticks: Option<u64>,
+                max_seconds: Option<f64>,
+            }
+            let body: ProfileStartReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let target = body.target.or_else(|| query_param(query, "target"));
+            let inst_id = body
+                .instance_id
+                .or_else(|| query_param(query, "instance_id"));
+            let mut payload = serde_json::Map::new();
+            if let Some(t) = body.max_ticks {
+                payload.insert("max_ticks".into(), json!(t));
+            }
+            if let Some(s) = body.max_seconds {
+                payload.insert("max_seconds".into(), json!(s));
+            }
+            let fwd = (!payload.is_empty()).then_some(serde_json::Value::Object(payload));
+            developer::proxy_admin_request(
+                &state.operator.store,
+                target.as_deref(),
+                inst_id.as_deref(),
+                "POST",
+                "/admin/profile/start",
+                fwd.as_ref(),
+                body.admin_token.as_deref(),
+            )
+        }
+        (Method::Post, "/api/v1/dev/profile/stop") => {
+            #[derive(Default, Deserialize)]
+            struct ProfileStopReq {
+                target: Option<String>,
+                instance_id: Option<String>,
+                admin_token: Option<String>,
+                format: Option<String>,
+            }
+            let body: ProfileStopReq = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let target = body.target.or_else(|| query_param(query, "target"));
+            let inst_id = body
+                .instance_id
+                .or_else(|| query_param(query, "instance_id"));
+            let format = body
+                .format
+                .or_else(|| query_param(query, "format"))
+                .unwrap_or_else(|| "json".to_string());
+            if !matches!(format.as_str(), "json" | "folded" | "chrome") {
+                return StudioResponse::error(
+                    400,
+                    "unsupported profile format; use json, folded, or chrome",
+                );
+            }
+            let admin_path = format!("/admin/profile/stop?format={format}");
+            developer::proxy_admin_request(
+                &state.operator.store,
+                target.as_deref(),
+                inst_id.as_deref(),
+                "POST",
+                &admin_path,
+                None,
+                body.admin_token.as_deref(),
+            )
+        }
+        (Method::Post, "/api/v1/dev/repro") => {
+            let body: ReproRequest = match parse_json_body(req, MAX_JSON_BODY) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match developer::run_repro(&body, state.dmrun_bin.as_deref(), &state.workspace_root) {
+                Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+        _ => StudioResponse::error(404, format!("unknown developer API endpoint: {path}")),
+    }
+}
+
+/// Stream live instance logs and periodic telemetry over Server-Sent Events (`text/event-stream`).
+fn serve_sse_logs(
+    req: Request,
+    instance_id: &str,
+    tail: usize,
+    since: u64,
+    state: &SharedState,
+) {
+    let mut writer = req.into_writer();
+    let header_block = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache, no-transform\r\n",
+        "Connection: close\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "\r\n"
+    );
+    if writer.write_all(header_block.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+
+    let (backlog, rx) = state
+        .operator
+        .supervisor
+        .log_hub(instance_id)
+        .subscribe(tail, since);
+
+    for line in backlog {
+        if write_sse_event(&mut *writer, "log", &serde_json::to_value(&line).unwrap_or(json!({}))).is_err() {
+            return;
+        }
+    }
+    if emit_telemetry_sse(&mut *writer, instance_id, state).is_err() {
+        return;
+    }
+
+    let mut last_telemetry = Instant::now();
+    while !state.shutdown.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if write_sse_event(
+                    &mut *writer,
+                    "log",
+                    &serde_json::to_value(&line).unwrap_or(json!({})),
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_telemetry.elapsed() >= Duration::from_secs(3) {
+                    if emit_telemetry_sse(&mut *writer, instance_id, state).is_err() {
+                        break;
+                    }
+                    if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                    last_telemetry = Instant::now();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn emit_telemetry_sse(
+    writer: &mut dyn Write,
+    instance_id: &str,
+    state: &SharedState,
+) -> std::io::Result<()> {
+    let payload = if let Some(rec) = state.operator.store.get(instance_id) {
+        json!({
+            "instance_id": instance_id,
+            "state": rec.runtime.state,
+            "pid": rec.runtime.pid,
+            "pending_deploy": rec.runtime.pending_deploy,
+            "crash_count": rec.runtime.crash_count,
+            "telemetry": rec.runtime.telemetry,
+        })
+    } else {
+        json!({
+            "instance_id": instance_id,
+            "state": "deleted",
+        })
+    };
+    write_sse_event(writer, "telemetry", &payload)
+}
+
+fn write_sse_event(
+    writer: &mut dyn Write,
+    event: &str,
+    data: &serde_json::Value,
+) -> std::io::Result<()> {
+    let payload = format!("event: {event}\ndata: {}\n\n", data);
+    writer.write_all(payload.as_bytes())?;
+    writer.flush()
+}
+
+/// Serve static SPA files from `web_dir` with strict path canonicalization and SPA index fallback.
+fn serve_static_spa(req: Request, req_path: &str, web_dir: &Path) {
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        respond_studio(req, StudioResponse::error(405, "GET required"));
+        return;
+    }
+
+    let Ok(canonical_web) = fs::canonicalize(web_dir) else {
+        let placeholder = concat!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>DMRun Studio</title></head>",
+            "<body><h1>DMRun Studio Backend</h1>",
+            "<p>API is online at <code>/api/v1/health</code>. Build the SPA into <code>studio/dist</code> to serve the web UI.</p>",
+            "</body></html>"
+        );
+        let resp = Response::from_string(placeholder)
+            .with_status_code(200)
+            .with_header(make_header("Content-Type", "text/html; charset=utf-8"))
+            .with_header(make_header("Cache-Control", "no-cache"))
+            .with_header(make_header("X-Content-Type-Options", "nosniff"));
+        let _ = req.respond(resp);
+        return;
+    };
+
+    let rel = req_path.trim_start_matches('/');
+    let decoded_rel = percent_decode_path(rel);
+
+    // Reject path traversal explicitly.
+    if let Some(target_file) = resolve_safe_web_file(&canonical_web, &decoded_rel) {
+        if let Ok(bytes) = fs::read(&target_file) {
+            let ctype = static_content_type(&target_file);
+            let cache = if decoded_rel.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            let resp = Response::from_data(bytes)
+                .with_status_code(200)
+                .with_header(make_header("Content-Type", ctype))
+                .with_header(make_header("Cache-Control", cache))
+                .with_header(make_header("X-Content-Type-Options", "nosniff"));
+            let _ = req.respond(resp);
+            return;
+        }
+    }
+
+    // If path has a file extension (missing asset), return 404 rather than masking with HTML.
+    let looks_like_asset = decoded_rel
+        .rsplit('/')
+        .next()
+        .is_some_and(|seg| seg.contains('.'))
+        && !decoded_rel.is_empty();
+    if looks_like_asset {
+        respond_studio(req, StudioResponse::error(404, "static asset not found"));
+        return;
+    }
+
+    // SPA fallback to `index.html`.
+    let index_file = canonical_web.join("index.html");
+    match fs::read(&index_file) {
+        Ok(bytes) => {
+            let resp = Response::from_data(bytes)
+                .with_status_code(200)
+                .with_header(make_header("Content-Type", "text/html; charset=utf-8"))
+                .with_header(make_header("Cache-Control", "no-cache"))
+                .with_header(make_header("X-Content-Type-Options", "nosniff"));
+            let _ = req.respond(resp);
+        }
+        Err(_) => {
+            respond_studio(req, StudioResponse::error(404, "index.html not found"));
+        }
+    }
+}
+
+fn resolve_safe_web_file(canonical_web: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.contains('\0') {
+        return None;
+    }
+    let effective = if rel.is_empty() { "index.html" } else { rel };
+    let mut cleaned = PathBuf::new();
+    for comp in Path::new(effective).components() {
+        match comp {
+            Component::Normal(seg) => cleaned.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let joined = canonical_web.join(cleaned);
+    let canon = fs::canonicalize(&joined).ok()?;
+    if !canon.starts_with(canonical_web) || !canon.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn static_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}

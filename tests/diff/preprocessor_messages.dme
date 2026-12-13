@@ -1,0 +1,9 @@
+// Inactive message directives must not consume the following #endif.
+#if 0
+#error first hidden message
+#error second hidden message
+#endif
+#define AFTER_MESSAGES 7
+/world/New()
+	world.log << "conditional [AFTER_MESSAGES]"
+	del world

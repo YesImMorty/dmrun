@@ -1,0 +1,12 @@
+[package]
+name = "dmrun-core"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Ultra-light shared primitives for DMRun workspace crates"
+
+[dependencies]
+foldhash = "0.2"
+libc = "0.2"
+tempfile = "3"

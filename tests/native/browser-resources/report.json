@@ -1,0 +1,50 @@
+[
+  {
+    "alias": "fixture-script.js",
+    "bytes": 48,
+    "sha256": "968501454754799a94bc476771e8f1bd38c56ccb9aa1c33f5ab6e6b965cd79ee",
+    "chunks": 1,
+    "flagged": false,
+    "encoding": "direct"
+  },
+  {
+    "alias": "fixture-style.css",
+    "bytes": 41,
+    "sha256": "677a8c6d05eccac02e95ee1500b2c8d0c0ab09134734d267374f378736b42a12",
+    "chunks": 1,
+    "flagged": false,
+    "encoding": "direct"
+  },
+  {
+    "alias": "fixture-image.png",
+    "bytes": 268,
+    "sha256": "2b8da6717fb05791977143b8a1005fc524b307d6920b7c5d4ec85f08dc89b850",
+    "chunks": 1,
+    "flagged": true,
+    "encoding": "direct"
+  },
+  {
+    "alias": "fixture-bundle.js",
+    "bytes": 1114112,
+    "sha256": "fce9d42e78b2d8c5aea429a8796ab6b70f0ed187ccee69d6d349b9d0eab6689d",
+    "chunks": 1,
+    "flagged": false,
+    "encoding": "gzip RSC"
+  },
+  {
+    "alias": "fixture-page.html",
+    "bytes": 295,
+    "sha256": "8ce576006959d71784d820cdf48632fc55023f917c9ed5f71ddc878497e6c97a",
+    "chunks": 1,
+    "flagged": false,
+    "encoding": "direct"
+  },
+  {
+    "alias": "fixture-atlas.png",
+    "bytes": 602808,
+    "sha256": "fc00561f8ac5dc09131c2199a6f97c8b59f0dd653430592eb9be9794046c4911",
+    "chunks": 2,
+    "flagged": true,
+    "encoding": "gzip RSC"
+  }
+]

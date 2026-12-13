@@ -1,0 +1,74 @@
+[package]
+name = "dmrun"
+version = "0.1.20"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Independent Rust runtime for unmodified DM (BYOND) worlds with Web and Native clients"
+
+[features]
+jemalloc = ["dep:tikv-jemallocator"]
+view-quic = ["dep:tokio", "dep:wtransport", "dep:tokio-tungstenite", "dep:futures-util"]
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+
+[dependencies]
+dm = { package = "dmrun-lang", path = "lang" }
+dmrun-core = { path = "../crates/dmrun-core" }
+dmrun-media = { path = "../crates/dmrun-media" }
+dmrun-ops = { path = "../crates/dmrun-ops" }
+dmrun-protocol = { path = "../crates/dmrun-protocol" }
+dmrun-studio = { path = "../crates/dmrun-studio" }
+bincode = "1.3"
+anyhow = "1"
+hostname = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tungstenite = "0.24"
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "io-util", "macros"], optional = true }
+tokio-tungstenite = { version = "0.24", optional = true }
+futures-util = { version = "0.3", optional = true, features = ["sink"] }
+wtransport = { version = "0.7.2", default-features = false, features = ["ring"], optional = true }
+tiny_http = "0.12"
+corosensei = "0.2"
+fancy-regex = "0.14"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.6"
+toml = "0.8"
+aho-corasick = "1"
+flate2 = "1"
+crc32fast = "1"
+brotli = "9.1.1"
+lru = { version = "0.12", default-features = false }
+url = "2"
+libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+foldhash = "0.2"
+smallvec = { version = "1", features = ["union"] }
+lodepng = "3.10"
+image-webp = "0.2.5"
+rand = "0.9.4"
+rayon = "1"
+iconforge = { version = "1.0.3", features = ["spritesheet"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = "2.12"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "v7"] }
+libz-sys = { version = "1.1.23", features = ["static"] }
+cranelift-codegen = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-jit = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.7", optional = true }

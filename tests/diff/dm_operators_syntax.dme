@@ -1,0 +1,210 @@
+/datum/OpBox
+	var/v = 0
+	var/list/items = list()
+
+	New(init_v = 0)
+		v = init_v
+		items = list(10, 20, 30)
+
+	proc/operator""()
+		return "OpBox([v])"
+
+	proc/operator+(x)
+		return v + x
+
+	proc/operator-(x)
+		if(isnull(x))
+			return -v
+		return v - x
+
+	proc/operator*(x)
+		return v * x
+
+	proc/operator/(x)
+		return v / x
+
+	proc/operator%(x)
+		return v % x
+
+	proc/operator%%(x)
+		return v %% x
+
+	proc/operator**(x)
+		return v ** x
+
+	proc/operator&(x)
+		return v & x
+
+	proc/operator|(x)
+		return v | x
+
+	proc/operator^(x)
+		return v ^ x
+
+	proc/operator~()
+		return ~v
+
+	proc/operator<<(x)
+		return v << x
+
+	proc/operator>>(x)
+		return v >> x
+
+	proc/operator<(x)
+		return v < x
+
+	proc/operator<=(x)
+		return v <= x
+
+	proc/operator>(x)
+		return v > x
+
+	proc/operator>=(x)
+		return v >= x
+
+	proc/operator<=>(x)
+		return v <=> x
+
+	proc/operator~=(x)
+		return v == x
+
+	proc/operator~!(x)
+		return v != x
+
+	proc/operator:=(x)
+		v = x * 10
+		return src
+
+	proc/operator[](idx)
+		return items[idx]
+
+	proc/operator[]=(idx, val)
+		items[idx] = val
+
+	proc/operator+=(x)
+		v += x
+		return src
+
+	proc/operator-=(x)
+		v -= x
+		return src
+
+	proc/operator*=(x)
+		v *= x
+		return src
+
+	proc/operator/=(x)
+		v /= x
+		return src
+
+	proc/operator%=(x)
+		v %= x
+		return src
+
+	proc/operator%%=(x)
+		v %%= x
+		return src
+
+	proc/operator&=(x)
+		v &= x
+		return src
+
+	proc/operator|=(x)
+		v |= x
+		return src
+
+	proc/operator^=(x)
+		v ^= x
+		return src
+
+	proc/operator<<=(x)
+		v <<= x
+		return src
+
+	proc/operator>>=(x)
+		v >>= x
+		return src
+
+	proc/operator++(post)
+		v += 1
+		return src
+
+	proc/operator--(post)
+		v -= 1
+		return src
+
+	proc/self_direct()
+		var/s1 = src.operator+(5)
+		var/s2 = src.operator/(2)
+		var/s3 = src.operator[](2)
+		return "[s1],[s2],[s3]"
+
+/datum/SafeNode
+	var/val = 10
+	var/list/arr = list(100, 200)
+
+/world/New()
+	var/datum/OpBox/b = new(12)
+	var/exp = 2
+	world.log << "arith=[b + 3],[b - 2],[-b],[b * 2],[b / 3],[b % 5],[b %% 5],[b ** exp]"
+	world.log << "bits=[b & 7],[b | 3],[b ^ 5],[~b],[b << 1],[b >> 1]"
+	world.log << "cmp=[b < 20],[b <= 12],[b > 5],[b >= 12],[b <=> 10],[b <=> 12],[b <=> 20],[b ~= 12],[b ~! 12]"
+	world.log << "str=[b],idx=[b[1]],[b[3]]"
+	b[2] = 99
+	world.log << "idx_set=[b[2]]"
+
+	b += 8
+	b -= 5
+	b *= 2
+	b /= 3
+	b %= 7
+	b %%= 4
+	b |= 12
+	b &= 14
+	b ^= 2
+	b <<= 1
+	b >>= 1
+	world.log << "assign_ops=[b.v]"
+	b := 4
+	++b
+	var/v1 = b.v
+	b++
+	var/v2 = b.v
+	--b
+	var/v3 = b.v
+	b--
+	var/v4 = b.v
+	world.log << "incdec=[v1],[v2],[v3],[v4]"
+
+	var/datum/OpBox/d = new(10)
+	var/datum/OpBox/nil_box = null
+	world.log << "direct=[d.operator+(5)],[d.operator/(2)],[d.operator""()],[d.operator[](3)],[d.self_direct()]"
+	d.operator[]=(1, 77)
+	world.log << "direct_set=[d[1]],colon=[d:operator+(3)],safe=[d?.operator+(4)],[isnull(nil_box?.operator+(4))]"
+
+	var/operator = 10
+	world.log << "var_named_op=[operator + 5]"
+
+	world.log << "prec=[2 ** 3 ** 2],[-2 ** 2],[-2 ** 3],[1 < 2 << 1],[1 << 2 < 5],[1 <> 2],[2 <=> 1],[1 <=> 1],[1 <=> 2]"
+
+	var/datum/SafeNode/sn = new
+	var/datum/SafeNode/nil_sn = null
+	nil_sn?.val += 5
+	sn?.val += 5
+	var/x = 0
+	x ||= 7
+	var/y = 3
+	y &&= 9
+	var/z = 0
+	z &&= 9
+	var/fm = 5.5
+	fm %%= 2
+	var/pv = 10
+	var/ptr = &pv
+	*ptr += 5
+	var/t1 = 1 ? sn:val : 99
+	var/t2 = 0 ? sn:val : 99
+	var/t3 = 1 ? sn?.val : 99
+	var/t4 = 1 ? sn?:val : 99
+	world.log << "misc=[sn.val],[isnull(nil_sn?.arr?[1])],[sn?.arr?[2]],[x],[y],[z],[fm],[pv],[*ptr],[t1],[t2],[t3],[t4]"
+	del(world)

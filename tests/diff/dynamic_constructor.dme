@@ -1,0 +1,34 @@
+// Constructors run positional argument expressions even for invalid types.
+/datum/action
+    var/power = 17
+    var/seen
+    New(a, b = 3, ...)
+        seen = "[a] [b] [args.len] [args[3]]"
+
+/datum/other_action
+    parent_type = /datum/action
+    power = 29
+
+var/calls = 0
+/proc/argument()
+    return ++calls
+
+/proc/build(kind)
+    return new kind(argument(), 5, 7)
+
+var/current_kind = /datum/action
+/proc/change_kind()
+    current_kind = /datum/other_action
+    return 4
+/world/New()
+    for(var/kind in list(/datum/action, /datum/other_action))
+        var/datum/action/A = build(kind)
+        world.log << "[istype(A, /datum/action)] [initial(A.power)] [A.seen]"
+    var/datum/action/selected = new current_kind(change_kind(), 5, 7)
+    world.log << "selected [selected.power]"
+    try
+        build(51)
+    catch
+        world.log << "invalid"
+    world.log << "arguments [calls]"
+    shutdown()

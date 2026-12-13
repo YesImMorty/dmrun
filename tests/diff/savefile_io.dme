@@ -1,0 +1,17 @@
+/world/New()
+    var/savefile/F = new()
+    F["role"] << 42
+    text2file("block", "file-not-dir")
+    try
+        var/r = F.ExportText("/", file("file-not-dir/out.txt"))
+        world.log << "export returned [isnull(r)] [r]"
+    catch
+        world.log << "export threw"
+    try
+        var/r = F.ImportText("/", file("missing-source.txt"))
+        world.log << "import returned [isnull(r)] [r]"
+    catch
+        world.log << "import threw"
+    world.log << "role [F["role"]]"
+    fdel("file-not-dir")
+    shutdown()

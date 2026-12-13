@@ -1,0 +1,887 @@
+//! Persistent atomic multi-instance state store for DMRun Studio.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::generate_hex_token;
+
+const STATE_FILE_NAME: &str = "studio-state.json";
+
+pub const VALID_DEPLOY_MODES: &[&str] = &["manual", "round_end", "immediate"];
+pub const VALID_AUTH_MODES: &[&str] = &["legacy", "pubkey", "email", "email-verify", "sso"];
+
+fn default_branch() -> String {
+    "master".to_string()
+}
+
+fn default_dme_path() -> String {
+    "tgstation.dme".to_string()
+}
+
+fn default_deploy_mode() -> String {
+    "manual".to_string()
+}
+
+fn default_http_port() -> u16 {
+    8380
+}
+
+fn default_bind_addr() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_auth_mode() -> String {
+    "legacy".to_string()
+}
+
+fn default_stopped() -> String {
+    "stopped".to_string()
+}
+
+fn default_pending() -> String {
+    "pending".to_string()
+}
+
+/// Persistent configuration of a managed DMRun game server instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstanceConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    #[serde(default = "default_dme_path")]
+    pub dme_path: String,
+    #[serde(default)]
+    pub worktree_dir: Option<String>,
+    #[serde(default)]
+    pub auto_pull_interval_mins: u32,
+    #[serde(default = "default_deploy_mode")]
+    pub auto_deploy_mode: String,
+    #[serde(default)]
+    pub webhook_secret: String,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
+    #[serde(default = "default_bind_addr")]
+    pub bind_addr: String,
+    #[serde(default)]
+    pub byond_native_port: Option<u16>,
+    #[serde(default)]
+    pub byond_topic_port: Option<u16>,
+    #[serde(default = "default_true")]
+    pub lenient: bool,
+    #[serde(default = "default_true")]
+    pub fast_init: bool,
+    #[serde(default)]
+    pub no_cache: bool,
+    #[serde(default)]
+    pub hot_reload: bool,
+    #[serde(default)]
+    pub hot_reload_watch: bool,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub server_desc: String,
+    #[serde(default)]
+    pub server_region: String,
+    #[serde(default)]
+    pub server_tags: Vec<String>,
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default)]
+    pub hub_url: String,
+    #[serde(default)]
+    pub hub_public_key: String,
+    #[serde(default)]
+    pub admin_token: String,
+    #[serde(default)]
+    pub auto_restart: bool,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+}
+
+/// Pull request configured for test-merging on an instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestMerge {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default = "default_pending")]
+    pub last_status: String,
+    #[serde(default)]
+    pub last_message: String,
+}
+
+/// Live telemetry polled from `/status`, `/healthz`, `/readyz` on a running instance.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LiveTelemetry {
+    pub online: bool,
+    pub ready: bool,
+    pub phase: String,
+    pub players: u64,
+    pub tick: u64,
+    pub tick_lag_ms: f64,
+    pub uptime_secs: f64,
+    pub boot: u64,
+    #[serde(default)]
+    pub world_name: Option<String>,
+    pub sampled_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_status: Option<serde_json::Value>,
+}
+
+/// Live and recent runtime metadata for an instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstanceRuntime {
+    #[serde(default = "default_stopped")]
+    pub state: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    #[serde(default)]
+    pub previous_commit: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_dirty: bool,
+    #[serde(default)]
+    pub last_pull_at_ms: Option<u64>,
+    #[serde(default)]
+    pub pending_deploy: bool,
+    #[serde(default)]
+    pub crash_count: u32,
+    #[serde(default)]
+    pub telemetry: Option<LiveTelemetry>,
+}
+
+impl Default for InstanceRuntime {
+    fn default() -> Self {
+        Self {
+            state: "stopped".to_string(),
+            pid: None,
+            started_at_ms: None,
+            git_commit: None,
+            previous_commit: None,
+            git_branch: None,
+            git_dirty: false,
+            last_pull_at_ms: None,
+            pending_deploy: false,
+            crash_count: 0,
+            telemetry: None,
+        }
+    }
+}
+
+/// Persisted record for a single instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstanceRecord {
+    pub config: InstanceConfig,
+    #[serde(default)]
+    pub test_merges: Vec<TestMerge>,
+    #[serde(default)]
+    pub runtime: InstanceRuntime,
+}
+
+/// API-facing view combining config, test-merges, runtime, and derived paths.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstanceView {
+    #[serde(flatten)]
+    pub config: InstanceConfig,
+    pub test_merges: Vec<TestMerge>,
+    pub runtime: InstanceRuntime,
+    pub resolved_worktree_dir: String,
+    pub webhook_path: String,
+}
+
+/// Payload for `POST /api/v1/instances`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CreateInstanceRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub dme_path: Option<String>,
+    #[serde(default)]
+    pub worktree_dir: Option<String>,
+    #[serde(default)]
+    pub auto_pull_interval_mins: Option<u32>,
+    #[serde(default)]
+    pub auto_deploy_mode: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub http_port: Option<u16>,
+    #[serde(default)]
+    pub bind_addr: Option<String>,
+    #[serde(default)]
+    pub byond_native_port: Option<u16>,
+    #[serde(default)]
+    pub byond_topic_port: Option<u16>,
+    #[serde(default)]
+    pub lenient: Option<bool>,
+    #[serde(default)]
+    pub fast_init: Option<bool>,
+    #[serde(default)]
+    pub no_cache: Option<bool>,
+    #[serde(default)]
+    pub hot_reload: Option<bool>,
+    #[serde(default)]
+    pub hot_reload_watch: Option<bool>,
+    #[serde(default)]
+    pub defines: Option<Vec<String>>,
+    #[serde(default)]
+    pub auth_mode: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub server_desc: Option<String>,
+    #[serde(default)]
+    pub server_region: Option<String>,
+    #[serde(default)]
+    pub server_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    #[serde(default)]
+    pub hub_public_key: Option<String>,
+    #[serde(default)]
+    pub admin_token: Option<String>,
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub extra_env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub test_merges: Option<Vec<TestMerge>>,
+}
+
+/// Partial update payload for `PUT`/`PATCH /api/v1/instances/:id`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UpdateInstanceRequest {
+    pub name: Option<String>,
+    pub repo_url: Option<String>,
+    pub branch: Option<String>,
+    pub dme_path: Option<String>,
+    pub worktree_dir: Option<Option<String>>,
+    pub auto_pull_interval_mins: Option<u32>,
+    pub auto_deploy_mode: Option<String>,
+    pub webhook_secret: Option<String>,
+    pub http_port: Option<u16>,
+    pub bind_addr: Option<String>,
+    pub byond_native_port: Option<Option<u16>>,
+    pub byond_topic_port: Option<Option<u16>>,
+    pub lenient: Option<bool>,
+    pub fast_init: Option<bool>,
+    pub no_cache: Option<bool>,
+    pub hot_reload: Option<bool>,
+    pub hot_reload_watch: Option<bool>,
+    pub defines: Option<Vec<String>>,
+    pub auth_mode: Option<String>,
+    pub server_name: Option<String>,
+    pub server_desc: Option<String>,
+    pub server_region: Option<String>,
+    pub server_tags: Option<Vec<String>>,
+    pub public_url: Option<String>,
+    pub hub_url: Option<String>,
+    pub hub_public_key: Option<String>,
+    pub admin_token: Option<String>,
+    pub auto_restart: Option<bool>,
+    pub extra_args: Option<Vec<String>>,
+    pub extra_env: Option<BTreeMap<String, String>>,
+}
+
+/// Top-level JSON structure persisted to `studio-state.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StudioState {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub instances: BTreeMap<String, InstanceRecord>,
+}
+
+/// Thread-safe, atomically persisted store of all managed instances.
+pub struct Store {
+    data_dir: PathBuf,
+    state_path: PathBuf,
+    state: RwLock<StudioState>,
+}
+
+impl Store {
+    pub fn open(data_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&data_dir)
+            .with_context(|| format!("create studio data dir {}", data_dir.display()))?;
+        let state_path = data_dir.join(STATE_FILE_NAME);
+        let mut state = if state_path.exists() {
+            let raw = std::fs::read_to_string(&state_path)
+                .with_context(|| format!("read {}", state_path.display()))?;
+            serde_json::from_str::<StudioState>(&raw)
+                .with_context(|| format!("parse {}", state_path.display()))?
+        } else {
+            StudioState {
+                schema_version: 1,
+                instances: BTreeMap::new(),
+            }
+        };
+        if state.schema_version == 0 {
+            state.schema_version = 1;
+        }
+        // Any previously running process belongs to a prior daemon invocation;
+        // clear stale live PIDs/state cleanly on boot while preserving git commits.
+        for rec in state.instances.values_mut() {
+            if matches!(
+                rec.runtime.state.as_str(),
+                "running" | "starting" | "deploying"
+            ) {
+                rec.runtime.state = "stopped".to_string();
+            }
+            rec.runtime.pid = None;
+            rec.runtime.started_at_ms = None;
+            rec.runtime.telemetry = None;
+            if rec.config.webhook_secret.trim().is_empty() {
+                rec.config.webhook_secret = generate_hex_token(16);
+            }
+        }
+        Ok(Self {
+            data_dir,
+            state_path,
+            state: RwLock::new(state),
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn state_path(&self) -> &Path {
+        &self.state_path
+    }
+
+    /// Resolve the game working directory for an instance.
+    pub fn resolve_worktree_dir(&self, config: &InstanceConfig) -> PathBuf {
+        if let Some(custom) = config
+            .worktree_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            PathBuf::from(custom)
+        } else {
+            self.data_dir.join("instances").join(&config.id).join("repo")
+        }
+    }
+
+    pub fn to_view(&self, rec: &InstanceRecord) -> InstanceView {
+        let dir = self.resolve_worktree_dir(&rec.config);
+        InstanceView {
+            webhook_path: format!("/api/v1/webhooks/github/{}", rec.config.id),
+            resolved_worktree_dir: dir.to_string_lossy().into_owned(),
+            config: rec.config.clone(),
+            test_merges: rec.test_merges.clone(),
+            runtime: rec.runtime.clone(),
+        }
+    }
+
+    fn persist_locked(&self, state: &StudioState) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(state).context("serialize studio-state.json")?;
+        dmrun_core::persistence::replace(&self.state_path, &bytes)
+            .with_context(|| format!("persist {}", self.state_path.display()))
+    }
+
+    pub fn list(&self) -> Vec<InstanceView> {
+        let guard = self.state.read().unwrap();
+        guard
+            .instances
+            .values()
+            .map(|rec| self.to_view(rec))
+            .collect()
+    }
+
+    pub fn list_records(&self) -> Vec<InstanceRecord> {
+        let guard = self.state.read().unwrap();
+        guard.instances.values().cloned().collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<InstanceRecord> {
+        let guard = self.state.read().unwrap();
+        guard.instances.get(id).cloned()
+    }
+
+    pub fn get_view(&self, id: &str) -> Option<InstanceView> {
+        let guard = self.state.read().unwrap();
+        guard.instances.get(id).map(|rec| self.to_view(rec))
+    }
+
+    pub fn create(&self, req: CreateInstanceRequest) -> anyhow::Result<InstanceView> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            bail!("instance name must not be empty");
+        }
+        let id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                validate_instance_id(explicit)?;
+                explicit.to_string()
+            }
+            None => slugify_id(&name),
+        };
+        let auto_deploy_mode = req
+            .auto_deploy_mode
+            .unwrap_or_else(default_deploy_mode);
+        validate_deploy_mode(&auto_deploy_mode)?;
+        let auth_mode = req.auth_mode.unwrap_or_else(default_auth_mode);
+        validate_auth_mode(&auth_mode)?;
+
+        let webhook_secret = req
+            .webhook_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| generate_hex_token(16));
+
+        let branch = req
+            .branch
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_branch);
+        let dme_path = req
+            .dme_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_dme_path);
+        let worktree_dir = req
+            .worktree_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let config = InstanceConfig {
+            id: id.clone(),
+            name,
+            repo_url: req.repo_url.trim().to_string(),
+            branch: branch.clone(),
+            dme_path,
+            worktree_dir,
+            auto_pull_interval_mins: req.auto_pull_interval_mins.unwrap_or(0),
+            auto_deploy_mode,
+            webhook_secret,
+            http_port: req.http_port.unwrap_or_else(default_http_port),
+            bind_addr: req
+                .bind_addr
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(default_bind_addr),
+            byond_native_port: req.byond_native_port.filter(|&p| p > 0),
+            byond_topic_port: req.byond_topic_port.filter(|&p| p > 0),
+            lenient: req.lenient.unwrap_or(true),
+            fast_init: req.fast_init.unwrap_or(true),
+            no_cache: req.no_cache.unwrap_or(false),
+            hot_reload: req.hot_reload.unwrap_or(false),
+            hot_reload_watch: req.hot_reload_watch.unwrap_or(false),
+            defines: req.defines.unwrap_or_default(),
+            auth_mode,
+            server_name: req.server_name.unwrap_or_default(),
+            server_desc: req.server_desc.unwrap_or_default(),
+            server_region: req.server_region.unwrap_or_default(),
+            server_tags: req.server_tags.unwrap_or_default(),
+            public_url: req.public_url.unwrap_or_default(),
+            hub_url: req.hub_url.unwrap_or_default(),
+            hub_public_key: req.hub_public_key.unwrap_or_default(),
+            admin_token: req.admin_token.unwrap_or_default(),
+            auto_restart: req.auto_restart.unwrap_or(false),
+            extra_args: req.extra_args.unwrap_or_default(),
+            extra_env: req.extra_env.unwrap_or_default(),
+        };
+
+        let mut test_merges = req.test_merges.unwrap_or_default();
+        for tm in &mut test_merges {
+            if tm.pr_number == 0 {
+                bail!("test merge pr_number must be > 0");
+            }
+            if tm.last_status.is_empty() {
+                tm.last_status = "pending".to_string();
+            }
+        }
+
+        let record = InstanceRecord {
+            config,
+            test_merges,
+            runtime: InstanceRuntime {
+                git_branch: Some(branch),
+                ..InstanceRuntime::default()
+            },
+        };
+
+        let mut guard = self.state.write().unwrap();
+        if guard.instances.contains_key(&id) {
+            bail!("instance '{id}' already exists");
+        }
+        guard.instances.insert(id.clone(), record.clone());
+        self.persist_locked(&guard)?;
+        Ok(self.to_view(&record))
+    }
+
+    pub fn update(&self, id: &str, patch: UpdateInstanceRequest) -> anyhow::Result<InstanceView> {
+        let mut guard = self.state.write().unwrap();
+        let rec = guard
+            .instances
+            .get_mut(id)
+            .with_context(|| format!("instance '{id}' not found"))?;
+
+        if let Some(name) = patch.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                bail!("instance name must not be empty");
+            }
+            rec.config.name = trimmed.to_string();
+        }
+        if let Some(repo_url) = patch.repo_url {
+            rec.config.repo_url = repo_url.trim().to_string();
+        }
+        if let Some(branch) = patch.branch {
+            let trimmed = branch.trim();
+            if trimmed.is_empty() {
+                bail!("branch must not be empty");
+            }
+            rec.config.branch = trimmed.to_string();
+        }
+        if let Some(dme_path) = patch.dme_path {
+            let trimmed = dme_path.trim();
+            if trimmed.is_empty() {
+                bail!("dme_path must not be empty");
+            }
+            rec.config.dme_path = trimmed.to_string();
+        }
+        if let Some(worktree_dir) = patch.worktree_dir {
+            rec.config.worktree_dir = worktree_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(mins) = patch.auto_pull_interval_mins {
+            rec.config.auto_pull_interval_mins = mins;
+        }
+        if let Some(mode) = patch.auto_deploy_mode {
+            validate_deploy_mode(&mode)?;
+            rec.config.auto_deploy_mode = mode;
+        }
+        if let Some(secret) = patch.webhook_secret {
+            let trimmed = secret.trim();
+            if trimmed.is_empty() {
+                rec.config.webhook_secret = generate_hex_token(16);
+            } else {
+                rec.config.webhook_secret = trimmed.to_string();
+            }
+        }
+        if let Some(port) = patch.http_port {
+            rec.config.http_port = port;
+        }
+        if let Some(bind) = patch.bind_addr {
+            if !bind.trim().is_empty() {
+                rec.config.bind_addr = bind.trim().to_string();
+            }
+        }
+        if let Some(port) = patch.byond_native_port {
+            rec.config.byond_native_port = port.filter(|&p| p > 0);
+        }
+        if let Some(port) = patch.byond_topic_port {
+            rec.config.byond_topic_port = port.filter(|&p| p > 0);
+        }
+        if let Some(v) = patch.lenient {
+            rec.config.lenient = v;
+        }
+        if let Some(v) = patch.fast_init {
+            rec.config.fast_init = v;
+        }
+        if let Some(v) = patch.no_cache {
+            rec.config.no_cache = v;
+        }
+        if let Some(v) = patch.hot_reload {
+            rec.config.hot_reload = v;
+        }
+        if let Some(v) = patch.hot_reload_watch {
+            rec.config.hot_reload_watch = v;
+        }
+        if let Some(defines) = patch.defines {
+            rec.config.defines = defines;
+        }
+        if let Some(auth_mode) = patch.auth_mode {
+            validate_auth_mode(&auth_mode)?;
+            rec.config.auth_mode = auth_mode;
+        }
+        if let Some(v) = patch.server_name {
+            rec.config.server_name = v;
+        }
+        if let Some(v) = patch.server_desc {
+            rec.config.server_desc = v;
+        }
+        if let Some(v) = patch.server_region {
+            rec.config.server_region = v;
+        }
+        if let Some(v) = patch.server_tags {
+            rec.config.server_tags = v;
+        }
+        if let Some(v) = patch.public_url {
+            rec.config.public_url = v;
+        }
+        if let Some(v) = patch.hub_url {
+            rec.config.hub_url = v;
+        }
+        if let Some(v) = patch.hub_public_key {
+            rec.config.hub_public_key = v;
+        }
+        if let Some(v) = patch.admin_token {
+            rec.config.admin_token = v;
+        }
+        if let Some(v) = patch.auto_restart {
+            rec.config.auto_restart = v;
+        }
+        if let Some(v) = patch.extra_args {
+            rec.config.extra_args = v;
+        }
+        if let Some(v) = patch.extra_env {
+            rec.config.extra_env = v;
+        }
+
+        let updated = rec.clone();
+        self.persist_locked(&guard)?;
+        Ok(self.to_view(&updated))
+    }
+
+    pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
+        let mut guard = self.state.write().unwrap();
+        let existed = guard.instances.remove(id).is_some();
+        if existed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(existed)
+    }
+
+    /// Upsert a PR test-merge entry on an instance.
+    pub fn upsert_test_merge(
+        &self,
+        id: &str,
+        pr_number: u64,
+        title: Option<String>,
+        enabled: Option<bool>,
+    ) -> anyhow::Result<Vec<TestMerge>> {
+        if pr_number == 0 {
+            bail!("pr_number must be > 0");
+        }
+        let mut guard = self.state.write().unwrap();
+        let rec = guard
+            .instances
+            .get_mut(id)
+            .with_context(|| format!("instance '{id}' not found"))?;
+        if let Some(existing) = rec.test_merges.iter_mut().find(|tm| tm.pr_number == pr_number) {
+            if let Some(t) = title {
+                existing.title = t;
+            }
+            if let Some(en) = enabled {
+                existing.enabled = en;
+                if !en {
+                    existing.last_status = "disabled".to_string();
+                } else if existing.last_status == "disabled" {
+                    existing.last_status = "pending".to_string();
+                }
+            }
+        } else {
+            let is_enabled = enabled.unwrap_or(true);
+            rec.test_merges.push(TestMerge {
+                pr_number,
+                title: title.unwrap_or_else(|| format!("PR #{pr_number}")),
+                enabled: is_enabled,
+                commit_sha: None,
+                last_status: if is_enabled {
+                    "pending".to_string()
+                } else {
+                    "disabled".to_string()
+                },
+                last_message: String::new(),
+            });
+            rec.test_merges.sort_by_key(|tm| tm.pr_number);
+        }
+        let list = rec.test_merges.clone();
+        self.persist_locked(&guard)?;
+        Ok(list)
+    }
+
+    pub fn remove_test_merge(&self, id: &str, pr_number: u64) -> anyhow::Result<bool> {
+        let mut guard = self.state.write().unwrap();
+        let rec = guard
+            .instances
+            .get_mut(id)
+            .with_context(|| format!("instance '{id}' not found"))?;
+        let before = rec.test_merges.len();
+        rec.test_merges.retain(|tm| tm.pr_number != pr_number);
+        let removed = rec.test_merges.len() != before;
+        if removed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    /// Mutate an instance's runtime (and optionally test-merges) and optionally persist.
+    pub fn mutate_record<F, R>(&self, id: &str, persist: bool, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut InstanceRecord) -> R,
+    {
+        let mut guard = self.state.write().unwrap();
+        let rec = guard
+            .instances
+            .get_mut(id)
+            .with_context(|| format!("instance '{id}' not found"))?;
+        let result = f(rec);
+        if persist {
+            self.persist_locked(&guard)?;
+        }
+        Ok(result)
+    }
+}
+
+pub fn validate_instance_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > 64 {
+        bail!("instance id must be 1..=64 characters");
+    }
+    if id.starts_with('-') || id.starts_with('.') {
+        bail!("instance id must not start with '-' or '.'");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("instance id may contain only ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
+pub fn validate_deploy_mode(mode: &str) -> anyhow::Result<()> {
+    if !VALID_DEPLOY_MODES.contains(&mode) {
+        bail!(
+            "invalid auto_deploy_mode '{mode}'; expected one of: {}",
+            VALID_DEPLOY_MODES.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_auth_mode(mode: &str) -> anyhow::Result<()> {
+    if !VALID_AUTH_MODES.contains(&mode) {
+        bail!(
+            "invalid auth_mode '{mode}'; expected one of: {}",
+            VALID_AUTH_MODES.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn slugify_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        format!("inst-{}", &generate_hex_token(4))
+    } else {
+        slug
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_crud_persists_atomically_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let created = store
+            .create(CreateInstanceRequest {
+                id: Some("tg-main".into()),
+                name: "TG Main Station".into(),
+                repo_url: "https://github.com/tgstation/tgstation.git".into(),
+                http_port: Some(8390),
+                defines: Some(vec!["CBT".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(created.config.id, "tg-main");
+        assert_eq!(created.config.http_port, 8390);
+        assert_eq!(created.config.webhook_secret.len(), 32);
+        assert_eq!(created.webhook_path, "/api/v1/webhooks/github/tg-main");
+
+        let merges = store
+            .upsert_test_merge("tg-main", 42, Some("Add fusion engine".into()), Some(true))
+            .unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].pr_number, 42);
+
+        store
+            .update(
+                "tg-main",
+                UpdateInstanceRequest {
+                    auto_deploy_mode: Some("round_end".into()),
+                    auto_pull_interval_mins: Some(15),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Reopen from disk and verify persistence.
+        let reopened = Store::open(dir.path()).unwrap();
+        let loaded = reopened.get_view("tg-main").unwrap();
+        assert_eq!(loaded.config.auto_deploy_mode, "round_end");
+        assert_eq!(loaded.config.auto_pull_interval_mins, 15);
+        assert_eq!(loaded.test_merges.len(), 1);
+        assert_eq!(loaded.test_merges[0].title, "Add fusion engine");
+
+        assert!(reopened.remove_test_merge("tg-main", 42).unwrap());
+        assert!(reopened.delete("tg-main").unwrap());
+        assert!(reopened.get("tg-main").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_ids_and_modes() {
+        assert!(validate_instance_id("../escape").is_err());
+        assert!(validate_instance_id("-flag").is_err());
+        assert!(validate_instance_id("bad/slash").is_err());
+        assert!(validate_instance_id("good_inst-01").is_ok());
+        assert!(validate_deploy_mode("bogus").is_err());
+        assert!(validate_auth_mode("bogus").is_err());
+    }
+}

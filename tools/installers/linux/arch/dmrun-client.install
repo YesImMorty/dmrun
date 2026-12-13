@@ -1,0 +1,37 @@
+post_install() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d /usr/share/icons/hicolor ]]; then
+        gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+    fi
+    mkdir -p /etc/xdg
+    local mime_file="/etc/xdg/mimeapps.list"
+    if [[ ! -f "$mime_file" ]]; then
+        printf '[Default Applications]\nx-scheme-handler/dmrun=dmrun-client.desktop\nx-scheme-handler/dmruns=dmrun-client.desktop\n' > "$mime_file"
+    elif ! grep -q '^x-scheme-handler/dmrun=' "$mime_file" 2>/dev/null; then
+        if grep -q '^\[Default Applications\]' "$mime_file" 2>/dev/null; then
+            awk '/^\[Default Applications\]/{print; print "x-scheme-handler/dmrun=dmrun-client.desktop"; print "x-scheme-handler/dmruns=dmrun-client.desktop"; next}1' "$mime_file" > "${mime_file}.tmp" && mv -f "${mime_file}.tmp" "$mime_file"
+        else
+            printf '\n[Default Applications]\nx-scheme-handler/dmrun=dmrun-client.desktop\nx-scheme-handler/dmruns=dmrun-client.desktop\n' >> "$mime_file"
+        fi
+    fi
+}
+
+post_upgrade() {
+    post_install
+}
+
+post_remove() {
+    local mime_file="/etc/xdg/mimeapps.list"
+    if [[ -f "$mime_file" ]]; then
+        grep -v -E '^x-scheme-handler/dmruns?=dmrun-client\.desktop$' "$mime_file" > "${mime_file}.tmp" || true
+        mv -f "${mime_file}.tmp" "$mime_file"
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d /usr/share/icons/hicolor ]]; then
+        gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+    fi
+}

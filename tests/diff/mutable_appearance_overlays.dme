@@ -1,0 +1,148 @@
+// BYOND 516 semantics for /mutable_appearance, /image, and immutable appearance
+// .overlays/.underlays lists, including in-place normalization on snapshot,
+// cycle safety, plain-copy reads on immutable appearances, and cross-Z plane shifting.
+#define ICON 'icons/walls.dmi'
+
+/proc/is_immutable_app(x)
+	if(!x)
+		return 0
+	return !istype(x, /datum) && (x:type == /image)
+
+/proc/shift_appearance_planes(mutable_appearance/app, delta)
+	var/mutable_appearance/copy = new(app)
+	copy.plane += delta
+	var/list/new_overlays = list()
+	for(var/ov in copy.overlays)
+		var/mutable_appearance/child = ov
+		// Mirror tg's recursive pattern: reading an immutable appearance's
+		// overlays and mutating the returned copy must not runtime.
+		var/list/sub = child.overlays
+		sub -= "nonexistent"
+		if(sub.len)
+			new_overlays += shift_appearance_planes(child, delta)
+		else
+			var/mutable_appearance/leaf = new(child)
+			leaf.plane += delta
+			new_overlays += leaf
+	copy.overlays = new_overlays
+	return copy
+
+/world/New()
+	// 1. /mutable_appearance overlays are plain lists until snapshotted.
+	var/mutable_appearance/M = new
+	M.icon = ICON
+	M.icon_state = "hat"
+	var/mutable_appearance/child = new
+	child.icon = ICON
+	child.icon_state = "visor"
+	M.overlays += child
+	M.overlays += "raw_state"
+	world.log << "ma_pre: len=[M.overlays.len] same=[M.overlays == M.overlays] is_ma=[istype(M.overlays[1], /mutable_appearance)] is_txt=[istext(M.overlays[2])]"
+	M.overlays[2] = "edited_state"
+	world.log << "ma_idx: [M.overlays[2]]"
+
+	// Snapshot normalizes M.overlays in place into a fresh plain list and detaches aliases.
+	var/list/alias = M.overlays
+	var/snap = M.appearance
+	world.log << "ma_post: detached=[M.overlays != alias] len=[M.overlays.len] app1=[is_immutable_app(M.overlays[1])] app2=[is_immutable_app(M.overlays[2])] alias_still_ma=[istype(alias[1], /mutable_appearance)]"
+	M.overlays[1] = "plain_after_snap"
+	world.log << "ma_post_idx: [M.overlays[1]]"
+
+	// Empty /mutable_appearance snapshot also detaches an aliased empty overlays list.
+	var/mutable_appearance/empty_ma = new
+	var/list/empty_alias = empty_ma.overlays
+	var/empty_snap = empty_ma.appearance
+	world.log << "ma_empty: detached=[empty_ma.overlays != empty_alias] len=[empty_ma.overlays.len] snap=[is_immutable_app(empty_snap)]"
+
+	// Assignment to MA.overlays: list copies plainly; single item snapshots into 1-element plain list; null clears.
+	var/mutable_appearance/A = new
+	var/list/src_list = list("one", child)
+	A.overlays = src_list
+	src_list += "mutated"
+	world.log << "ma_assign_list: len=[A.overlays.len] txt=[istext(A.overlays[1])] ma=[istype(A.overlays[2], /mutable_appearance)]"
+	A.overlays = child
+	world.log << "ma_assign_single: len=[A.overlays.len] app=[is_immutable_app(A.overlays[1])]"
+	A.overlays = null
+	world.log << "ma_assign_null: len=[A.overlays.len]"
+
+	// 2. Immutable appearance .overlays returns a fresh plain list copy on every read.
+	var/list/r1 = snap:overlays
+	var/list/r2 = snap:overlays
+	r1 -= snap:overlays[1]
+	r1 += "temp"
+	r1[1] = "overwrite"
+	world.log << "imm_copy: diff=[r1 != r2] orig_len=[r2.len] r1_len=[r1.len]"
+	var/wrote_imm = 0
+	try
+		snap:overlays = list()
+		wrote_imm = 1
+	catch
+		wrote_imm = 0
+	world.log << "imm_set_err: [wrote_imm]"
+
+	// 3. Non-MA /image overlays is a live appearance list (converts items, rejects indexed writes).
+	var/image/I = new
+	I.icon = ICON
+	I.overlays += child
+	world.log << "img_live: same=[I.overlays == I.overlays] len=[I.overlays.len] app=[is_immutable_app(I.overlays[1])]"
+	var/img_idx_ok = 0
+	try
+		I.overlays[1] = "bad"
+		img_idx_ok = 1
+	catch
+		img_idx_ok = 0
+	world.log << "img_idx_err: [img_idx_ok]"
+
+	// 4. new /mutable_appearance(src) and image(src) normalize a source MA.
+	var/mutable_appearance/S1 = new
+	S1.overlays += "from_s1"
+	var/mutable_appearance/C1 = new(S1)
+	world.log << "copy_ma: src_app=[is_immutable_app(S1.overlays[1])] dst_app=[is_immutable_app(C1.overlays[1])]"
+	var/mutable_appearance/S2 = new
+	S2.overlays += "from_s2"
+	var/image/I2 = image(S2)
+	world.log << "copy_img: src_app=[is_immutable_app(S2.overlays[1])] dst_app=[is_immutable_app(I2.overlays[1])]"
+
+	// 5. Self-cyclic and mutually cyclic MA overlays do not crash.
+	var/mutable_appearance/CYC = new
+	CYC.icon_state = "cyc"
+	CYC.overlays += CYC
+	var/cyc_snap = CYC.appearance
+	world.log << "cyc_self: snap=[is_immutable_app(cyc_snap)] ma_len=[CYC.overlays.len] snap_len=[length(cyc_snap:overlays)]"
+
+	var/mutable_appearance/CA = new
+	var/mutable_appearance/CB = new
+	CA.icon_state = "ca"
+	CB.icon_state = "cb"
+	CA.overlays += CB
+	CB.overlays += CA
+	var/ca_snap = CA.appearance
+	world.log << "cyc_mutual: snap=[is_immutable_app(ca_snap)] ca_len=[CA.overlays.len] cb_len=[CB.overlays.len]"
+
+	// 6. Cross-Z round-trip (0 -> 1 -> 0 -> 1) preserves nested headwear overlays.
+	var/obj/mob_like = new
+	var/mutable_appearance/glint = new
+	glint.icon = ICON
+	glint.icon_state = "glint"
+	glint.plane = -4
+	var/mutable_appearance/visor = new
+	visor.icon = ICON
+	visor.icon_state = "visor"
+	visor.plane = -4
+	visor.overlays += glint
+	var/mutable_appearance/hat = new
+	hat.icon = ICON
+	hat.icon_state = "hat"
+	hat.plane = -4
+	hat.overlays += visor
+	mob_like.overlays += hat
+	var/mutable_appearance/standing = hat
+	for(var/delta in list(-107, 107, -107))
+		mob_like.overlays -= standing
+		standing = shift_appearance_planes(standing, delta)
+		mob_like.overlays += standing
+	var/final_app = mob_like.overlays[1]
+	var/final_visor = final_app:overlays[1]
+	var/final_glint = final_visor:overlays[1]
+	world.log << "cross_z: count=[mob_like.overlays.len] hat_p=[final_app:plane] visor_p=[final_visor:plane] glint_p=[final_glint:plane]"
+	del(world)

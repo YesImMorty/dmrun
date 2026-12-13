@@ -1,0 +1,24 @@
+/parent_t
+/parent_t/b
+/parent_t/a
+/parent_t/b/child1
+/parent_t/a/child1
+/parent_t/c
+
+/matrix/proc/TurnTest(deg)
+	return Turn(deg)
+
+/matrix/proc/MulTest()
+	return Multiply(matrix(2, 0, 0, 0, 3, 0))
+
+/world/New()
+	world.log << "t_empty=[isnull(text2path(""))]"
+	world.log << "t_slash=[isnull(text2path("/"))]"
+	world.log << "t_valid=[text2path("/parent_t/a")]"
+	world.log << "typesof=[jointext(typesof(/parent_t), ",")]"
+	var/matrix/M = matrix()
+	M = M.TurnTest(90)
+	M = M.MulTest()
+	world.log << "mat=[round(M.a)],[round(M.b)],[round(M.d)],[round(M.e)]"
+	world.log << "trig=[cos(90)],[sin(180)],[cos(270)],[cos(-90)]"
+	del(world)

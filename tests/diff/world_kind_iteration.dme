@@ -1,0 +1,24 @@
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+/turf/replaced
+/obj/item
+/world/New()
+    var/turf/T = locate(1,1,1)
+    var/obj/item/A = new(T)
+    var/obj/item/B = new(T)
+    del(A)
+    var/list/items = list()
+    for(var/obj/item/I in world)
+        items += I
+    world.log << "items [items.len] first [items[1] == B] locate [locate(/obj/item) == B]"
+    new /turf/replaced(T)
+    var/count = 0
+    var/matches = 0
+    for(var/turf/U in world)
+        count++
+        if(istype(U, /turf/replaced))
+            matches++
+    world.log << "turfs [count] replacements [matches] locate [locate(/turf/replaced) == locate(1,1,1)]"
+    shutdown()

@@ -1,0 +1,158 @@
+/proc/out(t)
+	world.log << t
+
+/datum/animal
+	var/name = "animal"
+	var/legs = 4
+	var/static/count = 0
+	var/list/tags = list()
+
+/datum/animal/New(n)
+	..()
+	count++
+	if(n)
+		name = n
+
+/datum/animal/proc/speak(loud = FALSE, times = 1)
+	. = "..."
+	if(loud)
+		. = uppertext(.)
+	return "[name]:[.]x[times]"
+
+/datum/animal/dog
+	name = "dog"
+
+/datum/animal/dog/speak(loud, times)
+	var/base = ..()
+	return "woof([base])"
+
+/datum/animal/dog/puppy
+	name = "puppy"
+	legs = 4
+
+/datum/animal/dog/puppy/speak()
+	return "yip+" + ..(TRUE, 3)
+
+/datum/animal/bird
+	name = "bird"
+	legs = 2
+
+/datum/talker
+	var/word = "custom"
+
+/datum/talker/proc/operator""()
+	return "<[word]>"
+
+/proc/fact(n)
+	if(n <= 1)
+		return 1
+	return n * fact(n - 1)
+
+/proc/named(a = 1, b = 2, c = 3)
+	return "[a][b][c]:[length(args)]:[args[1]][args[3]]"
+
+/proc/collect()
+	var/t = ""
+	for(var/x in args)
+		t += "[x]"
+	return t
+
+/proc/counter()
+	var/static/n = 0
+	n++
+	return n
+
+var/global/gval = 10
+
+/world/New()
+	..()
+	var/datum/animal/A = new
+	var/datum/animal/dog/D = new
+	var/datum/animal/dog/puppy/P = new("rex")
+	var/datum/animal/bird/B = new
+	out(A.speak())
+	out(A.speak(TRUE))
+	out(D.speak(times = 2))
+	out(P.speak())
+	out("[B.legs] [initial(B.legs)] [initial(P.name)] [P.name] [A.count] [B.count]")
+	B.legs = 1
+	out("[B.legs] [initial(B.legs)]")
+	out("[istype(P, /datum/animal/dog)] [istype(B, /datum/animal/dog)] [istype(P)] [ispath(/datum/animal/dog/puppy, /datum/animal)] [ispath(P)]")
+	out("[P.type] [P.parent_type] [/datum/animal/dog::name] [/datum/animal/bird::legs]")
+	out("[fact(10)] [named()] [named(5)] [named(c = 9)] [named(4, c = 8)] [collect(1, "a", null, 2)]")
+	out("[counter()] [counter()] [counter()]")
+	gval += 5
+	out("[gval] [global.gval]")
+	A.tags += "x"
+	D.tags += "y"
+	out("[A.tags.len] [D.tags.len]")
+	out("[call(A, "speak")(TRUE, 2)] [call(/proc/fact)(5)]")
+	var/list/types = typesof(/datum/animal/dog)
+	out("[types.len]")
+	var/datum/animal/Z
+	out("[isnull(Z)] [Z?.name] [initial(Z.legs)]")
+	try
+		Z.name = "boom"
+	catch(var/exception/e)
+		out("caught")
+	var/s = 0
+	for(var/k = 0, k < 10, k++)
+		if(k == 2)
+			continue
+		if(k == 6)
+			break
+		s += k
+	out("[s]")
+	var/w = 0
+	while(w < 5)
+		w++
+	do
+		w += 10
+	while(w < 30)
+	out("[w]")
+	switch(7)
+		if(1 to 5)
+			out("low")
+		if(6, 7)
+			out("six or seven")
+		else
+			out("other")
+	var/list/mixed = list(/datum/animal/dog, A, D, "text", 3)
+	var/nd = 0
+	for(var/datum/animal/dog/x in mixed)
+		nd++
+	var/na = 0
+	for(var/datum/animal/dog/x as anything in mixed)
+		na++
+	out("[nd] [na]")
+	var/datum/talker/TK = new
+	out("talker says [TK]")
+	switch("b")
+		if("a")
+			out("a")
+		if("b")
+			out("b")
+	// An explicit null argument takes the parameter's default (BYOND).
+	out("defaults [dflt()] [dflt(null)] [dflt(0)] [dflt("")] [dflt(null, null)] [dflt(b = null)] [dflt(1, b = null)]")
+	// `x ||= new()` creates the declared type.
+	var/datum/talker/lazy
+	lazy ||= new()
+	var/datum/talker/keep = new
+	var/datum/talker/before = keep
+	keep ||= new()
+	out("orassign [lazy ? lazy.type : "null"] [keep == before]")
+	// usr = M carries into the procs called afterwards (tg's push_usr).
+	var/datum/talker/U = new
+	out("usr [usr_after(U)] [isnull(usr)]")
+	del(world)
+
+/proc/dflt(a = 5, b = "B")
+	return "[a]/[b]"
+
+/proc/usr_seen()
+	return usr ? "set" : "unset"
+
+/proc/usr_after(datum/talker/T)
+	var/before = usr_seen()
+	usr = T
+	return "[before]->[usr_seen()]"

@@ -1,0 +1,52 @@
+/proc/splice_bounds(start, end, insert)
+	var/list/items = list("a", "b", "c", "d")
+	try
+		var/result
+		if(insert)
+			result = items.Splice(start, end, "X", list("Y" = 9), "Z")
+		else
+			result = items.Splice(start, end)
+		world.log << "[isnull(result)] [items.Join(",")] [isnull(items["Y"])]"
+	catch(var/exception/e)
+		world.log << "[e.name] [items.Join(",")]"
+
+/proc/splice_special()
+	try
+		var/result = args.Splice(1, 2)
+		world.log << json_encode(result)
+	catch(var/exception/cut_error)
+		world.log << cut_error.name
+	try
+		var/result = args.Splice(1, 2, 5)
+		world.log << json_encode(result)
+	catch(var/exception/insert_error)
+		world.log << insert_error.name
+
+/world/New()
+	splice_bounds(null, null, 0)
+	splice_bounds(3, 2, 0)
+	splice_bounds(0, 3, 0)
+	splice_bounds(-1, 3, 0)
+	splice_bounds(2, 99, 0)
+	splice_bounds(99, 2, 0)
+	splice_bounds(2, 4, 1)
+	splice_bounds(4, 2, 1)
+	splice_bounds(-2, -1, 1)
+	splice_bounds(-99, 2, 1)
+	splice_bounds(99, 2, 1)
+	splice_bounds(99, 0, 1)
+	splice_bounds(0, 0, 1)
+	splice_bounds(0, 3, 1)
+	splice_bounds(0.5, 1, 1)
+	splice_bounds("start", "end", 1)
+	var/list/items = list("a" = 10, "b" = 20, "a")
+	items.Splice(3, 4, "c")
+	world.log << "[items.Join(",")] [isnull(items["a"])] [items["b"]]"
+	items = list("a", "b", "c")
+	world.log << json_encode(items.Splice(2, 3, items, "X"))
+	world.log << json_encode(items)
+	items = list(new /datum, 10, new /datum)
+	items.Splice(2, 3, list(new /datum, new /datum))
+	world.log << "[items.len] [istype(items[1], /datum)] [istype(items[2], /datum)] [istype(items[3], /datum)] [istype(items[4], /datum)]"
+	splice_special()
+	del world

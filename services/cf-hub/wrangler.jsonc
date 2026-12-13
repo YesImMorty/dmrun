@@ -1,0 +1,84 @@
+// Cloudflare Workers configuration for DMRun Serverless Hub + Web Launcher + Release CDN.
+// Domains: dmrun.org, www.dmrun.org, hub.dmrun.org, dl.dmrun.org
+// Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dmrun-cf-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+
+  // Production observability: Workers Logs + Traces enabled per Cloudflare best practices.
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+
+  // Unified Web Launcher static assets (build with `cd client && npm run build:launcher-web`).
+  "assets": {
+    "directory": "../../client/dist/launcher-web",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/releases/*",
+      "/dl/*",
+      "/servers.json",
+      "/healthz",
+      "/.well-known/*",
+      "/launcher-presets.json"
+    ]
+  },
+
+  // Bind your Cloudflare D1 database `dmrun-hub` (replace database_id with your own from `wrangler d1 create dmrun-hub`).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "dmrun-hub",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ],
+
+  // Optional R2 bucket for direct release installer hosting (falls back to streaming GitHub Releases CDN):
+  // "r2_buckets": [
+  //   { "binding": "RELEASES_BUCKET", "bucket_name": "dmrun-releases" }
+  // ],
+
+  // Non-secret runtime configuration ONLY.
+  // NEVER place secrets here; configure them with `wrangler secret put`:
+  //   - HUB_SIGNING_KEY_PKCS8_B64  (base64 PKCS#8 Ed25519 private key)
+  //   - HEARTBEAT_SECRET           (optional shared Bearer token for server heartbeats)
+  //   - RESEND_API_KEY             (Resend API key for verification emails)
+  //   - GITHUB_TOKEN               (GitHub fine-grained token for private repo release streaming)
+  //   - BYOND_VERIFIER_SECRET      (shared Bearer secret for dmrun-auth-byond verifier)
+  //   - MIRROR_FORWARD_SECRET      (optional shared secret for trusted mirror X-DMRun-Client-IP forwarding)
+  "vars": {
+    "HUB_NAME": "DMRun Community Directory",
+    "HUB_ISSUER": "https://dmrun.org",
+    "HUB_KEY_ID": "dmrun-hub-1",
+    "PASSPORT_TTL_SECS": "604800",
+    "SERVER_STALE_TTL_MS": "180000",
+    "MAIL_FROM": "DMRun Hub <noreply@hub.dmrun.org>",
+    "ALLOW_DEV_CODES": "0",
+    "BYOND_AUTH_URL": "byond://auth.dmrun.org:8382",
+    "GITHUB_RELEASES_REPO": "sernseek/dmrun",
+    "GITHUB_RELEASE_TAG": "latest",
+    "RELEASE_VERSION": "0.1.20",
+    "GLOBAL_DL_ORIGIN": "https://dmrun.org",
+    "DEFAULT_DOWNLOAD_MIRROR": "global"
+  },
+
+  // Custom domains (NEVER rely on *.workers.dev in production):
+  "routes": [
+    { "pattern": "dmrun.org", "custom_domain": true },
+    { "pattern": "www.dmrun.org", "custom_domain": true },
+    { "pattern": "hub.dmrun.org", "custom_domain": true },
+    { "pattern": "dl.dmrun.org", "custom_domain": true }
+  ]
+}

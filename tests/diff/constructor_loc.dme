@@ -1,0 +1,17 @@
+// Non-atom constructor arguments are passed through but do not contain movables.
+/obj/test/New(value)
+    world.log << "arg [!isnull(value)] loc [isnull(loc)]"
+
+/proc/check(value)
+    var/obj/test/T = new(value)
+    var/obj/container = new()
+    T.loc = container
+    T.loc = value
+    world.log << "assignment [isnull(T.loc)] [T.loc == value] [container.contents.len]"
+
+/world/New()
+    check(new /datum)
+    check(new /image)
+    check(world)
+    check(new /obj)
+    shutdown()

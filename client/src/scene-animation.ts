@@ -1,0 +1,92 @@
+// A binding owns the flattened slots for one animated atom at one screen location.
+// Static atoms and the plane/layer sort are independent of timeline sampling.
+import { invalidateOpKey } from './render-cache.js';
+import { appearanceEnd, animatesOnly, sample } from './animate.js';
+import type { App, Atom } from './protocol.js';
+import { flatten, flattenState, type DrawOp, type MaptextOp } from './sprites.js';
+
+export interface AnimationBinding {
+  end: number;
+  update(time: number, dirty: Set<number>): void;
+}
+
+const offsets = ['x', 'w', 'y', 'z'];
+const numericKeys = [...offsets, 'a', 'tr', 'c'];
+function supported(app: App): boolean {
+  return !app.particles && animatesOnly(app.an, numericKeys)
+    && (app.o ?? []).every(supported) && (app.u ?? []).every(supported);
+}
+
+// Colors can contain matrices; compare their small numeric arrays without
+// serializing a string per sprite per frame.
+function sameValue(a: unknown, b: unknown): boolean {
+  return a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+    a.every((value, i) => sameValue(value, b[i])));
+}
+
+type Slot = DrawOp | MaptextOp;
+function copyValues(dest: Slot, src: Slot, dirty: Set<number>) {
+  if ('hitOrigin' in dest && 'hitOrigin' in src) dest.hitOrigin = src.hitOrigin;
+  if (dest.px === src.px && dest.py === src.py && dest.alpha === src.alpha &&
+      sameValue(dest.colors, src.colors) && sameValue(dest.transform, src.transform)) return;
+  dest.px = src.px;
+  dest.py = src.py;
+  dest.alpha = src.alpha;
+  dest.transform = src.transform;
+  if ('html' in dest) dest.colors = src.colors;
+  else dest.colors = src.colors ?? [];
+  invalidateOpKey(dest);
+  dirty.add(dest.plane);
+}
+
+export function bindAnimation(row: Atom, end: number, time: number | null, sequence: number,
+  pos: [number, number] | undefined, sprites: DrawOp[], hits: DrawOp[] | undefined,
+  texts: MaptextOp[]): AnimationBinding | undefined {
+  const app = row[5];
+  if (!supported(app)) return;
+  const onlyRootOffsets = app.an && animatesOnly(app.an, offsets)
+    && !(app.o ?? []).some(child => appearanceEnd(child) > -Infinity)
+    && !(app.u ?? []).some(child => appearanceEnd(child) > -Infinity);
+  if (onlyRootOffsets) {
+    const position = (wt: number | null) => {
+      const v = wt === null ? null : sample(app.an!, wt, app.as, app) as Partial<App> | null;
+      return [(v?.x ?? app.x ?? 0) + (v?.w ?? app.w ?? 0), (v?.y ?? app.y ?? 0) + (v?.z ?? app.z ?? 0)];
+    };
+    const [x, y] = position(time);
+    const slots = [...sprites, ...(hits ?? []), ...texts].map(op => ({ op, x: op.px - x, y: op.py - y }));
+    let lastX = x, lastY = y;
+    return { end, update(wt, dirty) {
+      const [dx, dy] = position(wt);
+      if (lastX === dx && lastY === dy) return;
+      lastX = dx;
+      lastY = dy;
+      for (const slot of slots) {
+        slot.op.px = slot.x + dx;
+        slot.op.py = slot.y + dy;
+        invalidateOpKey(slot.op);
+        dirty.add(slot.op.plane);
+      }
+    } };
+  }
+
+  // Re-evaluate inherited appearance values for this tree only. Sequence numbers
+  // and op counts stay invariant for numeric keys, including KEEP_TOGETHER groups.
+  const next: DrawOp[] = [], nextHits: DrawOp[] = [], nextText: MaptextOp[] = [];
+  const select = flattenState.sprite;
+  return { end, update(wt, dirty) {
+    next.length = nextHits.length = nextText.length = 0;
+    flattenState.animTime = wt;
+    flattenState.maptext = nextText;
+    flattenState.sprite = select;
+    try {
+      flatten(row, next, { n: sequence }, pos, hits && nextHits);
+    } finally {
+      flattenState.animTime = null;
+      flattenState.maptext = null;
+      flattenState.sprite = null;
+    }
+    sprites.forEach((op, i) => copyValues(op, next[i], dirty));
+    hits?.forEach((op, i) => copyValues(op, nextHits[i], dirty));
+    texts.forEach((op, i) => copyValues(op, nextText[i], dirty));
+  } };
+}

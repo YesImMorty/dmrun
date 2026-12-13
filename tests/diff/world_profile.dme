@@ -1,0 +1,20 @@
+/datum/probe/proc/sample()
+    return rand()
+/world/New()
+    world.log << json_encode(world.Profile(PROFILE_STOP))
+    world.log << isnull(world.Profile(PROFILE_RESTART))
+    var/datum/probe/P = new
+    P.sample()
+    P.sample()
+    var/list/data = json_decode(world.Profile(PROFILE_STOP, format="json"))
+    for(var/list/row in data)
+        if(row["name"] == "/datum/probe/proc/sample")
+            world.log << "calls=[row["calls"]] times=[isnum(row["self"]) && isnum(row["total"]) && isnum(row["real"]) && isnum(row["over"])]"
+    P.sample()
+    var/list/table = world.Profile(PROFILE_STOP | PROFILE_AVERAGE)
+    world.log << "stopped [table[table.Find("/datum/probe/proc/sample")+5]]"
+    world.Profile(PROFILE_STOP | PROFILE_CLEAR)
+    world.log << world.Profile(PROFILE_STOP,"json")
+    world.log << json_encode(world.Profile(PROFILE_STOP,type="sendmaps"))
+    world.log << world.Profile(PROFILE_STOP,type="sendmaps",format="json")
+    shutdown()

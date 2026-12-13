@@ -1,0 +1,221 @@
+// Track S1: Post-Compile AST Pruning + Adaptive Bytecode Quickening + Cranelift JIT
+// differential test against stock BYOND 516.1689.
+// Covers: hot numeric loops, range loops (ascending/descending/zero step), bitwise ops,
+// math builtins, short-circuit &&/||, null vs 0 parity, polymorphic deopt on arithmetic,
+// comparisons, field ICs, list indexing, operator overloads, div/mod-by-zero bailout,
+// dot return semantics, and preserved proc `set` metadata under AST pruning.
+
+/datum/cell
+	var/a = 3
+	var/b = 5
+	var/c = 7
+
+/datum/cell/New(x = 3, y = 5, z = 7)
+	a = x
+	b = y
+	c = z
+
+/datum/cell/proc/weighted_loop(n)
+	var/acc = 0
+	for(var/i in 1 to n)
+		acc += a * i + b - c
+	return acc
+
+/datum/box
+	var/v = 0
+
+/datum/box/New(x)
+	v = x
+
+/datum/box/proc/operator+(datum/box/other)
+	return new /datum/box(v + other.v)
+
+/datum/box/proc/operator<(datum/box/other)
+	return v < other.v
+
+/datum/box/proc/operator<=>(datum/box/other)
+	return v <=> other.v
+
+/proc/hot_arith_loop(n, scale)
+	var/acc = 0
+	for(var/i = 1; i <= n; i++)
+		var/t = (i * scale) + (i / 2) - (i % 3)
+		if(i > 2 && i <= n - 1)
+			acc += t
+		else
+			acc += 2
+	return acc
+
+/proc/hot_range_bits(n)
+	var/sum = 0
+	for(var/i in 1 to n step 2)
+		sum += ((i & 15) | (i << 1)) ^ (i >> 1)
+	for(var/j in n to 1 step -3)
+		sum -= j
+	for(var/k in 10 to 1 step 2)
+		sum += 999
+	return sum
+
+/proc/hot_math_sc(x, y)
+	var/a = abs(x) + floor(y) + ceil(y) + round(y) + sqrt(16)
+	var/b = min(x, y) + max(x, y) + clamp(x, 0, 10)
+	var/c = sin(90) + cos(0) + (2 ** 5) + (-7.5 %% 2)
+	var/d = (x <=> y) + (5 in 1 to 10) + (0 in 1 to 10)
+	var/e = (0 && 5) + (3 && 5) + (0 || 7) + (4 || 7)
+	return a + b + c + d + e
+
+/proc/poly_add(x, y)
+	var/r = 0
+	for(var/i = 0; i < 2; i++)
+		r = x + y
+	return r
+
+/proc/poly_cmp(x, y)
+	var/tag = 0
+	if(x == y)
+		tag += 1
+	if(x != y)
+		tag += 2
+	if(x < y)
+		tag += 4
+	if(x <= y)
+		tag += 8
+	if(x > y)
+		tag += 16
+	if(x >= y)
+		tag += 32
+	return tag
+
+/proc/safe_div(a, b)
+	var/out = 0
+	for(var/i = 0; i < 2; i++)
+		out = a / b
+	return out
+
+/proc/safe_mod(a, b)
+	var/out = 0
+	for(var/i = 0; i < 2; i++)
+		out = a % b
+	return out
+
+/proc/read_cells(list/cells)
+	var/total = 0
+	for(var/pass in 1 to 3)
+		for(var/datum/cell/C in cells)
+			total += C.a + C.b + C.c
+	return total
+
+/proc/sum_list_index(list/L)
+	var/total = 0
+	var/n = L.len
+	for(var/i = 1; i <= n; i++)
+		total += L[i]
+	return total
+
+/proc/dot_return_test(flag)
+	if(flag)
+		. = 77
+		return
+	return
+
+/proc/null_check_test(x)
+	var/u
+	var/a = (u == 0)
+	var/b = (u != 0)
+	var/c = (!u)
+	var/d = (u && 5)
+	var/e = (u || 9)
+	return "[a]|[b]|[c]|[isnull(d)]|[e]|[x == 0]|[x != 0]"
+
+/proc/pruned_meta_proc()
+	set name = "Custom Pruned Name"
+	set category = "Bench"
+	set waitfor = FALSE
+	var/s = 0
+	for(var/i in 1 to 10)
+		s += i
+	return s
+
+/world/New()
+	// Warm past quickening (heat >= 2) and default Cranelift JIT threshold (calls >= 64).
+	var/a_last = 0
+	var/r_last = 0
+	var/m_last = 0
+	for(var/w in 1 to 70)
+		a_last = hot_arith_loop(10, 3)
+		r_last = hot_range_bits(20)
+		m_last = hot_math_sc(-3, 2.25)
+	world.log << "hot_loops: [a_last]|[r_last]|[m_last]"
+
+	// Warm polymorphic add/cmp/div/mod with numbers, then trigger deopt & JIT bailout!
+	var/pa_num = 0
+	var/pc_num = 0
+	var/sd_num = 0
+	var/sm_num = 0
+	for(var/w in 1 to 70)
+		pa_num = poly_add(10, 20)
+		pc_num = poly_cmp(3, 5)
+		sd_num = safe_div(20, 4)
+		sm_num = safe_mod(17, 5)
+	var/pa_str = poly_add("hi_", "deopt")
+	var/datum/box/b1 = new /datum/box(7)
+	var/datum/box/b2 = new /datum/box(8)
+	var/datum/box/bx = poly_add(b1, b2)
+	var/pc_str = poly_cmp("alpha", "beta")
+	var/pc_null = poly_cmp(null, 0)
+	var/pc_eq_null = poly_cmp(null, null)
+	var/pc_ovl = poly_cmp(b1, b2)
+	world.log << "poly_deopt: [pa_num]|[pa_str]|[bx.v]|[pc_num]|[pc_str]|[pc_null]|[pc_eq_null]|[pc_ovl]"
+
+	var/div_err = 0
+	try
+		safe_div(10, 0)
+	catch(var/exception/e1)
+		div_err = 1
+	var/mod_err = 0
+	try
+		safe_mod(10, 0)
+	catch(var/exception/e2)
+		mod_err = 1
+	world.log << "div_mod_bail: [sd_num]|[sm_num]|[div_err]|[mod_err]"
+
+	// Field IC quickening + JIT list iteration + deopt on non-numeric field mutation
+	var/list/cells = list(new /datum/cell(1, 2, 3), new /datum/cell(4, 5, 6), new /datum/cell(7, 8, 9))
+	var/cell_sum = 0
+	for(var/w in 1 to 70)
+		cell_sum = read_cells(cells)
+	var/datum/cell/C1 = cells[1]
+	C1.b = null
+	var/cell_after_null = read_cells(cells)
+	world.log << "cell_fields: [cell_sum]|[cell_after_null]"
+
+	// Self instance-var method loop + deopt when instance var becomes null
+	var/datum/cell/C2 = new /datum/cell(2, 10, 3)
+	var/meth_sum = 0
+	for(var/w in 1 to 70)
+		meth_sum = C2.weighted_loop(5)
+	C2.b = null
+	var/meth_after = C2.weighted_loop(5)
+	world.log << "self_method: [meth_sum]|[meth_after]"
+
+	// List indexing + bailout on non-numeric entry
+	var/list/nums = list(10, 20, 30, 40)
+	var/li_sum = 0
+	for(var/w in 1 to 70)
+		li_sum = sum_list_index(nums)
+	nums[2] = null
+	var/li_after = sum_list_index(nums)
+	world.log << "list_idx: [li_sum]|[li_after]"
+
+	// Dot return & null vs 0 parity
+	var/d1 = 0
+	var/d0 = 0
+	for(var/w in 1 to 70)
+		d1 = dot_return_test(1)
+		d0 = dot_return_test(0)
+	world.log << "dot_null: [d1]|[isnull(d0)]|[null_check_test(0)]|[null_check_test(null)]"
+
+	// Post-compile AST pruning must preserve proc `set` metadata
+	var/pm = pruned_meta_proc()
+	world.log << "pruned_meta: [pm]"
+	del(world)

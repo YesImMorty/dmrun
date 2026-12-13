@@ -1,0 +1,7 @@
+#define TYPE_PROC_REF(TYPE, X) (nameof(##TYPE.proc/##X))
+/datum/beam/proc/Start()
+	world.log << "start"
+/world/New()
+	var/datum/beam/B = new
+	call(B, TYPE_PROC_REF(/datum/beam/, Start))()
+	del world

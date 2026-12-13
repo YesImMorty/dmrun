@@ -1,0 +1,19 @@
+// num2text(): 6 significant digits by default, digits, radix with zero padding; text() fills [] from its arguments; call() with proc path text.
+/world/New()
+	for(var/n in list(1234567, 999999, 1000000, 16777216, 123456789, 0.1234567, 12.5, -255, 1e7))
+		world.log << "[n] | [num2text(n)] | [num2text(n, 3)] | [num2text(n, 12)] | [num2text(n, 0, 16)] | [num2text(n, 4, 2)] | [num2text(n, 8, 10)]"
+	world.log << "radix [num2text(10, 0, 36)] [num2text(35, 2, 36)] [num2text(-10, 0, 16)] [num2text(5.5, 0, 16)] [num2text(255, 1, 16)]"
+	var/t2 = text("[] and []", 1, 2)
+	world.log << "text2 [t2]"
+	world.log << "path [call(/proc/defaults)(2)]"
+	try
+		world.log << "text path [call("/proc/defaults")(3)]"
+	catch(var/exception/e)
+		world.log << "text path error [e.name]"
+	try
+		world.log << "name [call("defaults")(4)]"
+	catch(var/exception/e2)
+		world.log << "name error [e2.name]"
+	del world
+/proc/defaults(a, b = 5)
+	return "[a] [b]"

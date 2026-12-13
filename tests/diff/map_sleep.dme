@@ -1,0 +1,25 @@
+/area/sleeper/New()
+	world.log << "area start"
+	sleep(1)
+	world.log << "area end"
+
+/turf/sleeper/New()
+	world.log << "turf start"
+	sleep(1)
+	world.log << "turf end"
+
+/obj/sleeper/New()
+	world.log << "sleeper start"
+	sleep(2)
+	world.log << "sleeper end"
+
+/obj/after/New()
+	world.log << "after new"
+
+#include "map_sleep.dmm"
+
+/world/New()
+	world.log << "world new"
+	sleep(4)
+	world.log << "world end"
+	del world

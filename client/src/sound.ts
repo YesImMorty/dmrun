@@ -1,0 +1,807 @@
+// BYOND /sound playback with WebAudio: `player << sound(...)` arrives as a
+// cue with the sound's vars. Channels follow BYOND: a cue on a channel
+// replaces what plays there (or queues after it with `wait`); channel 0 takes
+// any free channel; a cue without a file stops its channel, or every sound on
+// channel 0. SOUND_UPDATE changes a playing sound instead of starting one.
+
+import type { TrackerVoice } from './tracker.js';
+import { resourceKey } from './server-path.js';
+
+export interface SoundCue {
+  file: string;
+  volume?: number;
+  channel?: number;
+  repeat?: number;
+  wait?: number;
+  /** 0: normal; -100..100: a rate multiplier (negative plays backwards, unsupported); otherwise Hz. */
+  frequency?: number;
+  /** -100 (left) .. 100 (right), for non-positional sounds. */
+  pan?: number;
+  status?: number;
+  /** Position relative to the listener: x right, y up, z ahead. */
+  x?: number;
+  y?: number;
+  z?: number;
+  /** Distance within which the sound is at full volume. */
+  falloff?: number;
+  /** Start position in seconds. */
+  offset?: number;
+}
+
+const SOUND_MUTE = 1, SOUND_PAUSED = 2, SOUND_UPDATE = 16;
+
+/** BYOND's tracker music formats; browsers cannot decodeAudioData() these. */
+const TRACKER_EXT = new Set(['mod', 'xm', 's3m', 'it', 'oxm']);
+
+function isTracker(file: string): boolean {
+  const path = file.split(/[?#]/, 1)[0];
+  const dot = path.lastIndexOf('.');
+  return dot > path.lastIndexOf('/') && TRACKER_EXT.has(path.slice(dot + 1).toLowerCase());
+}
+
+export type BackgroundAudio = 'off' | 'duck' | 'mute';
+export interface MixerSettings {
+  master: number; music: number; sfx: number; ambience: number; muted: boolean;
+  background: BackgroundAudio; airAbsorption: boolean; smoothGain: boolean;
+}
+export type SoundBus = 'music' | 'sfx' | 'ambience';
+type MixerStorage = Pick<Storage, 'getItem' | 'setItem'>;
+const MIXER_KEY = 'dmrun-settings.audio';
+const GAIN_FADE = .015;
+
+function unit(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
+}
+
+export function normalizeMixerSettings(value: Partial<MixerSettings>): MixerSettings {
+  return {
+    master: unit(value.master), music: unit(value.music), sfx: unit(value.sfx), ambience: unit(value.ambience),
+    muted: value.muted === true,
+    background: value.background === 'off' || value.background === 'mute' ? value.background : 'duck',
+    airAbsorption: value.airAbsorption !== false, smoothGain: value.smoothGain !== false,
+  };
+}
+
+export function loadMixerSettings(storage?: MixerStorage): MixerSettings {
+  try {
+    const raw = (storage ?? localStorage).getItem(MIXER_KEY);
+    return normalizeMixerSettings(raw ? JSON.parse(raw) ?? {} : {});
+  } catch { return normalizeMixerSettings({}); }
+}
+
+export function saveMixerSettings(value: Partial<MixerSettings>, storage?: MixerStorage): MixerSettings {
+  const settings = normalizeMixerSettings(value);
+  try { (storage ?? localStorage).setItem(MIXER_KEY, JSON.stringify(settings)); } catch { /* storage unavailable */ }
+  return settings;
+}
+
+/** Values for the four gain nodes, independent of a cue's volume and status. */
+export function mixerGains(settings: MixerSettings, hidden = false): Record<'master' | SoundBus, number> {
+  const backgroundGain = !hidden || settings.background === 'off' ? 1 : settings.background === 'mute' ? 0 : .25;
+  return { master: settings.muted ? 0 : settings.master * backgroundGain, music: settings.music, sfx: settings.sfx, ambience: settings.ambience };
+}
+
+/** Roll off highs beyond the near field while preserving the panner's own falloff. */
+export function airAbsorptionCutoff(cue: SoundCue, sampleRate: number): number | null {
+  const distance = Math.hypot(cue.x ?? 0, cue.y ?? 0, cue.z ?? 0);
+  const near = Math.max(3, cue.falloff ?? 1);
+  if (!(distance > near)) return null;
+  const ceiling = Math.min(22000, sampleRate * .48);
+  const floor = Math.min(3500, ceiling);
+  return floor + (ceiling - floor) * Math.exp(-(distance - near) / 13);
+}
+
+const DEFAULT_MUSIC_CHANNELS = new Set([1, 1024, 1021, 1019, 1006]); // Lobby, jukebox and boss music.
+const DEFAULT_AMBIENCE_CHANNELS = new Set([1018, 1017, 1012]); // tg/Nova ambience, area buzz and weather.
+
+/** Use known DM channels and resource conventions without treating all loops as ambience. */
+export function classifySound(
+  cue: SoundCue,
+  musicChannels: ReadonlySet<number> = DEFAULT_MUSIC_CHANNELS,
+  ambienceChannels: ReadonlySet<number> = DEFAULT_AMBIENCE_CHANNELS,
+): SoundBus {
+  const channel = cue.channel ?? 0;
+  if (isTracker(cue.file) || musicChannels.has(channel)) return 'music';
+  if (ambienceChannels.has(channel) || /(?:^|[/\\])ambi(?:ence|ent)(?:[/\\])/i.test(cue.file ?? '')) return 'ambience';
+  return 'sfx';
+}
+
+export interface SoundDiagnostic {
+  file: string;
+  channel: number;
+  phase: 'tracker-start' | 'tracker-playback';
+  error: unknown;
+}
+
+export interface SoundPlayerOptions {
+  musicChannels?: ReadonlySet<number>;
+  ambienceChannels?: ReadonlySet<number>;
+  onDiagnostic?: (diagnostic: SoundDiagnostic) => void;
+}
+
+interface Playing {
+  channel: number;
+  /** Decoded buffer for WebAudio sources; null for streaming tracker voices. */
+  buffer: AudioBuffer | null;
+  /** Exactly one of source (decoded audio) or tracker (streaming tracker) is set while active. */
+  source: AudioBufferSourceNode | null;
+  tracker: TrackerVoice | null;
+  gain: GainNode;
+  panner: PannerNode | StereoPannerNode;
+  bus?: SoundBus;
+  lowpass?: BiquadFilterNode;
+  cue: SoundCue;
+  queue: SoundCue[];
+  /** Media position in seconds at context time `mark`. */
+  position: number;
+  mark: number;
+  /** True when paused via SOUND_PAUSED. */
+  paused: boolean;
+  /** Media length at rate 1. */
+  duration: number;
+  /** Sample rate used by frequency > 100 Hz (buffer rate, or the worklet's). */
+  sampleRate: number;
+  /** Current playback rate (query and SOUND_UPDATE). */
+  rate: number;
+  /** Start token that made this entry; queued successors reuse it. */
+  id: number;
+}
+
+/** A start whose file/worklet is still loading; it can accept wait cues. */
+interface PendingStart {
+  id: number;
+  queue: SoundCue[];
+}
+
+/** Known length of a media file at rate 1, and the rate its frequency uses. */
+interface KnownDuration {
+  seconds: number;
+  sampleRate: number;
+}
+
+/** What client.SoundQuery() reports for one playing sound. */
+export interface SoundState { file: string; channel: number; repeat: number; status: number; offset: number; len: number; wait: number }
+
+let cachedAudioAccept: string | undefined;
+
+/**
+ * Build the HTTP `Accept` header for WebAudio sound fetches so DMRun servers
+ * can serve cached Ogg Opus (~42% smaller than high-bitrate OGG, ~93% smaller
+ * than WAV) to Opus-capable browsers and compact Ogg Vorbis as fallback.
+ */
+export function audioAcceptHeader(canPlay?: (mime: string) => string): string {
+  if (!canPlay && cachedAudioAccept !== undefined) return cachedAudioAccept;
+  let probe = canPlay;
+  if (!probe) {
+    if (typeof Audio === 'function') {
+      try {
+        const el = new Audio();
+        probe = (mime) => el.canPlayType(mime);
+      } catch {
+        probe = undefined;
+      }
+    }
+  }
+  const has = (mime: string) => {
+    try {
+      const res = probe?.(mime) ?? '';
+      return res === 'probably' || res === 'maybe';
+    } catch {
+      return false;
+    }
+  };
+  let header: string;
+  if (has('audio/ogg; codecs="opus"')) {
+    header = 'audio/ogg;codecs=opus, audio/ogg;codecs=vorbis;q=0.9, audio/*;q=0.8';
+  } else if (has('audio/ogg; codecs="vorbis"')) {
+    header = 'audio/ogg;codecs=vorbis, audio/*;q=0.8';
+  } else {
+    header = 'audio/*;q=0.8';
+  }
+  if (!canPlay) cachedAudioAccept = header;
+  return header;
+}
+
+export class SoundPlayer {
+  private ctx: AudioContext | null = null;
+  private buffers = new Map<string, Promise<AudioBuffer | null>>();
+  private trackerFiles = new Map<string, Promise<ArrayBuffer>>();
+  private channels = new Map<number, Playing>();
+  private masterGain: GainNode | null = null;
+  private busGains: Record<SoundBus, GainNode> | undefined;
+  private mixer = loadMixerSettings();
+  private routes = new Map<number, SoundBus>();
+  /** Channels picked for channel-0 sounds count down from here (tg uses low numbers). */
+  private nextFree = 1 << 20;
+  /** Latest start attempt per channel; stops/replacements make older awaits stale. */
+  private sequence = 0;
+  private starts = new Map<number, number>();
+  /** Starts waiting on fetch/decode, so wait cues can attach before playback begins. */
+  private pending = new Map<number, PendingStart>();
+  /** Durations learned from playback or background probes. */
+  private durations = new Map<string, KnownDuration>();
+  private probeQueue: string[] = [];
+  private probing = new Set<string>();
+  private probeActive = 0;
+
+  constructor(private url: (file: string) => string, private options: SoundPlayerOptions = {}) {
+    // Browsers start audio only after a user gesture.
+    if (typeof window !== 'undefined') {
+      const unlock = () => { void this.context()?.resume().catch(() => {}); };
+      window.addEventListener('pointerdown', unlock, { capture: true });
+      window.addEventListener('keydown', unlock, { capture: true });
+      window.addEventListener('dmrun:mixer', (event) => this.setMixer((event as CustomEvent<MixerSettings>).detail));
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.visibilityChanged);
+  }
+
+  invalidate(paths: readonly string[]) {
+    const changed = new Set(paths.map(resourceKey));
+    for (const cache of [this.buffers, this.trackerFiles, this.durations]) {
+      for (const file of cache.keys()) if (changed.has(resourceKey(file))) cache.delete(file);
+    }
+  }
+
+  private visibilityChanged = () => this.applyMixer();
+
+  /** Overall volume, 0..1 (the page's own control). */
+  setVolume(v: number) {
+    this.setMixer({ master: v });
+  }
+
+  setMixer(settings: Partial<MixerSettings>) {
+    const absorption = this.mixer.airAbsorption;
+    this.mixer = normalizeMixerSettings({ ...this.mixer, ...settings });
+    this.applyMixer();
+    if (absorption !== this.mixer.airAbsorption) {
+      for (const playing of this.channels.values()) this.routeVoice(playing);
+    }
+  }
+
+  getMixer(): MixerSettings {
+    return { ...this.mixer };
+  }
+
+  /** Overrides routing for one DM channel. Pass null to restore automatic routing. */
+  setChannelBus(channel: number, bus: SoundBus | null) {
+    if (bus) this.routes.set(channel, bus);
+    else this.routes.delete(channel);
+    for (const playing of this.channels.values()) {
+      if (playing.channel !== channel && (playing.cue.channel ?? 0) !== channel) continue;
+      this.routeVoice(playing);
+    }
+  }
+
+  private routeVoice(p: Playing) {
+    const ctx = this.ctx!;
+    const bus = this.routes.get(p.channel) ?? this.routes.get(p.cue.channel ?? 0)
+      ?? classifySound(p.cue, this.options.musicChannels, this.options.ambienceChannels);
+    const cutoff = this.mixer.airAbsorption && bus !== 'music' && !p.tracker
+      ? airAbsorptionCutoff(p.cue, ctx.sampleRate) : null;
+    if (p.bus !== bus || !!p.lowpass !== (cutoff !== null)) {
+      p.panner.disconnect();
+      p.lowpass?.disconnect();
+      p.bus = bus;
+      const output = this.busGains![bus];
+      if (cutoff === null) {
+        p.lowpass = undefined;
+        p.panner.connect(output);
+      } else {
+        p.lowpass ??= ctx.createBiquadFilter();
+        p.lowpass.type = 'lowpass';
+        p.lowpass.Q.value = -3;
+        p.lowpass.frequency.value = cutoff;
+        p.panner.connect(p.lowpass).connect(output);
+      }
+    } else if (p.lowpass && cutoff !== null) {
+      p.lowpass.frequency.setTargetAtTime(cutoff, ctx.currentTime, .015);
+    }
+  }
+
+  private setGain(gain: AudioParam, value: number, initial = false) {
+    if (initial) {
+      gain.value = value;
+      return;
+    }
+    const now = this.ctx!.currentTime;
+    gain.cancelScheduledValues(now);
+    if (this.mixer.smoothGain) gain.setTargetAtTime(value, now, GAIN_FADE / 5);
+    else gain.setValueAtTime(value, now);
+  }
+
+  private applyMixer(initial = false) {
+    const gains = mixerGains(this.mixer, typeof document !== 'undefined' && document.visibilityState === 'hidden');
+    if (this.masterGain && this.busGains) {
+      this.setGain(this.masterGain.gain, gains.master, initial);
+      for (const bus of ['music', 'sfx', 'ambience'] as const) this.setGain(this.busGains[bus].gain, gains[bus], initial);
+    }
+  }
+
+  private context(): AudioContext | null {
+    if (this.ctx) return this.ctx;
+    try {
+      const ctx = new AudioContext();
+      this.masterGain = ctx.createGain();
+      this.busGains = { music: ctx.createGain(), sfx: ctx.createGain(), ambience: ctx.createGain() };
+      this.applyMixer(true);
+      for (const gain of Object.values(this.busGains)) gain.connect(this.masterGain);
+      this.masterGain.connect(ctx.destination);
+      this.ctx = ctx;
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  private buffer(file: string): Promise<AudioBuffer | null> {
+    let b = this.buffers.get(file);
+    if (!b) {
+      const ctx = this.context();
+      b = !ctx ? Promise.resolve(null) : fetch(this.url(file), { headers: { Accept: audioAcceptHeader() } })
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+        .then((data) => ctx.decodeAudioData(data))
+        .catch((e) => { console.warn(`sound ${file}: ${e}`); return null; });
+      this.buffers.set(file, b);
+    }
+    return b;
+  }
+
+  /** Raw module bytes; kept un-detached so every channel can load its own voice. */
+  private trackerBytes(file: string): Promise<ArrayBuffer> {
+    let b = this.trackerFiles.get(file);
+    if (!b) {
+      b = Promise.resolve().then(() => fetch(this.url(file), { signal: AbortSignal.timeout(15_000) }))
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .catch((error) => { if (this.trackerFiles.get(file) === b) this.trackerFiles.delete(file); throw error; });
+      this.trackerFiles.set(file, b);
+    }
+    return b;
+  }
+
+  /** Queue a one-at-a-time background duration probe (SoundQuery.wait). */
+  private probeDuration(file: string) {
+    if (!file || this.durations.has(file) || this.probing.has(file)) return;
+    this.probing.add(file);
+    this.probeQueue.push(file);
+    this.pumpProbes();
+  }
+
+  private pumpProbes() {
+    // One probe at a time keeps decoded audio/module instances bounded even
+    // when a channel has many wait cues.
+    while (this.probeActive < 1 && this.probeQueue.length) {
+      const file = this.probeQueue.shift();
+      if (!file) return;
+      this.probeActive++;
+      const url = this.url(file);
+      void this.runProbe(file)
+        .then((known) => { if (known && url === this.url(file)) this.durations.set(file, known); }, () => {})
+        .finally(() => {
+          this.probeActive--;
+          this.probing.delete(file);
+          this.pumpProbes();
+        });
+    }
+  }
+
+  private async runProbe(file: string): Promise<KnownDuration | null> {
+    const known = this.durations.get(file);
+    if (known) return known;
+    const ctx = this.ctx;
+    if (!ctx) return null;
+    if (!isTracker(file)) {
+      const data = await this.fetchBytes(file);
+      if (!data) return null;
+      const buffer = await ctx.decodeAudioData(data);
+      return { seconds: buffer.duration, sampleRate: buffer.sampleRate };
+    }
+    const { loadTrackerWorklet, openTracker } = await import('./tracker.js');
+    await loadTrackerWorklet(ctx);
+    const voice = await openTracker(ctx, await this.trackerBytes(file), false);
+    const seconds = voice.duration;
+    voice.stop();
+    return seconds > 0 ? { seconds, sampleRate: ctx.sampleRate } : null;
+  }
+
+  private async fetchBytes(file: string): Promise<ArrayBuffer | null> {
+    try {
+      const r = await fetch(this.url(file), { headers: { Accept: audioAcceptHeader() } });
+      return r.ok ? await r.arrayBuffer() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private noteDuration(file: string, seconds: number, sampleRate: number) {
+    if (seconds > 0) this.durations.set(file, { seconds, sampleRate });
+  }
+
+  /** Playback rate from a cue's frequency, against the media's own rate. */
+  private rateOf(cue: SoundCue, sampleRate: number): number {
+    const f = cue.frequency ?? 0;
+    const rate = f === 0 ? 1 : Math.abs(f) <= 100 ? Math.abs(f) : f / (sampleRate || 44100);
+    return Math.max(0.05, Math.min(16, rate));
+  }
+
+  private queueWait(queue: SoundCue[]): number {
+    let total = 0;
+    for (const cue of queue) {
+      const known = this.durations.get(cue.file);
+      if (known) total += known.seconds / this.rateOf(cue, known.sampleRate);
+    }
+    return total;
+  }
+
+  play(cue: SoundCue) {
+    const channel = cue.channel ?? 0;
+    const status = cue.status ?? 0;
+    if (status & SOUND_UPDATE) {
+      if (channel) {
+        const p = this.channels.get(channel);
+        if (p) this.updatePlaying(p, cue, status);
+      } else if (!cue.file) {
+        for (const p of this.channels.values()) this.updatePlaying(p, cue, status);
+      }
+      return;
+    }
+    if (!cue.file) {
+      if (channel) this.stop(channel);
+      else {
+        for (const c of [...this.channels.keys()]) this.stop(c);
+        // Starts still waiting on a fetch/decode are not in `channels` yet.
+        for (const c of [...this.starts.keys()]) this.stop(c);
+      }
+      return;
+    }
+    const target = channel || this.nextFree--;
+    const playing = this.channels.get(target);
+    if (cue.wait && channel) {
+      if (playing) {
+        playing.queue.push(cue);
+        this.probeDuration(cue.file);
+        return;
+      }
+      const pending = this.pending.get(target);
+      if (pending) {
+        pending.queue.push(cue);
+        this.probeDuration(cue.file);
+        return;
+      }
+    }
+    // A non-waiting cue replaces the channel; it inherits the sounds that were
+    // already waiting there, exactly like a replacement of a playing sound.
+    const prior = playing?.queue ?? this.pending.get(target)?.queue ?? [];
+    const id = this.begin(target);
+    this.pending.set(target, { id, queue: prior });
+    for (const queued of prior) this.probeDuration(queued.file);
+    void this.start(target, cue, prior, id);
+  }
+
+  /** A new start on this channel wins over every older in-flight start. */
+  private begin(channel: number): number {
+    const id = ++this.sequence;
+    this.starts.set(channel, id);
+    return id;
+  }
+
+  /** A failed start continues with the next queued sound, or returns the channel. */
+  private failPending(channel: number, id: number) {
+    const pending = this.pending.get(channel);
+    if (!pending || pending.id !== id) {
+      if (this.starts.get(channel) === id) {
+        const playing = this.channels.get(channel);
+        if (playing) this.starts.set(channel, playing.id);
+        else this.starts.delete(channel);
+      }
+      return;
+    }
+    this.pending.delete(channel);
+    const playing = this.channels.get(channel);
+    if (playing) {
+      // A replacement failed while the previous sound is still playing.
+      this.starts.set(channel, playing.id);
+      return;
+    }
+    const next = pending.queue.shift();
+    if (!next) {
+      this.starts.delete(channel);
+      return;
+    }
+    this.pending.set(channel, { id, queue: pending.queue });
+    for (const queued of pending.queue) this.probeDuration(queued.file);
+    void Promise.resolve().then(() => this.start(channel, { ...next, wait: 0 }, pending.queue, id));
+  }
+
+  private stopBufferSource(p: Playing) {
+    if (!p.source) return;
+    p.source.onended = null;
+    try { p.source.stop(); } catch { /* not started */ }
+    p.source.disconnect();
+    p.source = null;
+  }
+
+  private disposeVoice(p: Playing) {
+    this.stopBufferSource(p);
+    p.tracker?.stop();
+    p.tracker = null;
+    p.gain.disconnect();
+    p.panner.disconnect();
+    p.lowpass?.disconnect();
+  }
+
+  /** Retire the logical channel now and disconnect its old voice after the fade. */
+  private fadeVoice(p: Playing) {
+    const ctx = this.ctx!;
+    if (!this.mixer.smoothGain || ctx.state !== 'running' || p.paused) {
+      this.disposeVoice(p);
+      return;
+    }
+    const end = ctx.currentTime + GAIN_FADE;
+    this.setGain(p.gain.gain, 0);
+    const source = p.source;
+    if (source) {
+      source.onended = () => {
+        source.disconnect();
+        p.source = null;
+        this.disposeVoice(p);
+      };
+      source.stop(end);
+    } else {
+      const cleanup = () => {
+        const remaining = end - ctx.currentTime;
+        if (remaining > 0 && ctx.state === 'running') setTimeout(cleanup, Math.max(1, remaining * 1000));
+        else this.disposeVoice(p);
+      };
+      setTimeout(cleanup, GAIN_FADE * 1000);
+    }
+  }
+
+  private spawnBufferSource(p: Playing, from: number) {
+    const ctx = this.ctx;
+    const buffer = p.buffer;
+    if (!ctx || !buffer || p.paused) return;
+    this.stopBufferSource(p);
+    const duration = p.duration;
+    let offset = Math.max(0, from);
+    if (p.cue.repeat) {
+      offset = duration > 0 ? offset % duration : 0;
+    } else if (duration > 0 && offset >= duration) {
+      p.position = duration;
+      p.mark = ctx.currentTime;
+      this.finished(p.channel, p);
+      return;
+    }
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = !!p.cue.repeat;
+    source.playbackRate.value = p.rate;
+    source.connect(p.gain);
+    p.source = source;
+    p.position = offset;
+    p.mark = ctx.currentTime;
+    source.onended = () => this.finished(p.channel, p);
+    source.start(0, offset);
+  }
+
+  private updatePlaying(p: Playing, cue: SoundCue, status: number) {
+    const seek = typeof cue.offset === 'number' ? cue.offset : undefined;
+    p.cue = { ...p.cue, ...cue, file: cue.file || p.cue.file };
+    if (cue.offset === undefined) delete p.cue.offset;
+    this.apply(p, status, false, seek);
+  }
+
+  private stop(channel: number) {
+    this.starts.delete(channel);
+    const pending = this.pending.get(channel);
+    if (pending) {
+      pending.queue.length = 0;
+      this.pending.delete(channel);
+    }
+    const p = this.channels.get(channel);
+    if (!p) return;
+    this.channels.delete(channel);
+    p.queue.length = 0;
+    this.fadeVoice(p);
+  }
+
+  private async start(channel: number, cue: SoundCue, queued: SoundCue[], id: number) {
+    if (this.starts.get(channel) !== id) return;
+    if (isTracker(cue.file)) return this.startTracker(channel, cue, queued, id);
+    const ctx = this.context();
+    if (!ctx) {
+      this.failPending(channel, id);
+      return;
+    }
+    const buffer = await this.buffer(cue.file);
+    if (this.starts.get(channel) !== id) return;
+    if (!buffer) {
+      this.failPending(channel, id);
+      return;
+    }
+    const previous = this.channels.get(channel);
+    const queue = previous?.queue ?? queued;
+    this.noteDuration(cue.file, buffer.duration, buffer.sampleRate);
+    for (const waiting of queue) this.probeDuration(waiting.file);
+    if (previous) this.fadeVoice(previous);
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    const panner = this.panner(ctx, cue);
+    gain.connect(panner);
+    const duration = buffer.duration;
+    const from = duration > 0 ? Math.max(0, cue.offset ?? 0) % duration : 0;
+    const entry: Playing = {
+      channel, buffer, source: null, tracker: null, gain, panner, cue, queue,
+      position: from, mark: ctx.currentTime, paused: false,
+      duration, sampleRate: buffer.sampleRate, rate: 1, id,
+    };
+    this.channels.set(channel, entry);
+    if (this.pending.get(channel)?.id === id) this.pending.delete(channel);
+    this.apply(entry, cue.status ?? 0, true);
+    if (!entry.paused) this.spawnBufferSource(entry, entry.position);
+  }
+
+  /** Tracker modules stream from an AudioWorklet; libopenmpt owns song position. */
+  private async startTracker(channel: number, cue: SoundCue, queued: SoundCue[], id: number) {
+    const ctx = this.context();
+    if (!ctx) {
+      this.failPending(channel, id);
+      return;
+    }
+    let voice: TrackerVoice;
+    try {
+      const { loadTrackerWorklet, openTracker } = await import('./tracker.js');
+      await loadTrackerWorklet(ctx);
+      if (this.starts.get(channel) !== id) return;
+      const data = await this.trackerBytes(cue.file);
+      if (this.starts.get(channel) !== id) return;
+      voice = await openTracker(ctx, data, !!cue.repeat);
+    } catch (error) {
+      if (this.starts.get(channel) !== id) return;
+      this.failPending(channel, id);
+      this.report({ file: cue.file, channel, phase: 'tracker-start', error });
+      return;
+    }
+    if (this.starts.get(channel) !== id) {
+      voice.stop();
+      return;
+    }
+    const previous = this.channels.get(channel);
+    const queue = previous?.queue ?? queued;
+    this.noteDuration(cue.file, voice.duration, ctx.sampleRate);
+    for (const waiting of queue) this.probeDuration(waiting.file);
+    if (previous) this.fadeVoice(previous);
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    const panner = this.panner(ctx, cue);
+    voice.node.connect(gain).connect(panner);
+    const duration = voice.duration;
+    const offset = Math.max(0, cue.offset ?? 0);
+    const from = duration > 0 ? offset % duration : offset;
+    const entry: Playing = {
+      channel, buffer: null, source: null, tracker: voice, gain, panner, cue, queue,
+      position: from, mark: ctx.currentTime, paused: false,
+      duration, sampleRate: ctx.sampleRate, rate: 1, id,
+    };
+    this.channels.set(channel, entry);
+    if (this.pending.get(channel)?.id === id) this.pending.delete(channel);
+    voice.onended = () => this.finished(channel, entry);
+    voice.onerror = (error) => {
+      this.finished(channel, entry);
+      this.report({ file: cue.file, channel, phase: 'tracker-playback', error });
+    };
+    voice.seek(from);
+    voice.setLoop(!!cue.repeat);
+    this.apply(entry, cue.status ?? 0, true);
+    voice.start();
+  }
+
+  private report(diagnostic: SoundDiagnostic) {
+    if (!this.options.onDiagnostic) {
+      console.warn(`sound ${diagnostic.file}: ${diagnostic.error}`);
+      return;
+    }
+    try { this.options.onDiagnostic(diagnostic); } catch (error) { console.warn(error); }
+  }
+
+  private finished(channel: number, entry: Playing) {
+    if (this.channels.get(channel) !== entry) return;
+    this.channels.delete(channel);
+    this.disposeVoice(entry);
+    // A newer start may already be loading and owns this queue; it will use it
+    // when it replaces this channel, so do not start a queued successor.
+    if (this.starts.get(channel) !== entry.id) return;
+    const next = entry.queue.shift();
+    if (!next) {
+      this.pending.delete(channel);
+      this.starts.delete(channel);
+      return;
+    }
+    this.pending.set(channel, { id: entry.id, queue: entry.queue });
+    for (const queued of entry.queue) this.probeDuration(queued.file);
+    void this.start(channel, { ...next, wait: 0 }, entry.queue, entry.id);
+  }
+
+  private panner(ctx: AudioContext, cue: SoundCue): PannerNode | StereoPannerNode {
+    if (!(cue.x || cue.y || cue.z)) return ctx.createStereoPanner();
+    const p = ctx.createPanner();
+    p.panningModel = 'equalpower';
+    p.distanceModel = 'inverse';
+    p.rolloffFactor = 1;
+    return p;
+  }
+
+  /** The sounds playing now (client.SoundQuery()). Times are in seconds at the current rate. */
+  query(): SoundState[] {
+    const now = this.ctx?.currentTime ?? 0;
+    return [...this.channels].map(([channel, p]) => {
+      const rate = p.rate || 1;
+      // `position` is the media index in seconds at rate 1; SoundQuery reports
+      // offset and len "at the current frequency", hence the /rate.
+      const position = p.paused ? p.position : p.position + (now - p.mark) * rate;
+      return {
+        file: p.cue.file,
+        channel,
+        repeat: p.cue.repeat ?? 0,
+        status: (p.cue.status ?? 0) & SOUND_PAUSED,
+        offset: p.duration ? (position % p.duration) / rate : 0,
+        len: p.duration / rate,
+        wait: this.queueWait(p.queue),
+      };
+    });
+  }
+
+  /** Checkpoint a voice's media position before changing its rate, seek, or pause. */
+  private sync(p: Playing) {
+    const now = this.ctx?.currentTime ?? 0;
+    if (!p.paused) {
+      p.position += (now - p.mark) * p.rate;
+      if (p.duration > 0) {
+        if (p.cue.repeat) p.position %= p.duration;
+        else p.position = Math.min(p.position, p.duration);
+      }
+    }
+    p.mark = now;
+  }
+
+  /** Volume, rate, pause/resume, seek and panning from the cue's vars. */
+  private apply(p: Playing, status: number, initial = false, seek?: number) {
+    const cue = p.cue;
+    this.sync(p);
+    if (seek !== undefined) {
+      p.position = Math.max(0, seek);
+      if (p.cue.repeat && p.duration > 0) p.position %= p.duration;
+      p.mark = this.ctx?.currentTime ?? 0;
+    }
+    const muted = !!(status & SOUND_MUTE);
+    const paused = !!(status & SOUND_PAUSED);
+    const wasPaused = p.paused;
+    p.paused = paused;
+    const clamped = this.rateOf(cue, p.sampleRate);
+    p.rate = clamped;
+    if (p.tracker) {
+      if (wasPaused !== paused) p.tracker.node.port.postMessage({ type: 'pause', value: paused });
+      p.tracker.setRate(clamped);
+    } else if (paused) {
+      this.stopBufferSource(p);
+    } else if (!initial) {
+      if (wasPaused || seek !== undefined || !p.source) {
+        this.spawnBufferSource(p, p.position);
+        if (this.channels.get(p.channel) !== p) return;
+      } else {
+        p.source.playbackRate.value = clamped;
+        p.source.loop = !!cue.repeat;
+      }
+    }
+    this.setGain(p.gain.gain, muted || paused ? 0 : Math.max(0, Math.min(100, cue.volume ?? 100)) / 100);
+    if (p.panner instanceof StereoPannerNode) {
+      p.panner.pan.value = Math.max(-1, Math.min(1, (cue.pan ?? 0) / 100));
+    } else {
+      // BYOND: x right, y up, z ahead; WebAudio looks down -z.
+      p.panner.refDistance = Math.max(0.1, cue.falloff ?? 1);
+      p.panner.positionX.value = cue.x ?? 0;
+      p.panner.positionY.value = cue.y ?? 0;
+      p.panner.positionZ.value = -(cue.z ?? 0);
+    }
+    this.routeVoice(p);
+  }
+}

@@ -1,0 +1,33 @@
+/world/New()
+ var/list/a = list("a" = 1, "b" = 2, "c" = 3, "bad" = "text", "zero" = 0, "negative" = -2)
+ var/list/b = list("b" = 4, "c" = 5, "d" = 6, "bad" = 9, "negative" = 7)
+ world.log << "dot [values_dot(a, b)] [values_dot(b, a)] [values_dot(a, a)] [values_dot(list(), b)]"
+ var/list/c = list("negative" = -2, "zero" = 0, "positive" = 2, "bad" = "x", "null" = null)
+ world.log << "cut [values_cut_under(c, 0)] [c.len] [("negative" in c)] [("zero" in c)] [("positive" in c)] [("bad" in c)] [("null" in c)]"
+ world.log << "inclusive [values_cut_under(c, 0, TRUE)] [c.len] [("zero" in c)] [("positive" in c)]"
+ var/list/plain = list("a", "b", 3)
+ world.log << "plain [values_cut_under(plain, 4)] [plain.len]"
+ var/list/mixed = list("low" = -1, "free", "high" = 3)
+ world.log << "mixed [values_cut_under(mixed, 0)] [mixed.len] [("free" in mixed)] [("high" in mixed)]"
+ var/alist/keyed = alist("a" = 2, "b" = -2)
+ world.log << "alist [values_dot(keyed, b)] [values_cut_under(keyed, 0)] [keyed.len]"
+ var/list/duplicates = list("x" = 3)
+ duplicates += "x"
+ var/list/other = list("x" = 2)
+ world.log << "duplicates [values_dot(duplicates, other)] [values_dot(other, duplicates)] [values_sum(duplicates)] [values_cut_under(duplicates, 4)] [duplicates.len]"
+ var/alist/numeric = alist()
+ numeric[4] = 3
+ numeric[7] = -1
+ var/alist/numeric2 = alist()
+ numeric2[4] = 5
+ numeric2[7] = 2
+ world.log << "numeric [values_dot(numeric, numeric2)] [values_cut_under(numeric, 0)] [numeric.len]"
+ world.log << "null [values_dot(null, other)] [values_cut_under(null, 0)]"
+ var/list/small_sum = list("free", "a" = 1, "b" = 2, "skip" = "text")
+ small_sum += "a"
+ var/list/large_sum = small_sum.Copy()
+ for(var/i in 1 to 10)
+  large_sum["extra[i]"] = i
+ large_sum += "extra5"
+ world.log << "sum [values_sum(small_sum)] [values_sum(large_sum)] [values_sum(plain)] [values_sum(numeric2)]"
+ del(world)

@@ -1,0 +1,17 @@
+// Builtin var defaults and computed vars: movable.locs, world.process/timezone, pointers, mob sight, sound vars.
+/world/maxx = 3
+/world/maxy = 3
+/world/maxz = 1
+/world/New()
+	var/obj/o = new(locate(2,2,1))
+	world.log << "locs [length(o.locs)] step_size [o.step_size]"
+	world.log << "icon_size [world.icon_size] map_format [world.map_format] movement_mode [world.movement_mode]"
+	world.log << "version [world.version] loop_checks [world.loop_checks] visibility [world.visibility]"
+	world.log << "reachable [world.reachable] game_state [world.game_state] hub [world.hub] url [world.url]"
+	world.log << "process [isnum(world.process)] timezone [isnum(world.timezone)]"
+	world.log << "opacity [o.opacity] infra [o.infra_luminosity] pointers [o.mouse_over_pointer] [o.mouse_drag_pointer] [o.mouse_drop_pointer] [o.mouse_drop_zone]"
+	var/mob/m = new
+	world.log << "mob see_in_dark [m.see_in_dark] see_infrared [m.see_infrared] locs [length(m.locs)]"
+	var/sound/s = sound("x.ogg")
+	world.log << "sound [s.atom] [s.echo] [s.environment] [s.pitch] [s.priority] [s.params]"
+	del world

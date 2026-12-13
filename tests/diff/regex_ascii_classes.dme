@@ -1,0 +1,62 @@
+// Exercise each escape in isolation and in (negated and mixed) bracket
+// expressions. Encode results so embedded whitespace stays on one log line.
+/proc/codes(s)
+	var/list/points = list()
+	for(var/i in 1 to length_char(s))
+		points += text2ascii_char(s,i)
+	return jointext(points,",")
+
+/proc/check(pattern, flags, samples)
+	try
+		var/regex/r = regex(pattern, flags)
+		var/list/results = list()
+		for(var/s in samples)
+			results += json_encode(list(r.Find(s,1), r.Find_char(s,1), codes(r.Replace(s,"#",1)), codes(r.Replace_char(s,"#",1))))
+		world.log << "[pattern]|[flags]|[jointext(results,";")]"
+	catch(var/exception/e)
+		world.log << "[pattern]|[flags]|error [e.name]"
+
+/world/New()
+	var/list/samples = list("Ab_3", "你好", "éA你2", "١", "Kſ", "bB", ascii2text(1), ascii2text(31), ascii2text(127), ascii2text(8), " ", "\t", "\n", ascii2text(11), ascii2text(12), ascii2text(13), " ", "　", ".", "a你b", "")
+	for(var/flags in list("","i"))
+		for(var/esc in list("w","W","d","D","s","S","b","B","l","L"))
+			var/atom_pattern = "\\[esc]"
+			check(atom_pattern, flags, samples)
+			check("\[[atom_pattern]]", flags, samples)
+			check("\[^z[atom_pattern]]", flags, samples)
+		check(@"\\w", flags, list("w", @"\w"))
+	for(var/flags in list("g","ig"))
+		check(@"\w", flags, samples)
+		check(@"\b", flags, samples)
+		check(@"\B", flags, samples)
+	var/list/letters = list("K","k","K","ſ","s","S","İ","i","I","ı","ß","ẞ","é","É","Σ","σ","ς","µ","Μ","μ","Å","Å","å","你")
+	for(var/letter in letters)
+		// Check literal membership separately from the mixed bracket class.
+		var/regex/literal = regex(letter, "i")
+		var/list/indices = list()
+		for(var/sample in letters)
+			indices += literal.Find(sample)
+		world.log << "literal [letter]|[jointext(indices,",")]"
+		check("\[[letter]\\w]", "i", letters)
+	for(var/p in list(@"[A-z]", @"[À-ß]", @"[Σ-σ]", @"[\u212a]", @"\u212a"))
+		check(p, "i", letters)
+	// A byte cursor can resume inside a UTF-8 character after an empty match.
+	for(var/p in list(@"\b", @"\B", @"\W", @"\w", @"\D", @"\S", "."))
+		for(var/method in list("Find", "Find_char"))
+			var/regex/r = regex(p, "g")
+			var/s = "A你好B"
+			var/list/positions = list()
+			for(var/i in 1 to length(s) + 2)
+				var/index = call(r,method)(s, 3)
+				positions += "[index]/[r.next]/[codes(r.match)]"
+				if(!index)
+					break
+			world.log << "[p] [method] [jointext(positions,",")]"
+	for(var/replacement in list("#", "$&", "$1", "é"))
+		var/regex/r = regex(@"(\B|x)", "g")
+		world.log << "zero width [replacement] [codes(r.Replace("你xé",replacement))] [codes(r.Replace_char("你xé",replacement))]"
+	var/cr = ascii2text(13)
+	for(var/flags in list("g","Mg","s","I","G"))
+		for(var/pattern in list("^", "$", ".", "a"))
+			check(pattern, flags, list("A[cr]\nb[cr]c\n"))
+	del world

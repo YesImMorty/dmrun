@@ -1,0 +1,30 @@
+/world/New()
+ var/list/A = list("same" = 1, "left" = 2, "free")
+ var/list/B = list("same" = 9, "right" = 3, "other")
+ var/list/U = A | B
+ world.log << "union [U.len] [U["same"]] [U["left"]] [U["right"]] [("free" in U)] [("other" in U)]"
+ var/list/V = B | A
+ world.log << "reverse [V.len] [V["same"]] [V["left"]] [V["right"]]"
+ var/list/C = A.Copy()
+ C |= B
+ world.log << "inplace [C.len] [C["same"]] [C["left"]] [C["right"]] [("other" in C)]"
+ var/list/I = A & B
+ world.log << "intersection [I.len] [I["same"]]"
+ var/list/X = A ^ B
+ world.log << "xor [X.len] [X["left"]] [X["right"]] [("same" in X)]"
+ var/list/N = list("same", "left")
+ var/list/R = N | B
+ world.log << "overlap-plain [R.len] [R["same"]] [R["right"]]"
+ var/list/dup = list("x" = 5)
+ dup += "x"
+ var/list/extra = list("y" = 6)
+ extra += "y"
+ var/list/DU = dup | extra
+ var/list/DX = dup ^ extra
+ world.log << "duplicates [DU.len] [DU["x"]] [DU["y"]] [DX.len] [DX["x"]] [DX["y"]]"
+ dup |= extra
+ world.log << "inplace-duplicates [dup.len] [dup["x"]] [dup["y"]]"
+ var/list/features = list("tail" = "none") | list("body_size" = 1)
+ var/matrix/scale = matrix().Scale(features["body_size"])
+ world.log << "defaults [features["body_size"]] [scale.a] [scale.e]"
+ del(world)

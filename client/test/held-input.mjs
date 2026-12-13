@@ -1,0 +1,590 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { byondKeyName, GameInput, HeldMovement, isBlockedBrowserShortcut, macroCommand } from '../dist/input.js';
+
+test('direct movement starts immediately and follows the latest advertised tick', ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(performance, 'now', () => Date.now());
+  const moves = [];
+  let tickLag = .4;
+  const held = new HeldMovement(dir => moves.push(dir), () => tickLag);
+  assert.equal(held.press('KeyQ'), false);
+  assert.equal(held.press('ArrowRight'), true);
+  held.press('ArrowRight'); // OS key repeat does not send a second command.
+  mock.timers.tick(39);
+  assert.deepEqual(moves, [4]);
+  tickLag = .75;
+  mock.timers.tick(1);
+  mock.timers.tick(74);
+  assert.deepEqual(moves, [4, 4]);
+  mock.timers.tick(1);
+  assert.deepEqual(moves, [4, 4, 4]);
+  assert.equal(held.release('ArrowRight'), true);
+  mock.timers.tick(100);
+  assert.deepEqual(moves, [4, 4, 4]);
+});
+
+test('direct movement tracks physical keys, combines diagonals and can be cleared', ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(performance, 'now', () => Date.now());
+  const moves = [];
+  const held = new HeldMovement(dir => moves.push(dir), () => undefined);
+  held.press('ArrowRight');
+  held.press('KeyD');
+  held.press('ArrowUp');
+  assert.equal(held.release('ArrowRight'), true);
+  assert.equal(held.release('ArrowRight'), false);
+  mock.timers.tick(49);
+  assert.deepEqual(moves, [4]);
+  mock.timers.tick(1);
+  assert.deepEqual(moves, [4, 5]);
+  held.clear();
+  mock.timers.tick(100);
+  assert.deepEqual(moves, [4, 5]);
+});
+
+test('direct movement corrects small timer delays and skips missed commands', ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  mock.method(performance, 'now', () => now);
+  const moves = [];
+  const held = new HeldMovement(() => moves.push(now), () => .4);
+  held.press('ArrowRight');
+  now = 48; // The 40 ms timer fired 8 ms late.
+  mock.timers.tick(40);
+  mock.timers.tick(31);
+  assert.deepEqual(moves, [0, 48]);
+  now = 80;
+  mock.timers.tick(1);
+  now = 240; // A long stall must not trigger a burst.
+  mock.timers.tick(160);
+  mock.timers.tick(39);
+  assert.deepEqual(moves, [0, 48, 80, 240]);
+  now = 280;
+  mock.timers.tick(1);
+  assert.deepEqual(moves, [0, 48, 80, 240, 280]);
+  held.clear();
+});
+
+class Control extends EventTarget {
+  constructor(ownerDocument, selectors, parent = null) {
+    super();
+    Object.assign(this, { ownerDocument, selectors, parent });
+  }
+
+  matches(selector) { return selector.split(', ').some(part => this.selectors.includes(part)); }
+  closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; }
+  contains(control) { return control === this || (control?.parent && this.contains(control.parent)); }
+}
+
+function inputFixture(mock, options = {}) {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(performance, 'now', () => Date.now());
+  const doc = new EventTarget();
+  const win = new EventTarget();
+  const stage = new Control(doc, ['#view']);
+  let focused = true;
+  let blockingControl = null;
+  Object.assign(doc, {
+    defaultView: win,
+    activeElement: stage,
+    hidden: false,
+    hasFocus: () => focused,
+    querySelector: selector => blockingControl?.closest(selector),
+  });
+  const commands = [];
+  const moves = [];
+  const modes = [];
+  const macros = new Map();
+  const input = new GameInput({
+    stage, macros,
+    move: dir => moves.push(dir),
+    tickLag: () => .5,
+    runMacro: (command, key) => commands.push([command, key]),
+    onMode: mode => modes.push(mode),
+    ...options,
+  });
+
+  function key(type, code, attributes = {}, target = doc.activeElement) {
+    const event = new Event(type, { cancelable: true });
+    Object.assign(event, {
+      code,
+      key: code.startsWith('Key') ? code.slice(3).toLowerCase() : code,
+      composedPath: () => [target, doc, win],
+      ...attributes,
+    });
+    win.dispatchEvent(event);
+    return event;
+  }
+
+  function focus(target) {
+    const event = Object.assign(new Event('focusout'), { relatedTarget: target });
+    doc.dispatchEvent(event);
+    doc.activeElement = target;
+    dispatchFrom('focusin', target);
+  }
+
+  function dispatchFrom(type, target) {
+    const event = new Event(type);
+    Object.defineProperty(event, 'target', { value: target });
+    doc.dispatchEvent(event);
+  }
+
+  return {
+    doc, stage, input, macros, moves, modes, commands, focus,
+    down: (code, attrs, target) => key('keydown', code, attrs, target),
+    up: (code, attrs) => key('keyup', code, attrs),
+    blur: () => { focused = false; win.dispatchEvent(new Event('blur')); },
+    restore: () => { focused = true; win.dispatchEvent(new Event('focus')); },
+    hide: hidden => { doc.hidden = hidden; doc.dispatchEvent(new Event('visibilitychange')); },
+    block: (control, toggleTarget) => {
+      blockingControl = control;
+      if (toggleTarget) dispatchFrom('toggle', toggleTarget);
+      else input.refresh();
+    },
+  };
+}
+
+function installCatchAll({ macros, input }) {
+  macros.set('ANY', { control: 'down', command: '.keydown [[*]]' });
+  macros.set('ANY+UP', { control: 'up', command: '.keyup [[*]]' });
+  input.refresh();
+}
+
+test('direct movement releases on chat, settings, editable controls and dialogs', ({ mock }) => {
+  const { doc, input, stage, focus, block, down, up, moves, modes } = inputFixture(mock);
+  const chat = new Control(doc, ['#cmd', 'input']);
+  const settings = new Control(doc, ['[data-shell-control]', '#player-settings', '#player-settings[open]']);
+  const settingButton = new Control(doc, ['button'], settings);
+  const editor = new Control(doc, ['[contenteditable]:not([contenteditable="false"])'], stage);
+  const modal = new Control(doc, ['.modal']);
+
+  assert.equal(down('KeyW').defaultPrevented, true);
+  assert.equal(down('KeyW', { repeat: true }).defaultPrevented, true);
+  focus(chat);
+  assert.equal(down('ArrowUp').defaultPrevented, false);
+  mock.timers.tick(200);
+  focus(stage);
+  assert.equal(down('KeyW', { repeat: true }).defaultPrevented, false);
+  up('KeyW');
+
+  down('KeyA');
+  focus(settingButton);
+  assert.equal(down('ArrowLeft').defaultPrevented, false);
+  mock.timers.tick(200);
+  focus(stage);
+  focus(editor);
+  assert.equal(down('KeyS').defaultPrevented, false);
+  focus(stage);
+
+  down('KeyD');
+  block(modal); // An alert can appear while the map still owns focus.
+  assert.equal(down('KeyS').defaultPrevented, false);
+  mock.timers.tick(200);
+  block(null);
+  down('KeyS');
+  block(settings, settings);
+  mock.timers.tick(200);
+  block(null, settings);
+  assert.deepEqual(moves, [1, 8, 4, 2]);
+  assert.deepEqual(modes, ['map', 'chat', 'map', 'window', 'map', 'window', 'map', 'window', 'map', 'window', 'map']);
+  input.dispose();
+});
+
+test('macro releases follow map-owned presses across focus and preserve keydown modifiers', ({ mock }) => {
+  const fixture = inputFixture(mock);
+  const { stage, doc, input, macros, focus, down, up, commands, modes } = fixture;
+  installCatchAll(fixture);
+  macros.set('CTRL+W', { control: 'chord', command: 'named down' });
+  macros.set('CTRL+W+UP', { control: 'chord-up', command: 'named up' });
+  const chatFrame = new Control(doc, ['#chat-pane iframe', 'iframe']);
+  const popup = new Control(doc, ['iframe'], stage);
+
+  down('KeyW', { ctrlKey: true });
+  down('ArrowRight');
+  down('ArrowRight', { repeat: true });
+  focus(chatFrame);
+  up('KeyW'); // Already flushed even though Ctrl and the map lost focus.
+  up('ArrowRight');
+  down('KeyQ');
+  focus(stage);
+  up('KeyQ'); // Never began on the map.
+  down('KeyD');
+  focus(popup);
+  focus(stage);
+  assert.deepEqual(commands, [
+    ['named down', 'W'], ['.keydown [[*]]', 'East'],
+    ['named up', 'W'], ['.keyup [[*]]', 'East'],
+    ['.keydown [[*]]', 'D'], ['.keyup [[*]]', 'D'],
+  ]);
+  assert.deepEqual(modes, ['map', 'macros', 'chat', 'macros', 'window', 'macros']);
+  input.dispose();
+});
+
+test('blur, tab hiding and disconnect cancel direct and macro holds exactly once', ({ mock }) => {
+  const fixture = inputFixture(mock);
+  const { input, down, up, blur, restore, hide, moves, commands, modes } = fixture;
+  down('KeyW');
+  hide(true);
+  mock.timers.tick(600);
+  down('KeyD');
+  hide(false);
+  down('KeyW', { repeat: true });
+  down('KeyS');
+  blur();
+  mock.timers.tick(600);
+  assert.deepEqual(moves, [1, 2]);
+  restore();
+
+  installCatchAll(fixture);
+  down('KeyA');
+  blur();
+  hide(true);
+  assert.deepEqual(commands, [['.keydown [[*]]', 'A'], ['.keyup [[*]]', 'A']]);
+  restore();
+  hide(false);
+  up('KeyA');
+  down('KeyD');
+  hide(true);
+  up('KeyD');
+  hide(false);
+  down('KeyW');
+  input.dispose();
+  input.dispose();
+  up('KeyW');
+  down('KeyS');
+  assert.deepEqual(commands, [
+    ['.keydown [[*]]', 'A'], ['.keyup [[*]]', 'A'],
+    ['.keydown [[*]]', 'D'], ['.keyup [[*]]', 'D'],
+    ['.keydown [[*]]', 'W'], ['.keyup [[*]]', 'W'],
+  ]);
+  assert.equal(modes.at(-1), 'window');
+});
+
+test('document.body or null activeElement still keeps Web WASD on map until chat/iframe/modal focuses', ({ mock }) => {
+  const fixture = inputFixture(mock);
+  const { doc, input, focus, block, down, up, moves } = fixture;
+  const body = new Control(doc, ['body']);
+  doc.body = body;
+  const chat = new Control(doc, ['#cmd', 'input']);
+  const popup = new Control(doc, ['iframe']);
+  const modal = new Control(doc, ['.modal']);
+
+  focus(body);
+  assert.equal(down('KeyW').defaultPrevented, true, 'WASD must work when focus is on document.body');
+  up('KeyW');
+  focus(null);
+  assert.equal(down('KeyD').defaultPrevented, true, 'WASD must work when activeElement is null');
+  up('KeyD');
+  focus(chat);
+  assert.equal(down('KeyW').defaultPrevented, false, 'chat input still owns keyboard');
+  focus(popup);
+  assert.equal(down('KeyS').defaultPrevented, false, 'focused iframe still owns keyboard');
+  focus(body);
+  block(modal);
+  assert.equal(down('KeyA').defaultPrevented, false, 'modal dialog still blocks map WASD');
+  block(null);
+  assert.equal(down('KeyA').defaultPrevented, true);
+  up('KeyA');
+  assert.deepEqual(moves, [1, 4, 8]);
+  input.dispose();
+});
+
+test('IME flags allow map-stage hotkeys via physical code, suppress editable controls, and compositionstart cancels holds (#198-1)', ({ mock }) => {
+  const fixture = inputFixture(mock);
+  const { doc, input, macros, focus, down, up, moves, commands } = fixture;
+  const chat = new Control(doc, ['#cmd', 'input']);
+  const editor = new Control(doc, ['input']);
+
+  // On the non-editable map stage (#view), CJK IME flags (keyCode=229 / isComposing)
+  // still trigger physical WASD movement cleanly.
+  down('KeyW', { key: 'Process', keyCode: 229 });
+  up('KeyW');
+  down('KeyA', { key: 'Process', isComposing: true });
+  up('KeyA');
+  assert.deepEqual(moves, [1, 8]);
+
+  // Inside editable controls, IME flags are suppressed and release any held movement.
+  down('KeyW');
+  focus(chat);
+  assert.equal(down('F3', { keyCode: 229 }, chat).defaultPrevented, false);
+  assert.equal(down('KeyS', { isComposing: true }, editor).defaultPrevented, false);
+  focus(fixture.stage);
+
+  // Explicit compositionstart suppresses and cancels active holds until compositionend.
+  down('KeyD');
+  doc.dispatchEvent(new Event('compositionstart'));
+  down('KeyS'); // Some IMEs omit isComposing on individual events during active composition.
+  mock.timers.tick(500);
+  assert.deepEqual(moves, [1, 8, 1, 4]);
+  doc.dispatchEvent(new Event('compositionend'));
+
+  installCatchAll(fixture);
+  // Direct macroCommand() keeps composition suppression by default unless allowComposition=true.
+  assert.equal(macroCommand(macros, { code: 'KeyW', key: 'w', keyCode: 229 }, false), null);
+  assert.deepEqual(macroCommand(macros, { code: 'KeyW', key: 'Process', keyCode: 229 }, false, true, true), ['.keydown [[*]]', 'W']);
+
+  // Chinese IME active on the map triggers T, ; (Semicolon), M, O macros cleanly.
+  down('KeyT', { key: 'Process', keyCode: 229 });
+  up('KeyT');
+  down('Semicolon', { key: '；', keyCode: 229, isComposing: true });
+  up('Semicolon');
+  down('KeyM', { key: 'Process', isComposing: true });
+  up('KeyM');
+  down('KeyO', { key: 'Process', keyCode: 229 });
+  up('KeyO');
+  // Pure Process with empty code is ignored rather than emitting literal "Process".
+  down('', { key: 'Process', keyCode: 229 });
+  assert.deepEqual(commands, [
+    ['.keydown [[*]]', 'T'], ['.keyup [[*]]', 'T'],
+    ['.keydown [[*]]', ';'], ['.keyup [[*]]', ';'],
+    ['.keydown [[*]]', 'M'], ['.keyup [[*]]', 'M'],
+    ['.keydown [[*]]', 'O'], ['.keyup [[*]]', 'O'],
+  ]);
+  input.dispose();
+});
+
+test('byondKeyName maps physical punctuation & numpad codes and forwards map-only popup keys (#198-1)', ({ mock }) => {
+  const punctuation = [
+    ['Semicolon', '；', ';'],
+    ['Minus', '—', '-'],
+    ['Equal', '=', '='],
+    ['Backquote', '·', '`'],
+    ['BracketLeft', '【', '['],
+    ['BracketRight', '】', ']'],
+    ['Backslash', '、', '\\'],
+    ['Quote', '’', "'"],
+    ['Comma', '，', ','],
+    ['Period', '。', '.'],
+    ['Slash', '？', '/'],
+    ['NumpadAdd', '+', 'Add'],
+    ['NumpadSubtract', '-', 'Subtract'],
+    ['NumpadMultiply', '*', 'Multiply'],
+    ['NumpadDivide', '/', 'Divide'],
+    ['NumpadDecimal', '.', 'Decimal'],
+    ['NumpadEnter', 'Enter', 'Return'],
+  ];
+  for (const [code, key, expected] of punctuation) {
+    assert.equal(byondKeyName({ code, key }), expected, `${code} (${key}) -> ${expected}`);
+  }
+
+  // Blocked browser shortcuts are prevented outside editable inputs without breaking F3/F4/Ctrl+C.
+  assert.equal(isBlockedBrowserShortcut({ code: 'ArrowLeft', key: 'ArrowLeft', altKey: true, ctrlKey: false, metaKey: false }), true);
+  assert.equal(isBlockedBrowserShortcut({ code: 'ArrowRight', key: 'ArrowRight', altKey: true, ctrlKey: false, metaKey: false }), true);
+  assert.equal(isBlockedBrowserShortcut({ code: 'Equal', key: '=', altKey: false, ctrlKey: true, metaKey: false }), true);
+  assert.equal(isBlockedBrowserShortcut({ code: 'Minus', key: '-', altKey: false, ctrlKey: true, metaKey: false }), true);
+  assert.equal(isBlockedBrowserShortcut({ code: 'Digit0', key: '0', altKey: false, ctrlKey: true, metaKey: false }), true);
+  for (const code of ['KeyH', 'KeyJ', 'KeyL', 'KeyN', 'KeyO', 'KeyT', 'KeyU', 'KeyW']) {
+    assert.equal(isBlockedBrowserShortcut({ code, key: code.slice(3).toLowerCase(), altKey: false, ctrlKey: true, metaKey: false }), true);
+  }
+
+  const fixture = inputFixture(mock);
+  const { doc, input, focus, down, up, commands, moves } = fixture;
+  const sideBtn = new Control(doc, ['#side', 'button']);
+  const editor = new Control(doc, ['input']);
+  const mapOnlyWin = new Control(doc, ['.win', '.win[data-map-only="1"]']);
+  const mapOnlyInput = new Control(doc, ['input'], mapOnlyWin);
+
+  // Blocked browser shortcuts prevented on map & sidebar button, not inside arbitrary editable inputs.
+  for (const [code, attrs] of [
+    ['ArrowLeft', { altKey: true }],
+    ['ArrowRight', { altKey: true }],
+    ['Equal', { ctrlKey: true }],
+    ['Minus', { ctrlKey: true }],
+    ['Digit0', { ctrlKey: true }],
+    ['KeyH', { ctrlKey: true }],
+    ['KeyJ', { ctrlKey: true }],
+    ['KeyL', { ctrlKey: true }],
+    ['KeyN', { ctrlKey: true }],
+    ['KeyO', { ctrlKey: true }],
+    ['KeyT', { ctrlKey: true }],
+    ['KeyU', { ctrlKey: true }],
+    ['KeyW', { ctrlKey: true }],
+  ]) {
+    assert.equal(down(code, attrs).defaultPrevented, true, `map ${code} prevented`);
+    up(code, attrs);
+    focus(sideBtn);
+    assert.equal(down(code, attrs, sideBtn).defaultPrevented, true, `side ${code} prevented`);
+    up(code, attrs);
+    focus(fixture.stage);
+  }
+  focus(editor);
+  assert.equal(down('KeyC', { ctrlKey: true }, editor).defaultPrevented, false);
+
+  // Focusing a map-only .win popup (like AI 1984 camera) forwards movement and hotkeys to the map handler.
+  focus(mapOnlyWin);
+  down('KeyW', {}, mapOnlyWin);
+  up('KeyW');
+  assert.deepEqual(moves, [1]);
+  installCatchAll(fixture);
+  down('Semicolon', { key: '；', keyCode: 229 }, mapOnlyWin);
+  up('Semicolon');
+  assert.deepEqual(commands, [['.keydown [[*]]', ';'], ['.keyup [[*]]', ';']]);
+
+  // Editable controls inside a map-only popup are still respected as window controls.
+  focus(mapOnlyInput);
+  assert.equal(down('KeyT', {}, mapOnlyInput).defaultPrevented, false);
+  input.dispose();
+});
+
+test('local overrides apply to unbound direct keys and never intercept a catch-all macro', ({ mock }) => {
+  const fixture = inputFixture(mock, { bindings: { KeyI: 1, KeyW: 0, ArrowLeft: 2 } });
+  const { input, macros, down, up, moves, commands } = fixture;
+  macros.set('I', { control: 'special', command: 'open inventory' });
+  down('KeyI');
+  up('KeyI');
+  down('KeyW');
+  down('ArrowLeft');
+  up('ArrowLeft');
+  down('ArrowRight');
+  up('ArrowRight');
+  macros.delete('I');
+  down('KeyI');
+  assert.deepEqual(moves, [2, 4, 1]);
+  installCatchAll(fixture);
+  mock.timers.tick(100);
+  up('KeyI');
+  down('KeyI');
+  up('KeyI');
+  down('KeyW');
+  up('KeyW');
+  down('ArrowLeft');
+  up('ArrowLeft');
+  assert.deepEqual(moves, [2, 4, 1]);
+  assert.deepEqual(commands, [
+    ['open inventory', 'I'],
+    ['.keydown [[*]]', 'I'], ['.keyup [[*]]', 'I'],
+    ['.keydown [[*]]', 'W'], ['.keyup [[*]]', 'W'],
+    ['.keydown [[*]]', 'West'], ['.keyup [[*]]', 'West'],
+  ]);
+  input.dispose();
+});
+
+test('keyup-only macros and synchronous focus changes follow the original press', ({ mock }) => {
+  const fixture = inputFixture(mock, {
+    runMacro: (command, key) => {
+      fixture.commands.push([command, key]);
+      if (command === 'open dialog') fixture.block(new Control(fixture.doc, ['.modal']));
+    },
+  });
+  const { input, macros, down, up, commands, moves } = fixture;
+  macros.set('W+UP', { control: 'up', command: 'released W' });
+  up('KeyW');
+  down('KeyW');
+  assert.deepEqual(commands, []);
+  assert.deepEqual(moves, []);
+  up('KeyW');
+
+  installCatchAll(fixture);
+  macros.set('T', { control: 'dialog', command: 'open dialog' });
+  down('KeyT');
+  up('KeyT');
+  assert.deepEqual(commands, [['released W', 'W'], ['open dialog', 'T'], ['.keyup [[*]]', 'T']]);
+  input.dispose();
+});
+
+test('local shortcuts see only unguarded map presses', ({ mock }) => {
+  const shortcuts = [];
+  const fixture = inputFixture(mock, {
+    shortcut: event => { shortcuts.push(event.code); return event.code === 'F3'; },
+  });
+  const { doc, input, stage, down, up, commands } = fixture;
+  installCatchAll(fixture);
+  const editor = new Control(doc, ['input'], stage);
+  assert.equal(down('F3', {}, editor).defaultPrevented, false);
+  assert.equal(down('F3', { isComposing: true }, editor).defaultPrevented, false);
+  assert.equal(down('F3').defaultPrevented, true);
+  down('F3', { repeat: true });
+  up('F3');
+  assert.deepEqual(shortcuts, ['F3']);
+  assert.deepEqual(commands, []);
+  input.dispose();
+});
+
+test('F1-F12 macros fire from sidebar/chat focus and browser shortcuts F1-F12 & Ctrl+F/G/P/R/S are prevented in-game', ({ mock }) => {
+  const fixture = inputFixture(mock);
+  const { doc, input, focus, down, up, commands } = fixture;
+  installCatchAll(fixture);
+  const chat = new Control(doc, ['#cmd', 'input']);
+  const sideBtn = new Control(doc, ['#side', 'button']);
+
+  // F3 and F5 on map without matching explicit macros still prevent default & run ANY macro.
+  assert.equal(down('F5').defaultPrevented, true);
+  up('F5');
+  // Ctrl+F/G/P/R/S prevented on map & chat; Ctrl+C preserved in chat.
+  for (const code of ['KeyF', 'KeyG', 'KeyP', 'KeyR', 'KeyS']) {
+    assert.equal(down(code, { ctrlKey: true }).defaultPrevented, true, `map ${code} must be prevented`);
+    up(code, { ctrlKey: true });
+  }
+
+  commands.length = 0;
+  focus(chat);
+  assert.equal(down('F3', {}, chat).defaultPrevented, true);
+  up('F3');
+  assert.deepEqual(commands, [['.keydown [[*]]', 'F3'], ['.keyup [[*]]', 'F3']]);
+  assert.equal(down('KeyS', { ctrlKey: true }, chat).defaultPrevented, true);
+  assert.equal(down('KeyC', { ctrlKey: true }, chat).defaultPrevented, false);
+
+  commands.length = 0;
+  focus(sideBtn);
+  assert.equal(down('F4', {}, sideBtn).defaultPrevented, true);
+  up('F4');
+  assert.deepEqual(commands, [['.keydown [[*]]', 'F4'], ['.keyup [[*]]', 'F4']]);
+  input.dispose();
+});
+
+test('direct repeats fall between server cutoffs after an immediate press', ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(performance, 'now', () => Date.now());
+  const phase = Date.now();
+  const sent = [];
+  const held = new HeldMovement(() => sent.push(Date.now() - phase), () => .5, undefined, () => phase);
+  mock.timers.tick(49);
+  held.press('ArrowRight');
+  mock.timers.tick(26);
+  mock.timers.tick(50);
+  mock.timers.tick(50);
+  held.release('ArrowRight');
+  assert.deepEqual(sent, [49, 75, 125, 175]);
+});
+
+test('a straight glide carries unfinished travel across early steps and settles on release', async () => {
+  const { stepGlide } = await import('../dist/movement-glide.js');
+  const { glideAt } = await import('../dist/view.js');
+  const a = stepGlide(undefined, 1, 0, 150, 50, 0);
+  assert.deepEqual(glideAt(a, 0), [32, 0]);
+  assert.equal(a.ms, 150);
+  const b = stepGlide(a, 1, 0, 150, 50, 130);
+  assert.ok(Math.abs(glideAt(b, 130)[0] - 32 - glideAt(a, 130)[0]) < 1e-10);
+  assert(b.ms > 150);
+  const c = stepGlide(b, -1, 0, 150, 50, 270);
+  assert.equal(c.interval, 150);
+  assert.ok(Math.abs(glideAt(c, 270)[0] + 32 - glideAt(b, 270)[0]) < 1e-10);
+  assert.deepEqual(glideAt(c, 520), [0, 0]);
+});
+
+test('a tick of arrival jitter causes fewer visual hitches over a ten-second walk', async () => {
+  const { stepGlide } = await import('../dist/movement-glide.js');
+  const { glideAt } = await import('../dist/view.js');
+  const { movementMetrics } = await import('./movement-metrics.mjs');
+  // 150 ms steps on a 50 ms world. Delay every eighth update by one tick.
+  function measure(buffered) {
+    let glide, x = 0, next = 0;
+    const frames = [];
+    for (let frame = 0; frame < 1200; ++frame) {
+      const now = frame * 1000 / 120;
+      if (now >= next) {
+        const residual = glideAt(glide, next)[0];
+        glide = buffered ? stepGlide(glide, 1, 0, 150, 50, next)
+          : { ox: Math.min(32, residual + 32), oy: 0, ms: 150, t0: next };
+        ++x;
+        next = x * 150 + (x % 8 === 0 ? 50 : 0);
+      }
+      frames.push({ now, camera: x * 32 - glideAt(glide, now)[0] });
+    }
+    return movementMetrics(frames);
+  }
+  const before = measure(false), after = measure(true);
+  assert(after.slowFrames < before.slowFrames);
+  assert(after.velocitySD < before.velocitySD);
+});

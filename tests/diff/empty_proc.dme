@@ -1,0 +1,61 @@
+// Empty declared/overridden non-builtin DM procs return null without warnings or falling back to parent/native hooks.
+/datum/foo
+/datum/foo/proc/Empty()
+/datum/foo/proc/EmptyArg(a, b = 10)
+/datum/foo/proc/EmptyOverride()
+	return 42
+/datum/foo/sub/EmptyOverride()
+
+/datum/base/proc/Bar()
+	return 99
+/datum/base/sub/Bar()
+/datum/base/sub/sub2/Bar()
+	return ..()
+
+/datum/fwd
+	proc/Baz()
+/datum/fwd/Baz()
+	return ..()
+
+/atom/New()
+	world.log << "atom/New"
+	..()
+
+/mob/sub1
+/mob/sub2/New()
+
+/atom/movable/bar
+/atom/movable/bar/Move()
+/atom/movable/bar/Exit()
+/atom/movable/bar/Cross()
+/atom/movable/baz
+
+/proc/GlobalEmpty()
+/proc/GlobalEmptyArg(x)
+/world/proc/RunUnattendedFunctions()
+
+/world/New()
+	var/datum/foo/f = new
+	world.log << "f.Empty=[isnull(f.Empty()) ? "null" : f.Empty()]"
+	world.log << "f.EmptyArg=[isnull(f.EmptyArg(5)) ? "null" : f.EmptyArg(5)]"
+	var/datum/foo/sub/s = new
+	world.log << "s.EmptyOverride=[isnull(s.EmptyOverride()) ? "null" : s.EmptyOverride()]"
+	var/datum/base/sub/sub2/s2 = new
+	world.log << "s2.Bar=[isnull(s2.Bar()) ? "null" : s2.Bar()]"
+	var/datum/fwd/fw = new
+	world.log << "fw.Baz=[isnull(fw.Baz()) ? "null" : fw.Baz()]"
+	world.log << "GlobalEmpty=[isnull(GlobalEmpty()) ? "null" : GlobalEmpty()]"
+	world.log << "GlobalEmptyArg=[isnull(GlobalEmptyArg(1)) ? "null" : GlobalEmptyArg(1)]"
+	world.log << "RunUnattended=[isnull(RunUnattendedFunctions()) ? "null" : RunUnattendedFunctions()]"
+	var/atom/movable/bar/b = new
+	var/atom/movable/baz/z = new
+	world.log << "b.Move=[isnull(b.Move()) ? "null" : b.Move()]"
+	world.log << "b.Exit=[isnull(b.Exit()) ? "null" : b.Exit()]"
+	world.log << "b.Cross=[isnull(b.Cross()) ? "null" : b.Cross()]"
+	world.log << "z.Exit=[z.Exit()]"
+	world.log << "z.Cross=[z.Cross()]"
+	var/mob/sub1/m1 = new
+	world.log << "sub1=[istype(m1)]"
+	var/mob/sub2/m2 = new
+	world.log << "sub2=[istype(m2)]"
+	del(world)

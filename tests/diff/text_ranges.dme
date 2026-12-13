@@ -1,0 +1,12 @@
+// splittext() start/end/include_delimiters and empty delimiters; findtext() ranges; jointext() ranges.
+/world/New()
+	var/t = "a,b,c,d"
+	world.log << "split [jointext(splittext(t, ","), "|")] [jointext(splittext(t, ",", 3), "|")] [jointext(splittext(t, ",", 1, 4), "|")] [jointext(splittext(t, ",", -3), "|")] [jointext(splittext(t, ",", 1, 0, 1), "|")] [jointext(splittext(t, ""), "|")] [length(splittext(",", ","))]"
+	world.log << "find [findtext(t, "c", 1, 5)] [findtext(t, "c", 1, 6)] [findtext(t, "c", 1, -1)] [findtext(t, "d", -1)] [findtext(t, ",", 3, 4)] [findtext(t, "")] [findtext(t, "", 3)] [findtextEx(t, "B")]"
+	world.log << "join [jointext(list(1,2,3), ",", 4)] [jointext(list(1,2,3), ",", 2, 2)] [jointext(list(), ",")]"
+	for(var/e in list(2, 3, 4, 5, 6, 7))
+		world.log << "end [e]: [jointext(splittext(t, ",", 1, e), "|")]"
+	world.log << "long [jointext(splittext("a::b::c", "::", 1, 5), "|")] [jointext(splittext("a::b::c", "::", 1, 4), "|")] [jointext(splittext("a::b::c", "::", 1, 3), "|")]"
+	world.log << "empty [jointext(splittext("abc", "", 2), "|")] [jointext(splittext("abc", "", 1, 3), "|")]"
+
+	del world

@@ -1,0 +1,1605 @@
+import { spatialDamage, type SurfaceWrite } from './plane-damage.js';
+import { expandSpriteBounds, finishSpriteBounds, isEmptyBounds, isEmptyScaledRelay, relayContentBounds, relayBoundsClip, type SurfaceBounds } from './gpu-sprite-bounds.js';
+import { postFragmentGLSL, POST_SAMPLE_GLSL } from './ultra-glsl.js';
+import { sharpScale, type MapSize } from './graphics-quality.js';
+import { colorMatrix } from './color.js';
+import { classifyGpuTier, type GpuInfo } from './gpu-info.js';
+import {
+  blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry,
+  IDENTITY_COLOR,
+  SPRITE_STRIDE,
+  hardwareAdapter,
+  displacementRegion,
+  type GPUTextureRegion,
+  packSpriteVertices,
+  sameSpriteClip,
+  spriteScissor,
+  type GPUBackend,
+  type GPUPlaneFilter,
+  type GPUSprite,
+  type GPUSurface,
+} from './gpu-types.js';
+
+/** A GPU surface records whether its RGB channels are premultiplied by alpha.
+ * Every operation writes a different target; framebuffer feedback is invalid. */
+export interface GLSurface extends GPUSurface {
+  texture: WebGLTexture;
+  framebuffer: WebGLFramebuffer;
+  contentBounds?: SurfaceBounds;
+}
+
+export type GLSprite = GPUSprite;
+
+const GL_SPRITE_STRIDE = SPRITE_STRIDE + 1;
+const GL_SPRITE_FLOATS = 4 * GL_SPRITE_STRIDE;
+const SPRITE_INDICES = 6;
+const SPRITE_INDEX_BYTES = SPRITE_INDICES * Uint32Array.BYTES_PER_ELEMENT;
+
+type Uniform = WebGLUniformLocation | null;
+
+export class GLCompositor implements GPUBackend {
+  readonly kind = 'webgl' as const;
+  private readonly hardwareDevice: boolean;
+  get deviceLost(): boolean { return this.gl.isContextLost(); }
+  get hardware(): boolean { return this.hardwareDevice && !this.gl.isContextLost(); }
+  readonly canvas: HTMLCanvasElement;
+  readonly gpuInfo: GpuInfo;
+  lastGpuMs?: number;
+  private timer?: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null;
+  private timerQuery?: WebGLQuery;
+  private timerActive = false;
+  private lastTimerAt = -Infinity;
+  private gl: WebGL2RenderingContext;
+  private scratchPool: GLSurface[] = [];
+  private fogVisSurface?: GLSurface;
+  private program: WebGLProgram;
+  private readonly floatTargets: boolean;
+  private qualityProgram: WebGLProgram;
+  private ultraPrograms = new Map<number, { program: WebGLProgram; uniforms: Record<string, Uniform> }>();
+  private postVertex: WebGLShader;
+  private makeUltraProgram: (entry: string) => WebGLProgram;
+  private qualityUniforms: Record<string, Uniform> = {};
+  private linearSampler: WebGLSampler;
+  private buffer: WebGLBuffer;
+  private quadVao: WebGLVertexArrayObject;
+  private position: number;
+  private spriteProgram: WebGLProgram;
+  private spriteVao: WebGLVertexArrayObject;
+  private spriteIndexBuffer: WebGLBuffer;
+  private fboChecked = false;
+  private spriteBuffer: WebGLBuffer;
+  private spritePosition: number;
+  private spriteUV: number;
+  private spriteOpacity: number;
+  private spriteColored: number;
+  private spriteMatrix: number[];
+  private readonly textureSlots: number;
+  private readonly samplerUnits: WebGLUniformLocation | null;
+  private readonly samplerMaps: Int32Array[];
+  private activeSlots = 0;
+  private readonly batchTextures: WebGLTexture[] = [];
+  private readonly batchSmooth: boolean[] = [];
+  private readonly scissor: [number, number, number, number] = [0, 0, 0, 0];
+  private spriteCap = 4096;
+  private spriteOffset = 0;
+  private spriteVertices = new Float32Array(4096 * GL_SPRITE_FLOATS);
+  private uniforms: Record<string, Uniform> = {};
+  private readonly tmpMat4 = new Float32Array(16);
+  private readonly tmpVec4 = new Float32Array(4);
+
+  constructor({ preserveDrawingBuffer = false }: { preserveDrawingBuffer?: boolean } = {}) {
+    this.canvas = document.createElement('canvas');
+    const attributes: WebGLContextAttributes = { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer };
+    const preferred: WebGLContextAttributes = { ...attributes, powerPreference: 'high-performance', desynchronized: false };
+    let gl = this.canvas.getContext('webgl2', preferred);
+    if (!gl) gl = this.canvas.getContext('webgl2', attributes);
+    if (!gl) throw new Error('WebGL2 unavailable');
+    this.gl = gl;
+    this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = (info && gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '';
+    this.gpuInfo = { backend: this.kind, renderer, tier: classifyGpuTier(renderer) };
+    this.hardwareDevice = hardwareAdapter(renderer) ?? false;
+    const compile = (type: number, source: string) => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error('Cannot allocate shader');
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? 'Shader compilation failed');
+      return shader;
+    };
+    const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
+      in vec2 position;
+      out vec2 uv;
+      void main() { uv = (position + 1.0) * 0.5; gl_Position = vec4(position, 0.0, 1.0); }
+    `);
+    const fragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
+      precision highp float;
+      precision highp sampler2D;
+      precision highp int;
+      in vec2 uv;
+      uniform sampler2D src;
+      uniform sampler2D dst;
+      uniform int operation;
+      uniform int mode;
+      uniform mat4 matrix;
+      uniform vec4 offset;
+      uniform vec4 maskBounds;
+      uniform vec4 sourceBounds;
+      uniform int preserveTransparent;
+      uniform int space;
+      uniform int flags;
+      uniform int isPlane;
+      uniform vec4 effectColor;
+      uniform vec4 filterParams0;
+      uniform vec4 filterParams1;
+      uniform int radius;
+      uniform float gaussianRatio;
+      uniform float totalWeight;
+      uniform vec2 shadowOffset;
+      uniform bool srcPremultiplied;
+      uniform bool dstPremultiplied;
+      out vec4 result;
+
+      vec4 unprem(vec4 c, bool p) {
+        if (!p) return c;
+        return vec4(c.a > 0.0 ? floor(clamp(c.rgb / c.a, 0.0, 1.0) * 255.0 + 0.5) / 255.0 : vec3(0.0), c.a);
+      }
+
+      vec3 hueToRgb(float hNorm) {
+        float h = (hNorm - floor(hNorm)) * 6.0;
+        return vec3(
+          clamp(abs(h - 3.0) - 1.0, 0.0, 1.0),
+          clamp(2.0 - abs(h - 2.0), 0.0, 1.0),
+          clamp(2.0 - abs(h - 4.0), 0.0, 1.0)
+        );
+      }
+
+      vec3 rgbToSpace(vec3 rgb, int sp) {
+        float mx = max(rgb.r, max(rgb.g, rgb.b));
+        float mn = min(rgb.r, min(rgb.g, rgb.b));
+        float ch = mx - mn;
+        float h = 0.0;
+        if (ch > 1e-6) {
+          if (mx == rgb.r) {
+            float seg = mod((rgb.g - rgb.b) / ch, 6.0);
+            if (seg < 0.0) seg += 6.0;
+            h = seg / 6.0;
+          } else if (mx == rgb.g) {
+            h = ((rgb.b - rgb.r) / ch + 2.0) / 6.0;
+          } else {
+            h = ((rgb.r - rgb.g) / ch + 4.0) / 6.0;
+          }
+        }
+        if (sp == 1) return vec3(h, mx > 1e-6 ? ch / mx : 0.0, mx);
+        if (sp == 2) {
+          float l = 0.5 * (mx + mn);
+          float d = 1.0 - abs(2.0 * l - 1.0);
+          return vec3(h, (ch > 1e-6 && d > 1e-6) ? ch / d : 0.0, l);
+        }
+        vec3 luma = vec3(0.299, 0.587, 0.114);
+        vec3 pure = hueToRgb(h);
+        float y = dot(rgb, luma);
+        float py = dot(pure, luma);
+        float c = 0.0;
+        if (ch > 1e-6) {
+          if (y < py && py > 1e-6) c = y > 1e-6 ? ch * py / y : 0.0;
+          else if (1.0 - y > 1e-6 && 1.0 - py > 1e-6) c = ch * (1.0 - py) / (1.0 - y);
+        }
+        return vec3(h, c, y);
+      }
+
+      vec3 spaceToRgb(vec3 hsv, int sp) {
+        float h = hsv.x - floor(hsv.x);
+        float s = clamp(hsv.y, 0.0, 1.0);
+        float v = clamp(hsv.z, 0.0, 1.0);
+        vec3 hue = hueToRgb(h);
+        if (sp == 1) return ((hue - 1.0) * s + 1.0) * v;
+        if (sp == 2) {
+          float c = (1.0 - abs(2.0 * v - 1.0)) * s;
+          return (hue - 0.5) * c + v;
+        }
+        vec3 luma = vec3(0.299, 0.587, 0.114);
+        float py = dot(hue, luma);
+        float c = s;
+        if (v < py && py > 1e-6) c = s * v / py;
+        else if (1.0 - py > 1e-6) c = s * (1.0 - v) / (1.0 - py);
+        return (hue - py) * c + v;
+      }
+
+      vec4 sampleBilinearTexel(sampler2D tex, vec2 fc, ivec2 lo, ivec2 hi, bool premul) {
+        ivec2 p0 = ivec2(floor(fc));
+        vec2 f = fc - vec2(p0);
+        vec4 c00 = unprem(texelFetch(tex, clamp(p0, lo, hi), 0), premul);
+        vec4 c10 = unprem(texelFetch(tex, clamp(p0 + ivec2(1, 0), lo, hi), 0), premul);
+        vec4 c01 = unprem(texelFetch(tex, clamp(p0 + ivec2(0, 1), lo, hi), 0), premul);
+        vec4 c11 = unprem(texelFetch(tex, clamp(p0 + ivec2(1, 1), lo, hi), 0), premul);
+        vec4 pm00 = vec4(c00.rgb * c00.a, c00.a);
+        vec4 pm10 = vec4(c10.rgb * c10.a, c10.a);
+        vec4 pm01 = vec4(c01.rgb * c01.a, c01.a);
+        vec4 pm11 = vec4(c11.rgb * c11.a, c11.a);
+        vec4 pm = mix(mix(pm00, pm10, f.x), mix(pm01, pm11, f.x), f.y);
+        return vec4(pm.a > 0.0 ? pm.rgb / pm.a : vec3(0.0), pm.a);
+      }
+
+      vec4 sampleBilinearUnprem(sampler2D tex, vec2 coord, ivec2 dims, bool premul) {
+        return sampleBilinearTexel(tex, coord * vec2(dims) - 0.5, ivec2(0), dims - 1, premul);
+      }
+
+      float hash12(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+
+      vec4 blurTexel(ivec2 p, ivec2 dims) {
+        if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, dims))) return vec4(0);
+        vec4 c = unprem(texelFetch(src, p, 0), srcPremultiplied);
+        return vec4(c.rgb * c.a, c.a);
+      }
+      float alphaTexel(ivec2 p, ivec2 dims) {
+        if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, dims))) return 0.0;
+        return texelFetch(src, p, 0).a;
+      }
+      float shadowTap(ivec2 p, ivec2 dims, vec2 f) {
+        float a = alphaTexel(p, dims);
+        if (operation == 5 || flags != 0) return a;
+        return mix(mix(a, alphaTexel(p + ivec2(1,0), dims), f.x),
+          mix(alphaTexel(p + ivec2(0,1), dims), alphaTexel(p + ivec2(1,1), dims), f.x), f.y);
+      }
+      float shadowPair(ivec2 a, ivec2 b, ivec2 dims, float wa, float wb) {
+        // Two neighboring alpha taps equal one linearly sampled tap. Keep
+        // zero padding at image edges, where hardware clamp would extend them.
+        if (any(lessThan(a, ivec2(0))) || any(greaterThanEqual(a, dims)) ||
+            any(lessThan(b, ivec2(0))) || any(greaterThanEqual(b, dims))) {
+          return alphaTexel(a, dims) * wa + alphaTexel(b, dims) * wb;
+        }
+        float weight = wa + wb;
+        vec2 point = mix(vec2(a), vec2(b), wb / weight) + 0.5;
+        return textureLod(src, point / vec2(dims), 0.0).a * weight;
+      }
+      float fogIgnWorld(vec2 worldPx) {
+        return fract(52.9829189 * fract(dot(worldPx, vec2(0.06711056, 0.00583715))));
+      }
+      float traceFogRay(vec2 eyeCenter, vec2 dest, ivec2 fogDims, bool turfOnly, bool softMovable) {
+        vec2 boxMin = vec2(0.001);
+        vec2 boxMax = vec2(fogDims) - vec2(0.001);
+        vec2 orig = clamp(eyeCenter, boxMin, boxMax);
+        vec2 seg = dest - orig;
+        float tx = abs(seg.x) > 1e-5 ? (seg.x > 0.0 ? (boxMax.x - orig.x) / seg.x : (boxMin.x - orig.x) / seg.x) : 1.0;
+        float ty = abs(seg.y) > 1e-5 ? (seg.y > 0.0 ? (boxMax.y - orig.y) / seg.y : (boxMin.y - orig.y) / seg.y) : 1.0;
+        float tExit = clamp(min(1.0, min(tx, ty)), 0.0, 1.0);
+        vec2 clippedDest = clamp(orig + seg * tExit, boxMin, boxMax);
+        ivec2 stopCell = clamp(ivec2(floor(clippedDest)), ivec2(0), fogDims - ivec2(1));
+        ivec2 c = ivec2(floor(orig));
+        vec2 d = clippedDest - orig;
+        ivec2 stepDir = ivec2(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1);
+        vec2 invD = vec2(abs(d.x) > 1e-5 ? 1.0 / d.x : 1e6, abs(d.y) > 1e-5 ? 1.0 / d.y : 1e6);
+        vec2 tDelta = abs(invD);
+        vec2 nextEdge = vec2(d.x >= 0.0 ? float(c.x + 1) : float(c.x), d.y >= 0.0 ? float(c.y + 1) : float(c.y));
+        vec2 tMax = abs((nextEdge - orig) * invD);
+        int movableState = 0;
+        float movableExitT = 0.0;
+        for (int s = 0; s < 64; s++) {
+          if (c.x == stopCell.x && c.y == stopCell.y) break;
+          if (c.x < 0 || c.y < 0 || c.x >= fogDims.x || c.y >= fogDims.y) break;
+          if (s > 0) {
+            vec4 cell = texelFetch(dst, c, 0);
+            if (cell.g > 0.5) {
+              return 0.0;
+            }
+            if (!turfOnly) {
+              if (cell.r > 0.5) {
+                if (!softMovable) {
+                  return 0.0;
+                }
+                if (movableState < 2) {
+                  movableState = 1;
+                  movableExitT = min(1.0, min(tMax.x, tMax.y));
+                }
+              } else if (movableState == 1) {
+                movableState = 2;
+              }
+            }
+          }
+          if (tMax.x >= 1.0 && tMax.y >= 1.0) break;
+          if (tMax.x < tMax.y) { tMax.x += tDelta.x; c.x += stepDir.x; }
+          else { tMax.y += tDelta.y; c.y += stepDir.y; }
+        }
+        if (movableState > 0) {
+          vec2 hitPos = orig + d * movableExitT;
+          float distBehind = length(dest - hitPos);
+          return 1.0 - smoothstep(0.0, 0.95, distBehind);
+        }
+        return 1.0;
+      }
+      vec2 eyeApertureOrigin(vec2 eyeCenter, ivec2 eyeCell, ivec2 fogDims, vec2 offset, bool turfOnly) {
+        vec2 boxMin = vec2(0.001);
+        vec2 boxMax = vec2(fogDims) - vec2(0.001);
+        vec2 p = clamp(eyeCenter + offset, boxMin, boxMax);
+        ivec2 c = clamp(ivec2(floor(p)), ivec2(0), fogDims - ivec2(1));
+        vec4 cData = texelFetch(dst, c, 0);
+        if ((turfOnly ? cData.g : cData.r) > 0.5) return eyeCenter;
+        if (c.x != eyeCell.x) {
+          vec4 cxData = texelFetch(dst, ivec2(c.x, eyeCell.y), 0);
+          if ((turfOnly ? cxData.g : cxData.r) > 0.5) return eyeCenter;
+        }
+        if (c.y != eyeCell.y) {
+          vec4 cyData = texelFetch(dst, ivec2(eyeCell.x, c.y), 0);
+          if ((turfOnly ? cyData.g : cyData.r) > 0.5) return eyeCenter;
+        }
+        return p;
+      }
+      float sampleSoftFogVis(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, float angleOffset, int samples, bool turfOnly, bool softMovable) {
+        float apR = 0.34;
+        // Fast 4-probe outer-aperture test: ~90% of pixels are completely lit or completely
+        // occluded and can return immediately without tracing the full Vogel disk.
+        float p0 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
+        float p1 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2(-apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
+        float p2 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0,  apR), turfOnly), dest, fogDims, turfOnly, softMovable);
+        float p3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0, -apR), turfOnly), dest, fogDims, turfOnly, softMovable);
+        if (p0 >= 0.999 && p1 >= 0.999 && p2 >= 0.999 && p3 >= 0.999) return 1.0;
+        if (p0 <= 0.001 && p1 <= 0.001 && p2 <= 0.001 && p3 <= 0.001) return 0.0;
+        float visSum = 0.0;
+        float wSum = 0.0;
+        float fSamples = float(samples);
+        for (int i = 0; i < 16; i++) {
+          if (i >= samples) break;
+          float rNorm = sqrt((float(i) + 0.5) / fSamples);
+          float theta = float(i) * 2.39996323 + angleOffset;
+          vec2 off = vec2(cos(theta), sin(theta)) * (apR * rNorm);
+          vec2 orig = eyeApertureOrigin(eyeCenter, eyeCell, fogDims, off, turfOnly);
+          float w = exp(-2.25 * rNorm * rNorm);
+          visSum += traceFogRay(orig, dest, fogDims, turfOnly, softMovable) * w;
+          wSum += w;
+        }
+        return visSum / max(wSum, 1e-4);
+      }
+      void main() {
+        // Full-plane filters run independently. Fetch and decode their inputs
+        // only in the branches that actually consume them.
+        if (operation == 0) {
+          vec4 s = unprem(texture(src, sourceBounds.xy + uv * sourceBounds.zw), srcPremultiplied);
+          if (space == 0) {
+            result = clamp(matrix * s + offset, 0.0, 1.0);
+          } else {
+            vec4 cv = vec4(rgbToSpace(s.rgb, space), s.a);
+            vec4 res = matrix * cv + offset;
+            result = vec4(clamp(spaceToRgb(res.rgb, space), 0.0, 1.0), clamp(res.a, 0.0, 1.0));
+          }
+        } else if (operation == 1) {
+          vec4 s = unprem(texture(src, uv), srcPremultiplied);
+          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
+          float sa = s.a * filterParams0.x;
+          float a;
+          vec3 p;
+          if (mode == 2) {
+            a = min(1.0, sa + d.a);
+            p = min(vec3(1.0), s.rgb * sa + d.rgb * d.a);
+          } else if (mode == 3) {
+            a = d.a;
+            p = max(vec3(0.0), d.rgb * d.a - s.rgb * sa);
+          } else if (mode == 4) {
+            a = d.a;
+            p = d.rgb * d.a * (vec3(1.0 - sa) + s.rgb * sa);
+          } else if (mode == 5) {
+            a = d.a;
+            p = d.a * (s.rgb * sa + d.rgb * (1.0 - sa));
+          } else {
+            a = sa + d.a * (1.0 - sa);
+            p = s.rgb * sa + d.rgb * d.a * (1.0 - sa);
+          }
+          result = vec4(a > 0.0 ? clamp(p / a, 0.0, 1.0) : vec3(0.0), a);
+        } else if (operation == 2) {
+          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
+          vec2 m = (uv - maskBounds.xy) / maskBounds.zw;
+          bool inside = m.x >= 0.0 && m.y >= 0.0 && m.x <= 1.0 && m.y <= 1.0;
+          vec4 ms = inside ? unprem(texture(src, m), srcPremultiplied) : vec4(0.0);
+          float a = ms.a;
+          if ((flags & 1) != 0 || mode == 1) a = 1.0 - a;
+          result = vec4((flags & 2) != 0 ? ms.rgb : d.rgb, d.a * a);
+        } else if (operation == 3) {
+          vec4 s = texture(src, uv);
+          result = vec4(s.a > 0.0 ? s.rgb / s.a : vec3(0.0), s.a);
+        } else if (operation == 4) {
+          ivec2 pos = ivec2(gl_FragCoord.xy), dimensions = textureSize(src, 0);
+          float remaining = 1.0;
+          float maxA = 0.0;
+          if (mode == 2) {
+            // Store the horizontal transmittance losslessly in an RGBA8 scratch texel.
+            for (int x = -radius; x <= radius; x++) {
+              int px = pos.x + x;
+              if (px < 0 || px >= dimensions.x) continue;
+              float a = texelFetch(src, ivec2(px, pos.y), 0).a;
+              remaining *= (flags & 1) != 0 ? float(a <= 0.002) : 1.0 - a;
+            }
+            uint bits = floatBitsToUint(remaining);
+            result = vec4(uvec4(bits, bits >> 8, bits >> 16, bits >> 24) & 255u) / 255.0;
+            return;
+          } else if (mode == 3) {
+            for (int y = -radius; y <= radius; y++) {
+              int py = pos.y + y;
+              if (py < 0 || py >= dimensions.y) continue;
+              uvec4 bytes = uvec4(round(texelFetch(dst, ivec2(pos.x, py), 0) * 255.0));
+              remaining *= uintBitsToFloat(bytes.x | (bytes.y << 8) | (bytes.z << 16) | (bytes.w << 24));
+            }
+            maxA = 1.0 - remaining;
+          } else for (int y = -radius; y <= radius; y++) for (int x = -radius; x <= radius; x++) {
+            if (mode == 0 && x*x + y*y > radius*radius) continue;
+            ivec2 p = pos + ivec2(-x,y);
+            if (p.x >= 0 && p.y >= 0 && p.x < dimensions.x && p.y < dimensions.y) {
+              float pa = texelFetch(src, p, 0).a;
+              maxA = max(maxA, pa);
+              remaining *= 1.0 - pa;
+            }
+          }
+          float coverage = (flags & 1) != 0 ? (maxA > 0.002 ? 1.0 : 0.0) : (1.0 - remaining);
+          float outlineAlpha = effectColor.a * coverage;
+          vec4 s = unprem(texture(src, uv), srcPremultiplied);
+          float a = s.a + outlineAlpha * (1.0 - s.a);
+          vec3 premultiplied = s.rgb * s.a + effectColor.rgb * outlineAlpha * (1.0 - s.a);
+          result = vec4(a > 0.0 ? premultiplied / a : vec3(0.0), a);
+        } else if (operation == 7) {
+          vec4 s = texture(src, uv);
+          result = srcPremultiplied ? s : vec4(s.rgb * s.a, s.a);
+        } else if (operation == 8) {
+          // Bloom extract + circular offset grow
+          ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
+          vec4 best = vec4(0.0);
+          for (int dy = -radius; dy <= radius; dy++) for (int dx = -radius; dx <= radius; dx++) {
+            if (dx*dx + dy*dy > radius*radius) continue;
+            ivec2 p = pos + ivec2(dx, dy);
+            if (p.x >= 0 && p.y >= 0 && p.x < dims.x && p.y < dims.y) {
+              vec4 c = unprem(texelFetch(src, p, 0), srcPremultiplied);
+              if (any(greaterThan(floor(c.rgb * 255.0 + 0.5), filterParams0.rgb))) best = max(best, c);
+            }
+          }
+          result = best;
+        } else if (operation == 9) {
+          // Separable premultiplied RGBA Gaussian blur (mode 0 = H, mode 1 = V)
+          ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
+          vec4 acc = blurTexel(pos, dims);
+          float ratio = gaussianRatio, stepRatio = ratio * ratio, weight = 1.0;
+          for (int i = 1; i <= radius; i++) {
+            weight *= ratio;
+            ratio *= stepRatio;
+            ivec2 delta = mode == 0 ? ivec2(i,0) : ivec2(0,i);
+            acc += weight * (blurTexel(pos + delta, dims) + blurTexel(pos - delta, dims));
+          }
+          acc /= totalWeight;
+          result = vec4(acc.a > 0.0 ? acc.rgb / acc.a : vec3(0.0), acc.a);
+        } else if (operation == 10) {
+          // Bloom additive composite over destination (unpremultiplied straight RGBA)
+          vec4 s = unprem(texture(src, uv), srcPremultiplied);
+          vec4 d = mode == 1 ? vec4(0) : unprem(texture(dst, uv), dstPremultiplied);
+          float ga = filterParams0.a;
+          float outA = min(1.0, d.a + s.a * ga);
+          vec3 outP = min(vec3(1.0), d.rgb * d.a + s.rgb * s.a * ga);
+          result = vec4(outA > 0.0 ? outP / outA : vec3(0.0), outA);
+        } else if (operation == 11) {
+          // Shadow circular alpha dilation prepass
+          ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
+          float a = 0.0;
+          for (int dy = -radius; dy <= radius; dy++) for (int dx = -radius; dx <= radius; dx++) {
+            if (dx*dx + dy*dy > radius*radius) continue;
+            ivec2 p = pos + ivec2(dx, dy);
+            if (p.x >= 0 && p.y >= 0 && p.x < dims.x && p.y < dims.y) a = max(a, texelFetch(src, p, 0).a);
+          }
+          result = vec4(0.0, 0.0, 0.0, a);
+        } else if (operation == 12) {
+          // Wave distortion filter
+          ivec2 dims = textureSize(src, 0);
+          vec2 fdims = vec2(dims);
+          vec2 vecP = filterParams0.xy;
+          float size = filterParams0.z, phase = filterParams0.w;
+          float len2 = dot(vecP, vecP);
+          vec2 disp = vec2(0.0);
+          if (len2 > 1e-6) {
+            vec2 pos = uv * fdims - fdims * 0.5;
+            float dist = dot(pos, vecP) / len2;
+            float shift = size * sin(6.2831853 * (dist - phase));
+            vec2 dir = ((flags & 1) != 0) ? vec2(-vecP.y, vecP.x) / sqrt(len2) : vecP / sqrt(len2);
+            disp = dir * shift;
+          }
+          vec2 uv2 = uv - disp / fdims;
+          bool bounded = (flags & 2) != 0;
+          bool oob = uv2.x < 0.0 || uv2.y < 0.0 || uv2.x > 1.0 || uv2.y > 1.0;
+          result = (!bounded && oob) ? vec4(0.0) : sampleBilinearUnprem(src, clamp(uv2, 0.0, 1.0), dims, srcPremultiplied);
+        } else if (operation == 13) {
+          // Ripple distortion filter
+          ivec2 dims = textureSize(src, 0);
+          vec2 fdims = vec2(dims);
+          vec2 center = fdims * 0.5 + filterParams0.xy;
+          vec2 pos = uv * fdims - center;
+          float dlen = length(pos);
+          vec2 disp = vec2(0.0);
+          if (dlen > 1e-4) {
+            float rp = (filterParams1.x - dlen) / max(1e-4, filterParams0.w);
+            float amp = filterParams0.z * sin(6.2831853 * rp) / (2.5 * filterParams1.y * rp * rp + 1.0);
+            disp = (pos / dlen) * amp;
+          }
+          vec2 uv2 = uv - disp / fdims;
+          bool bounded = (flags & 2) != 0;
+          bool oob = uv2.x < 0.0 || uv2.y < 0.0 || uv2.x > 1.0 || uv2.y > 1.0;
+          result = (!bounded && oob) ? vec4(0.0) : sampleBilinearUnprem(src, clamp(uv2, 0.0, 1.0), dims, srcPremultiplied);
+        } else if (operation == 14) {
+          // Rays filter
+          ivec2 dims = textureSize(src, 0);
+          vec2 fdims = vec2(dims);
+          vec2 pos = uv * fdims - (fdims * 0.5 + filterParams0.xy);
+          float dist = length(pos);
+          float ang = (atan(pos.y, pos.x) / 6.2831853 + 0.5) * max(1.0, filterParams1.x);
+          float seg0 = floor(ang), frac = ang - seg0;
+          float seed = floor(filterParams0.w), t = filterParams0.w - seed;
+          float s0 = mix(hash12(vec2(seg0, seed)), hash12(vec2(seg0, seed + 1.0)), t);
+          float s1 = mix(hash12(vec2(seg0 + 1.0, seed)), hash12(vec2(seg0 + 1.0, seed + 1.0)), t);
+          float thresh = clamp(filterParams1.y, 0.0, 0.9999);
+          float strength = max(0.0, (mix(s0, s1, smoothstep(0.0, 1.0, frac)) - thresh) / (1.0 - thresh));
+          float maxLen = max(1.0, filterParams0.z) * mix(1.0, strength, filterParams1.z);
+          float rayA = clamp(1.0 - dist / max(1.0, maxLen), 0.0, 1.0) * strength * effectColor.a;
+          vec3 rayPremul = effectColor.rgb * rayA;
+          int drawMode = ((flags & 3) == 3) ? (isPlane != 0 ? 1 : 2) : (flags & 3);
+          if (drawMode == 0) result = vec4(effectColor.rgb, rayA);
+          else if (drawMode == 2) {
+            vec4 s = unprem(texture(src, uv), srcPremultiplied);
+            float a = s.a + rayA * (1.0 - s.a);
+            vec3 p = s.rgb * s.a + rayPremul * (1.0 - s.a);
+            result = vec4(a > 0.0 ? p / a : vec3(0.0), a);
+          } else {
+            vec4 s = unprem(texture(src, uv), srcPremultiplied);
+            float a = rayA + s.a * (1.0 - rayA);
+            vec3 p = rayPremul + s.rgb * s.a * (1.0 - rayA);
+            result = vec4(a > 0.0 ? p / a : vec3(0.0), a);
+          }
+        } else if (operation >= 15 && operation <= 17) {
+          ivec2 dims = textureSize(src, 0);
+          vec2 fdims = vec2(dims);
+          vec2 center = fdims * 0.5 + filterParams0.xy;
+          vec2 pos = uv * fdims - center;
+          vec4 acc = vec4(0.0);
+          for (int i = 0; i < 16; i++) {
+            float t = (float(i) / 15.0) - 0.5;
+            vec2 su = uv;
+            if (operation == 15) {
+              float ang = t * radians(filterParams0.z);
+              float cs = cos(ang), sn = sin(ang);
+              su = (vec2(pos.x * cs - pos.y * sn, pos.x * sn + pos.y * cs) + center) / fdims;
+            } else if (operation == 16) {
+              su = (pos * (1.0 + t * (filterParams0.z / max(1.0, min(fdims.x, fdims.y)))) + center) / fdims;
+            } else {
+              su = uv + (t * filterParams0.xy) / fdims;
+            }
+            if (su.x >= 0.0 && su.y >= 0.0 && su.x <= 1.0 && su.y <= 1.0) {
+              vec4 sc = sampleBilinearUnprem(src, su, dims, srcPremultiplied);
+              acc += vec4(sc.rgb * sc.a, sc.a);
+            }
+          }
+          acc /= 16.0;
+          result = vec4(acc.a > 0.0 ? acc.rgb / acc.a : vec3(0.0), acc.a);
+        } else if (operation == 18) {
+          vec2 local = gl_FragCoord.xy - maskBounds.xy;
+          vec2 pull = vec2(0.0);
+          // Canvas includes the top/left edges of its image rectangle.
+          if (local.x >= 0.0 && local.x < maskBounds.z && local.y > 0.0 && local.y <= maskBounds.w) {
+            ivec2 first = ivec2(filterParams1.xy);
+            ivec2 last = first + ivec2(maskBounds.zw) - 1;
+            vec4 ms = sampleBilinearTexel(src, filterParams1.xy + local - 0.5, first, last, srcPremultiplied);
+            float scale = (255.0 / 128.0) * filterParams0.x * ms.a;
+            pull = vec2((ms.r - (128.0 / 255.0)) * scale, -(ms.g - (128.0 / 255.0)) * scale);
+          }
+          ivec2 ddims = textureSize(dst, 0);
+          vec2 uv2 = uv + pull / vec2(ddims);
+          bool oob = uv2.x < 0.0 || uv2.y < 0.0 || uv2.x > 1.0 || uv2.y > 1.0;
+          vec4 disp = oob ? vec4(0.0) : sampleBilinearUnprem(dst, clamp(uv2, 0.0, 1.0), ddims, dstPremultiplied);
+          if ((flags & 1) != 0) {
+            vec4 d = unprem(texture(dst, uv), dstPremultiplied);
+            float a = disp.a + d.a * (1.0 - disp.a);
+            vec3 p = disp.rgb * disp.a + d.rgb * d.a * (1.0 - disp.a);
+            result = vec4(a > 0.0 ? p / a : vec3(0.0), a);
+          } else {
+            result = disp;
+          }
+        } else if (operation == 19) {
+          int fogMode = int(filterParams1.z);
+          if (mode == 1) {
+            vec4 col = unprem(texture(src, uv), srcPremultiplied);
+            float vis = texture(dst, uv).r;
+            if (fogMode == 1) {
+              float luma = dot(col.rgb, vec3(0.2126, 0.7152, 0.0722));
+              vec3 cool = mix(col.rgb, vec3(luma * 0.56, luma * 0.70, luma * 0.90), 0.74);
+              vec3 arch = mix(vec3(0.022, 0.048, 0.078), cool * 0.62, 0.72);
+              vec3 lit = mix(arch, col.rgb, mix(0.28, 1.0, vis));
+              result = vec4(lit, mix(max(col.a, 0.72), col.a, vis));
+            } else {
+              vec3 penumbraTint = mix(vec3(0.78, 0.86, 1.0), vec3(1.0), vis);
+              result = vec4(col.rgb * penumbraTint * vis, mix(1.0, col.a, vis));
+            }
+          } else {
+            ivec2 fogDims = ivec2(int(filterParams1.x), int(filterParams1.y));
+            vec2 fdims = sourceBounds.x > 0.0 && sourceBounds.y > 0.0 ? sourceBounds.xy : vec2(textureSize(src, 0));
+            vec2 gridPos = (uv * fdims - filterParams0.zw) / 32.0;
+            ivec2 targetCell = clamp(ivec2(floor(gridPos)), ivec2(0), fogDims - ivec2(1));
+            vec2 eyeCenter = filterParams0.xy;
+            vec4 tCellData = texelFetch(dst, targetCell, 0);
+            bool targetOpaque = tCellData.r > 0.5;
+            bool targetTurfOpaque = tCellData.g > 0.5;
+
+            float rawVis = 1.0;
+            ivec2 eyeCell = clamp(ivec2(floor(eyeCenter)), ivec2(0), fogDims - ivec2(1));
+            float angleOffset = fogIgnWorld(floor(gridPos * 16.0)) * 6.28318530718;
+            if (targetCell.x == eyeCell.x && targetCell.y == eyeCell.y) {
+              rawVis = 1.0;
+            } else if (targetTurfOpaque) {
+              int sx = eyeCenter.x <= float(targetCell.x) ? -1 : (eyeCenter.x >= float(targetCell.x + 1) ? 1 : 0);
+              int sy = eyeCenter.y <= float(targetCell.y) ? -1 : (eyeCenter.y >= float(targetCell.y + 1) ? 1 : 0);
+              ivec2 nxCell = targetCell + ivec2(sx, 0);
+              ivec2 nyCell = targetCell + ivec2(0, sy);
+              bool openX = sx != 0 && nxCell.x >= 0 && nxCell.x < fogDims.x && texelFetch(dst, nxCell, 0).r <= 0.5;
+              bool openY = sy != 0 && nyCell.y >= 0 && nyCell.y < fogDims.y && texelFetch(dst, nyCell, 0).r <= 0.5;
+              float wVis = 0.0;
+              if (openX) {
+                float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
+                float fy = clamp(gridPos.y, float(targetCell.y) + 0.05, float(targetCell.y) + 0.95);
+                wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, 8, false, false));
+              }
+              if (openY) {
+                float fx = clamp(gridPos.x, float(targetCell.x) + 0.05, float(targetCell.x) + 0.95);
+                float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
+                wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, 8, false, false));
+              }
+              if (!openX && !openY && sx != 0 && sy != 0) {
+                ivec2 dCell = targetCell + ivec2(sx, sy);
+                if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y && texelFetch(dst, dCell, 0).r <= 0.5) {
+                  float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
+                  float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
+                  wVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, 8, false, false);
+                }
+              }
+              rawVis = wVis;
+            } else if (targetOpaque) {
+              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, 12, true, false);
+            } else {
+              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, 12, false, true);
+            }
+            float vis = mix(rawVis, smoothstep(0.0, 1.0, rawVis), 0.35);
+            result = vec4(vis, vis, vis, 1.0);
+          }
+        } else {
+          ivec2 dimensions = textureSize(src, 0);
+          vec2 basePos = gl_FragCoord.xy - (operation == 6 ? shadowOffset : vec2(0.0)) - 0.5;
+          ivec2 p0 = ivec2(floor(basePos));
+          vec2 f = operation == 6 ? basePos - vec2(p0) : vec2(0.0);
+          float sum = shadowTap(p0, dimensions, f), weightSum = 1.0;
+          float ratio = gaussianRatio;
+          float stepRatio = ratio * ratio, weight = 1.0;
+          ivec2 axis = operation == 5 ? ivec2(1,0) : ivec2(0,1);
+          int i = 1;
+          if (flags != 0) {
+            for (; i < radius; i += 2) {
+              float wa = weight * ratio;
+              ratio *= stepRatio;
+              weight = wa * ratio;
+              ratio *= stepRatio;
+              ivec2 a = axis * i, b = a + axis;
+              sum += shadowPair(p0 + a, p0 + b, dimensions, wa, weight);
+              sum += shadowPair(p0 - a, p0 - b, dimensions, wa, weight);
+              weightSum += 2.0 * (wa + weight);
+            }
+          }
+          for (; i <= radius; i++) {
+            weight *= ratio;
+            ratio *= stepRatio;
+            ivec2 delta = axis * i;
+            sum += weight * (shadowTap(p0 + delta, dimensions, f) + shadowTap(p0 - delta, dimensions, f));
+            weightSum += 2.0 * weight;
+          }
+          float blurred = sum / max(1e-6, weightSum);
+          if (operation == 5) result = vec4(0.0, 0.0, 0.0, blurred);
+          else {
+            vec4 d = mode == 1 ? vec4(0) : unprem(texture(dst, uv), dstPremultiplied);
+            float shadowAlpha = blurred * effectColor.a;
+            float a = d.a + shadowAlpha * (1.0 - d.a);
+            vec3 premultiplied = d.rgb * d.a + effectColor.rgb * shadowAlpha * (1.0 - d.a);
+            result = vec4(a > 0.0 ? premultiplied / a : vec3(0.0), a);
+          }
+        }
+        if (result.a < (0.5 / 255.0) && preserveTransparent == 0) result = vec4(0.0);
+      }
+    `);
+    const program = gl.createProgram();
+    if (!program) throw new Error('Cannot allocate program');
+    gl.attachShader(program, vertex); gl.attachShader(program, fragment); gl.linkProgram(program);
+    gl.deleteShader(fragment);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'Shader link failed');
+    this.program = program;
+    gl.useProgram(program);
+    const buffer = gl.createBuffer();
+    if (!buffer) throw new Error('Cannot allocate buffer');
+    this.buffer = buffer;
+    const quadVao = gl.createVertexArray();
+    if (!quadVao) throw new Error('Cannot allocate quad VAO');
+    this.quadVao = quadVao;
+    gl.bindVertexArray(quadVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    const position = gl.getAttribLocation(program, 'position');
+    this.position = position;
+    const qualityFragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
+      precision highp float;
+      precision highp sampler2D;
+      in vec2 uv;
+      uniform sampler2D src, dst;
+      uniform int operation, mode;
+      uniform int premultiplied;
+      uniform vec2 pixelScale;
+      out vec4 result;
+      ${POST_SAMPLE_GLSL}
+      void main() {
+        if (operation >= 21) {
+          vec2 stepUV = 1.0 / vec2(textureSize(src, 0));
+          if (operation == 21 || operation == 22 || operation == 24) {
+            float radius = operation == 24 ? 1.5 : 0.5;
+            vec4 sum = vec4(0);
+            for (int i = 0; i < 4; i++) {
+              vec2 delta = vec2((i & 1) * 2 - 1, (i >> 1) * 2 - 1);
+              vec2 q = uv + delta * radius * stepUV;
+              vec4 c = operation == 22 || (operation == 24 && premultiplied == 1)
+                ? texture(src, q) : sampleStraight(src, q, premultiplied);
+              if (operation == 21) {
+                float peak = max(c.r, max(c.g, c.b));
+                float chroma = peak - min(c.r, min(c.g, c.b));
+                c = vec4(c.rgb * c.rgb * smoothstep(0.92, 1.05, peak) * smoothstep(0.06, 0.32, chroma) * c.a, 0);
+              } else if (operation == 24 && premultiplied != 1) {
+                c.rgb *= c.a;
+              }
+              sum += c * 0.25;
+            }
+            if (operation == 24) {
+              float noise = (float((int(gl_FragCoord.x) & 1) * 2 + (int(gl_FragCoord.y) & 1)) - 1.5) / 1020.0;
+              sum.rgb = sum.a > 0.0 ? sum.rgb / sum.a + noise : vec3(0);
+            }
+            result = sum;
+          } else {
+            vec4 base = sampleStraight(src, uv, premultiplied);
+            float gain = ((mode & 4) != 0 ? 0.055 : 0.03) * ((mode & 8) != 0 ? 0.15 : 1.0);
+            vec3 glow = (mode & 1) != 0 ? texture(dst, uv).rgb * gain : vec3(0);
+            float a = max(base.a, max(glow.r, max(glow.g, glow.b)));
+            vec3 rgb = (base.rgb * base.a + glow) / max(a, 0.00001);
+            if ((mode & 2) != 0) {
+              float y = dot(rgb * rgb, vec3(0.2126, 0.7152, 0.0722));
+              float film = y * (2.51*y + 0.03) / (y*(2.43*y + 0.59) + 0.14);
+              rgb *= mix(1.0, sqrt(film / max(y, 0.00001)), 0.12);
+            }
+            result = vec4(rgb, a);
+          }
+          return;
+        }
+        if (operation == 20) {
+          vec2 dims = vec2(textureSize(src, 0)), p = uv * dims;
+          vec2 edge = floor(p + 0.5);
+          vec2 coverage = clamp((p - edge) * pixelScale, -0.5, 0.5);
+          result = sampleStraight(src, (edge + coverage) / dims, premultiplied);
+          return;
+        }
+        result = texture(src, uv);
+        if (premultiplied != 0) result.rgb = result.a > 0.0 ? floor(clamp(result.rgb / result.a, 0.0, 1.0) * 255.0 + 0.5) / 255.0 : vec3(0);
+      }
+    `);
+    const qualityProgram = gl.createProgram()!;
+    gl.attachShader(qualityProgram, vertex);
+    gl.attachShader(qualityProgram, qualityFragment);
+    gl.bindAttribLocation(qualityProgram, position, 'position');
+    gl.linkProgram(qualityProgram);
+    // The common vertex shader remains attached to the Modern program during lazy linking.
+    this.makeUltraProgram = (entry) => {
+      const shader = compile(gl.FRAGMENT_SHADER, postFragmentGLSL(entry));
+      const program = gl.createProgram()!;
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, shader);
+      gl.bindAttribLocation(program, position, 'position');
+      gl.linkProgram(program);
+      gl.deleteShader(shader);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        const message = gl.getProgramInfoLog(program);
+        gl.deleteProgram(program);
+        throw new Error(message ?? 'Ultra shader link failed');
+      }
+      return program;
+    };
+    this.postVertex = vertex; gl.deleteShader(qualityFragment);
+    if (!gl.getProgramParameter(qualityProgram, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(qualityProgram) ?? 'Post shader link failed');
+    this.qualityProgram = qualityProgram;
+    gl.useProgram(qualityProgram);
+    for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'pixelScale']) this.qualityUniforms[name] = gl.getUniformLocation(qualityProgram, name);
+    gl.uniform1i(this.qualityUniforms.src, 0);
+    gl.uniform1i(this.qualityUniforms.dst, 1);
+    gl.useProgram(program);
+
+    gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    for (const name of ['src', 'dst', 'operation', 'mode', 'matrix', 'offset', 'maskBounds', 'sourceBounds', 'preserveTransparent', 'space', 'flags', 'isPlane', 'effectColor', 'filterParams0', 'filterParams1', 'radius', 'gaussianRatio', 'totalWeight', 'shadowOffset', 'srcPremultiplied', 'dstPremultiplied']) this.uniforms[name] = gl.getUniformLocation(program, name);
+    gl.uniform1i(this.uniforms.src, 0); gl.uniform1i(this.uniforms.dst, 1);
+    this.textureSlots = Math.min(16, gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS));
+    const spriteVertex = compile(gl.VERTEX_SHADER, `#version 300 es
+      in float a_texSlot; flat out highp int texSlot;
+      in vec3 position; in vec3 clipCoord; out vec3 clipUV; in vec2 texcoord; in float opacity; in float colored;
+      in vec4 matrix0; in vec4 matrix1; in vec4 matrix2; in vec4 matrix3; in vec4 matrixOffset;
+      out vec2 uv; out float alpha; flat out float hasColor;
+      flat out vec4 m0; flat out vec4 m1; flat out vec4 m2; flat out vec4 m3; flat out vec4 mo;
+      void main() { texSlot = int(a_texSlot); clipUV = clipCoord; uv = texcoord; alpha = opacity; hasColor = colored; m0=matrix0; m1=matrix1; m2=matrix2; m3=matrix3; mo=matrixOffset; gl_Position = vec4(position.xy, 0.0, position.z); }
+    `);
+    const spriteFragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
+      precision highp float; in vec2 uv; in float alpha; flat in float hasColor;
+      flat in vec4 m0; flat in vec4 m1; flat in vec4 m2; flat in vec4 m3; flat in vec4 mo;
+      in vec3 clipUV; flat in highp int texSlot; uniform sampler2D u_tex[${this.textureSlots}]; out vec4 result;
+      vec4 sampleSprite() {
+        switch (texSlot) {
+          ${Array.from({ length: this.textureSlots }, (_, i) => `case ${i}: return textureLod(u_tex[${i}], uv, 0.0);`).join('\n          ')}
+        }
+        return vec4(0.0);
+      }
+      void main() {
+        if (clipUV.z > 0.0 && (any(lessThan(clipUV.xy, vec2(0.0))) || any(greaterThan(clipUV.xy, clipUV.zz)))) discard;
+        vec4 c = sampleSprite();
+        bool premultiplied = hasColor >= 2.0;
+        bool colored = mod(hasColor, 2.0) >= 1.0;
+        if (premultiplied && !colored) { result = vec4(c.rgb * alpha, c.a * alpha); return; }
+        if (premultiplied) c.rgb = c.a > 0.0 ? floor(clamp(c.rgb / c.a, 0.0, 1.0) * 255.0 + 0.5) / 255.0 : vec3(0.0);
+        if (colored) c = floor(clamp(mat4(m0,m1,m2,m3) * c + mo, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+        c.a *= alpha; result = vec4(c.rgb * c.a, c.a);
+      }
+    `);
+    const spriteProgram = gl.createProgram();
+    if (!spriteProgram) throw new Error('Cannot allocate sprite program');
+    gl.attachShader(spriteProgram, spriteVertex); gl.attachShader(spriteProgram, spriteFragment); gl.linkProgram(spriteProgram);
+    gl.deleteShader(spriteVertex); gl.deleteShader(spriteFragment);
+    if (!gl.getProgramParameter(spriteProgram, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(spriteProgram) ?? 'Sprite shader link failed');
+    this.spriteProgram = spriteProgram;
+    const spriteBuffer = gl.createBuffer();
+    const spriteIndexBuffer = gl.createBuffer();
+    if (!spriteBuffer || !spriteIndexBuffer) throw new Error('Cannot allocate sprite buffers');
+    this.spriteBuffer = spriteBuffer;
+    this.spriteIndexBuffer = spriteIndexBuffer;
+    const spriteVao = gl.createVertexArray();
+    if (!spriteVao) throw new Error('Cannot allocate sprite VAO');
+    this.spriteVao = spriteVao;
+    gl.bindVertexArray(spriteVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, spriteBuffer); gl.bufferData(gl.ARRAY_BUFFER, this.spriteVertices.byteLength, gl.STREAM_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, spriteIndexBuffer);
+    this.uploadSpriteIndices();
+    this.spritePosition = gl.getAttribLocation(spriteProgram, 'position');
+    this.spriteUV = gl.getAttribLocation(spriteProgram, 'texcoord');
+    this.spriteOpacity = gl.getAttribLocation(spriteProgram, 'opacity');
+    this.spriteColored = gl.getAttribLocation(spriteProgram, 'colored');
+    this.spriteMatrix = ['matrix0', 'matrix1', 'matrix2', 'matrix3', 'matrixOffset'].map(name => gl.getAttribLocation(spriteProgram, name));
+    const spriteStride = GL_SPRITE_STRIDE * 4;
+    gl.enableVertexAttribArray(this.spritePosition); gl.vertexAttribPointer(this.spritePosition, 3, gl.FLOAT, false, spriteStride, 0);
+    gl.enableVertexAttribArray(this.spriteUV); gl.vertexAttribPointer(this.spriteUV, 2, gl.FLOAT, false, spriteStride, 12);
+    gl.enableVertexAttribArray(this.spriteOpacity); gl.vertexAttribPointer(this.spriteOpacity, 1, gl.FLOAT, false, spriteStride, 20);
+    gl.enableVertexAttribArray(this.spriteColored); gl.vertexAttribPointer(this.spriteColored, 1, gl.FLOAT, false, spriteStride, 24);
+    const slot = gl.getAttribLocation(spriteProgram, 'a_texSlot');
+    gl.enableVertexAttribArray(slot); gl.vertexAttribPointer(slot, 1, gl.FLOAT, false, spriteStride, SPRITE_STRIDE * 4);
+    const clipCoord = gl.getAttribLocation(spriteProgram, 'clipCoord');
+    gl.enableVertexAttribArray(clipCoord); gl.vertexAttribPointer(clipCoord, 3, gl.FLOAT, false, spriteStride, 27 * 4);
+    this.spriteMatrix.forEach((location, i) => {
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, 4, gl.FLOAT, false, spriteStride, (7 + i * 4) * 4);
+    });
+    gl.bindVertexArray(null);
+    this.samplerUnits = gl.getUniformLocation(spriteProgram, 'u_tex[0]');
+    // Unused sampler elements must never alias an attachment left bound by a previous pass.
+    this.samplerMaps = Array.from({length: this.textureSlots + 1}, (_, count) =>
+      Int32Array.from({length: this.textureSlots}, (_, i) => i < count ? i : 0));
+    this.linearSampler = gl.createSampler()!;
+    gl.samplerParameteri(this.linearSampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.samplerParameteri(this.linearSampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.samplerParameteri(this.linearSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.samplerParameteri(this.linearSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.disable(gl.BLEND); gl.disable(gl.DITHER);
+  }
+
+  regionLighting = false;
+  private readonly writes = new WeakMap<GPUSurface, SurfaceWrite>();
+  private nextContentRevision = 0;
+  private filterRegions?: SurfaceBounds[];
+  private regionBloomGlow?: GLSurface;
+
+  surfaceWrite(surface: GPUSurface): SurfaceWrite {
+    return this.writes.get(surface) ?? { revision: 0, previous: 0 };
+  }
+
+  surfaceBounds(surface: GPUSurface): SurfaceBounds | undefined {
+    return (surface as GLSurface).contentBounds;
+  }
+
+  private markWritten(surface: GPUSurface, region?: SurfaceBounds): void {
+    if (!this.regionLighting) return;
+    this.writes.set(surface, { revision: ++this.nextContentRevision, previous: this.surfaceWrite(surface).revision, region });
+  }
+
+  create(width: number, height: number, hdr = false): GLSurface {
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) throw new Error('Invalid surface size');
+    const gl = this.gl, texture = gl.createTexture(), framebuffer = gl.createFramebuffer();
+    if (!texture || !framebuffer) throw new Error('Cannot allocate surface');
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const floating = hdr && this.floatTargets;
+    gl.texImage2D(gl.TEXTURE_2D, 0, floating ? gl.RGBA16F : gl.RGBA8, width, height, 0, gl.RGBA,
+      floating ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    if (!this.fboChecked) {
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Incomplete framebuffer');
+      this.fboChecked = true;
+    }
+    return { texture, framebuffer, width, height, premultiplied: false };
+  }
+
+  destroy(surface: GLSurface): void {
+    this.gl.deleteFramebuffer(surface.framebuffer); this.gl.deleteTexture(surface.texture);
+  }
+
+  clear(surface: GLSurface, rgba: [number, number, number, number] = [0, 0, 0, 0]): void {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, surface.framebuffer);
+    gl.clearColor(...rgba); gl.clear(gl.COLOR_BUFFER_BIT);
+    surface.premultiplied = false;
+    this.markWritten(surface);
+    surface.contentBounds = rgba.every(v => v === 0) ? [0, 0, 0, 0] : undefined;
+  }
+
+  beginFrame(timing: boolean): void {
+    if (!timing) return;
+    const gl = this.gl;
+    if (this.timer === undefined) this.timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    if (!this.timer) return;
+    const now = performance.now();
+    if (now - this.lastTimerAt < 500) return;
+    this.lastTimerAt = now;
+    if (this.timerQuery) {
+      if (!gl.getQueryParameter(this.timerQuery, gl.QUERY_RESULT_AVAILABLE)) return;
+      this.lastGpuMs = gl.getParameter(this.timer.GPU_DISJOINT_EXT) ? undefined
+        : gl.getQueryParameter(this.timerQuery, gl.QUERY_RESULT) / 1e6;
+      gl.deleteQuery(this.timerQuery);
+      this.timerQuery = undefined;
+    }
+    if (gl.getQuery(this.timer.TIME_ELAPSED_EXT, gl.CURRENT_QUERY)) return;
+    const query = gl.createQuery();
+    if (!query) return;
+    this.timerQuery = query;
+    gl.beginQuery(this.timer.TIME_ELAPSED_EXT, query);
+    this.timerActive = true;
+  }
+
+  endFrame(): void {
+    if (!this.timerActive) return;
+    this.gl.endQuery(this.timer!.TIME_ELAPSED_EXT);
+    this.timerActive = false;
+  }
+
+  dispose(): void {
+    this.endFrame();
+    if (this.timerQuery) this.gl.deleteQuery(this.timerQuery);
+    for (const s of this.scratchPool) this.destroy(s);
+    this.scratchPool = [];
+    if (this.fogVisSurface) {
+      this.destroy(this.fogVisSurface);
+      this.fogVisSurface = undefined;
+    }
+    for (const post of this.ultraPrograms.values()) this.gl.deleteProgram(post.program);
+    this.gl.deleteShader(this.postVertex);
+    this.gl.deleteProgram(this.qualityProgram);
+    this.gl.deleteSampler(this.linearSampler);
+    this.gl.deleteVertexArray(this.quadVao); this.gl.deleteBuffer(this.buffer); this.gl.deleteProgram(this.program);
+    this.gl.deleteVertexArray(this.spriteVao);
+    this.gl.deleteBuffer(this.spriteBuffer); this.gl.deleteBuffer(this.spriteIndexBuffer);
+    this.gl.deleteProgram(this.spriteProgram);
+    this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+
+  /** Upload straight bytes, with rows ordered bottom to top as in WebGL. */
+  upload(surface: GLSurface, pixels: Uint8Array): void {
+    if (pixels.length !== surface.width * surface.height * 4) throw new Error('Invalid surface size');
+    this.markWritten(surface);
+    surface.contentBounds = undefined;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, surface.texture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, surface.width, surface.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    surface.premultiplied = false;
+  }
+
+  /** Upload an image once when its decoded frame changes. */
+  uploadImage(surface: GLSurface, image: HTMLCanvasElement | HTMLImageElement, premultiply = false, origin?: readonly [number, number]): void {
+    const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
+    const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
+    const [x, y] = origin ?? [0, 0];
+    if (origin ? x < 0 || y < 0 || x + width > surface.width || y + height > surface.height
+      : width !== surface.width || height !== surface.height) throw new Error('Invalid image size');
+    this.markWritten(surface);
+    surface.contentBounds = undefined;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, surface.texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    surface.premultiplied = premultiply;
+  }
+
+  /** The sprite VAO owns an index buffer covering every vertex ring slot. */
+  private uploadSpriteIndices(): void {
+    const indices = new Uint32Array(this.spriteCap * SPRITE_INDICES);
+    for (let sprite = 0; sprite < this.spriteCap; sprite++) {
+      const index = sprite * SPRITE_INDICES, corner = sprite * 4;
+      indices[index] = corner;
+      indices[index + 1] = corner + 1;
+      indices[index + 2] = corner + 2;
+      indices[index + 3] = corner + 2;
+      indices[index + 4] = corner + 1;
+      indices[index + 5] = corner + 3;
+    }
+    const gl = this.gl;
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+  }
+
+  /** Draw ordered sprites into a transparent premultiplied surface. */
+  sprites(target: GPUSurface, sprites: readonly GPUSprite[], clear = true, sx = 1, sy = 1, damage?: SurfaceBounds): void {
+    const gt = target as GLSurface;
+    const gl = this.gl;
+    if (gl.isContextLost()) throw new Error('WebGL context lost');
+    for (const sprite of sprites) {
+      if ((sprite.image as GLSurface).texture === gt.texture) throw new Error('Cannot sample the render target');
+    }
+    if (!clear && !gt.premultiplied) throw new Error('Sprite destination must be premultiplied');
+    // Nearest, 1:1 relays can restrict their geometry to known source
+    // content without changing blending order or the sampled texel centers.
+    const native = sx === 1 && sy === 1;
+    const limitRelays = sprites.length <= 12 && gt.width >= 480 && gt.height >= 480;
+    const bounded = native && limitRelays ? sprites.map(sprite =>
+      ({ sprite, bounds: relayContentBounds(sprite, (sprite.image as GLSurface).contentBounds) }))
+      .filter(({ bounds }) => !bounds || !isEmptyBounds(bounds)) : undefined;
+    // Scaled relays keep their original geometry and sampling. Only drop
+    // known-empty input in a single blend run with room for every texture.
+    if (!native && limitRelays && sx >= 1 && sy >= 1 && sprites.length <= this.textureSlots &&
+        sprites.every(sprite => (sprite.blend === 0 || sprite.blend === 1) && !sprite.clip)) {
+      sprites = sprites.filter(sprite =>
+        !isEmptyScaledRelay(sprite, (sprite.image as GLSurface).contentBounds, sx, sy, gt.width, gt.height));
+    }
+    const needed = bounded?.length ?? sprites.length;
+    if (!needed && !damage) {
+      if (clear) this.clear(gt, [0, 0, 0, 0]);
+      gt.premultiplied = true;
+      return;
+    }
+    gl.useProgram(this.spriteProgram);
+    gl.bindVertexArray(this.spriteVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteBuffer);
+    if (needed > this.spriteCap) {
+      this.spriteCap = Math.max(needed, this.spriteCap * 2);
+      this.spriteVertices = new Float32Array(this.spriteCap * GL_SPRITE_FLOATS);
+      gl.bufferData(gl.ARRAY_BUFFER, this.spriteVertices.byteLength, gl.STREAM_DRAW);
+      this.uploadSpriteIndices();
+      this.spriteOffset = 0;
+    } else if (this.spriteOffset + needed > this.spriteCap) {
+      gl.bufferData(gl.ARRAY_BUFFER, this.spriteCap * GL_SPRITE_FLOATS * 4, gl.STREAM_DRAW);
+      this.spriteOffset = 0;
+    }
+    let floatPos = 0;
+    const invW2 = 2 / gt.width, invH2 = 2 / gt.height;
+    const baseOffset = this.spriteOffset;
+    this.spriteOffset += needed;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gt.framebuffer); gl.viewport(0, 0, gt.width, gt.height);
+    this.markWritten(gt, damage);
+    const setClip = (clip?: GPUSprite['clip']) => {
+      const [x, y, w, h] = clip ? spriteScissor(clip, gt.width, gt.height, sx, sy, this.scissor)
+        : [0, 0, gt.width, gt.height];
+      if (damage) {
+        const left = Math.max(x, damage[0]), bottom = Math.max(y, damage[1]);
+        const rw = Math.max(0, Math.min(x + w, damage[2]) - left);
+        const rh = Math.max(0, Math.min(y + h, damage[3]) - bottom);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(rw && rh ? left : 0, rw && rh ? bottom : 0, rw, rh);
+      } else if (clip) {
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(x, y, w, h);
+      } else gl.disable(gl.SCISSOR_TEST);
+    };
+    setClip();
+    if (clear) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+    gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD);
+    const content: SurfaceBounds = [gt.width, gt.height, 0, 0];
+    let trackBounds = clear;
+    gt.contentBounds = undefined;
+    let runStart = 0;
+    const textures = this.batchTextures, smoothing = this.batchSmooth;
+    let slots = 0, usedSlots = 0;
+    let blend = -1;
+    let emittedBlend = -1;
+    let curClip: GPUSprite['clip'];
+    let hasClip = false;
+    const runs: { start: number; count: number; blend: number; clip: GPUSprite['clip'];
+      textures: WebGLTexture[]; smoothing: boolean[] }[] = [];
+    const flush = (end: number) => {
+      if (end === runStart) return;
+      runs.push({ start: runStart, count: end - runStart, blend, clip: curClip,
+        textures: textures.slice(0, slots), smoothing: smoothing.slice(0, slots) });
+      runStart = end;
+      slots = 0;
+    };
+    let drawn = 0;
+    for (let i = 0; i < needed; i++) {
+      const original = bounded?.[i].sprite ?? sprites[i];
+      if (original.clip && (original.clip[2] <= 0 || original.clip[3] <= 0)) continue;
+      const simg = original.image as GLSurface;
+      const bounds = bounded?.[i].bounds;
+      if (trackBounds) trackBounds = expandSpriteBounds(content, original, sx, sy, bounds);
+      if (damage && !original.transform && !original.corners && original.width >= 0 && original.height >= 0) {
+        const coverage = bounds ?? [Math.floor(original.x * sx) - 1, Math.floor(original.y * sy) - 1,
+          Math.ceil((original.x + original.width) * sx) + 1, Math.ceil((original.y + original.height) * sy) + 1];
+        if (coverage[2] <= damage[0] || coverage[3] <= damage[1] ||
+            coverage[0] >= damage[2] || coverage[1] >= damage[3]) continue;
+      }
+      let sprite = original;
+      if (bounds && relayBoundsClip(bounds, original)) {
+        const [x, y, right, top] = bounds;
+        sprite = { ...original, x, y, width: right - x, height: top - y,
+          uv: [x / simg.width, y / simg.height, right / simg.width, top / simg.height] };
+      }
+      const nextClip = original.clip;
+      const clipChanged = (hasClip || !!nextClip) && !sameSpriteClip(curClip, nextClip);
+      const mode = sprite.blend === 2 || sprite.blend === 3 || sprite.blend === 4 || sprite.blend === 5 ? sprite.blend : 0;
+      if (blend !== mode || clipChanged) flush(drawn);
+      const smooth = !!simg.smooth;
+      let slot = 0;
+      while (slot < slots && (textures[slot] !== simg.texture || smoothing[slot] !== smooth)) slot++;
+      if (slot === this.textureSlots) { flush(drawn); slot = 0; }
+      if (slot === slots) {
+        textures[slot] = simg.texture;
+        smoothing[slot] = smooth;
+        usedSlots = Math.max(usedSlots, ++slots);
+      }
+      const coloredFlag = Number(!!sprite.matrix) + 2 * Number(simg.premultiplied);
+      floatPos = packSpriteVertices(this.spriteVertices, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, true);
+      curClip = nextClip;
+      hasClip = !!nextClip;
+      blend = mode;
+      drawn++;
+    }
+    flush(drawn);
+    if (floatPos) gl.bufferSubData(gl.ARRAY_BUFFER, baseOffset * GL_SPRITE_FLOATS * 4, this.spriteVertices, 0, floatPos);
+    for (const run of runs) {
+      const slots = run.textures.length;
+      if (this.activeSlots !== slots) {
+        gl.uniform1iv(this.samplerUnits, this.samplerMaps[slots]);
+        this.activeSlots = slots;
+      }
+      for (let slot = 0; slot < slots; slot++) {
+        gl.activeTexture(gl.TEXTURE0 + slot);
+        gl.bindTexture(gl.TEXTURE_2D, run.textures[slot]);
+        gl.bindSampler(slot, run.smoothing[slot] ? this.linearSampler : null);
+      }
+      setClip(run.clip);
+      blend = run.blend;
+      if (blend !== emittedBlend) {
+        emittedBlend = blend;
+        if (blend === 2) {
+          gl.blendEquation(gl.FUNC_ADD);
+          gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+        } else if (blend === 3) {
+          gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, gl.FUNC_ADD);
+          gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
+        } else if (blend === 4) {
+          gl.blendEquation(gl.FUNC_ADD);
+          gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        } else if (blend === 5) {
+          gl.blendEquation(gl.FUNC_ADD);
+          gl.blendFuncSeparate(gl.DST_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        } else {
+          gl.blendEquation(gl.FUNC_ADD);
+          gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        }
+      }
+      gl.drawElements(gl.TRIANGLES, run.count * SPRITE_INDICES, gl.UNSIGNED_INT, (baseOffset + run.start) * SPRITE_INDEX_BYTES);
+    }
+    for (let slot = 0; slot < usedSlots; slot++) gl.bindSampler(slot, null);
+    textures.length = 0;
+    gl.blendEquation(gl.FUNC_ADD);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
+    if (trackBounds) gt.contentBounds = finishSpriteBounds(content, gt.width, gt.height);
+    target.premultiplied = true;
+  }
+
+  private takeScratch(width: number, height: number): GLSurface {
+    const idx = this.scratchPool.findIndex(s => s.width === width && s.height === height);
+    if (idx >= 0) return this.scratchPool.splice(idx, 1)[0];
+    return this.create(width, height);
+  }
+
+  private releaseScratch(surface: GLSurface): void {
+    this.scratchPool.push(surface);
+  }
+
+  private draw(target: GLSurface, source: GLSurface, destination: GLSurface, operation: number, mode: number, space = 0, flags = 0, isPlane = 0, damage = this.filterRegions?.shift()): void {
+    if (target.texture === source.texture || target.texture === destination.texture) throw new Error('Cannot sample the render target');
+    const gl = this.gl;
+    if (gl.isContextLost()) throw new Error('WebGL context lost');
+    gl.disable(gl.BLEND); gl.useProgram(this.program); gl.bindVertexArray(this.quadVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer); gl.viewport(0, 0, target.width, target.height);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, source.texture);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, destination.texture);
+    gl.uniform1i(this.uniforms.operation, operation); gl.uniform1i(this.uniforms.mode, mode);
+    gl.uniform1i(this.uniforms.space, space); gl.uniform1i(this.uniforms.flags, flags); gl.uniform1i(this.uniforms.isPlane, isPlane);
+    gl.uniform1i(this.uniforms.srcPremultiplied, source.premultiplied ? 1 : 0);
+    gl.uniform1i(this.uniforms.dstPremultiplied, destination.premultiplied ? 1 : 0);
+    if (operation !== 0 && operation !== 19) gl.uniform1i(this.uniforms.preserveTransparent, 0);
+    if (damage) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(damage[0], damage[1], damage[2] - damage[0], damage[3] - damage[1]);
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (damage) gl.disable(gl.SCISSOR_TEST);
+    this.markWritten(target, damage);
+    target.contentBounds = undefined;
+    target.premultiplied = operation === 7;
+  }
+
+  /** Crop and transform straight source pixels. Preserve transparent RGB only
+   * between consecutive color stages; clear it at the final Canvas boundary. */
+  color(target: GPUSurface, source: GPUSurface, values: readonly number[], bounds: [number, number, number, number] = [0, 0, 1, 1], preserveTransparent = false, space = 0, damage?: SurfaceBounds): void {
+    if (values.length !== 20) throw new Error('Invalid color matrix');
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    for (let i = 0; i < 16; i++) this.tmpMat4[i] = values[i];
+    for (let i = 0; i < 4; i++) this.tmpVec4[i] = values[16 + i];
+    gl.uniformMatrix4fv(this.uniforms.matrix, false, this.tmpMat4);
+    gl.uniform4fv(this.uniforms.offset, this.tmpVec4);
+    gl.uniform4f(this.uniforms.sourceBounds, bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
+    gl.uniform1i(this.uniforms.preserveTransparent, preserveTransparent ? 1 : 0);
+    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 0, 0, space, 0, 0, damage);
+  }
+
+  blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha = 1): void {
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.filterParams0, alpha, 0, 0, 0);
+    this.draw(target as GLSurface, source as GLSurface, destination as GLSurface, 1, mode);
+  }
+
+  blendOpaque(target: GPUSurface, source: GPUSurface, mode: number): void {
+    // Straight and premultiplied RGB are identical at alpha=1. Fixed-function
+    // blending can keep this target bound without sampling it as a texture.
+    target.premultiplied = true;
+    this.sprites(target, [{ image: source, x: 0, y: 0, width: target.width, height: target.height, alpha: 1, blend: mode }], false);
+    target.premultiplied = false;
+  }
+
+  /** Convert the sprite batch's premultiplied channels to straight RGBA. */
+  unpremultiply(target: GPUSurface, source: GPUSurface): void {
+    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 3, 0);
+  }
+
+  /** Prepare an existing straight-alpha plane for hardware sprite blending. */
+  premultiply(target: GPUSurface, source: GPUSurface): void {
+    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 7, 0);
+  }
+
+  /** Tint the expanded silhouette once, even where neighboring samples overlap. */
+  outline(target: GPUSurface, source: GPUSurface, radius: number, square: boolean, color: readonly number[], sharp = false, intermediate?: GPUSurface): void {
+    if (!Number.isInteger(radius) || radius < 1 || radius > 16 || color.length !== 4 || target.width !== source.width || target.height !== source.height) throw new Error('Invalid outline');
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
+    gl.uniform1i(this.uniforms.radius, radius);
+    if (square && radius >= 2) {
+      const scratch = (intermediate as GLSurface | undefined) ?? this.takeScratch(source.width, source.height);
+      try {
+        this.draw(scratch, source as GLSurface, source as GLSurface, 4, 2, 0, Number(sharp));
+        this.draw(target as GLSurface, source as GLSurface, scratch, 4, 3, 0, Number(sharp));
+      } finally { if (!intermediate) this.releaseScratch(scratch); }
+      return;
+    }
+    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 4, square ? 1 : 0, 0, sharp ? 1 : 0);
+  }
+
+  /** Gaussian shadow approximation, with offsets in BYOND's upward Y axis. */
+  shadow(target: GPUSurface, scratch: GPUSurface, source: GPUSurface, blur: number, x: number, y: number, color: readonly number[], offset = 0, scratch2?: GPUSurface, fieldOnly = false): void {
+    const gt = target as GLSurface, g1 = scratch as GLSurface, gs = source as GLSurface;
+    if (!Number.isFinite(blur) || blur < 0 || blur > 32 || !Number.isFinite(x) || !Number.isFinite(y) || color.length !== 4 ||
+        [gt, g1].some(s => s.width !== gs.width || s.height !== gs.height)) throw new Error('Invalid shadow');
+    const gl = this.gl, sigma = blur / 2;
+    const growOffset = Math.max(0, Math.min(16, Math.ceil(offset)));
+    let alphaSrc = gs;
+    let temp: GLSurface | null = null;
+    if (growOffset > 0) {
+      temp = (scratch2 as GLSurface | undefined) ?? this.takeScratch(gs.width, gs.height);
+      gl.useProgram(this.program);
+      gl.uniform1i(this.uniforms.radius, growOffset);
+      this.draw(temp, gs, gs, 11, 0);
+      alphaSrc = temp;
+    }
+    gl.useProgram(this.program); gl.uniform1f(this.uniforms.gaussianRatio, gaussianRatio(sigma)); gl.uniform1i(this.uniforms.radius, sigma > 0 ? Math.min(Math.ceil(sigma * 3), Math.max(gs.width, gs.height)) : 0);
+    gl.uniform2f(this.uniforms.shadowOffset, x, y); gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
+    const integerOffset = Number.isInteger(x) && Number.isInteger(y);
+    gl.bindSampler(0, this.linearSampler);
+    try {
+      this.draw(g1, alphaSrc, gs, 5, 0, 0, 1);
+      this.draw(gt, g1, gs, 6, Number(fieldOnly), 0, Number(integerOffset));
+    } finally {
+      gl.bindSampler(0, null);
+    }
+    if (temp && temp !== scratch2) this.releaseScratch(temp);
+  }
+
+  blur(target: GPUSurface, scratch: GPUSurface, source: GPUSurface, size: number): void {
+    const gt = target as GLSurface, g1 = scratch as GLSurface, gs = source as GLSurface;
+    const { radius, ratio, total } = blurKernel(size, gs.width, gs.height);
+    if (size <= 0) {
+      this.color(gt, gs, IDENTITY_COLOR);
+      return;
+    }
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    gl.uniform1f(this.uniforms.gaussianRatio, ratio);
+    gl.uniform1f(this.uniforms.totalWeight, total);
+    gl.uniform1i(this.uniforms.radius, radius);
+    this.draw(g1, gs, gs, 9, 0);
+    this.draw(gt, g1, gs, 9, 1);
+  }
+
+  bloom(target: GPUSurface, source: GPUSurface, scratchA: GPUSurface, scratchB: GPUSurface, threshold: readonly [number, number, number], size: number, offset: number, alpha: number, fieldOnly = false): void {
+    const gt = target as GLSurface, gs = source as GLSurface, gA = scratchA as GLSurface, gB = scratchB as GLSurface;
+    const gl = this.gl;
+    const grow = Math.min(32, Math.max(0, Math.ceil(offset)));
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.filterParams0, threshold[0], threshold[1], threshold[2], 0);
+    gl.uniform1i(this.uniforms.radius, grow);
+    this.draw(gA, gs, gs, 8, 0);
+
+    const { radius, ratio, total } = blurKernel(size, gs.width, gs.height);
+    let glow = gA;
+    if (size > 0) {
+      glow = this.regionBloomGlow ?? gA;
+      gl.useProgram(this.program);
+      gl.uniform1f(this.uniforms.gaussianRatio, ratio);
+      gl.uniform1f(this.uniforms.totalWeight, total);
+      gl.uniform1i(this.uniforms.radius, radius);
+      this.draw(gB, gA, gA, 9, 0);
+      this.draw(glow, gB, gB, 9, 1);
+    }
+
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.filterParams0, 0, 0, 0, Math.max(0, Math.min(255, alpha)) / 255);
+    this.draw(gt, glow, gs, 10, Number(fieldOnly));
+  }
+
+  regionSpatial(surfaces: readonly GPUSurface[], source: GPUSurface,
+    filter: Extract<GPUPlaneFilter, { type: 'shadow' | 'bloom' | 'blur' }>,
+    damage?: SurfaceBounds, fieldOnly = false): void {
+    if (damage && isEmptyBounds(damage)) return;
+    const [target, first, second, glow] = surfaces;
+    if (damage) this.filterRegions = spatialDamage(damage, source.width, source.height, filter);
+    try {
+      if (filter.type === 'shadow') {
+        this.shadow(target, first, source, filter.blur, filter.x, filter.y, filter.color, filter.offset, second, fieldOnly);
+      } else if (filter.type === 'bloom') {
+        this.regionBloomGlow = glow as GLSurface;
+        this.bloom(target, source, first, second, filter.threshold, filter.size, filter.offset, filter.alpha, fieldOnly);
+      } else {
+        this.blur(target, first, source, filter.size);
+      }
+    } finally {
+      this.regionBloomGlow = undefined;
+      this.filterRegions = undefined;
+    }
+  }
+
+  effect(target: GPUSurface, source: GPUSurface, filter: GPUPlaneFilter, isPlane = true): void {
+    const gt = target as GLSurface, gs = source as GLSurface;
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    if (filter.type === 'wave') {
+      gl.uniform4f(this.uniforms.filterParams0, filter.x, filter.y, filter.size, filter.offset);
+      this.draw(gt, gs, gs, 12, 0, 0, filter.flags, isPlane ? 1 : 0);
+    } else if (filter.type === 'ripple') {
+      gl.uniform4f(this.uniforms.filterParams0, filter.x, filter.y, filter.size, filter.repeat);
+      gl.uniform4f(this.uniforms.filterParams1, filter.radius, filter.falloff, 0, 0);
+      this.draw(gt, gs, gs, 13, 0, 0, filter.flags, isPlane ? 1 : 0);
+    } else if (filter.type === 'rays') {
+      gl.uniform4f(this.uniforms.effectColor, filter.color[0], filter.color[1], filter.color[2], filter.color[3]);
+      gl.uniform4f(this.uniforms.filterParams0, filter.x, filter.y, filter.size, filter.offset);
+      gl.uniform4f(this.uniforms.filterParams1, filter.density, filter.threshold, filter.factor, 0);
+      this.draw(gt, gs, gs, 14, 0, 0, filter.flags, isPlane ? 1 : 0);
+    } else if (filter.type === 'angular_blur' || filter.type === 'radial_blur' || filter.type === 'motion_blur') {
+      const op = filter.type === 'angular_blur' ? 15 : filter.type === 'radial_blur' ? 16 : 17;
+      gl.uniform4f(this.uniforms.filterParams0, filter.x, filter.y, 'size' in filter ? filter.size : 1, 0);
+      this.draw(gt, gs, gs, op, 0, 0, 0, isPlane ? 1 : 0);
+    }
+  }
+
+  private drawPost(target: WebGLFramebuffer | null, size: MapSize, source: GLSurface, auxiliary: GLSurface, operation: number, flags: number, giScale?: number): void {
+    const gl = this.gl;
+    if (gl.isContextLost()) throw new Error('WebGL context lost');
+    gl.disable(gl.BLEND);
+    let program = this.qualityProgram, uniforms = this.qualityUniforms;
+    const entry = ultraEntry[operation as PostPass];
+    if (entry) {
+      let post = this.ultraPrograms.get(operation);
+      if (!post) {
+        program = this.makeUltraProgram(entry);
+        uniforms = {};
+        for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'auxPremultiplied', 'pixelScale']) uniforms[name] = gl.getUniformLocation(program, name);
+        gl.useProgram(program);
+        gl.uniform1i(uniforms.src, 0);
+        gl.uniform1i(uniforms.dst, 1);
+        post = { program, uniforms };
+        this.ultraPrograms.set(operation, post);
+      }
+      ({ program, uniforms } = post);
+    }
+    gl.useProgram(program);
+    gl.bindVertexArray(this.quadVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, size.width, size.height);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, source.texture);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, auxiliary.texture);
+    gl.uniform1i(uniforms.operation, operation);
+    gl.uniform1i(uniforms.mode, flags);
+    gl.uniform1i(uniforms.premultiplied, postEncoding(source));
+    if (entry) gl.uniform1i(uniforms.auxPremultiplied, postEncoding(auxiliary));
+    if (operation === PostPass.Transport || operation === PostPass.Plate) {
+      const scale = giScale ?? (operation === PostPass.Transport ? (flags & 4 ? .5 : 1) : (flags & 2 ? 2 : 1));
+      gl.uniform2f(uniforms.pixelScale, scale, scale);
+    }
+    if (operation === 20 || operation === PostPass.Upscale) gl.uniform2f(uniforms.pixelScale,
+      sharpScale(source.width, size.width), sharpScale(source.height, size.height));
+    gl.bindSampler(0, operation ? this.linearSampler : null);
+    gl.bindSampler(1, this.linearSampler);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindSampler(0, null); gl.bindSampler(1, null);
+  }
+
+  post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags = 0, giScale?: number): void {
+    const surface = target as GLSurface;
+    this.drawPost(surface.framebuffer, target, source as GLSurface, auxiliary as GLSurface, pass, flags, giScale);
+    this.markWritten(surface);
+    surface.contentBounds = undefined;
+    target.premultiplied = false;
+  }
+
+  fogOfWar(target: GPUSurface, source: GPUSurface, fog: import('./gpu-types.js').GPUFogSpec): void {
+    const gl = this.gl;
+    const logicalW = fog.logicalWidth ?? source.width;
+    const logicalH = fog.logicalHeight ?? source.height;
+    const maskW = Math.max(1, Math.ceil(logicalW / 2));
+    const maskH = Math.max(1, Math.ceil(logicalH / 2));
+    if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
+      if (this.fogVisSurface) this.destroy(this.fogVisSurface);
+      this.fogVisSurface = this.create(maskW, maskH);
+    }
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.sourceBounds, logicalW, logicalH, 0, 0);
+    gl.uniform4f(this.uniforms.filterParams0, fog.eyeX, fog.eyeY, fog.padPx, fog.padY ?? fog.padPx);
+    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 0);
+    gl.uniform1i(this.uniforms.preserveTransparent, 1);
+    // Pass 1: trace half-logical-res visibility mask.
+    this.draw(this.fogVisSurface, source as GLSurface, fog.grid as GLSurface, 19, 0, 0, 0, 1, undefined);
+    // Pass 2: bilinearly sample the half-res visibility mask over the full-res world plate.
+    gl.bindSampler(1, this.linearSampler);
+    try {
+      this.draw(target as GLSurface, source as GLSurface, this.fogVisSurface, 19, 1, 0, 0, 1, undefined);
+    } finally {
+      gl.bindSampler(1, null);
+    }
+  }
+
+  /** Present directly to the physical backbuffer. Maptext planes can already be physical. */
+  present(source: GPUSurface, size: MapSize = source, sharp = false, pass?: PostPass, flags = 0, auxiliary = source): void {
+    if (this.canvas.width !== size.width) this.canvas.width = size.width;
+    if (this.canvas.height !== size.height) this.canvas.height = size.height;
+    this.drawPost(null, size, source as GLSurface, auxiliary as GLSurface, pass ?? (sharp ? 20 : 0), flags);
+  }
+
+  /** x/y are BYOND offsets from the centered mask, in pixels. */
+  mask(target: GPUSurface, mask: GPUSurface, destination: GPUSurface, x = 0, y = 0, inverse = false, swap = false, damage?: SurfaceBounds): void {
+    const gl = this.gl;
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.maskBounds, ((target.width - mask.width) / 2 + x) / target.width,
+      ((target.height - mask.height) / 2 + y) / target.height, mask.width / target.width, mask.height / target.height);
+    const flags = (inverse ? 1 : 0) | (swap ? 2 : 0);
+    this.draw(target as GLSurface, mask as GLSurface, destination as GLSurface, 2, inverse ? 1 : 0, 0, flags, 0, damage);
+  }
+
+  /** x/y are BYOND offsets from the centered displacement map, in pixels. */
+  displace(target: GPUSurface, map: GPUSurface, destination: GPUSurface, x: number, y: number, size: number, flags = 0, mapUV?: GPUTextureRegion['uv']): void {
+    const gl = this.gl;
+    const [sx, sy, w, h] = displacementRegion(map, mapUV);
+    gl.useProgram(this.program);
+    gl.uniform4f(this.uniforms.maskBounds, (target.width - w) / 2 + x, (target.height - h) / 2 + y, w, h);
+    gl.uniform4f(this.uniforms.filterParams1, sx, sy, 0, 0);
+    gl.uniform4f(this.uniforms.filterParams0, size, 0, 0, 0);
+    this.draw(target as GLSurface, map as GLSurface, destination as GLSurface, 18, 0, 0, flags);
+  }
+
+  /** Readback is intended for verification, not the rendering loop. */
+  read(surface: GPUSurface): Uint8Array {
+    const gs = surface as GLSurface;
+    const gl = this.gl, pixels = new Uint8Array(gs.width * gs.height * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gs.framebuffer);
+    gl.readPixels(0, 0, gs.width, gs.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    return pixels;
+  }
+
+  readAsync(surface: GPUSurface): Promise<Uint8Array> {
+    return Promise.resolve(this.read(surface));
+  }
+}
+
+/** Sample straight-alpha Canvas pixels in pixel-center coordinates. Accumulate
+ * premultiplied channels so invisible RGB cannot pull color across an edge. */
+function sampleCanvas(data: ImageData, x: number, y: number, out: Float64Array): void {
+  const { width, height } = data;
+  x = Math.min(width - 1, Math.max(0, x - 0.5));
+  y = Math.min(height - 1, Math.max(0, y - 0.5));
+  const ix = Math.floor(x), iy = Math.floor(y);
+  const fx = x - ix, fy = y - iy;
+  out.fill(0);
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 2; col++) {
+      const i = (Math.min(iy + row, height - 1) * width + Math.min(ix + col, width - 1)) * 4;
+      const a = (col ? fx : 1 - fx) * (row ? fy : 1 - fy) * data.data[i + 3] / 255;
+      for (let c = 0; c < 3; c++) out[c] += a * data.data[i + c];
+      out[3] += a;
+    }
+  }
+}
+
+/** Canvas counterpart of the displacement shader. map contains just the
+ * selected icon cell or render source. Positive BYOND y moves the map up. */
+export function displaceCanvas(ctx: CanvasRenderingContext2D, map: ImageData | HTMLCanvasElement, x = 0, y = 0, size = 32, flags = 0): void {
+  const { width, height } = ctx.canvas;
+  if (!width || !height || !map.width || !map.height || ![x, y, size].every(Number.isFinite)) return;
+  const overlay = !!(flags & 1);
+  if (size === 0 && !overlay) return;
+  if ('getContext' in map) {
+    const source = map.getContext('2d');
+    if (!source) return;
+    map = source.getImageData(0, 0, map.width, map.height);
+  }
+  const src = ctx.getImageData(0, 0, width, height), out = ctx.createImageData(width, height);
+  const left = (width - map.width) / 2 + x, top = (height - map.height) / 2 - y;
+  const pixel = new Float64Array(4);
+  // A small icon only affects its rectangle. FILTER_OVERLAY also composites
+  // unchanged pixels over their originals, which matters for translucent art.
+  let x0 = 0, y0 = 0, x1 = width, y1 = height;
+  if (!overlay) {
+    x0 = Math.max(0, Math.ceil(left - 0.5)); x1 = Math.min(width, Math.ceil(left + map.width - 0.5));
+    y0 = Math.max(0, Math.ceil(top - 0.5)); y1 = Math.min(height, Math.ceil(top + map.height - 0.5));
+    if (x0 >= x1 || y0 >= y1) return;
+    out.data.set(src.data);
+  }
+  for (let row = y0; row < y1; row++) {
+    for (let col = x0; col < x1; col++) {
+      let sx = col + 0.5, sy = row + 0.5;
+      const mx = sx - left, my = sy - top;
+      const i = (row * width + col) * 4;
+      if (mx >= 0 && mx < map.width && my >= 0 && my < map.height) {
+        sampleCanvas(map, mx, my, pixel);
+        sx += (pixel[0] - 128 * pixel[3]) * size / 128;
+        sy += (pixel[1] - 128 * pixel[3]) * size / 128;
+      }
+      if (sx < 0 || sy < 0 || sx > width || sy > height) pixel.fill(0);
+      else sampleCanvas(src, sx, sy, pixel);
+      const background = overlay ? src.data[i + 3] / 255 * (1 - pixel[3]) : 0;
+      const alpha = pixel[3] + background;
+      for (let c = 0; c < 3; c++) out.data[i + c] = alpha ? (pixel[c] + src.data[i + c] * background) / alpha : 0;
+      out.data[i + 3] = alpha * 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+}

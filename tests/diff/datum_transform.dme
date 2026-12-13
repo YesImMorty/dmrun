@@ -1,0 +1,18 @@
+/datum/test_transform
+	var/transform
+/world/New()
+	var/datum/test_transform/D = new
+	world.log << "[isnull(D.transform)]"
+	D.transform = "custom"
+	world.log << "[D.transform]"
+	var/matrix/M = matrix()
+	D.transform = M
+	M.a = 7
+	var/matrix/P = D.transform
+	world.log << "[P.a]"
+	var/image/I = image('icons/walls.dmi')
+	var/matrix/N = matrix()
+	I.transform = N
+	N.a = 5
+	world.log << "[I.transform.a] [isnull(I.transform)]"
+	del(world)

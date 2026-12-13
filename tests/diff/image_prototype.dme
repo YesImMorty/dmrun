@@ -1,0 +1,45 @@
+/world
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+/obj/sample
+	icon = 'icons/walls.dmi'
+	icon_state = "ball"
+	dir = EAST
+	layer = 8
+	color = "#b1c212"
+	alpha = 193
+	pixel_x = 7
+	transform = matrix(2, 0, 0, 0, 3, 0)
+	overlays = list("trim")
+	underlays = list("under")
+/obj/sample/inherited
+	icon_state = "derived"
+/obj/sample/New()
+	world.log << "UNEXPECTED: constructor ran"
+
+// Images can also have prototypes. A plain datum's similarly named vars do not
+// make it an appearance source.
+/image/illustration
+	icon = 'icons/walls.dmi'
+	icon_state = "image prototype"
+	layer = 12
+
+/datum/nonappearance
+	var/icon = 'icons/walls.dmi'
+	var/icon_state = "datum prototype"
+
+/proc/report(name, image/i)
+	var/matrix/t = i.transform
+	world.log << "[name]: icon=[i.icon == 'icons/walls.dmi'] state=[i.icon_state] dir=[i.dir] layer=[i.layer] color=[i.color] alpha=[i.alpha] px=[i.pixel_x] loc=[!!i.loc] overlays=[length(i.overlays)] underlays=[length(i.underlays)] transform=[t.a],[t.e]"
+
+/world/New()
+	. = ..()
+	report("path", image(/obj/sample/inherited))
+	report("explicit", image(icon = /obj/sample, loc = locate(1,1,1), icon_state = "override", layer = 12, dir = NORTH, pixel_x = 9))
+	report("new", new /image(/obj/sample))
+	report("image type", image(/image/illustration))
+	report("datum type", image(/datum/nonappearance))
+	report("resource", image('icons/walls.dmi', "plain"))
+	del(src)

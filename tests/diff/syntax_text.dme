@@ -1,0 +1,56 @@
+// Text macros (articles, pronouns, \th, \roman, \proper/\improper, \u/\x escapes), array declarations, ++/--, arglist, typed for filters, istype/locate/min/max/sorttext, proc refs.
+/obj/apple
+	name = "apple"
+	gender = NEUTER
+/obj/Bob
+	name = "Bob"
+	gender = MALE
+/mob/sue
+	name = "sue"
+	gender = FEMALE
+/obj/pants
+	name = "pants"
+	gender = PLURAL
+/proc/named(a, b, c = 3)
+	return "[a]-[b]-[c]"
+/world/New()
+	var/obj/apple/A = new
+	var/obj/Bob/B = new
+	var/mob/sue/S = new
+	var/obj/pants/P = new
+	world.log << "articles [A] / \the [A] / \a [A] / \an [B] / \The [A] / \A [P] / [P]"
+	world.log << "pronouns [B] \he [S] \she [B] \his [B] \him [B] \himself [S] \herself [S] \hers [P] \He [S] \His [P] \his [A] \his"
+	world.log << "nums [1]\th [2]\th [3]\th [11]\th [22]\th [103]\th | \roman[1994] \Roman[14] | [3] apple\s [1] apple\s"
+	var/obj/I = new
+	I.name = "\improper Apples"
+	var/obj/J = new
+	J.name = "\proper apples"
+	world.log << "proper [I] / \the [I] / [J] / \a [J] | [ascii2text(169)] [length("\u00e9")] [length("\xa9")] [text2ascii("\xa9")]"
+	var/list/L[3]
+	var/grid[2][3]
+	world.log << "arrays [L.len] [length(grid)] [length(grid[1])] [islist(grid[2])]"
+	var/list/M = new/list(2, 2)
+	M[1][2] = "x"
+	world.log << "newlist [M.len] [M[1][2]] [M[2][1]]"
+	var/i = 0
+	var/list/N = list(10, 20, 30)
+	world.log << "incs [N[++i]] [N[i++]] [i] [++i] [i--] [--i]"
+	world.log << "arglist [named(arglist(list(1, 2)))] [named(arglist(list("b" = 5, "a" = 4)))] [named(arglist(list(7, c = 9, b = 8)))]"
+	var/list/objs = list(A, B, S, P, "text", 5)
+	var/t = ""
+	for(var/obj/O in objs) t += "[O.name],"
+	t += "|"
+	for(var/mob/O in objs) t += "[O.name],"
+	t += "|"
+	for(var/x as obj|mob in objs) t += "[x],"
+	t += "|"
+	for(var/x as text in objs) t += "[x],"
+	t += "|"
+	for(var/x as num in objs) t += "[x],"
+	world.log << "typed for [t]"
+	world.log << "istype [istype(A, /obj)] [istype(A, /mob)] [istype(5, /obj)] [istype(L, /list)] [istype(A, list(/mob, /obj))]"
+	world.log << "locate [locate(/obj/Bob) in objs] [locate(/mob) in objs] [locate(/datum) in list(1)]"
+	world.log << "min/max [min(list(3, 1, 2))] [max(3, 9, 2)] [max("a", "c", "b")] [max(list())]"
+	world.log << "sort [sorttext("b", "a")] [sorttext("a", "b")] [sorttextEx("A", "a")]"
+	world.log << "procref [/proc/named] [nameof(/proc/named)] [call(/proc/named)(1, 2)]"
+	del world

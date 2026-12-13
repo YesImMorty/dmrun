@@ -1,0 +1,29 @@
+[package]
+name = "dmrun-lsp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Independent DreamMaker Language Server (LSP) and Debug Adapter (DAP) backed by dmrun-lang"
+
+[lib]
+name = "dmrun_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dmrun-lsp"
+path = "src/bin/dmrun-lsp.rs"
+
+[[bin]]
+name = "dmrun-dap"
+path = "src/bin/dmrun-dap.rs"
+
+[dependencies]
+dm = { package = "dmrun-lang", path = "../../server/lang" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

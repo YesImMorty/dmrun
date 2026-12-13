@@ -1,0 +1,26 @@
+// Compare the native server's platform and shell. Also runnable without trust.
+/world/New()
+	world.log << "system [world.system_type]"
+	var/allowed = shell()
+	world.log << "allowed [allowed]"
+	if(!allowed)
+		del world
+		return
+	var/output = "dmrun shell probe.txt"
+	fdel(output)
+	var/status
+	if(world.system_type == MS_WINDOWS)
+		world.log << "bare exit null [isnull(shell("exit 3"))]"
+		world.log << "missing null [isnull(shell("dmrun_missing.exe"))]"
+		var/root = world.GetConfig("env", "SystemRoot")
+		world.log << "explicit exit [shell("cmd.exe /d /c exit 3") == 3]"
+		var/absolute_exit = shell("[root]\\System32\\cmd.exe /d /c exit 7")
+		world.log << "absolute exit [absolute_exit == 7]"
+		status = shell("cmd.exe /d /c echo explicit>\"[output]\"")
+	else
+		world.log << "shell exit [shell("exit 3") == 3]"
+		status = shell("echo explicit>\"[output]\"")
+	world.log << "redirect ok [isnum(status) && status == 0]"
+	world.log << "content ok [trimtext(file2text(output)) == "explicit"]"
+	fdel(output)
+	del world

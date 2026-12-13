@@ -1,0 +1,3480 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use dm::ast::{AssignOp, BinaryOp, UnaryOp};
+
+use crate::interp::{err, sym, CallArgs, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
+use crate::text::{self, Text};
+use crate::value::{DmList, ObjId, Value};
+use crate::vm_code::*;
+
+#[cfg(feature = "jit")]
+#[path = "vm_jit.rs"]
+mod vm_jit;
+
+fn increment_op(delta: i8) -> UnaryOp {
+    match delta {
+        1 => UnaryOp::PreIncr,
+        2 => UnaryOp::PostIncr,
+        -1 => UnaryOp::PreDecr,
+        _ => UnaryOp::PostDecr,
+    }
+}
+
+#[inline]
+fn clear_slot_declared(f: &mut Frame, idx: usize) {
+    if idx < 128 {
+        f.declared_mask &= !(1u128 << idx);
+    } else {
+        let bit_idx = idx - 128;
+        let word = bit_idx >> 6;
+        if let Some(w) = f.extra_declared.get_mut(word) {
+            *w &= !(1u64 << (bit_idx & 63));
+        }
+    }
+}
+
+#[inline]
+fn rebind_slot_declared(f: &mut Frame, cp: &CProc, slot: usize) {
+    let sym = cp.slot_syms[slot];
+    for (i, &other_sym) in cp.slot_syms.iter().enumerate() {
+        if i != slot && i >= cp.fixed_params && other_sym == sym {
+            clear_slot_declared(f, i);
+        }
+    }
+    f.local_types.remove(&sym);
+}
+
+type NamedArgs = Vec<(Option<String>, Value)>;
+
+fn take_named_args(spec: &NamedCallSpec, stack: &mut Vec<Value>, groups: &mut Vec<NamedArgs>) -> NamedArgs {
+    match &spec.keys {
+        Some(keys) => keys.iter().zip(stack.drain(stack.len() - keys.len()..))
+            .map(|(key, value)| (key.map(str::to_owned), value)).collect(),
+        None => groups.pop().unwrap(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveTry {
+    catch_pc: usize,
+    stack_len: usize,
+    arg_depth: usize,
+    place_depth: usize,
+    implied_depth: usize,
+    implied: Option<dm::objtree::NodeIndex>,
+    iter_depth: usize,
+    range_depth: usize,
+    switch_depth: usize,
+    interp_depth: usize,
+}
+
+#[derive(Clone, Debug)]
+enum IterState {
+    List(std::vec::IntoIter<Value>),
+    Kv(std::vec::IntoIter<(Value, Value)>),
+    World(std::vec::IntoIter<ObjId>),
+    SmallIds { buf: [ObjId; 25], len: u8, idx: u8 },
+    Ids { items: Vec<ObjId>, idx: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RangeState {
+    cur: f32,
+    end: f32,
+    step: f32,
+}
+
+#[derive(Default)]
+struct BlockState {
+    arg_groups: Vec<NamedArgs>,
+    places: Vec<Place>,
+    implied_types: Vec<Option<dm::objtree::NodeIndex>>,
+    iters: Vec<IterState>,
+    ranges: Vec<RangeState>,
+    switch_vals: Vec<((usize, usize, usize), Value)>,
+    scope_marks: Vec<(usize, usize, usize)>,
+    interp_marks: Vec<(usize, usize, usize)>,
+    try_stack: Vec<ActiveTry>,
+}
+
+thread_local! {
+    static BLOCK_STATES: RefCell<Vec<Box<BlockState>>> = const { RefCell::new(Vec::new()) };
+}
+
+// Most calls only need their operand stack. Nested calls and suspended
+// coroutines keep their own state until this lease is dropped.
+#[derive(Default)]
+struct BlockLease(Option<Box<BlockState>>);
+
+impl BlockLease {
+    #[inline]
+    fn get(&mut self) -> &mut BlockState {
+        self.0.get_or_insert_with(Self::acquire)
+    }
+
+    #[cold]
+    fn acquire() -> Box<BlockState> {
+        BLOCK_STATES.with(|pool| pool.borrow_mut().pop().unwrap_or_default())
+    }
+}
+
+impl Drop for BlockLease {
+    fn drop(&mut self) {
+        let Some(mut state) = self.0.take() else { return };
+        // Large transient blocks should release their backing allocations.
+        fn allocated<T>(items: &Vec<T>) -> usize {
+            items.capacity() * std::mem::size_of::<T>()
+        }
+        let bytes = allocated(&state.arg_groups)
+            + allocated(&state.places)
+            + allocated(&state.implied_types)
+            + allocated(&state.iters)
+            + allocated(&state.ranges)
+            + allocated(&state.switch_vals)
+            + allocated(&state.scope_marks)
+            + allocated(&state.interp_marks)
+            + allocated(&state.try_stack);
+        if bytes > 32 * 1024 { return; }
+        state.arg_groups.clear();
+        state.places.clear();
+        state.implied_types.clear();
+        state.iters.clear();
+        state.ranges.clear();
+        state.switch_vals.clear();
+        state.scope_marks.clear();
+        state.interp_marks.clear();
+        state.try_stack.clear();
+        let _ = BLOCK_STATES.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 64 { pool.push(state); }
+        });
+    }
+}
+
+#[inline]
+fn iter_root_ids_state(vm: &mut Vm, id: ObjId, items: Vec<ObjId>) -> IterState {
+    vm.gc_push_id_root(id);
+    for &item_id in &items {
+        vm.gc_push_id_root(item_id);
+    }
+    IterState::Ids { items, idx: 0 }
+}
+
+/// Snapshot an atom's direct contents into `IterState::SmallIds` when `<= 25` items
+/// (avoiding `Vec` allocation on empty/small turfs), or `IterState::Ids` otherwise.
+fn iter_atom_contents_state(
+    vm: &mut Vm,
+    id: ObjId,
+    filter_ty: Option<dm::objtree::NodeIndex>,
+    input_type: Option<dm::ast::InputType>,
+) -> IterState {
+    if let Some(o) = vm.obj(id) {
+        if o.kind != Kind::Area && o.kind != Kind::World {
+            if o.contents.is_empty() {
+                vm.gc_push_id_root(id);
+                return IterState::SmallIds { buf: [ObjId(0); 25], len: 0, idx: 0 };
+            }
+            if o.contents.len() <= 25 {
+                let mut buf = [ObjId(0); 25];
+                let mut len = 0u8;
+                let unfiltered = filter_ty.is_none() && input_type.is_none();
+                for c in o.contents.iter() {
+                    if unfiltered
+                        || vm.obj(c).is_some_and(|co| vm.obj_matches_filter(co, filter_ty, input_type))
+                    {
+                        buf[len as usize] = c;
+                        len += 1;
+                    }
+                }
+                vm.gc_push_id_root(id);
+                for &item_id in &buf[..len as usize] {
+                    vm.gc_push_id_root(item_id);
+                }
+                return IterState::SmallIds { buf, len, idx: 0 };
+            }
+        }
+    }
+    let ids = vm.filtered_atom_contents(id, filter_ty, input_type);
+    iter_root_ids_state(vm, id, ids)
+}
+
+#[inline]
+fn native_op_name(op: NativeOp) -> &'static str {
+    match op {
+        NativeOp::ValuesSum => "values_sum",
+        NativeOp::GetStep => "get_step",
+        NativeOp::IsNull => "isnull",
+        NativeOp::IsText => "istext",
+        NativeOp::IsNum => "isnum",
+        NativeOp::IsList => "islist",
+        NativeOp::IsPath => "ispath",
+        NativeOp::IsMob => "ismob",
+        NativeOp::IsObj => "isobj",
+        NativeOp::IsTurf => "isturf",
+        NativeOp::IsArea => "isarea",
+        NativeOp::IsLoc => "isloc",
+        NativeOp::Length => "length",
+        NativeOp::LowerText => "lowertext",
+        NativeOp::UpperText => "uppertext",
+        NativeOp::TrimText => "trimtext",
+        NativeOp::FindText => "findtext",
+        NativeOp::FindTextEx => "findtextEx",
+        NativeOp::SpanText => "spantext",
+        NativeOp::CopyText => "copytext",
+        NativeOp::Text2Num => "text2num",
+        NativeOp::Num2Text => "num2text",
+        NativeOp::IsType => "istype",
+        NativeOp::Min => "min",
+        NativeOp::Max => "max",
+        NativeOp::Abs => "abs",
+        NativeOp::Floor => "floor",
+        NativeOp::Ceil => "ceil",
+        NativeOp::Round => "round",
+        NativeOp::Clamp => "clamp",
+        NativeOp::Sin => "sin",
+        NativeOp::Cos => "cos",
+        NativeOp::Sqrt => "sqrt",
+    }
+}
+
+#[inline]
+pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
+    matches!(
+        sym,
+        sym::TYPE
+            | sym::PARENT_TYPE
+            | sym::LOC
+            | sym::LOCS
+            | sym::STEP_X
+            | sym::STEP_Y
+            | sym::BOUND_X
+            | sym::BOUND_Y
+            | sym::BOUND_WIDTH
+            | sym::BOUND_HEIGHT
+            | sym::CONTENTS
+            | sym::VARS
+            | sym::X
+            | sym::Y
+            | sym::Z
+            | sym::PIXLOC
+            | sym::APPEARANCE
+            | sym::ALPHA
+            | sym::FILTERS
+            | sym::OVERLAYS
+            | sym::UNDERLAYS
+            | sym::VIS_CONTENTS
+            | sym::VIS_LOCS
+            | sym::SCREEN
+            | sym::IMAGES
+            | sym::VERBS
+            | sym::TRANSFORM
+            | sym::CLIENT
+            | sym::MOB
+            | sym::KEY
+            | sym::CKEY
+            | sym::CALLER
+            | sym::SIZE
+            | sym::LEN
+            | sym::VIEW
+    )
+}
+
+#[inline]
+pub(crate) fn is_plain_writable_field_sym(sym: Sym) -> bool {
+    !is_special_field_sym(sym)
+        && !matches!(sym, sym::DIR | sym::ICON | sym::ALPHA | sym::COLOR | sym::TAG | sym::OPACITY)
+}
+
+impl Vm {
+    /// Speculate only on plain numeric operands. On a type mismatch, excess
+    /// stack depth or arithmetic error, the ordinary frame executes the whole
+    /// body and retains source locations and overload dispatch.
+    pub(crate) fn numeric_leaf_result(&self, cp: &CProc, obj: &Obj) -> Option<(Value, u64)> {
+        cp.main.code.read_slice(|code| {
+            let mut stack = [0.0_f32; 8];
+            let (mut sp, mut pc, mut statements) = (0usize, 0usize, 0u64);
+            while let Some(&op) = code.get(pc) {
+                pc += 1;
+                let number = match op {
+                    Op::LoadNum(value) => value,
+                    Op::LoadInstanceVar(index) => {
+                        let value = obj.vars.get_sym(cp.syms[index as usize].0)?;
+                        if matches!(code.get(pc), Some(Op::CallNative(NativeOp::ValuesSum, 1))) {
+                            let Value::List(list) = value else { return None };
+                            if list.try_borrow().ok()?.has_index_hooks() { return None; }
+                            pc += 1;
+                            value.values_sum()
+                        } else {
+                            let Value::Num(n) = value else { return None };
+                            *n
+                        }
+                    }
+                    Op::Stmt(_) | Op::NextStmt(_) => { statements += 1; continue; }
+                    Op::StmtEnd | Op::KeepExprRoot => continue,
+                    Op::Jump(target) => { pc = target as usize; continue; }
+                    Op::JumpIfFalse(target) => {
+                        sp = sp.checked_sub(1)?;
+                        if stack[sp] == 0.0 { pc = target as usize; }
+                        continue;
+                    }
+                    Op::Ret if sp == 1 => return Some((Value::Num(stack[0]), statements)),
+                    Op::Add | Op::AddNum | Op::Sub | Op::SubNum | Op::Mul | Op::MulNum | Op::Div | Op::DivNum => {
+                        sp = sp.checked_sub(2)?;
+                        let (a, b) = (stack[sp], stack[sp + 1]);
+                        match op {
+                            Op::Add | Op::AddNum => a + b,
+                            Op::Sub | Op::SubNum => a - b,
+                            Op::Mul | Op::MulNum => a * b,
+                            Op::Div | Op::DivNum if b != 0.0 => a / b,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                *stack.get_mut(sp)? = number;
+                sp += 1;
+            }
+            None
+        })
+    }
+
+    /// Frameless speculative evaluator for small `pure_leaf` procs (no mutations,
+    /// no nested calls, no backward jumps, stack depth <= 8). On any runtime error,
+    /// special list hook, lazy global, or stack overflow, returns `None` so the
+    /// standard frame runs the body and preserves diagnostics.
+    pub(crate) fn pure_leaf_result(&self, cp: &CProc, src: &Value, usr: &Value, pos: &[Value]) -> Option<(Value, u64)> {
+        cp.main.code.read_slice(|code| {
+        let mut stack = [const { Value::Null }; 8];
+        let mut dot = Value::Null;
+        let (mut sp, mut pc, mut statements) = (0usize, 0usize, 0u64);
+        while let Some(&op) = code.get(pc) {
+            pc += 1;
+            match op {
+                Op::LoadNull => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = Value::Null;
+                    sp += 1;
+                }
+                Op::LoadNum(n) => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = Value::Num(n);
+                    sp += 1;
+                }
+                Op::LoadConst(i) => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = cp.consts[i as usize].value();
+                    sp += 1;
+                }
+                Op::LoadSlot(s) => {
+                    if sp >= stack.len() { return None; }
+                    let val = pos.get(s as usize).map_or(Value::Null, |v| self.vm_load_slot(v));
+                    stack[sp] = val;
+                    sp += 1;
+                }
+                Op::LoadDot => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = self.live(dot.clone());
+                    sp += 1;
+                }
+                Op::StoreDot => {
+                    if sp == 0 { return None; }
+                    dot = stack[sp - 1].clone();
+                }
+                Op::StoreDotPop => {
+                    sp = sp.checked_sub(1)?;
+                    dot = std::mem::replace(&mut stack[sp], Value::Null);
+                }
+                Op::LoadSrc => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = self.live(src.clone());
+                    sp += 1;
+                }
+                Op::LoadUsr => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = self.live(usr.clone());
+                    sp += 1;
+                }
+                Op::LoadWorld => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = Value::Ref(self.world);
+                    sp += 1;
+                }
+                Op::LoadGlobalObj => {
+                    if sp >= stack.len() { return None; }
+                    stack[sp] = Value::Global;
+                    sp += 1;
+                }
+                Op::LoadGlobal(i) => {
+                    if sp >= stack.len() { return None; }
+                    let v = self.globals.get(&cp.syms[i as usize].0)?;
+                    stack[sp] = self.live(v.clone());
+                    sp += 1;
+                }
+                Op::LoadInstanceVar(i) => {
+                    if sp >= stack.len() { return None; }
+                    let Value::Ref(id) = src else { return None };
+                    let o = self.obj(*id)?;
+                    if o.kind == Kind::World || self.has_type_flag(o.ty, tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR) {
+                        return None;
+                    }
+                    let v = o.vars.get_sym(cp.syms[i as usize].0)?;
+                    if matches!(v, Value::LazyEmptyList) { return None; }
+                    stack[sp] = if v.is_gc() { self.live(v.clone()) } else { v.clone() };
+                    sp += 1;
+                }
+                Op::GetIndex => {
+                    sp = sp.checked_sub(2)?;
+                    let idx = std::mem::replace(&mut stack[sp + 1], Value::Null);
+                    let base = std::mem::replace(&mut stack[sp], Value::Null);
+                    let Value::List(ref l) = base else { return None };
+                    let b = l.try_borrow().ok()?;
+                    if b.has_index_hooks() { return None; }
+                    let out = self.list_get_plain(&b, &idx).ok()?;
+                    drop(b);
+                    stack[sp] = out;
+                    sp += 1;
+                }
+                Op::Add | Op::AddNum | Op::Sub | Op::SubNum | Op::Mul | Op::MulNum | Op::Div | Op::DivNum
+                | Op::BitAnd | Op::BitAndNum | Op::BitOr | Op::BitOrNum | Op::BitXor | Op::BitXorNum => {
+                    sp = sp.checked_sub(2)?;
+                    let (Value::Num(a), Value::Num(b)) = (&stack[sp], &stack[sp + 1]) else { return None };
+                    let (a, b) = (*a, *b);
+                    let out = match op {
+                        Op::Add | Op::AddNum => a + b,
+                        Op::Sub | Op::SubNum => a - b,
+                        Op::Mul | Op::MulNum => a * b,
+                        Op::Div | Op::DivNum if b != 0.0 => a / b,
+                        Op::BitAnd | Op::BitAndNum => (((a as i64 as i32) & 0xFF_FFFF) & ((b as i64 as i32) & 0xFF_FFFF)) as f32,
+                        Op::BitOr | Op::BitOrNum => (((a as i64 as i32) & 0xFF_FFFF) | ((b as i64 as i32) & 0xFF_FFFF)) as f32,
+                        Op::BitXor | Op::BitXorNum => (((a as i64 as i32) & 0xFF_FFFF) ^ ((b as i64 as i32) & 0xFF_FFFF)) as f32,
+                        _ => return None,
+                    };
+                    stack[sp + 1] = Value::Null;
+                    stack[sp] = Value::Num(out);
+                    sp += 1;
+                }
+                Op::Eq | Op::NotEq => {
+                    sp = sp.checked_sub(2)?;
+                    let eq = stack[sp].dm_eq(&stack[sp + 1]);
+                    stack[sp + 1] = Value::Null;
+                    stack[sp] = Value::bool(if matches!(op, Op::Eq) { eq } else { !eq });
+                    sp += 1;
+                }
+                Op::Less | Op::Greater | Op::LessEq | Op::GreaterEq => {
+                    sp = sp.checked_sub(2)?;
+                    let (Value::Num(a), Value::Num(b)) = (&stack[sp], &stack[sp + 1]) else { return None };
+                    let hit = match op {
+                        Op::Less => *a < *b,
+                        Op::Greater => *a > *b,
+                        Op::LessEq => *a <= *b,
+                        _ => *a >= *b,
+                    };
+                    stack[sp + 1] = Value::Null;
+                    stack[sp] = Value::bool(hit);
+                    sp += 1;
+                }
+                Op::Neg => {
+                    if sp == 0 { return None; }
+                    let out = match stack[sp - 1] {
+                        Value::Num(n) => Value::Num(-n),
+                        Value::Null => Value::Num(-0.0),
+                        _ => return None,
+                    };
+                    stack[sp - 1] = out;
+                }
+                Op::Not => {
+                    if sp == 0 { return None; }
+                    let t = stack[sp - 1].truthy();
+                    stack[sp - 1] = Value::bool(!t);
+                }
+                Op::NotJumpIfFalse(target) => {
+                    let target = target as usize;
+                    if target <= pc { return None; }
+                    sp = sp.checked_sub(1)?;
+                    let cond = std::mem::replace(&mut stack[sp], Value::Null);
+                    if cond.truthy() { pc = target; }
+                }
+                Op::JumpIfEq(target) | Op::JumpIfNotEq(target) | Op::EqNumJump(target) | Op::NeNumJump(target) => {
+                    let target = target as usize;
+                    if target <= pc { return None; }
+                    sp = sp.checked_sub(2)?;
+                    let eq = stack[sp].dm_eq(&stack[sp + 1]);
+                    stack[sp] = Value::Null;
+                    stack[sp + 1] = Value::Null;
+                    if eq == matches!(op, Op::JumpIfEq(_) | Op::EqNumJump(_)) { pc = target; }
+                }
+                Op::JumpIfNotLess(target)
+                | Op::JumpIfNotLessEq(target)
+                | Op::JumpIfNotGreater(target)
+                | Op::JumpIfNotGreaterEq(target)
+                | Op::LtNumJump(target)
+                | Op::LeNumJump(target)
+                | Op::GtNumJump(target)
+                | Op::GeNumJump(target) => {
+                    let target = target as usize;
+                    if target <= pc { return None; }
+                    sp = sp.checked_sub(2)?;
+                    let (Value::Num(a), Value::Num(b)) = (&stack[sp], &stack[sp + 1]) else { return None };
+                    let ok = match op {
+                        Op::JumpIfNotLess(_) | Op::LtNumJump(_) => *a < *b,
+                        Op::JumpIfNotLessEq(_) | Op::LeNumJump(_) => *a <= *b,
+                        Op::JumpIfNotGreater(_) | Op::GtNumJump(_) => *a > *b,
+                        _ => *a >= *b,
+                    };
+                    stack[sp] = Value::Null;
+                    stack[sp + 1] = Value::Null;
+                    if !ok { pc = target; }
+                }
+                Op::Pop | Op::PopStmtEnd => {
+                    sp = sp.checked_sub(1)?;
+                    stack[sp] = Value::Null;
+                }
+                Op::PopNextStmt(_) => {
+                    sp = sp.checked_sub(1)?;
+                    stack[sp] = Value::Null;
+                    statements += 1;
+                    if statements > 64 { return None; }
+                }
+                Op::Stmt(_) | Op::NextStmt(_) => {
+                    statements += 1;
+                    if statements > 64 { return None; }
+                }
+                Op::StmtEnd => {}
+                Op::Jump(target) => {
+                    let target = target as usize;
+                    if target <= pc { return None; }
+                    pc = target;
+                }
+                Op::SlotJumpIfFalse(s, target) => {
+                    let target = target as usize;
+                    if target <= pc { return None; }
+                    let truthy = pos.get(s as usize).is_some_and(|v| self.vm_load_slot(v).truthy());
+                    if !truthy { pc = target; }
+                }
+                Op::JumpIfFalse(target) => {
+                    let target = target as usize;
+                    if target <= pc { return None; }
+                    sp = sp.checked_sub(1)?;
+                    let cond = std::mem::replace(&mut stack[sp], Value::Null);
+                    if !cond.truthy() { pc = target; }
+                }
+                Op::JumpIfFalseKeep(target) => {
+                    let target = target as usize;
+                    if target <= pc || sp == 0 { return None; }
+                    if !stack[sp - 1].truthy() { pc = target; }
+                }
+                Op::JumpIfTrueKeep(target) => {
+                    let target = target as usize;
+                    if target <= pc || sp == 0 { return None; }
+                    if stack[sp - 1].truthy() { pc = target; }
+                }
+                Op::JumpIfNullKeep(target) => {
+                    let target = target as usize;
+                    if target <= pc || sp == 0 { return None; }
+                    if matches!(stack[sp - 1], Value::Null) { pc = target; }
+                }
+                Op::Ret => {
+                    sp = sp.checked_sub(1)?;
+                    return Some((std::mem::replace(&mut stack[sp], Value::Null), statements));
+                }
+                Op::RetVoid => return Some((dot, statements)),
+                _ => return None,
+            }
+        }
+        Some((dot, statements))
+        })
+    }
+
+    pub(crate) fn exec_cproc(&mut self, f: &mut Frame, cp: &Rc<CProc>) -> RtResult<()> {
+        let calls = cp.call_count.get().saturating_add(1);
+        cp.call_count.set(calls);
+        let heat = cp.heat.get().saturating_add(1);
+        cp.heat.set(heat);
+        #[cfg(feature = "jit")]
+        if vm_jit::try_exec_jit(self, f, cp) {
+            return Ok(());
+        }
+        self.exec_cblock(f, cp, &cp.main)
+    }
+
+    pub(crate) fn exec_spawned_compiled(
+        &mut self,
+        f: &mut Frame,
+        cp: &Rc<CProc>,
+        spawn_idx: u16,
+    ) -> RtResult<Value> {
+        if self.frame_src_deleted(f) { return Ok(Value::Null); }
+        let blk = &cp.spawns[spawn_idx as usize];
+        self.register_live_frame(f);
+        let res = self.exec_cblock(f, cp, blk);
+        self.unregister_live_frame(f.id);
+        res?;
+        Ok(Value::Null)
+    }
+
+    fn exec_cblock(&mut self, f: &mut Frame, cp: &Rc<CProc>, blk: &CBlock) -> RtResult<()> {
+        self.vm_stats.vm_calls += 1;
+        let (task, base_roots) = self.gc_current_root_lens();
+        let entry_try_depth = self.try_depth;
+        let entry_implied = f.implied;
+        let res = self.exec_cblock_inner(f, cp, blk, task, base_roots, entry_try_depth, None);
+        f.implied = entry_implied;
+        self.try_depth = entry_try_depth;
+        self.gc_truncate_roots(task, base_roots.0, base_roots.1, base_roots.2);
+        res
+    }
+
+    pub(crate) fn vm_default_arg(&mut self, f: &mut Frame, cp: &Rc<CProc>, default: &ParamDefault) -> RtResult<Value> {
+        match default {
+            ParamDefault::Literal(value) => Ok(value.clone()),
+            ParamDefault::Code(blk) => {
+                let (task, roots) = self.gc_current_root_lens();
+                let mut result = None;
+                // The binding frame is live here. Its caller's statement owns
+                // expression roots left by default evaluation, including across sleep.
+                self.exec_cblock_inner(f, cp, blk, task, roots, self.try_depth, Some(&mut result))?;
+                result.ok_or_else(|| Box::new(crate::interp::RtError { deleted_src_return: true, ..Default::default() }))
+            }
+        }
+    }
+
+    #[inline]
+    fn write_slot(&mut self, f: &mut Frame, slot: usize, val: Value) {
+        if val.is_gc() {
+            self.gc_retain(&val);
+        }
+        let old = std::mem::replace(&mut f.slot_locals[slot], val);
+        if old.is_gc() {
+            self.gc_release(&old);
+        }
+        f.set_slot_declared(slot);
+        if slot < f.arg_params {
+            self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+        }
+    }
+
+    fn exec_cblock_inner(
+        &mut self,
+        f: &mut Frame,
+        cp: &Rc<CProc>,
+        blk: &CBlock,
+        task: Option<u64>,
+        base_roots: (usize, usize, usize),
+        entry_try_depth: usize,
+        mut default_result: Option<&mut Option<Value>>,
+    ) -> RtResult<()> {
+        let mut stack = self.take_value_vec(16);
+        let mut lease = BlockLease::default();
+        let mut pending_exc: Option<Value> = None;
+        let mut stmt_base = base_roots;
+        let mut cur_loc_idx: Option<u32> = None;
+        let mut pc: usize = 0;
+        let mut deletions = self.deleted_count;
+
+        let code_ptr = blk.code.as_mut_ptr();
+        let code_len = blk.code.len();
+        let quicken_on = quicken_enabled();
+        let mut hot = cp.heat.get() >= QUICKEN_HEAT_THRESHOLD;
+        loop {
+            if pc >= code_len {
+                self.recycle_value_vec(stack);
+                return Ok(());
+            }
+            let op_pc = pc;
+            // SAFETY: `op_pc < code_len` and `Vm` is single-threaded with no live `&[Op]`.
+            let op = unsafe { *code_ptr.add(op_pc) };
+            pc += 1;
+
+            let step_res: RtResult<bool> = 'step: {
+                macro_rules! try_quicken {
+                    ($new_op:expr) => {
+                        if quicken_on && hot && cp.can_quicken_site(op_pc) {
+                            // SAFETY: `op_pc < code_len` and no `&[Op]` borrow is alive.
+                            unsafe { *code_ptr.add(op_pc) = $new_op; }
+                            if vm_stats_enabled() {
+                                self.vm_stats.quickened_sites += 1;
+                            }
+                        }
+                    };
+                }
+                macro_rules! deopt_op {
+                    ($generic_op:expr) => {{
+                        // SAFETY: `op_pc < code_len` and no `&[Op]` borrow is alive.
+                        unsafe { *code_ptr.add(op_pc) = $generic_op; }
+                        cp.mark_deopt_site(op_pc);
+                        if vm_stats_enabled() {
+                            self.vm_stats.deopt_sites += 1;
+                        }
+                    }};
+                }
+                macro_rules! vtry {
+                    ($expr:expr) => {
+                        match $expr {
+                            Ok(v) => {
+                                // Fallible helpers include DM calls, overloaded
+                                // operators, allocation/Del and suspension points.
+                                // Plain bytecodes do not poll the deletion count.
+                                if deletions != self.deleted_count || f.dead_catch.is_some() {
+                                    if self.returned_to_deleted_src(f, deletions) { break 'step Ok(true); }
+                                    deletions = self.deleted_count;
+                                }
+                                v
+                            }
+                            Err(e) if e.deleted_src_return => break 'step Ok(true),
+                            Err(e) => break 'step Err(e),
+                        }
+                    };
+                }
+                match op {
+                    Op::LoadNull => stack.push(Value::Null),
+                    Op::LoadNum(n) => stack.push(Value::Num(n)),
+                    Op::LoadConst(idx) => {
+                        stack.push(cp.consts[idx as usize].value());
+                    }
+
+                    Op::LoadSlot(s) | Op::LoadSlotRoot(s) => {
+                        let v = self.vm_load_slot(&f.slot_locals[s as usize]);
+                        if matches!(op, Op::LoadSlotRoot(_)) && v.is_gc() {
+                            self.gc_push_expression_root(v.clone());
+                        }
+                        stack.push(v);
+                    }
+                    Op::LoadSlotField(slot, ic) => {
+                        let base = &f.slot_locals[slot as usize];
+                        let val = vtry!(self.vm_frame_field(cp, ic, base));
+                        if matches!(val, Value::Num(_))
+                            && (cp.field_ics.read(ic as usize, |x| x.flags) & FIELD_IC_PLAIN_READ) != 0
+                            && self.vm_is_plain_field_obj(&f.slot_locals[slot as usize])
+                        {
+                            try_quicken!(Op::LoadSlotFieldNumIC(slot, ic));
+                        }
+                        stack.push(val);
+                    }
+                    Op::LoadSlotFieldNumIC(slot, ic) => {
+                        let base = &f.slot_locals[slot as usize];
+                        if let Some(num) = self.vm_read_num_field_ic(cp, ic, base) {
+                            stack.push(Value::Num(num));
+                        } else {
+                            deopt_op!(Op::LoadSlotField(slot, ic));
+                            let base = &f.slot_locals[slot as usize];
+                            stack.push(vtry!(self.vm_frame_field(cp, ic, base)));
+                        }
+                    }
+                    Op::AddSlotField(slot, ic) => {
+                        let base = &f.slot_locals[slot as usize];
+                        let r = vtry!(self.vm_frame_field(cp, ic, base));
+                        let top = stack.last_mut().unwrap();
+                        if let (Value::Num(a), Value::Num(b)) = (&mut *top, &r) {
+                            *a += *b;
+                            if (cp.field_ics.read(ic as usize, |x| x.flags) & FIELD_IC_PLAIN_READ) != 0
+                                && self.vm_is_plain_field_obj(&f.slot_locals[slot as usize])
+                            {
+                                try_quicken!(Op::AddSlotFieldNumIC(slot, ic));
+                            }
+                        } else {
+                            let l = std::mem::replace(top, Value::Null);
+                            *top = match (&l, &r) {
+                                (Value::Text(a), Value::Text(b)) => Value::Text(Text::concat(a, b)),
+                                _ => vtry!(self.binop(BinaryOp::Add, l, r)),
+                            };
+                        }
+                    }
+                    Op::AddSlotFieldNumIC(slot, ic) => {
+                        let base = &f.slot_locals[slot as usize];
+                        if let (Some(b), Some(Value::Num(a))) = (self.vm_read_num_field_ic(cp, ic, base), stack.last_mut()) {
+                            *a += b;
+                        } else {
+                            deopt_op!(Op::AddSlotField(slot, ic));
+                            let base = &f.slot_locals[slot as usize];
+                            let r = vtry!(self.vm_frame_field(cp, ic, base));
+                            let top = stack.last_mut().unwrap();
+                            if let (Value::Num(a), Value::Num(b)) = (&mut *top, &r) {
+                                *a += *b;
+                            } else {
+                                let l = std::mem::replace(top, Value::Null);
+                                *top = match (&l, &r) {
+                                    (Value::Text(a), Value::Text(b)) => Value::Text(Text::concat(a, b)),
+                                    _ => vtry!(self.binop(BinaryOp::Add, l, r)),
+                                };
+                            }
+                        }
+                    }
+                    Op::LoadSelfField(ic) => {
+                        let value = if f.dead_catch.is_some() {
+                            let base = self.read_frame_src(f);
+                            vtry!(self.vm_get_field_ic(cp, ic, &base))
+                        } else {
+                            let val = vtry!(self.vm_frame_field(cp, ic, &f.src));
+                            if matches!(val, Value::Num(_))
+                                && (cp.field_ics.read(ic as usize, |x| x.flags) & FIELD_IC_PLAIN_READ) != 0
+                                && self.vm_is_plain_field_obj(&f.src)
+                            {
+                                try_quicken!(Op::LoadSelfFieldNumIC(ic));
+                            }
+                            val
+                        };
+                        stack.push(value);
+                    }
+                    Op::LoadSelfFieldNumIC(ic) => {
+                        if f.dead_catch.is_none() {
+                            if let Some(num) = self.vm_read_num_field_ic(cp, ic, &f.src) {
+                                stack.push(Value::Num(num));
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::LoadSelfField(ic));
+                        let value = if f.dead_catch.is_some() {
+                            let base = self.read_frame_src(f);
+                            vtry!(self.vm_get_field_ic(cp, ic, &base))
+                        } else {
+                            vtry!(self.vm_frame_field(cp, ic, &f.src))
+                        };
+                        stack.push(value);
+                    }
+                    Op::StoreSlot(s) | Op::InitSlot(s) => {
+                        let v = stack.pop().unwrap();
+                        self.write_slot(f, s as usize, v);
+                    }
+                    Op::RebindSlot(s) => {
+                        let slot = s as usize;
+                        let v = stack.pop().unwrap();
+                        rebind_slot_declared(f, cp, slot);
+                        self.write_slot(f, slot, v);
+                    }
+                    Op::StoreSlotKeep(s) => {
+                        let v = stack.last().unwrap().clone();
+                        self.write_slot(f, s as usize, v);
+                    }
+                    Op::IncrSlot(s, delta) | Op::IncrSlotPop(s, delta) => {
+                        let slot = s as usize;
+                        let step = if delta > 0 { 1.0 } else { -1.0 };
+                        let keep = matches!(op, Op::IncrSlot(..));
+                        if let Value::Num(n) = &mut f.slot_locals[slot] {
+                            let old = *n;
+                            *n += step;
+                            let new_v = *n;
+                            if slot < f.arg_params && f.args_used.get() {
+                                self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+                            } else if !keep {
+                                try_quicken!(Op::IncrSlotPopNum(s, delta));
+                            }
+                            if keep {
+                                stack.push(Value::Num(if delta.abs() == 1 { new_v } else { old }));
+                            }
+                        } else {
+                            let value = self.vm_load_slot(&f.slot_locals[slot]);
+                            let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+                            let out = vtry!(self.unary(f, increment_op(delta), value, Some(place)));
+                            if keep {
+                                stack.push(out);
+                            }
+                        }
+                    }
+                    Op::IncrSlotPopNum(s, delta) => {
+                        let slot = s as usize;
+                        let step = if delta > 0 { 1.0 } else { -1.0 };
+                        if let Value::Num(n) = &mut f.slot_locals[slot] {
+                            if slot >= f.arg_params || !f.args_used.get() {
+                                *n += step;
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::IncrSlotPop(s, delta));
+                        if let Value::Num(n) = &mut f.slot_locals[slot] {
+                            *n += step;
+                            if slot < f.arg_params && f.args_used.get() {
+                                self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+                            }
+                        } else {
+                            let value = self.vm_load_slot(&f.slot_locals[slot]);
+                            let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+                            vtry!(self.unary(f, increment_op(delta), value, Some(place)));
+                        }
+                    }
+                    Op::SlotAddConst(s, k) => {
+                        let slot = s as usize;
+                        let rhs = k as f32;
+                        match &mut f.slot_locals[slot] {
+                            Value::Num(a) => {
+                                *a += rhs;
+                                if slot < f.arg_params && f.args_used.get() {
+                                    self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+                                } else {
+                                    try_quicken!(Op::SlotAddConstNum(s, k));
+                                }
+                            }
+                            Value::Null => {
+                                self.write_slot(f, slot, Value::Num(rhs));
+                            }
+                            _ => {
+                                let value = self.vm_load_slot(&f.slot_locals[slot]);
+                                let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+                                vtry!(self.apply_compound_place(f, &place, AssignOp::AddAssign, value, Value::Num(rhs)));
+                            }
+                        }
+                    }
+                    Op::SlotAddConstNum(s, k) => {
+                        let slot = s as usize;
+                        let rhs = k as f32;
+                        if let Value::Num(a) = &mut f.slot_locals[slot] {
+                            if slot >= f.arg_params || !f.args_used.get() {
+                                *a += rhs;
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::SlotAddConst(s, k));
+                        match &mut f.slot_locals[slot] {
+                            Value::Num(a) => {
+                                *a += rhs;
+                                if slot < f.arg_params && f.args_used.get() {
+                                    self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+                                }
+                            }
+                            Value::Null => {
+                                self.write_slot(f, slot, Value::Num(rhs));
+                            }
+                            _ => {
+                                let value = self.vm_load_slot(&f.slot_locals[slot]);
+                                let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+                                vtry!(self.apply_compound_place(f, &place, AssignOp::AddAssign, value, Value::Num(rhs)));
+                            }
+                        }
+                    }
+                    Op::SlotAddNum(s) | Op::SlotSubNum(s) => {
+                        let slot = s as usize;
+                        let rhs = stack.pop().unwrap();
+                        let add = matches!(op, Op::SlotAddNum(_));
+                        match (&mut f.slot_locals[slot], &rhs) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                *a = if add { *a + *b } else { *a - *b };
+                                if slot < f.arg_params && f.args_used.get() {
+                                    self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+                                } else {
+                                    try_quicken!(if add { Op::SlotAddNumFast(s) } else { Op::SlotSubNumFast(s) });
+                                }
+                            }
+                            (Value::Num(_), Value::Null) => {}
+                            (Value::Null, Value::Num(b)) => {
+                                self.write_slot(f, slot, Value::Num(if add { *b } else { -*b }));
+                            }
+                            _ => {
+                                let value = self.vm_load_slot(&f.slot_locals[slot]);
+                                let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+                                let op = if add { AssignOp::AddAssign } else { AssignOp::SubAssign };
+                                vtry!(self.apply_compound_place(f, &place, op, value, rhs));
+                            }
+                        }
+                    }
+                    Op::SlotAddNumFast(s) | Op::SlotSubNumFast(s) => {
+                        let slot = s as usize;
+                        let add = matches!(op, Op::SlotAddNumFast(_));
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&mut f.slot_locals[slot], &stack[n - 1]) {
+                            if slot >= f.arg_params || !f.args_used.get() {
+                                *a = if add { *a + *b } else { *a - *b };
+                                // SAFETY: `stack[n - 1]` is `Value::Num` (no Drop work).
+                                unsafe { stack.set_len(n - 1); }
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(if add { Op::SlotAddNum(s) } else { Op::SlotSubNum(s) });
+                        let rhs = stack.pop().unwrap();
+                        match (&mut f.slot_locals[slot], &rhs) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                *a = if add { *a + *b } else { *a - *b };
+                                if slot < f.arg_params && f.args_used.get() {
+                                    self.sync_arg_item(f, slot, &f.slot_locals[slot]);
+                                }
+                            }
+                            (Value::Num(_), Value::Null) => {}
+                            (Value::Null, Value::Num(b)) => {
+                                self.write_slot(f, slot, Value::Num(if add { *b } else { -*b }));
+                            }
+                            _ => {
+                                let value = self.vm_load_slot(&f.slot_locals[slot]);
+                                let place = Place::LocalSlot(s, cp.slot_syms[slot]);
+                                let aop = if add { AssignOp::AddAssign } else { AssignOp::SubAssign };
+                                vtry!(self.apply_compound_place(f, &place, aop, value, rhs));
+                            }
+                        }
+                    }
+                    Op::SlotCompound(packed) => {
+                        let (slot, aop) = unpack_slot_op(packed);
+                        let rhs = stack.pop().unwrap();
+                        let cur = self.live(f.slot_locals[slot].clone());
+                        let place = Place::LocalSlot(slot as u16, cp.slot_syms[slot]);
+                        let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        stack.push(out);
+                    }
+                    Op::GlobalCompound(packed) => {
+                        let (si, aop) = unpack_slot_op(packed);
+                        let (sym, _) = cp.syms[si];
+                        let rhs = stack.pop().unwrap();
+                        let cur = vtry!(self.get_global_sym(sym)).unwrap_or(Value::Null);
+                        let out = vtry!(self.apply_compound_place(f, &Place::Global(sym), aop, cur, rhs));
+                        stack.push(out);
+                    }
+                    Op::IdentCompound(packed) => {
+                        let (si, aop) = unpack_slot_op(packed);
+                        let (sym, _) = cp.syms[si];
+                        let rhs = stack.pop().unwrap();
+                        let place = vtry!(self.ident_place_sym(f, sym));
+                        let cur = vtry!(self.read(f, &place));
+                        let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        stack.push(out);
+                    }
+                    Op::FieldCompound(packed) => {
+                        let (ic_idx, aop) = unpack_slot_op(packed);
+                        let base = stack.pop().unwrap();
+                        let rhs = stack.pop().unwrap();
+                        let sym = cp.field_ics.read(ic_idx, |ic| ic.sym);
+                        let cur = vtry!(self.vm_get_field_ic(cp, ic_idx as u32, &base));
+                        let place = Place::Var(base, sym);
+                        let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        stack.push(out);
+                    }
+                    Op::IndexCompound(op_byte) => {
+                        let aop = unpack_assign_op(op_byte);
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let rhs = stack.pop().unwrap();
+                        let place = match base {
+                            Value::List(l) => Place::ListIdx(l, idx),
+                            other if self.is_vector(&other) => vtry!(err("cannot write to indexed value in this type of list")),
+                            other => Place::OverloadIdx(other, idx),
+                        };
+                        let cur = vtry!(self.read(f, &place));
+                        let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
+                        stack.push(out);
+                    }
+
+                    Op::PlaceSlot(s) => {
+                        lease.get().places.push(Place::LocalSlot(s, cp.slot_syms[s as usize]));
+                    }
+                    Op::PlaceIdent(idx) => {
+                        let extra = lease.get();
+                        extra.places.push(vtry!(self.ident_place_sym(f, cp.syms[idx as usize].0)));
+                    }
+                    Op::PlaceGlobal(idx) => lease.get().places.push(Place::Global(cp.syms[idx as usize].0)),
+                    Op::PlaceField(idx) => {
+                        let extra = lease.get();
+                        let base = stack.pop().unwrap();
+                        let field = cp.syms[idx as usize].0;
+                        if base.is_gc() { self.gc_push_expression_root(base.clone()); }
+                        extra.places.push(match base {
+                            Value::List(l) if field == sym::LEN => Place::ListLen(l),
+                            base => Place::Var(base, field),
+                        });
+                    }
+                    Op::PlaceStaticField(idx) => {
+                        let extra = lease.get();
+                        let base = stack.pop().unwrap();
+                        let (sym, name) = cp.syms[idx as usize];
+                        let Some(t) = self.type_of_value(&base) else {
+                            break 'step err("::assignment on a non-type");
+                        };
+                        match self.static_owner_sym(t, sym) {
+                            Some(owner) => extra.places.push(Place::Static(owner, sym)),
+                            None => break 'step err(format!("{}::{name} is not a static var", self.type_path(t))),
+                        }
+                    }
+                    Op::ReadMember(id, ic) => {
+                        let (sym, name) = cp.syms[id as usize];
+                        let field = cp.field_ics.read(ic as usize, |ic| ic.sym);
+                        let base = vtry!(self.ident_read_sym(f, sym, name));
+                        let value = if let Some(owner) = self.vm_member_owner(f, name, field) {
+                            vtry!(self.get_static_sym(owner, field))
+                        } else {
+                            vtry!(self.vm_get_field_ic(cp, ic, &base))
+                        };
+                        stack.push(value);
+                    }
+                    Op::ReadMemberSafe(spec_idx, null_pc) => {
+                        let spec = &cp.member_safes[spec_idx as usize];
+                        let ic = spec.field_ic_or_sym;
+                        let field = cp.field_ics.read(ic as usize, |ic| ic.sym);
+                        if let Some(owner) = self.vm_member_owner(f, spec.base_name, field) {
+                            stack.push(vtry!(self.get_static_sym(owner, field)));
+                        } else {
+                            let base = vtry!(self.ident_read_sym(f, spec.base_sym, spec.base_name));
+                            if matches!(base, Value::Null) {
+                                stack.push(Value::Null);
+                                pc = null_pc as usize;
+                            } else {
+                                stack.push(vtry!(self.vm_get_field_ic(cp, ic, &base)));
+                            }
+                        }
+                    }
+                    Op::PlaceMember(id, field) => {
+                        let extra = lease.get();
+                        let (sym, name) = cp.syms[id as usize];
+                        let field = cp.syms[field as usize].0;
+                        if let Some(owner) = self.vm_member_owner(f, name, field) {
+                            extra.places.push(Place::Static(owner, field));
+                        } else {
+                            let base = vtry!(self.ident_read_sym(f, sym, name));
+                            if base.is_gc() { self.gc_push_expression_root(base.clone()); }
+                            extra.places.push(match base {
+                                Value::List(l) if field == sym::LEN => Place::ListLen(l),
+                                base => Place::Var(base, field),
+                            });
+                        }
+                    }
+                    Op::PlaceMemberSafe(spec_idx, null_pc) => {
+                        let extra = lease.get();
+                        let spec = &cp.member_safes[spec_idx as usize];
+                        let field = cp.syms[spec.field_ic_or_sym as usize].0;
+                        if let Some(owner) = self.vm_member_owner(f, spec.base_name, field) {
+                            extra.places.push(Place::Static(owner, field));
+                        } else {
+                            let base = vtry!(self.ident_read_sym(f, spec.base_sym, spec.base_name));
+                            if matches!(base, Value::Null) {
+                                stack.push(Value::Null);
+                                pc = null_pc as usize;
+                            } else {
+                                if base.is_gc() { self.gc_push_expression_root(base.clone()); }
+                                extra.places.push(match base {
+                                    Value::List(l) if field == sym::LEN => Place::ListLen(l),
+                                    base => Place::Var(base, field),
+                                });
+                            }
+                        }
+                    }
+                    Op::ProcRef(idx) => {
+                        let (_, name) = cp.syms[idx as usize];
+                        let base = stack.pop().unwrap();
+                        let Some(ty) = self.type_of_value(&base) else {
+                            break 'step err(format!("unsupported proc reference on {}", base.type_name()));
+                        };
+                        stack.push(Value::proc_ref(Some(ty), name, false));
+                    }
+                    Op::ApplyPlace(op) => {
+                        let extra = lease.get();
+                        let place = extra.places.pop().unwrap();
+                        let rhs = stack.pop().unwrap();
+                        let cur = vtry!(self.read(f, &place));
+                        stack.push(vtry!(self.apply_compound_place(f, &place, op, cur, rhs)));
+                    }
+                    Op::Swap => {
+                        let n = stack.len();
+                        stack.swap(n - 1, n - 2);
+                    }
+                    Op::AddressPlace => {
+                        let extra = lease.get();
+                        let place = extra.places.pop().unwrap();
+                        let value = vtry!(self.read(f, &place));
+                        stack.push(vtry!(self.unary(f, UnaryOp::Reference, value, Some(place))));
+                    }
+                    Op::PrepareVarsPlace => {
+                        let base = stack.last_mut().unwrap();
+                        if !matches!(base, Value::Ref(_) | Value::Global) {
+                            *base = vtry!(self.get_var_sym(base, sym::VARS));
+                        }
+                    }
+                    Op::VarsPlace => {
+                        let extra = lease.get();
+                        let key = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let field = match (&base, &key) {
+                            (Value::Ref(_) | Value::Global, Value::Text(name)) => Some(self.intern(name.as_str())),
+                            _ => None,
+                        };
+                        if let Some(field) = field.filter(|&s| s != sym::VARS || !matches!(base, Value::Global)) {
+                            extra.places.push(Place::Var(base, field));
+                        } else {
+                            let container = match base {
+                                Value::Ref(_) | Value::Global => vtry!(self.get_var_sym(&base, sym::VARS)),
+                                other => other,
+                            };
+                            let Value::List(list) = container else {
+                                break 'step err(format!("cannot index {}", container.type_name()));
+                            };
+                            if key.is_gc() { self.gc_push_expression_root(key.clone()); }
+                            extra.places.push(Place::ListIdx(list, key));
+                        }
+                    }
+                    Op::SrcVarsPlace => {
+                        let extra = lease.get();
+                        let key = stack.pop().unwrap();
+                        if !f.has_local(sym::VARS)
+                            && !f.statics.contains_key(&sym::VARS)
+                            && matches!(f.src, Value::Ref(_))
+                        {
+                            let src = f.src.clone();
+                            if let Value::Text(name) = &key {
+                                let field = self.intern(name.as_str());
+                                extra.places.push(Place::Var(src, field));
+                            } else {
+                                let vars = vtry!(self.get_var_sym(&src, sym::VARS));
+                                let Value::List(list) = vars else {
+                                    break 'step err(format!("cannot index {}", vars.type_name()));
+                                };
+                                if key.is_gc() { self.gc_push_expression_root(key.clone()); }
+                                extra.places.push(Place::ListIdx(list, key));
+                            }
+                        } else {
+                            let base = vtry!(self.ident_read_sym(f, sym::VARS, "vars"));
+                            if key.is_gc() { self.gc_push_expression_root(key.clone()); }
+                            extra.places.push(match base {
+                                Value::List(list) => Place::ListIdx(list, key),
+                                base if self.is_vector(&base) => break 'step err("cannot write to indexed value in this type of list"),
+                                base @ Value::Ref(_) if self.overload(&base, "operator[]") || self.overload(&base, "operator[]=") => Place::OverloadIdx(base, key),
+                                base => break 'step err(format!("cannot index {}", base.type_name())),
+                            });
+                        }
+                    }
+                    Op::IsSavedPlace => {
+                        let extra = lease.get();
+                        stack.push(Value::bool(self.saved_place(&extra.places.pop().unwrap())));
+                    }
+                    Op::PlaceDeref => match stack.pop().unwrap() {
+                        Value::Pointer(target) => lease.get().places.push(Place::Deref(target)),
+                        value => break 'step err(format!("cannot dereference {}", value.type_name())),
+                    },
+                    Op::ImpliedType(ty) => {
+                        let extra = lease.get();
+                        extra.implied_types.push(f.implied);
+                        f.implied = (ty != dm::objtree::NodeIndex::end()).then_some(ty);
+                    }
+                    Op::ImpliedForLhs(i) => {
+                        let extra = lease.get();
+                        extra.implied_types.push(f.implied);
+                        f.implied = self.expr_decl_type(f, cp.exprs[i as usize]);
+                    }
+                    Op::ImpliedForPlace => {
+                        let extra = lease.get();
+                        extra.implied_types.push(f.implied);
+                        f.implied = self.vm_place_type(f, extra.places.last().unwrap());
+                    }
+                    Op::RestoreImplied => f.implied = lease.get().implied_types.pop().unwrap(),
+                    Op::LoadImplied(required) => {
+                        let value = match f.implied {
+                            Some(ty) => Value::Path(ty),
+                            None if required => break 'step err("new() without a known type"),
+                            None => Value::Null,
+                        };
+                        stack.push(value);
+                    }
+                    Op::PlaceIndex => {
+                        let extra = lease.get();
+                        let key = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        if key.is_gc() { self.gc_push_expression_root(key.clone()); }
+                        extra.places.push(match base {
+                            Value::List(list) => Place::ListIdx(list, key),
+                            base if self.is_vector(&base) => break 'step err("cannot write to indexed value in this type of list"),
+                            base @ Value::Ref(_) if self.overload(&base, "operator[]") || self.overload(&base, "operator[]=") => Place::OverloadIdx(base, key),
+                            base => break 'step err(format!("cannot index {}", base.type_name())),
+                        });
+                    }
+                    Op::PlaceAnd(target) | Op::PlaceOr(target) => {
+                        let extra = lease.get();
+                        let value = vtry!(self.read(f, extra.places.last().unwrap()));
+                        if value.truthy() == matches!(op, Op::PlaceOr(_)) {
+                            extra.places.pop();
+                            stack.push(value);
+                            pc = target as usize;
+                        }
+                    }
+                    Op::WritePlace => {
+                        let extra = lease.get();
+                        let place = extra.places.pop().unwrap();
+                        vtry!(self.write(f, &place, stack.last().unwrap().clone()));
+                    }
+                    Op::IncrPlace(delta) => {
+                        let extra = lease.get();
+                        let place = extra.places.pop().unwrap();
+                        let value = vtry!(self.read(f, &place));
+                        stack.push(vtry!(self.unary(f, increment_op(delta), value, Some(place))));
+                    }
+                    Op::IncrIndex(delta) => {
+                        let key = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let value = vtry!(self.index_value(&base, &key));
+                        let place = match base {
+                            Value::List(list) => Some(Place::ListIdx(list, key)),
+                            obj @ Value::Ref(_) if self.overload(&obj, "operator[]") => Some(Place::OverloadIdx(obj, key)),
+                            _ => None,
+                        };
+                        stack.push(vtry!(self.unary(f, increment_op(delta), value, place)));
+                    }
+
+                    Op::BindProcStatic(idx) => {
+                        let spec = &cp.static_vars[idx as usize];
+                        vtry!(self.bind_frame_static(f, spec.sym, spec.key, spec.var_stmt));
+                    }
+                    Op::LoadProcStatic(idx) => {
+                        let spec = &cp.static_vars[idx as usize];
+                        let val = vtry!(self.get_proc_static(f, spec.key, spec.var_stmt));
+                        stack.push(self.live(val));
+                    }
+                    Op::StoreProcStatic(idx) => {
+                        let spec = &cp.static_vars[idx as usize];
+                        let val = stack.pop().unwrap();
+                        self.set_proc_static(spec.key, val);
+                    }
+                    Op::StoreProcStaticKeep(idx) => {
+                        let spec = &cp.static_vars[idx as usize];
+                        let val = stack.last().unwrap().clone();
+                        self.set_proc_static(spec.key, val);
+                    }
+
+                    Op::LoadSrc => stack.push(self.read_frame_src(f)),
+                    Op::LoadUsr => stack.push(self.live(f.usr.clone())),
+                    Op::LoadWorld => stack.push(Value::Ref(self.world)),
+                    Op::LoadGlobalObj => stack.push(Value::Global),
+                    Op::LoadArgs => {
+                        let v = vtry!(self.read(f, &Place::Special(Special::Args)));
+                        stack.push(v);
+                    }
+                    Op::LoadDot => stack.push(self.live(f.dot.clone())),
+                    Op::StoreDot => {
+                        let v = stack.last().unwrap().clone();
+                        self.gc_retain(&v);
+                        let old = std::mem::replace(&mut f.dot, v);
+                        self.gc_release(&old);
+                    }
+                    Op::StoreDotPop => {
+                        let v = stack.pop().unwrap();
+                        self.gc_retain(&v);
+                        let old = std::mem::replace(&mut f.dot, v);
+                        self.gc_release(&old);
+                    }
+                    Op::LoadCallee => {
+                        let v = vtry!(self.read(f, &Place::Special(Special::Callee)));
+                        stack.push(v);
+                    }
+                    Op::LoadCaller => {
+                        let v = vtry!(self.read(f, &Place::Special(Special::Caller)));
+                        stack.push(v);
+                    }
+                    Op::StoreSrc => {
+                        let v = stack.last().unwrap().clone();
+                        vtry!(self.write(f, &Place::Special(Special::Src), v));
+                    }
+                    Op::StoreSrcPop => {
+                        let v = stack.pop().unwrap();
+                        vtry!(self.write(f, &Place::Special(Special::Src), v));
+                    }
+                    Op::StoreUsr => {
+                        let v = stack.last().unwrap().clone();
+                        vtry!(self.write(f, &Place::Special(Special::Usr), v));
+                    }
+                    Op::StoreUsrPop => {
+                        let v = stack.pop().unwrap();
+                        vtry!(self.write(f, &Place::Special(Special::Usr), v));
+                    }
+
+                    Op::LoadInstanceVar(si) => {
+                        let (sym, name) = cp.syms[si as usize];
+                        let direct = match f.src {
+                            Value::Ref(id) if f.locals.is_empty() && f.statics.is_empty() => self.obj(id).and_then(|o| {
+                                (o.kind != Kind::World && !self.has_type_flag(o.ty, tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR))
+                                    .then(|| o.vars.get_sym(sym)).flatten()
+                            }),
+                            _ => None,
+                        };
+                        let value = match direct {
+                            Some(v) if !v.is_gc() && !matches!(v, Value::LazyEmptyList) => v.clone(),
+                            Some(v) if !matches!(v, Value::LazyEmptyList) => self.live(v.clone()),
+                            _ => vtry!(self.ident_read_sym(f, sym, name)),
+                        };
+                        stack.push(value);
+                    }
+                    Op::LoadIdent(si) => {
+                        let (sym, name) = cp.syms[si as usize];
+                        let v = vtry!(self.ident_read_sym(f, sym, name));
+                        stack.push(v);
+                    }
+                    Op::StoreIdent(si) => {
+                        let (sym, _) = cp.syms[si as usize];
+                        let v = stack.pop().unwrap();
+                        let p = vtry!(self.ident_place_sym(f, sym));
+                        vtry!(self.write(f, &p, v));
+                    }
+                    Op::StoreIdentKeep(si) => {
+                        let (sym, _) = cp.syms[si as usize];
+                        let v = stack.last().unwrap().clone();
+                        let p = vtry!(self.ident_place_sym(f, sym));
+                        vtry!(self.write(f, &p, v));
+                    }
+                    Op::LoadGlobal(si) => {
+                        let (sym, _) = cp.syms[si as usize];
+                        stack.push(vtry!(self.get_global_sym(sym)).unwrap_or(Value::Null));
+                    }
+                    Op::StoreGlobal(si) => {
+                        let (sym, _) = cp.syms[si as usize];
+                        let v = stack.pop().unwrap();
+                        vtry!(self.write(f, &Place::Global(sym), v));
+                    }
+                    Op::StoreGlobalKeep(si) => {
+                        let (sym, _) = cp.syms[si as usize];
+                        let v = stack.last().unwrap().clone();
+                        vtry!(self.write(f, &Place::Global(sym), v));
+                    }
+                    Op::LoadTypeStatic(idx) => {
+                        let sp = &cp.static_members[idx as usize];
+                        let val = if sp.from_base_expr {
+                            let base = stack.pop().unwrap();
+                            vtry!(self.eval_static_field(sp.owner, &base, sp.sym, sp.name))
+                        } else {
+                            match sp.owner {
+                                Some(o) => vtry!(self.get_static_sym(o, sp.sym)),
+                                None => Value::Null,
+                            }
+                        };
+                        stack.push(val);
+                    }
+                    Op::Pop => {
+                        stack.pop();
+                    }
+                    Op::KeepExprRoot => {
+                        if let Some(v) = stack.last() {
+                            if v.is_gc() {
+                                self.gc_push_expression_root(v.clone());
+                            }
+                        }
+                    }
+                    Op::KeepRoot => {
+                        if let Some(v) = stack.last() {
+                            if v.is_gc() {
+                                self.gc_push_root(v.clone());
+                            }
+                        }
+                    }
+                    Op::PushInterpScope => {
+                        let extra = lease.get();
+                        extra.interp_marks.push(self.gc_root_lens(task));
+                    }
+
+                    Op::GetField(ic_idx) | Op::GetFieldRoot(ic_idx) => {
+                        let base = stack.pop().unwrap();
+                        let val = vtry!(self.vm_get_field_ic(cp, ic_idx, &base));
+                        if matches!(op, Op::GetField(_))
+                            && matches!(val, Value::Num(_))
+                            && (cp.field_ics.read(ic_idx as usize, |x| x.flags) & FIELD_IC_PLAIN_READ) != 0
+                            && self.vm_is_plain_field_obj(&base)
+                        {
+                            try_quicken!(Op::GetFieldNumIC(ic_idx));
+                        } else if matches!(op, Op::GetFieldRoot(_)) && val.is_gc() {
+                            self.gc_push_expression_root(val.clone());
+                        }
+                        stack.push(val);
+                    }
+                    Op::GetFieldNumIC(ic_idx) => {
+                        let n = stack.len();
+                        if let Some(num) = self.vm_read_num_field_ic(cp, ic_idx, &stack[n - 1]) {
+                            // SAFETY: `stack[n - 1]` is `Value::Ref(ObjId)` (no Drop work).
+                            unsafe { std::ptr::write(stack.as_mut_ptr().add(n - 1), Value::Num(num)); }
+                        } else {
+                            deopt_op!(Op::GetField(ic_idx));
+                            let base = stack.pop().unwrap();
+                            let val = vtry!(self.vm_get_field_ic(cp, ic_idx, &base));
+                            stack.push(val);
+                        }
+                    }
+                    Op::StoreSelfField(ic) => {
+                        let base = self.read_frame_src(f);
+                        vtry!(self.vm_set_field_ic(cp, ic, base, stack.pop().unwrap()));
+                    }
+                    Op::SlotJumpIfFalse(slot, target) => {
+                        let v = &f.slot_locals[slot as usize];
+                        let truth = match v {
+                            Value::Null | Value::DeletedSrc(_) => false,
+                            Value::Num(n) => *n != 0.0,
+                            Value::Ref(id) => self.obj(*id).is_some(),
+                            Value::List(_) => self.live(v.clone()).truthy(),
+                            other => other.truthy(),
+                        };
+                        if !truth { pc = target as usize; }
+                    }
+                    Op::SetField(ic_idx) => {
+                        let base = stack.pop().unwrap();
+                        let val = stack.last().unwrap().clone();
+                        vtry!(self.vm_set_field_ic(cp, ic_idx, base, val));
+                    }
+                    Op::SetFieldPop(ic_idx) => {
+                        let base = stack.pop().unwrap();
+                        let val = stack.pop().unwrap();
+                        vtry!(self.vm_set_field_ic(cp, ic_idx, base, val));
+                    }
+                    Op::GetIndex => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let fast = if let (Value::List(l), Value::Num(n)) = (&base, &idx) {
+                            let b = l.borrow();
+                            let i = *n as usize;
+                            (b.is_plain() && *n >= 1.0 && i <= b.items.len())
+                                .then(|| b.items[i - 1].clone())
+                        } else {
+                            None
+                        };
+                        let v = match fast {
+                            Some(v) => if v.is_gc() { self.live(v) } else { v },
+                            None => vtry!(self.index_value(&base, &idx)),
+                        };
+                        stack.push(v);
+                    }
+                    Op::SetIndex => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let val = stack.last().unwrap().clone();
+                        vtry!(self.vm_set_index(f, base, idx, val));
+                    }
+                    Op::SetIndexPop => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let val = stack.pop().unwrap();
+                        vtry!(self.vm_set_index(f, base, idx, val));
+                    }
+                    Op::GetVarsIndex => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let v = vtry!(self.vars_index_get(&base, &idx));
+                        stack.push(v);
+                    }
+                    Op::SetVarsIndex => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let val = stack.last().unwrap().clone();
+                        vtry!(self.vars_index_set(f, base, idx, val));
+                    }
+                    Op::SetVarsIndexPop => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let val = stack.pop().unwrap();
+                        vtry!(self.vars_index_set(f, base, idx, val));
+                    }
+                    Op::GetSrcVarsIndex => {
+                        let idx = stack.pop().unwrap();
+                        let v = vtry!(self.vars_src_index_get(f, &idx));
+                        stack.push(v);
+                    }
+                    Op::SetSrcVarsIndex => {
+                        let idx = stack.pop().unwrap();
+                        let val = stack.last().unwrap().clone();
+                        vtry!(self.vars_src_index_set(f, idx, val));
+                    }
+                    Op::SetSrcVarsIndexPop => {
+                        let idx = stack.pop().unwrap();
+                        let val = stack.pop().unwrap();
+                        vtry!(self.vars_src_index_set(f, idx, val));
+                    }
+
+                    Op::JumpIfNullKeep(target) => {
+                        if matches!(stack.last(), Some(Value::Null) | None) {
+                            pc = target as usize;
+                        }
+                    }
+
+                    Op::Add => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(Op::AddNum);
+                                Value::Num(*a + *b)
+                            }
+                            (Value::Text(a), Value::Text(b)) => Value::Text(Text::concat(a, b)),
+                            _ => vtry!(self.binop(BinaryOp::Add, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::AddNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let res = *a + *b;
+                            // SAFETY: Both slots are `Value::Num` (no Drop work).
+                            unsafe {
+                                std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                stack.set_len(n - 1);
+                            }
+                        } else {
+                            deopt_op!(Op::Add);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            let out = match (&l, &r) {
+                                (Value::Text(a), Value::Text(b)) => Value::Text(Text::concat(a, b)),
+                                _ => vtry!(self.binop(BinaryOp::Add, l, r)),
+                            };
+                            stack.push(out);
+                        }
+                    }
+                    Op::Sub => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(Op::SubNum);
+                                Value::Num(*a - *b)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::Sub, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::SubNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let res = *a - *b;
+                            unsafe {
+                                std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                stack.set_len(n - 1);
+                            }
+                        } else {
+                            deopt_op!(Op::Sub);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            stack.push(vtry!(self.binop(BinaryOp::Sub, l, r)));
+                        }
+                    }
+                    Op::Mul => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(Op::MulNum);
+                                Value::Num(*a * *b)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::Mul, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::MulNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let res = *a * *b;
+                            unsafe {
+                                std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                stack.set_len(n - 1);
+                            }
+                        } else {
+                            deopt_op!(Op::Mul);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            stack.push(vtry!(self.binop(BinaryOp::Mul, l, r)));
+                        }
+                    }
+                    Op::Div => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) if *b != 0.0 => {
+                                try_quicken!(Op::DivNum);
+                                Value::Num(*a / *b)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::Div, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::DivNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            if *b != 0.0 {
+                                let res = *a / *b;
+                                unsafe {
+                                    std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                    stack.set_len(n - 1);
+                                }
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::Div);
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        stack.push(vtry!(self.binop(BinaryOp::Div, l, r)));
+                    }
+                    Op::Pow => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        stack.push(vtry!(self.binop(BinaryOp::Pow, l, r)));
+                    }
+                    Op::Mod => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                let (ia, ib) = (*a as i64, *b as i64);
+                                if ib != 0 && !(ia == i64::MIN && ib == -1) {
+                                    try_quicken!(Op::ModNum);
+                                    Value::Num((ia % ib) as f32)
+                                } else {
+                                    vtry!(self.binop(BinaryOp::Mod, l, r))
+                                }
+                            }
+                            _ => vtry!(self.binop(BinaryOp::Mod, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::ModNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let (ia, ib) = (*a as i64, *b as i64);
+                            if ib != 0 && !(ia == i64::MIN && ib == -1) {
+                                let res = (ia % ib) as f32;
+                                unsafe {
+                                    std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                    stack.set_len(n - 1);
+                                }
+                                break 'step Ok(false);
+                            }
+                        }
+                        deopt_op!(Op::Mod);
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        stack.push(vtry!(self.binop(BinaryOp::Mod, l, r)));
+                    }
+                    Op::FloatMod => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        stack.push(vtry!(self.binop(BinaryOp::FloatMod, l, r)));
+                    }
+                    Op::BitAnd => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(Op::BitAndNum);
+                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                                Value::Num((ia & ib) as f32)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::BitAnd, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::BitAndNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                            let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                            let res = (ia & ib) as f32;
+                            unsafe {
+                                std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                stack.set_len(n - 1);
+                            }
+                        } else {
+                            deopt_op!(Op::BitAnd);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            stack.push(vtry!(self.binop(BinaryOp::BitAnd, l, r)));
+                        }
+                    }
+                    Op::BitXor => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(Op::BitXorNum);
+                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                                Value::Num((ia ^ ib) as f32)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::BitXor, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::BitXorNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                            let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                            let res = (ia ^ ib) as f32;
+                            unsafe {
+                                std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                stack.set_len(n - 1);
+                            }
+                        } else {
+                            deopt_op!(Op::BitXor);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            stack.push(vtry!(self.binop(BinaryOp::BitXor, l, r)));
+                        }
+                    }
+                    Op::BitOr => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(Op::BitOrNum);
+                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                                Value::Num((ia | ib) as f32)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::BitOr, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::BitOrNum => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                            let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                            let res = (ia | ib) as f32;
+                            unsafe {
+                                std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                stack.set_len(n - 1);
+                            }
+                        } else {
+                            deopt_op!(Op::BitOr);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            stack.push(vtry!(self.binop(BinaryOp::BitOr, l, r)));
+                        }
+                    }
+                    Op::LShift => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                                Value::Num(((ia << ib) & 0xFF_FFFF) as f32)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::LShift, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::LShiftIndexPrep => {
+                        let n = stack.len();
+                        let is_sf = matches!(stack[n - 2], Value::Ref(_)) && self.savefile_id(&stack[n - 2]).is_some();
+                        if is_sf {
+                            stack.push(Value::Num(1.0));
+                        } else {
+                            let idx = stack.pop().unwrap();
+                            let base = stack.pop().unwrap();
+                            let l = vtry!(self.index_value(&base, &idx));
+                            if l.is_gc() { self.gc_push_expression_root(l.clone()); }
+                            stack.push(l);
+                            stack.push(Value::Null);
+                        }
+                    }
+                    Op::LShiftIndexFinish => {
+                        let r = stack.pop().unwrap();
+                        let flag = stack.pop().unwrap();
+                        if matches!(flag, Value::Num(_)) {
+                            let idx = stack.pop().unwrap();
+                            let base = stack.pop().unwrap();
+                            let sf = self.savefile_id(&base).unwrap();
+                            let key = self.flat(&idx).to_string();
+                            vtry!(self.savefile_write(sf, Some(&key), &r));
+                            stack.push(Value::Null);
+                        } else {
+                            let l = stack.pop().unwrap();
+                            let out = match (&l, &r) {
+                                (Value::Num(a), Value::Num(b)) => {
+                                    let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                                    let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                                    Value::Num(((ia << ib) & 0xFF_FFFF) as f32)
+                                }
+                                _ => vtry!(self.binop(BinaryOp::LShift, l, r)),
+                            };
+                            stack.push(out);
+                        }
+                    }
+                    Op::RShift => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
+                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
+                                Value::Num((ia >> ib) as f32)
+                            }
+                            _ => vtry!(self.binop(BinaryOp::RShift, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::SavefileCheck(not_sf_pc) => {
+                        let is_sf = matches!(stack.last(), Some(Value::Ref(_)))
+                            && self.savefile_id(stack.last().unwrap()).is_some();
+                        if !is_sf {
+                            pc = not_sf_pc as usize;
+                        }
+                    }
+                    Op::SavefileRead => {
+                        let base = stack.pop().unwrap();
+                        let sf = self.savefile_id(&base).unwrap();
+                        let v = vtry!(self.savefile_read(sf, None));
+                        if v.is_gc() { self.gc_push_expression_root(v.clone()); }
+                        stack.push(v);
+                    }
+                    Op::SavefileReadKey => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        let sf = self.savefile_id(&base).unwrap();
+                        let key = self.flat(&idx).to_string();
+                        let v = vtry!(self.savefile_read(sf, Some(&key)));
+                        if v.is_gc() { self.gc_push_expression_root(v.clone()); }
+                        stack.push(v);
+                    }
+                    Op::Eq => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => Value::bool(*a == *b),
+                            (Value::Text(a), Value::Text(b)) => Value::bool(a.dm_eq(b)),
+                            (Value::Null, Value::Null) => Value::bool(true),
+                            _ => Value::bool(l.dm_eq(&r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::NotEq => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => Value::bool(*a != *b),
+                            (Value::Text(a), Value::Text(b)) => Value::bool(!a.dm_eq(b)),
+                            (Value::Null, Value::Null) => Value::bool(false),
+                            _ => Value::bool(!l.dm_eq(&r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::LessOrGreater => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                use std::cmp::Ordering as O;
+                                Value::Num(match a.partial_cmp(b).unwrap_or(O::Equal) {
+                                    O::Less => -1.0,
+                                    O::Equal => 0.0,
+                                    O::Greater => 1.0,
+                                })
+                            }
+                            _ => vtry!(self.binop(BinaryOp::LessOrGreater, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::Less => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => Value::bool(*a < *b),
+                            _ => vtry!(self.binop(BinaryOp::Less, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::Greater => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => Value::bool(*a > *b),
+                            _ => vtry!(self.binop(BinaryOp::Greater, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::LessEq => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => Value::bool(*a <= *b),
+                            _ => vtry!(self.binop(BinaryOp::LessEq, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::GreaterEq => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => Value::bool(*a >= *b),
+                            _ => vtry!(self.binop(BinaryOp::GreaterEq, l, r)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::Equiv => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = if matches!(l, Value::Ref(_)) {
+                            vtry!(self.binop(BinaryOp::Equiv, l, r))
+                        } else {
+                            Value::bool(self.equiv(&l, &r))
+                        };
+                        stack.push(out);
+                    }
+                    Op::NotEquiv => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = if matches!(l, Value::Ref(_)) {
+                            vtry!(self.binop(BinaryOp::NotEquiv, l, r))
+                        } else {
+                            Value::bool(!self.equiv(&l, &r))
+                        };
+                        stack.push(out);
+                    }
+                    Op::InList => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let out = vtry!(self.eval_in(l, r));
+                        stack.push(out);
+                    }
+                    Op::InRange => {
+                        let hi = stack.pop().unwrap();
+                        let lo = stack.pop().unwrap();
+                        let val = stack.pop().unwrap();
+                        let hit = match (&val, &lo, &hi) {
+                            (Value::Num(v), Value::Num(a), Value::Num(b)) => {
+                                Value::bool(*v >= *a && *v <= *b)
+                            }
+                            (Value::Null, Value::Num(a), Value::Num(b)) => {
+                                Value::bool(0.0 >= *a && 0.0 <= *b)
+                            }
+                            _ => {
+                                let ok = vtry!(self.binop(BinaryOp::LessEq, lo, val.clone())).truthy()
+                                    && vtry!(self.binop(BinaryOp::LessEq, val, hi)).truthy();
+                                Value::bool(ok)
+                            }
+                        };
+                        stack.push(hit);
+                    }
+                    Op::Neg => {
+                        let v = stack.pop().unwrap();
+                        let out = match v {
+                            Value::Num(n) => Value::Num(-n),
+                            Value::Null => Value::Num(-0.0),
+                            other => vtry!(self.unary(f, UnaryOp::Neg, other, None)),
+                        };
+                        stack.push(out);
+                    }
+                    Op::Not | Op::NotJumpIfFalse(_) => {
+                        let value = stack.pop().unwrap();
+                        let truth = value.truthy();
+                        // The unfused unary helper checks for a deleted caller on object operands.
+                        if matches!(value, Value::Ref(_)) { vtry!(RtResult::Ok(())); }
+                        if let Op::NotJumpIfFalse(target) = op {
+                            if truth { pc = target as usize; }
+                        } else {
+                            stack.push(Value::bool(!truth));
+                        }
+                    }
+                    Op::BitNot => {
+                        let v = stack.pop().unwrap();
+                        stack.push(vtry!(self.unary(f, UnaryOp::BitNot, v, None)));
+                    }
+                    Op::Deref => {
+                        let v = stack.pop().unwrap();
+                        stack.push(vtry!(self.unary(f, UnaryOp::Dereference, v, None)));
+                    }
+
+                    Op::Jump(target) => {
+                        let t = target as usize;
+                        if t < pc {
+                            let h = cp.heat.get();
+                            if h < 1024 {
+                                let nh = h + 1;
+                                cp.heat.set(nh);
+                                if !hot && nh >= QUICKEN_HEAT_THRESHOLD {
+                                    hot = true;
+                                }
+                            }
+                        }
+                        pc = t;
+                    }
+                    Op::JumpIfFalse(target) => {
+                        let v = stack.pop().unwrap();
+                        if !v.truthy() {
+                            pc = target as usize;
+                        }
+                    }
+                    Op::JumpIfFalseKeep(target) => {
+                        if !stack.last().unwrap().truthy() {
+                            pc = target as usize;
+                        } else {
+                            stack.pop();
+                        }
+                    }
+                    Op::JumpIfTrueKeep(target) => {
+                        if stack.last().unwrap().truthy() {
+                            pc = target as usize;
+                        } else {
+                            stack.pop();
+                        }
+                    }
+                    Op::JumpIfEq(target) | Op::JumpIfNotEq(target) => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let is_eq = matches!(op, Op::JumpIfEq(_));
+                        let eq = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                try_quicken!(if is_eq { Op::EqNumJump(target) } else { Op::NeNumJump(target) });
+                                *a == *b
+                            }
+                            (Value::Text(a), Value::Text(b)) => a.dm_eq(b),
+                            (Value::Null, Value::Null) => true,
+                            _ => l.dm_eq(&r),
+                        };
+                        if eq == is_eq {
+                            pc = target as usize;
+                        }
+                    }
+                    Op::EqNumJump(target) | Op::NeNumJump(target) => {
+                        let is_eq = matches!(op, Op::EqNumJump(_));
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let eq = *a == *b;
+                            // SAFETY: Both slots are `Value::Num` (no Drop work).
+                            unsafe { stack.set_len(n - 2); }
+                            if eq == is_eq {
+                                pc = target as usize;
+                            }
+                        } else {
+                            deopt_op!(if is_eq { Op::JumpIfEq(target) } else { Op::JumpIfNotEq(target) });
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            let eq = l.dm_eq(&r);
+                            if eq == is_eq {
+                                pc = target as usize;
+                            }
+                        }
+                    }
+                    Op::JumpIfNotLess(target)
+                    | Op::JumpIfNotLessEq(target)
+                    | Op::JumpIfNotGreater(target)
+                    | Op::JumpIfNotGreaterEq(target) => {
+                        let r = stack.pop().unwrap();
+                        let l = stack.pop().unwrap();
+                        let ok = match (&l, &r) {
+                            (Value::Num(a), Value::Num(b)) => {
+                                let (q, ok) = match op {
+                                    Op::JumpIfNotLess(_) => (Op::LtNumJump(target), *a < *b),
+                                    Op::JumpIfNotLessEq(_) => (Op::LeNumJump(target), *a <= *b),
+                                    Op::JumpIfNotGreater(_) => (Op::GtNumJump(target), *a > *b),
+                                    _ => (Op::GeNumJump(target), *a >= *b),
+                                };
+                                try_quicken!(q);
+                                ok
+                            }
+                            _ => {
+                                let bop = match op {
+                                    Op::JumpIfNotLess(_) => BinaryOp::Less,
+                                    Op::JumpIfNotLessEq(_) => BinaryOp::LessEq,
+                                    Op::JumpIfNotGreater(_) => BinaryOp::Greater,
+                                    _ => BinaryOp::GreaterEq,
+                                };
+                                vtry!(self.binop(bop, l, r)).truthy()
+                            }
+                        };
+                        if !ok {
+                            pc = target as usize;
+                        }
+                    }
+                    Op::LtNumJump(target)
+                    | Op::LeNumJump(target)
+                    | Op::GtNumJump(target)
+                    | Op::GeNumJump(target) => {
+                        let n = stack.len();
+                        if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
+                            let ok = match op {
+                                Op::LtNumJump(_) => *a < *b,
+                                Op::LeNumJump(_) => *a <= *b,
+                                Op::GtNumJump(_) => *a > *b,
+                                _ => *a >= *b,
+                            };
+                            // SAFETY: Both slots are `Value::Num` (no Drop work).
+                            unsafe { stack.set_len(n - 2); }
+                            if !ok {
+                                pc = target as usize;
+                            }
+                        } else {
+                            let (gen_op, bop) = match op {
+                                Op::LtNumJump(_) => (Op::JumpIfNotLess(target), BinaryOp::Less),
+                                Op::LeNumJump(_) => (Op::JumpIfNotLessEq(target), BinaryOp::LessEq),
+                                Op::GtNumJump(_) => (Op::JumpIfNotGreater(target), BinaryOp::Greater),
+                                _ => (Op::JumpIfNotGreaterEq(target), BinaryOp::GreaterEq),
+                            };
+                            deopt_op!(gen_op);
+                            let r = stack.pop().unwrap();
+                            let l = stack.pop().unwrap();
+                            if !vtry!(self.binop(bop, l, r)).truthy() {
+                                pc = target as usize;
+                            }
+                        }
+                    }
+
+                    Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) | Op::PopNextStmt(_) | Op::PopStmtEnd => {
+                        if !matches!(op, Op::Stmt(_)) {
+                            if matches!(op, Op::PopStmtEnd | Op::PopNextStmt(_)) { stack.pop(); }
+                            if self.gc_root_lens(task) != stmt_base {
+                                self.gc_truncate_roots(task, stmt_base.0, stmt_base.1, stmt_base.2);
+                            }
+                            if self.has_gc_pending() {
+                                vtry!(self.collect_garbage());
+                            }
+                        }
+                        if let Op::Stmt(loc_idx) | Op::NextStmt(loc_idx) | Op::PopNextStmt(loc_idx) = op {
+                            cur_loc_idx = Some(loc_idx);
+                            self.budget += 1;
+                            if self.budget % 65_536 == 0 {
+                                self.slow_report();
+                            }
+                            if self.budget > 2_000_000_000 {
+                                break 'step err("too many instructions this tick (infinite loop?)");
+                            }
+                        }
+                    }
+                    Op::EnterTry(idx) => {
+                        let extra = lease.get();
+                        let spec = &cp.try_handlers[idx as usize];
+                        extra.try_stack.push(ActiveTry {
+                            catch_pc: spec.catch_pc as usize,
+                            stack_len: stack.len(),
+                            arg_depth: extra.arg_groups.len(),
+                            place_depth: extra.places.len(),
+                            implied_depth: extra.implied_types.len(),
+                            implied: f.implied,
+                            iter_depth: extra.iters.len(),
+                            range_depth: extra.ranges.len(),
+                            switch_depth: extra.switch_vals.len(),
+                            interp_depth: extra.interp_marks.len(),
+                        });
+                        self.try_depth += 1;
+                    }
+                    Op::LeaveTry => {
+                        let extra = lease.get();
+                        if extra.try_stack.pop().is_some() {
+                            self.try_depth = entry_try_depth + extra.try_stack.len();
+                        }
+                    }
+                    Op::Throw => {
+                        let v = stack.pop().unwrap();
+                        break 'step Err(self.throw_value(v));
+                    }
+                    Op::CatchBindSlot(slot) => {
+                        let exc = pending_exc.take().unwrap_or(Value::Null);
+                        rebind_slot_declared(f, cp, slot as usize);
+                        self.write_slot(f, slot as usize, exc);
+                    }
+
+                    Op::IterStart(spec_idx) => {
+                        let extra = lease.get();
+                        let spec = &cp.iter_lists[spec_idx as usize];
+                        let cont = stack.pop().unwrap();
+                        let mark = self.gc_root_lens(task);
+                        let state = match self.live(cont) {
+                            Value::List(l) => {
+                                let contents_id = l.borrow().contents_of();
+                                if let Some(id) = contents_id {
+                                    if id == self.world {
+                                        let ids = self.filtered_world_objects(spec.filter_ty, spec.input_type);
+                                        IterState::World(ids.into_iter())
+                                    } else {
+                                        iter_atom_contents_state(self, id, spec.filter_ty, spec.input_type)
+                                    }
+                                } else {
+                                    let backing = self.resolve_args_list(&l);
+                                    let mut items = backing.as_ref().unwrap_or(&l).borrow().iter_order();
+                                    if spec.filter_ty.is_some() || spec.input_type.is_some() {
+                                        items.retain(|it| {
+                                            spec.filter_ty.is_none_or(|ty| self.istype(it, ty))
+                                                && spec.input_type.is_none_or(|ty| self.matches_input_type(it, ty))
+                                        });
+                                    }
+                                    for it in &items {
+                                        if it.is_gc() {
+                                            self.gc_push_root(it.clone());
+                                        }
+                                    }
+                                    IterState::List(items.into_iter())
+                                }
+                            }
+                            Value::Ref(id) => {
+                                if !spec.has_in_list {
+                                    let ids = self.implicit_loop_objects(spec.filter_ty, spec.input_type);
+                                    IterState::World(ids.into_iter())
+                                } else if id == self.world {
+                                    let ids = self.filtered_world_objects(spec.filter_ty, spec.input_type);
+                                    IterState::World(ids.into_iter())
+                                } else {
+                                    iter_atom_contents_state(self, id, spec.filter_ty, spec.input_type)
+                                }
+                            }
+                            _ => IterState::List(Vec::new().into_iter()),
+                        };
+                        extra.scope_marks.push(mark);
+                        stmt_base = self.gc_root_lens(task);
+                        extra.iters.push(state);
+                    }
+                    Op::IterStartRangeTurfs(spec_idx) => {
+                        let extra = lease.get();
+                        let spec = &cp.iter_range_turfs[spec_idx as usize];
+                        let mut dist = None;
+                        let mut center = None;
+                        let arg_count = spec.arg_count as usize;
+                        let mut args = [Value::Null, Value::Null];
+                        for i in (0..arg_count).rev() {
+                            args[i] = stack.pop().unwrap();
+                        }
+                        for v in args.iter().take(arg_count) {
+                            match v {
+                                Value::Num(_) | Value::Text(_) => dist = self.view_extent(v),
+                                Value::Ref(id) => center = Some(*id),
+                                _ => {}
+                            }
+                        }
+                        let mark = self.gc_root_lens(task);
+                        let mut center = center.or_else(|| f.usr.as_ref());
+                        let mut empty = center.is_none();
+                        if let Some(c) = center {
+                            if self.obj(c).is_some_and(|o| o.kind == Kind::Client) {
+                                if dist.is_none() {
+                                    dist = Some(self.client_view_extent(c));
+                                }
+                                center = self.obj(c).and_then(|o| o.vars.get_sym(sym::MOB)).and_then(Value::as_ref);
+                                if center.is_none() {
+                                    empty = true;
+                                }
+                            }
+                        }
+                        let mut buf = [ObjId(0); 25];
+                        let mut small_len = 0u8;
+                        let mut big: Option<Vec<ObjId>> = None;
+                        let all_turfs = self.ty_turf == Some(spec.filter_ty);
+                        if !empty {
+                            let c = center.unwrap();
+                            if let Some(origin) = self.obj(c) {
+                                let loc = origin.loc;
+                                if origin.kind != Kind::Turf
+                                    && loc.and_then(|id| self.obj(id)).is_some_and(|obj| obj.kind != Kind::Turf)
+                                {
+                                    let parent = loc.unwrap();
+                                    let area_matches: Vec<ObjId> = self.obj(parent)
+                                        .filter(|pobj| pobj.kind == Kind::Area)
+                                        .map(|pobj| {
+                                            pobj.contents.iter().filter(|&tid| {
+                                                (!spec.exclude_center || tid != c)
+                                                    && self.obj(tid).is_some_and(|o| {
+                                                        o.kind == Kind::Turf
+                                                            && (all_turfs || self.is_subtype(o.ty, spec.filter_ty))
+                                                    })
+                                            }).collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if area_matches.len() > buf.len() {
+                                        big = Some(area_matches.clone());
+                                    } else {
+                                        for (i, &tid) in area_matches.iter().enumerate() {
+                                            buf[i] = tid;
+                                        }
+                                        small_len = area_matches.len() as u8;
+                                    }
+                                    for tid in area_matches {
+                                        self.gc_push_id_root(tid);
+                                    }
+                                } else if let Some((cx, cy, cz)) = self.coords(c) {
+                                    self.gc_push_id_root(c);
+                                    let (rx, ry) = dist.unwrap_or_else(|| self.world_view_extent());
+                                    let x0 = (cx - rx).max(1);
+                                    let x1 = (cx + rx).min(self.maxx);
+                                    let y0 = (cy - ry).max(1);
+                                    let y1 = (cy + ry).min(self.maxy);
+                                    let count_bound = ((x1 - x0 + 1).max(0) * (y1 - y0 + 1).max(0)) as usize;
+                                    if count_bound > buf.len() {
+                                        big = Some(Vec::with_capacity(count_bound));
+                                    }
+                                    let mut try_push = |x: i32, y: i32| {
+                                        if let Some(&tid) = self.grid.get(&(x, y, cz)) {
+                                            if spec.exclude_center && tid == c {
+                                                return;
+                                            }
+                                            let ok = all_turfs
+                                                || self.obj(tid).is_some_and(|o| self.is_subtype(o.ty, spec.filter_ty));
+                                            if ok {
+                                                self.gc_push_id_root(tid);
+                                                if let Some(v) = &mut big {
+                                                    v.push(tid);
+                                                } else {
+                                                    buf[small_len as usize] = tid;
+                                                    small_len += 1;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if (cx - rx..=cx + rx).contains(&cx) && (cy - ry..=cy + ry).contains(&cy) {
+                                        try_push(cx, cy);
+                                    }
+                                    for x in x0..=x1 {
+                                        for y in y0..=y1 {
+                                            if x != cx || y != cy {
+                                                try_push(x, y);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        extra.scope_marks.push(mark);
+                        stmt_base = self.gc_root_lens(task);
+                        extra.iters.push(match big {
+                            Some(items) => IterState::Ids { items, idx: 0 },
+                            None => IterState::SmallIds { buf, len: small_len, idx: 0 },
+                        });
+                    }
+                    Op::IterStartKv(spec_idx) => {
+                        let extra = lease.get();
+                        let spec = &cp.iter_kvs[spec_idx as usize];
+                        let cont = stack.pop().unwrap();
+                        let mark = self.gc_root_lens(task);
+                        let mut pairs = Vec::new();
+                        if let Value::List(l) = self.live(cont) {
+                            if let Some(id) = l.borrow().contents_of() {
+                                for item_id in self.atom_contents(id) {
+                                    let k = Value::Ref(item_id);
+                                    if let Some(ty) = spec.decl_ty {
+                                        if !self.istype(&k, ty) {
+                                            continue;
+                                        }
+                                    }
+                                    self.gc_push_id_root(item_id);
+                                    pairs.push((k, Value::Null));
+                                }
+                            } else {
+                                let backing = self.resolve_args_list(&l);
+                                let lr = backing.as_ref().unwrap_or(&l);
+                                let borrowed = lr.borrow();
+                                for k in borrowed.iter_order() {
+                                    if let Some(ty) = spec.decl_ty {
+                                        if !self.istype(&k, ty) {
+                                            continue;
+                                        }
+                                    }
+                                    let v = borrowed.assoc.get(&k.key()).cloned().unwrap_or(Value::Null);
+                                    if k.is_gc() {
+                                        self.gc_push_root(k.clone());
+                                    }
+                                    if v.is_gc() {
+                                        self.gc_push_root(v.clone());
+                                    }
+                                    pairs.push((k, v));
+                                }
+                            }
+                        }
+                        extra.scope_marks.push(mark);
+                        stmt_base = self.gc_root_lens(task);
+                        extra.iters.push(IterState::Kv(pairs.into_iter()));
+                    }
+                    Op::IterNext(exit_pc) | Op::IterNextSlot(_, exit_pc) => {
+                        let extra = lease.get();
+                        let value = match extra.iters.last_mut().unwrap() {
+                            // The world snapshot preserves order without retaining atoms.
+                            IterState::World(ids) => ids.find(|id| self.obj(*id).is_some()).map(Value::Ref),
+                            IterState::List(items) => items.next(),
+                            IterState::Kv(pairs) => pairs.next().map(|(k, v)| { stack.push(k); v }),
+                            IterState::SmallIds { buf, len, idx } if *idx < *len => {
+                                let id = buf[*idx as usize];
+                                *idx += 1;
+                                Some(Value::Ref(id))
+                            }
+                            IterState::Ids { items, idx } if *idx < items.len() => {
+                                let id = items[*idx];
+                                *idx += 1;
+                                Some(Value::Ref(id))
+                            }
+                            _ => None,
+                        };
+                        match (value, op) {
+                            (Some(v), Op::IterNextSlot(slot, _)) => self.write_slot(f, slot as usize, v),
+                            (Some(v), _) => stack.push(v),
+                            (None, _) => pc = exit_pc as usize,
+                        }
+                    }
+                    Op::IterPop(n) => {
+                        let extra = lease.get();
+                        let mut earliest = None;
+                        for _ in 0..n {
+                            extra.iters.pop();
+                            earliest = extra.scope_marks.pop();
+                        }
+                        if let Some(m) = earliest {
+                            self.gc_truncate_roots(task, m.0, m.1, m.2);
+                            stmt_base = m;
+                        }
+                    }
+
+                    Op::RangeInit => {
+                        let extra = lease.get();
+                        let step = stack.pop().unwrap().as_num().unwrap_or(1.0);
+                        let end = stack.pop().unwrap().as_num().unwrap_or(0.0);
+                        let start = stack.pop().unwrap().as_num().unwrap_or(0.0);
+                        extra.ranges.push(RangeState { cur: start, end, step });
+                    }
+                    Op::RangeNext(exit_pc) | Op::RangeNextSlot(_, exit_pc) => {
+                        let extra = lease.get();
+                        let r = extra.ranges.last_mut().unwrap();
+                        let active = if r.step > 0.0 {
+                            r.cur <= r.end
+                        } else if r.step < 0.0 {
+                            r.cur >= r.end
+                        } else {
+                            false
+                        };
+                        if active {
+                            let val = r.cur;
+                            r.cur += r.step;
+                            if let Op::RangeNextSlot(slot, _) = op {
+                                let s = slot as usize;
+                                if let Value::Num(n) = &mut f.slot_locals[s] {
+                                    *n = val;
+                                    if s < f.arg_params && f.args_used.get() {
+                                        self.sync_arg_item(f, s, &f.slot_locals[s]);
+                                    }
+                                } else {
+                                    self.write_slot(f, s, Value::Num(val));
+                                }
+                            } else {
+                                stack.push(Value::Num(val));
+                            }
+                        } else {
+                            pc = exit_pc as usize;
+                        }
+                    }
+                    Op::RangePop(n) => {
+                        let extra = lease.get();
+                        for _ in 0..n {
+                            extra.ranges.pop();
+                        }
+                    }
+
+                    Op::SwitchPush => {
+                        let extra = lease.get();
+                        let v = stack.pop().unwrap();
+                        let mark = self.gc_root_lens(task);
+                        if v.is_gc() {
+                            self.gc_push_root(v.clone());
+                        }
+                        extra.switch_vals.push((mark, v));
+                        stmt_base = self.gc_root_lens(task);
+                    }
+                    Op::SwitchMatchExact(target) => {
+                        let extra = lease.get();
+                        let case_v = stack.pop().unwrap();
+                        let input = &extra.switch_vals.last().unwrap().1;
+                        if input.dm_eq(&case_v) {
+                            let (mark, _) = extra.switch_vals.pop().unwrap();
+                            self.gc_truncate_roots(task, mark.0, mark.1, mark.2);
+                            stmt_base = mark;
+                            pc = target as usize;
+                        }
+                    }
+                    Op::SwitchMatchRange(target) => {
+                        let extra = lease.get();
+                        let hi = stack.pop().unwrap();
+                        let lo = stack.pop().unwrap();
+                        let input = extra.switch_vals.last().unwrap().1.clone();
+                        let in_range = match (input.as_num(), lo.as_num(), hi.as_num()) {
+                            (Some(x), Some(a), Some(b)) => x >= a && x <= b,
+                            _ => false,
+                        };
+                        if in_range {
+                            let (mark, _) = extra.switch_vals.pop().unwrap();
+                            self.gc_truncate_roots(task, mark.0, mark.1, mark.2);
+                            stmt_base = mark;
+                            pc = target as usize;
+                        }
+                    }
+                    Op::SwitchTable(idx) => {
+                        let extra = lease.get();
+                        let (mark, input) = extra.switch_vals.pop().unwrap();
+                        let tab = &cp.switch_tables[idx as usize];
+                        let target = match &input {
+                            Value::Null => tab.null_target.unwrap_or(tab.default_target),
+                            Value::Num(n) => {
+                                let bits = if *n == 0.0 { 0.0f32.to_bits() } else { n.to_bits() };
+                                tab.nums.get(&bits).copied().unwrap_or(tab.default_target)
+                            }
+                            Value::Text(t) => {
+                                tab.strs.get(t.as_str()).copied().unwrap_or(tab.default_target)
+                            }
+                            _ => tab.default_target,
+                        };
+                        self.gc_truncate_roots(task, mark.0, mark.1, mark.2);
+                        stmt_base = mark;
+                        pc = target as usize;
+                    }
+                    Op::SwitchPop => {
+                        let extra = lease.get();
+                        let (mark, _) = extra.switch_vals.pop().unwrap();
+                        self.gc_truncate_roots(task, mark.0, mark.1, mark.2);
+                        stmt_base = mark;
+                    }
+
+                    Op::Spawn(spec_idx) => {
+                        let sp = &cp.spawn_specs[spec_idx as usize];
+                        let delay = if sp.has_delay {
+                            stack.pop().unwrap().as_num().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay);
+                        if delay < 0.0 && self.frame_src_deleted(f) { break 'step Ok(true); }
+                    }
+                    Op::Del => {
+                        let v = stack.pop().unwrap();
+                        if let Value::Ref(id) = self.live(v) {
+                            vtry!(self.delete(id));
+                        }
+                    }
+                    Op::Crash(has_msg) => {
+                        let msg = if has_msg {
+                            self.flat(&stack.pop().unwrap()).to_string()
+                        } else {
+                            String::new()
+                        };
+                        break 'step err(msg);
+                    }
+
+                    Op::CallNative(nop, argc) => {
+                        let base = stack.len() - argc as usize;
+                        let out = vtry!(self.exec_native_op(f, nop, &stack[base..]));
+                        stack.truncate(base);
+                        stack.push(out);
+                    }
+                    Op::CallBuiltinSlice(packed) => {
+                        let (si, argc) = unpack_u24_u8(packed);
+                        let (_, name) = cp.syms[si];
+                        let base = stack.len() - argc;
+                        let out = vtry!(self.native_global_pos(f, name, &stack[base..]));
+                        stack.truncate(base);
+                        stack.push(out);
+                    }
+                    Op::CallGlobalPos(packed) => {
+                        let (si, argc) = unpack_u24_u8(packed);
+                        let (sym, name) = cp.syms[si];
+                        let base = stack.len() - argc;
+                        let out = vtry!(self.call_global_pos(f, sym, name, &stack[base..]));
+                        stack.truncate(base);
+                        stack.push(out);
+                    }
+                    Op::CallUnscopedPos(packed) => {
+                        let (si, argc) = unpack_u24_u8(packed);
+                        let (sym, name) = cp.syms[si];
+                        let base = stack.len() - argc;
+                        let out = vtry!(self.call_unscoped_pos(f, sym, name, &stack[base..]));
+                        stack.truncate(base);
+                        stack.push(out);
+                    }
+                    Op::SelfMethod0(ic) | Op::SlotMethod0(_, ic) => {
+                        let recv = match op {
+                            Op::SlotMethod0(slot, _) => self.vm_load_slot(&f.slot_locals[slot as usize]),
+                            _ => self.read_frame_src(f),
+                        };
+                        stack.push(vtry!(self.vm_call_ic(cp, ic, recv, &[], f.usr.clone())));
+                    }
+                    Op::CallProcPos(packed) => {
+                        let (ic_idx, argc) = unpack_u24_u8(packed);
+                        let base = stack.len() - argc;
+                        let recv = std::mem::replace(&mut stack[base - 1], Value::Null);
+                        let out = vtry!(self.vm_call_ic(cp, ic_idx as u32, recv, &stack[base..], f.usr.clone()));
+                        stack.truncate(base - 1);
+                        stack.push(out);
+                    }
+                    Op::CallSelfPos(argc) => {
+                        let base = stack.len() - argc as usize;
+                        let out = vtry!(self.call_self_pos(f, &stack[base..]));
+                        stack.truncate(base);
+                        stack.push(out);
+                    }
+                    Op::CallParentPos(argc) => {
+                        let out = if argc == 0xFF {
+                            vtry!(self.call_compiled_parent(cp, f, None))
+                        } else {
+                            let base = stack.len() - argc as usize;
+                            let res = vtry!(self.call_compiled_parent(cp, f, Some(&stack[base..])));
+                            stack.truncate(base);
+                            res
+                        };
+                        stack.push(out);
+                    }
+                    Op::BeginArgs => lease.get().arg_groups.push(Vec::new()),
+                    Op::AppendArg(name) => {
+                        let extra = lease.get();
+                        let key = name.checked_sub(1).map(|idx| cp.syms[idx as usize].1.to_owned());
+                        extra.arg_groups.last_mut().unwrap().push((key, stack.pop().unwrap()));
+                    }
+                    Op::SpreadArgs => {
+                        let extra = lease.get();
+                        self.vm_expand_args(stack.pop().unwrap(), extra.arg_groups.last_mut().unwrap());
+                    }
+                    Op::SaveArgs(idx) => {
+                        let extra = lease.get();
+                        let args = take_named_args(&cp.named_calls[idx as usize], &mut stack, &mut extra.arg_groups);
+                        extra.arg_groups.push(args);
+                    }
+                    Op::ExternalLibrary => {
+                        let value = stack.pop().unwrap();
+                        stack.push(Value::str(&self.flat(&value)));
+                    }
+                    Op::ExternalTarget(has_library) => {
+                        let func = stack.pop().unwrap();
+                        let target = if has_library {
+                            let library = stack.pop().unwrap();
+                            Value::External(Rc::new((self.flat(&library).to_string(), self.flat(&func).to_string())))
+                        } else if matches!(func, Value::External(_)) {
+                            func
+                        } else {
+                            break 'step err("Invalid external function reference");
+                        };
+                        stack.push(target);
+                    }
+                    Op::CallUnscopedNamed(idx) | Op::CallGlobalNamed(idx) | Op::CallProcNamed(idx)
+                    | Op::CallSelfNamed(idx) | Op::CallParentNamed(idx) | Op::DynamicCall(idx)
+                    | Op::ExternalCall(idx) | Op::NewMiniNamed(idx) => {
+                        let sp = &cp.named_calls[idx as usize];
+                        let args = take_named_args(sp, &mut stack, &mut lease.get().arg_groups);
+                        let out = match op {
+                            Op::CallUnscopedNamed(_) => self.call_unscoped_named(f, sp.sym, sp.name, args),
+                            Op::CallGlobalNamed(_) => self.call_global_pub(f, sp.name, args),
+                            Op::CallSelfNamed(_) => self.invoke(cp.ty, cp.idx, cp.pname, f.src.clone(), f.usr.clone(), args),
+                            Op::CallParentNamed(_) => match self.parent_proc(cp.ty, cp.idx, cp.pname) {
+                                Some((ty, idx)) => self.invoke(ty, idx, cp.pname, f.src.clone(), f.usr.clone(), args),
+                                None => Ok(Value::Null),
+                            },
+                            Op::DynamicCall(_) => self.dynamic_call(f, &lease.get().arg_groups.pop().unwrap(), args),
+                            Op::ExternalCall(_) => {
+                                let Value::External(target) = stack.pop().unwrap() else { unreachable!() };
+                                let values: Vec<_> = args.into_iter().map(|(_, v)| v).collect();
+                                self.call_ext(&target.0, &target.1, &values, f.usr.clone())
+                            }
+                            Op::NewMiniNamed(_) => {
+                                let Value::Path(ty) = stack.pop().unwrap() else { break 'step err("new on a non-type value") };
+                                self.new_value(ty, CallArgs::Named(args), f.usr.clone(), None)
+                            }
+                            _ => self.call_proc_args(stack.pop().unwrap(), sp.sym, sp.name, CallArgs::Named(args), f.usr.clone()),
+                        };
+                        stack.push(vtry!(out));
+                    }
+
+                    Op::CopyLiteralList(idx) => {
+                        let list = cp.literal_lists[idx as usize].copy();
+                        stack.push(Value::List(Rc::new(RefCell::new(list))));
+                    }
+                    Op::MakeListPos(n) => {
+                        let base = stack.len() - n as usize;
+                        let items = stack.drain(base..).collect();
+                        stack.push(Value::list(items));
+                    }
+                    Op::MakeListSpec(idx) => {
+                        let spec = &cp.list_specs[idx as usize];
+                        let total: usize = spec.is_assoc.iter().map(|&a| if a { 2 } else { 1 }).sum();
+                        let base = stack.len() - total;
+                        let mut drained = stack.drain(base..);
+                        let mut list = DmList::default();
+                        list.items = smallvec::SmallVec::with_capacity(spec.is_assoc.len());
+                        list.alist = spec.is_alist;
+                        for &is_assoc in spec.is_assoc.iter() {
+                            if is_assoc {
+                                let k = drained.next().unwrap();
+                                let v = drained.next().unwrap();
+                                let known = list.contains(&k);
+                                list.assoc.insert(k.key(), v);
+                                if !known {
+                                    list.items.push(k);
+                                }
+                            } else {
+                                let v = drained.next().unwrap();
+                                if !(spec.is_alist && list.contains(&v)) {
+                                    list.items.push(v);
+                                }
+                            }
+                        }
+                        drop(drained);
+                        stack.push(Value::List(Rc::new(RefCell::new(list))));
+                    }
+                    Op::InterpIcon => {
+                        let v = stack.last_mut().unwrap();
+                        *v = Value::Text(self.inline_icon(v));
+                    }
+                    Op::InterpStr(idx) | Op::PlainText(idx) => {
+                        let is_interp = matches!(op, Op::InterpStr(_));
+                        let extra = lease.get();
+                        let spec = &cp.interps[idx as usize];
+                        if is_interp && spec.count == 1 && !spec.pop_scope {
+                            if let Some(Value::Text(input)) = stack.last_mut() {
+                                if input.is_short_plain() {
+                                    *input = spec.render_text(input.clone());
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
+                        let base = stack.len() - spec.count;
+                        let mut args = Vec::with_capacity(spec.count);
+                        for v in stack.drain(base..) {
+                            if let Value::Ref(id) = v {
+                                if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                                    if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {
+                                        let t = vtry!(self.invoke(pt, pidx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                        if let Value::Text(txt) = t {
+                                            args.push(text::Arg::Text(txt));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            args.push(self.to_arg(&v));
+                        }
+                        if spec.pop_scope {
+                            if let Some(m) = extra.interp_marks.pop() {
+                                self.gc_truncate_roots(task, m.0, m.1, m.2);
+                            }
+                        }
+                        stack.push(Value::Text(Text::interp(spec.template.clone(), args)));
+                    }
+                    Op::NewPrefab(idx) | Op::NewImplicit(idx) => {
+                        let extra = lease.get();
+                        let sp = &cp.news[idx as usize];
+                        let ov_base = stack.len() - sp.overrides.len();
+                        if !sp.overrides.is_empty() {
+                            let ovs: Vec<Value> = stack.drain(ov_base..).collect();
+                            for (_, old) in std::mem::take(&mut self.prefab_overrides) {
+                                self.gc_release(&old);
+                            }
+                            for ((sym, _), v) in sp.overrides.iter().zip(ovs) {
+                                self.gc_retain(&v);
+                                self.prefab_overrides.push((*sym, v));
+                            }
+                        }
+                        let ty = sp.ty.unwrap();
+                        let out = if let Some(idx) = sp.named {
+                            let args = take_named_args(&cp.named_calls[idx as usize], &mut stack, &mut extra.arg_groups);
+                            vtry!(self.new_value(ty, CallArgs::Named(args), f.usr.clone(), None))
+                        } else {
+                            let arg_base = stack.len() - sp.argc as usize;
+                            let out = vtry!(self.new_value(ty, CallArgs::Pos(&stack[arg_base..]), f.usr.clone(), None));
+                            stack.truncate(arg_base);
+                            out
+                        };
+                        stack.push(out);
+                    }
+                    Op::NewMiniExpr(argc) => {
+                        let base = stack.len() - usize::from(argc) - 1;
+                        let Value::Path(ty) = stack[base] else { break 'step err("new on a non-type value") };
+                        let out = vtry!(self.new_value(ty, CallArgs::Pos(&stack[base + 1..]), f.usr.clone(), None));
+                        stack.truncate(base);
+                        stack.push(out);
+                    }
+                    Op::PickBranch(count) => {
+                        pc += crate::natives::rand_below(count) as usize;
+                    }
+                    Op::PickWeighted(count) => {
+                        let start = stack.len() - count as usize;
+                        let weights = &stack[start..];
+                        let mut roll = crate::natives::rand_unit()
+                            * weights.iter().map(|v| v.as_num().unwrap_or(0.0)).sum::<f32>();
+                        let choice = weights.iter().position(|v| {
+                            roll -= v.as_num().unwrap_or(0.0);
+                            roll < 0.0
+                        }).unwrap_or(weights.len() - 1);
+                        stack.truncate(start);
+                        pc += choice;
+                    }
+                    Op::PickOne => {
+                        let value = stack.pop().unwrap();
+                        stack.push(vtry!(self.vm_pick_one(value)));
+                    }
+                    Op::Input(idx) => {
+                        let extra = lease.get();
+                        let spec = &cp.inputs[idx as usize];
+                        let in_list_val = spec.has_in_list.then(|| stack.pop().unwrap());
+                        let arg_pairs = take_named_args(&cp.named_calls[spec.arg_spec as usize], &mut stack, &mut extra.arg_groups);
+                        let vals: Vec<Value> = arg_pairs.into_iter().map(|(_, v)| v).collect();
+                        let (target, rest) = match vals.first() {
+                            Some(v @ Value::Ref(_)) if vals.len() >= 2 => (v.clone(), &vals[1..]),
+                            _ => (f.usr.clone(), &vals[..]),
+                        };
+                        let msg = rest.first().cloned().unwrap_or(Value::Null);
+                        let title = rest.get(1).cloned().unwrap_or(Value::Null);
+                        let default = rest.get(2).filter(|v| !matches!(v, Value::Null)).map(|v| self.flat(v).to_string());
+                        let cancelable = spec.input_type.is_some_and(|t| t.contains(dm::ast::InputType::NULL));
+                        let out = match in_list_val {
+                            Some(lval) => {
+                                let options: Vec<Value> = match self.live(lval) {
+                                    Value::List(l) => self.list_items_vec(&l),
+                                    _ => Vec::new(),
+                                };
+                                let labels: Vec<String> = options.iter().map(|o| self.flat(o).to_string()).collect();
+                                let pick = vtry!(self.prompt(&target, "list", &msg, &title, &labels, default, cancelable));
+                                if matches!(pick, Value::Null) {
+                                    Value::Null
+                                } else {
+                                    let chosen = self.flat(&pick);
+                                    options.into_iter().zip(labels).find(|(_, l)| **l == *chosen).map(|(o, _)| o).unwrap_or(Value::Null)
+                                }
+                            }
+                            None => {
+                                let kind = match spec.input_type {
+                                    Some(t) if t.contains(dm::ast::InputType::NUM) => "num",
+                                    Some(t) if t.contains(dm::ast::InputType::MESSAGE) => "message",
+                                    _ => "text",
+                                };
+                                vtry!(self.prompt(&target, kind, &msg, &title, &[], default, cancelable))
+                            }
+                        };
+                        stack.push(out);
+                    }
+                    Op::Locate(has_container) => {
+                        let container = has_container.then(|| stack.pop().unwrap());
+                        let needle = stack.pop().unwrap();
+                        stack.push(self.vm_locate(&needle, container));
+                    }
+                    Op::LocateArgs(spec) | Op::LocateArgsIn(spec) => {
+                        let extra = lease.get();
+                        let args = take_named_args(&cp.named_calls[spec as usize], &mut stack, &mut extra.arg_groups);
+                        let implied = stack.pop().unwrap();
+                        let coords = args.len() == 3;
+                        let value = if coords {
+                            let coord = |i: usize| args[i].1.as_num().unwrap_or(0.0) as i32;
+                            self.grid.get(&(coord(0), coord(1), coord(2))).copied().map_or(Value::Null, Value::Ref)
+                        } else {
+                            let mut values = args.into_iter().map(|(_, v)| v);
+                            let first = values.next().unwrap_or(implied);
+                            if matches!(op, Op::LocateArgsIn(_)) { first } else { self.vm_locate(&first, values.next()) }
+                        };
+                        stack.push(value);
+                        if matches!(op, Op::LocateArgsIn(_)) { stack.push(Value::bool(!coords)); }
+                    }
+                    Op::LocateCoords => {
+                        let z = stack.pop().unwrap().as_num().unwrap_or(0.0) as i32;
+                        let y = stack.pop().unwrap().as_num().unwrap_or(0.0) as i32;
+                        let x = stack.pop().unwrap().as_num().unwrap_or(0.0) as i32;
+                        stack.push(self.grid.get(&(x, y, z)).map_or(Value::Null, |id| Value::Ref(*id)));
+                    }
+
+                    Op::EvalExpr(idx) => {
+                        if vm_stats_enabled() { self.vm_stats.count("ast", expr_reason(cp.exprs[idx as usize])); }
+                        let out = vtry!(self.eval(f, cp.exprs[idx as usize]));
+                        stack.push(out);
+                    }
+                    Op::ExecAssign(idx) => {
+                        let sp = &cp.assigns[idx as usize];
+                        if vm_stats_enabled() {
+                            let reason = match sp.op {
+                                AssignOp::AndAssign => "&&=",
+                                AssignOp::OrAssign => "||=",
+                                AssignOp::AssignInto => ":=",
+                                _ => "assignment",
+                            };
+                            self.vm_stats.count("ast", reason);
+                        }
+                        let out = vtry!(self.assign(f, sp.op, sp.lhs, sp.rhs));
+                        stack.push(out);
+                    }
+                    Op::InitialField(idx) => {
+                        let base = stack.pop().unwrap();
+                        let (sym, name) = cp.syms[idx as usize];
+                        let value = match base {
+                            Value::Path(_) => vtry!(self.get_var_sym(&base, sym)),
+                            Value::Null => Value::Null,
+                            _ => match self.type_of_value(&base) {
+                                Some(t) => vtry!(self.initial_type_var(t, name)),
+                                None => break 'step err(format!("initial() of {}.{name}", base.type_name())),
+                            },
+                        };
+                        stack.push(value);
+                    }
+                    Op::InitialIdent(idx) => {
+                        let (sym, name) = cp.syms[idx as usize];
+                        let ty = f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty);
+                        let value = if let Some(ty) = ty.filter(|_| !f.has_local(sym)) {
+                            vtry!(self.initial_type_var(ty, name))
+                        } else {
+                            let place = vtry!(self.ident_place_read_sym(f, sym, name));
+                            vtry!(self.read(f, &place))
+                        };
+                        stack.push(value);
+                    }
+                    Op::AstIssaved(idx) => {
+                        self.vm_stats.count("ast", "issaved");
+                        let e = cp.exprs[idx as usize];
+                        let p = vtry!(self.place_of(f, e));
+                        let b = self.saved_place(&p);
+                        stack.push(Value::bool(b));
+                    }
+                    Op::IsTypeDeclared(idx) => {
+                        let value = stack.pop().unwrap();
+                        let found = match self.expr_decl_type(f, cp.exprs[idx as usize]) {
+                            Some(ty) => self.istype(&value, ty),
+                            None => !matches!(value, Value::Null),
+                        };
+                        stack.push(Value::bool(found));
+                    }
+                    Op::SavefileRShift(idx) => {
+                        self.vm_stats.count("ast", "savefile-shift");
+                        let sp = &cp.assigns[idx as usize];
+                        let out = vtry!(self.eval_rshift_or_savefile(f, sp.lhs, sp.rhs));
+                        stack.push(out);
+                    }
+
+                    Op::ReturnDefault => {
+                        *default_result.take().expect("parameter default block") = stack.pop();
+                        break 'step Ok(true);
+                    }
+                    Op::Ret => {
+                        let v = stack.pop().unwrap_or(Value::Null);
+                        if v.is_gc() {
+                            self.gc_retain(&v);
+                        }
+                        let old = std::mem::replace(&mut f.dot, v);
+                        if old.is_gc() {
+                            self.gc_release(&old);
+                        }
+                        break 'step Ok(true);
+                    }
+                    Op::RetVoid => {
+                        break 'step Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+
+            match step_res {
+                Ok(true) => {
+                    self.recycle_value_vec(stack);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(mut e) => {
+                    if e.loc.is_none() {
+                        if let Some(li) = cur_loc_idx {
+                            e.loc = Some(blk.locs[li as usize]);
+                        }
+                    }
+                    if let Some(handler) = lease.0.as_mut().and_then(|state| state.try_stack.pop()) {
+                        let extra = lease.get();
+                        self.enter_frame_catch(f);
+                        let exc = self.make_exception(&e);
+                        pending_exc = Some(exc);
+                        self.try_depth = entry_try_depth + extra.try_stack.len();
+
+                        // Unwind stack & scopes to catch handler entry depth.
+                        stack.truncate(handler.stack_len);
+                        extra.arg_groups.truncate(handler.arg_depth);
+                        extra.places.truncate(handler.place_depth);
+                        extra.implied_types.truncate(handler.implied_depth);
+                        f.implied = handler.implied;
+                        extra.ranges.truncate(handler.range_depth);
+                        if extra.iters.len() > handler.iter_depth
+                            || extra.switch_vals.len() > handler.switch_depth
+                            || extra.interp_marks.len() > handler.interp_depth
+                        {
+                            // Pop all scopes back down to earliest popped root mark.
+                            let mut earliest: Option<(usize, usize, usize)> = None;
+                            while extra.switch_vals.len() > handler.switch_depth {
+                                let (m, _) = extra.switch_vals.pop().unwrap();
+                                earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));
+                            }
+                            while extra.iters.len() > handler.iter_depth {
+                                extra.iters.pop();
+                                if let Some(m) = extra.scope_marks.pop() {
+                                    earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));
+                                }
+                            }
+                            while extra.interp_marks.len() > handler.interp_depth {
+                                let m = extra.interp_marks.pop().unwrap();
+                                earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));
+                            }
+                            if let Some(m) = earliest {
+                                self.gc_truncate_roots(task, m.0, m.1, m.2);
+                                stmt_base = m;
+                            }
+                        }
+                        pc = handler.catch_pc;
+                        continue;
+                    }
+                    self.recycle_value_vec(stack);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn vm_set_index(&mut self, f: &mut Frame, base: Value, idx: Value, mut val: Value) -> RtResult<()> {
+        if let (Value::List(l), Value::Num(n)) = (&base, &idx) {
+            if val.is_gc() {
+                let ok = {
+                    let b = l.borrow();
+                    let i = *n as usize;
+                    b.is_plain() && b.assoc.is_empty() && *n >= 1.0 && i <= b.items.len()
+                };
+                if ok {
+                    let mode = self.gc_list_mode(l);
+                    self.gc_retain_in_mode(l, mode, &val);
+                    let old = std::mem::replace(&mut l.borrow_mut().items[*n as usize - 1], val);
+                    if old.is_gc() {
+                        self.gc_release_in_mode(mode, &old);
+                    }
+                    return Ok(());
+                }
+            } else {
+                let replaced = {
+                    let mut b = l.borrow_mut();
+                    let i = *n as usize;
+                    if b.is_plain() && b.assoc.is_empty() && *n >= 1.0 && i <= b.items.len() {
+                        Some(std::mem::replace(
+                            &mut b.items[i - 1],
+                            std::mem::replace(&mut val, Value::Null),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = replaced {
+                    if old.is_gc() {
+                        let mode = self.gc_list_mode(l);
+                        self.gc_release_in_mode(mode, &old);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        match base {
+            Value::List(l) => self.write(f, &Place::ListIdx(l, idx), val),
+            other if self.is_vector(&other) => err("cannot write to indexed value in this type of list"),
+            other => self.write(f, &Place::OverloadIdx(other, idx), val),
+        }
+    }
+
+    #[inline]
+    fn vm_load_slot(&self, value: &Value) -> Value {
+        match value {
+            Value::Num(n) => Value::Num(*n),
+            Value::Null => Value::Null,
+            Value::Path(p) => Value::Path(*p),
+            Value::Ref(id) if self.obj(*id).is_some() => Value::Ref(*id),
+            Value::Ref(_) => Value::Null,
+            Value::List(_) => self.live(value.clone()),
+            other => other.clone(),
+        }
+    }
+
+    #[inline(always)]
+    fn vm_is_plain_field_obj(&self, base: &Value) -> bool {
+        let Value::Ref(id) = base else { return false };
+        let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
+            return false;
+        };
+        obj.kind.is_atom()
+            || (obj.kind == Kind::Datum
+                && (self.type_flags.get(obj.ty.index()).copied().unwrap_or(0)
+                    & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                    == 0)
+    }
+
+    /// Ultra-fast unboxed `f32` plain-field read using the FieldIC monomorphic head.
+    /// Returns `Some(n)` iff receiver is a live plain atom/datum whose field value is `Value::Num(n)`.
+    #[inline(always)]
+    pub(crate) fn vm_read_num_field_ic(&self, cp: &CProc, ic_idx: u32, base: &Value) -> Option<f32> {
+        let Value::Ref(id) = base else { return None };
+        let obj = self.objs.get(id.0 as usize)?.as_deref()?;
+        if !obj.kind.is_atom()
+            && !(obj.kind == Kind::Datum
+                && (self.type_flags.get(obj.ty.index()).copied().unwrap_or(0)
+                    & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                    == 0)
+        {
+            return None;
+        }
+        let (name, flags, slot0_ptr, slot0_idx) = cp.field_ics.read(ic_idx as usize, |ic| {
+            (ic.sym, ic.flags, ic.syms_ptrs[0], ic.slots[0])
+        });
+        if (flags & FIELD_IC_PLAIN_READ) == 0 {
+            return None;
+        }
+        if let Some(own_val) = obj.vars.get_own_sym(name) {
+            return match own_val {
+                Value::Num(n) => Some(*n),
+                _ => None,
+            };
+        }
+        let slot = if (flags & FIELD_IC_LOW_SYM) != 0 {
+            obj.vars.defaults.low_slots().get(name.0 as usize).copied().unwrap_or(u16::MAX)
+        } else {
+            let syms_ptr = obj.vars.defaults.syms.as_ptr() as usize;
+            if slot0_ptr == syms_ptr {
+                slot0_idx
+            } else if let Some(s) = cp.field_ics.update(ic_idx as usize, |ic| ic.probe(syms_ptr)) {
+                s
+            } else {
+                let s = obj.vars.defaults.slot(name).unwrap_or(u16::MAX);
+                cp.field_ics.update(ic_idx as usize, |ic| ic.insert(syms_ptr, s));
+                s
+            }
+        };
+        if slot != u16::MAX {
+            if let Value::Num(n) = obj.vars.defaults.at(slot as usize) {
+                return Some(*n);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn vm_frame_field(&mut self, cp: &CProc, ic: u32, receiver: &Value) -> RtResult<Value> {
+        if let Value::List(_) = receiver {
+            let live = self.live(receiver.clone());
+            return self.vm_get_field_ic(cp, ic, &live);
+        }
+        self.vm_field(cp, ic, receiver, true)
+    }
+
+    #[inline]
+    fn vm_get_field_ic(&mut self, cp: &CProc, ic_idx: u32, base: &Value) -> RtResult<Value> {
+        self.vm_field(cp, ic_idx, base, false)
+    }
+
+    #[inline]
+    fn vm_field(&mut self, cp: &CProc, ic_idx: u32, base: &Value, frame_receiver: bool) -> RtResult<Value> {
+        let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
+        if let Value::List(list) = base {
+            if name == sym::LEN {
+                return Ok(Value::Num(self.list_len(list) as f32));
+            }
+        }
+        let Value::Ref(id) = base else {
+            return self.get_var_sym(base, name);
+        };
+        let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
+            return self.get_var_sym(if frame_receiver { &Value::Null } else { base }, name);
+        };
+        let ty = obj.ty;
+        // Fast path for plain instance/default vars (the vast majority of reads).
+        // Atoms can never carry Datum-only special flags (`PIXLOC|SAVEFILE|VECTOR|DM_FILTER`),
+        // so we avoid indexing `self.type_flags` for all atoms.
+        if (flags & FIELD_IC_PLAIN_READ) != 0
+            && (obj.kind.is_atom()
+                || (obj.kind == Kind::Datum
+                    && (self.type_flags.get(ty.index()).copied().unwrap_or(0)
+                        & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                        == 0))
+        {
+            if let Some(own_val) = obj.vars.get_own_sym(name) {
+                if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                if matches!(own_val, Value::LazyEmptyList) {
+                    return Ok(self.materialize_empty_list_var(*id, name));
+                }
+                let value = own_val.clone();
+                return Ok(if value.is_gc() { self.live(value) } else { value });
+            }
+            let slot = if (flags & FIELD_IC_LOW_SYM) != 0 {
+                if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                obj.vars.defaults.low_slots().get(name.0 as usize).copied().unwrap_or(u16::MAX)
+            } else {
+                let syms_ptr = obj.vars.defaults.syms.as_ptr() as usize;
+                if let Some(s) = cp.field_ics.update(ic_idx as usize, |ic| ic.probe(syms_ptr)) {
+                    if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                    s
+                } else {
+                    let s = obj.vars.defaults.slot(name).unwrap_or(u16::MAX);
+                    cp.field_ics.update(ic_idx as usize, |ic| ic.insert(syms_ptr, s));
+                    if vm_stats_enabled() { self.vm_stats.field_ic_misses += 1; }
+                    s
+                }
+            };
+            if slot != u16::MAX {
+                let val = obj.vars.defaults.at(slot as usize);
+                if matches!(val, Value::LazyEmptyList) {
+                    return Ok(self.materialize_empty_list_var(*id, name));
+                }
+                let value = val.clone();
+                return Ok(if value.is_gc() { self.live(value) } else { value });
+            }
+            return self.get_var_sym(base, name);
+        }
+        // The runtime type of a non-appearance datum/atom is immutable, and
+        // atom `loc` / `x` / `y` / `z` are stored directly without VarStore lookup.
+        if name == sym::TYPE && !matches!(obj.kind, Kind::Appearance) && self.ty_dm_filter != Some(ty) {
+            return Ok(Value::Path(ty));
+        }
+        if name == sym::LOC && obj.kind.is_atom() {
+            return Ok(obj.loc.map(|l| self.live(Value::Ref(l))).unwrap_or(Value::Null));
+        }
+        if matches!(name, sym::X | sym::Y | sym::Z) && obj.kind.is_atom() {
+            let (x, y, z) = match obj.kind {
+                Kind::Turf => obj.xyz,
+                Kind::Area => self.atom_var_coords(*id),
+                _ => obj
+                    .loc
+                    .and_then(|loc| self.obj(loc))
+                    .filter(|lo| lo.kind == Kind::Turf)
+                    .map(|lo| lo.xyz)
+                    .unwrap_or((0, 0, 0)),
+            };
+            return Ok(Value::Num(match name {
+                sym::X => x,
+                sym::Y => y,
+                _ => z,
+            } as f32));
+        }
+        self.get_var_sym(base, name)
+    }
+
+    #[inline]
+    fn vm_set_field_ic(&mut self, cp: &CProc, ic_idx: u32, base: Value, val: Value) -> RtResult<()> {
+        let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
+        if (flags & FIELD_IC_PLAIN_WRITE) != 0 && !crate::interp::trace_write_active() {
+            if let Value::Ref(id) = base {
+                if let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) {
+                    let ty = obj.ty;
+                    if obj.kind.is_atom()
+                        || (obj.kind == Kind::Datum
+                            && (self.type_flags.get(ty.index()).copied().unwrap_or(0)
+                                & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                                == 0)
+                    {
+                        let exists = if obj.vars.get_own_sym(name).is_some() {
+                            if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                            true
+                        } else if (flags & FIELD_IC_LOW_SYM) != 0 {
+                            if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                            obj.vars.defaults.low_slots().get(name.0 as usize).copied().unwrap_or(u16::MAX) != u16::MAX
+                        } else {
+                            let syms_ptr = obj.vars.defaults.syms.as_ptr() as usize;
+                            let slot = if let Some(s) = cp.field_ics.update(ic_idx as usize, |ic| ic.probe(syms_ptr)) {
+                                if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                                s
+                            } else {
+                                let s = obj.vars.defaults.slot(name).unwrap_or(u16::MAX);
+                                cp.field_ics.update(ic_idx as usize, |ic| ic.insert(syms_ptr, s));
+                                if vm_stats_enabled() { self.vm_stats.field_ic_misses += 1; }
+                                s
+                            };
+                            slot != u16::MAX
+                        };
+                        if exists {
+                            if val.is_gc() {
+                                self.gc_retain(&val);
+                            }
+                            let old = self.obj_mut(id).unwrap().vars.insert_sym(name, val);
+                            if let Some(old) = old {
+                                if old.is_gc() {
+                                    self.gc_release(&old);
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        self.set_var_sym(&base, name, val)
+    }
+
+    #[inline]
+    fn vm_call_ic(
+        &mut self,
+        cp: &CProc,
+        ic_idx: u32,
+        recv: Value,
+        args: &[Value],
+        usr: Value,
+    ) -> RtResult<Value> {
+        let (ic_sym, ic_name) = cp.call_ics.read(ic_idx as usize, |ic| (ic.sym, ic.name));
+        if let Value::Ref(id) = recv {
+            if let Some(o) = self.obj(id) {
+                let obj_ty = o.ty;
+                if o.kind == Kind::Appearance || self.has_type_flag(obj_ty, tflags::VECTOR | tflags::SAVEFILE) {
+                    return self.call_proc_pos(recv, ic_sym, ic_name, args, usr);
+                }
+                let layout = self.method_layout(obj_ty);
+                let hit = cp.call_ics.read(ic_idx as usize, |ic| ic.entries.iter().find(|e| e.cached_ty == layout).copied());
+                let proc_id = if let Some(entry) = hit {
+                    if vm_stats_enabled() { self.vm_stats.call_ic_hits += 1; }
+                    entry.proc_id
+                } else {
+                    if vm_stats_enabled() { self.vm_stats.call_ic_misses += 1; }
+                    let proc_id = self.resolve_proc_dispatch(layout, ic_sym, ic_name).unwrap_or(u32::MAX);
+                    cp.call_ics.update(ic_idx as usize, |ic| {
+                        let slot = (ic.next_slot & 3) as usize;
+                        ic.next_slot = ic.next_slot.wrapping_add(1);
+                        ic.entries[slot] = CallICEntry { cached_ty: layout, proc_id };
+                    });
+                    proc_id
+                };
+                if proc_id == u32::MAX { return self.native_method_pos(&recv, ic_name, args, usr); }
+                return self.invoke_proc_entry_pos(proc_id, recv, usr, args);
+            }
+        }
+        self.call_proc_pos(recv, ic_sym, ic_name, args, usr)
+    }
+
+    #[inline]
+    fn exec_native_op(&mut self, f: &mut Frame, op: NativeOp, a: &[Value]) -> RtResult<Value> {
+        let v0 = a.first().unwrap_or(&Value::Null);
+        match op {
+            NativeOp::ValuesSum => Ok(Value::Num(v0.values_sum())),
+            NativeOp::GetStep => Ok(self.native_get_step(a)),
+            NativeOp::IsNull => Ok(Value::bool(matches!(v0, Value::Null))),
+            NativeOp::IsText => Ok(Value::bool(matches!(v0, Value::Text(_)))),
+            NativeOp::IsNum => Ok(Value::bool(matches!(v0, Value::Num(_)))),
+            NativeOp::IsList => Ok(Value::bool(matches!(v0, Value::List(_)))),
+            NativeOp::IsPath => {
+                if a.len() == 1 {
+                    Ok(Value::bool(matches!(v0, Value::Path(_))))
+                } else {
+                    let parent = a.get(1).unwrap_or(&Value::Null);
+                    Ok(Value::bool(matches!((v0, parent), (Value::Path(p), Value::Path(t)) if self.is_subtype(*p, *t))))
+                }
+            }
+            NativeOp::IsMob => Ok(Value::bool(self.kind(v0) == Some(Kind::Mob))),
+            NativeOp::IsObj => Ok(Value::bool(matches!(self.kind(v0), Some(Kind::Obj | Kind::Movable)))),
+            NativeOp::IsTurf => Ok(Value::bool(self.kind(v0) == Some(Kind::Turf))),
+            NativeOp::IsArea => Ok(Value::bool(self.kind(v0) == Some(Kind::Area))),
+            NativeOp::IsLoc => Ok(Value::bool(self.kind(v0).is_some_and(|k| k.is_atom()))),
+            NativeOp::IsType => {
+                let t = a.get(1).unwrap_or(&Value::Null);
+                if let Value::Path(ty) = t {
+                    Ok(Value::bool(self.istype(v0, *ty)))
+                } else {
+                    self.native_global_pos(f, "istype", a)
+                }
+            }
+            NativeOp::Length => match v0 {
+                Value::Text(t) => Ok(Value::Num(t.as_str().len() as f32)),
+                Value::List(l) => Ok(Value::Num(self.list_len(l) as f32)),
+                _ => self.native_global_pos(f, "length", a),
+            },
+            NativeOp::LowerText | NativeOp::UpperText => match v0 {
+                Value::Text(_) => Ok(self.global_text(f, native_op_name(op), a)?.unwrap()),
+                other => Ok(other.clone()),
+            },
+            NativeOp::Abs if !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(v0.as_num().unwrap_or(0.0).abs()))
+            }
+            NativeOp::Floor if !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(v0.as_num().unwrap_or(0.0).floor()))
+            }
+            NativeOp::Ceil if !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(v0.as_num().unwrap_or(0.0).ceil()))
+            }
+            NativeOp::Round if a.len() == 1 && !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(v0.as_num().unwrap_or(0.0).floor()))
+            }
+            NativeOp::Sqrt if !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(v0.as_num().unwrap_or(0.0).sqrt()))
+            }
+            NativeOp::Sin if !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(crate::natives::math::deg_sin_cos(v0.as_num().unwrap_or(0.0)).0))
+            }
+            NativeOp::Cos if !matches!(v0, Value::Ref(_)) => {
+                Ok(Value::Num(crate::natives::math::deg_sin_cos(v0.as_num().unwrap_or(0.0)).1))
+            }
+            NativeOp::Clamp => match a {
+                [Value::Num(value), Value::Num(first), Value::Num(second)] => {
+                    Ok(Value::Num(crate::natives::math::clamp_number(*value, *first, *second)))
+                }
+                _ => self.native_global_pos(f, "clamp", a),
+            },
+            NativeOp::Min | NativeOp::Max if a.iter().all(|v| matches!(v, Value::Num(_) | Value::Null)) => {
+                let is_min = matches!(op, NativeOp::Min);
+                let mut best = v0.as_num().unwrap_or(0.0);
+                for v in &a[1..] {
+                    let n = v.as_num().unwrap_or(0.0);
+                    if (is_min && n < best) || (!is_min && n > best) {
+                        best = n;
+                    }
+                }
+                Ok(Value::Num(best))
+            }
+            _ => self.native_global_pos(f, native_op_name(op), a),
+        }
+    }
+}

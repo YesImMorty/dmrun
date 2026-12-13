@@ -1,0 +1,62 @@
+// Comprehensive BYOND 516.1689 text macros: articles, pronouns, \s, \th, \roman, \ref, \icon, escapes.
+/obj/n_obj
+	name = "box"
+	gender = NEUTER
+/mob/m_mob
+	name = "Bob"
+	gender = MALE
+/mob/f_mob
+	name = "Alice"
+	gender = FEMALE
+/obj/p_obj
+	name = "gloves"
+	gender = PLURAL
+/obj/imp_cap
+	name = "\improper CPU"
+/obj/prop_low
+	name = "\proper desk"
+
+/world/New()
+	var/obj/n_obj/N = new
+	var/mob/m_mob/M = new
+	var/mob/f_mob/F = new
+	var/obj/p_obj/P = new
+	var/obj/imp_cap/IC = new
+	var/obj/prop_low/PL = new
+	var/datum/D = new
+
+	// 1. Pronouns across all 4 genders
+	for(var/atom/A in list(N, M, F, P))
+		world.log << "pro([A.gender]): [A] | \he/\He | \she/\She | \his/\His | \him | \himself | \herself | \hers"
+
+	// 2. Articles on atoms, proper/improper, plural, strings, numbers, datums, null
+	world.log << "art_atom: [N] | \the [N] | \The [N] | \a [N] | \A [N] | \an [N] | \An [N]"
+	world.log << "art_imp_prop: [IC] | \a [IC] | \the [IC] | [PL] | \a [PL] | \the [PL]"
+	world.log << "art_plural: [P] | \the [P] | \a [P] | \A [P] | \an [P]"
+	world.log << "art_str: \a ["apple"] | \A ["apple"] | \an ["banana"] | \An ["banana"] | \the ["apple"] | \The ["apple"] | \a ["Alice"] | \the ["Alice"]"
+	world.log << "art_heur: \a ["hour"] | \a ["university"] | \a ["one"] | \a ["umbrella"] | \a ["\improper FBI"] | \a ["\improper AI"] | \a ["\improper Apple"] | \a ["\proper apple"] | \a [""]"
+	world.log << "art_misc: a_d=\a [D] | the_d=\the [D] | a_n=\a [null] | the_n=\the [null] | a_num=\a [5] | the_num=\the [5]"
+
+	// 3. Sentence-start capitalization
+	world.log << "sent: [N]. [N]! [N]? <b>[N]</b> | \the [N]. \the [N]"
+
+	// 4. \s pluralization on numbers, atoms, text, null, datum
+	world.log << "s_num: [0] dog\s | [1] dog\s | [2] dog\s | [-1] dog\s | [1.5] dog\s | [0.5] dog\s"
+	world.log << "s_other: [N] run\s | [M] run\s | [P] run\s | ["hi"]\s | [""]\s | [null]\s | [D]\s"
+
+	// 5. \th ordinals (0..121, negatives, floats, non-numbers)
+	world.log << "th: [0]\th [1]\th [2]\th [3]\th [4]\th [10]\th [11]\th [12]\th [13]\th [14]\th [21]\th [22]\th [23]\th [111]\th [112]\th [113]\th [121]\th"
+	world.log << "th_edge: [-1]\th [-2]\th [-3]\th [-11]\th [-21]\th [1.5]\th [2.9]\th ["3"]\th [null]\th [D]\th"
+
+	// 6. \roman / \Roman (0, 1..9999, >=10000, negatives, floats, non-numbers)
+	world.log << "rom: \roman[0]|\roman[1]|\roman[4]|\roman[9]|\roman[42]|\roman[1999]|\roman[3999]|\roman[4999]|\roman[5000]|\roman[9999]|\roman[10000]|\roman[-5]|\roman[-9999]|\roman[-10000]|\roman[3.9]|\roman[-0.5]|\roman[null]|\roman["5"]"
+	world.log << "ROM: \Roman[0]|\Roman[1]|\Roman[4]|\Roman[9]|\Roman[42]|\Roman[1999]|\Roman[3999]|\Roman[5000]|\Roman[10000]|\Roman[-5]|\Roman[-1999]"
+
+	// 7. \ref round-trip & \icon & escapes (\< \> \x \u \U \... \b \i \red)
+	var/r = "\ref[N]"
+	world.log << "ref_ok: [locate(r) == N]"
+	world.log << "esc: \< \> \\ \" \x41 \u0042 \U000043"
+	var/ell = "ab\..."
+	world.log << "ell: len=[length(ell)] c3=[text2ascii(ell, 3)] c4=[text2ascii(ell, 4)]"
+	world.log << "fmt_strip: \b bold \i italic \red red \blue blue \green green \black black \white white"
+	del world

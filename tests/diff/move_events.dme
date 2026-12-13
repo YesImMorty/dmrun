@@ -1,0 +1,70 @@
+// Move() event order: Exit, Enter (asking Cross), Exited, Uncrossed, Entered, area Entered, Crossed; Bump on refusal; view() blocked by opaque walls; block().
+/world/maxx = 9
+/world/maxy = 9
+/world/maxz = 1
+/area/room
+/turf/wall
+	density = 1
+	opacity = 1
+/obj/thing
+	var/tag2 = ""
+	Crossed(atom/movable/AM)
+		world.log << "[tag2] Crossed by [AM:tag2]"
+	Uncrossed(atom/movable/AM)
+		world.log << "[tag2] Uncrossed by [AM:tag2]"
+	Cross(atom/movable/AM)
+		world.log << "[tag2] Cross? [AM:tag2]"
+		return ..()
+	Bump(atom/A)
+		world.log << "[tag2] Bump [A:type]"
+/turf
+	Enter(atom/movable/AM, atom/old)
+		. = ..()
+		if(istype(AM, /obj/thing) && AM:tag2 == "mover")
+			world.log << "Enter [x],[y] -> [.]"
+	Exit(atom/movable/AM, atom/new_loc)
+		. = ..()
+		if(istype(AM, /obj/thing) && AM:tag2 == "mover")
+			world.log << "Exit [x],[y]"
+	Entered(atom/movable/AM, atom/old)
+		if(istype(AM, /obj/thing) && AM:tag2 == "mover")
+			world.log << "Entered [x],[y] from [old:x],[old:y]"
+	Exited(atom/movable/AM, atom/new_loc)
+		if(istype(AM, /obj/thing) && AM:tag2 == "mover")
+			world.log << "Exited [x],[y] to [new_loc:x],[new_loc:y]"
+/area/room
+	Entered(atom/movable/AM, atom/old)
+		if(istype(AM, /obj/thing))
+			world.log << "area Entered by [AM:tag2]"
+	Exited(atom/movable/AM)
+		if(istype(AM, /obj/thing))
+			world.log << "area Exited by [AM:tag2]"
+/world/New()
+	var/area/room/R = new
+	R.contents += locate(3,1,1)
+	var/obj/thing/m = new(locate(1,1,1))
+	m.tag2 = "mover"
+	m.density = 1
+	var/obj/thing/o = new(locate(2,1,1))
+	o.tag2 = "floor-obj"
+	world.log << "move1 [m.Move(locate(2,1,1), EAST)]"
+	world.log << "move2 [m.Move(locate(3,1,1), EAST)]"
+	var/obj/thing/blocker = new(locate(4,1,1))
+	blocker.tag2 = "blocker"
+	blocker.density = 1
+	world.log << "move3 [m.Move(locate(4,1,1), EAST)]"
+	new /turf/wall(locate(3,2,1))
+	world.log << "move4 [m.Move(locate(3,2,1), NORTH)]"
+	for(var/y in 1 to 9)
+		new /turf/wall(locate(5,y,1))
+	var/obj/eye = new(locate(3,5,1))
+	var/count = 0
+	var/far = 0
+	for(var/turf/T in view(5, eye))
+		count++
+		if(T.x > 5) far++
+	world.log << "view turfs [count] beyond wall [far] range [length(range(1, eye))] oview [length(oview(1, eye))]"
+	world.log << "block [length(block(locate(1,1,1), locate(3,3,1)))] [length(block(1,1,1, 2,2,1))]"
+	var/turf/T3 = locate(3,1,1)
+	world.log << "area [m.loc.loc == R] [(T3 in R)] [T3.loc == R]"
+	del world

@@ -1,0 +1,18 @@
+// step_to()/get_step_to() path around obstacles when the mover is dense (here the only shortest path); Min stops them.
+/world/maxx = 9
+/world/maxy = 9
+/world/maxz = 1
+/world/New()
+	for(var/y in 1 to 7)
+		locate(5,y,1):density = 1
+	var/obj/o = new(locate(3,3,1))
+	o.density = 1
+	var/turf/T = locate(7,3,1)
+	for(var/i in 1 to 10)
+		var/r = step_to(o, T)
+		world.log << "step_to [r] -> [o.x],[o.y]"
+	o.loc = locate(1,1,1)
+	world.log << "min [step_to(o, locate(3,1,1), 2)] [o.x]"
+	var/obj/ghost = new(locate(3,3,1))
+	world.log << "non-dense [get_step_to(ghost, T):x],[get_step_to(ghost, T):y]"
+	del world

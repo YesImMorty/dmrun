@@ -1,0 +1,1653 @@
+//! Immutable wire rows live in the client snapshots which actually use them.
+//! Evicting a snapshot releases its witnesses. Admission of new witnesses is
+//! also limited across all clients, including overlapping old/new snapshots.
+use super::*;
+use std::cell::Cell;
+use std::mem::size_of;
+use std::sync::OnceLock;
+
+pub(super) const CACHE_BYTES: usize = 96 << 20;
+pub(super) const CACHE_ROWS: usize = 262_144;
+
+#[derive(Default)]
+pub(super) struct Budget {
+    pub bytes: Cell<usize>,
+    pub rows: Cell<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Placement {
+    World { x: i32, y: i32, z: i32, rank: u8, glide: Option<u32> },
+    Image { x: i32, y: i32, z: i32, rank: u8, glide: u32, loc: ObjId, anchor: [f32; 2], mouse: u8, loc_plane: u32 },
+    Screen,
+    ScreenImage {
+        host: ObjId,
+        anchor_x: i32,
+        anchor_y: i32,
+        loc_plane: u32,
+        non_override: bool,
+    },
+}
+
+const SCREEN_KEYWORDS: [&str; 9] = [
+    "CENTER", "WEST", "EAST", "NORTH", "SOUTH", "LEFT", "RIGHT", "TOP", "BOTTOM",
+];
+
+fn is_screen_keyword_prefix(up: &str) -> bool {
+    SCREEN_KEYWORDS.iter().any(|kw| {
+        up == *kw
+            || up
+                .strip_prefix(kw)
+                .is_some_and(|r| r.starts_with('+') || r.starts_with('-') || r.starts_with(' '))
+    })
+}
+
+fn split_map_prefix(piece: &str) -> (Option<&str>, &str) {
+    let Some((prefix, rest)) = piece.split_once(':') else {
+        return (None, piece);
+    };
+    let p = prefix.trim();
+    let rest = rest.trim();
+    if p.is_empty() || rest.is_empty() {
+        return (None, piece);
+    }
+    let first = p.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return (None, piece);
+    }
+    if !p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'[' | b']')) {
+        return (None, piece);
+    }
+    let up = p.to_ascii_uppercase();
+    if is_screen_keyword_prefix(&up) {
+        return (None, piece);
+    }
+    (Some(p), rest)
+}
+
+fn split_screen_range(piece: &str) -> (&str, Option<&str>) {
+    let lower = piece.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" to ") {
+        let a = piece[..pos].trim();
+        let b = piece[pos + 4..].trim();
+        if !b.is_empty() {
+            return (a, Some(b));
+        }
+    }
+    (piece, None)
+}
+
+fn starts_with_word(up: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| {
+        up.strip_prefix(w)
+            .is_some_and(|r| r.is_empty() || !r.as_bytes()[0].is_ascii_alphabetic())
+    })
+}
+
+/// Parse one or more chained signed numeric pixel offset terms (`"6"`, `"-4"`, `"--6"`, `"+-4"`),
+/// mirroring `crates/dmrun-client-core/src/screen_loc.rs::parse_signed_sum`.
+fn parse_signed_sum(input: &str) -> Option<f32> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == len {
+        return None;
+    }
+    let mut total = 0.0_f32;
+    let mut term_idx = 0usize;
+    while i < len {
+        let mut sign = 1.0_f32;
+        let mut sign_count = 0usize;
+        while i < len && matches!(bytes[i], b'+' | b'-') {
+            if bytes[i] == b'-' {
+                sign = -sign;
+            }
+            sign_count += 1;
+            if sign_count > 2 {
+                return None;
+            }
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if term_idx > 0 && sign_count == 0 {
+            return None;
+        }
+        let num_start = i;
+        let mut digits = 0usize;
+        let mut saw_dot = false;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                digits += 1;
+                i += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        let num = input[num_start..i].parse::<f32>().ok()?;
+        if !num.is_finite() {
+            return None;
+        }
+        total += sign * num;
+        term_idx += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    (term_idx > 0).then_some(total)
+}
+
+fn shift_screen_axis(axis: &str, delta: i32) -> String {
+    let trimmed = axis.trim();
+    if delta == 0 || trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    match trimmed.split_once(':') {
+        Some((tile_expr, px_expr)) => {
+            if px_expr.contains(':') {
+                return trimmed.to_owned();
+            }
+            let Some(px) = parse_signed_sum(px_expr) else {
+                return trimmed.to_owned();
+            };
+            let total = f64::from(px) + f64::from(delta);
+            let tile = tile_expr.trim();
+            if total.fract() == 0.0 && total >= f64::from(i32::MIN) && total <= f64::from(i32::MAX) {
+                format!("{tile}:{}", total as i32)
+            } else {
+                format!("{tile}:{total}")
+            }
+        }
+        None => format!("{trimmed}:{delta}"),
+    }
+}
+
+fn shift_screen_point(part: &str, dx: i32, dy: i32) -> String {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.split_once(',') {
+        Some((a, b)) => {
+            let raw_a = a.trim();
+            let raw_b = b.trim();
+            let a_up = raw_a.to_ascii_uppercase();
+            let b_up = raw_b.to_ascii_uppercase();
+            let a_is_vert = starts_with_word(&a_up, &["NORTH", "SOUTH", "TOP", "BOTTOM"]);
+            let b_is_horiz = starts_with_word(&b_up, &["EAST", "WEST", "LEFT", "RIGHT"]);
+            let (da, db) = if a_is_vert || b_is_horiz { (dy, dx) } else { (dx, dy) };
+            format!("{},{}", shift_screen_axis(raw_a, da), shift_screen_axis(raw_b, db))
+        }
+        None => {
+            let up = trimmed.to_ascii_uppercase();
+            if starts_with_word(&up, &["CENTER"]) {
+                format!("{},{}", shift_screen_axis(trimmed, dx), shift_screen_axis("CENTER", dy))
+            } else {
+                trimmed.to_owned()
+            }
+        }
+    }
+}
+
+/// Shift every coordinate in a BYOND `screen_loc` string by `(dx, dy)` logical pixels,
+/// matching `crates/dmrun-client-core/src/screen_loc.rs` syntax (`;` clauses, optional
+/// `map_id:` prefix, ` to ` ranges, single `"CENTER"`, and swapped vertical/horizontal keywords).
+pub(super) fn shift_screen_loc(spec: &str, dx: i32, dy: i32) -> String {
+    if dx == 0 && dy == 0 {
+        return spec.to_owned();
+    }
+    let mut out = String::with_capacity(spec.len() + 16);
+    for (idx, raw_piece) in spec.split(';').enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        let piece = raw_piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let (map_prefix, body) = split_map_prefix(piece);
+        if let Some(prefix) = map_prefix {
+            out.push_str(prefix);
+            out.push(':');
+        }
+        let (part_a, part_b) = split_screen_range(body);
+        out.push_str(&shift_screen_point(part_a, dx, dy));
+        if let Some(b) = part_b {
+            out.push_str(" to ");
+            out.push_str(&shift_screen_point(b, dx, dy));
+        }
+    }
+    out
+}
+
+type Locale = Option<std::num::NonZeroU64>;
+
+struct Witness {
+    placement: Placement,
+    locale: Locale,
+    name: Rc<str>,
+    screen_loc: Option<Rc<str>>,
+    icon_size: (u16, u16),
+    inputs: Rc<proof::Proof>,
+    budget: Rc<Budget>,
+    bytes: usize,
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.budget.bytes.set(self.budget.bytes.get() - self.bytes);
+        self.budget.rows.set(self.budget.rows.get() - 1);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Pose {
+    pub x: i32,
+    pub y: i32,
+    pub sx: i32,
+    pub sy: i32,
+    pub px: i32,
+    pub py: i32,
+    pub dir: i32,
+    pub glide: u32,
+    pub rank: u8,
+    pub name_start: u16,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PoseDelta {
+    pub id: ObjId,
+    pub x: i32,
+    pub y: i32,
+    pub sx: i32,
+    pub sy: i32,
+    pub dir: i32,
+    pub glide: u32,
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => { i += 1; break; }
+                        _ => i += 1,
+                    }
+                }
+                if depth == 0 { return Some(i); }
+            }
+            b'{' | b'[' => { depth += 1; i += 1; }
+            b'}' | b']' => {
+                if depth == 0 { return Some(i); }
+                depth -= 1;
+                i += 1;
+                if depth == 0 { return Some(i); }
+            }
+            b',' if depth == 0 => return Some(i),
+            _ => i += 1,
+        }
+    }
+    (depth == 0).then_some(i)
+}
+
+fn next_kept_field<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    loop {
+        if bytes.get(*pos) == Some(&b',') { *pos += 1; }
+        if *pos >= bytes.len() || bytes[*pos] == b'}' { return None; }
+        if bytes[*pos] != b'"' { return None; }
+        let field_start = *pos;
+        let mut i = *pos + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        if bytes.get(i) != Some(&b'"') || bytes.get(i + 1) != Some(&b':') { return None; }
+        let key = &bytes[field_start + 1..i];
+        let val_end = scan_json_value(bytes, i + 2)?;
+        *pos = val_end;
+        if !matches!(key, b"d" | b"step" | b"x" | b"y") {
+            return Some(&bytes[field_start..val_end]);
+        }
+    }
+}
+
+fn app_eq_ignoring_pose(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.first() != Some(&b'{') || bb.first() != Some(&b'{') { return false; }
+    let (mut pa, mut pb) = (1, 1);
+    loop {
+        match (next_kept_field(ab, &mut pa), next_kept_field(bb, &mut pb)) {
+            (Some(fa), Some(fb)) if fa == fb => {}
+            (None, None) => return ab.get(pa) == Some(&b'}') && bb.get(pb) == Some(&b'}'),
+            _ => return false,
+        }
+    }
+}
+
+/// Immutable, thread-safe wire payload for a row. Shared across clients and
+/// safely read by parallel view encoder workers without cloning `Rc<Row>`.
+pub(super) struct WireRow {
+    pub id: ObjId,
+    pub json: Box<str>,
+    pub(super) appearance: std::ops::Range<usize>,
+    pub(super) slot_tag: OnceLock<dictionary::SlotTag>,
+    pub(super) layers: OnceLock<Box<[dictionary::Layer]>>,
+    pub(super) binary_cache: OnceLock<Box<super::binary_wire::CachedWireBinary>>,
+    pose: Option<Pose>,
+}
+
+impl WireRow {
+    pub(super) fn pose_delta(&self, new: &WireRow) -> Option<PoseDelta> {
+        let (Some(a), Some(b)) = (self.pose, new.pose) else { return None };
+        if self.id != new.id || a.rank != b.rank || a.px != b.px || a.py != b.py {
+            return None;
+        }
+        let a_name = self.json.get(a.name_start as usize..self.appearance.start.saturating_sub(1))?;
+        let b_name = new.json.get(b.name_start as usize..new.appearance.start.saturating_sub(1))?;
+        if a_name != b_name { return None; }
+        let a_app = self.json.get(self.appearance.clone())?;
+        let b_app = new.json.get(new.appearance.clone())?;
+        app_eq_ignoring_pose(a_app, b_app).then_some(PoseDelta {
+            id: new.id,
+            x: b.x,
+            y: b.y,
+            sx: b.sx,
+            sy: b.sy,
+            dir: b.dir,
+            glide: b.glide,
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn test_stub(id: ObjId, json: &str, appearance: std::ops::Range<usize>) -> Self {
+        Self {
+            id,
+            json: json.into(),
+            appearance,
+            slot_tag: OnceLock::new(),
+            layers: OnceLock::new(),
+            binary_cache: OnceLock::new(),
+            pose: None,
+        }
+    }
+}
+
+pub(super) struct Row {
+    pub(super) wire: WireRow,
+    witness: Option<Box<Witness>>,
+}
+
+impl Row {
+    #[cfg(test)]
+    pub(super) fn test_from_wire(wire: WireRow) -> Self {
+        Self { wire, witness: None }
+    }
+}
+
+impl std::ops::Deref for Row {
+    type Target = WireRow;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.wire
+    }
+}
+
+impl Row {
+    // A retained screen row already passed the HUD eligibility checks. The
+    // root's revision covers screen_loc, appearance_flags, name and target.
+    #[inline]
+    pub(super) fn screen_reusable(&self, vm: &Vm, icon_size: (u16, u16), scratch: &mut Vec<proof::Input>) -> bool {
+        self.witness.as_deref().is_some_and(|w| {
+            w.placement == Placement::Screen
+                && w.icon_size == icon_size
+                && w.inputs.matches_revision(vm, self.wire.id, scratch)
+        })
+    }
+
+    /// Fast dependency check for a retained world row whose root `Stamp` was
+    /// already verified unchanged by `Tiles::at_turf`.
+    #[inline]
+    pub(super) fn world_deps_valid(&self, vm: &Vm, icon_size: (u16, u16), scratch: &mut Vec<proof::Input>) -> bool {
+        self.witness.as_deref().is_some_and(|w| {
+            w.icon_size == icon_size && w.inputs.matches_revision_deps_only(vm, self.wire.id, scratch)
+        })
+    }
+
+    /// Extract flat dependency checks for a tile's drawn rows.
+    pub(super) fn extract_flat_deps(
+        &self,
+        vm: &Vm,
+        icon_size: (u16, u16),
+        lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
+        children: &mut Vec<(ObjId, proof::Stamp)>,
+        has_interned: &mut bool,
+    ) -> bool {
+        self.witness.as_deref().is_some_and(|w| {
+            w.icon_size == icon_size && w.inputs.extract_flat_deps(vm, lists, children, has_interned)
+        })
+    }
+
+    /// Return the simple revision stamp of a screen row when it has no extra
+    /// dependencies, allowing flat zero-pointer-chase HUD revalidation.
+    #[inline]
+    pub(super) fn simple_screen_stamp(&self, icon_size: (u16, u16)) -> Option<proof::Stamp> {
+        let w = self.witness.as_deref()?;
+        if w.placement == Placement::Screen && w.icon_size == icon_size {
+            w.inputs.simple_stamp()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_witness(&self) -> bool {
+        self.witness.is_some()
+    }
+
+    pub(super) fn world_placement(&self) -> Option<Placement> {
+        self.witness.as_deref().map(|w| w.placement).filter(|p| matches!(p, Placement::World { .. }))
+    }
+}
+
+pub(super) type Handle = Rc<Row>;
+
+/// Read-only handle to a `WireRow` borrowed from main-thread `Handle`s during a
+/// synchronous parallel encoding pass.
+#[derive(Clone, Copy)]
+pub(super) struct WireRef(*const WireRow);
+
+// SAFETY: `WireRow` is immutable once built (with thread-safe `OnceLock` caches)
+// and is only dereferenced while the main thread keeps every owning `Handle` live
+// across the synchronous `rayon::ThreadPool::install` call.
+unsafe impl Send for WireRef {}
+unsafe impl Sync for WireRef {}
+
+impl WireRef {
+    #[inline]
+    pub(super) fn from_handle(h: &Handle) -> Self {
+        Self(&h.wire as *const WireRow)
+    }
+
+    #[inline]
+    pub(super) unsafe fn get<'a>(self) -> &'a WireRow {
+        &*self.0
+    }
+
+    #[inline]
+    pub(super) fn ptr_eq(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+/// Borrowed read-only slice of `Handle`s for parallel Phase 2 workers.
+#[derive(Clone, Copy)]
+pub(super) struct HandleSlice {
+    ptr: *const Handle,
+    len: usize,
+}
+
+// SAFETY: Workers only dereference `(*ptr.add(i)).wire`, never touching `Rc`
+// refcounts or `witness`, and the backing `Vec<Handle>` stays live and immutable
+// on the main thread for the entire synchronous Phase 2 pass.
+unsafe impl Send for HandleSlice {}
+unsafe impl Sync for HandleSlice {}
+
+impl HandleSlice {
+    #[inline]
+    pub(super) fn empty() -> Self {
+        Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn from_slice(slice: &[Handle]) -> Self {
+        Self { ptr: slice.as_ptr(), len: slice.len() }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) unsafe fn wire_at(&self, i: usize) -> &WireRow {
+        debug_assert!(i < self.len);
+        &(&*self.ptr.add(i)).wire
+    }
+
+    #[inline]
+    pub(super) unsafe fn wire_ref_at(&self, i: usize) -> WireRef {
+        debug_assert!(i < self.len);
+        WireRef::from_handle(&*self.ptr.add(i))
+    }
+}
+
+/// Borrowed read-only slice of `(index, Handle)` sparse patches for Phase 2 workers.
+#[derive(Clone, Copy)]
+pub(super) struct PatchSlice {
+    ptr: *const (usize, Handle),
+    len: usize,
+}
+
+// SAFETY: Same invariants as `HandleSlice`.
+unsafe impl Send for PatchSlice {}
+unsafe impl Sync for PatchSlice {}
+
+impl PatchSlice {
+    #[inline]
+    pub(super) fn empty() -> Self {
+        Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn from_slice(slice: &[(usize, Handle)]) -> Self {
+        Self { ptr: slice.as_ptr(), len: slice.len() }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) unsafe fn at(&self, i: usize) -> (usize, WireRef) {
+        debug_assert!(i < self.len);
+        let entry = &*self.ptr.add(i);
+        (entry.0, WireRef::from_handle(&entry.1))
+    }
+}
+
+/// Effective post-update sequence of rows for wire encoding without requiring
+/// `old_order` to be mutated in-place on worker threads.
+#[derive(Clone, Copy)]
+pub(super) enum WireSeq {
+    Slice(HandleSlice),
+    Patched { base: HandleSlice, patches: PatchSlice },
+}
+
+impl WireSeq {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match *self {
+            Self::Slice(s) => s.len(),
+            Self::Patched { base, .. } => base.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn for_each(&self, mut f: impl FnMut(usize, &WireRow)) {
+        match *self {
+            Self::Slice(s) => {
+                for i in 0..s.len() {
+                    f(i, s.wire_at(i));
+                }
+            }
+            Self::Patched { base, patches } => {
+                let mut p = 0;
+                let plen = patches.len();
+                for i in 0..base.len() {
+                    let row = if p < plen {
+                        let (pi, pr) = patches.at(p);
+                        if pi == i {
+                            p += 1;
+                            pr.get()
+                        } else {
+                            base.wire_at(i)
+                        }
+                    } else {
+                        base.wire_at(i)
+                    };
+                    f(i, row);
+                }
+            }
+        }
+    }
+
+    pub(super) unsafe fn full_bytes(&self) -> usize {
+        let mut total = 0usize;
+        self.for_each(|_, r| total += r.json.len());
+        total + self.len().saturating_sub(1)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Rows {
+    pub order: Vec<Handle>,
+    pub index: HashMap<ObjId, usize>,
+}
+
+impl Rows {
+    pub fn previous(&self, id: ObjId, position: usize) -> Option<&Handle> {
+        self.order.get(position).filter(|r| r.id == id).or_else(|| self.index.get(&id).and_then(|&i| self.order.get(i)))
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear();
+        self.index.reserve(self.order.len());
+        self.index.extend(self.order.iter().enumerate().map(|(i, r)| (r.id, i)));
+    }
+
+    #[cfg(test)]
+    pub fn update(
+        &mut self,
+        incoming: &mut Vec<Handle>,
+        patches: &mut Vec<(usize, Handle)>,
+        changed: &mut Vec<Handle>,
+        order: Option<&mut String>,
+        poses: Option<&mut Vec<PoseDelta>>,
+    ) -> bool {
+        self.update_with_binary_order(incoming, patches, changed, order, None, poses)
+    }
+
+    pub fn update_with_binary_order(
+        &mut self,
+        incoming: &mut Vec<Handle>,
+        patches: &mut Vec<(usize, Handle)>,
+        changed: &mut Vec<Handle>,
+        order: Option<&mut String>,
+        binary_order: Option<&mut dmrun_protocol::binary_view::OrderUpdate>,
+        mut poses: Option<&mut Vec<PoseDelta>>,
+    ) -> bool {
+        changed.clear();
+        if let Some(p) = poses.as_deref_mut() { p.clear(); }
+        if !patches.is_empty() {
+            if let Some(bo) = binary_order {
+                *bo = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
+            }
+            for (i, row) in patches.drain(..) {
+                let old = &self.order[i];
+                if old.json != row.json {
+                    if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.wire.pose_delta(&row.wire)) {
+                        poses_out.push(pose);
+                    } else {
+                        changed.push(row.clone());
+                    }
+                }
+                self.order[i] = row;
+            }
+            return !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty());
+        }
+        let mut reordered = incoming.len() != self.order.len();
+        for (i, row) in incoming.iter().enumerate() {
+            let old = match self.order.get(i) {
+                Some(old) if old.id == row.id => Some(old),
+                _ => {
+                    reordered = true;
+                    self.index.get(&row.id).map(|&j| &self.order[j])
+                }
+            };
+            // A hit never reads the JSON. An independently rebuilt handle
+            // (eviction, resync or equivalent DM write) may still be identical.
+            if let Some(old) = old {
+                if !Rc::ptr_eq(old, row) && old.json != row.json {
+                    if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.wire.pose_delta(&row.wire)) {
+                        poses_out.push(pose);
+                    } else {
+                        changed.push(row.clone());
+                    }
+                }
+            } else {
+                changed.push(row.clone());
+            }
+        }
+        if let Some(out) = order.filter(|_| reordered) {
+            write_order_runs_handles(out, &self.order, &self.index, incoming);
+        }
+        if let Some(bo) = binary_order {
+            *bo = if reordered {
+                super::binary_wire::build_order_runs(&self.order, &self.index, incoming)
+            } else {
+                dmrun_protocol::binary_view::OrderUpdate::Unchanged
+            };
+        }
+        std::mem::swap(&mut self.order, incoming);
+        incoming.clear();
+        if reordered {
+            self.reindex();
+        }
+        reordered || !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty())
+    }
+}
+
+// A camera step usually keeps long strips of the old ordered view.
+// A number is a literal ID; a pair copies a range of the previous frame.
+fn write_order_runs_handles(out: &mut String, old: &[Handle], index: &HashMap<ObjId, usize>, new: &[Handle]) {
+    out.push('[');
+    let mut i = 0;
+    while i < new.len() {
+        if i > 0 { out.push(','); }
+        let id = new[i].id;
+        if let Some(&start) = index.get(&id) {
+            let len = new[i..].iter().zip(&old[start..])
+                .take_while(|(a, b)| a.id == b.id).count();
+            if len >= 3 {
+                out.push('[');
+                push_u64(out, start as u64);
+                out.push(',');
+                push_u64(out, len as u64);
+                out.push(']');
+                i += len;
+                continue;
+            }
+        }
+        push_u32(out, id.0);
+        i += 1;
+    }
+    out.push(']');
+}
+
+/// Parallel-safe equivalent of `Rows::update` operating purely on read-only
+/// `HandleSlice`/`PatchSlice` inputs and an owned `index`.
+pub(super) unsafe fn update_wire(
+    old_order: HandleSlice,
+    index: &mut HashMap<ObjId, usize>,
+    incoming: HandleSlice,
+    patches: PatchSlice,
+    changed: &mut Vec<WireRef>,
+    order_runs: Option<&mut String>,
+    binary_order: Option<&mut dmrun_protocol::binary_view::OrderUpdate>,
+    mut poses: Option<&mut Vec<PoseDelta>>,
+) -> (bool, bool, WireSeq) {
+    changed.clear();
+    if let Some(p) = poses.as_deref_mut() { p.clear(); }
+    if !patches.is_empty() {
+        if let Some(bo) = binary_order {
+            *bo = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
+        }
+        for k in 0..patches.len() {
+            let (i, row_ref) = patches.at(k);
+            let old = old_order.wire_at(i);
+            let row = row_ref.get();
+            if old.json != row.json {
+                if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.pose_delta(row)) {
+                    poses_out.push(pose);
+                } else {
+                    changed.push(row_ref);
+                }
+            }
+        }
+        let any = !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty());
+        return (any, false, WireSeq::Patched { base: old_order, patches });
+    }
+    let old_len = old_order.len();
+    let new_len = incoming.len();
+    let mut reordered = new_len != old_len;
+    for i in 0..new_len {
+        let row_ref = incoming.wire_ref_at(i);
+        let row = row_ref.get();
+        let old_ref = if i < old_len && old_order.wire_at(i).id == row.id {
+            Some(old_order.wire_ref_at(i))
+        } else {
+            reordered = true;
+            index.get(&row.id).map(|&j| old_order.wire_ref_at(j))
+        };
+        if let Some(old_ref) = old_ref {
+            if !old_ref.ptr_eq(row_ref) {
+                let old = old_ref.get();
+                if old.json != row.json {
+                    if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.pose_delta(row)) {
+                        poses_out.push(pose);
+                    } else {
+                        changed.push(row_ref);
+                    }
+                }
+            }
+        } else {
+            changed.push(row_ref);
+        }
+    }
+    if let Some(out) = order_runs.filter(|_| reordered) {
+        out.push('[');
+        let mut i = 0;
+        while i < new_len {
+            if i > 0 { out.push(','); }
+            let id = incoming.wire_at(i).id;
+            if let Some(&start) = index.get(&id) {
+                let mut len = 0;
+                while i + len < new_len && start + len < old_len
+                    && incoming.wire_at(i + len).id == old_order.wire_at(start + len).id
+                {
+                    len += 1;
+                }
+                if len >= 3 {
+                    out.push('[');
+                    push_u64(out, start as u64);
+                    out.push(',');
+                    push_u64(out, len as u64);
+                    out.push(']');
+                    i += len;
+                    continue;
+                }
+            }
+            push_u32(out, id.0);
+            i += 1;
+        }
+        out.push(']');
+    }
+    if let Some(bo) = binary_order {
+        *bo = if reordered {
+            super::binary_wire::build_order_runs_wire(old_order, index, incoming)
+        } else {
+            dmrun_protocol::binary_view::OrderUpdate::Unchanged
+        };
+    }
+    if reordered {
+        index.clear();
+        index.reserve(new_len);
+        for i in 0..new_len {
+            index.insert(incoming.wire_at(i).id, i);
+        }
+    }
+    let any = reordered || !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty());
+    (any, reordered, WireSeq::Slice(incoming))
+}
+
+/// Keep the previous order in place while IDs match. Changes to a stationary
+/// view often replace just a handful of appearances in hundreds of rows.
+pub(super) struct Incoming<'a> {
+    old: &'a [Handle],
+    buf: &'a mut Vec<Handle>,
+    patches: &'a mut Vec<(usize, Handle)>,
+    prefix: usize,
+}
+
+impl<'a> Incoming<'a> {
+    pub fn new(old: &'a [Handle], buf: &'a mut Vec<Handle>, patches: &'a mut Vec<(usize, Handle)>) -> Self {
+        debug_assert!(buf.is_empty() && patches.is_empty());
+        Self { old, buf, patches, prefix: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.buf.is_empty() {
+            self.prefix
+        } else {
+            self.buf.len()
+        }
+    }
+
+    fn materialize(&mut self) {
+        self.buf.extend_from_slice(&self.old[..self.prefix]);
+        for (i, row) in self.patches.drain(..) { self.buf[i] = row; }
+    }
+
+    pub fn push(&mut self, row: &Handle) {
+        if self.buf.is_empty() {
+            if let Some(old) = self.old.get(self.prefix).filter(|old| Rc::ptr_eq(old, row) || old.id == row.id) {
+                if !Rc::ptr_eq(old, row) { self.patches.push((self.prefix, row.clone())); }
+                self.prefix += 1;
+                return;
+            }
+            self.materialize();
+        }
+        self.buf.push(row.clone());
+    }
+
+    pub fn extend(&mut self, rows: &[Handle]) {
+        if self.buf.is_empty() {
+            let end = self.prefix + rows.len();
+            if self.old.get(self.prefix..end).is_some_and(|old| old.iter().zip(rows).all(|(a, b)| Rc::ptr_eq(a, b))) {
+                self.prefix = end;
+                return;
+            }
+            for (i, row) in rows.iter().enumerate() {
+                self.push(row);
+                if !self.buf.is_empty() {
+                    self.buf.extend_from_slice(&rows[i + 1..]);
+                    break;
+                }
+            }
+            return;
+        }
+        self.buf.extend_from_slice(rows);
+    }
+
+    /// Resolve private image locations against the actual visible rows. A
+    /// stationary target generally keeps its index even if its appearance
+    /// changed. An unchanged prefix cannot contain any additional IDs.
+    pub fn image_positions(&self, old: &Rows, targets: &mut HashMap<ObjId, Option<(i32, i32, u8)>>) {
+        if targets.is_empty() { return; }
+        let unchanged = self.buf.is_empty();
+        let rows = if unchanged { &self.old[..self.prefix] } else { self.buf.as_slice() };
+        let position = |row: &Row| {
+            if let Some(Placement::World { x, y, rank, .. }) = row.witness.as_deref().map(|w| w.placement) {
+                return Some((x, y, rank));
+            }
+            // Uncached rows still have the exact world placement in their
+            // numeric wire prefix. It may differ from the turf of a container.
+            let mut fields = row.json.split(',').skip(1);
+            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        };
+        let mut missing = false;
+        for (id, target) in targets.iter_mut() {
+            if let Some(row) = old.index.get(id).and_then(|&i| {
+                let row = rows.get(i)?;
+                self.patches.binary_search_by_key(&i, |p| p.0).ok().map(|p| &self.patches[p].1).or(Some(row))
+            }).filter(|r| r.id == *id) {
+                *target = position(row);
+            } else {
+                missing = true;
+            }
+        }
+        if !unchanged && missing {
+            for row in &rows[self.prefix..] {
+                if let Some(target) = targets.get_mut(&row.id) { *target = position(row); }
+            }
+        }
+    }
+
+    pub fn finish(mut self, materialize: bool) -> bool {
+        if self.buf.is_empty() {
+            if !materialize && self.prefix == self.old.len() {
+                return self.patches.is_empty();
+            }
+            self.materialize();
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Builder {
+    // ObjIds are monotonic and include millions of never-visible datums. Keep
+    // just a four-byte index per slot and retain rows only while on screen.
+    indices: Vec<u32>,
+    world: Vec<WorldRow>,
+    pass: u64,
+    surface_types: Option<(usize, [Option<dm::objtree::NodeIndex>; 3])>,
+    pub inputs: Vec<proof::Input>,
+    pub buf: String,
+}
+
+struct WorldRow {
+    row: Handle,
+    placement: Placement,
+    locale: Locale,
+    pass: u64,
+    simple: Option<proof::Stamp>,
+    icon_size: (u16, u16),
+}
+
+impl Builder {
+    #[inline]
+    fn surface_types(&mut self, vm: &Vm) -> [Option<dm::objtree::NodeIndex>; 3] {
+        let vm_id = vm as *const Vm as usize;
+        if let Some((cached, tys)) = self.surface_types {
+            if cached == vm_id {
+                return tys;
+            }
+        }
+        let tys = [
+            vm.find_type("/obj/structure"),
+            vm.find_type("/obj/machinery"),
+            vm.find_type("/obj/item"),
+        ];
+        self.surface_types = Some((vm_id, tys));
+        tys
+    }
+
+    pub fn finish_pass(&mut self) {
+        let mut index = 0;
+        self.world.retain(|entry| {
+            let keep = entry.pass == self.pass;
+            if keep {
+                self.indices[entry.row.id.0 as usize] = index;
+                index += 1;
+            }
+            keep
+        });
+        self.pass = self.pass.checked_add(1).expect("view pass overflow");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn world_row(
+        &mut self,
+        vm: &mut Vm,
+        id: ObjId,
+        placement: Placement,
+        client: ObjId,
+        locale: Locale,
+        stamp: proof::Stamp,
+        icon_size: (u16, u16),
+        hint: Option<&Handle>,
+        budget: &Rc<Budget>,
+    ) -> Option<Handle> {
+        let slot = id.0 as usize;
+        let existing =
+            self.indices.get(slot).map(|&i| i as usize).filter(|&i| self.world.get(i).is_some_and(|e| e.row.id == id));
+        let previous = if let Some(i) = existing {
+            let e = &mut self.world[i];
+            if e.placement == placement && e.icon_size == icon_size && e.locale == locale {
+                if e.pass == self.pass || (e.simple == Some(stamp) && stamp.reusable()) {
+                    e.pass = self.pass;
+                    return Some(e.row.clone());
+                }
+                // Fast validation for turfs with lighting_object/area lists and
+                // atoms with overlays/vis_contents: avoids `self.row()`,
+                // `vm.catalog_for()`, `vm.view_name()`, and redundant `Stamp::of`.
+                if stamp.reusable()
+                    && e.row.witness.as_deref().is_some_and(|w| {
+                        w.inputs.matches_revision_with_stamp(vm, id, stamp, &mut self.inputs) == Some(true)
+                    })
+                {
+                    e.pass = self.pass;
+                    return Some(e.row.clone());
+                }
+            }
+            Some(e.row.clone())
+        } else if let Some(h) = hint {
+            // Revalidate a row retained on `Tile`/`Candidate` even after
+            // `Builder::finish_pass` evicted its redundant copy.
+            if stamp.reusable()
+                && h.witness.as_deref().is_some_and(|w| {
+                    w.placement == placement
+                        && w.icon_size == icon_size
+                        && w.locale == locale
+                        && w.inputs.matches_revision_with_stamp(vm, id, stamp, &mut self.inputs) == Some(true)
+                })
+            {
+                return Some(h.clone());
+            }
+            Some(h.clone())
+        } else {
+            None
+        };
+        let row = self.row_inner(vm, id, placement, client, locale, previous.as_ref(), None, budget)?;
+        if let Some(w) = &row.witness {
+            let simple = match &*w.inputs {
+                proof::Proof::Revision(stamp, None) => Some(*stamp),
+                _ => None,
+            };
+            let entry = WorldRow {
+                row: row.clone(),
+                placement,
+                locale,
+                pass: self.pass,
+                simple,
+                icon_size,
+            };
+            if let Some(i) = existing {
+                self.world[i] = entry;
+            } else {
+                if self.indices.len() <= slot {
+                    self.indices.resize(slot + 1, u32::MAX);
+                }
+                self.indices[slot] = self.world.len() as u32;
+                self.world.push(entry);
+            }
+        }
+        Some(row)
+    }
+
+    pub fn row_excluding(
+        &mut self,
+        vm: &mut Vm,
+        id: ObjId,
+        placement: Placement,
+        client: ObjId,
+        hidden_vis: &crate::fast::HashSet<ObjId>,
+        budget: &Rc<Budget>,
+    ) -> Option<Handle> {
+        let locale = vm.catalog_for(client).map(crate::i18n::Catalog::id);
+        self.row_inner(vm, id, placement, client, locale, None, Some(hidden_vis), budget)
+    }
+
+    pub fn row(
+        &mut self,
+        vm: &mut Vm,
+        id: ObjId,
+        placement: Placement,
+        client: ObjId,
+        previous: Option<&Handle>,
+        budget: &Rc<Budget>,
+    ) -> Option<Handle> {
+        let locale = vm.catalog_for(client).map(crate::i18n::Catalog::id);
+        self.row_inner(vm, id, placement, client, locale, previous, None, budget)
+    }
+
+    fn row_inner(
+        &mut self,
+        vm: &mut Vm,
+        id: ObjId,
+        placement: Placement,
+        client: ObjId,
+        locale: Locale,
+        previous: Option<&Handle>,
+        hidden_vis: Option<&crate::fast::HashSet<ObjId>>,
+        budget: &Rc<Budget>,
+    ) -> Option<Handle> {
+        let icon_size = vm.world_icon_size();
+        let same_app_overrides = |w: &Witness| -> bool {
+            match (w.placement, placement) {
+                (
+                    Placement::ScreenImage { loc_plane: old_p, non_override: old_no, .. },
+                    Placement::ScreenImage { loc_plane: new_p, non_override: new_no, .. },
+                ) => old_p == new_p && old_no == new_no,
+                (Placement::ScreenImage { .. }, _) | (_, Placement::ScreenImage { .. }) => false,
+                _ => true,
+            }
+        };
+        let valid = previous
+            .filter(|_| hidden_vis.is_none())
+            .and_then(|r| Some((r, r.witness.as_deref()?)))
+            .filter(|(_, w)| {
+                w.icon_size == icon_size
+                    && same_app_overrides(w)
+                    && w.inputs.matches(vm, id, &mut self.inputs)
+            });
+        if let Some((old, w)) = valid {
+            if old.json.is_empty() {
+                return Some(old.clone());
+            }
+            let same_labels = match placement {
+                Placement::World { .. } => {
+                    let unchanged_name = (w.locale == locale && matches!(*w.inputs, proof::Proof::Revision(..)))
+                        || (locale.is_none()
+                            && vm.obj(id).is_some_and(
+                                |o| matches!(o.vars.get_sym(sym::NAME), Some(Value::Text(t)) if t.flat_ptr_eq(&w.name)),
+                            ));
+                    unchanged_name || vm.view_name(id, vm.catalog_for(client)).as_ref() == &*w.name
+                }
+                Placement::Image { .. } => true,
+                Placement::Screen if matches!(*w.inputs, proof::Proof::Revision(..)) => true,
+                Placement::Screen => {
+                    let o = vm.obj(id)?;
+                    let name_matches = match o.vars.get_sym(sym::NAME) {
+                        Some(Value::Text(t)) => t.flat_ptr_eq(&w.name) || t.as_str() == &*w.name,
+                        Some(v) => &*vm.flat(v) == &*w.name,
+                        None => w.name.is_empty(),
+                    };
+                    name_matches
+                        && match o.vars.get_sym(sym::SCREEN_LOC) {
+                            Some(Value::Text(t)) => {
+                                w.screen_loc.as_ref().is_some_and(|old| t.flat_ptr_eq(old) || t.as_str() == &**old)
+                            }
+                            _ => w.screen_loc.is_none(),
+                        }
+                }
+                Placement::ScreenImage { host, .. } => {
+                    let h = vm.obj(host)?;
+                    match h.vars.get_sym(sym::SCREEN_LOC) {
+                        Some(Value::Text(t)) if !t.is_empty() => {
+                            w.screen_loc.as_ref().is_some_and(|old| t.flat_ptr_eq(old) || t.as_str() == &**old)
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if w.placement == placement && same_labels {
+                return Some(old.clone());
+            }
+        }
+        let o = vm.obj(id)?;
+        let raw_name = o.vars.get_sym(sym::NAME);
+        let obj_ty = o.ty;
+        let name: Rc<str> = match placement {
+            Placement::World { .. } => {
+                let display = vm.view_name(id, vm.catalog_for(client));
+                match raw_name {
+                    Some(Value::Text(t)) if std::ptr::eq(t.as_str(), display.as_ref()) => t.flat(),
+                    _ => Rc::from(display.as_ref()),
+                }
+            }
+            Placement::Screen => raw_name.map_or_else(|| Rc::from(""), |v| vm.flat(v)),
+            Placement::Image { .. } | Placement::ScreenImage { .. } => Rc::from(""),
+        };
+        let screen_loc = match placement {
+            Placement::Screen => match o.vars.get_sym(sym::SCREEN_LOC) {
+                Some(Value::Text(t)) => Some(t.flat()),
+                _ => None,
+            },
+            Placement::ScreenImage { host, .. } => match vm.obj(host)?.vars.get_sym(sym::SCREEN_LOC) {
+                Some(Value::Text(t)) if !t.is_empty() => Some(t.flat()),
+                _ => return None,
+            },
+            _ => None,
+        };
+        let surface_tys = if valid.is_none() && matches!(placement, Placement::World { rank: 1, .. }) {
+            Some(self.surface_types(vm))
+        } else {
+            None
+        };
+        let buf = &mut self.buf;
+        buf.clear();
+        buf.push('[');
+        push_u32(buf, id.0);
+        buf.push(',');
+        let mut name_start = 0u16;
+        match placement {
+            Placement::World { x, y, rank, .. } | Placement::Image { x, y, rank, .. } => {
+                push_i32(buf, x);
+                buf.push(',');
+                push_i32(buf, y);
+                buf.push(',');
+                push_u32(buf, rank.into());
+                buf.push(',');
+                name_start = buf.len().try_into().unwrap_or(0);
+            }
+            Placement::Screen => {
+                push_json_str(buf, screen_loc.as_deref().unwrap_or(""));
+                buf.push(',');
+            }
+            Placement::ScreenImage { anchor_x, anchor_y, .. } => {
+                let raw = screen_loc.as_deref().unwrap_or("");
+                if anchor_x == 0 && anchor_y == 0 {
+                    push_json_str(buf, raw);
+                } else {
+                    let shifted = shift_screen_loc(raw, anchor_x, anchor_y);
+                    push_json_str(buf, &shifted);
+                }
+                buf.push(',');
+            }
+        }
+        push_json_str(buf, &name);
+        buf.push(',');
+        let app_start = buf.len();
+        let drawn = if let Some((old, _)) = valid {
+            buf.push_str(&old.json[old.appearance.clone()]);
+            true
+        } else {
+            let surface = surface_tys.is_some_and(|tys| {
+                tys.into_iter().flatten().any(|parent| vm.is_subtype(obj_ty, parent))
+            });
+            let drew = match (placement, hidden_vis) {
+                (_, Some(excluded)) => vm.write_view_appearance_excluding(buf, id, excluded),
+                (Placement::ScreenImage { loc_plane, non_override, .. }, None) => {
+                    vm.write_view_appearance_screen_image(
+                        buf,
+                        id,
+                        crate::appearance::ScreenImageOverrides {
+                            resolved_plane: Some(f32::from_bits(loc_plane)),
+                            force_mouse_opacity: non_override.then_some(0),
+                        },
+                    )
+                }
+                (_, None) => vm.write_view_appearance(buf, id),
+            };
+            if drew && surface {
+                buf.pop();
+                if buf.ends_with('{') {
+                    buf.push_str("\"surface\":true}");
+                } else {
+                    buf.push_str(",\"surface\":true}");
+                }
+            }
+            drew
+        };
+        let appearance = if drawn { app_start..buf.len() } else { 0..0 };
+        match placement {
+            Placement::World { glide: Some(g), .. } | Placement::Image { glide: g, .. } => {
+                buf.push(',');
+                push_json_f32(buf, f32::from_bits(g));
+            }
+            _ => {}
+        }
+        if let Placement::Image { loc, anchor, mouse, loc_plane, .. } = placement {
+            buf.push(',');
+            push_u32(buf, loc.0);
+            for offset in anchor {
+                buf.push(',');
+                push_json_f32(buf, offset);
+            }
+            buf.push(',');
+            push_u32(buf, u32::from(mouse));
+            let loc_plane = f32::from_bits(loc_plane);
+            if loc_plane != 0.0 {
+                buf.push(',');
+                push_json_f32(buf, loc_plane);
+            }
+        }
+        buf.push(']');
+        if !drawn {
+            buf.clear();
+        }
+        let pose = match (placement, vm.obj(id)) {
+            (Placement::World { x, y, rank, glide, .. }, Some(o)) if drawn && name_start > 0 => {
+                let num = |k| o.vars.get_sym(k).and_then(Value::as_num);
+                let int = |v: f32| (v.is_finite() && v.fract() == 0.0 && (-32768.0..=32767.0).contains(&v)).then(|| v as i32);
+                let vis_dir = num(sym::APPEARANCE_FLAGS).is_some_and(|f| (f as i32) & 4 != 0);
+                let sx = if o.kind.is_movable() { num(sym::STEP_X).unwrap_or(0.0) } else { 0.0 };
+                let sy = if o.kind.is_movable() { num(sym::STEP_Y).unwrap_or(0.0) } else { 0.0 };
+                let px = num(sym::PIXEL_X).unwrap_or(0.0);
+                let py = num(sym::PIXEL_Y).unwrap_or(0.0);
+                match (num(sym::DIR).and_then(int).filter(|_| !vis_dir), int(sx), int(sy), int(px), int(py)) {
+                    (Some(dir), Some(sx), Some(sy), Some(px), Some(py)) => Some(Pose {
+                        x, y, sx, sy, px, py, dir,
+                        glide: glide.unwrap_or_else(|| 0.0_f32.to_bits()),
+                        rank,
+                        name_start,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let witness = (hidden_vis.is_none() && budget.rows.get() < CACHE_ROWS && budget.bytes.get() + buf.len() < CACHE_BYTES)
+            .then(|| {
+                valid
+                    .map(|(_, w)| w.inputs.clone())
+                    .or_else(|| proof::Proof::capture(vm, id, &mut self.inputs).map(Rc::new))
+            })
+            .flatten()
+            .and_then(|inputs| {
+                let bytes = buf.len()
+                    + name.len()
+                    + screen_loc.as_deref().map_or(0, str::len)
+                    + inputs.heap_bytes()
+                    + size_of::<Witness>()
+                    + size_of::<Row>()
+                    + size_of::<proof::Proof>()
+                    + 4 * size_of::<usize>();
+                if bytes + budget.bytes.get() > CACHE_BYTES {
+                    return None;
+                }
+                budget.rows.set(budget.rows.get() + 1);
+                budget.bytes.set(budget.bytes.get() + bytes);
+                Some(Box::new(Witness {
+                    placement,
+                    locale,
+                    name,
+                    screen_loc,
+                    icon_size,
+                    inputs,
+                    budget: budget.clone(),
+                    bytes,
+                }))
+            });
+        if !drawn && witness.is_none() {
+            return None;
+        }
+        Some(Rc::new(Row {
+            wire: WireRow {
+                id,
+                json: buf.as_str().into(),
+                appearance,
+                pose,
+                slot_tag: OnceLock::new(),
+                layers: OnceLock::new(),
+                binary_cache: OnceLock::new(),
+            },
+            witness,
+        }))
+    }
+}
+
+pub(super) fn message(
+    header: Header,
+    atoms: &[Handle],
+    screen: &[Handle],
+    delta: Option<(&[Handle], &[Handle])>,
+) -> String {
+    encode(header, atoms, screen, delta, None)
+}
+
+pub(super) struct CompactView<'a> {
+    pub table: &'a dictionary::Dictionary,
+    pub known: &'a mut Vec<dictionary::Tag>,
+    pub layers: Option<&'a mut Vec<dictionary::Tag>>,
+    pub runs: Option<(&'a str, &'a str)>,
+    pub poses: Option<&'a [PoseDelta]>,
+}
+
+fn push_header(out: &mut String, tag: &str, header: Header, compact: bool) {
+    out.push_str("{\"t\":\"");
+    out.push_str(tag);
+    out.push_str("\",\"cx\":");
+    push_i32(out, header.cx);
+    out.push_str(",\"cy\":");
+    push_i32(out, header.cy);
+    out.push_str(",\"rx\":");
+    push_i32(out, header.rx);
+    out.push_str(",\"ry\":");
+    push_i32(out, header.ry);
+    out.push_str(",\"tl\":");
+    push_json_f32(out, f32::from_bits(header.tl));
+    if compact {
+        out.push_str(",\"ac\":1");
+    }
+}
+
+fn push_poses(out: &mut String, poses: &[PoseDelta]) {
+    out.push_str("],\"poses\":[");
+    for (idx, p) in poses.iter().enumerate() {
+        if idx != 0 { out.push(','); }
+        out.push('[');
+        push_u32(out, p.id.0);
+        out.push(',');
+        push_i32(out, p.x);
+        out.push(',');
+        push_i32(out, p.y);
+        out.push(',');
+        push_i32(out, p.sx);
+        out.push(',');
+        push_i32(out, p.sy);
+        out.push(',');
+        push_i32(out, p.dir);
+        out.push(',');
+        push_json_f32(out, f32::from_bits(p.glide));
+        out.push(']');
+    }
+}
+
+pub(super) fn encode(
+    header: Header,
+    atoms: &[Handle],
+    screen: &[Handle],
+    delta: Option<(&[Handle], &[Handle])>,
+    mut encoding: Option<CompactView<'_>>,
+) -> String {
+    let compact = encoding.is_some();
+    let runs = encoding.as_ref().and_then(|c| c.runs);
+    let poses = encoding.as_ref().and_then(|c| c.poses).unwrap_or(&[]);
+    if delta.is_none() {
+        if let Some(c) = &mut encoding {
+            c.known.fill([0, 0]);
+            if let Some(layers) = &mut c.layers { layers.fill([0, 0]); }
+        }
+    }
+    let mut joined = |out: &mut String, rows: &[Handle], ids: bool| {
+        for (idx, r) in rows.iter().enumerate() {
+            if idx != 0 { out.push(','); }
+            if ids {
+                push_u32(out, r.id.0);
+            } else if let Some(c) = &mut encoding {
+                c.table.write(out, &r.wire, c.known, c.layers.as_deref_mut());
+            } else {
+                out.push_str(&r.json);
+            }
+        }
+    };
+    let (tag, cap) = if delta.is_some() {
+        ("view_delta", if let Some((a, s)) = runs { 256 + a.len() + s.len() + poses.len() * 32 } else { 256 + 8 * (atoms.len() + screen.len()) + poses.len() * 32 })
+    } else {
+        ("view", if compact { 128 + 32 * (atoms.len() + screen.len()) } else { full_len(atoms, screen) })
+    };
+    let mut out = String::with_capacity(cap);
+    push_header(&mut out, tag, header, compact);
+    let pipeline = if header.pipeline { "true" } else { "false" };
+    if let Some((changed_atoms, changed_screen)) = delta {
+        out.push_str(",\"pipeline\":");
+        out.push_str(pipeline);
+        out.push_str(",\"atoms\":[");
+        joined(&mut out, changed_atoms, false);
+        if !poses.is_empty() {
+            push_poses(&mut out, poses);
+        }
+        if let Some((atoms_runs, screen_runs)) = runs {
+            out.push_str("],\"screen\":[");
+            joined(&mut out, changed_screen, false);
+            out.push_str("],\"atom_runs\":");
+            out.push_str(if atoms_runs.is_empty() { "null" } else { atoms_runs });
+            out.push_str(",\"screen_runs\":");
+            out.push_str(if screen_runs.is_empty() { "null" } else { screen_runs });
+            out.push('}');
+        } else {
+            out.push_str("],\"atom_order\":[");
+            joined(&mut out, atoms, true);
+            out.push_str("],\"screen\":[");
+            joined(&mut out, changed_screen, false);
+            out.push_str("],\"screen_order\":[");
+            joined(&mut out, screen, true);
+            out.push_str("]}");
+        }
+    } else {
+        out.push_str(",\"atoms\":[");
+        joined(&mut out, atoms, false);
+        out.push_str("],\"screen\":[");
+        joined(&mut out, screen, false);
+        out.push_str("],\"pipeline\":");
+        out.push_str(pipeline);
+        out.push('}');
+    }
+    out
+}
+
+/// Parallel-safe wire encoder operating on `WireSeq` and `&[WireRef]`.
+/// Produces byte-for-byte identical output to `encode()`.
+pub(super) unsafe fn encode_wire(
+    header: Header,
+    atoms: WireSeq,
+    screen: WireSeq,
+    delta: Option<(&[WireRef], &[WireRef])>,
+    mut encoding: Option<CompactView<'_>>,
+) -> String {
+    let compact = encoding.is_some();
+    let runs = encoding.as_ref().and_then(|c| c.runs);
+    let poses = encoding.as_ref().and_then(|c| c.poses).unwrap_or(&[]);
+    if delta.is_none() {
+        if let Some(c) = &mut encoding {
+            c.known.fill([0, 0]);
+            if let Some(layers) = &mut c.layers { layers.fill([0, 0]); }
+        }
+    }
+    let (tag, cap) = if delta.is_some() {
+        ("view_delta", if let Some((a, s)) = runs { 256 + a.len() + s.len() + poses.len() * 32 } else { 256 + 8 * (atoms.len() + screen.len()) + poses.len() * 32 })
+    } else {
+        ("view", if compact { 128 + 32 * (atoms.len() + screen.len()) } else { 96 + atoms.full_bytes() + screen.full_bytes() })
+    };
+    let mut out = String::with_capacity(cap);
+    push_header(&mut out, tag, header, compact);
+    let pipeline = if header.pipeline { "true" } else { "false" };
+    if let Some((changed_atoms, changed_screen)) = delta {
+        out.push_str(",\"pipeline\":");
+        out.push_str(pipeline);
+        out.push_str(",\"atoms\":[");
+        for (idx, &r) in changed_atoms.iter().enumerate() {
+            if idx != 0 { out.push(','); }
+            let row = r.get();
+            if let Some(c) = &mut encoding {
+                c.table.write(&mut out, row, c.known, c.layers.as_deref_mut());
+            } else {
+                out.push_str(&row.json);
+            }
+        }
+        if !poses.is_empty() {
+            push_poses(&mut out, poses);
+        }
+        if let Some((atoms_runs, screen_runs)) = runs {
+            out.push_str("],\"screen\":[");
+            for (idx, &r) in changed_screen.iter().enumerate() {
+                if idx != 0 { out.push(','); }
+                let row = r.get();
+                if let Some(c) = &mut encoding {
+                    c.table.write(&mut out, row, c.known, c.layers.as_deref_mut());
+                } else {
+                    out.push_str(&row.json);
+                }
+            }
+            out.push_str("],\"atom_runs\":");
+            out.push_str(if atoms_runs.is_empty() { "null" } else { atoms_runs });
+            out.push_str(",\"screen_runs\":");
+            out.push_str(if screen_runs.is_empty() { "null" } else { screen_runs });
+            out.push('}');
+        } else {
+            out.push_str("],\"atom_order\":[");
+            atoms.for_each(|idx, row| {
+                if idx != 0 { out.push(','); }
+                push_u32(&mut out, row.id.0);
+            });
+            out.push_str("],\"screen\":[");
+            for (idx, &r) in changed_screen.iter().enumerate() {
+                if idx != 0 { out.push(','); }
+                let row = r.get();
+                if let Some(c) = &mut encoding {
+                    c.table.write(&mut out, row, c.known, c.layers.as_deref_mut());
+                } else {
+                    out.push_str(&row.json);
+                }
+            }
+            out.push_str("],\"screen_order\":[");
+            screen.for_each(|idx, row| {
+                if idx != 0 { out.push(','); }
+                push_u32(&mut out, row.id.0);
+            });
+            out.push_str("]}");
+        }
+    } else {
+        out.push_str(",\"atoms\":[");
+        atoms.for_each(|idx, row| {
+            if idx != 0 { out.push(','); }
+            if let Some(c) = &mut encoding {
+                c.table.write(&mut out, row, c.known, c.layers.as_deref_mut());
+            } else {
+                out.push_str(&row.json);
+            }
+        });
+        out.push_str("],\"screen\":[");
+        screen.for_each(|idx, row| {
+            if idx != 0 { out.push(','); }
+            if let Some(c) = &mut encoding {
+                c.table.write(&mut out, row, c.known, c.layers.as_deref_mut());
+            } else {
+                out.push_str(&row.json);
+            }
+        });
+        out.push_str("],\"pipeline\":");
+        out.push_str(pipeline);
+        out.push('}');
+    }
+    out
+}
+
+pub(super) fn full_len(atoms: &[Handle], screen: &[Handle]) -> usize {
+    96 + atoms.iter().chain(screen).map(|r| r.json.len()).sum::<usize>()
+        + atoms.len().saturating_sub(1)
+        + screen.len().saturating_sub(1)
+}
+
+#[cfg(test)]
+pub(super) fn test_row(id: ObjId, wire: String) -> Handle {
+    Rc::new(Row {
+        wire: WireRow {
+            id,
+            json: wire.into_boxed_str(),
+            appearance: 0..0,
+            pose: None,
+            slot_tag: OnceLock::new(),
+            layers: OnceLock::new(),
+            binary_cache: OnceLock::new(),
+        },
+        witness: None,
+    })
+}

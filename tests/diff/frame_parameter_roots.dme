@@ -1,0 +1,32 @@
+/proc/bump(p)
+    *p += 1
+    return *p
+
+/proc/test_default(x, y = bump(&x))
+    world.log << "default [x] [y]"
+
+/proc/bump_after_sleep(p)
+    sleep(1)
+    *p += 2
+    return *p
+
+/proc/test_sleeping_default(x, y = bump_after_sleep(&x))
+    set waitfor = FALSE
+    world.log << "sleeping default [x] [y]"
+
+/proc/fail_default()
+    throw "failure"
+
+/proc/test_failure(x, y = fail_default())
+    world.log << "unexpected body"
+
+/world/New()
+    test_default(8)
+    test_sleeping_default(12)
+    try
+        test_failure(3)
+    catch(var/e)
+        world.log << "caught [e]"
+    test_default(18)
+    sleep(3)
+    del(world)

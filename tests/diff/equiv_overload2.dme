@@ -1,0 +1,22 @@
+/datum/v
+	var/x = 0
+/datum/v/New(x)
+	src.x = x
+/datum/v/proc/operator~=(o)
+	var/r = istype(o, /datum/v) ? (o:x == x) : o
+	world.log << "  ~= called x=[x] o=[istype(o,/datum/v) ? o:x : o] -> [r]"
+	return r
+/world/New()
+	var/datum/v/a = new(4)
+	var/datum/v/same = new(4)
+	var/datum/v/diff = new(3)
+	world.log << "a~=same [a ~= same]"
+	world.log << "a~=diff [a ~= diff]"
+	world.log << "a~!same [a ~! same]"
+	world.log << "a~!diff [a ~! diff]"
+	world.log << "a~=1 [a ~= 1]"
+	world.log << "a~=0 [a ~= 0]"
+	world.log << "a~!1 [a ~! 1]"
+	world.log << "a~!0 [a ~! 0]"
+	world.log << "a~=\"t\" [a ~= "t"]"
+	del world

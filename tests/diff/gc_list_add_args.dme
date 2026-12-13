@@ -1,0 +1,65 @@
+/datum/gc_tag_probe
+	var/label
+	New(l)
+		label = l
+	Del()
+		world.log << "Del [label]"
+
+/proc/consume_args(list/A)
+	var/list/holder = list(A)
+	holder += A[1]
+	holder = null
+	var/datum/gc_tag_probe/tmp = new("tmp")
+	tmp = null
+
+/proc/forward_args()
+	consume_args(args)
+
+/world/New()
+	// 1. Passing args view in variables/lists
+	forward_args(new /datum/gc_tag_probe("arg_item"))
+
+	// 2. Duplicate assoc keys in List.Add() and +=
+	var/datum/gc_tag_probe/old1 = new("old1")
+	var/datum/gc_tag_probe/v1 = new("v1")
+	var/list/dst1 = list("k" = old1)
+	var/list/src1 = list()
+	src1 += "k"
+	src1 += "k"
+	src1["k"] = v1
+	dst1.Add(src1)
+	old1 = null
+	world.log << "after Add v1=[refcount(v1)]"
+	v1 = null
+	src1 = null
+	world.log << "clearing dst1"
+	dst1["k"] = null
+	dst1 = null
+
+	var/datum/gc_tag_probe/old2 = new("old2")
+	var/datum/gc_tag_probe/v2 = new("v2")
+	var/list/dst2 = list("k" = old2)
+	var/list/src2 = list()
+	src2 += "k"
+	src2 += "k"
+	src2["k"] = v2
+	dst2 += src2
+	old2 = null
+	world.log << "after += v2=[refcount(v2)]"
+	v2 = null
+	src2 = null
+	world.log << "clearing dst2"
+	dst2["k"] = null
+	dst2 = null
+
+	// 3. Tagged datum deleted explicitly + pointer holding list
+	var/datum/gc_tag_probe/tagged = new("tagged")
+	tagged.tag = "my_tag"
+	del(tagged)
+	var/list/pl = list(new /datum/gc_tag_probe("ptr_item"))
+	var/ptr = &pl[1]
+	pl = null
+	world.log << "before clear ptr"
+	ptr = null
+	world.log << "done"
+	del(world)

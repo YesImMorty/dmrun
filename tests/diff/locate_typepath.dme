@@ -1,0 +1,35 @@
+/datum/loc_base
+/datum/loc_base/sub
+/datum/loc_base/sub/leaf
+/datum/loc_other
+
+/world/New()
+	..()
+	var/datum/loc_base/sub/inst = new
+	var/list/paths = list(/datum/loc_other, /datum/loc_base/sub/leaf)
+	var/list/exact = list(/datum/loc_base/sub)
+	var/list/parent_only = list(/datum/loc_base)
+	var/list/mixed_path_first = list(/datum/loc_base/sub/leaf, inst)
+	var/list/mixed_inst_first = list(inst, /datum/loc_base/sub/leaf)
+	var/list/strings = list("/datum/loc_base/sub")
+
+	world.log << "exact=[locate(/datum/loc_base/sub) in exact]"
+	world.log << "sub=[locate(/datum/loc_base) in paths]"
+	world.log << "parent_miss=[isnull(locate(/datum/loc_base/sub) in parent_only)]"
+	world.log << "inst_needle=[locate(inst) in paths]"
+	world.log << "path_first=[ispath(locate(/datum/loc_base) in mixed_path_first)]"
+	world.log << "inst_first=[istype(locate(/datum/loc_base) in mixed_inst_first, /datum/loc_base)]"
+	world.log << "string_miss=[isnull(locate(/datum/loc_base/sub) in strings)]"
+	world.log << "list_path=[locate(/list) in list(/list)]"
+	world.log << "world_miss=[isnull(locate(/datum/loc_other))]"
+
+	// Implicit typed locate() in list
+	var/datum/loc_base/impl_found = locate() in paths
+	world.log << "implicit=[impl_found]"
+
+	// Typed for-loop must still skip typepaths (only match instances)
+	var/for_count = 0
+	for(var/datum/loc_base/x in mixed_path_first)
+		for_count++
+	world.log << "for_typed=[for_count]"
+	del(src)

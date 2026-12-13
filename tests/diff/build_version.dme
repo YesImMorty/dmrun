@@ -1,0 +1,7 @@
+/world/New()
+    var/savefile/S = new
+    world.log << "compiler [DM_VERSION].[DM_BUILD] world [world.byond_version].[world.byond_build] save [S.byond_version].[S.byond_build]"
+    S.byond_version = 515
+    S.byond_build = 1600
+    world.log << "target [S.byond_version].[S.byond_build]"
+    shutdown()

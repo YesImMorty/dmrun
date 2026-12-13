@@ -1,0 +1,46 @@
+// contents is a live proxy list whose items do not add per-element refcounts.
+/obj/box
+/obj/item
+	name = "i"
+
+/world/New()
+	world.maxx = 2
+	world.maxy = 2
+	world.maxz = 1
+	var/obj/box/B = new
+	var/obj/item/I1 = new(B)
+	I1.name = "1"
+	var/list/L = B.contents
+	var/list/L2 = L
+	var/list/L3 = B.contents
+	var/list/M = list(L)
+	var/list/N = list(L, L)
+	world.log << "eq=[L == L2 && L == L3] rcB=[refcount(B)] rc1=[refcount(I1)]"
+	L3 = null
+	M = null
+	N = null
+	var/obj/item/I2 = new(B)
+	I2.name = "2"
+	world.log << "live len=[L.len] inL=[(I2 in L)] rc2=[refcount(I2)] idx=[(L[2] == I2)]"
+	I2.loc = null
+	world.log << "left len=[L.len] inL=[(I2 in L)] rc2=[refcount(I2)]"
+	var/list/copy = B.contents.Copy()
+	var/list/sub = B.contents - I1
+	var/list/add = B.contents + I2
+	var/obj/item/I3 = new(B)
+	I3.name = "3"
+	world.log << "snap copy=[copy.len] sub=[sub.len] add=[add.len] live=[L.len]"
+	var/list/plain = list()
+	plain += B.contents
+	world.log << "plain_add=[plain.len] find=[L.Find(I3)] miss=[L.Find(I2)]"
+	B.contents.Cut(1, 2)
+	world.log << "cut I1_null=[isnull(I1.loc)] len=[L.len] pick_ok=[(pick(B.contents) == I3)]"
+	L.len = 0
+	world.log << "len0 I3_null=[isnull(I3.loc)] len=[B.contents.len]"
+	var/list/W = world.contents
+	var/w1 = W.len
+	var/obj/item/I4 = new
+	world.log << "world eq=[W == world.contents] d=[W.len - w1] inW=[(I4 in W)]"
+	del(B)
+	world.log << "delB isnull=[isnull(L)] islist=[islist(L)]"
+	del(world)

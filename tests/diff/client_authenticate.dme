@@ -1,0 +1,5 @@
+// Compile-time authentication policy is independent of an authenticated session.
+/world/New()
+    ..()
+    world.log << "authenticate=[/client::authenticate]"
+    shutdown()

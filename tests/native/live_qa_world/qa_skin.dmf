@@ -1,0 +1,120 @@
+macro "macro"
+	elem
+		name = "Any"
+		command = "KeyDown [[*]]"
+	elem
+		name = "Any+UP"
+		command = "KeyUp [[*]]"
+
+window "mainwindow"
+	elem "mainwindow"
+		type = MAIN
+		pos = 0,0
+		size = 1280x800
+		is-default = true
+		macro = "macro"
+	elem "layout"
+		type = CHILD
+		pos = 0,0
+		size = 1280x800
+		left = "mapwindow"
+		right = "info_and_buttons"
+
+window "mapwindow"
+	elem "mapwindow"
+		type = MAIN
+		pos = 0,0
+		size = 920x800
+		is-pane = true
+	elem "map"
+		type = MAP
+		pos = 0,0
+		size = 920x800
+		is-default = true
+	elem "title_browser"
+		type = BROWSER
+		pos = 0,0
+		size = 920x800
+		is-visible = true
+
+window "info_and_buttons"
+	elem "info_and_buttons"
+		type = MAIN
+		pos = 0,0
+		size = 360x800
+		is-pane = true
+	elem "split"
+		type = CHILD
+		pos = 0,0
+		size = 360x800
+		left = "infobuttons"
+		right = "infowindow"
+
+window "infobuttons"
+	elem "infobuttons"
+		type = MAIN
+		pos = 0,0
+		size = 360x40
+		is-pane = true
+	elem "reconnect"
+		type = BUTTON
+		pos = 0,0
+		size = 70x24
+		text = "Reconnect"
+		command = ".reconnect"
+	elem "emotes"
+		type = BUTTON
+		pos = 72,0
+		size = 70x24
+		text = "Emotes"
+		command = "Emotes"
+	elem "ooc"
+		type = BUTTON
+		pos = 144,0
+		size = 56x24
+		text = "OOC"
+		command = "OOC"
+	elem "wiki"
+		type = BUTTON
+		pos = 202,0
+		size = 56x24
+		text = "Wiki"
+		command = "Wiki"
+	elem "rules"
+		type = BUTTON
+		pos = 260,0
+		size = 56x24
+		text = "Rules"
+		command = "Rules"
+
+window "infowindow"
+	elem "infowindow"
+		type = MAIN
+		pos = 0,0
+		size = 360x760
+		is-pane = true
+	elem "browseroutput"
+		type = BROWSER
+		pos = 0,0
+		size = 360x460
+		is-visible = false
+	elem "statbrowser"
+		type = BROWSER
+		pos = 0,460
+		size = 360x300
+		is-visible = false
+	elem "asset_cache_browser"
+		type = BROWSER
+		pos = 0,0
+		size = 1x1
+		is-visible = false
+	elem "tgui_say"
+		type = BROWSER
+		pos = 0,0
+		size = 240x36
+		is-visible = false
+	elem "Tooltip"
+		type = BROWSER
+		pos = 0,0
+		size = 200x120
+		is-visible = false

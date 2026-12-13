@@ -1,0 +1,36 @@
+/world/New()
+	var/icon/a = icon('icons/walls.dmi', "riveted")
+	world.log << "[isfile('icons/walls.dmi')] [isicon('icons/walls.dmi')] [isfile(a)] [istype(a, /icon)]"
+	var/icon/original = icon(a)
+	var/icon/expected = icon(a)
+	expected.Blend("#102030", ICON_ADD)
+	var/icon/result = a + "#102030"
+	world.log << "[result.GetPixel(4, 4) == expected.GetPixel(4, 4)] [a.GetPixel(4, 4) == original.GetPixel(4, 4)]"
+	var/icon/other = icon('icons/pets.dmi', "petcollar")
+	var/icon/icon_expected = icon(a)
+	icon_expected.Blend(other, ICON_ADD)
+	var/icon/icon_result = a + other
+	world.log << "[icon_result.GetPixel(4, 4) == icon_expected.GetPixel(4, 4)]"
+	var/raw = 'icons/walls.dmi' + "#102030"
+	world.log << "[isfile(raw)] [istype(raw, /icon)] [isicon(raw)]"
+	var/icon/from_file = icon(raw)
+	var/icon/file_expected = icon('icons/walls.dmi')
+	file_expected.Blend("#102030", ICON_ADD)
+	world.log << "[from_file.GetPixel(4, 4) == file_expected.GetPixel(4, 4)]"
+	var/obj/o = new
+	o.icon = raw
+	var/icon/assigned = icon(o.icon)
+	world.log << "[assigned.GetPixel(4, 4) == file_expected.GetPixel(4, 4)]"
+	var/old_raw = raw
+	raw += "#010203"
+	var/icon/old_snapshot = icon(old_raw)
+	world.log << "[old_snapshot.GetPixel(4, 4) == file_expected.GetPixel(4, 4)] [raw == old_raw]"
+	var/icon/alias = a
+	a += "#102030"
+	world.log << "[a.GetPixel(4, 4) == expected.GetPixel(4, 4)] [alias.GetPixel(4, 4) == original.GetPixel(4, 4)] [a == alias]"
+	try
+		var/invalid = a + "not a color"
+		world.log << "invalid [isnull(invalid)]"
+	catch
+		world.log << "invalid error"
+	del world

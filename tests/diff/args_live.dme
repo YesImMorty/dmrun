@@ -1,0 +1,214 @@
+// A proc's `args` is one live, fixed-size view of that call's arguments:
+// reading it twice returns the same list, entries alias the parameter locals,
+// the list cannot be resized, and it becomes a permanently empty view after
+// the proc returns.
+
+/proc/identity(a, b)
+    var/list/first = args
+    var/list/second = args
+    world.log << "same [first == second] [first == args] len=[args.len]"
+    args[1] = "index"
+    world.log << "to-param [a] [b] [first[1]]"
+    a = "param"
+    world.log << "to-args [args[1]] [first[1]]"
+    first[2] = "alias"
+    world.log << "alias [b] [args[2]]"
+    var/joined = ""
+    for(var/x in args)
+        joined += "[x]|"
+    world.log << "iter [joined]"
+
+/proc/copy_case(a, b)
+    var/list/C = args.Copy()
+    C[1] = "copy"
+    C.Add("more")
+    world.log << "copy [C.len] [C[1]] [args.len] [args[1]] [a]"
+
+/proc/late(a, b)
+    a = "late"
+    world.log << "late [args.len] [args[1]] [args[2]]"
+
+/proc/defaults(a = "da", b = "db")
+    world.log << "defaults [args.len] [args[1]] [args[2]] a=[a] b=[b]"
+
+/proc/missing(a, b)
+    world.log << "missing len=[args.len] null=[isnull(args[1])] two=[args[2]] b=[b]"
+
+/proc/extra(a)
+    world.log << "extra [args.len] [args[1]] [args[2]] [args[3]]"
+    args[2] = "changed"
+    world.log << "extra-write [args[1]] [args[2]] [a]"
+
+/proc/anyargs()
+    world.log << "anyargs [args.len] [args[1]]"
+
+/proc/lengths(a, b, c)
+    var/resize_rejected = FALSE
+    var/append_rejected = FALSE
+    var/oob_rejected = FALSE
+    try
+        args.len = 2
+    catch(var/exception/e)
+        resize_rejected = TRUE
+    try
+        args.Add("x")
+    catch(var/exception/e2)
+        append_rejected = TRUE
+    try
+        args[4] = "x"
+    catch(var/exception/e3)
+        oob_rejected = TRUE
+    world.log << "fixed [resize_rejected] [append_rejected] [oob_rejected] [args.len] [args[1]] [args[3]]"
+
+/proc/args_assign(a)
+    var/rejected = FALSE
+    try
+        args = list("x")
+    catch(var/exception/e)
+        rejected = TRUE
+    world.log << "args-assign [rejected] [args.len] [args[1]] [a]"
+
+/proc/modify_list(list/L)
+    L[1] = "inner1"
+    L[2] = "inner2"
+    world.log << "inner [L.len] [args[1] == L] [args.len]"
+
+/proc/nested(a, b)
+    modify_list(args)
+    world.log << "nested [a] [b] [args[1]] [args[2]]"
+
+/proc/sleeper(a, b)
+    var/list/kept = args
+    sleep(2)
+    world.log << "sleep [kept == args] [args[1]] [a] [b]"
+    args[2] = "after"
+    world.log << "sleep-write [b] [args[2]] [kept[2]]"
+
+/proc/spawner(a)
+    spawn(0)
+        world.log << "spawn [args.len] [args[1]]"
+        args[1] = "spawned"
+        world.log << "spawn-write [a] [args[1]]"
+    a = "parent"
+    sleep(2)
+    world.log << "spawn-parent [a] [args[1]]"
+
+var/global/list/escaped_spawn_args
+
+/proc/immediate_spawn(a)
+    var/list/L = args
+    spawn(-1)
+        escaped_spawn_args = L
+        args[1] = "child"
+        var/list/C = L.Copy()
+        var/list/D = L + list("tail")
+        var/list/E = list()
+        E.Add(L)
+        var/key = "child"
+        var/iterated = ""
+        for(var/x in L)
+            iterated += x
+        world.log << "immediate child [L == args] [escaped_spawn_args == L] [a] [L[1]] [C[1]] [D[1]] [E[1]] [L.Find(key)] [(key in L)] [iterated]"
+        sleep(2)
+        world.log << "immediate resumed [a] [args[1]] [L[1]] [escaped_spawn_args[1]]"
+    a = "parent"
+    world.log << "immediate parent [escaped_spawn_args == L] [escaped_spawn_args[1]] [a]"
+    sleep(3)
+    world.log << "immediate after [escaped_spawn_args == L] [escaped_spawn_args[1]] [a]"
+
+/proc/immediate_parent_returns(a)
+    var/list/L = args
+    spawn(-1)
+        sleep(2)
+        world.log << "orphan child [L == args] [L.len] [length(L)] [L[1]]"
+        L[1] = "updated"
+        world.log << "orphan write [a] [args[1]]"
+    world.log << "orphan parent [a]"
+
+/proc/first_arg(a)
+    return a
+
+/proc/immediate_native(a)
+    var/list/L = args
+    spawn(-1)
+        a = 7
+        var/separator = ","
+        var/list/added = list()
+        added += L
+        world.log << "native [pick(L)] [max(L)] [jointext(L, separator)] [first_arg(arglist(L))] [added[1]] [json_encode(L)]"
+    world.log << "native parent [a]"
+
+
+var/global/list/stored_args = null
+var/global/list/stored_alias = null
+
+/proc/store(a, b)
+    stored_args = args
+    stored_alias = args
+    world.log << "store [stored_args.len] [stored_args[1]] [stored_args[2]]"
+
+/proc/invalid()
+    var/read_rejected = FALSE
+    var/write_rejected = FALSE
+    try
+        var/value = stored_args[1]
+    catch(var/exception/e)
+        read_rejected = TRUE
+    try
+        stored_args[1] = "x"
+    catch(var/exception/e2)
+        write_rejected = TRUE
+    world.log << "invalid [stored_args.len] [stored_args == stored_alias] [read_rejected] [write_rejected] [stored_args.Copy().len]"
+
+/datum/args_live_probe
+    var/n = 1
+
+/proc/immediate_locate(datum/args_live_probe/a)
+    var/list/L = args
+    spawn(-1)
+        a = new
+        world.log << "locate [(locate(/datum/args_live_probe) in L) == a] [(locate("\ref[a]") in L) == a]"
+
+
+var/global/datum/args_live_probe/kept = null
+var/global/list/kept_args = null
+
+/proc/gcprobe(datum/args_live_probe/d1, b)
+    world.log << "rc start [refcount(d1)]"
+    var/list/alias = args
+    world.log << "rc alias [refcount(d1)] [alias == args]"
+    kept_args = args
+    world.log << "rc stored [refcount(d1)]"
+    kept = d1
+    world.log << "rc global [refcount(d1)]"
+    sleep(2)
+    world.log << "rc sleep [refcount(d1)] [kept_args.len]"
+
+/world/New()
+    identity("one", "two")
+    copy_case("orig", "second")
+    late("before", "two")
+    defaults()
+    defaults("x")
+    defaults(null, "y")
+    defaults(b = "nb", a = "na")
+    missing(b = "only")
+    extra("e1", "e2", "e3")
+    anyargs("z")
+    lengths("one", "two", "three")
+    args_assign("original")
+    nested("outer1", "outer2")
+    sleeper("one", "two")
+    spawner("one")
+    immediate_spawn("original")
+    world.log << "immediate returned [escaped_spawn_args.len]"
+    immediate_parent_returns("original")
+    sleep(3)
+    immediate_locate(new /datum/args_live_probe)
+    immediate_native(2)
+    store("s1", "s2")
+    invalid()
+    gcprobe(new /datum/args_live_probe, "b")
+    world.log << "rc returned [refcount(kept)] [kept_args.len] [kept.n]"
+    world.log << "done"
+    del(world)

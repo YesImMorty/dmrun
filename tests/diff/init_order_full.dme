@@ -1,0 +1,130 @@
+// Comprehensive global, static, proc-static, parent_type, and T::var init order.
+/proc/rec(s)
+	world.log << s
+	return s
+
+/proc/rec_num(s, n)
+	world.log << s
+	return n
+
+// 1. Forward references across globals and T::var (including multi-pass deferral)
+var/global/g_uses_b = rec("g_uses_b:[g_uses_xc]")
+var/global/g_uses_xc = rec("g_uses_xc:[/datum/x::c]")
+var/global/g_init_tchild = rec("g_init_tchild:[initial(/datum/t_child::v)]")
+var/global/p3_mark = rec("p3_mark:[p2_mark]")
+var/global/p2_mark = rec("p2_mark:[tail]")
+
+// 2. Type with deferred static var (T::c waits for ALL statics on T & ancestors)
+/datum/x
+	var/static/c = rec("x_c")
+	var/static/d = rec("x_d:[x_e]")
+	var/static/x_e = rec("x_e")
+/datum/x/sub
+	var/static/sub_c = rec("x_sub_c:[c]")
+
+/datum/v
+	var/static/c = rec("v_c")
+/datum/v/sub
+	var/static/s = rec("v_sub_s:[tail]")
+var/global/after_v = rec("after_v:[/datum/v/sub::c]")
+
+// 3. 2-level forward parent_type with initial(T::v)
+/datum/t_child
+	parent_type = /datum/t_mid
+/datum/t_mid
+	parent_type = /datum/t_parent
+/datum/t_parent
+	var/v = 42
+	var/static/ps = rec("t_parent_s")
+
+// 4. 3-level forward parent_type chain (with empty middle) & reverse ordering
+/datum/c1
+	parent_type = /datum/c2
+	var/static/s1 = rec("c1_s1")
+	New()
+		rec("c1_new")
+/datum/c2
+	parent_type = /datum/c3
+/datum/c3
+	var/static/s3 = rec("c3_s3")
+
+/datum/a2
+	parent_type = /datum/a3
+	var/static/s2 = rec("a2_s2")
+/datum/a1
+	parent_type = /datum/a2
+	var/static/s1 = rec("a1_s1")
+/datum/a3
+	var/static/s3 = rec("a3_s3")
+
+// 5. Grandchild before parent with forward parent_type chain
+/datum/g/sub/deep
+	var/static/gd = rec("g_deep")
+/datum/g
+	parent_type = /datum/g_mid
+	var/static/gg = rec("g_base")
+/datum/g_mid
+	parent_type = /datum/g_late
+	var/static/gm = rec("g_mid")
+/datum/g_late
+	var/static/gl = rec("g_late")
+
+// 6. Path literal and new waiting on forward parent_type completion
+var/global/lit_c1 = rec("lit_c1:[/datum/c1]")
+var/global/new_c1 = new /datum/c1()
+
+// 7. Explicit parent_type to built-in types (declared later vs undeclared in user code)
+/datum/pt_obj
+	parent_type = /obj
+	var/static/s = rec("pt_obj")
+/datum/pt_mob
+	parent_type = /mob
+	var/static/s = rec("pt_mob")
+
+// 8. Child before parent, reopened blocks, and built-in hierarchy statics
+/datum/foo/bar/var/static/b1 = rec("foo_bar_b1")
+/datum/foo/var/static/a1 = rec("foo_a1")
+/datum/foo/bar/var/static/b2 = rec("foo_bar_b2")
+/datum/foo/var/static/a2 = rec("foo_a2")
+/datum/back_child
+	parent_type = /datum/foo
+	var/static/bc = rec("back_child")
+/datum/foo/var/static/a3 = rec("foo_a3")
+
+/obj/sub/var/static/os = rec("obj_sub")
+/obj/var/static/o = rec("obj_o")
+/atom/movable/sub/var/static/ams = rec("am_sub")
+/atom/var/static/at = rec("atom_at")
+/turf/var/static/tf = rec("turf_tf")
+/area/var/static/ar = rec("area_ar")
+/client/var/static/cl = rec("client_cl")
+
+// 9. Proc-local statics: same-block forward ref, nested->outer forward ref, sibling blocks
+/datum/q
+	proc/f()
+		var/static/pa = rec("q_pa:[pb]")
+		var/static/pb = rec("q_pb:[qs]")
+		return "[pa]|[pb]"
+	var/static/qs = rec("q_qs")
+
+/proc/nested_statics()
+	if(1)
+		var/static/a = rec("if_a:[outer_c]")
+		var/static/b = rec("if_b")
+	else
+		var/static/a = rec("else_a")
+	var/static/outer_c = rec("outer_c")
+	return outer_c
+
+// 10. Bare var vs var/global vs /var and bracket-sized list with forward size
+var/bare_a = rec("bare_a")
+var/global/glob_a = rec("glob_a")
+/var/slash_a = rec("slash_a")
+var/global/list/sized[sz]
+var/global/sz = rec_num("sz", 3)
+var/global/tail = rec("tail")
+
+/world/New()
+	var/datum/q/q = new
+	world.log << "world: [q.f()] [nested_statics()] sized=[length(sized)]"
+	del world

@@ -1,0 +1,20 @@
+var/global/initializations = 0
+
+/atom/New(loc, ...)
+    initializations++
+    world.log << "atom New [type]"
+
+/mob/New()
+    world.log << "mob New"
+    return ..()
+
+/atom/proc/join(mob/joining_mob)
+    if(ispath(joining_mob))
+        joining_mob = new joining_mob(src)
+    return joining_mob
+
+/world/New()
+    var/atom/marker = new /obj
+    var/mob/player = marker.join(/mob)
+    world.log << "joined [!!player] initialized [initializations]"
+    shutdown()

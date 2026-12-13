@@ -1,0 +1,1267 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { GLPlaneGraph, compileGPUFilters, gpuBlendFallback, preflightGPUGraph } from '../dist/gl-graph.js';
+import { GLCompositor, displaceCanvas } from '../dist/gl-compositor.js';
+import { WebGPUCompositor } from '../dist/wgpu-compositor.js';
+import { GLTextures } from '../dist/gl-textures.js';
+import { displacementRegion, scaleGPUSprite } from '../dist/gpu-types.js';
+import { classifyGpuTier } from '../dist/gpu-info.js';
+import { scaledRelayContentBounds, relayBoundsClip } from '../dist/gpu-sprite-bounds.js';
+import { filterSources, RenderRevisions } from '../dist/render-cache.js';
+import { icons, rawPixels, SceneAtlasPrefetch } from '../dist/sprites.js';
+
+const file = 'icons/shift.dmi';
+const iconFilter = { type: 'displace', icon: file };
+const surface = (width, height) => ({ width, height, premultiplied: false });
+const plane = (filters = [], operations = []) => ({ id: 1, filters, operations });
+const compiled = compileGPUFilters([iconFilter], () => undefined).value;
+const region = { image: surface(8, 12), uv: [0, 0.75, 0.5, 1] };
+
+test('WebGL map timing polls completed queries only while telemetry is open', t => {
+  const timer = { TIME_ELAPSED_EXT: 1, GPU_DISJOINT_EXT: 2 }, query = {};
+  const gl = { getExtension: t.mock.fn(() => timer), getQuery: () => null,
+    createQuery: () => query, beginQuery: t.mock.fn(), endQuery: t.mock.fn(), deleteQuery: t.mock.fn(),
+    QUERY_RESULT_AVAILABLE: 3, QUERY_RESULT: 4, getParameter: () => false,
+    getQueryParameter: (_, p) => p === 3 ? true : 4_500_000 };
+  const gpu = Object.assign(Object.create(GLCompositor.prototype), { gl, lastTimerAt: -Infinity });
+  gpu.beginFrame(false);
+  assert.equal(gl.getExtension.mock.callCount(), 0);
+  gpu.beginFrame(true);
+  gpu.endFrame();
+  gpu.beginFrame(true);
+  assert.equal(gl.beginQuery.mock.callCount(), 1);
+  gpu.lastTimerAt = -Infinity;
+  gpu.beginFrame(true);
+  assert.equal(gpu.lastGpuMs, 4.5);
+  assert.equal(gl.deleteQuery.mock.callCount(), 1);
+  gpu.endFrame();
+  assert.equal(gl.endQuery.mock.callCount(), 2);
+});
+
+test('WebGPU timestamps include offscreen passes and present, with one query pair per sampled frame', () => {
+  const gpu = Object.assign(Object.create(WebGPUCompositor.prototype), {
+    timestampQuery: {}, timestampBusy: false, lastTimestampAt: -Infinity,
+  });
+  gpu.beginFrame();
+  assert.deepEqual(gpu.timestampWrites(), {
+    querySet: gpu.timestampQuery, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: undefined,
+  });
+  assert.equal(gpu.timestampWrites(), undefined);
+  assert.deepEqual(gpu.timestampWrites(true), {
+    querySet: gpu.timestampQuery, beginningOfPassWriteIndex: undefined, endOfPassWriteIndex: 1,
+  });
+  gpu.beginFrame();
+  assert.deepEqual(gpu.timestampWrites(true), {
+    querySet: gpu.timestampQuery, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1,
+  });
+  gpu.timestampBusy = true;
+  gpu.beginFrame();
+  assert.equal(gpu.timestampWrites(true), undefined);
+});
+
+function backend() {
+  const calls = [];
+  return {
+    kind: 'webgpu', calls, deviceLost: false,
+    create(w, h) { calls.push(['create', w, h]); return surface(w, h); },
+    destroy(s) { calls.push(['destroy', s]); },
+    displace(...args) { calls.push(['displace', ...args]); },
+    upload(...args) { calls.push(['upload', ...args]); },
+    uploadImage(...args) { calls.push(['uploadImage', ...args]); },
+    clear(t) { t.premultiplied = false; }, blend() {},
+    sprites(t) { t.premultiplied = true; },
+    unpremultiply(t) { t.premultiplied = false; },
+    premultiply(t) { t.premultiplied = true; },
+  };
+}
+
+test('GPU tiers prioritize software and fallback adapters over hardware names', () => {
+  for (const renderer of ['Google SwiftShader (NVIDIA)', 'llvmpipe', 'softpipe', 'lavapipe',
+    'Microsoft Basic Render Driver', 'WARP', 'Software Renderer', 'Canvas']) {
+    assert.equal(classifyGpuTier(renderer), 'software', renderer);
+  }
+  for (const renderer of ['NVIDIA GeForce RTX 4070', 'Radeon RX 7800 XT', 'Intel Arc A770 Graphics']) {
+    assert.equal(classifyGpuTier(renderer), 'discrete', renderer);
+  }
+  for (const renderer of ['ANGLE (Intel UHD Graphics 770)', 'Mesa Intel(R) Graphics', 'AMD Radeon(TM) Graphics', 'Apple M4']) {
+    assert.equal(classifyGpuTier(renderer), 'integrated', renderer);
+  }
+  assert.equal(classifyGpuTier('NVIDIA GeForce', true), 'software');
+  assert.equal(classifyGpuTier('WebKit WebGL', false), 'unknown');
+  assert.equal(classifyGpuTier(''), 'unknown');
+});
+
+test('Original composites straight-alpha WebGL planes into one opaque world surface without post passes', () => {
+  const gpu = backend();
+  gpu.kind = 'webgl';
+  gpu.blendOpaque = (...args) => gpu.calls.push(['opaque', ...args]);
+  gpu.blend = () => assert.fail('Unexpected blend into a second framebuffer');
+  gpu.post = () => assert.fail('Unexpected post-processing pass');
+  gpu.present = (...args) => gpu.calls.push(['present', ...args]);
+  const graph = new GLPlaneGraph(gpu, 8, 8);
+  const frame = graph.render([
+    { id: 0, target: 'world', world: true, operations: [] },
+    { id: 1, lighting: true, blend: 4, operations: [] },
+    { id: 2, target: 'hud', overlay: true, operations: [] },
+  ]);
+  graph.present(frame, frame);
+  const blends = gpu.calls.filter(([operation]) => operation === 'opaque');
+  assert.deepEqual(blends.map(([, , , mode]) => mode), [0, 4, 0]);
+  assert.ok(blends.every(([, target]) => target === frame));
+  assert.deepEqual(gpu.calls.at(-1), ['present', frame, frame, false]);
+  assert.equal(gpu.calls.filter(([operation]) => operation === 'create').length, 4);
+  graph.dispose();
+});
+
+test('HiDPI text stays in physical surfaces through a group, render target, and relay', () => {
+  const gpu = backend(), graph = new GLPlaneGraph(gpu, 100, 80);
+  gpu.sprites = (target, sprites, clear, sx = 1, sy = 1) => { target.premultiplied = true; gpu.calls.push(['sprites', target, sprites.map(sp => scaleGPUSprite(sp,sx,sy))]); };
+  gpu.color = (target, source) => gpu.calls.push(['color', target, source]);
+  gpu.blend = (target, source, destination) => gpu.calls.push(['blend', target, source, destination]);
+  const raster = surface(36, 24);
+  const group = { type: 'group', width: 16, height: 12, x: 5, y: 7, cacheKey: 'text', operations: [
+    { type: 'sprites', sprites: [{ image: raster, x: 1, y: 2, width: 12, height: 8, alpha: 1, blend: 0 }] },
+  ] };
+  const planes = [
+    { id: 0, operations: [], revision: 1 },
+    { id: 1, hiDpi: true, target: '*text', operations: [group], revision: 2 },
+    { id: 2, hiDpi: true, operations: [{ type: 'relay', source: 1, blend: 0, x: 1 }], revision: 3 },
+  ];
+  const size = ({ width, height }) => [width, height];
+  for (const [width, height] of [[250, 240], [300, 320]]) {
+    gpu.calls.length = 0;
+    const result = graph.tryRender(planes, undefined, { width, height });
+    assert.ok(result.ok);
+    assert.deepEqual(size(result.value), [width, height]);
+    const [groupDraw, planeDraw, relayDraw] = gpu.calls.filter(([op]) => op === 'sprites');
+    assert.deepEqual(size(groupDraw[1]), [16 * width / 100, 12 * height / 80]);
+    const [text] = groupDraw[2];
+    assert.equal(text.image, raster);
+    assert.deepEqual([text.x, text.y, text.width, text.height], [width / 100, 2 * height / 80, 12 * width / 100, 8 * height / 80]);
+    assert.deepEqual(size(planeDraw[1]), [width, height]);
+    assert.deepEqual(size(relayDraw[1]), [width, height]);
+    assert.deepEqual(size(relayDraw[2][0].image), [width, height]);
+    for (const image of [planeDraw[2][0].image, relayDraw[2][0].image]) {
+      assert.equal(image.premultiplied, true);
+      assert.equal(image.smooth, true);
+    }
+    const blends = gpu.calls.filter(([op]) => op === 'blend');
+    assert.equal(blends.length, 1);
+    const [composite] = blends;
+    assert.deepEqual(composite.slice(1).map(size), [[width, height], [width, height], [width, height]]);
+  }
+  graph.dispose();
+});
+
+test('a color-filtered text plane resamples translucent edges in premultiplied space', () => {
+  const gpu = backend(), graph = new GLPlaneGraph(gpu, 2, 1);
+  const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0,0,0,0];
+  const text = { ...surface(2, 1), premultiplied: true, smooth: true, pixel: [1, 1, 1, 1] };
+  const toStraight = (rgba, premultiplied) => rgba.map((value, i) => i < 3 && premultiplied ? value / rgba[3] : value);
+  gpu.sprites = (target, [sprite]) => {
+    const { image, x } = sprite;
+    // The relay moves the white glyph half a texel toward its transparent neighbor.
+    const mixed = image.pixel.map(value => value * (x === 0.5 && image.smooth ? 0.5 : 1));
+    const straight = toStraight(mixed, image.premultiplied);
+    target.pixel = straight.map((value, i) => i < 3 ? value * mixed[3] : value);
+    target.premultiplied = true;
+  };
+  gpu.color = (target, source) => {
+    target.pixel = toStraight(source.pixel, source.premultiplied);
+    target.premultiplied = false;
+  };
+  gpu.premultiply = (target, source) => {
+    target.pixel = source.pixel.map((value, i) => i < 3 ? value * source.pixel[3] : value);
+    target.premultiplied = true;
+  };
+  gpu.blend = (target, source) => { target.pixel = [...source.pixel]; };
+  const planes = [
+    { id: 1, hiDpi: true, target: '*text', color: identity, operations: [
+      { type: 'sprites', sprites: [{ image: text, x: 0, y: 0, width: 2, height: 1, alpha: 1, blend: 0 }] },
+    ] },
+    { id: 2, hiDpi: true, operations: [{ type: 'relay', source: 1, blend: 0, x: 0.5 }] },
+  ];
+  const result = graph.tryRender(planes);
+  assert.ok(result.ok);
+  // 50% white over black is half brightness. Straight-alpha interpolation
+  // would halve the RGB too and produce a quarter-bright edge.
+  assert.deepEqual(result.value.pixel, [0.5, 0.5, 0.5, 0.5]);
+  graph.dispose();
+});
+
+test('file displacement and render-source precedence are preserved by the wire compiler', () => {
+  assert.deepEqual(compiled, [{ ...iconFilter, x: 0, y: 0, size: 32, flags: 0 }]);
+  const wire = { ...iconFilter, x: -2.5, y: 1, flags: 1, size: 7, render_source: '*warp' };
+  assert.deepEqual(compileGPUFilters([wire], name => name === '*warp' ? 0 : undefined).value,
+    [{ type: 'displace', source: 0, x: -2.5, y: 1, flags: 1, size: 7 }]);
+  assert.equal(compileGPUFilters([wire], () => undefined).reason.code, 'missing_resource');
+  assert.equal(preflightGPUGraph([plane(compiled)], path => path === file), null);
+  assert.equal(preflightGPUGraph([plane(compiled)], () => false).code, 'missing_resource');
+});
+
+test('a pending alpha-mask file leaves the remaining filter chain intact', () => {
+  const mask = { type: 'alpha', icon: file, x: 2, y: -1, flags: 3 };
+  const blur = { type: 'blur', size: 4 };
+  assert.deepEqual(compileGPUFilters([mask, blur], () => undefined, () => null).value, [blur]);
+  assert.deepEqual(compileGPUFilters([mask, blur], () => undefined, () => 0).value, [
+    { type: 'mask', source: 0, x: 2, y: -1, inverse: true, swap: true },
+    blur,
+  ]);
+  const named = { ...mask, render_source: '*mask' };
+  assert.equal(compileGPUFilters([named], () => undefined, () => null).reason.detail, '*mask');
+});
+
+test('layer filters center the second image and apply blend mode to the top image', () => {
+  const gpu = backend(), graph = new GLPlaneGraph(gpu, 10, 8);
+  gpu.sprites = (_target, sprites) => gpu.calls.push(['sprites', sprites]);
+  const wire = { type: 'layer', icon: file, x: 2, y: -1, blend_mode: 4, color: '#ff0000' };
+  const imagePlane = { id: 2, width: 4, height: 2, target: '*layer', operations: [] };
+  for (const flags of [0, 2]) {
+    gpu.calls.length = 0;
+    const result = compileGPUFilters([{ ...wire, flags }], () => undefined, () => 2);
+    assert.ok(result.ok);
+    assert.ok(graph.tryRender([plane(result.value), imagePlane]).ok);
+    const [, sprites] = gpu.calls.find(([op]) => op === 'sprites');
+    const layer = sprites[flags ? 0 : 1];
+    assert.deepEqual([layer.x, layer.y, layer.width, layer.height], [5, 2, 4, 2]);
+    assert.equal(layer.matrix[5], 0);
+    assert.deepEqual(sprites.map(sprite => sprite.blend), [0, 4]);
+  }
+  assert.deepEqual(filterSources([wire], new Map(), name => name, () => 1), [`icon:${file}`]);
+  graph.dispose();
+});
+
+test('preflight catches unsupported filters, blends and numeric limits before allocation', () => {
+  for (const [f, code] of [
+    [{ type: 'absent' }, 'unsupported_filter'],
+    [{ type: 'outline', size: 16.1 }, 'unsupported_filter'],
+    [{ type: 'drop_shadow', size: 33 }, 'unsupported_filter'],
+    [{ type: 'drop_shadow', offset: 17 }, 'unsupported_filter'],
+    [{ type: 'bloom', offset: 33 }, 'unsupported_filter'],
+    [{ type: 'bloom', size: 65 }, 'unsupported_filter'],
+    [{ type: 'outline', size: Infinity }, 'non_finite_param'],
+    [{ ...iconFilter, y: NaN }, 'non_finite_param'],
+    [{ type: 'color', color: [Infinity, 1, 0] }, 'non_finite_param'],
+  ]) assert.equal(compileGPUFilters([f], () => 0).reason.code, code);
+  for (const f of [{ type: 'outline', size: 16 }, { type: 'drop_shadow', size: 32 },
+    { type: 'bloom', size: 64, offset: 32 }]) assert.ok(compileGPUFilters([f], () => 0).ok);
+  assert.equal(gpuBlendFallback(5), null);
+  assert.equal(gpuBlendFallback(6).code, 'unsupported_blend');
+  const failed = op => preflightGPUGraph([plane([], [op])]);
+  assert.equal(failed({ type: 'sprites', sprites: [{ blend: 6 }] }).code, 'unsupported_blend');
+  assert.equal(failed({ type: 'sprites', sprites: [{ blend: 1, x: NaN }] }).code, 'non_finite_param');
+  assert.equal(failed({ type: 'group', operations: [], filters: [{ type: 'other' }] }).code, 'unsupported_filter');
+  assert.equal(preflightGPUGraph([{ ...plane(), filters: [{ type: 'wave', x: NaN }] }]).code, 'non_finite_param');
+});
+
+test('a missing icon, a nested cycle and device loss return distinct reasons on the same graph', () => {
+  const gpu = backend(), graph = new GLPlaneGraph(gpu, 16, 16);
+  const wanted = [plane(compiled)];
+  const revisions = new RenderRevisions();
+  const node = { local: 'same', sources: ['plane:1'] };
+  assert.equal(revisions.update(new Map([['plane:1', node]])).cycleNode, 'plane:1');
+  assert.equal(revisions.update(new Map([['plane:1', { ...node, sources: [] }]])).cycleNode, undefined);
+  assert.deepEqual(graph.tryRender(wanted, () => null).reason, { code: 'missing_resource', detail: file });
+  const relay = source => ({ type: 'relay', source, blend: 0 });
+  const dependency = { ...plane(), id: 2, target: '*map', operations: [relay(1)] };
+  const nested = plane([], [{ type: 'group', width: 4, height: 4, x: 0, y: 0, operations: [],
+    filters: [{ type: 'displace', source: 2, x: 0, y: 0, size: 1, flags: 0 }] }]);
+  assert.equal(graph.tryRender([nested, dependency]).reason.code, 'cycle_detected');
+  assert.equal(graph.tryRender([nested]).reason.code, 'missing_resource');
+  assert.equal(gpu.calls.length, 0);
+  let loads = 0;
+  assert.ok(graph.tryRender([plane([...compiled, ...compiled])], () => { loads++; return region; }).ok);
+  assert.equal(loads, 1);
+  const maps = gpu.calls.filter(([op]) => op === 'displace');
+  assert.equal(maps.length, 2);
+  for (const [, , map, , x, y, size, flags, uv] of maps) {
+    assert.equal(map, region.image);
+    assert.deepEqual([x, y, size, flags, uv], [0, 0, 32, 0, region.uv]);
+  }
+  gpu.deviceLost = true;
+  assert.equal(graph.tryRender(wanted).reason.code, 'device_lost');
+  graph.dispose();
+});
+
+test('resource readiness, replacement and path changes invalidate only dependent planes', () => {
+  const revisions = new RenderRevisions(), gpu = backend(), graph = new GLPlaneGraph(gpu, 8, 8);
+  function update(path, resourceRevision) {
+    const nodes = new Map();
+    const sources = filterSources([{ ...iconFilter, icon: path }], nodes, name => name, () => resourceRevision);
+    nodes.set('emitter', { local: 'same op', sources });
+    nodes.set('plane', { local: 'same plane', sources: ['emitter'] });
+    nodes.set('floor', { local: 'unrelated', sources: [] });
+    return revisions.update(nodes).revisions;
+  }
+  const cold = update(file, 0), warm = update(file, 1), steady = update(file, 1);
+  assert.notEqual(cold.get('plane'), warm.get('plane'));
+  assert.deepEqual(warm, steady);
+  const render = rev => graph.tryRender([{ ...plane(compiled), revision: rev.get('plane') }], () => region);
+  assert.ok(render(warm).ok && render(steady).ok);
+  assert.equal(gpu.calls.filter(([op]) => op === 'displace').length, 1);
+  const replacement = update(file, 2);
+  assert.ok(render(replacement).ok);
+  assert.equal(gpu.calls.filter(([op]) => op === 'displace').length, 2);
+  const renamed = update('other.dmi', 2);
+  assert.notEqual(renamed.get('plane'), replacement.get('plane'));
+  assert.equal(renamed.get('floor'), cold.get('floor'));
+  assert.deepEqual(filterSources([{ ...iconFilter, render_source: '*warp' }], new Map(), n => n, () => 1), ['*warp']);
+  graph.dispose();
+});
+
+test('WebGL and WebGPU center the physical frame and bind its atlas origin in texels', () => {
+  assert.deepEqual(displacementRegion(region.image, region.uv), [0, 9, 4, 3]);
+  const target = surface(9, 6), args = [target, region.image, target, -1.5, 2, 7, 1, region.uv];
+  const uniforms = {};
+  const gl = { gl: { useProgram() {}, uniform4f: (key, ...values) => uniforms[key] = values },
+    uniforms: { maskBounds: 'placement', filterParams1: 'atlas', filterParams0: 'size' }, draw() {} };
+  GLCompositor.prototype.displace.call(gl, ...args);
+  assert.deepEqual(uniforms, { placement: [1, 3.5, 4, 3], atlas: [0, 9, 0, 0], size: [7, 0, 0, 0] });
+  const wg = { paramFloats: new Float32Array(44), runFilter() {} };
+  WebGPUCompositor.prototype.displace.call(wg, ...args);
+  assert.deepEqual([...wg.paramFloats.slice(20, 24)], uniforms.placement);
+  assert.deepEqual([...wg.paramFloats.slice(40)], uniforms.atlas);
+  assert.equal(wg.paramFloats[36], 7);
+});
+
+test('both bloom extract passes receive exact byte thresholds', () => {
+  const src = surface(1, 1), thresholds = [1, 127, 254];
+  const args = [surface(1, 1), src, surface(1, 1), surface(1, 1), thresholds, 0, 0, 128];
+  const glValues = [];
+  GLCompositor.prototype.bloom.call({ uniforms: { filterParams0: 'params', radius: 'radius' },
+    gl: { useProgram() {}, uniform4f(key, ...values) { glValues.push(values); }, uniform1i() {} },
+    draw() {},
+  }, ...args);
+  assert.deepEqual(glValues[0], [...thresholds, 0]);
+  const floats = new Float32Array(44), wgValues = [];
+  WebGPUCompositor.prototype.bloom.call({ paramFloats: floats, paramInts: new Int32Array(floats.buffer),
+    dispatchCompute(entry) { if (entry === 'bloom_extract_grow') wgValues.push(...floats.slice(4, 7)); },
+  }, ...args);
+  assert.deepEqual(wgValues, thresholds);
+});
+
+test('filterIcon pins and reuses its atlas and replaces it on straight-RGBA arrival', t => {
+  class TestImage { naturalWidth = 8; naturalHeight = 12; }
+  t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected fetch'); });
+  const old = globalThis.HTMLImageElement;
+  globalThis.HTMLImageElement = TestImage;
+  const img = new TestImage(), gpu = backend(), textures = new GLTextures(gpu, 0);
+  t.after(() => {
+    rawPixels.delete(img); icons.delete(file); textures.dispose();
+    if (!old) delete globalThis.HTMLImageElement; else globalThis.HTMLImageElement = old;
+  });
+  icons.set(file, null);
+  assert.equal(textures.filterIcon(file), null);
+  icons.set(file, { img, meta: { w: 4, h: 3 } });
+  textures.beginFrame();
+  const initial = textures.filterIcon(file);
+  assert.equal(textures.filterIcon(file).image, initial.image);
+  assert.deepEqual(initial.uv, region.uv);
+  textures.endFrame();
+  assert.equal(gpu.calls.filter(([op]) => op === 'destroy').length, 0);
+  rawPixels.set(img, { width: 8, height: 12, data: new Uint8Array(8 * 12 * 4) });
+  textures.beginFrame();
+  assert.notEqual(textures.filterIcon(file).image, initial.image);
+  textures.endFrame();
+  assert.deepEqual(gpu.calls.filter(([op]) => op === 'destroy'), [['destroy', initial.image]]);
+});
+
+test('Canvas displacement uses pixel centers, upward map offsets, neutral 128 and a clamped edge', () => {
+  const data = (width, height, pixels) => ({ width, height, data: new Uint8ClampedArray(pixels ?? width * height * 4) });
+  const src = data(3, 3);
+  for (let i = 0; i < 9; i++) src.data.set([i * 20, 0, 0, 255], i * 4);
+  let result;
+  const ctx = { canvas: src, getImageData: () => src, createImageData: data, putImageData: img => result = img };
+  const run = (rgba, ...args) => {
+    displaceCanvas(ctx, data(1, 1, rgba), ...args);
+    return result.data;
+  };
+  assert.deepEqual(run([128, 128, 0, 255]), src.data);
+  assert.deepEqual(run([255, 255, 0, 0]), src.data);
+  assert.equal(run([192, 128, 0, 255], 0, 0, 1)[4 * 4], 90); // center + half a texel
+  assert.equal(run([128, 192, 0, 255], 0, 1, 2)[4], 80); // top-center pulls from center
+  assert.equal(run([192, 128, 0, 255], 1, 0, 1)[5 * 4], 100); // edge footprint clamps
+  assert.equal(run([255, 128, 0, 255], 1, 0, 2)[5 * 4 + 3], 0); // beyond extent
+  assert.equal(run([255, 128, 0, 255], 1, 0, 2, 1)[5 * 4 + 3], 255);
+});
+
+test('world color grading excludes relayed HUD and screen inputs to layer filters', async () => {
+  const { planeContents } = await import('../dist/render-cache.js');
+  const nodes = new Map([['game', {sources:['floor']}], ['top', {sources:['game','hud']}],
+    ['layer', {sources:['hud']}], ['floor', {sources:[]}], ['hud', {sources:[]}]]);
+  const flags = planeContents(nodes, new Map([['floor',1], ['hud',2], ['layer',1]]));
+  assert.equal(flags.get('game'), 1);
+  assert.equal(flags.get('top'), 3);
+  assert.equal(flags.get('layer'), 3);
+});
+
+test('native sprite and plane bloom cache revisions include threshold and radius', () => {
+  const rev = new RenderRevisions();
+  const snapshot = (threshold, size) => {
+    const compiled = compileGPUFilters([{type:'bloom',threshold,size,offset:1,alpha:150}], () => undefined);
+    assert.ok(compiled.ok);
+    return rev.update(new Map([['lamp',{local:JSON.stringify(compiled.value),sources:[]}],
+      ['scene',{local:'world',sources:['lamp']}]] )).revisions.get('scene');
+  };
+  const a = snapshot('#445566',4);
+  assert.equal(snapshot('#445566',4),a);
+  const newThreshold = snapshot('#446677',4);
+  assert.notEqual(newThreshold,a);
+  const b = snapshot('#446677',7);
+  assert.notEqual(newThreshold,b);
+  assert.equal(snapshot('#446677',7),b);
+});
+
+test('the tg world color target requires a paired HUD target on the same map', async () => {
+  const { isGameColorPlate } = await import('../dist/render-cache.js');
+  const world = '*Game rendering plate #0: AUTOGENERATED RENDER TGT #0';
+  const hud = '*Non-Game rendering plate #0: AUTOGENERATED RENDER TGT #0';
+  assert.equal(isGameColorPlate(world, new Map([[hud, 55]])), true);
+  for (const target of [hud, undefined, world.replace('*Game', '*Unlit Game'), world.replaceAll('#0', '#1')]) {
+    assert.equal(isGameColorPlate(target, new Map([[hud, 55]])), false);
+  }
+  assert.equal(isGameColorPlate(world, new Map()), false);
+});
+
+test('Ultra validates the light plate of an enhanced relay before allocating surfaces', () => {
+  const gpu = backend(), graph = new GLPlaneGraph(gpu, 8, 8);
+  const source = {id: 0, target: '*world', operations: []};
+  const output = plane([], [{type: 'relay', source: 0, enhance: true, lightSource: 2}]);
+  assert.equal(graph.tryRender([source, output]).reason.code, 'missing_resource');
+  const light = {id: 2, target: '*light', operations: [{type: 'relay', source: 1}]};
+  assert.equal(graph.tryRender([source, light, output]).reason.code, 'cycle_detected');
+  assert.deepEqual(gpu.calls, []);
+});
+
+test('Ultra covers odd rectangular plates and bypasses jump flooding with GI disabled', async () => {
+  const {UltraWorld, floodSteps} = await import('../dist/ultra-pipeline.js');
+  const {PostPass} = await import('../dist/gpu-types.js');
+  const {qualityPreset} = await import('../dist/graphics-quality.js');
+  const gpu = backend(), ultra = new UltraWorld(gpu);
+  const passes = [];
+  gpu.post = (target, source, aux, pass, flags) => {
+    assert.notEqual(target, source);
+    assert.notEqual(target, aux);
+    passes.push({target, source, aux, pass, flags});
+  };
+  const world = surface(65, 7), light = surface(65, 7), output = surface(65, 7);
+  const q = qualityPreset('ultra');
+  ultra.beginFrame();
+  const shaded = ultra.cachedShade(world, light, q, 'world1');
+  assert.deepEqual(passes.filter(p => p.pass === PostPass.Flood).map(p => p.flags), [16,8,4,2,1]);
+  assert.deepEqual([passes[0].target.width, passes[0].target.height], [17,2]);
+  assert.equal(passes.at(-1).target, shaded);
+  passes.length = 0;
+  ultra.beginFrame();
+  assert.equal(ultra.cachedShade(world, light, q, 'world1'), shaded);
+  assert.deepEqual(passes, []);
+  passes.length = 0;
+  const high = ultra.cachedShade(world, light, {...q, giQuality:'high'}, 'world1');
+  assert.notEqual(high, shaded);
+  assert.deepEqual(passes.filter(p => p.pass === PostPass.Flood).map(p => p.flags), [32,16,8,4,2,1]);
+  assert.deepEqual(floodSteps(1, 1), []);
+  assert.deepEqual([passes[0].target.width, passes[0].target.height], [33,4]);
+  assert.equal(passes[0].aux, light);
+  assert.equal(passes.at(-1).target, high);
+  passes.length = 0;
+  ultra.shade(output, world, undefined, {...q, gi2d: false});
+  assert.equal(passes[0].aux, world);
+  assert.deepEqual(passes.map(p => p.pass), [PostPass.Plate,PostPass.Transport,PostPass.Bilateral,PostPass.Material]);
+  passes.length = 0;
+  const large = surface(2070, 1479);
+  ultra.shade(surface(2070, 1479), large, undefined, q);
+  assert.deepEqual([passes[0].target.width, passes[0].target.height], [384,275]);
+  ultra.dispose();
+  assert.equal(gpu.calls.filter(([op]) => op === 'create').length, gpu.calls.filter(([op]) => op === 'destroy').length);
+});
+
+test('a moving 2070x1479 Ultra world reuses its GI plates and scratch buffers', async () => {
+  const { UltraWorld } = await import('../dist/ultra-pipeline.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend(), ultra = new UltraWorld(gpu);
+  gpu.post = () => {};
+  const world = surface(2070, 1479), quality = qualityPreset('ultra');
+  for (let frame = 0; frame < 114; frame++) {
+    ultra.beginFrame();
+    assert.ok(ultra.cachedShade(world, undefined, quality, String(frame)));
+    if (frame === 1) gpu.calls.length = 0;
+  }
+  assert.deepEqual(gpu.calls, []);
+  ultra.dispose();
+});
+
+test('cold atlas uploads are budgeted across frames and warm atlases stay available', async t => {
+  const { assetRevision } = await import('../dist/sprites.js');
+  const previous = globalThis.HTMLImageElement;
+  class Atlas { naturalWidth = 512; naturalHeight = 512; }
+  globalThis.HTMLImageElement = Atlas;
+  t.after(() => { globalThis.HTMLImageElement = previous; });
+  const gpu = backend(), textures = new GLTextures(gpu);
+  const first = new Atlas(), second = new Atlas();
+  const frame = (img, path) => textures.frame(img, null, 0, 0, 32, 32, [], path);
+  textures.beginFrame();
+  const ready = frame(first, 'first');
+  assert.ok(ready);
+  assert.equal(frame(second, 'second'), null);
+  assert.equal(frame(first, 'first').image, ready.image);
+  textures.endFrame();
+  assert.equal(assetRevision('first'), 0);
+  assert.ok(assetRevision('second') > 0);
+  textures.beginFrame();
+  assert.ok(frame(second, 'second'));
+  assert.equal(frame(first, 'first').image, ready.image);
+  textures.endFrame();
+  assert.equal(gpu.calls.filter(([op]) => op === 'uploadImage').length, 2);
+  textures.dispose();
+});
+
+test('large atlas cells reuse regions until eviction and distinguish raw replacements and cell sizes', t => {
+  class Atlas { naturalWidth = 1024; naturalHeight = 512; }
+  const previous = globalThis.HTMLImageElement;
+  globalThis.HTMLImageElement = Atlas;
+  t.after(() => { globalThis.HTMLImageElement = previous; });
+  const gpu = backend(), textures = new GLTextures(gpu, 2 * 32 * 32 * 4);
+  const image = new Atlas();
+  const raw = { width:1024, height:512, data:new Uint8Array(1024 * 512 * 4) };
+  const cell = (x, w = 32, pixels = raw) => textures.frame(image, pixels, x, 0, w, 32, [], 'large');
+  textures.beginFrame();
+  const a = cell(0), b = cell(32);
+  textures.endFrame();
+  textures.beginFrame();
+  assert.equal(cell(0), a);
+  cell(64);
+  textures.endFrame();
+  assert.deepEqual(gpu.calls.filter(([op]) => op === 'destroy'), [['destroy', b.image]]);
+  textures.beginFrame();
+  assert.equal(cell(0), a);
+  assert.notEqual(cell(32).image, b.image);
+  assert.notEqual(cell(0, 16).image, a.image);
+  assert.notEqual(cell(0, 32, {...raw}).image, a.image);
+  textures.endFrame();
+  textures.dispose();
+});
+
+test('stationary entry and warp upload a cold scene in one frame while walking stays bounded', t => {
+  class Atlas { naturalWidth = 32; naturalHeight = 32; }
+  const previous = globalThis.HTMLImageElement;
+  globalThis.HTMLImageElement = Atlas;
+  t.after(() => { globalThis.HTMLImageElement = previous; });
+  const gpu = backend(), textures = new GLTextures(gpu);
+  const prefetch = new SceneAtlasPrefetch();
+  const metadata = { w: 32, h: 32, cols: 1, states: {} };
+  const scene = (name, length) => {
+    const atoms = Array.from({ length }, (_, i) => {
+      const path = `${name}-${i}.dmi`;
+      icons.set(path, { img: new Atlas(), meta: metadata });
+      return [i, 0, 0, 0, '', { i: path }];
+    });
+    t.after(() => { for (const row of atoms) icons.delete(row[5].i); });
+    return { atoms, screen: [] };
+  };
+  const render = (view, now, walking) => {
+    textures.beginFrame(prefetch.burstUploads(now, walking));
+    const ready = view.atoms.filter(row => {
+      const path = row[5].i;
+      return textures.frame(icons.get(path).img, null, 0, 0, 32, 32, [], path);
+    }).length;
+    textures.endFrame();
+    return ready;
+  };
+
+  const starter = scene('join', 78);
+  prefetch.update(starter, 0, false);
+  assert.equal(render(starter, 1, false), 78);
+  const next = scene('walking', 70);
+  prefetch.update(next, 50, true);
+  assert.equal(render(next, 51, true), 32);
+  assert.equal(render(next, 52, true), 64);
+  assert.equal(render(next, 53, true), 70);
+
+  const warped = scene('warp', 70);
+  // Mark the destination atlases as in flight until the decoder supplies them.
+  const entries = warped.atoms.map(row => [row[5].i, icons.get(row[5].i)]);
+  for (const [path] of entries) icons.set(path, null);
+  prefetch.update(warped, 3000, false);
+  for (const [path, atlas] of entries) icons.set(path, atlas);
+  assert.equal(render(warped, 3001, false), 70);
+  textures.dispose();
+});
+
+test('pixel maptext uses nearest texture sampling on both GPU backends', () => {
+  const gpu = backend(), textures = new GLTextures(gpu);
+  textures.beginFrame();
+  assert.equal(textures.maptext({ width: 48, height: 12 }, true).image.smooth, false);
+  assert.equal(textures.maptext({ width: 48, height: 12 }).image.smooth, true);
+  textures.endFrame();
+  textures.dispose();
+});
+
+test('world-only SMAA schedules edge detection, weights and neighborhood blending before the HUD', async () => {
+  const { PostPass, ultraEntry } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const { postFragmentGLSL } = await import('../dist/ultra-glsl.js');
+  const { postModuleWGSL } = await import('../dist/ultra-wgsl.js');
+  const passes = [PostPass.SmaaEdges, PostPass.SmaaWeights, PostPass.SmaaBlend];
+  for (const pass of passes) {
+    const name = ultraEntry[pass];
+    assert.ok(postFragmentGLSL(name).includes('result = '+name+'(uv, mode)'));
+    assert.ok(postModuleWGSL().includes('@fragment fn fs_'+name+'('));
+  }
+  const gpu = backend(), calls = [];
+  gpu.post = (target, src, aux, pass, flags) => calls.push({ target, src, aux, pass, flags });
+  gpu.blend = (target, src, dst) => calls.push({ target, src, dst });
+  const planes = [
+    { id: 0, world: true, operations: [] },
+    { id: 1, overlay: true, operations: [] },
+  ];
+  const original = qualityPreset('original');
+  new GLPlaneGraph(gpu,32,32,undefined,undefined,original).render(planes);
+  assert.equal(calls.some(call => call.pass !== undefined), false);
+  calls.length = 0;
+  new GLPlaneGraph(gpu,32,32,undefined,undefined,{ ...original, antiAliasing: 'smaa' }).render(planes);
+  const post = calls.filter(call => call.pass !== undefined);
+  assert.deepEqual(post.map(x => x.pass), passes);
+  assert.equal(post[1].src, post[0].target);
+  assert.equal(post[2].aux, post[1].target);
+  assert.equal(post[2].src, post[0].src);
+  assert.equal(calls.at(-1).dst, post[2].target);
+
+  for (const authoredBloom of [false,true]) {
+    calls.length = 0;
+    new GLPlaneGraph(gpu,32,32,undefined,undefined,{ ...original, bloom: 'medium' })
+      .render([{ ...planes[0], authoredBloom }]);
+    const combine = calls.find(c => c.pass === PostPass.Combine);
+    assert.equal(combine.flags, authoredBloom ? 13 : 5);
+  }
+});
+
+test('world resolution changes backing dimensions independently of the HUD and maptext', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const display = {width: 120, height: 80};
+  const original = qualityPreset('original');
+  for (const [resolutionScale, factor] of [[original.resolutionScale,.5],['100%',1],['75%',.75],['125%',1.25],['150%',1.5],['200%',2]]) {
+    const gpu = backend();
+    gpu.color = () => {};
+    const graph = new GLPlaneGraph(gpu,60,40,undefined,undefined,{ ...original, resolutionScale });
+    const planes = [
+      {id:0,revision:1,world:true,target:'world',operations:[]},
+      {id:1,revision:2,overlay:true,hiDpi:true,operations:[]},
+    ];
+    const result = graph.tryRender(planes, undefined, display);
+    assert.ok(result.ok);
+    const size = s => [s.width,s.height];
+    assert.deepEqual(size(graph.cache.get(0).surface), [120*factor,80*factor]);
+    assert.deepEqual(size(graph.cache.get(1).surface), [120,80]);
+    assert.deepEqual(size(result.value),[120,80]);
+    graph.dispose();
+  }
+});
+
+test('Original and GI, bloom, and SMAA preserve premultiplied text through a fractional relay', async () => {
+  const { PostPass, IDENTITY_COLOR } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  for (const enhance of [false, true]) {
+    const gpu = backend(), passes = [];
+    const source = surface(8, 8), hud = surface(8, 8);
+    const quality = qualityPreset('original');
+    if (enhance) Object.assign(quality, { gi2d: true, giQuality: 'high', bloom: 'medium', antiAliasing: 'smaa' });
+    const graph = new GLPlaneGraph(gpu, 8, 8, undefined, undefined, quality);
+    gpu.post = (target, input, aux, pass, flags) => {
+      assert.notEqual(target, input);
+      assert.notEqual(target, aux);
+      passes.push({ pass, smooth: input.smooth, premultiplied: input.premultiplied, flags });
+      target.premultiplied = false;
+    };
+    gpu.color = target => { target.premultiplied = false; };
+    gpu.sprites = (target, sprites) => {
+      for (const { image, x } of sprites) {
+        if (x === 0.5) {
+          assert.equal(image.smooth, true);
+          assert.equal(image.premultiplied, true);
+        }
+        if (image === hud) passes.push({ pass: 'hud' });
+      }
+      target.premultiplied = true;
+    };
+    const sprite = image => ({ type: 'sprites', sprites: [{ image, x: 0, y: 0, width: 8, height: 8, alpha: 1, blend: 0 }] });
+    const planes = [
+      { id: 0, target: '*world', hiDpi: true, color: IDENTITY_COLOR, authoredBloom: true, operations: [sprite(source)] },
+      { id: 1, overlay: true, hiDpi: true, operations: [{ type: 'relay', source: 0, x: 0.5, enhance }, sprite(hud)] },
+    ];
+    assert.ok(graph.tryRender(planes).ok);
+    if (enhance) {
+      assert.deepEqual(passes.map(({ pass }) => pass), [
+        PostPass.Plate, PostPass.Seed, PostPass.Flood, PostPass.Flood, PostPass.Transport, PostPass.Bilateral, PostPass.Material,
+        PostPass.Extract, PostPass.Kawase, PostPass.Combine, PostPass.SmaaEdges, PostPass.SmaaWeights, PostPass.SmaaBlend, 'hud',
+      ]);
+      for (const pass of [PostPass.Plate, PostPass.Material, PostPass.Extract, PostPass.Combine]) {
+        assert.ok(passes.some(p => p.pass === pass && p.smooth && p.premultiplied));
+      }
+      assert.equal(passes.find(p => p.pass === PostPass.Combine).flags, 13);
+    } else assert.deepEqual(passes, [{ pass: 'hud' }]);
+    graph.dispose();
+  }
+});
+
+test('WebGL submits ordered atlas slots, flushing only at capacity or a state boundary', t => {
+  const draws = [], uploads = [], samplers = [], bound = [];
+  let active = 0, samplerIndices, elements, indexBuffer;
+  const allocations = { vertices: [], elements: [] };
+  const deleted = new Set();
+  const gl = new Proxy({
+    TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200, ARRAY_BUFFER: 300, ELEMENT_ARRAY_BUFFER: 301, UNSIGNED_INT: 302,
+    getParameter: key => key === 200 ? 32 : 'Test adapter',
+    getExtension: () => null, isContextLost: () => false,
+    activeTexture: unit => { active = unit - 100; },
+    bindTexture: (_, tex) => { bound[active] = tex; },
+    bindSampler: (slot, sampler) => { samplers[slot] = sampler; },
+    bindBuffer: (target, buffer) => { if (target === 301) indexBuffer = buffer; },
+    deleteBuffer: buffer => deleted.add(buffer),
+    uniform1iv: (_, slots) => { samplerIndices = [...slots]; },
+    bufferData: (target, data) => {
+      if (target === 301) {
+        assert.ok(data instanceof Uint32Array);
+        elements = data;
+        allocations.elements.push(data.length / 6);
+      } else if (target === 300 && typeof data === 'number') allocations.vertices.push(data);
+    },
+    bufferSubData: (target, offset, data, start, length) => {
+      assert.equal(target, 300);
+      const stride = 31;
+      const slots = [];
+      for (let i = start; i < start + length; i += stride * 4) {
+        const slot = data[i + 30];
+        for (let j = 1; j < 4; j++) assert.equal(data[i + j * stride + 30], slot);
+        slots.push(slot);
+      }
+      assert.equal(length, slots.length * stride * 4);
+      uploads.push({ offset, slots, data, length });
+    },
+    drawElements: (_, count, type, offset) => {
+      assert.equal(type, 302);
+      const first = offset / (6 * Uint32Array.BYTES_PER_ELEMENT);
+      const upload = uploads.at(-1);
+      const start = first - upload.offset / (31 * 4 * 4);
+      const slots = upload.slots.slice(start, start + count / 6);
+      assert.equal(slots.length * 6, count);
+      for (let i = first; i < first + slots.length; i++) {
+        const corner = i * 4;
+        assert.deepEqual([...elements.subarray(i * 6, i * 6 + 6)], [corner, corner + 1, corner + 2, corner + 2, corner + 1, corner + 3]);
+      }
+      draws.push({ first, count, textures: slots.map(i => bound[samplerIndices[i]]), indices: samplerIndices, samplers: [...samplers] });
+    },
+  }, { get: (obj, key) => obj[key] ?? (() => ({})) });
+  const old = globalThis.document;
+  globalThis.document = { createElement: () => ({ getContext: () => gl }) };
+  t.after(() => { if (old) globalThis.document = old; else delete globalThis.document; });
+  const gpu = new GLCompositor();
+  const target = { ...surface(64, 64), texture: {} };
+  const sprites = Array.from({length: 17}, (_, i) => ({
+    image: {...surface(8, 8), texture: {i}, smooth: i === 3}, x: i, y: 0, width: 8, height: 8, alpha: 1, blend: 0,
+  }));
+  gpu.sprites(target, sprites.slice(0, 6));
+  assert.deepEqual(draws.map(d => d.count), [36]);
+  assert.equal(uploads[0].length, 6 * 31 * 4);
+  assert.deepEqual(draws[0].textures, sprites.slice(0, 6).map(s => s.image.texture));
+  assert.ok(draws[0].samplers[3]);
+  assert.deepEqual(draws[0].indices, [0,1,2,3,4,5,0,0,0,0,0,0,0,0,0,0]);
+  draws.length = 0;
+  gpu.sprites(target, [...sprites.slice(0,16), sprites[1], sprites[16]]);
+  assert.deepEqual(draws.map(d => d.count), [102,6]);
+  assert.deepEqual(draws.map(d => d.first), [6,23]);
+  assert.equal(uploads.length, 2);
+  assert.deepEqual(uploads.at(-1).slots, [...Array(16).keys(), 1, 0]);
+  assert.equal(draws[1].textures[0], sprites[16].image.texture);
+  assert.ok(uploads.every(upload => upload.data === uploads[0].data));
+  assert.ok(samplers.every(s => s === null));
+  draws.length = 0;
+  gpu.sprites(target, [sprites[0], {...sprites[1], blend: 2}, {...sprites[2], blend: 2, clip: [0,0,4,4]}]);
+  assert.deepEqual(draws.map(d => d.count), [6,6,6]);
+  draws.length = 0;
+  gpu.sprites(target, Array(4096).fill(sprites[0]));
+  assert.equal(draws[0].first, 0, 'vertex ring wraps without reallocating indices');
+  assert.deepEqual(allocations.elements, [4096]);
+  assert.deepEqual(allocations.vertices, [4096 * 31 * 4 * 4, 4096 * 31 * 4 * 4]);
+  draws.length = 0;
+  gpu.sprites(target, Array(4097).fill(sprites[0]));
+  assert.equal(draws[0].first, 0, 'capacity growth resets the ring');
+  assert.deepEqual(allocations.elements, [4096, 8192]);
+  gpu.dispose();
+  assert.ok(deleted.has(indexBuffer));
+  gl.getParameter = key => key === 200 ? 4 : 'Test adapter';
+  draws.length = 0;
+  new GLCompositor().sprites(target, sprites.slice(0,6));
+  assert.deepEqual(draws.map(d => d.count), [24,12]);
+});
+
+test('Original draws plain planes into the opaque frame and isolates destination-dependent sprites', () => {
+  const gpu = backend(), graph = new GLPlaneGraph(gpu, 32, 32);
+  const draws = [], clears = [];
+  gpu.sprites = (target, sprites, clear) => { draws.push({target, sprites, clear}); target.premultiplied = true; };
+  gpu.clear = target => clears.push(target);
+  const sprites = [{ image: {...surface(32,32), binaryAlpha: true}, x:0,y:0,width:32,height:32,alpha:1,blend:0 }];
+  const plain = {id:1, operations:[{type:'sprites', sprites}]};
+  const floor = {...plain, id:0};
+  const frame = graph.render([plain, floor]);
+  assert.deepEqual(clears, [frame]);
+  assert.deepEqual(draws.map(d => [d.target, d.clear]), [[frame,false],[frame,false]]);
+  assert.equal(gpu.calls.filter(([name]) => name === 'create').length, 1);
+  for (const changed of [
+    {target:'walls'}, {alpha:.5}, {blend:4}, {transform:[1,0,0,0,1,0]},
+    {operations:[{type:'sprites',sprites:[{...sprites[0],blend:4}]}]},
+    {operations:[{type:'sprites',sprites:[{...sprites[0],alpha:.5}]}]},
+  ]) {
+    gpu.color = () => {};
+    draws.length = 0;
+    graph.render([floor, {...plain,...changed}]);
+    assert.notEqual(draws[0].target, draws[1].target);
+  }
+  graph.dispose();
+});
+
+test('HUD changes reuse GI across world prefixes, foregrounds and mixed world relays', async () => {
+  const {PostPass} = await import('../dist/gpu-types.js');
+  const {qualityPreset} = await import('../dist/graphics-quality.js');
+  for (const route of ['prefix','foreground','relay']) {
+    const gpu = backend(), passes = [];
+    gpu.post = (out, src, aux, pass) => { passes.push(pass); out.premultiplied = false; };
+    const q = {...qualityPreset('original'), gi2d:true};
+    const graph = new GLPlaneGraph(gpu, 64, 64, undefined, undefined, q);
+    const world = {id:0, world:true, revision:1, operations:[]};
+    const light = {id:1, lighting:true, blend:4, revision:2, operations:[]};
+    const hud = {id:2, overlay:true, revision:3, operations:[]};
+    const scene = [world,light,hud];
+    if (route === 'foreground') scene.unshift({id:-1, overlay:true, revision:4, operations:[]});
+    if (route === 'relay') {
+      world.target = '*world';
+      light.target = '*light';
+      hud.operations.push({type:'relay',source:0,lightSource:1,enhance:true,blend:0});
+    }
+    for (const [change, expected] of [[undefined,1],[hud,0],[world,1],[light,1]]) {
+      if (change) change.revision += 10;
+      // The caller supplies transitive revisions for relays, as renderNodes does.
+      if (route === 'relay' && (change === world || change === light)) hud.revision++;
+      passes.length = 0;
+      graph.render(scene);
+      assert.equal(passes.filter(p => p === PostPass.Seed).length, expected, route);
+      assert.equal(passes.filter(p => p === PostPass.Transport).length, expected, route);
+      assert.equal(passes.filter(p => p === PostPass.Material).length, expected, route);
+    }
+    graph.dispose();
+  }
+});
+
+test('logical vertex packing matches scaled geometry, oriented clips and projective corners', async () => {
+  const { IDENTITY_COLOR, packSpriteVertices, SPRITE_FLOATS, SPRITE_STRIDE, spriteScissor } = await import('../dist/gpu-types.js');
+  const width = 96, height = 64, sx = 77 / 57, sy = 89 / 113;
+  const sprite = { image: surface(8,8), x:7,y:3,width:8,height:8,alpha:.7,blend:0,
+    clip:[4,4,12,10,2,1,8,2,-1,6], pivot:[11,5], transform:[1,.5,2,-.25,1,-1] };
+  for (const corners of [undefined,[7,3,1,30,6,2,14,22,2,15,11,1]]) {
+    const logical = {...sprite,corners};
+    const scaled = scaleGPUSprite(logical,sx,sy);
+    const before = new Float32Array(SPRITE_FLOATS), after = new Float32Array(SPRITE_FLOATS);
+    packSpriteVertices(before,0,scaled,0,2/width,2/height);
+    packSpriteVertices(after,0,logical,0,2/width,2/height,undefined,sx,sy);
+    assert.deepEqual(after,before);
+    const stride = SPRITE_STRIDE + 1;
+    const triangles = new Float32Array(6 * stride), indexed = new Float32Array(4 * stride);
+    const colored = { ...logical, uv: [0.25,0.5,0.5,0.75], matrix: IDENTITY_COLOR };
+    packSpriteVertices(triangles,0,colored,1,2/width,2/height,3,sx,sy);
+    assert.equal(packSpriteVertices(indexed,0,colored,1,2/width,2/height,3,sx,sy,true), indexed.length);
+    for (const [vertex, corner] of [0,1,2,2,1,3].entries()) {
+      assert.deepEqual(triangles.subarray(vertex * stride, (vertex + 1) * stride),
+        indexed.subarray(corner * stride, (corner + 1) * stride));
+    }
+    assert.deepEqual(spriteScissor(logical.clip,width,height,sx,sy),spriteScissor(scaled.clip,width,height));
+  }
+});
+
+test('direct Original planes preserve RGBA8 rounding across translucent edges', () => {
+  // Model the RGBA8 stores between hardware sprite blending, unpremultiplication
+  // and straight-alpha plane compositing. A named target forces the reference route.
+  function pixel(planes) {
+    const gpu = backend();
+    const byte = n => Math.min(255, Math.round(n));
+    gpu.clear = (out, rgba = [0,0,0,0]) => { out.pixel = rgba.map(c => byte(c * 255)); };
+    gpu.sprites = (out, sprites, clear = true) => {
+      if (clear) gpu.clear(out);
+      for (const {image, alpha} of sprites) {
+        const a = image.pixel[3] / 255 * alpha;
+        out.pixel = out.pixel.map((d, i) => byte((i === 3 ? 255 : image.pixel[i]) * a + d * (1-a)));
+      }
+      out.premultiplied = true;
+    };
+    gpu.unpremultiply = (out, src) => {
+      out.pixel = src.pixel.map((v,i) => i === 3 ? v : src.pixel[3] ? byte(255*v/src.pixel[3]) : 0);
+      out.premultiplied = false;
+    };
+    gpu.blend = (out, src, dst) => {
+      assert.equal(dst.pixel[3], 255);
+      const a = src.pixel[3] / 255;
+      const straight = src.pixel.map(v => src.premultiplied && a ? byte(v/a) : v);
+      out.pixel = dst.pixel.map((d,i) => byte((i === 3 ? 255 : straight[i])*a + d*(1-a)));
+    };
+    return new GLPlaneGraph(gpu,1,1).render(planes).pixel;
+  }
+  const op = (...pixels) => ({type:'sprites', sprites:pixels.map(pixel => ({
+    image:{...surface(1,1),pixel,binaryAlpha:pixel[3] === 0 || pixel[3] === 255},
+    x:0,y:0,width:1,height:1,alpha:1,blend:0,
+  }))});
+  for (const alpha of [0,1,31,127,211,254,255]) {
+    const planes = [
+      {id:0,operations:[op([32,217,141,153],[226,91,34,alpha])]},
+      {id:1,operations:[op([37,241,16,0])]},
+      {id:2,operations:[op([18,41,93,alpha],[250,117,62,127])]},
+    ];
+    assert.deepEqual(pixel(planes), pixel(planes.map(p => ({...p,target:'layer'+p.id}))));
+  }
+});
+
+test('large displays retain the working set of cached planes and temporary surfaces', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend(), allocated = new Set();
+  gpu.create = (w, h) => {
+    const s = surface(w, h);
+    allocated.add(s);
+    gpu.calls.push('create');
+    return s;
+  };
+  gpu.destroy = s => { assert.ok(allocated.delete(s)); gpu.calls.push('destroy'); };
+  gpu.unpremultiply = () => assert.fail('ordinary sprite planes retain premultiplied RGBA');
+  const graph = new GLPlaneGraph(gpu, 672, 480, undefined, undefined, { ...qualityPreset('original'), resolutionScale: '100%' });
+  const sprite = { image: surface(32, 32), width: 32, height: 32, x: 0, y: 0, alpha: 1, blend: 0 };
+  const planes = Array.from({length: 42}, (_, id) => ({
+    id, target: 'plane' + id, revision: id < 35 ? 1 : undefined,
+    operations: [{ type: 'sprites', sprites: [sprite] }],
+  }));
+  const draw = () => assert.ok(graph.tryRender(planes, undefined, {width: 2070, height: 1479}).ok);
+  draw();
+  for (let i = 0; i < 35; i++) assert.ok(graph.cache.get(i).surface.premultiplied);
+  gpu.calls.length = 0;
+  for (let i = 0; i < 4; i++) {
+    planes[i].revision++;
+    draw();
+  }
+  assert.deepEqual(gpu.calls, []);
+  graph.dispose();
+  assert.equal(allocated.size, 0);
+});
+
+test('scaled plane filters keep the foreground physical and their kernels logical', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  for (const filter of [
+    {type:'shadow', blur:4, x:1, y:2, color:[0,0,0,1]},
+    {type:'bloom', size:4, threshold:[100,100,100], offset:2, alpha:127},
+    {type:'blur', size:4},
+  ]) {
+    const gpu = backend(), draws = [];
+    gpu.color = () => {};
+    gpu.sprites = (t, sprites) => { t.premultiplied = true; draws.push(sprites); };
+    let kernel;
+    gpu[filter.type] = (...args) => { kernel = args; };
+    const graph = new GLPlaneGraph(gpu, 67, 48, undefined, undefined, { ...qualityPreset('original'), resolutionScale:'100%' });
+    assert.ok(graph.tryRender([{...plane([filter]), overlay: filter.type !== 'blur'}], undefined, {width:207,height:148}).ok);
+    assert.deepEqual([kernel[0].width,kernel[0].height], [67,48]);
+    assert.equal(kernel[filter.type === 'bloom' ? 5 : 3], 4);
+    const sprites = draws.at(-1);
+    assert.ok(sprites.some(s => s.image.smooth && s.image.width === 67 && s.width === 207));
+    if (filter.type !== 'blur') {
+      assert.equal(kernel.at(-1), true);
+      assert.ok(sprites.some(s => !s.image.smooth && s.image.width === 207));
+    }
+    graph.dispose();
+  }
+});
+
+test('two uses of one world and light pair share one enhanced surface in a frame', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const gpu = backend(), passes = [];
+  gpu.post = (_out, _src, _aux, pass) => passes.push(pass);
+  const graph = new GLPlaneGraph(gpu, 32, 32, undefined, undefined, qualityPreset('high'));
+  graph.render([
+    {id:0, target:'*world', operations:[]},
+    {id:1, operations:[{type:'relay', source:0, enhance:true}, {type:'relay', source:0, enhance:true, x:4}]},
+  ]);
+  for (const pass of [PostPass.Extract, PostPass.Kawase, PostPass.Combine])
+    assert.equal(passes.filter(p => p === pass).length, 1);
+  graph.dispose();
+});
+
+test('square outlines dispatch two axes only for radii of at least two', () => {
+  const src = {...surface(12,8), tex:{}}, dst = {...surface(12,8), tex:{}}, scratch = surface(12,8);
+  for (const [radius, square, modes] of [[1,true,[1]],[2,true,[2,3]],[3,false,[0]]]) {
+    const glModes = [], wgModes = [];
+    const args = [dst, src, radius, square, [0,0,0,1], false, scratch];
+    GLCompositor.prototype.outline.call({
+      gl:{useProgram(){},uniform1i(){},uniform4f(){}}, uniforms:{},
+      draw(_out, _src, _aux, operation, mode) { assert.equal(operation,4); glModes.push(mode); },
+    }, ...args);
+    const floats = new Float32Array(44);
+    WebGPUCompositor.prototype.outline.call({
+      paramFloats:floats, paramInts:new Int32Array(floats.buffer),
+      dispatchCompute(entry) { assert.equal(entry,'outline_main'); wgModes.push(this.paramInts[13]); },
+    }, ...args);
+    assert.deepEqual(glModes, modes);
+    assert.deepEqual(wgModes, modes);
+  }
+});
+
+test('offline compilers validate the emitted GLSL and WGSL modules', {
+  skip: !process.env.GLSLANG_VALIDATOR || !process.env.NAGA ? 'set GLSLANG_VALIDATOR and NAGA for offline shader validation' : false,
+}, async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { ultraEntry } = await import('../dist/gpu-types.js');
+  const { postFragmentGLSL } = await import('../dist/ultra-glsl.js');
+  const { postModuleWGSL } = await import('../dist/ultra-wgsl.js');
+  const { SPRITE_WGSL, COMPUTE_WGSL, COMPOSITE_WGSL } = await import('../dist/wgpu-shaders.js');
+  const dir = mkdtempSync(join(tmpdir(), 'dmrun-shaders-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  function validate(name, shader, compiler) {
+    const path = join(dir, name);
+    writeFileSync(path, shader);
+    execFileSync(compiler, [path], {stdio:'pipe'});
+  }
+  const gl = new Proxy({
+    FRAGMENT_SHADER:'frag', VERTEX_SHADER:'vert', createShader:type => ({type}), getParameter:() => 16,
+    getExtension:() => null, shaderSource:({type}, shader) => validate('compositor.' + type, shader, process.env.GLSLANG_VALIDATOR),
+  }, { get:(obj, key) => obj[key] ?? (() => ({})) });
+  const old = globalThis.document;
+  globalThis.document = {createElement:() => ({getContext:() => gl})};
+  try { new GLCompositor(); }
+  finally { if (old) globalThis.document = old; else delete globalThis.document; }
+  for (const entry of Object.values(ultraEntry)) validate(entry + '.frag', postFragmentGLSL(entry), process.env.GLSLANG_VALIDATOR);
+  for (const [name, shader] of Object.entries({sprite:SPRITE_WGSL, composite:COMPOSITE_WGSL, compute:COMPUTE_WGSL, ultra:postModuleWGSL()}))
+    validate(name + '.wgsl', shader, process.env.NAGA);
+});
+
+test('Gaussian tap recurrence matches the reference kernel including transparent borders', async () => {
+  const { blurKernel } = await import('../dist/gpu-types.js');
+  for (const size of [0, .25, 1, 4, 8.5, 32, 64, 100]) {
+    const { radius, ratio, total } = blurKernel(size, 17, 9);
+    const sigma = size / 2;
+    const fullRadius = Math.ceil(3 * sigma);
+    assert.equal(radius, Math.min(fullRadius, 16));
+    let sum = 1, weight = 1, step = ratio;
+    for (let i = 1; i <= fullRadius; i++) {
+      const expected = Math.exp(-.5 * (i / sigma) ** 2);
+      weight *= step;
+      step *= ratio * ratio;
+      assert.ok(Math.abs(weight - expected) < 1e-10);
+      sum += 2 * expected;
+    }
+    assert.ok(Math.abs(total - sum) < 1e-9);
+  }
+});
+
+test('WebGL pairs shadow taps with a temporary sampler while WebGPU uses integer alpha taps', () => {
+  const src = surface(16,16), dst = surface(16,16), scratch = surface(16,16);
+  for (const [x,y,integer] of [[0,0,1],[-2,1,1],[-1.5,2,0],[2,-.5,0]]) {
+    let glFlag, wgFlag;
+    const sampler = {}, bound = [];
+    const args = [dst,scratch,src,4,x,y,[1,0,0,.5]];
+    GLCompositor.prototype.shadow.call({
+      gl:{useProgram(){},uniform1f(){},uniform1i(){},uniform2f(){},uniform4f(){},
+        bindSampler(unit, object) { bound.push([unit, object]); }}, uniforms:{}, linearSampler: sampler,
+      draw(_out, _src, _aux, op, _mode, _space, flags) { if (op === 6) glFlag = flags; },
+    }, ...args);
+    const floats = new Float32Array(44);
+    WebGPUCompositor.prototype.shadow.call({
+      paramFloats:floats, paramInts:new Int32Array(floats.buffer),
+      dispatchCompute(entry) {
+        if (entry === 'shadow_alpha_grow_h') assert.equal(this.paramInts[13], 1);
+        if (entry === 'shadow_comp_v') wgFlag = this.paramInts[13];
+      },
+    }, ...args);
+    assert.equal(glFlag, integer);
+    assert.equal(wgFlag, integer);
+    assert.deepEqual(bound, [[0, sampler], [0, null]]);
+  }
+});
+
+test('WebGL narrows proven 1:1 relays without splitting texture runs or retaining stale bounds', t => {
+  let packed;
+  const draws = [];
+  const gl = new Proxy({
+    TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200,
+    getParameter: () => 16, getExtension: () => null, isContextLost: () => false,
+    bufferSubData: (_target, _offset, data, start, length) => { packed = data.slice(start, start + length); },
+    drawElements: (_type, count) => { draws.push(count); },
+  }, { get: (obj, key) => obj[key] ?? (() => ({})) });
+  const old = globalThis.document;
+  globalThis.document = { createElement: () => ({ getContext: () => gl }) };
+  t.after(() => { if (old) globalThis.document = old; else delete globalThis.document; });
+  const gpu = new GLCompositor();
+  const scene = { ...surface(640, 480), texture: {} };
+  const source = { ...scene, texture: {}, contentBounds: [128, 96, 384, 288] };
+  const overlay = { ...scene, texture: {}, contentBounds: [320, 240, 448, 336] };
+  const transparent = { ...scene, texture: {}, contentBounds: [0, 0, 0, 0] };
+  const sprite = image => ({ image, x: 0, y: 0, width: 640, height: 480, alpha: 1, blend: 0 });
+  gpu.sprites(scene, [sprite(source), sprite(overlay), sprite(transparent)]);
+  assert.deepEqual(draws, [12]);
+  assert.equal(packed.length, 2 * 4 * 31);
+  const approx = (actual, expected) => assert.ok(Math.abs(actual - expected) <= 1e-6);
+  approx(packed[0], -.6);
+  approx(packed[1], -.6);
+  approx(packed[3], .2);
+  approx(packed[4], .2);
+  approx(packed[31], .2);
+  approx(packed[31 + 3], .6);
+  assert.deepEqual(scene.contentBounds, [128, 96, 448, 336]);
+
+  const scaled = { ...surface(1281, 961), texture: {} };
+  const sx = scaled.width / 640, sy = scaled.height / 480;
+  gpu.sprites(scaled, [sprite(source), sprite(overlay)], true, sx, sy);
+  const unmodified = packed;
+  gpu.sprites(scaled, [sprite(source), sprite(transparent), sprite(overlay)], true, sx, sy);
+  assert.deepEqual(draws.slice(-2), [12, 12]);
+  assert.deepEqual(packed, unmodified);
+  const drawCount = draws.length;
+  gpu.sprites(scaled, [sprite(transparent)], true, sx, sy);
+  assert.equal(draws.length, drawCount);
+  assert.deepEqual(scaled.contentBounds, [0, 0, 0, 0]);
+  gpu.sprites(scaled, [{ ...sprite(transparent), matrix: Array(20).fill(0) }], true, sx, sy);
+  assert.equal(draws.at(-1), 6);
+  gpu.sprites(scaled, [{ ...sprite(transparent), blend: 4 }], true, sx, sy);
+  assert.equal(draws.length, drawCount + 2);
+
+  gpu.sprites(scene, [{ ...sprite(source), blend: 4 }]);
+  approx(packed[0], -1);
+  approx(packed[3], 0);
+  assert.deepEqual(scene.contentBounds, [0, 0, 640, 480]);
+
+  gpu.clear(source);
+  assert.deepEqual(source.contentBounds, [0, 0, 0, 0]);
+  gpu.upload(source, new Uint8Array(640 * 480 * 4));
+  assert.equal(source.contentBounds, undefined);
+  gpu.clear(scene);
+  gpu.color(scene, source, Array(20).fill(0));
+  assert.equal(scene.contentBounds, undefined);
+  gpu.dispose();
+});
+
+test('regional damage covers both sprite poses, erasure and unproven source writes', async () => {
+  const { spriteDamage, spatialDamage } = await import('../dist/plane-damage.js');
+  const image = { width: 12, height: 12, premultiplied: false };
+  const sprite = { image, x: 30, y: 10, width: 12, height: 12, alpha: 1, blend: 0 };
+  const write = () => ({ revision: 1, previous: 0 });
+  const measure = (sprites, previous) => spriteDamage(sprites, 500, 500, write, () => undefined, previous);
+  const first = measure([sprite]);
+  assert.equal(first.region, undefined);
+  assert.deepEqual(measure([sprite], first.snapshots).region, [0, 0, 0, 0]);
+
+  sprite.x = 35;
+  const moved = measure([sprite], first.snapshots);
+  assert.deepEqual(moved.region, [29, 9, 48, 23]);
+  assert.deepEqual(measure([], moved.snapshots).region, [34, 9, 48, 23]);
+  sprite.transform = [1, 0, 3, 0, 1, 0];
+  assert.deepEqual(measure([sprite], moved.snapshots).region, [0, 0, 500, 500]);
+
+  const relay = { ...sprite, image: { width: 500, height: 500, premultiplied: true },
+    transform: undefined, x: 0, y: 0, width: 500, height: 500 };
+  const before = measure([relay]).snapshots;
+  const incoming = [32, 3, 63, 39];
+  const propagate = previous => spriteDamage([relay], 500, 500,
+    () => ({ revision: 3, previous, region: incoming }), () => undefined, before).region;
+  assert.deepEqual(propagate(1), incoming);
+  assert.deepEqual(propagate(2), [0, 0, 500, 500]);
+
+  assert.deepEqual(spatialDamage(incoming, 500, 500,
+    { type: 'shadow', blur: 4, x: -2.5, y: 5, color: [0, 0, 0, 1], offset: 2 }),
+  [[30, 1, 65, 41], [23, 1, 72, 41], [19, 0, 76, 53]]);
+});
+
+test('retained surface budgets recover when the same plane changes backing size', () => {
+  const gpu = backend();
+  gpu.regionLighting = true;
+  gpu.surfaceWrite = () => ({ revision: 1, previous: 0 });
+  gpu.surfaceBounds = () => undefined;
+  const graph = new GLPlaneGraph(gpu, 672, 480);
+  const sprites = [{ image: surface(32, 32), x: 2, y: 3, width: 32, height: 32, alpha: 1, blend: 0 }];
+
+  for (const [i, width] of [4083, 4084, 4085, 4086, 4087, 4088, 4089].entries()) {
+    graph.render([{
+      id: 1, width, height: 4096, target: 'visible', revision: i + 1,
+      operations: [{ type: 'sprites', sprites }],
+    }]);
+    assert.equal(graph.regionPlanes.get(`1/${width}x4096`).surface.width, width);
+    assert.ok(graph.regionBytes <= 128 * 1024 * 1024);
+  }
+  for (let i = 0; i < 60; i++) graph.render([]);
+  assert.equal(graph.regionPlanes.size, 0);
+  assert.equal(graph.regionBytes, 0);
+  graph.dispose();
+});
+test('focused lighting follows only stationary native shadow dependencies', () => {
+  const graph = new GLPlaneGraph(backend(), 672, 480);
+  const planes = [
+    { id: 1, filters: [{ type: 'shadow', blur: 4, x: 0, y: 0, color: [0, 0, 0, 1] }],
+      operations: [{ type: 'relay', source: 2, blend: 1 }] },
+    { id: 2, operations: [{ type: 'relay', source: 3, blend: 1 }] },
+    { id: 3, operations: [] },
+    { id: 4, operations: [{ type: 'relay', source: 3, blend: 1 }] },
+  ];
+  graph.worldOrigin = [512, 320];
+  assert.deepEqual([...graph.shadowDependencies(planes)], []);
+  assert.deepEqual([...graph.shadowDependencies(planes)], [1, 2, 3]);
+  graph.worldOrigin = [512, 321];
+  assert.deepEqual([...graph.shadowDependencies(planes)], []);
+});
+
+test('higher-density plane relay bounds preserve the sampler footprint and full fallback', () => {
+  const image = { ...surface(672, 480), smooth: true };
+  const sprite = { image, x: 0, y: 0, width: 672, height: 480, blend: 1, alpha: 1 };
+  const sx = 1857 / 672, sy = 1326 / 480;
+  const bounds = [0, 11, 15, 480];
+  const project = (input, region = bounds) => scaledRelayContentBounds(input, region, sx, sy, 1857, 1326);
+  assert.deepEqual(project(sprite), [0, 26, 46, 1326]);
+  assert.deepEqual(project(sprite, [0, 0, 0, 0]), [0, 0, 0, 0]);
+  assert.equal(scaledRelayContentBounds(sprite, undefined, sx, sy, 1857, 1326), undefined);
+  assert.equal(project({ ...sprite, blend: 4 }), undefined);
+  assert.equal(project({ ...sprite, uv: [0, 0, 0.9, 1] }), undefined);
+  assert.equal(project({ ...sprite, clip: [0, 0, 10, 10] }), undefined);
+  assert.equal(project({ ...sprite, transform: [1, 0, .25, 0, 1, 0] }), undefined);
+  assert.equal(relayBoundsClip([0, 0, 1857, 1326], sprite, sx, sy), undefined);
+});
+
+test('rays filter defaults flags to FILTER_OVERLAY|FILTER_UNDERLAY (3) when omitted', () => {
+  const compiled = compileGPUFilters([{ type: 'rays', size: 40 }], () => undefined);
+  assert.ok(compiled.ok);
+  assert.equal(compiled.value[0].type, 'rays');
+  assert.equal(compiled.value[0].flags, 3);
+  const zero = compileGPUFilters([{ type: 'rays', flags: 0 }], () => undefined);
+  assert.ok(zero.ok);
+  assert.equal(zero.value[0].flags, 0);
+});
+
+test('fogOfWar passes logical plane size even when physical backing is upscaled (AA off)', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  const fogCalls = [];
+  gpu.post = () => {};
+  gpu.fogOfWar = (target, source, fog) => {
+    fogCalls.push({ tw: target.width, th: target.height, sw: source.width, sh: source.height, fog });
+  };
+  const graph = new GLPlaneGraph(gpu, 480, 480, undefined, undefined, {
+    ...qualityPreset('original'), resolutionScale: '100%', antiAliasing: 'off',
+  });
+  const grid = surface(15, 15);
+  const world = { id: 50, target: '*game', world: true, operations: [{ type: 'sprites', sprites: [{ image: surface(32, 32), x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }] };
+  const master = {
+    id: 57, overlay: true, operations: [{
+      type: 'relay', source: 50, alpha: 1, blend: 0,
+      fog: { grid, eyeX: 7.5, eyeY: 7.5, padPx: 0, padY: 0, cols: 15, rows: 15, mode: 0 },
+    }],
+  };
+  const res = graph.tryRender([world, master], () => null, { width: 960, height: 960 });
+  assert.ok(res.ok);
+  assert.equal(fogCalls.length, 1);
+  assert.equal(fogCalls[0].sw, 960);
+  assert.equal(fogCalls[0].sh, 960);
+  assert.equal(fogCalls[0].fog.logicalWidth, 480);
+  assert.equal(fogCalls[0].fog.logicalHeight, 480);
+  graph.dispose();
+});

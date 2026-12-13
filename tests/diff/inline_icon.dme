@@ -1,0 +1,25 @@
+#define ICON 'icons/facings_square.dmi'
+
+/obj/speaker
+    icon = ICON
+    icon_state = "facings"
+    dir = NORTH
+
+// Resource reference numbers depend on how each engine interns files.
+/proc/without_ref(tag)
+    var/start = findtextEx(tag, "SRC=") + 4
+    var/end = findtextEx(tag, "]", start)
+    return "[copytext(tag, 1, start)]RESOURCE[copytext(tag, end + 1)]"
+
+/world/New()
+    var/obj/speaker/S = new
+    var/image/I = image(ICON, icon_state = "facings", dir = EAST)
+    var/icon/F = icon(ICON)
+    world.log << without_ref("\icon[S]Say")
+    world.log << without_ref("\icon[I]Say")
+    world.log << without_ref("\icon[F]Say")
+    world.log << without_ref("\icon[ICON]Say")
+    world.log << "\icon[null]Say"
+    world.log << without_ref("\icon some [S]Say")
+    world.log << "empty\icon []Say"
+    shutdown()

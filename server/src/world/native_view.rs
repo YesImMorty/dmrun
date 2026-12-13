@@ -1,0 +1,1971 @@
+//! Per-connection DreamSeeker 516 map, screen, visual membership and animation updates.
+
+mod animation;
+mod grid_window;
+mod hud;
+mod images;
+#[cfg(test)]
+mod lifecycle_tests;
+mod particles;
+mod visual;
+
+use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
+use std::rc::Rc;
+use std::sync::LazyLock;
+use std::time::Instant;
+
+use crate::fast::HashMap;
+use crate::interp::*;
+use crate::value::*;
+
+const T_MOB_POSITION: u16 = 7;
+const T_OBJ_POSITION: u16 = 8;
+const T_APPEARANCE: u16 = 38;
+const T_VIEW_RESIZE: u16 = 62;
+const T_TURF_GRID: u16 = 97;
+const T_SINGLE_ID: u16 = 113;
+
+/// Width sentinel for the turf-grid RLE token stream.
+pub const TURF_GRID_SENTINEL: u32 = u32::MAX;
+
+/// `FLOAT_PLANE` from appearance.rs, as an i16 bit pattern (`0x8001`).
+const FLOAT_PLANE: f32 = -32767.0;
+const DEFAULT_LAYER: f32 = 2.0;
+#[cfg_attr(not(test), allow(dead_code))]
+const DEFAULT_MAPTEXT: u16 = 32;
+static VIEW_STATS: LazyLock<bool> = LazyLock::new(|| crate::settings::env_var_os("DMRUN_NATIVE_VIEW_STATS").is_some());
+
+// Report unrepresentable fields once per connection.
+const TRUNCATED_LAYERS: u32 = 1;
+pub const OMIT_FILTERS: u32 = 1 << 2;
+pub const OMIT_PARTICLES: u32 = 1 << 6;
+pub const OMIT_ANIMATIONS: u32 = 1 << 7;
+pub const OMIT_COLOR_MATRIX: u32 = 1 << 9;
+pub const OMIT_IMAGES: u32 = 1 << 10;
+pub const OMIT_SCREEN: u32 = 1 << 11;
+pub const OMIT_RESOURCES: u32 = 1 << 12;
+pub const OMIT_PARSE: u32 = 1 << 14;
+
+const REPORT_TEXT: &[(u32, &str)] = &[
+    (TRUNCATED_LAYERS, "an overlay, underlay or visual contents list exceeded the native 16-bit count"),
+    (OMIT_FILTERS, "some appearance filters could not be encoded"),
+    (OMIT_PARTICLES, "some particle properties could not be encoded"),
+    (OMIT_ANIMATIONS, "animation exceeds the native step count"),
+    (OMIT_COLOR_MATRIX, "a color matrix with an unsupported length was dropped"),
+    (OMIT_IMAGES, "some client.images placements could not be encoded"),
+    (OMIT_SCREEN, "some client.screen objects could not be encoded"),
+    (OMIT_RESOURCES, "an icon could not be resolved in the native resource catalog"),
+    (OMIT_PARSE, "an appearance could not be parsed and was skipped"),
+];
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct NativeHover {
+    pub obj: Option<ObjId>,
+    pub loc: Option<ObjId>,
+    pub loc_text: Option<String>,
+    pub control: String,
+}
+
+/// Each native client caches only its own visible cells and appearances.
+#[derive(Default)]
+pub struct NativeView {
+    perspective: u8,
+    see_invisible: u8,
+    geometry: Option<(u16, u16, u16, u16)>,
+    pub(super) mob: Option<ObjId>,
+    camera: Option<Camera>,
+    hash: Option<u64>,
+    grid_hash: Option<u64>,
+    palette: AppearanceTable,
+    movables: HashMap<ObjId, (u16, [u16; 3], u8, bool, u32)>,
+    screen: Vec<hud::Member>,
+    images: images::Membership,
+    reported: u32,
+    pub(super) verbs: Vec<NativeVerb>,
+    verb_ids: HashMap<NativeVerb, u16>,
+    pub(super) mob_verb_ids: Vec<u16>,
+    pub(super) client_verb_ids: Vec<u16>,
+    client_app_id: Option<u32>,
+    tick_ms: Option<u32>,
+    pub(super) hover: Option<NativeHover>,
+    pub(crate) last_native_stat: Vec<u8>,
+    sent_anims: animation::Sent,
+    visual: visual::Membership,
+    particles: particles::Attachments,
+}
+
+impl NativeView {
+    pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u16, u32)> {
+        let &(wire_kind, _, dir, _, app_id) = self.movables.get(&id)?;
+        let kind = if wire_kind == T_MOB_POSITION { 1 } else { 2 };
+        Some((kind, u16::from(dir), app_id))
+    }
+}
+
+/// Appearance IDs are local to the connection. Keep both the preceding and the
+/// current view pinned until the client has received every changed binding.
+#[derive(Default)]
+struct AppearanceTable {
+    entries: HashMap<Vec<u8>, (u32, bool)>,
+    free: Vec<u32>,
+    next: u32,
+}
+
+impl AppearanceTable {
+    fn intern(&mut self, mut body: Vec<u8>, frames: &mut Vec<(u16, Vec<u8>)>) -> u32 {
+        if let Some((id, used)) = self.entries.get_mut(&body) {
+            *used = true;
+            return *id;
+        }
+        let id = self.free.pop().unwrap_or_else(|| {
+            self.next += 1; // zero is the blank turf
+            if self.next == 0xffff { self.next += 1; } // null appearance in type 216 and animate
+            self.next
+        });
+        self.entries.insert(body.clone(), (id, true));
+        body[..4].copy_from_slice(&id.to_le_bytes());
+        frames.push((T_APPEARANCE, body));
+        id
+    }
+
+    fn finish_view(&mut self) {
+        self.entries.retain(|_, (id, used)| {
+            if std::mem::take(used) { true } else {
+                self.free.push(*id);
+                false
+            }
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct NativeVerb {
+    pub proc: String,
+    pub name: String,
+    pub desc: String,
+    pub category: String,
+    pub hidden: bool,
+    pub instant: bool,
+    pub popup_menu: bool,
+    pub args: Vec<(u32, [u8; 2])>,
+}
+
+impl NativeVerb {
+    fn definition(&self, id: u16) -> Vec<u8> {
+        let mut out = id.to_le_bytes().to_vec();
+        push_str(&mut out, &self.name);
+        push_str(&mut out, &self.desc);
+        push_str(&mut out, &self.category);
+        out.extend([255, 0]);
+        let base = 0x04u8 | u8::from(self.hidden) | (u8::from(!self.popup_menu) << 6);
+        if self.instant {
+            out.push(0x80);
+            push_u32(&mut out, u32::from(base) | 0x0280);
+            out.push(0);
+        } else {
+            out.push(base);
+        }
+        let argc = self.args.len().min(16);
+        out.push(argc as u8);
+        for &(mask, tail) in self.args.iter().take(argc) {
+            push_u32(&mut out, mask);
+            out.extend(tail);
+        }
+        out
+    }
+}
+
+pub(super) const FIRST_VERB: u16 = 5;
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeFilter {
+    pub kind: String,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub offset: f32,
+    pub flags: u16,
+    pub space: u16,
+    pub color_rgba: [u8; 4],
+    pub color_matrix: [f32; 20],
+    pub threshold_rgb: [u8; 3],
+    pub alpha: u8,
+    pub density: f32,
+    pub factor: f32,
+    pub repeat: f32,
+    pub radius: f32,
+    pub falloff: f32,
+    pub threshold_num: f32,
+    pub render_source: String,
+    pub icon: String,
+    pub icon_slot: Option<u32>,
+    pub blend_mode: u8,
+    pub transform: Option<[f32; 6]>,
+}
+
+/// Scalar appearance fields the native wire can carry. Parsed from the VM's
+/// appearance JSON, including the resolved icon of a text overlay.
+#[derive(Debug, Default, Clone)]
+pub struct NativeAppearance {
+    pub icon: String,
+    pub icon_state: String,
+    pub maptext: String,
+    pub maptext_width: u16,
+    pub maptext_height: u16,
+    pub maptext_x: i16,
+    pub maptext_y: i16,
+    pub layer: f32,
+    pub plane: f32,
+    pub rgba: [u8; 4],
+    pub color_matrix: Option<[f32; 20]>,
+    pub mouse_opacity: Option<f32>,
+    pub pixel_x: f32,
+    pub pixel_y: f32,
+    pub pixel_w: f32,
+    pub pixel_z: f32,
+    pub transform: Option<[f32; 6]>,
+    pub blend_mode: Option<f32>,
+    pub appearance_flags: u32,
+    pub filters: Vec<NativeFilter>,
+    pub render_source: String,
+    pub render_target: String,
+    pub dir: u8,
+    explicit_layer_dir: bool,
+    in_screen: bool,
+    pub image_override: bool,
+    vis_flags: u16,
+    invisibility: u8,
+    particles: Option<serde_json::Value>,
+    luminosity: u8,
+    pub mouse_track: bool,
+    pub mouse_flags: u8,
+    pub unsupported: u32,
+    screen_loc: String,
+    overlays: Vec<NativeAppearance>,
+    underlays: Vec<NativeAppearance>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct RawFilter {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)] name: Option<String>,
+    #[serde(default)] x: Option<f32>,
+    #[serde(default)] y: Option<f32>,
+    #[serde(default)] flags: Option<f32>,
+    #[serde(default)] size: Option<f32>,
+    #[serde(default)] offset: Option<f32>,
+    #[serde(default)] render_source: Option<String>,
+    #[serde(default)] color: Option<serde_json::Value>,
+    #[serde(default)] space: Option<f32>,
+    #[serde(default)] threshold: Option<serde_json::Value>,
+    #[serde(default)] alpha: Option<f32>,
+    #[serde(default)] density: Option<f32>,
+    #[serde(default)] factor: Option<f32>,
+    #[serde(default)] repeat: Option<f32>,
+    #[serde(default)] radius: Option<f32>,
+    #[serde(default)] falloff: Option<f32>,
+    #[serde(default)] blend_mode: Option<f32>,
+    #[serde(default)] icon: Option<String>,
+    #[serde(default)] transform: Option<Vec<f32>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct RawAppearance {
+    #[serde(default)] i: Option<String>,
+    #[serde(default)] s: Option<String>,
+    #[serde(default)] d: Option<f32>,
+    #[serde(default)] l: Option<f32>,
+    #[serde(default)] p: Option<f32>,
+    #[serde(default)] x: Option<f32>,
+    #[serde(default)] y: Option<f32>,
+    #[serde(default)] w: Option<f32>,
+    #[serde(default)] z: Option<f32>,
+    #[serde(default)] m: Option<f32>,
+    #[serde(default)] a: Option<f32>,
+    #[serde(default)] c: Option<serde_json::Value>,
+    #[serde(default)] f: Option<f32>,
+    #[serde(default)] b: Option<f32>,
+    #[serde(default)] tr: Option<Vec<f32>>,
+    #[serde(default)] rs: Option<String>,
+    #[serde(default)] rt: Option<String>,
+    #[serde(default)] mt: Option<String>,
+    #[serde(default)] mw: Option<f32>,
+    #[serde(default)] mh: Option<f32>,
+    #[serde(default)] mx: Option<f32>,
+    #[serde(default)] my: Option<f32>,
+    #[serde(default)] o: Vec<RawAppearance>,
+    #[serde(default)] u: Vec<RawAppearance>,
+    #[serde(default)] filters: Option<serde_json::Value>,
+    #[serde(default)] particles: Option<serde_json::Value>,
+}
+
+const IDENTITY_CM: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0,
+];
+
+fn expand_color_matrix(nums: &[f32]) -> Option<[f32; 20]> {
+    match nums.len() {
+        9 => Some([
+            nums[0], nums[1], nums[2], 0.0,
+            nums[3], nums[4], nums[5], 0.0,
+            nums[6], nums[7], nums[8], 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+        ]),
+        12 => Some([
+            nums[0], nums[1], nums[2], 0.0,
+            nums[3], nums[4], nums[5], 0.0,
+            nums[6], nums[7], nums[8], 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            nums[9], nums[10], nums[11], 0.0,
+        ]),
+        16 => {
+            let mut m = [0.0; 20];
+            m[..16].copy_from_slice(nums);
+            Some(m)
+        }
+        20 => Some(nums.try_into().unwrap()),
+        _ => None,
+    }
+}
+
+fn json_to_color_matrix(v: &serde_json::Value) -> Option<[f32; 20]> {
+    match v {
+        serde_json::Value::String(s) => {
+            let c = crate::icons::parse_color(s)?;
+            Some([
+                f32::from(c.r) / 255.0, 0.0, 0.0, 0.0,
+                0.0, f32::from(c.g) / 255.0, 0.0, 0.0,
+                0.0, 0.0, f32::from(c.b) / 255.0, 0.0,
+                0.0, 0.0, 0.0, f32::from(c.a) / 255.0,
+                0.0, 0.0, 0.0, 0.0,
+            ])
+        }
+        serde_json::Value::Array(items) => {
+            let nums: Option<Vec<f32>> = items.iter().map(|n| n.as_f64().map(|x| x as f32)).collect();
+            nums.as_deref().and_then(expand_color_matrix)
+        }
+        _ => None,
+    }
+}
+
+fn diagonal_rgba(m: &[f32; 20]) -> Option<[u8; 4]> {
+    for (i, &v) in m.iter().enumerate() {
+        let diag = matches!(i, 0 | 5 | 10 | 15);
+        if diag {
+            if !(0.0..=1.0).contains(&v) { return None; }
+        } else if v != 0.0 {
+            return None;
+        }
+    }
+    Some([0, 5, 10, 15].map(|i| (m[i] * 255.0).round().clamp(0.0, 255.0) as u8))
+}
+
+fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
+    let color_matrix = raw.color.as_ref().and_then(json_to_color_matrix).unwrap_or(IDENTITY_CM);
+    let color_rgba = match &raw.color {
+        Some(serde_json::Value::String(s)) => crate::icons::parse_color(s)
+            .map(|c| [c.r, c.g, c.b, c.a]).unwrap_or([255, 255, 255, 255]),
+        Some(serde_json::Value::Array(_)) => diagonal_rgba(&color_matrix).unwrap_or([255, 255, 255, 255]),
+        _ => match raw.kind.as_str() {
+            "drop_shadow" => [0, 0, 0, 128],
+            "outline" => [0, 0, 0, 255],
+            _ => [255, 255, 255, 255],
+        },
+    };
+    let is_rays = raw.kind == "rays";
+    let (threshold_rgb, threshold_num) = match &raw.threshold {
+        Some(serde_json::Value::String(s)) => {
+            let c = crate::icons::parse_color(s).unwrap_or(crate::icons::RGBA::new(0, 0, 0, 255));
+            ([c.r, c.g, c.b], 0.0)
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let f = n.as_f64().unwrap_or(0.0) as f32;
+            let b = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
+            ([b, b, b], f)
+        }
+        _ => ([0, 0, 0], if is_rays { 0.5 } else { 0.0 }),
+    };
+    let default_size = match raw.kind.as_str() {
+        "blur" | "outline" | "radial_blur" | "ripple" | "wave" => 1.0,
+        "angular_blur" => 0.01,
+        "rays" => 16.0,
+        _ => 0.0,
+    };
+    let default_alpha = if raw.kind == "bloom" { 0.0 } else { 255.0 };
+    let transform = raw.transform.and_then(|tr| (tr.len() == 6).then(|| tr.try_into().unwrap()));
+    Some(NativeFilter {
+        kind: raw.kind,
+        name: raw.name.unwrap_or_default(),
+        x: raw.x.unwrap_or(0.0),
+        y: raw.y.unwrap_or(0.0),
+        size: raw.size.unwrap_or(default_size),
+        offset: raw.offset.unwrap_or(0.0),
+        flags: raw.flags.unwrap_or(if is_rays { 3.0 } else { 0.0 }).clamp(0.0, u16::MAX as f32) as u16,
+        space: raw.space.unwrap_or(0.0).clamp(0.0, u16::MAX as f32) as u16,
+        color_rgba,
+        color_matrix,
+        threshold_rgb,
+        alpha: raw.alpha.unwrap_or(default_alpha).clamp(0.0, 255.0) as u8,
+        density: raw.density.unwrap_or(if is_rays { 20.0 } else { 10.0 }),
+        factor: raw.factor.unwrap_or(if is_rays { 0.5 } else { 0.0 }),
+        repeat: raw.repeat.unwrap_or(2.0),
+        radius: raw.radius.unwrap_or(0.0),
+        falloff: raw.falloff.unwrap_or(1.0),
+        threshold_num,
+        render_source: raw.render_source.unwrap_or_default(),
+        icon: raw.icon.unwrap_or_default(),
+        icon_slot: None,
+        blend_mode: raw.blend_mode.unwrap_or(0.0).clamp(0.0, 255.0) as u8,
+        transform,
+    })
+}
+
+/// Parse the VM's compact appearance JSON into native wire fields.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_appearance(json: &str) -> NativeAppearance {
+    parse_appearance_with_defaults(json, false, (DEFAULT_MAPTEXT, DEFAULT_MAPTEXT))
+}
+
+fn parse_appearance_with_defaults(json: &str, child: bool, default_maptext: (u16, u16)) -> NativeAppearance {
+    let Ok(raw) = serde_json::from_str::<RawAppearance>(json) else {
+        return NativeAppearance {
+            unsupported: OMIT_PARSE,
+            dir: 2,
+            layer: if child { -1.0 } else { DEFAULT_LAYER },
+            plane: FLOAT_PLANE,
+            maptext_width: default_maptext.0,
+            maptext_height: default_maptext.1,
+            rgba: [255; 4],
+            ..Default::default()
+        };
+    };
+    resolve_appearance(raw, child, default_maptext)
+}
+
+fn resolve_appearance(raw: RawAppearance, child: bool, default_maptext: (u16, u16)) -> NativeAppearance {
+    let mut out = NativeAppearance {
+        icon: raw.i.unwrap_or_default(),
+        icon_state: raw.s.unwrap_or_default(),
+        maptext: raw.mt.unwrap_or_default(),
+        maptext_width: raw.mw.unwrap_or(f32::from(default_maptext.0)).clamp(0.0, u16::MAX as f32) as u16,
+        maptext_height: raw.mh.unwrap_or(f32::from(default_maptext.1)).clamp(0.0, u16::MAX as f32) as u16,
+        maptext_x: raw.mx.unwrap_or(0.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+        maptext_y: raw.my.unwrap_or(0.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+        layer: raw.l.unwrap_or(if child { -1.0 } else { DEFAULT_LAYER }),
+        plane: raw.p.unwrap_or(if child { FLOAT_PLANE } else { 0.0 }),
+        rgba: [255, 255, 255, raw.a.unwrap_or(255.0) as u8],
+        color_matrix: None,
+        mouse_opacity: raw.m,
+        pixel_x: raw.x.unwrap_or(0.0),
+        pixel_y: raw.y.unwrap_or(0.0),
+        pixel_w: raw.w.unwrap_or(0.0),
+        pixel_z: raw.z.unwrap_or(0.0),
+        transform: None,
+        blend_mode: raw.b,
+        appearance_flags: raw.f.unwrap_or(0.0).max(0.0) as u32,
+        filters: Vec::new(),
+        render_source: raw.rs.unwrap_or_default(),
+        render_target: raw.rt.unwrap_or_default(),
+        dir: raw.d.map(|d| d.clamp(0.0, 255.0) as u8).unwrap_or(2),
+        explicit_layer_dir: child && raw.d.is_some(),
+        in_screen: false,
+        image_override: false,
+        vis_flags: 0,
+        invisibility: 0,
+        particles: raw.particles,
+        luminosity: 0,
+        mouse_track: false,
+        mouse_flags: 0,
+        unsupported: 0,
+        screen_loc: String::new(),
+        overlays: raw.o.into_iter().map(|item| resolve_appearance(item, true, default_maptext)).collect(),
+        underlays: raw.u.into_iter().map(|item| resolve_appearance(item, true, default_maptext)).collect(),
+    };
+    if let Some(filters) = raw.filters {
+        if let Ok(items) = serde_json::from_value::<Vec<RawFilter>>(filters) {
+            for item in items {
+                if let Some(ftype) = filter_type_id(&item.kind) {
+                    let _ = ftype;
+                    if let Some(f) = parse_filter(item) {
+                        out.filters.push(f);
+                    }
+                } else {
+                    out.unsupported |= OMIT_FILTERS;
+                }
+            }
+        } else {
+            out.unsupported |= OMIT_FILTERS;
+        }
+    }
+    if let Some(tr) = raw.tr {
+        if tr.len() == 6 {
+            let mut m = [0.0f32; 6];
+            m.copy_from_slice(&tr);
+            out.transform = Some(m);
+        }
+    }
+    match raw.c {
+        Some(v) => apply_native_color(&mut out, &v),
+        None => {}
+    }
+    out
+}
+
+fn apply_native_color(out: &mut NativeAppearance, v: &serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let Some(c) = crate::icons::parse_color(s) {
+                out.rgba[..3].copy_from_slice(&[c.r, c.g, c.b]);
+                out.color_matrix = None;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let nums: Option<Vec<f32>> = items.iter().map(|x| x.as_f64().map(|n| n as f32)).collect();
+            if let Some(m) = nums.as_deref().and_then(expand_color_matrix) {
+                if let Some(packed) = diagonal_rgba(&m) {
+                    out.rgba = packed;
+                    out.color_matrix = None;
+                } else {
+                    out.color_matrix = Some(m);
+                }
+            } else {
+                out.unsupported |= OMIT_COLOR_MATRIX;
+            }
+        }
+        serde_json::Value::Null => {
+            out.rgba[..3].copy_from_slice(&[255, 255, 255]);
+            out.color_matrix = None;
+        }
+        _ => {}
+    }
+}
+
+fn patch_native_app_var(app: &mut NativeAppearance, key: &str, v: &serde_json::Value) {
+    let f = || v.as_f64().map(|n| n as f32);
+    match key {
+        "a" => {
+            if let Some(a) = f() {
+                app.rgba[3] = a.clamp(0.0, 255.0) as u8;
+            }
+        }
+        "x" => {
+            if let Some(x) = f() {
+                app.pixel_x = x;
+            }
+        }
+        "y" => {
+            if let Some(y) = f() {
+                app.pixel_y = y;
+            }
+        }
+        "w" => {
+            if let Some(w) = f() {
+                app.pixel_w = w;
+            }
+        }
+        "z" => {
+            if let Some(z) = f() {
+                app.pixel_z = z;
+            }
+        }
+        "mx" => {
+            if let Some(mx) = f() {
+                app.maptext_x = mx.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            }
+        }
+        "my" => {
+            if let Some(my) = f() {
+                app.maptext_y = my.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            }
+        }
+        "c" => apply_native_color(app, v),
+        "tr" => {
+            if let Some(items) = v.as_array() {
+                if items.len() == 6 {
+                    if let Some(nums) = items
+                        .iter()
+                        .map(|x| x.as_f64().map(|n| n as f32))
+                        .collect::<Option<Vec<f32>>>()
+                    {
+                        let mut m = [0.0f32; 6];
+                        m.copy_from_slice(&nums);
+                        app.transform = Some(m);
+                    }
+                }
+            } else if v.is_null() {
+                app.transform = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn animation_fingerprint(tracks: &[crate::natives::AnimTrack]) -> u64 {
+    let mut h = foldhash::fast::FixedState::default().build_hasher();
+    tracks.len().hash(&mut h);
+    for t in tracks {
+        t.start.to_bits().hash(&mut h);
+        t.loops.hash(&mut h);
+        t.steps.len().hash(&mut h);
+        for s in &t.steps {
+            s.time.to_bits().hash(&mut h);
+            s.easing.hash(&mut h);
+            s.vars.len().hash(&mut h);
+            for (k, from_v, to_v) in &s.vars {
+                k.hash(&mut h);
+                from_v.to_string().hash(&mut h);
+                to_v.to_string().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn filter_type_id(kind: &str) -> Option<u8> {
+    Some(match kind {
+        "blur" => 1,
+        "outline" => 2,
+        "drop_shadow" => 3,
+        "motion_blur" => 4,
+        "wave" => 5,
+        "ripple" => 6,
+        "alpha" => 7,
+        "displace" => 8,
+        "color" => 9,
+        "radial_blur" => 10,
+        "angular_blur" => 11,
+        "rays" => 12,
+        "layer" => 13,
+        "bloom" => 14,
+        _ => return None,
+    })
+}
+
+fn filter_name_id(name: &str) -> u32 {
+    if name.is_empty() { return 0; }
+    let mut h: u32 = 0x811c9dc5;
+    for &b in name.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x01000193);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn push_var_mask(b: &mut Vec<u8>, mask: u32) {
+    if mask >= 0x80 {
+        push_u32(b, mask | 0x80);
+    } else {
+        b.push(mask as u8);
+    }
+}
+
+fn encode_filter(b: &mut Vec<u8>, f: &NativeFilter) {
+    let Some(ftype) = filter_type_id(&f.kind) else { return };
+    let mask: u32 = match ftype {
+        1 => 0x0001,
+        2 => 0x0023,
+        3 => 0x001f,
+        4 => 0x000c,
+        5 => 0x003d,
+        6 => 0x087d,
+        7 => 0x032c,
+        8 => 0x032d,
+        9 => 0x0420,
+        10 | 11 => 0x001d,
+        12 => 0x1c7d,
+        13 => 0x672c,
+        14 => 0x0013,
+        _ => return,
+    };
+    b.push(ftype);
+    b.push(1);
+    push_u32(b, filter_name_id(&f.name));
+    push_var_mask(b, mask);
+    if mask & 0x0001 != 0 {
+        b.extend(f.size.to_le_bytes());
+    }
+    if mask & 0x0002 != 0 {
+        if ftype == 14 {
+            b.extend([f.threshold_rgb[0], f.threshold_rgb[1], f.threshold_rgb[2], f.alpha]);
+        } else {
+            b.extend(f.color_rgba);
+        }
+    }
+    if mask & 0x0004 != 0 {
+        b.extend(f.x.to_le_bytes());
+    }
+    if mask & 0x0008 != 0 {
+        b.extend(f.y.to_le_bytes());
+    }
+    if mask & 0x0010 != 0 {
+        let v = if ftype == 6 { f.radius } else { f.offset };
+        b.extend(v.to_le_bytes());
+    }
+    if mask & 0x0020 != 0 {
+        let v = if ftype == 9 { f.space } else { f.flags };
+        push_u16(b, v);
+    }
+    if mask & 0x0040 != 0 {
+        let v = if ftype == 6 { f.repeat } else { f.density };
+        b.extend(v.to_le_bytes());
+    }
+    if mask & 0x0100 != 0 {
+        let unset = if ftype == 8 { 0 } else { 0xffff };
+        push_u32(b, f.icon_slot.unwrap_or(unset));
+    }
+    if mask & 0x0200 != 0 {
+        push_str(b, &f.render_source);
+    }
+    if mask & 0x0400 != 0 {
+        for &v in &f.color_matrix {
+            b.extend(v.to_le_bytes());
+        }
+    }
+    if mask & 0x0800 != 0 {
+        let v = if ftype == 6 { f.falloff } else { f.threshold_num };
+        b.extend(v.to_le_bytes());
+    }
+    if mask & 0x1000 != 0 {
+        b.extend(f.factor.to_le_bytes());
+    }
+    if mask & 0x2000 != 0 {
+        b.push(f.blend_mode);
+    }
+    if mask & 0x4000 != 0 {
+        if let Some(tr) = f.transform {
+            b.push(1);
+            for &v in &tr { b.extend(v.to_le_bytes()); }
+        } else {
+            b.push(0);
+        }
+    }
+}
+
+/// Complete 516.1689 type-38 appearance definition body.
+fn encode_appearance(name: &str, slot: Option<u32>, flags: u8, app: &NativeAppearance, verb_ids: &[u16], layers: &[Vec<u32>; 2]) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_u32(&mut b, 0); // filled by the per-client appearance table
+    push_str(&mut b, name);
+    b.push(0);
+    push_u32(&mut b, slot.unwrap_or(0xffff));
+    push_str(&mut b, &app.icon_state);
+    if let Some(first) = name.bytes().next() {
+        b.push(if first.is_ascii_graphic() { first } else { b'?' });
+    }
+    b.push(0);
+    push_str(&mut b, &app.maptext);
+    push_u16(&mut b, app.maptext_width);
+    push_u16(&mut b, app.maptext_height);
+    b.extend(app.maptext_x.to_le_bytes());
+    b.extend(app.maptext_y.to_le_bytes());
+    b.extend([app.dir, flags]);
+    let mouse = match app.mouse_opacity {
+        Some(0.0) => 0x30,
+        Some(2.0) => 0x10,
+        _ => 0,
+    };
+    let dir_flag = if app.explicit_layer_dir { 0x02 } else { 0 };
+    let screen_flag = if app.in_screen || !app.screen_loc.is_empty() { 0x02 } else { 0 };
+    let mouse_track_flag = if app.mouse_track || app.mouse_flags != 0 { 0x08 } else { 0 };
+    let fixed0 = mouse | screen_flag | dir_flag | mouse_track_flag;
+    let fixed12 = (((app.appearance_flags & 0x07ff) << 5) as u16)
+        | if app.explicit_layer_dir { 0x0002 } else { 0 }
+        | if app.image_override { 0x0004 } else { 0 }
+        | u16::from(app.mouse_flags);
+    b.push(fixed0);
+    b.extend(fixed12.to_le_bytes());
+    b.extend([0, 0]);
+    b.extend([1, 255, 255, 0, 0]);
+    push_u16(&mut b, verb_ids.len() as u16);
+    for &id in verb_ids { push_u16(&mut b, id); }
+    for ids in layers {
+        push_u16(&mut b, ids.len() as u16);
+        for &id in ids { push_u32(&mut b, id); }
+    }
+    b.extend(app.layer.to_le_bytes());
+    push_str(&mut b, &app.screen_loc);
+    let offsets = [app.pixel_x, app.pixel_y, app.pixel_w, app.pixel_z].map(|v| v as i16);
+    let mut ext = if offsets != [0; 4] { 8u32 } else { 0 };
+    if app.luminosity != 0 { ext |= 2; }
+    if app.invisibility != 0 { ext |= 4; }
+    if app.vis_flags != 0 { ext |= 0x2000; }
+    if app.transform.is_some() { ext |= 0x20; }
+    if app.rgba != [255; 4] { ext |= 0x40; }
+    if app.blend_mode.is_some_and(|m| m as i32 != 0) { ext |= 0x100; }
+    if app.plane != 0.0 { ext |= 0x200; }
+    if app.color_matrix.is_some() { ext |= 0x400; }
+    if !app.filters.is_empty() { ext |= 0x800; }
+    if !app.render_source.is_empty() || !app.render_target.is_empty() { ext |= 0x1000; }
+    let af_ext = app.appearance_flags >> 11;
+    if af_ext != 0 { ext |= 0x4000; }
+    push_var_mask(&mut b, ext);
+    if ext & 2 != 0 { b.push(app.luminosity); }
+    if ext & 4 != 0 { b.push(app.invisibility); }
+    if ext & 8 != 0 {
+        for n in offsets { b.extend(n.to_le_bytes()); }
+    }
+    if ext & 0x20 != 0 {
+        for &v in app.transform.as_ref().unwrap() { b.extend(v.to_le_bytes()); }
+    }
+    if ext & 0x40 != 0 { b.extend(app.rgba); }
+    if ext & 0x100 != 0 { b.push(app.blend_mode.unwrap().clamp(0.0, 255.0) as u8); }
+    if ext & 0x200 != 0 { b.extend((app.plane as i16).to_le_bytes()); }
+    if ext & 0x400 != 0 {
+        for &v in app.color_matrix.as_ref().unwrap() { b.extend(v.to_le_bytes()); }
+    }
+    if ext & 0x800 != 0 {
+        let count = app.filters.len().min(u8::MAX as usize);
+        b.push(count as u8);
+        for f in app.filters.iter().take(count) {
+            encode_filter(&mut b, f);
+        }
+    }
+    if ext & 0x1000 != 0 {
+        push_str(&mut b, &app.render_source);
+        push_str(&mut b, &app.render_target);
+    }
+    if ext & 0x2000 != 0 { push_u16(&mut b, app.vis_flags); }
+    if ext & 0x4000 != 0 {
+        push_u32(&mut b, af_ext);
+    }
+    b
+}
+
+/// Resolve an icon against this client's preload and late resource tables.
+/// Generated slots belong to the recipient and are announced before use.
+pub(crate) fn native_flick_icon_slot(
+    resources: Option<&crate::byond_resources::Resources>,
+    out: &crate::net::WsOut,
+    root: &std::path::Path,
+    path: &str,
+) -> Option<u32> {
+    use crate::byond_resources::{resource_kind_for_path, RESOURCE_ICON};
+    if resource_kind_for_path(path) != Some(RESOURCE_ICON) && !crate::byond_native::browser_resource::is_png(path) {
+        return None;
+    }
+    resources.and_then(|r| r.slot(path)).or_else(|| out.generated_icon_slot(root, path))
+}
+
+struct LayerEncoder<'a> {
+    resources: Option<&'a crate::byond_resources::Resources>,
+    out: &'a crate::net::WsOut,
+    root: &'a std::path::Path,
+    palette: &'a mut AppearanceTable,
+    frames: &'a mut Vec<(u16, Vec<u8>)>,
+    layer_count: usize,
+    unsupported: u32,
+}
+
+impl LayerEncoder<'_> {
+    fn slot(&self, path: &str) -> Option<u32> {
+        native_flick_icon_slot(self.resources, self.out, self.root, path)
+    }
+
+    fn resolve_filters<'a>(&mut self, app: &'a NativeAppearance) -> std::borrow::Cow<'a, NativeAppearance> {
+        if app.filters.iter().all(|f| f.icon.is_empty()) {
+            return std::borrow::Cow::Borrowed(app);
+        }
+        let mut resolved = app.clone();
+        for f in &mut resolved.filters {
+            if !f.icon.is_empty() {
+                let s = self.slot(&f.icon);
+                if s.is_none() {
+                    self.unsupported |= OMIT_RESOURCES;
+                }
+                f.icon_slot = s;
+            }
+        }
+        std::borrow::Cow::Owned(resolved)
+    }
+
+    fn appearance(&mut self, app: &NativeAppearance, name: &str, flags: u8, verb_ids: &[u16]) -> u32 {
+        let slot = self.slot(&app.icon);
+        self.encode(app, name, flags, verb_ids, slot)
+    }
+
+    fn encode(&mut self, app: &NativeAppearance, name: &str, flags: u8, verb_ids: &[u16], slot: Option<u32>) -> u32 {
+        self.unsupported |= app.unsupported;
+        let mut layers = [Vec::new(), Vec::new()];
+        for (ids, children) in layers.iter_mut().zip([&app.overlays, &app.underlays]) {
+            for child in children {
+                if ids.len() == usize::from(u16::MAX) {
+                    self.unsupported |= TRUNCATED_LAYERS;
+                    break;
+                }
+                self.layer_count += 1;
+                let child_slot = self.slot(&child.icon);
+                if !child.icon.is_empty() && child_slot.is_none() {
+                    self.unsupported |= OMIT_RESOURCES;
+                    continue;
+                }
+                ids.push(self.encode(child, "", 0, &[], child_slot));
+            }
+        }
+        if slot.is_none() && !app.icon.is_empty() { self.unsupported |= OMIT_RESOURCES; }
+        let resolved = self.resolve_filters(app);
+        self.palette.intern(encode_appearance(name, slot, flags, &resolved, verb_ids, &layers), self.frames)
+    }
+}
+
+/// Hidden cells use a reserved empty appearance. Encode gaps directly rather
+/// than allocating a world grid.
+fn encode_turf_grid(width: u16, height: u16, cells: &[(u32, u32)]) -> Vec<u8> {
+    fn emit(b: &mut Vec<u8>, id: u32, count: u32) {
+        if count == 0 { return; }
+        push_u32(b, id);
+        let mut left = count - 1;
+        while left > 0 {
+            if left == 1 { push_u32(b, id); break; }
+            let run = left.min(256);
+            push_u32(b, TURF_GRID_SENTINEL);
+            b.push((run - 1) as u8);
+            left -= run;
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &(index, id) in cells.iter() {
+        emit(&mut out, 0, index - at);
+        emit(&mut out, id, 1);
+        at = index + 1;
+    }
+    emit(&mut out, 0, width as u32 * height as u32 - at);
+    out
+}
+
+/// Type 113: the client's mob id (a single dereferenced id, `[capture]` purpose).
+pub fn encode_single_id(id: u32) -> Vec<u8> {
+    id.to_le_bytes().to_vec()
+}
+
+/// 516 inner and outer buffers surround the visible rectangle.
+pub(crate) fn encode_view_resize(max_x: u16, max_y: u16, rx: u16, ry: u16, margin: u16) -> Vec<u8> {
+    let w = rx.saturating_mul(2).saturating_add(1);
+    let h = ry.saturating_mul(2).saturating_add(1);
+    let mut b = Vec::new();
+    let pad = margin * 2;
+    for v in [max_x, max_y, grid_window::outer_size(rx, margin), grid_window::outer_size(ry, margin),
+              w.saturating_add(pad), h.saturating_add(pad), w, h, margin, margin, margin, margin] {
+        push_u16(&mut b, v);
+    }
+    b
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Camera {
+    body: [u16; 2],
+    center: [u16; 3],
+    // None follows the player. A remote eye has its own typed wire reference.
+    reference: Option<(u8, u32)>,
+}
+
+// The object stream (type 8, bits 1/2) and the mob stream (type 7, bits
+// 3/4) have separate scroll origins. Both use the inner two-cell margin.
+fn scroll_delta(camera: Camera, previous: Option<Camera>, radius: [u16; 2], rebind: bool) -> [Option<u16>; 2] {
+    [0, 1].map(|axis| {
+        let origin = |c: Camera| c.center[axis].saturating_sub(1).saturating_sub(radius[axis].saturating_add(2));
+        let value = origin(camera);
+        (rebind || value != previous.map_or(0, origin)).then_some(value)
+    })
+}
+
+fn encode_object_scroll(offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
+    if offsets == [None, None] { return None; }
+    let mut b = vec![1];
+    for (axis, value) in offsets.into_iter().enumerate() {
+        if let Some(value) = value {
+            b[0] |= 2 << axis;
+            push_u16(&mut b, value);
+        }
+    }
+    b.extend([0; 11]); // no movable fields
+    Some(b)
+}
+
+// Type 7 carries the two X coordinates, then the two Y coordinates. Moving
+// the body can change the first member of each pair while the eye stays put.
+fn encode_camera(camera: Camera, previous: Option<Camera>, world: [u16; 2], offsets: [Option<u16>; 2]) -> Option<Vec<u8>> {
+    if previous == Some(camera) { return None; }
+    let [x, y, _] = camera.center.map(|n| n.saturating_sub(1));
+    let [mx, my] = camera.body.map(|n| n.saturating_sub(1));
+    // A fresh 516 cache starts with zero scroll offsets. DD omits both
+    // offset words (0xe7) when the first eye is near the lower-left corner.
+    let mut flags = 0xe7;
+    if let Some(old) = previous {
+        flags = 1;
+        let new_eye = camera.reference != old.reference || camera.center[2] != old.center[2];
+        for axis in 0..2 {
+            if new_eye || camera.body[axis] != old.body[axis] || camera.center[axis] != old.center[axis] {
+                flags |= 2 << axis;
+            }
+        }
+    }
+    for axis in 0..2 {
+        if offsets[axis].is_some() {
+            flags |= 8 << axis;
+        }
+    }
+    let mut b = vec![flags];
+    if flags & 2 != 0 {
+        push_u16(&mut b, mx);
+        push_u16(&mut b, x);
+    }
+    if flags & 4 != 0 {
+        push_u16(&mut b, my);
+        push_u16(&mut b, y);
+    }
+    if let Some((kind, id)) = camera.reference {
+        b.extend([0, kind]);
+        push_u32(&mut b, id);
+    } else {
+        b.push(1);
+    }
+    b.push(0x21);
+    for v in [6, 0, 0, 32f32.to_bits()] { push_u32(&mut b, v); }
+    push_u16(&mut b, x);
+    push_u16(&mut b, y);
+    // Scroll origins for the visible rectangle plus its two-cell margin.
+    for value in offsets.into_iter().flatten() {
+        push_u16(&mut b, value);
+    }
+    if previous.is_none() {
+        b.extend([0, 4]);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, 1);
+        b.extend([0x73, 2, 0]);
+        for word in [0, 0, 0, 0, 0, 0, 0, 0, world[0].saturating_sub(1), world[1].saturating_sub(1)] {
+            push_u16(&mut b, word);
+        }
+    }
+    b.extend([0; 11]); // empty movable update sections
+    Some(b)
+}
+
+// Position fields in the client grid are zero based.
+fn encode_position(id: u32, appearance: u32, pos: [u16; 3], dir: u8) -> Vec<u8> {
+    let [x, y, z] = pos.map(|n| n.saturating_sub(1));
+    let mut b = vec![1];
+    b.push(0); // no removals
+    for field in 0..4 {
+        b.push(1);
+        push_u32(&mut b, id);
+        push_u16(&mut b, 1);
+        match field {
+            0 => for v in [x,y,z] { push_u16(&mut b, v); },
+            1 => push_u32(&mut b, 0xffff), // on the map
+            2 => b.push(dir),
+            _ => push_u32(&mut b, appearance),
+        }
+    }
+    b.extend([0; 6]);
+    b
+}
+
+fn push_u16(b: &mut Vec<u8>, v: u16) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_str(b: &mut Vec<u8>, text: &str) {
+    b.extend(text.as_bytes().iter().copied().filter(|&c| c != 0));
+    b.push(0);
+}
+
+fn native_visibility(vm: &Vm, id: ObjId, key: crate::interp::Sym) -> u8 {
+    vm.obj(id).and_then(|o| o.vars.get_sym(key)).and_then(Value::as_num).unwrap_or(0.) as u8
+}
+
+struct DrawRow {
+    id: ObjId,
+    kind: Kind,
+    x: i32,
+    y: i32,
+    z: i32,
+    visual_only: bool,
+    invisibility: u8,
+    rank: u8,
+    flags: u8,
+    mouse_track: bool,
+    mouse_flags: u8,
+    name: String,
+    dir: u8,
+    appearance: u32,
+    /// Hash the VM appearance before parsing or encoding a changed view.
+    app_json: Rc<str>,
+    hud: Option<hud::Placement>,
+}
+
+impl Vm {
+    pub(crate) fn native_client_caps(&self) -> crate::byond_native::ClientCapabilities {
+        let mut caps = crate::byond_native::ClientCapabilities::default();
+        let Some(client_root) = self.find_type("/client") else { return caps };
+        let mouse_procs = [
+            "Click", "DblClick", "MouseDown", "MouseUp", "MouseDrag",
+            "MouseDrop", "MouseEntered", "MouseExited", "MouseMove", "MouseWheel",
+        ];
+        for ty in self.tree.iter_types() {
+            if ty.path != "/client" && !ty.is_subtype_of(&self.tree[client_root]) {
+                continue;
+            }
+            if ty.get().procs.get("Command").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())) {
+                caps.command = true;
+            }
+            if mouse_procs.iter().any(|name| ty.get().procs.get(*name).is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))) {
+                caps.extended_mouse = true;
+            }
+        }
+        caps
+    }
+
+    fn type_mouse_tracking(&self, ty: dm::objtree::NodeIndex, cache: &mut HashMap<dm::objtree::NodeIndex, (bool, u8)>) -> (bool, u8) {
+        if let Some(&cached) = cache.get(&ty) {
+            return cached;
+        }
+        let mut enter_or_exit = false;
+        let mut has_move = false;
+        let mut has_wheel = false;
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            let procs = &self.ty(t).procs;
+            let defined = |name: &str| {
+                procs.get(name).is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()))
+            };
+            enter_or_exit |= defined("MouseEntered") || defined("MouseExited");
+            has_move |= defined("MouseMove");
+            has_wheel |= defined("MouseWheel");
+            cur = self.ty(t).parent_type_index();
+        }
+        let res = (
+            enter_or_exit || has_move || has_wheel,
+            if has_move { 0x18 } else if has_wheel { 0x10 } else { 0 },
+        );
+        cache.insert(ty, res);
+        res
+    }
+
+    fn build_native_verbs(&self, holder: ObjId) -> Vec<NativeVerb> {
+        self.object_verbs(holder).into_iter().filter_map(|(proc, owner)| {
+            let settings = self.verb_settings(owner, &proc);
+            let parameters = &self.active_proc(self.ty(owner).procs.get(proc.as_str())?.value.last()?).parameters;
+            if parameters.len() > 16 {
+                return None;
+            }
+            let args = parameters.iter().map(|p| {
+                let mask = p.input_type.map_or(dm::ast::InputType::TEXT.bits(), |m| m.bits());
+                let tail = if mask & 0x0123 != 0 { [0x7f, 0x10] } else { [0x7d, 0x01] };
+                (mask, tail)
+            }).collect();
+            Some(NativeVerb {
+                name: settings.display.clone().unwrap_or_else(|| proc.replace('_', " ")),
+                desc: settings.desc.clone().unwrap_or_default(),
+                category: settings.category.clone().unwrap_or_default(),
+                hidden: settings.hidden,
+                instant: settings.instant,
+                popup_menu: settings.popup_menu,
+                proc,
+                args,
+            })
+        }).collect()
+    }
+    /// Native counterpart of `send_view`. Produces appearance, grid, camera and
+    /// object-update bodies for the client’s current view.
+    pub(super) fn send_native_view(&mut self, client: ObjId, appearances: &mut HashMap<ObjId, Option<Rc<str>>>) {
+        let started = (*VIEW_STATS).then(Instant::now);
+        let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
+        let map = self.client_map(client).or_else(|| {
+            // A lobby mob or remote eye can be in nullspace. Screen controls,
+            // private images, and revocations still belong to this connection.
+            let mob = self.client_mob(client)?;
+            let [x, y, z] = native.camera.map_or([1; 3], |c| c.center);
+            Some(super::view::ClientMap { mob, eye: mob, center: (x.into(), y.into(), z.into()),
+                extent: self.client_view_extent(client), atoms: Vec::new() })
+        });
+        let Some(super::view::ClientMap { mob, eye, center: (cx, cy, cz), extent: (rx, ry), mut atoms }) = map else { return };
+
+        let mut rows: Vec<DrawRow> = Vec::with_capacity(atoms.len());
+        let mut unsupported = 0u32;
+        let mut mouse_cache: HashMap<dm::objtree::NodeIndex, (bool, u8)> = HashMap::default();
+        let (images, omitted) = images::collect(self, client, appearances);
+        unsupported |= omitted;
+        let image_hosts: crate::fast::HashSet<_> = images.iter().filter(|i| matches!(i.host_kind, 1 | 2))
+            .map(|i| ObjId(i.host)).collect();
+        // The map iterator yields turfs and their movables. Areas have their
+        // own appearance, image host and animation identity on the wire.
+        let areas: std::collections::BTreeSet<_> = atoms.iter().filter_map(|&id| {
+            let tile = self.obj(id)?;
+            (tile.kind == Kind::Turf).then_some(tile.loc).flatten()
+        }).collect();
+        atoms.extend(areas);
+        for id in atoms {
+            if !self.visible_to(mob, id) {
+                continue;
+            }
+            let Some(kind) = self.obj(id).map(|o| o.kind) else { continue };
+            let (x,y,z) = if kind == Kind::Area { (0,0,0) } else {
+                let Some(coords) = self.coords(id) else { continue }; coords
+            };
+            let app_json = match visual::appearance(self, id, appearances) {
+                Some(json) => json,
+                None if matches!(kind, Kind::Area | Kind::Turf) || image_hosts.contains(&id) ||
+                    self.ext.animations.contains_key(&id) => visual::blank(self, id),
+                None => continue,
+            };
+            let opacity = self.obj(id).and_then(|o| o.vars.get_sym(sym::OPACITY)).is_some_and(Value::truthy);
+            let flags = 4 | (u8::from(self.is_dense(id)) << 1) | u8::from(opacity);
+            let rank = match kind {
+                Kind::Turf => 0,
+                Kind::Obj => 1,
+                _ => 2,
+            };
+            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, name: String::new(), dir: 2, appearance: 0, app_json, hud: None });
+        }
+
+        unsupported |= hud::collect(self, client, appearances, &mut rows);
+        let scene = visual::collect(self, &images, appearances, &mut rows);
+        if scene.truncated { unsupported |= TRUNCATED_LAYERS; }
+        let light = self.intern("luminosity");
+        let cat = self.catalog_for(client);
+        for row in &mut rows {
+            row.invisibility = native_visibility(self, row.id, sym::INVISIBILITY);
+            row.name = self.view_name(row.id, cat).into_owned();
+            if let Some(ty) = self.obj(row.id).map(|o| o.ty) {
+                let (mt, mf) = self.type_mouse_tracking(ty, &mut mouse_cache);
+                row.mouse_track = mt;
+                row.mouse_flags = mf;
+            }
+        }
+
+        let geometry = (self.maxx.max(0).min(u16::MAX as i32) as u16, self.maxy.max(0).min(u16::MAX as i32) as u16, rx.max(0) as u16, ry.max(0) as u16);
+        let center = [word(cx), word(cy), word(cz)];
+        let body = if eye == mob { [center[0], center[1]] } else {
+            self.coords(mob).map_or([0, 0], |(x, y, _)| [word(x), word(y)])
+        };
+        let reference = if eye == mob { None } else {
+            match self.obj(eye).map(|o| o.kind) {
+                Some(Kind::Turf) => {
+                    let [x, y, z] = center.map(|v| u64::from(v.saturating_sub(1)));
+                    let cell = (z * u64::from(geometry.1) + y) * u64::from(geometry.0) + x;
+                    u32::try_from(cell).ok().map(|id| (1, id))
+                }
+                Some(Kind::Mob) => Some((3, eye.0)),
+                Some(kind) if kind.is_movable() => Some((2, eye.0)),
+                _ => None,
+            }
+        };
+        let camera = Camera { body, center, reference };
+        let perspective = self.obj(client).and_then(|o| o.vars.get_sym(sym::PERSPECTIVE))
+            .and_then(Value::as_num).unwrap_or(0.0) as i32 as u8;
+        let mob_verbs = self.build_native_verbs(mob);
+        let client_verbs = self.build_native_verbs(client);
+        let client_mouse = self.obj(client)
+            .map(|o| self.type_mouse_tracking(o.ty, &mut mouse_cache))
+            .unwrap_or((false, 0));
+        let tick_ms = (self.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let mut h = foldhash::fast::FixedState::default().build_hasher();
+        images.hash(&mut h);
+        scene.hash(&mut h);
+        for image in &images {
+            if let Some(tracks) = self.ext.animations.get(&image.id) { animation_fingerprint(tracks).hash(&mut h); }
+        }
+        omitted.hash(&mut h);
+        let see_invisible = native_visibility(self, mob, sym::SEE_INVISIBLE);
+        (perspective, see_invisible).hash(&mut h);
+        (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
+        (geometry, camera, mob.0, rows.len()).hash(&mut h);
+        for row in &rows {
+            if row.kind == Kind::Turf {
+                self.obj(row.id).and_then(|o| o.loc).hash(&mut h);
+            } else if row.kind == Kind::Area {
+                self.obj(row.id).and_then(|o| o.vars.get_sym(light)).and_then(Value::as_num)
+                    .map(f32::to_bits).hash(&mut h);
+            }
+            self.obj(row.id).and_then(|o| o.vars.get_sym(sym::VIS_FLAGS)).and_then(Value::as_num)
+                .map(f32::to_bits).hash(&mut h);
+            (row.id.0, row.x, row.y, row.z, row.visual_only, row.invisibility, row.rank, row.flags, row.name.as_str()).hash(&mut h);
+            row.hud.hash(&mut h);
+            row.app_json.as_bytes().hash(&mut h);
+            if let Some(tracks) = self.ext.animations.get(&row.id) {
+                animation_fingerprint(tracks).hash(&mut h);
+            }
+        }
+        let hash = h.finish();
+
+        let Some(native) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()) else { return };
+        if native.hash == Some(hash) {
+            if let Some(started) = started {
+                eprintln!("[native-view] rows={} layers=0 definitions=0 frames=0 bytes=0 us={}", rows.len(), started.elapsed().as_micros());
+            }
+            return;
+        }
+        let mut palette = std::mem::take(&mut native.palette);
+        let mut membership = std::mem::take(&mut native.images);
+        let mut registered_verbs = std::mem::take(&mut native.verbs);
+        let mut verb_id_map = std::mem::take(&mut native.verb_ids);
+        let prev = self.clients.get(&client).and_then(|c| c.native.as_ref());
+        let prev_geometry = prev.and_then(|n| n.geometry);
+        let prev_mob = prev.and_then(|n| n.mob);
+        let prev_tick_ms = prev.and_then(|n| n.tick_ms);
+        let prev_client_app_id = prev.and_then(|n| n.client_app_id);
+        let mut frames: Vec<(u16, Vec<u8>)> = Vec::with_capacity(rows.len() * 2 + 8);
+        let mut intern_verb = |verb: NativeVerb, frames: &mut Vec<(u16, Vec<u8>)>| -> Option<u16> {
+            if let Some(&id) = verb_id_map.get(&verb) {
+                return Some(id);
+            }
+            let offset = registered_verbs.len();
+            let id = FIRST_VERB.checked_add(u16::try_from(offset).ok()?)?;
+            frames.push((17, verb.definition(id)));
+            verb_id_map.insert(verb.clone(), id);
+            registered_verbs.push(verb);
+            Some(id)
+        };
+        let mob_verb_ids: Vec<u16> = mob_verbs.into_iter().filter_map(|v| intern_verb(v, &mut frames)).collect();
+        let client_verb_ids: Vec<u16> = client_verbs.into_iter().filter_map(|v| intern_verb(v, &mut frames)).collect();
+        if perspective != prev.map_or(0, |v| v.perspective) {
+            let resource_count = self.ext.native_resources.as_ref().map_or(0, |resources| resources.len());
+            frames.push((crate::byond_native::T_CLIENT_SETTINGS,
+                         crate::byond_native::client_settings(resource_count, perspective, self.native_client_caps())));
+        }
+        if prev_tick_ms.is_some_and(|t| t != tick_ms) {
+            let lag = u64::from(tick_ms) | (u64::from(tick_ms) << 32);
+            frames.push((55, lag.to_le_bytes().to_vec()));
+        }
+        if prev_mob != Some(mob) {
+            frames.push((T_SINGLE_ID, encode_single_id(mob.0)));
+        }
+        let mut encoder = LayerEncoder {
+            root: &self.rsc_root, out: &self.clients[&client].out,
+            resources: self.ext.native_resources.as_deref(), palette: &mut palette,
+            frames: &mut frames, layer_count: 0, unsupported: 0,
+        };
+        let icon_size = self.world_icon_size();
+        let mut client_app = parse_appearance_with_defaults("{}", false, icon_size);
+        client_app.layer = 0.0;
+        client_app.mouse_track = client_mouse.0;
+        client_app.mouse_flags = client_mouse.1;
+        let client_app_id = encoder.appearance(&client_app, "client", 0, &client_verb_ids);
+        if prev_client_app_id != Some(client_app_id) {
+            let mut body = Vec::with_capacity(12);
+            push_u32(&mut body, client_app_id);
+            body.extend([0; 8]);
+            encoder.frames.push((56, body));
+        }
+        if prev_geometry != Some(geometry) {
+            encoder.frames.push((T_VIEW_RESIZE, encode_view_resize(geometry.0, geometry.1, geometry.2, geometry.3, 2)));
+        }
+        // Zero is an appearance id on BYOND, so define the blank we use to
+        // erase hidden turf cells. Allocated appearance IDs start at one.
+        if prev_geometry.is_none() {
+            encoder.frames.push((T_APPEARANCE, encode_appearance("", None, 0, &parse_appearance_with_defaults("{}", false, icon_size), &[], &Default::default())));
+        }
+        let mut current_movables = HashMap::default();
+        let mut cells = Vec::new();
+        let mut area_cells = Vec::new();
+        let grid = grid_window::GridWindow::new([geometry.0, geometry.1], [geometry.2, geometry.3],
+                                                [word(cx), word(cy), word(cz)], 2);
+        let empty_anims = HashMap::default();
+        let mut animations = animation::Updates {
+            previous: prev.map_or(&empty_anims, |v| &v.sent_anims),
+            current: HashMap::default(),
+            bodies: Vec::new(),
+            now: self.time,
+        };
+        let mut attachments = particles::Attachments::default();
+        let mut area_apps = std::collections::BTreeMap::new();
+        for row in &mut rows {
+            let mut app = parse_appearance_with_defaults(&row.app_json, false, icon_size);
+            app.invisibility = row.invisibility;
+            app.vis_flags = self
+                .obj(row.id)
+                .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
+                .and_then(Value::as_num)
+                .unwrap_or(0.) as u16;
+            if let Some(hud) = &row.hud {
+                app.screen_loc.clone_from(&hud.screen_loc);
+                app.in_screen = true;
+            }
+            if row.kind == Kind::Area {
+                row.flags = 12;
+                app.luminosity = self
+                    .obj(row.id)
+                    .and_then(|o| o.vars.get_sym(light))
+                    .and_then(Value::as_num)
+                    .unwrap_or(1.0) as u8;
+            }
+            if row.invisibility != 0 {
+                row.flags &= !4;
+            }
+            app.mouse_track = row.mouse_track;
+            app.mouse_flags = row.mouse_flags;
+            row.dir = app.dir;
+            let verbs: &[u16] = if row.id == mob { &mob_verb_ids } else { &[] };
+            row.appearance = encoder.appearance(&app, &row.name, row.flags, verbs);
+            let target = match row.kind {
+                Kind::Turf => visual::turf_reference(self, (row.x, row.y, row.z)).map(|id| (1, id)),
+                Kind::Mob => Some((3, row.id.0)),
+                Kind::Area => Some((4, row.id.0)),
+                k if k.is_movable() => Some((2, row.id.0)),
+                _ => None,
+            };
+            if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
+                let dir = if row.kind.is_movable() {
+                    u16::from(app.dir)
+                } else {
+                    0
+                };
+                animations.track(
+                    &mut encoder,
+                    row.id,
+                    target,
+                    dir,
+                    tracks,
+                    &app,
+                    &row.name,
+                    row.flags,
+                    verbs,
+                );
+            }
+            if row.kind.is_movable() {
+                if let Some(p) = &app.particles {
+                    if let Some((body, partial)) =
+                        particles::definition(p, |path| encoder.slot(path))
+                    {
+                        if partial {
+                            encoder.unsupported |= OMIT_PARTICLES;
+                        }
+                        attachments.insert(
+                            (
+                                if row.kind == Kind::Mob {
+                                    T_MOB_POSITION
+                                } else {
+                                    T_OBJ_POSITION
+                                },
+                                row.id,
+                            ),
+                            body,
+                        );
+                    } else {
+                        encoder.unsupported |= OMIT_PARTICLES;
+                    }
+                }
+            }
+            if row.kind == Kind::Area {
+                area_apps.insert(row.id.0, row.appearance);
+            }
+            if row.kind == Kind::Turf && !row.visual_only {
+                let Some(cell) = grid.index(row.x, row.y) else {
+                    continue;
+                };
+                cells.push((cell, row.appearance));
+                if let Some(area) = self.obj(row.id).and_then(|o| o.loc) {
+                    area_cells.push((cell, area.0));
+                }
+            }
+        }
+        cells.sort_unstable();
+        let mut image_edits = Vec::new();
+        let mut image_apps = Vec::new();
+        let bindings = images
+            .iter()
+            .map(|image| {
+                let mut app = parse_appearance_with_defaults(&image.appearance, true, icon_size);
+                app.invisibility = image.invisibility;
+                app.image_override = image.image_override;
+                app.explicit_layer_dir = image.explicit_dir;
+                let appearance = encoder.appearance(&app, "", 4, &[]);
+                if self.ext.animations.contains_key(&image.id) {
+                    image_apps.push((image.id, app));
+                }
+                (
+                    image.id,
+                    images::Binding {
+                        appearance,
+                        host_kind: image.host_kind,
+                        host: image.host,
+                        members: scene.children.get(&image.id).cloned().unwrap_or_default(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        membership.update(&bindings, &mut image_edits);
+        for (id, app) in image_apps {
+            let handle = membership.handle(id).unwrap();
+            animations.track(
+                &mut encoder,
+                id,
+                (13, handle),
+                0,
+                &self.ext.animations[&id],
+                &app,
+                "",
+                4,
+                &[],
+            );
+        }
+        animations.finish();
+        cells.dedup_by_key(|c| c.0);
+        area_cells.sort_unstable();
+        area_cells.dedup_by_key(|c| c.0);
+        let layer_count = encoder.layer_count;
+        unsupported |= encoder.unsupported;
+        let screen = hud::members(&rows);
+        hud::update(prev.map_or(&[], |v| v.screen.as_slice()), &screen, &mut frames);
+        let grid_hash = foldhash::fast::FixedState::default()
+            .hash_one((geometry, &grid, &cells, &area_cells, &area_apps));
+        let grid_changed = prev.and_then(|v| v.grid_hash) != Some(grid_hash);
+        if grid_changed {
+            let mut turfs = Vec::new();
+            for v in grid.origin { push_u16(&mut turfs, v); }
+            turfs.extend(encode_turf_grid(grid.size[0], grid.size[1], &cells));
+            if *VIEW_STATS {
+                eprintln!("[native-grid] center={cx},{cy},{cz} origin={:?} size={:?} turfs={} areas={} bytes={}",
+                          grid.origin, grid.size, cells.len(), area_apps.len(), turfs.len());
+            }
+            frames.push((T_TURF_GRID, turfs));
+        }
+        if grid_changed {
+            let mut areas = encode_turf_grid(grid.size[0], grid.size[1], &area_cells);
+            push_u16(&mut areas, (area_apps.len() + 1) as u16);
+            push_u32(&mut areas, 0);
+            push_u32(&mut areas, 0);
+            for (slot, appearance) in area_apps {
+                push_u32(&mut areas, slot);
+                push_u32(&mut areas, appearance);
+            }
+            frames.push((32, areas));
+        }
+        let image_start = frames.len();
+        frames.append(&mut image_edits);
+        let positions_start = frames.len();
+        let previous_camera = prev.filter(|v| v.geometry == Some(geometry) && v.mob == Some(mob)).and_then(|v| v.camera);
+        // A transferred mob or resized view may reuse an already scrolled client.
+        let rebind = previous_camera.is_none() && prev_geometry.is_some();
+        let offsets = scroll_delta(camera, previous_camera, [geometry.2, geometry.3], rebind);
+        if let Some(update) = encode_object_scroll(offsets) {
+            frames.push((T_OBJ_POSITION, update));
+        }
+        // A remote eye is a wire reference even when the eye has no sprite
+        // or the player's perspective excludes its turf. Keep its position
+        // bound to the blank appearance without adding a visible/clickable row.
+        let anchor = match camera.reference {
+            Some((kind @ (2 | 3), _)) if !rows.iter().any(|r| r.id == eye) => {
+                let frame = if kind == 3 { T_MOB_POSITION } else { T_OBJ_POSITION };
+                Some((eye, frame, center, 2, 0))
+            }
+            _ => None,
+        };
+        let movables = rows.iter().filter(|r| r.kind.is_movable()).map(|row| {
+            let kind = if row.kind == Kind::Mob { T_MOB_POSITION } else { T_OBJ_POSITION };
+            let screen_only = row.x == 0 || row.hud.as_ref().is_some_and(|hud| hud.screen_only);
+            let position = if screen_only {
+                [0; 3]
+            } else { [word(row.x), word(row.y), word(row.z)] };
+            ((row.id, kind, position, row.dir, row.appearance), screen_only)
+        });
+        for ((id, kind, position, dir, appearance), screen_only) in movables.chain(anchor.map(|row| (row, false))) {
+            let state = (kind, position, dir, id == mob, appearance);
+            current_movables.insert(id, state);
+            if prev.and_then(|v| v.movables.get(&id)) == Some(&state) { continue; }
+            let body = if screen_only { hud::position(id.0, 1, appearance, dir) }
+                else { encode_position(id.0, appearance, position, dir) };
+            frames.push((kind, body));
+            if kind == T_MOB_POSITION {
+                let mut binding = id.0.to_le_bytes().to_vec();
+                binding.extend(appearance.to_le_bytes());
+                binding.push(0);
+                frames.push((9, binding));
+            }
+        }
+        if let Some(update) = encode_camera(camera, previous_camera, [geometry.0, geometry.1], offsets) {
+            frames.push((T_MOB_POSITION, update));
+        }
+
+        if see_invisible != prev.map_or(0, |v| v.see_invisible) || previous_camera.is_none() && see_invisible != 0 {
+            let mut body = vec![0x81, 2, see_invisible];
+            body.extend([0; 11]);
+            frames.push((T_MOB_POSITION, body));
+        }
+
+        let visual = scene.membership(&rows);
+        if let Some(previous) = prev {
+            visual::update(&previous.visual, &visual, &mut frames);
+            particles::update(&previous.particles, &attachments, &mut frames);
+            for (id, (kind, _, _, _, _)) in &previous.movables {
+                if !current_movables.contains_key(id) {
+                    // Section one removes the id/serial pair from this client's view.
+                    let mut removal = vec![1, 1];
+                    push_u32(&mut removal, id.0);
+                    push_u16(&mut removal, 1);
+                    removal.extend([0; 10]);
+                    frames.push((*kind, removal));
+                }
+            }
+        }
+        if image_start != positions_start {
+            images::finish_positions(&mut frames, positions_start);
+        }
+        for body in animations.bodies {
+            frames.push((crate::byond_media::ANIMATE, body));
+        }
+        let sent_anims = animations.current;
+        let Some(c) = self.clients.get_mut(&client) else { return };
+        if let Some(nv) = c.native.as_mut() {
+            nv.sent_anims = sent_anims;
+            nv.visual = visual;
+            nv.particles = attachments;
+            nv.perspective = perspective;
+            nv.see_invisible = see_invisible;
+            nv.geometry = Some(geometry);
+            nv.mob = Some(mob);
+            nv.camera = Some(camera);
+            nv.hash = Some(hash);
+            nv.grid_hash = Some(grid_hash);
+            nv.verbs = registered_verbs;
+            nv.verb_ids = verb_id_map;
+            nv.mob_verb_ids = mob_verb_ids;
+            nv.client_verb_ids = client_verb_ids;
+            nv.client_app_id = Some(client_app_id);
+            nv.tick_ms = Some(tick_ms);
+            palette.finish_view();
+            nv.palette = palette;
+            nv.movables = current_movables;
+            nv.screen = screen;
+            nv.images = membership;
+            for &(bit, text) in REPORT_TEXT {
+                if unsupported & bit != 0 && nv.reported & bit == 0 {
+                    nv.reported |= bit;
+                    crate::interp::emit_world_log_sink(&self.log_sink, &format!("native map: {text}"));
+                }
+            }
+        }
+        // Hidden HUD members keep their wire bindings, but cannot receive input.
+        c.view_ids = rows.iter().filter(|r| r.invisibility < 101 && r.invisibility <= see_invisible)
+            .map(|r| r.id).collect();
+        if let Some(started) = started {
+            let definitions = frames.iter().filter(|f| f.0 == T_APPEARANCE).count();
+            let bytes: usize = frames.iter().map(|f| f.1.len()).sum();
+            eprintln!("[native-view] rows={} layers={layer_count} definitions={definitions} frames={} bytes={bytes} us={}", rows.len(), frames.len(), started.elapsed().as_micros());
+        }
+        for (kind, body) in frames {
+            if !c.out.send_native(kind, body) {
+                break;
+            }
+        }
+    }
+}
+
+fn word(v: i32) -> u16 {
+    v.clamp(0, u16::MAX as i32) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_camera_room_scrolls_objects_even_without_position_updates() {
+        let home = Camera { body: [5, 6], center: [5, 6, 1], reference: None };
+        let away = Camera { center: [18, 6, 1], reference: Some((3, 1)), ..home };
+        let step = Camera { center: [17, 7, 1], ..away };
+        let scroll = |new, old| encode_object_scroll(scroll_delta(new, old, [4, 4], false));
+        assert_eq!(encode_camera(home, None, [23, 11], [None, None]).unwrap()[0], 0xe7);
+        assert_eq!(scroll_delta(home, None, [4, 4], true), [Some(0), Some(0)]);
+        assert_eq!(scroll(home, None), None);
+        assert_eq!(scroll(away, Some(home)).unwrap()[..3], [3, 11, 0]);
+        // Complete type-8 frame at CAM 4 on DreamDaemon 516.
+        assert_eq!(scroll(step, Some(away)).unwrap(), [3, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(scroll(home, Some(step)).unwrap()[..3], [3, 0, 0]);
+    }
+
+    #[test]
+    fn camera_update_separates_body_position_and_remote_eye() {
+        let camera = Camera { body: [5, 6], center: [18, 6, 1], reference: Some((3, 41)) };
+        let frame = |camera, prev| encode_camera(camera, prev, [23, 11], scroll_delta(camera, prev, [4, 4], false));
+        let initial = frame(camera, None).unwrap();
+        assert_eq!(&initial[..15], &[0xef, 4,0, 17,0, 5,0, 5,0, 0,3, 41,0,0,0]);
+        assert_eq!(&initial[32..40], &[17,0, 5,0, 11,0, 0,4]);
+        let moved = frame(Camera { body: [6, 6], ..camera }, Some(camera)).unwrap();
+        assert_eq!(&moved[..11], &[3, 5,0, 17,0, 0,3, 41,0,0,0]);
+        assert_eq!(frame(camera, Some(camera)), None);
+
+        let same_tile = frame(Camera { reference: Some((2, 42)), ..camera }, Some(camera)).unwrap();
+        assert_eq!(same_tile[0], 7);
+        assert_eq!(&same_tile[9..15], &[0,2, 42,0,0,0]);
+        let home = frame(Camera { center: [5, 6, 1], reference: None, ..camera }, Some(camera)).unwrap();
+        assert_eq!(&home[..10], &[0x0f, 4,0, 4,0, 5,0, 5,0, 1]);
+    }
+
+    #[test]
+    fn stock_wall_appearance() {
+        let app = parse_appearance(r#"{"i":"icons/walls.dmi","s":"riveted","l":2}"#);
+        let body = encode_appearance("wall", Some(1), 7, &app, &[], &Default::default());
+        assert_eq!(body, [0,0,0,0,119,97,108,108,0,0,1,0,0,0,114,105,118,101,116,101,100,0,
+            119,0,0,32,0,32,0,0,0,0,0,2,7,0,0,0,0,0,1,255,255,0,0,0,0,0,0,0,0,0,0,0,64,0,0]);
+    }
+
+    #[test]
+    fn stock_model_layers() {
+        // DreamDaemon 516.1689, two overlays and one underlay on "Model".
+        let body = encode_appearance("Model", Some(0), 6,
+            &parse_appearance(r#"{"s":"body","l":4}"#), &[], &[vec![3, 5], vec![4]]);
+        assert_eq!(&body[body.len() - 22..], &[
+            2,0,3,0,0,0,5,0,0,0,1,0,4,0,0,0,0,0,128,64,0,0]);
+    }
+
+    #[test]
+    fn stock_tinted_jacket() {
+        let app = parse_appearance(r##"{"s":"jacket","p":-32767,"x":4,"c":"#80ffff","l":-1}"##);
+        let body = encode_appearance("", Some(1), 4, &app, &[], &Default::default());
+        assert_eq!(&body[body.len() - 18..], &[
+            0xc8,2,0,0, 4,0,0,0,0,0,0,0, 128,255,255,255, 1,128]);
+    }
+
+    #[test]
+    fn nested_directions_match_stock_type_38() {
+        let root = parse_appearance(r#"{"o":[{"s":"f0"},{"s":"ds","d":2,"u":[{"s":"de","d":4}]}]}"#);
+        let south = &root.overlays[1];
+        let captures = include_str!("../../../tests/native/reverse-equipment/flags-516.1689.frames");
+        for (id, layer) in [
+            ("09000000", &root.overlays[0]),
+            ("0c000000", south),
+            ("10000000", &south.underlays[0]),
+        ] {
+            let expected = captures.lines().filter_map(|line| line.strip_prefix("38 "))
+                .find_map(|body| body.strip_prefix(id)).unwrap();
+            let body = encode_appearance("", Some(1), 4, layer, &[], &Default::default());
+            // The appearance ID is assigned per connection after encoding.
+            let actual: String = body[4..].iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(actual, expected, "{}", layer.icon_state);
+        }
+    }
+
+    #[test]
+    fn explicit_layer_dir_preserves_top_level_and_mouse_flags() {
+        let named = |app| encode_appearance("Wearer", Some(1), 7, app, &[FIRST_VERB], &[vec![3], vec![5]]);
+        let root = parse_appearance(r#"{"d":2}"#);
+        let default_root = parse_appearance("{}");
+        assert_eq!(named(&root), named(&default_root));
+
+        let app = parse_appearance(r#"{"o":[{"d":2,"m":0},{"m":0}]}"#);
+        let mut explicit = app.overlays[0].clone();
+        let mut implicit = app.overlays[1].clone();
+        explicit.screen_loc = "1,1".into();
+        implicit.screen_loc.clone_from(&explicit.screen_loc);
+        let before = named(&implicit);
+        let after = named(&explicit);
+        // Mouse transparency (0x30) and screen_loc (0x02) already occupy
+        // the first flags byte. Only the second byte should change.
+        let flags = before.windows(5).position(|b| b == [2, 7, 0x32, 0, 0]).unwrap();
+        let mut expected = before;
+        expected[flags + 3] = 0x02;
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn appearance_ids_stay_pinned_across_view_updates() {
+        let mut palette = AppearanceTable::default();
+        let mut frames = Vec::new();
+        let body = |n| vec![0,0,0,0,n];
+        let id = palette.intern(body(1), &mut frames);
+        assert_eq!(palette.intern(body(1), &mut frames), id);
+        assert_eq!(frames.len(), 1);
+        palette.finish_view();
+        let next = palette.intern(body(2), &mut frames);
+        assert_ne!(next, id);
+        palette.finish_view();
+        assert_eq!(palette.intern(body(2), &mut frames), next);
+        assert_eq!(palette.intern(body(3), &mut frames), id);
+        assert_eq!(frames.len(), 3);
+    }
+
+    #[test]
+    fn grid_spans_and_visible_cells() {
+        let b = encode_turf_grid(15, 11, &[(15, 5), (16, 2)]);
+        assert_eq!(&b[..4], &0u32.to_le_bytes());
+        assert_eq!(&b[4..9], &[255,255,255,255,13]);
+        assert_eq!(&b[9..17], &[5,0,0,0,2,0,0,0]);
+        assert_eq!(&b[17..], &[0,0,0,0,255,255,255,255,146]);
+    }
+
+    #[test]
+    fn stock_hello_resize() {
+        let b = encode_view_resize(15,11,6,6,2);
+        assert_eq!(b, [15,0,11,0,25,0,25,0,17,0,17,0,13,0,13,0,2,0,2,0,2,0,2,0]);
+    }
+
+    fn capture_a_hex(index: usize) -> Vec<u8> {
+        let raw = include_str!("../../../tests/native/protocol-probe/captures/capture_a.jsonl");
+        let line = raw.lines().nth(index).expect("capture_a line");
+        let val: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(val["kind"].as_u64(), Some(38));
+        let hx = val["hex"].as_str().unwrap();
+        (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i+2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn extended_type_38_matches_stock_capture_a_bytes() {
+        let cases: &[(usize, &str, Option<u32>, &str, bool, &str)] = &[
+            (16, "af_1", Some(0), r#"{"s":"floor","l":3,"f":1}"#, false, ""),
+            (17, "af_2", Some(0), r#"{"s":"floor","l":3,"f":2}"#, false, ""),
+            (18, "af_4", Some(0), r#"{"s":"floor","l":3,"f":4}"#, false, ""),
+            (19, "af_8", Some(0), r#"{"s":"floor","l":3,"f":8}"#, false, ""),
+            (20, "af_16", Some(0), r#"{"s":"floor","l":3,"f":16}"#, false, ""),
+            (21, "af_32", Some(0), r#"{"s":"floor","l":3,"f":32}"#, false, ""),
+            (22, "af_64", Some(0), r#"{"s":"floor","l":3,"f":64}"#, false, ""),
+            (23, "af_128", Some(0), r#"{"s":"floor","l":3,"f":128}"#, false, ""),
+            (24, "af_256", Some(0), r#"{"s":"floor","l":3,"f":256}"#, false, ""),
+            (25, "af_512", Some(0), r#"{"s":"floor","l":3,"f":512}"#, false, ""),
+            (26, "af_1024", Some(0), r#"{"s":"floor","l":3,"f":1024}"#, false, ""),
+            (27, "af_2048", Some(0), r#"{"s":"floor","l":3,"f":2048}"#, false, ""),
+            (28, "bm_0", Some(0), r#"{"s":"floor","l":3,"b":0}"#, false, ""),
+            (29, "bm_1", Some(0), r#"{"s":"floor","l":3,"b":1}"#, false, ""),
+            (30, "bm_2", Some(0), r#"{"s":"floor","l":3,"b":2}"#, false, ""),
+            (31, "bm_3", Some(0), r#"{"s":"floor","l":3,"b":3}"#, false, ""),
+            (32, "bm_4", Some(0), r#"{"s":"floor","l":3,"b":4}"#, false, ""),
+            (33, "bm_5", Some(0), r#"{"s":"floor","l":3,"b":5}"#, false, ""),
+            (34, "tr_rot90", Some(0), r#"{"s":"floor","l":3,"tr":[0,1,0,-1,0,0]}"#, false, ""),
+            (35, "tr_scale2", Some(0), r#"{"s":"floor","l":3,"tr":[2,0,0,0,2,0]}"#, false, ""),
+            (36, "tr_nonint", Some(0), r#"{"s":"floor","l":3,"tr":[0.5,-0.25,3.5,0.25,0.5,-1.5]}"#, false, ""),
+            (37, "cm_20", Some(0), r#"{"s":"floor","l":3,"c":[1,0,0,0, 0,0.5,0,0, 0,0,0.25,0, 0,0,0,1, 0.1,0.2,0.3,0]}"#, false, ""),
+            (38, "cm_16", Some(0), r#"{"s":"floor","l":3,"c":[1,0,0,0, 0,0.5,0,0, 0,0,0.25,0, 0,0,0,1]}"#, false, ""),
+            (39, "cm_12", Some(0), r#"{"s":"floor","l":3,"c":[1,0,0, 0,0.5,0, 0,0,0.25, 0.1,0.2,0.3]}"#, false, ""),
+            (40, "cm_9", Some(0), r#"{"s":"floor","l":3,"c":[1,0,0, 0,0.5,0, 0,0,0.25]}"#, false, ""),
+            (41, "rt_plain", Some(0), r#"{"s":"floor","l":3,"rt":"tgt1"}"#, false, ""),
+            (42, "rt_star", Some(0), r#"{"s":"floor","l":3,"rt":"*tgt2"}"#, false, ""),
+            (43, "rs_use", Some(0), r#"{"s":"floor","l":3,"rs":"*tgt2"}"#, false, ""),
+            (44, "mt_basic", Some(0), r#"{"s":"floor","l":3,"mt":"Hello"}"#, false, ""),
+            (45, "mt_sized", Some(0), r#"{"s":"floor","l":3,"mt":"<b>Hi!</b>","mw":64,"mh":48,"mx":-8,"my":12}"#, false, ""),
+            (46, "mt_utf8", Some(0), r#"{"s":"floor","l":3,"mt":"测试"}"#, false, ""),
+            (47, "flt_alpha_rs", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"alpha","render_source":"*tgt2","x":3,"y":-4,"flags":1}]}"#, false, ""),
+            (48, "flt_alpha_icon", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"alpha","icon":"equipment.dmi","x":1,"y":2,"flags":2}]}"#, false, ""),
+            (49, "flt_ang_blur", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"angular_blur","x":16,"y":-8,"size":10,"offset":2}]}"#, false, ""),
+            (50, "flt_bloom", Some(0), r##"{"s":"floor","l":3,"filters":[{"type":"bloom","threshold":"#808080","size":3,"offset":1,"alpha":200}]}"##, false, ""),
+            (51, "flt_blur", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"blur","size":2.5}]}"#, false, ""),
+            (52, "flt_color_hsv", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"color","color":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0.1,0,0,0],"space":1}]}"#, false, ""),
+            (53, "flt_displace_rs", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"displace","x":4,"y":5,"size":6,"render_source":"*tgt2","flags":1}]}"#, false, ""),
+            (54, "flt_displace_icon", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"displace","x":4,"y":5,"size":6,"icon":"equipment.dmi"}]}"#, false, ""),
+            (55, "flt_shadow", Some(0), r##"{"s":"floor","l":3,"filters":[{"type":"drop_shadow","x":2,"y":-3,"size":4,"offset":1.5,"color":"#04080FAA"}]}"##, false, ""),
+            (56, "flt_layer_icon", Some(0), r##"{"s":"floor","l":3,"filters":[{"type":"layer","x":1,"y":-2,"icon":"equipment.dmi","flags":2,"color":"#ff0000","transform":[2,0,0,0,2,0],"blend_mode":2}]}"##, false, ""),
+            (57, "flt_layer_rs", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"layer","x":0,"y":0,"render_source":"*tgt2","flags":1}]}"#, false, ""),
+            (58, "flt_motion_blur", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"motion_blur","x":3,"y":-4}]}"#, false, ""),
+            (59, "flt_outline", Some(0), r##"{"s":"floor","l":3,"filters":[{"type":"outline","size":2,"color":"#ff000080","flags":2}]}"##, false, ""),
+            (60, "flt_rad_blur", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"radial_blur","x":16,"y":16,"size":10,"offset":2}]}"#, false, ""),
+            (61, "flt_rays", Some(0), r##"{"s":"floor","l":3,"filters":[{"type":"rays","x":16,"y":16,"size":8,"color":"#ffff00","offset":0.25,"density":12,"threshold":0.4,"factor":0.5,"flags":2}]}"##, false, ""),
+            (62, "flt_ripple", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"ripple","x":16,"y":16,"size":5,"repeat":3,"radius":10,"falloff":2,"flags":2}]}"#, false, ""),
+            (63, "flt_wave", Some(0), r#"{"s":"floor","l":3,"filters":[{"type":"wave","x":2,"y":3,"size":4,"offset":0.5,"flags":3}]}"#, false, ""),
+            (64, "flt_multi", Some(0), r##"{"s":"floor","l":3,"filters":[{"type":"blur","size":1},{"type":"outline","size":1,"color":"#00ff00"}]}"##, false, ""),
+            (73, "pm_noloc", None, r#"{"l":3,"f":128,"p":10,"b":4}"#, true, ""),
+            (74, "pm_emptyloc", None, r#"{"l":3,"f":128,"p":11,"rt":"*pm11"}"#, true, ""),
+            (75, "pm_center", None, r#"{"l":3,"f":128,"p":12,"filters":[{"type":"alpha","render_source":"*pm11"}]}"#, true, "CENTER"),
+        ];
+        // Normalize text-mode glyph (1 byte after state NUL, from initial type name) when name was set post-new.
+        let norm = |mut v: Vec<u8>| -> Vec<u8> {
+            let mut i = 4;
+            i = v[i..].iter().position(|&b| b == 0).unwrap() + i + 1; // name
+            i = v[i..].iter().position(|&b| b == 0).unwrap() + i + 1 + 4; // desc + slot
+            i = v[i..].iter().position(|&b| b == 0).unwrap() + i + 1; // state
+            v[i] = b'x'; // normalize 1-byte type glyph
+            v
+        };
+        for &(idx, name, slot, json_str, in_screen, sloc) in cases {
+            let expected = capture_a_hex(idx);
+            let mut app = parse_appearance(json_str);
+            assert_eq!(app.unsupported, 0, "unexpected unsupported flags on {name}");
+            app.in_screen = in_screen;
+            app.screen_loc = sloc.into();
+            for f in &mut app.filters {
+                if !f.icon.is_empty() { f.icon_slot = Some(0); }
+            }
+            let encoded = encode_appearance(name, slot, 4, &app, &[], &Default::default());
+            assert_eq!(norm(encoded)[4..], norm(expected)[4..], "mismatch on {name} (A[{idx}])");
+        }
+
+        // Combined child overlay ("Ov") matches A[65] byte-for-byte.
+        let root_json = r#"{"s":"floor","l":3,"p":5,"a":180,"c":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0.1,0,0,0],"f":34,"b":2,"tr":[1,0,2,0,1,3],"rt":"*all_tgt","rs":"*tgt2","mt":"All!","mw":40,"mh":20,"mx":4,"my":-6,"filters":[{"type":"blur","size":1.5}],"o":[{"s":"body","tr":[0.70710677,0.70710677,0,-0.70710677,0.70710677,0],"b":4,"f":68,"mt":"Ov","rs":"*tgt2"}]}"#;
+        let root = parse_appearance(root_json);
+        assert_eq!(root.unsupported, 0);
+        let ov_bytes = encode_appearance("", Some(0), 4, &root.overlays[0], &[], &Default::default());
+        assert_eq!(&ov_bytes[4..], &capture_a_hex(65)[4..], "mismatch on Ov overlay (A[65])");
+        let root_bytes = encode_appearance("all_ext", Some(0), 4, &root, &[], &[vec![0x3a], vec![]]);
+        assert_eq!(norm(root_bytes)[4..], norm(capture_a_hex(66))[4..], "mismatch on all_ext (A[66])");
+    }
+
+    #[test]
+    fn capture_b_verbs_client_and_mouse_tracking_match_stock_bytes() {
+        let hex_at = |idx: usize, kind: u64| -> Vec<u8> {
+            let raw = include_str!("../../../tests/native/protocol-probe/captures/capture_b.jsonl");
+            let val: serde_json::Value = serde_json::from_str(raw.lines().nth(idx).unwrap()).unwrap();
+            assert_eq!(val["kind"].as_u64(), Some(kind));
+            let hx = val["hex"].as_str().unwrap();
+            (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16).unwrap()).collect()
+        };
+
+        let ctx_atom = NativeVerb {
+            proc: "ctx_atom".into(), name: "Ctx Atom".into(), desc: String::new(), category: String::new(),
+            hidden: true, instant: false, popup_menu: true, args: vec![(0x0123, [0x7f, 0x10])],
+        };
+        assert_eq!(ctx_atom.definition(30), hex_at(10, 17));
+
+        let mob_action = NativeVerb {
+            proc: "mob_action".into(), name: "Mob Action".into(), desc: "Mob test".into(), category: "IC".into(),
+            hidden: false, instant: false, popup_menu: true, args: vec![(0x04, [125, 1]), (0x08, [125, 1])],
+        };
+        assert_eq!(mob_action.definition(26), hex_at(14, 17));
+
+        let no_popup = NativeVerb {
+            proc: "no_popup".into(), name: "No Popup".into(), desc: String::new(), category: String::new(),
+            hidden: false, instant: false, popup_menu: false, args: Vec::new(),
+        };
+        assert_eq!(no_popup.definition(19), hex_at(21, 17));
+
+        let hid_nopopup = NativeVerb { hidden: true, name: "Hid NoPopup".into(), ..no_popup.clone() };
+        assert_eq!(hid_nopopup.definition(18), hex_at(22, 17));
+
+        let vis_inst = NativeVerb {
+            proc: "vis_inst".into(), name: "Vis Inst".into(), desc: String::new(), category: String::new(),
+            hidden: false, instant: true, popup_menu: true, args: Vec::new(),
+        };
+        assert_eq!(vis_inst.definition(17), hex_at(23, 17));
+
+        let key_down = NativeVerb {
+            proc: "keyDown".into(), name: "keyDown".into(), desc: String::new(), category: String::new(),
+            hidden: true, instant: true, popup_menu: true,
+            args: vec![(0x04, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1])],
+        };
+        assert_eq!(key_down.definition(12), hex_at(28, 17));
+
+        let mut client_app = parse_appearance("{}");
+        client_app.layer = 0.0;
+        client_app.mouse_track = true;
+        client_app.mouse_flags = 0x18;
+        let client_verbs: Vec<u16> = (12..=23).rev().collect();
+        let client_body = encode_appearance("client", None, 0, &client_app, &client_verbs, &Default::default());
+        assert_eq!(&client_body[4..], &hex_at(29, 38)[4..]);
+
+        for (idx, name, slot, json_str, track, flags) in [
+            (36, "plain", Some(2), r#"{"s":"floor","l":3}"#, false, 0x00u8),
+            (37, "hover", Some(1), r#"{"s":"jacket","l":3}"#, true, 0x18u8),
+            (39, "wheel", Some(1), r#"{"s":"pack","l":3}"#, true, 0x10u8),
+            (43, "track_enter", Some(2), r#"{"s":"floor","l":3}"#, true, 0x00u8),
+            (44, "track_exit", Some(2), r#"{"s":"floor","l":3}"#, true, 0x00u8),
+            (45, "track_move", Some(2), r#"{"s":"floor","l":3}"#, true, 0x18u8),
+            (46, "track_wheel_pm", Some(2), r#"{"s":"floor","l":3,"f":128}"#, true, 0x10u8),
+            (47, "track_move_pm", Some(2), r#"{"s":"floor","l":3,"f":128}"#, true, 0x18u8),
+        ] {
+            let mut app = parse_appearance(json_str);
+            app.mouse_track = track;
+            app.mouse_flags = flags;
+            let body = encode_appearance(name, slot, 4, &app, &[], &Default::default());
+            assert_eq!(&body[4..], &hex_at(idx, 38)[4..], "mismatch on {name} (B[{idx}])");
+        }
+    }
+}

@@ -1,0 +1,39 @@
+// A forward-declared constructor can see a bracket-sized global after the
+// first pass over the declarations. A call before the declaration sees null.
+/world
+
+/proc/report_lists(label)
+	world.log << "[label] [islist(delete_queue_2)] [islist(literal_list)] [islist(explicit_new)]"
+	return 1
+
+var/datum/preMapLoad/preMapLoad = new
+var/before_queue = report_lists("before queue")
+
+#define DELQUEUE_SIZE 35
+#define DELQUEUE_WAIT 30
+var/list/datum/delete_queue_2[DELQUEUE_SIZE][0]
+var/delqueue_pos = 1
+var/list/literal_list = list("ready")
+var/list/explicit_new = new /list(DELQUEUE_SIZE, 0)
+
+/proc/qdel(datum/D)
+	delete_queue_2[((delqueue_pos + DELQUEUE_WAIT) % DELQUEUE_SIZE) + 1] += ref(D)
+
+/datum/preMapLoad/New()
+	report_lists("preMapLoad")
+	initialise_namespaces()
+	var/datum/configuration/config = new
+	world.log << "configuration [istype(config)]"
+
+/proc/initialise_namespaces()
+	var/datum/blank_namespace = new
+	qdel(blank_namespace)
+
+/datum/configuration/New()
+	var/datum/game_mode = new
+	qdel(game_mode)
+
+/world/New()
+	report_lists("world")
+	world.log << "queue [length(delete_queue_2)] [length(delete_queue_2[32])] [length(delete_queue_2[33])]"
+	del world

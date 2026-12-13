@@ -1,0 +1,180 @@
+// BYOND 516.1689 filter() defaults, strict per-type field validation,
+// color/alpha synchronization, and atom.filters named/indexed operations.
+/datum/fnames
+	var/size
+	var/color
+	var/x
+	var/y
+	var/offset
+	var/flags
+	var/render_source
+	var/icon
+	var/space
+	var/transform
+	var/blend_mode
+	var/density
+	var/threshold
+	var/factor
+	var/repeat
+	var/radius
+	var/falloff
+	var/alpha
+	var/name
+
+/proc/try_field(f, k)
+	try
+		switch(k)
+			if("type") return json_encode(f:type)
+			if("name") return json_encode(f:name)
+			if("x") return json_encode(f:x)
+			if("y") return json_encode(f:y)
+			if("size") return json_encode(f:size)
+			if("offset") return json_encode(f:offset)
+			if("flags") return json_encode(f:flags)
+			if("color") return json_encode(f:color)
+			if("alpha") return json_encode(f:alpha)
+			if("space") return json_encode(f:space)
+			if("blend_mode") return json_encode(f:blend_mode)
+			if("render_source") return json_encode(f:render_source)
+			if("icon") return json_encode(f:icon)
+			if("transform")
+				var/tr = f:transform
+				if(istype(tr, /matrix))
+					return "mat([tr:a],[tr:b],[tr:c],[tr:d],[tr:e],[tr:f])"
+				return json_encode(tr)
+			if("density") return json_encode(f:density)
+			if("threshold") return json_encode(f:threshold)
+			if("factor") return json_encode(f:factor)
+			if("repeat") return json_encode(f:repeat)
+			if("radius") return json_encode(f:radius)
+			if("falloff") return json_encode(f:falloff)
+	catch(var/exception/e)
+		return null
+
+/proc/dump_filter(label, f)
+	if(!f)
+		world.log << "[label]: NULL"
+		return
+	var/list/fields = list("type","name","x","y","size","offset","flags","color","alpha","space","blend_mode","render_source","icon","transform","density","threshold","factor","repeat","radius","falloff")
+	var/list/parts = list()
+	for(var/k in fields)
+		var/r = try_field(f, k)
+		if(!isnull(r))
+			parts += "[k]=[r]"
+	world.log << "[label]: [jointext(parts, " ")]"
+
+/proc/show_filters(obj/O, label)
+	var/list/parts = list()
+	for(var/i in 1 to O.filters.len)
+		var/F = O.filters[i]
+		parts += "[F:type]([F:name])"
+	world.log << "[label]: len=[O.filters.len] [jointext(parts, ",")]"
+
+/world/New()
+	var/list/types = list("alpha","angular_blur","bloom","blur","color","displace","drop_shadow","layer","motion_blur","outline","radial_blur","rays","ripple","wave")
+	for(var/t in types)
+		dump_filter("def:[t]", filter(type = t))
+	for(var/t in types)
+		var/f = filter(type = t)
+		var/list/fargs = list("type" = t)
+		for(var/k in list("name","x","y","size","offset","flags","color","alpha","space","blend_mode","render_source","icon","transform","density","threshold","factor","repeat","radius","falloff"))
+			if(!isnull(try_field(f, k)))
+				fargs[k] = null
+		try
+			dump_filter("nul:[t]", filter(arglist(fargs)))
+		catch(var/exception/en)
+			world.log << "nul:[t]: ERR [en.name]"
+	for(var/t in list("nonexistent", null, "", 123))
+		dump_filter("bad:[json_encode(t)]", filter(type = t))
+	try
+		filter(type = "blur", x = 1)
+	catch(var/exception/eb)
+		world.log << "bogus_arg: ERR [trimtext(eb.name)]"
+
+	// Color and alpha synchronization (RGBA8 and 20-element color matrix)
+	dump_filter("outline_red", filter(type = "outline", color = "red"))
+	dump_filter("outline_hex8", filter(type = "outline", color = "#11223344"))
+	dump_filter("outline_override", filter(type = "outline", color = "#11223344", alpha = 100))
+	dump_filter("ds_red", filter(type = "drop_shadow", color = "red"))
+	dump_filter("ds_alpha", filter(type = "drop_shadow", alpha = 64))
+	dump_filter("bloom_size", filter(type = "bloom", size = 3))
+	dump_filter("bloom_alpha", filter(type = "bloom", alpha = 128))
+	dump_filter("bloom_thresh", filter(type = "bloom", threshold = "#808080"))
+	dump_filter("bloom_both", filter(type = "bloom", threshold = "#112233", alpha = 100))
+	dump_filter("rays_red", filter(type = "rays", color = "red"))
+	dump_filter("rays_hex8", filter(type = "rays", color = "#33ff6680"))
+	dump_filter("color_ba", filter(type = "color", color = "blue", alpha = 0.5))
+	dump_filter("layer_tr", filter(type = "layer", transform = matrix(2, 0, 1, 0, 3, 4)))
+
+	var/obj/O = new
+	O.filters = filter(type = "outline", color = "#112233")
+	var/OF = O.filters[1]
+	OF:alpha = 128
+	world.log << "mut_outline_a: [OF:color] [OF:alpha]"
+	OF:color = "#445566"
+	world.log << "mut_outline_c: [OF:color] [OF:alpha]"
+	OF:color = "#44556620"
+	world.log << "mut_outline_c8: [OF:color] [OF:alpha]"
+
+	var/rf = filter(type = "rays", color = "#33ff66")
+	rf:alpha = 0.25
+	world.log << "mut_rays_a: [json_encode(rf:color)] [rf:alpha]"
+	rf:color = null
+	world.log << "mut_rays_null: [json_encode(rf:color)] [rf:alpha]"
+
+	var/cf = filter(type = "color")
+	cf:color = list(1,0,0, 0,1,0, 0,0,1, 0.1,0.2,0.3)
+	world.log << "mut_color_12: [json_encode(cf:color)] [cf:alpha]"
+
+	var/bf = filter(type = "bloom", threshold = "#112233", alpha = 100)
+	bf:alpha = 200
+	world.log << "mut_bloom_a: [bf:threshold] [bf:alpha]"
+	bf:threshold = "#44556610"
+	world.log << "mut_bloom_t8: [bf:threshold] [bf:alpha]"
+
+	var/lf = filter(type = "layer")
+	var/matrix/M = lf:transform
+	M.Translate(5, 6)
+	var/matrix/M2 = lf:transform
+	world.log << "layer_tr_copy: ([M.c],[M.f]) ([M2.c],[M2.f])"
+
+	// Named & indexed atom.filters operations
+	O.filters = list(filter(type="blur", name="a", size=2), filter(type="wave", name="b", size=3), filter(type="outline", name="c", size=1))
+	show_filters(O, "init")
+	world.log << "in: ["b" in O.filters] [O.filters["b"] in O.filters]"
+	try
+		O.filters.Find("b")
+	catch(var/exception/ef)
+		world.log << "find: ERR [ef.name]"
+	try
+		O.filters.Cut(1, 2)
+	catch(var/exception/ec)
+		world.log << "cut: ERR [ec.name]"
+	O.filters -= "b"
+	show_filters(O, "sub_name")
+	O.filters += filter(type="wave", name="b", size=3)
+	O.filters -= list("a", "c")
+	show_filters(O, "sub_list")
+	O.filters += filter(type="blur", name="d", size=4)
+	world.log << "rem=[O.filters.Remove("b")]"
+	show_filters(O, "after_rem")
+	O.filters += filter(type="outline", name="e", size=1)
+	world.log << "remall=[O.filters.RemoveAll("e")]"
+	show_filters(O, "after_remall")
+	O.filters["d"] = filter(type="wave", size=5)
+	show_filters(O, "idx_replace_unnamed")
+	O.filters += filter(type="blur", name="k", size=1)
+	O.filters["k"] = filter(type="outline", name="k2", size=2)
+	show_filters(O, "idx_replace_named")
+	O.filters["k2"] = null
+	show_filters(O, "idx_null_name")
+	O.filters["missing"] = filter(type="blur", size=1)
+	show_filters(O, "idx_missing")
+	O.filters[1] = filter(type="blur", name="first", size=1)
+	show_filters(O, "idx_num_set")
+	O.filters[1] = null
+	show_filters(O, "idx_num_null")
+	O.filters = list(filter(type="blur", size=1), filter(type="blur", size=1))
+	O.filters -= filter(type="blur", size=1)
+	show_filters(O, "sub_unnamed_abs")
+	del(world)

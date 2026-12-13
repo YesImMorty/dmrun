@@ -1,0 +1,5 @@
+SIZE blank 0x0
+SIZE inserted 0x0
+SIZE assigned 0x0
+SIZE copied 0x0
+SIZE serialized 4x4

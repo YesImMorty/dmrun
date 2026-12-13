@@ -1,0 +1,27 @@
+[package]
+name = "dmrun-ops"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Production operations, authentication, federated Hub, sync relay, and Prometheus metrics for DMRun"
+
+[dependencies]
+anyhow = "1"
+dmrun-core = { path = "../dmrun-core" }
+dmrun-protocol = { path = "../dmrun-protocol" }
+libc = "0.2"
+rand = "0.9.4"
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
+tiny_http = "0.12"
+ureq = "2.12"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

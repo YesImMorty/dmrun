@@ -1,0 +1,9 @@
+world/New()
+	world.log << "hub unset [isnull(world.hub)], status unset [isnull(world.status)], visible [world.visibility]"
+	world.hub = "Fixture.World"
+	world.status = "ready"
+	world.visibility = 0
+	world.log << "hub [world.hub], status [world.status], visible [world.visibility]"
+	world.log << "reuse active port [world.OpenPort("any") == world.port]"
+	world.log << "import outside Topic [isnull(world.Import())]"
+	shutdown()

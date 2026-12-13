@@ -1,0 +1,26 @@
+// Exception file names: included files by their path from the .dme, EXCEPTION() by __FILE__; "[e]" shows the name.
+#define DEBUG
+#include "exception_files/x.dm"
+/world/New()
+	try
+		f()
+	catch(var/exception/e)
+		world.log << "crash [e.name] [e.file] [e.line]"
+	try
+		g()
+	catch(var/exception/e2)
+		world.log << "rt [e2.name] [e2.file] [e2.line]"
+	try
+		throw EXCEPTION("ex")
+	catch(var/exception/e3)
+		world.log << "ex [e3.name] [e3.file] [e3.line]"
+	try
+		g()
+	catch(var/exception/e4)
+		world.log << "text [e4] | [e4.name]"
+	var/exception/x = new("made")
+	world.log << "new [x] | [x.name]"
+	del world
+/proc/g2()
+	var/list/L = list()
+	return L[2]

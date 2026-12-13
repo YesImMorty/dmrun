@@ -1,0 +1,42 @@
+// Atom and image overlays/underlays survive a disk savefile round-trip.
+/obj/thing
+/world/New()
+	fdel("savefile_overlays.sav")
+	var/savefile/F = new("savefile_overlays.sav")
+	var/obj/thing/T = new
+	var/image/A = new
+	A.icon_state = "appearance"
+	A.alpha = 123
+	var/image/I = new
+	I.icon_state = "image"
+	I.pixel_x = 7
+	I.overlays += "inner-over"
+	I.underlays += "inner-under"
+	T.overlays += A.appearance
+	T.overlays += I
+	T.underlays += "under"
+	F["atom"] << T
+	F["image"] << I
+	F["empty"] << new /obj/thing
+	del F
+
+	var/savefile/G = new("savefile_overlays.sav")
+	var/obj/thing/R
+	G["atom"] >> R
+	var/image/O1 = R.overlays[1]
+	var/image/O2 = R.overlays[2]
+	var/image/U1 = R.underlays[1]
+	world.log << "atom [R.overlays.len] [O1.icon_state] [O1.alpha] [O2.icon_state] [O2.pixel_x] [R.underlays.len] [U1.icon_state]"
+	world.log << "nested [O2.overlays.len] [O2.underlays.len]"
+	var/image/J
+	G["image"] >> J
+	world.log << "image [J.icon_state] [J.pixel_x] [J.overlays.len] [J.underlays.len]"
+	if(J.overlays.len)
+		world.log << "image overlay [J.overlays[1].icon_state]"
+	if(J.underlays.len)
+		world.log << "image underlay [J.underlays[1].icon_state]"
+	var/obj/thing/E
+	G["empty"] >> E
+	world.log << "defaults [E.overlays.len] [E.underlays.len]"
+	fdel("savefile_overlays.sav")
+	del world

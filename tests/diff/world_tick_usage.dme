@@ -1,0 +1,14 @@
+// Completed-tick CPU samples stay fixed while the running tick accumulates work.
+world/fps = 20
+world/New()
+    ..()
+    spawn(1)
+        var/start = world.tick_usage
+        var/cpu = world.cpu
+        var/maps = world.map_cpu
+        while(world.tick_usage < start + 10)
+            continue
+        world.log << "elapsed [world.tick_usage > start] stable [cpu == world.cpu && maps == world.map_cpu]"
+        sleep(world.tick_lag)
+        world.log << "sample [world.cpu > 0] maps [world.map_cpu >= 0 && world.map_cpu <= world.cpu]"
+        shutdown()

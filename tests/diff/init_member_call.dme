@@ -1,0 +1,42 @@
+// A startup call through a typed receiver can refer forward to a method.
+// In particular tg's first include calls world.Genesis() from a proc static.
+/world/proc/early()
+	var/static/once = world.build()
+
+/world/proc/build()
+	var/static/local = emit("build static")
+	return visit("build")
+
+/proc/emit(s)
+	world.log << s
+	return s
+
+/proc/visit(label)
+	var/static/list/cache = list("cached")
+	world.log << "[label] [islist(cache)] [length(cache)]"
+	cache += label
+	return 1
+
+/datum/owner
+	proc/known()
+		return emit("known")
+
+var/global/datum/owner/receiver = new
+var/global/seen = receiver.known()
+var/global/result = emit("global")
+
+/world/New()
+	visit("world")
+	del world
+
+var/global/inside = "outside block"
+
+/datum/context
+	var/static/x = "member"
+	proc/check()
+		var/static/x = "proc"
+		if(1)
+			var/static/inside = emit("inner")
+			var/static/first = emit("local [inside]")
+		var/static/outside = emit("scope [x] [inside]")
+		var/static/path = emit("path [__TYPE__ == /datum/context] [__PROC__ == /datum/context/proc/check]")

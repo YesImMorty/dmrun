@@ -1,0 +1,32 @@
+// BYOND 516.1689 params2list() and list2params() semantics: delimiters,
+// empty segments, multi-value list accumulation, null vs empty, and alist order.
+/world/New()
+	for(var/p in list(
+		null, 123, "", "&", ";", "&&", ";;",
+		"a=1&b=2", "a=1;b=2", "a=1;b=2&c=3",
+		"a&b=&c=3", "a=", "=1", "=",
+		"a=1&", "a=1;", "&a=1", "a=1&&b=2", "a=1;;b=2", "a=1&&", "a=1&;",
+		"a=1&a=2", "a=1&a=2&a=3", "a=1;a=2", "a=1&a=2;a=3",
+		"a&a=1", "a=1&a", "a&a", "a=1&b=2&a=3",
+		"a+b=c%20d&e=%c3%a9", "k=v=w", "a=%c3%a9&b=%fe%c3%80"
+	))
+		world.log << "p2l:[json_encode(p)]: [json_encode(params2list(p))]"
+
+	world.log << "l2p_null_in: [json_encode(list2params(null))]"
+	world.log << "l2p_empty: [json_encode(list2params(list()))]"
+	world.log << "l2p_basic: [list2params(list("a" = "1", "b" = "2"))]"
+	world.log << "l2p_plain: [list2params(list("x", "y", "z"))]"
+	world.log << "l2p_mixed: [list2params(list("a" = "1", "b", "c" = null, "d" = ""))]"
+	world.log << "l2p_list_val: [list2params(list("a" = list("1", "2"), "b" = "3"))]"
+	world.log << "l2p_list_nulls: [list2params(list("a" = list("1", null, "", "2")))]"
+	world.log << "l2p_empty_list: [list2params(list("a" = list(), "b" = "1"))]"
+	world.log << "l2p_nested2: [list2params(list("a" = list(list("1", "2"))))]"
+	world.log << "l2p_dup_plain: [list2params(list("a", "a"))]"
+	world.log << "l2p_dup_assoc: [list2params(list("a" = "1", "b" = "2", "a" = "3"))]"
+	var/list/dup = list("a", "a")
+	dup["a"] = "1"
+	world.log << "l2p_dup_set: [list2params(dup)]"
+	world.log << "l2p_enc: [list2params(list("a b" = "c&d=e", "k" = "é"))]"
+	world.log << "l2p_types: [list2params(list("p" = /datum, "n" = 42, "s" = "a b\nc"))]"
+	world.log << "l2p_alist: [list2params(alist(1 = 2, "x" = 3.5))]"
+	del(world)

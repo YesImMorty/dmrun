@@ -1,0 +1,16 @@
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/world/New()
+    var/turf/T
+    var/list/mixed = list(new /obj, locate(1,1,1), "text")
+    var/count = 0
+    for(T in mixed)
+        count++
+    world.log << "typed [count]"
+    count = 0
+    for(T as anything in mixed)
+        count++
+    world.log << "anything [count]"
+    shutdown()

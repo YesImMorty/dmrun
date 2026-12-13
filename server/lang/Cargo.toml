@@ -1,0 +1,19 @@
+[package]
+name = "dmrun-lang"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Self-contained DreamMaker (DM) lexer, preprocessor, parser, object tree, and DMI reader"
+
+[lib]
+name = "dm"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+lodepng = "3.10"
+bincode = "1.3"
+serde = { version = "1", features = ["derive", "rc"] }
+rayon = "1"

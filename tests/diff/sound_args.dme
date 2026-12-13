@@ -1,0 +1,25 @@
+// sound() and new /sound(): positional and named arguments.
+/proc/show(sound/S)
+	world.log << "repeat=[S.repeat] wait=[S.wait] channel=[S.channel] volume=[S.volume] frequency=[S.frequency] falloff=[S.falloff] status=[S.status] x=[S.x]"
+/world/New()
+	show(sound("a.ogg"))
+	show(sound("b.ogg", 1, 1, 5, 50))
+	show(sound("c.ogg", repeat = 0, wait = 0, volume = 30, channel = 1024))
+	show(sound(null, channel = 7))
+	show(new /sound("d.ogg", 1, 0, 3, 40))
+	var/sound/S = sound("e.ogg")
+	S.volume = 10
+	S.status |= SOUND_UPDATE
+	S.x = -3
+	show(S)
+	show(new /sound)
+	var/sound/source = sound(file("../native/protocol-probe/beep.wav"), 1, 1, 6, 17)
+	source.frequency = 3
+	world.log << "source is file=[isfile(source.file)]"
+	for (var/sound/copy in list(sound(source), sound(file = source, volume = 42), new /sound(source, 0, 0, 8, 51)))
+		world.log << "separate=[copy != source] same file=[copy.file == source.file]"
+		show(copy)
+	var/sound/silent = sound()
+	var/sound/copied_silence = sound(silent)
+	world.log << "silent file=[isnull(copied_silence.file)]"
+	del world

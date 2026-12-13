@@ -1,0 +1,2540 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+import {
+  LAUNCHER_COPY,
+  LauncherApp,
+  NativeLauncherAdapter,
+  WebLauncherAdapter,
+  buildDmrunProtocolUrl,
+  buildDmrunStudioProtocolUrl,
+  buildReleaseManifestUrls,
+  buildStudioRemoteUrl,
+  classifyReleaseArtifact,
+  decodeHubPassportSummary,
+  defaultHeroStationArtUrl,
+  deriveHubApiOrigins,
+  detectUserOs,
+  isLegacyDefaultLocalFavorite,
+  isLocalHostAddress,
+  matchSsoProviders,
+  normalizeHttpBase,
+  orderReleaseArtifacts,
+  resolveHeroArtUrl,
+  resolveServerWebUrl,
+  safeImageUrl,
+} from '../dist/launcher-app.js';
+import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
+import { renderMarkdownInto } from '../dist/markdown-lite.js';
+import { SettingsOverlay } from '../dist/settings-overlay.js';
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const clientDir = resolve(testDir, '..');
+
+function setupDom(t) {
+  globalThis.__DMRUN_LAUNCHER_NO_AUTO_BOOT__ = true;
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans" data-theme="dark"><body><div id="mount"></div><div id="settings"></div></body></html>', {
+    url: 'https://dmrun.org/',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  const { document } = window;
+  const origCreate = document.createElement.bind(document);
+  const sparkOps = [];
+  document.createElement = (tag, opts) => {
+    const el = origCreate(tag, opts);
+    if (String(tag).toLowerCase() === 'canvas') {
+      el.getContext = () => ({
+        clearRect: () => sparkOps.push('clear'),
+        beginPath: () => {},
+        moveTo: (x, y) => sparkOps.push(['M', x, y]),
+        lineTo: (x, y) => sparkOps.push(['L', x, y]),
+        stroke: () => sparkOps.push('stroke'),
+        strokeStyle: '',
+        lineWidth: 1,
+      });
+    }
+    return el;
+  };
+  const saved = [];
+  for (const [k, v] of Object.entries({
+    window,
+    document,
+    HTMLElement: window.HTMLElement,
+    Element: window.Element,
+    KeyboardEvent: window.KeyboardEvent,
+    MouseEvent: window.MouseEvent,
+    AbortController: window.AbortController,
+    localStorage: window.localStorage,
+  })) {
+    saved.push([k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
+  }
+  t.after(() => {
+    dom.window.close();
+    for (const [k, desc] of saved.reverse()) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  });
+  return { dom, window, document, sparkOps };
+}
+
+test('design token parity between theme-tokens.css and Web client index.html (warm amber/copper, zero purple)', () => {
+  const tokensCss = readFileSync(resolve(clientDir, 'src/theme-tokens.css'), 'utf8');
+  const indexHtml = readFileSync(resolve(clientDir, 'index.html'), 'utf8');
+  const launcherCss = readFileSync(resolve(clientDir, 'src/launcher-app.css'), 'utf8');
+  const settingsCss = readFileSync(resolve(clientDir, 'src/settings-overlay.css'), 'utf8');
+  const nativeCss = readFileSync(resolve(clientDir, 'src/native-shell.css'), 'utf8');
+  const webHtml = readFileSync(resolve(clientDir, 'src/launcher-web.html'), 'utf8');
+  const requiredTokens = [
+    '--bg: #101219',
+    '--bg-2: #1c2029',
+    '--panel: #222630',
+    '--panel-2: #313440',
+    '--card: #222630',
+    '--line: #2c313f',
+    '--line-2: #3e4456',
+    '--fg: #f5f6fa',
+    '--ink: #f5f6fa',
+    '--ink-2: #c5ccdc',
+    '--muted: #a2acc1',
+    '--accent: #ffc58a',
+    '--accent-rgb: 255 197 138',
+    '--accent-2: #965021',
+    '--accent-hover: #a95b25',
+    '--accent-warm: #ffb578',
+    '--ok: #68dba3',
+    '--warn: #ffcc80',
+    '--bad: #ff92a0',
+  ];
+  for (const token of requiredTokens) {
+    assert.ok(tokensCss.includes(token), `theme-tokens.css missing ${token}`);
+    assert.ok(indexHtml.includes(token), `index.html missing synced token ${token}`);
+  }
+  const lightTokens = [
+    '--bg: #f7f5ee',
+    '--bg-2: #edeae1',
+    '--panel: #ffffff',
+    '--panel-2: #e5e1d5',
+    '--accent: #87440d',
+    '--accent-2: #8a4219',
+    '--fg: #272820',
+    '--line: #d5d2c6',
+  ];
+  for (const token of lightTokens) {
+    assert.ok(tokensCss.includes(token), `theme-tokens.css missing light token ${token}`);
+    assert.ok(indexHtml.includes(token), `index.html missing light token ${token}`);
+  }
+  // Zero purple tones anywhere across Launcher, Settings, Native Shell, or Web Client.
+  for (const [name, text] of [
+    ['theme-tokens.css', tokensCss],
+    ['index.html', indexHtml],
+    ['launcher-app.css', launcherCss],
+    ['settings-overlay.css', settingsCss],
+    ['native-shell.css', nativeCss],
+    ['launcher-web.html', webHtml],
+  ]) {
+    assert.doesNotMatch(text, /#b9a6ff|#674bc4|#8e75f5|#c8b4ff|#9b7ff2|#0e0c16|#1b1728/i, `${name} must not contain purple tones`);
+  }
+  // Download card must use vertical flex column layout + CSS grid buttons (never squished 2-col grid).
+  assert.match(launcherCss, /\.dm-download-card\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column/);
+  assert.match(launcherCss, /\.dm-download-links\s*\{[^}]*display:\s*grid;[^}]*minmax\(220px,\s*1fr\)/);
+  assert.match(indexHtml, /:root\[data-theme="light"\]/);
+  assert.doesNotMatch(indexHtml, /<link\s+rel="stylesheet"/i, 'index.html must stay self-contained single-file HTML');
+  // Both index.html and launcher-web.html ship the warm amber/copper inline SVG orbital favicon (zero purple!).
+  assert.match(indexHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%23ffc58a[^"]*"/);
+  assert.match(webHtml, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="data:image\/svg\+xml,[^"]*%23ffc58a[^"]*"/);
+});
+
+test('zero hardcoded community SSO branding in core launcher, settings, shell, and auth modules', () => {
+  const files = [
+    'src/launcher-app.ts',
+    'src/settings-overlay.ts',
+    'src/auth.ts',
+    'src/native-shell.ts',
+    'src/native-shell.html',
+    'src/launcher-web.html',
+  ];
+  for (const rel of files) {
+    const content = readFileSync(resolve(clientDir, rel), 'utf8');
+    assert.doesNotMatch(content, /https?:\/\/(?!127\.0\.0\.1\b)\d{1,3}(?:\.\d{1,3}){3}/i, `${rel} must not hardcode public IP server endpoints`);
+  }
+  const authTs = readFileSync(resolve(clientDir, 'src/auth.ts'), 'utf8');
+  assert.doesNotMatch(authTs, /反馈中心/, 'auth.ts must interpolate {provider} instead of hardcoding 反馈中心');
+});
+
+test('URL normalization, dmrun:// builder, safeImageUrl, and dynamic SSO provider matching', () => {
+  assert.equal(normalizeHttpBase('station.example.org/'), 'https://station.example.org');
+  assert.equal(normalizeHttpBase('127.0.0.1:8380/'), 'http://127.0.0.1:8380');
+  assert.equal(normalizeHttpBase('wss://game.example.org/play/'), 'https://game.example.org/play');
+  assert.equal(normalizeHttpBase('dmrun://connect?url=https%3A%2F%2Fstation.example.org'), 'https://station.example.org');
+  assert.equal(normalizeHttpBase('byond://1.2.3.4:1337/'), 'byond://1.2.3.4:1337');
+
+  assert.equal(
+    buildDmrunProtocolUrl('https://station.example.org', 'Alpha'),
+    'dmrun://connect?url=https%3A%2F%2Fstation.example.org&title=Alpha',
+  );
+  assert.equal(buildDmrunStudioProtocolUrl('dmi'), 'dmrun://studio?tool=dmi');
+  assert.equal(buildDmrunStudioProtocolUrl('developer'), 'dmrun://studio?tool=dev');
+  assert.equal(
+    buildStudioRemoteUrl('http://127.0.0.1:8394/', 'gags'),
+    'http://127.0.0.1:8394/?persona=gags#atelier',
+  );
+  assert.equal(
+    buildStudioRemoteUrl('https://studio.example.org', 'developer', 'tok123'),
+    'https://studio.example.org/?persona=dev&token=tok123#developer',
+  );
+  assert.equal(safeImageUrl('https://cdn.example/banner.png'), 'https://cdn.example/banner.png');
+  assert.equal(safeImageUrl('javascript:alert(1)'), '');
+
+  const providers = [
+    { id: 'cn-hub', label: '社区通行证', kind: 'server_handoff', entryUrl: 'https://auth.cn/sso', serverMatch: ['*.cn.example'], allowedOrigins: [] },
+    { id: 'global', label: 'Global SSO', kind: 'oauth2_pkce', entryUrl: 'https://auth.global/sso', serverMatch: ['*'], allowedOrigins: [] },
+  ];
+  assert.deepEqual(
+    matchSsoProviders('https://alpha.cn.example', providers).map((p) => p.id),
+    ['cn-hub', 'global'],
+  );
+  assert.deepEqual(
+    matchSsoProviders('https://eu.other.org', providers).map((p) => p.id),
+    ['global'],
+  );
+
+  // resolveServerWebUrl: explicit webUrl > http(s) address > null for byond://-only.
+  assert.equal(resolveServerWebUrl('https://station.example.org/play/'), 'https://station.example.org/play/');
+  assert.equal(resolveServerWebUrl('byond://1.2.3.4:1337', 'https://play.example.org/'), 'https://play.example.org/');
+  assert.equal(resolveServerWebUrl('byond://1.2.3.4:1337'), null);
+
+  // detectUserOs across Windows, Debian/Ubuntu, Fedora/RHEL, and generic Linux/NixOS/Arch.
+  assert.equal(detectUserOs({ userAgentDataPlatform: 'Windows', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }), 'windows');
+  assert.equal(detectUserOs({ userAgentDataPlatform: 'Linux', userAgent: 'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:130.0)' }), 'linux-deb');
+  assert.equal(detectUserOs({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Debian/12' }), 'linux-deb');
+  assert.equal(detectUserOs({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) LinuxMint/22' }), 'linux-deb');
+  assert.equal(detectUserOs({ userAgent: 'Mozilla/5.0 (X11; Fedora; Linux x86_64; rv:130.0)' }), 'linux-rpm');
+  assert.equal(detectUserOs({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) openSUSE/15.6' }), 'linux-rpm');
+  assert.equal(detectUserOs({ userAgentDataPlatform: 'Linux', userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0' }), 'linux');
+
+  // orderReleaseArtifacts: overrides GitHub's random alphabetical order with detected OS primary FIRST + fixed order!
+  const unsortedGitHub = [
+    { os: 'linux', label: 'Fedora', filename: 'dmrun-client-0.1.0-1.x86_64.rpm', url: 'https://dmrun.org/releases/dmrun-client-0.1.0-1.x86_64.rpm' },
+    { os: 'linux', label: 'Debian', filename: 'dmrun-client_0.1.0_amd64.deb', url: 'https://dmrun.org/releases/dmrun-client_0.1.0_amd64.deb' },
+    { os: 'linux', label: 'Tar', filename: 'dmrun-client-linux-x86_64.tar.gz', url: 'https://dmrun.org/releases/dmrun-client-linux-x86_64.tar.gz' },
+    { os: 'linux', label: 'Run', filename: 'dmrun-client-linux-x86_64-installer.run', url: 'https://dmrun.org/releases/dmrun-client-linux-x86_64-installer.run' },
+    { os: 'windows', label: 'Zip', filename: 'dmrun-client-windows-x86_64.zip', url: 'https://dmrun.org/releases/dmrun-client-windows-x86_64.zip' },
+    { os: 'windows', label: 'Exe', filename: 'DMRun-Client-Setup-x86_64.exe', url: 'https://dmrun.org/releases/DMRun-Client-Setup-x86_64.exe' },
+  ];
+  assert.equal(classifyReleaseArtifact(unsortedGitHub[5]), 'win-exe');
+  assert.deepEqual(
+    orderReleaseArtifacts(unsortedGitHub, 'windows').map((a) => [a.kind, a.recommended]),
+    [
+      ['win-exe', true],
+      ['win-zip', false],
+      ['linux-run', false],
+      ['linux-deb', false],
+      ['linux-rpm', false],
+      ['linux-targz', false],
+    ],
+  );
+  assert.deepEqual(
+    orderReleaseArtifacts(unsortedGitHub, 'linux-deb').map((a) => [a.kind, a.recommended]),
+    [
+      ['linux-deb', true],
+      ['win-exe', false],
+      ['win-zip', false],
+      ['linux-run', false],
+      ['linux-rpm', false],
+      ['linux-targz', false],
+    ],
+  );
+  assert.deepEqual(
+    orderReleaseArtifacts(unsortedGitHub, 'linux-rpm').map((a) => [a.kind, a.recommended]),
+    [
+      ['linux-rpm', true],
+      ['win-exe', false],
+      ['win-zip', false],
+      ['linux-run', false],
+      ['linux-deb', false],
+      ['linux-targz', false],
+    ],
+  );
+  assert.deepEqual(
+    orderReleaseArtifacts(unsortedGitHub, 'linux').map((a) => [a.kind, a.recommended]),
+    [
+      ['linux-run', true],
+      ['win-exe', false],
+      ['win-zip', false],
+      ['linux-deb', false],
+      ['linux-rpm', false],
+      ['linux-targz', false],
+    ],
+  );
+});
+
+test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Connect, Workshop Local/Host/Studio, Auth SSO & logout/cancel, Ctrl+K', (t) => {
+  const { window, document } = setupDom(t);
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  const settings = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    callbacks: {
+      onUpdateSettings: (patch) => sent.push({ t: 'native_action', action: 'update_settings', payload: patch }),
+      onSetTelemetryStream: (enabled) => sent.push({ t: 'native_action', action: 'set_telemetry_stream', payload: { enabled } }),
+      onSaveSsoProviders: (providers) => sent.push({ t: 'native_action', action: 'save_sso_providers', payload: { providers } }),
+      onSaveDirectoryMirrors: (mirrors) => sent.push({ t: 'native_action', action: 'save_directory_mirrors', payload: { mirrors } }),
+    },
+  });
+  document.body.dataset.nativeMode = 'launcher';
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    settingsOverlay: settings,
+    locale: 'zh-Hans',
+  });
+  t.after(() => {
+    app.dispose();
+    settings.dispose();
+  });
+
+  // Exactly 3 clean nav tabs: home, sites, studio (Local Worlds & Operator Console live inside Workshop).
+  const navTabs = [...document.querySelectorAll('[data-launcher-tab]')].map((b) => b.dataset.launcherTab);
+  assert.deepEqual(navTabs, ['home', 'sites', 'studio']);
+
+  // Native mode exposes frameless window buttons + drag strip.
+  sent.length = 0;
+  document.querySelector('[data-drag-region="true"]').dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  document.getElementById('dm-win-min').click();
+  document.getElementById('dm-win-max').click();
+  document.getElementById('dm-win-close').click();
+  assert.deepEqual(
+    sent.map((m) => m.action),
+    ['window_drag', 'window_minimize', 'window_toggle_maximize', 'window_close'],
+  );
+
+  // Theme button opens 3-state popover (Follow System / Light / Dark) with distinct icons.
+  const themeBtnDark = document.getElementById('dm-lbar-theme');
+  const settingsBtn = document.getElementById('dm-lbar-settings');
+  assert.equal(themeBtnDark.dataset.themeIcon, 'moon');
+  assert.notEqual(themeBtnDark.innerHTML, settingsBtn.innerHTML);
+  assert.equal(settingsBtn.querySelectorAll('circle').length, 3, 'settings icon must be 3-knob horizontal sliders');
+  themeBtnDark.click();
+  const themeMenu = document.getElementById('dm-theme-menu');
+  assert.ok(themeMenu, 'clicking #dm-lbar-theme must open 3-state theme popover');
+  assert.deepEqual(
+    [...themeMenu.querySelectorAll('[data-theme-option]')].map((el) => el.dataset.themeOption),
+    ['system', 'light', 'dark'],
+  );
+  themeMenu.querySelector('[data-theme-option="light"]').click();
+  assert.equal(document.documentElement.dataset.theme, 'light');
+  assert.equal(document.getElementById('dm-lbar-theme').dataset.themeIcon, 'sun');
+  assert.equal(document.getElementById('dm-theme-menu'), null);
+  assert.notEqual(document.getElementById('dm-lbar-theme').innerHTML, document.getElementById('dm-lbar-settings').innerHTML);
+  document.getElementById('dm-lbar-theme').click();
+  document.querySelector('#dm-theme-menu [data-theme-option="system"]').click();
+  assert.equal(document.getElementById('dm-lbar-theme').dataset.themeIcon, 'system');
+  document.getElementById('dm-lbar-theme').click();
+  document.querySelector('#dm-theme-menu [data-theme-option="dark"]').click();
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+
+  // Feed launcher_state + custom SSO provider.
+  app.applySettingsState({
+    themeMode: 'dark',
+    locale: 'zh-Hans',
+    directoryMirrors: ['https://mirror.example.org/api/v1/servers', 'https://dmrun.org/api/v1/servers'],
+    ssoProviders: [{
+      id: 'custom-sso',
+      label: '星际社区认证',
+      labelEn: 'Star Community SSO',
+      kind: 'server_handoff',
+      entryUrl: 'https://sso.star.example/start',
+      loginUrl: 'https://sso.star.example/login',
+      serverMatch: ['*.star.example'],
+      allowedOrigins: [],
+    }],
+  });
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [{ name: 'Star One', address: 'https://s1.star.example', description: 'RP Station', featured: true }],
+    recentAddresses: ['https://recent.example'],
+    directory: {
+      loading: false,
+      activeMirror: 'https://mirror.example.org/api/v1/servers',
+      error: null,
+      servers: [
+        { id: 'pub-1', name: 'Public Deck', address: 'https://pub.example', tagline: 'Open world', players: 19, maxPlayers: 80, online: true, codebase: 'tgstation', tags: ['RP'] },
+      ],
+      discoveredMirrors: [],
+    },
+    probes: {
+      'https://s1.star.example': {
+        online: true,
+        players: 35,
+        rttMs: 22,
+        authConfig: {
+          mode: 'email',
+          pubkeyAuth: true,
+          sso: { enabled: true, label: '站内通行证', entryUrl: 'https://s1.star.example/sso' },
+        },
+      },
+    },
+    sessions: {},
+    localIdentityFingerprint: 'ed25519:abcd1234',
+    local: {
+      dir: '/games',
+      entries: [
+        { name: 'subdir', path: '/games/subdir', isDir: true },
+        { name: 'world.dme', path: '/games/world.dme', isDir: false },
+      ],
+      error: null,
+      runningDme: null,
+    },
+    studio: {
+      workspace: '/games/ws',
+      remoteUrl: '',
+      remoteTokenSet: false,
+      detectedWorkspaces: [{ label: 'ws', path: '/games/ws', hasDme: true }],
+      assetCounts: { dmi: 120, dmm: 14, dme: 1, gags: 8 },
+      engineAvailable: true,
+      enginePath: '/opt/dmrun',
+      studioDistAvailable: true,
+      vscodeExtPath: '/opt/dmrun/vscode',
+      fleet: {
+        remote: false,
+        loading: false,
+        error: null,
+        instances: [{ name: 'main-01', state: 'running', online: true, branch: 'master', commit: '12345678', players: 12, httpPort: 8380, connectUrl: 'http://127.0.0.1:8380' }],
+      },
+    },
+  });
+
+  // Sites tab: inline Direct Connect bar + station grid.
+  app.selectTab('sites');
+  const directIn = document.getElementById('dm-direct-input');
+  assert.ok(directIn);
+  directIn.value = 'https://custom.example';
+  directIn.dispatchEvent(new window.Event('input'));
+  sent.length = 0;
+  document.getElementById('dm-direct-probe').click();
+  document.getElementById('dm-direct-go').click();
+  assert.deepEqual(
+    sent.map((m) => [m.action, m.payload?.address]),
+    [['launcher_probe_server', 'https://custom.example'], ['launcher_launch_game', 'https://custom.example']],
+  );
+
+  // Workshop tab: unified 6-card hub with Local Worlds + Operator Console sub-views + 4 studio ateliers.
+  app.selectTab('studio');
+  assert.match(document.getElementById('dm-studio-header').textContent, /\.dmi 120/);
+  assert.ok(document.querySelector('[data-studio-open-card="local"]'));
+  assert.ok(document.querySelector('[data-studio-open-card="host"]'));
+
+  // Open Local Worlds sub-view inside Workshop and navigate back.
+  document.querySelector('[data-studio-open-card="local"]').click();
+  assert.ok(document.getElementById('dm-host-local'));
+  assert.match(document.getElementById('dm-host-local').textContent, /world\.dme/);
+  document.getElementById('dm-studio-subview-back').click();
+  assert.equal(app.getStudioSubView(), 'hub');
+  assert.ok(document.querySelector('[data-studio-open-card="host"]'));
+
+  // Open Operator Console sub-view inside Workshop, launch operator, and navigate back.
+  document.querySelector('[data-studio-open-card="host"]').click();
+  assert.ok(document.getElementById('dm-host-fleet'));
+  assert.match(document.getElementById('dm-host-fleet').textContent, /main-01/);
+  sent.length = 0;
+  document.getElementById('dm-open-operator').click();
+  assert.equal(sent.find((m) => m.action === 'launcher_open_studio')?.payload?.persona, 'operator');
+  document.getElementById('dm-studio-subview-back').click();
+  assert.equal(app.getStudioSubView(), 'hub');
+
+  // Launch DMI atelier persona + immediate dismissible loading toast + embedded Studio view.
+  sent.length = 0;
+  document.querySelector('[data-studio-persona="dmi"]').click();
+  assert.equal(sent.find((m) => m.action === 'launcher_open_studio')?.payload?.persona, 'dmi');
+  const ltoast = document.querySelector('.dm-ltoast');
+  assert.ok(ltoast.classList.contains('on'));
+  assert.match(ltoast.textContent, /正在启动创作者工坊/);
+  const ltoastClose = ltoast.querySelector('.dm-ltoast-close');
+  assert.ok(ltoastClose);
+  ltoastClose.click();
+  assert.equal(ltoast.classList.contains('on'), false);
+
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=dmi#atelier',
+    persona: 'dmi',
+    title: 'DMI Atelier',
+    rawUrl: 'http://127.0.0.1:8394/?persona=dmi#atelier',
+  });
+  assert.equal(document.getElementById('dm-studio-embed').hidden, false);
+  assert.equal(document.getElementById('dm-studio-embed-url'), null);
+  assert.equal(document.getElementById('dm-studio-embed-ext'), null);
+  assert.equal(document.getElementById('dm-studio-embed-reload'), null, 'seamless workshop must not show browser reload chrome');
+  assert.equal(document.getElementById('dm-studio-embed-close'), null, 'seamless workshop must not show redundant close button');
+  assert.ok(document.getElementById('dm-studio-embed-back'), 'minimal native breadcrumb back button must remain');
+  assert.ok(document.getElementById('dm-studio-embed-workspace'), 'workspace pill must remain');
+  const embedUrl = new URL(document.getElementById('dm-studio-embed-frame').src);
+  assert.equal(embedUrl.pathname, '/studio-proxy/');
+  assert.equal(embedUrl.searchParams.get('persona'), 'dmi');
+  assert.equal(embedUrl.searchParams.get('embed'), '1');
+  assert.equal(embedUrl.searchParams.get('theme'), 'dark');
+  assert.equal(embedUrl.searchParams.get('lang'), 'zh-Hans');
+  assert.equal(embedUrl.hash, '#atelier');
+  // Clicking a Launcher nav tab closes the embedded Studio cleanly.
+  app.selectTab('home');
+  assert.equal(document.getElementById('dm-studio-embed').hidden, true);
+  assert.equal(app.getTab(), 'home');
+
+  // Auto-Updater banner renders on available -> downloading -> verifying -> installing and dispatches install_update.
+  app.applyUpdaterState({
+    t: 'updater_state',
+    status: 'available',
+    currentVersion: '0.1.0',
+    latestVersion: '0.2.0',
+    assetName: 'DMRun-Client-Setup-x86_64.exe',
+    totalBytes: 44 * 1024 * 1024,
+    releaseNotes: 'Warm amber palette + auto-updater',
+  });
+  const banner = document.getElementById('dm-update-banner');
+  assert.equal(banner.hidden, false);
+  assert.match(banner.textContent, /v0\.1\.0 → v0\.2\.0/);
+  sent.length = 0;
+  document.getElementById('dm-update-install-btn').click();
+  assert.equal(sent.some((m) => m.action === 'install_update'), true);
+
+  app.applyUpdaterState({
+    t: 'updater_state',
+    status: 'downloading',
+    currentVersion: '0.1.0',
+    latestVersion: '0.2.0',
+    progressPct: 62,
+    downloadedBytes: 27 * 1024 * 1024,
+    totalBytes: 44 * 1024 * 1024,
+  });
+  assert.match(banner.textContent, /62%/);
+  assert.equal(banner.querySelector('.dm-update-progress-fill').style.width, '62%');
+
+  app.applyUpdaterState({ t: 'updater_state', status: 'up_to_date', currentVersion: '0.2.0' });
+  assert.equal(banner.hidden, true);
+
+  // Auth modal merges server SSO + configured ssoProviders dynamically.
+  app.openAuthModal('https://s1.star.example');
+  const ssoButtons = [...document.querySelectorAll('#dm-auth-sso-section [data-sso-provider]')];
+  assert.equal(ssoButtons.length, 2);
+  assert.match(ssoButtons[0].textContent, /站内通行证/);
+  assert.match(ssoButtons[1].textContent, /星际社区认证/);
+  sent.length = 0;
+  ssoButtons[1].click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_start_sso'),
+    { t: 'native_action', action: 'launcher_start_sso', payload: { address: 'https://s1.star.example', providerId: 'custom-sso', action: 'entry' } },
+  );
+  app.applyAuthFeedback({ t: 'launcher_auth_feedback', message: 'Verification code sent', isError: false, cooldownSecs: 60 });
+  assert.match(document.getElementById('dm-auth-modal').textContent, /Verification code sent/);
+
+  // Trailing-slash session lookup shows visible titlebar #dm-lbar-logout and auth modal logout button.
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [{ name: 'Star One', address: 'https://s1.star.example', description: 'RP Station', featured: true }],
+    recentAddresses: [],
+    directory: { loading: false, activeMirror: 'https://dmrun.org/api/v1/servers', error: null, servers: [], discoveredMirrors: [] },
+    probes: {
+      'https://s1.star.example/': {
+        online: true,
+        players: 35,
+        rttMs: 22,
+        authConfig: { mode: 'email', pubkeyAuth: true, sso: { enabled: true, label: '站内通行证', entryUrl: 'https://s1.star.example/sso' } },
+      },
+    },
+    sessions: { 'https://s1.star.example/': true },
+    ssoPending: { address: 'https://s1.star.example/', providerId: 'custom-sso' },
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  assert.ok(document.getElementById('dm-lbar-logout'), 'titlebar logout button must be visible when signed in');
+  assert.equal(document.getElementById('dm-lbar-account').dataset.signedIn, 'true');
+
+  app.openAuthModal('https://s1.star.example');
+  const cancelSsoBtn = document.getElementById('dm-auth-sso-cancel');
+  assert.ok(cancelSsoBtn, 'SSO cancel button must match trailing-slash normalized address');
+  sent.length = 0;
+  cancelSsoBtn.click();
+  assert.equal(document.getElementById('dm-auth-sso-cancel'), null, 'SSO cancel must immediately clear pending state');
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_cancel_sso'),
+    { t: 'native_action', action: 'launcher_cancel_sso', payload: {} },
+  );
+
+  const modalSignOutBtn = document.getElementById('dm-auth-signout');
+  assert.ok(modalSignOutBtn, 'auth modal logout button must match trailing-slash session key');
+  sent.length = 0;
+  modalSignOutBtn.click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_logout_sso'),
+    { t: 'native_action', action: 'launcher_logout_sso', payload: { address: 'https://s1.star.example' } },
+  );
+  assert.equal(document.getElementById('dm-auth-signout'), null);
+  assert.equal(document.getElementById('dm-lbar-logout'), null);
+
+  // Other-station session shows "Sign Out All" in modal & titlebar logout button clears it.
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [{ name: 'Star One', address: 'https://s1.star.example', description: 'RP Station', featured: true }],
+    recentAddresses: [],
+    directory: { loading: false, activeMirror: 'https://dmrun.org/api/v1/servers', error: null, servers: [], discoveredMirrors: [] },
+    probes: {},
+    sessions: { 'https://other.station.example/': true },
+    ssoPending: null,
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  app.openAuthModal('https://s1.star.example');
+  assert.ok(document.getElementById('dm-auth-signout-all'));
+  sent.length = 0;
+  document.getElementById('dm-lbar-logout').click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_logout_sso'),
+    { t: 'native_action', action: 'launcher_logout_sso', payload: { address: '' } },
+  );
+  assert.equal(document.getElementById('dm-lbar-logout'), null);
+
+  // Ctrl+K quick connect launches entered URL on Enter.
+  app.closeModals();
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+  const qIn = document.getElementById('dm-quick-input');
+  assert.ok(qIn);
+  qIn.value = 'byond://10.0.0.5:1337';
+  sent.length = 0;
+  qIn.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.equal(sent.find((m) => m.action === 'launcher_launch_game')?.payload?.address, 'byond://10.0.0.5:1337');
+});
+
+test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware downloads with icons, and Features showcase', async (t) => {
+  const { document } = setupDom(t);
+  const opened = [];
+  const calls = [];
+  const mockFetch = async (url) => {
+    calls.push(String(url));
+    if (url === '/launcher-presets.json') {
+      return Response.json({
+        brand: { name: 'DMRun Orbit', tagline: 'Cloudflare Unified Launcher' },
+        favorites: [{ name: 'Featured Hub', address: 'https://hub.game.example', description: 'Featured', featured: true }],
+        directoryMirrors: ['https://mirror-bad.example/api/v1/servers', 'https://mirror-ok.example/api/v1/servers'],
+      });
+    }
+    if (url === 'https://mirror-bad.example/api/v1/servers') {
+      return new Response('down', { status: 503 });
+    }
+    if (url === 'https://mirror-ok.example/api/v1/servers') {
+      return Response.json({
+        schema_version: 1,
+        servers: [
+          { id: 'srv-1', name: 'Community Deck', address: 'https://deck.example', web_url: 'https://deck.example/play/', players: 28, online: true },
+          { id: 'srv-byond', name: 'Classic BYOND', address: 'byond://classic.example:1337', web_url: null, players: 12, online: true },
+        ],
+        mirrors: [{ url: 'https://mirror-ok.example/api/v1/servers', region: 'cn' }],
+      });
+    }
+    if (url === '/api/v1/releases') {
+      // Deliberately shuffled/alphabetical order like GitHub Releases API to prove logical OS-aware ordering!
+      const makeFiles = (base) => [
+        { os: 'linux', label: 'Fedora / RHEL (.rpm)', filename: 'dmrun-client-0.1.0-1.x86_64.rpm', url: `${base}/releases/dmrun-client-0.1.0-1.x86_64.rpm`, sizeBytes: 29 * 1024 * 1024 },
+        { os: 'linux', label: 'Debian / Ubuntu (.deb)', filename: 'dmrun-client_0.1.0_amd64.deb', url: `${base}/releases/dmrun-client_0.1.0_amd64.deb`, sizeBytes: 28 * 1024 * 1024 },
+        { os: 'linux', label: 'Linux Tarball (.tar.gz)', filename: 'dmrun-client-linux-x86_64.tar.gz', url: `${base}/releases/dmrun-client-linux-x86_64.tar.gz`, sizeBytes: 29 * 1024 * 1024 },
+        { os: 'linux', label: 'Linux Universal (.run)', filename: 'dmrun-client-linux-x86_64-installer.run', url: `${base}/releases/dmrun-client-linux-x86_64-installer.run`, sizeBytes: 29 * 1024 * 1024 },
+        { os: 'windows', label: 'Win Portable (.zip)', filename: 'dmrun-client-windows-x86_64.zip', url: `${base}/releases/dmrun-client-windows-x86_64.zip`, sizeBytes: 30 * 1024 * 1024 },
+        { os: 'windows', label: 'Win Setup (.exe)', filename: 'DMRun-Client-Setup-x86_64.exe', url: `${base}/releases/DMRun-Client-Setup-x86_64.exe`, sizeBytes: 42 * 1024 * 1024 },
+      ];
+      return Response.json({
+        version: '0.9.5',
+        mirrors: {
+          cn: { label: '镜像站 (mirror.example.org)', labelEn: 'Mirror (mirror.example.org)', baseUrl: 'https://mirror.example.org', files: makeFiles('https://mirror.example.org') },
+          global: { files: makeFiles('https://dmrun.org') },
+        },
+      });
+    }
+    if (url === 'http://127.0.0.1:8394/api/v1/instances') {
+      return Response.json({ instances: [{ id: 'dev-1', name: 'Local TG', runtime: { state: 'running' } }] });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const adapter = new WebLauncherAdapter({
+    fetchImpl: mockFetch,
+    storage: document.defaultView.localStorage,
+    openUrl: (url, newTab) => opened.push({ url, newTab }),
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    detectedOs: 'linux-deb',
+  });
+  t.after(() => app.dispose());
+
+  // Wait for async initialize, directory fallback, and releases fetch.
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Web mode has 3 sharp portal tabs (home/download/features) and NO native window controls.
+  const webTabs = [...document.querySelectorAll('[data-launcher-tab]')].map((b) => b.dataset.launcherTab);
+  assert.deepEqual(webTabs, ['home', 'download', 'features']);
+  assert.equal(document.getElementById('dm-win-close'), null);
+  assert.equal(document.getElementById('dm-win-min'), null);
+  assert.ok(document.getElementById('dm-lbar-account'), 'Web mode must expose topbar account pill');
+  assert.match(document.getElementById('dm-lbar-account').textContent, /登录 \/ 账号/);
+
+  // Mirror fallback succeeded and loaded Community Deck + Classic BYOND + Preset Featured Hub right on Home directory.
+  assert.ok(calls.includes('https://mirror-bad.example/api/v1/servers'));
+  assert.ok(calls.includes('https://mirror-ok.example/api/v1/servers'));
+  assert.match(document.getElementById('mount').textContent, /DMRun Orbit/);
+  assert.match(document.getElementById('mount').textContent, /Featured Hub/);
+  assert.match(document.getElementById('mount').textContent, /Community Deck/);
+
+  // Play in browser vs Native dmrun:// launch on Hero (initially Featured Hub).
+  opened.length = 0;
+  document.getElementById('dm-hero-play').click();
+  document.getElementById('dm-hero-native').click();
+  assert.deepEqual(opened, [
+    { url: 'https://hub.game.example', newTab: true },
+    { url: 'dmrun://connect?url=https%3A%2F%2Fhub.game.example&title=Featured+Hub', newTab: false },
+  ]);
+
+  // Every server card in Web mode renders TWO clear buttons: 网页直玩 + 桌面端启动.
+  const stationCards = [...document.querySelectorAll('.dm-station-card')];
+  assert.equal(stationCards.length, 3);
+  const deckCard = stationCards.find((c) => c.textContent.includes('Community Deck'));
+  const byondCard = stationCards.find((c) => c.textContent.includes('Classic BYOND'));
+  assert.ok(deckCard);
+  assert.ok(byondCard);
+  const deckWebBtn = deckCard.querySelector('[data-station-action="play-web"]');
+  const deckNativeBtn = deckCard.querySelector('[data-station-action="launch-native"]');
+  assert.equal(deckWebBtn.disabled, false);
+  opened.length = 0;
+  deckWebBtn.click();
+  deckNativeBtn.click();
+  assert.deepEqual(opened, [
+    { url: 'https://deck.example/play/', newTab: true },
+    { url: 'dmrun://connect?url=https%3A%2F%2Fdeck.example&title=Community+Deck', newTab: false },
+  ]);
+
+  // BYOND-only server without web_url disables 网页直玩 and keeps 桌面端启动 enabled!
+  const byondWebBtn = byondCard.querySelector('[data-station-action="play-web"]');
+  const byondNativeBtn = byondCard.querySelector('[data-station-action="launch-native"]');
+  assert.equal(byondWebBtn.disabled, true);
+  assert.equal(byondNativeBtn.disabled, false);
+  opened.length = 0;
+  byondNativeBtn.click();
+  assert.deepEqual(opened, [
+    { url: 'dmrun://connect?url=byond%3A%2F%2Fclassic.example%3A1337&title=Classic+BYOND', newTab: false },
+  ]);
+
+  // Since Classic BYOND was last selected, Hero's 网页直玩 button is also properly disabled for BYOND-only server.
+  assert.equal(document.getElementById('dm-hero-play').disabled, true);
+
+  // Home tab focuses strictly on the community directory without duplicating the download card.
+  assert.equal(document.getElementById('dm-web-download-card'), null);
+
+  // Download tab shows OS-aware Download Card + Desktop Highlights.
+  app.selectTab('download');
+  const dlCard = document.getElementById('dm-web-download-card');
+  assert.ok(dlCard);
+  assert.equal(dlCard.dataset.detectedOs, 'linux-deb');
+  const dlButtons = [...dlCard.querySelectorAll('a.dm-download-btn')];
+  assert.deepEqual(
+    dlButtons.map((a) => [a.dataset.artifactKind, a.dataset.recommended, a.querySelector('.dm-download-os-ico')?.dataset.osIcon]),
+    [
+      ['linux-deb', 'true', 'debian'],
+      ['win-exe', 'false', 'windows'],
+      ['win-zip', 'false', 'archive'],
+      ['linux-run', 'false', 'linux'],
+      ['linux-rpm', 'false', 'fedora'],
+      ['linux-targz', 'false', 'archive'],
+    ],
+  );
+  assert.ok(dlButtons[0].classList.contains('dm-btn-primary'));
+  assert.match(dlButtons[0].textContent, /推荐/);
+  assert.match(dlCard.textContent, /社区镜像/);
+  assert.match(dlCard.textContent, /dmrun\.org/);
+  assert.match(dlCard.textContent, /42\.0 MB/);
+  assert.equal(dlButtons[1].href, 'https://mirror.example.org/releases/DMRun-Client-Setup-x86_64.exe');
+  dlCard.querySelector('button[data-download-mirror="global"]').click();
+  assert.equal(document.querySelector('#dm-web-download-card a[data-artifact-kind="win-exe"]').href, 'https://dmrun.org/releases/DMRun-Client-Setup-x86_64.exe');
+  assert.equal(document.querySelectorAll('.dm-feature-card').length, 4);
+
+  // Features tab: clean Studio + 1-click dmrun init / dmrun.toml showcase (NO fake local-dme inputs!).
+  app.selectTab('features');
+  assert.ok(document.getElementById('dm-web-features-studio'));
+  assert.ok(document.getElementById('dm-web-features-hosting'));
+  assert.equal(document.getElementById('dm-host-local'), null, 'Web mode must not render fake local filesystem browser');
+  assert.match(document.getElementById('dm-web-features-hosting').textContent, /dmrun init/);
+  assert.match(document.getElementById('dm-web-features-hosting').textContent, /dmrun\.toml/);
+
+  // Clicking Studio showcase card wakes dmrun://studio?tool=dmi!
+  opened.length = 0;
+  document.querySelector('[data-studio-persona="dmi"]').click();
+  assert.deepEqual(opened, [{ url: 'dmrun://studio?tool=dmi', newTab: false }]);
+
+  // Clicking Remote Connect opens the 3-action Studio Launch / Connect Modal and probes /api/v1/instances!
+  document.querySelector('[data-studio-remote="dmi"]').click();
+  const studioModal = document.getElementById('dm-studio-modal');
+  assert.ok(studioModal, 'Remote connect must open Studio Launch/Connect Modal');
+  assert.equal(document.getElementById('dm-studio-modal-url').value, 'http://127.0.0.1:8394');
+
+  opened.length = 0;
+  document.getElementById('dm-studio-modal-probe').closest('form').dispatchEvent(
+    new document.defaultView.Event('submit', { bubbles: true, cancelable: true }),
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(opened, [{ url: 'http://127.0.0.1:8394/?persona=dmi#atelier', newTab: true }]);
+  assert.equal(document.getElementById('dm-studio-modal'), null, 'modal closes on successful probe & open');
+
+  // Action 3: Download desktop client button switches cleanly to Download tab.
+  app.openStudioModal('dmm');
+  document.getElementById('dm-studio-modal-download').click();
+  assert.equal(app.getTab(), 'download');
+  assert.equal(document.getElementById('dm-studio-modal'), null);
+
+  // WebLauncherAdapter persists developerMode across reloads.
+  adapter.updateSettings({ developerMode: true });
+  assert.equal(document.defaultView.localStorage.getItem('dmrun-web-launcher:developerMode'), 'true');
+  const settings2 = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: false,
+    callbacks: {
+      onUpdateSettings: () => {},
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: () => {},
+    },
+  });
+  const adapter2 = new WebLauncherAdapter({
+    fetchImpl: mockFetch,
+    storage: document.defaultView.localStorage,
+    openUrl: () => {},
+  });
+  const mount2 = document.createElement('div');
+  document.body.append(mount2);
+  const app2 = new LauncherApp({
+    doc: document,
+    mount: mount2,
+    adapter: adapter2,
+    settingsOverlay: settings2,
+    locale: 'zh-Hans',
+  });
+  t.after(() => { app2.dispose(); settings2.dispose(); mount2.remove(); });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(settings2.getState().developerMode, true);
+});
+
+test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame sparkline', (t) => {
+  const { document, sparkOps } = setupDom(t);
+  const patches = [];
+  const streams = [];
+  let savedSso = null;
+  let savedMirrors = null;
+  let protocolClicks = 0;
+  let checkUpdateClicks = 0;
+  let installUpdateClicks = 0;
+
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'en',
+    callbacks: {
+      onUpdateSettings: (p) => patches.push(p),
+      onSetTelemetryStream: (e) => streams.push(e),
+      onRegisterProtocol: () => { protocolClicks += 1; },
+      onSaveSsoProviders: (list) => { savedSso = list; },
+      onSaveDirectoryMirrors: (list) => { savedMirrors = list; },
+      onCheckUpdate: () => { checkUpdateClicks += 1; },
+      onInstallUpdate: () => { installUpdateClicks += 1; },
+    },
+  });
+  t.after(() => overlay.dispose());
+
+  overlay.open();
+  assert.deepEqual(streams, [true]);
+
+  // Default render settings: VSync ON with maxFps=0 (Match Display Refresh, no contradictory cap).
+  assert.equal(overlay.getState().render.vsync, true);
+  assert.equal(overlay.getState().render.maxFps, 0);
+  assert.equal(document.getElementById('dm-opt-vsync').checked, true);
+  assert.equal(document.querySelectorAll('#dm-opt-aa').length, 1);
+  assert.equal(document.querySelectorAll('#dm-opt-smooth-cam').length, 1);
+  assert.equal(document.querySelectorAll('#dm-opt-fog').length, 1);
+
+  // VSync toggle sits directly above FPS Limit dropdown between Resolution Scale and GI checkbox.
+  const resRow = document.getElementById('dm-opt-res-scale').closest('label');
+  const vsyncRow = document.getElementById('dm-opt-vsync').closest('label');
+  const fpsSel = document.getElementById('dm-opt-max-fps');
+  const fpsRow = fpsSel.closest('label');
+  const giRow = document.getElementById('dm-opt-gi').closest('label');
+  assert.equal(resRow.nextElementSibling, vsyncRow);
+  assert.equal(vsyncRow.nextElementSibling, fpsRow);
+  assert.equal(fpsRow.nextElementSibling, giRow);
+  assert.deepEqual(
+    Array.from(fpsSel.options).map((o) => o.value),
+    ['vsync', '30', '60', '90', '120', '144', '165', '240', '0'],
+  );
+  assert.equal(fpsSel.value, 'vsync');
+  assert.equal(fpsRow.querySelector('span').textContent, 'FPS Limit');
+  assert.equal(fpsSel.options[0].textContent, 'Match Display Refresh');
+  assert.equal(fpsSel.options[fpsSel.options.length - 1].textContent, 'Unlimited');
+  assert.ok(fpsRow.dataset.tooltip && fpsRow.dataset.tooltip.includes('VSync'));
+
+  // Monitor refresh rate injection (e.g. 165 Hz or non-standard 75 Hz) labels Match Display Refresh and adds fixed option.
+  overlay.applySettingsState({ render: { displayRefreshHz: 165 } });
+  assert.equal(document.getElementById('dm-opt-max-fps').options[0].textContent, 'Match Display Refresh · 165 Hz');
+
+  // Toggling VSync OFF falls back to display Hz (165); toggling ON restores { vsync: true, maxFps: 0 } and selects 'vsync'.
+  const vsyncInputOff = document.getElementById('dm-opt-vsync');
+  vsyncInputOff.checked = false;
+  vsyncInputOff.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(overlay.getState().render.vsync, false);
+  assert.equal(overlay.getState().render.maxFps, 165);
+  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 165 } });
+  assert.equal(document.getElementById('dm-opt-max-fps').value, '165');
+
+  const vsyncInputOn = document.getElementById('dm-opt-vsync');
+  vsyncInputOn.checked = true;
+  vsyncInputOn.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(overlay.getState().render.vsync, true);
+  assert.equal(overlay.getState().render.maxFps, 0);
+  assert.deepEqual(patches.at(-1), { render: { vsync: true, maxFps: 0 } });
+  assert.equal(document.getElementById('dm-opt-max-fps').value, 'vsync');
+
+  const vsyncInput2 = document.getElementById('dm-opt-vsync');
+  vsyncInput2.checked = false;
+  vsyncInput2.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(overlay.getState().render.vsync, false);
+  assert.equal(overlay.getState().render.maxFps, 165);
+  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 165 } });
+  assert.equal(document.getElementById('dm-opt-max-fps').value, '165');
+
+  // Non-standard monitor Hz (75 Hz) is automatically added in ascending order.
+  overlay.applySettingsState({ render: { displayRefreshHz: 75 } });
+  assert.deepEqual(
+    Array.from(document.getElementById('dm-opt-max-fps').options).map((o) => o.value),
+    ['vsync', '30', '60', '75', '90', '120', '144', '165', '240', '0'],
+  );
+
+  // Changing FPS Limit updates local state & emits mutually exclusive { vsync, maxFps } patch.
+  const fpsSel2 = document.getElementById('dm-opt-max-fps');
+  fpsSel2.value = '120';
+  fpsSel2.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(overlay.getState().render.vsync, false);
+  assert.equal(overlay.getState().render.maxFps, 120);
+  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 120 } });
+
+  const fpsSel3 = document.getElementById('dm-opt-max-fps');
+  fpsSel3.value = 'vsync';
+  fpsSel3.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(overlay.getState().render.vsync, true);
+  assert.equal(overlay.getState().render.maxFps, 0);
+  assert.equal(document.getElementById('dm-opt-vsync').checked, true);
+  assert.deepEqual(patches.at(-1), { render: { vsync: true, maxFps: 0 } });
+
+  const fpsSel4 = document.getElementById('dm-opt-max-fps');
+  fpsSel4.value = '0';
+  fpsSel4.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(overlay.getState().render.vsync, false);
+  assert.equal(overlay.getState().render.maxFps, 0);
+  assert.equal(document.getElementById('dm-opt-vsync').checked, false);
+  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 0 } });
+
+  // Inbound applySettingsState syncs camelCase & snake_case maxFps and sanitizes invalid values.
+  overlay.applySettingsState({ render: { max_fps: 144 } });
+  assert.equal(overlay.getState().render.maxFps, 144);
+  assert.equal(document.getElementById('dm-opt-max-fps').value, '144');
+
+  overlay.applySettingsState({ render: { maxFps: 90.4 } });
+  assert.equal(overlay.getState().render.maxFps, 90);
+  assert.equal(document.getElementById('dm-opt-max-fps').value, '90');
+
+  overlay.applySettingsState({ render: { maxFps: -30 } });
+  assert.equal(overlay.getState().render.maxFps, 90);
+  overlay.applySettingsState({ render: { maxFps: Number.NaN } });
+  assert.equal(overlay.getState().render.maxFps, 90);
+
+  overlay.applySettingsState({ render: { vsync: false, maxFps: 0 } });
+  assert.equal(overlay.getState().render.maxFps, 0);
+  assert.equal(document.getElementById('dm-opt-max-fps').value, '0');
+  overlay.applySettingsState({ render: { displayRefreshHz: null, vsync: false, maxFps: 60 } });
+
+  // Verify clean maxFps i18n copy & hover tooltip across all 7 supported locales.
+  const expectedFpsCopy = {
+    'zh-Hans': ['帧率上限', '跟随显示器刷新率', '无限制'],
+    en: ['FPS Limit', 'Match Display Refresh', 'Unlimited'],
+    'zh-Hant': ['幀率上限', '跟隨顯示器更新率', '無限制'],
+    ja: ['フレームレート上限', 'モニターのリフレッシュレートに合わせる', '無制限'],
+    ko: ['프레임 제한', '모니터 주사율에 맞추기', '무제한'],
+    ru: ['Лимит FPS', 'По частоте монитора', 'Без ограничений'],
+    es: ['Límite de FPS', 'Igualar frecuencia del monitor', 'Sin límite'],
+  };
+  for (const loc of SUPPORTED_LOCALES) {
+    overlay.setLocale(loc.code);
+    const sel = document.getElementById('dm-opt-max-fps');
+    const row = sel.closest('label');
+    const labelText = row.querySelector('span').textContent;
+    assert.equal(labelText, expectedFpsCopy[loc.code][0]);
+    assert.doesNotMatch(labelText, /[()（）]/, `maxFps label for ${loc.code} must not include parenthetical descriptions`);
+    assert.equal(sel.options[0].textContent, expectedFpsCopy[loc.code][1]);
+    assert.equal(sel.options[sel.options.length - 1].textContent, expectedFpsCopy[loc.code][2]);
+    assert.ok(row.dataset.tooltip && row.dataset.tooltip.length > 10, `tipMaxFps missing for ${loc.code}`);
+  }
+  overlay.setLocale('en');
+
+  // Toggle Radiance Cascades GI -> emits update_settings patch.
+  const giCheck = document.getElementById('dm-opt-gi');
+  giCheck.checked = true;
+  giCheck.dispatchEvent(new document.defaultView.Event('change'));
+  assert.equal(patches.at(-1)?.render?.radianceCascades, true);
+
+  // Register dmrun:// button.
+  document.getElementById('dm-opt-register-protocol').click();
+  assert.equal(protocolClicks, 1);
+
+  // Add mirror.
+  const mirrorIn = document.getElementById('dm-mirror-input');
+  mirrorIn.value = 'https://custom-hub.example/api/v1/servers';
+  mirrorIn.closest('form').dispatchEvent(new document.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+  assert.ok(savedMirrors.includes('https://custom-hub.example/api/v1/servers'));
+
+  // Add custom SSO provider.
+  document.getElementById('dm-sso-add-toggle').click();
+  const ssoForm = document.querySelector('#dm-settings-overlay .dm-form-grid');
+  const ssoInputs = ssoForm.querySelectorAll('input');
+  ssoInputs[0].value = 'my-sso';
+  ssoInputs[1].value = 'My Community';
+  ssoInputs[3].value = 'https://auth.my.example/sso?port={port}&state={state}';
+  ssoForm.dispatchEvent(new document.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+  assert.equal(savedSso.length, 1);
+  assert.equal(savedSso[0].id, 'my-sso');
+
+  // Telemetry draws sparkline on canvas and updates vacuum acoustics.
+  overlay.applyTelemetry({
+    t: 'native_telemetry',
+    fps: 120,
+    avgFrameMs: 8.3,
+    p99FrameMs: 11.2,
+    frameHistoryMs: [8.1, 8.3, 8.4, 8.2],
+    gpu: 'RTX',
+    backend: 'Vulkan',
+    deviceType: 'DiscreteGpu',
+    drawCalls: 20,
+    spriteInstances: 800,
+    uploadedTextures: 10,
+    activePlanes: 5,
+    gpuParticlesActive: 0,
+    radianceCascadesEnabled: false,
+    radianceCascadesMs: 0,
+    megaAtlas: { activeLayers: 2, maxLayers: 64, entries: 500, utilization: 0.25, evictions: 1 },
+    acoustic: {
+      inVacuum: true,
+      listenerInVacuum: true,
+      wallsOccluded: 0,
+      lowpassCutoffHz: 420,
+      reverbMix: 0,
+      vacuumAttenuation: 0.12,
+      pan: 0,
+      occludedCuesTotal: 1,
+      spatialCuesTotal: 5,
+    },
+  });
+  assert.ok(sparkOps.includes('stroke'), 'sparkline should draw on canvas');
+  assert.match(document.getElementById('dm-settings-overlay').textContent, /VACUUM/);
+
+  // Auto-Updater section inside SettingsOverlay: check button, release notes, progress bar, install button.
+  const updaterCard = document.getElementById('dm-settings-updater-card');
+  assert.ok(updaterCard);
+  document.getElementById('dm-updater-check-btn').click();
+  assert.equal(checkUpdateClicks, 1);
+  overlay.applyUpdaterState({
+    t: 'updater_state',
+    status: 'available',
+    currentVersion: '0.1.0',
+    latestVersion: '0.2.0',
+    assetName: 'DMRun-Client-Setup-x86_64.exe',
+    totalBytes: 30 * 1024 * 1024,
+    releaseNotes: 'Fixes & amber palette',
+  });
+  assert.match(updaterCard.textContent, /v0\.1\.0 → v0\.2\.0/);
+  assert.match(updaterCard.textContent, /Fixes & amber palette/);
+  document.getElementById('dm-updater-install-btn').click();
+  assert.equal(installUpdateClicks, 1);
+
+  overlay.close();
+  assert.deepEqual(streams, [true, false]);
+});
+
+test('Hero Station UI, banner resolution + fallback, Station Ribbon, Dossier modal, Add Station modal, 7-language picker, and live OS System Theme sync', (t) => {
+  const { window, document } = setupDom(t);
+  let osPrefersLight = false;
+  const mediaListeners = new Set();
+  window.matchMedia = (query) => ({
+    matches: query.includes('light') ? osPrefersLight : !osPrefersLight,
+    media: query,
+    onchange: null,
+    addEventListener: (_ev, fn, opts) => {
+      mediaListeners.add(fn);
+      opts?.signal?.addEventListener?.('abort', () => mediaListeners.delete(fn), { once: true });
+    },
+    removeEventListener: (_ev, fn) => mediaListeners.delete(fn),
+    addListener: (fn) => mediaListeners.add(fn),
+    removeListener: (fn) => mediaListeners.delete(fn),
+    dispatchEvent: () => true,
+  });
+
+  // Verify 100% 7-language COPY coverage across all SUPPORTED_LOCALES.
+  const baseKeys = Object.keys(LAUNCHER_COPY['zh-Hans']).sort();
+  for (const loc of SUPPORTED_LOCALES) {
+    assert.ok(LAUNCHER_COPY[loc.code], `LAUNCHER_COPY missing locale ${loc.code}`);
+    assert.deepEqual(
+      Object.keys(LAUNCHER_COPY[loc.code]).sort(),
+      baseKeys,
+      `LAUNCHER_COPY[${loc.code}] must define every key`,
+    );
+  }
+
+  // Verify artwork resolution priority & local host detection helpers.
+  assert.equal(defaultHeroStationArtUrl('web'), './brand/hero-station.webp');
+  assert.equal(defaultHeroStationArtUrl('native'), './hero-station.webp');
+  assert.equal(
+    resolveHeroArtUrl({ bannerUrl: 'https://cdn.example/s.webp', presetBanner: 'https://p.example/p.webp', mode: 'native' }),
+    'https://cdn.example/s.webp',
+  );
+  assert.equal(
+    resolveHeroArtUrl({ bannerUrl: null, presetBanner: 'https://p.example/p.webp', mode: 'native' }),
+    'https://p.example/p.webp',
+  );
+  assert.equal(
+    resolveHeroArtUrl({ bannerUrl: 'javascript:evil()', presetBanner: null, mode: 'web' }),
+    './brand/hero-station.webp',
+  );
+  assert.equal(isLocalHostAddress('http://127.0.0.1:8380'), true);
+  assert.equal(isLocalHostAddress('http://localhost:8380'), true);
+  assert.equal(isLocalHostAddress('https://station.example.org'), false);
+
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  document.body.dataset.nativeMode = 'launcher';
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    themeMode: 'system',
+  });
+  t.after(() => app.dispose());
+
+  // Live OS matchMedia change immediately updates data-theme when themeMode === 'system'.
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(document.getElementById('dm-lbar-theme').dataset.themeIcon, 'system');
+  osPrefersLight = true;
+  for (const fn of mediaListeners) fn({ matches: true });
+  assert.equal(document.documentElement.dataset.theme, 'light', 'OS switch to light must immediately update theme in system mode');
+  osPrefersLight = false;
+  for (const fn of mediaListeners) fn({ matches: false });
+  assert.equal(document.documentElement.dataset.theme, 'dark', 'OS switch back to dark must immediately update theme in system mode');
+
+  // Feed featured station with bannerUrl + local station without bannerUrl + remote station without bannerUrl.
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.2.0',
+    favorites: [
+      { name: 'Orbital Prime', address: 'https://prime.station.example', description: 'Main MRP Station', featured: true },
+      { name: 'Local Dev', address: 'http://127.0.0.1:8380', description: 'Local test world' },
+    ],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: 'https://dmrun.org/api/v1/servers',
+      error: null,
+      servers: [
+        {
+          id: 'remote-2',
+          name: 'Frontier Outpost',
+          address: 'https://frontier.example',
+          tagline: 'Deep space frontier',
+          codebase: 'NovaSector',
+          tags: ['MRP', 'CN'],
+          players: 42,
+          maxPlayers: 100,
+          online: true,
+        },
+      ],
+      discoveredMirrors: [],
+    },
+    probes: {
+      'https://prime.station.example': {
+        online: true,
+        name: '[MRP] Orbital Prime Live',
+        players: 1,
+        rttMs: 34,
+        codebase: 'NovaSector',
+        tags: ['MRP', 'Roleplay'],
+        bannerUrl: 'https://cdn.example/prime-banner.webp',
+      },
+    },
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '/ws/demo', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+
+  // Hero Stage checks: banner_url priority, onerror fallback, 4 viewfinder corners, editorial eyebrow & slash metadata.
+  const hero = document.getElementById('dm-home-hero');
+  assert.ok(hero);
+  assert.equal(hero.querySelectorAll('.dm-vf-corner').length, 4, 'Hero Stage must render 4 viewfinder corners');
+  const heroImg = document.getElementById('dm-hero-art-img');
+  assert.equal(heroImg.getAttribute('src'), 'https://cdn.example/prime-banner.webp');
+  heroImg.dispatchEvent(new window.Event('error'));
+  assert.equal(heroImg.getAttribute('src'), './hero-station.webp', 'Hero art error must fall back to built-in station artwork');
+  assert.match(hero.textContent, /精选空间站/);
+  assert.match(hero.textContent, /Orbital Prime/);
+  assert.match(hero.textContent, /1 名玩家/);
+  assert.match(hero.textContent, /34 ms/);
+  assert.match(hero.textContent, /NovaSector/);
+
+  // Clicking Dossier opens #dm-dossier-modal with probe, favorite, and auth shortcut.
+  document.getElementById('dm-hero-dossier').click();
+  const dossier = document.getElementById('dm-dossier-modal');
+  assert.ok(dossier);
+  assert.match(dossier.textContent, /prime\.station\.example/);
+  sent.length = 0;
+  document.getElementById('dm-dossier-probe').click();
+  assert.equal(sent.find((m) => m.action === 'launcher_probe_server')?.payload?.address, 'https://prime.station.example');
+  document.getElementById('dm-dossier-auth').click();
+  assert.ok(document.getElementById('dm-auth-modal'), 'Dossier auth shortcut must open Auth modal');
+  app.closeModals();
+
+  // Bottom Station Line Ribbon checks: local orbital SVG thumb, remote default station art, selection + dblclick + Add Station modal.
+  const ribbon = document.getElementById('dm-station-ribbon');
+  assert.ok(ribbon);
+  const localCard = ribbon.querySelector('[data-ribbon-station="http://127.0.0.1:8380"]');
+  assert.ok(localCard);
+  assert.ok(localCard.querySelector('[data-thumb-kind="orbital-local"] svg'), '127.0.0.1 station card must show orbital wireframe globe SVG');
+  assert.match(localCard.textContent, /127\.0\.0\.1:8380/);
+  const remoteCard = ribbon.querySelector('[data-ribbon-station="https://frontier.example"]');
+  assert.ok(remoteCard);
+  assert.equal(remoteCard.querySelector('img')?.getAttribute('src'), './hero-station.webp');
+
+  // Selecting remoteCard updates Hero Stage to Frontier Outpost and switches eyebrow to 当前空间站.
+  remoteCard.click();
+  assert.match(document.getElementById('dm-home-hero').textContent, /当前空间站/);
+  assert.match(document.getElementById('dm-home-hero').textContent, /Frontier Outpost/);
+  sent.length = 0;
+  document.querySelector('[data-ribbon-station="https://frontier.example"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  assert.equal(sent.find((m) => m.action === 'launcher_launch_game')?.payload?.address, 'https://frontier.example');
+
+  // Trailing "+ Add station" card opens quick Add Station modal and submits favorite.
+  document.getElementById('dm-ribbon-add').click();
+  assert.ok(document.getElementById('dm-add-station-modal'));
+  document.getElementById('dm-add-station-name').value = 'New Outpost';
+  document.getElementById('dm-add-station-addr').value = 'https://new.outpost.example';
+  sent.length = 0;
+  document.getElementById('dm-add-station-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  assert.equal(sent.find((m) => m.action === 'launcher_save_favorite')?.payload?.address, 'https://new.outpost.example');
+  assert.equal(document.getElementById('dm-add-station-modal'), null);
+
+  // Community Directory link on ribbon switches to sites tab.
+  document.getElementById('dm-ribbon-dir-link').click();
+  assert.equal(app.getTab(), 'sites');
+  app.selectTab('home');
+
+  // Classic 文/A icon + 7-language dropdown picker updates UI & syncs embedded Studio lang!
+  const localeBtn = document.getElementById('dm-lbar-locale');
+  assert.ok(localeBtn.querySelector('svg'), '#dm-lbar-locale must display canonical 文/A SVG icon');
+  localeBtn.click();
+  const localeMenu = document.getElementById('dm-locale-menu');
+  assert.ok(localeMenu);
+  const localeCodes = [...localeMenu.querySelectorAll('[data-locale-option]')].map((el) => el.dataset.localeOption);
+  assert.deepEqual(localeCodes, ['zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'ru', 'es']);
+  sent.length = 0;
+  localeMenu.querySelector('[data-locale-option="ja"]').click();
+  assert.equal(app.getLocale(), 'ja');
+  assert.equal(document.documentElement.lang, 'ja');
+  assert.equal(sent.find((m) => m.action === 'update_settings')?.payload?.locale, 'ja');
+  assert.match(document.getElementById('dm-station-ribbon').textContent, /ステーション航路/);
+
+  // Embedded Studio URL picks up the active 7-language locale (`ja`).
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=gags#atelier',
+    persona: 'gags',
+    title: 'GAGS',
+  });
+  const jaEmbedUrl = new URL(document.getElementById('dm-studio-embed-frame').src);
+  assert.equal(jaEmbedUrl.searchParams.get('lang'), 'ja');
+  assert.equal(jaEmbedUrl.searchParams.get('theme'), 'dark');
+  app.closeEmbeddedStudio();
+
+  // Escape closes open popover cleanly.
+  document.getElementById('dm-lbar-locale').click();
+  assert.ok(document.getElementById('dm-locale-menu'));
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(document.getElementById('dm-locale-menu'), null);
+});
+
+test('Markdown release notes render safely in Settings, Desktop Changelog modal, and Web Launcher Download tab', async (t) => {
+  const { document } = setupDom(t);
+  const sampleMd = [
+    '## v0.1.2 更新亮点',
+    '- **连续轨迹**：支持 `SS14` 风格平滑移动与 [发布页](https://dmrun.org/releases) 链接',
+    '- 忽略危险链接 [点我](javascript:alert(1)) 与 <script>alert(2)</script>',
+    '> 无弹窗 Windows 更新器',
+  ].join('\n');
+
+  // 1. Direct renderMarkdownInto XSS & structure check
+  const box = document.createElement('div');
+  renderMarkdownInto(document, box, sampleMd);
+  assert.equal(box.querySelector('script'), null, 'must never create script elements');
+  assert.equal(box.querySelector('h4.dm-md-h2')?.textContent, 'v0.1.2 更新亮点');
+  assert.equal(box.querySelectorAll('ul.dm-md-list li').length, 2);
+  assert.equal(box.querySelector('strong')?.textContent, '连续轨迹');
+  assert.equal(box.querySelector('code')?.textContent, 'SS14');
+  assert.equal(box.querySelector('blockquote.dm-md-quote')?.textContent, '无弹窗 Windows 更新器');
+  const links = [...box.querySelectorAll('a')];
+  assert.equal(links.length, 1, 'javascript: links must be downgraded to plain text');
+  assert.equal(links[0].href, 'https://dmrun.org/releases');
+
+  // 2. SettingsOverlay renders Markdown in updater card (no raw ## / ** markers)
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'zh-Hans',
+    callbacks: { onUpdateSettings: () => {}, onSetTelemetryStream: () => {} },
+  });
+  overlay.open('update');
+  overlay.applyUpdaterState({
+    t: 'updater_state',
+    status: 'available',
+    currentVersion: '0.1.1',
+    latestVersion: '0.1.2',
+    releaseNotes: sampleMd,
+  });
+  const notesEl = document.querySelector('#dm-settings-updater-card .dm-updater-notes');
+  assert.ok(notesEl, 'updater notes container must exist');
+  assert.equal(notesEl.querySelector('h4.dm-md-h2')?.textContent, 'v0.1.2 更新亮点');
+  assert.equal(notesEl.querySelectorAll('ul li').length, 2);
+  assert.doesNotMatch(notesEl.textContent, /^##|\*\*连续轨迹\*\*/);
+  overlay.close();
+
+  // 3. WebLauncherAdapter parses release_notes + published_at and renders Changelog card + modal
+  const adapter = new WebLauncherAdapter({
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/v1/releases')) {
+        return {
+          ok: true,
+          json: async () => ({
+            version: '0.1.2',
+            published_at: '2026-12-10T02:00:00Z',
+            release_notes: sampleMd,
+            artifacts: [
+              {
+                platform: 'windows',
+                label: 'Windows Installer (.exe)',
+                label_zh: 'Windows 安装包 (.exe)',
+                filename: 'DMRun-Client-Setup-0.1.2-x86_64.exe',
+                urls: {
+                  cn: 'https://mirror.example.org/releases/DMRun-Client-Setup-0.1.2-x86_64.exe',
+                  global: 'https://dmrun.org/releases/DMRun-Client-Setup-0.1.2-x86_64.exe',
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+    storage: null,
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Web Download tab displays rendered Markdown changelog card
+  app.selectTab('download');
+  const clCard = document.getElementById('dm-web-changelog-card');
+  assert.ok(clCard, 'Web Download tab must render #dm-web-changelog-card');
+  assert.match(clCard.textContent, /2026-12-10/);
+  assert.equal(clCard.querySelector('#dm-web-changelog-body h4.dm-md-h2')?.textContent, 'v0.1.2 更新亮点');
+  assert.equal(clCard.querySelector('#dm-web-changelog-body script'), null);
+
+  // Clicking the Changelog pill button on the Download card opens #dm-changelog-modal with rendered Markdown
+  const clBtn = document.getElementById('dm-download-changelog-btn');
+  assert.ok(clBtn, 'Download card must include #dm-download-changelog-btn');
+  clBtn.click();
+  const clModal = document.getElementById('dm-changelog-modal');
+  assert.ok(clModal, 'Changelog modal must open');
+  assert.equal(clModal.querySelector('#dm-changelog-modal-body strong')?.textContent, '连续轨迹');
+  app.closeModals();
+
+  // Clicking the topbar version badge also opens #dm-changelog-modal
+  const verBtn = document.getElementById('dm-lbar-changelog');
+  assert.ok(verBtn, 'Topbar version badge must be clickable for changelog');
+  verBtn.click();
+  assert.ok(document.getElementById('dm-changelog-modal'));
+  app.closeModals();
+  app.dispose();
+  overlay.dispose();
+});
+
+test('WebLauncherAdapter defaults to empty favorites and prunes legacy cached Local DMRun Server without removing custom favorites', async (t) => {
+  const { document } = setupDom(t);
+
+  // Helper checks: matches only legacy auto-seeded Local DMRun Server, never custom user favorites.
+  assert.equal(isLegacyDefaultLocalFavorite({ name: 'Local DMRun Server', address: 'http://127.0.0.1:8380', description: '' }), true);
+  assert.equal(
+    isLegacyDefaultLocalFavorite({ name: 'Custom Name', address: 'http://127.0.0.1:8380/', description: 'Local development instance (dmrun run ... --http 8380)' }),
+    true,
+  );
+  assert.equal(isLegacyDefaultLocalFavorite({ name: 'Local Dev', address: 'http://127.0.0.1:8380', description: 'Local test world' }), false);
+  assert.equal(isLegacyDefaultLocalFavorite({ name: 'Local DMRun Server', address: 'https://real.example', description: '' }), false);
+
+  // 1. Fresh WebLauncherAdapter starts with empty favorites (no hardcoded Local DMRun Server).
+  const freshAdapter = new WebLauncherAdapter({
+    fetchImpl: async () => new Response('not found', { status: 404 }),
+    storage: document.defaultView.localStorage,
+    openUrl: () => {},
+  });
+  const freshApp = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter: freshAdapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => freshApp.dispose());
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(document.querySelectorAll('#dm-station-ribbon [data-ribbon-station]').length, 0);
+  assert.doesNotMatch(document.getElementById('mount').textContent, /Local DMRun Server/);
+
+  // 2. Legacy cached localStorage entries are pruned on construction while preserving custom user favorites.
+  document.defaultView.localStorage.setItem(
+    'dmrun-web-launcher:favorites',
+    JSON.stringify([
+      { name: 'Local DMRun Server', address: 'http://127.0.0.1:8380', description: 'Local development instance (dmrun run ... --http 8380)' },
+      { name: 'Old Seed', address: 'http://127.0.0.1:8380', description: 'Local development instance' },
+      { name: 'Custom Local', address: 'http://127.0.0.1:8380', description: 'My personal dev box' },
+      { name: 'Orbital Relay', address: 'https://relay.example', description: 'Community station' },
+    ]),
+  );
+  const mount2 = document.createElement('div');
+  document.body.append(mount2);
+  const migratedAdapter = new WebLauncherAdapter({
+    fetchImpl: async () => new Response('not found', { status: 404 }),
+    storage: document.defaultView.localStorage,
+    openUrl: () => {},
+  });
+  const migratedApp = new LauncherApp({
+    doc: document,
+    mount: mount2,
+    adapter: migratedAdapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => { migratedApp.dispose(); mount2.remove(); });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const persistedFavs = JSON.parse(document.defaultView.localStorage.getItem('dmrun-web-launcher:favorites'));
+  assert.deepEqual(
+    persistedFavs.map((f) => f.name),
+    ['Custom Local', 'Orbital Relay'],
+    'one-time localStorage cleanup must prune legacy Local DMRun Server while keeping custom favorites',
+  );
+  assert.doesNotMatch(mount2.textContent, /Local DMRun Server/);
+  assert.match(mount2.textContent, /Custom Local/);
+  assert.match(mount2.textContent, /Orbital Relay/);
+
+  // 3. Even if a native host sends legacy Local DMRun Server in launcher_state, Discover/Home omits it.
+  const mount3 = document.createElement('div');
+  document.body.append(mount3);
+  const nativeApp = new LauncherApp({
+    doc: document,
+    mount: mount3,
+    adapter: new NativeLauncherAdapter(() => {}),
+    locale: 'zh-Hans',
+  });
+  t.after(() => { nativeApp.dispose(); mount3.remove(); });
+  nativeApp.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [
+      { name: 'Local DMRun Server', address: 'http://127.0.0.1:8380', description: 'Local development instance (dmrun run ... --http 8380)' },
+    ],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: 'https://dmrun.org/api/v1/servers',
+      error: null,
+      servers: [
+        { id: 's1', name: 'Discovered Station', address: 'https://discovered.example', players: 12, online: true },
+      ],
+      discoveredMirrors: [],
+    },
+    probes: {},
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  assert.doesNotMatch(mount3.textContent, /Local DMRun Server/);
+  assert.match(mount3.textContent, /Discovered Station/);
+  assert.equal(mount3.querySelectorAll('#dm-station-ribbon [data-ribbon-station]').length, 1);
+});
+
+test('Home Hero auto-rotation advances across stations, renders carousel controls, pauses on hover/modal/ribbon-pin, and cleans up on dispose', async (t) => {
+  const { window, document } = setupDom(t);
+  document.body.dataset.nativeMode = 'launcher';
+  const adapter = new NativeLauncherAdapter(() => {});
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 40,
+  });
+  t.after(() => app.dispose());
+
+  const waitForCondition = async (pred, timeoutMs = 500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return pred();
+  };
+
+  // With only 1 station, carousel controls must NOT appear.
+  const makeState = (servers) => ({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: 'https://dmrun.org/api/v1/servers',
+      error: null,
+      servers,
+      discoveredMirrors: [],
+    },
+    probes: {},
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+
+  app.applyLauncherState(makeState([
+    { id: 'a', name: 'Alpha Deck', address: 'https://alpha.example', players: 30, online: true },
+  ]));
+  assert.equal(document.getElementById('dm-hero-carousel-controls'), null);
+
+  // With 2 online + 1 offline station, rotationList contains the 2 online stations.
+  app.applyLauncherState(makeState([
+    { id: 'a', name: 'Alpha Deck', address: 'https://alpha.example', players: 30, online: true },
+    { id: 'b', name: 'Beta Outpost', address: 'https://beta.example', players: 20, online: true },
+    { id: 'c', name: 'Gamma Offline', address: 'https://gamma.example', players: 0, online: false },
+  ]));
+
+  const controls = document.getElementById('dm-hero-carousel-controls');
+  assert.ok(controls, 'Hero carousel controls must render when >= 2 rotation candidates exist');
+  assert.ok(document.getElementById('dm-hero-prev'));
+  assert.ok(document.getElementById('dm-hero-next'));
+  assert.equal(controls.querySelectorAll('.dm-hero-dot').length, 2, 'must rotate only online stations when >= 2 are online');
+  assert.equal(controls.querySelector('.dm-hero-carousel-count').textContent, '1 / 2');
+  assert.match(document.getElementById('dm-home-hero').textContent, /精选空间站/);
+  assert.match(document.getElementById('dm-home-hero').textContent, /Alpha Deck/);
+
+  // Auto-rotation tick advances Alpha Deck -> Beta Outpost.
+  assert.equal(
+    await waitForCondition(() => /Beta Outpost/.test(document.getElementById('dm-home-hero')?.textContent ?? '')),
+    true,
+    'auto-rotation must advance Hero to Beta Outpost',
+  );
+  assert.equal(document.querySelector('.dm-hero-carousel-count').textContent, '2 / 2');
+  assert.ok(document.querySelectorAll('.dm-hero-dot')[1].classList.contains('active'));
+
+  // Hovering #dm-home-hero pauses auto-rotation.
+  document.getElementById('dm-home-hero').dispatchEvent(new window.MouseEvent('mouseenter'));
+  await new Promise((r) => setTimeout(r, 110));
+  assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/, 'hover must pause rotation');
+  document.getElementById('dm-home-hero').dispatchEvent(new window.MouseEvent('mouseleave'));
+
+  // Opening a modal also pauses auto-rotation.
+  document.getElementById('dm-hero-prev').click();
+  assert.match(document.getElementById('dm-home-hero').textContent, /Alpha Deck/);
+  app.openDossierModal('https://alpha.example');
+  await new Promise((r) => setTimeout(r, 110));
+  assert.match(document.getElementById('dm-home-hero').textContent, /Alpha Deck/, 'open modal must pause rotation');
+  app.closeModals();
+
+  // Clicking #dm-hero-next / #dm-hero-prev / .dm-hero-dot navigates cleanly.
+  document.getElementById('dm-hero-next').click();
+  assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/);
+  document.querySelectorAll('.dm-hero-dot')[0].click();
+  assert.match(document.getElementById('dm-home-hero').textContent, /Alpha Deck/);
+
+  // Clicking a ribbon card pins the selection and pauses auto-rotation.
+  document.querySelector('#dm-station-ribbon [data-ribbon-station="https://beta.example"]').click();
+  assert.match(document.getElementById('dm-home-hero').textContent, /当前空间站/);
+  assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/);
+  await new Promise((r) => setTimeout(r, 110));
+  assert.match(document.getElementById('dm-home-hero').textContent, /Beta Outpost/, 'ribbon selection must stay pinned');
+
+  // Resuming via carousel toggle re-enables auto-rotation.
+  document.getElementById('dm-hero-rotate-toggle').click();
+  assert.match(document.getElementById('dm-home-hero').textContent, /精选空间站/);
+  assert.equal(
+    await waitForCondition(() => /Alpha Deck/.test(document.getElementById('dm-home-hero')?.textContent ?? '')),
+    true,
+    'resuming rotation must advance Hero back to Alpha Deck',
+  );
+
+  // Fallback: when fewer than 2 stations are online, rotates across all discovered stations.
+  app.applyLauncherState(makeState([
+    { id: 'a', name: 'Alpha Deck', address: 'https://alpha.example', players: 10, online: true },
+    { id: 'c', name: 'Gamma Offline', address: 'https://gamma.example', players: 0, online: false },
+  ]));
+  assert.equal(document.querySelectorAll('.dm-hero-dot').length, 2);
+  assert.equal(
+    await waitForCondition(() => /Gamma Offline/.test(document.getElementById('dm-home-hero')?.textContent ?? '')),
+    true,
+    'when fewer than 2 stations are online, rotation must cover all discovered stations',
+  );
+
+  // Switching away from Home tab and disposing must cleanly stop the rotation timer (zero leaked ticks).
+  app.selectTab('sites');
+  app.dispose();
+  let ticksAfterDispose = 0;
+  const origRender = app.renderBody.bind(app);
+  app.renderBody = () => { ticksAfterDispose += 1; return origRender(); };
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(ticksAfterDispose, 0, 'dispose must clear hero rotation timer cleanly');
+});
+
+test('WebLauncherAdapter.fetchReleases fails over across mirror origins and canonical dmrun.org', async (t) => {
+  const { document } = setupDom(t);
+
+  // 1. URL builder maps hub.dmrun.org to portal origin, deduplicates, and appends canonical dmrun.org.
+  assert.deepEqual(
+    buildReleaseManifestUrls('/api/v1/releases', [
+      'https://mirror-cn.example/api/v1/servers',
+      'https://hub.dmrun.org/api/v1/servers',
+      'https://mirror.custom.example:8443/api/v1/servers',
+      'https://dmrun.org/api/v1/servers',
+    ]),
+    [
+      '/api/v1/releases',
+      'https://mirror-cn.example/api/v1/releases',
+      'https://dmrun.org/api/v1/releases',
+      'https://mirror.custom.example:8443/api/v1/releases',
+    ],
+  );
+
+  // 2. End-to-end failover: primary 503 -> mirror 1 invalid JSON -> mirror 2 throws -> canonical dmrun.org 200 succeeds!
+  const fetchedReleasesUrls = [];
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.endsWith('/api/v1/releases')) fetchedReleasesUrls.push(s);
+    if (s === '/api/v1/releases') return new Response('primary down', { status: 503 });
+    if (s === 'https://mirror-empty.example/api/v1/releases') return Response.json({ ok: true });
+    if (s === 'https://mirror-cn.example/api/v1/releases') throw new Error('ECONNRESET');
+    if (s === 'https://dmrun.org/api/v1/releases') {
+      return Response.json({
+        version: '0.4.2',
+        published_at: '2026-12-10T06:00:00Z',
+        release_notes: '## Failover Verified\n- Mirror failover active',
+        artifacts: [
+          {
+            platform: 'windows',
+            label: 'Windows Installer (.exe)',
+            filename: 'DMRun-Client-Setup-0.4.2-x86_64.exe',
+            urls: {
+              cn: 'https://mirror-cn.example/releases/DMRun-Client-Setup-0.4.2-x86_64.exe',
+              global: 'https://dmrun.org/releases/DMRun-Client-Setup-0.4.2-x86_64.exe',
+            },
+          },
+        ],
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const adapter = new WebLauncherAdapter({
+    fetchImpl: mockFetch,
+    storage: null,
+    defaultMirrors: [
+      'https://mirror-empty.example/api/v1/servers',
+      'https://mirror-cn.example/api/v1/servers',
+    ],
+    openUrl: () => {},
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => app.dispose());
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.deepEqual(fetchedReleasesUrls, [
+    '/api/v1/releases',
+    'https://mirror-empty.example/api/v1/releases',
+    'https://mirror-cn.example/api/v1/releases',
+    'https://dmrun.org/api/v1/releases',
+  ]);
+  assert.equal(document.getElementById('dm-lbar-changelog')?.textContent, 'v0.4.2');
+  app.selectTab('download');
+  assert.match(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /Failover Verified/);
+  assert.equal(
+    document.querySelector('#dm-web-download-card a[data-artifact-kind="win-exe"]')?.href,
+    'https://mirror-cn.example/releases/DMRun-Client-Setup-0.4.2-x86_64.exe',
+  );
+});
+
+test('Hub Unified Login: BYOND One-Click failover + poll + Bind DMRun, 8-char fallback redeem, pure dmrun.org claim/link, and Host @dmrun ckey notice', async (t) => {
+  const { window, document } = setupDom(t);
+
+  const makePassport = (claims) => {
+    const payload = Buffer.from(JSON.stringify({
+      iss: 'https://dmrun.org',
+      sub: 'user-1',
+      iat: Math.floor(Date.now() / 1000) - 10,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      namespace: 'dmrun',
+      ...claims,
+    }), 'utf8').toString('base64url');
+    return `dmrp1.${payload}.fakesig`;
+  };
+
+  // 1. deriveHubApiOrigins puts pageOrigin first, deduplicates, and ends with https://dmrun.org.
+  assert.deepEqual(
+    deriveHubApiOrigins(
+      [
+        'https://mirror-cn.example/api/v1/servers',
+        'https://custom.mirror.example:8443/api/v1/servers',
+      ],
+      'https://mirror-edge.example',
+    ),
+    [
+      'https://mirror-edge.example',
+      'https://mirror-cn.example',
+      'https://custom.mirror.example:8443',
+      'https://dmrun.org',
+    ],
+  );
+  assert.deepEqual(
+    deriveHubApiOrigins(['https://hub.dmrun.org/api/v1/servers']),
+    ['https://dmrun.org'],
+  );
+
+  // 2. decodeHubPassportSummary decodes valid tokens and rejects expired tokens.
+  const expiredToken = makePassport({
+    key: 'OldUser',
+    ckey: 'olduser',
+    exp: Math.floor(Date.now() / 1000) - 5,
+  });
+  assert.equal(decodeHubPassportSummary(expiredToken), null);
+  const byondOnlyPassport = makePassport({
+    key: 'Alice',
+    ckey: 'alice',
+    email: null,
+    email_verified: false,
+    byond_ckey: 'alice',
+    byond_display_key: 'Alice',
+    byond_verified: true,
+    has_dmrun_account: false,
+  });
+  const boundPassport = makePassport({
+    key: 'Alice',
+    ckey: 'alice',
+    email: 'alice@example.com',
+    email_verified: true,
+    byond_ckey: 'alice',
+    byond_display_key: 'Alice',
+    byond_verified: true,
+    has_dmrun_account: true,
+  });
+  const decoded = decodeHubPassportSummary(byondOnlyPassport);
+  assert.equal(decoded?.byondVerified, true);
+  assert.equal(decoded?.hasDmrunAccount, false);
+  assert.equal(decoded?.byondDisplayKey, 'Alice');
+
+  const waitFor = async (pred, timeoutMs = 800) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return pred();
+  };
+
+  // 3. End-to-end WebLauncherAdapter BYOND One-Click with mirror failover -> poll verified -> Bind DMRun account!
+  const opened = [];
+  const apiCalls = [];
+  let pollCount = 0;
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    const authHeader = init.headers?.Authorization ?? init.headers?.authorization ?? null;
+    if (s.includes('/api/v1/auth/')) {
+      apiCalls.push({ url: s, method: init.method || 'GET', body, authHeader });
+    }
+    if (s === 'https://mirror-down.example/api/v1/auth/byond/start') {
+      return new Response('mirror down', { status: 503 });
+    }
+    if (s === 'https://dmrun.org/api/v1/auth/byond/start') {
+      return Response.json({
+        ok: true,
+        session_id: 'sess-oneclick-1',
+        mode: body?.mode || 'login',
+        byond_url: 'byond://auth.dmrun.org:8382',
+        expires_in: 300,
+      });
+    }
+    if (s === 'https://dmrun.org/api/v1/auth/byond/poll?session_id=sess-oneclick-1') {
+      pollCount += 1;
+      if (pollCount <= 1) return Response.json({ status: 'pending' });
+      return Response.json({
+        status: 'verified',
+        passport: byondOnlyPassport,
+      });
+    }
+    if (s === 'https://dmrun.org/api/v1/auth/send-code') {
+      return Response.json({ ok: true, expires_in: 900, cooldown: 60 });
+    }
+    if (s === 'https://dmrun.org/api/v1/auth/byond/bind-dmrun') {
+      assert.equal(authHeader, `Bearer ${byondOnlyPassport}`);
+      assert.equal(body.email, 'alice@example.com');
+      assert.equal(body.code, '654321');
+      assert.equal(body.password, 'supersecret8');
+      return Response.json({ ok: true, passport: boundPassport });
+    }
+    if (s === 'https://dmrun.org/api/v1/auth/byond/redeem') {
+      assert.equal(body.code, 'WXYZ-1234');
+      return Response.json({ ok: true, passport: byondOnlyPassport });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const adapter = new WebLauncherAdapter({
+    fetchImpl: mockFetch,
+    storage: window.localStorage,
+    openUrl: (url, newTab) => opened.push({ url, newTab }),
+    defaultMirrors: ['https://mirror-down.example/api/v1/servers'],
+    hubOrigin: null,
+    hubPollIntervalMs: 15,
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => app.dispose());
+
+  // Open auth modal from Web topbar account pill!
+  document.getElementById('dm-lbar-account').click();
+  assert.ok(document.getElementById('dm-auth-modal'));
+  const oneClickBtn = document.getElementById('dm-btn-byond-oneclick');
+  assert.ok(oneClickBtn, '#dm-btn-byond-oneclick must render in Auth modal');
+  assert.match(oneClickBtn.textContent, /BYOND 一键登录/);
+
+  // Click BYOND One-Click -> fails over from mirror-down.example to dmrun.org -> opens DreamSeeker -> polls to verified!
+  oneClickBtn.click();
+  assert.equal(
+    await waitFor(() => Boolean(document.getElementById('dm-btn-byond-cancel'))),
+    true,
+    'pending waiting box must appear after start',
+  );
+  assert.deepEqual(opened, [{ url: 'byond://auth.dmrun.org:8382', newTab: false }]);
+  assert.equal(document.getElementById('dm-btn-byond-reopen')?.getAttribute('href'), 'byond://auth.dmrun.org:8382');
+  assert.ok(
+    apiCalls.some((c) => c.url === 'https://mirror-down.example/api/v1/auth/byond/start'),
+    'must attempt first mirror before failing over',
+  );
+  assert.ok(
+    apiCalls.some((c) => c.url === 'https://dmrun.org/api/v1/auth/byond/start'),
+    'must fail over to dmrun.org',
+  );
+
+  // Wait for poll -> verified -> displays BYOND Verified badge (no @dmrun) + Bind DMRun button!
+  assert.equal(
+    await waitFor(() => Boolean(document.getElementById('dm-hub-account-card'))),
+    true,
+    'poll verified must transition to #dm-hub-account-card',
+  );
+  assert.equal(window.localStorage.getItem('dmrun-web-launcher:hubPassport'), byondOnlyPassport);
+  const hubCard = document.getElementById('dm-hub-account-card');
+  assert.match(hubCard.textContent, /BYOND 已验证 · Alice/);
+  assert.doesNotMatch(hubCard.textContent, /Alice@dmrun/);
+  assert.equal(document.getElementById('dm-lbar-account')?.dataset.signedIn, 'true');
+
+  // Toggle Bind DMRun form, send purpose:'bind' code, and submit hub_bind_dmrun!
+  const openBindBtn = document.getElementById('dm-btn-open-bind-dmrun');
+  assert.ok(openBindBtn, '#dm-btn-open-bind-dmrun must be shown when !hasDmrunAccount');
+  openBindBtn.click();
+  const bindForm = document.getElementById('dm-bind-dmrun-form');
+  assert.ok(bindForm);
+  const emailIn = document.getElementById('dm-bind-email');
+  emailIn.value = 'alice@example.com';
+  emailIn.dispatchEvent(new window.Event('input'));
+  document.getElementById('dm-btn-bind-send-code').click();
+  assert.equal(
+    await waitFor(() => apiCalls.some((c) => c.url.endsWith('/api/v1/auth/send-code') && c.body?.purpose === 'bind')),
+    true,
+    'must call send-code with purpose=bind',
+  );
+
+  const codeIn = document.getElementById('dm-bind-code');
+  const passIn = document.getElementById('dm-bind-password');
+  codeIn.value = '654321';
+  codeIn.dispatchEvent(new window.Event('input'));
+  passIn.value = 'supersecret8';
+  passIn.dispatchEvent(new window.Event('input'));
+  document.getElementById('dm-bind-dmrun-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+
+  assert.equal(
+    await waitFor(() => /已绑定 DMRun 账号 \(alice@example\.com\)/.test(document.getElementById('dm-hub-account-card')?.textContent ?? '')),
+    true,
+    'binding DMRun account must update card to show bound email pill',
+  );
+  assert.equal(document.getElementById('dm-btn-open-bind-dmrun'), null);
+  assert.equal(window.localStorage.getItem('dmrun-web-launcher:hubPassport'), boundPassport);
+
+  // Logout clears passport & localStorage, then test 8-char fallback code redemption!
+  document.getElementById('dm-btn-hub-logout').click();
+  assert.equal(window.localStorage.getItem('dmrun-web-launcher:hubPassport'), null);
+  assert.ok(document.getElementById('dm-btn-byond-oneclick'));
+
+  // Start again with poll stuck pending, verify copyable address + Ctrl+O hint, then redeem via 8-char fallback code!
+  pollCount = -100; // keep poll pending
+  document.getElementById('dm-btn-byond-oneclick').click();
+  assert.equal(
+    await waitFor(() => Boolean(document.getElementById('dm-byond-fallback-code'))),
+    true,
+  );
+  const addrInput = document.getElementById('dm-byond-addr');
+  const copyBtn = document.getElementById('dm-btn-byond-copy');
+  assert.ok(addrInput && addrInput.readOnly, 'must render readonly #dm-byond-addr input');
+  assert.equal(addrInput.value, 'byond://auth.dmrun.org:8382');
+  assert.ok(copyBtn, 'must render #dm-btn-byond-copy button');
+  const hintText = document.querySelector('.dm-byond-fallback-hint')?.textContent ?? '';
+  assert.match(hintText, /Ctrl\+O/);
+  assert.match(hintText, /DreamSeeker/);
+  const copiedValues = [];
+  Object.defineProperty(window.navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: async (text) => { copiedValues.push(text); } },
+  });
+  copyBtn.click();
+  assert.equal(await waitFor(() => copyBtn.textContent === '已复制'), true);
+  assert.equal(copiedValues[0], 'byond://auth.dmrun.org:8382');
+
+  const fbInput = document.getElementById('dm-byond-fallback-code');
+  fbInput.value = 'WXYZ-1234';
+  fbInput.dispatchEvent(new window.Event('input'));
+  document.getElementById('dm-btn-byond-redeem').closest('form').dispatchEvent(
+    new window.Event('submit', { bubbles: true, cancelable: true }),
+  );
+  assert.equal(
+    await waitFor(() => Boolean(document.getElementById('dm-hub-account-card'))),
+    true,
+    '8-char fallback code redeem must authenticate and render #dm-hub-account-card',
+  );
+
+  // 4. Web Features tab renders #dm-host-ckey-notice reminding hosts about @dmrun in admins.txt / whitelists / configs!
+  app.closeModals();
+  app.selectTab('features');
+  const webNotice = document.getElementById('dm-host-ckey-notice');
+  assert.ok(webNotice, 'Web Features host guide must render #dm-host-ckey-notice');
+  assert.match(webNotice.textContent, /@dmrun/);
+  assert.match(webNotice.textContent, /admins\.txt/);
+
+  // 5. Native mode: pure dmrun.org account shows <key>@dmrun + #dm-btn-claim-byond (mode:'link'),
+  //    1-click Passport apply to passport_hub station, and Native Workshop Host card renders #dm-host-ckey-notice!
+  const mountNative = document.createElement('div');
+  document.body.append(mountNative);
+  const sent = [];
+  const nativeApp = new LauncherApp({
+    doc: document,
+    mount: mountNative,
+    adapter: new NativeLauncherAdapter((msg) => sent.push(msg)),
+    locale: 'zh-Hans',
+  });
+  t.after(() => { nativeApp.dispose(); mountNative.remove(); });
+
+  const pureDmrunPassport = makePassport({
+    key: 'Bob',
+    ckey: 'bob',
+    email: 'bob@example.com',
+    email_verified: true,
+    byond_verified: false,
+    has_dmrun_account: true,
+  });
+  nativeApp.applyLauncherState({
+    t: 'launcher_state',
+    version: '1.0.0',
+    favorites: [{ name: 'Passport Station', address: 'https://pass.station.example', description: 'Hub Passport' }],
+    recentAddresses: [],
+    directory: { loading: false, activeMirror: 'https://dmrun.org/api/v1/servers', error: null, servers: [], discoveredMirrors: [] },
+    probes: {
+      'https://pass.station.example': {
+        online: true,
+        players: 10,
+        authConfig: { mode: 'email', passportHub: { enabled: true, issuer: 'https://dmrun.org' } },
+      },
+    },
+    sessions: {},
+    hubAccount: {
+      key: 'Bob',
+      ckey: 'bob',
+      email: 'bob@example.com',
+      emailVerified: true,
+      byondVerified: false,
+      hasDmrunAccount: true,
+      passport: pureDmrunPassport,
+    },
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '/ws', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+
+  nativeApp.openAuthModal('https://pass.station.example');
+  const nativeHubCard = mountNative.querySelector('#dm-hub-account-card');
+  assert.ok(nativeHubCard);
+  assert.match(nativeHubCard.textContent, /Bob@dmrun/);
+  const claimBtn = mountNative.querySelector('#dm-btn-claim-byond');
+  assert.ok(claimBtn, 'pure dmrun.org account must display #dm-btn-claim-byond');
+  sent.length = 0;
+  claimBtn.click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_auth_submit')?.payload,
+    { kind: 'hub_byond_start', mode: 'link', address: 'https://pass.station.example' },
+  );
+
+  const applyBtn = mountNative.querySelector('#dm-btn-apply-hub-passport');
+  assert.ok(applyBtn, 'station with passportHub enabled must show 1-click apply button');
+  sent.length = 0;
+  applyBtn.click();
+  assert.equal(sent.find((m) => m.action === 'launcher_auth_submit')?.payload?.kind, 'paste_passport');
+  assert.equal(sent.find((m) => m.action === 'launcher_auth_submit')?.payload?.value, pureDmrunPassport);
+
+  // Native Workshop Host card renders #dm-host-ckey-notice!
+  nativeApp.closeModals();
+  nativeApp.selectTab('host');
+  const nativeNotice = mountNative.querySelector('#dm-host-ckey-notice');
+  assert.ok(nativeNotice, 'Native Workshop Host card must render #dm-host-ckey-notice');
+  assert.match(nativeNotice.textContent, /@dmrun/);
+  assert.match(nativeNotice.textContent, /admins\.txt/);
+});
+
+test('SettingsOverlay preserves scrollTop on toggle/applySettingsState and resets on tab switch or fresh open', (t) => {
+  const { document } = setupDom(t);
+  const patches = [];
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'zh-Hans',
+    callbacks: {
+      onUpdateSettings: (p) => patches.push(p),
+      onSetTelemetryStream: () => {},
+    },
+  });
+  t.after(() => overlay.dispose());
+
+  overlay.open();
+  const drawer = document.querySelector('.dm-settings-drawer');
+  const bodyEl = document.querySelector('.dm-settings-body');
+  assert.ok(drawer && bodyEl, 'drawer and bodyEl must mount');
+
+  // Emulate real Chromium/WebView2 behavior: detaching bodyEl inside replaceChildren() resets scrollTop to 0.
+  const origReplace = drawer.replaceChildren.bind(drawer);
+  drawer.replaceChildren = (...nodes) => {
+    origReplace(...nodes);
+    if (!drawer.contains(bodyEl)) bodyEl.scrollTop = 0;
+  };
+
+  bodyEl.scrollTop = 340;
+  const spatialCb = document.getElementById('dm-opt-spatial');
+  assert.ok(spatialCb, 'spatial acoustics checkbox must exist');
+  spatialCb.focus();
+  assert.equal(document.activeElement, spatialCb);
+
+  // Toggle "空间声学" and round-trip applySettingsState() as Rust does.
+  spatialCb.checked = false;
+  spatialCb.dispatchEvent(new document.defaultView.Event('change'));
+  assert.deepEqual(patches.at(-1), { audio: { spatialAcoustics: false } });
+  overlay.applySettingsState({ audio: { spatial_acoustics: false } });
+
+  assert.equal(bodyEl.scrollTop, 340, 'bodyEl.scrollTop must be preserved across applySettingsState()');
+  assert.equal(document.activeElement?.id, 'dm-opt-spatial', 'focus must stay on toggled control');
+  const tooltip = document.querySelector('.dm-settings-tooltip');
+  assert.equal(tooltip?.classList.contains('open'), false, 'focus restoration must not pop a stray tooltip');
+
+  // Clicking the already-active section tab keeps current scroll position.
+  const allTab = drawer.querySelector('[data-settings-tab="all"]');
+  allTab.click();
+  assert.equal(bodyEl.scrollTop, 340);
+
+  // Switching to a different category tab explicitly resets scrollTop to 0.
+  const audioTab = drawer.querySelector('[data-settings-tab="audio"]');
+  audioTab.click();
+  assert.equal(bodyEl.scrollTop, 0, 'switching section tab must reset scrollTop to 0');
+
+  // Scrolling, closing, and opening fresh resets scrollTop to 0.
+  bodyEl.scrollTop = 210;
+  overlay.close();
+  overlay.open();
+  assert.equal(bodyEl.scrollTop, 0, 'opening SettingsOverlay fresh from closed state must reset scrollTop to 0');
+});
+
+test('LauncherApp hides Local Key auth when pubkey_auth is false, auto-switches tabs, and localizes 404/pubkey_disabled', (t) => {
+  const { document } = setupDom(t);
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const sent = [];
+  const app = new LauncherApp({
+    doc: document,
+    mount,
+    adapter: new NativeLauncherAdapter((msg) => sent.push(msg)),
+    locale: 'zh-Hans',
+  });
+  t.after(() => { app.dispose(); mount.remove(); });
+
+  const makeState = (probes) => ({
+    t: 'launcher_state',
+    version: '1.0.0',
+    localIdentityFingerprint: 'aa:bb:cc:dd:ee',
+    favorites: [
+      { name: 'EmailStation', address: 'https://email.station.example/play/', description: 'No pubkey' },
+      { name: 'KeyStation', address: 'https://pubkey.station.example', description: 'Pubkey enabled' },
+      { name: 'TokenStation', address: 'https://token.station.example', description: 'Token only' },
+    ],
+    recentAddresses: [],
+    directory: {
+      loading: false,
+      activeMirror: 'https://dmrun.org/api/v1/servers',
+      error: null,
+      servers: [
+        // Stale directory entry claims pubkeyAuth=true, but probe explicitly reports pubkey_auth=false.
+        { name: 'EmailStation', address: 'https://email.station.example/play/', pubkeyAuth: true },
+      ],
+      discoveredMirrors: [],
+    },
+    probes,
+    sessions: {},
+    hubAccount: null,
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '/ws', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], assetCounts: null,
+      engineAvailable: true, enginePath: null, studioDistAvailable: true, vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+
+  app.applyLauncherState(makeState({
+    'https://email.station.example/play': {
+      online: true,
+      players: 12,
+      authConfig: { mode: 'email', pubkey_auth: false, passport_hub: { enabled: true } },
+    },
+    'https://pubkey.station.example': {
+      online: true,
+      players: 4,
+      authConfig: { mode: 'email', pubkeyAuth: true },
+    },
+    'https://token.station.example': {
+      online: true,
+      players: 1,
+      authConfig: { mode: 'token', pubkeyAuth: false },
+    },
+  }));
+
+  // 1. Server with pubkeyAuth=true exposes Local Key tab & button, and formats 404/pubkey_disabled cleanly.
+  app.openAuthModal('https://pubkey.station.example');
+  const keyTab = mount.querySelector('[data-auth-tab="keypair"]');
+  assert.ok(keyTab, 'server with pubkeyAuth=true must display Local Key tab');
+  keyTab.click();
+  const keyBtn = mount.querySelector('#dm-auth-pubkey-btn');
+  assert.ok(keyBtn, 'Local Key tab must render #dm-auth-pubkey-btn');
+  sent.length = 0;
+  keyBtn.click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_auth_submit')?.payload,
+    { address: 'https://pubkey.station.example', kind: 'pubkey' },
+  );
+
+  // Raw HTTP 404 from pubkey submit renders friendly Chinese copy instead of "not_found (HTTP 404)".
+  app.applyAuthFeedback({
+    t: 'launcher_auth_feedback',
+    address: 'https://pubkey.station.example',
+    isError: true,
+    message: 'not_found (HTTP 404)',
+  });
+  const feedbackEl = mount.querySelector('.dm-feedback-box.err');
+  assert.ok(feedbackEl);
+  assert.match(feedbackEl.textContent, /该服务器未启用本机密钥指纹登录/);
+  assert.doesNotMatch(feedbackEl.textContent, /not_found \(HTTP 404\)/);
+
+  // Explicit pubkey_disabled error formats cleanly in English too.
+  app.setLocale('en');
+  app.applyAuthFeedback({
+    t: 'launcher_auth_feedback',
+    address: 'https://pubkey.station.example',
+    isError: true,
+    message: 'pubkey_disabled',
+  });
+  assert.match(mount.querySelector('.dm-feedback-box.err').textContent, /does not have local key fingerprint sign-in enabled/);
+  app.setLocale('zh-Hans');
+
+  // 2. Selecting/opening server with pubkey_auth=false while on keypair tab hides Local Key and auto-switches to email.
+  app.openAuthModal('https://email.station.example/play/');
+  assert.equal(mount.querySelector('[data-auth-tab="keypair"]'), null, 'Local Key tab must be hidden when pubkey_auth=false');
+  assert.equal(mount.querySelector('#dm-auth-pubkey-btn'), null, 'Local Key button must be hidden when pubkey_auth=false');
+  assert.equal(mount.querySelector('[data-auth-tab="email"]')?.getAttribute('aria-pressed'), 'true');
+
+  // 3. Switching from keypair on pubkey station to token-only station auto-switches to token tab.
+  app.openAuthModal('https://pubkey.station.example');
+  mount.querySelector('[data-auth-tab="keypair"]').click();
+  assert.equal(mount.querySelector('[data-auth-tab="keypair"]').getAttribute('aria-pressed'), 'true');
+  app.openAuthModal('https://token.station.example');
+  assert.equal(mount.querySelector('[data-auth-tab="keypair"]'), null);
+  assert.equal(mount.querySelector('[data-auth-tab="token"]')?.getAttribute('aria-pressed'), 'true');
+
+  // 4. Live probe update disabling pubkey_auth while modal is open on Local Key auto-switches to email immediately.
+  app.openAuthModal('https://pubkey.station.example');
+  mount.querySelector('[data-auth-tab="keypair"]').click();
+  assert.ok(mount.querySelector('#dm-auth-pubkey-btn'));
+  app.applyLauncherState(makeState({
+    'https://pubkey.station.example': {
+      online: true,
+      players: 4,
+      authConfig: { mode: 'email', pubkey_auth: false },
+    },
+  }));
+  assert.equal(mount.querySelector('[data-auth-tab="keypair"]'), null);
+  assert.equal(mount.querySelector('#dm-auth-pubkey-btn'), null);
+  assert.equal(mount.querySelector('[data-auth-tab="email"]')?.getAttribute('aria-pressed'), 'true');
+});
+
+test('web Download tab renders recent 5 historical versions and switches mirror URLs cleanly', (t) => {
+  const { document } = setupDom(t);
+  const mount = document.getElementById('mount');
+  const adapter = new WebLauncherAdapter({
+    fetchImpl: async () => new Response('not needed', { status: 404 }),
+    storage: null,
+    openUrl: () => {},
+  });
+  const app = new LauncherApp({
+    doc: document,
+    mount,
+    adapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => app.dispose());
+  app.selectTab('download');
+
+  const makeHistoryEntry = (v, isLatest) => ({
+    version: v,
+    tag: `v${v}`,
+    published_at: `2026-12-1${v.endsWith('11') ? '1' : '0'}T12:00:00Z`,
+    release_notes: `## v${v}\n- Notes for ${v}`,
+    is_latest: isLatest,
+    mirrors: {
+      cn: {
+        label: '社区直连镜像',
+        baseUrl: 'https://mirror.example.org',
+        files: [
+          {
+            os: 'windows',
+            label: 'Windows Installer (.exe)',
+            label_zh: 'Windows 一键安装程序 (.exe)',
+            filename: 'DMRun-Client-Setup-x86_64.exe',
+            url: `https://mirror.example.org/releases/v${v}/DMRun-Client-Setup-x86_64.exe`,
+            sha256: 'a'.repeat(64),
+            sizeBytes: 36_000_000,
+          },
+          {
+            os: 'linux',
+            label: 'Linux Portable (.tar.gz)',
+            label_zh: 'Linux 便携压缩包 (.tar.gz)',
+            filename: 'dmrun-client-linux-x86_64.tar.gz',
+            url: `https://mirror.example.org/releases/v${v}/dmrun-client-linux-x86_64.tar.gz`,
+            sha256: 'b'.repeat(64),
+            sizeBytes: 24_000_000,
+          },
+        ],
+      },
+      global: {
+        label: 'Global CDN',
+        baseUrl: 'https://dmrun.org',
+        files: [
+          {
+            os: 'windows',
+            label: 'Windows Installer (.exe)',
+            label_zh: 'Windows 一键安装程序 (.exe)',
+            filename: 'DMRun-Client-Setup-x86_64.exe',
+            url: `https://dmrun.org/releases/v${v}/DMRun-Client-Setup-x86_64.exe`,
+            sha256: 'a'.repeat(64),
+            sizeBytes: 36_000_000,
+          },
+          {
+            os: 'linux',
+            label: 'Linux Portable (.tar.gz)',
+            label_zh: 'Linux 便携压缩包 (.tar.gz)',
+            filename: 'dmrun-client-linux-x86_64.tar.gz',
+            url: `https://dmrun.org/releases/v${v}/dmrun-client-linux-x86_64.tar.gz`,
+            sha256: 'b'.repeat(64),
+            sizeBytes: 24_000_000,
+          },
+        ],
+      },
+    },
+  });
+
+  // Pass 6 entries -> UI must strictly cap at 5.
+  app.applyReleasesManifest({
+    version: '0.1.11',
+    published_at: '2026-12-11T12:00:00Z',
+    release_notes: '## v0.1.11\n- Smooth 90 FPS animations',
+    mirrors: makeHistoryEntry('0.1.11', true).mirrors,
+    history: [
+      makeHistoryEntry('0.1.11', true),
+      makeHistoryEntry('0.1.10', false),
+      makeHistoryEntry('0.1.9', false),
+      makeHistoryEntry('0.1.8', false),
+      makeHistoryEntry('0.1.7', false),
+      makeHistoryEntry('0.1.6', false),
+    ],
+  });
+
+  const histCard = document.getElementById('dm-web-history-card');
+  assert.ok(histCard, 'history card must render when >=2 releases exist');
+  const rows = Array.from(histCard.querySelectorAll('.dm-history-item'));
+  assert.equal(rows.length, 5, 'history card must display at most 5 recent versions');
+  assert.deepEqual(
+    rows.map((el) => el.dataset.historyTag),
+    ['v0.1.11', 'v0.1.10', 'v0.1.9', 'v0.1.8', 'v0.1.7'],
+  );
+  // First previous release (v0.1.10) is expanded by default for instant rollback access.
+  assert.equal(rows[0].open, false);
+  assert.equal(rows[1].open, true);
+
+  // Default zh-Hans uses mirror URLs.
+  const v0110LinkCn = histCard.querySelector('a[data-history-artifact="v0.1.10"]');
+  assert.ok(v0110LinkCn);
+  assert.match(v0110LinkCn.href, /^https:\/\/mirror\.example\.org\/releases\/v0\.1\.10\//);
+
+  // Switching mirror toggle to global updates all historical download URLs immediately.
+  const globalBtn = document.querySelector('#dm-download-mirror-seg button[data-download-mirror="global"]');
+  assert.ok(globalBtn);
+  globalBtn.click();
+  const v0110LinkGlobal = document.querySelector('#dm-web-history-card a[data-history-artifact="v0.1.10"]');
+  assert.ok(v0110LinkGlobal);
+  assert.match(v0110LinkGlobal.href, /^https:\/\/dmrun\.org\/releases\/v0\.1\.10\//);
+
+  // Verify every supported locale defines the 4 new history copy keys.
+  for (const loc of SUPPORTED_LOCALES) {
+    assert.ok(LAUNCHER_COPY[loc.code].historyTitle, `missing historyTitle in ${loc.code}`);
+    assert.ok(LAUNCHER_COPY[loc.code].historySubtitle, `missing historySubtitle in ${loc.code}`);
+    assert.ok(LAUNCHER_COPY[loc.code].historyLatestBadge, `missing historyLatestBadge in ${loc.code}`);
+    assert.ok(LAUNCHER_COPY[loc.code].historyNotesToggle, `missing historyNotesToggle in ${loc.code}`);
+  }
+});
+
+test('SettingsOverlay Performance preset, Ultra -> Balanced GI reset, reducePlaneFilters, gpuPreference across 7 locales, and launcher shortcut shield', (t) => {
+  const { window, document } = setupDom(t);
+  const patches = [];
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.body,
+    isNative: true,
+    locale: 'zh-Hans',
+    callbacks: {
+      onUpdateSettings: (patch) => patches.push(patch),
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: () => {},
+    },
+  });
+  overlay.open('display');
+
+  // 1) Performance preset button exists first and applies full low-end GPU bundle.
+  const presetBtns = Array.from(document.querySelectorAll('[data-preset-option]'));
+  assert.deepEqual(
+    presetBtns.map((b) => b.dataset.presetOption),
+    ['performance', 'crisp_pixel', 'balanced', 'ultra'],
+  );
+  assert.equal(presetBtns[0].textContent, '极速 / 低配');
+  assert.doesNotMatch(presetBtns[0].textContent, /[()（）]/);
+  assert.ok(presetBtns[0].dataset.tooltip && presetBtns[0].dataset.tooltip.length > 10);
+
+  patches.length = 0;
+  presetBtns[0].click();
+  assert.equal(overlay.getState().render.preset, 'performance');
+  assert.equal(overlay.getState().render.resolutionScale, 1.0);
+  assert.equal(overlay.getState().render.antiAliasing, false);
+  assert.equal(overlay.getState().render.fogOfWar, false);
+  assert.equal(overlay.getState().render.radianceCascades, false);
+  assert.equal(overlay.getState().render.reducePlaneFilters, true);
+  assert.equal(patches.at(-1)?.render?.preset, 'performance');
+  assert.equal(patches.at(-1)?.render?.reducePlaneFilters, true);
+
+  // 2) Ultra -> Balanced resets radianceCascades to false (regression fix) and reducePlaneFilters to false.
+  document.querySelector('[data-preset-option="ultra"]').click();
+  assert.equal(overlay.getState().render.radianceCascades, true);
+  assert.equal(overlay.getState().render.fogOfWar, true);
+  assert.equal(overlay.getState().render.antiAliasing, true);
+  assert.equal(overlay.getState().render.reducePlaneFilters, false);
+
+  document.querySelector('[data-preset-option="balanced"]').click();
+  assert.equal(overlay.getState().render.preset, 'balanced');
+  assert.equal(overlay.getState().render.antiAliasing, true);
+  assert.equal(overlay.getState().render.radianceCascades, false);
+  assert.equal(overlay.getState().render.reducePlaneFilters, false);
+  assert.equal(patches.at(-1)?.render?.radianceCascades, false);
+
+  // Ultra -> Crisp Pixel also resets radianceCascades & antiAliasing & resolutionScale.
+  document.querySelector('[data-preset-option="ultra"]').click();
+  document.querySelector('[data-preset-option="crisp_pixel"]').click();
+  assert.equal(overlay.getState().render.preset, 'crisp_pixel');
+  assert.equal(overlay.getState().render.resolutionScale, 1.0);
+  assert.equal(overlay.getState().render.antiAliasing, false);
+  assert.equal(overlay.getState().render.radianceCascades, false);
+  assert.equal(overlay.getState().render.reducePlaneFilters, false);
+
+  // 3) reducePlaneFilters toggle + snake_case / camelCase inbound parsing.
+  overlay.applySettingsState({ render: { reduce_plane_filters: true, gpu_preference: 'low_power' } });
+  assert.equal(overlay.getState().render.reducePlaneFilters, true);
+  assert.equal(overlay.getState().render.gpuPreference, 'low_power');
+  const filterChk = document.getElementById('dm-opt-reduce-filters');
+  const gpuSel = document.getElementById('dm-opt-gpu-pref');
+  assert.equal(filterChk.checked, true);
+  assert.equal(gpuSel.value, 'low_power');
+
+  patches.length = 0;
+  filterChk.checked = false;
+  filterChk.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(patches.at(-1), { render: { reducePlaneFilters: false } });
+
+  patches.length = 0;
+  gpuSel.value = 'high_performance';
+  gpuSel.dispatchEvent(new window.Event('change'));
+  assert.equal(overlay.getState().render.gpuPreference, 'high_performance');
+  assert.deepEqual(patches.at(-1), { render: { gpuPreference: 'high_performance' } });
+
+  // 4) All 7 locales have concise, parenthetical-free labels and populated tooltips for all new controls.
+  for (const loc of SUPPORTED_LOCALES) {
+    overlay.setLocale(loc.code);
+    const perfBtn = document.querySelector('[data-preset-option="performance"]');
+    const fRow = document.getElementById('dm-opt-reduce-filters').closest('label');
+    const gSel = document.getElementById('dm-opt-gpu-pref');
+    const gRow = gSel.closest('label');
+    assert.ok(perfBtn.textContent.trim().length > 0, `presetPerformance missing for ${loc.code}`);
+    assert.doesNotMatch(perfBtn.textContent, /[()（）]/, `presetPerformance for ${loc.code} must be concise`);
+    assert.ok(perfBtn.dataset.tooltip && perfBtn.dataset.tooltip.length > 10, `tipPresetPerformance missing for ${loc.code}`);
+    assert.ok(fRow.textContent.trim().length > 0, `reducePlaneFilters missing for ${loc.code}`);
+    assert.doesNotMatch(fRow.textContent, /[()（）]/, `reducePlaneFilters for ${loc.code} must be concise`);
+    assert.ok(fRow.dataset.tooltip && fRow.dataset.tooltip.length > 10, `tipReducePlaneFilters missing for ${loc.code}`);
+    assert.equal(gSel.options.length, 3);
+    assert.ok(gRow.dataset.tooltip && gRow.dataset.tooltip.length > 10, `tipGpuPreference missing for ${loc.code}`);
+  }
+  overlay.close();
+
+  // 5) LauncherApp prevents F3/F5/F7/Ctrl+S/Ctrl+F/Alt+Left and dragover/drop while keeping Ctrl+K and Ctrl+C.
+  document.body.dataset.nativeMode = 'launcher';
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const app = new LauncherApp({
+    doc: document,
+    mount,
+    adapter: new NativeLauncherAdapter(() => {}),
+    locale: 'zh-Hans',
+  });
+  for (const init of [
+    { code: 'F3', key: 'F3' },
+    { code: 'F5', key: 'F5' },
+    { code: 'F7', key: 'F7' },
+    { code: 'KeyF', key: 'f', ctrlKey: true },
+    { code: 'KeyG', key: 'g', ctrlKey: true },
+    { code: 'KeyP', key: 'p', ctrlKey: true },
+    { code: 'KeyR', key: 'r', ctrlKey: true },
+    { code: 'KeyS', key: 's', ctrlKey: true },
+    { code: 'KeyU', key: 'u', ctrlKey: true },
+    { code: 'ArrowLeft', key: 'ArrowLeft', altKey: true },
+    { code: 'ArrowRight', key: 'ArrowRight', altKey: true },
+  ]) {
+    const ev = new window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    window.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, `launcher must prevent ${init.code}`);
+  }
+  const ctrlC = new window.KeyboardEvent('keydown', { code: 'KeyC', key: 'c', ctrlKey: true, bubbles: true, cancelable: true });
+  window.dispatchEvent(ctrlC);
+  assert.equal(ctrlC.defaultPrevented, false, 'launcher must not block Ctrl+C');
+  const dragEv = new window.Event('dragover', { bubbles: true, cancelable: true });
+  document.dispatchEvent(dragEv);
+  assert.equal(dragEv.defaultPrevented, true);
+  const dropEv = new window.Event('drop', { bubbles: true, cancelable: true });
+  document.dispatchEvent(dropEv);
+  assert.equal(dropEv.defaultPrevented, true);
+  app.dispose();
+});
+
+test('built native-shell and launcher-web bundles exist when built', () => {
+  const nativeStyle = resolve(clientDir, 'dist/native-shell/style.css');
+  const webIndex = resolve(clientDir, 'dist/launcher-web/index.html');
+  if (existsSync(nativeStyle)) {
+    const css = readFileSync(nativeStyle, 'utf8');
+    assert.match(css, /--bg:\s*#101219/);
+    assert.match(css, /--accent:\s*#ffc58a/);
+    assert.doesNotMatch(css, /#b9a6ff|#674bc4|#8e75f5/i);
+    assert.match(css, /\.dm-launcher-root/);
+    assert.match(css, /\.dm-hero-stage/);
+    assert.match(css, /\.dm-settings-drawer/);
+    assert.match(css, /#game-titlebar/);
+    assert.ok(existsSync(resolve(clientDir, 'dist/native-shell/hero-station.webp')));
+  }
+  if (existsSync(webIndex)) {
+    assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/app.js')));
+    assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/style.css')));
+    assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/dmrun-icon.png')));
+    assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/hero-station.webp')));
+  }
+});

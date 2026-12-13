@@ -1,0 +1,590 @@
+//! Evidence for reusing a row across passes. A VarStore revision alone cannot
+//! describe aliased lists, children, external animation tracks or replaced turfs.
+use super::*;
+use crate::appearance::{AppearanceDir, APPEARANCE_VAR_SYMS, FILTER_FIELDS, MAX_DEPTH, MAX_LAYERS};
+
+fn appearance_field(k: Sym) -> bool {
+    (k.0 >= sym::ICON.0
+        && k.0 <= sym::UNDERLAYS.0
+        && !matches!(k, sym::NAME | sym::DESC | sym::SCREEN_LOC | sym::GENDER | sym::SUFFIX))
+        || matches!(k, sym::STEP_X | sym::STEP_Y | sym::FILTERS | sym::PARTICLES | sym::VIS_CONTENTS)
+}
+
+fn scalar(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Num(_) | Value::Text(_) | Value::Resource(_))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Stamp {
+    birth: ObjId,
+    revision: u32,
+    dir: AppearanceDir,
+    area_id: u32,
+    area_rev: u32,
+}
+
+impl Stamp {
+    pub(super) fn of(vm: &Vm, o: &Obj) -> Self {
+        let (area_id, area_rev) = if o.kind == Kind::Turf {
+            o.loc
+                .and_then(|aid| vm.obj(aid).filter(|a| a.kind == Kind::Area).map(|a| (aid.0, a.vars.rev())))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        Self { birth: o.birth, revision: o.vars.rev(), dir: o.dir_mode, area_id, area_rev }
+    }
+
+    #[inline]
+    pub(super) fn of_non_turf(o: &Obj) -> Self {
+        Self { birth: o.birth, revision: o.vars.rev(), dir: o.dir_mode, area_id: 0, area_rev: 0 }
+    }
+
+    pub(super) fn reusable(self) -> bool {
+        self.revision != VarStore::LAST_REV && self.area_rev != VarStore::LAST_REV
+    }
+
+    #[inline]
+    pub(super) fn current(self, vm: &Vm, o: &Obj) -> bool {
+        self.reusable() && self == Self::of(vm, o)
+    }
+
+    #[inline]
+    pub(super) fn current_non_turf(self, o: &Obj) -> bool {
+        self.revision != VarStore::LAST_REV
+            && self.birth == o.birth
+            && self.revision == o.vars.rev()
+            && self.dir == o.dir_mode
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Dependencies {
+    children: Vec<(ObjId, Stamp)>,
+    interned: Vec<(ObjId, Stamp)>,
+    interned_epoch: std::cell::Cell<u64>,
+    icon_resources: Vec<(ObjId, ResourceFile)>,
+    lists_valid: Option<Rc<std::cell::Cell<bool>>>,
+    items: usize,
+    animation: Option<Box<[Input]>>,
+}
+
+impl Dependencies {
+    fn list(&mut self, list: &ListRef, lists: &mut Vec<ListRef>) -> Option<()> {
+        let l = list.borrow();
+        self.items += 1 + l.items.len();
+        if self.items > MAX_INPUTS || !l.items.iter().all(|v| scalar(v) || matches!(v, Value::Ref(_))) {
+            return None;
+        }
+        lists.push(list.clone());
+        Some(())
+    }
+
+    fn icon(&mut self, vm: &Vm, value: &Value) -> Option<()> {
+        let (Value::Ref(id) | Value::Icon(id)) = value else { return None };
+        if self.icon_resources.len() >= MAX_INPUTS { return None; }
+        let resource = vm.ext.icons.get(id)?.ready_resource()?;
+        self.icon_resources.push((*id, resource.clone()));
+        Some(())
+    }
+
+    fn child(&mut self, vm: &Vm, id: ObjId) -> Option<()> {
+        if self.children.len() + self.interned.len() >= MAX_INPUTS {
+            return None;
+        }
+        let obj = vm.obj(id)?;
+        if obj.kind == Kind::Turf {
+            return None;
+        }
+        let stamp = Stamp::of(vm, obj);
+        if !stamp.reusable() { return None; }
+        if obj.kind == Kind::Appearance {
+            self.interned.push((id, stamp));
+            self.interned_epoch.set(vm.interned_appearance_changes);
+        } else {
+            self.children.push((id, stamp));
+        }
+        Some(())
+    }
+
+    // The store revision covers assignment, including replacement of a list
+    // by another allocation. A live alias can still edit the original list
+    // without calling the owning object's setter, even at the same length.
+    fn atom(&mut self, vm: &Vm, id: ObjId, depth: u32, lists: &mut Vec<ListRef>) -> Option<()> {
+        let o = vm.obj(id)?;
+        if depth > 0 && o.kind == Kind::Turf {
+            return None;
+        }
+        if vm.ext.animations.contains_key(&id) {
+            if depth == 0 {
+                let mut tracks = Vec::new();
+                animation(vm, &mut tracks, id)?;
+                self.animation = Some(tracks.into_boxed_slice());
+            } else {
+                return None;
+            }
+        }
+        for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y, sym::PARTICLES]) {
+            if !appearance_field(k) || matches!(k, sym::UNDERLAYS | sym::OVERLAYS | sym::FILTERS) {
+                continue;
+            }
+            match o.vars.get_sym(k) {
+                None => {}
+                Some(v) if scalar(v) => {}
+                Some(Value::List(l)) if matches!(k, sym::COLOR | sym::TRANSFORM) => {
+                    if !l.borrow().items.iter().all(scalar) {
+                        return None;
+                    }
+                    self.list(l, lists)?;
+                }
+                Some(v) if k == sym::TRANSFORM && vm.is_matrix(v) => self.child(vm, v.as_ref()?)?,
+                _ => return None,
+            }
+        }
+        if let Some(Value::List(l)) = o.vars.get_sym(sym::FILTERS) {
+            self.list(l, lists)?;
+            for fid in l.borrow().items.iter().filter_map(Value::as_ref) {
+                self.child(vm, fid)?;
+                let f = vm.obj(fid)?;
+                for key in FILTER_FIELDS.iter().copied().chain(["icon", "transform"]) {
+                    match f.vars.get(&vm.syms, key) {
+                        None => {}
+                        Some(v) if scalar(v) => {}
+                        Some(Value::List(l)) if l.borrow().items.iter().all(scalar) => self.list(l, lists)?,
+                        Some(v) if key == "icon" => self.icon(vm, v)?,
+                        Some(v) if key == "transform" && vm.is_matrix(v) => self.child(vm, v.as_ref()?)?,
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        if depth < MAX_DEPTH {
+            for k in [sym::UNDERLAYS, sym::OVERLAYS, sym::VIS_CONTENTS] {
+                let proxy = (k == sym::VIS_CONTENTS).then(|| vm.vis_contents_lists.get(&id)).flatten();
+                let Some(l) = proxy.or_else(|| match o.vars.get_sym(k) {
+                    Some(Value::List(l)) => Some(l),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                self.list(l, lists)?;
+                for child in l.borrow().items.iter().filter_map(Value::as_ref) {
+                    self.child(vm, child)?;
+                    self.atom(vm, child, depth + 1, lists)?;
+                }
+            }
+            if depth == 0 && o.kind == Kind::Turf {
+                if let Some(aid) = o.loc.filter(|&aid| vm.obj(aid).is_some_and(|a| a.kind == Kind::Area)) {
+                    if vm.area_has_visuals(aid) {
+                        self.child(vm, aid)?;
+                        self.atom(vm, aid, depth + 1, lists)?;
+                    } else if let Some(area) = vm.obj(aid) {
+                        // Stamp already records (area_id, area_rev), which catches
+                        // area replacement, direct var writes, and lazy list creation.
+                        // Only watch already-materialized lists for alias mutations.
+                        for k in [sym::UNDERLAYS, sym::OVERLAYS, sym::VIS_CONTENTS] {
+                            let proxy = (k == sym::VIS_CONTENTS).then(|| vm.vis_contents_lists.get(&aid)).flatten();
+                            if let Some(l) = proxy.or_else(|| match area.vars.get_sym(k) {
+                                Some(Value::List(l)) => Some(l),
+                                _ => None,
+                            }) {
+                                self.list(l, lists)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn matches(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        let current = |(id, stamp): &(ObjId, Stamp)| vm.obj(*id).is_some_and(|o| stamp.current_non_turf(o));
+        // Interned appearance fields change only on an internal edit or
+        // explicit deletion. Aliased lists inside them are watched separately.
+        if !self.interned.is_empty()
+            && (self.interned_epoch.get() != vm.interned_appearance_changes || vm.interned_appearance_changes == u64::MAX)
+        {
+            if !self.interned.iter().all(current) { return false; }
+            self.interned_epoch.set(vm.interned_appearance_changes);
+        }
+        self.lists_valid.as_ref().is_none_or(|v| v.get())
+            && self.children.iter().all(current)
+            && (self.icon_resources.is_empty()
+                || self.icon_resources.iter().all(|(id, file)| vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)))
+            && self.animation.as_ref().is_none_or(|saved| {
+                scratch.clear();
+                animation(vm, scratch, id).is_some() && saved.as_ref() == scratch
+            })
+    }
+
+    fn bytes(&self) -> usize {
+        self.icon_resources.capacity() * std::mem::size_of::<(ObjId, ResourceFile)>()
+            + (self.children.capacity() + self.interned.capacity()) * std::mem::size_of::<(ObjId, Stamp)>()
+            + self
+                .animation
+                .as_ref()
+                .map_or(0, |a| std::mem::size_of_val(&**a) + a.iter().map(Input::heap_bytes).sum::<usize>())
+            // Account for the weak subscriptions held by the lists.
+            + self.items * std::mem::size_of::<std::rc::Weak<std::cell::Cell<bool>>>()
+    }
+}
+
+pub(super) enum Proof {
+    Revision(Stamp, Option<Box<Dependencies>>),
+    Graph(Box<[Input]>),
+}
+
+impl Proof {
+    pub(super) fn capture(vm: &mut Vm, id: ObjId, scratch: &mut Vec<Input>) -> Option<Self> {
+        let mut deps = Dependencies::default();
+        let mut lists = Vec::new();
+        if deps.atom(vm, id, 0, &mut lists).is_some() {
+            if !lists.is_empty() {
+                let valid = Rc::new(std::cell::Cell::new(true));
+                lists.sort_unstable_by_key(Rc::as_ptr);
+                lists.dedup_by(|a, b| Rc::ptr_eq(a, b));
+                deps.items = lists.len();
+                for list in lists { list.try_borrow_mut().ok()?.watch_items(&valid); }
+                deps.lists_valid = Some(valid);
+            }
+            let deps = (deps.animation.is_some() || !deps.children.is_empty() || !deps.interned.is_empty() || !deps.icon_resources.is_empty() || deps.lists_valid.is_some())
+                .then(|| Box::new(deps));
+            return Some(Self::Revision(Stamp::of(vm, vm.obj(id)?), deps));
+        }
+        scratch.clear();
+        graph(vm, scratch, id, 0)?;
+        Some(Self::Graph(scratch.clone().into_boxed_slice()))
+    }
+
+    pub(super) fn matches(&self, vm: &mut Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        match self {
+            Self::Revision(stamp, deps) => {
+                vm.obj(id).is_some_and(|o| stamp.current(vm, o)) && deps.as_ref().is_none_or(|d| d.matches(vm, id, scratch))
+            }
+            Self::Graph(inputs) => {
+                scratch.clear();
+                graph(vm, scratch, id, 0).is_some() && inputs.as_ref() == scratch.as_slice()
+            }
+        }
+    }
+
+    /// Read-only revision check reusing an already-computed `Stamp` (hot world_row path).
+    #[inline]
+    pub(super) fn matches_revision_with_stamp(&self, vm: &Vm, id: ObjId, stamp: Stamp, scratch: &mut Vec<Input>) -> Option<bool> {
+        let Self::Revision(saved, deps) = self else { return None };
+        if !stamp.reusable() || *saved != stamp {
+            return Some(false);
+        }
+        Some(deps.as_ref().is_none_or(|d| d.matches(vm, id, scratch)))
+    }
+
+    /// Read-only dependency check when the caller already verified that the
+    /// atom's own `Stamp` is reusable and unchanged since the row was built.
+    #[inline]
+    pub(super) fn matches_revision_deps_only(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        match self {
+            Self::Revision(_, None) => true,
+            Self::Revision(_, Some(deps)) => deps.matches(vm, id, scratch),
+            Self::Graph(_) => false,
+        }
+    }
+
+    /// Extract flat per-tile dependency checks (`lists_valid`, `children`,
+    /// `interned`) so `Tile::drawn` can revalidate an entire unchanged tile
+    /// without chasing `Row -> Box<Witness> -> Rc<Proof> -> Box<Dependencies>`.
+    /// Returns `false` if this proof requires the full `matches_revision_deps_only` path.
+    pub(super) fn extract_flat_deps(
+        &self,
+        vm: &Vm,
+        lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
+        children: &mut Vec<(ObjId, Stamp)>,
+        has_interned: &mut bool,
+    ) -> bool {
+        match self {
+            Self::Revision(_, None) => true,
+            Self::Revision(_, Some(d)) => {
+                if d.animation.is_some() || !d.icon_resources.is_empty() {
+                    return false;
+                }
+                if !d.interned.is_empty() {
+                    if vm.interned_appearance_changes == u64::MAX {
+                        return false;
+                    }
+                    if d.interned_epoch.get() != vm.interned_appearance_changes {
+                        if !d.interned.iter().all(|(id, stamp)| vm.obj(*id).is_some_and(|o| stamp.current_non_turf(o))) {
+                            return false;
+                        }
+                        d.interned_epoch.set(vm.interned_appearance_changes);
+                    }
+                    *has_interned = true;
+                }
+                if let Some(v) = &d.lists_valid {
+                    lists.push(Rc::clone(v));
+                }
+                children.extend_from_slice(&d.children);
+                true
+            }
+            Self::Graph(_) => false,
+        }
+    }
+
+    /// Return the root `Stamp` if this proof is a simple dependency-free
+    /// `Proof::Revision(stamp, None)`.
+    #[inline]
+    pub(super) fn simple_stamp(&self) -> Option<Stamp> {
+        match self {
+            Self::Revision(stamp, None) => Some(*stamp),
+            _ => None,
+        }
+    }
+
+    /// Read-only revision check for retained screen HUD rows without `&mut Vm`.
+    #[inline]
+    pub(super) fn matches_revision(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        let Self::Revision(stamp, deps) = self else { return false };
+        vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)) && deps.as_ref().is_none_or(|d| d.matches(vm, id, scratch))
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Revision(_, deps) => deps.as_ref().map_or(0, |d| std::mem::size_of::<Dependencies>() + d.bytes()),
+            Self::Graph(inputs) => {
+                std::mem::size_of_val(&**inputs) + inputs.iter().map(Input::heap_bytes).sum::<usize>()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct JsonInput(serde_json::Value);
+
+impl PartialEq for JsonInput {
+    fn eq(&self, other: &Self) -> bool {
+        fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+            use serde_json::Value::*;
+            match (a, b) {
+                // JSON prints positive and negative floating zero differently.
+                (Number(a), Number(b)) if a.is_f64() || b.is_f64() => {
+                    a.is_f64() == b.is_f64() && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+                }
+                (Array(a), Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+                (Object(a), Object(b)) => {
+                    a.len() == b.len() && a.iter().zip(b).all(|((k, a), (l, b))| k == l && same(a, b))
+                }
+                _ => a == b,
+            }
+        }
+        same(&self.0, &other.0)
+    }
+}
+
+// Structure and order are part of the witness. Numeric keys retain all f32
+// bits. Lists are sampled by value, never by their Rc or their length alone.
+#[derive(Clone, PartialEq)]
+pub(super) enum Input {
+    Atom(usize, Kind, AppearanceDir),
+    Missing,
+    Scalar(Key),
+    List(usize),
+    Matrix([u32; 6]),
+    Json(JsonInput),
+    Track(u32, i32, usize),
+    Step(u32, i32, usize),
+    Property(&'static str),
+}
+
+impl Input {
+    fn heap_bytes(&self) -> usize {
+        fn json_size(v: &serde_json::Value) -> usize {
+            use serde_json::Value::*;
+            match v {
+                String(s) => s.capacity(),
+                Array(a) => {
+                    a.capacity() * std::mem::size_of::<serde_json::Value>() + a.iter().map(json_size).sum::<usize>()
+                }
+                Object(o) => o.iter().map(|(k, v)| 128 + k.capacity() + json_size(v)).sum(),
+                _ => 0,
+            }
+        }
+        match self {
+            Input::Scalar(Key::Text(t)) => t.as_str().len(),
+            Input::Scalar(Key::Res(r)) => r.len(),
+            Input::Json(j) => json_size(&j.0),
+            _ => 0,
+        }
+    }
+}
+
+const MAX_INPUTS: usize = 4096;
+
+fn value(out: &mut Vec<Input>, v: &Value) -> Option<()> {
+    if out.len() >= MAX_INPUTS {
+        return None;
+    }
+    match v {
+        Value::List(l) => {
+            let l = l.borrow();
+            out.push(Input::List(l.items.len()));
+            // Color and affine lists consume scalar elements only.
+            for v in &l.items {
+                if !scalar(v) {
+                    return None;
+                }
+                value(out, v)?;
+            }
+        }
+        Value::Ref(_)
+        | Value::Icon(_)
+        | Value::Path(_)
+        | Value::Null
+        | Value::Num(_)
+        | Value::Text(_)
+        | Value::Resource(_) => out.push(Input::Scalar(v.key())),
+        _ => return None,
+    }
+    Some(())
+}
+
+fn filter(vm: &mut Vm, out: &mut Vec<Input>, id: ObjId) -> Option<()> {
+    if vm.obj(id).is_none_or(|o| Some(o.ty) != vm.ty_dm_filter) {
+        out.push(Input::Missing);
+        return Some(());
+    }
+    let o = vm.obj(id)?;
+    for &key in FILTER_FIELDS {
+        value(out, o.vars.get(&vm.syms, key).unwrap_or(&Value::Null))?;
+    }
+    let tr = o.vars.get(&vm.syms, "transform").unwrap_or(&Value::Null);
+    let icon = o.vars.get_sym(sym::ICON).cloned().unwrap_or(Value::Null);
+    if vm.is_matrix(tr) {
+        out.push(Input::Matrix(vm.mat_of(tr.as_ref()?).map(f32::to_bits)));
+    } else {
+        value(out, tr)?;
+    }
+    value(out, &vm.icon_var_value(icon))
+}
+
+fn animation(vm: &Vm, out: &mut Vec<Input>, id: ObjId) -> Option<()> {
+    for t in vm
+        .ext
+        .animations
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .filter(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > vm.time)
+    {
+        out.push(Input::Track(t.start.to_bits(), t.loops, t.steps.len()));
+        for s in &t.steps {
+            out.push(Input::Step(s.time.to_bits(), s.easing, s.vars.len()));
+            for (k, from, to) in &s.vars {
+                if out.len() >= MAX_INPUTS {
+                    return None;
+                }
+                out.extend([
+                    Input::Property(k),
+                    Input::Json(JsonInput(from.clone())),
+                    Input::Json(JsonInput(to.clone())),
+                ]);
+            }
+        }
+    }
+    Some(())
+}
+
+fn graph(vm: &mut Vm, out: &mut Vec<Input>, id: ObjId, depth: u32) -> Option<()> {
+    if out.len() >= MAX_INPUTS {
+        return None;
+    }
+    let Some(o) = vm.obj(id) else {
+        out.push(Input::Missing);
+        return Some(());
+    };
+    if depth > 0 && o.kind == Kind::Turf {
+        return None;
+    }
+    let area_child = (depth == 0 && o.kind == Kind::Turf)
+        .then(|| o.loc.filter(|&aid| vm.area_has_visuals(aid)))
+        .flatten();
+    out.push(Input::Atom(o.ty.index(), o.kind, o.dir_mode));
+    for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y]) {
+        if !appearance_field(k) || matches!(k, sym::OVERLAYS | sym::UNDERLAYS | sym::FILTERS) {
+            continue;
+        }
+        let v = o.vars.get_sym(k).unwrap_or(&Value::Null);
+        if k == sym::TRANSFORM && vm.is_matrix(v) {
+            out.push(Input::Matrix(vm.mat_of(v.as_ref()?).map(f32::to_bits)));
+        } else {
+            value(out, v)?;
+        }
+    }
+    let icon = o.vars.get_sym(sym::ICON).and_then(Value::as_ref);
+    let particles = o.vars.get_sym(sym::PARTICLES).and_then(Value::as_ref);
+    let filters = o.vars.get_sym(sym::FILTERS).cloned();
+    let layers = [
+        o.vars.get_sym(sym::OVERLAYS).cloned(),
+        o.vars.get_sym(sym::UNDERLAYS).cloned(),
+        vm.vis_contents_lists.get(&id).cloned().map(Value::List).or_else(|| o.vars.get_sym(sym::VIS_CONTENTS).cloned()),
+    ];
+    if let Some(ic) = icon {
+        if vm.ext.icons.contains_key(&ic) {
+            value(out, &vm.icon_resource(ic))?;
+        } else if let Some(o) = vm.obj(ic) {
+            for k in [sym::ICON, sym::ICON_STATE] {
+                value(out, o.vars.get_sym(k).unwrap_or(&Value::Null))?;
+            }
+        } else {
+            out.push(Input::Missing);
+        }
+    }
+    out.push(Input::Json(JsonInput(particles.and_then(|p| vm.particle_json(p)).unwrap_or_default())));
+    animation(vm, out, id)?;
+    let filter_count = out.len();
+    out.push(Input::List(0));
+    if let Some(Value::List(l)) = filters {
+        let l = l.borrow();
+        let mut count = 0;
+        for fid in l.items.iter().filter_map(Value::as_ref) {
+            count += 1;
+            if out.len() >= MAX_INPUTS {
+                return None;
+            }
+            out.push(Input::Scalar(Key::Ref(fid)));
+            filter(vm, out, fid)?;
+        }
+        out[filter_count] = Input::List(count);
+    }
+    if depth < MAX_DEPTH {
+        for (index, layer) in layers.into_iter().enumerate() {
+            let Some(Value::List(l)) = layer else {
+                out.push(Input::List(0));
+                continue;
+            };
+            let list = l.borrow();
+            // vis_contents limits references; overlays limit raw elements.
+            let items = list.items.iter().filter(|v| index < 2 || v.as_ref().is_some()).take(MAX_LAYERS);
+            let marker = out.len();
+            out.push(Input::List(0));
+            let mut n = 0;
+            for v in items {
+                n += 1;
+                // A type used as an overlay evaluates DM initializers. They
+                // can depend on mutable globals, so always serialize that row.
+                if matches!(v, Value::Path(_)) {
+                    return None;
+                }
+                value(out, v)?;
+                if let Some(child) = v.as_ref() {
+                    graph(vm, out, child, depth + 1)?;
+                }
+            }
+            out[marker] = Input::List(n);
+        }
+        if let Some(aid) = area_child {
+            out.push(Input::Scalar(Key::Ref(aid)));
+            graph(vm, out, aid, depth + 1)?;
+        }
+    }
+    Some(())
+}

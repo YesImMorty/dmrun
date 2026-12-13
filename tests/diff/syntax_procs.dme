@@ -1,0 +1,58 @@
+// Preprocessor conditionals, global/static vars, . return values, waitfor = 0, spawn ordering and timing.
+#define A 1
+#ifdef A
+#define B 2
+#endif
+#undef A
+#ifndef A
+#define C 3
+#endif
+#if defined(B) && !defined(A)
+#define D 4
+#elif 1
+#define D 5
+#endif
+var/global/G = 10
+/datum/counter
+	var/static/shared = 0
+	proc/bump()
+		shared++
+		var/static/calls = 0
+		calls++
+		return calls
+/proc/ret_dot()
+	. = 5
+/proc/ret_dot_then(x)
+	. = x
+	if(x > 1)
+		return
+	return x * 100
+/proc/nowait()
+	set waitfor = 0
+	world.log << "nowait start [world.time]"
+	sleep(2)
+	world.log << "nowait end [world.time]"
+	return 7
+/proc/order()
+	spawn(1)
+		world.log << "spawn1 [world.time]"
+	spawn()
+		world.log << "spawn0 [world.time]"
+	spawn(-1)
+		world.log << "spawn-1 [world.time]"
+	world.log << "order body [world.time]"
+/world/New()
+	world.log << "pp [B] [C] [D] [DM_VERSION > 500] [DM_BUILD > 0] [G] [global.G]"
+	var/datum/counter/c1 = new
+	var/datum/counter/c2 = new
+	c1.bump()
+	c2.bump()
+	world.log << "static [c1.shared] [c2.bump()] [/datum/counter::shared]"
+	world.log << "dot [ret_dot()] [ret_dot_then(2)] [ret_dot_then(1)]"
+	var/r = nowait()
+	world.log << "nowait returned [r] at [world.time]"
+	order()
+	world.log << "after order [world.time]"
+	sleep(5)
+	world.log << "end [world.time]"
+	del world

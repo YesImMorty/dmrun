@@ -1,0 +1,6 @@
+/world/New()
+	world.log << "[trunc(1.9)] [trunc(-1.9)] [trunc(0)] [trunc(null)]"
+	var/vector/a = vector(1.9, -2.9, 3.2)
+	var/vector/b = trunc(a)
+	world.log << "[b.x] [b.y] [b.z] [b.len] [a.x] [a.y] [a.z]"
+	del world

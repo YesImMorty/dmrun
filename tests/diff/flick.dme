@@ -1,0 +1,15 @@
+/world/New()
+    ..()
+    var/obj/O = new
+    O.icon_state = "idle"
+    var/image/I = image(icon_state = "image_idle")
+    world.log << "before [O.icon_state] [I.icon_state]"
+    flick("open", O)
+    flick("flash", I)
+    world.log << "after [O.icon_state] [I.icon_state]"
+    O.overlays += "light"
+    O.icon_state = "open"
+    world.log << "overlay [O.overlays.len] [O.icon_state]"
+    sleep(3)
+    world.log << "later [O.icon_state] [I.icon_state]"
+    del(world)

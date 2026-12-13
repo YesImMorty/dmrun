@@ -1,0 +1,712 @@
+//! Suspendable execution: `sleep`, `spawn`, `set waitfor = FALSE`.
+//!
+//! BYOND procs can stop anywhere and resume later; a tree-walking interpreter
+//! keeps its state on the native stack, so every task (a top-level entry: boot,
+//! player input, a spawn) runs on its own stack as a stackful coroutine.
+//! `sleep()` suspends the whole call chain of the current task, exactly like
+//! BYOND. A proc with `set waitfor = FALSE` runs as a nested task: if it sleeps,
+//! control returns to its caller immediately.
+//!
+//! Aliasing note: suspended frames hold `&mut Vm` while the scheduler keeps
+//! using the VM. Only one task runs at a time, and the suspension point goes
+//! through `park()` which takes `&mut Vm`, so callers re-read state after it.
+//! A production engine would keep interpreter state behind `UnsafeCell`.
+
+use corosensei::stack::DefaultStack;
+use corosensei::{Coroutine, CoroutineResult, Yielder};
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::time::Instant;
+
+use crate::interp::{Frame, RtResult, Vm};
+use crate::value::Value;
+
+/// Scheduling information for one uninterrupted turn on a coroutine stack.
+#[derive(Clone, Copy)]
+pub struct TaskTurn {
+    start: Instant,
+    backlog: bool,
+    on_budget: OnBudget,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OnBudget {
+    Yield,
+    Heartbeat,
+    // A handler admitted between host slices scheduled DM work. Keep the DM
+    // clock moving until the interrupted task finishes or sleeps for a delay.
+    ServiceInput,
+}
+
+pub type Co = Coroutine<TaskTurn, TaskDelay, RtResult<Value>, DefaultStack>;
+
+#[derive(Clone, Copy)]
+pub enum TaskDelay {
+    Deciseconds(f32),
+    Ticks(u64),
+}
+
+impl TaskDelay {
+    fn deadline(self, vm: &Vm) -> TimerDeadline {
+        match self {
+            Self::Deciseconds(delay) => TimerDeadline::Time(vm.time + delay.max(0.0)),
+            Self::Ticks(ticks) => TimerDeadline::Tick(vm.clock_tick.saturating_add(ticks)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum TimerDeadline {
+    Time(f32),
+    Tick(u64),
+}
+
+impl TimerDeadline {
+    // A tick deadline remains tied to the number of world updates when fps
+    // changes. Convert to the current time scale only to order ready work
+    // with timers that use absolute time (including host-side polling).
+    fn time_on_current_clock(self, vm: &Vm) -> f32 {
+        match self {
+            Self::Time(due) => due,
+            Self::Tick(due) => {
+                let remaining = i128::from(due) - i128::from(vm.clock_tick);
+                vm.time + remaining as f32 * vm.tick_lag()
+            }
+        }
+    }
+
+    fn ready(self, vm: &Vm) -> Option<f32> {
+        match self {
+            Self::Time(due) if due <= vm.time => Some(due),
+            Self::Tick(due) if due <= vm.clock_tick => Some(self.time_on_current_clock(vm)),
+            _ => None,
+        }
+    }
+}
+
+pub struct Task {
+    pub id: u64,
+    pub due: TimerDeadline,
+    pub seq: u64,
+    pub co: Co,
+    /// A host-only pause resumes the last DM turn of the current pass.
+    interrupted_tick: Option<Instant>,
+    service_input: bool,
+}
+
+pub struct YieldCtx {
+    id: u64,
+    y: *const Yielder<TaskTurn, TaskDelay>,
+    turn: TaskTurn,
+    rebases: Option<FrameRebase>,
+    /// Call depth of whoever resumed this task.
+    base_depth: usize,
+    /// Active `try` blocks of whoever resumed this task.
+    base_try: usize,
+    /// `.` of a `waitfor = FALSE` body frame (lives on this task's stack).
+    dot: Option<*const Value>,
+}
+
+/// An immediate spawn copies one frame and rebases pointers to its source.
+/// Delayed spawns inherit this context without adding a new rebase.
+#[derive(Clone)]
+pub(crate) struct FrameRebase {
+    from: NonZeroU64,
+    to: u64,
+    previous: Option<Rc<FrameRebase>>,
+}
+
+impl YieldCtx {
+    pub(crate) fn identity(&self) -> u64 {
+        self.id
+    }
+
+    pub fn set_dot(&mut self, p: *const Value) {
+        self.dot = Some(p);
+    }
+}
+
+const STACK_SIZE: usize = 64 << 20;
+// Nested asynchronous DM calls commonly finish in the same input turn. Keep
+// a small number of unwound mappings so their committed pages can be reused.
+const SPARE_STACK_LIMIT: usize = 8;
+
+#[inline(never)]
+fn park(vm: &mut Vm, y: *const Yielder<TaskTurn, TaskDelay>, delay: TaskDelay) -> TaskTurn {
+    let _ = &vm; // the caller must assume `vm` changed across this call
+    unsafe { (*y).suspend(delay) }
+}
+
+impl Vm {
+    pub(crate) fn current_frame_rebases(&self) -> Option<FrameRebase> {
+        self.yielders.last().and_then(|ctx| ctx.rebases.clone())
+    }
+
+    pub(crate) fn rebase_spawn_frame(&mut self, from: u64, to: u64) {
+        let Some(ctx) = self.yielders.last_mut() else { return };
+        let from = NonZeroU64::new(from).expect("spawn source frame");
+        debug_assert!(to > from.get());
+        ctx.rebases = Some(FrameRebase { from, to, previous: ctx.rebases.take().map(Rc::new) });
+    }
+
+    pub(crate) fn resolve_spawn_frame(&self, mut frame: u64) -> u64 {
+        let Some(head) = self.yielders.last().and_then(|ctx| ctx.rebases.as_ref()) else { return frame };
+        loop {
+            let mut next = Some(head);
+            let mut replacement = None;
+            while let Some(rebase) = next {
+                if rebase.from.get() == frame {
+                    replacement = Some(rebase.to);
+                    break;
+                }
+                next = rebase.previous.as_deref();
+            }
+            match replacement {
+                Some(id) => frame = id,
+                None => return frame,
+            }
+        }
+    }
+
+    pub fn in_task(&self) -> bool {
+        !self.yielders.is_empty()
+    }
+
+    /// Run `body` as a new task. `Some(result)` if it finished without
+    /// sleeping, `None` if it suspended and is now owned by the scheduler.
+    pub fn run_task<F>(&mut self, body: F) -> Option<RtResult<Value>>
+    where
+        F: FnOnce(&mut Vm) -> RtResult<Value> + 'static,
+    {
+        self.run_task_in(self.current_turn(), body)
+    }
+
+    fn current_turn(&self) -> TaskTurn {
+        self.yielders.last().map(|ctx| ctx.turn).unwrap_or_else(|| TaskTurn {
+            // Input and boot can run before the main loop installs tick_start.
+            start: Instant::now(),
+            backlog: false,
+            on_budget: OnBudget::Yield,
+        })
+    }
+
+    fn run_task_in<F>(&mut self, turn: TaskTurn, body: F) -> Option<RtResult<Value>>
+    where
+        F: FnOnce(&mut Vm) -> RtResult<Value> + 'static,
+    {
+        let rebases = self.current_frame_rebases();
+        self.task_count += 1;
+        let task_id = self.task_count;
+        let vm_ptr: *mut Vm = self;
+        let stack = self.spare_stacks.pop()
+            .unwrap_or_else(|| DefaultStack::new(STACK_SIZE).expect("coroutine stack"));
+        let co: Co = Coroutine::with_stack(stack, move |y: &Yielder<TaskTurn, TaskDelay>, turn| {
+            let vm = unsafe { &mut *vm_ptr };
+            let base_depth = vm.depth;
+            let base_try = vm.try_depth;
+            vm.try_depth = 0; // a new task starts outside any try
+            vm.yielders.push(YieldCtx { id: task_id, y, turn, rebases, base_depth, base_try, dot: None });
+            let r = body(vm);
+            if let Some(ctx) = vm.yielders.pop() {
+                vm.try_depth = ctx.base_try;
+            }
+            r
+        });
+        self.resume_task(co, task_id, turn)
+    }
+
+    fn resume_task(&mut self, mut co: Co, task_id: u64, mut turn: TaskTurn) -> Option<RtResult<Value>> {
+        // A bug in the runtime (Rust panic) kills this task, not the server.
+        let (ylen, depth, try_depth, frames) = (self.yielders.len(), self.depth, self.try_depth, self.call_stack.len());
+        let r = loop {
+            let parent_timing = (std::mem::take(&mut self.child_ns), std::mem::take(&mut self.profile.paused_ns));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(turn)));
+            (self.child_ns, self.profile.paused_ns) = parent_timing;
+            let result = match r {
+                Ok(r) => r,
+                Err(p) => {
+                    // Unwind our bookkeeping to what the resumer had.
+                    self.discard_task_frames(task_id);
+                    self.parked.remove(&task_id);
+                    self.yielders.truncate(ylen);
+                    self.call_stack.truncate(frames);
+                    self.depth = depth;
+                    self.try_depth = try_depth;
+                    if p.is::<crate::WorldStopped>() {
+                        std::panic::resume_unwind(p);
+                    }
+                    let msg = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "panic".into());
+                    eprintln!("[dmrun] internal error (task dropped): {msg}");
+                    return Some(Ok(Value::Null));
+                }
+            };
+            // A host heartbeat preserves nested waitfor=0 calls. Relay it up
+            // the coroutine chain without returning a DM result to the caller.
+            if matches!(result, CoroutineResult::Yield(TaskDelay::Deciseconds(d)) if d < 0.0) && self.in_task() {
+                self.sleep_task(-1.0);
+                turn = self.current_turn();
+            } else {
+                break result;
+            }
+        };
+        match r {
+            CoroutineResult::Return(r) => {
+                // Sleeping coroutines retain their own stacks.
+                if self.spare_stacks.len() < SPARE_STACK_LIMIT {
+                    self.spare_stacks.push(co.into_stack());
+                }
+                self.gc_finish_task(task_id);
+                Some(r)
+            }
+            CoroutineResult::Yield(delay) => {
+                self.task_seq += 1;
+                let due = delay.deadline(self);
+                let heartbeat = matches!(delay, TaskDelay::Deciseconds(d) if d < 0.0);
+                let interrupted_tick = heartbeat.then_some(self.tick_start);
+                let service_input = turn.on_budget == OnBudget::ServiceInput && matches!(delay, TaskDelay::Deciseconds(0.0));
+                self.tasks.push(Task { id: task_id, due, seq: self.task_seq, co, interrupted_tick, service_input });
+                if heartbeat {
+                    let last = self.tasks.len() - 1;
+                    self.tasks.swap(0, last);
+                }
+                None
+            }
+        }
+    }
+
+    /// Run a top-level entry point as a task and report its runtime error.
+    pub fn top_level<F>(&mut self, body: F)
+    where
+        F: FnOnce(&mut Vm) -> RtResult<Value> + 'static,
+    {
+        self.top_level_in(self.current_turn(), body);
+    }
+
+    fn top_level_in<F>(&mut self, turn: TaskTurn, body: F)
+    where
+        F: FnOnce(&mut Vm) -> RtResult<Value> + 'static,
+    {
+        self.budget = 0;
+        let roots = crate::gc::TemporaryRoots::new(self);
+        if let Some(Err(e)) = self.run_task_in(turn, body) {
+            self.report(&e);
+        }
+        drop(roots);
+        if let Err(e) = self.collect_garbage() {
+            self.report(&e);
+        }
+    }
+
+    /// A backlogged DM timer can run at a regular sleep(0) boundary. When
+    /// only the host heartbeat is late, stock keeps the current DM turn.
+    pub(crate) fn negative_sleep_delay(&self) -> Option<f32> {
+        let turn = self.yielders.last()?.turn;
+        if turn.backlog {
+            return Some(0.0);
+        }
+        (turn.start.elapsed().as_secs_f32() >= self.tick_lag() * 0.1)
+            .then_some(if turn.on_budget == OnBudget::Heartbeat { -1.0 } else { 0.0 })
+    }
+
+    /// Positive DM timers round down to a whole number of ticks, with a
+    /// minimum delay of one tick. A zero delay still uses the immediate queue.
+    fn dm_timer_delay(&self, deciseconds: f32) -> TaskDelay {
+        if deciseconds > 0.0 {
+            TaskDelay::Ticks(((deciseconds / self.tick_lag()).floor() as u64).max(1))
+        } else {
+            TaskDelay::Deciseconds(deciseconds)
+        }
+    }
+
+    pub(crate) fn dm_spawn_deadline(&self, deciseconds: f32) -> TimerDeadline {
+        self.dm_timer_delay(deciseconds).deadline(self)
+    }
+
+    pub(crate) fn sleep_dm_task(&mut self, deciseconds: f32) -> bool {
+        self.sleep_task_for(self.dm_timer_delay(deciseconds))
+    }
+
+    pub fn sleep_task(&mut self, deciseconds: f32) -> bool {
+        self.sleep_task_for(TaskDelay::Deciseconds(deciseconds))
+    }
+
+    /// `sleep(delay)`: suspend the current task. Returns false when not in a
+    /// task (then the caller just continues).
+    fn sleep_task_for(&mut self, delay: TaskDelay) -> bool {
+        let Some(ctx) = self.yielders.pop() else { return false };
+        let my_depth = self.depth;
+        let my_try = self.try_depth;
+        let resumed_budget = if matches!(delay, TaskDelay::Deciseconds(d) if d < 0.0) { self.budget } else { 0 };
+        let due = delay.deadline(self).time_on_current_clock(self);
+        let my_frames = self.call_stack.split_off(ctx.base_depth.min(self.call_stack.len()));
+        static TRACE_SLEEP_DS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let threshold = TRACE_SLEEP_DS.get_or_init(|| crate::settings::env_var("DMRUN_TRACE_SLEEP_DS").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(f32::INFINITY));
+        let delay_ds = due - self.time;
+        if delay_ds >= *threshold {
+            let stack: Vec<_> = my_frames.iter().rev().take(12).map(|(ty, name)| {
+                format!("{}/{}", self.type_path(*ty).trim_end_matches('/'), name)
+            }).collect();
+            eprintln!("[sleep] tick={} delay_ds={delay_ds} stack={}", self.tick_count, stack.join(" <- "));
+        }
+        self.parked.insert(ctx.id, (due, my_frames.clone()));
+        self.depth = ctx.base_depth;
+        self.try_depth = ctx.base_try;
+        // The frame is still alive on this task's stack while we read it.
+        let dot = ctx.dot.map(|p| unsafe { (*p).clone() });
+        if let Some(value) = &dot {
+            self.gc_retain(value);
+        }
+        if let Some(old) = std::mem::replace(&mut self.suspend_dot, dot) {
+            self.gc_release(&old);
+        }
+        let timing = (self.child_ns, self.profile.paused_ns, std::time::Instant::now());
+        let turn = park(self, ctx.y, delay);
+        self.child_ns = timing.0;
+        self.profile.paused_ns = timing.1 + timing.2.elapsed().as_nanos() as u64;
+        if let Some(old) = self.suspend_dot.take() {
+            self.gc_release(&old);
+        }
+        // Resumed, possibly by the scheduler at another depth.
+        self.parked.remove(&ctx.id);
+        let base = self.depth;
+        let base_try = self.try_depth;
+        self.depth = base + (my_depth - ctx.base_depth);
+        self.try_depth = my_try;
+        self.call_stack.extend(my_frames);
+        self.yielders.push(YieldCtx { id: ctx.id, y: ctx.y, turn, rebases: ctx.rebases, base_depth: base, base_try, dot: ctx.dot });
+        self.budget = resumed_budget;
+        true
+    }
+
+    /// Where every suspended task is waiting (diagnostics).
+    pub fn dump_parked(&self) {
+        let mut v: Vec<_> = self.parked.values().collect();
+        v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        eprintln!("[tasks] {} suspended at time {}", v.len(), self.time);
+        for (due, frames) in v.iter().take(25) {
+            let s: Vec<String> =
+                frames.iter().rev().take(6).map(|(t, n)| format!("{}/{}", self.type_path(*t).trim_end_matches('/'), n)).collect();
+            eprintln!("  due {due}: {}", s.join(" <- "));
+        }
+    }
+
+    pub(crate) fn continuing_pass(&self) -> bool {
+        self.tasks.first().is_some_and(|t| t.interrupted_tick.is_some())
+    }
+
+    fn resume_sleeper(&mut self, t: Task, mut turn: TaskTurn) {
+        if t.service_input {
+            turn.on_budget = OnBudget::ServiceInput;
+        }
+        self.budget = 0;
+        if let Some(Err(e)) = self.resume_task(t.co, t.id, turn) {
+            self.report(&e);
+        }
+        if let Err(e) = self.collect_garbage() {
+            self.report(&e);
+        }
+    }
+
+    /// A signal stops the normal tick loop. Resume the world's finalizer
+    /// across sleeps without running another ordinary Tick or accepting input.
+    pub(crate) fn finish_world(&mut self) {
+        let Some(ty) = self.find_type("/world") else { return };
+        if self.find_proc(ty, "Del").is_none() { return; }
+        let world = Value::Ref(self.world);
+        let id = self.task_count + 1;
+        self.top_level(move |vm| vm.call_proc(world, "Del", vec![], Value::Null));
+        let deadline = Instant::now() + std::time::Duration::from_secs(25);
+        while let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let due = self.tasks[pos].due.time_on_current_clock(self);
+            let delay = (due - self.time).max(0.0);
+            if remaining.is_zero() || f64::from(delay) * 0.1 > remaining.as_secs_f64() {
+                eprintln!("[dmrun] world/Del exceeded shutdown sleep budget");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(f64::from(delay) * 0.1));
+            let task = self.tasks.swap_remove(pos);
+            self.time = self.time.max(due);
+            if let TimerDeadline::Tick(tick) = task.due {
+                self.clock_tick = self.clock_tick.max(tick);
+            }
+            self.tick_start = Instant::now();
+            self.resume_sleeper(task, self.current_turn());
+        }
+    }
+
+    /// Return false if the last runnable turn still needs another host slice.
+    pub fn run_scheduler(&mut self) -> bool {
+        if let Some(logical_start) = self.tasks.first().and_then(|t| t.interrupted_tick) {
+            let t = self.tasks.swap_remove(0);
+            let start = std::mem::replace(&mut self.tick_start, logical_start);
+            // Host I/O can enqueue new work between slices (e.g. a Topic
+            // handler that sleeps). On its next budget check, let the DM
+            // clock advance so the new work gets an ordinary scheduler pass.
+            let on_budget = if t.seq == self.task_seq { OnBudget::Heartbeat } else { OnBudget::ServiceInput };
+            self.resume_sleeper(t, TaskTurn { start, backlog: false, on_budget });
+            self.tick_start = start;
+            return !self.continuing_pass();
+        }
+
+        enum Entry {
+            Spawn(u64),
+            Task(Task),
+        }
+        let now = self.time;
+        let mut due: Vec<(f32, u64, Entry)> = Vec::new();
+        // Keep due spawn frames in self.spawns until their turn: an earlier
+        // task can run the collector, and the detached frame is not a root.
+        let mut slots = crate::fast::HashMap::default();
+        for (index, spawn) in self.spawns.iter().enumerate() {
+            if let Some(deadline) = spawn.due.ready(self) {
+                slots.insert(spawn.seq, index);
+                due.push((deadline, spawn.seq, Entry::Spawn(spawn.seq)));
+            }
+        }
+        let mut i = 0;
+        while i < self.tasks.len() {
+            if let Some(deadline) = self.tasks[i].due.ready(self) {
+                let t = self.tasks.swap_remove(i);
+                due.push((deadline, t.seq, Entry::Task(t)));
+            } else {
+                i += 1;
+            }
+        }
+        due.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        let mut entries = due.into_iter().peekable();
+        while let Some((_, _, entry)) = entries.next() {
+            let turn = TaskTurn {
+                start: self.tick_start,
+                // A host-side absolute timer can fall between DM ticks.
+                // Being within one tick is not a missed turn.
+                backlog: entries.peek().is_some_and(|next| next.0 + self.tick_lag() < now),
+                on_budget: if entries.peek().is_none() { OnBudget::Heartbeat } else { OnBudget::Yield },
+            };
+            match entry {
+                Entry::Spawn(seq) => {
+                    let index = slots.remove(&seq).expect("due spawn remains queued");
+                    let s = self.spawns.swap_remove(index);
+                    // Only a moved member of this snapshot needs a new slot.
+                    // Reentrant appends stay rooted and enter the next pass.
+                    if let Some(slot) = self.spawns.get(index).and_then(|moved| slots.get_mut(&moved.seq)) {
+                        *slot = index;
+                    }
+                    self.gc_release_spawn(&s.frame);
+                    let (block, compiled, frame, rebases): (_, _, Frame, _) = (s.block, s.compiled, s.frame, s.rebases);
+                    self.top_level_in(turn, move |vm| {
+                        if let Some(ctx) = vm.yielders.last_mut() { ctx.rebases = rebases; }
+                        let mut f = frame;
+                        match compiled {
+                            Some((cp, spawn_idx)) => vm.exec_spawned_compiled(&mut f, &cp, spawn_idx),
+                            None => vm.exec_spawned(&mut f, block),
+                        }
+                    });
+                }
+                Entry::Task(t) => self.resume_sleeper(t, turn),
+            }
+        }
+        !self.continuing_pass()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    fn test_vm() -> Vm {
+        let ctx = Box::leak(Box::new(dm::Context::default()));
+        let tree = Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins()));
+        Vm::new(ctx, tree, PathBuf::from("."), Default::default())
+    }
+
+    #[test]
+    fn negative_sleep_services_overdue_work_and_refreshes_the_resumed_turn() {
+        let mut vm = test_vm();
+        let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let first = order.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            // A nested waitfor=0 or immediate spawn inherits the backlog.
+            let nested = first.clone();
+            assert!(vm.run_task(move |vm| {
+                assert_eq!(vm.negative_sleep_delay(), Some(0.0));
+                vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+                assert_eq!(vm.negative_sleep_delay(), None);
+                nested.borrow_mut().push(3);
+                Ok(Value::Null)
+            }).is_none());
+            first.borrow_mut().push(1);
+            Ok(Value::Null)
+        });
+        let second = order.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(2.0);
+            second.borrow_mut().push(2);
+            Ok(Value::Null)
+        });
+
+        vm.time = 5.0;
+        vm.tick_start = Instant::now();
+        vm.run_scheduler();
+        assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        vm.tick_start = Instant::now();
+        vm.run_scheduler();
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn exhausted_tick_hands_off_to_a_same_tick_peer() {
+        let mut vm = test_vm();
+        let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let first = order.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+            first.borrow_mut().push(1);
+            Ok(Value::Null)
+        });
+        let peer = order.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            peer.borrow_mut().push(2);
+            Ok(Value::Null)
+        });
+        vm.time = 1.0;
+        vm.tick_start = Instant::now() - std::time::Duration::from_secs(1);
+        assert!(vm.run_scheduler());
+        assert_eq!(order.borrow().as_slice(), &[2]);
+        vm.time = 2.0;
+        vm.tick_start = Instant::now();
+        assert!(vm.run_scheduler());
+        assert_eq!(order.borrow().as_slice(), &[2, 1]);
+    }
+
+    #[test]
+    fn exhausted_tick_parks_negative_sleep_without_other_timers() {
+        let mut vm = test_vm();
+        let finished = Rc::new(Cell::new(false));
+        let flag = finished.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+            flag.set(true);
+            Ok(Value::Null)
+        });
+        vm.time = 1.0;
+        vm.tick_start = Instant::now() - std::time::Duration::from_secs(1);
+        assert!(!vm.run_scheduler());
+        assert!(!finished.get());
+        vm.tick_start = Instant::now();
+        assert!(vm.run_scheduler());
+        assert!(finished.get());
+    }
+
+    #[test]
+    fn input_timer_admitted_between_slices_can_wake() {
+        let mut vm = test_vm();
+        let replied = Rc::new(Cell::new(false));
+        let observed = replied.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            while !observed.get() {
+                vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+            }
+            Ok(Value::Null)
+        });
+        vm.time = 1.0;
+        let expired = Instant::now() - std::time::Duration::from_secs(1);
+        vm.tick_start = expired;
+        assert!(!vm.run_scheduler());
+        let handler = replied.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(3.0);
+            handler.set(true);
+            Ok(Value::Null)
+        });
+        for _ in 0..5 {
+            vm.tick_start = expired;
+            assert!(vm.run_scheduler());
+            vm.time += 1.0;
+        }
+        assert!(replied.get());
+        assert!(vm.tasks.is_empty());
+    }
+
+    #[test]
+    fn panic_discards_only_the_unwound_tasks_frames() {
+        let mut vm = test_vm();
+
+        // A different task is asleep with a frame on its coroutine stack.
+        let survivor = Rc::new(Cell::new(0));
+        let saved = survivor.clone();
+        assert!(vm.run_task(move |vm| {
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            saved.set(frame.id);
+            vm.register_live_frame(&mut frame);
+            assert!(vm.sleep_task(10.0));
+            assert!(vm.live_frames.contains_key(&frame.id));
+            vm.unregister_live_frame(frame.id);
+            Ok(Value::Null)
+        }).is_none());
+
+        let doomed = Rc::new(Cell::new(0));
+        let saved = doomed.clone();
+        assert!(vm.run_task(move |vm| {
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            saved.set(frame.id);
+            vm.register_live_frame(&mut frame);
+            assert!(vm.sleep_task(1.0));
+            panic!("test task panic");
+        }).is_none());
+        assert!(vm.live_frames.contains_key(&doomed.get()));
+
+        vm.time = 1.0;
+        vm.run_scheduler();
+        assert!(vm.live_frames.contains_key(&survivor.get()));
+        assert!(!vm.live_frames.contains_key(&doomed.get()));
+        assert!(!vm.frame_stack.contains(&doomed.get()));
+
+        vm.time = 10.0;
+        vm.run_scheduler();
+        assert!(vm.live_frames.is_empty());
+        assert!(vm.frame_stack.is_empty());
+    }
+
+    #[test]
+    fn dropping_vm_unwinds_rooted_suspended_tasks_first() {
+        let mut vm = test_vm();
+        assert!(vm.run_task(|vm| {
+            // This owned name is dropped by TemporaryRoots during the
+            // coroutine's forced unwind; VM root storage must still be alive.
+            vm.gc_push_root(Value::proc_ref(None, "suspended_root", true));
+            assert!(vm.sleep_task(10.0));
+            Ok(Value::Null)
+        }).is_none());
+        drop(vm);
+    }
+
+    #[test]
+    fn panic_after_removing_yield_context_discards_frames() {
+        let mut vm = test_vm();
+        assert!(vm.run_task(move |vm| {
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            vm.register_live_frame(&mut frame);
+            // sleep_task removes its context before it parks the coroutine.
+            let context = vm.yielders.pop().unwrap();
+            vm.parked.insert(context.id, (1.0, Vec::new()));
+            panic!("test panic before parking");
+        }).is_some());
+        assert!(vm.live_frames.is_empty());
+        assert!(vm.frame_stack.is_empty());
+        assert!(vm.parked.is_empty());
+    }
+}

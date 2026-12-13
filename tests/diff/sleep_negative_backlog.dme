@@ -1,0 +1,84 @@
+// A waitfor=0 return distinguishes an inline check from an actual suspension.
+world/fps = 10
+var/collection_ran = 0
+
+/datum/sleep_probe
+    var/marker = 42
+
+/proc/check_sleep(delay)
+    set waitfor = 0
+    . = "parked"
+    sleep(delay)
+    return "inline"
+
+/proc/nested_check()
+    set waitfor = 0
+    return check_sleep(-1)
+
+/proc/timer(label, delay)
+    set waitfor = 0
+    sleep(delay)
+    world.log << label
+
+/proc/checkpoint()
+    set waitfor = 0
+    . = "parked"
+    sleep(-1)
+    return 7
+
+/proc/check_args(datum/sleep_probe/P, result)
+    world.log << "argument [P.marker] [refcount(P)] [result]"
+
+/world/New()
+    world.log << "idle [nested_check()]"
+    spawn(1)
+        world.log << "first due [nested_check()]"
+        spawn(0)
+            world.log << "reentrant spawn"
+    timer("future timer", 1)
+    spawn(1)
+        world.log << "last due"
+    world.log << "future [nested_check()]"
+    spawn(0)
+        world.log << "zero spawn"
+    timer("zero timer", 0)
+    world.log << "current [nested_check()]"
+    world.log << "unconditional [check_sleep(0)]"
+    sleep(4)
+
+    spawn(0.1)
+        world.log << "rounded first [nested_check()]"
+    timer("rounded timer", 0.6)
+    spawn(0.8)
+        world.log << "rounded last"
+    sleep(2)
+
+    // Run over budget on a fresh tick. Stock 516.1689 can still continue
+    // inline here, with a zero-delay peer waiting and a temporary argument.
+    spawn(0)
+        var/datum/sleep_probe/garbage = new
+        garbage.marker = 0
+        garbage = null
+        collection_ran = 1
+
+    var/datum/sleep_probe/P = new
+    var/id = "\ref[P]"
+    var/count = refcount(P)
+    var/started = world.time
+    var/hash = ""
+    var/text = "abcdef"
+    for(var/i in 1 to 11)
+        text += text
+    for(var/i in 1 to 100000)
+        if(world.tick_usage >= 125)
+            break
+        hash = md5("[text][hash]")
+    world.log << "over budget [world.tick_usage >= 100]"
+    check_args(new /datum/sleep_probe, checkpoint())
+    world.log << "after check [world.time == started] [collection_ran]"
+    world.log << "local [P.marker] [count] [refcount(P)]"
+    P = null
+    world.log << "released [isnull(locate(id))]"
+    sleep(2)
+    world.log << "peer ran [collection_ran]"
+    del(world)

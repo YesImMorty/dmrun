@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import {
+  SIDE_MAP,
+  TOPDOWN_LAYER,
+  compareDepth,
+  compareDrawOps,
+  compareLayers,
+  orderGroupedDrawOps,
+  sideMapRow,
+  sortDrawOps,
+} from '../dist/layer.js';
+import { flatten } from '../dist/sprites.js';
+
+// The lighting backdrop must precede its lights, despite its larger number.
+const layers = [20, 20021, 3, 20020, 15003, 5003, 10003, 35003, 25003, 30003];
+layers.sort(compareLayers);
+assert.deepEqual(layers, [20020, 20021, 25003, 30003, 35003, 3, 20, 5003, 10003, 15003]);
+assert.equal(compareLayers(20021, 20021), 0);
+// Screen objects sort above ordinary map objects, independent of layer.
+assert.ok(compareLayers(1, 99, true, false) > 0);
+assert.ok(compareLayers(99, 1, false, true) < 0);
+assert.ok(compareLayers(1, 5001, true, false) < 0);
+assert.ok(compareLayers(20021, 2, true, false) < 0);
+assert.ok(compareLayers(5001, 10001, true, false) < 0);
+assert.ok(compareLayers(5, 6, true, true) < 0);
+// Filter group anchors and detached mouse hit boxes can arrive out of sequence.
+// Ties keep insertion order even when sequence and depth both match.
+const scene = Array.from({ length: 10_000 }, (_, i) => ({
+  plane: [-21, 0, 4][i % 3], layer: layers[i % layers.length], sub: [0, -0.25, 180][Math.floor(i / 3) % 3],
+  screen: i % 7 === 0, seq: (i * 7) % 13, id: i,
+}));
+assert.deepEqual(sortDrawOps(scene.slice()), scene.toSorted(compareDrawOps));
+
+// KEEP_TOGETHER / filtered groups (lying down, throwing, entering water) must
+// sort their members by depth (layer & float-layer sub), not by overlay seq.
+const anchor = { id: 1, plane: -4, layer: 4, sub: 0, screen: false, seq: 10, group: 10, groupAnchor: true };
+const hair = { id: 1, plane: -4, layer: 4, sub: 188, screen: false, seq: 11, group: 10, state: 'hair' };
+const clothes = { id: 1, plane: -4, layer: 4, sub: 174, screen: false, seq: 12, group: 10, state: 'uniform' };
+const body = { id: 1, plane: -4, layer: 4, sub: 170, screen: false, seq: 13, group: 10, state: 'body' };
+const nestedAnchor = { id: 1, plane: -4, layer: 4, sub: 180, screen: false, seq: 14, group: 14, parentGroup: 10, groupAnchor: true };
+const nestedTop = { id: 1, plane: -4, layer: 4, sub: 180.4, screen: false, seq: 15, group: 14, state: 'hat_badge' };
+const nestedBase = { id: 1, plane: -4, layer: 4, sub: 180.1, screen: false, seq: 16, group: 14, state: 'hat_base' };
+const ordered = orderGroupedDrawOps([anchor, hair, clothes, body, nestedAnchor, nestedTop, nestedBase]);
+assert.deepEqual(ordered.map(op => op.groupAnchor ? `anchor:${op.group}` : op.state), [
+  'anchor:10', 'body', 'uniform', 'anchor:14', 'hat_base', 'hat_badge', 'hair',
+]);
+
+// --- BYOND SIDE_MAP (world.map_format = 2) depth sorting (Feedback #206) ---
+assert.equal(SIDE_MAP, 2);
+assert.equal(TOPDOWN_LAYER, 10000);
+
+// Table item placement tolerance: offsets in [-15, +16] stay on the same row,
+// while wall mounts (±24..32) and adjacent tiles (±32) move to adjacent rows.
+assert.equal(sideMapRow(10 * 32 - 15), 10);
+assert.equal(sideMapRow(10 * 32), 10);
+assert.equal(sideMapRow(10 * 32 + 16), 10);
+assert.equal(sideMapRow(10 * 32 + 24), 11);
+assert.equal(sideMapRow(10 * 32 - 24), 9);
+assert.equal(sideMapRow(10 * 32 - 32), 9);
+
+{
+  // 1) Northern human mob (ty=11, MOB_LAYER=4.0, KEEP_TOGETHER with negative-pixel_y naga tail)
+  //    must draw BEHIND southern closed glass airlock (ty=10, CLOSED_DOOR_LAYER=3.1)
+  //    and southern bar counter (ty=10, TABLE_LAYER=2.8, pixel_z=+8).
+  const mobRow = [101, 10, 11, 2, 'Naga', {
+    i: 'human.dmi', s: 'body', p: 0, l: 4.0, f: 32, // KEEP_TOGETHER
+    o: [
+      { i: 'tail.dmi', s: 'naga_tail', l: -180, y: -12 }, // visual overhang downward; stays on mob's row!
+      { i: 'case.dmi', s: 'briefcase', l: -170 },
+    ],
+  }];
+  const airlockRow = [102, 10, 10, 1, 'Airlock', { i: 'door.dmi', s: 'closed', p: 0, l: 3.1 }];
+  const counterRow = [103, 10, 10, 1, 'Counter', { i: 'table.dmi', s: 'bar', p: 0, l: 2.8, z: 8 }];
+  const floorSouth = [104, 10, 10, 0, 'FloorS', { i: 'floor.dmi', s: 'tile', p: -4, l: TOPDOWN_LAYER + 2 }];
+  const floorNorth = [105, 10, 11, 0, 'FloorN', { i: 'floor.dmi', s: 'tile', p: -4, l: TOPDOWN_LAYER + 3 }];
+
+  const sideOps = [];
+  const sideSeq = { n: 1 };
+  for (const row of [mobRow, airlockRow, counterRow, floorSouth, floorNorth]) {
+    flatten(row, sideOps, sideSeq, undefined, undefined, false, true);
+  }
+  const sideOrdered = orderGroupedDrawOps(sideOps);
+  const worldPlaneIds = sideOrdered.filter(op => op.plane === 0 && !op.groupAnchor).map(op => `${op.id}:${op.state}`);
+  assert.deepEqual(worldPlaneIds, [
+    '101:body',
+    '101:naga_tail',
+    '101:briefcase',
+    '103:bar',
+    '102:closed',
+  ], 'under SIDE_MAP, northern mob & KEEP_TOGETHER tail must sort behind southern counter and airlock');
+
+  // Under TOPDOWN_LAYER (FLOOR_PLANE), Y-sorting is bypassed so lower layer (FloorS) stays behind higher layer (FloorN).
+  const floorPlaneIds = sideOrdered.filter(op => op.plane === -4).map(op => op.id);
+  assert.deepEqual(floorPlaneIds, [104, 105], 'TOPDOWN_LAYER must stay top-down by layer regardless of Y');
+
+  // Under TOPDOWN_MAP (sideMap=false), traditional layer order puts mob (4.0) in front of airlock (3.1) and counter (2.8).
+  const topOps = [];
+  const topSeq = { n: 1 };
+  for (const row of [mobRow, airlockRow, counterRow]) {
+    flatten(row, topOps, topSeq, undefined, undefined, false, false);
+  }
+  const topOrdered = orderGroupedDrawOps(topOps);
+  const topIds = topOrdered.filter(op => !op.groupAnchor).map(op => `${op.id}:${op.state}`);
+  assert.deepEqual(topIds, [
+    '103:bar',
+    '102:closed',
+    '101:body',
+    '101:naga_tail',
+    '101:briefcase',
+  ], 'under TOPDOWN_MAP, layer order must remain unchanged');
+}
+
+{
+  // 2) Same-tile table (TABLE_LAYER=2.8) + item placed anywhere on top (pixel_y in [-15, +16], OBJ_LAYER=3.0):
+  //    item must stay on top of the table.
+  const table = [201, 5, 5, 1, 'Table', { i: 't.dmi', s: 'table', p: 0, l: 2.8 }];
+  const topEdgeItem = [202, 5, 5, 1, 'CupTop', { i: 't.dmi', s: 'cup_top', p: 0, l: 3.0, y: 16 }];
+  const botEdgeItem = [203, 5, 5, 1, 'CupBot', { i: 't.dmi', s: 'cup_bot', p: 0, l: 3.0, y: -15 }];
+  const ops = [];
+  const seq = { n: 1 };
+  for (const row of [topEdgeItem, table, botEdgeItem]) flatten(row, ops, seq, undefined, undefined, false, true);
+  const ids = sortDrawOps(ops).map(op => op.state);
+  assert.deepEqual(ids, ['table', 'cup_top', 'cup_bot'], 'items placed anywhere on a table must draw on top of the table and Y-sort among themselves');
+}
+
+{
+  // 3) status_display_text (pixel_y=-32, pixel_z=+32) sorts in front of status_display (pixel_y=0),
+  //    and plate (L=3, y=0) vs food (L=3, pixel_y=+5 -> behind; pixel_z=+5 -> in front).
+  const display = [301, 5, 5, 1, 'Display', { i: 'd.dmi', s: 'frame', p: 0, l: 3.5 }];
+  const displayText = [302, 5, 5, 1, 'Text', { i: 'd.dmi', s: 'text', p: 0, l: 3.0, y: -32, z: 32 }];
+  const ops1 = [];
+  const seq1 = { n: 1 };
+  flatten(displayText, ops1, seq1, undefined, undefined, false, true);
+  flatten(display, ops1, seq1, undefined, undefined, false, true);
+  assert.deepEqual(sortDrawOps(ops1).map(op => op.state), ['frame', 'text']);
+
+  const plate = [303, 5, 5, 1, 'Plate', { i: 'p.dmi', s: 'plate', p: 0, l: 3.0 }];
+  const foodPy = [304, 5, 5, 1, 'FoodY', { i: 'p.dmi', s: 'food_y', p: 0, l: 3.0, y: 5 }];
+  const foodPz = [305, 5, 5, 1, 'FoodZ', { i: 'p.dmi', s: 'food_z', p: 0, l: 3.0, z: 5 }];
+  const ops2 = [];
+  const seq2 = { n: 1 };
+  flatten(plate, ops2, seq2, undefined, undefined, false, true);
+  flatten(foodPy, ops2, seq2, undefined, undefined, false, true);
+  flatten(foodPz, ops2, seq2, undefined, undefined, false, true);
+  assert.deepEqual(sortDrawOps(ops2).map(op => op.state), ['food_y', 'plate', 'food_z'],
+    'pixel_y=+5 sorts behind plate while visual-only pixel_z=+5 stays on plate Y and draws after it');
+}
+
+{
+  // 4) Strict weak ordering sanity check across mixed bands, screen objects, and sideY values.
+  const mixed = [
+    { id: 1, plane: 0, layer: 20020, sub: 0, screen: false, sideY: 100, seq: 1 }, // BACKGROUND_LAYER
+    { id: 2, plane: 0, layer: 4, sub: 0, screen: false, sideY: 352, seq: 2 },     // north mob (row 11)
+    { id: 3, plane: 0, layer: 3.1, sub: 0, screen: false, sideY: 320, seq: 3 },   // south airlock (row 10)
+    { id: 4, plane: 0, layer: 1, sub: 0, screen: true, seq: 4 },                  // HUD screen obj
+    { id: 5, plane: 0, layer: 5002, sub: 0, screen: false, sideY: 352, seq: 5 },  // EFFECTS_LAYER
+    { id: 6, plane: 0, layer: 10002, sub: 0, screen: false, sideY: 320, seq: 6 }, // TOPDOWN_LAYER
+    { id: 7, plane: 0, layer: 10003, sub: 0, screen: false, sideY: 352, seq: 7 }, // TOPDOWN_LAYER higher
+  ];
+  const sorted = sortDrawOps(mixed.slice().reverse());
+  assert.deepEqual(sorted.map(o => o.id), [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(compareDepth(sorted[1], sorted[2]), -1);
+}
+
+console.log('PASS background layer & SIDE_MAP ordering');

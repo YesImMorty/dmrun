@@ -1,0 +1,7 @@
+/world/New()
+	var/list/params = list("map.focus" = 1, "input.text" = "a & b; c")
+	var/text = list2params(params)
+	var/list/decoded = params2list(text)
+	world.log << text
+	world.log << "[decoded["map.focus"]] [decoded["input.text"]]"
+	del(world)

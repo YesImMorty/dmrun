@@ -1,0 +1,18 @@
+/datum/savefile_root_probe
+    var/n
+
+/datum/savefile_root_probe/New(value)
+    n = value
+    return ..()
+
+/world/New()
+    fdel("gc_savefile_roots.sav")
+    var/savefile/F = new("gc_savefile_roots.sav")
+    F["things"] << list(new /datum/savefile_root_probe(1), new /datum/savefile_root_probe(2))
+    del(F)
+    var/savefile/G = new("gc_savefile_roots.sav")
+    var/list/L
+    G["things"] >> L
+    world.log << "read [istype(L[1], /datum)] [istype(L[2], /datum)] [L.len]"
+    fdel("gc_savefile_roots.sav")
+    del(world)

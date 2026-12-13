@@ -1,0 +1,22 @@
+/datum/tracked/Del()
+    world.log << "custom Del"
+    return ..()
+
+/world/New()
+    var/icon/I = icon('icons/walls.dmi', "riveted")
+    var/list/L = list(I)
+    del(I)
+    world.log << "icon [isnull(I)] [isnull(L[1])]"
+    var/regex/R = regex("a", "g")
+    L[1] = R
+    del(R)
+    world.log << "regex [isnull(R)] [isnull(L[1])]"
+    var/savefile/S = new
+    S["key"] << "value"
+    L[1] = S
+    del(S)
+    world.log << "savefile [isnull(S)] [isnull(L[1])]"
+    var/datum/tracked/T = new
+    del(T)
+    world.log << "tracked [isnull(T)]"
+    del(world)

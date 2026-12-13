@@ -1,0 +1,50 @@
+use std::path::{Component, Path, PathBuf};
+
+pub fn safe_join(root: &Path, rel: &str, allow_root_links: bool) -> Option<PathBuf> {
+    if rel.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let rel = Path::new(rel);
+    let mut parts = rel.components();
+    let Component::Normal(first) = parts.find(|part| *part != Component::CurDir)? else {
+        return None;
+    };
+    let canon = root.join(rel).canonicalize().ok()?;
+    if allow_root_links {
+        // Game installations can link top-level resource directories into
+        // another checkout. Never follow a nested escape from that target.
+        let link = root.join(first);
+        if link.symlink_metadata().ok()?.file_type().is_symlink() {
+            return canon.starts_with(link.canonicalize().ok()?).then_some(canon);
+        }
+    }
+    canon.starts_with(root.canonicalize().ok()?).then_some(canon)
+}
+
+pub fn generated_icon(name: &str) -> bool {
+    name.strip_prefix("icon-")
+        .and_then(|s| s.strip_suffix(".dmi").or_else(|| s.strip_suffix(".png")))
+        .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_icon_matches_md5_names_only() {
+        assert!(generated_icon("icon-0123456789abcdef0123456789abcdef.dmi"));
+        assert!(generated_icon("icon-0123456789abcdef0123456789abcdef.png"));
+        assert!(!generated_icon("icon-short.dmi"));
+        assert!(!generated_icon("custom.dmi"));
+    }
+
+    #[test]
+    fn safe_join_rejects_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("ok.txt");
+        std::fs::write(&inside, "hi").unwrap();
+        assert!(safe_join(dir.path(), "ok.txt", false).is_some());
+        assert!(safe_join(dir.path(), "../ok.txt", false).is_none());
+    }
+}

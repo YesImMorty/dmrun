@@ -1,0 +1,45 @@
+/proc/capture_types(matched, first, second)
+	return "[isnull(matched)],[isnull(first)],[isnull(second)]"
+
+// The whitespace normalization used by SPLURT's nameless preference.
+/proc/htmlrendertext(value)
+	var/static/regex/middle = new(@"^\s*([\W\w]*?)\s*$")
+	if(middle.Find(value) == 0)
+		return value
+	var/static/regex/spaces = new(@"\s+", "g")
+	return replacetext(middle.group[1], spaces, " ")
+
+/datum/preference/text/proc/create_default_value()
+	return ""
+
+/datum/preference/text/nameless_quirk_option/proc/deserialize(input)
+	return htmlrendertext(input)
+
+/datum/preference/text/nameless_quirk_option/proc/is_valid(value)
+	if(isnull(value))
+		return TRUE
+	if(!istext(value) || length(value) < 3)
+		return FALSE
+	return TRUE
+
+/world/New()
+	var/regex/empty = regex("^(a*)(b?)$")
+	var/found = empty.Find("")
+	world.log << "empty [found] [capture_types(empty.match, empty.group[1], empty.group[2])] [empty.group.len]"
+	var/regex/optional = regex("^(a)?(b?)$")
+	optional.Find("b")
+	world.log << "unmatched [capture_types(optional.match, optional.group[1], optional.group[2])] [optional.group[2]]"
+	empty.Find("aab")
+	world.log << "ordinary [capture_types(empty.match, empty.group[1], empty.group[2])] [empty.group[1]] [empty.group[2]]"
+	var/callback = replacetext("", optional, /proc/capture_types)
+	world.log << "callback [callback]"
+	var/regex/miss = regex("x")
+	var/regex/anchor = regex("^")
+	world.log << "replace-miss [isnull(replacetext(null, miss, "-"))] [isnull(miss.Replace(null, "-"))] [istext(replacetext("", miss, "-"))]"
+	world.log << "replace-empty-match [replacetext(null, anchor, "-")] [anchor.Replace(null, "-")] [istext(anchor.Replace(null, ""))]"
+	var/datum/preference/text/nameless_quirk_option/option = new
+	var/default_value = option.deserialize(option.create_default_value())
+	var/normal = option.deserialize("  Alpha   Beta  ")
+	world.log << "quirk-default [isnull(default_value)] [option.is_valid(default_value)]"
+	world.log << "quirk-normal [normal] [option.is_valid(normal)]"
+	del world

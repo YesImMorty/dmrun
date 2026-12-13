@@ -1,0 +1,66 @@
+// Goon registers the path and ref returned by fcopy_rsc() for a scanned DMI.
+/proc/check_cached(label, resource)
+    var/copied = fcopy_rsc(resource)
+    world.log << "[label] file=[isfile(copied)] same=[copied == resource] path=["[copied]" == "[resource]"] ref=["\ref[copied]" == "\ref[resource]"] locate=[locate("\ref[copied]") == resource]"
+
+/turf/var/compiled_file
+#include "fcopy_rsc_identity.dmm"
+
+/world/New()
+    var/literal = 'icons/walls.dmi'
+    check_cached("literal", literal)
+    check_cached("located", locate("\ref[literal]"))
+    var/disk_icon = file("[literal]")
+    world.log << "same name distinct=[disk_icon != literal] refs=[ref(disk_icon) != ref(literal)] cached=[file(literal) == literal]"
+    var/literal_copy = fcopy_rsc(literal)
+    world.log << "icon [isicon(literal_copy)] repeated=[fcopy_rsc(literal) == literal_copy]"
+
+    var/path = "fcopy_rsc_identity_tmp.txt"
+    fdel(path)
+    text2file("first", path)
+    var/handle = file(path)
+    var/a = fcopy_rsc(handle)
+    var/b = fcopy_rsc(path)
+    world.log << "snapshots file=[isfile(a)] text=[isfile(b)] distinct=[a != handle] repeat=[a == fcopy_rsc(handle)] inputs=[a == b]"
+    check_cached("snapshot", a)
+    fdel(path)
+    world.log << "deleted [file2text(a) == "first\n"] [file2text(b) == "first\n"]"
+    check_cached("after deletion", b)
+    text2file("second", path)
+    var/c = fcopy_rsc(locate(ref(handle)))
+    var/d = fcopy_rsc(path)
+    world.log << "replaced [a != c] [b != d] old=[file2text(a) == "first\n"] file=[file2text(c) == "second\n"] text=[file2text(d) == "second\n"]"
+    fdel(path)
+    var/source = 'out/fcopy_rsc_identity-source.txt'
+    var/disk = file("[source]")
+    var/original = "compiled literal\n"
+    text2file("appended", disk)
+    world.log << "appended literal=[file2text(source) == original] disk=[file2text(disk) == original + "appended\n"]"
+    fdel(disk)
+    var/entry = fcopy_rsc(source)
+    var/located = locate(ref(entry))
+    world.log << "deleted literal=[file2text(entry) == original] disk=[fexists(disk)] located=[file2text(located) == original]"
+    text2file("replacement", disk)
+    var/destination = "out/fcopy_rsc_identity-copy.txt"
+    var/success = fcopy(entry, destination)
+    world.log << "rewritten literal=[file2text(entry) == original] hash=[md5(entry) == md5(original)] copied=[success && file2text(destination) == original] disk=[file2text(disk) == "replacement\n"]"
+    check_cached("rewritten identity", located)
+    fdel(destination)
+    fdel(disk)
+
+    // The first use of this cached icon comes after its source disappears.
+    fdel("out/fcopy_rsc_identity-source.dmi")
+    var/icon_resource = 'out/fcopy_rsc_identity-source.dmi'
+    var/icon/pixels = icon(fcopy_rsc(icon_resource), "facings")
+    world.log << "deleted icon states=[jointext(icon_states(icon_resource), ",")] size=[pixels.Width()]x[pixels.Height()] pixel=[pixels.GetPixel(1, 1)]"
+    var/icon_path = "[icon_resource]"
+    fcopy(literal, icon_path)
+    var/icon/live = icon(file(icon_path), "riveted")
+    var/icon/cached = icon(icon_resource, "facings")
+    world.log << "rewritten icon disk=[live.Width()]x[live.Height()] cached=[cached.Width()]x[cached.Height()] ref=[ref(fcopy_rsc(icon_resource)) == ref(icon_resource)]"
+    fdel(icon_path)
+
+    fdel("out/fcopy_rsc_identity-map.txt")
+    var/turf/T = locate(1, 1, 1)
+    world.log << "map literal=[file2text(fcopy_rsc(T.compiled_file)) == "map literal\n"]"
+    shutdown()

@@ -1,0 +1,28 @@
+/world
+	name = "Native UI test"
+	maxx = 3
+	maxy = 3
+	maxz = 1
+
+/mob/Login()
+	..()
+	loc = locate(2, 2, 1)
+	for(var/client/C)
+		if(C == client)
+			src << "Found connected client"
+	src << "A+B %20 punctuation!"
+	src << output("a+b%20!", "output")
+	winset(src, "mainwindow", "title=WireTest")
+	src << browse("<b>sample</b>", "window=testpage")
+	src << browse(null, "window=testpage")
+	var/title = winget(src, "mainwindow", "title")
+	var/button = alert(src, "Pick a button", "Choose", "First", "Second", "Third")
+	var/answer = input(src, "Enter text", "Input", "Initial") as text
+	var/number = input(src, "Enter number", "Number", 42) as num
+	src << "RESULT:[title]|[button]|[answer]|[number+1]"
+	var/pick = input(src, "Pick something", "Select", "Two") in list("One", "Two", "Three")
+	src << "PICK:[pick]"
+
+/client/Move(atom/dest, dir)
+	. = ..()
+	src << "MOVE:[mob.x],[mob.y]"

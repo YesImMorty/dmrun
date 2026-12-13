@@ -1,0 +1,12 @@
+// Native arguments stay alive while a replacement callback runs arbitrary DM.
+/datum/native_root_probe
+
+/proc/native_root_replace(match)
+    var/datum/native_root_probe/D = new
+    D = null
+    return "[match]!"
+
+/world/New()
+    var/result = replacetext("a", regex("a"), /proc/native_root_replace)
+    world.log << "replacement [result]"
+    del(world)

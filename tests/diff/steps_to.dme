@@ -1,0 +1,26 @@
+// get_steps_to(): a path around obstacles (compared by length and arrival).
+/world
+	maxx = 7
+	maxy = 7
+/turf/wall
+	density = 1
+/mob/walker
+/proc/walk_path(atom/movable/M, list/dirs)
+	var/turf/T = M.loc
+	for(var/d in dirs)
+		T = get_step(T, d)
+	return T
+/world/New()
+	for(var/y in 1 to 5)
+		new /turf/wall(locate(4, y, 1))
+	var/mob/walker/W = new(locate(2, 2, 1))
+	var/turf/goal = locate(6, 2, 1)
+	var/list/steps = get_steps_to(W, goal)
+	world.log << "[length(steps)] [walk_path(W, steps) == goal]"
+	var/list/near = get_steps_to(W, goal, 2)
+	world.log << "[length(near)] [get_dist(walk_path(W, near), goal) <= 2]"
+	world.log << "[isnull(get_steps_to(W, W.loc)) || !length(get_steps_to(W, W.loc))]"
+	for(var/y in 6 to 7)
+		new /turf/wall(locate(4, y, 1))
+	world.log << "[isnull(get_steps_to(W, goal))]"
+	del world

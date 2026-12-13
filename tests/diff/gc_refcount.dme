@@ -1,0 +1,126 @@
+// Reference counts exclude the temporary argument used by refcount() itself,
+// and releasing the last reference invokes Del() before the next statement.
+var/datum/ref_probe/G
+
+/datum/ref_probe
+    var/n
+    var/datum/ref_probe/link
+
+/datum/ref_probe/New()
+    n = 1
+    return ..()
+
+/datum/ref_probe/Del()
+    world.log << "deleted [n]"
+    return ..()
+
+/proc/ref_arg_count(datum/ref_probe/P)
+    return refcount(P)
+
+/mob/gc_keyed/Del()
+    world.log << "keyed deleted"
+    return ..()
+
+/obj/gc_animated
+    var/n = 10
+
+/obj/gc_animated/Del()
+    world.log << "animated deleted"
+    return ..()
+
+/world/New()
+    var/datum/ref_probe/A = new
+    var/a_ref = "\ref[A]"
+    world.log << "local [refcount(A)] [ref_arg_count(A)]"
+    G = A
+    world.log << "global [refcount(A)]"
+    var/list/L = list(A)
+    world.log << "list [refcount(A)]"
+    var/datum/ref_probe/B = A
+    world.log << "alias [refcount(A)]"
+    var/list/L2 = L
+    world.log << "list alias [refcount(A)]"
+    L2 = null
+    G = null
+    L.Cut()
+    B = null
+    world.log << "remaining [refcount(A)]"
+    A = null
+    world.log << "released [isnull(locate(a_ref))]"
+
+    var/datum/ref_probe/N = new
+    N.n = 8
+    var/nested_ref = "\ref[N]"
+    var/list/inner = list(N)
+    var/list/outer = list(list(inner))
+    N = null
+    inner = null
+    world.log << "nested held [!isnull(locate(nested_ref))]"
+    outer = null
+    world.log << "nested released [isnull(locate(nested_ref))]"
+
+    var/datum/ref_probe/D = new
+    D.n = 3
+    var/list_ref = "\ref[D]"
+    var/list/items = list(D)
+    D = null
+    items.Cut()
+    world.log << "list released [isnull(locate(list_ref))]"
+
+    var/datum/ref_probe/E = new
+    E.n = 4
+    var/assoc_ref = "\ref[E]"
+    var/list/associations = list("key" = E)
+    E = null
+    associations["key"] = null
+    world.log << "association released [isnull(locate(assoc_ref))]"
+
+    var/datum/ref_probe/F = new
+    F.n = 5
+    var/replaced_ref = "\ref[F]"
+    var/list/replaced = list("key" = F)
+    F = null
+    replaced += list("key" = null)
+    world.log << "replaced [isnull(locate(replaced_ref))]"
+
+    var/datum/ref_probe/C = new
+    C.n = 2
+    C.link = C
+    var/cycle_ref = "\ref[C]"
+    world.log << "cycle [refcount(C)]"
+    C = null
+    world.log << "cycle kept [!isnull(locate(cycle_ref))]"
+    C = locate(cycle_ref)
+    C.link = null
+    world.log << "cycle broken [refcount(C)]"
+    C = null
+    world.log << "cycle released [isnull(locate(cycle_ref))]"
+
+    var/datum/ref_probe/S1 = new
+    var/datum/ref_probe/S2 = new
+    S1.n = 6
+    S2.n = 7
+    var/list/survivors = list(S1, S2)
+    S1 = null
+    S2 = null
+    survivors -= "nothing"
+    world.log << "survivors [survivors[1].n] [survivors[2].n]"
+    survivors.Cut()
+
+    var/obj/gc_animated/AN = new
+    var/animate_ref = "\ref[AN]"
+    animate(AN, alpha = 100, time = 1)
+    world.log << "animate [AN.n]"
+    AN = null
+    world.log << "animate released [isnull(locate(animate_ref))]"
+
+    var/mob/gc_keyed/M = new
+    var/keyed_ref = "\ref[M]"
+    M.key = "someone"
+    M = null
+    world.log << "keyed [!isnull(locate(keyed_ref))]"
+    M = locate(keyed_ref)
+    M.key = null
+    M = null
+    world.log << "unkeyed [isnull(locate(keyed_ref))]"
+    del(world)

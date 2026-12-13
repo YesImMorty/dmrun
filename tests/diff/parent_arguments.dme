@@ -1,0 +1,15 @@
+// A map module adjusts its target turf before forwarding to its parent.
+/datum/template/proc/load(turf/T, centered, ...)
+    world.log << "parent [T.x] [centered] [args.len] [args[3]]"
+/datum/template/module/load(turf/T, centered, ...)
+    T = locate(T.x-1,1,1)
+    centered = !centered
+    ..()
+/world
+    maxx = 3
+    maxy = 1
+    maxz = 1
+/world/New()
+    var/datum/template/T = new /datum/template/module
+    T.load(locate(3,1,1), 0, "extra")
+    shutdown()

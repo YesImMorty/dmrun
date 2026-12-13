@@ -1,0 +1,15 @@
+window "main"
+    elem "main"
+        type = MAIN
+        is-default = true
+        size = 480x320
+    elem "map"
+        type = MAP
+        is-default = true
+        pos = 0,0
+        size = 288x288
+    elem "stats"
+        type = INFO
+        is-default = true
+        pos = 288,0
+        size = 192x288

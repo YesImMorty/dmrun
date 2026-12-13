@@ -1,0 +1,8 @@
+/world/New()
+ world.log << "pair [sorttextEx("a","B")] [sorttextEx("A","a")] [sorttextEx("abc","abc")]"
+ world.log << "many [sorttextEx("a","b","c")] [sorttextEx("c","b","a")] [sorttextEx("a","c","b")] [sorttextEx("a","a","b")] [sorttextEx("a","b","b")]"
+ world.log << "case [sorttext("A","a","b")] [sorttext("a","C","B")] [sorttext("Z","a")]"
+ world.log << "unicode [sorttextEx("é", "z")] [sorttext("É", "é")] [sorttextEx("中", "文")] [sorttext("Å", "z")]"
+ world.log << "other [sorttextEx(null, "a")] [sorttextEx("a", null)] [sorttextEx(10, 2)] [sorttextEx(null, null)]"
+ world.log << "nonstr [sorttextEx(5, "1")] [sorttextEx("1", 5)] [sorttextEx(5, "")] [sorttextEx("", 5)]"
+ del(world)

@@ -1,0 +1,38 @@
+// walk, walk_to, walk_towards, walk_away: step timing (Lag ticks, first step after one interval), order, Min/Max, walk(Ref, 0).
+/world/maxx = 12
+/world/maxy = 5
+/world/maxz = 1
+/turf/wall
+	density = 1
+/obj/walker
+	var/moves = 0
+	Move()
+		. = ..()
+		moves++
+		world.log << "[world.time] [name] Move -> [.] at [x],[y]"
+/world/New()
+	locate(10,1,1):density = 1
+	var/obj/walker/a = new(locate(1,1,1))
+	a.name = "a"
+	walk(a, EAST, 2)
+	world.log << "walk returned at [world.time]"
+	var/obj/walker/b = new(locate(1,3,1))
+	b.name = "b"
+	var/obj/walker/c = new(locate(1,5,1))
+	c.name = "c"
+	var/obj/target = new(locate(6,5,1))
+	walk_to(c, target, 2)
+	var/obj/walker/d = new(locate(5,4,1))
+	d.name = "d"
+	walk_away(d, b, 3, 1)
+	sleep(1)
+	walk_towards(b, locate(4,5,1), 0)
+	sleep(10)
+	walk(a, 0)
+	world.log << "a stopped at [a.x] moves=[a.moves]"
+	sleep(5)
+	world.log << "a now [a.x]; b [b.x],[b.y] c [c.x],[c.y] d [d.x],[d.y]"
+	target.loc = locate(1,5,1)
+	sleep(10)
+	world.log << "c [c.x],[c.y]"
+	del world

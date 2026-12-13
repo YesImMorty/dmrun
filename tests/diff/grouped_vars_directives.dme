@@ -1,0 +1,36 @@
+#define MEMBER(name) name ## _value
+#define DEFINE #define
+#define DECLARE(name, value) /datum/entry { var/id = value; } DEFINE name(x) (x + value)
+DECLARE(INCREMENT, 3)
+
+var/global/
+    amount = 2
+    list/numbers = list(1,\
+#ifdef UNUSED
+        90)
+#else
+        5)
+#endif
+
+/datum/entry/var/list/
+    left = list(7)
+    right = list(8)
+
+/datum/entry
+    proc
+        total()
+            return left[1] + right[1]
+
+/mob/verb/
+    grouped_command()
+        return 19
+
+/world/New()
+    var/datum/entry/e/ = new
+    world.log << "[amount],[numbers[2]],[INCREMENT(10)],[e.id],[e.left[1]],[e.right[1]]"
+    var/mob/m = new
+    world.log << "[e.total()],[m.grouped_command()],[(/mob/verb/grouped_command in m.verbs)]"
+    var/local_value = 11
+    world.log << MEMBER (local)
+    world.log << "[e:id ? "entry=[e:id]" : "missing"]"
+    shutdown()

@@ -1,0 +1,921 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import {
+  ckey, clampSidebarWidth, forgetAccount, loadDisplaySettings, mapDisplaySize, mapScale, nameToken, onLocaleChange,
+  parseStatus, probeStatus, Recovery, refusalMessage, rememberAccount,
+  rememberedAccounts, rendererPreference, saveDisplaySettings, saveNameToken,
+  setLocale, store, STRINGS, text,
+} from '../dist/shell.js';
+import { guardShellInput } from '../dist/dom.js';
+
+function mockGlobal(t, name, value) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, name, original);
+    else delete globalThis[name];
+  });
+}
+
+function memoryStorage() {
+  const data = new Map();
+  return {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: (key) => data.delete(key),
+  };
+}
+
+test('ckey follows Rust Unicode alphanumeric, preserves @, and lowercases after filtering', () => {
+  assert.equal(ckey('  MiXeD_Name-7 @ 李雷 🛸 '), 'mixedname7@李雷');
+  assert.equal(ckey('ΟΣ!'), 'ος');
+  assert.equal(ckey('İ'), 'i\u0307');
+  assert.equal(ckey('A\u0345Ⅲ²'), 'a\u0345ⅲ²');
+  assert.equal(ckey('\u0301!?'), '');
+});
+
+test('remembered accounts share canonical tokens and remove only the selected account', (t) => {
+  mockGlobal(t, 'localStorage', memoryStorage());
+  saveNameToken('李 雷', 'local');
+  saveNameToken('李 @ 雷', 'tagged');
+  rememberAccount('李 雷');
+  rememberAccount('李@雷');
+  rememberAccount('李-@-雷');
+  assert.deepEqual(rememberedAccounts(), ['李-@-雷', '李 雷']);
+  assert.equal(nameToken('李雷'), 'local');
+  assert.equal(nameToken('李@雷'), 'tagged');
+  forgetAccount('李 @ 雷');
+  assert.equal(store.get('name'), null);
+  assert.equal(nameToken('李@雷'), '');
+  assert.equal(nameToken('李雷'), 'local');
+  assert.deepEqual(rememberedAccounts(), ['李 雷']);
+});
+
+test('status preserves a real zero, missing bridge counts, and validated boot identifiers', async () => {
+  assert.deepEqual(parseStatus({ name: 'Round', players: 0, boot: 17 }), { name: 'Round', players: 0, boot: 17 });
+  assert.deepEqual(parseStatus({ name: 'Gateway', boot: 16 }), { name: 'Gateway', players: null, boot: 16 });
+  assert.deepEqual(parseStatus({ players: -1, boot: '17', name: ' ' }), { name: null, players: null, boot: null });
+  assert.deepEqual(parseStatus({ name: 'Station', players: 5, boot: 9, banner_url: 'https://cdn.example/banner.webp' }),
+    { name: 'Station', players: 5, boot: 9, bannerUrl: 'https://cdn.example/banner.webp' });
+  assert.deepEqual(parseStatus({ name: 'Station', players: 5, boot: 9, banner_url: 'javascript:alert(1)' }),
+    { name: 'Station', players: 5, boot: 9 });
+  assert.throws(() => parseStatus(null), /Invalid/);
+  const status = await probeStatus({
+    fetcher: async (url, options) => {
+      assert.equal(url, '/status');
+      assert.equal(options.cache, 'no-store');
+      return Response.json({ name: 'Gateway', boot: 16 });
+    },
+  });
+  assert.equal(status.players, null);
+  assert.ok(Number.isInteger(status.httpMs) && status.httpMs >= 0);
+});
+
+test('HTTP errors, aborts and response timeouts fail the probe', async () => {
+  await assert.rejects(probeStatus({ fetcher: async () => new Response('<html>', { status: 503 }) }), /HTTP 503/);
+  const fetcher = async (_url, { signal }) => ({
+    ok: true,
+    json: () => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }),
+  });
+  await assert.rejects(probeStatus({ fetcher, timeoutMs: 10 }), { name: 'TimeoutError' });
+  const controller = new AbortController();
+  const probe = probeStatus({ fetcher, signal: controller.signal });
+  await Promise.resolve();
+  controller.abort();
+  await assert.rejects(probe, { name: 'AbortError' });
+});
+
+const statusWithBoot = (boot) => ({ boot, name: null, players: null });
+
+test('direct reboot waits through offline probes and the previous boot, including manual retry', async () => {
+  const snapshots = [];
+  const replies = [new Error('offline'), statusWithBoot(7), statusWithBoot(null), statusWithBoot(8)];
+  let ready = 0;
+  const recovery = new Recovery('rebooting', 7, async () => {
+    const response = replies.shift();
+    if (response instanceof Error) throw response;
+    return response;
+  }, (snapshot) => snapshots.push(snapshot), () => ready++);
+  try {
+    recovery.start();
+    assert.ok(snapshots.at(-1).deadline > Date.now());
+    await recovery.retryNow();
+    assert.equal(ready, 0);
+    await recovery.retryNow();
+    assert.equal(snapshots.at(-1).waitingForBoot, true);
+    assert.equal(ready, 0);
+    await recovery.retryNow();
+    assert.equal(ready, 0);
+    await recovery.retryNow();
+    assert.equal(ready, 1);
+    await recovery.retryNow();
+    assert.equal(ready, 1);
+  } finally {
+    recovery.cancel();
+  }
+});
+
+test('unknown reboot ID establishes a baseline and gateway recovery accepts an unchanged boot', async () => {
+  let boot = 7;
+  let ready = 0;
+  const probe = async () => statusWithBoot(boot);
+  const direct = new Recovery('rebooting', null, probe, () => {}, () => ready++);
+  const gateway = new Recovery('gateway_reboot', 8, probe, () => {}, () => ready++);
+  try {
+    direct.start();
+    await direct.retryNow();
+    await direct.retryNow();
+    assert.equal(ready, 0);
+    boot = 8;
+    await direct.retryNow();
+    assert.equal(ready, 1);
+    gateway.start();
+    await gateway.retryNow();
+    assert.equal(ready, 2);
+  } finally {
+    direct.cancel();
+    gateway.cancel();
+  }
+});
+
+test('cancel aborts an in-flight probe and prevents duplicate reloads', async () => {
+  let reply;
+  let signal;
+  let ready = 0;
+  let probes = 0;
+  const recovery = new Recovery('reconnecting', null, (attemptSignal) => {
+    probes++;
+    signal = attemptSignal;
+    return new Promise((resolve) => { reply = resolve; });
+  }, () => {}, () => ready++);
+  recovery.start();
+  const attempt = recovery.retryNow();
+  await recovery.retryNow();
+  assert.equal(probes, 1);
+  recovery.cancel();
+  assert.ok(signal.aborted);
+  reply(statusWithBoot(null));
+  await attempt;
+  assert.equal(ready, 0);
+});
+
+test('recovery automatically probes when its countdown expires', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100 });
+  let ready = false;
+  let deadline;
+  const recovery = new Recovery('reconnecting', null, async () => statusWithBoot(null),
+    (snapshot) => { deadline = snapshot.deadline; }, () => { ready = true; });
+  recovery.start();
+  assert.equal(deadline, 3100);
+  t.mock.timers.tick(2999);
+  assert.equal(ready, false);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(ready, true);
+});
+
+test('locale changes persist, translations match, and certificate failures have their own state', async (t) => {
+  mockGlobal(t, 'localStorage', memoryStorage());
+  assert.deepEqual(Object.keys(STRINGS.en).sort(), Object.keys(STRINGS['zh-Hans']).sort());
+  for (const [key, value] of Object.entries(STRINGS.en)) {
+    const placeholders = (template) => template.match(/\{\w+\}/g)?.sort() ?? [];
+    assert.deepEqual(placeholders(value), placeholders(STRINGS['zh-Hans'][key]), key);
+  }
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  for (const [, key] of html.matchAll(/data-i18n(?:-placeholder|-title|-label)?="(\w+)"/g)) {
+    assert.ok(Object.hasOwn(STRINGS.en, key), key);
+  }
+  for (const panel of ['map', 'chat', 'stat']) {
+    assert.match(html, new RegExp(`data-panel="${panel}"[^>]+aria-controls="`));
+  }
+  assert.deepEqual(refusalMessage('hub_certificate_failed'), { state: 'hub_certificate_failed', key: 'hub_certificate_failed' });
+  assert.equal(refusalMessage('hub_certificate_required').state, 'hub_certificate_failed');
+  assert.equal(refusalMessage('bridge_busy').state, 'rejected');
+  const seen = [];
+  const stop = onLocaleChange(() => seen.push(text('hub_certificate_failed')));
+  try {
+    setLocale('en');
+    assert.match(seen.at(-1), /authentication failed/);
+    assert.equal(text('retryIn', { seconds: 3 }), 'Retrying in 3s');
+    assert.equal(store.get('locale'), 'en');
+    setLocale('zh-Hans');
+    assert.match(seen.at(-1), /验证失败/);
+    assert.equal(text('unknownPlayers'), '在线人数未知');
+    assert.equal(store.get('locale'), 'zh-Hans');
+  } finally { stop(); }
+});
+
+test('display preferences normalize invalid storage and provide predictable scaling', () => {
+  const storage = memoryStorage();
+  const defaults = {
+    uiScale: 100, sightShade: true, preferBinaryView: true,
+    pixelMovement: true, cameraSmoothing: true, clickRipples: false, interfaceMotion: true, performanceHud: false, developerMode: false,
+  };
+  assert.deepEqual(loadDisplaySettings(storage), { ...defaults, renderer: 'auto', scaling: 'fit' });
+  storage.setItem('dmrun-settings.display', '{"renderer":"canvas","scaling":"pixel","hoverHints":true}');
+  assert.deepEqual(loadDisplaySettings(storage), { ...defaults, renderer: 'canvas', scaling: 'pixel' });
+  saveDisplaySettings({ renderer: 'webgpu', scaling: 'integer' }, storage);
+  assert.deepEqual(loadDisplaySettings(storage), { ...defaults, renderer: 'webgpu', scaling: 'integer' });
+  storage.setItem('dmrun-settings.display', '{"renderer":"unknown","scaling":"smooth"}');
+  assert.deepEqual(loadDisplaySettings(storage), { ...defaults, renderer: 'auto', scaling: 'fit' });
+  const launcherStorage = memoryStorage();
+  launcherStorage.setItem('dmrun-web-launcher:developerMode', 'true');
+  assert.equal(loadDisplaySettings(launcherStorage).developerMode, true);
+  saveDisplaySettings({ developerMode: false }, launcherStorage);
+  assert.equal(launcherStorage.getItem('dmrun-web-launcher:developerMode'), 'false');
+  assert.equal(loadDisplaySettings(launcherStorage).developerMode, false);
+  assert.equal(rendererPreference(new URLSearchParams('renderer=webgl'), 'canvas'), 'webgl');
+  assert.equal(rendererPreference(new URLSearchParams(), 'canvas'), 'canvas');
+  assert.equal(mapScale(2.8, 'fit'), 2.8);
+  assert.equal(mapScale(2.8, 'integer'), 2);
+  assert.equal(mapScale(2.8, 'pixel'), 1);
+  assert.equal(mapScale(.45, 'pixel'), 1 / 3);
+  assert.deepEqual(mapDisplaySize(200, 100, 350, 190, 'stretch'), { width: 350, height: 190 });
+  assert.deepEqual(mapDisplaySize(200, 100, 350, 190, 'fit'), { width: 350, height: 175 });
+  for (const scaling of ['pixel', 'stretch', 'fit']) {
+    saveDisplaySettings({ renderer: 'canvas', scaling }, storage);
+    assert.equal(loadDisplaySettings(storage).scaling, scaling);
+  }
+  assert.equal(mapScale(.6, 'integer'), .6);
+});
+
+test('sidebar bounds preserve map space and keep the separator range coherent', () => {
+  assert.equal(clampSidebarWidth(1000, 1920), 1000);
+  assert.equal(clampSidebarWidth(1000, 1280), 960);
+  assert.equal(clampSidebarWidth(1000, 901), 676);
+  assert.equal(clampSidebarWidth(150, 1280), 160);
+  assert.equal(clampSidebarWidth(200, 1280), 200);
+  assert.equal(clampSidebarWidth(460, 360), 270);
+});
+
+test('an unknown reboot ID cannot strand the player on a healthy replacement server', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100 });
+  const snapshots = [];
+  let ready = 0;
+  let reachable = true;
+  const recovery = new Recovery('rebooting', null, async () => {
+    if (!reachable) throw new Error('offline');
+    return statusWithBoot(42);
+  }, value => snapshots.push(value), () => ++ready);
+  recovery.start();
+  assert.equal(snapshots.at(-1).waitingForBoot, true);
+  await recovery.retryNow();
+  assert.equal(ready, 0);
+  t.mock.timers.tick(12_001);
+  await Promise.resolve();
+  assert.equal(ready, 1);
+
+  recovery.start();
+  reachable = false;
+  await recovery.retryNow();
+  reachable = true;
+  await recovery.retryNow();
+  assert.equal(ready, 2);
+});
+
+test('shell keys and composing Enter do not reach game handlers, while held map keys can release', (t) => {
+  class Element extends EventTarget {
+    hasAttribute() { return true; }
+  }
+  class Key extends Event {
+    constructor(type, code, path, init = {}) {
+      super(type, { cancelable: true });
+      Object.assign(this, { code, key: code, stopped: false, ...init });
+      this.path = path;
+    }
+    composedPath() { return this.path; }
+    stopPropagation() { this.stopped = true; }
+    stopImmediatePropagation() {
+      this.stopped = true;
+      super.stopImmediatePropagation();
+    }
+  }
+  mockGlobal(t, 'Element', Element);
+  const doc = new EventTarget();
+  const cmd = new Element();
+  doc.getElementById = () => cmd;
+  guardShellInput(doc);
+  const control = new Element();
+  const press = (type, code, path = []) => {
+    const key = new Key(type, code, path);
+    doc.dispatchEvent(key);
+    return key.stopped;
+  };
+  assert.ok(press('keydown', 'ArrowLeft', [control]));
+  assert.ok(press('keyup', 'ArrowLeft'));
+  assert.equal(press('keydown', 'KeyW'), false);
+  assert.equal(press('keyup', 'KeyW', [control]), false);
+  let entered = false;
+  cmd.addEventListener('keydown', () => { entered = true; });
+  cmd.dispatchEvent(new Key('keydown', 'Enter', [], { isComposing: true }));
+  assert.equal(entered, false);
+});
+
+test('the game receives toolbar Escape while shell dialogs and drawers keep their own Escape', t => {
+  const { window } = new JSDOM(`<main id="game"><canvas id="view" tabindex="0"></canvas>
+    <div data-shell-control><button id="toolbar">Toolbar</button><details id="player-settings"><summary>Settings</summary></details></div>
+  </main>`);
+  t.after(() => window.close());
+  mockGlobal(t, 'Element', window.Element);
+  const doc = window.document;
+  guardShellInput(doc);
+  const received = [];
+  window.addEventListener('keydown', e => received.push(e.key));
+  const press = (id, init) => doc.getElementById(id).dispatchEvent(new window.KeyboardEvent('keydown', {
+    key: 'Escape', code: 'Escape', bubbles: true, cancelable: true, ...init,
+  }));
+  press('toolbar');
+  assert.deepEqual(received, ['Escape']);
+  assert.equal(doc.activeElement.id, 'view');
+  doc.getElementById('player-settings').open = true;
+  press('toolbar');
+  doc.getElementById('player-settings').open = false;
+  press('toolbar', { isComposing: true });
+  assert.deepEqual(received, ['Escape']);
+});
+
+function shellPage(t) {
+  const make = () => {
+    const node = new EventTarget();
+    const classes = new Set(), attrs = new Map();
+    return Object.assign(node, {
+      textContent: '', value: '', dataset: {}, style: {},
+      attrs,
+      classList: {
+        add: name => classes.add(name),
+        contains: name => classes.has(name),
+        toggle: (name, force) => force ? classes.add(name) : classes.delete(name),
+      },
+      setAttribute: (name, value) => attrs.set(name, value),
+      replaceChildren(...children) { this.children = children; },
+      focus() { document.activeElement = this; },
+      contains: () => false,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+  };
+  const elements = new Map();
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, make());
+    return elements.get(id);
+  };
+  const locales = ['zh-Hans', 'en'].map(locale => Object.assign(make(), { dataset: { locale } }));
+  const document = Object.assign(new EventTarget(), {
+    getElementById: get,
+    querySelector: () => null,
+    querySelectorAll: selector => selector === '#locale-seg button' ? locales : [],
+    documentElement: make(),
+  });
+  const window = new EventTarget();
+  document.defaultView = window;
+  mockGlobal(t, 'window', window);
+  mockGlobal(t, 'document', document);
+  mockGlobal(t, 'navigator', { language: 'zh-CN' });
+  mockGlobal(t, 'Option', class { constructor(label, value) { Object.assign(this, { label, value }); } });
+  const storage = memoryStorage(), session = memoryStorage();
+  mockGlobal(t, 'localStorage', storage);
+  mockGlobal(t, 'sessionStorage', session);
+  mockGlobal(t, 'innerWidth', 1280);
+  mockGlobal(t, 'location', new URL('http://localhost/'));
+  mockGlobal(t, 'MutationObserver', class { observe() {} });
+  const submit = () => get('login-form').onsubmit(new Event('submit', { cancelable: true }));
+  get('login-form').requestSubmit = submit;
+  return { get, locales, storage, session, submit };
+}
+
+test('mounted login shows a Chinese shell and connection state before any module runs', async t => {
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const { window } = new JSDOM(html, { url: 'https://example.test/play/' });
+  t.after(() => window.close());
+  const { document } = window;
+  const get = id => document.getElementById(id);
+  assert.equal(document.documentElement.lang, 'zh-Hans');
+  assert.equal(get('server-name').textContent, 'DM 世界');
+  assert.equal(get('auth-progress').textContent, '正在连接服务器…');
+  assert.equal(get('auth-progress').hidden, false);
+  assert.equal(get('locale-label').textContent, '语言');
+  assert.equal(get('locale-seg').querySelector('button').textContent, '简体中文');
+  assert.equal(get('connect-label').textContent, '进入游戏');
+  assert.ok(get('legacy-login').hidden);
+  assert.deepEqual(Array.from(document.querySelectorAll('link[rel=modulepreload]'), link => new URL(link.href).pathname),
+    ['/play/dist/entry.js']);
+});
+
+test('login localizes live status and validation, remembers choices and waits for IME commit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { get, locales, storage, submit } = shellPage(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ name: 'Hello Station', boot: 8, players: 0 }));
+  const shell = await import('../dist/shell.js?login');
+  shell.saveNameToken('Crew', 'fixture-token');
+  shell.rememberAccount('Crew');
+  const joined = [];
+  shell.login((...args) => joined.push(args));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get('server-name').textContent, 'Hello Station');
+  assert.match(get('server-state').textContent, /在线人数 0/);
+  assert.equal(get('account-select').value, 'Crew');
+  assert.equal(get('key').value, 'Crew');
+  locales[1].onclick();
+  assert.match(get('server-state').textContent, /Players: 0/);
+  assert.equal(get('account-select').children[0].label, 'Choose a name');
+  get('account-forget').onclick();
+  assert.equal(get('account-picker').hidden, true);
+  assert.equal(storage.getItem('dmrun-token.crew'), null);
+
+  const key = get('key');
+  const enter = fields => key.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), {
+    key: 'Enter', ...fields,
+  }));
+  key.value = '!!!';
+  enter();
+  assert.equal(get('key-error').textContent, 'The name needs at least one letter or number');
+  assert.equal(key.attrs.get('aria-invalid'), 'true');
+  locales[0].onclick();
+  assert.equal(get('key-error').textContent, '昵称至少要包含一个字母或数字');
+  key.value = '李雷';
+  key.oninput();
+  assert.equal(key.attrs.get('aria-invalid'), 'false');
+  key.dispatchEvent(new Event('compositionstart'));
+  enter();
+  key.dispatchEvent(new Event('compositionend'));
+  submit();
+  assert.deepEqual(joined, []);
+  t.mock.timers.tick(1);
+  enter({ keyCode: 229 });
+  submit();
+  assert.deepEqual(joined, []);
+  t.mock.timers.tick(1);
+  enter();
+  submit();
+  assert.deepEqual(joined, [['李雷', 'zh-Hans']]);
+  assert.equal(get('connect').disabled, true);
+  assert.equal(get('login').inert, true);
+  assert.equal(get('login-form').attrs.get('aria-busy'), 'true');
+});
+
+test('reboot banner stays live across close and locale changes, then clears before the next entry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10 });
+  const { get, session } = shellPage(t);
+  let boot = 7, reloads = 0;
+  location.reload = () => reloads++;
+  const fetches = t.mock.method(globalThis, 'fetch', async () => Response.json({ boot }));
+  const shell = await import('../dist/shell.js?reboot-banner');
+  shell.setLocale('en');
+  shell.enterGame();
+  shell.connection('Crew', 'connected');
+  await new Promise(resolve => setImmediate(resolve));
+  shell.serverRebooting();
+  assert.equal(get('toast-action').textContent, 'Reconnect now');
+  assert.match(get('toast-countdown').textContent, /Retrying in 3s/);
+  assert.ok(get('toast').classList.contains('on'));
+  t.mock.timers.tick(1000);
+  shell.connection('Crew', 'disconnected');
+  assert.match(get('toast-countdown').textContent, /Retrying in 2s/);
+  const beforeRetry = fetches.mock.callCount();
+  get('toast-action').onclick();
+  get('toast-action').onclick();
+  assert.equal(fetches.mock.callCount(), beforeRetry + 1);
+  assert.equal(get('toast-action').attrs.get('aria-disabled'), 'true');
+  shell.setLocale('zh-Hans');
+  assert.equal(get('toast-countdown').textContent, '正在检查服务器…');
+  assert.equal(get('toast-action').textContent, '立即重连');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reloads, 0);
+  assert.match(get('toast-countdown').textContent, /等待新一局/);
+  boot = 8;
+  get('toast-action').onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reloads, 1);
+  assert.equal(get('toast-countdown').textContent, '');
+  assert.equal(get('toast-action').onclick, null);
+  assert.equal(get('toast-action').hidden, true);
+  assert.deepEqual(JSON.parse(session.getItem('dmrun-rejoin')), { name: 'Crew', locale: 'zh-Hans' });
+
+  const ready = await import('../dist/shell.js?next-boot');
+  assert.deepEqual(ready.pendingRejoin(), { name: 'Crew', locale: 'zh-Hans' });
+  assert.equal(ready.pendingRejoin(), null);
+  const accept = ready.trackWorldEntry('Crew');
+  accept('token');
+  accept('world_cache_scope');
+  accept('clock');
+  assert.notEqual(get('conn').className, 'dot ok');
+  accept('view');
+  assert.equal(get('conn').className, 'dot ok');
+  assert.equal(get('toast').classList.contains('on'), false);
+  assert.equal(get('toast-text').textContent, '');
+  assert.equal(session.getItem('dmrun-recoveryAttempt'), null);
+});
+
+test('HiDPI Fit fills the available space and integer modes opt into integer scaling', async () => {
+  const { backingSize } = await import('../dist/graphics-quality.js');
+  for (const dpr of [1, 1.25, 1.5, 1.75, 2]) {
+    const css = mapDisplaySize(480, 320, 791, 542, 'fit', dpr);
+    assert.deepEqual(backingSize(css.width, css.height, dpr),
+      { width: Math.round(791 * dpr), height: Math.round(791 * 2 / 3 * dpr) });
+    for (const mode of ['integer', 'pixel']) {
+      const size = mapDisplaySize(480, 320, 791, 542, mode, dpr);
+      assert.equal(Math.round(size.width * dpr) % 480, 0);
+    }
+  }
+  assert.deepEqual(backingSize(7680, 4320, 2), { width: 3840, height: 2160 });
+  assert.deepEqual(backingSize(0, 0, 1.25), { width: 1, height: 1 });
+});
+
+test('clean profile, legacy URLs and invalid storage', async () => {
+  const { loadQuality, qualityPreset, namedPreset, worldEffects, protectPresentation } = await import('../dist/graphics-quality.js');
+  const storage = memoryStorage();
+  const original = qualityPreset('original');
+  assert.equal(original.antiAliasing, 'off');
+  assert.equal(original.resolutionScale, 'auto-integer');
+  assert.deepEqual(mapDisplaySize(480, 480, 1020, 900, original.scalingMode, 1),
+    { width: 900, height: 900 });
+  assert.equal(original.hidpiMaptext, true);
+  assert.equal(worldEffects(original) || protectPresentation(original) || original.smoothLighting, false);
+  assert.deepEqual(loadQuality(storage), original);
+  storage.setItem('dmrun-settings.quality', JSON.stringify({ ...original, resolutionScale: '100%' }));
+  assert.deepEqual(loadQuality(storage), original);
+  storage.setItem('dmrun-settings.quality', JSON.stringify({ ...original, preset: 'custom', resolutionScale: '100%' }));
+  assert.equal(loadQuality(storage).resolutionScale, '100%');
+  for (const [alias, name] of [['classic','original'], ['modern','high'], ['ultra','ultra']]) {
+    assert.equal(namedPreset(alias), name);
+    assert.deepEqual(qualityPreset(alias), qualityPreset(name));
+  }
+  storage.setItem('dmrun-settings.quality', '{');
+  assert.deepEqual(loadQuality(storage), original);
+});
+
+test('sharp presentation gives each source edge exactly one output pixel of transition', async () => {
+  const { sharpScale } = await import('../dist/graphics-quality.js');
+  // A black/white step at source coordinate 1. Compare the texture sample
+  // weight with the exact area of white covered by each output pixel.
+  for (const width of [2, 3, 4, 5, 7, 9, 36]) {
+    const scale = sharpScale(2, width);
+    for (let x = 0; x < width; x++) {
+      const p = (x + 0.5) * 2 / width;
+      const edge = Math.floor(p + 0.5);
+      const uv = edge + Math.max(-0.5, Math.min(0.5, (p - edge) * scale));
+      const weight = Math.max(0, Math.min(1, uv - 0.5));
+      assert.ok(Math.abs(weight - Math.max(0, Math.min(1, x + 1 - width / 2))) < 1e-10);
+    }
+  }
+  assert.equal(sharpScale(480, 320), 1);
+});
+
+test('each quality override changes only that option and persists as Custom', async () => {
+  const { choices, toggles, loadQuality, saveQuality, qualityPreset, overrideQuality } = await import('../dist/graphics-quality.js');
+  const storage = memoryStorage();
+  for (const name of ['original', 'high', 'ultra']) {
+    const preset = qualityPreset(name);
+    saveQuality(preset, storage);
+    assert.deepEqual(loadQuality(storage), preset);
+    for (const [key, values] of [...Object.entries(choices), ...toggles.map(key => [key, [false, true]])]) {
+      for (const value of values) {
+        const expected = { ...preset, [key]: value, preset: preset[key] === value ? name : 'custom' };
+        const updated = overrideQuality(preset, key, value);
+        assert.deepEqual(updated, expected);
+        saveQuality(updated, storage);
+        assert.deepEqual(loadQuality(storage), expected);
+      }
+    }
+  }
+});
+
+test('legacy toggles migrate with explicit upscaler taking precedence', async () => {
+  const {loadQuality} = await import('../dist/graphics-quality.js');
+  const load = settings => loadQuality({getItem: () => JSON.stringify({preset: 'modern', ...settings})});
+  assert.equal(load({sharp: false}).antiAliasing, 'off');
+  assert.equal(load({sharp: true}).antiAliasing, 'sharp-bilinear');
+  assert.equal(load({sharp: false, upscaler: 'xbr-lite'}).antiAliasing, 'xbr-lite');
+  assert.equal(load({upscaler: 'unknown'}).antiAliasing, 'off');
+  assert.equal(load({lighting: false}).smoothLighting, false);
+  assert.equal(load({filmic: false}).tonemap, 'off');
+});
+
+test('graphics URL aliases apply on entry and yield to a live custom choice', async t => {
+  const {window, shell, get} = await gameShellPage(t, 'graphics-url');
+  for (const [alias,preset] of [['classic','original'],['modern','high'],['ultra','ultra']]) {
+    window.history.replaceState(null,'','/?renderer=webgl&graphics='+alias);
+    assert.equal(shell.playerSettings().quality.preset,preset);
+  }
+  const cap = get('quality-fpsLimit');
+  cap.value = '60';
+  cap.dispatchEvent(new window.Event('change'));
+  assert.equal(window.location.search,'?renderer=webgl');
+  assert.equal(shell.playerSettings().quality.preset,'custom');
+  assert.equal(shell.playerSettings().quality.fpsLimit,'60');
+});
+
+test('controls help does not hijack F1 in-game, opens from the toolbar or off-game F1, localizes live, and isolates dismissal from game input', async t => {
+  const { window, shell, get } = await gameShellPage(t, 'controls');
+  const dialog = get('controls-help'), help = get('help-toggle'), canvas = get('view'), game = get('game');
+  const seen = [];
+  window.addEventListener('keydown', event => seen.push(event.key));
+  const key = (target, name, extra) => target.dispatchEvent(new window.KeyboardEvent('keydown', {
+    key: name, code: name, bubbles: true, cancelable: true, ...extra,
+  }));
+
+  assert.equal(get('controls-title').textContent, '操作速查');
+  assert.equal(help.getAttribute('aria-label'), '操作速查');
+  // In-game (#game.on): F1 must pass through to the game (e.g. SS13 Adminhelp) instead of opening controls help.
+  assert.equal(game.classList.contains('on'), true);
+  assert.equal(key(canvas, 'F1'), true);
+  assert.equal(dialog.open, false);
+  assert.deepEqual(seen, ['F1']);
+  seen.length = 0;
+
+  // Outside active game (#game without .on): F1 opens controls help.
+  game.classList.remove('on');
+  assert.equal(key(canvas, 'F1'), false);
+  assert.ok(dialog.open);
+  assert.equal(window.document.activeElement.id, 'help-close');
+  assert.equal(help.getAttribute('aria-expanded'), 'true');
+  assert.match(dialog.textContent, /查看地块/);
+  assert.match(dialog.textContent, /WASD/);
+  game.classList.add('on');
+
+  shell.setLocale('en');
+  assert.equal(get('controls-title').textContent, 'Controls quick reference');
+  assert.match(dialog.textContent, /Swap hands/);
+  assert.match(dialog.textContent, /Settings → Display → Visual quality/);
+  assert.equal(key(get('help-close'), 'Escape'), false);
+  assert.deepEqual(seen, []);
+  assert.equal(dialog.open, false);
+  assert.equal(window.document.activeElement, canvas);
+  assert.equal(help.getAttribute('aria-expanded'), 'false');
+  key(canvas, 'Escape');
+  assert.deepEqual(seen, ['Escape']);
+
+  help.click();
+  assert.ok(dialog.open);
+  dialog.querySelector('.controls-card').click();
+  assert.ok(dialog.open);
+  dialog.click();
+  assert.equal(dialog.open, false);
+  key(canvas, 'F1', { isComposing: true });
+  assert.equal(dialog.open, false);
+  key(canvas, 'F1', { ctrlKey: true });
+  assert.equal(dialog.open, false);
+  help.click();
+  get('help-close').click();
+  assert.equal(dialog.open, false);
+});
+
+test('display settings persist the HUD and effects, with live localized performance readings', async t => {
+  const { window, shell, get } = await gameShellPage(t, 'performance');
+  const hud = get('performance-hud');
+  const toggle = (id, checked) => {
+    const input = get(id);
+    input.checked = checked;
+    input.dispatchEvent(new window.Event('change', { bubbles: true }));
+  };
+  assert.ok(hud.hidden);
+  assert.ok(get('pixel-movement').checked && get('camera-smoothing').checked && !get('click-ripples').checked);
+  const preset = get('quality-preset'), upscaler = get('quality-antiAliasing');
+  preset.value = 'ultra';
+  preset.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(preset.selectedOptions[0].textContent, '超级');
+  assert.equal(upscaler.value, 'off');
+  const gi = get('quality-gi2d'), giQuality = get('quality-giQuality');
+  assert.ok(gi.checked);
+  assert.equal(gi.parentElement.textContent.trim(), '2D 全局光照');
+  assert.ok(gi.parentElement.title.length > 0, 'GI label has localized hover tooltip');
+  assert.equal(gi.parentElement.nextElementSibling, giQuality.parentElement);
+  assert.equal(giQuality.value, 'fast');
+  assert.deepEqual([...giQuality.options].map(o => o.textContent), ['高效', '精细']);
+  toggle('performance-hud-pref', true);
+  assert.equal(hud.hidden, false);
+  assert.equal(shell.loadDisplaySettings().performanceHud, true);
+
+  shell.connection('Crew', 'connected');
+  shell.setPlayerMetrics({ backend: 'webgpu', fps: 165, drawnFps: 3, rttMs: 37 });
+  assert.equal(get('player-metrics').textContent, 'WebGPU · 重绘 3/s');
+  assert.match(get('player-metrics').title, /回调 165\/s · 重绘 3\/s/);
+  shell.setPerformanceSample({ fps: 59.9, drawnFps: 3, frameMs: 16.7, drawMs: 1.2, downlinkKB: 12.34 });
+  assert.equal(hud.textContent, 'WebGPU · 回调 60/s · 重绘 3/s · 回调间隔 16.7 ms · 绘制 1.2 ms · RTT 37 ms · ↓ 12.3 KB/s');
+  shell.setLocale('en');
+  assert.equal(gi.parentElement.textContent.trim(), '2D Global Illumination');
+  assert.match(gi.parentElement.title, /raytraced global illumination/i);
+  assert.deepEqual([...giQuality.options].map(o => o.textContent), ['Fast', 'High']);
+  assert.equal(hud.textContent, 'WebGPU · 60 callbacks/s · 3 draws/s · Callback interval 16.7 ms · Draw 1.2 ms · RTT 37 ms · ↓ 12.3 KB/s');
+  assert.equal(preset.selectedOptions[0].textContent, 'Ultra');
+  assert.equal(upscaler.selectedOptions[0].textContent, 'Off');
+  assert.match(upscaler.parentElement.title, /SMAA|xBR-Lite/);
+  assert.match(get('quality-sharpening').parentElement.title, /CAS/);
+  assert.match(get('quality-tonemap').parentElement.title, /ACES/);
+  assert.equal(get('player-metrics').textContent, 'WebGPU · 3 draws/s');
+  assert.match(get('player-metrics').title, /165 callbacks\/s · 3 draws\/s/);
+  shell.setPlayerMetrics({ backend: 'canvas', drawnFps: 0, rttMs: null });
+  assert.equal(get('player-metrics').textContent, 'Canvas · 0 draws/s');
+  assert.match(get('player-metrics').title, /unchanged map can show zero/);
+  assert.match(hud.textContent, /^Canvas .* RTT — ms/);
+
+  toggle('pixel-movement', false);
+  toggle('camera-smoothing', false);
+  toggle('click-ripples', false);
+  toggle('interface-motion', false);
+  assert.equal(window.document.documentElement.classList.contains('no-interface-motion'), true);
+  assert.deepEqual(shell.loadDisplaySettings(), {
+    renderer: 'auto', scaling: 'fit', uiScale: 100, sightShade: true, preferBinaryView: true,
+    pixelMovement: false, cameraSmoothing: false, clickRipples: false,
+    interfaceMotion: false, performanceHud: true, developerMode: false,
+  });
+  toggle('performance-hud-pref', false);
+  assert.ok(hud.hidden);
+  assert.equal(shell.loadDisplaySettings().performanceHud, false);
+
+  const background = get('background-audio');
+  assert.equal(background.value, 'duck');
+  background.value = 'mute';
+  background.dispatchEvent(new window.Event('change', { bubbles: true }));
+  toggle('air-absorption', false);
+  toggle('smooth-gain', false);
+  assert.equal(shell.playerSettings().audio.background, 'mute');
+  assert.equal(shell.playerSettings().audio.airAbsorption, false);
+  assert.equal(shell.playerSettings().audio.smoothGain, false);
+  assert.equal(shell.playerSettings().quality.preset, 'ultra');
+  const { choices, toggles } = await import('../dist/graphics-quality.js');
+  preset.value = 'original';
+  preset.dispatchEvent(new window.Event('change'));
+  for (const [key, options] of Object.entries(choices)) {
+    const input = get(key === 'scalingMode' ? 'map-scaling' : 'quality-' + key);
+    assert.equal(input.disabled, false);
+    input.value = options.find(v => v !== input.value);
+    input.dispatchEvent(new window.Event('change'));
+    assert.equal(shell.playerSettings().quality[key], input.value);
+    assert.equal(preset.value, 'custom');
+  }
+  for (const key of toggles) {
+    const id = 'quality-' + key;
+    assert.equal(get(id).disabled, false);
+    toggle(id, !get(id).checked);
+    assert.equal(shell.playerSettings().quality[key], get(id).checked);
+  }
+});
+
+test('Feedback #195: hides sidebar logout and frameless strip, integrates center-windows button, and gates debug tools behind Developer Mode', async t => {
+  const { window, shell, get } = await gameShellPage(t, 'feedback-195');
+  const toggle = (id, checked) => {
+    const input = get(id);
+    input.checked = checked;
+    input.dispatchEvent(new window.Event('change', { bubbles: true }));
+  };
+
+  // 1) No exposed quick logout button in the in-game sidebar; legacy sign-out lives inside Settings.
+  assert.equal(get('shell-logout'), null);
+  assert.equal(get('auth-logout'), null);
+  assert.equal(get('settings-session').hidden, false);
+  assert.equal(get('settings-signout').textContent, '退出登录');
+
+  // 2) Contextual #frameless-actions starts hidden until a frameless window is active,
+  // and compact center-windows button lives in #side-primary across all 7 locales.
+  const framelessBar = get('frameless-actions');
+  assert.ok(framelessBar);
+  assert.equal(framelessBar.hidden, true);
+  const centerBtn = get('btn-center-windows');
+  assert.ok(centerBtn);
+  assert.equal(centerBtn.parentElement.id, 'side-primary');
+  assert.equal(centerBtn.disabled, true);
+  const expectedCenterLabels = {
+    'zh-Hans': '窗口居中',
+    en: 'Center windows',
+    'zh-Hant': '視窗置中',
+    ja: 'ウィンドウを中央に配置',
+    ko: '창 가운데 정렬',
+    ru: 'Центрировать окна',
+    es: 'Centrar ventanas',
+  };
+  for (const [loc, expected] of Object.entries(expectedCenterLabels)) {
+    shell.setLocale(loc);
+    assert.equal(centerBtn.title, expected);
+    assert.equal(centerBtn.getAttribute('aria-label'), expected);
+  }
+  shell.setLocale('zh-Hans');
+
+  // 3) Debug buttons and technical renderer readout are hidden by default; ping badge stays visible.
+  assert.equal(get('developer-mode').checked, false);
+  assert.equal(get('btn-telemetry').hidden, true);
+  assert.equal(get('btn-inspector').hidden, true);
+  assert.equal(get('player-metrics').hidden, true);
+  assert.equal(get('player-rtt').hidden, false);
+
+  // Enabling Developer Mode immediately reveals debug buttons and renderer readout without reload.
+  toggle('developer-mode', true);
+  assert.equal(shell.loadDisplaySettings().developerMode, true);
+  assert.equal(get('btn-telemetry').hidden, false);
+  assert.equal(get('btn-inspector').hidden, false);
+  assert.equal(get('player-metrics').hidden, false);
+  assert.equal(get('player-rtt').hidden, false);
+
+  // Disabling Developer Mode immediately hides them again while keeping ping badge visible.
+  toggle('developer-mode', false);
+  assert.equal(shell.loadDisplaySettings().developerMode, false);
+  assert.equal(get('btn-telemetry').hidden, true);
+  assert.equal(get('btn-inspector').hidden, true);
+  assert.equal(get('player-metrics').hidden, true);
+  assert.equal(get('player-rtt').hidden, false);
+});
+
+test('Web parity settings: UI scale, Fog of War, binary view, performance preset, login banner_url, and cross-tab storage sync', async t => {
+  const { window, shell, get } = await gameShellPage(t, 'web-parity');
+  const toggle = (id, checked) => {
+    const input = get(id);
+    input.checked = checked;
+    input.dispatchEvent(new window.Event('change', { bubbles: true }));
+  };
+
+  // UI Scale 90%-140% updates CSS custom property and persists.
+  const scaleSel = get('ui-scale');
+  scaleSel.value = '125';
+  scaleSel.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(shell.loadDisplaySettings().uiScale, 125);
+  assert.equal(window.document.documentElement.style.getPropertyValue('--ui-scale'), '1.25');
+
+  // Fog of War and Binary View toggles persist cleanly.
+  assert.equal(get('sight-shade').checked, true);
+  assert.equal(get('prefer-binary-view').checked, true);
+  toggle('sight-shade', false);
+  toggle('prefer-binary-view', false);
+  assert.equal(shell.loadDisplaySettings().sightShade, false);
+  assert.equal(shell.loadDisplaySettings().preferBinaryView, false);
+
+  // Performance preset enables reducePlaneFilters and disables bloom/GI.
+  const preset = get('quality-preset');
+  preset.value = 'performance';
+  preset.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(shell.playerSettings().quality.preset, 'performance');
+  assert.equal(shell.playerSettings().quality.reducePlaneFilters, true);
+  assert.equal(get('quality-reducePlaneFilters').checked, true);
+
+  // Cross-tab storage sync updates theme, locale, audio, quality, and display across tabs & Web Launcher.
+  const notifications = [];
+  const unsub = shell.onPlayerSettingsChange(s => notifications.push(s));
+  t.after(unsub);
+  window.localStorage.setItem('dmrun-theme', 'light');
+  window.dispatchEvent(new window.StorageEvent('storage', { key: 'dmrun-theme', newValue: 'light' }));
+  assert.equal(window.document.documentElement.dataset.theme, 'light');
+
+  window.localStorage.setItem('dmrun-web-launcher:themeMode', '"dark"');
+  window.dispatchEvent(new window.StorageEvent('storage', { key: 'dmrun-web-launcher:themeMode', newValue: '"dark"' }));
+  assert.equal(window.document.documentElement.dataset.theme, 'dark');
+
+  window.localStorage.setItem('dmrun-web-launcher:locale', '"en"');
+  window.dispatchEvent(new window.StorageEvent('storage', { key: 'dmrun-web-launcher:locale', newValue: '"en"' }));
+  assert.equal(window.document.documentElement.lang, 'en');
+
+  window.localStorage.setItem('dmrun-settings.audio', JSON.stringify({ master: 0.4, muted: true }));
+  window.dispatchEvent(new window.StorageEvent('storage', { key: 'dmrun-settings.audio', newValue: '{"master":0.4,"muted":true}' }));
+  assert.equal(shell.playerSettings().audio.muted, true);
+  assert.equal(shell.playerSettings().audio.master, 0.4);
+  assert.ok(notifications.length >= 1);
+
+  // Login banner_url renders on the login card and hides cleanly on load error.
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const { window: loginWin } = new JSDOM(html, { url: 'http://localhost/', virtualConsole: new VirtualConsole() });
+  t.after(() => loginWin.close());
+  for (const name of ['document', 'Element', 'CustomEvent', 'MutationObserver', 'localStorage', 'location', 'innerWidth']) {
+    mockGlobal(t, name, loginWin[name]);
+  }
+  mockGlobal(t, 'window', loginWin);
+  mockGlobal(t, 'fetch', async () => Response.json({ name: 'Banner Station', players: 3, boot: 2, banner_url: 'https://cdn.example/station.webp' }));
+  const loginShell = await import(`../dist/shell.js?fixture=banner-${Date.now()}`);
+  loginShell.initLoginBackdrop();
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  const wrap = loginWin.document.getElementById('server-banner-wrap');
+  const img = loginWin.document.getElementById('server-banner');
+  assert.equal(wrap.hidden, false);
+  assert.equal(img.src, 'https://cdn.example/station.webp');
+  img.onerror(new loginWin.Event('error'));
+  assert.equal(wrap.hidden, true);
+});
+
+async function gameShellPage(t, fixture) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const { window } = new JSDOM(html, { url: 'http://localhost/', virtualConsole: new VirtualConsole() });
+  t.after(() => window.close());
+  for (const name of ['document', 'Element', 'CustomEvent', 'MutationObserver', 'localStorage', 'location', 'innerWidth']) {
+    mockGlobal(t, name, window[name]);
+  }
+  mockGlobal(t, 'window', window);
+  mockGlobal(t, 'fetch', async () => Response.json({ name: 'World', players: 0, boot: 1 }));
+  const dialog = window.document.getElementById('controls-help');
+  // JSDOM parses dialogs but does not implement the native top layer and focus restoration.
+  let previous;
+  dialog.showModal = () => {
+    previous = window.document.activeElement;
+    dialog.open = true;
+    dialog.querySelector('[autofocus]').focus();
+  };
+  dialog.close = () => {
+    dialog.open = false;
+    previous?.focus();
+  };
+  const shell = await import(`../dist/shell.js?${fixture}`);
+  shell.autologin('zh-Hans');
+  return { window, shell, get: id => window.document.getElementById(id) };
+}

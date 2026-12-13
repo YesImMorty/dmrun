@@ -1,0 +1,21 @@
+/proc/global_test()
+	return 1
+
+/mob/proc/local_test()
+	return 2
+
+/mob/verb/say_verb(message as text)
+	return message
+
+/mob/child
+
+/world/New()
+	world.log << (text2path("/proc/global_test") == /proc/global_test)
+	world.log << (text2path("/mob/proc/local_test") == /mob/proc/local_test)
+	world.log << (text2path("/mob/verb/say_verb") == /mob/verb/say_verb)
+	world.log << (text2path("/mob") == /mob)
+	for(var/path in list("/mob/proc/say_verb", "/mob/verb/local_test", "/mob/child/verb/say_verb", "/mob/verb/missing", "/mob/say_verb", "/verb/global_test", "/proc/abs", "/"))
+		world.log << isnull(text2path(path))
+	for(var/callable in list(/proc/global_test, /mob/proc/local_test, /mob/verb/say_verb))
+		world.log << (text2path("[callable]") == callable)
+	shutdown()

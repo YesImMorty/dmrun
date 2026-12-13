@@ -1,0 +1,15 @@
+// callee and caller: walking the call stack.
+/datum/thing/proc/inner(a, b)
+	var/out = ""
+	for(var/callee/p = callee, p, p = p.caller)
+		out += "[p.name]([length(p.args)]) "
+	world.log << out
+	world.log << "[callee.proc] [caller.proc] [caller.src == src] [callee.args[1]]"
+/datum/thing/proc/outer()
+	inner(1, 2)
+/proc/top()
+	var/datum/thing/T = new
+	T.outer()
+/world/New()
+	top()
+	del world

@@ -1,0 +1,1876 @@
+use super::*;
+
+// A successful DM/native call can resume after its caller's owner was
+// deleted. Unwind this expression to its statement boundary. A real throw
+// takes the ordinary error path first, including into a DM catch handler.
+macro_rules! frame_call {
+    ($vm:ident, $f:ident, $call:expr) => {{
+        let before = $vm.deleted_count;
+        let value = $call?;
+        if $vm.returned_to_deleted_src($f, before) {
+            return Err(Box::new(RtError { deleted_src_return: true, ..RtError::default() }));
+        }
+        value
+    }};
+}
+
+impl Vm {
+    pub(crate) fn eval_in(&mut self, l: Value, r: Value) -> RtResult<Value> {
+        // An image counts as in the contents of its loc (BYOND), though
+        // it is not one of the items.
+        let image_in = |vm: &Vm, owner: ObjId| {
+            l.as_ref()
+                .and_then(|x| vm.obj(x))
+                .is_some_and(|o| !o.kind.is_atom() && o.vars.get_sym(sym::LOC).and_then(|v| v.as_ref()) == Some(owner))
+        };
+        Ok(Value::bool(match r {
+            Value::List(list) => {
+                if let Some(owner) = list.borrow().contents_of() {
+                    if owner == self.world {
+                        self.kind(&l).is_some_and(|k| k.is_atom())
+                    } else {
+                        l.as_ref().is_some_and(|x| self.in_contents(x, owner)) || image_in(self, owner)
+                    }
+                } else {
+                    let backing = self.resolve_args_list(&list);
+                    let list = backing.as_ref().unwrap_or(&list).borrow();
+                    if list.filters_of().is_some() {
+                        false
+                    } else {
+                        list.contains(&l) || list.contents_of().is_some_and(|o| image_in(self, o))
+                    }
+                }
+            }
+            Value::Ref(id) if id == self.world => self.kind(&l).is_some_and(|k| k.is_atom()),
+            Value::Ref(id) => l.as_ref().is_some_and(|x| self.in_contents(x, id)) || image_in(self, id),
+            _ => false,
+        }))
+    }
+
+    /// `initial(x)`, `initial(a.b)`: the compile-time default, also for type paths.
+    pub(crate) fn initial(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Value> {
+        let Expression::Base { term, follow } = e else { return self.eval(f, e) };
+        match follow.last().map(|x| &x.elem) {
+            Some(Follow::Field(_, name)) => {
+                let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+                if matches!(base, Value::Path(_)) { return self.get_var(&base, name); }
+                // BYOND: initial() through a null reference is null.
+                match self.type_of_value(&base) {
+                    Some(t) => self.initial_type_var(t, name),
+                    None if matches!(base, Value::Null) => Ok(Value::Null),
+                    None => err(format!("initial() of {}.{name}", base.type_name())),
+                }
+            }
+            Some(Follow::Index(_, idx_expr)) => {
+                let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+                let idx = self.eval(f, idx_expr)?;
+                if let (Value::List(list), Value::Text(name)) = (&base, &idx) {
+                    if let Some(id) = list.borrow().vars_of() {
+                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                            return self.initial_type_var(ty, &name.flat());
+                        }
+                    }
+                }
+                self.index_value(&base, &idx)
+            }
+            None => match (&term.elem, f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty)) {
+                (Term::Ident(name), Some(ty)) if !self.sym_opt(name.as_str()).is_some_and(|s| f.has_local(s) || f.statics.contains_key(&s)) => {
+                    let sym = self.intern(name.as_str());
+                    if !self.global_before_subtype_field(f, sym) {
+                        if let Some(val) = self.initial_type_var_opt(ty, sym)? {
+                            return Ok(val);
+                        }
+                    }
+                    self.eval(f, e)
+                }
+                _ => self.eval(f, e),
+            },
+            _ => self.eval(f, e),
+        }
+    }
+
+    /// `nameof(x)`: the name written in the source (var, proc or type).
+    pub(crate) fn nameof(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Value> {
+        let inner = match e {
+            Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
+                Term::Expr(x) => return self.nameof(f, x),
+                t => t,
+            },
+            Expression::Base { follow, .. } => {
+                if let Some(Follow::Field(_, n) | Follow::StaticField(n) | Follow::ProcReference(n)) = follow.last().map(|x| &x.elem) {
+                    return Ok(Value::str(n));
+                }
+                return self.eval(f, e);
+            }
+            _ => return self.eval(f, e),
+        };
+        Ok(match inner {
+            Term::Ident(n) => Value::str(n),
+            Term::Prefab(pf) => Value::str(pf.path.last().map(|(_, n)| n.as_str()).unwrap_or("")),
+            _ => return self.eval(f, e),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Expressions
+    pub fn eval(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Value> {
+        match e {
+            Expression::Base { term, follow } => Ok(self.eval_base(f, &term.elem, follow)?.0),
+            Expression::BinaryOp { op, lhs, rhs } => match op {
+                // `savefile["key"] << value` stores into the savefile.
+                BinaryOp::LShift if matches!(&**lhs, Expression::Base { follow, .. } if matches!(follow.last().map(|x| &x.elem), Some(Follow::Index(..)))) => {
+                    let Expression::Base { term, follow } = &**lhs else { unreachable!() };
+                    let Some(Follow::Index(_, idx)) = follow.last().map(|x| &x.elem) else { unreachable!() };
+                    let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+                    let i = self.eval(f, idx)?;
+                    if let Some(sf) = self.savefile_id(&base) {
+                        let v = self.eval(f, rhs)?;
+                        let key = self.flat(&i).to_string();
+                        self.savefile_write(sf, Some(&key), &v)?;
+                        return Ok(Value::Null);
+                    }
+                    let l = self.index_value(&base, &i)?;
+                    let r = self.eval(f, rhs)?;
+                    self.binop(BinaryOp::LShift, l, r)
+                }
+                // `F >> var` / `F["key"] >> var` read a savefile into a place.
+                BinaryOp::RShift if self.savefile_source(f, lhs)?.is_some() => {
+                    let (sf, key) = self.savefile_source(f, lhs)?.unwrap();
+                    let v = self.savefile_read(sf, key.as_deref())?;
+                    let place = self.place_of(f, rhs)?;
+                    self.write(f, &place, v)?;
+                    Ok(Value::Null)
+                }
+                BinaryOp::And => {
+                    let l = self.eval(f, lhs)?;
+                    if !l.truthy() {
+                        return Ok(l);
+                    }
+                    self.eval(f, rhs)
+                }
+                BinaryOp::Or => {
+                    let l = self.eval(f, lhs)?;
+                    if l.truthy() {
+                        return Ok(l);
+                    }
+                    self.eval(f, rhs)
+                }
+                BinaryOp::In => {
+                    let l = self.eval(f, lhs)?;
+                    if let Expression::BinaryOp { op: BinaryOp::To, lhs: a, rhs: b } = &**rhs {
+                        let (a, b) = (self.eval(f, a)?, self.eval(f, b)?);
+                        return Ok(Value::bool(match (l.as_num(), a.as_num(), b.as_num()) {
+                            (Some(x), Some(a), Some(b)) => x >= a && x <= b,
+                            _ => false,
+                        }));
+                    }
+                    let r = self.eval(f, rhs)?;
+                    self.eval_in(l, r)
+                }
+                _ => {
+                    let l = self.eval(f, lhs)?;
+                    let r = self.eval(f, rhs)?;
+                    if matches!((&l, &r), (Value::Num(_), Value::Num(_))) {
+                        self.binop(*op, l, r)
+                    } else {
+                        Ok(frame_call!(self, f, self.binop(*op, l, r)))
+                    }
+                }
+            },
+            Expression::AssignOp { op, lhs, rhs } => Ok(frame_call!(self, f, self.assign(f, *op, lhs, rhs))),
+            Expression::TernaryOp { cond, if_, else_ } => {
+                if self.eval(f, cond)?.truthy() {
+                    self.eval(f, if_)
+                } else {
+                    self.eval(f, else_)
+                }
+            }
+        }
+    }
+
+    /// A user-defined `operatorX` proc on a datum, if any (BYOND operator overloading).
+    pub(crate) fn overload(&self, v: &Value, name: &str) -> bool {
+        match v {
+            Value::Ref(id) => self.obj(*id).is_some_and(|o| self.find_proc(o.ty, name).is_some()),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn call_overload(&mut self, v: &Value, name: &str, args: Vec<Value>) -> RtResult<Value> {
+        self.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null)
+    }
+
+    pub fn binop(&mut self, op: BinaryOp, l: Value, r: Value) -> RtResult<Value> {
+        use BinaryOp::*;
+        if let Value::Ref(_) = &l {
+            let name = match op {
+                Add => Some("operator+"), Sub => Some("operator-"), Mul => Some("operator*"), Div => Some("operator/"),
+                Mod => Some("operator%"), FloatMod => Some("operator%%"), Pow => Some("operator**"), BitOr => Some("operator|"),
+                BitAnd => Some("operator&"), BitXor => Some("operator^"), LShift => Some("operator<<"), RShift => Some("operator>>"),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|n| self.overload(&l, n)) {
+                return self.call_overload(&l, name, vec![r]);
+            }
+            if op == LessOrGreater && self.overload(&l, "operator<=>") {
+                return self.call_overload(&l, "operator<=>", vec![r]);
+            }
+            // Comparisons: an opposing operator stands in for a missing one,
+            // and all six comparisons fall back to operator<=> when defined.
+            let pair = match op {
+                Less => Some(("operator<", "operator>=")), GreaterEq => Some(("operator>=", "operator<")),
+                Greater => Some(("operator>", "operator<=")), LessEq => Some(("operator<=", "operator>")),
+                _ => None,
+            };
+            if matches!(op, Equiv | NotEquiv) {
+                let (own, opposite) = if op == Equiv { ("operator~=", "operator~!") } else { ("operator~!", "operator~=") };
+                if self.overload(&l, own) {
+                    return Ok(Value::bool(self.call_overload(&l, own, vec![r])?.truthy()));
+                }
+                if self.overload(&l, opposite) {
+                    return Ok(Value::bool(!self.call_overload(&l, opposite, vec![r])?.truthy()));
+                }
+                if self.overload(&l, "operator<=>") {
+                    let cmp = self.call_overload(&l, "operator<=>", vec![r])?.as_num().unwrap_or(0.0);
+                    let eq = cmp == 0.0;
+                    return Ok(Value::bool(if op == Equiv { eq } else { !eq }));
+                }
+            }
+            if let Some((own, opposite)) = pair {
+                if self.overload(&l, own) {
+                    return self.call_overload(&l, own, vec![r]);
+                }
+                if self.overload(&l, opposite) {
+                    let v = self.call_overload(&l, opposite, vec![r])?;
+                    return Ok(Value::bool(!v.truthy()));
+                }
+                if self.overload(&l, "operator<=>") {
+                    let cmp = self.call_overload(&l, "operator<=>", vec![r])?.as_num().unwrap_or(0.0);
+                    let ok = match op {
+                        Less => cmp < 0.0,
+                        Greater => cmp > 0.0,
+                        LessEq => cmp <= 0.0,
+                        GreaterEq => cmp >= 0.0,
+                        _ => unreachable!(),
+                    };
+                    return Ok(Value::bool(ok));
+                }
+            }
+        }
+        if matches!(op, Add | Mul) {
+            if let Some(result) = self.icon_arithmetic(&l, &r, op) { return result; }
+        }
+        if matches!(op, Mul | Div | Add | Sub | Mod | FloatMod) && (matches!(l, Value::Ref(_)) || matches!(r, Value::Ref(_))) {
+            if let Some(res) = self.pixloc_binop(op, &l, &r) { return res; }
+            if let Some(res) = self.generator_binop(op, &l, &r) { return res; }
+        }
+        if matches!(op, Mul | Div | Add | Sub) && (matches!(l, Value::Ref(_)) || matches!(r, Value::Ref(_))) {
+            if let Some(res) = self.vector_binop(op, &l, &r) { return res; }
+            if let Some(res) = self.matrix_binop(op, &l, &r) {
+                return res;
+            }
+        }
+        // List algebra reads contents, unlike identity comparison; use the
+        // current immediate-spawn view while leaving stored identities intact.
+        let (l, r) = if matches!(op, Add | Sub | BitAnd | BitOr | BitXor) {
+            let resolve = |value: Value| match value {
+                Value::List(list) => {
+                    let owner = list.borrow().contents_of();
+                    if let Some(owner) = owner {
+                        Value::list(self.atom_contents(owner).into_iter().map(Value::Ref).collect())
+                    } else {
+                        Value::List(self.resolve_args_list(&list).unwrap_or(list))
+                    }
+                }
+                other => other,
+            };
+            (resolve(l), resolve(r))
+        } else {
+            (l, r)
+        };
+        let nums = |l: &Value, r: &Value| -> Option<(f32, f32)> { Some((l.as_num()?, r.as_num()?)) };
+        let int = |x: f32| (x as i64 as i32) & 0xFF_FFFF;
+        Ok(match op {
+            Add => match (&l, &r) {
+                // BYOND: null + null is null (while null - null is 0).
+                (Value::Null, Value::Null) => Value::Null,
+                // null + x is x for any x (text, num, list copy below, datum).
+                (Value::Null, Value::Ref(_) | Value::Path(_) | Value::Resource(_)) => r.clone(),
+                (Value::Null, Value::List(b)) => Value::List(Rc::new(std::cell::RefCell::new(b.borrow().copy()))),
+                (Value::List(a), _) => {
+                    let mut c = a.borrow().copy();
+                    c.add_all(&r);
+                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                }
+                (Value::Text(a), Value::Null) => Value::Text(a.clone()),
+                (Value::Null, Value::Text(b)) => Value::Text(b.clone()),
+                (Value::Text(a), b) => Value::Text(Text::concat(a, &self.to_text(b))),
+                _ => match nums(&l, &r) {
+                    Some((a, b)) => Value::Num(a + b),
+                    None => return err(format!("type mismatch: {} + {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
+                },
+            },
+            Sub => match &l {
+                Value::List(a) => {
+                    let mut c = a.borrow().copy();
+                    c.remove_all(&r);
+                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                }
+                _ => match nums(&l, &r) {
+                    Some((a, b)) => Value::Num(a - b),
+                    None => return err(format!("type mismatch: {} - {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
+                },
+            },
+            Mul | Div | Pow | Mod | FloatMod => {
+                let Some((a, b)) = nums(&l, &r) else {
+                    return err(format!("type mismatch: {} {:?} {}", l.type_name(), op, r.type_name()));
+                };
+                Value::Num(match op {
+                    Mul => a * b,
+                    Div => {
+                        if b == 0.0 {
+                            return err("Division by zero");
+                        }
+                        a / b
+                    }
+                    Pow => a.powf(b),
+                    Mod => {
+                        let (a, b) = (a as i64, b as i64);
+                        if b == 0 {
+                            return err("Modulo by zero");
+                        }
+                        (a % b) as f32
+                    }
+                    // %%: the float remainder, with the dividend's sign (BYOND: -7.5 %% 2 = -1.5).
+                    _ => a % b,
+                })
+            }
+            Eq => Value::bool(l.dm_eq(&r)),
+            NotEq => Value::bool(!l.dm_eq(&r)),
+            Equiv => Value::bool(self.equiv(&l, &r)),
+            NotEquiv => Value::bool(!self.equiv(&l, &r)),
+            Less | Greater | LessEq | GreaterEq | LessOrGreater => {
+                let ord = match (&l, &r) {
+                    (Value::Text(_), _) | (_, Value::Text(_)) => self.flat(&l).cmp(&self.flat(&r)),
+                    _ => match nums(&l, &r) {
+                        Some((a, b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+                        None => return err(format!("cannot compare {} and {}", l.type_name(), r.type_name())),
+                    },
+                };
+                use std::cmp::Ordering as O;
+                match op {
+                    Less => Value::bool(ord == O::Less),
+                    Greater => Value::bool(ord == O::Greater),
+                    LessEq => Value::bool(ord != O::Greater),
+                    GreaterEq => Value::bool(ord != O::Less),
+                    _ => Value::Num(match ord {
+                        O::Less => -1.0,
+                        O::Equal => 0.0,
+                        O::Greater => 1.0,
+                    }),
+                }
+            }
+            BitOr | BitXor if matches!((&l, &r), (Value::Null, Value::Null)) => Value::Null,
+            BitAnd | BitOr | BitXor | RShift => {
+                // With a null left operand, BYOND's intersection is numeric
+                // zero; union and symmetric difference copy the right list.
+                if let (Value::Null, Value::List(list)) = (&l, &r) {
+                    match op {
+                        BitAnd => return Ok(Value::Num(0.0)),
+                        BitOr | BitXor => return Ok(Value::List(Rc::new(std::cell::RefCell::new(list.borrow().copy())))),
+                        _ => {}
+                    }
+                }
+                let Some((a, b)) = nums(&l, &r) else {
+                    if let (Value::List(x), BitAnd | BitXor) = (&l, op) {
+                        // list & other: items of x also in other; list ^ other: symmetric difference.
+                        let other: Vec<(Value, Option<Value>)> = match &r {
+                            Value::List(o) => {
+                                let o = o.borrow();
+                                if o.assoc.is_empty() {
+                                    o.items.iter().map(|item| (item.clone(), None)).collect()
+                                } else {
+                                    o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
+                                }
+                            }
+                            v => vec![(v.clone(), None)],
+                        };
+                        let xb = x.borrow();
+                        let xb_has_assoc = !xb.assoc.is_empty();
+                        let mut c = DmList::default();
+                        c.alist = xb.alist;
+                        for item in &xb.items {
+                            if other.iter().any(|(o, _)| o.dm_eq(item)) == (op == BitAnd) {
+                                c.items.push(item.clone());
+                                if xb_has_assoc {
+                                    let k = item.key();
+                                    if let Some(v) = xb.assoc.get(&k) {
+                                        c.assoc.insert(k, v.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if op == BitXor {
+                            for (o, value) in &other {
+                                if !xb.contains(o) && !(c.alist && c.contains(o)) {
+                                    c.items.push(o.clone());
+                                    if let Some(value) = value {
+                                        c.assoc.insert(o.key(), value.clone());
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(Value::List(Rc::new(std::cell::RefCell::new(c))));
+                    }
+                    if op == BitOr {
+                        if let Value::List(a) = &l {
+                            // Union: items of the right side not already present.
+                            let mut c = a.borrow().copy();
+                            let add: Vec<(Value, Option<Value>)> = match &r {
+                                Value::List(o) => {
+                                    let o = o.borrow();
+                                    if o.assoc.is_empty() {
+                                        o.items.iter().map(|item| (item.clone(), None)).collect()
+                                    } else {
+                                        o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
+                                    }
+                                }
+                                v => vec![(v.clone(), None)],
+                            };
+                            let original = a.borrow();
+                            for (item, value) in add {
+                                if !original.contains(&item) {
+                                    if let Some(value) = value {
+                                        c.assoc.insert(item.key(), value);
+                                    }
+                                    c.items.push(item);
+                                }
+                            }
+                            return Ok(Value::List(Rc::new(std::cell::RefCell::new(c))));
+                        }
+                    }
+                    return err(format!("bad operands for {:?}", op));
+                };
+                let (a, b) = (int(a), int(b));
+                Value::Num(match op {
+                    BitAnd => a & b,
+                    BitOr => a | b,
+                    BitXor => a ^ b,
+                    _ => a.wrapping_shr(b as u32),
+                } as f32)
+            }
+            LShift => match nums(&l, &r) {
+                Some((a, b)) => Value::Num((int(a).wrapping_shl(int(b) as u32) & 0xFF_FFFF) as f32),
+                None => {
+                    if let Some(sf) = self.savefile_id(&l) {
+                        self.savefile_write(sf, None, &r)?;
+                    } else if let Value::Resource(path) = &l {
+                        // Route `file << text` through the same ordered async
+                        // append queue as `text2file` so writes never reorder
+                        // or stall the tick thread on btrfs.
+                        if !matches!(&r, Value::Text(t) if t.flat().starts_with('\u{E0F0}')) {
+                            let mut line = text::strip_markers(&self.flat(&r));
+                            line.push('\n');
+                            let _ = self.ext.sf.io_append_text(std::path::Path::new(&**path), line.into_bytes());
+                        }
+                    } else {
+                        self.output(&l, &r);
+                    }
+                    Value::Null
+                }
+            },
+            And | Or | In | To => unreachable!(),
+        })
+    }
+
+    /// How BYOND shows an operand in "type mismatch" errors.
+    pub(super) fn mismatch_operand(&self, v: &Value) -> String {
+        match v {
+            Value::Text(t) => format!("{:?}", text::strip_markers(&t.flat())),
+            Value::Null => "null".into(),
+            other => self.flat(other).to_string(),
+        }
+    }
+
+    pub(crate) fn equiv(&self, a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::List(x), Value::List(y)) => {
+                if x.borrow().contents_of().is_some() || y.borrow().contents_of().is_some() {
+                    let (xi, yi) = (self.list_items_vec(x), self.list_items_vec(y));
+                    xi.len() == yi.len() && xi.iter().zip(&yi).all(|(p, q)| p.dm_eq(q))
+                } else {
+                    let (x, y) = (x.borrow(), y.borrow());
+                    if x.items.len() != y.items.len() {
+                        return false;
+                    }
+                    let check_assoc = !x.assoc.is_empty() || !y.assoc.is_empty();
+                    x.items.iter().zip(&y.items).all(|(p, q)| {
+                        if !p.dm_eq(q) {
+                            return false;
+                        }
+                        if check_assoc {
+                            let xa = x.assoc.get(&p.key()).unwrap_or(&Value::Null);
+                            let ya = y.assoc.get(&q.key()).unwrap_or(&Value::Null);
+                            xa.dm_eq(ya)
+                        } else {
+                            true
+                        }
+                    })
+                }
+            }
+            (Value::Ref(ia), Value::Ref(ib)) if self.is_vector(a) && self.is_vector(b) => {
+                let (va, la) = self.vector_parts(*ia);
+                let (vb, lb) = self.vector_parts(*ib);
+                la == lb && va[..la] == vb[..lb]
+            }
+            (Value::Ref(ia), Value::Ref(ib)) if self.is_matrix(a) && self.is_matrix(b) => {
+                self.mat_of(*ia) == self.mat_of(*ib)
+            }
+            _ => self.pixloc_equiv(a, b).unwrap_or_else(|| a.dm_eq(b)),
+        }
+    }
+
+    pub(crate) fn vector_index(&self, id: ObjId, idx: &Value) -> RtResult<Value> {
+        let Value::Num(n) = idx else {
+            return err("bad index");
+        };
+        let i = *n as isize;
+        let (values, len) = self.vector_parts(id);
+        if i < 1 || i as usize > len {
+            return err("list index out of bounds");
+        }
+        Ok(Value::Num(values[(i - 1) as usize]))
+    }
+
+    pub(crate) fn assign(&mut self, f: &mut Frame, op: AssignOp, lhs: &'static Expression, rhs: &'static Expression) -> RtResult<Value> {
+        // Normal assignments evaluate the right side before resolving the
+        // target. A safe-navigation target must first check its receiver so
+        // that null skips the right side altogether.
+        let short_circuit = matches!(op, AssignOp::AndAssign | AssignOp::OrAssign);
+        let mut base = None;
+        if !short_circuit {
+            if let Expression::Base { term, follow } = lhs {
+                let safe = follow.iter().any(|x| matches!(x.elem,
+                    Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)
+                    | Follow::Index(ListAccessKind::Safe, _)));
+                if safe && !follow.is_empty() {
+                    let (receiver, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+                    if matches!(receiver, Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    base = Some(receiver);
+                }
+            }
+        }
+        let early_rhs = if short_circuit {
+            None
+        } else {
+            let implied = f.implied;
+            f.implied = self.expr_decl_type(f, lhs);
+            let value = self.eval(f, rhs);
+            f.implied = implied;
+            Some(value?)
+        };
+        let place = if let (Some(base), Expression::Base { term, follow }) = (base, lhs) {
+            self.place_with_base(f, &term.elem, follow, base)?
+        } else {
+            self.place_of(f, lhs)?
+        };
+        // `a?.b op= x` with a null: the whole assignment is skipped.
+        if matches!(place, Place::Void) {
+            return Ok(Value::Null);
+        }
+        // The declared type of the target: what `new()` / `locate()` create on the right.
+        let declared = |vm: &Vm, f: &Frame| match &place {
+            Place::Local(n) | Place::LocalSlot(_, n) => f.local_decl_type(*n),
+            Place::ProcStatic(key) => f.statics.iter().find_map(|(name, k)| {
+                (k == key).then(|| f.local_decl_type(*name)).flatten()
+            }),
+            Place::Var(Value::Global, n) | Place::Global(n) => vm.declared_type_sym(vm.tree.root().index(), *n),
+            Place::Static(owner, n) => vm.declared_type_sym(*owner, *n),
+            Place::Var(t, n) => vm.var_decl_type_sym(t, *n),
+            _ => None,
+        };
+        if op == AssignOp::Assign {
+            let v = early_rhs.expect("assignment evaluated its right side");
+            self.write(f, &place, v.clone())?;
+            return Ok(v);
+        }
+        let cur = self.read(f, &place)?;
+        if matches!(op, AssignOp::AndAssign | AssignOp::OrAssign) {
+            let take_rhs = if op == AssignOp::AndAssign { cur.truthy() } else { !cur.truthy() };
+            if !take_rhs {
+                return Ok(cur);
+            }
+            f.implied = declared(self, f);
+            let v = self.eval(f, rhs);
+            f.implied = None;
+            let v = v?;
+            self.write(f, &place, v.clone())?;
+            return Ok(v);
+        }
+        let r = early_rhs.expect("compound assignment evaluated its right side");
+        self.apply_compound_place(f, &place, op, cur, r)
+    }
+
+    pub(crate) fn apply_compound_place(&mut self, f: &mut Frame, place: &Place, op: AssignOp, cur: Value, r: Value) -> RtResult<Value> {
+        if op == AssignOp::AssignInto {
+            if self.overload(&cur, "operator:=") {
+                let res = self.call_overload(&cur, "operator:=", vec![r])?;
+                self.write(f, place, res.clone())?;
+                return Ok(res);
+            }
+            self.write(f, place, r.clone())?;
+            return Ok(r);
+        }
+        // `a += b` on a datum: a.operator+=(b) defaults `.` to `src` and writes
+        // its return value back into `a` (except `<<=` / `>>=`, which keep `src`);
+        // without one, falls back to `a = a.operator+(b)` (binop below).
+        if let Value::Ref(_) = &cur {
+            let name = match op {
+                AssignOp::AddAssign => "operator+=", AssignOp::SubAssign => "operator-=", AssignOp::MulAssign => "operator*=",
+                AssignOp::DivAssign => "operator/=", AssignOp::ModAssign => "operator%=", AssignOp::FloatModAssign => "operator%%=",
+                AssignOp::BitOrAssign => "operator|=", AssignOp::BitAndAssign => "operator&=", AssignOp::BitXorAssign => "operator^=",
+                AssignOp::LShiftAssign => "operator<<=", AssignOp::RShiftAssign => "operator>>=",
+                _ => "",
+            };
+            if !name.is_empty() && self.overload(&cur, name) {
+                let res = self.call_overload(&cur, name, vec![r])?;
+                if matches!(op, AssignOp::LShiftAssign | AssignOp::RShiftAssign) {
+                    return Ok(cur);
+                }
+                self.write(f, place, res.clone())?;
+                return Ok(res);
+            }
+        }
+        if matches!(op, AssignOp::AddAssign | AssignOp::MulAssign) {
+            if let Some(id) = self.is_icon_obj(&cur) {
+                let operator = if op == AssignOp::MulAssign { BinaryOp::Mul } else { BinaryOp::Add };
+                self.icon_arithmetic_in_place(id, &r, operator)?;
+                self.write(f, place, cur.clone())?;
+                return Ok(cur);
+            }
+        }
+        // List compound assignment mutates in place.
+        if let Value::List(l) = &cur {
+            if matches!(op, AssignOp::AddAssign | AssignOp::BitOrAssign) && l.borrow().client_list().is_some() {
+                self.append_client_display_list(l, &r)?;
+                return Ok(cur);
+            }
+            let (args_proxy, contents_owner, appearances_owner, is_filters, is_vis) = {
+                let lb = l.borrow();
+                (
+                    lb.args_of().is_some(),
+                    lb.contents_of(),
+                    lb.appearances(),
+                    lb.filters_of().is_some(),
+                    lb.vis_contents_of().is_some() || lb.vis_locs_of().is_some(),
+                )
+            };
+            if is_vis {
+                match op {
+                    AssignOp::AddAssign | AssignOp::BitOrAssign => self.vis_add_all(l, &r),
+                    AssignOp::SubAssign => {
+                        let items: Vec<Value> = match &r {
+                            Value::List(o) => self.list_items_vec(o),
+                            other => vec![other.clone()],
+                        };
+                        for it in &items {
+                            self.vis_remove_value(l, it);
+                        }
+                    }
+                    AssignOp::BitAndAssign => self.vis_retain_only(l, &r),
+                    _ => return err("unsupported list assignment operator"),
+                }
+                return Ok(cur);
+            }
+            if args_proxy {
+                return match op {
+                    AssignOp::AddAssign | AssignOp::BitOrAssign => err("cannot append to list"),
+                    AssignOp::SubAssign | AssignOp::BitAndAssign => err("cannot remove from list"),
+                    _ => err("cannot append to list"),
+                };
+            }
+            let r = match r {
+                Value::List(source) => Value::List(self.resolve_args_list(&source).unwrap_or(source)),
+                other => other,
+            };
+            let r = DmList::detach(l, &r);
+            // `x.contents += y` moves y into x; `-=` moves it out; proxy stays item-empty.
+            if let Some(owner) = contents_owner {
+                if owner == self.world {
+                    return match op {
+                        AssignOp::AddAssign | AssignOp::BitOrAssign => err("cannot append to list"),
+                        AssignOp::SubAssign | AssignOp::BitAndAssign => err("cannot remove from list"),
+                        _ => err("cannot append to list"),
+                    };
+                }
+                let items: Vec<Value> = match &r {
+                    Value::List(o) => self.list_items_vec(o),
+                    v => vec![v.clone()],
+                };
+                match op {
+                    AssignOp::AddAssign | AssignOp::BitOrAssign => {
+                        for it in &items {
+                            self.contents_add(owner, it);
+                        }
+                    }
+                    AssignOp::SubAssign => {
+                        for it in &items {
+                            self.contents_remove(owner, it);
+                        }
+                    }
+                    AssignOp::BitAndAssign => {
+                        let keep: crate::fast::HashSet<ObjId> = items.iter().filter_map(|v| v.as_ref()).collect();
+                        let current = self.atom_contents(owner);
+                        let area = self.obj(owner).is_some_and(|o| o.kind == Kind::Area);
+                        for c in current {
+                            if !keep.contains(&c) {
+                                match self.obj(c).map(|o| o.kind) {
+                                    Some(Kind::Turf) if area => self.relocate(c, None),
+                                    Some(k) if k.is_movable() => self.relocate(c, None),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(cur);
+            }
+            // Overlay lists hold appearances: convert what goes in or out.
+            let (r, op) = match appearances_owner {
+                Some(owner) => (self.overlay_items(owner, &r)?, if op == AssignOp::BitOrAssign { AssignOp::AddAssign } else { op }),
+                None => (r, op),
+            };
+            if is_filters && op == AssignOp::BitOrAssign {
+                return err("operation not supported by this list");
+            }
+            if is_filters && op == AssignOp::AddAssign {
+                self.append_filters(l, &r)?;
+                self.bump_appearance_rev_for_list(l);
+                return Ok(cur);
+            }
+            if is_filters && op == AssignOp::SubAssign {
+                self.remove_filters_from(l, &r, false);
+                self.bump_appearance_rev_for_list(l);
+                return Ok(cur);
+            }
+            let mode = self.gc_list_mode(l);
+            let tracked = mode != crate::gc::GcListMode::None;
+            let mut released = Vec::new();
+            match op {
+                AssignOp::AddAssign => {
+                    self.gc_list_add_all(l, &r);
+                }
+                AssignOp::SubAssign => {
+                    let rel = tracked.then_some(&mut released);
+                    match &r {
+                        Value::List(o) if !Rc::ptr_eq(l, o) => {
+                            if o.borrow().contents_of().is_some() {
+                                let items = self.list_items_vec(o);
+                                l.borrow_mut().remove_all_slice(&items, rel);
+                            } else {
+                                let ob = o.borrow();
+                                l.borrow_mut().remove_all_slice(&ob.items, rel);
+                            }
+                        }
+                        other => {
+                            l.borrow_mut().remove_all_collecting(other, rel);
+                        }
+                    }
+                }
+                AssignOp::BitOrAssign => {
+                    let items: Vec<(Value, Option<Value>)> = match &r {
+                        Value::List(o) => {
+                            if o.borrow().contents_of().is_some() {
+                                self.list_items_vec(o).into_iter().map(|item| (item, None)).collect()
+                            } else {
+                                let o = o.borrow();
+                                if o.assoc.is_empty() {
+                                    o.items.iter().map(|item| (item.clone(), None)).collect()
+                                } else {
+                                    o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
+                                }
+                            }
+                        }
+                        other => vec![(other.clone(), None)],
+                    };
+                    let items: Vec<_> = {
+                        let original = l.borrow();
+                        items.into_iter().filter(|(i, _)| !original.contains(i)).collect()
+                    };
+                    let mut lm = l.borrow_mut();
+                    for (i, value) in items {
+                        if let Some(value) = value {
+                            self.gc_retain_in_mode(l, mode, &value);
+                            if let Some(old) = lm.assoc.insert(i.key(), value) {
+                                if tracked {
+                                    released.push(old);
+                                }
+                            }
+                        }
+                        self.gc_retain_in_mode(l, mode, &i);
+                        lm.items.push(i);
+                    }
+                }
+                AssignOp::BitAndAssign => {
+                    let other_slice: Option<Vec<Value>> = match &r {
+                        Value::List(o) if Rc::ptr_eq(l, o) => None,
+                        Value::List(o) => Some(self.list_items_vec(o)),
+                        other => Some(vec![other.clone()]),
+                    };
+                    if let Some(other) = other_slice {
+                        let mut lm = l.borrow_mut();
+                        let mut i = 0;
+                        while i < lm.items.len() {
+                            if other.iter().any(|o| o.dm_eq(&lm.items[i])) {
+                                i += 1;
+                            } else {
+                                let old = lm.items.remove(i);
+                                if let Some(assoc) = lm.assoc.remove(&old.key()) {
+                                    if tracked && assoc.is_gc() {
+                                        released.push(assoc);
+                                    }
+                                }
+                                if tracked && old.is_gc() {
+                                    released.push(old);
+                                }
+                            }
+                        }
+                    }
+                }
+                AssignOp::BitXorAssign => {
+                    let rhs_items: Vec<(Value, Option<Value>)> = match &r {
+                        Value::List(o) => {
+                            if o.borrow().contents_of().is_some() {
+                                self.list_items_vec(o).into_iter().map(|item| (item, None)).collect()
+                            } else {
+                                let o = o.borrow();
+                                if o.assoc.is_empty() {
+                                    o.items.iter().map(|item| (item.clone(), None)).collect()
+                                } else {
+                                    o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
+                                }
+                            }
+                        }
+                        other => vec![(other.clone(), None)],
+                    };
+                    let mut to_add = Vec::new();
+                    let mut to_remove = Vec::new();
+                    {
+                        let original = l.borrow();
+                        for (item, assoc) in rhs_items {
+                            if original.contains(&item) {
+                                to_remove.push(item);
+                            } else {
+                                to_add.push((item, assoc));
+                            }
+                        }
+                    }
+                    let mut lm = l.borrow_mut();
+                    let rel = tracked.then_some(&mut released);
+                    lm.remove_all_slice(&to_remove, rel);
+                    for (item, assoc) in to_add {
+                        if lm.alist && lm.contains(&item) {
+                            continue;
+                        }
+                        if let Some(value) = assoc {
+                            self.gc_retain_in_mode(l, mode, &value);
+                            if let Some(old) = lm.assoc.insert(item.key(), value) {
+                                if tracked && old.is_gc() {
+                                    released.push(old);
+                                }
+                            }
+                        }
+                        self.gc_retain_in_mode(l, mode, &item);
+                        lm.items.push(item);
+                    }
+                }
+                _ => return err("unsupported list assignment operator"),
+            }
+            for old in released {
+                self.gc_release_in_mode(mode, &old);
+            }
+            self.bump_appearance_rev_for_list(l);
+            return Ok(cur);
+        }
+        let bin = match op {
+            AssignOp::AddAssign => BinaryOp::Add,
+            AssignOp::SubAssign => BinaryOp::Sub,
+            AssignOp::MulAssign => BinaryOp::Mul,
+            AssignOp::DivAssign => BinaryOp::Div,
+            AssignOp::ModAssign => BinaryOp::Mod,
+            AssignOp::FloatModAssign => BinaryOp::FloatMod,
+            AssignOp::BitAndAssign => BinaryOp::BitAnd,
+            AssignOp::BitOrAssign => BinaryOp::BitOr,
+            AssignOp::BitXorAssign => BinaryOp::BitXor,
+            AssignOp::LShiftAssign => BinaryOp::LShift,
+            AssignOp::RShiftAssign => BinaryOp::RShift,
+            _ => return err(format!("unsupported assignment {op:?}")),
+        };
+        if matches!(cur, Value::Ref(_)) || matches!(r, Value::Ref(_)) {
+            if let Some(result) = self.vector_compound(op, &cur, &r) {
+                let result = result?;
+                self.write(f, place, result.clone())?;
+                return Ok(result);
+            }
+        }
+        let vector_id = cur.as_ref().filter(|_| self.is_vector(&cur));
+        // Compound bitwise assignment writes numeric zero for two nulls.
+        let mut v = if matches!(bin, BinaryOp::BitOr | BinaryOp::BitXor) && matches!((&cur, &r), (Value::Null, Value::Null)) {
+            Value::Num(0.0)
+        } else {
+            self.binop(bin, cur, r)?
+        };
+        if let (Some(id), Some(result)) = (vector_id, v.as_ref().filter(|_| self.is_vector(&v))) {
+            let (values, len) = self.vector_parts(result);
+            self.set_vector(id, values, len);
+            v = Value::Ref(id);
+        }
+        self.write(f, place, v.clone())?;
+        Ok(v)
+    }
+
+    pub(crate) fn place_of(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Place> {
+        let Expression::Base { term, follow } = e else { return err("invalid assignment target") };
+        if follow.is_empty() {
+            return match &term.elem {
+                Term::Ident(name) => self.ident_place(f, name),
+                Term::GlobalIdent(name) => Ok(Place::Global(self.intern(name.as_str()))),
+                Term::Expr(inner) => self.place_of(f, inner),
+                Term::Call(name, args) if name == "initial" && args.len() == 1 => self.place_of(f, &args[0]),
+                _ => err("invalid assignment target"),
+            };
+        }
+        if follow.len() == 1 {
+            if let Follow::Field(_, name) = &follow[0].elem {
+                if let Some(p) = self.static_member(f, &term.elem, name) {
+                    return Ok(p);
+                }
+            }
+        }
+        // `*p = v`: the place the pointer names.
+        if let Follow::Unary(UnaryOp::Dereference) = &follow[follow.len() - 1].elem {
+            let (target, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+            return match target {
+                Value::Pointer(t) => Ok(Place::Deref(t)),
+                other => err(format!("cannot dereference {}", other.type_name())),
+            };
+        }
+        if let Some(Follow::Index(ikind, idx)) = follow.last().map(|x| &x.elem) {
+            if follow.len() == 1
+                && matches!(&term.elem, Term::Ident(id) if id == "vars")
+                && !f.has_local(sym::VARS)
+                && !f.statics.contains_key(&sym::VARS)
+                && !self.global_before_subtype_field(f, sym::VARS)
+            {
+                if let Value::Ref(_) = f.src {
+                    let i = self.eval(f, idx)?;
+                    if let Value::Text(name) = &i {
+                        return Ok(Place::Var(f.src.clone(), self.intern(name.as_str())));
+                    }
+                    let vars = self.get_var_sym(&f.src.clone(), sym::VARS)?;
+                    return match vars {
+                        Value::List(l) => Ok(Place::ListIdx(l, i)),
+                        other => err(format!("cannot index {}", other.type_name())),
+                    };
+                }
+            }
+            if follow.len() >= 2 {
+                if let Follow::Field(fkind, fname) = &follow[follow.len() - 2].elem {
+                    if fname.as_str() == "vars"
+                        && !(follow.len() == 2 && self.static_member(f, &term.elem, fname).is_some())
+                    {
+                        let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 2])?;
+                        let safe_chain = follow[..follow.len() - 2].iter().any(|x| {
+                            matches!(x.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _) | Follow::Index(ListAccessKind::Safe, _))
+                        });
+                        if matches!(base, Value::Null) && (safe_chain || matches!(fkind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)) {
+                            return Ok(Place::Void);
+                        }
+                        if matches!(base, Value::Ref(_) | Value::Global) {
+                            let i = self.eval(f, idx)?;
+                            if let Value::Text(name) = &i {
+                                let sym = self.intern(name.as_str());
+                                if !(matches!(base, Value::Global) && sym == sym::VARS) {
+                                    return Ok(Place::Var(base, sym));
+                                }
+                            }
+                            let vars = self.get_var_sym(&base, sym::VARS)?;
+                            if matches!(vars, Value::Null) && (safe_chain || matches!(ikind, ListAccessKind::Safe)) {
+                                return Ok(Place::Void);
+                            }
+                            return match vars {
+                                Value::List(l) => Ok(Place::ListIdx(l, i)),
+                                other => err(format!("cannot index {}", other.type_name())),
+                            };
+                        }
+                        let vars = self.get_var_sym(&base, sym::VARS)?;
+                        return self.place_with_base(f, &term.elem, follow, vars);
+                    }
+                }
+            }
+        }
+        let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+        self.place_with_base(f, &term.elem, follow, base)
+    }
+
+    pub(super) fn place_with_base(&mut self, f: &mut Frame, _term: &'static Term, follow: &'static [Spanned<Follow>], base: Value) -> RtResult<Place> {
+        match &follow[follow.len() - 1].elem {
+            Follow::Field(kind, name) => {
+                let safe_chain = follow.iter().any(|x| {
+                    matches!(x.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _) | Follow::Index(ListAccessKind::Safe, _))
+                });
+                if matches!(base, Value::Null) && (safe_chain || matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)) {
+                    return Ok(Place::Void);
+                }
+                if let Value::List(l) = &base {
+                    if name.as_str() == "len" {
+                        return Ok(Place::ListLen(l.clone()));
+                    }
+                }
+                Ok(Place::Var(base, self.intern(name.as_str())))
+            }
+            Follow::StaticField(name) => {
+                // `/type::static_var = v`
+                let Some(t) = self.type_of_value(&base) else { return err("::assignment on a non-type") };
+                match self.static_owner(t, name) {
+                    Some(owner) => Ok(Place::Static(owner, self.intern(name.as_str()))),
+                    None => err(format!("{}::{name} is not a static var", self.type_path(t))),
+                }
+            }
+            Follow::Index(kind, idx) => {
+                if matches!(base, Value::Null) && (matches!(kind, ListAccessKind::Safe) || follow.iter().any(|x| {
+                    matches!(x.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _) | Follow::Index(ListAccessKind::Safe, _))
+                })) {
+                    return Ok(Place::Void);
+                }
+                let i = self.eval(f, idx)?;
+                match base {
+                    Value::List(l) => Ok(Place::ListIdx(l, i)),
+                    v if self.is_vector(&v) => err("cannot write to indexed value in this type of list"),
+                    v @ Value::Ref(_) if self.overload(&v, "operator[]") || self.overload(&v, "operator[]=") => Ok(Place::OverloadIdx(v, i)),
+                    other => err(format!("cannot index {}", other.type_name())),
+                }
+            }
+            _ => err("invalid assignment target"),
+        }
+    }
+
+    /// `base[i]` as a value (lists, text, vectors, savefiles).
+    pub fn index_value(&mut self, base: &Value, i: &Value) -> RtResult<Value> {
+        if self.overload(base, "operator[]") {
+            return self.call_overload(base, "operator[]", vec![i.clone()]);
+        }
+        match base {
+            Value::List(l) => self.list_get(l, i),
+            Value::Text(t) => Ok(Value::str(&text_index(&t.flat(), i)?)),
+            v if self.is_vector(v) => self.vector_index(v.as_ref().unwrap(), i),
+            v => match self.savefile_id(v) {
+                Some(id) => {
+                    let key = self.flat(i).to_string();
+                    self.savefile_read(id, Some(&key))
+                }
+                None => err(format!("cannot index {}", v.type_name())),
+            },
+        }
+    }
+
+    /// The savefile (and key) a `>>` reads from: `F` or `F["key"]`. Only
+    /// plain variables and fields are evaluated here (they have no side effects).
+    pub(crate) fn savefile_source(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Option<(ObjId, Option<String>)>> {
+        let Expression::Base { term, follow } = e else { return Ok(None) };
+        let pure = |t: &Term| matches!(t, Term::Ident(_) | Term::GlobalIdent(_));
+        if !pure(&term.elem) || follow.iter().any(|x| !matches!(x.elem, Follow::Field(..) | Follow::Index(..))) {
+            return Ok(None);
+        }
+        if let Some(Follow::Index(_, idx)) = follow.last().map(|x| &x.elem) {
+            let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
+            if let Some(sf) = self.savefile_id(&base) {
+                let key = self.eval(f, idx)?;
+                return Ok(Some((sf, Some(self.flat(&key).to_string()))));
+            }
+            return Ok(None);
+        }
+        let (v, _) = self.eval_base(f, &term.elem, follow)?;
+        Ok(self.savefile_id(&v).map(|sf| (sf, None)))
+    }
+
+    /// Whether a value is of an input type (`as mob|obj|text|num...`).
+    pub(crate) fn matches_input_type(&self, v: &Value, t: InputType) -> bool {
+        match v {
+            Value::Text(_) => t.intersects(InputType::TEXT | InputType::MESSAGE | InputType::KEY | InputType::PASSWORD | InputType::COLOR | InputType::COMMAND_TEXT),
+            Value::Num(_) => t.contains(InputType::NUM),
+            Value::Null => t.contains(InputType::NULL),
+            Value::Resource(_) | Value::Icon(_) => t.intersects(InputType::FILE | InputType::ICON | InputType::SOUND),
+            Value::Ref(id) => match self.obj(*id).map(|o| o.kind) {
+                Some(Kind::Mob) => t.contains(InputType::MOB),
+                Some(Kind::Obj) => t.contains(InputType::OBJ),
+                Some(Kind::Turf) => t.contains(InputType::TURF),
+                Some(Kind::Area) => t.contains(InputType::AREA),
+                Some(k) if k.is_movable() => t.contains(InputType::OBJ),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn eval_base(&mut self, f: &mut Frame, term: &'static Term, follows: &'static [Spanned<Follow>]) -> RtResult<(Value, Option<Place>)> {
+        let mut skip_first = false;
+        let (mut val, mut place) = if matches!(term, Term::Ident(id) if id == "vars")
+            && matches!(follows.first().map(|x| &x.elem), Some(Follow::Index(ListAccessKind::Normal, _)))
+            && !f.has_local(sym::VARS)
+            && !f.statics.contains_key(&sym::VARS)
+            && !self.global_before_subtype_field(f, sym::VARS)
+            && matches!(f.src, Value::Ref(_))
+        {
+            if let Some(Follow::Index(_, idx)) = follows.first().map(|x| &x.elem) {
+                skip_first = true;
+                let idx_val = self.eval(f, idx)?;
+                if let Value::Text(name) = &idx_val {
+                    let sym = self.intern(name.as_str());
+                    let v = self.get_var_sym(&f.src.clone(), sym)?;
+                    (v, Some(Place::Var(f.src.clone(), sym)))
+                } else {
+                    let vars = self.get_var_sym(&f.src.clone(), sym::VARS)?;
+                    match &vars {
+                        Value::List(l) => {
+                            let v = self.list_get(l, &idx_val)?;
+                            (v, Some(Place::ListIdx(l.clone(), idx_val)))
+                        }
+                        other => return err(format!("cannot index {}", other.type_name())),
+                    }
+                }
+            } else {
+                unreachable!()
+            }
+        } else if matches!(term, Term::Call(..) | Term::GlobalCall(..) | Term::SelfCall(..)
+            | Term::ParentCall(..) | Term::DynamicCall(..) | Term::NewImplicit { .. }
+            | Term::NewPrefab { .. } | Term::NewMiniExpr { .. }) {
+            frame_call!(self, f, self.eval_term(f, term))
+        } else {
+            self.eval_term(f, term)?
+        };
+        // After `?.` / `?[` meets null the rest of the chain is null; only
+        // trailing unary operators (`!a?.b`) still apply.
+        let mut nulled = false;
+        let mut skip_next = skip_first;
+        for (i, fo) in follows.iter().enumerate() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if nulled && !matches!(fo.elem, Follow::Unary(_)) {
+                continue;
+            }
+            if let (0, Follow::Field(_, name)) = (i, &fo.elem) {
+                if let Some(p) = self.static_member(f, term, name) {
+                    val = self.read(f, &p)?;
+                    place = Some(p);
+                    continue;
+                }
+            }
+            if let (Some(Follow::Field(fkind, fname)), Some(Follow::Index(_ikind, idx))) =
+                (Some(&fo.elem), follows.get(i + 1).map(|x| &x.elem))
+            {
+                if fname.as_str() == "vars" {
+                    if matches!(fkind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon)
+                        && matches!(val, Value::Null)
+                    {
+                        val = Value::Null;
+                        place = None;
+                        nulled = true;
+                        skip_next = true;
+                        continue;
+                    }
+                    if matches!(val, Value::Ref(_) | Value::Global) {
+                        let idx_val = self.eval(f, idx)?;
+                        if let Value::Text(name) = &idx_val {
+                            let sym = self.intern(name.as_str());
+                            let next = if matches!(val, Value::Global) {
+                                self.get_global_sym(sym)?.unwrap_or(Value::Null)
+                            } else {
+                                self.get_var_sym(&val, sym)?
+                            };
+                            place = if matches!(val, Value::Global) && sym == sym::VARS {
+                                None
+                            } else {
+                                Some(Place::Var(val, sym))
+                            };
+                            val = next;
+                            skip_next = true;
+                            continue;
+                        }
+                        let vars = self.get_var_sym(&val, sym::VARS)?;
+                        match &vars {
+                            Value::List(l) => {
+                                val = self.list_get(l, &idx_val)?;
+                                place = Some(Place::ListIdx(l.clone(), idx_val));
+                            }
+                            other => return err(format!("cannot index {}", other.type_name())),
+                        }
+                        skip_next = true;
+                        continue;
+                    }
+                }
+            }
+            match &fo.elem {
+                Follow::Index(kind, idx) => {
+                    if matches!(kind, ListAccessKind::Safe) && matches!(val, Value::Null) {
+                        place = None;
+                        nulled = true;
+                        continue;
+                    }
+                    let i = self.eval(f, idx)?;
+                    match &val {
+                        Value::List(l) => {
+                            let v = self.list_get(l, &i)?;
+                            place = Some(Place::ListIdx(l.clone(), i));
+                            val = v;
+                        }
+                        Value::Text(t) => {
+                            val = Value::str(&text_index(&t.flat(), &i)?);
+                            place = None;
+                        }
+                        Value::Ref(id) if self.is_vector(&val) => {
+                            val = self.vector_index(*id, &i)?;
+                            place = None;
+                        }
+                        v if self.savefile_id(v).is_some() => {
+                            val = self.index_value(v, &i)?;
+                            place = None;
+                        }
+                        v @ Value::Ref(_) if self.overload(v, "operator[]") => {
+                            let target = v.clone();
+                            val = frame_call!(self, f, self.call_overload(&target, "operator[]", vec![i.clone()]));
+                            place = Some(Place::OverloadIdx(target, i));
+                        }
+                        other => return err(format!("cannot index {}", other.type_name())),
+                    }
+                }
+                Follow::Field(kind, name) => {
+                    if matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon) && matches!(val, Value::Null) {
+                        place = None;
+                        nulled = true;
+                        continue;
+                    }
+                    if let (Value::List(l), "len") = (&val, name.as_str()) {
+                        let l = l.clone();
+                        let n = self.list_len(&l);
+                        place = Some(Place::ListLen(l));
+                        val = Value::Num(n as f32);
+                        continue;
+                    }
+                    let v = self.get_var(&val, name)?;
+                    place = Some(Place::Var(val, self.intern(name.as_str())));
+                    val = v;
+                }
+                Follow::Call(kind, name, args) => {
+                    if matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon) && matches!(val, Value::Null) {
+                        place = None;
+                        nulled = true;
+                        continue;
+                    }
+                    let args = self.eval_args(f, args)?;
+                    val = frame_call!(self, f, self.call_proc(val, name, args, f.usr.clone()));
+                    place = None;
+                }
+                Follow::Unary(op) => {
+                    // A safe-navigation miss skips ++/-- entirely. Other
+                    // unary operators (notably !) still apply to null.
+                    if nulled && matches!(op, UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr) {
+                        val = Value::Null;
+                        place = None;
+                    } else {
+                        val = frame_call!(self, f, self.unary(f, *op, val, place.take()));
+                    }
+                }
+                Follow::StaticField(name) => {
+                    let declared = match (term, i) {
+                        (Term::Ident(id), 0) => self.ident_decl_type(f, id),
+                        _ => None,
+                    };
+                    let sym = self.intern(name.as_str());
+                    val = self.eval_static_field(declared, &val, sym, name)?;
+                    place = None;
+                }
+                other => return err(format!("unsupported expression follow {other:?}")),
+            }
+        }
+        Ok((val, place))
+    }
+
+    pub(crate) fn unary(&mut self, f: &mut Frame, op: UnaryOp, val: Value, place: Option<Place>) -> RtResult<Value> {
+        if let Value::Ref(_) = &val {
+            // Overloads: -A is operator-(), ~A operator~(), ++A operator++(),
+            // A++ operator++(1) (and --); the in-place ones return src.
+            let (name, args): (&str, Vec<Value>) = match op {
+                UnaryOp::Neg => ("operator-", vec![]),
+                UnaryOp::BitNot => ("operator~", vec![]),
+                UnaryOp::PreIncr => ("operator++", vec![]),
+                UnaryOp::PostIncr => ("operator++", vec![Value::Num(1.0)]),
+                UnaryOp::PreDecr => ("operator--", vec![]),
+                UnaryOp::PostDecr => ("operator--", vec![Value::Num(1.0)]),
+                _ => ("", vec![]),
+            };
+            if !name.is_empty() && self.overload(&val, name) {
+                let r = self.call_overload(&val, name, args)?;
+                if matches!(op, UnaryOp::Neg | UnaryOp::BitNot) {
+                    return Ok(r);
+                }
+                if let Some(p) = place {
+                    self.write(f, &p, r.clone())?;
+                }
+                return Ok(if matches!(op, UnaryOp::PreIncr | UnaryOp::PreDecr) { r } else { val });
+            }
+        }
+        if matches!(op, UnaryOp::Neg) {
+            if let Some(id) = val.as_ref().filter(|_| self.is_vector(&val)) {
+                let (v, len) = self.vector_parts(id);
+                return self.new_vector([-v[0], -v[1], -v[2]], len);
+            }
+            if let Some(result) = self.generator_neg(&val) { return result; }
+        }
+        Ok(match op {
+            UnaryOp::Neg => match val.as_num() {
+                Some(n) => Value::Num(-n),
+                None => return err(format!("cannot negate {}", val.type_name())),
+            },
+            UnaryOp::Not => Value::bool(!val.truthy()),
+            UnaryOp::BitNot => Value::Num((!(val.as_num().unwrap_or(0.0) as i32) & 0xFF_FFFF) as f32),
+            UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr => {
+                let Some(place) = place else { return err("++/-- needs a variable") };
+                let n = val.as_num().unwrap_or(0.0);
+                let delta = if matches!(op, UnaryOp::PreIncr | UnaryOp::PostIncr) { 1.0 } else { -1.0 };
+                self.write(f, &place, Value::Num(n + delta))?;
+                if matches!(op, UnaryOp::PreIncr | UnaryOp::PreDecr) {
+                    Value::Num(n + delta)
+                } else if matches!(val, Value::Null) {
+                    Value::Null
+                } else {
+                    Value::Num(n)
+                }
+            }
+            UnaryOp::Reference => match place {
+                Some(place) => Value::Pointer(Rc::new(PointerTarget { place, frame: f.id })),
+                None => return err("cannot take the address of this expression"),
+            },
+            UnaryOp::Dereference => match &val {
+                Value::Pointer(t) => self.pointer_read(f, &t.clone())?,
+                other => return err(format!("cannot dereference {}", other.type_name())),
+            },
+        })
+    }
+
+    pub fn eval_args(&mut self, f: &mut Frame, args: &'static [Expression]) -> RtResult<Vec<(Option<String>, Value)>> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            if let Some(Term::Call(name, inner)) = a.as_term() {
+                if name.as_str() == "arglist" && inner.len() == 1 {
+                    if let Value::List(l) = self.eval(f, &inner[0])? {
+                        if l.borrow().contents_of().is_some() {
+                            for value in self.list_items_vec(&l) {
+                                self.gc_push_expression_root(value.clone());
+                                out.push((None, value));
+                            }
+                        } else {
+                            let backing = self.resolve_args_list(&l);
+                            let l = backing.as_ref().unwrap_or(&l);
+                            let l = l.borrow();
+                            for item in &l.items {
+                                let (name, value) = match (item, l.assoc.get(&item.key())) {
+                                    (Value::Text(k), Some(v)) => (Some(k.flat().to_string()), v.clone()),
+                                    _ => (None, item.clone()),
+                                };
+                                self.gc_push_expression_root(value.clone());
+                                out.push((name, value));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = a {
+                // `name = v`, or with the name as a string: `"name" = v`.
+                let name = match lhs.as_term() {
+                    Some(Term::Ident(name)) => Some(name.to_string()),
+                    Some(Term::String(name)) => Some(name.to_string()),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let v = self.eval(f, rhs)?;
+                    self.gc_push_expression_root(v.clone());
+                    out.push((Some(name), v));
+                    continue;
+                }
+            }
+            let value = self.eval(f, a)?;
+            self.gc_push_expression_root(value.clone());
+            out.push((None, value));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn template(&mut self, lead: &Ident2, parts: &'static [(Option<Expression>, Box<str>)]) -> Rc<Template> {
+        let k = parts.as_ptr() as usize ^ (lead.as_str().as_ptr() as usize).rotate_left(17);
+        if let Some(t) = self.tpl_cache.get(&k) {
+            return t.clone();
+        }
+        let t = Rc::new(Template::new(lead, parts.iter().map(|(_, tail)| tail.as_ref())));
+        self.tpl_cache.insert(k, t.clone());
+        t
+    }
+
+    pub(super) fn eval_term(&mut self, f: &mut Frame, term: &'static Term) -> RtResult<(Value, Option<Place>)> {
+        let v = match term {
+            Term::Null => Value::Null,
+            Term::Int(i) => Value::Num(*i as f32),
+            Term::Float(x) => Value::Num(*x),
+            Term::String(s) => {
+                let k = s.as_ptr() as usize;
+                if let Some(t) = self.str_cache.get(&k) {
+                    Value::Text(t.clone())
+                } else {
+                    let t = Text::plain(&text::parse_string_literal(s));
+                    self.str_cache.insert(k, t.clone());
+                    Value::Text(t)
+                }
+            }
+            Term::Resource(r) => Value::cached_resource(r.as_str()),
+            Term::Ident(name) if matches!(f.src, Value::Null) && f.ctx_ty.is_some() && (name == "type" || name == "parent_type") => {
+                // Compile-time defaults can mention the type being described.
+                let t = f.ctx_ty.unwrap();
+                if name == "type" {
+                    Value::Path(t)
+                } else {
+                    self.ty(t).parent_type_index().map(Value::Path).unwrap_or(Value::Null)
+                }
+            }
+            Term::Ident(name) => {
+                // Locals dominate identifier reads. Resolve and read them in
+                // one lookup; proc statics still take precedence, and traced
+                // reads use the normal path so they are logged as before.
+                if trace_read_pattern().is_none() {
+                    if let Some(sym) = self.sym_opt(name.as_str()) {
+                        if !f.statics.contains_key(&sym) {
+                            if let Some(slot) = f.slot_of(sym) {
+                                let v = f.slot_locals[slot as usize].clone();
+                                return Ok((self.live(v), Some(Place::LocalSlot(slot, sym))));
+                            }
+                            if let Some(v) = f.locals.get(&sym) {
+                                return Ok((self.live(v.clone()), Some(Place::Local(sym))));
+                            }
+                        }
+                    }
+                }
+                let p = self.ident_place_read(f, name)?;
+                let v = self.read(f, &p)?;
+                return Ok((v, Some(p)));
+            }
+            Term::Expr(e) => self.eval(f, e)?,
+            Term::Prefab(pf) if pf.path.last().is_some_and(|(_, n)| n == "proc" || n == "verb") && pf.path.len() > 1 => {
+                // `/type/proc`: stands for the type's procs (typesof() expands it).
+                Value::proc_ref(Some(self.resolve_type_path(&pf.path[..pf.path.len() - 1])?), "", false)
+            }
+            Term::Prefab(pf) => match pf.path.iter().position(|(_, n)| n == "proc" || n == "verb") {
+                Some(i) if i + 1 < pf.path.len() => {
+                    let name: &str = pf.path[i + 1].1.as_str();
+                    if i == 0 {
+                        // `/proc/x` is global; `.proc/x` resolves on the target.
+                        Value::proc_ref(None, name, matches!(pf.path[0].0, PathOp::Slash))
+                    } else {
+                        Value::proc_ref(Some(self.resolve_type_path(&pf.path[..i])?), name, false)
+                    }
+                }
+                _ => Value::Path(self.resolve_type_path(&pf.path)?),
+            },
+            Term::InterpString(lead, parts) => {
+                let tpl = self.template(lead, parts);
+                let mut args = Vec::with_capacity(parts.len());
+                // BYOND keeps the receiver of an interpolated field access
+                // alive until the entire string has been evaluated.
+                let _string_roots = crate::gc::TemporaryRoots::new(self);
+                for (i, (e, _)) in parts.iter().enumerate() {
+                    match e {
+                        Some(e) => {
+                            let (v, receiver) = {
+                                let _roots = crate::gc::TemporaryRoots::new(self);
+                                if let Expression::Base { term, follow } = e {
+                                    let (value, place) = self.eval_base(f, &term.elem, follow)?;
+                                    let receiver = match place {
+                                        Some(Place::Var(target, _)) => Some(target),
+                                        _ => None,
+                                    };
+                                    (value, receiver)
+                                } else {
+                                    (self.eval(f, e)?, None)
+                                }
+                            };
+                            if let Some(receiver) = receiver {
+                                self.gc_push_root(receiver);
+                            }
+                            if tpl.is_icon_arg(i) {
+                                args.push(Arg::Text(self.inline_icon(&v)));
+                                continue;
+                            }
+                            // operator"" overload: the object chooses its own text.
+                            // Non-text return values fall back to default object formatting.
+                            if let Value::Ref(id) = v {
+                                if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                                    if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                        let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                        if let Value::Text(txt) = t {
+                                            args.push(Arg::Text(txt));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            args.push(self.to_arg(&v));
+                        }
+                        None => args.push(Arg::Datum("".into(), crate::interp::REF_NULL.into())),
+                    }
+                }
+                Value::Text(Text::interp(tpl, args))
+            }
+            Term::Call(name, args) => self.call_unscoped(f, name, args)?,
+            Term::GlobalCall(name, args) => {
+                let args = self.eval_args(f, args)?;
+                self.call_global(f, name, args)?
+            }
+            Term::GlobalIdent(name) => self.get_global(name)?.unwrap_or(Value::Null),
+            Term::SelfCall(args) => {
+                let Some((ty, idx, name)) = f.proc else { return err(".() outside a proc") };
+                let args = self.eval_args(f, args)?;
+                self.invoke(ty, idx, name, f.src.clone(), f.usr.clone(), args)?
+            }
+            Term::ParentCall(args) => {
+                let Some((ty, idx, name)) = f.proc else { return err("..() outside a proc") };
+                let args = if args.is_empty() {
+                    self.current_arguments(f).into_iter().map(|v| (None, v)).collect()
+                } else {
+                    self.eval_args(f, args)?
+                };
+                match self.parent_proc(ty, idx, name) {
+                    Some((pt, pidx)) => self.invoke(pt, pidx, name, f.src.clone(), f.usr.clone(), args)?,
+                    None => Value::Null,
+                }
+            }
+            Term::NewImplicit { args } => {
+                let Some(ty) = f.implied else { return err("new() without a known type") };
+                let global = f.init_global.take();
+                let args = match args {
+                    Some(a) => self.eval_args(f, a)?,
+                    None => Vec::new(),
+                };
+                self.new_value(ty, CallArgs::Named(args), f.usr.clone(), global)?
+            }
+            Term::NewPrefab { prefab, args } => {
+                let ty = self.resolve_type_path(&prefab.path)?;
+                let global = f.init_global.take();
+                let args = match args {
+                    Some(a) => self.eval_args(f, a)?,
+                    None => Vec::new(),
+                };
+                let mut overrides = Vec::with_capacity(prefab.vars.len());
+                for (name, e) in prefab.vars.iter() {
+                    let value = self.eval(f, e)?;
+                    self.gc_push_expression_root(value.clone());
+                    let sym = self.intern(name.as_str());
+                    overrides.push((sym, value));
+                }
+                for (_, value) in &overrides {
+                    self.gc_retain(value);
+                }
+                let previous = std::mem::take(&mut self.prefab_overrides);
+                for (_, value) in previous {
+                    self.gc_release(&value);
+                }
+                self.prefab_overrides = overrides;
+                self.new_value(ty, CallArgs::Named(args), f.usr.clone(), global)?
+            }
+            Term::NewMiniExpr { expr, args } => {
+                let global = f.init_global.take();
+                let mut v = self.ident_place_read(f, &expr.ident).and_then(|p| self.read(f, &p))?;
+                for field in expr.fields.iter() {
+                    v = self.get_var(&v, &field.ident)?;
+                }
+                let args = match args {
+                    Some(a) => self.eval_args(f, a)?,
+                    None => Vec::new(),
+                };
+                let Value::Path(ty) = v else { return err("new on a non-type value") };
+                self.new_value(ty, CallArgs::Named(args), f.usr.clone(), global)?
+            }
+            Term::List(items) => {
+                if !items.is_empty() {
+                    let template = self.caches.literal_lists.entry(term as *const _ as usize)
+                        .or_insert_with(|| crate::vm_comp::literal_list(items));
+                    if let Some(template) = template {
+                        let list = Value::List(Rc::new(std::cell::RefCell::new(template.copy())));
+                        self.gc_push_expression_root(list.clone());
+                        return Ok((list, None));
+                    }
+                }
+                let l = Value::list(Vec::new());
+                let Value::List(lr) = &l else { unreachable!() };
+                self.gc_push_expression_root(l.clone());
+                for item in items.iter() {
+                    if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
+                        let key = match lhs.as_term() {
+                            Some(Term::Ident(name)) => Value::str(name),
+                            _ => self.eval(f, lhs)?,
+                        };
+                        let v = self.eval(f, rhs)?;
+                        let known = lr.borrow().contains(&key);
+                        if !known {
+                            self.gc_list_retain_item(lr, &key);
+                        }
+                        self.gc_list_retain_item(lr, &v);
+                        let mut lm = lr.borrow_mut();
+                        if !known {
+                            lm.items.push(key.clone());
+                        }
+                        let old = lm.assoc.insert(key.key(), v);
+                        drop(lm);
+                        if let Some(old) = old {
+                            self.gc_list_release_item(lr, &old);
+                        }
+                    } else {
+                        let v = self.eval(f, item)?;
+                        self.gc_list_retain_item(lr, &v);
+                        lr.borrow_mut().items.push(v);
+                    }
+                }
+                l
+            }
+            Term::Pick(choices) => {
+                let choice = if choices.is_empty() {
+                    return Ok((Value::Null, None));
+                } else if choices.len() == 1 {
+                    0
+                } else if choices.iter().all(|(w, _)| w.is_none()) {
+                    crate::natives::rand_below(choices.len() as u32) as usize
+                } else {
+                    let mut weights = Vec::with_capacity(choices.len());
+                    for (w, _) in choices.iter() {
+                        let weight = match w {
+                            Some(w) => self.eval(f, w)?.as_num().unwrap_or(0.0),
+                            None => 100.0,
+                        };
+                        weights.push(weight);
+                    }
+                    let mut roll = crate::natives::rand_unit() * weights.iter().sum::<f32>();
+                    weights.iter().position(|w| {
+                        roll -= w;
+                        roll < 0.0
+                    }).unwrap_or(choices.len() - 1)
+                };
+                let chosen = self.eval(f, &choices[choice].1)?;
+                if choices.len() == 1 {
+                    if let Value::List(l) = &chosen {
+                        if let Some(owner) = l.borrow().contents_of() {
+                            let len = self.atom_contents_len(owner);
+                            if len == 0 {
+                                return err("pick() from empty list");
+                            }
+                            let i = crate::natives::rand_below(len as u32) as usize;
+                            let Some(hit) = self.atom_contents_nth(owner, i) else {
+                                return err("pick() from empty list");
+                            };
+                            return Ok((self.live(Value::Ref(hit)), None));
+                        }
+                        let backing = self.resolve_args_list(l);
+                        let list = backing.as_ref().unwrap_or(l).borrow();
+                        let items = &list.items;
+                        if items.is_empty() {
+                            return err("pick() from empty list");
+                        }
+                        let i = crate::natives::rand_below(items.len() as u32) as usize;
+                        return Ok((items[i].clone(), None));
+                    }
+                }
+                chosen
+            }
+            Term::Locate { args, in_list } => self.locate(f, args, in_list.as_deref())?,
+            Term::DynamicCall(first, second) => {
+                let a = self.eval_args(f, first)?;
+                let args = self.eval_args(f, second)?;
+                self.dynamic_call(f, &a, args)?
+            }
+            Term::ExternalCall { library, function, args } => {
+                let lib = match library {
+                    Some(l) => {
+                        let v = self.eval(f, l)?;
+                        self.flat(&v).to_string()
+                    }
+                    None => String::new(),
+                };
+                let fv = self.eval(f, function)?;
+                let (lib, func) = if library.is_none() {
+                    match fv {
+                        Value::External(reference) => (*reference).clone(),
+                        _ => return err("Invalid external function reference"),
+                    }
+                } else {
+                    (lib, self.flat(&fv).to_string())
+                };
+                let a: Vec<Value> = self.eval_args(f, args)?.into_iter().map(|x| x.1).collect();
+                self.call_ext(&lib, &func, &a, f.usr.clone())?
+            }
+            // as(type): the input type's flags (BYOND's own bit values).
+            Term::As(t) => Value::Num(t.bits() as f32),
+            Term::__IMPLIED_TYPE__ => f.implied.map(Value::Path).unwrap_or(Value::Null),
+            Term::Input { args, input_type, in_list } => {
+                // input(target?, message, title, default) [as type] [in list]
+                let vals: Vec<Value> = self.eval_args(f, args)?.into_iter().map(|x| x.1).collect();
+                let (target, rest) = match vals.first() {
+                    Some(v @ Value::Ref(_)) if vals.len() >= 2 => (v.clone(), &vals[1..]),
+                    _ => (f.usr.clone(), &vals[..]),
+                };
+                let msg = rest.first().cloned().unwrap_or(Value::Null);
+                let title = rest.get(1).cloned().unwrap_or(Value::Null);
+                let default = rest.get(2).filter(|v| !matches!(v, Value::Null)).map(|v| self.flat(v).to_string());
+                let cancelable = input_type.is_some_and(|t| t.contains(InputType::NULL));
+                match in_list {
+                    Some(l) => {
+                        let options: Vec<Value> = match self.eval(f, l)? {
+                            Value::List(l) => self.list_items_vec(&l),
+                            _ => Vec::new(),
+                        };
+                        let labels: Vec<String> = options.iter().map(|o| self.flat(o).to_string()).collect();
+                        let pick = self.prompt(&target, "list", &msg, &title, &labels, default, cancelable)?;
+                        if matches!(pick, Value::Null) {
+                            return Ok((Value::Null, None));
+                        }
+                        // Hand back the chosen object, not its label.
+                        let chosen = self.flat(&pick);
+                        options.into_iter().zip(labels).find(|(_, l)| **l == *chosen).map(|(o, _)| o).unwrap_or(Value::Null)
+                    }
+                    None => {
+                        let kind = match input_type {
+                            Some(t) if t.contains(InputType::NUM) => "num",
+                            Some(t) if t.contains(InputType::MESSAGE) => "message",
+                            _ => "text",
+                        };
+                        self.prompt(&target, kind, &msg, &title, &[], default, cancelable)?
+                    }
+                }
+            }
+            Term::__PROC__ => match f.proc {
+                Some((t, _, name)) if t == self.tree.root().index() => Value::proc_ref(None, name, true),
+                Some((t, _, name)) => Value::proc_ref(Some(t), name, false),
+                None => Value::Null,
+            },
+            Term::__TYPE__ => match f.proc {
+                Some((t, _, _)) if t != self.tree.root().index() => Value::Path(t),
+                _ => Value::Null,
+            },
+        };
+        Ok((v, None))
+    }
+
+    pub(super) fn call_unscoped(&mut self, f: &mut Frame, name: &str, arg_exprs: &'static [Expression]) -> RtResult<Value> {
+        // text("[] and []", a, b): the empty embeds take the other arguments in order.
+        if name == "text" && arg_exprs.len() > 1 {
+            if let Some(Term::InterpString(lead, parts)) = arg_exprs[0].as_term() {
+                let tpl = self.template(lead, parts);
+                let mut extra = arg_exprs[1..].iter();
+                let mut args = Vec::with_capacity(parts.len());
+                for (i, (e, _)) in parts.iter().enumerate() {
+                    let _roots = crate::gc::TemporaryRoots::new(self);
+                    let v = match e.as_ref().or_else(|| extra.next()) {
+                        Some(e) => self.eval(f, e)?,
+                        None => Value::Null,
+                    };
+                    if tpl.is_icon_arg(i) {
+                        args.push(Arg::Text(self.inline_icon(&v)));
+                        continue;
+                    }
+                    if let Value::Ref(id) = v {
+                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                            if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                if let Value::Text(txt) = t {
+                                    args.push(Arg::Text(txt));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    args.push(self.to_arg(&v));
+                }
+                return Ok(Value::Text(Text::interp(tpl, args)));
+            }
+        }
+        if name == "issaved" && arg_exprs.len() == 1 {
+            let place = self.place_of(f, &arg_exprs[0])?;
+            return Ok(Value::bool(self.saved_place(&place)));
+        }
+        // `istype(x)` with the declared type of x is a parse-time special form.
+        if name == "istype" && arg_exprs.len() == 1 {
+            let ty = self.expr_decl_type(f, &arg_exprs[0]);
+            let val = self.eval(f, &arg_exprs[0])?;
+            return Ok(Value::bool(ty.is_some_and(|t| self.istype(&val, t))));
+        }
+        if name == "initial" && arg_exprs.len() == 1 {
+            return self.initial(f, &arg_exprs[0]);
+        }
+        if name == "nameof" && arg_exprs.len() == 1 {
+            return self.nameof(f, &arg_exprs[0]);
+        }
+        if name == "alist" {
+            // alist(k = v, ...): keys may be numbers; L[n] looks up key n.
+            let l = Value::list(Vec::new());
+            let Value::List(lr) = &l else { unreachable!() };
+            lr.borrow_mut().alist = true;
+            self.gc_push_expression_root(l.clone());
+            for item in arg_exprs.iter() {
+                if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
+                    let key = match lhs.as_term() {
+                        Some(Term::Ident(n)) => Value::str(n),
+                        _ => self.eval(f, lhs)?,
+                    };
+                    let v = self.eval(f, rhs)?;
+                    let known = lr.borrow().contains(&key);
+                    if !known {
+                        self.gc_list_retain_item(lr, &key);
+                    }
+                    self.gc_list_retain_item(lr, &v);
+                    let mut lm = lr.borrow_mut();
+                    if !known {
+                        lm.items.push(key.clone());
+                    }
+                    let old = lm.assoc.insert(key.key(), v);
+                    drop(lm);
+                    if let Some(old) = old {
+                        self.gc_list_release_item(lr, &old);
+                    }
+                } else {
+                    let v = self.eval(f, item)?;
+                    if !lr.borrow().contains(&v) {
+                        self.gc_list_retain_item(lr, &v);
+                        lr.borrow_mut().items.push(v);
+                    }
+                }
+            }
+            return Ok(l);
+        }
+        let args = self.eval_args(f, arg_exprs)?;
+        let sym = self.intern(name);
+        self.call_unscoped_named(f, sym, name, args)
+    }
+
+    pub(crate) fn call_unscoped_named(&mut self, f: &mut Frame, sym: Sym, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
+        if let Value::Ref(id) = f.src {
+            if let Some(o) = self.obj(id) {
+                if let Some(proc_id) = self.resolve_proc_dispatch(o.ty, sym, name) {
+                    return self.invoke_proc_entry_args(proc_id, f.src.clone(), f.usr.clone(), CallArgs::Named(args));
+                }
+            }
+        }
+        self.call_global(f, name, args)
+    }
+
+}

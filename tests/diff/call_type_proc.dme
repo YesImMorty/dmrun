@@ -1,0 +1,13 @@
+/datum/example
+	var/number = 7
+
+/datum/example/proc/test(value)
+	world.log << "inside [isnull(src)] [value]"
+	return value + 1
+
+/proc/invoke_path(path)
+	return call(path)(3)
+
+/world/New()
+	world.log << "result [invoke_path(/datum/example/proc/test)]"
+	del world

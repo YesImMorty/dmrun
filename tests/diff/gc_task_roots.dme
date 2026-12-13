@@ -1,0 +1,20 @@
+/datum/task_root_probe
+    var/n
+
+/proc/inner_roots()
+    var/list/L = list(new /datum/task_root_probe, new /datum/task_root_probe)
+    var/i = 0
+    for(var/datum/task_root_probe/D in L)
+        D.n = ++i
+        L.Cut()
+        sleep(2)
+        world.log << "inner [D.n]"
+
+/proc/outer_roots()
+    for(var/i in list(1))
+        spawn(-1) inner_roots()
+
+/world/New()
+    outer_roots()
+    sleep(6)
+    del(world)

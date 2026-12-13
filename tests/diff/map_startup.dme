@@ -1,0 +1,36 @@
+/area/ar
+ var/list/L = list("area")
+ var/datum/box/D = new
+/area/ar/New(arg)
+ world.log << "area-new [L.len] [isnull(locate(/obj/x))] [isnull(arg)]"
+/area/ar2
+/area/ar2/New()
+ world.log << "area2-new [isnull(locate(/obj/x))] [args.len]"
+/turf/t
+ var/list/L = list("turf")
+ var/datum/box/D = new
+/turf/t/New(arg)
+ world.log << "turf-new [L.len] [istype(D, /datum/box)] [isnull(locate(/obj/x))] [isnull(arg)]"
+/obj/x
+ var/datum/box/D = new
+/obj/x/New(arg)
+ world.log << "obj-new [istype(D, /datum/box)] [isnull(locate(/obj/y))] [isnull(locate(/mob/m))] [isturf(arg)]"
+/obj/y
+/obj/y/New()
+ world.log << "y-new [isnull(locate(/obj/x))] [isnull(locate(/mob/m))]"
+/mob/m
+/mob/m/New()
+ world.log << "mob-new [isnull(locate(/obj/x))] [isnull(locate(/obj/y))]"
+/datum/box/New()
+ world.log << "box-new"
+#include "map_startup.dmm"
+/proc/probe()
+ var/turf/t/T = locate(1,1,1)
+ var/area/ar/A = T.loc
+ world.log << "static [world.maxx] [world.maxy] [world.maxz] [isturf(T)] [T.L.len] [istype(T.D, /datum/box)] [A.L.len] [istype(A.D, /datum/box)] [isnull(locate(/obj/x))]"
+ return 1
+/proc/unused()
+ var/static/x = probe()
+/world/New()
+ world.log << "world-new"
+ del(world)

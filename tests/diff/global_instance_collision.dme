@@ -1,0 +1,20 @@
+var/global/clients = "global clients"
+var/global/cdn = "global cdn"
+var/global/host = "global host"
+
+/datum/base
+	var/list/clients = list("first")
+	var/cdn = "instance cdn"
+	var/host = "instance host"
+	var/static/shared = 12
+
+/datum/base/child
+
+/world/New()
+	var/datum/base/child/a = new
+	var/datum/base/child/b = new
+	a.clients += "second"
+	a.cdn = "changed"
+	world.log << "[global.clients] [global.cdn] [global.host]"
+	world.log << "[a.clients.len] [b.clients.len] [a.cdn] [b.cdn] [a.host] [a.shared]"
+	del world

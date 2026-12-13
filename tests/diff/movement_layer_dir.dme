@@ -1,0 +1,21 @@
+/world
+    maxx=4
+    maxy=4
+    maxz=1
+/proc/report(label,obj/A,obj/B)
+    var/obj/holder=new
+    holder.overlays=list(A,B)
+    var/image/X=holder.overlays[1]
+    var/image/Y=holder.overlays[2]
+    world.log << "[label] [A.dir] [B.dir] [X.dir] [Y.dir] [A.appearance==B.appearance] [X==Y]"
+/world/New()
+    var/obj/A=new(locate(2,2,1))
+    var/obj/B=new(locate(1,2,1))
+    report("initial", A,B)
+    step(A,EAST)
+    B.dir=EAST
+    report("stepped",A,B)
+    step(A,SOUTH)
+    B.dir=SOUTH
+    report("returned",A,B)
+    del world

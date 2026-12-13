@@ -1,0 +1,23 @@
+{
+  "name": "@dmrun/cf-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Serverless Cloudflare Workers Community Directory & Ed25519 Passport Hub for DMRun",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:mirror": "wrangler dev -c wrangler.mirror.jsonc",
+    "deploy": "wrangler deploy",
+    "deploy:mirror": "wrangler deploy -c wrangler.mirror.jsonc",
+    "types": "wrangler types",
+    "db:migrate:local": "wrangler d1 execute dmrun-hub --local --file=./schema.sql",
+    "db:migrate:remote": "wrangler d1 execute dmrun-hub --remote --file=./schema.sql",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/hub.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261201.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.0.0"
+  }
+}

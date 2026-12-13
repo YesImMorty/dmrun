@@ -1,0 +1,101 @@
+// Bidirectional sync and weak/strong GC semantics for vis_contents and vis_locs.
+/area/vis_area
+/datum/vis_datum
+/obj/vis_holder
+/obj/vis_holder/Del()
+	world.log << "holder Del"
+	..()
+/obj/vis_kid
+/obj/vis_kid/Del()
+	world.log << "kid Del"
+	..()
+
+/world/New()
+	world.maxx = 2
+	world.maxy = 2
+	world.maxz = 1
+
+	var/obj/vis_holder/H = new
+	var/obj/vis_kid/K = new
+	var/obj/vis_kid/K2 = new
+
+	H.vis_contents += K
+	world.log << "add H=[H.vis_contents.len] K=[K.vis_locs.len] in=[H in K.vis_locs]"
+
+	H.vis_contents += K
+	world.log << "dup H=[H.vis_contents.len] K=[K.vis_locs.len]"
+
+	H.vis_contents -= K
+	world.log << "sub H=[H.vis_contents.len] K=[K.vis_locs.len]"
+
+	H.vis_contents |= list(K, K2)
+	world.log << "or H=[H.vis_contents.len] K=[K.vis_locs.len] K2=[K2.vis_locs.len]"
+
+	K.vis_locs = null
+	world.log << "null_vl H=[H.vis_contents.len] K=[K.vis_locs.len] K2=[K2.vis_locs.len]"
+
+	H.vis_contents += K
+	K.vis_locs -= H
+	world.log << "sub_vl H=[H.vis_contents.len] K=[K.vis_locs.len]"
+
+	var/obj/vis_holder/H_gc = new
+	H_gc.vis_contents += K
+	var/mid = K.vis_locs.len
+	H_gc = null
+	world.log << "gc_holder before=[mid] after=[K.vis_locs.len]"
+
+	var/obj/vis_kid/K_gc = new
+	H.vis_contents += K_gc
+	K_gc = null
+	world.log << "gc_kid kept=[H.vis_contents.len]"
+	H.vis_contents.Cut()
+	world.log << "cut after=[H.vis_contents.len]"
+
+	var/image/I = image(null)
+	var/list/vl = K.vis_locs
+	I.vis_contents += K
+	world.log << "img add I=[I.vis_contents.len] K=[K.vis_locs.len] alias=[vl.len] eq=[K.vis_locs[1] == I]"
+	I.vis_contents.Cut()
+	world.log << "img cut I=[I.vis_contents.len] K=[K.vis_locs.len] alias=[vl.len]"
+
+	var/area/vis_area/A = new
+	var/datum/vis_datum/D = new
+	var/turf/T = locate(1, 1, 1)
+	H.vis_contents += list(A, D, "str", 42, T, I)
+	world.log << "filter H=[H.vis_contents.len] Tvl=[T.vis_locs.len]"
+
+	H.vis_contents = null
+	world.log << "vc_null H=[H.vis_contents.len] Tvl=[T.vis_locs.len]"
+
+	H.vis_contents = list(K, K, K2)
+	world.log << "assign H=[H.vis_contents.len] K=[K.vis_locs.len]"
+	H.vis_contents &= list(K2)
+	world.log << "and H=[H.vis_contents.len] K=[K.vis_locs.len] K2=[K2.vis_locs.len]"
+
+	var/caught = 0
+	try
+		H.vis_contents[1] = K
+	catch(var/exception/e)
+		caught = 1
+	world.log << "idx_err=[caught]"
+
+	del(K2)
+	world.log << "del_kid H=[H.vis_contents.len]"
+
+	H.vis_contents.Insert(1, K, K)
+	var/obj/vis_holder/H2 = new
+	H2.vis_contents += K
+	del(H2)
+	world.log << "del_holder H=[H.vis_contents.len] K=[K.vis_locs.len]"
+	H.vis_contents.len = 0
+	world.log << "shrink H=[H.vis_contents.len] K=[K.vis_locs.len]"
+
+	H = null
+	K = null
+	I = null
+	A = null
+	D = null
+	world.log << "while_vl"
+	vl = null
+	world.log << "done"
+	del world

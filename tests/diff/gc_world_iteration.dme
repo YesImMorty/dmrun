@@ -1,0 +1,84 @@
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/obj/gc_iteration_target
+    var/label
+
+/var/first_label
+/var/visits
+
+/proc/record_visit(obj/gc_iteration_target/item)
+    visits++
+    if(visits == 1)
+        first_label = item.label
+        sleep(3)
+
+/proc/scan_world()
+    for(var/atom/A as anything in world)
+        if(istype(A, /obj/gc_iteration_target))
+            record_visit(A)
+
+/proc/scan_world_contents()
+    for(var/obj/gc_iteration_target/A in world.contents)
+        record_visit(A)
+
+/proc/scan_implicit_world()
+    for(var/obj/gc_iteration_target/A)
+        record_visit(A)
+
+/proc/scan_list(list/items)
+    for(var/obj/gc_iteration_target/A in items)
+        record_visit(A)
+
+// Start the iterator in a separate frame so spawn doesn't copy the targets.
+/proc/start_scan(mode, list/items)
+    switch(mode)
+        if("world")
+            spawn(-1) scan_world()
+        if("world.contents")
+            spawn(-1) scan_world_contents()
+        if("implicit")
+            spawn(-1) scan_implicit_world()
+        if("list")
+            spawn(-1) scan_list(items)
+
+/proc/check_scan(mode)
+    visits = 0
+    first_label = null
+    var/obj/gc_iteration_target/A = new(locate(1, 1, 1))
+    var/obj/gc_iteration_target/B = new(locate(1, 1, 1))
+    A.label = "a"
+    B.label = "b"
+    var/list/items
+    if(mode == "list")
+        items = list(A, B)
+    var/before_a = refcount(A)
+    var/before_b = refcount(B)
+    start_scan(mode, items)
+    var/a_first = first_label == "a"
+    var/visited_ref = a_first ? "\ref[A]" : "\ref[B]"
+    var/unvisited_ref = a_first ? "\ref[B]" : "\ref[A]"
+    var/ref_delta = a_first ? refcount(B) - before_b : refcount(A) - before_a
+    world.log << "[mode] snapshot [visits] [ref_delta]"
+    if(a_first)
+        B.loc = null
+    else
+        A.loc = null
+    A = null
+    B = null
+    items?.Cut()
+    world.log << "[mode] retained [!isnull(locate(unvisited_ref))]"
+    sleep(6)
+    world.log << "[mode] visits [visits]"
+    var/obj/gc_iteration_target/anchor = locate(visited_ref)
+    if(anchor)
+        del(anchor)
+
+/world/New()
+    check_scan("world")
+    check_scan("world.contents")
+    check_scan("implicit")
+    check_scan("list")
+    del(world)

@@ -1,0 +1,566 @@
+use rand::Rng;
+use sha2::{Digest, Sha256};
+
+use super::encoding::{base32, base64};
+
+pub fn file_seek_line(path: &str, line_arg: &str) -> String {
+    let Ok(idx) = line_arg.trim().parse::<usize>() else { return String::new() };
+    let Ok(bytes) = std::fs::read(path) else { return String::new() };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().nth(idx).unwrap_or("").trim_end_matches('\r').to_string()
+}
+
+fn json_to_toml(v: &serde_json::Value) -> Option<toml::Value> {
+    Some(match v {
+        serde_json::Value::Null => return None,
+        serde_json::Value::Bool(b) => toml::Value::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                toml::Value::Integer(i)
+            } else {
+                toml::Value::Float(n.as_f64()?)
+            }
+        }
+        serde_json::Value::String(s) => toml::Value::String(s.clone()),
+        serde_json::Value::Array(arr) => toml::Value::Array(arr.iter().filter_map(json_to_toml).collect()),
+        serde_json::Value::Object(map) => {
+            let mut tbl = toml::map::Map::new();
+            for (k, val) in map {
+                if let Some(tv) = json_to_toml(val) {
+                    tbl.insert(k.clone(), tv);
+                }
+            }
+            toml::Value::Table(tbl)
+        }
+    })
+}
+
+pub fn toml_encode(json: &str) -> String {
+    let out = serde_json::from_str::<serde_json::Value>(json)
+        .map_err(|e| e.to_string())
+        .and_then(|v| json_to_toml(&v).ok_or_else(|| "cannot encode null as top-level TOML".to_string()))
+        .and_then(|tv| toml::to_string(&tv).map_err(|e| e.to_string()));
+    match out {
+        Ok(content) => serde_json::json!({ "success": true, "content": content }).to_string(),
+        Err(e) => serde_json::json!({ "success": false, "content": e }).to_string(),
+    }
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut state = [0u32; 16];
+    state[0] = 0x6170_7865;
+    state[1] = 0x3320_646e;
+    state[2] = 0x7962_2d32;
+    state[3] = 0x6b20_6574;
+    for i in 0..8 {
+        state[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    state[12] = counter;
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes(nonce[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let initial = state;
+    macro_rules! qr {
+        ($a:expr, $b:expr, $c:expr, $d:expr) => {
+            state[$a] = state[$a].wrapping_add(state[$b]); state[$d] = (state[$d] ^ state[$a]).rotate_left(16);
+            state[$c] = state[$c].wrapping_add(state[$d]); state[$b] = (state[$b] ^ state[$c]).rotate_left(12);
+            state[$a] = state[$a].wrapping_add(state[$b]); state[$d] = (state[$d] ^ state[$a]).rotate_left(8);
+            state[$c] = state[$c].wrapping_add(state[$d]); state[$b] = (state[$b] ^ state[$c]).rotate_left(7);
+        };
+    }
+    for _ in 0..10 {
+        qr!(0, 4, 8, 12); qr!(1, 5, 9, 13); qr!(2, 6, 10, 14); qr!(3, 7, 11, 15);
+        qr!(0, 5, 10, 15); qr!(1, 6, 11, 12); qr!(2, 7, 8, 13); qr!(3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = state[i].wrapping_add(initial[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&word);
+    }
+    out
+}
+
+fn chacha20_bytes(key: &[u8; 32], n_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n_bytes);
+    let nonce = [0u8; 12];
+    let mut counter = 0u32;
+    while out.len() < n_bytes {
+        let block = chacha20_block(key, counter, &nonce);
+        let take = (n_bytes - out.len()).min(64);
+        out.extend_from_slice(&block[..take]);
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn format_rng_bytes(format: &str, n_bytes_arg: &str, key: [u8; 32]) -> String {
+    let Ok(n) = n_bytes_arg.trim().parse::<usize>() else { return "ERROR: invalid byte count".into() };
+    if n == 0 || n > 1024 * 1024 {
+        return "ERROR: n_bytes must be a positive integer".into();
+    }
+    let raw = chacha20_bytes(&key, n);
+    match format {
+        "hex" => raw.iter().map(|b| format!("{b:02x}")).collect(),
+        "alphanumeric" => {
+            const AN: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            raw.iter().map(|&b| AN[(b as usize) % 62] as char).collect()
+        }
+        "base32_rfc4648" => base32(&raw, false),
+        "base32_rfc4648_pad" => base32(&raw, true),
+        "base64" => base64(&raw),
+        _ => format!("ERROR: unknown format {format}"),
+    }
+}
+
+pub fn csprng_chacha20(format: &str, n_bytes: &str) -> String {
+    let key: [u8; 32] = rand::random();
+    format_rng_bytes(format, n_bytes, key)
+}
+
+pub fn prng_chacha20_seeded(format: &str, n_bytes: &str, seed: &str) -> String {
+    let key: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
+    format_rng_bytes(format, n_bytes, key)
+}
+
+fn parse_hex_rgba(data: &str, count: usize) -> Result<Vec<lodepng::RGBA>, String> {
+    let s = data.trim();
+    let hex_byte = |b: &[u8]| -> Option<u8> {
+        let hi = (b[0] as char).to_digit(16)?;
+        let lo = (b[1] as char).to_digit(16)?;
+        Some(((hi << 4) | lo) as u8)
+    };
+    let bytes = s.as_bytes();
+    let mut pixels = Vec::with_capacity(count);
+    if bytes.len() == count * 9 {
+        for chunk in bytes.chunks_exact(9) {
+            if chunk[0] != b'#' { return Err("expected '#' pixel prefix".into()); }
+            pixels.push(lodepng::RGBA::new(
+                hex_byte(&chunk[1..3]).ok_or("invalid hex")?,
+                hex_byte(&chunk[3..5]).ok_or("invalid hex")?,
+                hex_byte(&chunk[5..7]).ok_or("invalid hex")?,
+                hex_byte(&chunk[7..9]).ok_or("invalid hex")?,
+            ));
+        }
+        Ok(pixels)
+    } else if bytes.len() == count * 7 {
+        for chunk in bytes.chunks_exact(7) {
+            if chunk[0] != b'#' { return Err("expected '#' pixel prefix".into()); }
+            pixels.push(lodepng::RGBA::new(
+                hex_byte(&chunk[1..3]).ok_or("invalid hex")?,
+                hex_byte(&chunk[3..5]).ok_or("invalid hex")?,
+                hex_byte(&chunk[5..7]).ok_or("invalid hex")?,
+                255,
+            ));
+        }
+        Ok(pixels)
+    } else {
+        Err(format!("data length {} does not match {} pixels", bytes.len(), count))
+    }
+}
+
+pub fn dmi_create_png(path: &str, w_arg: &str, h_arg: &str, data: &str) -> String {
+    let (Ok(w), Ok(h)) = (w_arg.trim().parse::<usize>(), h_arg.trim().parse::<usize>()) else {
+        return "invalid PNG dimensions".into();
+    };
+    if w == 0 || h == 0 {
+        return "PNG dimensions must be positive".into();
+    }
+    let Some(count) = w.checked_mul(h) else { return "dimensions overflow".into() };
+    let pixels = match parse_hex_rgba(data, count) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Some(parent) = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return e.to_string();
+        }
+    }
+    match lodepng::encode32_file(path, &pixels, w, h) {
+        Ok(()) => { crate::icons::invalidate(path); String::new() }
+        Err(e) => e.to_string(),
+    }
+}
+
+pub fn dmi_resize_png(path: &str, w_arg: &str, h_arg: &str, resizetype: &str) -> String {
+    let (Ok(nw), Ok(nh)) = (w_arg.trim().parse::<usize>(), h_arg.trim().parse::<usize>()) else {
+        return "invalid PNG dimensions".into();
+    };
+    if nw == 0 || nh == 0 {
+        return "PNG dimensions must be positive".into();
+    }
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return e.to_string(),
+    };
+    let mut dec = lodepng::Decoder::new();
+    let img = match dec.decode(&raw) {
+        Ok(lodepng::Image::RGBA(b)) => b,
+        Ok(_) => return "expected RGBA PNG".into(),
+        Err(e) => return e.to_string(),
+    };
+    let desc = dec.info_png().text_keys().find(|(k, _)| *k == b"Description").and_then(|(_, v)| std::str::from_utf8(v).ok()).map(str::to_string);
+    let nearest = resizetype.eq_ignore_ascii_case("nearest");
+    let mut out = vec![lodepng::RGBA::new(0, 0, 0, 0); nw * nh];
+    let (ow, oh) = (img.width, img.height);
+    for y in 0..nh {
+        for x in 0..nw {
+            if nearest {
+                let sx = (x * ow / nw).min(ow - 1);
+                let sy = (y * oh / nh).min(oh - 1);
+                out[y * nw + x] = img.buffer[sy * ow + sx];
+            } else {
+                let fx = ((x as f64 + 0.5) * ow as f64 / nw as f64 - 0.5).clamp(0.0, (ow - 1) as f64);
+                let fy = ((y as f64 + 0.5) * oh as f64 / nh as f64 - 0.5).clamp(0.0, (oh - 1) as f64);
+                let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+                let (x1, y1) = ((x0 + 1).min(ow - 1), (y0 + 1).min(oh - 1));
+                let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+                let c00 = img.buffer[y0 * ow + x0];
+                let c10 = img.buffer[y0 * ow + x1];
+                let c01 = img.buffer[y1 * ow + x0];
+                let c11 = img.buffer[y1 * ow + x1];
+                let lerp = |a: u8, b: u8, c: u8, d: u8| -> u8 {
+                    let top = a as f64 * (1.0 - tx) + b as f64 * tx;
+                    let bot = c as f64 * (1.0 - tx) + d as f64 * tx;
+                    (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8
+                };
+                out[y * nw + x] = lodepng::RGBA::new(
+                    lerp(c00.r, c10.r, c01.r, c11.r),
+                    lerp(c00.g, c10.g, c01.g, c11.g),
+                    lerp(c00.b, c10.b, c01.b, c11.b),
+                    lerp(c00.a, c10.a, c01.a, c11.a),
+                );
+            }
+        }
+    }
+    let mut enc = lodepng::Encoder::new();
+    enc.set_auto_convert(false);
+    enc.set_text_compression(true);
+    if let Some(d) = desc {
+        if let Err(e) = enc.info_png_mut().add_text("Description", &d) {
+            return e.to_string();
+        }
+    }
+    match enc.encode_file(path, &out, nw, nh) {
+        Ok(()) => { crate::icons::invalidate(path); String::new() }
+        Err(e) => e.to_string(),
+    }
+}
+
+pub fn dmi_inject_metadata(path: &str, meta_json: &str) -> String {
+    let val: serde_json::Value = match serde_json::from_str(meta_json) {
+        Ok(v) => v,
+        Err(e) => return e.to_string(),
+    };
+    let Some(w) = val.get("width").and_then(|v| v.as_u64()) else { return "missing metadata width".into() };
+    let Some(h) = val.get("height").and_then(|v| v.as_u64()) else { return "missing metadata height".into() };
+    let mut desc = format!("# BEGIN DMI\nversion = 4.0\n\twidth = {w}\n\theight = {h}\n");
+    if let Some(states) = val.get("states").and_then(|v| v.as_array()) {
+        for st in states {
+            let name = st.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let dirs = st.get("dirs").and_then(|v| v.as_u64()).unwrap_or(1);
+            let delays: Vec<f64> = st.get("delays").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+            let frames = st.get("frames").and_then(|v| v.as_u64()).unwrap_or_else(|| delays.len().max(1) as u64);
+            desc.push_str(&format!("state = \"{}\"\n\tdirs = {dirs}\n\tframes = {frames}\n", name.replace('"', "\\\"")));
+            if !delays.is_empty() && frames > 1 {
+                let formatted: Vec<String> = delays.iter().map(|d| crate::text::fmt_num(*d as f32)).collect();
+                desc.push_str(&format!("\tdelay = {}\n", formatted.join(",")));
+            }
+            if let Some(lp) = st.get("loop").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                desc.push_str(&format!("\tloop = {lp}\n"));
+            }
+            if st.get("rewind").is_some_and(|v| v == true || v == 1) {
+                desc.push_str("\trewind = 1\n");
+            }
+            if st.get("movement").is_some_and(|v| v == true || v == 1) {
+                desc.push_str("\tmovement = 1\n");
+            }
+        }
+    }
+    desc.push_str("# END DMI\n");
+    let img = match lodepng::decode32_file(path) {
+        Ok(i) => i,
+        Err(e) => return e.to_string(),
+    };
+    let mut enc = lodepng::Encoder::new();
+    enc.set_auto_convert(false);
+    enc.set_text_compression(true);
+    if let Err(e) = enc.info_png_mut().add_text("Description", &desc) {
+        return e.to_string();
+    }
+    match enc.encode_file(path, &img.buffer, img.width, img.height) {
+        Ok(()) => { crate::icons::invalidate(path); String::new() }
+        Err(e) => e.to_string(),
+    }
+}
+
+pub fn dmi_read_metadata_json(path: &str) -> String {
+    match dm::dmi::Metadata::read_description(std::path::Path::new(path)) {
+        Ok(meta) => serde_json::json!({
+            "width": meta.width,
+            "height": meta.height,
+            "states": meta.states.iter().map(|st| {
+                let mut obj = serde_json::json!({
+                    "name": st.name,
+                    "dirs": st.dirs.count(),
+                });
+                if let dm::dmi::Frames::Delays(d) = &st.frames {
+                    obj["delays"] = serde_json::json!(d);
+                }
+                if st.rewind { obj["rewind"] = serde_json::json!(true); }
+                if st.movement { obj["movement"] = serde_json::json!(true); }
+                if st.loop_ > 0 { obj["loop"] = serde_json::json!(st.loop_); }
+                obj
+            }).collect::<Vec<_>>(),
+        }).to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn seeded_rng(seed: &str) -> rand::rngs::SmallRng {
+    use rand::SeedableRng;
+    let digest: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
+    rand::rngs::SmallRng::from_seed(digest)
+}
+
+pub fn noise_get_at_coordinates(seed: &str, x_arg: &str, y_arg: &str) -> String {
+    let (Ok(x), Ok(y)) = (x_arg.trim().parse::<f64>(), y_arg.trim().parse::<f64>()) else { return "0".into() };
+    let h = super::encoding::xxh64(seed.as_bytes(), 0);
+    let grad = |ix: i64, iy: i64, dx: f64, dy: f64| -> f64 {
+        let mut z = h ^ (ix as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (iy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let angle = (z as f64 / u64::MAX as f64) * std::f64::consts::TAU;
+        angle.cos() * dx + angle.sin() * dy
+    };
+    let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let x0 = x.floor() as i64;
+    let y0 = y.floor() as i64;
+    let dx = x - x0 as f64;
+    let dy = y - y0 as f64;
+    let u = fade(dx);
+    let v = fade(dy);
+    let n00 = grad(x0, y0, dx, dy);
+    let n10 = grad(x0 + 1, y0, dx - 1.0, dy);
+    let n01 = grad(x0, y0 + 1, dx, dy - 1.0);
+    let n11 = grad(x0 + 1, y0 + 1, dx - 1.0, dy - 1.0);
+    let nx0 = n00 + u * (n10 - n00);
+    let nx1 = n01 + u * (n11 - n01);
+    let val = nx0 + v * (nx1 - nx0);
+    let norm = ((val * 0.70710678 + 1.0) * 0.5).clamp(0.0, 1.0);
+    format!("{norm:.6}")
+}
+
+pub fn cnoise_generate(pct_arg: &str, iter_arg: &str, birth_arg: &str, death_arg: &str, w_arg: &str, h_arg: &str) -> String {
+    let Ok(pct) = pct_arg.trim().parse::<f64>() else { return String::new() };
+    let Ok(iters) = iter_arg.trim().parse::<usize>() else { return String::new() };
+    let Ok(birth) = birth_arg.trim().parse::<usize>() else { return String::new() };
+    let Ok(death) = death_arg.trim().parse::<usize>() else { return String::new() };
+    let (Ok(w), Ok(h)) = (w_arg.trim().parse::<usize>(), h_arg.trim().parse::<usize>()) else { return String::new() };
+    if w == 0 || h == 0 || w * h > 4_000_000 { return String::new(); }
+    let mut rng = rand::rng();
+    let p = (pct / 100.0).clamp(0.0, 1.0);
+    let mut grid: Vec<bool> = (0..w * h).map(|_| rng.random::<f64>() < p).collect();
+    let mut next = grid.clone();
+    for _ in 0..iters.min(64) {
+        for y in 0..h {
+            for x in 0..w {
+                let mut alive = 0usize;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 { continue; }
+                        let (nx, ny) = (x as isize + dx, y as isize + dy);
+                        if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize || grid[ny as usize * w + nx as usize] {
+                            alive += 1;
+                        }
+                    }
+                }
+                let cur = grid[y * w + x];
+                next[y * w + x] = if cur { alive >= death } else { alive > birth };
+            }
+        }
+        std::mem::swap(&mut grid, &mut next);
+    }
+    grid.into_iter().map(|b| if b { '1' } else { '0' }).collect()
+}
+
+pub fn noise_poisson_map(seed: &str, w_arg: &str, h_arg: &str, rad_arg: &str) -> String {
+    let (Ok(w), Ok(h)) = (w_arg.trim().parse::<usize>(), h_arg.trim().parse::<usize>()) else { return String::new() };
+    let Ok(r) = rad_arg.trim().parse::<f64>() else { return String::new() };
+    if w == 0 || h == 0 || w * h > 4_000_000 { return String::new(); }
+    let r = r.max(1.0);
+    let cell = r / std::f64::consts::SQRT_2;
+    let gw = ((w as f64) / cell).ceil() as usize + 1;
+    let gh = ((h as f64) / cell).ceil() as usize + 1;
+    let mut bg: Vec<Option<(f64, f64)>> = vec![None; gw * gh];
+    let mut out = vec![b'0'; w * h];
+    let mut rng = seeded_rng(seed);
+    let mut active = Vec::new();
+    let start = (rng.random::<f64>() * w as f64, rng.random::<f64>() * h as f64);
+    let place = |pt: (f64, f64), bg: &mut [Option<(f64, f64)>], out: &mut [u8]| {
+        let gx = (pt.0 / cell) as usize;
+        let gy = (pt.1 / cell) as usize;
+        bg[gy * gw + gx] = Some(pt);
+        let (px, py) = (pt.0 as usize, pt.1 as usize);
+        if px < w && py < h { out[py * w + px] = b'1'; }
+    };
+    place(start, &mut bg, &mut out);
+    active.push(start);
+    let r2 = r * r;
+    while !active.is_empty() {
+        let idx = rng.random_range(0..active.len());
+        let p = active[idx];
+        let mut found = false;
+        for _ in 0..30 {
+            let ang = rng.random::<f64>() * std::f64::consts::TAU;
+            let dist = r * (1.0 + rng.random::<f64>());
+            let nx = p.0 + ang.cos() * dist;
+            let ny = p.1 + ang.sin() * dist;
+            if nx < 0.0 || ny < 0.0 || nx >= w as f64 || ny >= h as f64 { continue; }
+            let gx = (nx / cell) as isize;
+            let gy = (ny / cell) as isize;
+            let mut ok = true;
+            'nbr: for oy in -2isize..=2 {
+                for ox in -2isize..=2 {
+                    let (cx, cy) = (gx + ox, gy + oy);
+                    if cx >= 0 && cy >= 0 && (cx as usize) < gw && (cy as usize) < gh {
+                        if let Some((qx, qy)) = bg[cy as usize * gw + cx as usize] {
+                            let dx = qx - nx;
+                            let dy = qy - ny;
+                            if dx * dx + dy * dy < r2 { ok = false; break 'nbr; }
+                        }
+                    }
+                }
+            }
+            if ok {
+                place((nx, ny), &mut bg, &mut out);
+                active.push((nx, ny));
+                found = true;
+                break;
+            }
+        }
+        if !found { active.swap_remove(idx); }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+pub fn sanitize_html(text: &str, attr_json: &str, tag_json: &str) -> String {
+    let tags: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(tag_json)
+        .unwrap_or_default().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+    let attrs: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(attr_json)
+        .unwrap_or_default().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rel) = text[i..].find('<') {
+        out.push_str(&text[i..i + rel]);
+        let start = i + rel;
+        let Some(end_rel) = text[start..].find('>') else { break };
+        let inside = text[start + 1..start + end_rel].trim();
+        let closing = inside.starts_with('/');
+        let rest = inside.trim_start_matches('/').trim();
+        let self_close = rest.ends_with('/');
+        let body = rest.trim_end_matches('/').trim();
+        let mut parts = body.split_whitespace();
+        let tag = parts.next().unwrap_or("").to_ascii_lowercase();
+        if tags.contains(&tag) {
+            if closing {
+                out.push_str(&format!("</{tag}>"));
+            } else {
+                out.push('<');
+                out.push_str(&tag);
+                let attr_str = body[body.find(char::is_whitespace).unwrap_or(body.len())..].trim();
+                let mut cur = attr_str;
+                while !cur.is_empty() {
+                    cur = cur.trim_start();
+                    let eq = cur.find('=');
+                    let ws = cur.find(char::is_whitespace).unwrap_or(cur.len());
+                    if let Some(ei) = eq.filter(|&e| e < ws) {
+                        let name = cur[..ei].trim().to_ascii_lowercase();
+                        let after = cur[ei + 1..].trim_start();
+                        let (val, next) = if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
+                            if let Some(endq) = after[1..].find(q) {
+                                (&after[..endq + 2], &after[endq + 2..])
+                            } else {
+                                ("\"\"", "")
+                            }
+                        } else {
+                            let endv = after.find(char::is_whitespace).unwrap_or(after.len());
+                            (&after[..endv], &after[endv..])
+                        };
+                        if attrs.contains(&name) && !val.to_ascii_lowercase().contains("javascript:") {
+                            out.push(' ');
+                            out.push_str(&name);
+                            out.push('=');
+                            out.push_str(val);
+                        }
+                        cur = next;
+                    } else {
+                        let name = cur[..ws].to_ascii_lowercase();
+                        if attrs.contains(&name) {
+                            out.push(' ');
+                            out.push_str(&name);
+                        }
+                        cur = &cur[ws..];
+                    }
+                }
+                if self_close { out.push_str(" /"); }
+                out.push('>');
+            }
+        }
+        i = start + end_rel + 1;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::natives::encoding::{decode_base32, decode_base64, hash};
+
+    #[test]
+    fn encoding_and_rng_formats() {
+        assert_eq!(hash("base64", b"dmrun").as_deref(), Some("ZG1ydW4="));
+        assert_eq!(decode_base64("ZG1ydW4=").as_deref(), Some(b"dmrun".as_slice()));
+        assert!(decode_base64("not!base64").is_none());
+        let b32p = hash("base32_rfc4648_pad", b"dmrun").unwrap();
+        let b32 = hash("base32_rfc4648", b"dmrun").unwrap();
+        assert_eq!(decode_base32(&b32p, true).as_deref(), Some(b"dmrun".as_slice()));
+        assert_eq!(decode_base32(&b32, false).as_deref(), Some(b"dmrun".as_slice()));
+        assert_eq!(hash("xxh64", b"").as_deref(), Some("ef46db3751d8e999"));
+        assert_eq!(prng_chacha20_seeded("hex", "8", "seed").len(), 16);
+        assert_eq!(prng_chacha20_seeded("hex", "8", "seed"), prng_chacha20_seeded("hex", "8", "seed"));
+        assert!(csprng_chacha20("hex", "0").starts_with("ERROR:"));
+    }
+
+    #[test]
+    fn toml_and_noise_and_html() {
+        let enc: serde_json::Value = serde_json::from_str(&toml_encode(r#"{"a":1,"b":"hi","c":null}"#)).unwrap();
+        assert_eq!(enc["success"], true);
+        assert!(enc["content"].as_str().unwrap().contains("a = 1"));
+        let n1 = noise_get_at_coordinates("seed", "1.5", "2.25").parse::<f64>().unwrap();
+        assert!((0.0..=1.0).contains(&n1));
+        assert_eq!(cnoise_generate("50", "2", "4", "3", "10", "8").len(), 80);
+        assert_eq!(noise_poisson_map("seed", "12", "12", "3").len(), 144);
+        assert_eq!(sanitize_html("<b onclick=alert(1)>hi</b><script>bad</script>", r#"[]"#, r#"["b"]"#), "<b>hi</b>bad");
+    }
+
+    #[test]
+    fn dmi_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("dmrun-rustg-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("test.dmi");
+        let ps = p.to_string_lossy().into_owned();
+        assert_eq!(dmi_create_png(&ps, "2", "2", "#ff0000ff#00ff00ff#0000ffff#ffffffff"), "");
+        assert_eq!(dmi_resize_png(&ps, "4", "4", "nearest"), "");
+        assert_eq!(dmi_inject_metadata(&ps, r#"{"width":4,"height":4,"states":[{"name":"s1","dirs":1,"delays":[2,3],"rewind":true}]}"#), "");
+        let meta: serde_json::Value = serde_json::from_str(&dmi_read_metadata_json(&ps)).unwrap();
+        assert_eq!(meta["width"], 4);
+        assert_eq!(meta["states"][0]["name"], "s1");
+        assert_eq!(meta["states"][0]["rewind"], true);
+        assert_eq!(meta["states"][0]["delays"][1], 3.0);
+        let txt = dir.join("lines.txt");
+        std::fs::write(&txt, "alpha\r\nbeta\ngamma\n").unwrap();
+        assert_eq!(file_seek_line(&txt.to_string_lossy(), "1"), "beta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

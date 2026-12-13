@@ -1,0 +1,65 @@
+var/list/events = list()
+
+/proc/mark(n)
+    events += n
+    return n
+
+/datum/box
+    var/value = 0
+    var/list/items = list(10, 20, 30)
+
+/datum/box/New(a, b)
+    value = 10 * a + b
+
+/datum/box/proc/recur(a, b)
+    if(a == 1)
+        return .(b = b + 1, a = 0)
+    return 10 * a + b
+
+/datum/box/child/recur(a, b)
+    return ..(arglist(list("a" = a, "b" = b)))
+
+/datum/nested
+    var/child
+    New(v)
+        child = v
+
+/proc/total(a, b)
+    return a * 10 + b
+
+/world/New()
+    var/datum/box/B = new(b = mark(2), a = mark(1))
+    world.log << "named [B.value] [jointext(events, ",")]"
+    var/path = /datum/box/child
+    var/datum/box/C = new path(arglist(list(7, 8)))
+    world.log << "spread [C.value] [C.recur(1, 2)]"
+    events.Cut()
+    var/v = call(/proc/total)(b = mark(4), a = mark(3))
+    world.log << "dynamic [v] [call(C, "recur")(arglist(list(1, 5)))] [jointext(events, ",")]"
+    B.tag = "vm-box"
+    var/list/boxes = list(C, B)
+    var/datum/box/first = locate() in boxes
+    world.log << "locate [first == C] [locate("vm-box") == B] [locate("\ref[B]", boxes) == B] [isnull(locate("vm-box", list(C)))]"
+    var/datum/nested/N = new(__IMPLIED_TYPE__)
+    var/datum/nested/N2 = (B ? new(__IMPLIED_TYPE__) : null)
+    world.log << "nested [N.child] [N2.child]"
+    events.Cut()
+    var/chosen = pick(0;mark(2), 100;mark(5), 0;mark(9))
+    pick(mark(7), mark(7))
+    world.log << "pick [chosen] [jointext(events, ",")] [pick(list("one"))]"
+    events.Cut()
+    B.items[mark(1)] ||= mark(7)
+    B.items[mark(2)] &&= mark(8)
+    var/i = 1
+    B.items[i] := ++i
+    var/prior = B.items[i++]++
+    var/next = --B.value
+    var/datum/box/missing
+    missing?.value &&= mark(6)
+    world.log << "assign [jointext(events, ",")] [i] [prior] [next] [jointext(B.items, ",")]"
+    var/lib = "./missing-vm-test-library.so"
+    try
+        call_ext(lib, "unknown_symbol")(mark(9))
+    catch
+        world.log << "extension caught [events[events.len]]"
+    del(world)

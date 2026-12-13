@@ -1,0 +1,38 @@
+// Nested constant switches must keep separate jump tables, including inside loops.
+/proc/classify(a, b)
+	switch(a)
+		if(1)
+			for(var/item in list("x", "y"))
+				switch(b)
+					if(10)
+						world.log << "1-10-[item]"
+					if(20)
+						world.log << "1-20-[item]"
+					if(30)
+						world.log << "1-30-[item]"
+					else
+						world.log << "1-def-[item]"
+		if(2)
+			switch(b)
+				if("alpha")
+					world.log << "2-alpha"
+				if("beta")
+					world.log << "2-beta"
+				if("gamma")
+					world.log << "2-gamma"
+				else
+					world.log << "2-def"
+		if(3)
+			world.log << "3-[b]"
+		else
+			world.log << "outer-def-[a]-[b]"
+
+/world/New()
+	..()
+	classify(1, 20)
+	classify(1, 99)
+	classify(2, "beta")
+	classify(2, "other")
+	classify(3, 5)
+	classify(9, 10)
+	del(world)

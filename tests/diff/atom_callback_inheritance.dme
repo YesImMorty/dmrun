@@ -1,0 +1,42 @@
+/atom/Click()
+    world.log << "atom Click [type]"
+
+/atom/DblClick()
+    world.log << "atom DblClick [type]"
+
+/mob/custom/Click()
+    world.log << "mob Click [type]"
+    ..()
+
+/atom/Entered(atom/movable/arrived)
+    if(istype(src, /obj/container))
+        world.log << "atom Entered [arrived.type]"
+
+/atom/Exited(atom/movable/gone)
+    if(istype(src, /obj/container))
+        world.log << "atom Exited [gone.type]"
+
+/atom/movable/Entered(atom/movable/arrived)
+    if(istype(src, /obj/container))
+        world.log << "movable Entered [arrived.type]"
+    ..()
+
+/atom/movable/Exited(atom/movable/gone)
+    if(istype(src, /obj/container))
+        world.log << "movable Exited [gone.type]"
+    ..()
+
+/obj/container
+/obj/item
+
+/world/New()
+    var/mob/plain = new
+    var/mob/custom/person = new
+    var/obj/container/storage = new
+    var/obj/item/tool = new
+    plain.Click()
+    plain.DblClick()
+    person.Click()
+    storage.Entered(tool)
+    storage.Exited(tool)
+    shutdown()

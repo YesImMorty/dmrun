@@ -1,0 +1,33 @@
+// Round-trip a real image and its immutable overlay/underlay snapshots.
+/proc/check_dir(label, image/I)
+    var/obj/O = new
+    O.overlays += I
+    O.underlays += I
+    var/savefile/F = new("layer-dir.sav")
+    F["image"] << I
+    F["atom"] << O
+    del F
+    F = new("layer-dir.sav")
+    var/image/loaded
+    var/obj/owner
+    F["image"] >> loaded
+    F["atom"] >> owner
+    world.log << "[label] [I.dir] [loaded.dir] [owner.overlays[1].dir] [owner.underlays[1].dir]"
+    del F
+    fdel("layer-dir.sav")
+
+/world/New()
+    fdel("layer-dir.sav")
+    check_dir("inherit", image(null))
+    check_dir("explicit south", image(null, dir=SOUTH))
+    check_dir("explicit east", image(null, dir=EAST))
+    check_dir("constructor zero", image(null, dir=0))
+    var/image/assigned = image(null)
+    assigned.dir = EAST
+    check_dir("assigned east", assigned)
+    var/image/pinned = image(null, dir=NORTH)
+    pinned.dir = WEST
+    check_dir("changed explicit", pinned)
+    pinned.dir = 0
+    check_dir("cleared explicit", pinned)
+    del world

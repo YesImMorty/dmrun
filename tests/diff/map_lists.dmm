@@ -1,0 +1,4 @@
+"a" = (/obj/box{contents_list = list("a,b",4,"key"=7,/obj/box=2,list("nested")); network_name = (("Owlery"))},/turf,/area)
+(1,1,1) = {"
+aa
+"}

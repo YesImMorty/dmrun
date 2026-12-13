@@ -1,0 +1,421 @@
+use crate::interp::*;
+use crate::value::*;
+use super::rand::{rand_below, rand_unit};
+use super::util::{arg, num};
+
+/// Degree trig preserving exact 90-degree cardinal values as BYOND does.
+pub(crate) fn deg_sin_cos(deg: f32) -> (f32, f32) {
+    let d = (deg as f64).rem_euclid(360.0);
+    if d == 0.0 {
+        (0.0, 1.0)
+    } else if d == 90.0 {
+        (1.0, 0.0)
+    } else if d == 180.0 {
+        (0.0, -1.0)
+    } else if d == 270.0 {
+        (-1.0, 0.0)
+    } else {
+        let (s, c) = (deg as f64).to_radians().sin_cos();
+        (s as f32, c as f32)
+    }
+}
+
+fn deg_atan2(x: f32, y: f32) -> f32 {
+    if x.abs() < 1e-10 && y.abs() < 1e-10 {
+        return 0.0;
+    }
+    let y = if y == 0.0 { 0.0 } else { y };
+    f64::from(y.atan2(x)).to_degrees() as f32
+}
+
+fn dice_integer(text: &str) -> (i32, &str) {
+    let trimmed = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let sign = usize::from(trimmed.starts_with(['+', '-']));
+    let digits = trimmed[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return (0, text);
+    }
+    let end = sign + digits;
+    let value = trimmed[..end].parse().unwrap_or(if trimmed.starts_with('-') { i32::MIN } else { i32::MAX });
+    (value, &trimmed[end..])
+}
+
+fn dice_expression(text: &str) -> RtResult<(i32, i32, i32)> {
+    let (first, rest) = dice_integer(text);
+    let Some(dice) = rest.strip_prefix('d') else {
+        return if rest.is_empty() { Ok((1, first, 0)) } else { err("Invalid dice value.") };
+    };
+    let (sides, rest) = dice_integer(dice);
+    let (offset, rest) = if let Some(add) = rest.strip_prefix('+') {
+        dice_integer(add)
+    } else {
+        dice_integer(rest)
+    };
+    if rest.is_empty() { Ok((first, sides, offset)) } else { err("Invalid dice value.") }
+}
+
+/// The return value chooses a bound only when the input lies outside it.
+/// The ordering comparison also gives BYOND's behavior for NaN bounds.
+#[inline]
+pub(crate) fn clamp_number(value: f32, first: f32, second: f32) -> f32 {
+    let lower = if second < first { second } else { first };
+    let upper = if first < second { second } else { first };
+    if value < lower { lower } else if value > upper { upper } else { value }
+}
+
+fn mix(a: f32, b: f32, factor: f32) -> f32 {
+    if factor == 0.0 { a } else if factor == 1.0 { b } else { a + (b - a) * factor }
+}
+
+enum ClampBounds<'a> {
+    Number(&'a Value, &'a Value),
+    Text(&'a crate::text::Text, Option<&'a crate::text::Text>),
+    Vector([f32; 3], [f32; 3], usize),
+    Pixloc((f32, f32, i32), (f32, f32, i32)),
+    Null,
+}
+
+impl Vm {
+
+    fn math_operand(&self, value: &Value) -> String {
+        match value {
+            Value::Null => "null".into(),
+            Value::Text(text) => format!("\"{}\"", text.as_str()),
+            Value::List(_) => "/list (/list)".into(),
+            Value::Path(id) => format!("{0} ({0})", self.type_path(*id)),
+            Value::Ref(id) if !(self.is_vector(value) || self.is_pixloc(value)) => {
+                let flat = self.flat(value);
+                let path = self.type_path_of(value).unwrap_or_default();
+                if self.kind(value) == Some(Kind::Turf) {
+                    let (x, y, z) = self.obj(*id).unwrap().xyz;
+                    format!("the {flat} ({x},{y},{z}) ({path})")
+                } else if self.kind(value).is_some_and(Kind::is_atom) && !crate::text::classify_name(&flat).0 {
+                    format!("the {flat} ({path})")
+                } else {
+                    format!("{flat} ({path})")
+                }
+            }
+            _ => self.flat(value).to_string(),
+        }
+    }
+
+    fn compare_error<T>(&self, left: &Value, right: &Value) -> RtResult<T> {
+        err(format!("type mismatch: cannot compare {} to {}", self.math_operand(left), self.math_operand(right)))
+    }
+
+    fn clamp_bounds<'a>(&self, lower: &'a Value, upper: &'a Value) -> RtResult<ClampBounds<'a>> {
+        Ok(match (lower, upper) {
+            (Value::Null, Value::Num(n)) if n.is_nan() => ClampBounds::Null,
+            (Value::Num(_), Value::Num(_) | Value::Null) | (Value::Null, Value::Num(_)) => {
+                ClampBounds::Number(lower, upper)
+            }
+            (Value::Text(a), Value::Text(b)) => {
+                if a.as_str() <= b.as_str() { ClampBounds::Text(a, Some(b)) } else { ClampBounds::Text(b, Some(a)) }
+            }
+            (Value::Text(a), Value::Null) => ClampBounds::Text(a, None),
+            (Value::Null, _) => ClampBounds::Null,
+            (a, b) if self.is_vector(a) && self.is_vector(b) => {
+                let (a, alen) = self.vector_parts(a.as_ref().unwrap());
+                let (b, blen) = self.vector_parts(b.as_ref().unwrap());
+                ClampBounds::Vector(a, b, alen.max(blen))
+            }
+            (a, b) if self.is_pixloc(a) && self.is_pixloc(b) => {
+                ClampBounds::Pixloc(self.pixloc_parts(a.as_ref().unwrap()), self.pixloc_parts(b.as_ref().unwrap()))
+            }
+            (a, Value::Null) if self.is_vector(a) || self.is_pixloc(a) => ClampBounds::Null,
+            _ => return self.compare_error(lower, upper),
+        })
+    }
+
+    fn clamp_value(&mut self, value: &Value, bounds: &ClampBounds<'_>) -> RtResult<Value> {
+        Ok(match bounds {
+            ClampBounds::Number(first, second) => {
+                let p = first.as_num().unwrap();
+                let q = second.as_num().unwrap();
+                let (lo, lower) = if q < p { (q, *second) } else { (p, *first) };
+                let (hi, upper) = if p < q { (q, *second) } else { (p, *first) };
+                let Some(n) = value.as_num() else {
+                    let target = if matches!(lower, Value::Null) {
+                        if matches!(first, Value::Null) { *second } else { *first }
+                    } else {
+                        lower
+                    };
+                    return self.compare_error(value, target);
+                };
+                let is_null = matches!(value, Value::Null);
+                if p == 0.0 && q == 0.0 && !n.is_nan() {
+                    Value::Num(0.0)
+                } else if n < lo || is_null && n == lo {
+                    lower.clone()
+                } else if n > hi || is_null && n == hi {
+                    upper.clone()
+                } else {
+                    value.clone()
+                }
+            }
+            ClampBounds::Text(lower, Some(upper)) => match value {
+                Value::Null => Value::Null,
+                Value::Text(text) if text.as_str() < lower.as_str() => Value::Text((*lower).clone()),
+                Value::Text(text) if text.as_str() > upper.as_str() => Value::Text((*upper).clone()),
+                Value::Text(_) => value.clone(),
+                _ => return self.compare_error(value, &Value::Text((*lower).clone())),
+            },
+            ClampBounds::Text(upper, None) => match value {
+                Value::Null => Value::Null,
+                Value::Num(n) if *n < 0.0 => Value::Null,
+                Value::Text(text) if text.as_str() > upper.as_str() => Value::Text((*upper).clone()),
+                Value::Text(_) => value.clone(),
+                Value::Num(_) => return self.compare_error(value, &Value::Text((*upper).clone())),
+                _ => return self.compare_error(value, &Value::Null),
+            },
+            ClampBounds::Vector(lower, upper, len) if self.is_vector(value) => {
+                let (base, value_len) = self.vector_parts(value.as_ref().unwrap());
+                self.new_vector(std::array::from_fn(|i| clamp_number(base[i], lower[i], upper[i])), value_len.max(*len))?
+            }
+            ClampBounds::Pixloc(lower, upper) if self.is_pixloc(value) => {
+                let (x, y, z) = self.pixloc_parts(value.as_ref().unwrap());
+                self.new_pixloc(clamp_number(x, lower.0, upper.0), clamp_number(y, lower.1, upper.1), z)?
+            }
+            ClampBounds::Vector(..) | ClampBounds::Pixloc(..) if matches!(value, Value::Null) => Value::Null,
+            ClampBounds::Null => match value {
+                Value::Num(n) if *n == 0.0 || n.is_nan() => value.clone(),
+                Value::Num(_) | Value::Null | Value::Text(_) => Value::Null,
+                _ if self.is_vector(value) || self.is_pixloc(value) => Value::Null,
+                _ => return self.compare_error(value, &Value::Null),
+            },
+            ClampBounds::Vector(a, b, len) => {
+                let lower = (0..*len).map(|i| crate::text::fmt_num(a[i].min(b[i]))).collect::<Vec<_>>().join(",");
+                return err(format!("type mismatch: cannot compare {} to vector({lower})", self.math_operand(value)));
+            }
+            ClampBounds::Pixloc(a, b) => {
+                let x = crate::text::fmt_num(a.0.min(b.0));
+                let y = crate::text::fmt_num(a.1.min(b.1));
+                return err(format!("type mismatch: cannot compare {} to pixloc({x},{y},{})", self.math_operand(value), a.2));
+            }
+        })
+    }
+
+    fn clamp(&mut self, args: &[Value]) -> RtResult<Value> {
+        let (value, lower, upper) = (arg(args, 0), arg(args, 1), arg(args, 2));
+        let bounds = self.clamp_bounds(&lower, &upper)?;
+        let Value::List(list) = &value else {
+            return self.clamp_value(&value, &bounds);
+        };
+        if list.borrow().has_index_hooks() {
+            return self.clamp_value(&value, &bounds);
+        }
+        let count = list.borrow().items.len();
+        // BYOND modifies items from right to left and keeps the association
+        // table, including associations of replaced keys.
+        for index in (0..count).rev() {
+            let previous = list.borrow().items[index].clone();
+            let next = self.clamp_value(&previous, &bounds)?;
+            self.gc_list_retain_item(list, &next);
+            list.borrow_mut().items[index] = next;
+            self.gc_list_release_item(list, &previous);
+        }
+        Ok(value)
+    }
+
+    fn lerp(&mut self, args: &[Value]) -> RtResult<Value> {
+        let (a, b, factor) = (arg(args, 0), arg(args, 1), arg(args, 2));
+        let Some(t) = factor.as_num() else {
+            return err(format!("lerp factor {} not a num", self.math_operand(&factor)));
+        };
+        let describe_pair = |vm: &Self| format!("{} and {}", vm.math_operand(&a), vm.math_operand(&b));
+        if let Some(a) = a.as_num() {
+            if let Some(b) = b.as_num() {
+                return Ok(Value::Num(mix(a, b, t)));
+            }
+        } else if self.is_vector(&a) {
+            if self.is_vector(&b) {
+                let (a, alen) = self.vector_parts(a.as_ref().unwrap());
+                let (b, blen) = self.vector_parts(b.as_ref().unwrap());
+                return self.new_vector(std::array::from_fn(|i| mix(a[i], b[i], t)), alen.max(blen));
+            }
+        } else if self.kind(&a) == Some(Kind::Turf) || self.is_pixloc(&a) {
+            let parts = |vm: &Self, value: &Value| {
+                let id = value.as_ref()?;
+                if vm.is_pixloc(value) { Some(vm.pixloc_parts(id)) }
+                else if vm.kind(value) == Some(Kind::Turf) { vm.atom_pixloc(id) }
+                else { None }
+            };
+            if let (Some((ax, ay, az)), Some((bx, by, bz))) = (parts(self, &a), parts(self, &b)) {
+                if az != bz {
+                    return err(format!("can't lerp (z mismatch)  {}", describe_pair(self)));
+                }
+                return self.new_pixloc(mix(ax, bx, t), mix(ay, by, t), az);
+            }
+        } else if self.is_matrix(&a) && self.is_matrix(&b) {
+            let (a, b) = (self.mat_of(a.as_ref().unwrap()), self.mat_of(b.as_ref().unwrap()));
+            return self.new_matrix(super::matrix::mat_interpolate(a, b, t));
+        } else {
+            return err(format!("can't lerp {}", describe_pair(self)));
+        }
+        err(format!("type mismatch in lerp {}", describe_pair(self)))
+    }
+
+    pub(crate) fn global_math(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "rand" => match a.len() {
+                0 => Value::Num(rand_unit()),
+                _ => {
+                    let (lo, hi) = if a.len() == 1 {
+                        (0, num(a, 0, 0.0) as i32)
+                    } else {
+                        (num(a, 0, 0.0) as i32, num(a, 1, 0.0) as i32)
+                    };
+                    let span = i64::from(hi) - i64::from(lo) + 1;
+                    let n = if span == 0 { 0 } else if span.unsigned_abs() > u32::MAX.into() {
+                        (f64::from(rand_unit()) * span as f64) as i64
+                    } else {
+                        i64::from(rand_below(span.unsigned_abs() as u32)) * span.signum()
+                    };
+                    Value::Num((i64::from(lo) + n) as f32)
+                }
+            },
+            "prob" => Value::bool(rand_unit() * 100.0 < num(&a, 0, 0.0)),
+            "min" | "max" => {
+                let items: Vec<Value> = match a {
+                    [Value::List(l)] => self.list_items_vec(l),
+                    _ => a.to_vec(),
+                };
+                // Text compares as text (max("a", "c") is "c").
+                if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Text(_))) {
+                    let mut best = items[0].clone();
+                    for v in &items[1..] {
+                        let (x, y) = (self.flat(v), self.flat(&best));
+                        if (name == "max" && *x > *y) || (name == "min" && *x < *y) {
+                            best = v.clone();
+                        }
+                    }
+                    return Ok(Some(best));
+                }
+                let mut best: Option<f32> = None;
+                for v in items {
+                    if let Some(n) = v.as_num() {
+                        best = Some(match best {
+                            None => n,
+                            Some(b) if name == "min" => b.min(n),
+                            Some(b) => b.max(n),
+                        });
+                    }
+                }
+                best.map(Value::Num).unwrap_or(Value::Null)
+            }
+            "abs" => Value::Num(num(&a, 0, 0.0).abs()),
+            "round" => {
+                let x = num(&a, 0, 0.0);
+                if a.len() > 1 {
+                    let to = num(&a, 1, 1.0);
+                    Value::Num((x / to).round() * to)
+                } else {
+                    Value::Num(x.floor())
+                }
+            }
+            "floor" => Value::Num(num(&a, 0, 0.0).floor()),
+            "ceil" => Value::Num(num(&a, 0, 0.0).ceil()),
+            "trunc" => match arg(&a, 0) {
+                v if self.is_vector(&v) => {
+                    let (values, len) = self.vector_parts(v.as_ref().unwrap());
+                    self.new_vector(values.map(f32::trunc), len)?
+                }
+                _ => Value::Num(num(&a, 0, 0.0).trunc()),
+            },
+            "sqrt" => Value::Num(num(&a, 0, 0.0).sqrt()),
+            "sin" => Value::Num(deg_sin_cos(num(&a, 0, 0.0)).0),
+            "cos" => Value::Num(deg_sin_cos(num(&a, 0, 0.0)).1),
+            "clamp" => self.clamp(a)?,
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_math(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "sign" => match arg(a, 0) {
+                v if self.is_vector(&v) => {
+                    let (vals, len) = self.vector_parts(v.as_ref().unwrap());
+                    self.new_vector(vals.map(|x| if x == 0.0 { 0.0 } else { x.signum() }), len)?
+                }
+                _ => Value::Num(num(a, 0, 0.0).signum() * if num(a, 0, 0.0) == 0.0 { 0.0 } else { 1.0 }),
+            },
+            "fract" => Value::Num(num(a, 0, 0.0).fract()),
+            "lerp" => self.lerp(a)?,
+            "tan" => Value::Num(num(a, 0, 0.0).to_radians().tan()),
+            "arcsin" => Value::Num(num(a, 0, 0.0).asin().to_degrees()),
+            "arccos" => Value::Num(num(a, 0, 0.0).acos().to_degrees()),
+            "arctan" => {
+                let first = arg(a, 0);
+                let angle = if a.len() >= 2 {
+                    deg_atan2(num(a, 0, 0.0), num(a, 1, 0.0))
+                } else if self.is_vector(&first) {
+                    let ([x, y, _], _) = self.vector_parts(first.as_ref().unwrap());
+                    deg_atan2(x, y)
+                } else {
+                    num(a, 0, 0.0).atan().to_degrees()
+                };
+                Value::Num(angle)
+            }
+            "log" => {
+                let first = num(a, 0, 0.0);
+                let second = num(a, 1, 0.0);
+                if a.len() >= 2 {
+                    if first <= 0.0 || first == 1.0 || second <= 0.0 {
+                        return err(format!("log({},{}) is not computable", crate::text::fmt_num(first), crate::text::fmt_num(second)));
+                    }
+                    Value::Num(second.ln() / first.ln())
+                } else {
+                    if first <= 0.0 {
+                        return err(format!("log({}) is not computable", crate::text::fmt_num(first)));
+                    }
+                    Value::Num(first.ln())
+                }
+            }
+            "isinf" => Value::bool(num(a, 0, 0.0).is_infinite()),
+            "roll" => {
+                let (count, sides, offset) = match a {
+                    [Value::Text(text)] => dice_expression(text.as_str())?,
+                    [value] => (1, value.as_num().unwrap_or(0.0) as i32, 0),
+                    _ => (num(a, 0, 0.0) as i32, num(a, 1, 0.0) as i32, 0),
+                };
+                let count = count.max(0);
+                let adjustment: i64 = (0..count).map(|_| {
+                    i64::from(rand_below(sides.unsigned_abs())) * i64::from(sides.signum())
+                }).sum();
+                Value::Num((i64::from(count) + adjustment + i64::from(offset)) as f32)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_noise(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            // noise_hash(nums... | list): a repeatable value in [0, 1) from the
+            // numbers (BYOND's own hash is unpublished; this one is stable).
+            "noise_hash" => {
+                let mut nums: Vec<f32> = Vec::new();
+                for v in a {
+                    match v {
+                        Value::Num(n) => nums.push(*n),
+                        Value::List(l) => {
+                            let backing = self.resolve_args_list(l);
+                            nums.extend(backing.as_ref().unwrap_or(l).borrow().items.iter().filter_map(|x| x.as_num()));
+                        }
+                        _ => {}
+                    }
+                }
+                let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+                for n in nums {
+                    h ^= n.to_bits() as u64;
+                    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    h ^= h >> 31;
+                }
+                h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+                h ^= h >> 29;
+                Value::Num(((h >> 40) as f32) / (1u64 << 24) as f32)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+}

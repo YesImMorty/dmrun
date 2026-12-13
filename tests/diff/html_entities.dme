@@ -1,0 +1,23 @@
+/world/New()
+	for(var/value in list(null, 123, /datum, list(1), new /datum, "\red colored", "\proper Name"))
+		world.log << "[json_encode(html_encode(value))] [istext(html_decode(value))]"
+	world.log << html_encode({"foo &amp; ' " < > © é 中文"})
+	world.log << html_encode({"<a href="https://x/?a=1&b=2">click</a>"})
+	world.log << html_encode("a https://x/?a=1&b=2 & ftp://x/a&b other&text")
+	world.log << html_encode({"https://x/?a=<b>&c="quoted""})
+	world.log << html_encode("byond://x/?a&b)after&url")
+	world.log << html_encode("xhttp://x?a&b www.x?a&b mailto:x?a&b")
+	world.log << html_encode("a.b://x?a&b a+://x?a&b ://x?a&b")
+	world.log << html_encode("https://x/?a=&quot;&b=2\tafter&url")
+	world.log << json_encode(html_decode("&amp; &lt; &gt; &quot; &apos; &nbsp; &copy; &reg; &eacute; &AElig; &auml; &mdash; &euro;"))
+	world.log << json_encode(html_decode("&AMP; &Lt; &amp &amp;lt; &amp;#38; &bogus;&amp;"))
+	world.log << json_encode(html_decode("&#32; &#65; &#x41; &#X41; &#+65; &#x 41; &#x0x41; &#160; &#254;"))
+	world.log << html_decode("&#0; &#9; &#127; &#159; &#256; &#x1f600; &#65foo; &#x41g;")
+	world.log << html_decode({"<b>text</b><br/><a href="x&amp;y">A &amp; B</a>"})
+	for(var/entity in list("&yuml;", "&#255;", "a&#255;b", "a&#255;&amp;b", "&yuml;&#255;"))
+		var/decoded = html_decode(entity)
+		world.log << "[length(decoded)] [length_char(decoded)] [text2ascii(decoded)] [json_encode(decoded)]"
+	var/nul = ascii2text(0)
+	world.log << "[length(nul)] [json_encode(html_encode(nul))]"
+	world.log << json_encode(json_decode({""\\u0000x""}))
+	del world

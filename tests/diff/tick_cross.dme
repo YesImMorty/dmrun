@@ -1,0 +1,18 @@
+// world/Tick() runs every tick; default Cross/Uncross answers.
+var/ticks = 0
+/world/Tick()
+	ticks++
+/obj/solid
+	density = 1
+/obj/soft
+	density = 0
+/world/New()
+	var/obj/solid/a = new
+	var/obj/solid/b = new
+	var/obj/soft/c = new
+	world.log << "[a.Cross(b)] [a.Cross(c)] [c.Cross(a)] [a.Uncross(b)]"
+	spawn(0)
+		var/t0 = ticks
+		sleep(5)
+		world.log << "ticks advanced: [ticks - t0 >= 4 && ticks - t0 <= 6]"
+		del world

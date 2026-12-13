@@ -1,0 +1,28 @@
+// An image's attachment is readable while the atom lives, but is weak.
+/datum/ordinary_location
+    var/loc
+
+/obj/image_location
+
+/world/New()
+    var/obj/image_location/target = new
+    var/image/from_constructor = image(loc = target)
+    var/image/assigned = image(null)
+    assigned.loc = target
+    world.log << "attached [refcount(target)] [from_constructor.loc == target] [assigned.loc == target]"
+
+    var/datum/ordinary_location/ordinary = new
+    ordinary.loc = target
+    world.log << "strong [refcount(target)]"
+    assigned.loc = null
+    world.log << "detached [refcount(target)] [isnull(assigned.loc)]"
+    assigned.loc = target
+    del(assigned)
+    world.log << "removed image [refcount(target)]"
+
+    var/target_ref = "\ref[target]"
+    target = null
+    world.log << "held by datum [!isnull(from_constructor.loc)]"
+    ordinary.loc = null
+    world.log << "released [isnull(locate(target_ref))] [isnull(from_constructor.loc)]"
+    del(world)

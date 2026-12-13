@@ -1,0 +1,175 @@
+var/global_val = 100
+
+/proc/global_fn(x)
+	return x + 1
+
+/datum/DeclTest
+	var/tmp/t = 1
+	var/const/c = 2 + 3
+	var/static/st = 4
+	var/global/gl = 5
+	var/final/fi = 6
+	var/a = 10, b = 20
+	var/list/matrix2d[2][3]
+	var/typed_num = 8 as num
+
+	proc/final/fp()
+		return 11
+
+	verb/sample_verb(x as num in list(1, 2, 3), y = "ok" as text)
+		set name = "Sample Verb"
+		set category = "Testing"
+		set desc = "Syntax probe"
+		set invisibility = 0
+		set src in world
+		set hidden = 1
+		set popup_menu = 0
+		set instant = 1
+		set waitfor = 0
+		set background = 1
+		return x
+
+/datum/TopVar
+/datum/TopVar/var/list/arr[2][3]
+/datum/TopVar/var/plain_arr[4]
+/datum/TopVar/var/num_v = 7 as num
+
+/datum/Tree
+	var/label = "root"
+	var/tag_num = 0
+	New(n = 0)
+		tag_num = n
+
+/datum/Tree/Branch
+	label = "branch"
+
+/datum/Tree/Branch/Leaf
+	label = "leaf"
+
+/datum/Reopen
+	var/x = 1
+
+/datum/Reopen
+	var/y = 2
+	proc/sum()
+		return x + y
+
+/datum/Reopen
+	sum()
+		return ..() + 10
+
+/datum/ScopeHost
+	var/global_val = 200
+	proc/global_fn(x)
+		return x + 2
+	proc/add(a, b)
+		return a + b + global_val
+	proc/check()
+		var/list/args_l = list(3, 4)
+		var/r1 = call(src, .proc/add)(arglist(args_l))
+		var/r2 = add(arglist(args_l))
+		return "[::global_val],[::global_fn(5)],[global_val],[global_fn(5)],[r1],[r2]"
+
+/proc/ret_typed(x = 1 as num in list(1, 2), y as text|null) as /datum/Tree
+	var/datum/Tree/t = new(x)
+	t.label = y
+	return t
+
+/proc/ret_num() as num
+	return 42
+
+/world/New()
+	// 1. Strings & embedded expressions
+	var/list/nested_map = list("k" = "VAL")
+	var/key_var = "k"
+	var/cont_str = "hello \
+		world"
+	var/doc_str = {"lineA
+"quoted" [1 + 2]"}
+	world.log << "str_nested=[nested_map["[key_var]"]]"
+	world.log << "str_raw1=[@"a\nb[1]"]|str_raw2=[@'c\td']|str_raw3=[@!x"y'z!]"
+	world.log << "str_raw4=[@{"
+rawL1
+rawL2
+"}]"
+	world.log << "str_raw5=[@(EOF)
+eof1 "q"
+eof2
+EOF]"
+	world.log << "str_cont=[cont_str]|str_doc=[doc_str]"
+
+	// 2. Declarations, qualifiers, top-level var arrays, reopened blocks
+	var/datum/DeclTest/dt = new
+	var/datum/TopVar/tv = new
+	var/datum/Reopen/ro = new
+	var/lx = 1, ly = 2, lz = lx + ly
+	world.log << "decls=[dt.t],[dt.c],[dt.st],[dt.gl],[dt.fi],[dt.a],[dt.b],[dt.matrix2d.len],[dt.typed_num],[dt.fp()]"
+	world.log << "topvar=[tv.arr.len],[tv.arr[1].len],[tv.plain_arr.len],[tv.num_v]|reopen=[ro.sum()]|lvars=[lx],[ly],[lz]"
+
+	// 3. Paths, CloseColon, new variants, prefabs, typed proc returns
+	var/leaf_path = /datum/Tree:Leaf
+	var/datum/Tree/Branch/Leaf/leaf1 = new /datum/Tree:Leaf(33)
+	var/datum/Tree/Branch/Leaf/leaf2 = new(44)
+	var/datum/Tree/prefab_t = new /datum/Tree{label = "pf"; tag_num = 9}(55)
+	var/datum/Tree/rt = ret_typed(2, "ok")
+	world.log << "paths=[leaf_path]|[leaf1.label]:[leaf1.tag_num]|[leaf2.label]:[leaf2.tag_num]|[prefab_t.label]:[prefab_t.tag_num]|[rt.label]:[rt.tag_num]|[ret_num()]"
+
+	// 4. list() trailing commas & assoc keys, scope & arglist
+	var/list/mixed = list(10, "k" = 20, k2 = 30, )
+	var/datum/ScopeHost/sh = new
+	world.log << "list=[mixed.len],[mixed[1]],[mixed["k"]],[mixed["k2"]]|scope=[sh.check()]"
+
+	// 5. Loops, switch, in..to, do-while, try/catch, goto, single-line blocks
+	var/s1 = ""
+	for(var/i in 1 to 5 step 2)
+		s1 += "[i],"
+	var/s2 = ""
+	for(var/i = 5 to 1 step -2)
+		s2 += "[i],"
+	var/s3 = ""
+	for(var/n as num in list(1, "skip", 2, null, 3))
+		s3 += "[n],"
+	var/s4 = ""
+	for(var/k, v in list("a" = 1, "b" = 2))
+		s4 += "[k]=[v];"
+	var/kk
+	var/vv
+	var/s5 = ""
+	for(kk, vv in list("c" = 3))
+		s5 += "[kk]=[vv];"
+	world.log << "loops=[s1]|[s2]|[s3]|[s4]|[s5]"
+
+	var/sw = ""
+	for(var/v in list(1, 2, 4, 9))
+		switch(v)
+			if(1, 2)
+				sw += "a"
+			if(3 to 6)
+				sw += "b"
+			else
+				sw += "c"
+	var/in1 = (5 in 1 to 10)
+	var/in2 = (11 in 1 to 10)
+	var/in3 = (2 + 3 in 1 + 2 to 2 * 3)
+	var/sl = 0
+	if(1) sl += 1; else sl += 100
+	for(var/q in 1 to 3) sl += q
+	var/dw = 0
+	do
+		dw++
+	while(dw < 3)
+	var/caught = ""
+	try
+		throw EXCEPTION("err_msg")
+	catch(var/exception/e)
+		caught = e.name
+	var/g = ""
+	goto skip_me
+	g += "BAD"
+	skip_me:
+	g += "OK"
+	var/ml_sum = 1 + \
+		2 + \
+		3
+	world.log << "ctrl=[sw]|[in1],[in2],[in3]|sl=[sl]|dw=[dw]|catch=[caught]|goto=[g]|ml=[ml_sum]"
+	del(world)

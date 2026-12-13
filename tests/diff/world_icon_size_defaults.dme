@@ -1,0 +1,26 @@
+/world
+	maxx = 15
+	maxy = 15
+	maxz = 1
+	icon_size = 48
+
+/obj/def
+/obj/explicit
+	maptext_width = 32
+
+/world/New()
+	..()
+	var/obj/def/a = new (locate(9, 8, 1))
+	var/obj/def/c = new (locate(10, 8, 1))
+	var/obj/explicit/b = new
+	var/image/i = image(null)
+	var/pixloc/p = pixloc(locate(2, 2, 1))
+	var/pixloc/pa = pixloc(a)
+	var/pixloc/bp = bound_pixloc(a, NORTHEAST)
+	world.log << "a mw=[a.maptext_width] mh=[a.maptext_height] bw=[a.bound_width] bh=[a.bound_height] ss=[a.step_size]"
+	world.log << "b mw=[b.maptext_width] mh=[b.maptext_height]"
+	world.log << "i mw=[i.maptext_width] mh=[i.maptext_height] l=[i.layer] p=[i.plane] d=[i.dir] ov=[i.override]"
+	world.log << "locs=[a.locs.len] t10=[locate(10,8,1).contents.len] p=[p.x],[p.y] pa=[pa.x],[pa.y] bp=[bp.x],[bp.y] bd=[bounds_dist(a,c)]"
+	var/r = a.Move(locate(9, 9, 1), NORTH, 0, 0)
+	world.log << "move_slide=[r]"
+	del world

@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict';
+import { appearanceEnd, endTime, sample } from '../dist/animate.js';
+import { bindAnimation } from '../dist/scene-animation.js';
+import { flatten, flattenState } from '../dist/sprites.js';
+
+const step = (t, key, from, to, f = 0) => ({ t, e: 0, f, v: [[key, from, to]] });
+const base = { mode: 'base', s: 5, l: 2, st: [step(20, 'x', 0, 40), step(10, 'x', 40, 0)] };
+const parallel = { mode: 'parallel', s: 8, l: 1, st: [step(10, 'x', 0, 25), step(10, 'x', 25, 0)] };
+assert.equal(sample([base, parallel], 4).x, 0);
+assert.equal(sample([base, parallel], 15).x, 37.5);
+assert.equal(sample([base, parallel], 40).x, 10);
+assert.equal(sample([base, parallel], 80).x, 0);
+
+const replacement = { mode: 'replace', s: 17, l: 1, st: [step(8, 'x', 0, -16)] };
+const replaced = [base, parallel, replacement];
+assert.equal(sample(replaced, 17).x, 46.5);
+assert.equal(sample(replaced, 21).x, 15.25);
+assert.equal(sample(replaced, 25).x, -16);
+assert.equal(endTime(replaced), 25);
+
+const slice = { start: 20, phase: 9, duration: 8, loops: 2 };
+assert.equal(sample([base], 20, slice).x, 8);
+assert.equal(sample([base], 24, slice).x, 16);
+assert.equal(sample([base], 28, slice).x, 8);
+assert.equal(sample([base], 36, slice).x, 24);
+assert.equal(endTime([base], slice), 36);
+
+const identity = [1, 0, 0, 0, 1, 0];
+const halfTurn = [-1, 0, 12, 0, -1, 0];
+const rotation = { mode: 'base', s: 0, l: 1, st: [step(10, 'tr', identity, halfTurn)] };
+const matrix = sample([rotation], 5).tr;
+assert.ok(Math.abs(Math.hypot(matrix[0], matrix[3]) - 1) < 1e-9);
+assert.equal(matrix[2], 6);
+assert.deepEqual(sample([{ ...rotation, st: [step(10, 'tr', identity, halfTurn, 2)] }], 5).tr, [0, 0, 6, 0, 0, 0]);
+
+// DMRun server tracks (without `mode`) must also use polar rotation interpolation
+// unless ANIMATION_LINEAR_TRANSFORM (flag 2) is explicitly set.
+const serverRotation = { s: 0, l: -1, st: [{ t: 10, e: 0, v: [['tr', identity, halfTurn]] }] };
+const serverMatrix = sample([serverRotation], 5).tr;
+assert.ok(Math.abs(Math.hypot(serverMatrix[0], serverMatrix[3]) - 1) < 1e-9);
+assert.equal(serverMatrix[2], 6);
+assert.deepEqual(sample([{ s: 0, l: 1, st: [step(10, 'tr', identity, halfTurn, 2)] }], 5).tr, [0, 0, 6, 0, 0, 0]);
+
+// Match the two-part tool-storage nudge on an older server still emitting l=0.
+const nudge = { s: 0, l: 0, st: [step(1.5, 'x', 0, 4), step(2, 'x', 4, 0)] };
+assert.equal(sample([nudge], 1.5).x, 4);
+assert.equal(endTime([nudge]), 3.5);
+for (const t of [3.5, 3.75, 7, 35]) assert.equal(sample([nudge], t), null);
+assert.equal(endTime([{ ...nudge, l: 2 }]), 7);
+assert.equal(sample([{ ...nudge, l: 2 }], 5).x, 4);
+assert.equal(endTime([{ ...nudge, l: -1 }]), Infinity);
+assert.equal(sample([{ ...nudge, l: -1 }], 8.5).x, 4);
+
+console.log('PASS native animation timeline, parallel offsets, replacements and slices');
+
+const balloon = {
+  y: 38, a: 0, mt: '无法挣脱',
+  an: [
+    { s: 10, l: 1, st: [step(20, 'y', 0, 38)] },
+    { s: 10, l: 1, st: [step(2, 'a', 0, 255), step(3, 'a', 255, 255), step(15, 'a', 255, 0)] },
+  ],
+};
+function balloonAt(time) {
+  const maptext = [];
+  flattenState.maptext = maptext;
+  flattenState.animTime = time;
+  try {
+    flatten([17, 2, 2, 2, '', balloon], [], { n: 0 });
+    return [maptext[0].py, maptext[0].alpha];
+  } finally {
+    flattenState.maptext = flattenState.animTime = null;
+  }
+}
+assert.equal(endTime(balloon.an), 30);
+assert.deepEqual(balloonAt(10), [0, 0]);
+assert.deepEqual(balloonAt(11), [1.9000000000000001, 0.5]);
+assert.deepEqual(balloonAt(15), [9.5, 1]);
+assert.deepEqual(balloonAt(20), [19, 2 / 3]);
+assert.deepEqual(balloonAt(30), [38, 0]);
+
+// Compare inherited colors, transforms, alpha, maptext and hit slots against a
+// fresh flatten at the same time, including the terminal sample of a finite track.
+const animatedRow = [11,1,1,2,'test',{m:2,p:3,filters:[{type:'color',color:'#abcdef'}],f:32,
+  an:[rotation],o:[{i:'lamp.dmi',mt:'lamp',an:[{s:0,l:1,st:[{t:10,e:0,v:[
+    ['a',0,220], ['c','#ff0000','#00ff00'], ['x',4,12], ['z',0,2],
+  ]}]}]}]}];
+function snapshot(time) {
+  const ops = [], hits = [], texts = [];
+  flattenState.maptext = texts;
+  flattenState.animTime = time;
+  try { flatten(animatedRow,ops,{n:11},undefined,hits); }
+  finally { flattenState.maptext = flattenState.animTime = null; }
+  return {ops,hits,texts};
+}
+const initial = snapshot(0);
+const binding = bindAnimation(animatedRow, appearanceEnd(animatedRow[5]), 0, 11, undefined,
+  initial.ops, initial.hits, initial.texts);
+for (const time of [1, 4, 9, 10, 15]) {
+  const dirty = new Set();
+  binding.update(time, dirty);
+  assert.deepEqual(initial, snapshot(time));
+  if (time < 10) assert.deepEqual([...dirty],[3]);
+}
+
+// A projectile can cross its tile boundary between two parallel animations.
+// The authoritative -16 offset belongs to the new tile, one tile to the east.
+{
+  const app = { x: -16, an: [
+    { s: 20, l: 1, parallel: true, st: [{ t: .25, e: 0, v: [['x', 0, 8]] }] },
+    { s: 20, l: 1, parallel: true, st: [{ t: .25, e: 0, v: [['x', -24, -16]] }] },
+  ] };
+  for (const [time, expected] of [[20, 0], [20.0625, 4], [20.125, 8], [20.1875, 12], [20.25, 16]]) {
+    const animated = sample(app.an, time, undefined, app);
+    assert.equal(32 + (animated?.x ?? app.x), expected);
+  }
+}
+
+// Filterless KEEP_TOGETHER atoms with transform/rotation animations must still
+// open a composite group so offset overlays (e.g. donuts inside a spinning donut
+// box) transform as one unit around the parent icon rather than spinning separately.
+{
+  const donutRotation = { mode: 'base', s: 0, l: 1, st: [step(10, 'tr', identity, [-1, 0, 0, 0, -1, 0])] };
+  const donutBoxRow = [42, 3, 4, 2, 'donut box', {
+    i: 'food.dmi', s: 'donutbox', f: 32, an: [donutRotation],
+    o: [{ i: 'food.dmi', s: 'donut', w: 5 }, { i: 'food.dmi', s: 'donut', w: 10 }],
+  }];
+  const snap = (time) => {
+    const ops = [], hits = [], texts = [];
+    flattenState.maptext = texts;
+    flattenState.animTime = time;
+    try { flatten(donutBoxRow, ops, { n: 1 }, undefined, hits); }
+    finally { flattenState.maptext = flattenState.animTime = null; }
+    return { ops, hits, texts };
+  };
+  const baseSnap = snap(0);
+  const anchor = baseSnap.ops.find(op => op.groupAnchor);
+  assert.ok(anchor, 'expected groupAnchor for KEEP_TOGETHER rotating donut box');
+  assert.equal(anchor.filters, undefined);
+  assert.deepEqual(anchor.transform, identity);
+  const members = baseSnap.ops.filter(op => !op.groupAnchor);
+  assert.equal(members.length, 3);
+  assert.ok(members.every(op => op.group === anchor.group && op.transform === undefined));
+
+  const donutBind = bindAnimation(donutBoxRow, appearanceEnd(donutBoxRow[5]), 0, 1, undefined,
+    baseSnap.ops, baseSnap.hits, baseSnap.texts);
+  for (const time of [0, 2.5, 5, 10]) {
+    donutBind.update(time, new Set());
+    assert.deepEqual(baseSnap, snap(time));
+  }
+  console.log('PASS KEEP_TOGETHER filterless composite rotation');
+}

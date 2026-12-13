@@ -1,0 +1,122 @@
+/* DMRun Unified Design System Tokens
+ * Original DMRun warm amber/copper + deep slate (dark) and warm parchment (light)
+ * palette from native-client/src/ui/theme.rs, shared across:
+ *   1. Native Launcher & In-Game WebView Shell (`client/dist/native-shell/`)
+ *   2. Standalone Web Launcher (`client/dist/launcher-web/`, dmrun.org)
+ *   3. Web Game Client (`client/index.html`, mirrored inline for single-file bootstrap)
+ */
+
+:root,
+:root[data-theme="dark"] {
+  --bg: #101219;
+  --bg-2: #1c2029;
+  --panel: #222630;
+  --panel-2: #313440;
+  --card: #222630;
+  --panel-glass: rgb(28 32 41 / .9);
+  --hover: #313440;
+  --line: #2c313f;
+  --line-2: #3e4456;
+  --fg: #f5f6fa;
+  --ink: #f5f6fa;
+  --ink-2: #c5ccdc;
+  --muted: #a2acc1;
+  --faint: #7d879d;
+  --accent: #ffc58a;
+  --accent-rgb: 255 197 138;
+  --accent-2: #965021;
+  --accent-hover: #a95b25;
+  --accent-strong: #a95b25;
+  --accent-warm: #ffb578;
+  --accent-warm-rgb: 255 181 120;
+  --accent-ink: #ffffff;
+  --cyan: #ffb578;
+  --ok: #68dba3;
+  --warn: #ffcc80;
+  --bad: #ff92a0;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --shadow: 0 18px 48px rgb(0 0 0 / .55), 0 2px 8px rgb(0 0 0 / .4);
+  --shadow-sm: 0 6px 20px rgb(0 0 0 / .36);
+  --titlebar-h: 38px;
+  --game-titlebar-h: 30px;
+  --font: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg: #f7f5ee;
+  --bg-2: #edeae1;
+  --panel: #ffffff;
+  --panel-2: #e5e1d5;
+  --card: #ffffff;
+  --panel-glass: rgb(255 255 255 / .94);
+  --hover: #e5e1d5;
+  --line: #d5d2c6;
+  --line-2: #bfbba9;
+  --fg: #272820;
+  --ink: #272820;
+  --ink-2: #46473f;
+  --muted: #595b52;
+  --faint: #75776c;
+  --accent: #87440d;
+  --accent-rgb: 135 68 13;
+  --accent-2: #8a4219;
+  --accent-hover: #733813;
+  --accent-strong: #733813;
+  --accent-warm: #82400e;
+  --accent-warm-rgb: 130 64 14;
+  --accent-ink: #ffffff;
+  --cyan: #82400e;
+  --ok: #12683f;
+  --warn: #855000;
+  --bad: #a22540;
+  --shadow: 0 16px 40px rgb(39 40 32 / .14), 0 2px 6px rgb(39 40 32 / .08);
+  --shadow-sm: 0 4px 14px rgb(39 40 32 / .09);
+  color-scheme: light;
+}
+
+/* Shared icon-only & compact control primitives */
+.icon-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .12s ease, border-color .12s ease, background .12s ease;
+}
+.icon-btn:hover,
+.icon-btn:focus-visible {
+  color: var(--fg);
+  background: rgb(var(--accent-rgb) / .12);
+  border-color: rgb(var(--accent-rgb) / .28);
+}
+.icon-btn[aria-pressed="true"],
+.icon-btn[aria-expanded="true"],
+.icon-btn.on {
+  color: var(--accent);
+  background: rgb(var(--accent-rgb) / .18);
+  border-color: rgb(var(--accent-rgb) / .42);
+}
+.icon-btn:disabled {
+  opacity: .42;
+  cursor: default;
+  pointer-events: none;
+}
+
+.icon-btn-bordered {
+  border-color: var(--line-2);
+  background: var(--bg-2);
+}
+.icon-btn-bordered:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}

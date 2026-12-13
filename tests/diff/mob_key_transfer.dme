@@ -1,0 +1,52 @@
+// Assigning a mob's key or ckey while offline transfers ownership away from
+// any other mob that previously held the same ckey (and releases its keyed-mob
+// GC root) without firing Logout()/Login().
+/mob/offline_key_mob
+	var/tag_name = ""
+	Logout()
+		world.log << "Logout:[tag_name]"
+		return ..()
+	Login()
+		world.log << "Login:[tag_name]"
+		return ..()
+	Del()
+		world.log << "Del:[tag_name]"
+		return ..()
+
+/proc/fmt_mob(mob/M)
+	return "[isnull(M.key) ? "null" : M.key]/[isnull(M.ckey) ? "null" : M.ckey]"
+
+/world/New()
+	var/mob/offline_key_mob/a = new
+	a.tag_name = "A"
+	var/mob/offline_key_mob/b = new
+	b.tag_name = "B"
+	a.key = "Confront"
+	world.log << "1: a=[fmt_mob(a)] b=[fmt_mob(b)]"
+	b.key = a.key
+	world.log << "2: a=[fmt_mob(a)] b=[fmt_mob(b)]"
+	a.ckey = "CONFRONT"
+	world.log << "3: a=[fmt_mob(a)] b=[fmt_mob(b)]"
+	b.key = "  confront  "
+	world.log << "4: a=[fmt_mob(a)] b=[fmt_mob(b)]"
+	a.key = "@Fake Key"
+	b.key = "@fakekey"
+	world.log << "5: a=[fmt_mob(a)] b=[fmt_mob(b)]"
+	// Exact ssd.dm send_to_lobby() pattern: transferring key off an offline mob
+	// clears its key/ckey and releases its keyed-mob GC root so dropping the
+	// last ref collects it cleanly instead of leaking.
+	var/mob/offline_key_mob/c = new
+	c.tag_name = "C"
+	var/ref_c = "\ref[c]"
+	c.key = "GhostPlayer"
+	var/mob/offline_key_mob/d = new
+	d.tag_name = "D"
+	d.key = c.key
+	world.log << "6: c=[fmt_mob(c)] d=[fmt_mob(d)]"
+	c = null
+	world.log << "7: c_gone=[isnull(locate(ref_c))]"
+	d.key = null
+	a = null
+	b = null
+	d = null
+	del world

@@ -1,0 +1,19 @@
+// list Copy()/Cut() bounds: negative indexes and ends past len + 1 are errors.
+/world/New()
+	var/list/L = list(1, 2, 3, 4, 5)
+	for(var/args_ in list("2", "-2", "2,-1", "0", "2,0", "-1,0", "3,2", "6", "1,6", "1,7"))
+		var/list/P = splittext(args_, ",")
+		try
+			var/list/C = P.len == 1 ? L.Copy(text2num(P[1])) : L.Copy(text2num(P[1]), text2num(P[2]))
+			world.log << "Copy([args_]) = [jointext(C, ",")]"
+		catch(var/exception/e)
+			world.log << "Copy([args_]) error [e.name]"
+	for(var/args_ in list("2,4", "-2,0", "4,2", "0,0", "6,6"))
+		var/list/P = splittext(args_, ",")
+		var/list/M = L.Copy()
+		try
+			M.Cut(text2num(P[1]), text2num(P[2]))
+			world.log << "Cut([args_]) = [jointext(M, ",")]"
+		catch(var/exception/e)
+			world.log << "Cut([args_]) error [e.name]"
+	del world

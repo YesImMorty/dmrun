@@ -1,0 +1,29 @@
+[package]
+name = "dmrun-studio"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Unified DMRun Studio & Native TGS Control Plane for Operators, Developers, and Artists"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+dmrun-atelier = { path = "../dmrun-atelier" }
+dmrun-core = { path = "../dmrun-core" }
+rand = "0.9.4"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
+tiny_http = "0.12"
+ureq = "2.12"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,4 @@
+// The undocumented as(type) term evaluates to the input type flags.
+/world/New()
+	world.log << "[as(text)] [as(num)] [as(mob|obj)] [as(null)] [as(anything)] [as(area)] [as(turf)] [as(icon)] [as(sound)] [as(message)] [as(file)] [as(key)] [as(color)] [as(password)] [as(command_text)] [as(movable)] [as(atom)]"
+	del world

@@ -1,0 +1,2 @@
+/client/authenticate = 0
+#include "client_authenticate.dme"

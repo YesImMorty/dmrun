@@ -1,0 +1,1568 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+import { NativeBridge, bridgeWsUrl, readBridgeToken } from '../dist/native-bridge.js';
+import {
+  NativeShell,
+  defaultSplurtChatState,
+  isCorruptedTguiGeometry,
+  sanitizeTguiStorageValue,
+} from '../dist/native-shell.js';
+import { icons } from '../dist/sprites.js';
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const clientDir = resolve(testDir, '..');
+const shellHtml = readFileSync(resolve(clientDir, 'src/native-shell.html'), 'utf8');
+const shellCss = readFileSync(resolve(clientDir, 'src/native-shell.css'), 'utf8');
+
+class MockSocket {
+  static OPEN = 1;
+  readyState = 0;
+  sent = [];
+  closed = false;
+  onopen = null;
+  onclose = null;
+  onerror = null;
+  onmessage = null;
+  constructor(url) {
+    this.url = url;
+  }
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
+  open() {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+  receive(obj) {
+    this.onmessage?.({ data: typeof obj === 'string' ? obj : JSON.stringify(obj) });
+  }
+  close() {
+    this.readyState = 3;
+    this.closed = true;
+    this.onclose?.({});
+  }
+}
+
+function createHarness(t, { width = 1280, height = 720, stageWidth = 820, stageHeight = 720, dpr = 1.5 } = {}) {
+  globalThis.__DMRUN_NATIVE_SHELL_NO_AUTO_BOOT__ = true;
+  globalThis.__DMRUN_LAUNCHER_NO_AUTO_BOOT__ = true;
+  // Strip external stylesheet/script tags when constructing jsdom to avoid network fetches.
+  const cleanHtml = shellHtml
+    .replace(/<link\b[^>]*rel="stylesheet"[^>]*>/gi, '')
+    .replace(/<script\b[^>]*src="[^"]*"[^>]*><\/script>/gi, '');
+  const dom = new JSDOM(cleanHtml, {
+    url: 'http://127.0.0.1:43123/native-shell.html?token=testtok123',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  const { document } = window;
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
+  Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: dpr });
+
+  const stage = document.getElementById('stage');
+  Object.defineProperty(stage, 'clientWidth', { configurable: true, get: () => stageWidth });
+  Object.defineProperty(stage, 'clientHeight', { configurable: true, get: () => stageHeight });
+  stage.getBoundingClientRect = () => ({
+    left: 0, top: 0, width: stageWidth, height: stageHeight, right: stageWidth, bottom: stageHeight, x: 0, y: 0, toJSON() {},
+  });
+
+  // Track frame postMessages cleanly without spinning real nested iframe contexts.
+  const origCreateElement = document.createElement.bind(document);
+  const frameMessages = new WeakMap();
+  const canvasDraws = new WeakMap();
+  document.createElement = (tag, opts) => {
+    const el = origCreateElement(tag, opts);
+    if (String(tag).toLowerCase() === 'iframe') {
+      const inbox = [];
+      const mockContentWindow = { postMessage: (data) => inbox.push(data) };
+      frameMessages.set(el, inbox);
+      Object.defineProperty(el, 'contentWindow', { configurable: true, get: () => mockContentWindow });
+    } else if (String(tag).toLowerCase() === 'canvas') {
+      const draws = [];
+      canvasDraws.set(el, draws);
+      el.getContext = () => ({
+        canvas: el,
+        globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
+        imageSmoothingEnabled: false,
+        clearRect: () => {},
+        save: () => {},
+        restore: () => {},
+        translate: () => {},
+        transform: () => {},
+        setTransform: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        stroke: () => {},
+        rect: () => {},
+        clip: () => {},
+        drawImage: (...args) => draws.push(args),
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(Math.max(1, w * h * 4)) }),
+        putImageData: () => {},
+      });
+      el.toDataURL = () => 'data:image/png;base64,iVBORw0KGgo=';
+    }
+    return el;
+  };
+
+  let roCallback = null;
+  class MockResizeObserver {
+    constructor(cb) { roCallback = cb; }
+    observe() {}
+    disconnect() {}
+  }
+
+  const globals = {
+    window,
+    document,
+    Element: window.Element,
+    HTMLElement: window.HTMLElement,
+    HTMLInputElement: window.HTMLInputElement,
+    HTMLButtonElement: window.HTMLButtonElement,
+    HTMLIFrameElement: window.HTMLIFrameElement,
+    HTMLCanvasElement: window.HTMLCanvasElement,
+    HTMLMediaElement: window.HTMLMediaElement,
+    Node: window.Node,
+    Event: window.Event,
+    CustomEvent: window.CustomEvent,
+    AbortController: window.AbortController,
+    AbortSignal: window.AbortSignal,
+    KeyboardEvent: window.KeyboardEvent,
+    MouseEvent: window.MouseEvent,
+    MessageEvent: window.MessageEvent,
+    localStorage: window.localStorage,
+    sessionStorage: window.sessionStorage,
+    location: window.location,
+    innerWidth: width,
+    innerHeight: height,
+    devicePixelRatio: dpr,
+    ResizeObserver: MockResizeObserver,
+    requestAnimationFrame: (fn) => setTimeout(() => fn(performance.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    getComputedStyle: window.getComputedStyle.bind(window),
+  };
+  const saved = [];
+  for (const [k, v] of Object.entries(globals)) {
+    saved.push([k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
+  }
+  const sent = [];
+  const shell = new NativeShell({ doc: document, send: (msg) => sent.push(msg), autoConnect: false });
+
+  t.after(() => {
+    shell.dispose();
+    dom.window.close();
+    for (const [k, desc] of saved.reverse()) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  });
+
+  const postFromFrame = (frame, data) => {
+    window.dispatchEvent(new window.MessageEvent('message', { data, source: frame.contentWindow }));
+  };
+
+  return {
+    dom,
+    window,
+    document,
+    shell,
+    sent,
+    frameMessages,
+    canvasDraws,
+    postFromFrame,
+    setStageSize(w, h) {
+      stageWidth = w;
+      stageHeight = h;
+      roCallback?.();
+    },
+  };
+}
+
+const NOVA_SKIN = {
+  windows: {
+    mapwindow: {
+      elems: [
+        { id: 'mapwindow', type: 'MAIN', size: '640x480', macro: 'hotkeymode' },
+        { id: 'map', type: 'MAP', pos: '0,0', size: '640x480', anchor1: '0,0', anchor2: '100,100', 'is-default': 'true' },
+        {
+          id: 'nova_title_browser',
+          type: 'BROWSER',
+          pos: '0,0',
+          size: '640x480',
+          anchor1: '0,0',
+          anchor2: '100,100',
+          'is-visible': 'true',
+          'background-color': 'none',
+        },
+        {
+          id: 'escape_menu',
+          type: 'BROWSER',
+          pos: '0,0',
+          size: '640x480',
+          anchor1: '0,0',
+          anchor2: '100,100',
+          'is-visible': 'false',
+        },
+      ],
+    },
+    outputwindow: {
+      elems: [
+        { id: 'outputwindow', type: 'MAIN' },
+        { id: 'browseroutput', type: 'BROWSER', 'is-visible': 'true' },
+      ],
+    },
+    statwindow: {
+      elems: [
+        { id: 'statwindow', type: 'MAIN' },
+        { id: 'statbrowser', type: 'BROWSER', 'is-visible': 'false' },
+      ],
+    },
+    tgui_window: {
+      elems: [
+        { id: 'tgui_window', type: 'MAIN', size: '400x600', titlebar: 'false', 'can-resize': 'true' },
+        { id: 'browser', type: 'BROWSER' },
+      ],
+    },
+    tgui_say: {
+      elems: [
+        { id: 'tgui_say', type: 'MAIN', size: '231x30', titlebar: 'false', 'is-visible': 'false' },
+        { id: 'browser', type: 'BROWSER' },
+      ],
+    },
+    tooltip: {
+      elems: [
+        { id: 'tooltip', type: 'MAIN', size: '1x1', titlebar: 'false', 'is-visible': 'false', 'is-disabled': 'true' },
+        { id: 'browser', type: 'BROWSER' },
+      ],
+    },
+    quickpanel: {
+      elems: [
+        { id: 'quickpanel', type: 'MAIN', title: 'Quick Panel', size: '220x120', 'is-visible': 'false' },
+        { id: 'pingbtn', type: 'BUTTON', text: 'Ping', pos: '8,8', size: '80x28', command: 'say hello' },
+      ],
+    },
+  },
+  macros: {
+    hotkeymode: {
+      elems: [
+        { id: 'macro_any', name: 'Any', command: 'KeyDown "[[*]]"' },
+        { id: 'macro_esc', name: 'Escape', command: 'OpenEscapeMenu' },
+      ],
+    },
+  },
+  fonts: [],
+};
+
+test('HTML and CSS enforce transparent #stage hole and NativeBridge asset routes', () => {
+  assert.match(shellHtml, /<link\s+rel="stylesheet"\s+href="\/native-shell\.css">/);
+  assert.match(shellHtml, /<script\s+type="module"\s+src="\/native-shell\.js"><\/script>/);
+  assert.match(shellHtml, /data-native-mode="ingame"/);
+  assert.match(shellCss, /html,\s*body\s*\{[^}]*background:\s*transparent\s*!important/);
+  assert.match(shellCss, /#game\s*\{[^}]*background:\s*transparent\s*!important/);
+  assert.match(shellCss, /#stage\s*\{[^}]*background:\s*transparent\s*!important/);
+  assert.match(shellCss, /#view\s*\{[^}]*background:\s*transparent\s*!important/);
+  assert.match(shellCss, /\.overlay\s+iframe\s*\{[^}]*background:\s*transparent;\s*color-scheme:\s*light/);
+  assert.match(shellCss, /\.win:not\(\.framed\)\s+iframe\s*\{[^}]*background:\s*transparent/);
+});
+
+test('NativeBridge resolves token, buffers pre-open sends, coalesces stage_rect, and reconnects', async () => {
+  assert.equal(readBridgeToken('?token=abc123', ''), 'abc123');
+  assert.equal(readBridgeToken('', 'foo=1; dmrun_tok=cookieTok%2B1; bar=2'), 'cookieTok+1');
+  assert.equal(
+    bridgeWsUrl({ protocol: 'http:', host: '127.0.0.1:9999', search: '?token=sec' }, ''),
+    'ws://127.0.0.1:9999/ws?token=sec',
+  );
+  assert.equal(
+    bridgeWsUrl({ protocol: 'https:', host: '127.0.0.1:9999', search: '' }, 'dmrun_tok=tok2'),
+    'wss://127.0.0.1:9999/ws?token=tok2',
+  );
+
+  const sockets = [];
+  const received = [];
+  const bridge = new NativeBridge({
+    url: 'ws://127.0.0.1:5000/ws?token=t1',
+    reconnectDelayMs: 10,
+    maxReconnectDelayMs: 30,
+    createSocket: (url) => {
+      const sock = new MockSocket(url);
+      sockets.push(sock);
+      return sock;
+    },
+    onMessage: (m) => received.push(m),
+  });
+  bridge.connect();
+  assert.equal(sockets.length, 1);
+
+  bridge.send({ t: 'stage_rect', x: 0, y: 0, w: 600, h: 400, dpr: 1, physX: 0, physY: 0, physW: 600, physH: 400 });
+  bridge.send({ t: 'stage_rect', x: 0, y: 0, w: 900, h: 700, dpr: 1, physX: 0, physY: 0, physW: 900, physH: 700 });
+  bridge.send({ t: 'command', text: 'say hi' });
+  assert.equal(sockets[0].sent.length, 0);
+
+  sockets[0].open();
+  assert.deepEqual(
+    sockets[0].sent.map((m) => m.t),
+    ['shell_ready', 'stage_rect', 'command'],
+  );
+  assert.equal(sockets[0].sent[1].w, 900);
+
+  sockets[0].receive('{not json');
+  sockets[0].receive({ t: 'native_mode', mode: 'launcher' });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].mode, 'launcher');
+
+  sockets[0].close();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sockets.length, 2);
+  bridge.dispose();
+  assert.equal(sockets[1].closed, true);
+});
+
+test('native_init, native_status, native_mode, stage_rect, header actions and sidebar collapse', (t) => {
+  const { document, shell, sent, setStageSize } = createHarness(t, { stageWidth: 800, stageHeight: 600, dpr: 2 });
+
+  // Initial stage_rect emitted on startup.
+  const firstRect = sent.find((m) => m.t === 'stage_rect');
+  assert.deepEqual(firstRect, {
+    t: 'stage_rect', x: 0, y: 0, w: 800, h: 600, dpr: 2, physX: 0, physY: 0, physW: 1600, physH: 1200,
+  });
+
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'native_init',
+    serverName: 'NovaSector CN',
+    playerKey: 'Tester',
+    locale: 'zh-Hans',
+    storage: { 'custom-key': 'hello' },
+  });
+  assert.equal(document.getElementById('who').textContent, 'Tester');
+  assert.equal(document.title, 'NovaSector CN · DMRun');
+  assert.ok(sent.some((m) => m.t === 'stage_rect'));
+
+  shell.handleHostMessage({
+    t: 'native_status',
+    connected: true,
+    fps: 240,
+    gpu: 'NVIDIA GeForce RTX 4070',
+    backend: 'Dx12',
+    frameMs: 0.8,
+    pingMs: 14,
+    protocol: 'DMRB',
+  });
+  assert.equal(document.getElementById('conn').className, 'dot ok');
+  assert.equal(document.getElementById('gtb-metrics').hidden, true, '#gtb-metrics hidden by default when developerMode is false');
+  assert.equal(document.getElementById('player-rtt').textContent, '14ms');
+  assert.match(document.getElementById('player-rtt').className, /\bgood\b/);
+  assert.equal(document.getElementById('gtb-settings').title, '游戏设置');
+
+  // Enable developerMode -> #gtb-metrics reveals and renders live GPU metrics.
+  shell.handleHostMessage({
+    t: 'native_settings_state',
+    themeMode: 'dark',
+    uiScale: 1.0,
+    locale: 'zh-Hans',
+    playerName: 'Tester',
+    preferBinaryView: true,
+    movementPrediction: true,
+    developerMode: true,
+    render: { preset: 'crisp_pixel', resolutionScale: 1.0, smoothCamera: true, antiAliasing: false, fogOfWar: true, radianceCascades: false, giIntensity: 1.0, vsync: true, maxFps: 60 },
+    audio: { muted: false, master: 0.85, music: 0.7, sfx: 0.9, ambience: 0.65, spatialAcoustics: true, occlusionStrength: 1.0, reverbAmount: 0.35 },
+    directoryMirrors: ['https://dmrun.org/api/v1/servers'],
+    ssoProviders: [],
+    backends: { audio: 'Rodio', webview: 'WebView2', gpu: 'NVIDIA GeForce RTX 4070', gpuBackend: 'Dx12', gpuDeviceType: 'DiscreteGpu' },
+  });
+  assert.equal(document.getElementById('gtb-metrics').hidden, false);
+  assert.match(document.getElementById('gtb-metrics').textContent, /Dx12 · 240 fps · 0\.8ms/);
+
+  // Deduplicated toolbar: #side-head must NOT repeat the 4 titlebar buttons or metrics pill.
+  for (const removedId of ['btn-launcher', 'btn-reconnect', 'btn-settings', 'btn-fullscreen', 'native-metrics']) {
+    assert.equal(document.getElementById(removedId), null, `#${removedId} must not be duplicated in #side-head`);
+  }
+  const sidePrimary = document.getElementById('side-primary');
+  assert.ok(sidePrimary.querySelector('#conn'));
+  assert.ok(sidePrimary.querySelector('#who'));
+  assert.ok(sidePrimary.querySelector('#player-rtt'));
+  assert.ok(sidePrimary.querySelector('#input-mode'));
+  assert.ok(sidePrimary.querySelector('#side-toggle'));
+
+  sent.length = 0;
+  setStageSize(960, 700);
+  assert.deepEqual(sent.find((m) => m.t === 'stage_rect'), {
+    t: 'stage_rect', x: 0, y: 0, w: 960, h: 700, dpr: 2, physX: 0, physY: 0, physW: 1920, physH: 1400,
+  });
+
+  // Titlebar buttons -> native_action (Settings opens WebView drawer, NEVER legacy egui toggle_settings).
+  sent.length = 0;
+  document.getElementById('gtb-launcher').click();
+  document.getElementById('gtb-reconnect').click();
+  document.getElementById('gtb-fullscreen').click();
+  document.getElementById('gtb-metrics').click();
+  document.getElementById('gtb-settings').click();
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action').map((m) => m.action),
+    ['open_launcher_window', 'reconnect', 'fullscreen', 'toggle_f3', 'set_telemetry_stream'],
+  );
+  assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'toggle_settings'), false);
+  assert.equal(shell.settingsOverlay.isOpen, true);
+  assert.equal(document.getElementById('performance-hud').hidden, false);
+
+  // Fullscreen hover reveal shows #game-titlebar.fs-reveal and F11 exits fullscreen cleanly.
+  assert.equal(document.body.dataset.windowFullscreen, 'true');
+  document.getElementById('fullscreen-hotzone').dispatchEvent(new document.defaultView.MouseEvent('mouseenter'));
+  assert.equal(document.getElementById('game-titlebar').classList.contains('fs-reveal'), true);
+  document.getElementById('game-titlebar').dispatchEvent(new document.defaultView.MouseEvent('mouseleave'));
+  assert.equal(document.getElementById('game-titlebar').classList.contains('fs-reveal'), false);
+
+  // Closing settings overlay stops telemetry streaming.
+  sent.length = 0;
+  shell.settingsOverlay.close();
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action'),
+    [{ t: 'native_action', action: 'set_telemetry_stream', payload: { enabled: false } }],
+  );
+
+  // F11 keyboard shortcut toggles fullscreen back off.
+  sent.length = 0;
+  document.defaultView.dispatchEvent(new document.defaultView.KeyboardEvent('keydown', { code: 'F11', key: 'F11', bubbles: true }));
+  assert.equal(document.body.dataset.windowFullscreen, 'false');
+  assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'fullscreen'), true);
+
+  // Sidebar collapse triggers fresh stage_rect.
+  sent.length = 0;
+  document.getElementById('side-toggle').click();
+  assert.equal(document.getElementById('side').classList.contains('collapsed'), true);
+  assert.ok(sent.some((m) => m.t === 'stage_rect'));
+
+  // Launcher mode hides shell.
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  assert.equal(document.body.dataset.nativeMode, 'launcher');
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  assert.equal(document.body.dataset.nativeMode, 'ingame');
+});
+
+test('skin installs nova_title_browser & escape_menu overlays with controlBox and blur', (t) => {
+  const { document, shell, sent, postFromFrame } = createHarness(t, { stageWidth: 820, stageHeight: 720 });
+  shell.handleHostMessage({ t: 'native_status', connected: true, backend: 'Dx12', fps: 144 });
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'cache_scope', id: '11111111-2222-3333-4444-555555555555' });
+
+  // Macro mode detected from skin ANY macro.
+  assert.equal(document.getElementById('input-mode').textContent, '游戏宏');
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=nova_title_browser',
+    html: '<html><body><div id="lobby">TG_LOBBY</div></body></html>',
+  });
+  const lobby = shell.windows.get('nova_title_browser');
+  assert.ok(lobby);
+  assert.equal(lobby.box.parentElement, document.getElementById('overlays'));
+  assert.equal(lobby.box.style.width, '820px');
+  assert.equal(lobby.box.style.height, '720px');
+  assert.equal(lobby.box.classList.contains('overlay-blur'), true);
+  assert.match(lobby.frame.srcdoc, /\/cache\/11111111-2222-3333-4444-555555555555\//);
+
+  // Escape menu overlay triggers ESCAPE skin macro via dmrunEscape.
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=escape_menu',
+    html: '<html><body>Escape Menu</body></html>',
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'escape_menu', params: 'is-visible=true' });
+  const escWin = shell.windows.get('escape_menu');
+  assert.ok(escWin);
+  assert.equal(shell.shown(escWin), true);
+  assert.equal(escWin.box.classList.contains('overlay-blur'), true);
+
+  sent.length = 0;
+  postFromFrame(escWin.frame, { dmrunDocumentLoaded: 1 });
+  postFromFrame(escWin.frame, { dmrunEscape: true, generation: 1 });
+  assert.deepEqual(sent.find((m) => m.t === 'command'), { t: 'command', text: 'OpenEscapeMenu' });
+
+  // Hiding overlay removes blur & hides box.
+  shell.handleHostMessage({ t: 'winset', control: 'nova_title_browser', params: 'is-visible=false' });
+  assert.equal(shell.shown(lobby), false);
+  assert.equal(lobby.box.classList.contains('overlay-blur'), false);
+});
+
+test('docked browseroutput and statbrowser handshake, output queue, and cmdbar hiding', (t) => {
+  const { document, shell, frameMessages, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+
+  shell.handleHostMessage({ t: 'browse', options: 'window=browseroutput', html: '<html><body>tgui-chat</body></html>' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=statbrowser', html: '<html><body>tgui-stat</body></html>' });
+
+  const chat = shell.windows.get('browseroutput');
+  const stat = shell.windows.get('statbrowser');
+  assert.equal(chat.docked, 'chat');
+  assert.equal(stat.docked, 'stat');
+  assert.equal(shell.shown(chat), false);
+  assert.equal(shell.shown(stat), false);
+
+  // Queue output before document loads.
+  shell.handleHostMessage({ t: 'output', control: 'browseroutput:output', text: 'Welcome aboard' });
+  assert.equal(frameMessages.get(chat.frame).length, 0);
+
+  // Loaded: flushes queued outputs.
+  postFromFrame(chat.frame, { dmrunDocumentLoaded: 1 });
+  assert.ok(frameMessages.get(chat.frame).some((m) => m.dmrunOutput?.func === 'output' && m.dmrunOutput.text === 'Welcome aboard'));
+
+  // Statbrowser becomes visible immediately on document load, hiding fallback #verbs.
+  postFromFrame(stat.frame, { dmrunDocumentLoaded: 1 });
+  assert.equal(shell.shown(stat), true);
+  assert.equal(document.getElementById('verbs').style.display, 'none');
+
+  // Chat becomes visible on ready topic, and hides #cmdbar when reporting own input.
+  postFromFrame(chat.frame, { dmrunTopic: '?tgui=1&type=ready', generation: 1 });
+  assert.equal(shell.shown(chat), true);
+  assert.equal(document.getElementById('out').style.display, 'none');
+
+  assert.equal(document.getElementById('cmdbar').hidden, false);
+  postFromFrame(chat.frame, { dmrunCommandInput: true, generation: 1 });
+  assert.equal(document.getElementById('cmdbar').hidden, true);
+});
+
+test('back-to-back statbrowser/browseroutput browse reloads replace iframe so gen 2 commits cleanly', (t) => {
+  const { document, shell, sent, frameMessages, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'verbs', list: ['abandon_mob', 'say_verb', 'vote'] });
+
+  // Simulate TG/SPLURT initial flush: refresh_tgui sends blank gen 1 shells, then
+  // stat_panel.initialize() and tgui_panel.initialize() immediately send gen 2.
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=statbrowser;file=statbrowser.html;titlebar=0',
+    html: '<html><body>blank-stat-1</body></html>',
+  });
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=browseroutput;file=browseroutput.html;titlebar=0',
+    html: '<html><body>blank-chat-1</body></html>',
+  });
+  const stat = shell.windows.get('statbrowser');
+  const chat = shell.windows.get('browseroutput');
+  const statFrame1 = stat.frame;
+  const chatFrame1 = chat.frame;
+
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=statbrowser;file=statbrowser.html;titlebar=0',
+    html: '<html><body><div class="stat-container">real-stat-2</div></body></html>',
+  });
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=browseroutput;file=browseroutput.html;titlebar=0',
+    html: '<html><body><div id="react-root">real-chat-2</div></body></html>',
+  });
+
+  // Old iframes must be detached and replaced so Chromium cannot commit gen 1 over gen 2.
+  assert.notEqual(stat.frame, statFrame1);
+  assert.notEqual(chat.frame, chatFrame1);
+  assert.equal(statFrame1.parentElement, null);
+  assert.equal(chatFrame1.parentElement, null);
+  assert.equal(stat.frame.parentElement, stat.box);
+  assert.equal(chat.frame.parentElement, chat.box);
+  assert.equal(chat.frame.getAttribute('allow'), 'focus-without-user-activation *');
+  assert.match(stat.frame.srcdoc, /window\.__dmrunDocument=2/);
+  assert.match(stat.frame.srcdoc, /real-stat-2/);
+  assert.match(chat.frame.srcdoc, /window\.__dmrunDocument=2/);
+  assert.match(chat.frame.srcdoc, /real-chat-2/);
+
+  // Stale messages from superseded gen 1 frames are ignored.
+  sent.length = 0;
+  postFromFrame(statFrame1, { dmrunCall: 'byond://?type=ready&tgui=1&window_id=statbrowser', generation: 1 });
+  postFromFrame(statFrame1, { dmrunDocumentLoaded: 1 });
+  assert.equal(shell.shown(stat), false);
+  assert.equal(document.getElementById('verbs').style.display, '');
+  assert.equal(sent.filter((m) => m.t === 'topic').length, 0);
+
+  // Queue output before gen 2 loads, then confirm gen 2 ready + load hides #verbs and flushes.
+  shell.handleHostMessage({ t: 'output', control: 'statbrowser:update', text: 'init_verbs_payload' });
+  assert.equal(frameMessages.get(stat.frame).length, 0);
+
+  postFromFrame(stat.frame, { dmrunCall: 'byond://?type=ready&payload=&tgui=1&window_id=statbrowser', generation: 2 });
+  assert.equal(shell.shown(stat), true);
+  assert.equal(document.getElementById('verbs').style.display, 'none');
+  assert.ok(sent.some((m) => m.t === 'topic' && m.href.includes('window_id=statbrowser') && m.href.includes('type=ready')));
+
+  postFromFrame(stat.frame, { dmrunDocumentLoaded: 2 });
+  assert.ok(frameMessages.get(stat.frame).some((m) => m.dmrunOutput?.func === 'update' && m.dmrunOutput.text === 'init_verbs_payload'));
+
+  postFromFrame(chat.frame, { dmrunCall: 'byond://?type=ready&payload=&tgui=1&window_id=browseroutput', generation: 2 });
+  postFromFrame(chat.frame, { dmrunDocumentLoaded: 2 });
+  assert.equal(shell.shown(chat), true);
+  assert.equal(document.getElementById('out').style.display, 'none');
+
+  // Floating window restoreButton focuses the replaced frame after reload.
+  shell.handleHostMessage({ t: 'browse', options: 'window=reloaded_win;size=300x200', html: '<p>v1</p>' });
+  const rw = shell.windows.get('reloaded_win');
+  const rwFrame1 = rw.frame;
+  shell.handleHostMessage({ t: 'browse', options: 'window=reloaded_win;size=300x200', html: '<p>v2</p>' });
+  assert.notEqual(rw.frame, rwFrame1);
+  assert.equal(rw.frame.style.width, rwFrame1.style.width);
+  shell.handleHostMessage({ t: 'winset', control: 'reloaded_win', params: 'is-minimized=true' });
+  let focused = false;
+  rw.frame.focus = () => { focused = true; };
+  rw.restoreButton.click();
+  assert.equal(focused, true);
+});
+
+test('asset_cache_browser probe, passive Tooltip, tgui-window clone/winset/winget, and hubStorage', (t) => {
+  const { shell, sent, frameMessages, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({
+    t: 'native_init',
+    storage: { 'corrupt-win': '{"pos":[999999,10],"size":[300,200]}', 'saved-pref': '"ok"' },
+  });
+
+  // asset_cache arrival probe confirms immediately without creating a visible window.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'browse',
+    options: 'window=asset_cache_browser',
+    html: '<script>window.location="byond://?asset_cache_confirm_arrival=77";</script>',
+  });
+  assert.deepEqual(sent, [{ t: 'topic', href: '?asset_cache_confirm_arrival=77', window: 'asset_cache_browser' }]);
+  assert.equal(shell.windows.has('asset_cache_browser'), false);
+
+  // Passive Tooltip never intercepts pointer events and gets tooltip fonts on load.
+  shell.handleHostMessage({ t: 'browse', options: 'window=tooltip;size=220x80', html: '<div id="wrap" class="wrap"><div id="content" class="content">Tip</div></div>' });
+  shell.handleHostMessage({ t: 'winset', control: 'tooltip', params: 'is-visible=true;pos=40,50' });
+  const tip = shell.windows.get('tooltip');
+  assert.ok(tip);
+  assert.equal(tip.box.inert, true);
+  assert.equal(tip.box.style.pointerEvents, 'none');
+  postFromFrame(tip.frame, { dmrunDocumentLoaded: 1 });
+  assert.ok(frameMessages.get(tip.frame).some((m) => typeof m.dmrunTooltipFonts === 'string'));
+
+  // Floating TGUI window pool via winclone + browse + byond://winset/winget.
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'tgui-window-1' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-window-1;file=tgui.html;size=500x400', html: '<html><body>TGUI</body></html>' });
+  const tgui = shell.windows.get('tgui-window-1');
+  assert.ok(tgui);
+  assert.equal(tgui.selfManaged, true);
+  assert.equal(shell.shown(tgui), false);
+
+  postFromFrame(tgui.frame, { dmrunDocumentLoaded: 1 });
+  sent.length = 0;
+  postFromFrame(tgui.frame, { dmrunCall: 'byond://winset?id=tgui-window-1&is-visible=true&pos=120,90&size=520x410', generation: 1, geometrySequence: 2 });
+  assert.equal(shell.shown(tgui), true);
+  assert.ok(sent.some((m) => m.t === 'winset_sync' && m.control === 'tgui-window-1'));
+
+  // Out-of-order stale geometrySequence is ignored.
+  const beforePos = tgui.box.style.transform;
+  postFromFrame(tgui.frame, { dmrunCall: 'byond://winset?id=tgui-window-1&pos=10,10', generation: 1, geometrySequence: 1 });
+  assert.equal(tgui.box.style.transform, beforePos);
+
+  // byond://winget replies via dmrunCallback; server winget replies via winget_reply.
+  postFromFrame(tgui.frame, { dmrunCall: 'byond://winget?id=&property=hwmode,dpi&callback=cb1', generation: 1 });
+  const cbMsg = frameMessages.get(tgui.frame).find((m) => m.dmrunCallback?.name === 'cb1');
+  assert.deepEqual(cbMsg?.dmrunCallback?.value, { hwmode: true, dpi: 1 });
+
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'winget', id: 55, controls: ['tgui-window-1', ''], props: ['is-visible', 'hwmode'] });
+  const wgReply = sent.find((m) => m.t === 'winget_reply' && m.id === 55);
+  assert.equal(wgReply.values['tgui-window-1.is-visible'], 'true');
+  assert.equal(wgReply.values['.hwmode'], 'true');
+
+  // hubStorage: SPLURT v5 chat-state seed, corrupt geometry cleanup, and persistence messages.
+  sent.length = 0;
+  postFromFrame(tgui.frame, { dmrunStorage: { id: 1, op: 'get', key: 'panel-chat-state' }, generation: 1 });
+  const chatSeedReply = frameMessages.get(tgui.frame).find((m) => m.dmrunStorageReply?.id === 1);
+  const parsedSeed = JSON.parse(chatSeedReply.dmrunStorageReply.value);
+  assert.equal(parsedSeed.version, 5);
+  assert.equal(parsedSeed.pageById.main.acceptedTypes.localchat, true);
+
+  postFromFrame(tgui.frame, { dmrunStorage: { id: 2, op: 'get', key: 'corrupt-win' }, generation: 1 });
+  const corruptReply = frameMessages.get(tgui.frame).find((m) => m.dmrunStorageReply?.id === 2);
+  assert.equal(corruptReply.dmrunStorageReply.value, null);
+  assert.ok(sent.some((m) => m.t === 'storage_remove' && m.key === 'corrupt-win'));
+
+  postFromFrame(tgui.frame, { dmrunStorage: { id: 3, op: 'set', key: 'win-geom', value: '{"pos":[50,60],"size":[300,250]}' }, generation: 1 });
+  assert.ok(sent.some((m) => m.t === 'storage_set' && m.key === 'win-geom'));
+
+  postFromFrame(tgui.frame, { dmrunStorage: { id: 4, op: 'clear' }, generation: 1 });
+  assert.ok(sent.some((m) => m.t === 'storage_clear'));
+
+  assert.equal(isCorruptedTguiGeometry('{"pos":[50000,0]}'), true);
+  assert.equal(isCorruptedTguiGeometry('{"pos":[50,60],"size":[300,250]}'), false);
+  const clamped = JSON.parse(sanitizeTguiStorageValue('{"pos":[5000,5000],"size":[300,200]}', 1000, 800));
+  assert.deepEqual(clamped, { pos: [700, 600], size: [300, 200] });
+  assert.equal(JSON.parse(defaultSplurtChatState()).version, 5);
+});
+
+test('secondary map (<ByondUi type=map> / character_preview_map) mounts canvas and draws native_submap_ops', (t) => {
+  const { shell, canvasDraws } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'tgui-window-2' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-window-2;file=tgui.html', html: '<html><body>Prefs</body></html>' });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-2', params: 'is-visible=true' });
+
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'character_preview_map',
+    params: 'parent=tgui-window-2;type=map;pos=16,32;size=192x192;is-visible=true',
+  });
+  const sub = shell.subMaps.get('character_preview_map');
+  assert.ok(sub);
+  assert.equal(sub.canvas.className, 'submap');
+  assert.equal(sub.canvas.width, 192);
+  assert.equal(sub.canvas.height, 192);
+  assert.equal(sub.canvas.style.left, '16px');
+  assert.equal(sub.canvas.style.top, '32px');
+
+  // Seed mock loaded icon so drawSubMaps renders synchronously.
+  const iconPath = 'icons/mob/human_test_preview.dmi';
+  const mockImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+  icons.set(iconPath, {
+    img: mockImg,
+    meta: { w: 32, h: 32, cols: 1, states: { body: { i: 0, d: 1, f: 1, delays: [1] } } },
+  });
+  t.after(() => icons.delete(iconPath));
+
+  shell.handleHostMessage({
+    t: 'native_submap_ops',
+    maps: {
+      character_preview_map: {
+        width: 32,
+        height: 32,
+        iconSize: 32,
+        ops: [
+          {
+            id: 1001,
+            icon: iconPath,
+            state: 'body',
+            dir: 2,
+            plane: 0,
+            layer: 4,
+            sub: 0,
+            seq: 0,
+            tx: 0,
+            ty: 0,
+            px: 0,
+            py: 0,
+            alpha: 1,
+            colors: [],
+            blend: 1,
+            abs: [0, 0],
+            mo: 1,
+            screen: true,
+          },
+        ],
+      },
+    },
+  });
+  shell.drawSubMaps(performance.now());
+  assert.ok(canvasDraws.get(sub.canvas).length >= 1);
+
+  // Detach removes canvas cleanly.
+  shell.handleHostMessage({ t: 'winset', control: 'character_preview_map', params: 'parent=' });
+  assert.equal(shell.subMaps.has('character_preview_map'), false);
+});
+
+test('character_preview_map stays aligned across reopen cycles, reflow/scroll dmrunSubmap sync, and frame reload (#178)', (t) => {
+  const { window, shell } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'tgui-window-9' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-window-9;file=tgui.html', html: '<html><body>Prefs</body></html>' });
+  const win = shell.windows.get('tgui-window-9');
+  assert.ok(win);
+
+  // Repeated open -> reflow -> scroll clip -> close cycles must never accumulate downward offset.
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const id = `character_preview_[0x2000100${cycle}]`;
+    shell.handleHostMessage({ t: 'winset', control: 'tgui-window-9', params: 'is-visible=true;size=920x780' });
+    shell.handleHostMessage({
+      t: 'winset',
+      control: id,
+      params: 'parent=tgui-window-9.browser;type=map;pos=12,180;size=272x272;is-visible=true',
+    });
+    const sub = shell.subMaps.get(id);
+    assert.ok(sub, `cycle ${cycle} must mount submap`);
+    assert.equal(sub.parent, 'tgui-window-9');
+    assert.equal(sub.canvas.style.left, '12px');
+    assert.equal(sub.canvas.style.top, '180px');
+
+    // Simulate iframe BRIDGE reporting layout shift + scroll clip via dmrunSubmap.
+    const gen = 1;
+    window.dispatchEvent(new window.MessageEvent('message', {
+      source: win.frame.contentWindow,
+      data: {
+        generation: gen,
+        dmrunSubmap: { id, pos: [12, 164], size: [272, 272], visible: true, clip: [14, 0, 0, 0] },
+      },
+    }));
+    assert.equal(sub.canvas.style.top, '164px');
+    assert.equal(sub.canvas.style.clipPath, 'inset(14px 0px 0px 0px)');
+    assert.equal(sub.canvas.hidden, false);
+
+    // Detach on close.
+    shell.handleHostMessage({ t: 'winset', control: id, params: 'parent=' });
+    assert.equal(shell.subMaps.has(id), false);
+    assert.equal(sub.canvas.isConnected, false);
+    shell.handleHostMessage({ t: 'winset', control: 'tgui-window-9', params: 'is-visible=false' });
+  }
+
+  // Reloading window HTML clears any stale submaps attached to that window.
+  shell.handleHostMessage({
+    t: 'winset',
+    control: 'character_preview_stale',
+    params: 'parent=tgui-window-9;type=map;pos=10,20;size=100x100',
+  });
+  assert.equal(shell.subMaps.has('character_preview_stale'), true);
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-window-9;file=tgui.html', html: '<html><body>Fresh</body></html>' });
+  assert.equal(shell.subMaps.has('character_preview_stale'), false);
+});
+
+test('native shell :map right-click parity ignores secondary MAP defaults (#179) and allows 160px sidebar (#181)', (t) => {
+  const { document, shell } = createHarness(t);
+  shell.handleHostMessage({
+    t: 'skin',
+    skin: {
+      windows: {
+        map_screen: {
+          elems: [
+            { id: 'map_screen', type: 'MAIN', size: '640x480' },
+            { id: 'map', type: 'MAP', 'is-default': 'true', 'right-click': 'true' },
+          ],
+        },
+        preferences_window: {
+          elems: [
+            { id: 'preferences_window', type: 'MAIN', size: '960x780' },
+            { id: 'map', type: 'MAP', 'right-click': 'false' },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(shell.skinWinget('map', 'right-click'), 'true');
+  assert.equal(shell.skinWinget(':map', 'right-click'), 'true');
+  assert.equal(shell.skinWinget('map_screen.map', 'right-click'), 'true');
+  shell.handleHostMessage({ t: 'winset', control: '', params: ':map.right-click=false' });
+  assert.equal(shell.skinWinget('map', 'right-click'), 'false');
+  shell.handleHostMessage({ t: 'winset', control: ':map', params: 'right-click=true' });
+  assert.equal(shell.skinWinget('map_screen.map', 'right-click'), 'true');
+
+  // Sidebar shrinks cleanly down to 160px.
+  const vsplit = document.getElementById('vsplit');
+  assert.equal(vsplit.getAttribute('aria-valuemin'), '160');
+  shell.setSidebarWidth(160);
+  assert.equal(document.getElementById('side').style.width, '160px');
+  shell.setSidebarWidth(100);
+  assert.equal(document.getElementById('side').style.width, '160px');
+});
+
+test('IME-guarded map_key, map_pointer, SkinWindows, context_menu, prompt, link, measure, and render_icon', async (t) => {
+  const { window, document, shell, sent } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  const view = document.getElementById('view');
+  view.focus();
+
+  // Pointer forwarding on transparent #view.
+  sent.length = 0;
+  view.dispatchEvent(new window.MouseEvent('pointerdown', { clientX: 120, clientY: 240, button: 0, buttons: 1, shiftKey: true, bubbles: true }));
+  view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 130, clientY: 250, button: 0, buttons: 1, bubbles: true }));
+  view.dispatchEvent(new window.MouseEvent('pointerup', { clientX: 130, clientY: 250, button: 0, buttons: 0, bubbles: true }));
+  const ptrs = sent.filter((m) => m.t === 'map_pointer');
+  assert.deepEqual(ptrs.map((p) => p.kind), ['down', 'move', 'up']);
+  assert.equal(ptrs[0].x, 120);
+  assert.equal(ptrs[0].y, 240);
+  assert.equal(ptrs[0].shift, true);
+
+  // pointercancel must forward kind='cancel' (never synthesizing 'up' / Click).
+  sent.length = 0;
+  view.dispatchEvent(new window.MouseEvent('pointerdown', { clientX: 120, clientY: 240, button: 0, buttons: 1, bubbles: true }));
+  view.dispatchEvent(new window.MouseEvent('pointercancel', { clientX: 120, clientY: 240, button: 0, buttons: 0, bubbles: true }));
+  assert.deepEqual(sent.filter((m) => m.t === 'map_pointer').map((p) => p.kind), ['down', 'cancel']);
+
+  // Keyboard forwarding + IME guard.
+  sent.length = 0;
+  view.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyW', key: 'w', bubbles: true }));
+  view.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'KeyW', key: 'w', bubbles: true }));
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'map_key').map((m) => [m.kind, m.code]),
+    [['down', 'KeyW'], ['up', 'KeyW']],
+  );
+
+  // While IME composing inside an editable input (#cmd), map_key is suppressed & held keys released;
+  // on the non-editable map stage (#view), physical e.code still forwards so CJK IME does not break hotkeys.
+  sent.length = 0;
+  const cmdInput = document.getElementById('cmd');
+  view.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyA', key: 'a', bubbles: true }));
+  cmdInput.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  cmdInput.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyB', key: 'b', bubbles: true }));
+  cmdInput.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyC', key: 'c', isComposing: true, bubbles: true }));
+  cmdInput.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'map_key').map((m) => [m.kind, m.code]),
+    [['down', 'KeyA'], ['up', 'KeyA']],
+  );
+
+  sent.length = 0;
+  view.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'Semicolon', key: '；', isComposing: true, bubbles: true }));
+  view.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'Semicolon', key: '；', bubbles: true }));
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'map_key').map((m) => [m.kind, m.code]),
+    [['down', 'Semicolon'], ['up', 'Semicolon']],
+  );
+
+  // SkinWindows button dispatches command.
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'winset', control: 'quickpanel', params: 'is-visible=true' });
+  const skinBtn = document.querySelector('button[data-skin-control="quickpanel.pingbtn"]');
+  assert.ok(skinBtn);
+  skinBtn.click();
+  assert.deepEqual(sent.find((m) => m.t === 'command'), { t: 'command', text: 'say hello' });
+
+  // tgui_say opens frameless and claims focus on load + winset focus=true.
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui_say;size=231x30', html: '<html><body><input id="say"/></body></html>' });
+  const tguiSay = shell.windows.get('tgui_say');
+  assert.ok(tguiSay);
+  assert.equal(shell.shown(tguiSay), false);
+  shell.handleHostMessage({ t: 'winset', control: 'tgui_say', params: 'is-visible=true;focus=true' });
+  assert.equal(shell.shown(tguiSay), true);
+  assert.equal(tguiSay.box.classList.contains('framed'), false);
+
+  // Legacy statpanels, verbs, and chat print fallback work before docked TGUI takes over.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'statpanels',
+    active: 'Status',
+    panels: [
+      { name: 'Status', lines: [['Time', '12:00'], ['Mob', 'ClickMe', 777]] },
+      { name: 'Admin', lines: [['Mode', 'Normal']] },
+    ],
+  });
+  const statLink = document.querySelector('#stat-body a');
+  assert.ok(statLink);
+  statLink.click();
+  assert.deepEqual(sent.find((m) => m.t === 'stat_click'), { t: 'stat_click', id: 777 });
+  const adminTab = [...document.querySelectorAll('#stat-tabs button')].find((b) => b.textContent === 'Admin');
+  assert.ok(adminTab);
+  adminTab.click();
+  assert.deepEqual(sent.find((m) => m.t === 'statpanel'), { t: 'statpanel', name: 'Admin' });
+  shell.handleHostMessage({ t: 'chat', text: '<span class="notice">Hello <a href="?ping=1">world</a></span>' });
+  assert.match(document.getElementById('out').textContent, /Hello world/);
+  document.querySelector('#out a').click();
+  assert.deepEqual(sent.find((m) => m.t === 'topic'), { t: 'topic', href: '?ping=1' });
+
+  // Context menu emits context_menu_select with id/proc/holder + verb/target.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'context_menu',
+    request: 7,
+    x: 200,
+    y: 180,
+    items: [{ id: 42, name: 'Table', verbs: [{ proc: 'examine', holder: 9, name: 'Examine', cat: 'Object' }] }],
+  });
+  const menuBtn = document.querySelector('.map-context button');
+  assert.ok(menuBtn);
+  menuBtn.click();
+  assert.deepEqual(sent.find((m) => m.t === 'context_menu_select'), {
+    t: 'context_menu_select', id: 42, proc: 'examine', holder: 9, verb: 'examine', target: '42',
+  });
+
+  // Prompt modal emits prompt_reply.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'prompt',
+    id: 88,
+    kind: 'alert',
+    title: 'Confirm',
+    message: 'Join round?',
+    choices: ['Yes', 'No'],
+    cancelable: true,
+  });
+  const choiceBtn = document.querySelector('.modal-choices button');
+  assert.ok(choiceBtn);
+  choiceBtn.click();
+  assert.deepEqual(sent.find((m) => m.t === 'prompt_reply'), { t: 'prompt_reply', id: 88, value: 'Yes' });
+
+  // External link vs byond topic link.
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'link', url: 'https://wiki.novasector.example/Guide' });
+  shell.handleHostMessage({ t: 'link', url: 'byond://?action=join' });
+  assert.deepEqual(sent, [
+    { t: 'open_external', url: 'https://wiki.novasector.example/Guide' },
+    { t: 'topic', href: '?action=join' },
+  ]);
+
+  // MeasureText replies via measure_reply.
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'measure', id: 91, text: '<span>Hello</span>', style: 'font-size: 12px', width: 200 });
+  await new Promise((r) => setTimeout(r, 20));
+  const measureReply = sent.find((m) => m.t === 'measure_reply' && m.id === 91);
+  assert.ok(measureReply);
+  assert.equal(typeof measureReply.width, 'number');
+  assert.equal(typeof measureReply.height, 'number');
+
+  // RenderIcon replies via render_icon_reply with dataUrl and raw png base64.
+  sent.length = 0;
+  shell.handleHostMessage({ t: 'render_icon', id: 92, app: {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const renderReply = sent.find((m) => m.t === 'render_icon_reply' && m.id === 92);
+  assert.ok(renderReply);
+  assert.match(renderReply.dataUrl, /^data:image\/png;base64,/);
+  assert.equal(renderReply.png, renderReply.dataUrl.split(',')[1]);
+});
+
+test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay telemetry, and native launcher mode', (t) => {
+  const { window, document, shell, sent } = createHarness(t, { stageWidth: 820, stageHeight: 690, dpr: 1 });
+
+  // Frameless game titlebar drag, maximize, minimize, close, and resize strips.
+  sent.length = 0;
+  const drag = document.getElementById('gtb-drag');
+  drag.dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  drag.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  document.getElementById('gtb-win-min').click();
+  document.getElementById('gtb-win-max').click();
+  document.getElementById('gtb-win-close').click();
+  document.querySelector('[data-resize-dir="se"]').dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action'),
+    [
+      { t: 'native_action', action: 'window_drag' },
+      { t: 'native_action', action: 'window_toggle_maximize' },
+      { t: 'native_action', action: 'window_minimize' },
+      { t: 'native_action', action: 'window_toggle_maximize' },
+      { t: 'native_action', action: 'window_close' },
+      { t: 'native_action', action: 'window_resize', payload: { dir: 'se' } },
+    ],
+  );
+
+  // window_state maximized suppresses outer resize strip drags and updates body dataset.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'window_state',
+    maximized: true,
+    fullscreen: false,
+    frameless: true,
+    isGameWindow: true,
+    platform: 'windows',
+  });
+  assert.equal(document.body.dataset.windowMaximized, 'true');
+  assert.equal(document.body.dataset.windowPlatform, 'windows');
+  assert.ok(sent.some((m) => m.t === 'stage_rect'));
+  sent.length = 0;
+  document.querySelector('[data-resize-dir="e"]').dispatchEvent(new window.MouseEvent('mousedown', { button: 0, bubbles: true }));
+  assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'window_resize'), false);
+
+  // Opening SettingsOverlay blocks map_key forwarding; developerMode=false hides telemetry & backend readouts.
+  const baseSettings = {
+    t: 'native_settings_state',
+    themeMode: 'dark',
+    uiScale: 1.0,
+    locale: 'zh-Hans',
+    playerName: 'Pilot',
+    preferBinaryView: true,
+    movementPrediction: true,
+    developerMode: false,
+    render: {
+      preset: 'ultra',
+      resolutionScale: 1.0,
+      smoothCamera: true,
+      antiAliasing: false,
+      fogOfWar: true,
+      radianceCascades: true,
+      giIntensity: 1.2,
+      vsync: true,
+      maxFps: 120,
+    },
+    audio: {
+      muted: false,
+      master: 0.8,
+      music: 0.6,
+      sfx: 0.9,
+      ambience: 0.5,
+      spatialAcoustics: true,
+      occlusionStrength: 0.9,
+      reverbAmount: 0.4,
+    },
+    directoryMirrors: ['https://dmrun.org/api/v1/servers'],
+    ssoProviders: [],
+    backends: {
+      audio: 'Rodio',
+      webview: 'WebView2',
+      gpu: 'NVIDIA RTX 4070',
+      gpuBackend: 'Dx12',
+      gpuDeviceType: 'DiscreteGpu',
+    },
+  };
+  shell.handleHostMessage(baseSettings);
+  document.getElementById('gtb-settings').click();
+  assert.equal(shell.settingsOverlay.isOpen, true);
+  assert.equal(document.getElementById('gtb-metrics').hidden, true);
+  assert.equal(document.querySelector('[data-settings-tab="telemetry"]').hidden, true);
+  assert.equal(document.querySelector('.dm-acoustic-box').hidden, true);
+  assert.equal(document.querySelector('.dm-dev-backends').hidden, true);
+  assert.equal(document.querySelector('[data-section="telemetry"]').hidden, true);
+
+  // Enabling developerMode reveals #gtb-metrics, telemetry tab/section, acoustics box, and backend readouts.
+  shell.handleHostMessage({ ...baseSettings, developerMode: true });
+  assert.equal(document.getElementById('gtb-metrics').hidden, false);
+  assert.equal(document.querySelector('[data-settings-tab="telemetry"]').hidden, false);
+  assert.equal(document.querySelector('.dm-acoustic-box').hidden, false);
+  assert.equal(document.querySelector('.dm-dev-backends').hidden, false);
+  assert.equal(document.querySelector('[data-section="telemetry"]').hidden, false);
+
+  shell.handleHostMessage({
+    t: 'native_telemetry',
+    fps: 180,
+    avgFrameMs: 5.4,
+    p99FrameMs: 7.9,
+    frameHistoryMs: [5.2, 5.4, 5.5, 5.3, 6.1],
+    gpu: 'NVIDIA RTX 4070',
+    backend: 'Dx12',
+    deviceType: 'DiscreteGpu',
+    drawCalls: 42,
+    spriteInstances: 3120,
+    uploadedTextures: 18,
+    activePlanes: 9,
+    gpuParticlesActive: 240,
+    radianceCascadesEnabled: true,
+    radianceCascadesMs: 0.45,
+    megaAtlas: { activeLayers: 3, maxLayers: 64, entries: 1240, utilization: 0.37, evictions: 0 },
+    acoustic: {
+      inVacuum: false,
+      listenerInVacuum: false,
+      wallsOccluded: 2,
+      lowpassCutoffHz: 1850,
+      reverbMix: 0.32,
+      vacuumAttenuation: 1,
+      pan: -0.25,
+      occludedCuesTotal: 14,
+      spatialCuesTotal: 90,
+    },
+  });
+  const drawerText = document.getElementById('dm-settings-overlay').textContent;
+  assert.match(drawerText, /180 FPS/);
+  assert.match(drawerText, /Mega-Atlas 3 \/ 64/);
+  assert.match(drawerText, /1850 Hz/);
+
+  // Turning developerMode back off via Settings checkbox hides #gtb-metrics and resets F3 HUD.
+  document.getElementById('gtb-metrics').click();
+  assert.equal(document.getElementById('performance-hud').hidden, false);
+  const devChk = document.getElementById('dm-opt-dev-mode');
+  devChk.checked = false;
+  devChk.dispatchEvent(new window.Event('change'));
+  assert.equal(document.getElementById('gtb-metrics').hidden, true);
+  assert.equal(document.getElementById('performance-hud').hidden, true);
+  assert.equal(document.querySelector('[data-settings-tab="telemetry"]').hidden, true);
+  assert.equal(document.querySelector('.dm-acoustic-box').hidden, true);
+  assert.equal(document.querySelector('.dm-dev-backends').hidden, true);
+  assert.equal(document.querySelector('[data-section="telemetry"]').hidden, true);
+
+  // Synced maxFps & vsync from native_settings_state reflect in SettingsOverlay and emit coordinated patches.
+  // Because maxFps=120 is active (fixed cap), VSync toggle is mutually exclusive (unchecked) until switched to 'vsync'.
+  assert.equal(document.getElementById('dm-opt-vsync').checked, false);
+  const maxFpsSel = document.getElementById('dm-opt-max-fps');
+  assert.equal(maxFpsSel.value, '120');
+  sent.length = 0;
+  maxFpsSel.value = '60';
+  maxFpsSel.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(
+    sent.find((m) => m.t === 'native_action' && m.action === 'update_settings')?.payload,
+    { render: { vsync: false, maxFps: 60 } },
+  );
+  // Toggling VSync ON switches FPS Limit to Match Display Refresh ('vsync') and emits { vsync: true, maxFps: 0 }.
+  sent.length = 0;
+  const vsyncChk = document.getElementById('dm-opt-vsync');
+  vsyncChk.checked = true;
+  vsyncChk.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(
+    sent.find((m) => m.t === 'native_action' && m.action === 'update_settings')?.payload,
+    { render: { vsync: true, maxFps: 0 } },
+  );
+  assert.equal(document.getElementById('dm-opt-max-fps').value, 'vsync');
+
+  // In-game launcher_toast with action button dispatches native_action and hides the toast on click.
+  sent.length = 0;
+  shell.handleHostMessage({
+    t: 'launcher_toast',
+    message: 'Binary view protocol updated. Reconnect to apply.',
+    severity: 'info',
+    action: 'reconnect',
+    actionLabel: 'Reconnect',
+    ttlMs: 8000,
+  });
+  const toastActionBtn = document.getElementById('toast-action');
+  assert.equal(toastActionBtn.hidden, false);
+  assert.equal(toastActionBtn.textContent, 'Reconnect');
+  toastActionBtn.click();
+  assert.deepEqual(
+    sent.find((m) => m.t === 'native_action' && m.action === 'reconnect'),
+    { t: 'native_action', action: 'reconnect' },
+  );
+
+  // Map keys must NOT leak while SettingsOverlay is open.
+  sent.length = 0;
+  document.getElementById('view').dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyW', key: 'w', bubbles: true }));
+  assert.equal(sent.some((m) => m.t === 'map_key'), false);
+
+  shell.settingsOverlay.close();
+
+  // Settings button uses distinct 3-knob horizontal sliders SVG (never sun/gear lookalike).
+  assert.equal(document.querySelectorAll('#gtb-settings svg circle').length, 3);
+  assert.equal(document.getElementById('btn-settings'), null);
+
+  // Native Launcher mode renders LauncherApp, honors initialTab & updater_state, and dispatches launcher_launch_game / check_update / install_update.
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  shell.handleHostMessage({
+    t: 'launcher_state',
+    version: '0.9.0',
+    initialTab: 'studio',
+    favorites: [{ name: 'Orbital Alpha', address: 'https://alpha.example', description: 'Station Alpha', featured: true }],
+    recentAddresses: [],
+    directory: { loading: false, activeMirror: 'https://dmrun.org/api/v1/servers', error: null, servers: [], discoveredMirrors: [] },
+    probes: { 'https://alpha.example': { online: true, players: 42, rttMs: 18 } },
+    sessions: {},
+    local: { dir: '', entries: [], error: null, runningDme: null },
+    studio: {
+      workspace: '',
+      remoteUrl: '',
+      remoteTokenSet: false,
+      detectedWorkspaces: [],
+      assetCounts: null,
+      engineAvailable: true,
+      enginePath: '/usr/bin/dmrun',
+      studioDistAvailable: true,
+      vscodeExtPath: null,
+      fleet: { remote: false, loading: false, error: null, instances: [] },
+    },
+  });
+  assert.equal(shell.launcher.getTab(), 'studio');
+  shell.launcher.selectTab('home');
+  assert.match(document.getElementById('launcher-root').textContent, /Orbital Alpha/);
+  sent.length = 0;
+  document.getElementById('dm-hero-play').click();
+  assert.deepEqual(
+    sent.find((m) => m.t === 'native_action' && m.action === 'launcher_launch_game'),
+    { t: 'native_action', action: 'launcher_launch_game', payload: { address: 'https://alpha.example', title: 'Orbital Alpha' } },
+  );
+
+  // Inbound updater_state updates both Launcher top banner and SettingsOverlay updater card.
+  shell.handleHostMessage({
+    t: 'updater_state',
+    status: 'available',
+    currentVersion: '0.9.0',
+    latestVersion: '0.9.1',
+    assetName: 'DMRun-Client-Setup-x86_64.exe',
+    totalBytes: 25 * 1024 * 1024,
+    releaseNotes: 'Native updater test',
+  });
+  assert.equal(document.getElementById('dm-update-banner').hidden, false);
+  sent.length = 0;
+  document.getElementById('dm-update-install-btn').click();
+  assert.deepEqual(
+    sent.find((m) => m.t === 'native_action' && m.action === 'install_update'),
+    { t: 'native_action', action: 'install_update' },
+  );
+  shell.settingsOverlay.open('update');
+  sent.length = 0;
+  document.getElementById('dm-updater-check-btn').click();
+  assert.deepEqual(
+    sent.find((m) => m.t === 'native_action' && m.action === 'check_update'),
+    { t: 'native_action', action: 'check_update' },
+  );
+  shell.settingsOverlay.close();
+
+  // Inbound studio_embed_open renders Studio directly INSIDE the Native App (no browser URL bar or external jump!).
+  shell.handleHostMessage({
+    t: 'studio_embed_open',
+    url: 'http://127.0.0.1:43123/studio-proxy/?persona=dmi&tool=dmi#atelier',
+    persona: 'dmi',
+    title: 'DMI 像素工坊 · tgstation',
+    rawUrl: 'http://127.0.0.1:8394/?persona=dmi#atelier',
+  });
+  const embed = document.getElementById('dm-studio-embed');
+  assert.equal(embed.hidden, false);
+  assert.equal(document.getElementById('dm-studio-embed-ext'), null);
+  assert.equal(document.getElementById('dm-studio-embed-url'), null);
+  const frame = document.getElementById('dm-studio-embed-frame');
+  assert.ok(frame);
+  assert.equal(frame.className, 'dm-studio-frame');
+  assert.equal(frame.getAttribute('sandbox'), null, 'iframe must preserve same-origin cookies for /studio-proxy/');
+  const dmiUrl = new URL(frame.src);
+  assert.equal(dmiUrl.pathname, '/studio-proxy/');
+  assert.equal(dmiUrl.searchParams.get('persona'), 'dmi');
+  assert.equal(dmiUrl.searchParams.get('tool'), 'dmi');
+  assert.equal(dmiUrl.searchParams.get('embed'), '1');
+  assert.equal(dmiUrl.searchParams.get('dmrun_tok'), 'testtok123');
+  assert.equal(dmiUrl.hash, '#atelier');
+  assert.match(document.getElementById('dm-studio-embed-back').textContent, /返回工坊/);
+
+  // Operator Console opens in the same embedded view with "返回服主台" and embed=1.
+  shell.handleHostMessage({
+    t: 'studio_embed_open',
+    url: 'http://127.0.0.1:43123/studio-proxy/?persona=operator#operator',
+    persona: 'operator',
+    title: 'Operator Console',
+    rawUrl: 'http://127.0.0.1:8394/?persona=operator#operator',
+  });
+  assert.match(document.getElementById('dm-studio-embed-back').textContent, /返回服主台/);
+  const opUrl = new URL(document.getElementById('dm-studio-embed-frame').src);
+  assert.equal(opUrl.searchParams.get('persona'), 'operator');
+  assert.equal(opUrl.searchParams.get('embed'), '1');
+  assert.equal(opUrl.hash, '#operator');
+
+  // Inbound studio_embed_close tears down the embedded Studio cleanly.
+  shell.handleHostMessage({ t: 'studio_embed_close' });
+  assert.equal(document.getElementById('dm-studio-embed').hidden, true);
+  assert.equal(document.getElementById('dm-studio-embed-frame'), null);
+});
+
+test('in-game launcher_toast auto-dismisses & hides launcher button; blocking reboot/replaced/denied banners keep actions and close', async (t) => {
+  const { document, shell, sent } = createHarness(t);
+
+  const toast = document.getElementById('toast');
+  const toastText = document.getElementById('toast-text');
+  const toastAction = document.getElementById('toast-action');
+  const toastLauncher = document.getElementById('toast-launcher');
+  const toastClose = document.getElementById('toast-close');
+
+  // Non-blocking in-game launcher_toast hides #toast-launcher, shows #toast-close, dismisses on click.
+  shell.handleHostMessage({
+    t: 'launcher_toast',
+    message: '已更新站点目录镜像源。',
+    severity: 'success',
+    ttlMs: 4000,
+  });
+  assert.equal(toast.classList.contains('on'), true);
+  assert.equal(toast.dataset.severity, 'success');
+  assert.equal(toastText.textContent, '已更新站点目录镜像源。');
+  assert.equal(toastAction.hidden, true);
+  assert.equal(toastLauncher.hidden, true);
+  assert.equal(toastClose.hidden, false);
+
+  toastClose.click();
+  assert.equal(toast.classList.contains('on'), false);
+
+  // Auto-dismisses after ttlMs.
+  shell.handleHostMessage({
+    t: 'launcher_toast',
+    message: '已更新站点目录镜像源。',
+    severity: 'info',
+    ttlMs: 30,
+  });
+  assert.equal(toast.classList.contains('on'), true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(toast.classList.contains('on'), false);
+
+  // Blocking reboot, replaced, and denied banners show #toast-launcher, #toast-action, and #toast-close.
+  for (const [msg, expectedSeverity] of [
+    [{ t: 'reboot' }, 'warning'],
+    [{ t: 'replaced' }, 'warning'],
+    [{ t: 'denied', message: 'Access denied' }, 'error'],
+  ]) {
+    shell.handleHostMessage(msg);
+    assert.equal(toast.classList.contains('on'), true);
+    assert.equal(toast.dataset.severity, expectedSeverity);
+    assert.equal(toastAction.hidden, false);
+    assert.equal(toastLauncher.hidden, false);
+    assert.equal(toastClose.hidden, false);
+    sent.length = 0;
+    toastAction.click();
+    assert.equal(sent.some((m) => m.t === 'native_action' && m.action === 'reconnect'), true);
+    toastClose.click();
+    assert.equal(toast.classList.contains('on'), false);
+  }
+});
+
+test('KeyComboModal auto-focus, winget default.* "*", global shortcut shield, F3 gating, dmrunHotkey, and pointermove rAF coalescing', async (t) => {
+  const { window, document, shell, sent, frameMessages, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+
+  // 1) Hidden -> visible floating TGUI window auto-focuses & posts dmrunRestoreFocus; focus=false and tooltip stay unfocused.
+  const view = document.getElementById('view');
+  view.focus();
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'tgui-window-keybind' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-window-keybind;file=tgui.html;titlebar=0', html: '<html><body><div tabindex="-1"></div></body></html>' });
+  const kb = shell.windows.get('tgui-window-keybind');
+  assert.ok(kb);
+  postFromFrame(kb.frame, { dmrunDocumentLoaded: 1 });
+  frameMessages.get(kb.frame).length = 0;
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-keybind', params: 'is-visible=true' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(document.activeElement, kb.frame);
+  assert.ok(frameMessages.get(kb.frame).some((m) => m.dmrunRestoreFocus === true && m.generation === 1));
+
+  // focus=false preserves non-focusing behavior.
+  view.focus();
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-keybind', params: 'is-visible=false' });
+  frameMessages.get(kb.frame).length = 0;
+  shell.handleHostMessage({ t: 'winset', control: 'tgui-window-keybind', params: 'focus=false;is-visible=true' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(document.activeElement, view);
+  assert.equal(frameMessages.get(kb.frame).some((m) => m.dmrunRestoreFocus === true), false);
+
+  // Passive tooltip stays unfocused on reveal.
+  shell.handleHostMessage({ t: 'browse', options: 'window=tooltip;size=160x40', html: '<div>Tip</div>' });
+  const tip = shell.windows.get('tooltip');
+  postFromFrame(tip.frame, { dmrunDocumentLoaded: 1 });
+  shell.handleHostMessage({ t: 'winset', control: 'tooltip', params: 'is-visible=true' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(document.activeElement, view);
+
+  // 2) winget("default.*", ["*"]) via byond://winget expands quoted flat keys.
+  shell.handleHostMessage({ t: 'winset', control: 'default.f3skill', params: 'parent=default;name=F3;command="Cast \\"Fireball\\""' });
+  frameMessages.get(kb.frame).length = 0;
+  postFromFrame(kb.frame, { dmrunCall: 'byond://winget?id=default.*&property=*&callback=hk_cb', generation: 1 });
+  const hkReply = frameMessages.get(kb.frame).find((m) => m.dmrunCallback?.name === 'hk_cb');
+  assert.equal(hkReply?.dmrunCallback?.value['default.f3skill.name'], '"F3"');
+  assert.equal(hkReply?.dmrunCallback?.value['default.f3skill.command'], '"Cast \\"Fireball\\""');
+
+  // 3) F3 HUD is gated by developerMode && !macros.has('F3') && !macros.has('ANY').
+  //    NOVA_SKIN has ANY macro -> F3 sends map_key instead of toggling performance HUD.
+  view.focus();
+  sent.length = 0;
+  const f3Ev = new window.KeyboardEvent('keydown', { code: 'F3', key: 'F3', bubbles: true, cancelable: true });
+  view.dispatchEvent(f3Ev);
+  assert.equal(f3Ev.defaultPrevented, true);
+  assert.equal(document.getElementById('performance-hud').hidden, true);
+  assert.ok(sent.some((m) => m.t === 'map_key' && m.kind === 'down' && m.code === 'F3'));
+  view.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'F3', key: 'F3', bubbles: true, cancelable: true }));
+
+  // 4) F1-F12 pressed while focus is in #cmd forwards map_key and prevents browser default.
+  const cmd = document.getElementById('cmd');
+  cmd.focus();
+  sent.length = 0;
+  const cmdF3 = new window.KeyboardEvent('keydown', { code: 'F3', key: 'F3', bubbles: true, cancelable: true });
+  cmd.dispatchEvent(cmdF3);
+  assert.equal(cmdF3.defaultPrevented, true);
+  assert.ok(sent.some((m) => m.t === 'map_key' && m.kind === 'down' && m.code === 'F3'));
+  cmd.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'F3', key: 'F3', bubbles: true, cancelable: true }));
+  assert.ok(sent.some((m) => m.t === 'map_key' && m.kind === 'up' && m.code === 'F3'));
+
+  // Ctrl+S inside #cmd is prevented by shortcut shield (never leaks Save Page), while Ctrl+C is allowed.
+  const cmdCtrlS = new window.KeyboardEvent('keydown', { code: 'KeyS', key: 's', ctrlKey: true, bubbles: true, cancelable: true });
+  cmd.dispatchEvent(cmdCtrlS);
+  assert.equal(cmdCtrlS.defaultPrevented, true);
+  const cmdCtrlC = new window.KeyboardEvent('keydown', { code: 'KeyC', key: 'c', ctrlKey: true, bubbles: true, cancelable: true });
+  cmd.dispatchEvent(cmdCtrlC);
+  assert.equal(cmdCtrlC.defaultPrevented, false);
+
+  // Global shortcut shield also protects Launcher mode (while preserving Ctrl+K quick connect).
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  const launcherF5 = new window.KeyboardEvent('keydown', { code: 'F5', key: 'F5', bubbles: true, cancelable: true });
+  window.dispatchEvent(launcherF5);
+  assert.equal(launcherF5.defaultPrevented, true);
+  const launcherCtrlS = new window.KeyboardEvent('keydown', { code: 'KeyS', key: 's', ctrlKey: true, bubbles: true, cancelable: true });
+  document.getElementById('launcher-root').dispatchEvent(launcherCtrlS);
+  assert.equal(launcherCtrlS.defaultPrevented, true);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+
+  // Middle mousedown, auxclick, dragover, drop are all prevented.
+  const midDown = new window.MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(midDown);
+  assert.equal(midDown.defaultPrevented, true);
+  const auxEv = new window.MouseEvent('auxclick', { button: 3, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(auxEv);
+  assert.equal(auxEv.defaultPrevented, true);
+  const dragEv = new window.Event('dragover', { bubbles: true, cancelable: true });
+  document.body.dispatchEvent(dragEv);
+  assert.equal(dragEv.defaultPrevented, true);
+  const dropEv = new window.Event('drop', { bubbles: true, cancelable: true });
+  document.body.dispatchEvent(dropEv);
+  assert.equal(dropEv.defaultPrevented, true);
+
+  // 5) { dmrunHotkey } from an iframe forwards map_key down & up to Rust.
+  sent.length = 0;
+  postFromFrame(kb.frame, { dmrunHotkey: { kind: 'down', code: 'F5', key: 'F5', shift: false, ctrl: false, alt: false, repeat: false }, generation: 1 });
+  postFromFrame(kb.frame, { dmrunHotkey: { kind: 'up', code: 'F5', key: 'F5', shift: false, ctrl: false, alt: false, repeat: false }, generation: 1 });
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'map_key').map((m) => [m.kind, m.code]),
+    [['down', 'F5'], ['up', 'F5']],
+  );
+
+  // 6) pointermove rAF coalescing: 5 rapid moves emit 1 latest move on rAF;
+  //    rapid moves followed by pointerdown/wheel flush latest move synchronously BEFORE down/wheel!
+  sent.length = 0;
+  for (let i = 1; i <= 5; i++) {
+    view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: i * 10, clientY: i * 20, bubbles: true }));
+  }
+  assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 0, 'moves must wait for rAF');
+  await new Promise((r) => setTimeout(r, 15));
+  const coalesced = sent.filter((m) => m.t === 'map_pointer');
+  assert.equal(coalesced.length, 1);
+  assert.equal(coalesced[0].kind, 'move');
+  assert.equal(coalesced[0].x, 50);
+  assert.equal(coalesced[0].y, 100);
+
+  sent.length = 0;
+  view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 11, clientY: 22, bubbles: true }));
+  view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 77, clientY: 88, bubbles: true }));
+  view.dispatchEvent(new window.MouseEvent('pointerdown', { clientX: 77, clientY: 88, button: 0, buttons: 1, bubbles: true }));
+  const clickSeq = sent.filter((m) => m.t === 'map_pointer');
+  assert.deepEqual(clickSeq.map((m) => [m.kind, m.x, m.y]), [['move', 77, 88], ['down', 77, 88]]);
+  // Ensure no duplicate stale rAF move fires after synchronous flush.
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 2);
+});
+
+test('native_session_reset clears stale statbrowser/TGUI windows, mounts replacement iframe before srcdoc, and input.focus=false blurs cmd', (t) => {
+  const { shell, document, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'browse', options: 'window=statbrowser;file=statbrowser.html', html: '<div>old stat</div>' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui-window-1;file=tgui.html;size=400x300', html: '<div>old tgui</div>' });
+  const oldStat = shell.windows.get('statbrowser');
+  assert.ok(oldStat);
+  postFromFrame(oldStat.frame, { dmrunDocumentLoaded: 1 });
+  assert.equal(oldStat.box.style.display, '');
+
+  // Reloading statbrowser mounts the replacement iframe into the live DOM BEFORE srcdoc is assigned.
+  let wasConnectedOnSrcdoc = null;
+  const origCreateElement = document.createElement.bind(document);
+  document.createElement = (tag, ...rest) => {
+    const el = origCreateElement(tag, ...rest);
+    if (String(tag).toLowerCase() === 'iframe') {
+      const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'srcdoc');
+      if (desc?.set) {
+        Object.defineProperty(el, 'srcdoc', {
+          configurable: true,
+          get() { return desc.get.call(this); },
+          set(v) {
+            wasConnectedOnSrcdoc = this.isConnected;
+            return desc.set.call(this, v);
+          },
+        });
+      }
+    }
+    return el;
+  };
+  try {
+    shell.handleHostMessage({ t: 'browse', options: 'window=statbrowser;file=statbrowser.html', html: '<div>reloaded stat</div>' });
+  } finally {
+    document.createElement = origCreateElement;
+  }
+  assert.equal(wasConnectedOnSrcdoc, true, 'replacement iframe must be attached to DOM before srcdoc assignment');
+
+  // Reconnect session reset tears down all stale windows/iframes and overrides so the new session starts clean.
+  shell.handleHostMessage({ t: 'native_session_reset' });
+  assert.equal(shell.windows.size, 0);
+  assert.equal(document.querySelector('[data-control-id="statbrowser"]'), null);
+  assert.equal(document.querySelector('[data-control-id="tgui-window-1"]'), null);
+
+  // Fresh statbrowser after reset starts hidden until its own new document reports ready (gen = 1, dockReady = false).
+  shell.handleHostMessage({ t: 'browse', options: 'window=statbrowser;file=statbrowser.html', html: '<div>fresh stat</div>' });
+  const freshStat = shell.windows.get('statbrowser');
+  assert.ok(freshStat);
+  assert.equal(freshStat.box.style.display, 'none', 'fresh statbrowser after reset must not inherit stale dockReady');
+  postFromFrame(freshStat.frame, { dmrunDocumentLoaded: 1 });
+  assert.equal(freshStat.box.style.display, '');
+
+  // winset input.focus=false blurs #cmd and restores map focus.
+  const cmd = document.getElementById('cmd');
+  shell.handleHostMessage({ t: 'winset', control: 'mainwindow.input', params: 'focus=true' });
+  assert.equal(document.activeElement, cmd);
+  shell.handleHostMessage({ t: 'winset', control: 'mainwindow.input', params: 'focus=false' });
+  assert.notEqual(document.activeElement, cmd);
+
+  // Error boundary prevents malformed host packets from crashing the shell loop.
+  assert.doesNotThrow(() => shell.handleHostMessage(null));
+});

@@ -1,0 +1,93 @@
+/obj/color_default
+    color = "#abcd"
+/obj/alpha_last
+    color = "#11223344"
+    alpha = 90
+/obj/color_last
+    alpha = 90
+    color = "#11223344"
+/obj/alpha_last/child
+    color = "#33669988"
+/obj/color_last/child
+    alpha = 42
+/obj/alpha_color_base
+    color = "#11223380"
+/obj/alpha_color_base/rgb_child
+    color = "#445566"
+/obj/alpha_color_base/null_child
+    color = null
+/obj/alpha_color_base/alpha_child
+    alpha = 42
+/obj/rgb_color_base
+    color = rgb(17,34,51,128)
+/obj/rgb_color_base/child
+    color = "#ffffff"
+/image/alpha_color_base
+    color = "#abcd"
+/image/alpha_color_base/child
+    color = "#123456"
+/obj/repeated_alpha
+    alpha = 42
+    color = "#abcd"
+/obj/repeated_alpha
+    alpha = 50
+/obj/repeated_color
+    color = "#abcd"
+    alpha = 42
+/obj/repeated_color
+    color = "#12345678"
+#include "coloralpha_order.dm"
+/obj/include_order
+    alpha = 50
+#include "coloralpha_order.dm"
+/datum/ordinary
+    var/color
+    var/alpha = 255
+/world/New()
+    var/obj/color_default/A = new
+    var/obj/alpha_last/B = new
+    var/obj/color_last/C = new
+    var/obj/alpha_last/child/D = new
+    var/obj/color_last/child/E = new
+    world.log << "default [A.color] [A.alpha] [initial(A.color)] [initial(A.alpha)]"
+    world.log << "ordered [B.color] [B.alpha] [C.color] [C.alpha]"
+    world.log << "inherited [D.color] [D.alpha] [E.color] [E.alpha]"
+    var/obj/alpha_color_base/rgb_child/G = new
+    var/obj/alpha_color_base/null_child/H = new
+    var/obj/alpha_color_base/alpha_child/J = new
+    world.log << "parent color [G.color] [G.alpha] [H.color] [H.alpha] [J.color] [J.alpha]"
+    var/obj/rgb_color_base/child/R = new
+    var/image/alpha_color_base/P = new
+    var/image/alpha_color_base/child/S = new
+    world.log << "parent rgb [R.color] [R.alpha] [P.color] [P.alpha] [S.color] [S.alpha]"
+    var/obj/repeated_alpha/K = new
+    var/obj/repeated_color/L = new
+    world.log << "redefined [K.color] [K.alpha] [L.color] [L.alpha]"
+    var/obj/include_order/O = new
+    world.log << "reinclude [O.color] [O.alpha]"
+    var/obj/holder = new
+    holder.overlays += /obj/color_last
+    var/image/overlay = holder.overlays[1]
+    world.log << "overlay [overlay.color] [overlay.alpha]"
+    holder.overlays += /obj/color_default
+    var/image/overlay_default = holder.overlays[2]
+    world.log << "overlay_default [overlay_default.color] [overlay_default.alpha]"
+    var/image/I = new
+    I.color = "#ABCD"
+    world.log << "short [I.color] [I.alpha]"
+    I.color = "#11223380"
+    world.log << "rgba [I.color] [I.alpha]"
+    I.alpha = 64
+    world.log << "alpha [I.color] [I.alpha]"
+    I.color = "#AABBCC"
+    world.log << "rgb [I.color] [I.alpha]"
+    I.color = "#fff"
+    world.log << "white [I.color] [I.alpha]"
+    I.color = "green"
+    world.log << "name [I.color] [I.alpha]"
+    I.color = "bad-color"
+    world.log << "invalid [I.color] [I.alpha]"
+    var/datum/ordinary/F = new
+    F.color = "#11223380"
+    world.log << "ordinary [F.color] [F.alpha]"
+    del(world)

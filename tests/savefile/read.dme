@@ -1,0 +1,62 @@
+#include "types.dm"
+/proc/check(savefile/F, suffix)
+    F.ExportText("/", "export-[suffix].txt")
+    world.log << "metadata [F.byond_version] [F.byond_build]"
+    var/list/L
+    F["objects"] >> L
+    var/datum/record/A = L[2]
+    var/datum/record/B = L[3]
+    var/list/P = L[7]
+    world.log << "objects [A.label] [B.label] [A == L[4]] [A.peer == B] [B.peer == A] [L[A] == B] [L[/obj/item]] [A.shared == B.shared] [P[1] == P[2]] [P[1] == A.shared]"
+    F["cycle"] >> L
+    world.log << "cycle [L[1] == L]"
+    var/alist/K
+    F["alist"] >> K
+    world.log << "alist [K.len] [K[17]] [K["s"]] [K[/obj/item]]"
+    F["terminal_alist"] >> K
+    world.log << "empty alist [K.len]"
+    F["files"] >> L
+    world.log << "resources [md5(L[1])] [md5(L[2])] [L[1] == L[3]]"
+    var/icon/I
+    F["icon"] >> I
+    world.log << "icon [I.Width()] [I.Height()] [I.GetPixel(1,1)]"
+    var/obj/item/O
+    F["atom"] >> O
+    world.log << "atom [O.type] [O.overlays[1].icon_state] [O.overlays[1].pixel_x] [O.overlays[1].overlays.len] [O.underlays[1].icon_state]"
+    var/image/J
+    F["image"] >> J
+    world.log << "image [J.icon_state] [J.pixel_x] [J.overlays[1].icon_state]"
+    var/image/old
+    F["old_app"] >> old
+    world.log << "legacy appearance [old.icon_state] [old.dir] [old.layer] [old.pixel_x] [old.pixel_y] [old.pixel_z] [old.type] [istype(old)]"
+    F["geometry"] >> L
+    world.log << "geometry [L[1].c] [L[2].x] [L[3].z] [L[4].x] [L[4].z]"
+    F.cd = "/stream"
+    var/x
+    while(!F.eof)
+        F >> x
+        world.log << "stream [x]"
+    F.cd = "/"
+    world.log << "dirs [("gone" in F.dir)] [("empty" in F.dir)] [F["moved"]] [F["depth/a/b/c/d/e/f/g/h/i/j/k"]]"
+    F.Flush()
+/world/New()
+    var/savefile/F = new("corpus.sav")
+    check(F,"disk")
+    var/savefile/G = new('corpus.sav')
+    check(G,"resource")
+#ifdef LONG_TEXT
+    F.cd = "/long"
+    var/text
+    F >> text
+    world.log << "legacy length [length(text)] eof [F.eof]"
+    F >> text
+    world.log << "legacy next [isnull(text)] eof [F.eof]"
+    for(var/source in list("extended.sav", 'extended.sav'))
+        var/savefile/H = new(source)
+        H.cd = "/long"
+        H >> text
+        world.log << "extended length [length(text)] hash [md5(text)] eof [H.eof]"
+        H.ExportText("/", istext(source) ? "extended-disk.txt" : "extended-resource.txt")
+#endif
+    world.log << "finished"
+    shutdown()

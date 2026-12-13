@@ -1,0 +1,7 @@
+/datum/annotated
+	var/name = null as text|null
+	var/count = null as num|null
+/world/New()
+	var/datum/annotated/A = new
+	world.log << "annotations [isnull(A.name)] [isnull(A.count)]"
+	del world

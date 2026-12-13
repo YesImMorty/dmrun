@@ -1,0 +1,23 @@
+/proc/read_color(color)
+	try
+		var/list/components = rgb2num(color)
+		world.log << components.Join(",")
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	world.log << rgb(1.6, 2.5, 3.9)
+	world.log << rgb(1, 2, 3, 1.9)
+	world.log << rgb(-1, 2, 3, null)
+	world.log << rgb(h = 30, s = 100, v = 100, a = 1.9)
+	read_color("Green")
+	read_color("lime")
+	read_color("transparent")
+	read_color("#abcd")
+	read_color("#1234ffff")
+	read_color(null)
+	read_color(" #abcd")
+	read_color("#12345g")
+	read_color("#ff")
+	read_color(1)
+	del world

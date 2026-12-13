@@ -1,0 +1,40 @@
+// Generator matrix arithmetic and gradient interpolation in every color space.
+#define COLORSPACE_HSV 1
+#define COLORSPACE_HSL 2
+#define COLORSPACE_HCY 3
+/proc/show_values(list/values)
+	var/out = ""
+	for(var/value in values)
+		out += "[value] "
+	return out
+/world/New()
+	var/generator/A = generator("vector", vector(2,3), vector(2,3)) * matrix(2,0,1, 0,3,-1)
+	var/vector/a = A.Rand()
+	world.log << "affine [a.x] [a.y] [a.len]"
+
+	var/list/rgb_matrix = list(1,0,0, 0,1,0, 0,0,1, 10,20,30)
+	var/generator/R = generator("vector", vector(1,2,3), vector(1,2,3)) * rgb_matrix
+	var/vector/r = R.Rand()
+	world.log << "rgb [r.x] [r.y] [r.z] [r.len]"
+
+	var/list/rgba_matrix = list(0,1,0,0, 0,0,1,0, 1,0,0,0, 0,0,0,1, 1,2,3,0)
+	var/generator/C = generator("vector", vector(2,3,4), vector(2,3,4)) * rgba_matrix
+	var/vector/c = C.Rand()
+	world.log << "rgba [c.x] [c.y] [c.z] [c.len]"
+
+	var/generator/M = generator("color", rgba_matrix, rgba_matrix) * 2
+	world.log << "matrix mul [show_values(M.Rand())]"
+	M = generator("color", rgba_matrix, rgba_matrix) / 2
+	world.log << "matrix div [show_values(M.Rand())]"
+	M = generator("color", rgba_matrix, rgba_matrix) + 1
+	world.log << "matrix add [show_values(M.Rand())]"
+
+	world.log << "rgb [gradient("#ff0000", "#0000ff", 0.5)]"
+	world.log << "hsv [gradient("#ff0000", "#0000ff", space=COLORSPACE_HSV, 0.5)]"
+	world.log << "hsl [gradient("#ff0000", "#0000ff", space=COLORSPACE_HSL, 0.5)]"
+	world.log << "hcy [gradient("#ff0000", "#0000ff", space=COLORSPACE_HCY, 0.5)]"
+	world.log << "alpha [gradient("#ff000080", "#0000ffff", space=COLORSPACE_HSL, 0.5)]"
+	world.log << "assoc [gradient(list("#ff0000", "#0000ff", "space"=COLORSPACE_HCY), 0.5)]"
+	world.log << "rgb gray [gradient("#000000", "#ffffff", 0.5)]"
+	world.log << "hcy gray [gradient("#000000", "#ffffff", space=COLORSPACE_HCY, 0.5)]"
+	del world

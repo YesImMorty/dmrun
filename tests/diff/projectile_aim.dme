@@ -1,0 +1,25 @@
+// SPLURT uses the same north-based angle for target-local and screen-only shots.
+/proc/shot_angle(dx, dy)
+    if (!dx && !dy)
+        return 0
+    var/a = arccos(dy / sqrt(dx * dx + dy * dy))
+    return dx < 0 ? -a : a
+
+/world/New()
+    for (var/params in list("12:16,8:16", "11:16,9:16", "11:16,7:16", "10:16,8:16", "12:16,9:16"))
+        var/list/screen = splittext(params, ",")
+        var/list/x = splittext(screen[1], ":")
+        var/list/y = splittext(screen[2], ":")
+        var/dx = (text2num(x[1]) - 1) * 32 + text2num(x[2]) - 336
+        var/dy = (text2num(y[1]) - 1) * 32 + text2num(y[2]) - 240
+        var/angle = shot_angle(dx, dy)
+        var/matrix/m = matrix().Scale(2,3).Turn(angle).Translate(4,-7)
+        world.log << "[angle] [round(m.b,0.001)] [round(m.e,0.001)] [m.c] [m.f]"
+    var/obj/bolt = new
+    bolt.animate_movement = NO_STEPS
+    animate(bolt, pixel_x = 8, time = 0.25, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+    world.log << "first [bolt.pixel_x]"
+    bolt.pixel_x -= 32
+    animate(bolt, pixel_x = -16, time = 0.25, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+    world.log << "rebased [bolt.pixel_x] [bolt.animate_movement]"
+    del(world)

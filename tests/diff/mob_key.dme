@@ -1,0 +1,24 @@
+// Assigning a mob's key or ckey without a connected player: the two stay linked.
+// ckey() keeps ASCII letters, digits and @ (BYOND drops non-ASCII letters; dmrun keeps them).
+/proc/show(mob/M)
+	world.log << "key=[isnull(M.key) ? "null" : M.key] ckey=[isnull(M.ckey) ? "null" : M.ckey]"
+/world/New()
+	var/mob/M = new
+	show(M)
+	M.key = "Some Body"
+	show(M)
+	M.key = null
+	show(M)
+	M.ckey = "Other Guy"
+	show(M)
+	M.ckey = null
+	show(M)
+	M.key = "Third"
+	M.key = ""
+	show(M)
+	M.key = "@Fake Key"
+	show(M)
+	for(var/k in list("@Fake Key", "A.b_c-d!e", "x@y", "  Sp  ace ", "MiXeD 123"))
+		M.key = k
+		world.log << "[k] -> [ckey(k)] [M.ckey] [M.key]"
+	del world

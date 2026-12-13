@@ -1,0 +1,59 @@
+// Savefile objects: New() then Read(), custom Read/Write calling ..(), references as relative object() paths, turfs by position, exact number text, string escapes, ImportText objects and hex numbers.
+/world/maxx = 3
+/world/maxy = 3
+/world/maxz = 1
+/obj/thing
+	var/power = 3
+	var/list/L
+	var/datum/d2/other
+	New(a)
+		world.log << "New([a]) power=[power]"
+	Read(savefile/F)
+		world.log << "Read start cd=[F.cd] power=[power]"
+		. = ..()
+		world.log << "Read end power=[power] ret=[.]"
+	Write(savefile/F)
+		world.log << "Write cd=[F.cd]"
+		. = ..()
+		F["extra"] << "e"
+/datum/d2
+	var/v = 0
+/world/New()
+	var/savefile/F = new
+	var/obj/thing/T = new(null)
+	T.power = 4
+	T.L = list(T, 2)
+	var/datum/d2/D = new
+	D.v = 8
+	T.other = D
+	F["a"] << T
+	F["b"] << list(D, D)
+	F["s"] << "q\"uote\\back\nnl\ttab"
+	F["n"] << list(1.5, -2, 1e10, 0.1)
+	F["t"] << locate(2,2,1)
+	world.log << F.ExportText("/")
+	world.log << "---sub"
+	world.log << F.ExportText("/a")
+	world.log << "---read"
+	var/obj/thing/R
+	F["a"] >> R
+	world.log << "R [R.power] [R.L.len] [R.L[1] == R] [R.other.v] [R.loc]"
+	var/list/B
+	F["b"] >> B
+	world.log << "B same [B[1] == B[2]]"
+	var/s
+	F["s"] >> s
+	world.log << "s [s]"
+	var/turf/tt
+	F["t"] >> tt
+	world.log << "t [tt] [tt && tt.x]"
+	var/savefile/G = new
+	G.ImportText("/", "x = object(\".0\")\n\t.0\n\t\ttype = /obj/thing\n\t\tpower = 77\ny = list(\"a\" = 1, 2)\nz = 0x10\n")
+	var/obj/thing/X
+	G["x"] >> X
+	var/list/Y
+	G["y"] >> Y
+	var/z
+	G["z"] >> z
+	world.log << "imp [X.power] [Y["a"]] [Y[2]] [z]"
+	del world

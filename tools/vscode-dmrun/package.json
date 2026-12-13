@@ -1,0 +1,356 @@
+{
+  "name": "vscode-dmrun",
+  "displayName": "DMRun — DreamMaker (DM) Language, Debugger & Studio",
+  "description": "Zero-bloat DreamMaker (DM/BYOND) IDE support powered by dmrun-lsp, dmrun-dap, hot reload, BYOND 516 diff lab, and DMRun Studio.",
+  "version": "0.1.0",
+  "publisher": "dmrun",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Linters",
+    "Other"
+  ],
+  "keywords": [
+    "dm",
+    "byond",
+    "ss13",
+    "dreammaker",
+    "dmrun",
+    "lsp",
+    "dap"
+  ],
+  "activationEvents": [
+    "onLanguage:dm",
+    "onDebugResolve:dmrun",
+    "onDebugInitialConfigurations",
+    "workspaceContains:**/*.dme",
+    "workspaceContains:**/*.dm",
+    "onCommand:dmrun.openStudio",
+    "onCommand:dmrun.hotReload",
+    "onCommand:dmrun.diffSelectionVsByond",
+    "onCommand:dmrun.runWorld",
+    "onCommand:dmrun.restartLsp"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test/extension.test.mjs"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "dm",
+        "aliases": [
+          "DreamMaker",
+          "DM",
+          "BYOND DM",
+          "dm"
+        ],
+        "extensions": [
+          ".dm",
+          ".dme",
+          ".dmf",
+          ".dms"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "dm",
+        "scopeName": "source.dm",
+        "path": "./syntaxes/dm.tmLanguage.json"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "dmrun",
+        "label": "DMRun Debugger (dmrun-dap)",
+        "languages": [
+          "dm"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the world .dme entry file.",
+                "default": "${workspaceFolder}/world.dme"
+              },
+              "dmrunBin": {
+                "type": "string",
+                "description": "Optional explicit path to the dmrun runtime executable (auto-detected if omitted)."
+              },
+              "defines": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Preprocessor defines passed as -D NAME[=VALUE] (e.g. [\"CBT\"] for tgstation).",
+                "default": []
+              },
+              "lenient": {
+                "type": "boolean",
+                "description": "Allow parse errors (--lenient) for large legacy codebases such as tgstation.",
+                "default": false
+              },
+              "headless": {
+                "type": "boolean",
+                "description": "Run in headless mode without HTTP/WebSocket listener (--headless).",
+                "default": false
+              },
+              "fast": {
+                "type": "boolean",
+                "description": "Run ticks back-to-back without sleeping (--fast). Defaults to the value of headless.",
+                "default": false
+              },
+              "ticks": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional tick limit for headless runs (--ticks N)."
+              },
+              "httpPort": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "HTTP/WebSocket server port when headless is false (--http PORT).",
+                "default": 8390
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop when the initial traced entry proc fires.",
+                "default": false
+              },
+              "trace": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Additional DMRUN_TRACE proc patterns to trace alongside editor breakpoints.",
+                "default": []
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "dmrun",
+            "request": "launch",
+            "name": "DMRun: Launch World",
+            "program": "${workspaceFolder}/hello.dme",
+            "defines": [],
+            "lenient": false,
+            "headless": false,
+            "httpPort": 8390,
+            "stopOnEntry": false
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "DMRun: Launch World (Interactive)",
+            "description": "Launch a .dme world with dmrun-dap and serve browser/WebSocket clients.",
+            "body": {
+              "type": "dmrun",
+              "request": "launch",
+              "name": "DMRun: Launch World",
+              "program": "${workspaceFolder}/${1:hello.dme}",
+              "defines": [],
+              "lenient": false,
+              "headless": false,
+              "httpPort": 8390,
+              "stopOnEntry": false
+            }
+          },
+          {
+            "label": "DMRun: Launch tgstation / NovaSector (-D CBT)",
+            "description": "Launch a tgstation-derived codebase with CBT define and lenient mode.",
+            "body": {
+              "type": "dmrun",
+              "request": "launch",
+              "name": "DMRun: Launch tgstation",
+              "program": "${workspaceFolder}/${1:tgstation.dme}",
+              "defines": [
+                "CBT"
+              ],
+              "lenient": true,
+              "headless": false,
+              "httpPort": 8390,
+              "stopOnEntry": false
+            }
+          },
+          {
+            "label": "DMRun: Headless Fast Tick Debug",
+            "description": "Run a .dme world headlessly with fast ticks for quick deterministic debugging.",
+            "body": {
+              "type": "dmrun",
+              "request": "launch",
+              "name": "DMRun: Headless Fast Tick Debug",
+              "program": "${workspaceFolder}/${1:hello.dme}",
+              "headless": true,
+              "fast": true,
+              "ticks": 50,
+              "stopOnEntry": true
+            }
+          }
+        ]
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "dm"
+      }
+    ],
+    "commands": [
+      {
+        "command": "dmrun.openStudio",
+        "title": "Open DMRun Studio",
+        "category": "DMRun"
+      },
+      {
+        "command": "dmrun.hotReload",
+        "title": "Hot Reload Active File / Server",
+        "category": "DMRun"
+      },
+      {
+        "command": "dmrun.diffSelectionVsByond",
+        "title": "Diff Selection or File vs BYOND 516",
+        "category": "DMRun"
+      },
+      {
+        "command": "dmrun.runWorld",
+        "title": "Run World (.dme) with Hot Reload",
+        "category": "DMRun"
+      },
+      {
+        "command": "dmrun.restartLsp",
+        "title": "Restart DM Language Server (dmrun-lsp)",
+        "category": "DMRun"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dmrun.hotReload",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r",
+        "when": "editorLangId == dm"
+      },
+      {
+        "command": "dmrun.diffSelectionVsByond",
+        "key": "ctrl+alt+b",
+        "mac": "cmd+alt+b",
+        "when": "editorLangId == dm"
+      },
+      {
+        "command": "dmrun.openStudio",
+        "key": "ctrl+alt+s",
+        "mac": "cmd+alt+s"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "dmrun.hotReload",
+          "when": "editorLangId == dm",
+          "group": "dmrun@1"
+        },
+        {
+          "command": "dmrun.diffSelectionVsByond",
+          "when": "editorLangId == dm",
+          "group": "dmrun@2"
+        },
+        {
+          "command": "dmrun.runWorld",
+          "when": "editorLangId == dm",
+          "group": "dmrun@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "dmrun.openStudio"
+        },
+        {
+          "command": "dmrun.hotReload"
+        },
+        {
+          "command": "dmrun.diffSelectionVsByond"
+        },
+        {
+          "command": "dmrun.runWorld"
+        },
+        {
+          "command": "dmrun.restartLsp"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DMRun",
+      "properties": {
+        "dmrun.lspPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the dmrun-lsp executable. Leave empty to auto-detect from workspace target/ or PATH."
+        },
+        "dmrun.dapPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the dmrun-dap executable. Leave empty to auto-detect from workspace target/ or PATH."
+        },
+        "dmrun.binPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the dmrun runtime executable. Leave empty to auto-detect from workspace target/ or PATH."
+        },
+        "dmrun.dmePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit .dme entry path passed to dmrun-lsp initializationOptions. Leave empty for automatic workspace discovery."
+        },
+        "dmrun.defines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional preprocessor defines passed to dmrun-lsp (e.g. [\"CBT\"])."
+        },
+        "dmrun.studioUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8400",
+          "description": "Base URL of the DMRun Studio web console."
+        },
+        "dmrun.serverAdminUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8380",
+          "description": "Base URL of the running DMRun game server admin endpoint (/admin/reload)."
+        },
+        "dmrun.adminToken": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Bearer token (DMRUN_ADMIN_TOKEN) sent in Authorization header for /admin/reload requests."
+        },
+        "dmrun.enableInlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable lightweight inline hints for DM preprocessor defines and proc paths."
+        },
+        "dmrun.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces JSON-RPC communication between VS Code and dmrun-lsp."
+        }
+      }
+    }
+  }
+}

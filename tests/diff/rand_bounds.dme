@@ -1,0 +1,9 @@
+/world/New()
+    var/list/reversed = list()
+    var/list/missing = list()
+    for(var/i in 1 to 256)
+        reversed |= rand(5, 2)
+        missing |= rand(1, null)
+    world.log << "reversed [reversed.len] [min(reversed)] [max(reversed)]"
+    world.log << "null [missing.len] [min(missing)] [max(missing)]"
+    shutdown()

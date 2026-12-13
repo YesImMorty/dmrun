@@ -1,0 +1,604 @@
+use crate::byond::hub;
+use crate::interp::*;
+use crate::value::*;
+use super::keys::ckey;
+use crate::net::{ByondVersion, Login, NetEvent, WsOut};
+use std::{net::IpAddr, sync::mpsc::Sender};
+
+/// A one-use decision bound to the socket and the identity seen by IsBanned.
+pub(crate) struct AdmittedGuest {
+    conn: u64,
+    login: Login,
+    version: ByondVersion,
+}
+
+/// Server authentication configuration evaluated once per login attempt.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeAuthPolicy {
+    pub authenticate: bool,
+    pub world_hub: String,
+    pub world_hub_password: String,
+}
+
+impl AdmittedGuest {
+    pub(crate) fn address(&self) -> &str {
+        &self.login.address
+    }
+
+    pub(crate) fn enter(self, vm: &mut Vm, out: WsOut) -> Option<(u64, ObjId, Option<ObjId>)> {
+        let mut replaced = None;
+        if let Some(old) = vm.client_by_key(&self.login.key) {
+            if self.login.key.starts_with("Guest-") {
+                let _ = out.send(crate::net::CLOSE.to_owned());
+                return None;
+            }
+            vm.send(old, serde_json::json!({ "t": "replaced" }));
+            vm.send_raw(old, crate::net::CLOSE);
+            vm.disconnect(old);
+            replaced = Some(old);
+        }
+        Some((self.conn, vm.connect_with_version(&self.login, out, self.version), replaced))
+    }
+}
+
+impl Login {
+    fn admission_args(&self) -> Vec<(Option<String>, Value)> {
+        [&self.key[..], &self.address, &self.cid, "seeker"]
+            .into_iter().map(|arg| (None, Value::str(arg))).collect()
+    }
+
+    /// Normalize once so admission and client/New see the same identity.
+    pub(crate) fn prepare_identity(&mut self) {
+        if self.key.is_empty() {
+            self.key = format!("Guest-{}", rand::random::<u32>());
+        }
+        self.address = match self.address.as_str() {
+            "" | "::1" => "127.0.0.1".into(),
+            a => a.trim_start_matches("::ffff:").to_owned(),
+        };
+        if self.cid.is_empty() {
+            // dmrun's existing local identifier for clients without a device ID.
+            let hash = ckey(&self.key).bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+            self.cid = (hash % 9_000_000_000 + 1_000_000_000).to_string();
+        }
+    }
+}
+
+/// None allows this connection. An empty denial uses the client's default message.
+fn admission_denial(result: &Value, message_fields: &[&str]) -> Option<String> {
+    if !result.truthy() { return None; }
+    let Value::List(list) = result else { return Some(String::new()) };
+    let list = list.borrow();
+    if list.assoc.get(&Value::str("Login").key()).is_some_and(|v| match v {
+        Value::Text(s) => s.as_str() == "1",
+        v => v.truthy(),
+    }) { return None; }
+    let message = message_fields.iter().find_map(|name| {
+        match list.assoc.get(&Value::str(name).key()) {
+            Some(Value::Text(s)) if !s.is_empty() => Some(s.as_str().to_owned()),
+            _ => None,
+        }
+    });
+    Some(message.unwrap_or_default())
+}
+
+impl Vm {
+    // -----------------------------------------------------------------------
+    // Clients
+
+    /// The disconnected mob eligible to return to this admitted client.
+    fn returning_mob(&self, client: ObjId) -> Option<ObjId> {
+        let Value::Text(key) = self.obj(client)?.vars.get_sym(sym::CKEY)? else { return None };
+        if key.is_empty() { return None; }
+        self.world_by_kind[Kind::Mob as usize].iter().find(|&id| {
+            self.obj(id).is_some_and(|mob| {
+                matches!(mob.vars.get_sym(sym::CLIENT), None | Some(Value::Null))
+                    && matches!(mob.vars.get_sym(sym::CKEY), Some(Value::Text(ckey)) if ckey.dm_eq(key))
+            })
+        })
+    }
+
+    pub fn client_default_new(&mut self, client: ObjId) -> RtResult<Value> {
+        let mob_ty = match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::MOB)) {
+            Some(Value::Path(p)) => *p,
+            _ => self.find_type("/mob").unwrap(),
+        };
+        let key = self.obj(client).unwrap().vars.get_sym(sym::KEY).cloned().unwrap_or(Value::Null);
+        let ckey = self.obj(client).unwrap().vars.get_sym(sym::CKEY).cloned().unwrap_or(Value::Null);
+        if let Some(mob) = self.returning_mob(client) {
+            self.gc_assign_own_sym(mob, sym::CLIENT, Value::Ref(client));
+            self.gc_assign_own_sym(client, sym::MOB, Value::Ref(mob));
+            self.gc_assign_own_sym(client, sym::EYE, Value::Ref(mob));
+            self.gc_queue_candidate(mob);
+            self.call_proc(Value::Ref(mob), "Login", Vec::new(), Value::Ref(mob))?;
+            return Ok(Value::Ref(mob));
+        }
+        let mob = self.instantiate(mob_ty)?;
+        let keyed = !self.flat(&key).is_empty();
+        self.gc_assign_own_sym(mob, sym::KEY, key.clone());
+        self.gc_assign_own_sym(mob, sym::CKEY, ckey);
+        self.gc_assign_own_sym(mob, sym::NAME, key);
+        self.gc_assign_own_sym(mob, sym::CLIENT, Value::Ref(client));
+        self.gc_assign_own_sym(client, sym::MOB, Value::Ref(mob));
+        self.gc_assign_own_sym(client, sym::EYE, Value::Ref(mob));
+        self.gc_sync_mob_key(mob, false, keyed);
+        self.gc_queue_candidate(mob);
+        self.call_proc(Value::Ref(mob), "New", Vec::new(), Value::Null)?;
+        self.call_proc(Value::Ref(mob), "Login", Vec::new(), Value::Ref(mob))?;
+        Ok(Value::Ref(mob))
+    }
+
+    pub(crate) fn client_authenticate(&mut self) -> bool {
+        let Some(cty) = self.find_type("/client") else {
+            return true;
+        };
+        let auth_sym = self.intern("authenticate");
+        let (_, defaults) = self.var_inits(cty);
+        defaults.get(auth_sym).is_none_or(Value::truthy)
+    }
+
+    pub(crate) fn world_string_var(&mut self, name: &str) -> String {
+        if name == "hub_password" {
+            return self.hub_password().runtime();
+        }
+        match self.get_var(&Value::Ref(self.world), name) {
+            Ok(Value::Text(text)) => text.flat().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// In get_var_sym's world branch: if self.sym_str(sym) == "hub_password" { return Ok(Value::str(&self.hub_password().runtime())); }
+    /// Read storage directly so Hub messages can still use the publishing credential.
+    pub(crate) fn hub_password(&self) -> hub::Password<'_> {
+        let Some(sym) = self.sym_opt("hub_password") else { return hub::Password::Unset };
+        let vars = &self.obj(self.world).expect("world").vars;
+        match vars.get_sym(sym) {
+            Some(Value::Text(text)) => hub::Password::Text(text.as_str()),
+            _ if self.hub_password_written || vars.get_own_sym(sym).is_some() => hub::Password::Null,
+            _ => hub::Password::Unset,
+        }
+    }
+
+    pub(crate) fn check_native_login(
+        &mut self,
+        conn: u64,
+        key: String,
+        cid: String,
+        peer: IpAddr,
+        version: ByondVersion,
+        reply: Sender<Result<(AdmittedGuest, NativeAuthPolicy), String>>,
+    ) {
+        let mut login = Login {
+            key,
+            locale: "en".into(),
+            token: String::new(),
+            cid,
+            address: peer.to_string(),
+            view_delta: false,
+        };
+        login.prepare_identity();
+        let policy = NativeAuthPolicy {
+            authenticate: self.client_authenticate(),
+            world_hub: self.world_string_var("hub"),
+            // The stock certificate verifier sends the same credential as a listing.
+            world_hub_password: self.hub_password().wire(),
+        };
+        self.run_admission(login.admission_args(), &["message", "desc"], move |denial| {
+            let decision = match denial {
+                Some(message) => Err(message),
+                None => Ok((AdmittedGuest { conn, login, version }, policy)),
+            };
+            let _ = reply.send(decision);
+        });
+    }
+
+    pub(crate) fn check_admission(&mut self, conn: u64, login: &Login, tx: Sender<NetEvent>) {
+        self.run_admission(login.admission_args(), &["message", "desc", "reason"], move |denial| {
+            let _ = tx.send(NetEvent::Admission { conn, denial });
+        });
+    }
+
+    fn run_admission(&mut self, args: Vec<(Option<String>, Value)>, message_fields: &'static [&'static str], done: impl FnOnce(Option<String>) + 'static) {
+        let world = Value::Ref(self.world);
+        self.top_level(move |vm| {
+            let denial = match vm.call_proc(world, "IsBanned", args, Value::Null) {
+                Ok(result) => admission_denial(&result, message_fields),
+                Err(error) => { vm.report(&error); Some(String::new()) }
+            };
+            done(denial);
+            Ok(Value::Null)
+        });
+    }
+
+    pub fn connect(&mut self, login: &Login, out: crate::net::WsOut) -> ObjId {
+        self.connect_with_version(login, out, ByondVersion {
+            major: dm::builtins::DM_VERSION as u32,
+            build: dm::builtins::DM_BUILD as u16,
+        })
+    }
+
+    fn connect_with_version(&mut self, login: &Login, out: WsOut, version: ByondVersion) -> ObjId {
+        let cty = self.find_type("/client").unwrap();
+        let client = self.instantiate(cty).expect("client");
+        let k = login.key.as_str();
+        let address = Value::str(&login.address);
+        let cid = login.cid.as_str();
+        let locale = login.locale.as_str();
+        {
+            let o = self.obj_mut(client).unwrap();
+            o.vars.insert_sym(sym::KEY, Value::str(k));
+            o.vars.insert_sym(sym::CKEY, Value::str(&ckey(k)));
+            // What BYOND fills in for a connecting client.
+            o.vars.insert_sym(sym::CONNECTION, Value::str("seeker"));
+            o.vars.insert_sym(sym::ADDRESS, address);
+            o.vars.insert_sym(sym::COMPUTER_ID, Value::str(cid));
+            o.vars.insert_sym(sym::BYOND_VERSION, Value::Num(version.major as f32));
+            o.vars.insert_sym(sym::BYOND_BUILD, Value::Num(f32::from(version.build)));
+            o.vars.insert_sym(sym::GENDER, Value::str("neuter"));
+        }
+        // client.view starts as world.view; perspective defaults to MOB_PERSPECTIVE.
+        let wview = self.obj(self.world).and_then(|w| w.vars.get_sym(sym::VIEW)).cloned().unwrap_or(Value::Num(5.0));
+        {
+            let o = self.obj_mut(client).unwrap();
+            if !matches!(o.vars.get_sym(sym::VIEW), Some(Value::Text(_)) | Some(Value::Num(_))) || matches!(o.vars.get_sym(sym::VIEW), Some(Value::Null)) {
+                o.vars.insert_sym(sym::VIEW, wview);
+            }
+            if matches!(o.vars.get_sym(sym::PERSPECTIVE), None | Some(Value::Null)) {
+                o.vars.insert_sym(sym::PERSPECTIVE, Value::Num(0.0));
+            }
+        }
+        let native = out.is_native();
+        let cache_scope = uuid::Uuid::new_v4().to_string();
+        if !native {
+            self.ext.rsc_cache.lock().unwrap().entry(cache_scope.clone()).or_default();
+            let _ = out.send(serde_json::json!({"t": "world_cache_scope", "id": cache_scope}).to_string());
+            let _ = out.send(serde_json::json!({"t": "clock", "wt": self.time, "tl": self.tick_lag()}).to_string());
+            let map_format = self.world_map_format();
+            if map_format != 0 {
+                let _ = out.send(serde_json::json!({"t": "map_format", "format": map_format}).to_string());
+            }
+        }
+        self.clients.insert(client, ClientConn { cache_scope, out, locale: locale.to_string(), last_view: String::new(), view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), delta_enabled: login.view_delta, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
+        // New sees the returning mob as usr before its parent attaches client.mob.
+        self.top_level(move |vm| {
+            let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);
+            let result = vm.call_proc(Value::Ref(client), "New", Vec::new(), usr);
+            // DreamDaemon tests the attached mob when New finishes, including
+            // after a sleep. Returning null still admits a client with a mob.
+            if vm.client_mob(client).is_none() {
+                if !native {
+                    vm.send(client, serde_json::json!({"t":"denied", "reason":"client_new"}));
+                }
+                // Both transports report Disconnect and run the usual Del path.
+                vm.send_raw(client, crate::net::CLOSE);
+            }
+            result
+        });
+        if !self.popup_menus_enabled(client) {
+            self.send(client, serde_json::json!({"t":"popup_mode","enabled":false}));
+        }
+        self.send_verbs(client);
+        client
+    }
+
+    /// Shown on the login page: `world.name` and the number of connected players.
+    pub fn server_status(&mut self) -> serde_json::Value {
+        let world = Value::Ref(self.world);
+        let name = match self.get_var(&world, "name") {
+            Ok(Value::Text(t)) => t.flat().to_string(),
+            _ => String::new(),
+        };
+        // native_resources is installed after the native listener is configured.
+        // The regular network status tick also catches changes made by sleeping DM procs.
+        if self.ext.native_resources.is_some() {
+            let hub_path = self.world_string_var("hub");
+            let visible = self.get_var(&world, "visibility").is_ok_and(|v| v.truthy());
+            hub::update((visible && !hub_path.is_empty()).then(|| {
+                let password = self.hub_password().wire();
+                hub::Listing {
+                    hub: hub_path, password, name: crate::text::strip_markers(&name).to_string(),
+                    status: self.world_string_var("status"),
+                    port: self.ext.world_port, players: self.clients.len() as u32,
+                    version: self.get_var(&world, "version").ok().and_then(|v| v.as_num()).unwrap_or_default() as u32,
+                    game_state: self.get_var(&world, "game_state").ok().and_then(|v| v.as_num()).unwrap_or_default() as u32,
+                }
+            }));
+        }
+        serde_json::json!({
+            "name": crate::text::strip_markers(&name),
+            "players": self.clients.len(),
+            "boot": crate::BOOT_TIME.get().copied().unwrap_or(0),
+        })
+    }
+
+    /// The connected client for this key, compared as a ckey.
+    pub fn client_by_key(&self, key: &str) -> Option<ObjId> {
+        let want = ckey(key);
+        if want.is_empty() {
+            return None;
+        }
+        self.clients.keys().copied().find(|c| {
+            self.obj(*c).and_then(|o| o.vars.get_sym(sym::CKEY)).is_some_and(|k| *self.flat(k) == *want)
+        })
+    }
+
+    pub fn disconnect(&mut self, client: ObjId) {
+        let _ = self.delete(client);
+    }
+
+    pub(crate) fn detach_client(&mut self, client: ObjId) {
+        let Some(connection) = self.clients.remove(&client) else { return };
+        self.ext.rsc_cache.lock().unwrap().remove(&connection.cache_scope);
+        let _ = connection.out.send(crate::net::CLOSE.to_owned());
+        let mob = self.obj(client).and_then(|c| c.vars.get_sym(sym::MOB)).cloned();
+        if let Some(Value::Ref(m)) = mob {
+            self.clear_player_step(m);
+            self.gc_assign_own_sym(m, sym::CLIENT, Value::Null);
+            self.gc_queue_candidate(m);
+            self.top_level(move |vm| vm.call_proc(Value::Ref(m), "Logout", Vec::new(), Value::Ref(m)));
+        }
+        if let Some((a, b)) = self.mouse_down.remove(&client) {
+            self.gc_release(&a);
+            self.gc_release(&b);
+        }
+    }
+
+    /// BYOND allows at most one mob to hold a given non-empty `ckey` at a time,
+    /// even when no `/client` is connected. Clear `key`/`ckey` and release the
+    /// keyed-mob GC root from any other disconnected mob holding `want_ckey`.
+    fn clear_other_disconnected_keyed_mobs(&mut self, keep: ObjId, want_ckey: &str) {
+        if want_ckey.is_empty() {
+            return;
+        }
+        let want_lower = want_ckey.to_lowercase();
+        let stale: Vec<ObjId> = self.world_by_kind[Kind::Mob as usize]
+            .iter()
+            .filter(|&other| {
+                other != keep
+                    && self.obj(other).is_some_and(|mob| {
+                        matches!(mob.vars.get_sym(sym::CLIENT), None | Some(Value::Null))
+                            && matches!(
+                                mob.vars.get_sym(sym::CKEY),
+                                Some(Value::Text(ck)) if ck.flat().to_lowercase() == want_lower
+                            )
+                    })
+            })
+            .collect();
+        for other in stale {
+            let old_keyed = self.obj(other).is_some_and(|o| {
+                o.kind == Kind::Mob
+                    && o.vars
+                        .get_sym(sym::KEY)
+                        .is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty()))
+            });
+            self.gc_assign_own_sym(other, sym::KEY, Value::Null);
+            self.gc_assign_own_sym(other, sym::CKEY, Value::Null);
+            self.gc_sync_mob_key(other, old_keyed, false);
+            self.gc_queue_candidate(other);
+        }
+    }
+
+    /// BYOND's player transfer: the client moves to another mob, the old mob
+    /// gets Logout() and the new one Login().
+    pub fn transfer_client(&mut self, id: ObjId, name: &str, v: Value) -> RtResult<()> {
+        self.gc_queue_candidate(id);
+        let (client, new_mob) = if self.obj(id).unwrap().kind == Kind::Client {
+            (Some(id), v.as_ref())
+        } else {
+            // M.key = "x": the client whose ckey matches, if one is connected.
+            // key and ckey stay linked: either sets both, "" or null clears both.
+            // Another mob holding this ckey loses it even when offline.
+            let text = match &v {
+                Value::Null => String::new(),
+                v => self.flat(v).to_string(),
+            };
+            let want = ckey(&text);
+            let c = self.clients.keys().copied().find(|c| {
+                self.obj(*c).and_then(|o| o.vars.get_sym(sym::CKEY)).is_some_and(|k| self.flat(k).to_lowercase() == want)
+            });
+            if !want.is_empty() {
+                self.clear_other_disconnected_keyed_mobs(id, &want);
+            }
+            let (key, ck) = if want.is_empty() && text.trim().is_empty() { (Value::Null, Value::Null) } else { (Value::str(&text), Value::str(&want)) };
+            let old_keyed = self.obj(id).and_then(|o| o.vars.get_sym(sym::KEY)).is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty()));
+            let new_keyed = matches!(&key, Value::Text(text) if !text.flat().is_empty());
+            self.gc_assign_own_sym(id, sym::KEY, key);
+            self.gc_assign_own_sym(id, sym::CKEY, ck);
+            self.gc_sync_mob_key(id, old_keyed, new_keyed);
+            (c.filter(|_| !want.is_empty()), Some(id))
+        };
+        let (Some(client), Some(new_mob)) = (client, new_mob) else { return Ok(()) };
+        let old = self.client_mob(client);
+        if crate::interp::trace_write_active() {
+            eprintln!("[transfer] client#{} from {:?} to #{} via {name}", client.0, old.map(|o| o.0), new_mob.0);
+        }
+        if old == Some(new_mob) {
+            return Ok(());
+        }
+        let key = self.obj(client).and_then(|c| c.vars.get_sym(sym::KEY)).cloned().unwrap_or(Value::Null);
+        let ckey = self.obj(client).and_then(|c| c.vars.get_sym(sym::CKEY)).cloned().unwrap_or(Value::Null);
+        if let Value::Text(ck) = &ckey {
+            let ck_flat = ck.flat().to_string();
+            if !ck_flat.is_empty() {
+                self.clear_other_disconnected_keyed_mobs(new_mob, &ck_flat);
+            }
+        }
+        if let Some(old) = old {
+            self.clear_player_step(old);
+            let old_keyed = self.obj(old).is_some_and(|o| o.kind == Kind::Mob && o.vars.get_sym(sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty())));
+            self.gc_assign_own_sym(old, sym::CLIENT, Value::Null);
+            self.gc_assign_own_sym(old, sym::KEY, Value::Null);
+            self.gc_assign_own_sym(old, sym::CKEY, Value::Null);
+            self.gc_sync_mob_key(old, old_keyed, false);
+        }
+        self.clear_player_step(new_mob);
+        // Another mob that held this key loses it.
+        {
+            let new_keyed = self.obj(new_mob).is_some_and(|o| o.kind == Kind::Mob && o.vars.get_sym(sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty())));
+            let has_key = matches!(&key, Value::Text(text) if !text.flat().is_empty());
+            self.gc_assign_own_sym(new_mob, sym::CLIENT, Value::Ref(client));
+            self.gc_assign_own_sym(new_mob, sym::KEY, key);
+            self.gc_assign_own_sym(new_mob, sym::CKEY, ckey);
+            self.gc_sync_mob_key(new_mob, new_keyed, has_key);
+        }
+        self.gc_assign_own_sym(client, sym::MOB, Value::Ref(new_mob));
+        self.gc_assign_own_sym(client, sym::EYE, Value::Ref(new_mob));
+        if let Some(old) = old {
+            self.call_proc(Value::Ref(old), "Logout", Vec::new(), Value::Ref(old))?;
+        }
+        self.call_proc(Value::Ref(new_mob), "Login", Vec::new(), Value::Ref(new_mob))?;
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.last_view.clear();
+            c.view_ids.clear();
+            c.last_snapshot = None;
+            c.spare_snapshot = None;
+        }
+        self.send_verbs(client);
+        self.gc_queue_candidate(new_mob);
+        if let Some(old) = old {
+            self.gc_queue_candidate(old);
+        }
+        Ok(())
+    }
+
+    /// Objects in client.screen (HUD).
+    pub(super) fn client_screen(&self, client: ObjId) -> Vec<ObjId> {
+        match self.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)) {
+            Some(Value::List(l)) => l.borrow().items.iter().filter_map(|v| v.as_ref()).filter(|id| self.obj(*id).is_some()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn client_mob(&self, client: ObjId) -> Option<ObjId> {
+        self.obj(client).and_then(|c| c.vars.get_sym(sym::MOB)).and_then(|v| v.as_ref()).filter(|m| self.obj(*m).is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_new_receives_the_disconnected_keyed_mob() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/native/client-new/room.dme");
+        let (ctx, tree, _) = crate::load(&fixture, false, None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        // Exercise the post-admission session with the same test identity each time.
+        let login = Login {
+            key: "Guest-101".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let connect = |vm: &mut Vm| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let client = Value::Ref(vm.connect(&login, WsOut::from_native_channel(tx)));
+            assert!(matches!(vm.get_var(&client, "entry_mob").unwrap(), Value::Null));
+            client
+        };
+        let first = connect(&mut vm);
+        let body = vm.client_mob(first.as_ref().unwrap()).unwrap();
+        assert!(matches!(vm.get_var(&first, "entry_usr").unwrap(), Value::Null));
+        assert_eq!(vm.get_var(&first, "parent_result").unwrap().as_ref(), Some(body));
+        vm.disconnect(first.as_ref().unwrap());
+
+        let second = connect(&mut vm);
+        assert_eq!(vm.get_var(&second, "entry_usr").unwrap().as_ref(), Some(body));
+        assert_eq!(vm.get_var(&second, "parent_result").unwrap().as_ref(), Some(body));
+        let ghost = vm.client_mob(second.as_ref().unwrap()).unwrap();
+        assert_ne!(ghost, body);
+        vm.disconnect(second.as_ref().unwrap());
+
+        let third = connect(&mut vm);
+        assert_eq!(vm.get_var(&third, "entry_usr").unwrap().as_ref(), Some(ghost));
+        assert_eq!(vm.get_var(&third, "parent_result").unwrap().as_ref(), Some(ghost));
+        assert_eq!(vm.client_mob(third.as_ref().unwrap()), Some(ghost));
+    }
+
+    #[test]
+    fn offline_key_transfer_clears_previous_mob_and_redirects_reconnect() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/native/client-new/room.dme");
+        let (ctx, tree, _) = crate::load(&fixture, false, None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let login = Login {
+            key: "Confront".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let connect = |vm: &mut Vm| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            vm.connect(&login, WsOut::from_native_channel(tx))
+        };
+
+        // 1. Connect, get initial mob, then disconnect (leaving mob offline with key="Confront").
+        let first_client = connect(&mut vm);
+        let old_mob = vm.client_mob(first_client).unwrap();
+        vm.disconnect(first_client);
+        let old_ckey = vm.get_var(&Value::Ref(old_mob), "ckey").unwrap();
+        assert_eq!(vm.flat(&old_ckey).as_ref(), "confront");
+
+        // 2. While offline, transfer key to a brand-new mob (exact ssd.dm send_to_lobby() pattern).
+        let mob_ty = vm.find_type("/mob").unwrap();
+        let lobby_mob = vm.instantiate(mob_ty).unwrap();
+        vm.transfer_client(lobby_mob, "key", Value::str("Confront")).unwrap();
+
+        // Previous offline mob must immediately lose key/ckey (allowing GC and preventing nullspace traps).
+        assert!(matches!(vm.get_var(&Value::Ref(old_mob), "key").unwrap(), Value::Null));
+        assert!(matches!(vm.get_var(&Value::Ref(old_mob), "ckey").unwrap(), Value::Null));
+        let new_key = vm.get_var(&Value::Ref(lobby_mob), "key").unwrap();
+        let new_ckey = vm.get_var(&Value::Ref(lobby_mob), "ckey").unwrap();
+        assert_eq!(vm.flat(&new_key).as_ref(), "Confront");
+        assert_eq!(vm.flat(&new_ckey).as_ref(), "confront");
+
+        // 3. Even if old_mob is still alive in nullspace, reconnecting client must attach to lobby_mob.
+        let second_client = connect(&mut vm);
+        assert_eq!(vm.get_var(&Value::Ref(second_client), "entry_usr").unwrap().as_ref(), Some(lobby_mob));
+        assert_eq!(vm.get_var(&Value::Ref(second_client), "parent_result").unwrap().as_ref(), Some(lobby_mob));
+    }
+
+    #[test]
+    fn world_map_format_sent_on_connect_for_side_map() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/native/client-new/room.dme");
+        let (ctx, tree, _) = crate::load(&fixture, false, None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let login = Login {
+            key: "MapFmtTester".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+
+        // Default TOPDOWN_MAP (0): world_map_format() is 0 and connect does not emit map_format.
+        assert_eq!(vm.world_map_format(), 0);
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        let c0 = vm.connect(&login, WsOut::from_channel(tx0));
+        let msgs0: Vec<String> = rx0.try_iter().collect();
+        assert!(
+            !msgs0.iter().any(|m| m.contains("\"t\":\"map_format\"")),
+            "default TOPDOWN_MAP should not emit redundant map_format packet"
+        );
+        vm.disconnect(c0);
+
+        // SIDE_MAP (2): world_map_format() returns 2 and connect sends {"t":"map_format","format":2}.
+        vm.gc_assign_own_sym(vm.world, sym::MAP_FORMAT, Value::Num(2.0));
+        assert_eq!(vm.world_map_format(), 2);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let _c2 = vm.connect(&login, WsOut::from_channel(tx2));
+        let msgs2: Vec<String> = rx2.try_iter().collect();
+        assert!(
+            msgs2.iter().any(|m| {
+                serde_json::from_str::<serde_json::Value>(m)
+                    .ok()
+                    .is_some_and(|v| v["t"] == "map_format" && v["format"] == 2)
+            }),
+            "SIDE_MAP world must send {{\"t\":\"map_format\",\"format\":2}} on connect, got: {msgs2:?}"
+        );
+    }
+}

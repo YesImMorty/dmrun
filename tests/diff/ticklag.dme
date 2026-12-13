@@ -1,0 +1,17 @@
+// world.fps and world.tick_lag: set each other; world.time advances by tick_lag.
+/world
+	fps = 20
+/world/New()
+	world.log << "fps=[world.fps] tick_lag=[world.tick_lag]"
+	spawn(0)
+		var/t0 = world.time
+		sleep(1)
+		world.log << "slept 1: [world.time - t0]"
+		sleep(0.5)
+		world.log << "slept 0.5: [world.time - t0]"
+		world.tick_lag = 2
+		world.log << "fps=[world.fps] tick_lag=[world.tick_lag]"
+		world.fps = 25
+		world.log << "fps=[world.fps] tick_lag=[world.tick_lag]"
+		world.fps = 10
+		del world

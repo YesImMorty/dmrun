@@ -1,0 +1,9 @@
+/world/New()
+	var/mob/player = new
+	var/obj/thing = new
+	for(var/receiver in list(null, player, thing, world, list(player), 12, "player", /mob))
+		try
+			world.log << json_encode(winexists(receiver, "map"))
+		catch(var/exception/e)
+			world.log << e.name
+	del world

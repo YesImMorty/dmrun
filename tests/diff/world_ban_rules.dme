@@ -1,0 +1,41 @@
+// Run the reference daemon with a private config directory.
+#define SETTLE sleep(3)
+/proc/report_rule(label, key, address)
+    var/list/rule = world.IsBanned(key, address, null, "seeker")
+    world.log << "[label] [islist(rule) ? "[rule["reason"]]/[rule["message"]]/[rule["Login"]]" : "clear"]"
+
+/world/New()
+    ..()
+    SETTLE
+    var/name = "Dmrun.Fix-ture"
+    var/address = "192.0.2.88"
+    var/reason = "reason=key;message=Room+closed+100%完成"
+    world.SetConfig("ban", name, reason)
+    SETTLE
+    world.log << "unscoped=[isnull(world.GetConfig("ban", name))]"
+    world.hub = "DmrunAdmission.Basic"
+    SETTLE
+    world.SetConfig("ban", name, reason)
+    SETTLE
+    report_rule("account", "DMRUN Fixture", "192.0.2.89")
+    var/list/result = world.IsBanned("dmrunfixture", null, null, "seeker")
+    if(islist(result))
+        result["message"] = "local edit"
+    report_rule("fresh", "dmrunfixture", null)
+    world.log << "config exact=[world.GetConfig("ban",name) == reason] canonical=[isnull(world.GetConfig("ban","dmrunfixture"))]"
+    world.SetConfig("ban", address, "reason=address;Login=1")
+    SETTLE
+    report_rule("address", "Other", address)
+    report_rule("both", "dmrunfixture", address)
+    world.hub = "DmrunAdmission.Other"
+    SETTLE
+    report_rule("other hub", "dmrunfixture", address)
+    world.hub = "DmrunAdmission.Basic"
+    SETTLE
+    world.SetConfig("ban", address, null)
+    SETTLE
+    report_rule("after IP removal", "dmrunfixture", address)
+    world.SetConfig("ban", name, null)
+    SETTLE
+    report_rule("removed", "dmrunfixture", address)
+    shutdown()

@@ -1,0 +1,92 @@
+/datum/list_defaults
+    var/list/literal = list()
+    var/list/constructed = new /list()
+    var/list/implied = new()
+    var/list/discarded = list()
+    var/list/saved = list()
+    var/list/bare = list()
+
+    proc/read_bare()
+        return bare
+
+/datum/list_defaults/child
+
+/datum/list_defaults/override
+    literal = null
+
+/datum/list_initializer
+    New(label)
+        world.log << "initializer [label]"
+
+/datum/mixed_list_defaults
+    var/list/before = list()
+    var/datum/list_initializer/first = new /datum/list_initializer("first")
+    var/list/between = new /list()
+    var/datum/list_initializer/second = new /datum/list_initializer("second")
+    var/list/after = list()
+    var/list/sized = new /list(2)
+    var/list/unread = list()
+
+    New()
+        world.log << "mixed [before.len] [between.len] [after.len] [sized.len]"
+
+/proc/read_literal(datum/list_defaults/D)
+    return D.literal
+
+/proc/read_unread(datum/mixed_list_defaults/D)
+    return D.unread
+
+/world/New()
+    var/datum/list_defaults/A = new
+    var/datum/list_defaults/B = new /datum/list_defaults/child
+    var/datum/list_defaults/C = new /datum/list_defaults/override
+    var/datum/list_defaults/D = new
+    A.discarded = null
+
+    var/list/bare = A.read_bare()
+    bare.Add(1)
+    world.log << "bare [islist(bare)] [A.read_bare() == bare] [A.vars["bare"] == bare] [A.bare.len] [B.read_bare() != bare] [length(B.read_bare())]"
+
+    var/list/warmed = A.vars["literal"]
+    world.log << "identity [read_literal(A) == warmed] [read_literal(A) != read_literal(B)] [A.literal != A.constructed] [A.constructed != B.constructed] [read_literal(D) != warmed] [islist(read_literal(D))]"
+    world.log << "empty [islist(A.literal)] [istype(A.implied, /list)] [length(A.literal)] [length(A.constructed)] [isnull(A.discarded)] [isnull(C.literal)]"
+    world.log << "initial [islist(initial(A.literal))] [length(initial(A.constructed))] [islist(initial(A.implied))] [isnull(initial(C.literal))]"
+    world.log << "initial identity [isnull(initial(A.literal))] [initial(A.literal) == initial(B.literal)] [initial(A.literal) != initial(A.constructed)] [initial(A.constructed) == initial(A.implied)]"
+
+    var/list/X = A.literal
+    X += 1
+    var/list/V = A.vars
+    var/list/Y = V["literal"]
+    world.log << "aliases [X == Y] [A.vars["literal"] == X] [A.literal.len] [B.literal.len] [length(initial(A.literal))]"
+    var/list/VC = V.Copy()
+    var/list/LC = X.Copy()
+    world.log << "copy [VC["literal"] == X] [LC != X] [LC[1]]"
+    var/n = 0
+    for(var/item in A.literal)
+        n += item
+    for(var/item in B.implied)
+        n += item
+    world.log << "iteration [n]"
+
+    var/datum/held = new
+    X.Add(held)
+    world.log << "refcount [refcount(held)]"
+    X.Remove(held)
+    world.log << "released [refcount(held)]"
+    V["literal"] = null
+    world.log << "vars write [isnull(A.literal)] [X.len]"
+
+    var/savefile/F = new
+    F["list"] << B.saved
+    F["object"] << B
+    var/list/restored_list
+    var/datum/list_defaults/restored
+    F["list"] >> restored_list
+    F["object"] >> restored
+    world.log << "save [islist(restored_list)] [restored_list.len] [islist(restored.saved)] [restored.saved.len] [restored.saved != B.saved]"
+
+    var/datum/mixed_list_defaults/M = new
+    var/datum/mixed_list_defaults/N = new
+    var/list/read_first = M.vars["unread"]
+    world.log << "late cache [read_unread(M) == read_first] [islist(read_unread(N))] [read_unread(N) != read_first]"
+    del world

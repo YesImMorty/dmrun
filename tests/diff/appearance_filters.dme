@@ -1,0 +1,42 @@
+// Verify that appearance snapshots, overlay lists, and `x.appearance = app`
+// preserve and deep-copy `filters` (including `alpha` mask `icon=` filters used
+// by canister viewing ports).
+
+/world/New()
+	var/obj/O = new
+	var/icon/I = new
+	O.filters = filter(type = "alpha", x = 2, y = 3, icon = I)
+
+	var/app = O.appearance
+	var/obj/O2 = new
+	O2.overlays += O
+	var/app2 = O2.appearance
+	var/obj/O3 = new
+	O3.appearance = app
+
+	// Clearing the source object's filters must not affect snapshots or copies.
+	O.filters = null
+
+	var/list/f1 = app:filters
+	var/list/f2 = O2.overlays[1]:filters
+	var/list/f3 = app2:overlays[1]:filters
+	var/list/f4 = O3.filters
+	world.log << "lens=[length(f1)],[length(f2)],[length(f3)],[length(f4)]"
+	if(length(f1))
+		world.log << "f1=[f1[1]:type],[f1[1]:x],[f1[1]:y],[isicon(f1[1]:icon)]"
+	if(length(f4))
+		f4[1]:x = 99
+		world.log << "indep=[f1[1]:x],[f4[1]:x]"
+
+	var/mutable_appearance/MA = new
+	MA.filters = filter(type = "blur", size = 2)
+	var/obj/O4 = new
+	O4.overlays += MA
+	world.log << "ma=[length(MA.filters)],[length(O4.overlays[1]:filters)],[O4.overlays[1]:filters[1]:type],[O4.overlays[1]:filters[1]:size]"
+
+	var/image/IMG = image(icon = I)
+	IMG.filters = filter(type = "alpha", icon = I)
+	var/obj/O5 = new
+	O5.overlays += IMG
+	world.log << "img=[length(IMG.filters)],[length(O5.overlays[1]:filters)],[O5.overlays[1]:filters[1]:type],[isicon(O5.overlays[1]:filters[1]:icon)]"
+	del world

@@ -1,0 +1,4809 @@
+use std::rc::Rc;
+
+use dm::ast::*;
+use dm::objtree::{NodeIndex, ProcValue};
+use dm::Location;
+
+use crate::fast::{HashMap, HashSet};
+use crate::interp::{sym, Sym, Vm};
+use crate::text::{self, Template};
+use crate::value::{DmList, Value};
+use crate::vm_code::*;
+
+#[derive(Debug)]
+struct Unsupported(&'static str);
+
+type CResult<T = ()> = Result<T, Unsupported>;
+
+struct LoopScope {
+    labels: Vec<&'static str>,
+    is_label_block: bool,
+    iter_depth: usize,
+    range_depth: usize,
+    switch_depth: usize,
+    try_depth: usize,
+}
+
+impl LoopScope {
+    fn has_label(&self, name: &str) -> bool {
+        self.labels.iter().any(|&l| l == name)
+    }
+}
+
+fn is_loop_stmt(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::While { .. }
+            | Statement::DoWhile { .. }
+            | Statement::ForInfinite { .. }
+            | Statement::ForLoop { .. }
+            | Statement::ForList(_)
+            | Statement::ForKeyValue(_)
+            | Statement::ForRange(_)
+    )
+}
+
+/// If `block` is a single loop statement (possibly wrapped in chained
+/// single-statement `Statement::Label`s like `a: b: for(...)`), return the
+/// inner label names in outer-to-inner order along with the loop statement.
+fn unwrap_labeled_loop(mut block: &'static Block) -> Option<(Vec<&'static str>, &'static Spanned<Statement>)> {
+    let mut inner_labels = Vec::new();
+    loop {
+        let [only] = block.as_ref() else { return None };
+        match &only.elem {
+            Statement::Label { name, block: inner } => {
+                inner_labels.push(name.as_str());
+                block = inner;
+            }
+            stmt if is_loop_stmt(stmt) => return Some((inner_labels, only)),
+            _ => return None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LabelTarget {
+    name: &'static str,
+    start_pc: usize,
+    iter_depth: usize,
+    range_depth: usize,
+    switch_depth: usize,
+    try_depth: usize,
+}
+
+struct CompProc<'a> {
+    vm: &'a mut Vm,
+    owner_ty: NodeIndex,
+    pname: &'static str,
+    slot_syms: Vec<Sym>,
+    slot_types: Vec<Option<NodeIndex>>,
+    typed_slots: HashMap<(Sym, Option<NodeIndex>), u16>,
+    sym_slot_counts: HashMap<Sym, u32>,
+    any_local_syms: HashSet<Sym>,
+    const_map: HashMap<(u8, usize), u32>,
+    folded_strs: HashMap<String, u32>,
+    consts: Vec<ConstVal>,
+    sym_map: HashMap<Sym, u32>,
+    syms: Vec<(Sym, &'static str)>,
+    field_ics: Vec<FieldIC>,
+    call_ics: Vec<CallIC>,
+    static_vars: Vec<StaticVarSpec>,
+    static_members: Vec<StaticMemberSpec>,
+    member_safes: Vec<MemberSafeSpec>,
+    inputs: Vec<InputSpec>,
+    iter_lists: Vec<IterListSpec>,
+    iter_range_turfs: Vec<IterRangeTurfsSpec>,
+    iter_kvs: Vec<IterKvSpec>,
+    try_handlers: Vec<TryHandlerSpec>,
+    list_specs: Vec<ListSpec>,
+    literal_lists: Vec<DmList>,
+    interps: Vec<InterpSpec>,
+    news: Vec<NewSpec>,
+    named_calls: Vec<NamedCallSpec>,
+    assigns: Vec<AssignSpec>,
+    switch_tables: Vec<SwitchTable>,
+    spawn_specs: Vec<SpawnSpec>,
+    exprs: Vec<&'static Expression>,
+    expr_map: HashMap<usize, u32>,
+    spawns: Vec<(Vec<Op>, Vec<Location>)>,
+}
+
+struct BlockCtx {
+    code: Vec<Op>,
+    locs: Vec<Location>,
+    bound_locals: HashMap<Sym, u16>,
+    bound_statics: HashMap<Sym, usize>,
+    ambiguous: HashSet<Sym>,
+    loops: Vec<LoopScope>,
+    labels: Vec<LabelTarget>,
+    patches: Vec<(usize, PatchKind)>,
+    iter_depth: usize,
+    range_depth: usize,
+    switch_depth: usize,
+    try_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PatchKind {
+    LoopBreak(usize),
+    LoopContinue(usize),
+    LabelStart(&'static str),
+}
+
+impl BlockCtx {
+    fn new(bound_locals: HashMap<Sym, u16>) -> Self {
+        Self {
+            code: Vec::new(),
+            locs: Vec::new(),
+            bound_locals,
+            bound_statics: HashMap::default(),
+            ambiguous: HashSet::default(),
+            loops: Vec::new(),
+            labels: Vec::new(),
+            patches: Vec::new(),
+            iter_depth: 0,
+            range_depth: 0,
+            switch_depth: 0,
+            try_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn emit(&mut self, op: Op) -> usize {
+        let pc = self.code.len();
+        self.code.push(op);
+        pc
+    }
+
+    #[inline]
+    fn patch_jump(&mut self, at: usize, target: usize) {
+        let t = target as u32;
+        match &mut self.code[at] {
+            Op::Jump(x)
+            | Op::JumpIfFalse(x)
+            | Op::JumpIfFalseKeep(x)
+            | Op::JumpIfTrueKeep(x)
+            | Op::JumpIfNullKeep(x)
+            | Op::PlaceAnd(x)
+            | Op::PlaceOr(x)
+            | Op::ReadMemberSafe(_, x)
+            | Op::PlaceMemberSafe(_, x)
+            | Op::SavefileCheck(x)
+            | Op::IterNext(x)
+            | Op::RangeNext(x)
+            | Op::SwitchMatchExact(x)
+            | Op::SwitchMatchRange(x) => *x = t,
+            other => panic!("attempted to patch non-jump op {other:?}"),
+        }
+    }
+
+    fn emit_unwind(&mut self, to_iter: usize, to_range: usize, to_switch: usize, to_try: usize) {
+        if self.switch_depth > to_switch {
+            for _ in 0..(self.switch_depth - to_switch) {
+                self.emit(Op::SwitchPop);
+            }
+        }
+        if self.range_depth > to_range {
+            self.emit(Op::RangePop((self.range_depth - to_range) as u16));
+        }
+        if self.iter_depth > to_iter {
+            self.emit(Op::IterPop((self.iter_depth - to_iter) as u16));
+        }
+        if self.try_depth > to_try {
+            for _ in 0..(self.try_depth - to_try) {
+                self.emit(Op::LeaveTry);
+            }
+        }
+    }
+}
+
+impl<'a> CompProc<'a> {
+    fn new(vm: &'a mut Vm, owner_ty: NodeIndex, pname: &'static str) -> Self {
+        Self {
+            vm,
+            owner_ty,
+            pname,
+            slot_syms: Vec::new(),
+            slot_types: Vec::new(),
+            typed_slots: HashMap::default(),
+            sym_slot_counts: HashMap::default(),
+            any_local_syms: HashSet::default(),
+            const_map: HashMap::default(),
+            folded_strs: HashMap::default(),
+            consts: Vec::new(),
+            sym_map: HashMap::default(),
+            syms: Vec::new(),
+            field_ics: Vec::new(),
+            call_ics: Vec::new(),
+            static_vars: Vec::new(),
+            static_members: Vec::new(),
+            member_safes: Vec::new(),
+            inputs: Vec::new(),
+            iter_lists: Vec::new(),
+            iter_range_turfs: Vec::new(),
+            iter_kvs: Vec::new(),
+            try_handlers: Vec::new(),
+            list_specs: Vec::new(),
+            literal_lists: Vec::new(),
+            interps: Vec::new(),
+            news: Vec::new(),
+            named_calls: Vec::new(),
+            assigns: Vec::new(),
+            switch_tables: Vec::new(),
+            spawn_specs: Vec::new(),
+            exprs: Vec::new(),
+            expr_map: HashMap::default(),
+            spawns: Vec::new(),
+        }
+    }
+
+    fn alloc_new_slot(&mut self, sym: Sym, decl_ty: Option<NodeIndex>) -> CResult<u16> {
+        if self.slot_syms.len() >= u16::MAX as usize {
+            return Err(Unsupported("local slot limit"));
+        }
+        let idx = self.slot_syms.len() as u16;
+        self.slot_syms.push(sym);
+        self.slot_types.push(decl_ty);
+        self.typed_slots.entry((sym, decl_ty)).or_insert(idx);
+        *self.sym_slot_counts.entry(sym).or_default() += 1;
+        self.any_local_syms.insert(sym);
+        Ok(idx)
+    }
+
+    fn alloc_param_slot(&mut self, name: &str, decl_ty: Option<NodeIndex>) -> CResult<(u16, Sym)> {
+        let sym = self.vm.intern(name);
+        if let Some(&idx) = self.typed_slots.get(&(sym, decl_ty)) {
+            return Ok((idx, sym));
+        }
+        let idx = self.alloc_new_slot(sym, decl_ty)?;
+        Ok((idx, sym))
+    }
+
+    fn alloc_lexical_slot(&mut self, bctx: &BlockCtx, name: &str, decl_ty: Option<NodeIndex>) -> CResult<(u16, Sym)> {
+        let sym = self.vm.intern(name);
+        if let Some(&existing) = bctx.bound_locals.get(&sym) {
+            if self.slot_types[existing as usize] == decl_ty {
+                return Ok((existing, sym));
+            }
+        } else if let Some(&reused) = self.typed_slots.get(&(sym, decl_ty)) {
+            return Ok((reused, sym));
+        }
+        let idx = self.alloc_new_slot(sym, decl_ty)?;
+        Ok((idx, sym))
+    }
+
+    fn collect_local_names_block(&mut self, block: &'static Block) {
+        for s in block.iter() {
+            self.collect_local_names_stmt(&s.elem);
+        }
+    }
+
+    fn collect_local_names_stmt(&mut self, stmt: &'static Statement) {
+        match stmt {
+            Statement::Var(v) => {
+                if !v.var_type.flags.is_static() {
+                    let sym = self.vm.intern(v.name.as_str());
+                    self.any_local_syms.insert(sym);
+                }
+            }
+            Statement::Vars(vs) => {
+                for v in vs.iter() {
+                    if !v.var_type.flags.is_static() {
+                        let sym = self.vm.intern(v.name.as_str());
+                        self.any_local_syms.insert(sym);
+                    }
+                }
+            }
+            Statement::ForList(fl) => {
+                if fl.var_type.is_some() {
+                    let sym = self.vm.intern(fl.name.as_str());
+                    self.any_local_syms.insert(sym);
+                }
+                self.collect_local_names_block(&fl.block);
+            }
+            Statement::ForKeyValue(kv) => {
+                let ks = self.vm.intern(kv.key.as_str());
+                let vs = self.vm.intern(kv.value.as_str());
+                self.any_local_syms.insert(ks);
+                self.any_local_syms.insert(vs);
+                self.collect_local_names_block(&kv.block);
+            }
+            Statement::ForRange(fr) => {
+                if fr.var_type.is_some() {
+                    let sym = self.vm.intern(fr.name.as_str());
+                    self.any_local_syms.insert(sym);
+                }
+                self.collect_local_names_block(&fr.block);
+            }
+            Statement::TryCatch { try_block, catch_params, catch_block } => {
+                self.collect_local_names_block(try_block);
+                if let Some(p) = catch_params.first() {
+                    if let Some(name) = p.last() {
+                        let sym = self.vm.intern(name.as_str());
+                        self.any_local_syms.insert(sym);
+                    }
+                }
+                self.collect_local_names_block(catch_block);
+            }
+            Statement::If { arms, else_arm } => {
+                for (_, b) in arms.iter() {
+                    self.collect_local_names_block(b);
+                }
+                if let Some(b) = else_arm {
+                    self.collect_local_names_block(b);
+                }
+            }
+            Statement::While { block, .. }
+            | Statement::DoWhile { block, .. }
+            | Statement::ForInfinite { block }
+            | Statement::Spawn { block, .. }
+            | Statement::Label { block, .. } => self.collect_local_names_block(block),
+            Statement::ForLoop { init, inc, block, .. } => {
+                if let Some(init) = init {
+                    self.collect_local_names_stmt(init);
+                }
+                if let Some(inc) = inc {
+                    self.collect_local_names_stmt(inc);
+                }
+                self.collect_local_names_block(block);
+            }
+            Statement::Switch { cases, default, .. } => {
+                for (_, b) in cases.iter() {
+                    self.collect_local_names_block(b);
+                }
+                if let Some(b) = default {
+                    self.collect_local_names_block(b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_fold_val(&mut self, bctx: &mut BlockCtx, val: FoldVal) {
+        match val {
+            FoldVal::Null => { bctx.emit(Op::LoadNull); }
+            FoldVal::Num(n) => { bctx.emit(Op::LoadNum(n)); }
+            FoldVal::Str(s) => {
+                let idx = if let Some(&existing) = self.folded_strs.get(&s) {
+                    existing
+                } else {
+                    let idx = self.consts.len() as u32;
+                    self.consts.push(ConstVal::Text(crate::text::Text::plain(&s)));
+                    self.folded_strs.insert(s, idx);
+                    idx
+                };
+                bctx.emit(Op::LoadConst(idx));
+            }
+        }
+    }
+
+    fn emit_runtime_error(&mut self, bctx: &mut BlockCtx, msg: String) {
+        let key = self.consts.len() | 0x8000_0000;
+        let idx = self.add_const(9, key, |_| ConstVal::Text(crate::text::Text::plain(&msg)));
+        bctx.emit(Op::LoadConst(idx));
+        bctx.emit(Op::Crash(true));
+    }
+
+    fn resolve_tree_path(&self, path: &[String]) -> Option<NodeIndex> {
+        if path.is_empty() {
+            return None;
+        }
+        if path[0] == "list" {
+            return self.vm.find_type("/list");
+        }
+        if path[0] == "alist" {
+            return self.vm.find_type("/alist");
+        }
+        let mut buf = String::with_capacity(path.iter().map(|s| s.len() + 1).sum());
+        for seg in path {
+            buf.push('/');
+            buf.push_str(seg);
+        }
+        self.vm.find_type(&buf)
+    }
+
+    fn resolve_prefab_path(&self, path: &[(PathOp, dm::ast::Ident)]) -> crate::interp::RtResult<NodeIndex> {
+        let mut buf = String::with_capacity(path.iter().map(|(_, s)| s.len() + 1).sum());
+        for (op, name) in path {
+            buf.push(if matches!(op, PathOp::Slash) { '/' } else { '.' });
+            buf.push_str(name);
+        }
+        match self.vm.find_type(&buf) {
+            Some(t) => Ok(t),
+            None => crate::interp::err(format!("unknown type {buf}")),
+        }
+    }
+
+    fn add_member_safe(&mut self, base_name: &str, field_ic_or_sym: u32) -> CResult<u16> {
+        let base_sym = self.vm.intern(base_name);
+        let base_name = intern_static_str(base_name);
+        let idx = u16::try_from(self.member_safes.len()).map_err(|_| Unsupported("member_safe limit"))?;
+        self.member_safes.push(MemberSafeSpec { base_sym, base_name, field_ic_or_sym });
+        Ok(idx)
+    }
+
+    fn intern_sym(&mut self, name: &str) -> u32 {
+        let sym = self.vm.intern(name);
+        if let Some(&idx) = self.sym_map.get(&sym) {
+            return idx;
+        }
+        let idx = self.syms.len() as u32;
+        self.syms.push((sym, intern_static_str(name)));
+        self.sym_map.insert(sym, idx);
+        idx
+    }
+
+    fn add_expr(&mut self, e: &'static Expression) -> u32 {
+        let ptr = e as *const Expression as usize;
+        if let Some(&idx) = self.expr_map.get(&ptr) {
+            return idx;
+        }
+        let idx = self.exprs.len() as u32;
+        self.exprs.push(e);
+        self.expr_map.insert(ptr, idx);
+        idx
+    }
+
+    fn add_const(&mut self, tag: u8, key: usize, make: impl FnOnce(&mut Self) -> ConstVal) -> u32 {
+        if let Some(&idx) = self.const_map.get(&(tag, key)) {
+            return idx;
+        }
+        let val = make(self);
+        let idx = self.consts.len() as u32;
+        self.consts.push(val);
+        self.const_map.insert((tag, key), idx);
+        idx
+    }
+
+    fn add_field_ic(&mut self, name: &'static str) -> u32 {
+        let sym = self.vm.intern(name);
+        let idx = self.field_ics.len() as u32;
+        let mut flags = 0u8;
+        if sym.0 < 256 {
+            flags |= FIELD_IC_LOW_SYM;
+        }
+        if !self.vm.static_member_names.contains(&sym) {
+            if !crate::vm_exec::is_special_field_sym(sym) {
+                flags |= FIELD_IC_PLAIN_READ;
+            }
+            if crate::vm_exec::is_plain_writable_field_sym(sym) {
+                flags |= FIELD_IC_PLAIN_WRITE;
+            }
+        }
+        self.field_ics.push(FieldIC::new(sym, flags));
+        idx
+    }
+
+    fn add_call_ic(&mut self, name: &str) -> u32 {
+        let sym = self.vm.intern(name);
+        let idx = self.call_ics.len() as u32;
+        self.call_ics.push(CallIC::new(sym, intern_static_str(name)));
+        idx
+    }
+
+    fn add_template(&mut self, lead: &Ident2, parts: &'static [(Option<Expression>, Box<str>)]) -> Rc<Template> {
+        if crate::compiled_cache::ast_pruning_enabled() {
+            return Rc::new(Template::new(lead, parts.iter().map(|(_, tail)| tail.as_ref())));
+        }
+        let k = parts.as_ptr() as usize ^ (lead.as_str().as_ptr() as usize).rotate_left(17);
+        if let Some(t) = self.vm.tpl_cache.get(&k) {
+            return t.clone();
+        }
+        let t = Rc::new(Template::new(lead, parts.iter().map(|(_, tail)| tail.as_ref())));
+        self.vm.tpl_cache.insert(k, t.clone());
+        t
+    }
+
+    fn global_before_subtype_field(&self, sym: Sym) -> bool {
+        let root = self.vm.tree.root().index();
+        if self.owner_ty == root || !self.vm.global_decl_names.contains(&sym) {
+            return false;
+        }
+        let name_str = self.vm.sym_str(sym);
+        let mut cur = Some(self.owner_ty);
+        while let Some(t) = cur.filter(|t| *t != root) {
+            if self.vm.ty(t).vars.contains_key(name_str) {
+                return false;
+            }
+            cur = self.vm.ty(t).parent_type_index();
+        }
+        true
+    }
+
+    fn compile_block_body(&mut self, bctx: &mut BlockCtx, block: &'static Block) -> CResult<()> {
+        let has_goto = block.iter().any(|s| contains_goto_or_label(&s.elem));
+        let label_count_before = bctx.labels.len();
+        for s in block.iter() {
+            if let Statement::Label { name, .. } = &s.elem {
+                bctx.labels.push(LabelTarget {
+                    name: name.as_str(),
+                    start_pc: usize::MAX,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+            }
+        }
+        for s in block.iter() {
+            self.emit_stmt(bctx, s, has_goto)?;
+        }
+        for p in std::mem::take(&mut bctx.patches) {
+            match p {
+                (pc, PatchKind::LabelStart(lname)) => {
+                    if let Some(lbl) = bctx.labels[label_count_before..].iter().rfind(|l| l.name == lname) {
+                        debug_assert_ne!(lbl.start_pc, usize::MAX);
+                        bctx.patch_jump(pc, lbl.start_pc);
+                    } else {
+                        bctx.patches.push(p);
+                    }
+                }
+                other => bctx.patches.push(other),
+            }
+        }
+        bctx.labels.truncate(label_count_before);
+        Ok(())
+    }
+
+    fn emit_stmt(&mut self, bctx: &mut BlockCtx, s: &'static Spanned<Statement>, has_goto: bool) -> CResult<()> {
+        self.emit_stmt_inner(bctx, &s.elem, s.location, has_goto)
+    }
+
+    fn emit_stmt_inner(&mut self, bctx: &mut BlockCtx, stmt: &'static Statement, loc: Location, has_goto: bool) -> CResult<()> {
+        self.emit_stmt_labeled(bctx, stmt, loc, has_goto, Vec::new())
+    }
+
+    fn emit_stmt_labeled(
+        &mut self,
+        bctx: &mut BlockCtx,
+        stmt: &'static Statement,
+        loc: Location,
+        has_goto: bool,
+        loop_labels: Vec<&'static str>,
+    ) -> CResult<()> {
+        let loc_idx = bctx.locs.len() as u32;
+        bctx.locs.push(loc);
+        bctx.emit(Op::Stmt(loc_idx));
+
+        match stmt {
+            Statement::Setting { .. } => {}
+            Statement::Expr(e) => {
+                self.emit_expr_discard(bctx, e)?;
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::Return(None) => {
+                bctx.emit(Op::RetVoid);
+            }
+            Statement::Return(Some(e)) => {
+                self.emit_expr(bctx, e)?;
+                bctx.emit(Op::Ret);
+            }
+            Statement::Throw(e) => {
+                self.emit_expr(bctx, e)?;
+                bctx.emit(Op::Throw);
+            }
+            Statement::Del(e) => {
+                self.emit_expr(bctx, e)?;
+                bctx.emit(Op::Del);
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::Crash(None) => {
+                bctx.emit(Op::Crash(false));
+            }
+            Statement::Crash(Some(e)) => {
+                self.emit_expr(bctx, e)?;
+                bctx.emit(Op::Crash(true));
+            }
+            Statement::Var(v) => {
+                self.emit_var(bctx, v, has_goto)?;
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::Vars(vs) => {
+                for v in vs.iter() {
+                    self.emit_var(bctx, v, has_goto)?;
+                }
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::If { arms, else_arm } => {
+                let mut exit_jumps = Vec::with_capacity(arms.len());
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                let mut always_taken = false;
+                for (arm_i, (cond, block)) in arms.iter().enumerate() {
+                    bctx.bound_locals = saved.clone();
+                    bctx.bound_statics = saved_statics.clone();
+                    if let Some(cv) = try_fold_const(&cond.elem) {
+                        if !cv.truthy() {
+                            if !block.iter().any(|s| contains_goto_or_label(&s.elem)) {
+                                continue;
+                            }
+                        } else {
+                            let rest_has_label = arms[arm_i + 1..]
+                                .iter()
+                                .any(|(_, b)| b.iter().any(|s| contains_goto_or_label(&s.elem)))
+                                || else_arm.as_ref().is_some_and(|b| b.iter().any(|s| contains_goto_or_label(&s.elem)));
+                            if !rest_has_label {
+                                bctx.emit(Op::StmtEnd);
+                                self.compile_block_body(bctx, block)?;
+                                always_taken = true;
+                                break;
+                            }
+                        }
+                    }
+                    self.emit_expr(bctx, &cond.elem)?;
+                    let jf = bctx.emit(Op::JumpIfFalse(0));
+                    bctx.emit(Op::StmtEnd);
+                    self.compile_block_body(bctx, block)?;
+                    let jend = bctx.emit(Op::Jump(0));
+                    exit_jumps.push(jend);
+                    let next_pc = bctx.code.len();
+                    bctx.patch_jump(jf, next_pc);
+                    bctx.emit(Op::StmtEnd);
+                }
+                bctx.bound_locals = saved.clone();
+                bctx.bound_statics = saved_statics.clone();
+                if !always_taken {
+                    if let Some(block) = else_arm {
+                        self.compile_block_body(bctx, block)?;
+                    }
+                }
+                let end_pc = bctx.code.len();
+                for j in exit_jumps {
+                    bctx.patch_jump(j, end_pc);
+                }
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+            }
+            Statement::While { condition, block } => {
+                if let Some(cv) = try_fold_const(condition) {
+                    if !cv.truthy() && !block.iter().any(|s| contains_goto_or_label(&s.elem)) {
+                        bctx.emit(Op::StmtEnd);
+                        return Ok(());
+                    }
+                    if cv.truthy() {
+                        let loop_idx = bctx.loops.len();
+                        let top_pc = bctx.code.len();
+                        bctx.emit(Op::StmtEnd);
+                        bctx.loops.push(LoopScope {
+                            labels: loop_labels,
+                            is_label_block: false,
+                            iter_depth: bctx.iter_depth,
+                            range_depth: bctx.range_depth,
+                            switch_depth: bctx.switch_depth,
+                            try_depth: bctx.try_depth,
+                        });
+                        let saved = bctx.bound_locals.clone();
+                        let saved_statics = bctx.bound_statics.clone();
+                        self.compile_block_body(bctx, block)?;
+                        bctx.bound_locals = saved;
+                        bctx.bound_statics = saved_statics;
+                        bctx.emit(Op::Jump(top_pc as u32));
+                        let break_pc = bctx.code.len();
+                        self.patch_loop(bctx, loop_idx, break_pc, top_pc);
+                        bctx.loops.pop();
+                        bctx.emit(Op::StmtEnd);
+                        return Ok(());
+                    }
+                }
+                let loop_idx = bctx.loops.len();
+                let top_pc = bctx.code.len();
+                self.emit_expr(bctx, condition)?;
+                let jf = bctx.emit(Op::JumpIfFalse(0));
+                bctx.emit(Op::StmtEnd);
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                self.compile_block_body(bctx, block)?;
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+                bctx.emit(Op::Jump(top_pc as u32));
+                let break_pc = bctx.code.len();
+                bctx.patch_jump(jf, break_pc);
+                self.patch_loop(bctx, loop_idx, break_pc, top_pc);
+                bctx.loops.pop();
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::DoWhile { block, condition } => {
+                let loop_idx = bctx.loops.len();
+                let body_pc = bctx.code.len();
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                self.compile_block_body(bctx, block)?;
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+                let cont_pc = bctx.code.len();
+                self.emit_expr(bctx, &condition.elem)?;
+                let jf = bctx.emit(Op::JumpIfFalse(0));
+                bctx.emit(Op::StmtEnd);
+                bctx.emit(Op::Jump(body_pc as u32));
+                let break_pc = bctx.code.len();
+                bctx.patch_jump(jf, break_pc);
+                self.patch_loop(bctx, loop_idx, break_pc, cont_pc);
+                bctx.loops.pop();
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::ForInfinite { block } => {
+                let loop_idx = bctx.loops.len();
+                let top_pc = bctx.code.len();
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                self.compile_block_body(bctx, block)?;
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+                bctx.emit(Op::Jump(top_pc as u32));
+                let break_pc = bctx.code.len();
+                self.patch_loop(bctx, loop_idx, break_pc, top_pc);
+                bctx.loops.pop();
+            }
+            Statement::ForLoop { init, test, inc, block } => {
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                if let Some(init) = init {
+                    self.compile_sub_stmt(bctx, init, has_goto, loc)?;
+                }
+                let loop_idx = bctx.loops.len();
+                let test_pc = bctx.code.len();
+                let jf = if let Some(t) = test {
+                    if let Some(cv) = try_fold_const(t) {
+                        if cv.truthy() {
+                            None
+                        } else {
+                            Some(bctx.emit(Op::Jump(0)))
+                        }
+                    } else {
+                        self.emit_expr(bctx, t)?;
+                        Some(bctx.emit(Op::JumpIfFalse(0)))
+                    }
+                } else {
+                    None
+                };
+                bctx.emit(Op::StmtEnd);
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                self.compile_block_body(bctx, block)?;
+                let cont_pc = bctx.code.len();
+                if let Some(inc) = inc {
+                    self.compile_sub_stmt(bctx, inc, has_goto, loc)?;
+                }
+                bctx.emit(Op::Jump(test_pc as u32));
+                let break_pc = bctx.code.len();
+                if let Some(jf) = jf {
+                    bctx.patch_jump(jf, break_pc);
+                }
+                self.patch_loop(bctx, loop_idx, break_pc, cont_pc);
+                bctx.loops.pop();
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+            }
+            Statement::ForList(fl) => {
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                let sym = self.vm.intern(fl.name.as_str());
+                let decl_ty = fl.var_type.as_ref().and_then(|vt| self.resolve_tree_path(&vt.type_path));
+                let input_type = fl.input_type.filter(|t| !t.is_empty() && !t.contains(InputType::ANYTHING));
+                let anything = fl.input_type.is_some_and(|t| t.contains(InputType::ANYTHING));
+                let filter_ty = if anything || input_type.is_some() {
+                    None
+                } else if fl.var_type.is_some() {
+                    decl_ty
+                } else {
+                    self.try_ident_decl_ty(bctx, fl.name.as_str())
+                };
+                let slot = if fl.var_type.is_some() {
+                    Some(self.alloc_lexical_slot(bctx, fl.name.as_str(), decl_ty)?.0)
+                } else {
+                    None
+                };
+                let range_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
+                    let is_turf = self.vm.ty_turf.is_some_and(|tt| fty == tt || self.vm.is_subtype(fty, tt));
+                    if is_turf {
+                        if let Expression::Base { term, follow } = e {
+                            if follow.is_empty() {
+                                match &term.elem {
+                                    Term::Call(name, args) if matches!(name.as_str(), "range" | "orange")
+                                        && args.len() <= 2 && is_pure_pos_args(args) =>
+                                    {
+                                        let rsym = self.vm.intern(name.as_str());
+                                        let root_idx = self.vm.tree.root().index();
+                                        (!self.vm.user_proc_names.contains(&rsym)
+                                            && !(self.owner_ty != root_idx && self.vm.builtin_method_names.contains(&rsym)))
+                                            .then_some((fty, name.as_str() == "orange", args.as_ref()))
+                                    }
+                                    Term::GlobalCall(name, args) if matches!(name.as_str(), "range" | "orange")
+                                        && args.len() <= 2 && is_pure_pos_args(args) =>
+                                    {
+                                        let rsym = self.vm.intern(name.as_str());
+                                        (!self.vm.root_user_procs.contains_key(&rsym))
+                                            .then_some((fty, name.as_str() == "orange", args.as_ref()))
+                                    }
+                                    _ => None,
+                                }
+                            } else { None }
+                        } else { None }
+                    } else { None }
+                } else { None };
+
+                if let Some((fty, exclude_center, args)) = range_fast {
+                    for (i, a) in args.iter().enumerate() {
+                        self.emit_expr(bctx, a)?;
+                        if i + 1 < args.len() {
+                            bctx.emit(Op::KeepExprRoot);
+                        }
+                    }
+                    let spec_idx = self.iter_range_turfs.len() as u32;
+                    self.iter_range_turfs.push(IterRangeTurfsSpec {
+                        filter_ty: fty,
+                        exclude_center,
+                        arg_count: args.len() as u8,
+                    });
+                    bctx.emit(Op::IterStartRangeTurfs(spec_idx));
+                } else {
+                    let has_in_list = if let Some(e) = &fl.in_list {
+                        self.emit_expr(bctx, e)?;
+                        true
+                    } else {
+                        bctx.emit(Op::LoadWorld);
+                        false
+                    };
+                    let spec_idx = self.iter_lists.len() as u32;
+                    self.iter_lists.push(IterListSpec {
+                        has_in_list,
+                        filter_ty,
+                        input_type,
+                    });
+                    bctx.emit(Op::IterStart(spec_idx));
+                }
+                enum LoopVarTarget {
+                    InitSlot(u16),
+                    StoreSlot(u16),
+                    StoreIdent(u32),
+                }
+                let target = if let Some(slot) = slot {
+                    LoopVarTarget::InitSlot(slot)
+                } else if let Some(&existing) = bctx.bound_locals.get(&sym).filter(|_| !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym)) {
+                    LoopVarTarget::StoreSlot(existing)
+                } else {
+                    LoopVarTarget::StoreIdent(self.intern_sym(fl.name.as_str()))
+                };
+                bctx.iter_depth += 1;
+                let loop_idx = bctx.loops.len();
+                let next_pc = bctx.code.len();
+                let j_done = bctx.emit(Op::IterNext(0));
+                match target {
+                    LoopVarTarget::InitSlot(slot) => {
+                        bctx.emit(Op::InitSlot(slot));
+                        if has_goto {
+                            bctx.ambiguous.insert(sym);
+                        } else {
+                            bctx.bound_locals.insert(sym, slot);
+                        }
+                    }
+                    LoopVarTarget::StoreSlot(existing) => {
+                        bctx.emit(Op::StoreSlot(existing));
+                    }
+                    LoopVarTarget::StoreIdent(si) => {
+                        bctx.emit(Op::StoreIdent(si));
+                    }
+                }
+                bctx.emit(Op::StmtEnd);
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                self.compile_block_body(bctx, &fl.block)?;
+                bctx.emit(Op::Jump(next_pc as u32));
+                let exhausted_pc = bctx.code.len();
+                bctx.patch_jump(j_done, exhausted_pc);
+                // BYOND clears pre-existing for-in loop variables to null on normal
+                // exhaustion (including empty/null/non-container/filtered sources),
+                // while preserving the active value on early break/goto.
+                match target {
+                    LoopVarTarget::InitSlot(_) => {}
+                    LoopVarTarget::StoreSlot(existing) => {
+                        bctx.emit(Op::LoadNull);
+                        bctx.emit(Op::StoreSlot(existing));
+                        bctx.emit(Op::StmtEnd);
+                    }
+                    LoopVarTarget::StoreIdent(si) => {
+                        bctx.emit(Op::LoadNull);
+                        bctx.emit(Op::StoreIdent(si));
+                        bctx.emit(Op::StmtEnd);
+                    }
+                }
+                let exit_pc = bctx.code.len();
+                self.patch_loop(bctx, loop_idx, exit_pc, next_pc);
+                bctx.loops.pop();
+                bctx.iter_depth -= 1;
+                bctx.emit(Op::IterPop(1));
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+            }
+            Statement::ForKeyValue(kv) => {
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                let Some(e) = &kv.in_list else {
+                    self.emit_runtime_error(bctx, "for(k, v) needs a list".to_owned());
+                    return Ok(());
+                };
+                self.emit_expr(bctx, e)?;
+                let decl_ty = if let Some(vt) = &kv.var_type {
+                    self.resolve_tree_path(&vt.type_path)
+                } else {
+                    self.try_ident_decl_ty(bctx, kv.key.as_str())
+                };
+                enum KvVarTarget {
+                    InitSlot(u16, Sym),
+                    StoreSlot(u16),
+                    StoreIdent(u32),
+                }
+                let key_target = if kv.var_type.is_some() {
+                    let (slot, sym) = self.alloc_lexical_slot(bctx, kv.key.as_str(), decl_ty)?;
+                    KvVarTarget::InitSlot(slot, sym)
+                } else {
+                    let sym = self.vm.intern(kv.key.as_str());
+                    if let Some(&existing) = bctx.bound_locals.get(&sym).filter(|_| !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym)) {
+                        KvVarTarget::StoreSlot(existing)
+                    } else {
+                        KvVarTarget::StoreIdent(self.intern_sym(kv.key.as_str()))
+                    }
+                };
+                let val_target = if kv.var_type.is_some() {
+                    if kv.value == kv.key {
+                        match key_target {
+                            KvVarTarget::InitSlot(slot, sym) => KvVarTarget::InitSlot(slot, sym),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let (slot, sym) = self.alloc_lexical_slot(bctx, kv.value.as_str(), None)?;
+                        KvVarTarget::InitSlot(slot, sym)
+                    }
+                } else {
+                    let sym = self.vm.intern(kv.value.as_str());
+                    if let Some(&existing) = bctx.bound_locals.get(&sym).filter(|_| !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym)) {
+                        KvVarTarget::StoreSlot(existing)
+                    } else {
+                        KvVarTarget::StoreIdent(self.intern_sym(kv.value.as_str()))
+                    }
+                };
+                let spec_idx = self.iter_kvs.len() as u32;
+                self.iter_kvs.push(IterKvSpec { decl_ty });
+                bctx.emit(Op::IterStartKv(spec_idx));
+                bctx.iter_depth += 1;
+                let loop_idx = bctx.loops.len();
+                let next_pc = bctx.code.len();
+                let j_done = bctx.emit(Op::IterNext(0));
+                match val_target {
+                    KvVarTarget::InitSlot(slot, _) => { bctx.emit(Op::InitSlot(slot)); }
+                    KvVarTarget::StoreSlot(existing) => { bctx.emit(Op::StoreSlot(existing)); }
+                    KvVarTarget::StoreIdent(si) => { bctx.emit(Op::StoreIdent(si)); }
+                }
+                match key_target {
+                    KvVarTarget::InitSlot(slot, _) => { bctx.emit(Op::InitSlot(slot)); }
+                    KvVarTarget::StoreSlot(existing) => { bctx.emit(Op::StoreSlot(existing)); }
+                    KvVarTarget::StoreIdent(si) => { bctx.emit(Op::StoreIdent(si)); }
+                }
+                if let KvVarTarget::InitSlot(key_slot, key_sym) = key_target {
+                    if has_goto {
+                        bctx.ambiguous.insert(key_sym);
+                    } else {
+                        bctx.bound_locals.insert(key_sym, key_slot);
+                    }
+                }
+                if let KvVarTarget::InitSlot(val_slot, val_sym) = val_target {
+                    if has_goto {
+                        bctx.ambiguous.insert(val_sym);
+                    } else {
+                        bctx.bound_locals.insert(val_sym, val_slot);
+                    }
+                }
+                bctx.emit(Op::StmtEnd);
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                self.compile_block_body(bctx, &kv.block)?;
+                bctx.emit(Op::Jump(next_pc as u32));
+                let exhausted_pc = bctx.code.len();
+                bctx.patch_jump(j_done, exhausted_pc);
+                if kv.var_type.is_none() {
+                    for t in [&key_target, &val_target] {
+                        bctx.emit(Op::LoadNull);
+                        match *t {
+                            KvVarTarget::StoreSlot(existing) => { bctx.emit(Op::StoreSlot(existing)); }
+                            KvVarTarget::StoreIdent(si) => { bctx.emit(Op::StoreIdent(si)); }
+                            KvVarTarget::InitSlot(_, _) => {}
+                        }
+                    }
+                    bctx.emit(Op::StmtEnd);
+                }
+                let exit_pc = bctx.code.len();
+                self.patch_loop(bctx, loop_idx, exit_pc, next_pc);
+                bctx.loops.pop();
+                bctx.iter_depth -= 1;
+                bctx.emit(Op::IterPop(1));
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+            }
+            Statement::ForRange(fr) => {
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                self.emit_expr(bctx, &fr.start)?;
+                self.emit_expr(bctx, &fr.end)?;
+                match &fr.step {
+                    Some(step) => self.emit_expr(bctx, step)?,
+                    None => { bctx.emit(Op::LoadNum(1.0)); }
+                }
+                bctx.emit(Op::RangeInit);
+                bctx.range_depth += 1;
+                let sym = self.vm.intern(fr.name.as_str());
+                let is_decl = fr.var_type.is_some();
+                let si = self.intern_sym(fr.name.as_str());
+                let decl_slot = if let Some(vt) = &fr.var_type {
+                    let decl_ty = self.resolve_tree_path(&vt.type_path);
+                    let (slot, _) = self.alloc_lexical_slot(bctx, fr.name.as_str(), decl_ty)?;
+                    bctx.emit(Op::LoadNull);
+                    bctx.emit(Op::InitSlot(slot));
+                    if has_goto {
+                        bctx.ambiguous.insert(sym);
+                    } else {
+                        bctx.bound_locals.insert(sym, slot);
+                    }
+                    Some(slot)
+                } else {
+                    None
+                };
+                let loop_idx = bctx.loops.len();
+                let next_pc = bctx.code.len();
+                let j_done = bctx.emit(Op::RangeNext(0));
+                if let Some(slot) = decl_slot {
+                    bctx.emit(Op::StoreSlot(slot));
+                } else if let Some(&slot) = bctx.bound_locals.get(&sym).filter(|_| !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym)) {
+                    bctx.emit(Op::StoreSlot(slot));
+                } else {
+                    bctx.emit(Op::StoreIdent(si));
+                }
+                let _ = is_decl;
+                bctx.emit(Op::StmtEnd);
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
+                self.compile_block_body(bctx, &fr.block)?;
+                bctx.emit(Op::Jump(next_pc as u32));
+                let exit_pc = bctx.code.len();
+                bctx.patch_jump(j_done, exit_pc);
+                self.patch_loop(bctx, loop_idx, exit_pc, next_pc);
+                bctx.loops.pop();
+                bctx.range_depth -= 1;
+                bctx.emit(Op::RangePop(1));
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+            }
+            Statement::Switch { input, cases, default } => {
+                self.emit_switch(bctx, input, cases, default.as_ref())?;
+                bctx.emit(Op::StmtEnd);
+            }
+            Statement::TryCatch { try_block, catch_params, catch_block } => {
+                let handler_idx = self.try_handlers.len() as u32;
+                self.try_handlers.push(TryHandlerSpec { catch_pc: 0 });
+                bctx.emit(Op::EnterTry(handler_idx));
+                bctx.try_depth += 1;
+                let saved = bctx.bound_locals.clone();
+                let saved_statics = bctx.bound_statics.clone();
+                self.compile_block_body(bctx, try_block)?;
+                bctx.try_depth -= 1;
+                bctx.emit(Op::LeaveTry);
+                let j_after = bctx.emit(Op::Jump(0));
+
+                let catch_pc = bctx.code.len();
+                self.try_handlers[handler_idx as usize].catch_pc = catch_pc as u32;
+                bctx.bound_locals = saved.clone();
+                bctx.bound_statics = saved_statics.clone();
+                if let Some(p) = catch_params.first() {
+                    if let Some(name) = p.last() {
+                        let start = usize::from(p.first().is_some_and(|s| s == "var"));
+                        let type_path = &p[start..p.len() - 1];
+                        let decl_ty = (!type_path.is_empty())
+                            .then(|| self.resolve_tree_path(type_path))
+                            .flatten();
+                        let (slot, sym) = self.alloc_lexical_slot(bctx, name.as_str(), decl_ty)?;
+                        bctx.emit(Op::CatchBindSlot(slot));
+                        if has_goto {
+                            bctx.ambiguous.insert(sym);
+                        } else {
+                            bctx.bound_locals.insert(sym, slot);
+                        }
+                    }
+                }
+                self.compile_block_body(bctx, catch_block)?;
+                let after_pc = bctx.code.len();
+                bctx.patch_jump(j_after, after_pc);
+                bctx.bound_locals = saved;
+                bctx.bound_statics = saved_statics;
+            }
+            Statement::Break(label) => {
+                let target_idx = if let Some(lbl) = label {
+                    bctx.loops.iter().rposition(|l| l.has_label(lbl.as_str()))
+                } else {
+                    bctx.loops.iter().rposition(|l| !l.is_label_block)
+                };
+                if let Some(target_idx) = target_idx {
+                    let target = &bctx.loops[target_idx];
+                    let (ti, tr, ts, tt) = (target.iter_depth, target.range_depth, target.switch_depth, target.try_depth);
+                    bctx.emit_unwind(ti, tr, ts, tt);
+                    let j = bctx.emit(Op::Jump(0));
+                    bctx.patches.push((j, PatchKind::LoopBreak(target_idx)));
+                } else {
+                    bctx.emit_unwind(0, 0, 0, 0);
+                    bctx.emit(Op::RetVoid);
+                }
+            }
+            Statement::Continue(label) => {
+                let target_idx = if let Some(lbl) = label {
+                    bctx.loops.iter().rposition(|l| l.has_label(lbl.as_str()))
+                } else {
+                    bctx.loops.iter().rposition(|l| !l.is_label_block)
+                };
+                if let Some(target_idx) = target_idx {
+                    let target = &bctx.loops[target_idx];
+                    let (ti, tr, ts, tt) = (target.iter_depth, target.range_depth, target.switch_depth, target.try_depth);
+                    bctx.emit_unwind(ti, tr, ts, tt);
+                    let j = bctx.emit(Op::Jump(0));
+                    bctx.patches.push((j, PatchKind::LoopContinue(target_idx)));
+                } else {
+                    bctx.emit_unwind(0, 0, 0, 0);
+                    bctx.emit(Op::RetVoid);
+                }
+            }
+            Statement::Label { name, block } => {
+                let start_pc = bctx.code.len();
+                let name_static = if let Some(l) = bctx.labels.iter_mut().rfind(|l| l.name == name.as_str()) {
+                    l.start_pc = start_pc;
+                    l.name
+                } else {
+                    let n = name.as_str();
+                    bctx.labels.push(LabelTarget {
+                        name: n,
+                        start_pc,
+                        iter_depth: bctx.iter_depth,
+                        range_depth: bctx.range_depth,
+                        switch_depth: bctx.switch_depth,
+                        try_depth: bctx.try_depth,
+                    });
+                    n
+                };
+                if let Some((inner_labels, loop_stmt)) = unwrap_labeled_loop(block) {
+                    let inner_label_base = bctx.labels.len();
+                    let mut attached_labels = Vec::with_capacity(1 + inner_labels.len());
+                    attached_labels.push(name_static);
+                    for inner_name in inner_labels {
+                        bctx.labels.push(LabelTarget {
+                            name: inner_name,
+                            start_pc,
+                            iter_depth: bctx.iter_depth,
+                            range_depth: bctx.range_depth,
+                            switch_depth: bctx.switch_depth,
+                            try_depth: bctx.try_depth,
+                        });
+                        attached_labels.push(inner_name);
+                    }
+                    let loop_has_goto = attached_labels.len() > 1 || contains_goto_or_label(&loop_stmt.elem);
+                    let res = self.emit_stmt_labeled(bctx, &loop_stmt.elem, loop_stmt.location, loop_has_goto, attached_labels);
+                    bctx.labels.truncate(inner_label_base);
+                    res?;
+                } else {
+                    let loop_idx = bctx.loops.len();
+                    bctx.loops.push(LoopScope {
+                        labels: vec![name_static],
+                        is_label_block: true,
+                        iter_depth: bctx.iter_depth,
+                        range_depth: bctx.range_depth,
+                        switch_depth: bctx.switch_depth,
+                        try_depth: bctx.try_depth,
+                    });
+                    let saved = bctx.bound_locals.clone();
+                    let saved_statics = bctx.bound_statics.clone();
+                    self.compile_block_body(bctx, block)?;
+                    bctx.bound_locals = saved;
+                    bctx.bound_statics = saved_statics;
+                    let end_pc = bctx.code.len();
+                    self.patch_loop(bctx, loop_idx, end_pc, end_pc);
+                    bctx.loops.pop();
+                }
+            }
+            Statement::Goto(name) => {
+                if let Some(target) = bctx.labels.iter().rfind(|l| l.name == name.as_str()).cloned() {
+                    bctx.emit_unwind(target.iter_depth, target.range_depth, target.switch_depth, target.try_depth);
+                    if target.start_pc != usize::MAX {
+                        bctx.emit(Op::Jump(target.start_pc as u32));
+                    } else {
+                        let j = bctx.emit(Op::Jump(0));
+                        bctx.patches.push((j, PatchKind::LabelStart(target.name)));
+                    }
+                } else {
+                    bctx.emit_unwind(0, 0, 0, 0);
+                    bctx.emit(Op::RetVoid);
+                }
+            }
+            Statement::Spawn { delay, block } => {
+                let has_delay = if let Some(d) = delay {
+                    self.emit_expr(bctx, d)?;
+                    true
+                } else {
+                    false
+                };
+                let block_idx = self.spawns.len() as u16;
+                // Reserve this slot before compiling the spawn body so nested spawns get later indices.
+                self.spawns.push((Vec::new(), Vec::new()));
+                let mut sub = BlockCtx::new(bctx.bound_locals.clone());
+                sub.bound_statics = bctx.bound_statics.clone();
+                sub.ambiguous = bctx.ambiguous.clone();
+                self.compile_block_body(&mut sub, block)?;
+                sub.emit(Op::RetVoid);
+                self.spawns[block_idx as usize] = (sub.code, sub.locs);
+                let spec_idx = self.spawn_specs.len() as u16;
+                self.spawn_specs.push(SpawnSpec { has_delay, ast_block: block, block_idx });
+                bctx.emit(Op::Spawn(spec_idx));
+                bctx.emit(Op::StmtEnd);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_sub_stmt(&mut self, bctx: &mut BlockCtx, stmt: &'static Statement, has_goto: bool, loc: Location) -> CResult<()> {
+        self.emit_stmt_inner(bctx, stmt, loc, has_goto)
+    }
+
+    fn patch_loop(&self, bctx: &mut BlockCtx, loop_idx: usize, break_pc: usize, cont_pc: usize) {
+        let mut remaining = Vec::new();
+        for p in std::mem::take(&mut bctx.patches) {
+            match p {
+                (pc, PatchKind::LoopBreak(idx)) if idx == loop_idx => bctx.patch_jump(pc, break_pc),
+                (pc, PatchKind::LoopContinue(idx)) if idx == loop_idx => bctx.patch_jump(pc, cont_pc),
+                other => remaining.push(other),
+            }
+        }
+        bctx.patches = remaining;
+    }
+
+    fn emit_var(&mut self, bctx: &mut BlockCtx, v: &'static VarStatement, has_goto: bool) -> CResult<()> {
+        let sym = self.vm.intern(v.name.as_str());
+        if v.var_type.flags.is_static() {
+            let site = v as *const VarStatement as usize;
+            let key = self.vm.hot_statics.get(&site).copied().unwrap_or(site);
+            let spec_idx = self.static_vars.len() as u32;
+            self.static_vars.push(StaticVarSpec { sym, var_stmt: v, key });
+            bctx.emit(Op::BindProcStatic(spec_idx));
+            if has_goto {
+                bctx.ambiguous.insert(sym);
+            } else {
+                bctx.bound_statics.insert(sym, key);
+            }
+            return Ok(());
+        }
+        let decl_ty = self.resolve_tree_path(&v.var_type.type_path);
+        let (slot, _) = self.alloc_lexical_slot(bctx, v.name.as_str(), decl_ty)?;
+        if let Some(e) = &v.value {
+            if expr_uses_implied(e) {
+                if !self.try_emit_simple_implied(bctx, e, decl_ty)? {
+                    bctx.emit(Op::ImpliedType(decl_ty.unwrap_or_else(NodeIndex::end)));
+                    self.emit_expr(bctx, e)?;
+                    bctx.emit(Op::RestoreImplied);
+                }
+            } else {
+                self.emit_expr(bctx, e)?;
+            }
+        } else {
+            bctx.emit(Op::LoadNull);
+        }
+        bctx.emit(Op::InitSlot(slot));
+        if has_goto {
+            bctx.ambiguous.insert(sym);
+        } else {
+            bctx.bound_locals.insert(sym, slot);
+        }
+        Ok(())
+    }
+
+    fn try_emit_simple_implied(&mut self, bctx: &mut BlockCtx, e: &'static Expression, decl: Option<NodeIndex>) -> CResult<bool> {
+        let Expression::Base { term, follow } = &*e else {
+            return Ok(false);
+        };
+        if !follow.is_empty() {
+            return Ok(false);
+        }
+        match &term.elem {
+            Term::Locate { args, in_list } if args.is_empty() && !in_list.as_ref().is_some_and(|e| expr_uses_implied(e)) => {
+                if let Some(ty) = decl {
+                    let idx = self.add_const(4, ty.index(), |_| ConstVal::Path(ty));
+                    bctx.emit(Op::LoadConst(idx));
+                } else {
+                    bctx.emit(Op::LoadNull);
+                }
+                if let Some(container) = in_list {
+                    self.emit_expr(bctx, container)?;
+                }
+                bctx.emit(Op::Locate(in_list.is_some()));
+                Ok(true)
+            }
+            Term::NewImplicit { args } if decl.is_some() && !args.as_deref().is_some_and(|a| a.iter().any(expr_uses_implied)) => {
+                self.emit_new_implicit(bctx, args.as_deref(), decl.unwrap())?;
+                Ok(true)
+            }
+            Term::Call(name, args) | Term::GlobalCall(name, args)
+                if name == "astype"
+                    && args.len() == 1
+                    && !expr_uses_implied(&args[0])
+                    && !self.vm.sym_opt("astype").is_some_and(|s| self.vm.user_proc_names.contains(&s)) =>
+            {
+                self.emit_expr(bctx, &args[0])?;
+                bctx.emit(Op::KeepExprRoot);
+                if let Some(ty) = decl {
+                    let idx = self.add_const(4, ty.index(), |_| ConstVal::Path(ty));
+                    bctx.emit(Op::LoadConst(idx));
+                } else {
+                    bctx.emit(Op::LoadNull);
+                }
+                let si = self.intern_sym("astype");
+                bctx.emit(Op::CallBuiltinSlice(pack_u24_u8(si, 2)));
+                Ok(true)
+            }
+            Term::__IMPLIED_TYPE__ => {
+                if let Some(ty) = decl {
+                    let idx = self.add_const(4, ty.index(), |_| ConstVal::Path(ty));
+                    bctx.emit(Op::LoadConst(idx));
+                } else {
+                    bctx.emit(Op::LoadNull);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn emit_switch(
+        &mut self,
+        bctx: &mut BlockCtx,
+        input: &'static Expression,
+        cases: &'static SwitchCases,
+        default: Option<&'static Block>,
+    ) -> CResult<()> {
+        self.emit_expr(bctx, input)?;
+        bctx.emit(Op::SwitchPush);
+        bctx.switch_depth += 1;
+        let saved = bctx.bound_locals.clone();
+        let saved_statics = bctx.bound_statics.clone();
+
+        // Pure numeric/text/null switch with >= 3 cases uses an O(1) lookup table.
+        if let Some(table_entries) = try_const_switch(cases) {
+            let table_idx = self.switch_tables.len() as u32;
+            self.switch_tables.push(SwitchTable {
+                nums: HashMap::default(),
+                strs: HashMap::default(),
+                null_target: None,
+                default_target: 0,
+            });
+            let _j_table = bctx.emit(Op::SwitchTable(table_idx));
+            bctx.switch_depth -= 1;
+            let mut arm_pcs = Vec::with_capacity(cases.len());
+            let mut exit_jumps = Vec::with_capacity(cases.len() + 1);
+            for (_, block) in cases.iter() {
+                bctx.bound_locals = saved.clone();
+                bctx.bound_statics = saved_statics.clone();
+                arm_pcs.push(bctx.code.len() as u32);
+                self.compile_block_body(bctx, block)?;
+                exit_jumps.push(bctx.emit(Op::Jump(0)));
+            }
+            bctx.bound_locals = saved.clone();
+            bctx.bound_statics = saved_statics.clone();
+            let default_pc = bctx.code.len() as u32;
+            if let Some(def) = default {
+                self.compile_block_body(bctx, def)?;
+            }
+            let end_pc = bctx.code.len();
+            for j in exit_jumps {
+                bctx.patch_jump(j, end_pc);
+            }
+            let mut nums = HashMap::default();
+            let mut strs = HashMap::default();
+            let mut null_target = None;
+            for (lit, arm_idx) in table_entries {
+                let target = arm_pcs[arm_idx];
+                match lit {
+                    SwitchLit::Null => { null_target.get_or_insert(target); }
+                    SwitchLit::Num(bits) => { nums.entry(bits).or_insert(target); }
+                    SwitchLit::Str(s) => { strs.entry(s).or_insert(target); }
+                }
+            }
+            self.switch_tables[table_idx as usize] = SwitchTable { nums, strs, null_target, default_target: default_pc };
+            bctx.bound_locals = saved;
+            bctx.bound_statics = saved_statics;
+            return Ok(());
+        }
+
+        let mut arm_jumps: Vec<(usize, usize)> = Vec::new();
+        for (arm_idx, (case_list, _)) in cases.iter().enumerate() {
+            for case in case_list.elem.iter() {
+                match case {
+                    Case::Exact(e) => {
+                        self.emit_expr(bctx, e)?;
+                        let j = bctx.emit(Op::SwitchMatchExact(0));
+                        arm_jumps.push((j, arm_idx));
+                    }
+                    Case::Range(a, b) => {
+                        self.emit_expr(bctx, a)?;
+                        self.emit_expr(bctx, b)?;
+                        let j = bctx.emit(Op::SwitchMatchRange(0));
+                        arm_jumps.push((j, arm_idx));
+                    }
+                }
+            }
+        }
+        bctx.emit(Op::SwitchPop);
+        bctx.switch_depth -= 1;
+        bctx.bound_locals = saved.clone();
+        bctx.bound_statics = saved_statics.clone();
+        if let Some(def) = default {
+            self.compile_block_body(bctx, def)?;
+        }
+        let mut exit_jumps = Vec::new();
+        exit_jumps.push(bctx.emit(Op::Jump(0)));
+        let mut arm_pcs = Vec::with_capacity(cases.len());
+        for (_, block) in cases.iter() {
+            bctx.bound_locals = saved.clone();
+            bctx.bound_statics = saved_statics.clone();
+            arm_pcs.push(bctx.code.len());
+            self.compile_block_body(bctx, block)?;
+            exit_jumps.push(bctx.emit(Op::Jump(0)));
+        }
+        let end_pc = bctx.code.len();
+        for (j, arm_idx) in arm_jumps {
+            bctx.patch_jump(j, arm_pcs[arm_idx]);
+        }
+        for j in exit_jumps {
+            bctx.patch_jump(j, end_pc);
+        }
+        bctx.bound_locals = saved;
+        bctx.bound_statics = saved_statics;
+        Ok(())
+    }
+
+    fn emit_expr_discard(&mut self, bctx: &mut BlockCtx, e: &'static Expression) -> CResult<()> {
+        match e {
+            Expression::AssignOp { op, lhs, rhs } => self.emit_assign(bctx, *op, lhs, rhs, true),
+            _ => {
+                self.emit_expr(bctx, e)?;
+                bctx.emit(Op::Pop);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_expr(&mut self, bctx: &mut BlockCtx, e: &'static Expression) -> CResult<()> {
+        let saved_code = bctx.code.len();
+        let saved_locs = bctx.locs.len();
+        match self.emit_expr_inner(bctx, e) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                bctx.code.truncate(saved_code);
+                bctx.locs.truncate(saved_locs);
+                let idx = self.add_expr(e);
+                bctx.emit(Op::EvalExpr(idx));
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_expr_inner(&mut self, bctx: &mut BlockCtx, e: &'static Expression) -> CResult<()> {
+        let should_fold = match e {
+            Expression::BinaryOp { .. } | Expression::TernaryOp { .. } => true,
+            Expression::Base { term, follow } => !follow.is_empty() || matches!(term.elem, Term::Expr(_)),
+            Expression::AssignOp { .. } => false,
+        };
+        if should_fold {
+            if let Some(val) = try_fold_const(e) {
+                self.emit_fold_val(bctx, val);
+                return Ok(());
+            }
+        }
+        match e {
+            Expression::Base { term, follow } => self.emit_base(bctx, &term.elem, follow),
+            Expression::BinaryOp { op, lhs, rhs } => self.emit_binop(bctx, e, *op, lhs, rhs),
+            Expression::AssignOp { op, lhs, rhs } => self.emit_assign(bctx, *op, lhs, rhs, false),
+            Expression::TernaryOp { cond, if_, else_ } => {
+                if let Some(cv) = try_fold_const(cond) {
+                    return self.emit_expr(bctx, if cv.truthy() { if_ } else { else_ });
+                }
+                self.emit_expr(bctx, cond)?;
+                let jf = bctx.emit(Op::JumpIfFalse(0));
+                self.emit_expr(bctx, if_)?;
+                let jend = bctx.emit(Op::Jump(0));
+                let else_pc = bctx.code.len();
+                bctx.patch_jump(jf, else_pc);
+                self.emit_expr(bctx, else_)?;
+                let end_pc = bctx.code.len();
+                bctx.patch_jump(jend, end_pc);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_binop(
+        &mut self,
+        bctx: &mut BlockCtx,
+        full_expr: &'static Expression,
+        op: BinaryOp,
+        lhs: &'static Expression,
+        rhs: &'static Expression,
+    ) -> CResult<()> {
+        match op {
+            BinaryOp::And => {
+                if let Some(lv) = try_fold_const(lhs) {
+                    if !lv.truthy() {
+                        self.emit_fold_val(bctx, lv);
+                    } else {
+                        self.emit_expr(bctx, rhs)?;
+                    }
+                    return Ok(());
+                }
+                self.emit_expr(bctx, lhs)?;
+                let jf = bctx.emit(Op::JumpIfFalseKeep(0));
+                self.emit_expr(bctx, rhs)?;
+                let end = bctx.code.len();
+                bctx.patch_jump(jf, end);
+                Ok(())
+            }
+            BinaryOp::Or => {
+                if let Some(lv) = try_fold_const(lhs) {
+                    if lv.truthy() {
+                        self.emit_fold_val(bctx, lv);
+                    } else {
+                        self.emit_expr(bctx, rhs)?;
+                    }
+                    return Ok(());
+                }
+                self.emit_expr(bctx, lhs)?;
+                let jt = bctx.emit(Op::JumpIfTrueKeep(0));
+                self.emit_expr(bctx, rhs)?;
+                let end = bctx.code.len();
+                bctx.patch_jump(jt, end);
+                Ok(())
+            }
+            BinaryOp::In => {
+                self.emit_expr(bctx, lhs)?;
+                bctx.emit(Op::KeepExprRoot);
+                let mut inner_rhs = rhs;
+                while let Expression::Base { term, follow } = inner_rhs {
+                    if follow.is_empty() {
+                        if let Term::Expr(inner) = &term.elem {
+                            inner_rhs = inner;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if let Expression::BinaryOp { op: BinaryOp::To, lhs: a, rhs: b } = inner_rhs {
+                    self.emit_expr(bctx, a)?;
+                    bctx.emit(Op::KeepExprRoot);
+                    self.emit_expr(bctx, b)?;
+                    bctx.emit(Op::InRange);
+                } else {
+                    self.emit_expr(bctx, rhs)?;
+                    bctx.emit(Op::InList);
+                }
+                Ok(())
+            }
+            BinaryOp::LShift => {
+                // `savefile["key"] << v` requires raw savefile receiver before index eval.
+                if let Expression::Base { term, follow } = lhs {
+                    if let Some((last, prefix)) = follow.split_last() {
+                        if let Follow::Index(_, idx) = &last.elem {
+                            self.emit_base(bctx, &term.elem, prefix)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_expr(bctx, idx)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            bctx.emit(Op::LShiftIndexPrep);
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(Op::LShiftIndexFinish);
+                            let _ = full_expr;
+                            return Ok(());
+                        }
+                    }
+                }
+                self.emit_expr(bctx, lhs)?;
+                bctx.emit(Op::KeepExprRoot);
+                self.emit_expr(bctx, rhs)?;
+                bctx.emit(Op::LShift);
+                Ok(())
+            }
+            BinaryOp::RShift if has_savefile_source_shape(lhs) => {
+                let Expression::Base { term, follow } = lhs else { unreachable!() };
+                if let Some((last, prefix)) = follow.split_last() {
+                    if let Follow::Index(_, idx) = &last.elem {
+                        self.emit_base(bctx, &term.elem, prefix)?;
+                        bctx.emit(Op::KeepExprRoot);
+                        let j_not_sf = bctx.emit(Op::SavefileCheck(0));
+                        self.emit_expr(bctx, idx)?;
+                        bctx.emit(Op::SavefileReadKey);
+                        self.emit_savefile_store(bctx, rhs)?;
+                        let j_end = bctx.emit(Op::Jump(0));
+                        bctx.patch_jump(j_not_sf, bctx.code.len());
+                        self.emit_expr(bctx, idx)?;
+                        bctx.emit(Op::GetIndex);
+                        bctx.emit(Op::KeepExprRoot);
+                        self.emit_expr(bctx, rhs)?;
+                        bctx.emit(Op::RShift);
+                        bctx.patch_jump(j_end, bctx.code.len());
+                        return Ok(());
+                    }
+                }
+                self.emit_base(bctx, &term.elem, follow)?;
+                let j_not_sf = bctx.emit(Op::SavefileCheck(0));
+                bctx.emit(Op::SavefileRead);
+                self.emit_savefile_store(bctx, rhs)?;
+                let j_end = bctx.emit(Op::Jump(0));
+                bctx.patch_jump(j_not_sf, bctx.code.len());
+                bctx.emit(Op::KeepExprRoot);
+                self.emit_expr(bctx, rhs)?;
+                bctx.emit(Op::RShift);
+                bctx.patch_jump(j_end, bctx.code.len());
+                Ok(())
+            }
+            BinaryOp::To => {
+                self.emit_runtime_error(bctx, "invalid range expression".to_owned());
+                bctx.emit(Op::LoadNull);
+                Ok(())
+            }
+            _ => {
+                self.emit_expr(bctx, lhs)?;
+                bctx.emit(Op::KeepExprRoot);
+                self.emit_expr(bctx, rhs)?;
+                let op_code = match op {
+                    BinaryOp::Add => Op::Add,
+                    BinaryOp::Sub => Op::Sub,
+                    BinaryOp::Mul => Op::Mul,
+                    BinaryOp::Div => Op::Div,
+                    BinaryOp::Pow => Op::Pow,
+                    BinaryOp::Mod => Op::Mod,
+                    BinaryOp::FloatMod => Op::FloatMod,
+                    BinaryOp::BitAnd => Op::BitAnd,
+                    BinaryOp::BitXor => Op::BitXor,
+                    BinaryOp::BitOr => Op::BitOr,
+                    BinaryOp::LShift => Op::LShift,
+                    BinaryOp::RShift => Op::RShift,
+                    BinaryOp::Eq => Op::Eq,
+                    BinaryOp::NotEq => Op::NotEq,
+                    BinaryOp::Less => Op::Less,
+                    BinaryOp::Greater => Op::Greater,
+                    BinaryOp::LessEq => Op::LessEq,
+                    BinaryOp::GreaterEq => Op::GreaterEq,
+                    BinaryOp::LessOrGreater => Op::LessOrGreater,
+                    BinaryOp::Equiv => Op::Equiv,
+                    BinaryOp::NotEquiv => Op::NotEquiv,
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::In | BinaryOp::To => unreachable!(),
+                };
+                bctx.emit(op_code);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_assign(&mut self, bctx: &mut BlockCtx, op: AssignOp, lhs: &'static Expression, rhs: &'static Expression, discard: bool) -> CResult<()> {
+        let rhs_implied = expr_uses_implied(rhs);
+        if let Expression::Base { term, follow } = lhs {
+            if follow.is_empty() {
+                if let Term::Ident(name) = &term.elem {
+                    let sym = self.vm.intern(name.as_str());
+                    if op == AssignOp::Assign {
+                        if !bctx.ambiguous.contains(&sym) {
+                            if let Some(&key) = bctx.bound_statics.get(&sym) {
+                                if !rhs_implied {
+                                    let kidx = key_idx_or_push(&mut self.static_vars, sym, key);
+                                    self.emit_expr(bctx, rhs)?;
+                                    bctx.emit(if discard { Op::StoreProcStatic(kidx) } else { Op::StoreProcStaticKeep(kidx) });
+                                    return Ok(());
+                                }
+                            } else if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                                let decl = self.slot_types[slot as usize];
+                                if rhs_implied {
+                                    if self.try_emit_simple_implied(bctx, rhs, decl)? {
+                                        bctx.emit(if discard { Op::StoreSlot(slot) } else { Op::StoreSlotKeep(slot) });
+                                        return Ok(());
+                                    }
+                                } else {
+                                    self.emit_expr(bctx, rhs)?;
+                                    bctx.emit(if discard { Op::StoreSlot(slot) } else { Op::StoreSlotKeep(slot) });
+                                    return Ok(());
+                                }
+                            } else if !rhs_implied {
+                                match sym {
+                                    sym::DOT => {
+                                        self.emit_expr(bctx, rhs)?;
+                                        bctx.emit(if discard { Op::StoreDotPop } else { Op::StoreDot });
+                                        return Ok(());
+                                    }
+                                    sym::SRC => {
+                                        self.emit_expr(bctx, rhs)?;
+                                        bctx.emit(if discard { Op::StoreSrcPop } else { Op::StoreSrc });
+                                        return Ok(());
+                                    }
+                                    sym::USR => {
+                                        self.emit_expr(bctx, rhs)?;
+                                        bctx.emit(if discard { Op::StoreUsrPop } else { Op::StoreUsr });
+                                        return Ok(());
+                                    }
+                                    sym if self.global_before_subtype_field(sym) => {
+                                        let si = self.intern_sym(name.as_str());
+                                        self.emit_expr(bctx, rhs)?;
+                                        bctx.emit(if discard { Op::StoreGlobal(si) } else { Op::StoreGlobalKeep(si) });
+                                        return Ok(());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if !rhs_implied {
+                            let si = self.intern_sym(name.as_str());
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(if discard { Op::StoreIdent(si) } else { Op::StoreIdentKeep(si) });
+                            return Ok(());
+                        }
+                    }
+                    // Compound assignment on a statically known local slot (`+=`, `-=`, etc.)
+                    if !rhs_implied
+                        && !bctx.ambiguous.contains(&sym)
+                        && !bctx.bound_statics.contains_key(&sym)
+                        && !matches!(op, AssignOp::AndAssign | AssignOp::OrAssign)
+                    {
+                        if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                            self.emit_expr(bctx, rhs)?;
+                            match op {
+                                AssignOp::AddAssign if discard => { bctx.emit(Op::SlotAddNum(slot)); }
+                                AssignOp::SubAssign if discard => { bctx.emit(Op::SlotSubNum(slot)); }
+                                _ => {
+                                    bctx.emit(Op::SlotCompound(pack_slot_op(slot, op)));
+                                    if discard {
+                                        bctx.emit(Op::Pop);
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                    // Compound assignment on an explicit global or bare ident (`field`/`global`).
+                    if !rhs_implied
+                        && (bctx.ambiguous.contains(&sym) || !bctx.bound_statics.contains_key(&sym))
+                        && !matches!(sym, sym::DOT | sym::SRC | sym::USR)
+                        && !matches!(op, AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign)
+                    {
+                        let si = self.intern_sym(name.as_str());
+                        if let Ok(si16) = u16::try_from(si) {
+                            let is_global = !bctx.ambiguous.contains(&sym) && self.global_before_subtype_field(sym);
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(if is_global {
+                                Op::GlobalCompound(pack_slot_op(si16, op))
+                            } else {
+                                Op::IdentCompound(pack_slot_op(si16, op))
+                            });
+                            if discard {
+                                bctx.emit(Op::Pop);
+                            }
+                            return Ok(());
+                        }
+                    }
+                } else if let Term::GlobalIdent(name) = &term.elem {
+                    if !rhs_implied {
+                        if op == AssignOp::Assign {
+                            let si = self.intern_sym(name.as_str());
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(if discard { Op::StoreGlobal(si) } else { Op::StoreGlobalKeep(si) });
+                            return Ok(());
+                        } else if !matches!(op, AssignOp::AndAssign | AssignOp::OrAssign) {
+                            let si = self.intern_sym(name.as_str());
+                            if let Ok(si16) = u16::try_from(si) {
+                                self.emit_expr(bctx, rhs)?;
+                                bctx.emit(Op::GlobalCompound(pack_slot_op(si16, op)));
+                                if discard {
+                                    bctx.emit(Op::Pop);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            } else if !rhs_implied
+                && !has_safe_nav(follow)
+                && !self.may_have_static_member(bctx, &term.elem, &follow[0].elem)
+                && !matches!(op, AssignOp::AndAssign | AssignOp::OrAssign)
+            {
+                let saved_code = bctx.code.len();
+                let saved_locs = bctx.locs.len();
+                let last = &follow[follow.len() - 1].elem;
+                let fast: CResult<()> = match last {
+                    Follow::Field(_, name) => (|| {
+                        let ic = self.add_field_ic(name.as_str());
+                        if op == AssignOp::Assign {
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_base(bctx, &term.elem, &follow[..follow.len() - 1])?;
+                            bctx.emit(if discard { Op::SetFieldPop(ic) } else { Op::SetField(ic) });
+                            Ok(())
+                        } else if let Ok(ic16) = u16::try_from(ic) {
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_base(bctx, &term.elem, &follow[..follow.len() - 1])?;
+                            bctx.emit(Op::FieldCompound(pack_slot_op(ic16, op)));
+                            if discard {
+                                bctx.emit(Op::Pop);
+                            }
+                            Ok(())
+                        } else {
+                            Err(Unsupported("expression"))
+                        }
+                    })(),
+                    Follow::Index(_, idx_expr) => (|| {
+                        let prefix = &follow[..follow.len() - 1];
+                        if op == AssignOp::Assign {
+                            if prefix.is_empty() && matches!(&term.elem, Term::Ident(id) if id == "vars") {
+                                self.emit_expr(bctx, rhs)?;
+                                bctx.emit(Op::KeepExprRoot);
+                                self.emit_expr(bctx, idx_expr)?;
+                                bctx.emit(if discard { Op::SetSrcVarsIndexPop } else { Op::SetSrcVarsIndex });
+                                return Ok(());
+                            }
+                            if let Some(last_p) = prefix.last() {
+                                if matches!(&last_p.elem, Follow::Field(fkind, fname) if fname.as_str() == "vars" && matches!(fkind, PropertyAccessKind::Dot | PropertyAccessKind::Colon)) {
+                                    self.emit_expr(bctx, rhs)?;
+                                    bctx.emit(Op::KeepExprRoot);
+                                    self.emit_base(bctx, &term.elem, &prefix[..prefix.len() - 1])?;
+                                    bctx.emit(Op::KeepExprRoot);
+                                    self.emit_expr(bctx, idx_expr)?;
+                                    bctx.emit(if discard { Op::SetVarsIndexPop } else { Op::SetVarsIndex });
+                                    return Ok(());
+                                }
+                            }
+                            self.emit_expr(bctx, rhs)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_base(bctx, &term.elem, prefix)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_expr(bctx, idx_expr)?;
+                            bctx.emit(if discard { Op::SetIndexPop } else { Op::SetIndex });
+                            return Ok(());
+                        }
+                        let is_vars = (prefix.is_empty() && matches!(&term.elem, Term::Ident(id) if id == "vars"))
+                            || prefix.last().is_some_and(|p| matches!(&p.elem, Follow::Field(fkind, fname) if fname.as_str() == "vars" && matches!(fkind, PropertyAccessKind::Dot | PropertyAccessKind::Colon)));
+                        if is_vars {
+                            return Err(Unsupported("expression"));
+                        }
+                        self.emit_expr(bctx, rhs)?;
+                        bctx.emit(Op::KeepExprRoot);
+                        self.emit_base(bctx, &term.elem, prefix)?;
+                        bctx.emit(Op::KeepExprRoot);
+                        self.emit_expr(bctx, idx_expr)?;
+                        bctx.emit(Op::IndexCompound(op as u8));
+                        if discard {
+                            bctx.emit(Op::Pop);
+                        }
+                        Ok(())
+                    })(),
+                    _ => Err(Unsupported("expression")),
+                };
+                if fast.is_ok() {
+                    return Ok(());
+                }
+                bctx.code.truncate(saved_code);
+                bctx.locs.truncate(saved_locs);
+            }
+        }
+        if let Expression::Base { term, follow } = lhs {
+            let mark = bctx.code.len();
+            let loc_mark = bctx.locs.len();
+            let compiled = (|| {
+                let lazy = matches!(op, AssignOp::AndAssign | AssignOp::OrAssign);
+                let safe = has_safe_nav(follow);
+                let mut skip_jumps: Vec<usize> = Vec::new();
+                let mut skip_rhs = None;
+                let mut safe_vars_key: Option<&'static Expression> = None;
+                if lazy {
+                    skip_jumps = self.emit_place(bctx, &term.elem, follow, None)?;
+                    skip_rhs = Some(bctx.emit(if op == AssignOp::AndAssign { Op::PlaceAnd(0) } else { Op::PlaceOr(0) }));
+                } else if safe {
+                    let (last, prefix) = follow.split_last().unwrap();
+                    if !matches!(
+                        last.elem,
+                        Follow::Field(..)
+                            | Follow::Index(..)
+                            | Follow::StaticField(..)
+                            | Follow::Unary(UnaryOp::Dereference)
+                    ) {
+                        return Err(Unsupported("lvalue"));
+                    }
+                    if let (Some((vars_fo, receiver)), Follow::Index(ikind, key)) = (prefix.split_last(), &last.elem) {
+                        if matches!(&vars_fo.elem, Follow::Field(_, fname) if fname == "vars")
+                            && !(receiver.is_empty() && self.may_have_static_member(bctx, &term.elem, &vars_fo.elem))
+                        {
+                            self.emit_base(bctx, &term.elem, receiver)?;
+                            skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                            bctx.emit(Op::PrepareVarsPlace);
+                            if matches!(ikind, ListAccessKind::Safe) {
+                                skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                            }
+                            bctx.emit(Op::KeepExprRoot);
+                            safe_vars_key = Some(key);
+                        }
+                    }
+                    if safe_vars_key.is_none() {
+                        self.emit_base(bctx, &term.elem, prefix)?;
+                        skip_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                }
+                if rhs_implied {
+                    if lazy { bctx.emit(Op::ImpliedForPlace); }
+                    else { bctx.emit(Op::ImpliedForLhs(self.add_expr(lhs))); }
+                }
+                self.emit_expr(bctx, rhs)?;
+                if rhs_implied { bctx.emit(Op::RestoreImplied); }
+                if !lazy {
+                    bctx.emit(Op::KeepExprRoot);
+                    if safe {
+                        bctx.emit(Op::Swap);
+                        if let Some(key) = safe_vars_key {
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_expr(bctx, key)?;
+                            bctx.emit(Op::VarsPlace);
+                        } else {
+                            self.emit_place_suffix(bctx, &follow.last().unwrap().elem, None)?;
+                        }
+                    } else {
+                        let _ = self.emit_place(bctx, &term.elem, follow, None)?;
+                    }
+                }
+                bctx.emit(if op == AssignOp::Assign || lazy { Op::WritePlace } else { Op::ApplyPlace(op) });
+                if let Some(j) = skip_rhs { bctx.patch_jump(j, bctx.code.len()); }
+                let end_pc = bctx.code.len();
+                for j in skip_jumps { bctx.patch_jump(j, end_pc); }
+                if discard { bctx.emit(Op::Pop); }
+                Ok(())
+            })();
+            if compiled.is_ok() { return Ok(()); }
+            bctx.code.truncate(mark);
+            bctx.locs.truncate(loc_mark);
+        }
+        let spec_idx = self.assigns.len() as u32;
+        self.assigns.push(AssignSpec { op, lhs, rhs });
+        bctx.emit(Op::ExecAssign(spec_idx));
+        if discard {
+            bctx.emit(Op::Pop);
+        }
+        Ok(())
+    }
+
+    fn emit_savefile_store(&mut self, bctx: &mut BlockCtx, rhs: &'static Expression) -> CResult<()> {
+        if let Expression::Base { term, follow } = rhs {
+            let mark = bctx.code.len();
+            let loc_mark = bctx.locs.len();
+            if let Ok(null_jumps) = self.emit_place(bctx, &term.elem, follow, None) {
+                bctx.emit(Op::WritePlace);
+                bctx.emit(Op::Pop);
+                bctx.emit(Op::LoadNull);
+                if !null_jumps.is_empty() {
+                    let j_done = bctx.emit(Op::Jump(0));
+                    let nulled_pc = bctx.code.len();
+                    for j in null_jumps {
+                        bctx.patch_jump(j, nulled_pc);
+                    }
+                    bctx.emit(Op::Pop); // pop Null pushed by safe nav
+                    bctx.emit(Op::Pop); // pop value read from savefile
+                    bctx.emit(Op::LoadNull);
+                    bctx.patch_jump(j_done, bctx.code.len());
+                }
+                return Ok(());
+            }
+            bctx.code.truncate(mark);
+            bctx.locs.truncate(loc_mark);
+        }
+        bctx.emit(Op::Pop);
+        self.emit_runtime_error(bctx, "invalid assignment target".to_owned());
+        bctx.emit(Op::LoadNull);
+        Ok(())
+    }
+
+    // Keep a resolved target across a lazy RHS. An index expression or receiver may
+    // mutate its own source variable, so reloading either one would target another object.
+    fn emit_place(
+        &mut self,
+        bctx: &mut BlockCtx,
+        term: &'static Term,
+        follows: &'static [Spanned<Follow>],
+        increment: Option<i8>,
+    ) -> CResult<Vec<usize>> {
+        let Some((last, prefix)) = follows.split_last() else {
+            match term {
+                Term::Ident(n) => {
+                    let sym = self.vm.intern(n.as_str());
+                    if !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym) {
+                        if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                            bctx.emit(Op::PlaceSlot(slot));
+                        } else {
+                            bctx.emit(Op::PlaceIdent(self.intern_sym(n.as_str())));
+                        }
+                    } else {
+                        bctx.emit(Op::PlaceIdent(self.intern_sym(n.as_str())));
+                    }
+                }
+                Term::GlobalIdent(n) => {
+                    bctx.emit(Op::PlaceGlobal(self.intern_sym(n.as_str())));
+                }
+                Term::Expr(inner) => {
+                    if let Expression::Base { term: t2, follow: f2 } = inner.as_ref() {
+                        return self.emit_place(bctx, &t2.elem, f2, increment);
+                    }
+                    return Err(Unsupported("lvalue"));
+                }
+                Term::Call(n, args) if n == "initial" && args.len() == 1 => {
+                    if let Expression::Base { term: t2, follow: f2 } = &args[0] {
+                        return self.emit_place(bctx, &t2.elem, f2, increment);
+                    }
+                    return Err(Unsupported("lvalue"));
+                }
+                _ => return Err(Unsupported("lvalue")),
+            }
+            if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+            return Ok(Vec::new());
+        };
+        if follows.len() == 1 && self.may_have_static_member(bctx, term, &last.elem) {
+            let (Term::Ident(id), Follow::Field(kind, field)) = (term, &last.elem) else { unreachable!() };
+            let field_si = self.intern_sym(field.as_str());
+            if matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon) {
+                let spec = self.add_member_safe(id.as_str(), field_si)?;
+                let j = bctx.emit(Op::PlaceMemberSafe(spec, 0));
+                if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+                return Ok(vec![j]);
+            }
+            if let Ok(id16) = u16::try_from(self.intern_sym(id.as_str())) {
+                bctx.emit(Op::PlaceMember(id16, field_si));
+            } else {
+                let spec = self.add_member_safe(id.as_str(), field_si)?;
+                let j = bctx.emit(Op::PlaceMemberSafe(spec, 0));
+                bctx.patch_jump(j, bctx.code.len());
+            }
+            if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+            return Ok(Vec::new());
+        }
+        if self.vars_target(term, follows) {
+            let Follow::Index(ikind, key) = &last.elem else { unreachable!() };
+            if prefix.is_empty() {
+                // Bare `vars[key]` — only special when `vars` is not shadowed as a known local/static/global.
+                let shadowed = !bctx.ambiguous.contains(&sym::VARS)
+                    && (bctx.bound_locals.contains_key(&sym::VARS)
+                        || bctx.bound_statics.contains_key(&sym::VARS)
+                        || self.global_before_subtype_field(sym::VARS));
+                if !shadowed && !matches!(ikind, ListAccessKind::Safe) {
+                    self.emit_expr(bctx, key)?;
+                    bctx.emit(Op::SrcVarsPlace);
+                    if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+                    return Ok(Vec::new());
+                }
+            } else if let Some((vars, receiver)) = prefix.split_last() {
+                if !receiver.is_empty() || !self.may_have_static_member(bctx, term, &vars.elem) {
+                    let mut null_jumps = Vec::new();
+                    self.emit_base_collecting(bctx, term, receiver, &mut null_jumps, false)?;
+                    if matches!(vars.elem, Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)) {
+                        null_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                    }
+                    bctx.emit(Op::PrepareVarsPlace);
+                    if matches!(ikind, ListAccessKind::Safe) {
+                        null_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                    }
+                    bctx.emit(Op::KeepExprRoot);
+                    self.emit_expr(bctx, key)?;
+                    bctx.emit(Op::VarsPlace);
+                    if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+                    return Ok(null_jumps);
+                }
+            }
+        }
+        let mut null_jumps = Vec::new();
+        self.emit_base_collecting(bctx, term, prefix, &mut null_jumps, false)?;
+        let last_safe = matches!(
+            last.elem,
+            Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)
+                | Follow::Index(ListAccessKind::Safe, _)
+        );
+        if last_safe {
+            null_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+        }
+        self.emit_place_suffix(bctx, &last.elem, increment)?;
+        Ok(null_jumps)
+    }
+
+    fn vars_target(&self, term: &Term, follows: &[Spanned<Follow>]) -> bool {
+        let Some((last, prefix)) = follows.split_last() else { return false };
+        matches!(last.elem, Follow::Index(..)) && (prefix.last().is_some_and(|f| matches!(&f.elem, Follow::Field(_, n) if n == "vars"))
+            || (prefix.is_empty() && matches!(term, Term::Ident(n) if n == "vars")))
+    }
+
+    fn emit_place_suffix(&mut self, bctx: &mut BlockCtx, last: &'static Follow, increment: Option<i8>) -> CResult<()> {
+        match last {
+            Follow::Field(_, name) => {
+                bctx.emit(Op::PlaceField(self.intern_sym(name.as_str())));
+                if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+            }
+            Follow::StaticField(name) => {
+                bctx.emit(Op::PlaceStaticField(self.intern_sym(name.as_str())));
+                if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+            }
+            Follow::Index(_, key) => {
+                bctx.emit(Op::KeepExprRoot);
+                self.emit_expr(bctx, key)?;
+                bctx.emit(increment.map_or(Op::PlaceIndex, Op::IncrIndex));
+            }
+            Follow::Unary(UnaryOp::Dereference) => {
+                bctx.emit(Op::PlaceDeref);
+                if let Some(delta) = increment { bctx.emit(Op::IncrPlace(delta)); }
+            }
+            _ => return Err(Unsupported("lvalue")),
+        }
+        Ok(())
+    }
+
+    fn emit_base(&mut self, bctx: &mut BlockCtx, term: &'static Term, follows: &'static [Spanned<Follow>]) -> CResult<()> {
+        let mut null_jumps = Vec::new();
+        self.emit_base_collecting(bctx, term, follows, &mut null_jumps, true)?;
+        if !null_jumps.is_empty() {
+            let target = bctx.code.len();
+            for j in null_jumps {
+                bctx.patch_jump(j, target);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_base_collecting(
+        &mut self,
+        bctx: &mut BlockCtx,
+        term: &'static Term,
+        follows: &'static [Spanned<Follow>],
+        null_jumps: &mut Vec<usize>,
+        patch_trailing_unary: bool,
+    ) -> CResult<()> {
+        if let Some((last, prefix)) = follows.split_last() {
+            if let Follow::Unary(op) = last.elem {
+                if let Some(delta) = unary_incr_delta(op) {
+                    if let ([], Term::Ident(name)) = (prefix, term) {
+                        let sym = self.vm.intern(name.as_str());
+                        if !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym) {
+                            if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                                bctx.emit(Op::IncrSlot(slot, delta));
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let skips = self.emit_place(bctx, term, prefix, Some(delta))?;
+                    if patch_trailing_unary {
+                        let target = bctx.code.len();
+                        for j in skips { bctx.patch_jump(j, target); }
+                    } else {
+                        null_jumps.extend(skips);
+                    }
+                    return Ok(());
+                }
+                if op == UnaryOp::Reference {
+                    let skips = self.emit_place(bctx, term, prefix, None)?;
+                    bctx.emit(Op::AddressPlace);
+                    if !skips.is_empty() {
+                        let j_done = bctx.emit(Op::Jump(0));
+                        let err_pc = bctx.code.len();
+                        for j in skips { bctx.patch_jump(j, err_pc); }
+                        bctx.emit(Op::Pop);
+                        self.emit_runtime_error(bctx, "cannot take the address of this expression".to_owned());
+                        bctx.emit(Op::LoadNull);
+                        bctx.patch_jump(j_done, bctx.code.len());
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let mut start_follow = 0usize;
+        if let Some(mid_idx) = follows
+            .iter()
+            .take(follows.len().saturating_sub(1))
+            .rposition(|f| matches!(f.elem, Follow::Unary(u) if unary_incr_delta(u).is_some() || u == UnaryOp::Reference))
+        {
+            self.emit_base_collecting(bctx, term, &follows[..=mid_idx], null_jumps, false)?;
+            start_follow = mid_idx + 1;
+        } else if let (Some(f0), Term::Ident(id)) = (follows.first(), term) {
+            if let Follow::Field(kind, fname) = &f0.elem {
+                let sym = self.vm.intern(fname.as_str());
+                if self.vm.static_member_names.contains(&sym) {
+                    if let Some(owner) = self.try_static_member_owner(bctx, id.as_str(), sym) {
+                        let spec_idx = self.static_members.len() as u32;
+                        self.static_members.push(StaticMemberSpec {
+                            owner: Some(owner),
+                            sym,
+                            name: intern_static_str(fname.as_str()),
+                            from_base_expr: false,
+                        });
+                        bctx.emit(Op::LoadTypeStatic(spec_idx));
+                        start_follow = 1;
+                    } else if self.may_have_static_member(bctx, term, &f0.elem) {
+                        let ic = self.add_field_ic(fname.as_str());
+                        if matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon) {
+                            let spec = self.add_member_safe(id.as_str(), ic)?;
+                            null_jumps.push(bctx.emit(Op::ReadMemberSafe(spec, 0)));
+                            start_follow = 1;
+                        } else if let Ok(id16) = u16::try_from(self.intern_sym(id.as_str())) {
+                            bctx.emit(Op::ReadMember(id16, ic));
+                            start_follow = 1;
+                        } else {
+                            let spec = self.add_member_safe(id.as_str(), ic)?;
+                            let j = bctx.emit(Op::ReadMemberSafe(spec, 0));
+                            bctx.patch_jump(j, bctx.code.len());
+                            start_follow = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let rest = &follows[start_follow..];
+        let has_safe = patch_trailing_unary && (!null_jumps.is_empty() || has_safe_nav(rest));
+        let mut fused_first = false;
+        if start_follow == 0 {
+            if let (Term::Ident(id), Some(Follow::Index(ListAccessKind::Normal, idx_expr))) =
+                (term, rest.first().map(|f| &f.elem))
+            {
+                if id == "vars" {
+                    self.emit_expr(bctx, idx_expr)?;
+                    bctx.emit(Op::GetSrcVarsIndex);
+                    fused_first = true;
+                }
+            }
+            if !fused_first {
+                self.emit_term(bctx, term)?;
+            }
+        }
+
+        let skip_point = if has_safe {
+            let cut = rest.iter().rposition(|f| !matches!(f.elem, Follow::Unary(UnaryOp::Not | UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::Dereference)))
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            Some(cut)
+        } else {
+            None
+        };
+        let mut skip_next = fused_first;
+        for (i, fo) in rest.iter().enumerate() {
+            if skip_point == Some(i) && !null_jumps.is_empty() {
+                let target = bctx.code.len();
+                for j in null_jumps.drain(..) {
+                    bctx.patch_jump(j, target);
+                }
+            }
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if let (Follow::Field(fkind, fname), Some(Follow::Index(ListAccessKind::Normal, idx_expr))) =
+                (&fo.elem, rest.get(i + 1).map(|x| &x.elem))
+            {
+                if fname.as_str() == "vars" && matches!(fkind, PropertyAccessKind::Dot | PropertyAccessKind::Colon) {
+                    bctx.emit(Op::KeepExprRoot);
+                    self.emit_expr(bctx, idx_expr)?;
+                    bctx.emit(Op::GetVarsIndex);
+                    skip_next = true;
+                    continue;
+                }
+            }
+            match &fo.elem {
+                Follow::Field(kind, name) => {
+                    if matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon) {
+                        null_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                    }
+                    let ic = self.add_field_ic(name.as_str());
+                    bctx.emit(Op::GetField(ic));
+                }
+                Follow::Index(kind, idx) => {
+                    if matches!(kind, ListAccessKind::Safe) {
+                        null_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                    }
+                    bctx.emit(Op::KeepExprRoot);
+                    self.emit_expr(bctx, idx)?;
+                    bctx.emit(Op::GetIndex);
+                }
+                Follow::Call(kind, name, args) => {
+                    if matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon) {
+                        null_jumps.push(bctx.emit(Op::JumpIfNullKeep(0)));
+                    }
+                    self.emit_method_call(bctx, name.as_str(), args)?;
+                }
+                Follow::Unary(u) => match u {
+                    UnaryOp::Neg => { bctx.emit(Op::Neg); }
+                    UnaryOp::Not => { bctx.emit(Op::Not); }
+                    UnaryOp::BitNot => { bctx.emit(Op::BitNot); }
+                    UnaryOp::Dereference => { bctx.emit(Op::Deref); }
+                    _ => return Err(Unsupported("expression follow")),
+                },
+                Follow::StaticField(name) => {
+                    let hint = if i == 0 && start_follow == 0 {
+                        if let Term::Ident(id) = term {
+                            self.try_ident_decl_ty(bctx, id.as_str())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let si = self.static_members.len() as u32;
+                    self.static_members.push(StaticMemberSpec {
+                        owner: hint,
+                        sym: self.vm.intern(name.as_str()),
+                        name: intern_static_str(name.as_str()),
+                        from_base_expr: true,
+                    });
+                    bctx.emit(Op::LoadTypeStatic(si));
+                }
+                Follow::ProcReference(name) => {
+                    let si = self.intern_sym(name.as_str());
+                    bctx.emit(Op::ProcRef(si));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn interp_field_parts(
+        &self,
+        e: &'static Expression,
+    ) -> Option<(&'static Spanned<Term>, &'static [Spanned<Follow>], PropertyAccessKind, &'static str)> {
+        let Expression::Base { term, follow } = e else {
+            return None;
+        };
+        let (last, prefix) = follow.split_last()?;
+        let Follow::Field(kind, name) = &last.elem else {
+            return None;
+        };
+        if has_safe_nav(prefix) {
+            return None;
+        }
+        if follow.len() == 1 && is_static_member_candidate(self.vm, &term.elem, &last.elem) {
+            return None;
+        }
+        Some((term, prefix, *kind, name.as_str()))
+    }
+
+    fn try_ident_decl_ty(&mut self, bctx: &BlockCtx, id: &str) -> Option<NodeIndex> {
+        if id == "global" {
+            return Some(self.vm.tree.root().index());
+        }
+        if id == "src" {
+            return None;
+        }
+        let sym = self.vm.intern(id);
+        if bctx.ambiguous.contains(&sym) {
+            return None;
+        }
+        if let Some(&slot) = bctx.bound_locals.get(&sym) {
+            return self.slot_types[slot as usize];
+        }
+        if let Some(t) = self.vm.declared_type(self.owner_ty, id) {
+            return Some(t);
+        }
+        self.vm.declared_type(self.vm.tree.root().index(), id)
+    }
+
+    fn may_have_static_member(&self, bctx: &BlockCtx, term: &Term, follow: &Follow) -> bool {
+        if !is_static_member_candidate(self.vm, term, follow) { return false; }
+        let (Term::Ident(id), Follow::Field(_, field)) = (term, follow) else { return false };
+        let Some(sym) = self.vm.sym_opt(id) else { return true };
+        if !bctx.ambiguous.contains(&sym) {
+            if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                let ty = self.slot_types[slot as usize];
+                return ty.zip(self.vm.sym_opt(field)).and_then(|(ty, field)| self.vm.static_owner_sym(ty, field)).is_some();
+            }
+        }
+        true
+    }
+
+    fn try_static_member_owner(&mut self, bctx: &BlockCtx, id: &str, member: Sym) -> Option<NodeIndex> {
+        let sym = self.vm.intern(id);
+        if bctx.ambiguous.contains(&sym) {
+            return None;
+        }
+        if let Some(&slot) = bctx.bound_locals.get(&sym) {
+            return self.slot_types[slot as usize].and_then(|t| self.vm.static_owner_sym(t, member));
+        }
+        if self.owner_ty == self.vm.tree.root().index() || self.global_before_subtype_field(sym) {
+            let root = self.vm.tree.root().index();
+            return self.vm.declared_type(root, id).and_then(|t| self.vm.static_owner_sym(t, member));
+        }
+        None
+    }
+
+    fn emit_term(&mut self, bctx: &mut BlockCtx, term: &'static Term) -> CResult<()> {
+        match term {
+            Term::Null => { bctx.emit(Op::LoadNull); }
+            Term::Int(i) => { bctx.emit(Op::LoadNum(*i as f32)); }
+            Term::Float(x) => { bctx.emit(Op::LoadNum(*x)); }
+            Term::String(s) => {
+                let k = s.as_ptr() as usize;
+                let idx = self.add_const(1, k, |this| {
+                    let t = if crate::compiled_cache::ast_pruning_enabled() {
+                        crate::text::Text::plain(&text::parse_string_literal(s))
+                    } else if let Some(cached) = this.vm.str_cache.get(&k) {
+                        cached.clone()
+                    } else {
+                        let parsed = crate::text::Text::plain(&text::parse_string_literal(s));
+                        this.vm.str_cache.insert(k, parsed.clone());
+                        parsed
+                    };
+                    ConstVal::Text(t)
+                });
+                bctx.emit(Op::LoadConst(idx));
+            }
+            Term::Resource(r) => {
+                let k = r.as_ptr() as usize;
+                let idx = self.add_const(2, k, |this| {
+                    ConstVal::Resource(this.vm.res_name(intern_static_str(r.as_str())))
+                });
+                bctx.emit(Op::LoadConst(idx));
+            }
+            Term::As(t) => {
+                let idx = self.add_const(3, t.bits() as usize, |_| ConstVal::As(t.bits() as f32));
+                bctx.emit(Op::LoadConst(idx));
+            }
+            Term::__PROC__ => {
+                let root = self.vm.tree.root().index();
+                let is_root = self.owner_ty == root;
+                let k = (self.owner_ty.index() << 1) | (is_root as usize);
+                let idx = self.add_const(8, k, |this| {
+                    ConstVal::ProcRef(Value::proc_ref(if is_root { None } else { Some(this.owner_ty) }, this.pname, is_root))
+                });
+                bctx.emit(Op::LoadConst(idx));
+            }
+            Term::__TYPE__ => {
+                let root = self.vm.tree.root().index();
+                if self.owner_ty == root {
+                    bctx.emit(Op::LoadNull);
+                } else {
+                    let idx = { let ot = self.owner_ty; self.add_const(4, ot.index(), |_| ConstVal::Path(ot)) };
+                    bctx.emit(Op::LoadConst(idx));
+                }
+            }
+            Term::__IMPLIED_TYPE__ => { bctx.emit(Op::LoadImplied(false)); }
+            Term::Expr(inner) => self.emit_expr(bctx, inner)?,
+            Term::Ident(name) => {
+                let sym = self.vm.intern(name.as_str());
+                if !bctx.ambiguous.contains(&sym) {
+                    if let Some(&key) = bctx.bound_statics.get(&sym) {
+                        let kidx = key_idx_or_push(&mut self.static_vars, sym, key);
+                        bctx.emit(Op::LoadProcStatic(kidx));
+                        return Ok(());
+                    }
+                    if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                        bctx.emit(Op::LoadSlot(slot));
+                        return Ok(());
+                    }
+                    match sym {
+                        sym::DOT => { bctx.emit(Op::LoadDot); return Ok(()); }
+                        sym::SRC => { bctx.emit(Op::LoadSrc); return Ok(()); }
+                        sym::USR => { bctx.emit(Op::LoadUsr); return Ok(()); }
+                        sym::WORLD => { bctx.emit(Op::LoadWorld); return Ok(()); }
+                        sym::ARGS => { bctx.emit(Op::LoadArgs); return Ok(()); }
+                        sym::GLOBAL => { bctx.emit(Op::LoadGlobalObj); return Ok(()); }
+                        sym::CALLEE => { bctx.emit(Op::LoadCallee); return Ok(()); }
+                        sym::CALLER => { bctx.emit(Op::LoadCaller); return Ok(()); }
+                        sym if self.global_before_subtype_field(sym) => {
+                            let si = self.intern_sym(name.as_str());
+                            bctx.emit(Op::LoadGlobal(si));
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                let si = self.intern_sym(name.as_str());
+                // Dynamic src, special datums and missing fields still use normal
+                // identifier resolution. Common instance reads skip frame lookup.
+                let instance = !bctx.ambiguous.contains(&sym) && !self.any_local_syms.contains(&sym)
+                    && self.owner_ty != self.vm.tree.root().index()
+                    && !self.vm.global_decl_names.contains(&sym) && !self.vm.static_member_names.contains(&sym)
+                    && !crate::vm_exec::is_special_field_sym(sym);
+                bctx.emit(if instance { Op::LoadInstanceVar(si) } else { Op::LoadIdent(si) });
+            }
+            Term::GlobalIdent(name) => {
+                let si = self.intern_sym(name.as_str());
+                bctx.emit(Op::LoadGlobal(si));
+            }
+            Term::Prefab(pf) => {
+                let resolved = if pf.path.last().is_some_and(|(_, n)| n == "proc" || n == "verb") && pf.path.len() > 1 {
+                    self.resolve_prefab_path(&pf.path[..pf.path.len() - 1])
+                        .map(|t| ConstVal::ProcRef(Value::proc_ref(Some(t), "", false)))
+                } else if let Some(i) = pf.path.iter().position(|(_, n)| n == "proc" || n == "verb") {
+                    if i + 1 < pf.path.len() {
+                        let pname = intern_static_str(pf.path[i + 1].1.as_str());
+                        if i == 0 {
+                            Ok(ConstVal::ProcRef(Value::proc_ref(None, pname, matches!(pf.path[0].0, PathOp::Slash))))
+                        } else {
+                            self.resolve_prefab_path(&pf.path[..i])
+                                .map(|t| ConstVal::ProcRef(Value::proc_ref(Some(t), pname, false)))
+                        }
+                    } else {
+                        self.resolve_prefab_path(&pf.path).map(ConstVal::Path)
+                    }
+                } else {
+                    self.resolve_prefab_path(&pf.path).map(ConstVal::Path)
+                };
+                match resolved {
+                    Ok(val) => {
+                        let idx = self.add_const(5, pf.as_ref() as *const Prefab as usize, |_| val);
+                        bctx.emit(Op::LoadConst(idx));
+                    }
+                    Err(e) => {
+                        self.emit_runtime_error(bctx, e.msg);
+                        bctx.emit(Op::LoadNull);
+                    }
+                }
+            }
+            Term::InterpString(lead, parts) => {
+                let tpl = self.add_template(lead, parts);
+                let pop_scope = parts
+                    .iter()
+                    .any(|(e, _)| e.as_ref().is_some_and(|ex| self.interp_field_parts(ex).is_some()));
+                if pop_scope {
+                    bctx.emit(Op::PushInterpScope);
+                }
+                for (i, (e, _)) in parts.iter().enumerate() {
+                    if let Some(e) = e {
+                        // Keep receiver alive across interpolation just like AST eval_term.
+                        if let Some((iterm, prefix, kind, fname)) = self.interp_field_parts(e) {
+                            self.emit_base(bctx, &iterm.elem, prefix)?;
+                            bctx.emit(Op::KeepRoot);
+                            let safe = matches!(kind, PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon);
+                            let j_null = if safe { Some(bctx.emit(Op::JumpIfNullKeep(0))) } else { None };
+                            let ic = self.add_field_ic(fname);
+                            bctx.emit(Op::GetField(ic));
+                            if let Some(j) = j_null {
+                                let target = bctx.code.len();
+                                bctx.patch_jump(j, target);
+                            }
+                        } else {
+                            self.emit_expr(bctx, e)?;
+                        }
+                    } else {
+                        bctx.emit(Op::LoadNull);
+                    }
+                    if e.is_some() && tpl.is_icon_arg(i) {
+                        bctx.emit(Op::InterpIcon);
+                    } else if i + 1 < parts.len() {
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                }
+                let spec_idx = self.interps.len() as u32;
+                self.interps.push(InterpSpec::new(tpl, parts.len(), pop_scope));
+                bctx.emit(Op::InterpStr(spec_idx));
+            }
+            Term::List(items) => {
+                if items.is_empty() {
+                    bctx.emit(Op::MakeListPos(0));
+                    return Ok(());
+                }
+                if items.len() >= 2 {
+                    if let Some(list) = literal_list(items) {
+                        let idx = self.literal_lists.len() as u32;
+                        self.literal_lists.push(list);
+                        bctx.emit(Op::CopyLiteralList(idx));
+                        return Ok(());
+                    }
+                }
+                let mut has_assoc = false;
+                let mut assoc_flags = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
+                        has_assoc = true;
+                        assoc_flags.push(true);
+                        match lhs.as_term() {
+                            Some(Term::Ident(name)) => {
+                                let idx = self.add_const(6, name.as_ptr() as usize, |_| ConstVal::Text(crate::text::Text::plain(name.as_str())));
+                                bctx.emit(Op::LoadConst(idx));
+                            }
+                            _ => self.emit_expr(bctx, lhs)?,
+                        }
+                        bctx.emit(Op::KeepExprRoot);
+                        self.emit_expr(bctx, rhs)?;
+                    } else {
+                        assoc_flags.push(false);
+                        self.emit_expr(bctx, item)?;
+                    }
+                    if i + 1 < items.len() {
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                }
+                if !has_assoc {
+                    bctx.emit(Op::MakeListPos(items.len() as u32));
+                } else {
+                    let idx = self.list_specs.len() as u32;
+                    self.list_specs.push(ListSpec { is_alist: false, is_assoc: assoc_flags.into_boxed_slice() });
+                    bctx.emit(Op::MakeListSpec(idx));
+                }
+            }
+            Term::Call(name, args) => self.emit_unscoped_call(bctx, name.as_str(), args)?,
+            Term::GlobalCall(name, args) => self.emit_global_call(bctx, name.as_str(), args)?,
+            Term::SelfCall(args) => {
+                if !is_pure_pos_args(args) || args.len() > 240 {
+                    let spec = self.emit_named_args(bctx, "", args)?;
+                    bctx.emit(Op::CallSelfNamed(spec));
+                    return Ok(());
+                }
+                for (i, a) in args.iter().enumerate() {
+                    self.emit_expr(bctx, a)?;
+                    if i + 1 < args.len() {
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                }
+                bctx.emit(Op::CallSelfPos(args.len() as u8));
+            }
+            Term::ParentCall(args) => {
+                if args.is_empty() {
+                    bctx.emit(Op::CallParentPos(0xFF));
+                } else {
+                    if !is_pure_pos_args(args) || args.len() > 240 {
+                        let spec = self.emit_named_args(bctx, "", args)?;
+                        bctx.emit(Op::CallParentNamed(spec));
+                        return Ok(());
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        self.emit_expr(bctx, a)?;
+                        if i + 1 < args.len() {
+                            bctx.emit(Op::KeepExprRoot);
+                        }
+                    }
+                    bctx.emit(Op::CallParentPos(args.len() as u8));
+                }
+            }
+            Term::NewImplicit { args } => {
+                bctx.emit(Op::LoadImplied(true));
+                let (count, named) = self.emit_new_args(bctx, args.as_deref(), false)?;
+                bctx.emit(named.map_or(Op::NewMiniExpr(count), Op::NewMiniNamed));
+            }
+            Term::NewPrefab { prefab, args } => {
+                let ty = match self.resolve_prefab_path(&prefab.path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.emit_runtime_error(bctx, e.msg);
+                        bctx.emit(Op::LoadNull);
+                        return Ok(());
+                    }
+                };
+                let (argc, named) = self.emit_new_args(bctx, args.as_deref(), !prefab.vars.is_empty())?;
+                let mut overrides = Vec::with_capacity(prefab.vars.len());
+                for (i, (vname, ve)) in prefab.vars.iter().enumerate() {
+                    self.emit_expr(bctx, ve)?;
+                    if i + 1 < prefab.vars.len() {
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                    overrides.push((self.vm.intern(vname.as_str()), i));
+                }
+                let idx = self.news.len() as u32;
+                self.news.push(NewSpec { ty: Some(ty), argc, named, overrides: overrides.into_boxed_slice() });
+                bctx.emit(Op::NewPrefab(idx));
+            }
+            Term::NewMiniExpr { expr, args } => {
+                let sym = self.vm.intern(expr.ident.as_str());
+                if sym == sym::DOT {
+                    bctx.emit(Op::LoadDot);
+                } else if !bctx.ambiguous.contains(&sym) && !bctx.bound_statics.contains_key(&sym) {
+                    if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                        bctx.emit(Op::LoadSlot(slot));
+                    } else {
+                        let si = self.intern_sym(expr.ident.as_str());
+                        bctx.emit(Op::LoadIdent(si));
+                    }
+                } else {
+                    let si = self.intern_sym(expr.ident.as_str());
+                    bctx.emit(Op::LoadIdent(si));
+                }
+                for field in &expr.fields {
+                    bctx.emit(Op::GetField(self.add_field_ic(field.ident.as_str())));
+                }
+                bctx.emit(Op::KeepExprRoot);
+                let (count, named) = self.emit_new_args(bctx, args.as_deref(), false)?;
+                bctx.emit(named.map_or(Op::NewMiniExpr(count), Op::NewMiniNamed));
+            }
+            Term::Locate { args, .. } if args.len() == 3 && is_pure_pos_args(args) => {
+                for (i, arg) in args.iter().enumerate() {
+                    self.emit_expr(bctx, arg)?;
+                    if i + 1 < args.len() {
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                }
+                bctx.emit(Op::LocateCoords);
+            }
+            Term::Pick(choices) => {
+                match choices.len() {
+                    0 => { bctx.emit(Op::LoadNull); }
+                    1 => {
+                        self.emit_expr(bctx, &choices[0].1)?;
+                        bctx.emit(Op::PickOne);
+                    }
+                    n => {
+                        if choices.iter().any(|(w, _)| w.is_some()) {
+                            for (weight, _) in choices {
+                                if let Some(weight) = weight {
+                                    self.emit_expr(bctx, weight)?;
+                                } else {
+                                    bctx.emit(Op::LoadNum(100.0));
+                                }
+                            }
+                            bctx.emit(Op::PickWeighted(n as u32));
+                        } else {
+                            bctx.emit(Op::PickBranch(n as u32));
+                        }
+                        let table = bctx.code.len();
+                        bctx.code.resize(table + n, Op::Jump(0));
+                        let mut exits = Vec::with_capacity(n - 1);
+                        for (i, (_, expr)) in choices.iter().enumerate() {
+                            bctx.patch_jump(table + i, bctx.code.len());
+                            self.emit_expr(bctx, expr)?;
+                            if i + 1 < n { exits.push(bctx.emit(Op::Jump(0))); }
+                        }
+                        for exit in exits { bctx.patch_jump(exit, bctx.code.len()); }
+                    }
+                }
+            }
+            Term::Locate { args, in_list } if (1..=2).contains(&args.len()) && is_pure_pos_args(args)
+                && (args.len() == 1 || in_list.is_none()) => {
+                self.emit_expr(bctx, &args[0])?;
+                bctx.emit(Op::KeepExprRoot);
+                let container = in_list.as_deref().or_else(|| args.get(1));
+                if let Some(e) = container { self.emit_expr(bctx, e)?; }
+                bctx.emit(Op::Locate(container.is_some()));
+            }
+            Term::DynamicCall(target, args) => {
+                let selector = self.emit_named_args(bctx, "", target)?;
+                bctx.emit(Op::SaveArgs(selector));
+                let spec = self.emit_named_args(bctx, "", args)?;
+                bctx.emit(Op::DynamicCall(spec));
+            }
+            Term::ExternalCall { library, function, args } => {
+                if let Some(lib) = library {
+                    self.emit_expr(bctx, lib)?;
+                    bctx.emit(Op::ExternalLibrary);
+                }
+                self.emit_expr(bctx, function)?;
+                bctx.emit(Op::ExternalTarget(library.is_some()));
+                let spec = self.emit_named_args(bctx, "", args)?;
+                bctx.emit(Op::ExternalCall(spec));
+            }
+            Term::Locate { args, in_list } if args.is_empty() => {
+                bctx.emit(Op::LoadImplied(false));
+                if let Some(e) = in_list { self.emit_expr(bctx, e)?; }
+                bctx.emit(Op::Locate(in_list.is_some()));
+            }
+            Term::Locate { args, in_list } => {
+                bctx.emit(Op::LoadImplied(false));
+                let args = self.emit_named_args(bctx, "", args)?;
+                if let Some(container) = in_list {
+                    bctx.emit(Op::LocateArgsIn(args));
+                    let coords = bctx.emit(Op::JumpIfFalse(0));
+                    self.emit_expr(bctx, container)?;
+                    bctx.emit(Op::Locate(true));
+                    bctx.patch_jump(coords, bctx.code.len());
+                } else {
+                    bctx.emit(Op::LocateArgs(args));
+                }
+            }
+            Term::Input { args, input_type, in_list } => {
+                let arg_spec = self.emit_named_args(bctx, "", args)?;
+                if let Some(list_expr) = in_list {
+                    self.emit_expr(bctx, list_expr)?;
+                }
+                let spec_idx = self.inputs.len() as u32;
+                self.inputs.push(InputSpec {
+                    input_type: *input_type,
+                    has_in_list: in_list.is_some(),
+                    arg_spec,
+                });
+                bctx.emit(Op::Input(spec_idx));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_new_implicit(&mut self, bctx: &mut BlockCtx, args: Option<&'static [Expression]>, ty: NodeIndex) -> CResult<()> {
+        let (argc, named) = self.emit_new_args(bctx, args, false)?;
+        let idx = self.news.len() as u32;
+        self.news.push(NewSpec { ty: Some(ty), argc, named, overrides: Box::new([]) });
+        bctx.emit(Op::NewImplicit(idx));
+        Ok(())
+    }
+
+    fn emit_new_args(&mut self, bctx: &mut BlockCtx, args: Option<&'static [Expression]>, has_overrides: bool) -> CResult<(u8, Option<u32>)> {
+        let args = args.unwrap_or_default();
+        if !is_pure_pos_args(args) || args.len() > 240 {
+            return Ok((0, Some(self.emit_named_args(bctx, "", args)?)));
+        }
+        for (i, e) in args.iter().enumerate() {
+            self.emit_expr(bctx, e)?;
+            if i + 1 < args.len() || has_overrides { bctx.emit(Op::KeepExprRoot); }
+        }
+        Ok((args.len() as u8, None))
+    }
+
+    // Compile fixed named arguments in source order; arglist() expands at runtime.
+    fn emit_named_args(&mut self, bctx: &mut BlockCtx, name: &'static str, args: &'static [Expression]) -> CResult<u32> {
+        let spread = |arg: &'static Expression| match arg.as_term() {
+            Some(Term::Call(n, inner)) if n == "arglist" && inner.len() == 1 => Some(&inner[0]),
+            _ => None,
+        };
+        let expanding = args.iter().any(|e| spread(e).is_some());
+        let mut keys = (!expanding).then(|| Vec::with_capacity(args.len()));
+        if expanding { bctx.emit(Op::BeginArgs); }
+        for arg in args {
+            if let Some(list) = spread(arg) {
+                self.emit_expr(bctx, list)?;
+                bctx.emit(Op::SpreadArgs);
+                continue;
+            }
+            let (key, expr) = match arg {
+                Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } => match lhs.as_term() {
+                    Some(Term::Ident(n)) => (Some(n.as_str()), rhs.as_ref()),
+                    Some(Term::String(n)) => (Some(n.as_str()), rhs.as_ref()),
+                    _ => (None, arg),
+                },
+                _ => (None, arg),
+            };
+            self.emit_expr(bctx, expr)?;
+            bctx.emit(Op::KeepExprRoot);
+            if let Some(keys) = &mut keys {
+                keys.push(key.map(intern_static_str));
+            } else {
+                bctx.emit(Op::AppendArg(key.map_or(0, |k| self.intern_sym(k) + 1)));
+            }
+        }
+        let index = self.named_calls.len() as u32;
+        self.named_calls.push(NamedCallSpec {
+            sym: self.vm.intern(name), name: intern_static_str(name), keys: keys.map(Vec::into_boxed_slice),
+        });
+        Ok(index)
+    }
+
+    fn emit_method_call(&mut self, bctx: &mut BlockCtx, name: &'static str, args: &'static [Expression]) -> CResult<()> {
+        if is_pure_pos_args(args) && args.len() < 240 {
+            if !args.is_empty() {
+                bctx.emit(Op::KeepExprRoot);
+            }
+            for (i, a) in args.iter().enumerate() {
+                self.emit_expr(bctx, a)?;
+                if i + 1 < args.len() {
+                    bctx.emit(Op::KeepExprRoot);
+                }
+            }
+            let ic = self.add_call_ic(name);
+            bctx.emit(Op::CallProcPos(pack_u24_u8(ic, args.len() as u8)));
+            return Ok(());
+        }
+        bctx.emit(Op::KeepExprRoot);
+        let idx = self.emit_named_args(bctx, name, args)?;
+        bctx.emit(Op::CallProcNamed(idx));
+        Ok(())
+    }
+
+    fn emit_global_call(&mut self, bctx: &mut BlockCtx, name: &'static str, args: &'static [Expression]) -> CResult<()> {
+        let sym = self.vm.intern(name);
+        if is_pure_pos_args(args) && args.len() < 240 {
+            for (i, a) in args.iter().enumerate() {
+                self.emit_expr(bctx, a)?;
+                if i + 1 < args.len() {
+                    bctx.emit(Op::KeepExprRoot);
+                }
+            }
+            if !self.vm.root_user_procs.contains_key(&sym) {
+                if let Some(op) = try_native_op(name, args.len()) {
+                    bctx.emit(Op::CallNative(op, args.len() as u8));
+                    return Ok(());
+                }
+                let si = self.intern_sym(name);
+                bctx.emit(Op::CallBuiltinSlice(pack_u24_u8(si, args.len() as u8)));
+                return Ok(());
+            }
+            let si = self.intern_sym(name);
+            bctx.emit(Op::CallGlobalPos(pack_u24_u8(si, args.len() as u8)));
+            return Ok(());
+        }
+        let idx = self.emit_named_args(bctx, name, args)?;
+        bctx.emit(Op::CallGlobalNamed(idx));
+        Ok(())
+    }
+
+    fn emit_unscoped_call(&mut self, bctx: &mut BlockCtx, name: &'static str, args: &'static [Expression]) -> CResult<()> {
+        match (name, args.len()) {
+            ("issaved", 1) => {
+                if let Expression::Base { term, follow } = &args[0] {
+                    let start = bctx.code.len();
+                    if !has_safe_nav(follow) && self.emit_place(bctx, &term.elem, follow, None).is_ok() {
+                        bctx.emit(Op::IsSavedPlace);
+                        return Ok(());
+                    }
+                    bctx.code.truncate(start);
+                }
+                let idx = self.add_expr(&args[0]);
+                bctx.emit(Op::AstIssaved(idx));
+                return Ok(());
+            }
+            ("istype", 1) => {
+                self.emit_expr(bctx, &args[0])?;
+                let idx = self.add_expr(&args[0]);
+                bctx.emit(Op::IsTypeDeclared(idx));
+                return Ok(());
+            }
+            ("initial", 1) => {
+                if let Expression::Base { term, follow } = &args[0] {
+                    if let Some((last, prefix)) = follow.split_last() {
+                        if let Follow::Field(_, name) = &last.elem {
+                            self.emit_base(bctx, &term.elem, prefix)?;
+                            bctx.emit(Op::InitialField(self.intern_sym(name.as_str())));
+                            return Ok(());
+                        }
+                    } else if let Term::Ident(name) = &term.elem {
+                        bctx.emit(Op::InitialIdent(self.intern_sym(name.as_str())));
+                        return Ok(());
+                    }
+                }
+                return self.emit_expr(bctx, &args[0]);
+            }
+            ("nameof", 1) => {
+                let mut arg = &args[0];
+                let name = loop {
+                    let Expression::Base { term, follow } = arg else { break None };
+                    if let Some(last) = follow.last() {
+                        break match &last.elem {
+                            Follow::Field(_, n) | Follow::StaticField(n) | Follow::ProcReference(n) => Some(n.as_str()),
+                            _ => None,
+                        };
+                    }
+                    match &term.elem {
+                        Term::Expr(e) => arg = e,
+                        Term::Ident(n) => break Some(n.as_str()),
+                        Term::Prefab(p) => break Some(p.path.last().map_or("", |(_, n)| n.as_str())),
+                        _ => break None,
+                    }
+                };
+                if let Some(name) = name {
+                    let idx = self.add_const(6, name.as_ptr() as usize, |_| ConstVal::Text(text::Text::plain(name)));
+                    bctx.emit(Op::LoadConst(idx));
+                    return Ok(());
+                }
+                return self.emit_expr(bctx, arg);
+            }
+            ("text", n) if n > 1 => {
+                if let Some(Term::InterpString(lead, parts)) = args[0].as_term() {
+                    let tpl = self.add_template(lead, parts);
+                    let mut extra = args[1..].iter();
+                    for (i, (e, _)) in parts.iter().enumerate() {
+                        if let Some(arg_e) = e.as_ref().or_else(|| extra.next()) {
+                            self.emit_expr(bctx, arg_e)?;
+                        } else {
+                            bctx.emit(Op::LoadNull);
+                        }
+                        if tpl.is_icon_arg(i) {
+                            bctx.emit(Op::InterpIcon);
+                        } else if i + 1 < parts.len() {
+                            bctx.emit(Op::KeepExprRoot);
+                        }
+                    }
+                    let spec_idx = self.interps.len() as u32;
+                    self.interps.push(InterpSpec::new(tpl, parts.len(), false));
+                    bctx.emit(Op::PlainText(spec_idx));
+                    return Ok(());
+                }
+            }
+            ("alist", _) => {
+                let mut assoc_flags = Vec::with_capacity(args.len());
+                for (i, item) in args.iter().enumerate() {
+                    if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
+                        assoc_flags.push(true);
+                        match lhs.as_term() {
+                            Some(Term::Ident(n)) => {
+                                let idx = self.add_const(6, n.as_ptr() as usize, |_| ConstVal::Text(crate::text::Text::plain(n.as_str())));
+                                bctx.emit(Op::LoadConst(idx));
+                            }
+                            _ => self.emit_expr(bctx, lhs)?,
+                        }
+                        bctx.emit(Op::KeepExprRoot);
+                        self.emit_expr(bctx, rhs)?;
+                    } else {
+                        assoc_flags.push(false);
+                        self.emit_expr(bctx, item)?;
+                    }
+                    if i + 1 < args.len() {
+                        bctx.emit(Op::KeepExprRoot);
+                    }
+                }
+                let idx = self.list_specs.len() as u32;
+                self.list_specs.push(ListSpec { is_alist: true, is_assoc: assoc_flags.into_boxed_slice() });
+                bctx.emit(Op::MakeListSpec(idx));
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let sym = self.vm.intern(name);
+        if is_pure_pos_args(args) && args.len() < 240 {
+            for (i, a) in args.iter().enumerate() {
+                self.emit_expr(bctx, a)?;
+                if i + 1 < args.len() {
+                    bctx.emit(Op::KeepExprRoot);
+                }
+            }
+            // Neither user procs nor (when inside a type) builtin methods can match this name.
+            let root_idx = self.vm.tree.root().index();
+            if !self.vm.user_proc_names.contains(&sym)
+                && !(self.owner_ty != root_idx && self.vm.builtin_method_names.contains(&sym))
+            {
+                if let Some(op) = try_native_op(name, args.len()) {
+                    bctx.emit(Op::CallNative(op, args.len() as u8));
+                    return Ok(());
+                }
+                let si = self.intern_sym(name);
+                bctx.emit(Op::CallBuiltinSlice(pack_u24_u8(si, args.len() as u8)));
+                return Ok(());
+            }
+            let si = self.intern_sym(name);
+            bctx.emit(Op::CallUnscopedPos(pack_u24_u8(si, args.len() as u8)));
+            return Ok(());
+        }
+        let idx = self.emit_named_args(bctx, name, args)?;
+        bctx.emit(Op::CallUnscopedNamed(idx));
+        Ok(())
+    }
+}
+
+fn key_idx_or_push(vars: &mut Vec<StaticVarSpec>, sym: Sym, key: usize) -> u32 {
+    if let Some(pos) = vars.iter().position(|s| s.key == key && s.sym == sym) {
+        return pos as u32;
+    }
+    unreachable!("bound static key must be registered first");
+}
+
+fn is_static_member_candidate(vm: &Vm, term: &Term, follow0: &Follow) -> bool {
+    if let (Term::Ident(_), Follow::Field(_, name)) = (term, follow0) {
+        if let Some(sym) = vm.sym_opt(name.as_str()) {
+            return vm.static_member_names.contains(&sym);
+        }
+    }
+    false
+}
+
+fn has_safe_nav(follow: &[Spanned<Follow>]) -> bool {
+    follow.iter().any(|f| matches!(
+        f.elem,
+        Follow::Field(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, _)
+        | Follow::Call(PropertyAccessKind::SafeDot | PropertyAccessKind::SafeColon, ..)
+        | Follow::Index(ListAccessKind::Safe, _)
+    ))
+}
+
+fn expr_uses_implied(e: &Expression) -> bool {
+    match e {
+        Expression::Base { term, follow } => {
+            term_uses_implied(&term.elem)
+                || follow.iter().any(|f| match &f.elem {
+                    Follow::Index(_, idx) => expr_uses_implied(idx),
+                    Follow::Call(_, _, args) => args.iter().any(expr_uses_implied),
+                    _ => false,
+                })
+        }
+        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
+            expr_uses_implied(lhs) || expr_uses_implied(rhs)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            expr_uses_implied(cond) || expr_uses_implied(if_) || expr_uses_implied(else_)
+        }
+    }
+}
+
+fn term_uses_implied(t: &Term) -> bool {
+    match t {
+        Term::NewImplicit { .. } | Term::__IMPLIED_TYPE__ => true,
+        Term::Locate { args, in_list } => {
+            // An omitted type or an arglist() that expands to no arguments
+            // can use the assignment's declared type.
+            args.is_empty() || !is_pure_pos_args(args) || args.iter().any(expr_uses_implied)
+                || in_list.as_ref().is_some_and(|e| expr_uses_implied(e))
+        }
+        Term::Call(n, args) | Term::GlobalCall(n, args) => {
+            (n == "astype" && args.len() == 1) || args.iter().any(expr_uses_implied)
+        }
+        Term::SelfCall(args) | Term::ParentCall(args) | Term::List(args) => args.iter().any(expr_uses_implied),
+        Term::Expr(inner) => expr_uses_implied(inner),
+        Term::InterpString(_, parts) => parts.iter().any(|(e, _)| e.as_ref().is_some_and(expr_uses_implied)),
+        Term::NewPrefab { args, prefab } => args.as_ref().is_some_and(|a| a.iter().any(expr_uses_implied))
+            || prefab.vars.iter().any(|(_, e)| expr_uses_implied(e)),
+        Term::NewMiniExpr { args, .. } => args.as_ref().is_some_and(|a| a.iter().any(expr_uses_implied)),
+        Term::ExternalCall { library, function, args } => library.as_deref().is_some_and(expr_uses_implied)
+            || expr_uses_implied(function) || args.iter().any(expr_uses_implied),
+        Term::DynamicCall(a, b) => a.iter().any(expr_uses_implied) || b.iter().any(expr_uses_implied),
+        Term::Input { args, in_list, .. } => {
+            args.iter().any(expr_uses_implied) || in_list.as_ref().is_some_and(|e| expr_uses_implied(e))
+        }
+        Term::Pick(choices) => choices.iter().any(|(w, e)| w.as_ref().is_some_and(expr_uses_implied) || expr_uses_implied(e)),
+        _ => false,
+    }
+}
+
+fn has_savefile_source_shape(e: &Expression) -> bool {
+    let Expression::Base { term, follow } = e else { return false };
+    matches!(term.elem, Term::Ident(_) | Term::GlobalIdent(_))
+        && follow.iter().all(|f| matches!(f.elem, Follow::Field(..) | Follow::Index(..)))
+}
+
+fn unary_incr_delta(u: UnaryOp) -> Option<i8> {
+    match u {
+        UnaryOp::PreIncr => Some(1),
+        UnaryOp::PostIncr => Some(2),
+        UnaryOp::PreDecr => Some(-1),
+        UnaryOp::PostDecr => Some(-2),
+        _ => None,
+    }
+}
+
+// Only immutable scalars go in the prototype. Every evaluation copies the
+// item vector and associations. Nested list expressions build their own lists.
+pub(crate) fn literal_list(items: &[Expression]) -> Option<DmList> {
+    fn scalar(expr: &Expression) -> Option<Value> {
+        let Expression::Base { term, follow } = expr else { return None };
+        let value = match &term.elem {
+            Term::Null => Value::Null,
+            Term::Int(i) => Value::Num(*i as f32),
+            Term::Float(f) => Value::Num(*f),
+            Term::String(s) => Value::str(&text::parse_string_literal(s)),
+            _ => return None,
+        };
+        match follow.as_ref() {
+            [] => Some(value),
+            [op] if matches!(op.elem, Follow::Unary(UnaryOp::Neg)) => {
+                if let Value::Num(n) = value { Some(Value::Num(-n)) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    let mut list = DmList::default();
+    for expr in items {
+        if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = expr {
+            let key = match lhs.as_term() {
+                Some(Term::Ident(s)) => Value::str(s.as_str()),
+                _ => scalar(lhs)?,
+            };
+            let known = list.contains(&key);
+            list.assoc.insert(key.key(), scalar(rhs)?);
+            if !known {
+                list.items.push(key);
+            }
+        } else {
+            list.items.push(scalar(expr)?);
+        }
+    }
+    Some(list)
+}
+
+fn is_pure_pos_args(args: &[Expression]) -> bool {
+    for a in args {
+        if let Some(Term::Call(name, inner)) = a.as_term() {
+            if name.as_str() == "arglist" && inner.len() == 1 {
+                return false;
+            }
+        }
+        if let Expression::AssignOp { op: AssignOp::Assign, lhs, .. } = a {
+            if matches!(lhs.as_term(), Some(Term::Ident(_) | Term::String(_))) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn try_native_op(name: &str, argc: usize) -> Option<NativeOp> {
+    match (name, argc) {
+        ("values_sum", 1) => Some(NativeOp::ValuesSum),
+        ("get_step", 2) => Some(NativeOp::GetStep),
+        ("isnull", 1) => Some(NativeOp::IsNull),
+        ("istext", 1) => Some(NativeOp::IsText),
+        ("isnum", 1) => Some(NativeOp::IsNum),
+        ("islist", 1) => Some(NativeOp::IsList),
+        ("ispath", 1 | 2) => Some(NativeOp::IsPath),
+        ("ismob", 1) => Some(NativeOp::IsMob),
+        ("isobj", 1) => Some(NativeOp::IsObj),
+        ("isturf", 1) => Some(NativeOp::IsTurf),
+        ("isarea", 1) => Some(NativeOp::IsArea),
+        ("isloc", 1) => Some(NativeOp::IsLoc),
+        ("length" | "lentext", 1) => Some(NativeOp::Length),
+        ("lowertext", 1) => Some(NativeOp::LowerText),
+        ("uppertext", 1) => Some(NativeOp::UpperText),
+        ("trimtext", 1 | 2) => Some(NativeOp::TrimText),
+        ("findtext", 2..=4) => Some(NativeOp::FindText),
+        ("findtextEx", 2..=4) => Some(NativeOp::FindTextEx),
+        ("spantext", 2 | 3) => Some(NativeOp::SpanText),
+        ("copytext", 1..=3) => Some(NativeOp::CopyText),
+        ("text2num", 1 | 2) => Some(NativeOp::Text2Num),
+        ("num2text", 1 | 2) => Some(NativeOp::Num2Text),
+        ("istype", 2) => Some(NativeOp::IsType),
+        ("min", 1..=250) => Some(NativeOp::Min),
+        ("max", 1..=250) => Some(NativeOp::Max),
+        ("abs", 1) => Some(NativeOp::Abs),
+        ("floor", 1) => Some(NativeOp::Floor),
+        ("ceil", 1) => Some(NativeOp::Ceil),
+        ("round", 1 | 2) => Some(NativeOp::Round),
+        ("clamp", 3) => Some(NativeOp::Clamp),
+        ("sin", 1) => Some(NativeOp::Sin),
+        ("cos", 1) => Some(NativeOp::Cos),
+        ("sqrt", 1) => Some(NativeOp::Sqrt),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FoldVal {
+    Null,
+    Num(f32),
+    Str(String),
+}
+
+impl FoldVal {
+    fn truthy(&self) -> bool {
+        match self {
+            FoldVal::Null => false,
+            FoldVal::Num(n) => *n != 0.0,
+            FoldVal::Str(s) => !s.is_empty(),
+        }
+    }
+}
+
+fn try_fold_const(expr: &Expression) -> Option<FoldVal> {
+    match expr {
+        Expression::Base { term, follow } => {
+            let mut val = match &term.elem {
+                Term::Null => FoldVal::Null,
+                Term::Int(i) => FoldVal::Num(*i as f32),
+                Term::Float(x) if !x.is_nan() => FoldVal::Num(*x),
+                Term::String(s) => FoldVal::Str(text::parse_string_literal(s)),
+                Term::As(t) => FoldVal::Num(t.bits() as f32),
+                Term::Expr(inner) => try_fold_const(inner)?,
+                _ => return None,
+            };
+            for f in follow.iter() {
+                match f.elem {
+                    Follow::Unary(UnaryOp::Neg) => {
+                        val = match val {
+                            FoldVal::Num(n) => FoldVal::Num(-n),
+                            FoldVal::Null => FoldVal::Num(-0.0),
+                            FoldVal::Str(_) => return None,
+                        };
+                    }
+                    Follow::Unary(UnaryOp::Not) => {
+                        val = FoldVal::Num(if val.truthy() { 0.0 } else { 1.0 });
+                    }
+                    Follow::Unary(UnaryOp::BitNot) => {
+                        val = match val {
+                            FoldVal::Num(n) if n.is_finite() && n >= (i32::MIN as f32) && n <= (i32::MAX as f32) => {
+                                FoldVal::Num((!(n as i32) & 0xFF_FFFF) as f32)
+                            }
+                            FoldVal::Null => FoldVal::Num((!0i32 & 0xFF_FFFF) as f32),
+                            _ => return None,
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+            Some(val)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            let cv = try_fold_const(cond)?;
+            try_fold_const(if cv.truthy() { if_ } else { else_ })
+        }
+        Expression::BinaryOp { op, lhs, rhs } => match op {
+            BinaryOp::And => {
+                let lv = try_fold_const(lhs)?;
+                if !lv.truthy() { Some(lv) } else { try_fold_const(rhs) }
+            }
+            BinaryOp::Or => {
+                let lv = try_fold_const(lhs)?;
+                if lv.truthy() { Some(lv) } else { try_fold_const(rhs) }
+            }
+            BinaryOp::In => {
+                let mut inner_rhs = rhs.as_ref();
+                while let Expression::Base { term, follow } = inner_rhs {
+                    if follow.is_empty() {
+                        if let Term::Expr(inner) = &term.elem {
+                            inner_rhs = inner;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let Expression::BinaryOp { op: BinaryOp::To, lhs: a, rhs: b } = inner_rhs else {
+                    return None;
+                };
+                let lv = try_fold_const(lhs)?;
+                let av = try_fold_const(a)?;
+                let bv = try_fold_const(b)?;
+                let x = match lv {
+                    FoldVal::Num(n) if n.is_finite() => n,
+                    FoldVal::Null => 0.0,
+                    _ => return None,
+                };
+                let (FoldVal::Num(lo), FoldVal::Num(hi)) = (av, bv) else { return None };
+                if !lo.is_finite() || !hi.is_finite() {
+                    return None;
+                }
+                Some(FoldVal::Num(if x >= lo && x <= hi { 1.0 } else { 0.0 }))
+            }
+            BinaryOp::To => None,
+            _ => {
+                let lv = try_fold_const(lhs)?;
+                let rv = try_fold_const(rhs)?;
+                match op {
+                    BinaryOp::Add => match (lv, rv) {
+                        (FoldVal::Null, FoldVal::Null) => Some(FoldVal::Null),
+                        (FoldVal::Str(a), FoldVal::Null) => Some(FoldVal::Str(a)),
+                        (FoldVal::Null, FoldVal::Str(b)) => Some(FoldVal::Str(b)),
+                        (FoldVal::Str(mut a), FoldVal::Str(b)) if a.len() + b.len() <= 4096 => {
+                            a.push_str(&b);
+                            Some(FoldVal::Str(a))
+                        }
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                            let r = a + b;
+                            r.is_finite().then_some(FoldVal::Num(r))
+                        }
+                        (FoldVal::Num(a), FoldVal::Null) if a.is_finite() => Some(FoldVal::Num(a)),
+                        (FoldVal::Null, FoldVal::Num(b)) if b.is_finite() => Some(FoldVal::Num(b)),
+                        _ => None,
+                    },
+                    BinaryOp::Sub => match (lv, rv) {
+                        (FoldVal::Null, FoldVal::Null) => Some(FoldVal::Num(0.0)),
+                        (FoldVal::Num(a), FoldVal::Null) if a.is_finite() => Some(FoldVal::Num(a)),
+                        (FoldVal::Null, FoldVal::Num(b)) if b.is_finite() => Some(FoldVal::Num(-b)),
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                            let r = a - b;
+                            r.is_finite().then_some(FoldVal::Num(r))
+                        }
+                        _ => None,
+                    },
+                    BinaryOp::Mul => match (lv, rv) {
+                        (FoldVal::Null, FoldVal::Null) => Some(FoldVal::Num(0.0)),
+                        (FoldVal::Num(a), FoldVal::Null) | (FoldVal::Null, FoldVal::Num(a)) if a.is_finite() => {
+                            Some(FoldVal::Num(0.0))
+                        }
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                            let r = a * b;
+                            r.is_finite().then_some(FoldVal::Num(r))
+                        }
+                        _ => None,
+                    },
+                    BinaryOp::Div => match (lv, rv) {
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() && b != 0.0 => {
+                            let r = a / b;
+                            r.is_finite().then_some(FoldVal::Num(r))
+                        }
+                        (FoldVal::Null, FoldVal::Num(b)) if b.is_finite() && b != 0.0 => {
+                            Some(FoldVal::Num(0.0 / b))
+                        }
+                        _ => None,
+                    },
+                    BinaryOp::Mod => match (lv, rv) {
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                            let (ia, ib) = (a as i64, b as i64);
+                            if ib != 0 && !(ia == i64::MIN && ib == -1) {
+                                Some(FoldVal::Num((ia % ib) as f32))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    },
+                    BinaryOp::FloatMod => match (lv, rv) {
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() && b != 0.0 => {
+                            let r = a % b;
+                            r.is_finite().then_some(FoldVal::Num(r))
+                        }
+                        _ => None,
+                    },
+                    BinaryOp::Pow => match (lv, rv) {
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                            let r = a.powf(b);
+                            r.is_finite().then_some(FoldVal::Num(r))
+                        }
+                        _ => None,
+                    },
+                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::LShift | BinaryOp::RShift => {
+                        let (FoldVal::Num(a), FoldVal::Num(b)) = (lv, rv) else { return None };
+                        if !a.is_finite() || !b.is_finite() {
+                            return None;
+                        }
+                        let ia = (a as i64 as i32) & 0xFF_FFFF;
+                        let ib = (b as i64 as i32) & 0xFF_FFFF;
+                        let r = match op {
+                            BinaryOp::BitAnd => (ia & ib) as f32,
+                            BinaryOp::BitOr => (ia | ib) as f32,
+                            BinaryOp::BitXor => (ia ^ ib) as f32,
+                            BinaryOp::LShift if (0..32).contains(&ib) => ((ia << ib) & 0xFF_FFFF) as f32,
+                            BinaryOp::RShift if (0..32).contains(&ib) => (ia >> ib) as f32,
+                            _ => return None,
+                        };
+                        Some(FoldVal::Num(r))
+                    }
+                    BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Equiv | BinaryOp::NotEquiv => {
+                        let eq = match (&lv, &rv) {
+                            (FoldVal::Num(a), FoldVal::Num(b)) => a == b,
+                            (FoldVal::Str(a), FoldVal::Str(b)) => a == b,
+                            (FoldVal::Null, FoldVal::Null) => true,
+                            _ => false,
+                        };
+                        let res = if matches!(op, BinaryOp::NotEq | BinaryOp::NotEquiv) { !eq } else { eq };
+                        Some(FoldVal::Num(if res { 1.0 } else { 0.0 }))
+                    }
+                    BinaryOp::Less | BinaryOp::Greater | BinaryOp::LessEq | BinaryOp::GreaterEq | BinaryOp::LessOrGreater => {
+                        use std::cmp::Ordering as O;
+                        let ord = match (&lv, &rv) {
+                            (FoldVal::Num(a), FoldVal::Num(b)) => a.partial_cmp(b)?,
+                            (FoldVal::Str(a), FoldVal::Str(b)) => a.cmp(b),
+                            (FoldVal::Null, FoldVal::Null) => O::Equal,
+                            (FoldVal::Null, FoldVal::Num(b)) => 0.0f32.partial_cmp(b)?,
+                            (FoldVal::Num(a), FoldVal::Null) => a.partial_cmp(&0.0f32)?,
+                            _ => return None,
+                        };
+                        let out = match op {
+                            BinaryOp::Less => if ord == O::Less { 1.0 } else { 0.0 },
+                            BinaryOp::Greater => if ord == O::Greater { 1.0 } else { 0.0 },
+                            BinaryOp::LessEq => if ord != O::Greater { 1.0 } else { 0.0 },
+                            BinaryOp::GreaterEq => if ord != O::Less { 1.0 } else { 0.0 },
+                            BinaryOp::LessOrGreater => match ord {
+                                O::Less => -1.0,
+                                O::Equal => 0.0,
+                                O::Greater => 1.0,
+                            },
+                            _ => unreachable!(),
+                        };
+                        Some(FoldVal::Num(out))
+                    }
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::In | BinaryOp::To => unreachable!(),
+                }
+            }
+        },
+        Expression::AssignOp { .. } => None,
+    }
+}
+
+enum SwitchLit {
+    Null,
+    Num(u32),
+    Str(Box<str>),
+}
+
+fn try_const_switch(cases: &'static SwitchCases) -> Option<Vec<(SwitchLit, usize)>> {
+    let total_cases: usize = cases.iter().map(|(c, _)| c.elem.len()).sum();
+    if total_cases < 3 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total_cases);
+    for (arm_idx, (case_list, _)) in cases.iter().enumerate() {
+        for case in case_list.elem.iter() {
+            let Case::Exact(e) = case else { return None };
+            let lit = match try_fold_const(e)? {
+                FoldVal::Null => SwitchLit::Null,
+                FoldVal::Num(x) if !x.is_nan() => {
+                    SwitchLit::Num(if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() })
+                }
+                FoldVal::Str(s) => SwitchLit::Str(s.into_boxed_str()),
+                _ => return None,
+            };
+            out.push((lit, arm_idx));
+        }
+    }
+    Some(out)
+}
+
+fn contains_goto_or_label(s: &Statement) -> bool {
+    match s {
+        Statement::Goto(_) | Statement::Label { .. } => true,
+        Statement::If { arms, else_arm } => {
+            arms.iter().any(|(_, b)| b.iter().any(|x| contains_goto_or_label(&x.elem)))
+                || else_arm.as_ref().is_some_and(|b| b.iter().any(|x| contains_goto_or_label(&x.elem)))
+        }
+        Statement::While { block, .. }
+        | Statement::DoWhile { block, .. }
+        | Statement::ForInfinite { block }
+        | Statement::ForLoop { block, .. }
+        | Statement::Spawn { block, .. } => block.iter().any(|x| contains_goto_or_label(&x.elem)),
+        Statement::ForList(f) => f.block.iter().any(|x| contains_goto_or_label(&x.elem)),
+        Statement::ForKeyValue(f) => f.block.iter().any(|x| contains_goto_or_label(&x.elem)),
+        Statement::ForRange(f) => f.block.iter().any(|x| contains_goto_or_label(&x.elem)),
+        Statement::Switch { cases, default, .. } => {
+            cases.iter().any(|(_, b)| b.iter().any(|x| contains_goto_or_label(&x.elem)))
+                || default.as_ref().is_some_and(|b| b.iter().any(|x| contains_goto_or_label(&x.elem)))
+        }
+        Statement::TryCatch { try_block, catch_block, .. } => {
+            try_block.iter().any(|x| contains_goto_or_label(&x.elem))
+                || catch_block.iter().any(|x| contains_goto_or_label(&x.elem))
+        }
+        _ => false,
+    }
+}
+
+// All targets refer to this block (including switch and exception side tables).
+// Never absorb a branch destination into its predecessor. A pick's inline table
+// contains only Jump opcodes, so its entries stay contiguous through compaction.
+fn visit_targets(op: &mut Op, handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable], mut visit: impl FnMut(&mut u32)) {
+    match op {
+        Op::Jump(pc) | Op::JumpIfFalse(pc) | Op::JumpIfFalseKeep(pc) | Op::JumpIfTrueKeep(pc)
+        | Op::JumpIfEq(pc) | Op::JumpIfNotEq(pc) | Op::JumpIfNotLess(pc) | Op::JumpIfNotLessEq(pc)
+        | Op::JumpIfNotGreater(pc) | Op::JumpIfNotGreaterEq(pc)
+        | Op::LtNumJump(pc) | Op::LeNumJump(pc) | Op::GtNumJump(pc) | Op::GeNumJump(pc)
+        | Op::EqNumJump(pc) | Op::NeNumJump(pc)
+        | Op::JumpIfNullKeep(pc) | Op::PlaceAnd(pc) | Op::PlaceOr(pc)
+        | Op::ReadMemberSafe(_, pc) | Op::PlaceMemberSafe(_, pc) | Op::SavefileCheck(pc)
+        | Op::IterNext(pc) | Op::RangeNext(pc) | Op::NotJumpIfFalse(pc) | Op::SlotJumpIfFalse(_, pc)
+        | Op::RangeNextSlot(_, pc) | Op::IterNextSlot(_, pc)
+        | Op::SwitchMatchExact(pc) | Op::SwitchMatchRange(pc) => visit(pc),
+        Op::EnterTry(i) => visit(&mut handlers[*i as usize].catch_pc),
+        Op::SwitchTable(i) => {
+            let tab = &mut tables[*i as usize];
+            visit(&mut tab.default_target);
+            if let Some(pc) = &mut tab.null_target { visit(pc); }
+            for pc in tab.nums.values_mut().chain(tab.strs.values_mut()) { visit(pc); }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn is_pure_non_gc_load(op: Op) -> bool {
+    matches!(
+        op,
+        Op::LoadNull
+            | Op::LoadNum(_)
+            | Op::LoadConst(_)
+            | Op::LoadSlot(_)
+            | Op::LoadSrc
+            | Op::LoadUsr
+            | Op::LoadWorld
+            | Op::LoadGlobalObj
+            | Op::LoadDot
+            | Op::LoadSlotField(_, _)
+            | Op::LoadSelfField(_)
+            | Op::LoadInstanceVar(_)
+    )
+}
+
+#[inline]
+fn is_direct_consumer_2(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Pow
+            | Op::Mod
+            | Op::FloatMod
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::LShift
+            | Op::RShift
+            | Op::Eq
+            | Op::NotEq
+            | Op::Less
+            | Op::Greater
+            | Op::LessEq
+            | Op::GreaterEq
+            | Op::LessOrGreater
+            | Op::Equiv
+            | Op::NotEquiv
+            | Op::JumpIfEq(_)
+            | Op::JumpIfNotEq(_)
+            | Op::JumpIfNotLess(_)
+            | Op::JumpIfNotLessEq(_)
+            | Op::JumpIfNotGreater(_)
+            | Op::JumpIfNotGreaterEq(_)
+            | Op::InList
+            | Op::GetIndex
+            | Op::GetVarsIndex
+            | Op::SetField(_)
+            | Op::SetFieldPop(_)
+            | Op::CallNative(_, 2)
+    )
+}
+
+fn mark_targets(code: &mut [Op], handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable]) -> Vec<bool> {
+    let mut target = vec![false; code.len() + 1];
+    for op in code.iter_mut() {
+        visit_targets(op, handlers, tables, |pc| target[*pc as usize] = true);
+    }
+    target
+}
+
+fn remap_targets(code: &mut [Op], handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable], offsets: &[u32]) {
+    for op in code.iter_mut() {
+        visit_targets(op, handlers, tables, |pc| *pc = offsets[*pc as usize]);
+    }
+}
+
+fn fuse_block(code: &mut Vec<Op>, handlers: &mut [TryHandlerSpec], tables: &mut [SwitchTable]) {
+    // Pass 1: primary instruction fusions (fields, compare-jumps, local inc/const, iterators).
+    {
+        let target = mark_targets(code, handlers, tables);
+        let mut offsets = vec![0; code.len() + 1];
+        let (mut read, mut write) = (0, 0);
+        while read < code.len() {
+            offsets[read] = write as u32;
+            let mut op = code[read];
+            if read + 1 < code.len() && !target[read + 1] {
+                let fused = match (op, code[read + 1]) {
+                    // None of the constant-pool variants carry DM references.
+                    (Op::LoadConst(_) | Op::LoadNum(_) | Op::LoadNull, Op::KeepExprRoot) => Some(op),
+                    (Op::LoadSlot(slot), Op::GetField(ic)) => Some(Op::LoadSlotField(slot, ic)),
+                    (Op::LoadSrc, Op::GetField(ic)) => Some(Op::LoadSelfField(ic)),
+                    (Op::LoadSrc, Op::SetFieldPop(ic)) => Some(Op::StoreSelfField(ic)),
+                    (Op::LoadSlot(slot), Op::JumpIfFalse(pc)) => Some(Op::SlotJumpIfFalse(slot, pc)),
+                    (Op::LoadSrc, Op::CallProcPos(ic)) if ic >> 24 == 0 => Some(Op::SelfMethod0(ic)),
+                    (Op::LoadSlot(slot), Op::CallProcPos(ic)) if ic >> 24 == 0 => Some(Op::SlotMethod0(slot, ic)),
+                    (Op::IterNext(pc), Op::InitSlot(slot) | Op::StoreSlot(slot)) => Some(Op::IterNextSlot(slot, pc)),
+                    (Op::RangeNext(pc), Op::InitSlot(slot) | Op::StoreSlot(slot)) => Some(Op::RangeNextSlot(slot, pc)),
+                    (Op::Not, Op::JumpIfFalse(pc)) => Some(Op::NotJumpIfFalse(pc)),
+                    (Op::Eq, Op::JumpIfFalse(pc)) => Some(Op::JumpIfNotEq(pc)),
+                    (Op::NotEq, Op::JumpIfFalse(pc)) => Some(Op::JumpIfEq(pc)),
+                    (Op::Less, Op::JumpIfFalse(pc)) => Some(Op::JumpIfNotLess(pc)),
+                    (Op::LessEq, Op::JumpIfFalse(pc)) => Some(Op::JumpIfNotLessEq(pc)),
+                    (Op::Greater, Op::JumpIfFalse(pc)) => Some(Op::JumpIfNotGreater(pc)),
+                    (Op::GreaterEq, Op::JumpIfFalse(pc)) => Some(Op::JumpIfNotGreaterEq(pc)),
+                    (Op::IncrSlot(slot, delta), Op::Pop) => Some(Op::IncrSlotPop(slot, delta)),
+                    (Op::LoadNum(n), Op::SlotAddNum(slot))
+                        if n.to_bits() != (-0.0f32).to_bits() && n == (n as i16 as f32) =>
+                    {
+                        Some(Op::SlotAddConst(slot, n as i16))
+                    }
+                    _ => None,
+                };
+                if let Some(fused) = fused {
+                    read += 1;
+                    op = fused;
+                }
+            }
+            code[write] = op;
+            write += 1;
+            read += 1;
+        }
+        offsets[read] = write as u32;
+        code.truncate(write);
+        remap_targets(code, handlers, tables, &offsets);
+    }
+
+    // Pass 2: elide provably dead KeepExprRoot before pure non-GC loads + direct consumer.
+    {
+        let target = mark_targets(code, handlers, tables);
+        let mut offsets = vec![0; code.len() + 1];
+        let (mut read, mut write) = (0, 0);
+        while read < code.len() {
+            offsets[read] = write as u32;
+            let op = code[read];
+            if matches!(op, Op::KeepExprRoot)
+                && read + 2 < code.len()
+                && !target[read + 1]
+                && !target[read + 2]
+                && is_pure_non_gc_load(code[read + 1])
+                && is_direct_consumer_2(code[read + 2])
+            {
+                read += 1;
+                continue;
+            }
+            code[write] = op;
+            write += 1;
+            read += 1;
+        }
+        offsets[read] = write as u32;
+        code.truncate(write);
+        remap_targets(code, handlers, tables, &offsets);
+    }
+
+    // Pass 3: secondary fusions unlocked after KeepExprRoot elision.
+    {
+        let target = mark_targets(code, handlers, tables);
+        let mut offsets = vec![0; code.len() + 1];
+        let (mut read, mut write) = (0, 0);
+        while read < code.len() {
+            offsets[read] = write as u32;
+            let mut op = code[read];
+            if read + 1 < code.len() && !target[read + 1] {
+                let fused = match (op, code[read + 1]) {
+                    (Op::LoadSlot(slot), Op::KeepExprRoot) => Some(Op::LoadSlotRoot(slot)),
+                    (Op::GetField(ic), Op::KeepExprRoot) => Some(Op::GetFieldRoot(ic)),
+                    (Op::LoadSlotField(slot, ic), Op::Add) => Some(Op::AddSlotField(slot, ic)),
+                    (Op::StmtEnd, Op::Stmt(loc)) => Some(Op::NextStmt(loc)),
+                    (Op::Pop, Op::StmtEnd) => Some(Op::PopStmtEnd),
+                    _ => None,
+                };
+                if let Some(fused) = fused {
+                    read += 1;
+                    op = fused;
+                    if matches!(op, Op::PopStmtEnd) && !target[read + 1] {
+                        if let Some(&Op::Stmt(loc)) = code.get(read + 1) {
+                            op = Op::PopNextStmt(loc);
+                            read += 1;
+                        }
+                    }
+                }
+            }
+            code[write] = op;
+            write += 1;
+            read += 1;
+        }
+        offsets[read] = write as u32;
+        code.truncate(write);
+        remap_targets(code, handlers, tables, &offsets);
+    }
+}
+
+fn compile_proc(
+    vm: &mut Vm,
+    ty: NodeIndex,
+    idx: usize,
+    pname: &'static str,
+    pv: &'static ProcValue,
+) -> CResult<CProc> {
+    let code = pv.code.as_ref().ok_or(Unsupported("missing body"))?;
+    let mut comp = CompProc::new(vm, ty, pname);
+    let mut param_defaults = Vec::new();
+    let mut param_has_code = false;
+    let mut initial_bound = HashMap::default();
+    for p in pv.parameters.iter().take_while(|p| p.name != "...") {
+        let decl_ty = comp.resolve_tree_path(&p.var_type.type_path);
+        let (slot, sym) = comp.alloc_param_slot(p.name.as_str(), decl_ty)?;
+        initial_bound.insert(sym, slot);
+        // Only earlier parameters and this parameter have acquired local slots
+        // while a default runs. Mutable defaults must be evaluated on every call.
+        let default = if let Some(expr) = &p.default {
+            let mut ctx = BlockCtx::new(initial_bound.clone());
+            comp.emit_expr(&mut ctx, expr)?;
+            match ctx.code.as_slice() {
+                [Op::LoadNull] => None,
+                [Op::LoadNum(n)] => Some(ParamDefault::Literal(Value::Num(*n))),
+                [Op::LoadConst(i)] => Some(ParamDefault::Literal(comp.consts[*i as usize].value())),
+                _ => {
+                    ctx.emit(Op::ReturnDefault);
+                    fuse_block(&mut ctx.code, &mut comp.try_handlers, &mut comp.switch_tables);
+                    Some(ParamDefault::Code(CBlock {
+                        code: CodeBuf::from_boxed(ctx.code.into_boxed_slice()),
+                        locs: ctx.locs.into_boxed_slice(),
+                    }))
+                }
+            }
+        } else {
+            None
+        };
+        param_has_code |= matches!(default, Some(ParamDefault::Code(_)));
+        param_defaults.push(default);
+    }
+    let fixed_params = param_defaults.len();
+    comp.collect_local_names_block(code);
+
+    let mut bctx = BlockCtx::new(initial_bound);
+    comp.compile_block_body(&mut bctx, code)?;
+    bctx.emit(Op::RetVoid);
+
+    if !bctx.patches.is_empty() {
+        let end_pc = bctx.code.len() - 1;
+        for (pc, _) in std::mem::take(&mut bctx.patches) {
+            bctx.patch_jump(pc, end_pc);
+        }
+    }
+
+    if comp.sym_slot_counts.values().any(|&c| c > 1) {
+        let rewrite = |ops: &mut [Op]| {
+            for op in ops.iter_mut() {
+                if let Op::InitSlot(slot) = *op {
+                    let sym = comp.slot_syms[slot as usize];
+                    if comp.sym_slot_counts.get(&sym).copied().unwrap_or(0) > 1 {
+                        *op = Op::RebindSlot(slot);
+                    }
+                }
+            }
+        };
+        rewrite(&mut bctx.code);
+        for (scode, _) in &mut comp.spawns {
+            rewrite(scode);
+        }
+    }
+
+    fuse_block(&mut bctx.code, &mut comp.try_handlers, &mut comp.switch_tables);
+    let spawns: Box<[CBlock]> = comp
+        .spawns
+        .into_iter()
+        .map(|(mut code, locs)| {
+            fuse_block(&mut code, &mut comp.try_handlers, &mut comp.switch_tables);
+            CBlock { code: CodeBuf::from_boxed(code.into_boxed_slice()), locs: locs.into_boxed_slice() }
+        })
+        .collect();
+
+    let pure_leaf = pv.parameters.iter().all(|p| p.default.is_none())
+        && spawns.is_empty()
+        && comp.try_handlers.is_empty()
+        && comp.named_calls.is_empty()
+        && comp.news.is_empty()
+        && bctx.code.iter().all(|op| {
+            matches!(
+                op,
+                Op::LoadNull
+                    | Op::LoadNum(_)
+                    | Op::LoadConst(_)
+                    | Op::LoadSlot(_)
+                    | Op::LoadDot
+                    | Op::StoreDot
+                    | Op::StoreDotPop
+                    | Op::LoadSrc
+                    | Op::LoadUsr
+                    | Op::LoadWorld
+                    | Op::LoadGlobalObj
+                    | Op::LoadGlobal(_)
+                    | Op::LoadInstanceVar(_)
+                    | Op::GetIndex
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Eq
+                    | Op::NotEq
+                    | Op::Less
+                    | Op::Greater
+                    | Op::LessEq
+                    | Op::GreaterEq
+                    | Op::Neg
+                    | Op::Not
+                    | Op::Pop
+                    | Op::Jump(_)
+                    | Op::SlotJumpIfFalse(_, _)
+                    | Op::NotJumpIfFalse(_)
+                    | Op::JumpIfFalse(_)
+                    | Op::JumpIfFalseKeep(_)
+                    | Op::JumpIfTrueKeep(_)
+                    | Op::JumpIfEq(_)
+                    | Op::JumpIfNotEq(_)
+                    | Op::JumpIfNotLess(_)
+                    | Op::JumpIfNotLessEq(_)
+                    | Op::JumpIfNotGreater(_)
+                    | Op::JumpIfNotGreaterEq(_)
+                    | Op::JumpIfNullKeep(_)
+                    | Op::Stmt(_)
+                    | Op::StmtEnd
+                    | Op::NextStmt(_)
+                    | Op::PopNextStmt(_)
+                    | Op::PopStmtEnd
+                    | Op::Ret
+                    | Op::RetVoid
+            )
+        });
+
+    let field_getter = match bctx.code.as_slice() {
+        [Op::Stmt(_), Op::LoadInstanceVar(i), Op::Ret, Op::RetVoid] if fixed_params == 0 => Some(comp.syms[*i as usize].0),
+        _ => None,
+    };
+    // Straight-line numeric helpers can use an unboxed stack. Reject loops,
+    // arguments and anything that could call back into DM or inspect a frame.
+    let numeric_leaf = fixed_params == 0 && field_getter.is_none() && bctx.code.len() <= 64
+        && bctx.code.iter().any(|op| matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div))
+        && bctx.code.iter().enumerate().all(|(i, op)| match op {
+            Op::Jump(pc) | Op::JumpIfFalse(pc) => *pc as usize > i,
+            Op::Stmt(_) | Op::StmtEnd | Op::NextStmt(_) | Op::LoadNum(_) | Op::LoadInstanceVar(_)
+                | Op::CallNative(NativeOp::ValuesSum, 1) | Op::KeepExprRoot
+                | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Ret | Op::RetVoid => true,
+            _ => false,
+        });
+    Ok(CProc {
+        version: pv,
+        ty,
+        idx,
+        pname,
+        fixed_params,
+        num_slots: comp.slot_syms.len() as u16,
+        slot_syms: comp.slot_syms.into_boxed_slice(),
+        slot_types: comp.slot_types.into_boxed_slice(),
+        param_has_code,
+        pure_leaf,
+        field_getter,
+        numeric_leaf,
+        param_defaults: param_defaults.into_boxed_slice(),
+        main: CBlock { code: CodeBuf::from_boxed(bctx.code.into_boxed_slice()), locs: bctx.locs.into_boxed_slice() },
+        spawns,
+        consts: comp.consts.into_boxed_slice(),
+        syms: comp.syms.into_boxed_slice(),
+        parent_entry: Default::default(),
+        field_ics: IcTable::new(comp.field_ics),
+        call_ics: IcTable::new(comp.call_ics),
+        static_vars: comp.static_vars.into_boxed_slice(),
+        static_members: comp.static_members.into_boxed_slice(),
+        member_safes: comp.member_safes.into_boxed_slice(),
+        inputs: comp.inputs.into_boxed_slice(),
+        iter_lists: comp.iter_lists.into_boxed_slice(),
+        iter_range_turfs: comp.iter_range_turfs.into_boxed_slice(),
+        iter_kvs: comp.iter_kvs.into_boxed_slice(),
+        try_handlers: comp.try_handlers.into_boxed_slice(),
+        list_specs: comp.list_specs.into_boxed_slice(),
+        literal_lists: comp.literal_lists.into_boxed_slice(),
+        interps: comp.interps.into_boxed_slice(),
+        news: comp.news.into_boxed_slice(),
+        named_calls: comp.named_calls.into_boxed_slice(),
+        assigns: comp.assigns.into_boxed_slice(),
+        switch_tables: comp.switch_tables.into_boxed_slice(),
+        spawn_specs: comp.spawn_specs.into_boxed_slice(),
+        exprs: comp.exprs.into_boxed_slice(),
+        heat: std::cell::Cell::new(0),
+        call_count: std::cell::Cell::new(0),
+        deopt_mask: std::cell::Cell::new(0),
+        deopt_count: std::cell::Cell::new(0),
+        jit_state: std::cell::Cell::new(JIT_STATE_UNCOMPILED),
+        jit_bailouts: std::cell::Cell::new(0),
+        jit_code_ptr: std::cell::Cell::new(0),
+    })
+}
+
+impl Vm {
+    pub(crate) fn get_or_compile_proc(&mut self, ty: NodeIndex, idx: usize, pname: &'static str) -> Option<Rc<CProc>> {
+        if let Some(cached) = self.compiled_procs.get(&(ty, idx, pname)) {
+            return cached.clone();
+        }
+        let pv = self.active_proc(&self.tree[ty].procs[pname].value[idx]);
+        let compiled = match compile_proc(self, ty, idx, pname, pv) {
+            Ok(cp) => {
+                self.vm_stats.compiled_ok += 1;
+                if vm_stats_enabled() {
+                    for block in std::iter::once(&cp.main).chain(&cp.spawns).chain(cp.default_blocks()) {
+                        self.vm_stats.compiled_ops += block.code.len() as u64;
+                        self.vm_stats.ast_sites += block.code.read_slice(|ops| {
+                            ops.iter().filter(|op| matches!(op,
+                                Op::EvalExpr(_) | Op::ExecAssign(_) | Op::AstIssaved(_) | Op::SavefileRShift(_))).count()
+                        }) as u64;
+                    }
+                }
+                // Post-compile AST pruning: once compiled to 100% bytecode with zero
+                // retained AST pointers (and hot-reload / DMRUN_KEEP_AST inactive),
+                // drop executable statements + hydrated BodyStore expression arenas.
+                if self.vm_enabled
+                    && self.hot_procs.is_empty()
+                    && cp.static_vars.is_empty()
+                    && cp.spawn_specs.is_empty()
+                    && cp.exprs.is_empty()
+                    && cp.assigns.is_empty()
+                {
+                    let _ = crate::compiled_cache::prune_proc_body(pv);
+                }
+                Some(Rc::new(cp))
+            }
+            Err(Unsupported(reason)) => {
+                self.vm_stats.compiled_fallback += 1;
+                self.vm_stats.count("proc-fallback", reason);
+                None
+            }
+        };
+        self.compiled_procs.insert((ty, idx, pname), compiled.clone());
+        compiled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm_for(code: &str) -> Vm {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("test.dme");
+        std::fs::write(&dme, code).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        vm
+    }
+
+    fn compile_global(vm: &mut Vm, name: &'static str) -> Rc<CProc> {
+        let root = vm.tree.root().index();
+        vm.get_or_compile_proc(root, 0, name).expect("proc must compile to bytecode")
+    }
+
+    fn compile_type_proc(vm: &mut Vm, path: &str, name: &'static str) -> Rc<CProc> {
+        let ty = vm.find_type(path).expect("type must exist");
+        vm.get_or_compile_proc(ty, 0, name).expect("proc must compile to bytecode")
+    }
+
+    fn count_ast_sites(cp: &CProc) -> usize {
+        std::iter::once(&cp.main)
+            .chain(cp.spawns.iter())
+            .chain(cp.default_blocks())
+            .map(|b| {
+                b.code.read_slice(|ops| {
+                    ops.iter()
+                        .filter(|op| {
+                            matches!(
+                                op,
+                                Op::EvalExpr(_) | Op::ExecAssign(_) | Op::AstIssaved(_) | Op::SavefileRShift(_)
+                            )
+                        })
+                        .count()
+                })
+            })
+            .sum()
+    }
+
+    fn get_global_str(vm: &mut Vm, name: &str) -> String {
+        let sym = vm.intern(name);
+        let val = vm.get_global_sym(sym).unwrap().unwrap_or(Value::Null);
+        vm.flat(&val).to_string()
+    }
+
+    #[test]
+    fn vm_const_folding_and_runtime_errors() {
+        let mut vm = vm_for(r#"
+var/global/OUT = ""
+
+/proc/folded()
+    return (1 + 2 * 3) | (1 << 5)
+
+/proc/folded_str()
+    return "he" + "llo" + "!"
+
+/proc/div_zero()
+    try
+        return 1 / 0
+    catch(var/exception/e)
+        return "div0"
+
+/proc/mod_zero()
+    try
+        return 5 % 0
+    catch(var/exception/e)
+        return "mod0"
+
+/world/New()
+    OUT = "[folded()]|[folded_str()]|[div_zero()]|[mod_zero()]"
+"#);
+        let cp_num = compile_global(&mut vm, "folded");
+        assert!(cp_num.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::LoadNum(n) if *n == 39.0))));
+        assert!(!cp_num.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::Add | Op::Mul | Op::BitOr | Op::LShift))));
+
+        let cp_str = compile_global(&mut vm, "folded_str");
+        assert!(!cp_str.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::Add))));
+
+        let cp_div = compile_global(&mut vm, "div_zero");
+        assert!(cp_div.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::Div))));
+
+        let cp_mod = compile_global(&mut vm, "mod_zero");
+        assert!(cp_mod.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::Mod))));
+
+        assert_eq!(vm.vm_stats.compiled_fallback, 0);
+        assert_eq!(get_global_str(&mut vm, "OUT"), "39|hello!|div0|mod0");
+    }
+
+    #[test]
+    fn vm_dead_branch_elimination_and_goto_preservation() {
+        let mut vm = vm_for(r#"
+var/global/OUT = ""
+
+/proc/never_called()
+    return 999
+
+/proc/dead_if()
+    if(0)
+        return never_called()
+    else if(1)
+        return 42
+    else
+        return never_called()
+
+/proc/dead_while()
+    var/n = 0
+    while(0)
+        never_called()
+    while(1)
+        n += 1
+        if(n >= 3)
+            break
+    return n
+
+/world/New()
+    OUT = "[dead_if()]|[dead_while()]"
+"#);
+        let cp_if = compile_global(&mut vm, "dead_if");
+        assert!(!cp_if.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+            op,
+            Op::CallGlobalPos(_) | Op::CallUnscopedPos(_) | Op::JumpIfFalse(_)
+        ))));
+        assert!(cp_if.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::LoadNum(n) if *n == 42.0))));
+
+        let cp_w = compile_global(&mut vm, "dead_while");
+        assert!(!cp_w.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::CallGlobalPos(_) | Op::CallUnscopedPos(_)))));
+        assert_eq!(vm.vm_stats.compiled_fallback, 0);
+        assert_eq!(get_global_str(&mut vm, "OUT"), "42|3");
+    }
+
+    #[test]
+    fn vm_superinstructions_and_pure_leaf() {
+        let mut vm = vm_for(r#"
+var/global/OUT = ""
+
+/datum/tile
+    var/flags = 7
+    var/glow = 4
+    var/shade = 1
+    proc/sum()
+        return flags + glow + shade
+
+/proc/read_entry(list/L, idx)
+    return L[idx]
+
+/proc/acc_fields(list/tiles)
+    var/total = 0
+    for(var/datum/tile/T in tiles)
+        total += T.flags + T.glow + T.shade
+    return total
+
+/proc/count_loop(n)
+    var/total = 0
+    for(var/i = 1; i <= n; i++)
+        total += 2
+    return total
+
+/world/New()
+    var/list/ts = list(new /datum/tile(), new /datum/tile())
+    OUT = "[acc_fields(ts)]|[count_loop(5)]|[read_entry(list(10, 20, 30), 2)]|[ts[1]:sum()]"
+"#);
+        let cp_acc = compile_global(&mut vm, "acc_fields");
+        assert!(cp_acc.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::LoadSlotField(_, _) | Op::LoadSlotFieldNumIC(_, _)))));
+        assert!(cp_acc.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::AddSlotField(_, _) | Op::AddSlotFieldNumIC(_, _)))));
+        assert!(!cp_acc.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::KeepExprRoot))));
+
+        let cp_loop = compile_global(&mut vm, "count_loop");
+        assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::JumpIfNotLessEq(_) | Op::LeNumJump(_)))));
+        assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IncrSlotPop(_, _) | Op::IncrSlotPopNum(_, _)))));
+        assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::SlotAddConst(_, 2) | Op::SlotAddConstNum(_, 2)))));
+
+        let cp_entry = compile_global(&mut vm, "read_entry");
+        assert!(cp_entry.pure_leaf, "read_entry must qualify for frameless pure_leaf");
+
+        let cp_sum = compile_type_proc(&mut vm, "/datum/tile", "sum");
+        assert!(cp_sum.pure_leaf, "tile/sum must qualify for frameless pure_leaf");
+
+        assert_eq!(vm.vm_stats.compiled_fallback, 0);
+        assert_eq!(get_global_str(&mut vm, "OUT"), "24|10|20|12");
+    }
+
+    #[test]
+    fn vm_100pct_edge_constructs_zero_fallback_zero_ast() {
+        let mut vm = vm_for(r#"
+var/global/OUT = ""
+
+/datum/a
+    var/tag_v = "A"
+    var/static/sv = 10
+    proc/hi()
+        return "hi_a"
+/datum/b
+    var/tag_v = "B"
+
+/proc/edge_cases()
+    var/p
+    var/res = ""
+    if(1)
+        var/datum/a/x = new()
+        p = &x
+        res += "[x.tag_v]:[istype(x)]|"
+    if(1)
+        var/datum/b/x = new()
+        res += "[x.tag_v]:[istype(x)]|p=[(*p):tag_v]|"
+    var/list/L = list(10, 20)
+    var/pl = &L[2]
+    var/old = (*pl)++
+    var/now = ++(*pl)
+    res += "ptr=[old],[now],[L[2]]|"
+    var/lo = 1
+    var/hi = 10
+    res += "rng=[5 in (lo to hi)]|"
+    /datum/a::sv += 5
+    var/inc_sv = ++(/datum/a::sv)
+    res += "sv=[inc_sv]|"
+    var/list/sh = list(3, 64)
+    res += "sh=[sh[1] << 2],[sh[2] >> 2]"
+    return res
+
+/proc/compile_only_input()
+    return input("prompt") as text
+
+/world/New()
+    OUT = edge_cases()
+"#);
+        let cp = compile_global(&mut vm, "edge_cases");
+        assert_eq!(count_ast_sites(&cp), 0, "edge_cases must have 0 AST delegation sites");
+        let cp_in = compile_global(&mut vm, "compile_only_input");
+        assert_eq!(count_ast_sites(&cp_in), 0, "Term::Input must compile with 0 AST sites");
+        assert!(cp_in.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::Input(_)))));
+        assert_eq!(vm.vm_stats.compiled_fallback, 0);
+        assert_eq!(
+            get_global_str(&mut vm, "OUT"),
+            "A:1|B:1|p=A|ptr=20,22,22|rng=1|sv=16|sh=12,16"
+        );
+    }
+
+    #[test]
+    fn vm_post_compile_ast_pruning_preserves_settings_and_respects_keep_ast() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/with_settings()
+    set name = "Pruned Verb"
+    set waitfor = FALSE
+    var/s = 0
+    for(var/i in 1 to 10)
+        s += i
+    return s
+
+/proc/plain_work(n)
+    var/acc = 0
+    for(var/i = 1; i <= n; i++)
+        acc += i
+    return acc
+
+/world/New()
+    OUT = "[with_settings()]|[plain_work(5)]"
+"#;
+        // 1. Default pruning ON: executable statements dropped, Statement::Setting preserved.
+        crate::compiled_cache::with_ast_pruning_override(false, || {
+            let mut vm = vm_for(src);
+            assert_eq!(get_global_str(&mut vm, "OUT"), "55|15");
+            let root = vm.tree.root().index();
+            let pv_set = &vm.tree[root].procs["with_settings"].value[0];
+            let code_set = pv_set.code.as_ref().expect("pruned proc must keep code.is_some()");
+            assert_eq!(code_set.len(), 2, "only the 2 Statement::Setting entries should remain");
+            assert!(code_set.iter().all(|s| matches!(s.elem, Statement::Setting { .. })));
+            assert!(vm.no_wait(root, 0, "with_settings"), "set waitfor = FALSE must survive pruning");
+            let settings = vm.proc_settings(root, "with_settings");
+            assert!(settings.iter().any(|(k, v)| *k == "name" && &*vm.flat(v) == "Pruned Verb"));
+
+            let pv_plain = &vm.tree[root].procs["plain_work"].value[0];
+            let code_plain = pv_plain.code.as_ref().expect("pruned plain proc must keep code.is_some()");
+            assert!(code_plain.is_empty(), "all executable statements should be pruned");
+        });
+
+        // 2. DMRUN_KEEP_AST=1: executable AST statements remain intact.
+        crate::compiled_cache::with_ast_pruning_override(true, || {
+            let mut vm = vm_for(src);
+            assert_eq!(get_global_str(&mut vm, "OUT"), "55|15");
+            let root = vm.tree.root().index();
+            let pv_plain = &vm.tree[root].procs["plain_work"].value[0];
+            let code_plain = pv_plain.code.as_ref().unwrap();
+            assert!(!code_plain.is_empty(), "DMRUN_KEEP_AST=1 must retain AST body");
+        });
+    }
+
+    #[test]
+    fn vm_adaptive_quickening_specializes_and_deopts_cleanly() {
+        let src = r#"
+var/global/OUT = ""
+
+/datum/cell
+    var/a = 3
+    var/b = 4
+
+/proc/hot_loop(n)
+    var/acc = 0
+    for(var/i = 1; i <= n; i++)
+        acc += 2
+        acc = acc + i
+    return acc
+
+/proc/hot_cells(list/cells)
+    var/s = 0
+    for(var/pass in 1 to 4)
+        for(var/datum/cell/C in cells)
+            s += C.a + C.b
+    return s
+
+/proc/poly_add(x, y)
+    var/r = 0
+    for(var/i = 0; i < 3; i++)
+        r = x + y
+    return r
+
+/world/New()
+    var/list/cs = list(new /datum/cell(), new /datum/cell())
+    var/a = hot_loop(10)
+    var/b = hot_cells(cs)
+    var/p1 = poly_add(10, 20)
+    var/p2 = poly_add("hi_", "ok")
+    var/p3 = poly_add(5, 6)
+    OUT = "[a]|[b]|[p1]|[p2]|[p3]"
+"#;
+        // 1. Quickening ON (with JIT disabled if compiled with --features jit):
+        with_quicken_override(true, || {
+            #[cfg(feature = "jit")]
+            let run = || with_jit_override(false, 64, || vm_for(src));
+            #[cfg(not(feature = "jit"))]
+            let run = || vm_for(src);
+
+            let mut vm = run();
+            assert_eq!(get_global_str(&mut vm, "OUT"), "75|56|30|hi_ok|11");
+            let cp_loop = compile_global(&mut vm, "hot_loop");
+            assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::AddNum))));
+            assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::LeNumJump(_)))));
+            assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::IncrSlotPopNum(_, _)))));
+            assert!(cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::SlotAddConstNum(_, 2)))));
+
+            let cp_cells = compile_global(&mut vm, "hot_cells");
+            assert!(cp_cells.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::LoadSlotFieldNumIC(_, _)))));
+            assert!(cp_cells.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::AddSlotFieldNumIC(_, _)))));
+
+            let cp_poly = compile_global(&mut vm, "poly_add");
+            assert!(cp_poly.deopt_mask.get() != 0, "polymorphic site must record deopt mask");
+            assert!(!cp_poly.main.code.read_slice(|ops| ops.iter().any(|op| matches!(op, Op::AddNum))),
+                "deopted polymorphic Add site must stay generic and not thrash");
+        });
+
+        // 2. Quickening OFF (`DMRUN_QUICKEN=0`): zero quickened opcodes emitted.
+        with_quicken_override(false, || {
+            #[cfg(feature = "jit")]
+            let run = || with_jit_override(false, 64, || vm_for(src));
+            #[cfg(not(feature = "jit"))]
+            let run = || vm_for(src);
+
+            let mut vm = run();
+            assert_eq!(get_global_str(&mut vm, "OUT"), "75|56|30|hi_ok|11");
+            let cp_loop = compile_global(&mut vm, "hot_loop");
+            assert!(!cp_loop.main.code.read_slice(|ops| ops.iter().any(|op| matches!(
+                op,
+                Op::AddNum | Op::LeNumJump(_) | Op::IncrSlotPopNum(_, _) | Op::SlotAddConstNum(_, _)
+            ))));
+        });
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn vm_cranelift_jit_compiles_hot_procs_and_bails_out_cleanly() {
+        let src = r#"
+var/global/OUT = ""
+
+/datum/cell
+    var/a = 3
+    var/b = 5
+
+/proc/jit_kernel(n)
+    var/acc = 0
+    for(var/i in 1 to n)
+        acc += (i * 2) - (i % 3)
+    return acc
+
+/proc/jit_cells(list/cells)
+    var/total = 0
+    for(var/datum/cell/C in cells)
+        total += C.a + C.b
+    return total
+
+/proc/jit_div(a, b)
+    var/r = 0
+    for(var/i = 0; i < 2; i++)
+        r = a / b
+    return r
+
+/proc/jit_poly(x, y)
+    var/r = x + y
+    return r
+
+/world/New()
+    var/list/cs = list(new /datum/cell(), new /datum/cell())
+    var/k = 0
+    var/c = 0
+    var/d = 0
+    for(var/iter in 1 to 10)
+        k = jit_kernel(20)
+        c = jit_cells(cs)
+        d = jit_div(20, 4)
+        jit_poly(1, 2)
+    var/p_last = ""
+    for(var/iter in 1 to 20)
+        p_last = jit_poly("a", "b")
+    var/caught = 0
+    try
+        jit_div(20, 0)
+    catch(var/exception/e)
+        caught = 1
+    var/datum/cell/C1 = cs[1]
+    C1.a = null
+    var/c_after = jit_cells(cs)
+    OUT = "[k]|[c]|[d]|[caught]|[c_after]|[p_last]"
+"#;
+        with_jit_override(true, 4, || {
+            let mut vm = vm_for(src);
+            assert_eq!(get_global_str(&mut vm, "OUT"), "399|16|5|1|13|ab");
+            let cp_k = compile_global(&mut vm, "jit_kernel");
+            let cp_c = compile_global(&mut vm, "jit_cells");
+            let cp_d = compile_global(&mut vm, "jit_div");
+            let cp_p = compile_global(&mut vm, "jit_poly");
+            assert_eq!(cp_k.jit_state.get(), JIT_STATE_READY, "jit_kernel must compile to Cranelift native code");
+            assert_eq!(cp_c.jit_state.get(), JIT_STATE_READY, "jit_cells must compile to Cranelift native code");
+            assert_eq!(cp_d.jit_state.get(), JIT_STATE_READY, "jit_div must compile to Cranelift native code");
+            assert_eq!(cp_p.jit_state.get(), JIT_STATE_REJECTED, "polymorphic thrashing proc must flip to JIT_STATE_REJECTED after bailout cap");
+            assert!(vm.vm_stats.jit_compiled >= 4);
+            assert!(vm.vm_stats.jit_calls >= 15);
+            assert!(vm.vm_stats.jit_bailouts >= 10 && vm.vm_stats.jit_bailouts <= 12,
+                "bailout cap must stop thrashing after 8 consecutive bailouts (got {})", vm.vm_stats.jit_bailouts);
+        });
+    }
+
+    #[test]
+    fn for_in_exhaustion_clears_loop_vars_like_byond() {
+        let src = r#"
+var/global/OUT = ""
+
+/datum/holder
+    var/member = "init_m"
+    proc/check()
+        for(member in list("x", "y"))
+            if(member == "z")
+                break
+        var/a = isnull(member) ? "NULL" : member
+        member = "init_m2"
+        for(member in list())
+            a = "bad"
+        var/b = isnull(member) ? "NULL" : member
+        for(member in list("x", "y"))
+            if(member == "x")
+                break
+        var/c = isnull(member) ? "NULL" : member
+        return "[a]/[b]/[c]"
+
+/proc/discover_offset_probe(list/models, target)
+    var/key
+    for(key in models)
+        if(findtext(models[key], target))
+            break
+    return isnull(key) ? "NULL" : key
+
+/world/New()
+    var/list/L = list("a" = 1, "b" = 2, "Y" = 3)
+    var/k = "init"
+    for(k in L)
+        if(k == "z")
+            break
+    var/r1 = isnull(k) ? "NULL" : k
+    for(k in L)
+        if(k == "b")
+            break
+    var/r2 = isnull(k) ? "NULL" : k
+    k = "keep"
+    for(k in list())
+        r1 = "bad"
+    var/r3 = isnull(k) ? "NULL" : k
+    var/k2 = "ik"
+    var/v2 = "iv"
+    for(k2, v2 in L)
+        if(k2 == "z")
+            break
+    var/r4 = "[isnull(k2) ? "NULL" : k2],[isnull(v2) ? "NULL" : v2]"
+    k2 = "ik"
+    v2 = "iv"
+    for(k2, v2 in L)
+        if(k2 == "a")
+            break
+    var/r5 = "[isnull(k2) ? "NULL" : k2],[isnull(v2) ? "NULL" : v2]"
+    var/datum/holder/H = new
+    var/r6 = H.check()
+    var/r7 = discover_offset_probe(list("a" = "/turf/open", "Y" = "/obj/light"), "/obj/modular_map_connector")
+    OUT = "[r1]|[r2]|[r3]|[r4]|[r5]|[r6]|[r7]"
+"#;
+        let expected = "NULL|b|NULL|NULL,NULL|a,1|NULL/NULL/x|NULL";
+        let mut vm_on = vm_for(src);
+        assert_eq!(get_global_str(&mut vm_on, "OUT"), expected);
+        let mut vm_off = {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("test.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = false;
+            vm.boot(&[]).unwrap();
+            vm
+        };
+        assert_eq!(get_global_str(&mut vm_off, "OUT"), expected);
+    }
+
+    #[test]
+    fn labeled_loop_continue_and_break_match_between_vm_and_ast() {
+        let src = r#"
+var/OUT1 = ""
+var/OUT2 = ""
+var/OUT3 = ""
+var/OUT4 = ""
+
+/world/New()
+    // 1. Labeled continue across all 7 loop kinds (including const-true while(1))
+    var/c_in = ""
+    outer_in:
+        for(var/x in list("A", "B", "C"))
+            for(var/y in list(1, 2))
+                if(x == "A" && y == 1)
+                    continue outer_in
+            c_in += x
+
+    var/c_any = ""
+    outer_any:
+        for(var/x as anything in list("P", "Q", "R"))
+            for(var/y in list(1, 2))
+                if(x == "Q")
+                    continue outer_any
+            c_any += x
+
+    var/c_kv = ""
+    outer_kv:
+        for(var/k, v in list("A" = 1, "B" = 2, "C" = 3))
+            for(var/j in 1 to 2)
+                if(k == "A")
+                    continue outer_kv
+            c_kv += "[k][v]"
+
+    var/c_rng = ""
+    outer_rng:
+        for(var/i in 1 to 3)
+            for(var/j in 1 to 2)
+                if(i == 1)
+                    continue outer_rng
+            c_rng += "[i]"
+
+    var/c_wh = ""
+    var/w = 0
+    outer_wh:
+        while(w < 3)
+            w++
+            for(var/j in 1 to 2)
+                if(w == 1)
+                    continue outer_wh
+            c_wh += "[w]"
+
+    var/c_wh1 = ""
+    var/w1 = 0
+    outer_wh1:
+        while(1)
+            w1++
+            if(w1 > 3)
+                break outer_wh1
+            for(var/j in 1 to 2)
+                if(w1 == 2)
+                    continue outer_wh1
+            c_wh1 += "[w1]"
+
+    var/c_do = ""
+    var/d = 0
+    outer_do:
+        do
+            d++
+            for(var/j in 1 to 2)
+                if(d == 1)
+                    continue outer_do
+            c_do += "[d]"
+        while(d < 3)
+
+    var/c_inf = ""
+    var/inf = 0
+    outer_inf:
+        for()
+            inf++
+            if(inf > 3)
+                break outer_inf
+            for(var/j in 1 to 2)
+                if(inf == 2)
+                    continue outer_inf
+            c_inf += "[inf]"
+
+    var/c_cfor = ""
+    outer_cfor:
+        for(var/k = 1; k <= 3; k++)
+            for(var/j in 1 to 2)
+                if(k == 1)
+                    continue outer_cfor
+            c_cfor += "[k]"
+
+    OUT1 = "[c_in]|[c_any]|[c_kv]|[c_rng]|[c_wh]|[c_wh1]|[c_do]|[c_inf]|[c_cfor]"
+
+    // 2. Pre-existing loop var preservation on labeled break vs nulling on labeled continue-last
+    var/k_brk = "init"
+    var/inner_keep = "init"
+    brk_list:
+        for(k_brk in list("a", "b", "c"))
+            for(inner_keep in list("x", "y"))
+                if(k_brk == "b" && inner_keep == "x")
+                    break brk_list
+    var/k_cont_last = "init"
+    var/inner_cont = "init"
+    cont_last:
+        for(k_cont_last in list("a", "b"))
+            for(inner_cont in list("p", "q"))
+                if(k_cont_last == "b" && inner_cont == "p")
+                    continue cont_last
+
+    var/kv_k = "ik"
+    var/kv_v = "iv"
+    brk_kv:
+        for(kv_k, kv_v in list("a" = 10, "b" = 20))
+            for(var/j in 1 to 2)
+                if(kv_k == "a")
+                    break brk_kv
+    var/kv_k2 = "ik"
+    var/kv_v2 = "iv"
+    cont_kv_last:
+        for(kv_k2, kv_v2 in list("a" = 10, "b" = 20))
+            for(var/j in 1 to 2)
+                if(kv_k2 == "b")
+                    continue cont_kv_last
+
+    OUT2 = "[isnull(k_brk) ? "NULL" : k_brk],[inner_keep]|[isnull(k_cont_last) ? "NULL" : k_cont_last],[inner_cont]|[kv_k]=[kv_v]|[isnull(kv_k2) ? "NULL" : kv_k2],[isnull(kv_v2) ? "NULL" : kv_v2]"
+
+    // 3. Chained labels (continue/break/goto) + unwind through try/catch
+    var/chain = ""
+    var/restarts = 0
+    lbl_a:
+        lbl_b:
+            for(var/i in 1 to 5)
+                try
+                    for(var/j in 1 to 2)
+                        if(i == 1)
+                            continue lbl_a
+                        if(i == 2 && restarts == 0)
+                            restarts++
+                            goto lbl_b
+                        if(i == 3)
+                            continue lbl_b
+                        if(i == 5)
+                            break lbl_a
+                catch()
+                    chain += "ERR"
+                chain += "[i]"
+    OUT3 = "[chain]:[restarts]"
+
+    // 4. Non-loop labeled block, goto to outer labeled loop, and shadowed inner label
+    var/blk = ""
+    nonloop:
+        blk += "1"
+        for(var/i in 1 to 3)
+            if(i == 2)
+                break nonloop
+            blk += "a"
+        blk += "NEVER"
+    blk += "2"
+
+    var/g_restarts = 0
+    var/g_out = ""
+    g_loop:
+        for(var/x in list("m", "n"))
+            g_out += x
+            if(x == "m" && g_restarts == 0)
+                g_restarts++
+                goto g_loop
+
+    var/dup_out = ""
+    dup:
+        for(var/i in 1 to 2)
+            dup:
+                for(var/j in 1 to 3)
+                    if(j == 2)
+                        continue dup
+                    dup_out += "[i][j]"
+            dup_out += ";"
+    OUT4 = "[blk]|[g_out]|[dup_out]"
+"#;
+        let expected1 = "BC|PR|B2C3|23|23|13|23|13|23";
+        let expected2 = "b,x|NULL,p|a=10|NULL,NULL";
+        let expected3 = "24:1";
+        let expected4 = "1a2|mmn|1113;2123;";
+
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("labeled_loops.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            vm.boot(&[]).unwrap();
+            assert_eq!(get_global_str(&mut vm, "OUT1"), expected1, "OUT1 vm={vm_enabled}");
+            assert_eq!(get_global_str(&mut vm, "OUT2"), expected2, "OUT2 vm={vm_enabled}");
+            assert_eq!(get_global_str(&mut vm, "OUT3"), expected3, "OUT3 vm={vm_enabled}");
+            assert_eq!(get_global_str(&mut vm, "OUT4"), expected4, "OUT4 vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn alist_istype_for_filter_and_new_match_between_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+
+/datum/job_design
+    var/name = ""
+    New(n)
+        name = n
+
+/world/New()
+    var/list/plain = list("design" = new /datum/job_design("plain"))
+    var/alist/al = alist("design" = new /datum/job_design("helmet"))
+    var/alist/al2 = new /alist("design" = new /datum/job_design("boots"))
+    var/list/queue = list(plain, al, al2, new /datum/job_design("raw"))
+
+    var/t1 = "[islist(al)],[istype(al, /list)],[istype(al, /alist)],[istype(al)]"
+    var/t2 = "[islist(plain)],[istype(plain, /list)],[istype(plain, /alist)],[istype(plain)]"
+    var/t3 = "[islist(al2)],[istype(al2, /list)],[istype(al2, /alist)],[istype(al2)]"
+
+    // Exact ExosuitFabricator ui_data() pattern: `for(var/alist/queue_item in queue)`
+    var/list/seen = list()
+    for(var/alist/queue_item in queue)
+        var/datum/job_design/d = queue_item["design"]
+        seen += d.name
+
+    // `for(var/list/item in queue)` must match both /list and /alist.
+    var/list_count = 0
+    for(var/list/item in queue)
+        list_count++
+
+    OUT = "[t1]|[t2]|[t3]|[jointext(seen, ",")]|[list_count]"
+"#;
+        let expected = "1,1,1,1|1,1,0,1|1,1,1,1|helmet,boots|3";
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("alist_istype.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.gc_verify_override = Some((1, true));
+            vm.boot(&[]).unwrap();
+            assert_eq!(get_global_str(&mut vm, "OUT"), expected, "OUT vm={vm_enabled}");
+        }
+    }
+}

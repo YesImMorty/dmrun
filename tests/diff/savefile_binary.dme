@@ -1,0 +1,17 @@
+// Read the stock-generated fixture. All three object aliases cross savefile directories.
+#include "../savefile/types.dm"
+/world/New()
+    var/savefile/F = new("../savefile/stock-516.1689.sav")
+    world.log << "version before read [F.byond_version]"
+    var/list/L
+    F["objects"] >> L
+    var/datum/record/A = L[2]
+    var/datum/record/B = L[A]
+    world.log << "version after read [F.byond_version].[F.byond_build]"
+    world.log << "graph [A.label] [B.label] [B.peer == A] [A.shared == B.shared] [A == L[4]]"
+    F["cycle"] >> L
+    world.log << "self [L.len] [L[1] == L]"
+    var/alist/K
+    F["alist"] >> K
+    world.log << "numeric key [K[17]]"
+    shutdown()

@@ -1,0 +1,41 @@
+/proc/show(obj/O, label)
+ var/summary = ""
+ for(var/i in 1 to O.filters.len)
+  var/F = O.filters[i]
+  if(F:type == "alpha")
+   summary += "a[F:y],"
+  else
+   summary += "[F:type][F:size],"
+ var/X = O.filters["same"]
+ var/Y = isnull(X) ? "none" : "[X:type]"
+ world.log << "[label] [O.filters.len] [summary] named=[Y]"
+/world/New()
+ var/obj/O = new
+ var/A = filter(type="alpha", name="same", y=3)
+ var/B = filter(type="outline", name="same", size=4)
+ O.filters = list(A, B, filter(type="blur", size=1), filter(type="blur", size=2))
+ show(O, "assignment")
+ O.filters += filter(type="alpha", name="same", y=9)
+ show(O, "plus")
+ O.filters += filter(type="alpha", name="fresh", y=6)
+ show(O, "plusfresh")
+ var/current = O.filters["same"]
+ current:y = 22
+ show(O, "mutate")
+ var/list/snapshot = O.filters.Copy()
+ var/from_copy = snapshot["same"]
+ world.log << "copy [snapshot.len] [isnull(from_copy)]"
+ O.filters -= O.filters["same"]
+ show(O, "remove")
+ var/obj/P = new
+ P.filters += list(filter(type="alpha", name="same", y=1), filter(type="alpha", name="same", y=2))
+ show(P, "addlist")
+ var/pos = P.filters.Insert(1, filter(type="blur", size=3))
+ world.log << "insert [pos]"
+ P.filters.Add(filter(type="alpha", name="same", y=7))
+ show(P, "add")
+ try
+  P.filters |= filter(type="alpha", name="same", y=8)
+ catch(var/exception/e)
+  world.log << "union [e.name]"
+ del(world)

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "preset_id": "community-example-v1",
+  "brand": {
+    "name": "DMRun",
+    "tagline": "Native GPU Client for DM Worlds",
+    "heroBanner": ""
+  },
+  "directory_mirrors": [
+    "https://dmrun.org/api/v1/servers"
+  ],
+  "default_favorites": [
+    {
+      "name": "Example Space Station",
+      "address": "https://play.example.org/",
+      "description": "Example DMRun community server preset",
+      "featured": true
+    }
+  ],
+  "sso_providers": [
+    {
+      "id": "community-sso",
+      "label": "社区账号",
+      "labelEn": "Community SSO",
+      "kind": "server_handoff",
+      "entryUrl": "",
+      "loginUrl": "https://play.example.org/auth/",
+      "serverMatch": [
+        "play.example.org"
+      ],
+      "allowedOrigins": [
+        "https://play.example.org"
+      ],
+      "iconUrl": ""
+    }
+  ]
+}

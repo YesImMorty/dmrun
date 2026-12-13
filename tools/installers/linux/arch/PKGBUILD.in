@@ -1,0 +1,90 @@
+# Maintainer: DMRun Project <maintainers@dmrun.org>
+pkgname=dmrun-client
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="Cross-platform Vulkan / wgpu native desktop client for DMRun & Space Station 13"
+arch=('@ARCH@')
+url="https://github.com/dmrun/dmrun"
+license=('MIT')
+depends=('gtk3' 'webkit2gtk-4.1' 'alsa-lib' 'xdg-utils' 'hicolor-icon-theme')
+optdepends=(
+    'vulkan-icd-loader: Vulkan GPU acceleration (recommended)'
+    'mesa: Intel / AMD Mesa Vulkan & OpenGL drivers'
+    'nvidia-utils: NVIDIA proprietary Vulkan driver'
+)
+options=('!strip' '!debug')
+install=dmrun-client.install
+source=("dmrun-client-linux-@ARCH@.tar.gz")
+sha256sums=('@TARBALL_SHA256@')
+
+package() {
+    install -d -m 0755 \
+        "${pkgdir}/opt/dmrun-client/lib" \
+        "${pkgdir}/usr/bin" \
+        "${pkgdir}/etc/profile.d" \
+        "${pkgdir}/usr/share/applications" \
+        "${pkgdir}/usr/share/icons/hicolor" \
+        "${pkgdir}/usr/share/metainfo"
+
+    # Extract payload contents into /opt/dmrun-client
+    cp -a -- "${srcdir}/bin" "${pkgdir}/opt/dmrun-client/"
+    install -m 0755 -- "${srcdir}/run-dmrun-client.sh" "${pkgdir}/opt/dmrun-client/run-dmrun-client.sh"
+    [[ -f "${srcdir}/dmrun-client-launcher.sh" ]] && \
+        install -m 0755 -- "${srcdir}/dmrun-client-launcher.sh" "${pkgdir}/opt/dmrun-client/dmrun-client-launcher.sh"
+    [[ -f "${srcdir}/lib/integrate-linux.sh" ]] && \
+        install -m 0755 -- "${srcdir}/lib/integrate-linux.sh" "${pkgdir}/opt/dmrun-client/lib/integrate-linux.sh"
+    for meta in README.txt manifest.json SHA256SUMS; do
+        [[ -f "${srcdir}/${meta}" ]] && install -m 0644 -- "${srcdir}/${meta}" "${pkgdir}/opt/dmrun-client/${meta}"
+    done
+
+    if [[ -x "${pkgdir}/opt/dmrun-client/dmrun-client-launcher.sh" ]]; then
+        ln -s /opt/dmrun-client/dmrun-client-launcher.sh "${pkgdir}/usr/bin/dmrun-client"
+    else
+        ln -s /opt/dmrun-client/run-dmrun-client.sh "${pkgdir}/usr/bin/dmrun-client"
+    fi
+
+    # Environment variable DMRUN_CLIENT_HOME
+    cat > "${pkgdir}/etc/profile.d/dmrun-client.sh" <<'EOF'
+# DMRun Native Desktop Client environment setup
+export DMRUN_CLIENT_HOME="/opt/dmrun-client"
+EOF
+    chmod 0644 -- "${pkgdir}/etc/profile.d/dmrun-client.sh"
+
+    # Multi-size hicolor icons
+    if [[ -d "${srcdir}/share/icons/hicolor" ]]; then
+        cp -a -- "${srcdir}/share/icons/hicolor/." "${pkgdir}/usr/share/icons/hicolor/"
+    fi
+    if [[ -f "${srcdir}/share/metainfo/io.dmrun.Client.appdata.xml" ]]; then
+        install -m 0644 -- "${srcdir}/share/metainfo/io.dmrun.Client.appdata.xml" \
+            "${pkgdir}/usr/share/metainfo/io.dmrun.Client.appdata.xml"
+    fi
+
+    # Desktop entry with dmrun:// and dmruns:// protocol support
+    cat > "${pkgdir}/usr/share/applications/dmrun-client.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DMRun Native Client
+Name[zh_CN]=DMRun 原生客户端
+GenericName=Space Station 13 Client
+GenericName[zh_CN]=13 号空间站原生客户端
+Comment=Cross-platform Vulkan / wgpu native desktop client for DMRun & SS13
+Comment[zh_CN]=DMRun / SS13 跨平台原生桌面客户端（支持 dmrun:// 协议）
+Exec=/usr/bin/dmrun-client %u
+TryExec=/usr/bin/dmrun-client
+Icon=dmrun-client
+Terminal=false
+Categories=Game;
+Keywords=SS13;Space Station 13;BYOND;DMRun;
+MimeType=x-scheme-handler/dmrun;x-scheme-handler/dmruns;
+StartupNotify=true
+StartupWMClass=dmrun-client
+Actions=LaunchGI;
+
+[Desktop Action LaunchGI]
+Name=Launch with 2D Radiance Cascades GI
+Name[zh_CN]=开启 2D 全局光照 (GI) 启动
+Exec=/usr/bin/dmrun-client --gi
+EOF
+    chmod 0644 -- "${pkgdir}/usr/share/applications/dmrun-client.desktop"
+}

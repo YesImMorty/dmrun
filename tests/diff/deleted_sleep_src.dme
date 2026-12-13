@@ -1,0 +1,105 @@
+// An owner disappears while its spawned login-style task is waiting.
+/datum/owner
+    var/player = 7
+
+/datum/owner/proc/direct()
+    . = 41
+    world.log << "direct asleep"
+    sleep(4)
+    world.log << "direct resumed"
+
+/proc/modal_wait()
+    world.log << "modal asleep"
+    sleep(5)
+    world.log << "modal returned"
+    return 9
+
+/datum/owner/proc/post_auth()
+    spawn(0)
+        try
+            deliver_result(modal_wait())
+        catch
+            world.log << "caught deleted src"
+        world.log << "spawn resumed"
+        world.log << "player [src.player]"
+    spawn(7)
+        world.log << "queued resumed"
+
+/datum/owner/proc/detached()
+    src = null
+    sleep(6)
+    world.log << "detached resumed"
+
+/proc/await_direct(datum/owner/O)
+    var/result = O.direct()
+    world.log << "caller returned [result]"
+
+/proc/deliver_result(value)
+    world.log << "delivered [value]"
+
+/datum/owner/proc/drop_self()
+    . = 42
+    del(src)
+    world.log << "continued after del"
+
+/proc/delete_and_throw(datum/O)
+    del(O)
+    throw "child"
+
+/datum/owner/proc/catch_child(detach)
+    var/datum/O = src
+    if (detach)
+        src = null
+    try
+        delete_and_throw(O)
+    catch(var/E)
+        world.log << "catch [E] null=[isnull(src)] detached=[detach]"
+    sleep(1)
+    return 43
+
+/datum/owner/proc/propagate_child()
+    delete_and_throw(src)
+
+/proc/no_sleep()
+    return 1
+
+/datum/owner/proc/catch_then_call()
+    . = 44
+    try
+        delete_and_throw(src)
+    catch(var/E)
+        world.log << "normal call after catch [E]"
+        var/copy = src
+        world.log << "src copy [isnull(copy)] [!!copy] [copy == src]"
+        try
+            world.log << "stale read [src.player]"
+        catch(var/exception/read_error)
+            world.log << "stale read caught [read_error.name]"
+    no_sleep()
+    return 45
+
+/world/New()
+    var/datum/owner/O = new
+    spawn(0)
+        await_direct(O)
+    O.post_auth()
+    spawn(0)
+        O.detached()
+    sleep(2)
+    del(O)
+    world.log << "deleted"
+    sleep(9)
+    var/datum/owner/other = new
+    world.log << "delete returned [other.drop_self()]"
+    for(var/detach in 0 to 1)
+        other = new
+        world.log << "catch returned [other.catch_child(detach)]"
+    other = new
+    try
+        other.propagate_child()
+    catch(var/E)
+        world.log << "outer catch [E]"
+    other = new
+    world.log << "call returned [other.catch_then_call()]"
+    world.log << "done"
+    del(world)

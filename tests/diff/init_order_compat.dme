@@ -1,0 +1,16 @@
+// Include insertion, reopened paths, and bare declarations all affect order.
+/proc/record(s)
+	world.log << s
+	return s
+
+var/global/global_z = record("global-z")
+#include "init_order_compat/first.dm"
+var/global/between = record("between")
+#include "init_order_compat/second.dm"
+var/global/global_a = record("global-a")
+
+/world/New()
+	world.log << "world"
+	var/datum/z/child/z = new
+	world.log << "[z.work()] [/datum/a::unused] [/datum/z/child::inherited]"
+	del world

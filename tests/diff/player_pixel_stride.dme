@@ -1,0 +1,23 @@
+/world
+	maxx = 6
+	maxy = 4
+	maxz = 1
+
+/mob/walker
+	density = 1
+	bound_width = 16
+	step_size = 8
+
+/world/New()
+	var/mob/walker/player = new(locate(2, 2, 1))
+	var/turf/wall = locate(3, 2, 1)
+	wall.density = 1
+	for(var/offset in list(8, 16, 24))
+		player.Move(player.loc, EAST, offset, 0)
+		world.log << "stride [player.x] [player.step_x]"
+	wall.density = 0
+	player.Move(player.loc, EAST, 24, 0)
+	world.log << "unblocked [player.x] [player.step_x]"
+	player.Move(wall, EAST, 0, 0)
+	world.log << "crossed [player.x] [player.step_x]"
+	del world

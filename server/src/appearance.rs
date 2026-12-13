@@ -1,0 +1,2082 @@
+//! What the client draws for an atom: its icon plus overlays and underlays,
+//! flattened from BYOND's appearance model into a small JSON tree.
+//!
+//! tg builds most of what you see from overlays (a human is body parts,
+//! clothing and hair stacked on an otherwise empty mob), so without this the
+//! map shows floors and walls and little else.
+
+use std::rc::Rc;
+
+use serde_json::{json, Map, Value as Json};
+
+use crate::interp::{err, sym, tflags, Kind, RtResult, Sym, Vm};
+use crate::value::{Key, ListRef, ObjId, Value};
+
+pub(crate) const FILTER_FIELDS: &[&str] = &["type", "name", "x", "y", "flags", "size", "offset", "render_source", "color", "space", "threshold", "alpha", "density", "factor", "repeat", "radius", "falloff", "blend_mode"];
+
+/// BYOND's FLOAT_LAYER / FLOAT_PLANE: "same as whatever I'm drawn on".
+const FLOAT_LAYER: f32 = -1.0;
+const FLOAT_PLANE: f32 = -32767.0;
+
+/// Planes that only exist for tg's render pipeline (lighting masks,
+/// emissives, blockers): drawn as plain sprites they cover everything.
+fn hidden_plane(plane: f32) -> bool {
+    plane != FLOAT_PLANE && ((10.0..=24.0).contains(&plane) || plane == 31.0 || plane <= -40.0)
+}
+
+/// Send the complete plane graph (render targets, relays, plane filters), which
+/// the client composites with lighting. `DMRUN_RENDER_PIPELINE=0` falls back to
+/// the simplified view that hides render-only planes and draws no lighting.
+pub fn render_pipeline() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::settings::env_var_os("DMRUN_RENDER_PIPELINE").is_none_or(|v| v != "0"))
+}
+
+/// The vars an appearance is made of, in a fixed order (the interning key).
+pub const APPEARANCE_VARS: &[&str] = &[
+    "icon", "icon_state", "layer", "plane", "dir", "color", "alpha", "pixel_x", "pixel_y", "pixel_w", "pixel_z", "name", "desc",
+    "appearance_flags", "blend_mode", "invisibility", "transform", "maptext", "maptext_width", "maptext_height", "maptext_x",
+    "maptext_y", "render_source", "render_target", "mouse_opacity", "screen_loc", "vis_flags", "gender", "suffix", "overlays",
+    "underlays", "filters",
+];
+
+pub const APPEARANCE_VAR_SYMS: &[Sym] = &[
+    sym::ICON, sym::ICON_STATE, sym::LAYER, sym::PLANE, sym::DIR, sym::COLOR, sym::ALPHA,
+    sym::PIXEL_X, sym::PIXEL_Y, sym::PIXEL_W, sym::PIXEL_Z, sym::NAME, sym::DESC,
+    sym::APPEARANCE_FLAGS, sym::BLEND_MODE, sym::INVISIBILITY, sym::TRANSFORM, sym::MAPTEXT,
+    sym::MAPTEXT_WIDTH, sym::MAPTEXT_HEIGHT, sym::MAPTEXT_X, sym::MAPTEXT_Y,
+    sym::RENDER_SOURCE, sym::RENDER_TARGET, sym::MOUSE_OPACITY, sym::SCREEN_LOC,
+    sym::VIS_FLAGS, sym::GENDER, sym::SUFFIX, sym::OVERLAYS, sym::UNDERLAYS, sym::FILTERS,
+];
+
+const IDX_ICON: usize = 0;
+const IDX_ICON_STATE: usize = 1;
+const IDX_DIR: usize = 4;
+const IDX_COLOR: usize = 5;
+const IDX_NAME: usize = 11;
+const IDX_TRANSFORM: usize = 16;
+const IDX_OVERLAYS: usize = 29;
+const IDX_UNDERLAYS: usize = 30;
+const IDX_FILTERS: usize = 31;
+
+const _: () = {
+    assert!(APPEARANCE_VAR_SYMS[IDX_ICON].0 == sym::ICON.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_ICON_STATE].0 == sym::ICON_STATE.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_DIR].0 == sym::DIR.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_COLOR].0 == sym::COLOR.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_NAME].0 == sym::NAME.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_TRANSFORM].0 == sym::TRANSFORM.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_OVERLAYS].0 == sym::OVERLAYS.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_UNDERLAYS].0 == sym::UNDERLAYS.0);
+    assert!(APPEARANCE_VAR_SYMS[IDX_FILTERS].0 == sym::FILTERS.0);
+};
+
+/// Atom and image color strings are canonical RGB; an explicit alpha channel
+/// sets the separate alpha var. Color matrices are handled separately.
+pub fn normalize_color(value: &Value) -> (Value, Option<f32>) {
+    if let Value::List(list) = value {
+        let list = list.borrow();
+        // BYOND collapses an in-range diagonal RGBA matrix to byte channels.
+        // A cross-channel coefficient or offset preserves the matrix itself.
+        if matches!(list.items.len(), 16 | 20) {
+            let mut rgba = [0u8; 4];
+            for (i, cell) in list.items.iter().enumerate() {
+                let Some(n) = cell.as_num() else { return (value.clone(), None) };
+                if i < 16 && i % 5 == 0 && (0.0..=1.0).contains(&n) {
+                    rgba[i / 5] = (n * 255.0).round() as u8;
+                } else if n != 0.0 {
+                    return (value.clone(), None);
+                }
+            }
+            let [r, g, b, a] = rgba;
+            let color = if [r, g, b] == [255; 3] {
+                Value::Null
+            } else {
+                Value::str(&format!("#{r:02x}{g:02x}{b:02x}"))
+            };
+            return (color, Some(f32::from(a)));
+        }
+    }
+    let Value::Text(text) = value else {
+        return (if matches!(value, Value::List(_) | Value::Null) { value.clone() } else { Value::Null }, None);
+    };
+    let text = text.flat();
+    let name = text.trim().to_ascii_lowercase();
+    let named = match name.as_str() {
+        "black" => Some("#000000"), "silver" => Some("#c0c0c0"), "gray" | "grey" => Some("#808080"),
+        "white" => Some("#ffffff"), "maroon" => Some("#800000"), "red" => Some("#ff0000"),
+        "purple" => Some("#800080"), "fuchsia" | "magenta" => Some("#ff00ff"),
+        "green" => Some("#00c000"), "lime" => Some("#00ff00"), "olive" | "gold" => Some("#808000"),
+        "yellow" => Some("#ffff00"), "navy" => Some("#000080"), "blue" => Some("#0000ff"),
+        "teal" => Some("#008080"), "aqua" | "cyan" => Some("#00ffff"), _ => None,
+    };
+    let input = named.unwrap_or(name.as_str());
+    let Some(color) = crate::icons::parse_color(input) else { return (Value::Null, None) };
+    let explicit_alpha = input.starts_with('#') && matches!(input.len(), 5 | 9);
+    let rgb = if color.r == 255 && color.g == 255 && color.b == 255 {
+        Value::Null
+    } else {
+        Value::str(&format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b))
+    };
+    (rgb, explicit_alpha.then_some(color.a as f32))
+}
+
+/// One field of an appearance's interning key.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum AKey {
+    V(Key),
+    L(Vec<Key>),
+}
+
+/// A type default, an ordinary runtime write, and a direction pinned by
+/// image(..., dir=...) can all read SOUTH but describe different appearances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct AppearanceDir {
+    pub(crate) explicit: bool,
+    pub(crate) overridden: bool,
+}
+
+/// Sparse key for the fixed appearance fields. Null and positive numeric zero
+/// are common; their bitmasks preserve their distinct values without storing
+/// a full key for each field.
+#[derive(PartialEq, Eq, Hash, Debug)]
+pub struct AppearanceKey {
+    dir_mode: AppearanceDir,
+    present: u64,
+    zeros: u64,
+    values: Vec<AKey>,
+}
+
+const _: () = assert!(APPEARANCE_VARS.len() <= u64::BITS as usize);
+
+impl Vm {
+    pub(crate) fn appearance_has_explicit_dir(&self, id: ObjId) -> bool {
+        self.obj(id).is_some_and(|o| o.dir_mode.explicit)
+    }
+
+    #[inline]
+    pub(crate) fn world_icon_size(&self) -> (u16, u16) {
+        self.icon_size
+    }
+
+    pub(crate) fn world_map_format(&self) -> i32 {
+        match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::MAP_FORMAT)) {
+            Some(Value::Num(n)) if n.is_finite() => (*n).round() as i32,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn read_world_icon_size(&self) -> (u16, u16) {
+        let val = self.obj(self.world).and_then(|w| w.vars.get_sym(sym::ICON_SIZE));
+        match val {
+            Some(Value::Num(n)) if n.is_finite() && *n > 0.0 => {
+                let px = (*n).round().clamp(1.0, u16::MAX as f32) as u16;
+                (px, px)
+            }
+            Some(Value::Text(s)) => {
+                let s = s.flat();
+                if let Some((w, h)) = s.split_once(['x', 'X']) {
+                    if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                            return (
+                                w.round().clamp(1.0, u16::MAX as f32) as u16,
+                                h.round().clamp(1.0, u16::MAX as f32) as u16,
+                            );
+                        }
+                    }
+                }
+                (32, 32)
+            }
+            _ => (32, 32),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_mutable_appearance_obj(&self, kind: Kind, ty: dm::objtree::NodeIndex) -> bool {
+        kind != Kind::Appearance && self.has_type_flag(ty, tflags::MUTABLE_APPEARANCE)
+    }
+
+    #[inline]
+    pub(crate) fn is_live_overlay_owner(&self, kind: Kind, ty: dm::objtree::NodeIndex) -> bool {
+        kind.is_atom()
+            || (kind != Kind::Appearance
+                && self.has_type_flag(ty, tflags::IMAGE)
+                && !self.has_type_flag(ty, tflags::MUTABLE_APPEARANCE))
+    }
+
+    /// Resolve the effective rendering plane of a `client.images` entry's `loc`,
+    /// accounting for `VIS_INHERIT_PLANE` and `FLOAT_PLANE` so images with
+    /// `plane = FLOAT_PLANE` inherit their anchor's plane on the browser client.
+    pub(crate) fn effective_image_loc_plane(&self, loc: ObjId, vis_parent: Option<ObjId>) -> f32 {
+        let plane_of = |id: ObjId| {
+            self.obj(id)
+                .and_then(|o| o.vars.get_sym(sym::PLANE))
+                .and_then(Value::as_num)
+                .filter(|&p| p > FLOAT_PLANE)
+        };
+        if let Some(parent) = vis_parent {
+            let inherit = self.obj(loc)
+                .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
+                .and_then(Value::as_num)
+                .is_some_and(|f| (f as i32) & VIS_INHERIT_PLANE != 0);
+            if inherit {
+                return plane_of(parent).unwrap_or(0.0);
+            }
+            return plane_of(loc).or_else(|| plane_of(parent)).unwrap_or(0.0);
+        }
+        plane_of(loc).unwrap_or(0.0)
+    }
+
+    /// Resolve the effective rendering plane along a `client.screen` anchor chain
+    /// `[host, ..., loc]`, respecting `VIS_INHERIT_PLANE` and `FLOAT_PLANE` and
+    /// defaulting an unset/`FLOAT_PLANE` screen root to `40.0` (HUD plane).
+    pub(crate) fn effective_screen_chain_plane(&self, chain: &[ObjId]) -> f32 {
+        let Some(&host) = chain.first() else {
+            return 40.0;
+        };
+        let plane_of = |id: ObjId| {
+            self.obj(id)
+                .and_then(|o| o.vars.get_sym(sym::PLANE))
+                .and_then(Value::as_num)
+                .filter(|&p| p > FLOAT_PLANE)
+        };
+        let mut plane = plane_of(host).unwrap_or(40.0);
+        for &node in &chain[1..] {
+            let inherit = self.obj(node)
+                .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
+                .and_then(Value::as_num)
+                .is_some_and(|f| (f as i32) & VIS_INHERIT_PLANE != 0);
+            if !inherit {
+                if let Some(p) = plane_of(node) {
+                    plane = p;
+                }
+            }
+        }
+        plane
+    }
+
+    /// What `x.appearance` returns, and what an overlay list stores for x:
+    /// an immutable appearance shared by everything that looks the same.
+    /// Text is an icon_state (the icon comes from whatever it is drawn on),
+    /// a file an icon, a type path its compile-time look.
+    pub fn to_appearance(&mut self, v: &Value) -> RtResult<Value> {
+        self.appearance_snapshot(v, false)
+    }
+
+    fn try_appearance_cache_hit(&mut self, id: ObjId, as_layer: bool) -> Option<ObjId> {
+        let mut dir_mode = {
+            let o = self.obj(id)?;
+            if let Some(icon_val) = o.vars.get_sym(sym::ICON) {
+                match icon_val {
+                    Value::Icon(_) => return None,
+                    Value::Resource(p) if p.contains('\\') => return None,
+                    Value::Ref(_) if self.is_icon_obj(icon_val).is_some() => return None,
+                    _ => {}
+                }
+            }
+            for sym_k in [sym::OVERLAYS, sym::UNDERLAYS, sym::FILTERS] {
+                match o.vars.get_sym(sym_k) {
+                    None | Some(Value::Null) | Some(Value::LazyEmptyList) => {}
+                    Some(Value::List(l)) if l.try_borrow().is_ok_and(|b| b.items.is_empty()) => {}
+                    _ => return None,
+                }
+            }
+            o.dir_mode
+        };
+        let strip_dir = as_layer && dir_mode.overridden && !dir_mode.explicit;
+        if strip_dir {
+            dir_mode.overridden = false;
+        }
+        let mut values = std::mem::take(&mut self.appearance_key_buf);
+        values.clear();
+        let o = self.obj(id).unwrap();
+        let mut present = 0u64;
+        let mut zeros = 0u64;
+        for (i, &sym_k) in APPEARANCE_VAR_SYMS.iter().enumerate() {
+            if i == IDX_OVERLAYS || i == IDX_UNDERLAYS || i == IDX_FILTERS {
+                continue;
+            }
+            if i == IDX_DIR && strip_dir {
+                zeros |= 1_u64 << IDX_DIR;
+                continue;
+            }
+            let Some(raw) = o.vars.get_sym(sym_k) else { continue };
+            let part = if i == IDX_TRANSFORM && self.is_matrix(raw) {
+                let m = self.mat_of(raw.as_ref().unwrap());
+                AKey::L(m.iter().map(|n| Key::Num(n.to_bits())).collect())
+            } else {
+                let k = match raw {
+                    Value::Ref(r) if self.obj(*r).is_none() => Key::Null,
+                    Value::List(l) => {
+                        let Ok(b) = l.try_borrow() else {
+                            values.clear();
+                            self.appearance_key_buf = values;
+                            return None;
+                        };
+                        if b.contents_of().is_some_and(|oid| self.obj(oid).is_none())
+                            || b.vis_contents_of().is_some_and(|oid| self.obj(oid).is_none())
+                            || b.vis_locs_of().is_some_and(|oid| self.obj(oid).is_none())
+                        {
+                            Key::Null
+                        } else {
+                            let list_key = AKey::L(b.items.iter().map(|x| x.key()).collect());
+                            present |= 1_u64 << i;
+                            values.push(list_key);
+                            continue;
+                        }
+                    }
+                    other => other.key(),
+                };
+                AKey::V(k)
+            };
+            match part {
+                AKey::V(Key::Null) => {}
+                AKey::V(Key::Num(0)) => zeros |= 1_u64 << i,
+                part => {
+                    present |= 1_u64 << i;
+                    values.push(part);
+                }
+            }
+        }
+        let key = AppearanceKey { dir_mode, present, zeros, values };
+        let hit = self.appearance_cache.get(&key).copied().filter(|&hid| self.obj(hid).is_some());
+        let mut buf = key.values;
+        buf.clear();
+        self.appearance_key_buf = buf;
+        hit
+    }
+
+    pub(crate) fn appearance_snapshot(&mut self, v: &Value, as_layer: bool) -> RtResult<Value> {
+        let mut dir_mode = AppearanceDir::default();
+        let mut fields = match v {
+            Value::Null => return Ok(Value::Null),
+            Value::Ref(id) => {
+                let id = *id;
+                let Some((kind, ty, dm)) = self.obj(id).map(|o| (o.kind, o.ty, o.dir_mode)) else {
+                    return Ok(Value::Null);
+                };
+                dir_mode = dm;
+                if kind == Kind::Appearance && !(as_layer && dir_mode.overridden && !dir_mode.explicit) {
+                    return Ok(v.clone());
+                }
+                if Some(ty) == self.ty_icon {
+                    let mut f = self.float_fields();
+                    f[IDX_ICON] = v.clone();
+                    f
+                } else if kind != Kind::Appearance {
+                    if self.snapshot_stack.contains(&id) {
+                        return Ok(Value::Null);
+                    }
+                    self.snapshot_stack.push(id);
+                    let res = self.appearance_snapshot_obj(id, kind, ty, dir_mode, as_layer);
+                    self.snapshot_stack.pop();
+                    return res;
+                } else {
+                    let o = self.obj(id).unwrap();
+                    let mut f: Vec<Value> = APPEARANCE_VAR_SYMS.iter()
+                        .map(|&k| self.live(o.vars.get_sym(k).cloned().unwrap_or(Value::Null)))
+                        .collect();
+                    f[IDX_ICON] = self.icon_var_value(std::mem::replace(&mut f[IDX_ICON], Value::Null));
+                    f
+                }
+            }
+            Value::Text(_) => {
+                let mut f = self.float_fields();
+                f[IDX_ICON_STATE] = v.clone();
+                f
+            }
+            Value::Resource(_) | Value::Icon(_) => {
+                let mut f = self.float_fields();
+                f[IDX_ICON] = self.icon_var_value(v.clone());
+                f
+            }
+            Value::Path(t) => {
+                let t = *t;
+                let mut f = Vec::with_capacity(APPEARANCE_VARS.len());
+                for k in APPEARANCE_VARS {
+                    f.push(self.type_var_default(t, k).unwrap_or(Value::Null));
+                }
+                if matches!(f[IDX_COLOR], Value::Text(_)) {
+                    // A type used directly as an overlay retains its declared
+                    // alpha default, even when its color contains an alpha.
+                    let (color, _) = normalize_color(&f[IDX_COLOR]);
+                    f[IDX_COLOR] = color;
+                }
+                // Atoms are named after their type unless they set a name.
+                let atom = self.kind_of_type(t).is_atom();
+                if (atom || self.has_type_flag(t, crate::interp::tflags::IMAGE)) && matches!(f[IDX_DIR], Value::Num(0.0)) {
+                    f[IDX_DIR] = Value::Num(2.0);
+                }
+                if atom && !matches!(f[IDX_NAME], Value::Text(_)) {
+                    let last = self.type_path(t).rsplit('/').next().unwrap_or("").to_string();
+                    f[IDX_NAME] = Value::str(&last);
+                }
+                f
+            }
+            other => return err(format!("bad appearance source {}", other.type_name())),
+        };
+        if as_layer && dir_mode.overridden && !dir_mode.explicit {
+            // BYOND preserves the live dir in I.appearance, but converts an
+            // unpinned write to zero when either I or its snapshot enters a layer.
+            fields[IDX_DIR] = Value::Num(0.0);
+            dir_mode.overridden = false;
+        }
+        self.intern_appearance(&mut fields, dir_mode)
+    }
+
+    fn appearance_snapshot_obj(
+        &mut self,
+        id: ObjId,
+        kind: Kind,
+        ty: dm::objtree::NodeIndex,
+        mut dir_mode: AppearanceDir,
+        as_layer: bool,
+    ) -> RtResult<Value> {
+        let is_ma = self.is_mutable_appearance_obj(kind, ty);
+        if let Some(hit) = self.try_appearance_cache_hit(id, as_layer) {
+            if is_ma {
+                // BYOND replaces /mutable_appearance overlay/underlay lists with
+                // fresh plain lists on snapshot even when empty, detaching aliases.
+                self.gc_assign_own_sym(id, sym::OVERLAYS, Value::list(Vec::new()));
+                self.gc_assign_own_sym(id, sym::UNDERLAYS, Value::list(Vec::new()));
+            }
+            return Ok(Value::Ref(hit));
+        }
+        let o = self.obj(id).unwrap();
+        let mut fields: Vec<Value> = APPEARANCE_VAR_SYMS.iter()
+            .map(|&k| self.live(o.vars.get_sym(k).cloned().unwrap_or(Value::Null)))
+            .collect();
+        fields[IDX_ICON] = self.icon_var_value(std::mem::replace(&mut fields[IDX_ICON], Value::Null));
+        if as_layer && dir_mode.overridden && !dir_mode.explicit {
+            fields[IDX_DIR] = Value::Num(0.0);
+            dir_mode.overridden = false;
+        }
+        let result = self.intern_appearance(&mut fields, dir_mode)?;
+        if is_ma {
+            // Normalize /mutable_appearance overlays/underlays in place to fresh
+            // plain lists of immutable appearances (matching BYOND 516).
+            let overlays = match &fields[IDX_OVERLAYS] {
+                Value::List(l) => l.borrow().items.to_vec(),
+                _ => Vec::new(),
+            };
+            let underlays = match &fields[IDX_UNDERLAYS] {
+                Value::List(l) => l.borrow().items.to_vec(),
+                _ => Vec::new(),
+            };
+            self.gc_assign_own_sym(id, sym::OVERLAYS, Value::list(overlays));
+            self.gc_assign_own_sym(id, sym::UNDERLAYS, Value::list(underlays));
+        }
+        Ok(result)
+    }
+
+    /// The look of a bare `new /image`: what text and icon overlays start from.
+    fn float_fields(&mut self) -> Vec<Value> {
+        if let Some(cached) = &self.float_fields_cache {
+            return cached.clone();
+        }
+        let ty = self.ty_image.expect("/image");
+        let fields: Vec<Value> = APPEARANCE_VARS.iter().map(|k| self.type_var_default(ty, k).unwrap_or(Value::Null)).collect();
+        self.float_fields_cache = Some(fields.clone());
+        fields
+    }
+
+    fn intern_appearance(&mut self, fields: &mut [Value], dir_mode: AppearanceDir) -> RtResult<Value> {
+        let mut key = AppearanceKey { dir_mode, present: 0, zeros: 0, values: Vec::new() };
+        for (i, name) in APPEARANCE_VARS.iter().enumerate() {
+            let part = match *name {
+                "overlays" | "underlays" => {
+                    let items = match &fields[i] {
+                        Value::List(l) => l.borrow().items.to_vec(),
+                        Value::Null | Value::LazyEmptyList => Vec::new(),
+                        other => vec![other.clone()],
+                    };
+                    let mut out = Vec::with_capacity(items.len());
+                    for it in &items {
+                        let a = self.appearance_snapshot(it, true)?;
+                        if !matches!(a, Value::Null) {
+                            out.push(a);
+                        }
+                    }
+                    if out.is_empty() {
+                        // Empty layers contribute no key. Only a new owner needs a list.
+                        fields[i] = Value::Null;
+                        continue;
+                    }
+                    let part = AKey::L(out.iter().map(|x| x.key()).collect());
+                    fields[i] = Value::list(out);
+                    part
+                }
+                "filters" => {
+                    let items = match &fields[i] {
+                        Value::List(l) => l.borrow().items.to_vec(),
+                        Value::Null | Value::LazyEmptyList => Vec::new(),
+                        other => vec![other.clone()],
+                    };
+                    let mut filter_ids = Vec::with_capacity(items.len());
+                    for it in &items {
+                        if let Some(fid) = it.as_ref() {
+                            if self.obj(fid).is_some_and(|f| self.ty_dm_filter == Some(f.ty)) {
+                                filter_ids.push(fid);
+                            }
+                        }
+                    }
+                    if filter_ids.is_empty() {
+                        fields[i] = Value::Null;
+                        continue;
+                    }
+                    let mut flat_key = Vec::new();
+                    for &fid in &filter_ids {
+                        flat_key.push(Key::Path(usize::MAX));
+                        for (fi, &fkey) in crate::natives::appearance::FILTER_FIELDS.iter().enumerate() {
+                            let Some(raw) = self.obj(fid).and_then(|f| f.vars.get(&self.syms, fkey).cloned()) else {
+                                continue;
+                            };
+                            if matches!(raw, Value::Null) {
+                                continue;
+                            }
+                            flat_key.push(Key::Path(fi));
+                            if fkey == "icon" {
+                                let norm = self.icon_var_value(raw);
+                                flat_key.push(norm.key());
+                            } else if fkey == "transform" && self.is_matrix(&raw) {
+                                let m = self.mat_of(raw.as_ref().unwrap());
+                                for n in m {
+                                    flat_key.push(Key::Num(n.to_bits()));
+                                }
+                            } else if let Value::List(l) = &raw {
+                                let b = l.borrow();
+                                flat_key.push(Key::Num((b.items.len() as f32).to_bits()));
+                                for x in &b.items {
+                                    flat_key.push(x.key());
+                                }
+                            } else {
+                                flat_key.push(raw.key());
+                            }
+                        }
+                    }
+                    fields[i] = Value::list(filter_ids.into_iter().map(Value::Ref).collect());
+                    AKey::L(flat_key)
+                }
+                "transform" if self.is_matrix(&fields[i]) => {
+                    let m = self.mat_of(fields[i].as_ref().unwrap());
+                    AKey::L(m.iter().map(|n| Key::Num(n.to_bits())).collect())
+                }
+                _ => match &fields[i] {
+                    Value::List(l) => AKey::L(l.borrow().items.iter().map(|x| x.key()).collect()),
+                    v => AKey::V(v.key()),
+                },
+            };
+            match part {
+                AKey::V(Key::Null) => {}
+                AKey::V(Key::Num(0)) => key.zeros |= 1_u64 << i,
+                part => {
+                    key.present |= 1_u64 << i;
+                    key.values.push(part);
+                }
+            }
+        }
+        if let Some(&id) = self.appearance_cache.get(&key) {
+            if self.obj(id).is_some() {
+                return Ok(Value::Ref(id));
+            }
+        }
+        for idx in [IDX_OVERLAYS, IDX_UNDERLAYS, IDX_FILTERS] {
+            let field = &mut fields[idx];
+            if matches!(field, Value::Null) {
+                *field = Value::list(Vec::new());
+            }
+        }
+        // A new appearance: copy what is mutable (matrix, color list, filters).
+        if self.is_matrix(&fields[IDX_TRANSFORM]) {
+            let m = self.mat_of(fields[IDX_TRANSFORM].as_ref().unwrap());
+            fields[IDX_TRANSFORM] = self.new_matrix(m)?;
+        }
+        if let Value::List(l) = &fields[IDX_COLOR] {
+            let c = l.borrow().items.to_vec();
+            fields[IDX_COLOR] = Value::list(c);
+        }
+        if let Value::List(l) = &fields[IDX_FILTERS] {
+            if !l.borrow().items.is_empty() {
+                let copied = self.copy_filter(&fields[IDX_FILTERS])?;
+                // Snapshot any /icon datum on a filter into a resource so later mutations
+                // to the source /icon cannot alter this immutable interned appearance.
+                if let Value::List(cl) = &copied {
+                    let fids: Vec<ObjId> = cl.borrow().items.iter().filter_map(Value::as_ref).collect();
+                    let icon_sym = self.intern("icon");
+                    for fid in fids {
+                        if let Some(icon_val) = self.obj(fid).and_then(|f| f.vars.get_sym(icon_sym).cloned()) {
+                            if !matches!(icon_val, Value::Null) {
+                                let norm = self.icon_var_value(icon_val);
+                                self.gc_assign_own_sym(fid, icon_sym, norm);
+                            }
+                        }
+                    }
+                }
+                fields[IDX_FILTERS] = copied;
+            }
+        }
+        let ty = self.ty_image.expect("/image");
+        let vars: Vec<_> = APPEARANCE_VAR_SYMS.iter().copied().zip(fields.iter().cloned()).collect();
+        let id = self.alloc_appearance(ty, vars, dir_mode);
+        for k in [sym::OVERLAYS, sym::UNDERLAYS] {
+            if let Some(Value::List(l)) = self.obj(id).and_then(|o| o.vars.get_sym(k)) {
+                l.borrow_mut().set_appearances(id);
+            }
+        }
+        if let Some(Value::List(l)) = self.obj(id).and_then(|o| o.vars.get_sym(sym::FILTERS)) {
+            l.borrow_mut().set_filters_of(id);
+        }
+        key.values.shrink_to_fit();
+        self.appearance_cache.insert(key, id);
+        Ok(Value::Ref(id))
+    }
+
+    /// Items headed into `owner`'s overlay list (for +=, -=, Add, Remove...):
+    /// each one as an appearance.
+    pub fn overlay_items(&mut self, owner: ObjId, v: &Value) -> RtResult<Value> {
+        if self.obj(owner).is_some_and(|o| o.kind == Kind::Appearance) {
+            return err("Cannot modify an appearance");
+        }
+        let items = match v {
+            Value::List(l) => self.list_items_vec(l),
+            other => vec![other.clone()],
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in &items {
+            let a = self.appearance_snapshot(it, true)?;
+            if !matches!(a, Value::Null) {
+                out.push(a);
+            }
+        }
+        Ok(Value::list(out))
+    }
+
+    /// Make `l` the appearance list of `owner`: convert its items and tag it.
+    pub fn adopt_overlay_list(&mut self, owner: ObjId, l: &crate::value::ListRef) -> RtResult<()> {
+        let items = Value::List(l.clone());
+        let conv = self.overlay_items(owner, &items)?;
+        let Value::List(c) = conv else { unreachable!() };
+        let old_values: Vec<Value> = {
+            let current = l.borrow();
+            current.items.iter().cloned().chain(current.assoc.values().cloned()).collect()
+        };
+        let mut lm = l.borrow_mut();
+        lm.items = std::mem::take(&mut c.borrow_mut().items);
+        lm.assoc.clear();
+        lm.set_appearances(owner);
+        drop(lm);
+        let new_values: Vec<Value> = {
+            let current = l.borrow();
+            current.items.iter().cloned().chain(current.assoc.values().cloned()).collect()
+        };
+        // Match normal indexed/list assignment: retain incoming edges before
+        // releasing outgoing ones, and only when this list is itself rooted.
+        for value in &new_values {
+            self.gc_list_retain_item(l, value);
+        }
+        for value in &old_values {
+            self.gc_list_release_item(l, value);
+        }
+        Ok(())
+    }
+
+    /// `x.appearance = a`: x takes on every appearance var it has.
+    pub fn set_appearance(&mut self, id: ObjId, v: &Value) -> RtResult<()> {
+        if matches!(v, Value::List(_)) {
+            return Ok(());
+        }
+        let app = self.to_appearance(v)?;
+        let Some(app) = app.as_ref() else { return Ok(()) };
+        let atom = self.obj(id).is_some_and(|o| o.kind.is_atom());
+        let live_owner = self.obj(id).is_some_and(|o| self.is_live_overlay_owner(o.kind, o.ty));
+        // BYOND: an atom keeps its dir and screen_loc when given an immutable
+        // appearance (anything's `.appearance`, or an /image); assigning a
+        // /mutable_appearance object itself sets them too.
+        let mutable = v.as_ref().is_some_and(|m| {
+            self.obj(m).is_some_and(|o| o.kind != Kind::Appearance) && self.is_subtype_path(m, "/mutable_appearance")
+        });
+        let keep_dir = !mutable && !self.is_subtype_path(id, "/mutable_appearance");
+        self.obj_mut(id).unwrap().dir_mode = self.obj(app).unwrap().dir_mode;
+        for &k in APPEARANCE_VAR_SYMS {
+            if (k == sym::DIR && keep_dir) || (k == sym::SCREEN_LOC && atom && !mutable) {
+                continue;
+            }
+            if !self.obj(id).is_some_and(|o| o.vars.contains_sym(k)) {
+                continue;
+            }
+            let val = self.obj(app).and_then(|o| o.vars.get_sym(k)).cloned().unwrap_or(Value::Null);
+            let val = match val {
+                Value::List(l) if k == sym::FILTERS => {
+                    let copy = self.assign_filters(&Value::List(l))?;
+                    if self.obj(id).is_some_and(|o| o.kind.is_atom() || o.kind == Kind::Appearance || self.has_type_flag(o.ty, tflags::IMAGE)) {
+                        if let Value::List(r) = &copy {
+                            r.borrow_mut().set_filters_of(id);
+                        }
+                    }
+                    copy
+                }
+                Value::List(l) => {
+                    let mut c = l.borrow().copy();
+                    if live_owner && matches!(k, sym::OVERLAYS | sym::UNDERLAYS) {
+                        c.set_appearances(id);
+                    }
+                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                }
+                m if k == sym::TRANSFORM && self.is_matrix(&m) => {
+                    let mat = self.mat_of(m.as_ref().unwrap());
+                    self.new_matrix(mat)?
+                }
+                other => other,
+            };
+            self.gc_retain(&val);
+            let old = self.obj_mut(id).unwrap().vars.insert_sym(k, val);
+            if let Some(old) = old {
+                self.gc_release(&old);
+            }
+        }
+        Ok(())
+    }
+}
+
+
+pub(crate) const MAX_DEPTH: u32 = 4;
+pub(crate) const MAX_LAYERS: usize = 256;
+
+/// `/atom/var/vis_flags`: how an atom in another atom's visual contents takes
+/// its look and input identity from the atom it is drawn on.
+const VIS_INHERIT_ICON: i32 = 1;
+const VIS_INHERIT_ICON_STATE: i32 = 2;
+const VIS_INHERIT_DIR: i32 = 4;
+const VIS_INHERIT_LAYER: i32 = 8;
+const VIS_INHERIT_PLANE: i32 = 16;
+pub(crate) const VIS_INHERIT_ID: i32 = 32;
+const VIS_UNDERLAY: i32 = 64;
+pub(crate) const VIS_HIDE: i32 = 128;
+
+/// The look a visual-contents child inherits when its vis_flags ask for it.
+/// These are the parent's *resolved* values, so a chain of children inherits
+/// what is actually drawn rather than a raw var that is itself inherited.
+struct VisParent<'a> {
+    icon: Option<&'a str>,
+    state: Option<&'a str>,
+    dir: Option<f32>,
+    layer: Option<f32>,
+    plane: f32,
+    offset: [f32; 2],
+    from_turf: bool,
+}
+
+/// Optional root-only overrides when serializing a screen-anchored `client.images`
+/// entry as a standard 4-element `ScreenObj` row.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScreenImageOverrides {
+    /// Effective plane of the screen anchor chain (`host..=loc`), used when the
+    /// root image's own `plane` is unset or `<= FLOAT_PLANE`.
+    pub resolved_plane: Option<f32>,
+    /// Override root `mouse_opacity` (e.g. `Some(0)` when `img.override == 0` so
+    /// floating screen images never steal clicks from the underlying HUD item).
+    pub force_mouse_opacity: Option<u8>,
+}
+
+impl Vm {
+    /// Serialize the constant values of a particle set. Weighted icon and
+    /// state lists retain their order and weights instead of becoming a JSON
+    /// object, whose keys could not distinguish files from text.
+    fn particle_value(&mut self, value: &Value, weighted: bool) -> Option<Json> {
+        match value {
+            Value::Null => None,
+            Value::Num(n) => Some(json!(n)),
+            Value::Text(t) => Some(json!(t.flat().to_string())),
+            Value::Resource(r) => Some(json!(r.to_string())),
+            Value::List(list) => {
+                let list = list.borrow();
+                if weighted {
+                    let choices: Vec<_> = list.items.iter().map(|item| {
+                        (item.clone(), list.assoc.get(&item.key()).and_then(Value::as_num).unwrap_or(1.0))
+                    }).collect();
+                    drop(list);
+                    Some(json!({"choices": choices.iter().filter_map(|(item, weight)| {
+                        Some(json!([self.particle_value(item, false)?, weight]))
+                    }).collect::<Vec<_>>()}))
+                } else {
+                    let items = list.items.clone();
+                    drop(list);
+                    Some(Json::Array(items.iter().map(|item| self.particle_value(item, false).unwrap_or(Json::Null)).collect()))
+                }
+            }
+            Value::Icon(_) => match self.icon_var_value(value.clone()) {
+                Value::Resource(path) => Some(json!(path.to_string())),
+                _ => None,
+            },
+            Value::Ref(id) if self.ext.icons.contains_key(id) => match self.icon_resource(*id) {
+                Value::Resource(path) => Some(json!(path.to_string())),
+                _ => None,
+            },
+            Value::Ref(id) if self.is_vector(value) => {
+                let (parts, len) = self.vector_parts(*id);
+                Some(json!(&parts[..len.min(parts.len())]))
+            }
+            Value::Ref(id) if self.is_matrix(value) => Some(json!(self.mat_of(*id))),
+            Value::Ref(id) => self.generator_json(*id),
+            _ => None,
+        }
+    }
+
+    /// Legacy gradients remain arrays. A gradient with an explicit color space
+    /// uses an object so its association is not mistaken for a color stop.
+    fn particle_gradient(&mut self, value: &Value) -> Option<Json> {
+        let Value::List(list) = value else { return self.particle_value(value, false) };
+        let marker = Value::str("space");
+        let (items, space) = {
+            let list = list.borrow();
+            let has_space = list.assoc.contains_key(&marker.key());
+            let space = list.assoc.get(&marker.key()).and_then(Value::as_num);
+            if has_space {
+                let items: Vec<_> = list.items.iter().filter(|item| item.key() != marker.key()).cloned().collect();
+                (items, space)
+            } else {
+                (list.items.to_vec(), None)
+            }
+        };
+        let stops = items.iter().map(|item| self.particle_value(item, false).unwrap_or(Json::Null)).collect::<Vec<_>>();
+        match space {
+            Some(space) => Some(json!({"stops": stops, "space": space})),
+            None => Some(Json::Array(stops)),
+        }
+    }
+
+    pub(crate) fn particle_json(&mut self, id: ObjId) -> Option<Json> {
+        if !self.is_subtype_path(id, "/particles") { return None; }
+        let particle = self.obj(id)?;
+        let fields: Vec<_> = ["width", "height", "count", "spawning", "bound1", "bound2", "gravity", "gradient", "transform",
+            "lifespan", "fade", "fadein", "icon", "icon_state", "color", "color_change", "position", "velocity",
+            "scale", "grow", "rotation", "spin", "friction", "drift"].iter()
+            .filter_map(|key| particle.vars.get(&self.syms, key).map(|value| (*key, value.clone()))).collect();
+        let mut result = Map::new();
+        result.insert("id".into(), json!(id.0));
+        for (key, input) in fields {
+            let value = if key == "gradient" { self.particle_gradient(&input) } else { self.particle_value(&input, matches!(key, "icon" | "icon_state")) };
+            if let Some(value) = value {
+                result.insert(key.into(), value);
+            }
+        }
+        Some(Json::Object(result))
+    }
+
+    pub(crate) fn invalidate_appearance_json_cache(&mut self, id: ObjId) {
+        self.atom_app_cache.remove(&id);
+        for depth in 0..=(MAX_DEPTH as u8) {
+            self.appearance_json_cache.remove(&(id, depth));
+            self.appearance_json_inherited_cache.remove(&(id, depth));
+        }
+    }
+
+    pub(crate) fn area_has_visuals(&self, area_id: ObjId) -> bool {
+        let Some(o) = self.obj(area_id) else { return false };
+        if o.kind != Kind::Area {
+            return false;
+        }
+        let inv = o.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+        if inv >= 101.0 {
+            return false;
+        }
+        let non_empty_list = |v: Option<&Value>| matches!(v, Some(Value::List(l)) if !l.borrow().items.is_empty());
+        if non_empty_list(o.vars.get_sym(sym::OVERLAYS))
+            || non_empty_list(o.vars.get_sym(sym::UNDERLAYS))
+            || non_empty_list(o.vars.get_sym(sym::VIS_CONTENTS))
+            || self.vis_contents_lists.get(&area_id).is_some_and(|l| !l.borrow().items.is_empty())
+            || matches!(o.vars.get_sym(sym::PARTICLES), Some(Value::Ref(_)))
+            || matches!(o.vars.get_sym(sym::RENDER_SOURCE), Some(Value::Text(s)) if !s.is_empty())
+        {
+            return true;
+        }
+        if inv <= 0.0 {
+            let has_icon = matches!(
+                o.vars.get_sym(sym::ICON),
+                Some(Value::Resource(_) | Value::Ref(_) | Value::Icon(_))
+            );
+            let has_mt = matches!(o.vars.get_sym(sym::MAPTEXT), Some(Value::Text(s)) if !s.is_empty());
+            if has_icon || has_mt {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn simple_atom_cache_rev(&self, id: ObjId, depth: u32) -> Option<u64> {
+        if depth != 0 {
+            return None;
+        }
+        let o = self.obj(id)?;
+        if o.vars.rev() == crate::interp::VarStore::LAST_REV { return None; }
+        if o.kind == Kind::Turf && o.loc.is_some_and(|aid| self.area_has_visuals(aid)) {
+            return None;
+        }
+        let empty_or_null = |v: Option<&Value>| match v {
+            None | Some(Value::Null) => true,
+            Some(Value::List(l)) => l.borrow().items.is_empty(),
+            _ => false,
+        };
+        if !matches!(o.kind, Kind::Turf | Kind::Obj | Kind::Mob | Kind::Movable)
+            || self.ext.animations.contains_key(&id)
+            || self.vis_contents_lists.contains_key(&id)
+            || !matches!(o.vars.get_sym(sym::ICON), None | Some(Value::Null) | Some(Value::Resource(_)))
+            || matches!(o.vars.get_sym(sym::COLOR), Some(Value::List(_)))
+            || !empty_or_null(o.vars.get_sym(sym::FILTERS))
+            || !empty_or_null(o.vars.get_sym(sym::VIS_CONTENTS))
+            || !matches!(o.vars.get_sym(sym::PARTICLES), None | Some(Value::Null))
+            || !matches!(o.vars.get_sym(sym::TRANSFORM), None | Some(Value::Null))
+            || !matches!(o.vars.get_sym(sym::MAPTEXT), None | Some(Value::Null))
+        {
+            return None;
+        }
+        // An aliased layer list (or a descendant's filter) can change without
+        // touching this store. Only the browser row witness tracks those edges.
+        (empty_or_null(o.vars.get_sym(sym::OVERLAYS)) && empty_or_null(o.vars.get_sym(sym::UNDERLAYS)))
+            .then_some(u64::from(o.vars.rev()))
+    }
+
+    #[inline]
+    pub(crate) fn bump_appearance_rev_for_list(&mut self, l: &ListRef) {
+        let owner = {
+            let lb = l.borrow();
+            lb.appearances().or_else(|| lb.filters_of())
+        };
+        if let Some(id) = owner {
+            if let Some(o) = self.obj_mut(id) {
+                o.vars.bump_rev();
+            }
+            self.invalidate_appearance_json_cache(id);
+        }
+    }
+
+    /// The appearance of an object or overlay value, or None if it draws nothing.
+    pub fn appearance_json(&mut self, v: &Value, parent_icon: Option<&str>, depth: u32) -> Option<Json> {
+        let raw = self.appearance_json_str(v, parent_icon, depth)?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    /// Pre-serialized appearance JSON for cached overlays and view serialization.
+    pub fn appearance_json_str(&mut self, v: &Value, parent_icon: Option<&str>, depth: u32) -> Option<Rc<str>> {
+        let mut atom_rev = None;
+        if let Value::Ref(id) = *v {
+            if let Some(hit) = self.cached_appearance_json(id, parent_icon, depth) {
+                return hit;
+            }
+            atom_rev = self.simple_atom_cache_rev(id, depth);
+            if let Some(rev) = atom_rev {
+                if let Some((cached_rev, cached_json)) = self.atom_app_cache.get(&id) {
+                    if *cached_rev == rev {
+                        return cached_json.clone();
+                    }
+                }
+            }
+        }
+        let res = self.serialize_appearance(v, parent_icon, depth, true);
+        if let (&Value::Ref(id), Some(_)) = (v, atom_rev) {
+            if let Some(rev) = self.simple_atom_cache_rev(id, depth) {
+                self.atom_app_cache.insert(id, (rev, res.clone()));
+            }
+        }
+        res
+    }
+
+    pub(crate) fn serialize_appearance(&mut self, v: &Value, parent_icon: Option<&str>, depth: u32, cache_leaves: bool) -> Option<Rc<str>> {
+        let mut out = String::with_capacity(128);
+        if self.appearance_json_str_inner(&mut out, v, parent_icon, depth, None, None, cache_leaves, None, false, None) {
+            Some(Rc::from(out))
+        } else {
+            None
+        }
+    }
+
+    /// Write directly into a new wire row after its exact dependency check missed.
+    pub(crate) fn write_view_appearance(&mut self, out: &mut String, id: ObjId) -> bool {
+        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, None)
+    }
+
+    pub(crate) fn write_view_appearance_excluding(
+        &mut self,
+        out: &mut String,
+        id: ObjId,
+        hidden_vis: &crate::fast::HashSet<ObjId>,
+    ) -> bool {
+        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, Some(hidden_vis), false, None)
+    }
+
+    /// Write a screen-anchored `client.images` appearance with optional root-only
+    /// plane resolution (for `FLOAT_PLANE` / unset plane) and root `mouse_opacity` override.
+    pub(crate) fn write_view_appearance_screen_image(
+        &mut self,
+        out: &mut String,
+        id: ObjId,
+        overrides: ScreenImageOverrides,
+    ) -> bool {
+        self.appearance_json_str_inner(out, &Value::Ref(id), None, 0, None, None, false, None, false, Some(overrides))
+    }
+
+    fn appearance_cache_slot(&self, id: ObjId, depth: u32) -> Option<(u8, bool)> {
+        let o = self.obj(id)?;
+        if o.kind != Kind::Appearance
+            || self.ext.animations.contains_key(&id)
+            || !matches!(o.vars.get_sym(sym::ICON), None | Some(Value::Null) | Some(Value::Resource(_)))
+            || matches!(o.vars.get_sym(sym::COLOR), Some(Value::List(_)))
+        {
+            return None;
+        }
+        // Cache only self-contained leaves here. The recursive serializer
+        // can also reach mutable lists through an interned appearance.
+        for key in [sym::OVERLAYS, sym::UNDERLAYS, sym::VIS_CONTENTS, sym::FILTERS] {
+            match o.vars.get_sym(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::List(list)) if list.borrow().items.is_empty() => {}
+                _ => return None,
+            }
+        }
+        if self.vis_contents_lists.contains_key(&id) || [sym::TRANSFORM, sym::PARTICLES, sym::MAPTEXT].iter()
+            .any(|&k| !matches!(o.vars.get_sym(k), None | Some(Value::Null))) {
+            return None;
+        }
+        let own_icon = matches!(o.vars.get_sym(sym::ICON), Some(Value::Resource(_)));
+        let depth_key = u8::from(depth > 0);
+        let use_inherited = depth > 0 && !own_icon;
+        Some((depth_key, use_inherited))
+    }
+
+    fn cached_appearance_json(&self, id: ObjId, parent_icon: Option<&str>, depth: u32) -> Option<Option<Rc<str>>> {
+        let (depth_key, use_inherited) = self.appearance_cache_slot(id, depth)?;
+        if !use_inherited {
+            return self.appearance_json_cache.get(&(id, depth_key)).cloned();
+        }
+        let entries = self.appearance_json_inherited_cache.get(&(id, depth_key))?;
+        entries.iter().find(|(pi, _)| pi.as_deref() == parent_icon).map(|(_, json)| json.clone())
+    }
+
+    fn store_appearance_json_cache(&mut self, id: ObjId, parent_icon: Option<&str>, depth: u32, json: Option<Rc<str>>) {
+        let Some((depth_key, use_inherited)) = self.appearance_cache_slot(id, depth) else { return };
+        if !use_inherited {
+            self.appearance_json_cache.insert((id, depth_key), json);
+            return;
+        }
+        let entries = self.appearance_json_inherited_cache.entry((id, depth_key)).or_default();
+        if entries.iter().all(|(pi, _)| pi.as_deref() != parent_icon) && entries.len() < 16 {
+            entries.push((parent_icon.map(Box::<str>::from), json));
+        }
+    }
+
+    /// `vis` is set for an atom in another atom's visual contents, whose
+    /// vis_flags may borrow the parent's look.
+    #[allow(clippy::too_many_arguments)]
+    fn appearance_json_str_inner(
+        &mut self,
+        out: &mut String,
+        v: &Value,
+        parent_icon: Option<&str>,
+        depth: u32,
+        vis: Option<&VisParent<'_>>,
+        oid_if_particles: Option<ObjId>,
+        cache_leaves: bool,
+        hidden_vis: Option<&crate::fast::HashSet<ObjId>>,
+        area_overlay: bool,
+        root_overrides: Option<ScreenImageOverrides>,
+    ) -> bool {
+        use std::fmt::Write as _;
+        #[inline]
+        fn write_field(out: &mut String, start_len: usize, key: &str) {
+            if out.len() > start_len + 1 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(key);
+            out.push_str("\":");
+        }
+        match v {
+            // An icon_state in the parent's icon.
+            Value::Text(t) => {
+                let Some(pi) = parent_icon else { return false };
+                out.push_str("{\"i\":");
+                push_json_str(out, pi);
+                out.push_str(",\"s\":");
+                push_json_str(out, t.as_str());
+                out.push('}');
+                true
+            }
+            Value::Resource(r) => {
+                out.push_str("{\"i\":");
+                push_json_str(out, r);
+                out.push('}');
+                true
+            }
+            Value::Path(t) => {
+                let t = *t;
+                let icon = match self.type_var_default(t, "icon").ok() {
+                    Some(Value::Resource(r)) => r,
+                    _ => return false,
+                };
+                out.push_str("{\"i\":");
+                push_json_str(out, &icon);
+                if let Ok(Value::Text(s)) = self.type_var_default(t, "icon_state") {
+                    out.push_str(",\"s\":");
+                    push_json_str(out, s.as_str());
+                }
+                if let Ok(Value::Num(l)) = self.type_var_default(t, "layer") {
+                    out.push_str(",\"l\":");
+                    push_json_f32(out, l);
+                }
+                out.push('}');
+                true
+            }
+            Value::Ref(id) => {
+                let id = *id;
+                let Some(o) = self.obj(id) else { return false };
+                if o.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).is_some_and(|n| n >= 101.0) {
+                    return false;
+                }
+                let cacheable = !area_overlay
+                    && hidden_vis.is_none()
+                    && root_overrides.is_none()
+                    && cache_leaves
+                    && vis.is_none()
+                    && self.appearance_cache_slot(id, depth).is_some();
+                if cacheable {
+                    if let Some(hit) = self.cached_appearance_json(id, parent_icon, depth) {
+                        if let Some(cached) = hit {
+                            out.push_str(&cached);
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                // An /icon object as the icon: the file it renders to.
+                let rendered = match self.obj(id).and_then(|o| o.vars.get_sym(sym::ICON)) {
+                    Some(Value::Ref(ic)) if self.ext.icons.contains_key(ic) => match self.icon_resource(*ic) {
+                        Value::Resource(r) => Some(r),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let particle_id = self.obj(id).and_then(|o| o.vars.get_sym(sym::PARTICLES)).and_then(Value::as_ref);
+                let particles = particle_id.and_then(|pid| self.particle_json(pid));
+                let Some(o) = self.obj(id) else { return false };
+                let num = |k: Sym| match o.vars.get_sym(k) {
+                    Some(Value::Num(n)) => Some(*n),
+                    _ => None,
+                };
+                let flags = match vis {
+                    Some(v) if !v.from_turf => num(sym::VIS_FLAGS).unwrap_or(0.0) as i32,
+                    _ => 0,
+                };
+                let mut plane = match flags & VIS_INHERIT_PLANE {
+                    0 => num(sym::PLANE).unwrap_or(FLOAT_PLANE),
+                    _ => vis.map_or(FLOAT_PLANE, |p| p.plane),
+                };
+                if let Some(resolved) = root_overrides.and_then(|ov| ov.resolved_plane) {
+                    if plane <= FLOAT_PLANE {
+                        plane = resolved;
+                    }
+                }
+                let is_master = num(sym::APPEARANCE_FLAGS).unwrap_or(0.0) as i32 & 128 != 0;
+                if hidden_plane(plane) && !is_master && !render_pipeline() {
+                    if cacheable {
+                        self.store_appearance_json_cache(id, parent_icon, depth, None);
+                    }
+                    return false;
+                }
+                let suppress_area_base = area_overlay && num(sym::INVISIBILITY).unwrap_or(0.0) > 0.0;
+                // icon() objects keep the file (and state) they were made from.
+                let mut icon_obj_state = None;
+                let icon = if suppress_area_base {
+                    None
+                } else {
+                    match o.vars.get_sym(sym::ICON) {
+                        Some(Value::Resource(r)) => Some(r.clone()),
+                        Some(Value::Ref(_)) if rendered.is_some() => rendered,
+                        Some(Value::Ref(ic)) => {
+                            let io = self.obj(*ic);
+                            if let Some(Value::Text(s)) = io.and_then(|i| i.vars.get_sym(sym::ICON_STATE)) {
+                                icon_obj_state = Some(s.flat());
+                            }
+                            match io.and_then(|i| i.vars.get_sym(sym::ICON)) {
+                                Some(Value::Resource(r)) => Some(r.clone()),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                // An overlay without an icon (text overlays) uses the icon it is on.
+                let icon = if suppress_area_base {
+                    None
+                } else {
+                    match flags & VIS_INHERIT_ICON {
+                        0 => icon.as_deref().or_else(|| if depth > 0 && !area_overlay { parent_icon } else { None }),
+                        _ => vis.and_then(|p| p.icon),
+                    }
+                };
+                let own_state;
+                let state = if suppress_area_base {
+                    None
+                } else {
+                    match flags & VIS_INHERIT_ICON_STATE {
+                        0 => {
+                            own_state = match o.vars.get_sym(sym::ICON_STATE) {
+                                Some(Value::Text(s)) if !s.is_empty() => Some(s.flat()),
+                                _ => icon_obj_state.filter(|s| !s.is_empty()),
+                            };
+                            own_state.as_deref()
+                        }
+                        _ => vis.and_then(|p| p.state),
+                    }
+                };
+                let dir = match flags & VIS_INHERIT_DIR {
+                    0 => num(sym::DIR),
+                    _ => vis.and_then(|p| p.dir),
+                };
+                let layer = match flags & VIS_INHERIT_LAYER {
+                    0 => num(sym::LAYER),
+                    _ => vis.and_then(|p| p.layer),
+                };
+                let mut plane_var = match flags & VIS_INHERIT_PLANE {
+                    0 => num(sym::PLANE),
+                    _ => vis.map(|p| p.plane),
+                };
+                if let Some(resolved) = root_overrides.and_then(|ov| ov.resolved_plane) {
+                    if plane_var.is_none_or(|p| p <= FLOAT_PLANE) {
+                        plane_var = Some(resolved);
+                    }
+                }
+                let start_len = out.len();
+                out.push('{');
+                let mut has_icon = false;
+                let mut has_over = false;
+                let mut has_under = false;
+                let mut has_rs = false;
+                let mut has_mt = false;
+                let mut has_particles = false;
+                if let Some(particles) = particles {
+                    write_field(out, start_len, "particles");
+                    push_json_val(out, &particles);
+                    has_particles = true;
+                }
+                if let Some(i) = icon {
+                    write_field(out, start_len, "i");
+                    push_json_str(out, i);
+                    has_icon = true;
+                }
+                if let Some(s) = state {
+                    write_field(out, start_len, "s");
+                    push_json_str(out, s);
+                }
+                if depth == 0 || vis.is_some() || self.appearance_has_explicit_dir(id) {
+                    if let Some(d) = dir {
+                        write_field(out, start_len, "d");
+                        push_json_f32(out, d);
+                    }
+                }
+                let owns_input = vis.is_some() && o.kind.is_movable() && flags & VIS_INHERIT_ID == 0;
+                if owns_input {
+                    write_field(out, start_len, "vi");
+                    out.push_str(&id.0.to_string());
+                }
+                let mouse = if let Some(forced) = root_overrides.and_then(|ov| ov.force_mouse_opacity) {
+                    Some(f32::from(forced))
+                } else if area_overlay {
+                    Some(0.0)
+                } else if depth == 0 || owns_input {
+                    num(sym::MOUSE_OPACITY)
+                } else {
+                    num(sym::MOUSE_OPACITY).filter(|m| *m == 0.0)
+                };
+                if let Some(m) = mouse.filter(|m| *m != 1.0) {
+                    write_field(out, start_len, "m");
+                    push_json_f32(out, m);
+                }
+                let step = if (depth == 0 || vis.is_some_and(|v| v.from_turf)) && o.kind.is_movable() {
+                    [num(sym::STEP_X).unwrap_or(0.0), num(sym::STEP_Y).unwrap_or(0.0)]
+                } else { [0.0; 2] };
+                let vis_off = vis.map_or([0.0, 0.0], |v| v.offset);
+                if step != [0.0; 2] && depth == 0 {
+                    write_field(out, start_len, "step");
+                    out.push('[');
+                    push_json_f32(out, step[0]);
+                    out.push(',');
+                    push_json_f32(out, step[1]);
+                    out.push(']');
+                }
+                for (k, key) in [
+                    (sym::LAYER, "l"),
+                    (sym::PLANE, "p"),
+                    (sym::PIXEL_X, "x"),
+                    (sym::PIXEL_Y, "y"),
+                    (sym::PIXEL_W, "w"),
+                    (sym::PIXEL_Z, "z"),
+                ] {
+                    let n = match k {
+                        sym::LAYER => layer,
+                        sym::PLANE => plane_var,
+                        sym::PIXEL_X if step[0] != 0.0 || vis_off[0] != 0.0 => {
+                            Some(num(k).unwrap_or(0.0) + step[0] + vis_off[0])
+                        }
+                        sym::PIXEL_Y if step[1] != 0.0 || vis_off[1] != 0.0 => {
+                            Some(num(k).unwrap_or(0.0) + step[1] + vis_off[1])
+                        }
+                        _ => num(k),
+                    };
+                    if let Some(n) = n {
+                        let emit_zero = k == sym::LAYER
+                            || (k == sym::PLANE
+                                && (depth > 0 || root_overrides.is_some() || self.has_type_flag(o.ty, tflags::IMAGE)));
+                        if n != 0.0 || emit_zero {
+                            write_field(out, start_len, key);
+                            push_json_f32(out, n);
+                        }
+                    }
+                }
+                if let Some(a) = num(sym::ALPHA) {
+                    if a < 255.0 {
+                        write_field(out, start_len, "a");
+                        push_json_f32(out, a);
+                    }
+                }
+                if !suppress_area_base {
+                    if let Some(Value::Text(t)) = o.vars.get_sym(sym::MAPTEXT) {
+                        let t = crate::text::strip_markers(t.as_str());
+                        if !t.is_empty() {
+                            has_mt = true;
+                            write_field(out, start_len, "mt");
+                            push_json_str(out, &t);
+                            let (iw, ih) = self.world_icon_size();
+                            for (k, key, wire_default, world_default) in [
+                                (sym::MAPTEXT_WIDTH, "mw", 32.0, f32::from(iw)),
+                                (sym::MAPTEXT_HEIGHT, "mh", 32.0, f32::from(ih)),
+                                (sym::MAPTEXT_X, "mx", 0.0, 0.0),
+                                (sym::MAPTEXT_Y, "my", 0.0, 0.0),
+                            ] {
+                                if let Some(n) = num(k).filter(|n| *n != wire_default || *n != world_default) {
+                                    write_field(out, start_len, key);
+                                    push_json_f32(out, n);
+                                }
+                            }
+                        }
+                    }
+                }
+                match o.vars.get_sym(sym::COLOR) {
+                    Some(Value::Text(c)) => {
+                        let c = c.as_str();
+                        if c.starts_with('#') && !c.eq_ignore_ascii_case("#ffffff") {
+                            write_field(out, start_len, "c");
+                            push_json_str(out, c);
+                        }
+                    }
+                    Some(Value::List(list)) => {
+                        write_field(out, start_len, "c");
+                        out.push('[');
+                        let list = list.borrow();
+                        for (idx, v) in list.items.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            match v {
+                                Value::Num(n) => push_json_f32(out, *n),
+                                Value::Text(s) => push_json_str(out, s.as_str()),
+                                _ => out.push_str("null"),
+                            }
+                        }
+                        out.push(']');
+                    }
+                    _ => {}
+                }
+                let flags_val = if area_overlay {
+                    (num(sym::APPEARANCE_FLAGS).unwrap_or(0.0) as i32 | 14) as f32
+                } else {
+                    num(sym::APPEARANCE_FLAGS).unwrap_or(0.0)
+                };
+                if flags_val != 0.0 {
+                    write_field(out, start_len, "f");
+                    push_json_f32(out, flags_val);
+                }
+                {
+                    let now = self.caches.view_time.unwrap_or(self.time);
+                    if let Some(tracks) = self.ext.animations.get(&id) {
+                        let live = |t: &&crate::natives::AnimTrack| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now;
+                        if tracks.iter().any(|t| live(&t)) {
+                            let an: Vec<Json> = tracks.iter().filter(live).map(|t| json!({
+                                "s": t.start, "l": t.loops, "parallel": t.parallel,
+                                "st": t.steps.iter().map(|st| json!({
+                                    "t": st.time, "e": st.easing,
+                                    "v": st.vars.iter().map(|(k, from, to)| json!([k, from, to])).collect::<Vec<_>>(),
+                                })).collect::<Vec<_>>(),
+                            })).collect();
+                            write_field(out, start_len, "an");
+                            push_json_val(out, &Json::Array(an));
+                        }
+                    }
+                }
+                if let Some(blend) = num(sym::BLEND_MODE).filter(|n| *n != 0.0) {
+                    write_field(out, start_len, "b");
+                    push_json_f32(out, blend);
+                }
+                if let Some(transform) = o.vars.get_sym(sym::TRANSFORM) {
+                    let matrix = if self.is_matrix(transform) {
+                        Some(self.mat_of(transform.as_ref().unwrap()))
+                    } else if let Value::List(list) = transform {
+                        let list = list.borrow();
+                        (list.items.len() == 6).then(|| std::array::from_fn(|i| list.items[i].as_num().unwrap_or(0.0)))
+                    } else {
+                        None
+                    };
+                    if let Some(matrix) = matrix.filter(|m| *m != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]) {
+                        write_field(out, start_len, "tr");
+                        out.push('[');
+                        for (idx, m) in matrix.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            push_json_f32(out, *m);
+                        }
+                        out.push(']');
+                    }
+                }
+                if render_pipeline() {
+                    for (field_sym, key) in [(sym::RENDER_SOURCE, "rs"), (sym::RENDER_TARGET, "rt")] {
+                        if let Some(Value::Text(s)) = o.vars.get_sym(field_sym) {
+                            let flat = s.as_str();
+                            if !flat.is_empty() {
+                                if key == "rs" {
+                                    has_rs = true;
+                                }
+                                write_field(out, start_len, key);
+                                push_json_str(out, flat);
+                            }
+                        }
+                    }
+                    if let Some(Value::List(filters)) = o.vars.get_sym(sym::FILTERS) {
+                        let filter_ids: Vec<ObjId> = filters.borrow().items.iter().filter_map(Value::as_ref).collect();
+                        let mut result = Vec::new();
+                        for fid in filter_ids {
+                            if self.obj(fid).is_none_or(|f| self.ty_dm_filter != Some(f.ty)) { continue; }
+                            let mut data = Map::new();
+                            let is_rays = self.obj(fid).unwrap().vars.get_sym(sym::TYPE)
+                                .is_some_and(|v| self.flat(v).as_ref() == "rays");
+                            for &key in FILTER_FIELDS {
+                                let value = match self.obj(fid).unwrap().vars.get(&self.syms, key) {
+                                    Some(Value::Num(n)) if key != "color" && n.is_finite() => json!(n),
+                                    Some(Value::Text(t)) => json!(t.flat().to_string()),
+                                    Some(Value::List(list)) if key == "color" => {
+                                        let list = list.borrow();
+                                        let map_item = |v: &Value| match v {
+                                            Value::Num(n) if n.is_finite() => json!(n),
+                                            Value::Text(t) => json!(t.flat().to_string()),
+                                            _ => Json::Null,
+                                        };
+                                        if is_rays {
+                                            if let Some(hex) = crate::natives::appearance::filter_color_matrix_to_hex(&list) {
+                                                json!(hex)
+                                            } else {
+                                                Json::Array(list.items.iter().map(map_item).collect())
+                                            }
+                                        } else {
+                                            Json::Array(list.items.iter().map(map_item).collect())
+                                        }
+                                    }
+                                    _ => continue,
+                                };
+                                data.insert(key.into(), value);
+                            }
+                            if let Some(icon_val) = self.obj(fid).and_then(|f| f.vars.get(&self.syms, "icon").cloned()) {
+                                match self.icon_var_value(icon_val) {
+                                    Value::Resource(r) => { data.insert("icon".into(), json!(r.to_string())); }
+                                    Value::Text(t) => { data.insert("icon".into(), json!(t.flat().to_string())); }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(tr_val) = self.obj(fid).and_then(|f| f.vars.get(&self.syms, "transform").cloned()) {
+                                if self.is_matrix(&tr_val) {
+                                    let m = self.mat_of(tr_val.as_ref().unwrap());
+                                    if m.iter().all(|n| n.is_finite()) {
+                                        data.insert("transform".into(), json!(m.to_vec()));
+                                    }
+                                } else if let Value::List(list) = tr_val {
+                                    let nums: Option<Vec<f32>> = list.borrow().items.iter().map(|v| v.as_num()).collect();
+                                    if let Some(nums) = nums.filter(|v| v.len() == 6 && v.iter().all(|n| n.is_finite())) {
+                                        data.insert("transform".into(), json!(nums));
+                                    }
+                                }
+                            }
+                            result.push(Json::Object(data));
+                        }
+                        if !result.is_empty() {
+                            write_field(out, start_len, "filters");
+                            push_json_val(out, &Json::Array(result));
+                        }
+                    }
+                }
+                if depth < MAX_DEPTH {
+                    let o = self.obj(id).unwrap();
+                    let ov = o.vars.get_sym(sym::OVERLAYS).cloned();
+                    let un = o.vars.get_sym(sym::UNDERLAYS).cloned();
+                    let vc = self
+                        .vis_contents_lists
+                        .get(&id)
+                        .cloned()
+                        .map(Value::List)
+                        .or_else(|| o.vars.get_sym(sym::VIS_CONTENTS).cloned());
+                    let area_overlay_id = (depth == 0 && o.kind == Kind::Turf)
+                        .then(|| o.loc.filter(|&aid| self.area_has_visuals(aid)))
+                        .flatten();
+                    let pi = if area_overlay { icon } else { icon.or(parent_icon) };
+                    let parent = VisParent { icon, state, dir, layer, plane, offset: [0.0, 0.0], from_turf: false };
+
+                    let mut vis_over: Vec<(ObjId, [f32; 2], bool)> = Vec::new();
+                    let mut vis_under: Vec<(ObjId, [f32; 2], bool)> = Vec::new();
+                    if let Some(Value::List(l)) = vc {
+                        let raw_items: Vec<ObjId> = l.borrow().items.iter().filter_map(|v| v.as_ref()).take(512).collect();
+                        let has_turf = raw_items.iter().any(|&it| self.obj(it).is_some_and(|c| c.kind == Kind::Turf));
+                        let (min_x, min_y) = if has_turf {
+                            raw_items
+                                .iter()
+                                .filter_map(|&it| {
+                                    self.obj(it)
+                                        .filter(|c| c.kind == Kind::Turf)
+                                        .and_then(|_| self.coords(it))
+                                })
+                                .fold((i32::MAX, i32::MAX), |(mx, my), (x, y, _)| (mx.min(x), my.min(y)))
+                        } else {
+                            (0, 0)
+                        };
+                        let (iw, ih) = self.world_icon_size();
+                        let limit = if has_turf { 512 } else { MAX_LAYERS };
+                        for it in raw_items.into_iter().take(limit) {
+                            if it == id || hidden_vis.is_some_and(|set| set.contains(&it)) {
+                                continue;
+                            }
+                            let (is_area, is_turf, child_flags, child_layer, turf_contents) = {
+                                let Some(child) = self.obj(it) else { continue };
+                                let flags = child.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
+                                let layer = match flags & VIS_INHERIT_LAYER {
+                                    0 => child.vars.get_sym(sym::LAYER).and_then(Value::as_num),
+                                    _ => parent.layer,
+                                };
+                                let contents = (child.kind == Kind::Turf)
+                                    .then(|| child.contents.iter().collect::<Vec<_>>());
+                                (child.kind == Kind::Area, child.kind == Kind::Turf, flags, layer, contents)
+                            };
+                            if is_area {
+                                continue;
+                            }
+                            if is_turf {
+                                let offset = match self.coords(it) {
+                                    Some((tx, ty, _)) if min_x != i32::MAX => [
+                                        ((tx - min_x) as f32) * f32::from(iw),
+                                        ((ty - min_y) as f32) * f32::from(ih),
+                                    ],
+                                    _ => [0.0, 0.0],
+                                };
+                                if child_flags & VIS_HIDE == 0 {
+                                    if child_flags & VIS_UNDERLAY != 0
+                                        && (child_flags & VIS_INHERIT_LAYER != 0 || child_layer.is_none_or(|l| l < 0.0))
+                                    {
+                                        vis_under.push((it, offset, false));
+                                    } else {
+                                        vis_over.push((it, offset, false));
+                                    }
+                                }
+                                if let Some(contents) = turf_contents {
+                                    for cid in contents {
+                                        let Some(co) = self.obj(cid) else { continue };
+                                        if !co.kind.is_movable() {
+                                            continue;
+                                        }
+                                        if co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0) > 0.0 {
+                                            continue;
+                                        }
+                                        let cflags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
+                                        if cflags & VIS_HIDE != 0 {
+                                            continue;
+                                        }
+                                        vis_over.push((cid, offset, true));
+                                    }
+                                }
+                                continue;
+                            }
+                            if child_flags & VIS_HIDE != 0 {
+                                continue;
+                            }
+                            if child_flags & VIS_UNDERLAY != 0
+                                && (child_flags & VIS_INHERIT_LAYER != 0 || child_layer.is_none_or(|l| l < 0.0))
+                            {
+                                vis_under.push((it, [0.0, 0.0], false));
+                            } else {
+                                vis_over.push((it, [0.0, 0.0], false));
+                            }
+                        }
+                    }
+
+                    // Overlays array: own overlays followed by non-underlay vis_contents.
+                    let ov_items: Option<Vec<Value>> = match ov {
+                        Some(Value::List(l)) => {
+                            let l = l.borrow();
+                            (!l.items.is_empty()).then(|| l.items.iter().take(MAX_LAYERS).cloned().collect())
+                        }
+                        _ => None,
+                    };
+                    if ov_items.is_some() || !vis_over.is_empty() || area_overlay_id.is_some() {
+                        let before_arr = out.len();
+                        write_field(out, start_len, "o");
+                        out.push('[');
+                        let content_start = out.len();
+                        if let Some(items) = ov_items {
+                            for it in &items {
+                                if out.len() > content_start {
+                                    out.push(',');
+                                }
+                                let elem_pos = out.len();
+                                if !self.appearance_json_str_inner(out, it, pi, depth + 1, None, None, cache_leaves, None, false, None) {
+                                    out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
+                                }
+                            }
+                        }
+                        for (it, offset, from_turf) in vis_over {
+                            if out.len() > content_start {
+                                out.push(',');
+                            }
+                            let elem_pos = out.len();
+                            let vis_ctx = VisParent { offset, from_turf, ..parent };
+                            if !self.appearance_json_str_inner(out, &Value::Ref(it), None, depth + 1, Some(&vis_ctx), Some(it), cache_leaves, hidden_vis, false, None) {
+                                out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
+                            }
+                        }
+                        if let Some(aid) = area_overlay_id {
+                            if out.len() > content_start {
+                                out.push(',');
+                            }
+                            let elem_pos = out.len();
+                            if !self.appearance_json_str_inner(out, &Value::Ref(aid), None, depth + 1, None, Some(aid), cache_leaves, None, true, None) {
+                                out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
+                            }
+                        }
+                        if out.len() == content_start {
+                            out.truncate(before_arr);
+                        } else {
+                            out.push(']');
+                            has_over = true;
+                        }
+                    }
+
+                    // Underlays array: qualifying VIS_UNDERLAY vis_contents first, then own underlays.
+                    let un_items: Option<Vec<Value>> = match un {
+                        Some(Value::List(l)) => {
+                            let l = l.borrow();
+                            (!l.items.is_empty()).then(|| l.items.iter().take(MAX_LAYERS).cloned().collect())
+                        }
+                        _ => None,
+                    };
+                    if !vis_under.is_empty() || un_items.is_some() {
+                        let before_arr = out.len();
+                        write_field(out, start_len, "u");
+                        out.push('[');
+                        let content_start = out.len();
+                        for (it, offset, from_turf) in vis_under {
+                            if out.len() > content_start {
+                                out.push(',');
+                            }
+                            let elem_pos = out.len();
+                            let vis_ctx = VisParent { offset, from_turf, ..parent };
+                            if !self.appearance_json_str_inner(out, &Value::Ref(it), None, depth + 1, Some(&vis_ctx), Some(it), cache_leaves, hidden_vis, false, None) {
+                                out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
+                            }
+                        }
+                        if let Some(items) = un_items {
+                            for it in &items {
+                                if out.len() > content_start {
+                                    out.push(',');
+                                }
+                                let elem_pos = out.len();
+                                if !self.appearance_json_str_inner(out, it, pi, depth + 1, None, None, cache_leaves, None, false, None) {
+                                    out.truncate(if elem_pos > content_start { elem_pos - 1 } else { elem_pos });
+                                }
+                            }
+                        }
+                        if out.len() == content_start {
+                            out.truncate(before_arr);
+                        } else {
+                            out.push(']');
+                            has_under = true;
+                        }
+                    }
+                }
+                if !is_master && !has_icon && !has_over && !has_under && !has_rs && !has_mt && !has_particles && mouse != Some(2.0) {
+                    out.truncate(start_len);
+                    if cacheable {
+                        self.store_appearance_json_cache(id, parent_icon, depth, None);
+                    }
+                    return false;
+                }
+                if has_particles {
+                    if let Some(oid) = oid_if_particles {
+                        write_field(out, start_len, "oid");
+                        let _ = write!(out, "{}", oid.0);
+                    }
+                }
+                out.push('}');
+                if cacheable {
+                    let cached: Rc<str> = Rc::from(&out[start_len..]);
+                    self.store_appearance_json_cache(id, parent_icon, depth, Some(cached));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `viewer` can see `id` (invisibility vs see_invisible).
+    pub fn visible_to(&self, viewer: crate::value::ObjId, id: crate::value::ObjId) -> bool {
+        let inv = self.obj(id).and_then(|o| o.vars.get_sym(sym::INVISIBILITY)).and_then(|v| v.as_num()).unwrap_or(0.0);
+        if inv <= 0.0 {
+            return true;
+        }
+        let see = self.obj(viewer).and_then(|o| o.vars.get_sym(sym::SEE_INVISIBLE)).and_then(|v| v.as_num()).unwrap_or(0.0);
+        inv <= see
+    }
+}
+
+#[allow(dead_code)]
+pub const FLOAT: (f32, f32) = (FLOAT_LAYER, FLOAT_PLANE);
+
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else if let Ok(escaped) = serde_json::to_string(s) {
+        out.push_str(&escaped);
+    } else {
+        out.push_str("\"\"");
+    }
+}
+
+pub(crate) fn push_json_f32(out: &mut String, n: f32) {
+    if !n.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    let mut buf = [0u8; 64];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if serde_json::to_writer(&mut cur, &n).is_ok() {
+        let len = cur.position() as usize;
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            out.push_str(s);
+            return;
+        }
+    }
+    out.push_str("null");
+}
+
+pub(crate) fn push_json_val(out: &mut String, v: &Json) {
+    if let Ok(s) = serde_json::to_string(v) {
+        out.push_str(&s);
+    } else {
+        out.push_str("null");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::Vm;
+
+    #[test]
+    fn simple_atom_appearance_cache_hits_and_invalidates_on_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("app.dme");
+        std::fs::write(&dme, r#"
+/obj/item
+    icon = 'test.dmi'
+    icon_state = "a"
+
+/obj/child
+    icon = 'different.dmi'
+    icon_state = "child"
+    vis_flags = 3
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let ty = vm.find_type("/obj/item").unwrap();
+        let id = vm.instantiate(ty).unwrap();
+
+        let first = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        let second = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        assert!(first.contains("\"s\":\"a\""));
+
+        vm.set_var(&Value::Ref(id), "icon_state", Value::str("b")).unwrap();
+        let third = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        assert!(third.contains("\"s\":\"b\""));
+        assert!(!Rc::ptr_eq(&first, &third));
+
+        let ov = Value::str("b");
+        let ov_list = vm.get_var(&Value::Ref(id), "overlays").unwrap();
+        let empty_ov = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        let empty_ov2 = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        assert!(Rc::ptr_eq(&empty_ov, &empty_ov2), "empty overlays list should still hit atom_app_cache");
+        if let Value::List(l) = ov_list.clone() {
+            l.borrow_mut().items.push(ov);
+        }
+        let with_ov = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        assert!(with_ov.contains("\"o\":"), "{with_ov}");
+
+        vm.call_value_method(ov_list, "Cut", vec![]).unwrap();
+        let after_cut = vm.appearance_json_str(&Value::Ref(id), None, 0).unwrap();
+        assert!(!after_cut.contains("\"o\":"), "{after_cut}");
+
+        let child_ty = vm.find_type("/obj/child").unwrap();
+        let child = vm.instantiate(child_ty).unwrap();
+        let children = vm.get_var(&Value::Ref(id), "vis_contents").unwrap();
+        vm.call_value_method(children, "Add", vec![Value::Ref(child)]).unwrap();
+        let inherited = vm.appearance_json(&Value::Ref(id), None, 0).unwrap();
+        assert_eq!(inherited["o"][0]["i"], "test.dmi");
+        assert_eq!(inherited["o"][0]["s"], "b");
+    }
+
+    #[test]
+    fn vis_contents_serializes_turfs_contents_and_child_animations() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("cam.dme");
+        std::fs::write(&dme, r#"
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "tile"
+/obj/item
+    icon = 'item.dmi'
+    icon_state = "box"
+/obj/screen/cam
+    icon = 'cam.dmi'
+/obj/layer
+    icon = 'space.dmi'
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/world/New()
+    ..()
+    var/turf/t1 = new /turf/floor(locate(2, 2, 1))
+    var/turf/t2 = new /turf/floor(locate(4, 3, 1))
+    new /obj/item(t2)
+    var/obj/screen/cam/c = new()
+    c.tag = "cam"
+    c.vis_contents = list(t1, t2)
+    var/obj/layer/l = new()
+    l.pixel_x = 10
+    animate(l, pixel_x = 0, time = 5, loop = -1)
+    c.vis_contents += l
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let cam = vm.tags["cam"];
+        let json = vm.appearance_json(&Value::Ref(cam), None, 0).unwrap();
+        let o = json["o"].as_array().unwrap();
+        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"].is_null() && c["y"].is_null()));
+        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"] == 64.0 && c["y"] == 32.0));
+        assert!(o.iter().any(|c| c["i"] == "item.dmi" && c["x"] == 64.0 && c["y"] == 32.0));
+        assert!(o.iter().any(|c| c["i"] == "space.dmi" && c["an"].is_array()));
+    }
+
+    #[test]
+    fn particle_json_serializes_plain_and_spaced_gradients_bounds_and_owner_transform() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("particles.dme");
+        std::fs::write(&dme, r##"
+#define COLORSPACE_HSV 1
+#define COLORSPACE_HCY 3
+/obj/plain
+/obj/spaced
+/world/New()
+    ..()
+    var/obj/plain/A = new()
+    A.tag = "plain"
+    A.transform = matrix(0, -1, 4, 1, 0, -2)
+    var/particles/PA = new()
+    PA.width = 64
+    PA.height = 48
+    PA.bound1 = vector(-20, -10, -5)
+    PA.bound2 = vector(20, 10, 5)
+    PA.gradient = list("#ff0000", "#0000ff", "loop")
+    PA.transform = list(1,0,0,0, 0,1,0,0, 0,0,1,0.01, 0,0,0,1)
+    A.particles = PA
+
+    var/obj/spaced/B = new()
+    var/particles/PB = new()
+    PB.gradient = list(0, "#ff0000", 1, "#00ff00", "space" = COLORSPACE_HCY)
+    PB.transform = matrix(2, 0, 1, 0, 3, -1)
+    B.particles = PB
+    A.vis_contents += B
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let a = vm.tags["plain"];
+        let json = vm.appearance_json(&Value::Ref(a), None, 0).unwrap();
+        assert_eq!(json["tr"], json!([0.0, -1.0, 4.0, 1.0, 0.0, -2.0]));
+        assert_eq!(json["particles"]["width"], 64.0);
+        assert_eq!(json["particles"]["height"], 48.0);
+        assert_eq!(json["particles"]["bound1"], json!([-20.0, -10.0, -5.0]));
+        assert_eq!(json["particles"]["bound2"], json!([20.0, 10.0, 5.0]));
+        assert_eq!(json["particles"]["gradient"], json!(["#ff0000", "#0000ff", "loop"]));
+        assert_eq!(json["particles"]["transform"].as_array().unwrap().len(), 16);
+        let child = &json["o"][0];
+        assert!(child["oid"].is_u64());
+        assert_eq!(child["particles"]["gradient"]["space"], 3.0);
+        assert_eq!(child["particles"]["gradient"]["stops"], json!([0.0, "#ff0000", 1.0, "#00ff00"]));
+        assert_eq!(child["particles"]["transform"], json!([2.0, 0.0, 1.0, 0.0, 3.0, -1.0]));
+    }
+
+    #[test]
+    fn filter_serialization_validates_color_and_transform_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("filter_guard.dme");
+        std::fs::write(&dme, r##"
+/obj/item
+    icon = 'a.dmi'
+/world/New()
+    ..()
+    var/obj/item/A = new()
+    A.tag = "a"
+    A.filters += filter(type = "outline", size = 1, color = "#ffffff")
+    A.filters += filter(type = "alpha", x = 1, y = 2)
+    A.filters += filter(type = "outline", size = 1, color = "#ff00aa")
+    A.filters += filter(type = "alpha", x = 3, y = 4)
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let a = vm.tags["a"];
+        let filter_ids: Vec<ObjId> = match vm.obj(a).unwrap().vars.get_sym(sym::FILTERS) {
+            Some(Value::List(l)) => l.borrow().items.iter().filter_map(Value::as_ref).collect(),
+            _ => panic!("expected filters list"),
+        };
+        assert_eq!(filter_ids.len(), 4);
+        // Inject raw invalid values directly onto the filter datums (simulating DM runtime var writes / NaN).
+        let color_sym = vm.intern("color");
+        let tr_sym = vm.intern("transform");
+        let x_sym = vm.intern("x");
+        vm.obj_mut(filter_ids[0]).unwrap().vars.insert_sym(color_sym, Value::Num(123.0));
+        vm.obj_mut(filter_ids[1]).unwrap().vars.insert_sym(
+            tr_sym,
+            Value::list(vec![Value::Num(1.0), Value::Num(0.0), Value::Num(0.0)]),
+        );
+        vm.obj_mut(filter_ids[1]).unwrap().vars.insert_sym(x_sym, Value::Num(f32::NAN));
+        vm.obj_mut(filter_ids[3]).unwrap().vars.insert_sym(
+            tr_sym,
+            Value::list(vec![
+                Value::Num(1.0), Value::Num(0.0), Value::Num(0.0),
+                Value::Num(0.0), Value::Num(1.0), Value::Num(0.0),
+            ]),
+        );
+
+        let json = vm.appearance_json(&Value::Ref(a), None, 0).unwrap();
+        let filters = json["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 4);
+        // Numeric `color`, non-finite `x`, and non-6-element `transform` list must be omitted.
+        assert!(filters[0].get("color").is_none());
+        assert!(filters[1].get("transform").is_none());
+        assert!(filters[1].get("x").is_none());
+        // Valid hex `color` and 6-element `transform` list must be emitted.
+        assert_eq!(filters[2]["color"], "#ff00aa");
+        assert_eq!(filters[3]["transform"], json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn reequipped_overlay_beyond_64_overlays_is_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("many_overlays.dme");
+        std::fs::write(&dme, r##"
+/mob/human
+    icon = 'human.dmi'
+    icon_state = "body"
+/world/New()
+    ..()
+    var/mob/human/H = new()
+    H.tag = "h"
+    var/mutable_appearance/hat = new()
+    hat.icon = 'hat.dmi'
+    hat.icon_state = "cap"
+    hat.layer = 10
+    H.overlays += hat
+    for(var/i = 1 to 80)
+        var/mutable_appearance/part = new()
+        part.icon = 'parts.dmi'
+        part.icon_state = "part_[i]"
+        part.layer = i
+        H.overlays += part
+    // Unequip and re-equip hat: overlays += appends it to the tail (index 80 >= 64).
+    H.overlays -= hat
+    H.overlays += hat
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let h = vm.tags["h"];
+        let json = vm.appearance_json(&Value::Ref(h), None, 0).unwrap();
+        let overlays = json["o"].as_array().unwrap();
+        assert_eq!(overlays.len(), 81);
+        assert_eq!(overlays.last().unwrap()["s"], "cap");
+    }
+
+    #[test]
+    fn child_overlay_and_underlay_emit_explicit_zero_mouse_opacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("child_mouse_opacity.dme");
+        std::fs::write(&dme, r##"
+/obj/lamp
+    icon = 'lamp.dmi'
+    icon_state = "base"
+/world/New()
+    ..()
+    var/obj/lamp/L = new()
+    L.tag = "lamp"
+    var/mutable_appearance/glow = new()
+    glow.icon = 'lamp.dmi'
+    glow.icon_state = "glow"
+    glow.mouse_opacity = 0
+    var/mutable_appearance/frame = new()
+    frame.icon = 'lamp.dmi'
+    frame.icon_state = "frame"
+    frame.mouse_opacity = 2
+    var/mutable_appearance/normal = new()
+    normal.icon = 'lamp.dmi'
+    normal.icon_state = "normal"
+    L.overlays = list(glow, frame, normal)
+    var/mutable_appearance/shadow = new()
+    shadow.icon = 'lamp.dmi'
+    shadow.icon_state = "shadow"
+    shadow.mouse_opacity = 0
+    L.underlays = list(shadow)
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let lamp = vm.tags["lamp"];
+        let json = vm.appearance_json(&Value::Ref(lamp), None, 0).unwrap();
+        let overlays = json["o"].as_array().unwrap();
+        assert_eq!(overlays.len(), 3);
+        assert_eq!(overlays[0]["s"], "glow");
+        assert_eq!(overlays[0]["m"], 0.0);
+        // Non-zero child mouse_opacity (2 or default 1) is still omitted on non-input-owning overlays.
+        assert_eq!(overlays[1]["s"], "frame");
+        assert!(overlays[1].get("m").is_none());
+        assert_eq!(overlays[2]["s"], "normal");
+        assert!(overlays[2].get("m").is_none());
+        let underlays = json["u"].as_array().unwrap();
+        assert_eq!(underlays.len(), 1);
+        assert_eq!(underlays[0]["s"], "shadow");
+        assert_eq!(underlays[0]["m"], 0.0);
+        // Verify DMRB binary_view round-trips child mouse_opacity = 0 losslessly.
+        let bin = dmrun_protocol::binary_view::app_from_json(&json).unwrap();
+        let back = dmrun_protocol::binary_view::app_to_json(&bin);
+        assert_eq!(back["o"][0]["m"], 0);
+        assert_eq!(back["u"][0]["m"], 0);
+    }
+}

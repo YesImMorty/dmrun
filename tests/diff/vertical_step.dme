@@ -1,0 +1,14 @@
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 3
+/world/New()
+    var/turf/T = locate(2,2,2)
+    var/obj/O = new(T)
+    for(var/d in list(UP, DOWN, UP|NORTH, DOWN|WEST, UP|DOWN, 0))
+        var/turf/N = get_step(T,d)
+        O.loc = T
+        var/moved = step(O,d)
+        world.log << "[d] target [N?.x],[N?.y],[N?.z] move [moved] [O.x],[O.y],[O.z]"
+    world.log << "edge [isnull(get_step(locate(1,1,3), UP))]"
+    shutdown()

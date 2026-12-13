@@ -1,0 +1,23 @@
+/world/New()
+	var/root = "file_listing_exists-data"
+	fdel("[root]/")
+	text2file("z", "[root]/z.txt")
+	text2file("dir", "[root]/Zdir/file.txt")
+	text2file("a", "[root]/a.txt")
+	text2file("hidden", "[root]/.hidden")
+	text2file("upper", "[root]/Z.txt")
+	text2file("question mark", "[root]/q?.txt")
+	world.log << flist("[root]/").Join(",")
+	for(var/suffix in list("", "/z", "/Z", "/.", "/..", "/*", "/*.txt", "/q?", "/Zdir/", "/missing/", "\\Z"))
+		world.log << "[suffix] [flist("[root][suffix]").Join(",")]"
+	world.log << "[root + "/" in flist(file("[root]/"))]"
+	world.log << "[fexists(root)] [fexists("[root]/")] [fexists("[root]/Zdir/")] [fexists("[root]/missing/")]"
+	var/path = "[root]/z.txt"
+	var/live = file(path)
+	var/cached = fcopy_rsc(live)
+	world.log << "[fexists(path)] [fexists(live)] [isfile(cached)] [isnull(fexists(cached))] [isnull(fexists(file(cached)))]"
+	fdel(path)
+	world.log << "[fexists(path)] [fexists(live)] [isnull(fexists(cached))] [isnull(fexists('icons/facings_rect.dmi'))]"
+	world.log << json_encode(list(fexists(null), fexists(1), fexists(list(1)), fexists(new /datum)))
+	fdel("[root]/")
+	del world

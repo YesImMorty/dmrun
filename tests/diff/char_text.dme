@@ -1,0 +1,8 @@
+// _char text procs count characters.
+/world/New()
+	world.log << "[text2ascii_char("你好a", 2)] [text2ascii_char("你好a", 3)] [text2ascii_char("你好a", -1)]"
+	world.log << "[spantext_char("你你好", "你")] [nonspantext_char("ab你c", "你")] [spantext_char("xx你你", "你", 3)]"
+	world.log << splicetext_char("你好世界", 2, 4, "XY")
+	world.log << splicetext_char("你好世界", -1, 0, "!")
+	world.log << "[spantext("xxaab", "a", 3)] [nonspantext("xxaab", "b", 2)] [spantext("xxaab", "a")]"
+	del world

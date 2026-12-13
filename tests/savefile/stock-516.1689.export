@@ -1,0 +1,131 @@
+. = "root",23
+old_app = appearance(filedata("name=tile.dmi;length=334;crc32=0x735d5c40;encoding=base64",{"
+iVBORw0KGgoAAAANSUhEUgAAABgAAAAECAYAAACUY/8YAAAAbXpUWHREZXNjcmlwdGlvbgAAeJxT
+VnBydff0U3Dx9eQqSy0qzszPU7BVMNEz4OIsz0wpyQByjLk4M1Iz0zNKgGwjruKSxJJUIEspLTE5
+My+9WImLMyWzqBgoYsHFmVaUmJtaDFanrODq5wI2FgBKkxqJNYcVOQAAAJxJREFUeJwVz0mKBEEA
+w8BO5fr/D9fEHAw6GeI3xvjGyOY30un01FNPvfTSS2+99dZHH3301Vdf/fTTb36/MZbzbcexTqen
+nnrqpZdeeuuttz766KOvvvrqp59+5/tFEEEEEUQQQQQRRBBBBBFEEEEEEUQQQQQRRBBBBP0LIogg
+gggiiCCCCCKIIIIIIogggggiiCCCCCKIIIII/gBbumMx6EWkugAAAABJRU5ErkJggg==
+"}),"legacy",3,4,7,-12,"Q",6)
+moved = "the replacement outgrows the original allocation"
+empty
+sp\ ace
+	test\=key = 1
+depth
+	a
+		b
+			c
+				d
+					e
+						f
+							g
+								h
+									i
+										j
+											k = /mob/living/carbon/human
+stream = null,0,-7.25,0.100000001490116119384765625,1000000015047466219876688855040,inf,-inf,nan,"ASCII 中文\n	\[x\]\\\"",/obj/item
+cycle = list(object("",0))
+objects = list("plain",object(".0") = object(".1"),object(".1"),object(".0") = object(".1"),/obj/item = 8,"nil" = null,list(list("nested",list(),list("a" = 4)),object("",84)),"last")
+	.0
+		type = /datum/record
+		custom = "left"
+		shared = object("../..",84)
+		peer = object("../../.1")
+	.1
+		type = /datum/record
+		custom = "right"
+		shared = object("../..",84)
+		peer = object("../../.0")
+alist = alist("s" = 1,"n" = null,/obj/item = 3,17 = "numeric")
+empty_alist = alist(),42
+empty_buffer_seed = "xyz"
+terminal_alist = alist(),null /*unrecognized data*/
+files = list(filedata("name=payload.dat;length=18;crc32=0xfd772ec8;encoding=base64",{"
+cGF5bG9hZAD/ZW1iZWRkZWQK
+"}),filedata("name=tile.dmi;length=334;crc32=0x735d5c40;encoding=base64",{"
+iVBORw0KGgoAAAANSUhEUgAAABgAAAAECAYAAACUY/8YAAAAbXpUWHREZXNjcmlwdGlvbgAAeJxT
+VnBydff0U3Dx9eQqSy0qzszPU7BVMNEz4OIsz0wpyQByjLk4M1Iz0zNKgGwjruKSxJJUIEspLTE5
+My+9WImLMyWzqBgoYsHFmVaUmJtaDFanrODq5wI2FgBKkxqJNYcVOQAAAJxJREFUeJwVz0mKBEEA
+w8BO5fr/D9fEHAw6GeI3xvjGyOY30un01FNPvfTSS2+99dZHH3301Vdf/fTTb36/MZbzbcexTqen
+nnrqpZdeeuuttz766KOvvvrqp59+5/tFEEEEEUQQQQQRRBBBBBFEEEEEEUQQQQQRRBBBBP0LIogg
+gggiiCCCCCKIIIIIIogggggiiCCCCCKIIIII/gBbumMx6EWkugAAAABJRU5ErkJggg==
+"}),object("",6))
+proper = "�house"
+icon = object(".0")
+	.0
+		type = /icon
+		icon = filedata("name=;ext=.dmi;length=602;crc32=0x60e8e3ba;encoding=base64",{"
+iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAMAAAD6Ou7DAAABIFBMVEUBAQQBAQUBAQYBAgQBAgUB
+AgYBAwQBAwUBAwYBBAQBBAUBBAYBAQEBAQIBAQMBAgEBAgIBAgMBAwEBAwIBAwMBBAEBBAIBBAMB
+BQQBBQUBBQYBBgQBBgUBBgYBBwQBBwUBBwYBCAQBCAUBCAYBBQEBBQIBBQMBBgEBBgIBBgMBBwEB
+BwIBBwMBCAEBCAIBCAMCAQQCAQUCAQYCAgQCAgUCAgYCAwQCAwUCAwYCBAQCBAUCBAYCAQECAQIC
+AQMCAgECAgICAgMCAwECAwICAwMCBAECBAICBAMCBQQCBQUCBQYCBgQCBgUCBgYCBwQCBwUCBwYC
+CAQCCAUCCAYCBQECBQICBQMCBgECBgICBgMCBwECBwICBwMCCAECCAICCAP+KJG/AAAAeXpUWHRE
+ZXNjcmlwdGlvbgAAeJxTVnBydff0U3Dx9eQqSy0qzszPU7BVMNEz4OIsz0wpyQByjLk4M1Iz0zNK
+gGwjruKSxJJUIEspLTE5My+9WImLMyWzqBgoYsHFmVaUmJtaDFbHmZKak1gJZBrqGHIpK7j6uYDt
+AADBWh22U+c5sgAAAHBJREFUCJljYGBkYmZhZWPn4OTiZuDh5eMXEBQSFhEVE2eQkJSSlpGVk1dQ
+VFJmUFFVU9fQ1NLW0dXTZzAwNDI2MTUzt7C0smawsbWzd3B0cnZxdXNn8PD08vbx9fMPCAwKZggJ
+DQuPiIyKjomNiwcAZy4R0SPPnOwAAAAASUVORK5CYII=
+"})
+atom = object(".0")
+	.0
+		type = /obj/item
+		overlays = list(mutable_appearance(appearance = /image, icon = filedata("name=tile.dmi;length=334;crc32=0x735d5c40;encoding=base64",{"
+iVBORw0KGgoAAAANSUhEUgAAABgAAAAECAYAAACUY/8YAAAAbXpUWHREZXNjcmlwdGlvbgAAeJxT
+VnBydff0U3Dx9eQqSy0qzszPU7BVMNEz4OIsz0wpyQByjLk4M1Iz0zNKgGwjruKSxJJUIEspLTE5
+My+9WImLMyWzqBgoYsHFmVaUmJtaDFanrODq5wI2FgBKkxqJNYcVOQAAAJxJREFUeJwVz0mKBEEA
+w8BO5fr/D9fEHAw6GeI3xvjGyOY30un01FNPvfTSS2+99dZHH3301Vdf/fTTb36/MZbzbcexTqen
+nnrqpZdeeuuttz766KOvvvrqp59+5/tFEEEEEUQQQQQRRBBBBBFEEEEEEUQQQQQRRBBBBP0LIogg
+gggiiCCCCCKIIIIIIogggggiiCCCCCKIIIII/gBbumMx6EWkugAAAABJRU5ErkJggg==
+"}), icon_state = "standing", overlays = list(mutable_appearance(appearance = /image, icon_state = "inner")), pixel_x = 7))
+		underlays = list(mutable_appearance(appearance = /image, icon_state = "under"))
+image = object(".0")
+	.0
+		type = /image
+		icon = filedata("name=tile.dmi;length=334;crc32=0x735d5c40;encoding=base64",{"
+iVBORw0KGgoAAAANSUhEUgAAABgAAAAECAYAAACUY/8YAAAAbXpUWHREZXNjcmlwdGlvbgAAeJxT
+VnBydff0U3Dx9eQqSy0qzszPU7BVMNEz4OIsz0wpyQByjLk4M1Iz0zNKgGwjruKSxJJUIEspLTE5
+My+9WImLMyWzqBgoYsHFmVaUmJtaDFanrODq5wI2FgBKkxqJNYcVOQAAAJxJREFUeJwVz0mKBEEA
+w8BO5fr/D9fEHAw6GeI3xvjGyOY30un01FNPvfTSS2+99dZHH3301Vdf/fTTb36/MZbzbcexTqen
+nnrqpZdeeuuttz766KOvvvrqp59+5/tFEEEEEUQQQQQRRBBBBBFEEEEEEUQQQQQRRBBBBP0LIogg
+gggiiCCCCCKIIIIIIogggggiiCCCCCKIIIII/gBbumMx6EWkugAAAABJRU5ErkJggg==
+"})
+		icon_state = "standing"
+		overlays = list(mutable_appearance(appearance = /image, icon_state = "inner"))
+		pixel_x = 7
+big_list = list("key1" = 1,
+		"key2" = 2,
+		"key3" = 3,
+		"key4" = 4,
+		"key5" = 5,
+		"key6" = 6,
+		"key7" = 7,
+		"key8" = 8,
+		"key9" = 9,
+		"key10" = 10,
+		"key11" = 11,
+		"key12" = 12,
+		"key13" = 13,
+		"key14" = 14,
+		"key15" = 15,
+		"tail")
+appearance = mutable_appearance(
+		appearance = /image,
+		icon = filedata("name=tile.dmi;length=334;crc32=0x735d5c40;encoding=base64",{"
+iVBORw0KGgoAAAANSUhEUgAAABgAAAAECAYAAACUY/8YAAAAbXpUWHREZXNjcmlwdGlvbgAAeJxT
+VnBydff0U3Dx9eQqSy0qzszPU7BVMNEz4OIsz0wpyQByjLk4M1Iz0zNKgGwjruKSxJJUIEspLTE5
+My+9WImLMyWzqBgoYsHFmVaUmJtaDFanrODq5wI2FgBKkxqJNYcVOQAAAJxJREFUeJwVz0mKBEEA
+w8BO5fr/D9fEHAw6GeI3xvjGyOY30un01FNPvfTSS2+99dZHH3301Vdf/fTTb36/MZbzbcexTqen
+nnrqpZdeeuuttz766KOvvvrqp59+5/tFEEEEEUQQQQQRRBBBBBFEEEEEEUQQQQQRRBBBBP0LIogg
+gggiiCCCCCKIIIIIIogggggiiCCCCCKIIIII/gBbumMx6EWkugAAAABJRU5ErkJggg==
+"}),
+		icon_state = "legacy",
+		text = "Q",
+		dir = 4,
+		layer = 3,
+		pixel_x = 7,
+		pixel_y = -12,
+		pixel_z = 6)
+geometry = list(matrix(1,2,3,4,5,6),vector(3,4),vector(1,2,3),pixloc(4.5,6,3))
+last = 9
+anchor = "pins the following block"

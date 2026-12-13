@@ -1,0 +1,1284 @@
+//! Rich text: the core idea of the prototype.
+//!
+//! BYOND flattens `"[user] hits [target]!"` into a byte string the moment it is
+//! evaluated, so a localization layer can only guess the sentence back from the
+//! output (reverse lookup, template matching, literal AC...). Here an
+//! interpolated string keeps its *template* and its *arguments* until the moment
+//! it is shown to a client. Anything that inspects the text (==, length,
+//! findtext, assoc keys, switch) sees the canonical English rendering, so DM
+//! semantics are unchanged; only output is rendered per client locale.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::fmt;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::rc::{Rc, Weak};
+
+use crate::i18n::Catalog;
+
+/// Fixed seed so cached text hashes can skip byte scans and equality checks
+/// across `Text`, `HashedText`, and `Key::Text`.
+const TEXT_HASH_STATE: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(0x9e37_79b9_7f4a_7c15);
+
+#[inline]
+fn compute_hash(s: &str) -> u64 {
+    let h = TEXT_HASH_STATE.hash_one(s.as_bytes());
+    if h == 0 { 1 } else { h }
+}
+
+/// An immutable string with a precomputed `u64` hash for fast associative key
+/// hashing and mismatch rejection.
+#[derive(Clone, Debug)]
+pub struct HashedText {
+    pub text: Rc<str>,
+    pub hash: u64,
+}
+
+impl HashedText {
+    #[inline]
+    pub fn from_rc(text: Rc<str>, hash: u64) -> Self {
+        Self { text, hash }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for HashedText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && (Rc::ptr_eq(&self.text, &other.text) || self.as_str() == other.as_str())
+    }
+}
+
+impl Eq for HashedText {}
+
+impl Hash for HashedText {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// Marker chars standing in for BYOND's `\improper` / `\proper` name bytes.
+pub const IMPROPER: char = '\u{E001}';
+pub const PROPER: char = '\u{E002}';
+
+// DM text drops NUL. Use it internally for the raw 0xff formatting prefix,
+// so the prefix occupies one byte and one character for native indexing.
+pub(crate) const LEGACY_ESCAPE: char = '\0';
+
+/// BYOND's native text operations case-map one code point at a time.
+pub(crate) fn simple_uppercase(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_uppercase();
+    }
+    let mut mapped = c.to_uppercase();
+    let first = mapped.next().unwrap_or(c);
+    if mapped.next().is_none() { first } else { c }
+}
+
+pub(crate) fn simple_lowercase(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    if c.is_uppercase() { c.to_lowercase().next().unwrap_or(c) } else { c }
+}
+
+#[derive(Clone)]
+pub struct Text(Rc<Node>);
+
+const SHORT_INTERN_LIMIT: usize = 64;
+const SHORT_INTERN_INIT_PRUNE: usize = 65_536;
+const SHORT_INTERN_HARD_CAP: usize = 262_144;
+// Above this many parts, repeated concatenation would copy the whole list.
+const CONCAT_PART_LIMIT: usize = 64;
+
+struct ShortIntern {
+    map: crate::fast::HashMap<Rc<str>, Weak<Node>>,
+    next_prune: usize,
+    full_misses: usize,
+}
+
+impl Default for ShortIntern {
+    fn default() -> Self {
+        Self {
+            map: Default::default(),
+            next_prune: SHORT_INTERN_INIT_PRUNE,
+            full_misses: 0,
+        }
+    }
+}
+
+impl ShortIntern {
+    #[inline]
+    fn get_or_insert(&mut self, s: &str, existing_rc: Option<&Rc<str>>) -> Option<Text> {
+        if let Some(node) = self.map.get(s).and_then(Weak::upgrade) {
+            return Some(Text(node));
+        }
+        if self.map.len() >= self.next_prune
+            || (self.map.len() >= SHORT_INTERN_HARD_CAP && self.full_misses >= SHORT_INTERN_INIT_PRUNE)
+        {
+            self.map.retain(|_, w| w.strong_count() > 0);
+            self.full_misses = 0;
+            self.next_prune = (self.map.len().saturating_mul(3) / 2).max(SHORT_INTERN_INIT_PRUNE);
+        }
+        if self.map.len() >= SHORT_INTERN_HARD_CAP {
+            self.full_misses += 1;
+            return None;
+        }
+        let rc = existing_rc.cloned().unwrap_or_else(|| Rc::from(s));
+        let node = Rc::new(Node::Plain { text: rc.clone(), hash: Cell::new(0) });
+        self.map.insert(rc, Rc::downgrade(&node));
+        Some(Text(node))
+    }
+}
+
+enum Node {
+    Plain { text: Rc<str>, hash: Cell<u64> },
+    Rich(Box<RichNode>),
+}
+
+enum RichNode {
+    Interp { tpl: Rc<Template>, args: Vec<Arg>, flat: OnceCell<Rc<str>>, hash: Cell<u64> },
+    Concat { parts: Vec<Text>, flat: OnceCell<Rc<str>>, hash: Cell<u64> },
+    /// A list joined for display; each locale chooses its own separators.
+    List { items: Vec<Arg>, or: bool, flat: OnceCell<Rc<str>>, hash: Cell<u64> },
+}
+
+const _: () = assert!(std::mem::size_of::<Node>() <= 32);
+
+thread_local! {
+    static EMPTY_NODE: Rc<Node> = Rc::new(Node::Plain { text: Rc::from(""), hash: Cell::new(0) });
+    static SHORT_PLAIN_INTERN: RefCell<ShortIntern> = Default::default();
+}
+
+/// Heap-backed text shared between value roots, associative keys and caches.
+/// Inspect cached strings without materializing any lazy English rendering.
+#[derive(Default)]
+pub(crate) struct TextHeap {
+    seen: crate::fast::HashSet<usize>,
+    pending: Vec<Text>,
+    pub(crate) nodes: usize,
+    pub(crate) strings: usize,
+    pub(crate) templates: usize,
+    pub(crate) bytes: usize,
+}
+
+impl TextHeap {
+    const RC_HEADER: usize = std::mem::size_of::<[usize; 2]>();
+
+    pub(crate) fn string(&mut self, text: &Rc<str>) {
+        if self.seen.insert(Rc::as_ptr(text).cast::<u8>() as usize) {
+            self.strings += 1;
+            self.bytes += Self::RC_HEADER + text.len();
+        }
+    }
+
+    pub(crate) fn template(&mut self, tpl: &Rc<Template>) {
+        use std::mem::size_of;
+
+        if self.seen.insert(Rc::as_ptr(tpl) as usize) {
+            self.templates += 1;
+            self.bytes += Self::RC_HEADER + size_of::<Template>() + tpl.segs.capacity() * size_of::<Seg>();
+            self.string(&tpl.key);
+            for seg in &tpl.segs {
+                if let Seg::Lit(s) = seg {
+                    self.bytes += s.capacity();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn text(&mut self, root: &Text) {
+        self.node(root);
+        while let Some(text) = self.pending.pop() {
+            self.node(&text);
+        }
+    }
+
+    fn node(&mut self, text: &Text) {
+        use std::mem::size_of;
+
+        if !self.seen.insert(Rc::as_ptr(&text.0) as usize) {
+            return;
+        }
+        self.nodes += 1;
+        self.bytes += Self::RC_HEADER + size_of::<Node>();
+        let rich = match &*text.0 {
+            Node::Plain { text, .. } => {
+                self.string(text);
+                return;
+            }
+            Node::Rich(rich) => rich,
+        };
+        self.bytes += size_of::<RichNode>();
+        let flat = match &**rich {
+            RichNode::Interp { tpl, args, flat, .. } => {
+                self.template(tpl);
+                self.args(args);
+                flat
+            }
+            RichNode::Concat { parts, flat, .. } => {
+                self.bytes += parts.capacity() * size_of::<Text>();
+                self.pending.extend(parts.iter().cloned());
+                flat
+            }
+            RichNode::List { items, flat, .. } => {
+                self.args(items);
+                flat
+            }
+        };
+        if let Some(flat) = flat.get() {
+            self.string(flat);
+        }
+    }
+
+    fn args(&mut self, args: &Vec<Arg>) {
+        self.bytes += args.capacity() * std::mem::size_of::<Arg>();
+        for arg in args {
+            match arg {
+                Arg::Text(text) => self.pending.push(text.clone()),
+                Arg::Atom(atom) => {
+                    self.bytes += std::mem::size_of::<AtomSnap>();
+                    for field in [&atom.name, &atom.initial_name, &atom.gender] {
+                        self.string(field);
+                    }
+                }
+                Arg::Datum(name, reference) => {
+                    self.string(name);
+                    self.string(reference);
+                }
+                Arg::Num(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn short_interner(&mut self) -> usize {
+        SHORT_PLAIN_INTERN.with_borrow(|intern| {
+            for (text, node) in &intern.map {
+                self.string(text);
+                if let Some(node) = node.upgrade() {
+                    self.text(&Text(node));
+                } else {
+                    // The weak reference still retains the allocation.
+                    self.bytes += Self::RC_HEADER + std::mem::size_of::<Node>();
+                }
+            }
+            intern.map.capacity() * (std::mem::size_of::<(Rc<str>, Weak<Node>)>() + 1)
+        })
+    }
+}
+
+/// A compiled interpolated string literal. `key` is the catalog key: escapes
+/// processed, text macros kept as `\the`, embedded expressions as `{0}`.
+pub struct Template {
+    pub key: Rc<str>,
+    pub segs: Vec<Seg>,
+    icon_args: Vec<usize>,
+}
+
+impl Template {
+    pub fn new<'a>(lead: &str, tails: impl Iterator<Item = &'a str>) -> Self {
+        let mut segs = Vec::new();
+        let mut key = String::new();
+        let mut icon_args = Vec::new();
+        parse_literal(lead, &mut segs, &mut key);
+        let mut from = 0;
+        for (i, tail) in tails.enumerate() {
+            if segs[from..].iter().any(|seg| matches!(seg, Seg::Macro(Macro::Icon))) {
+                icon_args.push(i);
+            }
+            segs.push(Seg::Arg(i));
+            from = segs.len();
+            key.push_str(&format!("{{{i}}}"));
+            parse_literal(tail, &mut segs, &mut key);
+        }
+        Self { key: key.into(), segs, icon_args }
+    }
+
+    pub fn is_icon_arg(&self, index: usize) -> bool {
+        self.icon_args.binary_search(&index).is_ok()
+    }
+}
+
+pub enum Seg {
+    Lit(String),
+    Arg(usize),
+    Macro(Macro),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Macro {
+    The { cap: bool },
+    A { cap: bool },
+    S,
+    He { cap: bool },
+    His { cap: bool },
+    Him,
+    Himself,
+    Hers,
+    /// `\ref[x]`: a unique id for the following value (resolved by the VM).
+    Ref,
+    Icon,
+    /// `[n]\th`: the ordinal suffix of the preceding number (1st, 2nd, 11th).
+    Th,
+    /// `\roman[n]`, `\Roman[n]`: the following number in roman numerals.
+    Roman { cap: bool },
+}
+
+#[derive(Clone)]
+pub enum Arg {
+    Text(Text),
+    Num(f32),
+    Atom(Box<AtomSnap>),
+    /// A non-atom object: shown as its type path, `\ref` gives its id.
+    Datum(Rc<str>, Rc<str>),
+}
+
+/// What an embedded atom looked like when the string was built (BYOND also
+/// captures the name at that point).
+#[derive(Clone)]
+pub struct AtomSnap {
+    pub type_path: &'static str,
+    pub name: Rc<str>,
+    pub initial_name: Rc<str>,
+    pub gender: Rc<str>,
+    /// `\ref` form, `[0x...]`.
+    pub id: crate::value::ObjId,
+}
+
+impl Text {
+    /// Decode raw DM bytes to UTF-8, keeping valid UTF-8 sequences intact and
+    /// promoting only ill-formed bytes to Latin-1 code points (BYOND 516.1689).
+    fn append_dm_bytes(out: &mut String, bytes: &[u8]) {
+        for chunk in bytes.utf8_chunks() {
+            out.push_str(chunk.valid());
+            out.extend(chunk.invalid().iter().copied().map(char::from));
+        }
+    }
+
+    /// Byte-indexed regex operations can split a UTF-8 sequence. Valid UTF-8
+    /// sequences remain decoded while stray invalid bytes become Latin-1.
+    pub(crate) fn from_dm_bytes(bytes: &[u8]) -> Self {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Self::plain(text);
+        }
+        let mut out = String::with_capacity(bytes.len());
+        Self::append_dm_bytes(&mut out, bytes);
+        Self::plain(&out)
+    }
+
+    pub(crate) fn from_encoded_bytes(bytes: &[u8]) -> Self {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Self::plain(text);
+        }
+        // A formatting pair (0xff followed by 1..=45, 0xff, or EOF) is exempt
+        // from UTF-8 validation. When the rest is valid UTF-8, keep pairs as-is.
+        let mut parts = Vec::new();
+        let mut needs_repair = false;
+        let mut start = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != 255 {
+                at += 1;
+                continue;
+            }
+            let next = bytes.get(at + 1).copied();
+            if next.is_some_and(|b| !matches!(b, 1..=45 | 255)) {
+                at += 1;
+                continue;
+            }
+            let segment = &bytes[start..at];
+            needs_repair |= std::str::from_utf8(segment).is_err();
+            parts.push((segment, next));
+            at += if next.is_some() { 2 } else { 1 };
+            start = at;
+        }
+        if parts.is_empty() {
+            return Self::from_dm_bytes(bytes);
+        }
+        let tail = &bytes[start..];
+        needs_repair |= std::str::from_utf8(tail).is_err();
+        let mut out = String::with_capacity(bytes.len());
+        if !needs_repair {
+            for (segment, next) in parts {
+                out.push_str(std::str::from_utf8(segment).unwrap());
+                out.push(LEGACY_ESCAPE);
+                if let Some(next) = next {
+                    out.push(if next == 255 {
+                        LEGACY_ESCAPE
+                    } else {
+                        char::from(next)
+                    });
+                }
+            }
+            out.push_str(std::str::from_utf8(tail).unwrap());
+            return Self::plain(&out);
+        }
+        // When validation fails, BYOND repairs per UTF-8 sequence (promoting only
+        // ill-formed bytes to Latin-1). In repair mode, 0xff followed by 0xff
+        // keeps only the first 0xff and re-evaluates the second against what follows.
+        let mut seg_start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 255 {
+                match bytes.get(i + 1).copied() {
+                    None => {
+                        Self::append_dm_bytes(&mut out, &bytes[seg_start..i]);
+                        out.push(LEGACY_ESCAPE);
+                        i += 1;
+                        seg_start = i;
+                        continue;
+                    }
+                    Some(next @ 1..=45) => {
+                        Self::append_dm_bytes(&mut out, &bytes[seg_start..i]);
+                        out.push(LEGACY_ESCAPE);
+                        out.push(char::from(next));
+                        i += 2;
+                        seg_start = i;
+                        continue;
+                    }
+                    Some(255) => {
+                        Self::append_dm_bytes(&mut out, &bytes[seg_start..i]);
+                        out.push(LEGACY_ESCAPE);
+                        i += 1;
+                        seg_start = i;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            i += 1;
+        }
+        Self::append_dm_bytes(&mut out, &bytes[seg_start..]);
+        Self::plain(&out)
+    }
+
+    pub fn plain(s: &str) -> Text {
+        if s.is_empty() {
+            return EMPTY_NODE.with(|n| Text(n.clone()));
+        }
+        if s.len() <= SHORT_INTERN_LIMIT {
+            if let Some(hit) = SHORT_PLAIN_INTERN.with(|cell| {
+                cell.try_borrow_mut().ok().and_then(|mut st| st.get_or_insert(s, None))
+            }) {
+                return hit;
+            }
+        }
+        Text(Rc::new(Node::Plain { text: s.into(), hash: Cell::new(0) }))
+    }
+
+    pub fn plain_rc(text: Rc<str>) -> Text {
+        if text.is_empty() {
+            return EMPTY_NODE.with(|n| Text(n.clone()));
+        }
+        if text.len() <= SHORT_INTERN_LIMIT {
+            if let Some(hit) = SHORT_PLAIN_INTERN.with(|cell| {
+                cell.try_borrow_mut().ok().and_then(|mut st| st.get_or_insert(&text, Some(&text)))
+            }) {
+                return hit;
+            }
+        }
+        Text(Rc::new(Node::Plain { text, hash: Cell::new(0) }))
+    }
+
+    #[inline]
+    pub fn flat_ptr_eq(&self, other: &Rc<str>) -> bool {
+        match &*self.0 {
+            Node::Plain { text, .. } => Rc::ptr_eq(text, other),
+            Node::Rich(rich) => match &**rich {
+                RichNode::Interp { flat, .. } | RichNode::Concat { flat, .. } | RichNode::List { flat, .. } => {
+                    flat.get().is_some_and(|f| Rc::ptr_eq(f, other))
+                }
+            },
+        }
+    }
+
+    pub(crate) fn flattened(&self) -> Self {
+        if self.is_rich() { Self::plain_rc(self.flat()) } else { self.clone() }
+    }
+
+    pub fn is_short_plain(&self) -> bool {
+        matches!(&*self.0, Node::Plain { text, .. } if text.len() <= 64)
+    }
+
+    pub fn same_node(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn interp(tpl: Rc<Template>, args: Vec<Arg>) -> Text {
+        Text(Rc::new(Node::Rich(Box::new(RichNode::Interp { tpl, args, flat: OnceCell::new(), hash: Cell::new(0) }))))
+    }
+
+    pub fn concat(a: &Text, b: &Text) -> Text {
+        let mut parts = Vec::new();
+        for t in [a, b] {
+            Self::append_concat_part(&mut parts, t.clone());
+        }
+        if parts.len() > CONCAT_PART_LIMIT {
+            parts = Self::compact(parts);
+        }
+        Self::from_parts(parts)
+    }
+
+    /// Assemble one concatenation while preserving localized fragments.
+    pub fn join(items: impl ExactSizeIterator<Item = Text>, separator: &Text) -> Text {
+        let mut items = items;
+        let count = items.len();
+        let Some(first) = items.next() else { return Self::plain("") };
+        if count == 1 {
+            return first;
+        }
+        let empty_separator = matches!(&*separator.0, Node::Plain { text, .. } if text.is_empty());
+        let mut parts = Vec::with_capacity(if empty_separator { count } else { count + count - 1 });
+        Self::append_concat_part(&mut parts, first);
+        for item in items {
+            if !empty_separator {
+                Self::append_concat_part(&mut parts, separator.clone());
+            }
+            Self::append_concat_part(&mut parts, item);
+        }
+        Self::from_parts(parts)
+    }
+
+    fn append_concat_part(parts: &mut Vec<Text>, text: Text) {
+        match &*text.0 {
+            // A long concatenation is kept as one part rather than copied.
+            Node::Rich(rich) => match &**rich {
+                RichNode::Concat { parts: inner, .. } if inner.len() <= CONCAT_PART_LIMIT => parts.extend(inner.iter().cloned()),
+                _ => parts.push(text),
+            },
+            Node::Plain { text: s, .. } if s.is_empty() => {}
+            _ => parts.push(text),
+        }
+    }
+
+    fn from_parts(parts: Vec<Text>) -> Text {
+        Text(Rc::new(Node::Rich(Box::new(RichNode::Concat { parts, flat: OnceCell::new(), hash: Cell::new(0) }))))
+    }
+
+    /// Merge runs of plain parts into one string; rich parts stay as they are.
+    fn compact(parts: Vec<Text>) -> Vec<Text> {
+        let mut out: Vec<Text> = Vec::new();
+        let mut run = String::new();
+        for p in parts {
+            match &*p.0 {
+                Node::Plain { text: s, .. } => run.push_str(s),
+                Node::Rich(rich) if matches!(&**rich, RichNode::Concat { parts: inner, .. } if inner.iter().all(|x| matches!(&*x.0, Node::Plain { .. }))) => {
+                    run.push_str(p.as_str())
+                }
+                _ => {
+                    if !run.is_empty() {
+                        out.push(Text::plain(&std::mem::take(&mut run)));
+                    }
+                    out.push(p);
+                }
+            }
+        }
+        if !run.is_empty() {
+            out.push(Text::plain(&run));
+        }
+        out
+    }
+
+    pub fn list(items: Vec<Arg>, or: bool) -> Text {
+        Text(Rc::new(Node::Rich(Box::new(RichNode::List { items, or, flat: OnceCell::new(), hash: Cell::new(0) }))))
+    }
+
+    pub fn is_rich(&self) -> bool {
+        !matches!(&*self.0, Node::Plain { .. })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match &*self.0 {
+            Node::Plain { text, .. } => text.is_empty(),
+            _ => self.as_str().is_empty(),
+        }
+    }
+
+    fn flat_concat(parts: &[Text]) -> Rc<str> {
+        let mut out = String::new();
+        for p in parts {
+            out.push_str(p.as_str());
+        }
+        out.into()
+    }
+
+    fn flat_list(items: &[Arg], or: bool) -> Rc<str> {
+        // Same output as tg's english_list() with default arguments.
+        let mut out = String::new();
+        if items.is_empty() {
+            return "nothing".into();
+        }
+        for (i, item) in items.iter().enumerate() {
+            if i != 0 {
+                out.push_str(if i + 1 == items.len() {
+                    if or { " or " } else { " and " }
+                } else {
+                    ", "
+                });
+            }
+            match item {
+                Arg::Atom(s) => out.push_str(&article_name(s, None, false)),
+                Arg::Text(t) => out.push_str(t.as_str()),
+                Arg::Num(n) => out.push_str(&fmt_num(*n)),
+                Arg::Datum(r, _) => out.push_str(r),
+            }
+        }
+        out.into()
+    }
+
+    /// Borrow the canonical English string without cloning `Rc<str>`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &*self.0 {
+            Node::Plain { text, .. } => text,
+            Node::Rich(rich) => match &**rich {
+                RichNode::Interp { tpl, args, flat, .. } => flat.get_or_init(|| render_template_en(tpl, args).into()),
+                RichNode::Concat { parts, flat, .. } => flat.get_or_init(|| Self::flat_concat(parts)),
+                RichNode::List { items, or, flat, .. } => flat.get_or_init(|| Self::flat_list(items, *or)),
+            },
+        }
+    }
+
+    /// The canonical English string: what DM code observes.
+    pub fn flat(&self) -> Rc<str> {
+        match &*self.0 {
+            Node::Plain { text, .. } => text.clone(),
+            Node::Rich(rich) => match &**rich {
+                RichNode::Interp { tpl, args, flat, .. } => flat.get_or_init(|| render_template_en(tpl, args).into()).clone(),
+                RichNode::Concat { parts, flat, .. } => flat.get_or_init(|| Self::flat_concat(parts)).clone(),
+                RichNode::List { items, or, flat, .. } => flat.get_or_init(|| Self::flat_list(items, *or)).clone(),
+            },
+        }
+    }
+
+    #[inline]
+    fn cached_hash(&self) -> u64 {
+        match &*self.0 {
+            Node::Plain { hash, .. } => hash.get(),
+            Node::Rich(rich) => match &**rich {
+                RichNode::Interp { hash, .. }
+                | RichNode::Concat { hash, .. }
+                | RichNode::List { hash, .. } => hash.get(),
+            },
+        }
+    }
+
+    /// Return the flattened string together with its lazily cached hash.
+    #[inline]
+    pub fn flat_hashed(&self) -> HashedText {
+        let (text, cell) = match &*self.0 {
+            Node::Plain { text, hash } => (text.clone(), hash),
+            Node::Rich(rich) => match &**rich {
+                RichNode::Interp { tpl, args, flat, hash } => {
+                    (flat.get_or_init(|| render_template_en(tpl, args).into()).clone(), hash)
+                }
+                RichNode::Concat { parts, flat, hash } => (flat.get_or_init(|| Self::flat_concat(parts)).clone(), hash),
+                RichNode::List { items, or, flat, hash } => (flat.get_or_init(|| Self::flat_list(items, *or)).clone(), hash),
+            },
+        };
+        let mut h = cell.get();
+        if h == 0 {
+            h = compute_hash(&text);
+            cell.set(h);
+        }
+        HashedText::from_rc(text, h)
+    }
+
+    /// DM text equality (`==`), using node/pointer/cached-hash fast paths.
+    #[inline]
+    pub fn dm_eq(&self, other: &Text) -> bool {
+        if Rc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        let ha = self.cached_hash();
+        let hb = other.cached_hash();
+        if ha != 0 && hb != 0 && ha != hb {
+            return false;
+        }
+        let a = self.as_str();
+        let b = other.as_str();
+        a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+    }
+
+    /// Render for a client. `None` catalog = English.
+    pub fn render(&self, cat: Option<&Catalog>) -> String {
+        let Some(cat) = cat else { return strip_markers(self.as_str()) };
+        match &*self.0 {
+            Node::Plain { text: s, .. } => match cat.text(s) {
+                Some(t) => t.to_string(),
+                None => strip_markers(s),
+            },
+            Node::Rich(rich) => match &**rich {
+                RichNode::Interp { tpl, args, .. } => match cat.text(&tpl.key) {
+                    Some(tr) => fill_translation(tr, args, cat),
+                    // No translation for the frame: whole sentence stays English
+                    // rather than a mixed-language patchwork.
+                    None => strip_markers(self.as_str()),
+                },
+                RichNode::Concat { parts, .. } => parts.iter().map(|p| p.render(Some(cat))).collect(),
+                RichNode::List { items, or, .. } => {
+                    if items.is_empty() {
+                        return cat.text("nothing").unwrap_or("nothing").to_string();
+                    }
+                    let parts: Vec<String> = items.iter().map(|a| render_arg(a, cat)).collect();
+                    let last_sep = cat.text(if *or { "@list:or" } else { "@list:and" }).unwrap_or(if *or { "或" } else { "和" });
+                    match parts.len() {
+                        1 => parts[0].clone(),
+                        n => format!("{}{}{}", parts[..n - 1].join("、"), last_sep, parts[n - 1]),
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Literal parsing
+
+const KNOWN_MACROS: &[&str] = &[
+    "the", "The", "a", "A", "an", "An", "s", "he", "He", "she", "She", "his", "His", "him", "himself",
+    "herself", "hers", "proper", "improper", "th", "icon", "ref", "roman", "Roman", "b", "i", "u",
+    "red", "blue", "green", "black", "white", "yellow", "font", "bold", "italic",
+];
+
+/// Parse one literal piece of a DM string (escapes still raw, as the
+/// frontend lexer leaves them). Pushes segments and extends the key.
+pub fn parse_literal(raw: &str, segs: &mut Vec<Seg>, key: &mut String) {
+    let mut lit = String::new();
+    let mut chars = raw.chars().peekable();
+    let flush = |lit: &mut String, segs: &mut Vec<Seg>| {
+        if !lit.is_empty() {
+            segs.push(Seg::Lit(std::mem::take(lit)));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            lit.push(c);
+            key.push(c);
+            continue;
+        }
+        let Some(&n) = chars.peek() else { break };
+        // \xNN, \uXXXX, and \UNNNNNN: a character by its code (BYOND 516).
+        if matches!(n, 'u' | 'x' | 'U') {
+            let len = match n { 'U' => 6, 'u' => 4, _ => 2 };
+            let ahead: String = chars.clone().skip(1).take(len).collect();
+            if ahead.len() == len && ahead.chars().all(|c| c.is_ascii_hexdigit()) {
+                if let Some(ch) = u32::from_str_radix(&ahead, 16).ok().and_then(char::from_u32) {
+                    for _ in 0..=len {
+                        chars.next();
+                    }
+                    lit.push(ch);
+                    key.push(ch);
+                    continue;
+                }
+            }
+        }
+        if n.is_ascii_alphabetic() {
+            let mut word = String::new();
+            while let Some(&w) = chars.peek() {
+                if w.is_ascii_alphabetic() {
+                    word.push(w);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            // Longest known prefix wins (`\improper` vs `\i`, `\n` handled below).
+            // `\nHello` lexes as one word: an escape followed by plain letters.
+            if !KNOWN_MACROS.contains(&word.as_str()) && (word.starts_with('n') || word.starts_with('t')) {
+                let ch = if word.starts_with('n') { '\n' } else { '\t' };
+                lit.push(ch);
+                key.push(ch);
+                lit.push_str(&word[1..]);
+                key.push_str(&word[1..]);
+                continue;
+            }
+            let swallow_space = chars.peek() == Some(&' ');
+            let mac = match word.as_str() {
+                "the" | "The" => Some(Macro::The { cap: word == "The" }),
+                "a" | "an" | "A" | "An" => Some(Macro::A { cap: word.starts_with('A') }),
+                "s" => Some(Macro::S),
+                "he" | "she" | "He" | "She" => Some(Macro::He { cap: word.starts_with(char::is_uppercase) }),
+                "his" | "His" => Some(Macro::His { cap: word == "His" }),
+                "him" => Some(Macro::Him),
+                "himself" | "herself" => Some(Macro::Himself),
+                "hers" => Some(Macro::Hers),
+                "ref" => Some(Macro::Ref),
+                "icon" => Some(Macro::Icon),
+                "th" => Some(Macro::Th),
+                "roman" | "Roman" => Some(Macro::Roman { cap: word == "Roman" }),
+                _ => None,
+            };
+            match (mac, word.as_str()) {
+                (Some(m), _) => {
+                    flush(&mut lit, segs);
+                    key.push('\\');
+                    key.push_str(&word);
+                    if swallow_space && matches!(m, Macro::The { .. } | Macro::A { .. }) {
+                        chars.next();
+                        key.push(' ');
+                    }
+                    segs.push(Seg::Macro(m));
+                }
+                (None, "improper") | (None, "proper") => {
+                    let marker = if word == "improper" { IMPROPER } else { PROPER };
+                    if swallow_space {
+                        chars.next();
+                    }
+                    lit.push(marker);
+                    key.push('\\');
+                    key.push_str(&word);
+                    key.push(' ');
+                }
+                (None, w) if KNOWN_MACROS.contains(&w) => {
+                    // Formatting macros (\b, \red, ...) are dropped.
+                    if swallow_space {
+                        chars.next();
+                    }
+                }
+                (None, w) => {
+                    lit.push_str(w);
+                    key.push_str(w);
+                }
+            }
+            continue;
+        }
+        if n == '.' {
+            let mut look = chars.clone();
+            if look.next() == Some('.') && look.next() == Some('.') && look.next() == Some('.') {
+                chars.next();
+                chars.next();
+                chars.next();
+                lit.push(LEGACY_ESCAPE);
+                lit.push('\x12');
+                key.push_str("\\...");
+                continue;
+            }
+        }
+        chars.next();
+        match n {
+            ' ' => {}
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            '<' => {
+                lit.push_str("&lt;");
+                key.push_str("&lt;");
+            }
+            '>' => {
+                lit.push_str("&gt;");
+                key.push_str("&gt;");
+            }
+            other => {
+                lit.push(other);
+                key.push(other);
+            }
+        }
+    }
+    flush(&mut lit, segs);
+}
+
+/// Process a plain (non-interpolated) DM string literal.
+pub fn parse_plain(raw: &str) -> String {
+    let mut segs = Vec::new();
+    let mut key = String::new();
+    parse_literal(raw, &mut segs, &mut key);
+    segs.into_iter()
+        .filter_map(|s| match s {
+            Seg::Lit(l) => Some(l),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Lower a parsed string literal without losing its raw/cooked distinction.
+pub fn parse_string_literal(literal: &dm::ast::StringLiteral) -> String {
+    if literal.is_raw() {
+        literal.as_str().to_string()
+    } else {
+        parse_plain(literal.as_str())
+    }
+}
+
+pub fn strip_markers(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut out = String::with_capacity(s.len());
+    while let Some(c) = chars.next() {
+        if c == LEGACY_ESCAPE {
+            if matches!(chars.as_str().as_bytes().first(), Some(0..=45)) {
+                chars.next();
+            }
+        } else if c != IMPROPER && c != PROPER {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// (proper, display name without markers)
+pub fn classify_name(name: &str) -> (bool, String) {
+    if let Some(rest) = name.strip_prefix(IMPROPER) {
+        return (false, strip_markers(rest));
+    }
+    if let Some(rest) = name.strip_prefix(PROPER) {
+        return (true, strip_markers(rest));
+    }
+    let bare = strip_markers(name);
+    // BYOND: improper only if the first character is a lowercase letter, i.e.
+    // it has a distinct single-character uppercase form ("zoe", "ǅ", "ⅰ").
+    // Names starting with an uncased letter (李雷, いろは), a digit,
+    // punctuation, a space, "ß" or "ª", and empty names, are proper.
+    let proper = !bare.chars().next().is_some_and(|c| {
+        let mut up = c.to_uppercase();
+        matches!((up.next(), up.next()), (Some(u), None) if u != c)
+    });
+    (proper, bare)
+}
+
+pub fn fmt_num(n: f32) -> String {
+    if n.fract() == 0.0 && n.abs() <= 16_777_216.0 {
+        return format!("{}", n as i64);
+    }
+    fmt_num_prec(n, 6)
+}
+
+/// BYOND number-to-text. Embedding (`fmt_num`) prints integers up to 2^24 in
+/// full; otherwise, and always for `num2text(n, digits)`, C's `%.{prec}g`.
+pub fn fmt_num_prec(n: f32, prec: usize) -> String {
+    if n.is_nan() {
+        return "nan".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    fmt_g(n as f64, prec.max(1))
+}
+
+fn fmt_g(x: f64, prec: usize) -> String {
+    if x == 0.0 {
+        return "0".into();
+    }
+    let exp = x.abs().log10().floor() as i32;
+    // Rounding can bump the exponent (9.999995 -> 10.0000).
+    let sci = format!("{:.*e}", prec - 1, x);
+    let (mant, e) = sci.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap_or(exp);
+    if e < -4 || e >= prec as i32 {
+        let mant = trim_zeros(mant);
+        format!("{}e{}{:02}", mant, if e < 0 { '-' } else { '+' }, e.abs())
+    } else {
+        let decimals = (prec as i32 - 1 - e).max(0) as usize;
+        trim_zeros(&format!("{:.*}", decimals, x)).to_string()
+    }
+}
+
+fn trim_zeros(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+
+/// Whether an object embedded at this point of a template starts a sentence,
+/// which turns its implicit "the" into "The". BYOND decides this from the
+/// template's literal text only: the start of the string and `.`/`!`/`?` begin
+/// a sentence; spaces and quotes keep the state; any other character, and any
+/// embedded value (even an empty string), ends it. HTML tags are skipped: `<`
+/// saves the state and `>` restores it (a `>` without a `<` restores the
+/// initial state).
+struct SentenceStart {
+    at_start: bool,
+    in_tag: bool,
+    saved: bool,
+}
+
+impl SentenceStart {
+    fn new() -> Self {
+        SentenceStart { at_start: true, in_tag: false, saved: true }
+    }
+
+    fn literal(&mut self, s: &str) {
+        for c in s.chars() {
+            if self.in_tag {
+                if c == '>' {
+                    self.in_tag = false;
+                    self.at_start = self.saved;
+                }
+                continue;
+            }
+            match c {
+                '<' => {
+                    self.saved = self.at_start;
+                    self.in_tag = true;
+                }
+                '>' => self.at_start = self.saved,
+                '.' | '!' | '?' => self.at_start = true,
+                ' ' | '\t' | '\n' | '\r' | '"' | '\'' => {}
+                _ => self.at_start = false,
+            }
+        }
+    }
+
+    fn embedded(&mut self) {
+        self.at_start = false;
+    }
+
+    fn capitalize(&self) -> bool {
+        self.at_start && !self.in_tag
+    }
+}
+
+fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
+    let mut out = String::new();
+    let mut pending: Option<Macro> = None;
+    let mut last_arg: Option<usize> = None;
+    let mut sentence = SentenceStart::new();
+    for (i, seg) in tpl.segs.iter().enumerate() {
+        match seg {
+            Seg::Lit(s) => {
+                sentence.literal(s);
+                out.push_str(s);
+            }
+            Seg::Macro(m @ (Macro::The { .. } | Macro::A { .. } | Macro::Ref | Macro::Roman { .. })) => pending = Some(*m),
+            Seg::Macro(Macro::Icon) => {}
+            Seg::Macro(Macro::Th) => {}
+            Seg::Macro(Macro::S) => {
+                if !matches!(last_arg.map(|i| &args[i]), Some(Arg::Num(n)) if *n == 1.0) {
+                    out.push('s');
+                }
+            }
+            Seg::Macro(m) => {
+                // Pronouns refer to the last embedded value, else the next one.
+                let next = tpl.segs[i + 1..].iter().find_map(|s| match s {
+                    Seg::Arg(a) => Some(*a),
+                    _ => None,
+                });
+                let gender = last_arg.or(next).and_then(|a| match &args[a] {
+                    Arg::Atom(s) => Some(s.gender.clone()),
+                    _ => None,
+                });
+                sentence.embedded();
+                out.push_str(&pronoun(*m, gender.as_deref().unwrap_or("neuter")));
+            }
+            Seg::Arg(a) => {
+                last_arg = Some(*a);
+                let at_start = sentence.capitalize();
+                sentence.embedded();
+                // `[expr]\th`: formats the preceding expression as an integer ordinal
+                // (truncating floats toward zero, non-numbers as 0, negatives as "th").
+                if matches!(tpl.segs.get(i + 1), Some(Seg::Macro(Macro::Th))) {
+                    pending = None;
+                    let n = match &args[*a] {
+                        Arg::Num(x) => *x as i64,
+                        _ => 0,
+                    };
+                    use std::fmt::Write;
+                    let _ = write!(out, "{n}{}", ordinal_suffix_i64(n));
+                    continue;
+                }
+                if let Some(Macro::Roman { cap }) = pending {
+                    pending = None;
+                    if let Arg::Num(x) = &args[*a] {
+                        let n = *x as i64;
+                        if n != 0 {
+                            if n.abs() >= 10_000 {
+                                use std::fmt::Write;
+                                let _ = write!(out, "{n}");
+                            } else {
+                                if n < 0 {
+                                    out.push('-');
+                                }
+                                push_roman(&mut out, n.abs(), cap);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if pending == Some(Macro::Ref) {
+                    pending = None;
+                    out.push_str(&match &args[*a] {
+                        Arg::Atom(s) => crate::interp::ref_string(s.id),
+                        Arg::Datum(_, r) => r.to_string(),
+                        Arg::Text(t) => crate::interp::text_ref_string(t.as_str()),
+                        Arg::Num(n) => crate::interp::num_ref_string(*n),
+                    });
+                    continue;
+                }
+                match &args[*a] {
+                    Arg::Datum(shown, _) => {
+                        pending = None;
+                        out.push_str(shown);
+                    }
+                    Arg::Atom(s) => out.push_str(&article_name(s, pending.take(), at_start)),
+                    Arg::Text(t) => match pending.take() {
+                        Some(art @ (Macro::The { .. } | Macro::A { .. })) => {
+                            out.push_str(&article_text(t.as_str(), art));
+                        }
+                        _ => out.push_str(t.as_str()),
+                    },
+                    Arg::Num(n) => {
+                        if matches!(pending.take(), Some(Macro::The { .. } | Macro::A { .. })) {
+                            continue;
+                        }
+                        out.push_str(&fmt_num(*n));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn article_name(s: &AtomSnap, article: Option<Macro>, at_start: bool) -> String {
+    let (proper, bare) = classify_name(&s.name);
+    if proper {
+        return bare;
+    }
+    let plural = &*s.gender == "plural";
+    let art = match article {
+        Some(Macro::A { cap }) => {
+            let word = if plural {
+                "some"
+            } else if bare.chars().next().is_some_and(|c| "aeiouAEIOU".contains(c)) {
+                "an"
+            } else {
+                "a"
+            };
+            cap_if(word, cap)
+        }
+        // An explicit \the is never capitalized automatically.
+        Some(Macro::The { cap }) => cap_if("the", cap),
+        // Embedding an object without an article behaves like \the / \The.
+        _ => cap_if("the", at_start),
+    };
+    format!("{art} {bare}")
+}
+
+fn article_text(text: &str, article: Macro) -> String {
+    let (proper, bare) = classify_name(text);
+    if proper || bare.is_empty() {
+        return bare;
+    }
+    let art = match article {
+        Macro::A { cap } => {
+            let word = if bare.chars().next().is_some_and(|c| "aeiouAEIOU".contains(c)) {
+                "an"
+            } else {
+                "a"
+            };
+            cap_if(word, cap)
+        }
+        Macro::The { cap } => cap_if("the", cap),
+        _ => return bare,
+    };
+    format!("{art} {bare}")
+}
+
+fn cap_if(w: &str, cap: bool) -> String {
+    if !cap {
+        return w.to_string();
+    }
+    let mut c = w.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn ordinal_suffix_i64(n: i64) -> &'static str {
+    if n <= 0 {
+        return "th";
+    }
+    match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    }
+}
+
+fn push_roman(out: &mut String, mut n: i64, cap: bool) {
+    const TABLE: [(i64, &str); 13] = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    for (v, s) in TABLE {
+        while n >= v {
+            if cap {
+                out.push_str(s);
+            } else {
+                out.extend(s.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+            }
+            n -= v;
+        }
+    }
+}
+
+fn pronoun(m: Macro, gender: &str) -> String {
+    let (he, his, him, himself, hers) = match gender {
+        "male" => ("he", "his", "him", "himself", "his"),
+        "female" => ("she", "her", "her", "herself", "hers"),
+        "plural" => ("they", "their", "them", "themselves", "theirs"),
+        _ => ("it", "its", "it", "itself", "its"),
+    };
+    match m {
+        Macro::He { cap } => cap_if(he, cap),
+        Macro::His { cap } => cap_if(his, cap),
+        Macro::Him => him.into(),
+        Macro::Himself => himself.into(),
+        Macro::Hers => hers.into(),
+        _ => String::new(),
+    }
+}
+
+/// Fill a translated template. No articles, no plural `s` — those were English
+/// grammar; the translation decides word order through `{n}`.
+fn fill_translation(tr: &str, args: &[Arg], cat: &Catalog) -> String {
+    let mut out = String::new();
+    let mut rest = tr;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}').and_then(|close| after[..close].parse::<usize>().ok().map(|n| (n, close))) {
+            Some((n, close)) => {
+                if let Some(a) = args.get(n) {
+                    out.push_str(&render_arg(a, cat));
+                }
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn render_arg(a: &Arg, cat: &Catalog) -> String {
+    match a {
+        Arg::Text(t) => t.render(Some(cat)),
+        Arg::Num(n) => fmt_num(*n),
+        Arg::Datum(r, _) => r.to_string(),
+        Arg::Atom(s) => cat.atom_name(s),
+    }
+}

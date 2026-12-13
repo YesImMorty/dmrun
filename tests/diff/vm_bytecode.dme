@@ -1,0 +1,143 @@
+/datum/vm_a
+	var/label = "a"
+
+/datum/vm_b
+	var/label = "b"
+
+/datum/vm_box
+	var/datum/vm_a/item
+	var/val = 10
+
+/datum/vm_box/New(v = 10)
+	val = v
+
+/datum/vm_box/proc/bump(d)
+	val += d
+	return val
+
+/proc/early_return(flag)
+	. = 1
+	if(flag)
+		. = 2
+		return 3
+	return 4
+
+/proc/switch_probe(x)
+	switch(x)
+		if(0)
+			return "zero"
+		if(1.5)
+			return "half"
+		if("k")
+			return "key"
+		if(null)
+			return "null"
+		else
+			return "other"
+
+/proc/switch_range_probe(x)
+	switch(x)
+		if(10 to 20)
+			return "mid"
+		if(-5 to -1)
+			return "neg"
+		else
+			return "out"
+
+/proc/goto_try_probe()
+	var/sum = 0
+	var/i = 0
+	loop_top:
+	if(i >= 3)
+		goto done
+	i += 1
+	try
+		if(i == 2)
+			throw "skip"
+		sum += i
+	catch()
+		sum += 10
+	goto loop_top
+	done:
+	var/after = 99
+	return "[sum]:[after]"
+
+/proc/kv_gc_probe()
+	var/list/L = list()
+	var/datum/vm_box/B = new(41)
+	L["k"] = B
+	B = null
+	var/out = ""
+	for(var/k, v in L)
+		L.Cut()
+		var/datum/vm_box/bv = v
+		out += "[k]=[bv.val]"
+	var/list/L2 = list(new /datum/vm_box(42))
+	for(var/datum/vm_box/x in L2)
+		L2.Cut()
+		out += " [x.val]"
+	return out
+
+/proc/pointer_rebase_probe()
+	var/x = 5
+	var/p = &x
+	spawn(-1)
+		*p = *p + 7
+		world.log << "ptr_neg [x]"
+	var/after_neg = x
+	var/y = 3
+	var/py = &y
+	spawn(0)
+		*py = *py + 9
+	sleep(1)
+	return "[after_neg]:[y]"
+
+/proc/make_box_once(list/calls)
+	calls += 1
+	var/datum/vm_box/B = new(77)
+	return B
+
+/proc/side_inc(list/log_list, v)
+	log_list += v
+	return v
+
+/proc/interp_recv_probe(datum/vm_box/B, list/calls)
+	world.log << "interp [make_box_once(calls).val] [B.val] [refcount(B)] calls=[length(calls)]"
+	world.log << "interp_after [refcount(B)]"
+
+/proc/astype_compiled_probe()
+	var/datum/vm_a/A = new
+	var/datum/vm_b/B = new
+	var/datum/vm_a/t1 = astype(A)
+	var/datum/vm_a/t2 = astype(B)
+	var/datum/vm_box/box = new
+	box.item = astype(A)
+	var/r1 = isnull(t1) ? "null" : t1.label
+	var/r2 = isnull(t2) ? "null" : t2.label
+	var/r3 = isnull(box.item) ? "null" : box.item.label
+	box.item = astype(B)
+	var/r4 = isnull(box.item) ? "null" : box.item.label
+	var/datum/vm_a/t3 = 1 ? astype(A) : astype(B)
+	var/datum/vm_a/t4 = 0 ? astype(A) : astype(B)
+	return "[r1]:[r2]:[r3]:[r4]:[isnull(t3)]:[isnull(t4)]"
+
+/world/New()
+	..()
+	world.log << "ret [early_return(1)] [early_return(0)]"
+	world.log << "sw [switch_probe(-0.0)] [switch_probe(1.5)] [switch_probe("k")] [switch_probe(null)] [switch_probe(2)]"
+	world.log << "swr [switch_range_probe(15)] [switch_range_probe(-3)] [switch_range_probe(100)]"
+	world.log << "gt [goto_try_probe()]"
+	world.log << "kv [kv_gc_probe()]"
+	world.log << "ptr [pointer_rebase_probe()]"
+	interp_recv_probe(new /datum/vm_box(55), list())
+	world.log << "astype [astype_compiled_probe()]"
+	var/list/side = list()
+	var/datum/vm_box/N = null
+	var/datum/vm_box/B = new(5)
+	world.log << "sn1 [isnull(N?.bump(side_inc(side, 1)))] sides=[length(side)]"
+	world.log << "sn2 [B?.bump(side_inc(side, 2))] sides=[length(side)]"
+	spawn(1)
+		world.log << "sp1"
+		spawn(1)
+			world.log << "sp2"
+			del(world)

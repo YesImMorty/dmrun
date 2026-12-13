@@ -1,0 +1,30 @@
+// rgb() and rgb2num() with color spaces and named arguments.
+// (rgb() from HCY is not matched exactly: BYOND's inverse is not documented.)
+#define COLORSPACE_RGB 0
+#define COLORSPACE_HSV 1
+#define COLORSPACE_HSL 2
+#define COLORSPACE_HCY 3
+/proc/show(list/l)
+	var/out = ""
+	for(var/x in l)
+		out += "[x] "
+	return out
+/world/New()
+	world.log << rgb(10, 20, 30)
+	world.log << rgb(10, 20, 30, 40)
+	world.log << rgb(10, 20, 30, space = COLORSPACE_RGB)
+	world.log << rgb(r = 1, g = 2, b = 3)
+	world.log << rgb(r = 1, g = 2, b = 3, a = 4)
+	world.log << rgb(300, -5, 128.4)
+	for(var/h in list(0, 45, 120, 200, 300, 359, 360))
+		world.log << "hsv [h]: [rgb(h, 80, 60, space = COLORSPACE_HSV)] hsl [h]: [rgb(h, 80, 60, space = COLORSPACE_HSL)]"
+	world.log << rgb(120, 50, 50, 128, COLORSPACE_HSL)
+	world.log << rgb(h = 30, s = 100, v = 100)
+	world.log << rgb(h = 30, s = 100, l = 50)
+	world.log << rgb(h = 30, s = 100, l = 50, a = 200)
+	world.log << rgb(0, 0, 100, space = COLORSPACE_HSL)
+	world.log << rgb(0, 0, 0, space = COLORSPACE_HSV)
+	for(var/c in list("#ff8000", "#123456", "#808080", "#ffffff", "#000000", "#4080c0", "#ff800040", "#f80"))
+		world.log << "[c]: rgb [show(rgb2num(c))]hsv [show(rgb2num(c, COLORSPACE_HSV))]hsl [show(rgb2num(c, COLORSPACE_HSL))]hcy [show(rgb2num(c, COLORSPACE_HCY))]"
+	world.log << show(rgb2num("#5e5a3a", COLORSPACE_HSL))
+	del world

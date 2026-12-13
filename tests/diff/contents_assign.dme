@@ -1,0 +1,43 @@
+// Assigning a list to an atom's contents.
+/world
+	maxx = 3
+	maxy = 3
+	maxz = 1
+/area/one
+/area/two
+/obj/box
+/obj/thing
+/proc/where(atom/A)
+	return A.loc ? "[A.loc.name]" : "null"
+/world/New()
+	var/obj/box/B = new(locate(1,1,1))
+	B.name = "box"
+	var/obj/thing/a = new(B)
+	a.name = "a"
+	var/obj/thing/b = new
+	b.name = "b"
+	var/obj/thing/c = new(locate(2,2,1))
+	c.name = "c"
+	B.contents = list(b, c)
+	world.log << "a=[where(a)] b=[where(b)] c=[where(c)] len=[B.contents.len]"
+	B.contents = list()
+	world.log << "b=[where(b)] c=[where(c)] len=[B.contents.len]"
+	var/area/two/T = new
+	T.name = "two"
+	var/turf/t1 = locate(1,1,1)
+	var/turf/t2 = locate(2,1,1)
+	var/turf/t3 = locate(3,3,1)
+	var/area/before = t1.loc
+	T.contents = list(t1, t2)
+	world.log << "t1=[t1.loc == T] t2=[t2.loc == T] t3=[t3.loc == before] n=[T.contents.len]"
+	var/objs = 0
+	for(var/obj/O in T)
+		objs++
+	var/turfs = 0
+	for(var/turf/U in T)
+		turfs++
+	world.log << "in-loop objs=[objs] turfs=[turfs] has box=[(B in T)]"
+	var/list/L = list(t3)
+	T.contents = L
+	world.log << "t1 still=[t1.loc == T] t3=[t3.loc == T] t1 back=[t1.loc == before] t1 loc=[t1.loc ? t1.loc.type : "null"] before=[before.type]"
+	del world

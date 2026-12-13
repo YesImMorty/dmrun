@@ -1,0 +1,225 @@
+export interface Telemetry {
+  online: boolean;
+  ready: boolean;
+  phase: string;
+  players: number;
+  tick: number;
+  tick_lag_ms: number;
+  uptime_secs: number;
+  boot: number;
+  world_name?: string;
+  sampled_at_ms: number;
+}
+export interface Runtime {
+  state: string;
+  pid?: number;
+  started_at_ms?: number;
+  git_commit?: string;
+  previous_commit?: string;
+  git_branch?: string;
+  git_dirty: boolean;
+  last_pull_at_ms?: number;
+  pending_deploy: boolean;
+  crash_count: number;
+  telemetry?: Telemetry;
+}
+export interface Merge {
+  pr_number: number;
+  title: string;
+  enabled: boolean;
+  commit_sha?: string;
+  last_status: string;
+  last_message: string;
+}
+export interface Instance {
+  id: string;
+  name: string;
+  repo_url: string;
+  branch: string;
+  dme_path: string;
+  worktree_dir?: string | null;
+  auto_pull_interval_mins: number;
+  auto_deploy_mode: "manual" | "round_end" | "immediate";
+  webhook_secret: string;
+  http_port: number;
+  bind_addr: string;
+  byond_native_port?: number | null;
+  byond_topic_port?: number | null;
+  lenient: boolean;
+  fast_init: boolean;
+  no_cache: boolean;
+  hot_reload: boolean;
+  hot_reload_watch: boolean;
+  defines: string[];
+  auth_mode: "legacy" | "pubkey" | "email" | "email-verify" | "sso";
+  server_name: string;
+  server_desc: string;
+  server_region: string;
+  server_tags: string[];
+  public_url: string;
+  hub_url: string;
+  hub_public_key: string;
+  admin_token: string;
+  auto_restart: boolean;
+  extra_args: string[];
+  extra_env: Record<string, string>;
+  test_merges: Merge[];
+  runtime: Runtime;
+  resolved_worktree_dir: string;
+  webhook_path: string;
+}
+export interface Info {
+  version?: string;
+  auth_required?: boolean;
+  workspace_root?: string;
+  dmrun_bin?: string;
+  instances_count?: number;
+  running_count?: number;
+  mode?: string;
+}
+export interface FileEntry {
+  path: string;
+  name: string;
+  size: number;
+}
+export interface ConfigEntry {
+  line: number;
+  key: string;
+  value: string;
+  comment: string;
+  kind: string;
+}
+export interface ConfigFile {
+  path: string;
+  format: string;
+  raw: string;
+  entries: ConfigEntry[];
+  size_bytes: number;
+  modified_ms: number;
+}
+export interface Sync {
+  ok?: boolean;
+  error?: string;
+  commit: string;
+  previous_commit?: string;
+  branch: string;
+  changed_files: string[];
+  has_conflicts: boolean;
+  message: string;
+}
+export interface State {
+  name: string;
+  dirs: number;
+  frames: number;
+  delays: number[];
+  rewind: boolean;
+  loop_count: number;
+  movement: boolean;
+  hotspot: [number, number] | null;
+  first_slot: number;
+}
+export interface Sheet {
+  path: string;
+  width: number;
+  height: number;
+  sheet_width: number;
+  sheet_height: number;
+  cols: number;
+  rows: number;
+  states: State[];
+}
+export interface Gags {
+  path: string;
+  name: string;
+  states: string[];
+  color_slots: number;
+  color_ids: number[];
+  inferred_icon_path?: string;
+  raw_config: unknown;
+}
+export interface Render {
+  width: number;
+  height: number;
+  png_base64: string;
+  missing_icon?: string;
+  layers: {
+    layer_type: string;
+    icon_state?: string;
+    blend_mode: string;
+    applied_color?: string;
+    found: boolean;
+  }[];
+}
+export interface MapSummary {
+  width: number;
+  height: number;
+  z_level: number;
+  z_levels: number[];
+  total_keys: number;
+  areas: number;
+  unique_areas: number;
+  turfs: number;
+  objs: number;
+  mobs: number;
+  minimap_width: number;
+  minimap_height: number;
+  scale: number;
+  minimap_png_base64: string;
+  legend: { id: string; label: string; color: string; count: number }[];
+}
+export interface Tile {
+  x: number;
+  y: number;
+  z: number;
+  key: string;
+  prefabs: { path: string; kind: string; vars: { key: string; value: string }[] }[];
+}
+export interface Hit {
+  x: number;
+  y: number;
+  z: number;
+  path: string;
+  kind: string;
+  key: string;
+}
+export interface Hot {
+  enabled: boolean;
+  watch: boolean;
+  watched_files: number | string[];
+  reload_count: number;
+  failed_reload_count: number;
+  last_reload_ms: number;
+  last_changed_files: string[];
+  recompiled_procs: string[];
+  total_procs_reloaded: number;
+  total_assets_reloaded: number;
+  rsc_rev: number;
+  skin_rev: number;
+  client_rev: number;
+  errors: unknown[];
+}
+export interface ProfileRow {
+  name: string;
+  calls: number;
+  self_ms?: number;
+  total_ms: number;
+  share_pct: number;
+}
+export interface Profile {
+  active?: boolean;
+  ticks?: { count: number; mean_ms: number } | number;
+  phases_ms?: Record<string, { total_ms: number; pct: number } | number>;
+  top_procs?: ProfileRow[];
+  top_natives?: ProfileRow[];
+}
+export interface Repro {
+  ok: boolean;
+  matched: boolean;
+  dmrun_stdout: string;
+  byond_stdout: string;
+  dmrun_ms: number;
+  byond_ms: number;
+  byond_available?: boolean;
+  error?: string;
+  diff?: string;
+}

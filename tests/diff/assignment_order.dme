@@ -1,0 +1,50 @@
+var/list/global_list
+/proc/clear_global()
+ global_list = null
+ return 9
+/proc/build_nested(list/L, list/keys, depth = 1)
+ if(depth == keys.len)
+  L["[keys[depth]]"] = 7
+ else
+  var/list/child = list()
+  L["[keys[depth-1]]"] = build_nested(child, keys, ++depth)
+ return L
+/world/New()
+ var/list/L = list(0, 0, 0)
+ var/i = 1
+ L[i] = ++i
+ world.log << "assign [i] [L[1]] [L[2]]"
+ i = 1
+ L[i] += ++i
+ world.log << "compound [i] [L[1]] [L[2]]"
+ L = list(0, 0, 0)
+ i = 1
+ L[i] ||= ++i
+ world.log << "or [i] [L[1]] [L[2]]"
+ L = list(10, 20, 0)
+ i = 1
+ L[i] &&= ++i
+ world.log << "and [i] [L[1]] [L[2]]"
+ L = list(10, 20, 0)
+ i = 1
+ L[i++] = ++i
+ world.log << "both [i] [L[1]] [L[2]] [L[3]]"
+ L = list(0, 0, 0)
+ i = 1
+ L?[i] = ++i
+ world.log << "safe [i] [L[1]] [L[2]]"
+ L = list(0, 0, 0)
+ i = 1
+ L?[i] += ++i
+ world.log << "safe-compound [i] [L[1]] [L[2]]"
+ L = null
+ i = 1
+ L?[i] = ++i
+ world.log << "safe-null [i]"
+ global_list = list(0, 0)
+ var/list/old = global_list
+ global_list?[1] = clear_global()
+ world.log << "safe-base [isnull(global_list)] [old[1]]"
+ var/list/tree = build_nested(list(), list("a", "b", "c"))
+ world.log << "nested [tree["a"]["b"]["c"]]"
+ del(world)

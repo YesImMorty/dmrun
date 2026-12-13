@@ -1,0 +1,24 @@
+// gradient(): color stops as arguments or a list, positions, loop and color spaces.
+#define COLORSPACE_HSV 1
+#define COLORSPACE_HSL 2
+/world/New()
+	world.log << gradient("#000000", "#ffffff", 0.5)
+	world.log << gradient("#ff0000", "#0000ff", 0.25)
+	world.log << gradient("#ff0000", "#0000ff", 0)
+	world.log << gradient("#ff0000", "#0000ff", 1)
+	world.log << gradient("#ff0000", "#0000ff", 1.5)
+	world.log << gradient("#ff0000", "#0000ff", -1)
+	world.log << gradient(list("#ff0000", "#00ff00", "#0000ff"), 0.5)
+	world.log << gradient(list("#ff0000", "#00ff00", "#0000ff"), 0.75)
+	world.log << gradient(list(0, "#ff0000", 0.2, "#00ff00", 1, "#0000ff"), 0.1)
+	world.log << gradient(list(0, "#ff0000", 0.2, "#00ff00", 1, "#0000ff"), 0.6)
+	world.log << gradient(list(0, "#000000", 10, "#ffffff"), 4)
+	world.log << gradient(list("#ff000080", "#00ff00ff"), 0.5)
+	world.log << gradient(list("#ff0000", "#0000ff", "loop"), 1.25)
+	world.log << gradient("#ff0000", "#0000ff", space = COLORSPACE_HSV, 0.5)
+	world.log << gradient("#ff0000", "#0000ff", space = COLORSPACE_HSL, 0.5)
+	world.log << gradient(list("#ff0000", "#0000ff", "space" = COLORSPACE_HSV), 0.5)
+	var/list/stops = list("#ff0000", "#ffff00", "#00ff00")
+	world.log << gradient(stops, 0.9)
+	world.log << gradient(list(0.5, "#ff0000"), 0.1)
+	del world

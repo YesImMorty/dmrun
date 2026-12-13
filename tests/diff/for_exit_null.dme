@@ -1,0 +1,100 @@
+/datum/holder
+	var/member = "init_m"
+	proc/go()
+		for(member in list("x", "y"))
+			if(member == "z")
+				break
+		world.log << "member_normal: [isnull(member) ? "NULL" : member]"
+		member = "init_m2"
+		for(member in list())
+			world.log << "member_empty_body"
+		world.log << "member_empty: [isnull(member) ? "NULL" : member]"
+		for(member in list("x", "y"))
+			if(member == "x")
+				break
+		world.log << "member_break: [isnull(member) ? "NULL" : member]"
+
+/proc/test_goto()
+	var/g = "init_g"
+	for(g in list("a", "b"))
+		if(g == "a")
+			goto escaped
+	escaped:
+	world.log << "goto_out: [isnull(g) ? "NULL" : g]"
+
+/world/New()
+	var/list/L = list("a" = 1, "b" = 2, "c" = 3)
+	var/k = "init"
+	for(k in L)
+		if(k == "z")
+			break
+	world.log << "list_normal: [isnull(k) ? "NULL" : k]"
+
+	for(k in L)
+		if(k == "b")
+			break
+	world.log << "list_break: [isnull(k) ? "NULL" : k]"
+
+	var/k2 = "keep"
+	for(k2 in list())
+		world.log << "empty_body"
+	world.log << "list_empty: [isnull(k2) ? "NULL" : k2]"
+
+	k2 = "keep"
+	for(k2 in null)
+		world.log << "null_body"
+	world.log << "in_null: [isnull(k2) ? "NULL" : k2]"
+
+	k2 = "keep"
+	for(k2 in 42)
+		world.log << "num_body"
+	world.log << "in_num: [isnull(k2) ? "NULL" : k2]"
+
+	var/obj/o
+	for(o in list(1, 2, 3))
+		world.log << "typed_body"
+	world.log << "typed_skip: [isnull(o) ? "NULL" : o]"
+
+	var/k3 = "initk"
+	var/v3 = "initv"
+	for(k3, v3 in L)
+		if(k3 == "z")
+			break
+	world.log << "kv_normal: k=[isnull(k3) ? "NULL" : k3] v=[isnull(v3) ? "NULL" : v3]"
+
+	k3 = "initk"
+	v3 = "initv"
+	for(k3, v3 in L)
+		if(k3 == "a")
+			break
+	world.log << "kv_break: k=[isnull(k3) ? "NULL" : k3] v=[isnull(v3) ? "NULL" : v3]"
+
+	k3 = "initk"
+	v3 = "initv"
+	for(k3, v3 in list())
+		world.log << "kv_empty_body"
+	world.log << "kv_empty: k=[isnull(k3) ? "NULL" : k3] v=[isnull(v3) ? "NULL" : v3]"
+
+	k3 = "initk"
+	v3 = "initv"
+	for(k3, v3 in null)
+		world.log << "kv_null_body"
+	world.log << "kv_null: k=[isnull(k3) ? "NULL" : k3] v=[isnull(v3) ? "NULL" : v3]"
+
+	var/i
+	for(i in 1 to 3)
+		if(i == 9)
+			break
+	world.log << "range_normal: [isnull(i) ? "NULL" : i]"
+
+	var/t = "init_t"
+	for(t in list("a", "b"))
+		if(t == "b")
+			continue
+	world.log << "continue_last: [isnull(t) ? "NULL" : t]"
+
+	test_goto()
+
+	var/datum/holder/H = new
+	H.go()
+	shutdown()

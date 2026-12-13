@@ -1,0 +1,38 @@
+// Which vars an `appearance` assignment replaces on an atom, by source.
+/obj/thing
+/proc/fresh()
+	var/obj/thing/T = new
+	T.screen_loc = "keep:1,1"
+	T.dir = EAST
+	T.name = "before"
+	return T
+/proc/show(label, obj/thing/T)
+	world.log << "[label]: screen_loc=[T.screen_loc] dir=[T.dir] name=[T.name]"
+/world/New()
+	var/obj/thing/T
+	var/image/I = image(null, icon_state = "s")
+	I.name = "img"
+	I.dir = NORTH
+	T = fresh(); T.appearance = I.appearance; show("image().appearance", T)
+	T = fresh(); T.appearance = I; show("image()", T)
+	var/image/I2 = new
+	I2.name = "img2"
+	I2.dir = NORTH
+	I2.screen_loc = "img:2,2"
+	T = fresh(); T.appearance = I2.appearance; show("new image.appearance", T)
+	var/mutable_appearance/M = new
+	M.name = "ma"
+	M.dir = NORTH
+	T = fresh(); T.appearance = M; show("mutable_appearance", T)
+	T = fresh(); T.appearance = M.appearance; show("mutable_appearance.appearance", T)
+	M.screen_loc = "ma:3,3"
+	T = fresh(); T.appearance = M; show("mutable_appearance+sl", T)
+	var/obj/other = new
+	other.name = "other"
+	other.dir = NORTH
+	T = fresh(); T.appearance = other.appearance; show("obj.appearance", T)
+	other.screen_loc = "other:4,4"
+	T = fresh(); T.appearance = other.appearance; show("obj+sl.appearance", T)
+	var/mutable_appearance/C = new(T)
+	world.log << "copy of obj: screen_loc=[C.screen_loc] dir=[C.dir]"
+	del world

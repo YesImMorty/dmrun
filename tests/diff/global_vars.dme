@@ -1,0 +1,19 @@
+var/global/a = 10
+var/global/b = "before"
+var/global/datum/reader/reader = new
+
+/datum/reader/New()
+	var/list/v = global.vars
+	world.log << "initializing [isnull(v["reader"])] [v["a"]]"
+
+/world/New()
+	var/list/v = global.vars
+	world.log << "[("a" in v)] [("b" in v)] [v["a"]] [v["b"]]"
+	a = 20
+	v["b"] = "after"
+	world.log << "[v["a"]] [global.b]"
+	var/list/snapshot = v.Copy()
+	a = 30
+	v["b"] = "later"
+	world.log << "[snapshot["a"]] [snapshot["b"]] [v["a"]] [v["b"]]"
+	del world

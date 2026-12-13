@@ -1,0 +1,8 @@
+"a" = (/turf,/area/test{name = "Cafe"; values = list("x" = 4)})
+"b" = (/turf,/area/test{values = list("x" = 4.0); name = ("Cafe")})
+"c" = (/turf,/area/test{name = "Cafe"; values = list("x" = 5)})
+"d" = (/turf,/area/test)
+"e" = (/turf,/area/test{name = "Default"})
+(1,1,1) = {"
+abcded
+"}

@@ -1,0 +1,5 @@
+#include "repeated_map.dmm"
+#include "repeated_map.dmm"
+/world/New()
+    world.log << "levels [world.maxz]"
+    shutdown()

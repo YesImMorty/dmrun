@@ -1,0 +1,21 @@
+/world/New()
+	var/bytes = ""
+	for(var/i = 32 to 126)
+		bytes += ascii2text(i)
+	world.log << url_encode(bytes)
+	world.log << url_encode(bytes, 1)
+	world.log << url_encode("é 中文\t\n")
+	world.log << url_encode("é 中文\t\n", 1)
+	world.log << url_encode("http://host/hi%20there?q=a+b#frag", 1)
+	world.log << url_encode("%2f %zz %2", -1)
+	world.log << url_encode("a b", 0.5)
+	for(var/value in list(null, 123, /datum, list(1), new /datum))
+		world.log << "[json_encode(url_encode(value))] [json_encode(url_decode(value))]"
+	for(var/value in list("+%2B a%20b %c3%A9 %e4%b8%ad", "x% x%1 x%Q1 x%1Q x%中", "%%41 %00y", "x%0D%0Ay%0A", "%fe%c3%80", "%0d%0A%0a"))
+		var/decoded = url_decode(value)
+		world.log << json_encode(decoded)
+	world.log << "[text2ascii(url_decode("%+F"))] [text2ascii(url_decode("%-2"))] [text2ascii(url_decode("% 1"))]"
+	for(var/encoded in list("%ff", "a%ffb", "a%ff%26b", "%c3%a9%ff%ff"))
+		var/decoded = url_decode(encoded)
+		world.log << "[length(decoded)] [length_char(decoded)] [text2ascii(decoded)] [url_encode(decoded)]"
+	del world

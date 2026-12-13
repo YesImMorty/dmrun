@@ -1,0 +1,41 @@
+/proc/out(t)
+	world.log << t
+/world/New()
+	..()
+	out("[7 / 2] [7 % 3] [-7 % 3] [7.5 % 2] [2 ** 10] [2 ** 0.5] [-3 ** 2]")
+	out("[round(2.5)] [round(-2.5)] [round(2.567, 0.1)] [round(17, 5)] [floor(-1.5)] [ceil(-1.5)] [abs(-3)]")
+	out("[min(3, 1, 2)] [max(3, 1, 2)] [min(list(5, 4))] [clamp(15, 0, 10)] [clamp(-5, 0, 10)]")
+	out("[5 & 3] [5 | 3] [5 ^ 3] [~0] [1 << 4] [256 >> 2] [16777215 + 1]")
+	out("[1 && 2] [0 && 2] [0 || 3] [null || "x"] [!0] [!"a"] [!""]")
+	out("[1 == 1.0] [1 != 2] [null == 0] [null == ""] ["1" == 1] [2 <=> 3] [3 <=> 3]")
+	out("[10000000] [16777216] [16777217] [99999999] [0.1 + 0.2] [1e6] [123456.7] [1234567.8] [-0.000012345]")
+	out("[3 > 2 ? "yes" : "no"] [0 ? "yes" : "no"]")
+	var/i = 5
+	out("[i++] [i] [++i] [i--] [--i] [i]")
+	i += 3
+	i -= 1
+	i *= 2
+	i /= 4
+	out("[i]")
+	var/j = 7
+	j %= 4
+	j |= 8
+	j &= 9
+	j ^= 3
+	j <<= 2
+	j >>= 1
+	out("[j]")
+	var/n
+	n += 5
+	out("[n] [isnull(n)]")
+	out("[text2num("1e3")] [text2num("0x10")] [text2num("-.5")] [num2text(255, 2)] [num2text(1234.5678, 8)]")
+	out("[sqrt(16)] [round(sin(30), 0.001)] [round(cos(60), 0.001)]")
+	var/na
+	var/nb
+	var/list/NL = list(1, 2)
+	out("[isnull(na + nb)] [na + nb] [isnull(na + 1)] [na + 1] [length(na + NL)] [na + "x"] [isnull(na - nb)] [na - nb] [na * 2] [1 - na]")
+	out("[isnull(na + na + NL)] [length(na + na + NL)]")
+	var/lo = 0
+	var/hi = -3
+	out("[clamp(5, lo, hi)] [clamp(-5, lo, hi)] [clamp(-1, lo, hi)] [clamp(2, 1, 1)]")
+	del(world)

@@ -1,0 +1,33 @@
+#define PROC_REF(X) (nameof(.proc/##X))
+#define TYPE_PROC_REF(TYPE, X) (nameof(##TYPE.proc/##X))
+#define GLOBAL_PROC_REF(X) (/proc/##X)
+/datum/thing/proc/foo(a)
+	world.log << "foo [a]"
+/datum/thing/proc/go()
+	world.log << "[PROC_REF(foo)] [TYPE_PROC_REF(/datum/thing, foo)] [GLOBAL_PROC_REF(bar)]"
+	call(src, PROC_REF(foo))(1)
+	call(src, TYPE_PROC_REF(/datum/thing, foo))(2)
+	call(GLOBAL_PROC_REF(bar))(3)
+/datum/other/proc/foo(a)
+	world.log << "other foo [a]"
+/proc/bar(a)
+	world.log << "bar [a]"
+// Proc paths as var defaults (compile-time values), used as list keys.
+/datum/meta
+	var/body_path = /datum/thing/proc/foo
+	var/global_path = /proc/bar
+/world/New()
+	var/datum/thing/T = new
+	T.go()
+	var/datum/meta/M = new
+	var/list/L = list()
+	L[M.body_path] = "found"
+	world.log << "default: [M.body_path] [M.global_path] [isnull(M.body_path)]"
+	world.log << "lookup: [L[/datum/thing/proc/foo]] [M.body_path == /datum/thing/proc/foo]"
+	call(T, M.body_path)(4)
+	// Same proc name on two types: two different keys.
+	var/list/K = list()
+	K[/datum/thing/proc/foo] = "thing"
+	K[/datum/other/proc/foo] = "sub"
+	world.log << "keys: [K[/datum/thing/proc/foo]] [K[/datum/other/proc/foo]] [length(K)]"
+	del(world)

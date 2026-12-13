@@ -1,0 +1,46 @@
+/proc/check_decode(text, flags)
+	try
+		var/result = json_decode(text, flags)
+		world.log << "[isnum(result)] [json_encode(result)]"
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	var/list/L = list("z" = 1, "a" = list(1, 2), "x", "n" = null, "last" = list())
+	world.log << json_encode(L)
+	world.log << json_encode(L, JSON_PRETTY_PRINT)
+	world.log << json_encode(list(1, "z" = 1, null, /obj))
+	world.log << json_encode(list("é🌸", "</a>", "\t\n", 1.234567, 0.1, 1e-10, 1e20))
+	world.log << json_encode(list(matrix(1, 2, 3, 4, 5, 6), vector(2, 3), /obj, 1.#INF, -1.#INF, 1.#IND), JSON_PRETTY_PRINT)
+	var/list/C = list()
+	C.Add(list(C))
+	world.log << json_encode(C)
+	C.Cut()
+	var/list/child = list(4)
+	world.log << json_encode(list(child, child))
+	world.log << json_encode(json_decode("{\"z\":1,\"a\":2,\"z\":3}"))
+	world.log << json_encode(json_decode("\[1, /* comment */ 2,// line\n3]"))
+	check_decode("\[1, /* comment */ 2]", 0)
+	check_decode("\[1, /* comment */ 2]", JSON_STRICT | JSON_ALLOW_COMMENTS)
+	check_decode("{a:'text',2:true}", 0)
+	check_decode("{a:1}", JSON_STRICT)
+	check_decode("\[1,]", JSON_STRICT)
+	check_decode("1 2", JSON_STRICT)
+	check_decode(42, JSON_STRICT)
+	check_decode("1/* comments disabled */", JSON_STRICT)
+	check_decode("1/* unfinished", JSON_ALLOW_COMMENTS)
+	check_decode("01", JSON_STRICT)
+	check_decode("1e+", JSON_STRICT)
+	check_decode("1e39", JSON_STRICT)
+	check_decode("\"x\ny\"", JSON_STRICT)
+	check_decode("NaN", 0)
+	check_decode("{\"__number__\":\"NaN\"}", 0)
+	check_decode("{\"__number__\":\"NaN\"}", JSON_STRICT)
+	var/deep = 7
+	var/encoded = "7"
+	for(var/i in 1 to 21)
+		deep = list(deep)
+		encoded = "\[[encoded]]"
+	world.log << "[length(json_encode(deep))] [findtext(json_encode(deep), "null")]"
+	check_decode(encoded, JSON_STRICT)
+	del world

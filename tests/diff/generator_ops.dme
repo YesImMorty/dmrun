@@ -1,0 +1,10 @@
+/world/New()
+    var/generator/G = generator("vector", vector(1, 2), vector(1, 2))
+    var/generator/N = -G
+    var/vector/n = N.Rand()
+    world.log << "negative [n.x] [n.y]"
+    var/generator/A = generator("num", 1, 1)
+    var/generator/B = generator("num", 2, 2)
+    var/generator/M = A * B
+    world.log << "nested [M.Rand()]"
+    del(world)

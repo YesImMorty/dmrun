@@ -1,0 +1,24 @@
+// Lightweight DMRun Hub BYOND one-click authentication world.
+// Host with: dmrun run auth.dme --http 8386 --byond-native 8382 --auth-mode email
+
+/world
+	name = "DMRun BYOND 账号认证 / DMRun Hub Auth"
+	maxx = 5
+	maxy = 5
+	maxz = 1
+
+/turf
+	name = "认证大厅"
+
+/mob
+	name = "认证访客"
+
+/client
+	authenticate = 1
+
+/client/New()
+	..()
+	src << "<span class='notice'><b>DMRun Hub：</b>BYOND 身份验证已完成，您可以返回浏览器页面或关闭此窗口。（如使用代理或不同网络，请复制上方聊天栏显示的 8 位登录码。）</span>"
+	spawn(100)
+		if(src)
+			del(src)

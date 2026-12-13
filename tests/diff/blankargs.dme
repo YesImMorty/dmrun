@@ -1,0 +1,22 @@
+/proc/describe(a = "A", b = "B", c = "C", d = "D")
+ world.log << "[args.len]:[a],[b],[c],[d]"
+/proc/count_slots(...)
+ world.log << "slots [args.len]"
+/proc/mixed_slots(first = 42, ...)
+ world.log << "mixed [args.len] [first]"
+/world/New()
+ describe()
+ describe(1,,3)
+ describe(,2,)
+ describe(1,,,4)
+ describe(,,,)
+ count_slots()
+ count_slots(1,)
+ count_slots(,2,)
+ count_slots(,,,)
+ count_slots(1,,4,5,6)
+ mixed_slots()
+ mixed_slots(7,,9)
+ var/list/l = list(1,,3,,)
+ world.log << "list [l.len]:[l[1]],[isnull(l[2])],[l[3]],[isnull(l[4])]"
+ del(world)

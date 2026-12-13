@@ -1,0 +1,45 @@
+// Ordering of spawn/sleep/waitfor across tasks.
+/proc/out(t)
+	world.log << "[world.time]: [t]"
+
+/proc/sleeper(name, d)
+	out("[name] start")
+	sleep(d)
+	out("[name] woke")
+	return "[name] done"
+
+/proc/nowait(name)
+	set waitfor = FALSE
+	out("[name] nowait start")
+	sleep(3)
+	out("[name] nowait woke")
+	return "nw"
+
+/proc/waiter()
+	out("waiter calls sleeper")
+	var/r = sleeper("inner", 2)
+	out("waiter got [r]")
+
+/proc/nowaiter()
+	var/r = nowait("B")
+	out("nowaiter got [isnull(r) ? "null" : r] immediately")
+
+/world/New()
+	..()
+	out("boot")
+	spawn(5)
+		out("spawn 5")
+	spawn(1)
+		out("spawn 1")
+	spawn()
+		out("spawn 0")
+	waiter()
+	nowaiter()
+	out("after calls")
+	var/x = 1
+	spawn(2)
+		out("spawn sees x=[x]")
+	x = 2
+	sleep(10)
+	out("boot woke at end, x=[x]")
+	del(world)

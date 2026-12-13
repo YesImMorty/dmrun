@@ -1,0 +1,19 @@
+/world/New()
+    var/icon/I = icon('icons/walls.dmi',"riveted")
+    I.DrawBox("#80402080",1,1)
+    for(var/factor in list(0,0.5,1,1.5,2))
+        var/icon/scaled = I * factor
+        world.log << "factor [factor] [scaled.GetPixel(1,1)]"
+    var/icon/alias = I
+    var/icon/dark = I * "#808080"
+    world.log << "result [dark.GetPixel(1,1)] original [I.GetPixel(1,1)]"
+    I *= "#808080"
+    world.log << "mutated [alias.GetPixel(1,1)]"
+    var/savefile/F = new
+    F["art"] << I
+    var/icon/saved
+    F["art"] >> saved
+    world.log << "saved [istype(saved,/icon)] [saved.GetPixel(1,1)]"
+    saved.Crop(1,1,3,4)
+    world.log << "size [saved.Width()]x[saved.Height()]"
+    shutdown()

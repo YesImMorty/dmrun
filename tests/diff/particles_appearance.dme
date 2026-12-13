@@ -1,0 +1,11 @@
+/world/New()
+    var/obj/O = new
+    var/obj/copy = new
+    O.particles = new /particles
+    copy.appearance = O.appearance
+    var/image/I = image(null)
+    var/list/fields = I.vars
+    var/has_particles = ("particles" in fields)
+    world.log << "appearance [isnull(copy.particles)]"
+    world.log << "image [has_particles]"
+    del(world)

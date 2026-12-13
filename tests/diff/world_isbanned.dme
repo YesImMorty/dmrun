@@ -1,0 +1,5 @@
+/world/New()
+    ..()
+    var/result = IsBanned("Dmrun Admission Test", "127.0.0.1", "123456789", "seeker")
+    world.log << "ban default: null=[isnull(result)] numeric=[isnum(result)] truth=[!!result]"
+    shutdown()

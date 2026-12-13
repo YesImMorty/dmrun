@@ -1,0 +1,27 @@
+/proc/byte_splice(text, start, end, insert)
+	try
+		world.log << "|[splicetext(text, start, end, insert)]|"
+	catch(var/exception/e)
+		world.log << e.name
+
+/proc/char_splice(text, start, end, insert)
+	try
+		world.log << "|[splicetext_char(text, start, end, insert)]|"
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	byte_splice("abcdef", 5, 3, "X")
+	byte_splice("abcdef", 0, 3, "X")
+	byte_splice("abcdef", 3, 3, "X")
+	byte_splice("abcdef", 99, 0, "X")
+	byte_splice("a界z", 2, 3, "")
+	byte_splice("a界z", 3, 3, "")
+	byte_splice("a界z", 3, 4, "X")
+	byte_splice(123, 2, 3, "X")
+	byte_splice("abc", 2, 3, 9)
+	char_splice("abcd", 4, 2, "X")
+	char_splice("ébc界f", 4, 2, "X")
+	char_splice("ébc界f", -2, 2, "X")
+	char_splice("ébc界f", 3, 4, "X")
+	del world

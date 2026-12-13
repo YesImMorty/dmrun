@@ -1,0 +1,129 @@
+// Appearances: x.appearance snapshots, overlay lists convert and compare by
+// content, appearances are immutable and typeless.
+#define ICON 'icons/walls.dmi'
+
+/proc/iconstate2appearance(icon, iconstate)
+	var/static/image/stringbro = new()
+	stringbro.icon = icon
+	stringbro.icon_state = iconstate
+	return stringbro.appearance
+
+/obj/thing
+	icon = ICON
+	icon_state = "base"
+	layer = 3.5
+
+/proc/show(list/L)
+	var/t = "[L.len]:"
+	for(var/x in L)
+		var/mutable_appearance/m = x
+		t += " [m.icon_state]/[m.layer]"
+	return t
+
+/proc/d(x)
+	var/image/i = x
+	return "L[i.layer] P[i.plane] A[i.alpha] D[i.dir] C[i.color] X[i.pixel_x] F[i.appearance_flags] N[i.name] S[i.icon_state] I[i.icon ? 1 : 0] V[i.invisibility] B[i.blend_mode] M[i.mouse_opacity] O[i.overlays ? i.overlays.len : "null"]"
+
+/world/New()
+	var/obj/thing/T = new
+	world.log << "init [T.overlays ? 1 : 0] [T.overlays.len]"
+	world.log << "img [d(new /image)]"
+	world.log << "ma [d(new /mutable_appearance)]"
+	world.log << "image() [d(image(ICON, "s"))]"
+	world.log << "image(T) [d(image(T))]"
+	world.log << "atom [d(T.appearance)]"
+	var/a = iconstate2appearance(ICON, "a")
+	var/b = iconstate2appearance(ICON, "b")
+	var/mutable_appearance/ma = a
+	var/mutable_appearance/mb = b
+	world.log << "snap [ma.icon_state] [mb.icon_state] [a == b] [a == iconstate2appearance(ICON, "a")]"
+	world.log << "types [a:type] [istype(a, /image)] [istype(a, /mutable_appearance)] [istype(a, /datum)] [istype(new /image, a)]"
+	T.overlays += a
+	T.overlays += b
+	world.log << "add [show(T.overlays)]"
+	T.overlays += "txt"
+	world.log << "text [show(T.overlays)] [d(T.overlays[3])]"
+	var/mutable_appearance/M = new
+	M.icon = ICON
+	M.icon_state = "m"
+	T.overlays += M
+	M.icon_state = "changed"
+	world.log << "snapshot [show(T.overlays)] [T.overlays[4] == M] [T.overlays.Find(M)]"
+	M.icon_state = "m"
+	T.overlays -= M
+	world.log << "remove equal [show(T.overlays)]"
+	var/mutable_appearance/M2 = new
+	M2.icon = ICON
+	M2.icon_state = "dup"
+	T.overlays += M2
+	T.overlays += M2
+	world.log << "dup [show(T.overlays)]"
+	T.overlays -= list(a, b)
+	world.log << "remove list [show(T.overlays)]"
+	T.overlays = null
+	world.log << "null [T.overlays ? 1 : 0] [T.overlays.len]"
+	T.overlays += image(ICON, "st", 5)
+	world.log << "image [show(T.overlays)]"
+	var/list/L = T.overlays.Copy()
+	T.overlays.Cut()
+	world.log << "copy [L.len] [T.overlays.len]"
+	T.overlays = L
+	world.log << "assign [show(T.overlays)]"
+	T.overlays.Cut()
+	T.overlays += ICON
+	world.log << "icon [d(T.overlays[1])]"
+	T.overlays.Cut()
+	T.overlays += /obj/thing
+	world.log << "path [d(T.overlays[1])]"
+	T.overlays.Add("aa", "bb")
+	T.overlays.Remove("aa")
+	world.log << "add/remove [show(T.overlays)] [T.overlays.Find("bb")]"
+	T.overlays.Insert(1, "cc")
+	T.overlays |= "cc"
+	world.log << "insert/or [show(T.overlays)]"
+	var/image/J = new
+	J.appearance = T.appearance
+	var/mutable_appearance/N = new(T)
+	world.log << "app copy [J.icon_state] [J.overlays.len] [N.icon_state] [N.overlays.len] [N.appearance == T.appearance]"
+	T.icon_state = "other"
+	world.log << "after [J.icon_state] [N.icon_state]"
+	T.underlays += M
+	world.log << "under [show(T.underlays)]"
+	var/obj/thing/U = new
+	U.overlays += T
+	var/mutable_appearance/o1 = U.overlays[1]
+	world.log << "atom ov [o1.icon_state] [o1.overlays.len]"
+	try
+		o1.icon_state = "x"
+		world.log << "wrote [o1.icon_state]"
+	catch
+		world.log << "write err"
+	T.dir = 4
+	T.color = "#ff0000"
+	T.alpha = 100
+	T.pixel_x = 3
+	world.log << "vars [d(T.appearance)]"
+	var/obj/thing/V = new
+	V.appearance = T.appearance
+	world.log << "set [d(V)] [V.appearance == T.appearance]"
+	// transform reads as a matrix (a copy), never null.
+	var/obj/X = new
+	var/matrix/T1 = X.transform
+	T1.Scale(2)
+	var/matrix/T2 = X.transform
+	world.log << "transform [T1 ? 1 : 0] [T1.a] [T2.a] [X.transform == X.transform] [istype(X.transform, /matrix)]"
+	X.transform = X.transform.Scale(3)
+	var/matrix/M3 = X.transform
+	world.log << "scaled [M3.a] [M3.e]"
+	var/matrix/T4 = matrix()
+	X.transform = T4
+	T4.Scale(5)
+	var/matrix/T5 = X.transform
+	world.log << "assign copy [T5.a]"
+	var/image/IM = new
+	var/mutable_appearance/MA2 = new
+	world.log << "img transform [IM.transform ? 1 : 0] [MA2.transform ? 1 : 0]"
+	var/mutable_appearance/AP = X.appearance
+	var/matrix/M4 = AP.transform
+	world.log << "app transform [M4.a]"
+	del(world)

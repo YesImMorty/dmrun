@@ -1,0 +1,47 @@
+// A bump-open windoor sleeps through opening and autoclose. The input loop
+// must still process the next direction while the door task is asleep.
+/world
+	fps = 20
+	maxx = 3
+	maxy = 1
+	maxz = 1
+
+/obj/proc/bumped_by(obj/walker/user)
+	set waitfor = 0
+
+/obj/windoor
+	density = 1
+	bumped_by(obj/walker/user)
+		sleep(2)
+		density = 0
+		sleep(4)
+		density = 1
+
+/obj/windoor/synchronous/bumped_by(obj/walker/user)
+	set waitfor = 1
+	sleep(1)
+	user.finished = 1
+
+/obj/walker
+	density = 1
+	var/finished = 0
+	Bump(atom/obstacle)
+		if(istype(obstacle, /obj/windoor))
+			var/obj/windoor/door = obstacle
+			door.bumped_by(src)
+
+/world/New()
+	..()
+	var/obj/walker/player = new(locate(2,1,1))
+	var/obj/windoor/door = new(locate(3,1,1))
+	var/start = time
+	world.log << "bump [player.Move(door.loc,EAST)] elapsed [time - start]"
+	world.log << "walk away [player.Move(locate(1,1,1),WEST)] closed [door.density]"
+	sleep(3)
+	world.log << "open [!door.density] player x [player.x]"
+	sleep(4)
+	world.log << "closed [door.density]"
+	var/obj/windoor/synchronous/other = new
+	other.bumped_by(player)
+	world.log << "explicit wait [player.finished]"
+	del world

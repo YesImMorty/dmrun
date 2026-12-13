@@ -1,0 +1,512 @@
+use serde_json::json;
+use super::native_view::native_flick_icon_slot;
+use crate::byond_media::{encode_flick, FlickTarget, FLICK, NULL_SLOT};
+use crate::interp::*;
+use crate::natives::Flick;
+use crate::value::*;
+
+use std::time::{Duration, Instant};
+
+pub(crate) struct TickUsageSamples {
+    samples: [(f32, f32); 16],
+    next: usize,
+    partial_work: Duration,
+    partial_maps: Duration,
+    budget_scale: f32,
+}
+
+impl Default for TickUsageSamples {
+    fn default() -> Self {
+        Self {
+            samples: [(0.0, 0.0); 16],
+            next: 0,
+            partial_work: Duration::ZERO,
+            partial_maps: Duration::ZERO,
+            budget_scale: 1.0,
+        }
+    }
+}
+
+impl TickUsageSamples {
+    fn finish(&mut self, work: Duration, maps: Duration, lag: f32) -> (f32, f32) {
+        let scale = 1000.0 / (lag * self.budget_scale);
+        self.samples[self.next] = (
+            (work + std::mem::take(&mut self.partial_work)).as_secs_f32() * scale,
+            (maps + std::mem::take(&mut self.partial_maps)).as_secs_f32() * scale,
+        );
+        self.next = (self.next + 1) % self.samples.len();
+        let (cpu, map_cpu) = self.samples.iter().fold((0.0, 0.0), |(a, b), (x, y)| (a + x, b + y));
+        (cpu / 16.0, map_cpu / 16.0)
+    }
+}
+
+impl Vm {
+    /// Does any type define Stat() (BYOND's legacy info panel)?
+    fn stat_defined(&mut self) -> bool {
+        if let Some(b) = self.stat_defined {
+            return b;
+        }
+        let b = self.tree.iter_types().any(|t| t.get().procs.get("Stat").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())));
+        self.stat_defined = Some(b);
+        b
+    }
+
+    /// The client whose Stat() is running.
+    pub fn stat_client(&self) -> Option<ObjId> {
+        self.stat_for
+    }
+
+    /// Run one client's Stat() and send its panels if they changed.
+    fn refresh_stat(&mut self, client: ObjId) {
+        self.stat_collect = Some(("Stats".to_string(), Vec::new()));
+        self.stat_for = Some(client);
+        let mob = self.client_mob(client).map(Value::Ref).unwrap_or(Value::Null);
+        self.top_level(move |vm| vm.call_proc(Value::Ref(client), "Stat", Vec::new(), mob));
+        self.stat_for = None;
+        let Some((_, panels)) = self.stat_collect.take() else { return };
+        let active = self.obj(client).and_then(|o| o.vars.get_sym(crate::interp::sym::STATPANEL)).map(|v| self.flat(v).to_string());
+        if self.clients.get(&client).is_some_and(|c| c.native.is_some()) {
+            let tabs: Vec<String> = panels.iter().map(|(n, _)| n.clone()).collect();
+            let active_idx = active
+                .as_deref()
+                .and_then(|name| tabs.iter().position(|t| t == name))
+                .unwrap_or(0)
+                .min(u16::MAX as usize) as u16;
+            let active_lines = panels
+                .get(active_idx as usize)
+                .map(|(_, lines)| lines.as_slice())
+                .unwrap_or(&[]);
+            let nv = self.clients[&client].native.as_ref().unwrap();
+            let rows: Vec<crate::byond_media::StatRow> = active_lines
+                .iter()
+                .take(u16::MAX as usize)
+                .enumerate()
+                .map(|(i, line)| {
+                    let label = line.get(0).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let text = line.get(1).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                    let value = if let Some(obj) = line.get(2).and_then(|v| v.as_u64()) {
+                        if let Some((kind, dir, app_id)) = nv.movable_stat_info(ObjId(obj as u32)) {
+                            crate::byond_media::StatValue::Atom {
+                                kind,
+                                id: obj as u32,
+                                dir,
+                                app_id,
+                            }
+                        } else {
+                            crate::byond_media::StatValue::Text(text)
+                        }
+                    } else {
+                        crate::byond_media::StatValue::Text(text)
+                    };
+                    crate::byond_media::StatRow {
+                        label,
+                        value,
+                        index: i as u16,
+                    }
+                })
+                .collect();
+            let nv = self.clients.get_mut(&client).unwrap().native.as_mut().unwrap();
+            if tabs.is_empty() && nv.last_native_stat.is_empty() {
+                return;
+            }
+            let bytes = crate::byond_media::encode_statpanels(&tabs, active_idx, &rows);
+            if nv.last_native_stat != bytes {
+                nv.last_native_stat = bytes.clone();
+                self.clients[&client]
+                    .out
+                    .send_native(crate::byond_media::STATPANELS, bytes);
+            }
+            return;
+        }
+        let msg = json!({ "t": "statpanels", "active": active, "panels": panels.iter().map(|(n, l)| json!({ "name": n, "lines": l })).collect::<Vec<_>>() }).to_string();
+        let ids: crate::fast::HashSet<ObjId> = panels.iter().flat_map(|(_, l)| l.iter()).filter_map(|line| line.get(2).and_then(|v| v.as_u64())).map(|i| ObjId(i as u32)).collect();
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.stat_ids = ids;
+            if c.last_stat != msg {
+                c.last_stat = msg.clone();
+                let _ = c.out.send(msg);
+            }
+        }
+    }
+
+    /// Does the game define world/Tick()? (Cached: checked every tick.)
+    fn world_tick_defined(&mut self) -> bool {
+        if let Some(b) = self.world_tick_cache {
+            return b;
+        }
+        let tree = self.tree;
+        let b = self.find_type("/world").and_then(|w| tree[w].procs.get("Tick")).is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some()));
+        self.world_tick_cache = Some(b);
+        b
+    }
+
+    /// world.tick_lag in deciseconds (world.fps = 10 / tick_lag).
+    pub fn tick_lag(&self) -> f32 {
+        match self.obj(self.world).and_then(|w| w.vars.get_sym(crate::interp::sym::TICK_LAG)) {
+            Some(Value::Num(n)) if *n > 0.0 => n.clamp(0.01, 100.0),
+            _ => 1.0,
+        }
+    }
+
+    /// Scale factor applied to the tick budget when reporting `world.tick_usage`
+    /// and `world.cpu`. Defaults to `1.0`. Raised temporarily during automatic
+    /// empty-world fast-init bursts without changing `world.time` or `tick_lag`.
+    pub fn set_fast_init_tick_budget_scale(&mut self, scale: f32) {
+        self.tick_usage_samples.budget_scale =
+            if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    }
+
+    #[inline]
+    pub fn fast_init_tick_budget_scale(&self) -> f32 {
+        self.tick_usage_samples.budget_scale
+    }
+
+    pub fn tick(&mut self) -> Duration {
+        let prof = crate::profiler::vm_hook_active();
+        let vm_start = if prof {
+            crate::profiler::on_vm_tick_begin(self);
+            Some(Instant::now())
+        } else {
+            None
+        };
+        // Session IDs are never reused. Drop replies and dynamic skin controls
+        // for closed sessions before resuming tasks that were waiting on them.
+        if !self.wingets.is_empty() {
+            self.wingets.retain(|_, (client, _)| self.clients.contains_key(client));
+        }
+        if !self.ext.client_controls.is_empty() {
+            self.ext.client_controls.retain(|client, _| self.clients.contains_key(client));
+        }
+        if !self.continuing_pass() {
+            self.tick_count += 1;
+            self.clock_tick_lag = self.tick_lag();
+            if self.tick_count % 20 == 0 {
+                crate::interp::reload_trace_file();
+                self.eval_debug_file();
+            }
+            self.budget = 0;
+            // walk*() steps come before sleeping procs resume (as in BYOND).
+            self.run_walks();
+        }
+        if !self.run_scheduler() {
+            let start = Instant::now();
+            self.send_views();
+            let maps = start.elapsed();
+            let work = self.tick_start.elapsed();
+            if let Some(vm_start) = vm_start {
+                let vm_dur = start.saturating_duration_since(vm_start);
+                crate::profiler::on_vm_tick_end(self, vm_dur, maps, work);
+            }
+            self.tick_usage_samples.partial_work += work;
+            self.tick_usage_samples.partial_maps += maps;
+            return maps; // service host I/O before continuing the same DM tick
+        }
+        // world/Tick(): after sleeping procs and queued commands, before maps go out.
+        if self.world_tick_defined() {
+            let world = Value::Ref(self.world);
+            self.top_level(move |vm| vm.call_proc(world, "Tick", Vec::new(), Value::Null));
+        }
+        let frame_time = self.time;
+        self.time += self.clock_tick_lag;
+        self.clock_tick += 1;
+        let _ = self.flush_savefiles(false);
+        // Legacy info panels: Stat() about once a second.
+        let per_second = (10.0 / self.tick_lag()).round().max(1.0) as u64;
+        if !self.clients.is_empty() && self.stat_defined() {
+            // Preserve each client's cadence without running every Stat() on the same tick.
+            let phase = self.tick_count % per_second;
+            let ids: Vec<ObjId> = self.clients.keys().copied().filter(|id| u64::from(id.0) % per_second == phase).collect();
+            for c in ids {
+                self.refresh_stat(c);
+            }
+        }
+        // The server clock, for client-side animate() playback; finished
+        // animations are forgotten.
+        if self.tick_count % 20 == 1 {
+            let now = frame_time;
+            self.ext.animations.retain(|_, tracks| {
+                tracks.retain(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now);
+                !tracks.is_empty()
+            });
+            if !self.clients.is_empty() {
+                let clock = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string();
+                for c in self.clients.values() {
+                    let _ = c.out.send(clock.clone());
+                }
+            }
+        }
+        let map_start = Instant::now();
+        let vm_dur = vm_start.map(|s| map_start.saturating_duration_since(s));
+        // Render the tick just executed. At the next tick's time a one-tick
+        // animation would expire before its first frame reached a browser.
+        self.caches.view_time = Some(frame_time);
+        self.send_views();
+        self.caches.view_time = None;
+        for (id, flick) in std::mem::take(&mut self.ext.flicks) {
+            let mut ws_msg: Option<String> = None;
+            let obj = self.obj(id);
+            let atom_kind = if obj.is_some_and(|o| o.kind == Kind::Mob) { 1 } else { 2 };
+            let dir = obj.and_then(|o| o.vars.get_sym(sym::DIR))
+                .and_then(Value::as_num).unwrap_or(2.0) as u16;
+            for client in self.clients.values() {
+                if !client.view_contains(id) {
+                    continue;
+                }
+                if client.native.is_some() {
+                    let slot = |path| native_flick_icon_slot(
+                        self.ext.native_resources.as_deref(), &client.out, &self.rsc_root, path,
+                    );
+                    let target = match &flick {
+                        Flick::State { state, icon } => FlickTarget::State {
+                            state: state.clone(),
+                            atom_kind,
+                            atom_id: id.0,
+                            icon_slot: icon.as_deref().and_then(slot).unwrap_or(NULL_SLOT),
+                            dir,
+                        },
+                        Flick::Icon(path) => {
+                            let Some(icon_slot) = slot(path) else { continue };
+                            FlickTarget::Icon { icon_slot, atom_kind, atom_id: id.0, dir }
+                        }
+                    };
+                    client.out.send_native(FLICK, encode_flick(&target));
+                } else {
+                    let msg = ws_msg.get_or_insert_with(|| {
+                        match &flick {
+                            Flick::State { state, icon } => json!({"t": "flick", "id": id.0, "kind": "state", "value": state, "icon": icon}),
+                            Flick::Icon(path) => json!({"t": "flick", "id": id.0, "kind": "icon", "value": path}),
+                        }.to_string()
+                    });
+                    let _ = client.out.send(msg.clone());
+                }
+            }
+        }
+        let maps = map_start.elapsed();
+        if self.profile.maps_enabled {
+            self.profile.map_calls += 1;
+            self.profile.map_ns += maps.as_nanos() as u64;
+        }
+        let work = self.tick_start.elapsed();
+        if let Some(vm_dur) = vm_dur {
+            crate::profiler::on_vm_tick_end(self, vm_dur, maps, work);
+        }
+        let (cpu, map_cpu) = self.tick_usage_samples.finish(work, maps, self.tick_lag());
+        let world = self.obj_mut(self.world).unwrap();
+        world.vars.insert_sym(sym::CPU, Value::Num(cpu));
+        world.vars.insert_sym(sym::MAP_CPU, Value::Num(map_cpu));
+        let tick_ms = work.as_secs_f32() * 1000.0;
+        self.last_tick_ms = tick_ms;
+        self.avg_tick_ms = if self.avg_tick_ms == 0.0 { tick_ms } else { self.avg_tick_ms * 0.85 + tick_ms * 0.15 };
+        if !self.clients.is_empty() && self.tick_count % per_second == 0 {
+            let stats = self.server_stats_json().to_string();
+            for client in self.clients.values() {
+                let _ = client.out.send(stats.clone());
+            }
+        }
+        if crate::replay::tick_hook_active() {
+            crate::replay::on_tick_end(self);
+        }
+        maps
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::net::{self, NetEvent};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::sync::{atomic::AtomicU64, mpsc, Arc};
+    use std::time::{Duration, Instant};
+    use tungstenite::WebSocket;
+
+    fn set_receive_buffer(stream: &TcpStream, bytes: libc::c_int) {
+        let result = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&bytes as *const libc::c_int).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn read_view(ws: &mut WebSocket<TcpStream>) -> serde_json::Value {
+        loop {
+            let text = ws.read().unwrap().into_text().unwrap();
+            let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if matches!(message["t"].as_str(), Some("view" | "view_delta")) {
+                return message;
+            }
+        }
+    }
+
+    #[test]
+    fn tick_announces_a_generated_flick_icon_before_using_each_clients_slot() {
+        use crate::byond_media::decode_flick;
+        use crate::byond_native::browser_resource::{Catalog, Event};
+        use crate::icons::{encode_dmi, Icon, Sprite, GENERATED_DIR};
+        use crate::net::{Login, WsOut, WsPayload};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("equipment.dmi"), include_bytes!("../../../tests/native/equipment.dmi")).unwrap();
+        let dme = dir.path().join("flick.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/obj/icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        let resources = crate::byond_resources::Resources::load(
+            dir.path(), vec!["equipment.dmi".into()], &dir.path().join("flick.rsc"), false,
+        ).unwrap();
+        vm.ext.native_resources = Some(resources.into());
+        vm.boot(&[]).unwrap();
+        let atom = vm.instantiate(vm.find_type("/obj").unwrap()).unwrap();
+        vm.relocate(atom, vm.grid.get(&(2, 2, 1)).copied());
+
+        let mut sprite = Sprite::empty(2, 2);
+        sprite.frames = 2;
+        sprite.images.push(sprite.images[0].clone());
+        let bytes = encode_dmi(&Icon { w: 2, h: 2, states: vec![(String::new(), sprite)] }).unwrap();
+        let digest = crate::natives::hash("md5", &bytes).unwrap();
+        let path = format!("{GENERATED_DIR}/icon-{digest}.dmi");
+        assert!(vm.ext.native_resources.as_ref().unwrap().slot(&path).is_none());
+        std::fs::create_dir_all(dir.path().join(GENERATED_DIR)).unwrap();
+        std::fs::write(dir.path().join(&path), &bytes).unwrap();
+        let icon = vm.instantiate(vm.find_type("/icon").unwrap()).unwrap();
+        vm.icon_init(icon, &[Value::cached_resource(path)]).unwrap();
+
+        let mut clients = Vec::new();
+        for (key, slot) in [("First", 7), ("Second", 21)] {
+            let (tx, rx) = mpsc::channel();
+            let out = WsOut::with_native_catalog(tx, Arc::new(Mutex::new(Catalog::new(slot))));
+            let login = Login { key: key.into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+            let client = vm.connect(&login, out);
+            clients.push((client, slot, rx));
+        }
+
+        let mut frame = Frame::new(Value::Null, Value::Null);
+        for _ in 0..2 {
+            vm.call_global_pub(&mut frame, "flick", vec![(None, Value::Ref(icon)), (None, Value::Ref(atom))]).unwrap();
+            vm.tick();
+        }
+        let mut announcement = crate::byond_resources::update_content_id(u32::MAX, &bytes).to_le_bytes().to_vec();
+        announcement.push(crate::byond_resources::RESOURCE_ICON);
+        for (client, slot, rx) in clients {
+            assert!(vm.clients[&client].view_contains(atom));
+            let mut messages = rx.try_iter().filter(|msg| matches!(msg, WsPayload::BrowserResource(_) | WsPayload::Native(FLICK, _)));
+            let Some(WsPayload::BrowserResource(Event::Announced(frames))) = messages.next() else {
+                panic!("expected a generated icon announcement before flick");
+            };
+            assert_eq!(frames, [(14, announcement.clone())]);
+            for _ in 0..2 {
+                let Some(WsPayload::Native(FLICK, body)) = messages.next() else { panic!("expected a flick packet") };
+                assert_eq!(decode_flick(&body), Some(FlickTarget::Icon {
+                    icon_slot: slot,
+                    atom_kind: 2,
+                    atom_id: atom.0,
+                    dir: 2,
+                }));
+            }
+            assert!(messages.next().is_none());
+        }
+    }
+
+    #[test]
+    fn slow_client_gets_a_full_view_on_the_next_tick_then_resumes_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("slow-view.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    fps = 100
+/turf
+    name = "floor"
+    mouse_opacity = 2
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let tile = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let rename = |vm: &mut Vm, name: &str| {
+            vm.set_var(&Value::Ref(tile), "name", Value::str(name)).unwrap();
+        };
+
+        let (events, received) = mpsc::channel();
+        let addr = (0..5).find_map(|_| {
+            let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            net::spawn_ws(addr, events.clone(), Arc::new(AtomicU64::new(1))).ok().map(|_| addr)
+        }).expect("could not bind a loopback WebSocket listener");
+        let timeout = Duration::from_secs(4);
+        let stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        // Keep the real writer stalled on a large FIFO event while DM ticks.
+        set_receive_buffer(&stream, 16 * 1024);
+        let (mut ws, _) = tungstenite::client(format!("ws://{addr}/?key=SlowView&view=delta"), stream).unwrap();
+        let NetEvent::Connect { login, out, .. } = received.recv_timeout(timeout).unwrap() else {
+            panic!("expected the WebSocket login");
+        };
+        assert!(login.view_delta);
+        vm.connect(&login, out.clone());
+        vm.tick();
+        let full = read_view(&mut ws);
+        assert_eq!(full["t"], "view");
+
+        rename(&mut vm, "first delta");
+        vm.tick();
+        assert_eq!(read_view(&mut ws)["t"], "view_delta");
+
+        let mut barrier = String::with_capacity(3_900_000);
+        barrier.push_str(r#"{"t":"chat","text":""#);
+        barrier.extend(std::iter::repeat_n('x', 3_800_000));
+        barrier.push_str("\"}");
+        out.send(barrier.clone()).unwrap();
+        let mut byte = [0];
+        assert_eq!(ws.get_ref().peek(&mut byte).unwrap(), 1);
+        for frame in 0..17 {
+            rename(&mut vm, &format!("queued floor {frame}"));
+            vm.tick();
+        }
+        assert!(out.telemetry().dropped_stale_views > 0);
+        set_receive_buffer(ws.get_ref(), 1024 * 1024);
+        assert_eq!(ws.read().unwrap().into_text().unwrap().as_str(), barrier);
+
+        let deadline = Instant::now() + timeout;
+        while out.telemetry().queued_bytes != 0 {
+            assert!(Instant::now() < deadline, "the view transport did not drain");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Leave the world unchanged so a fresh full view must come from resync.
+        vm.tick();
+        let full = read_view(&mut ws);
+        assert_eq!(full["t"], "view");
+        let row = full["atoms"].as_array().unwrap().iter().find(|row| row[0] == tile.0).unwrap();
+        assert_eq!(row[4], "queued floor 16");
+
+        rename(&mut vm, "after resync");
+        vm.tick();
+        let delta = read_view(&mut ws);
+        assert_eq!(delta["t"], "view_delta");
+        assert_eq!(delta["atoms"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["atoms"][0][0], tile.0);
+        assert_eq!(delta["atoms"][0][4], "after resync");
+        let order: Vec<_> = full["atoms"].as_array().unwrap().iter().map(|row| row[0].clone()).collect();
+        assert_eq!(delta["atom_order"], json!(order));
+    }
+}

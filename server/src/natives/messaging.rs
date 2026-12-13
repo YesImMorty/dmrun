@@ -1,0 +1,982 @@
+use crate::interp::*;
+use crate::net::CachedFile;
+use crate::text;
+use crate::value::*;
+use std::sync::Arc;
+use super::encoding::url_encode;
+use super::tables::UI_MARK;
+use super::util::arg;
+
+// Only a DM builtin can authorize an output marker to publish a cache entry.
+fn resource_tag(kind: &str, argument: &str, body: &str) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    KEY.hash_one((kind, argument, body))
+}
+
+// The marker retains the DM distinction between a compiled resource and file()
+// even when both have exactly the same name. Include it in the authorization tag.
+fn browse_resource_marker(kind: &str, argument: &str, source: &ResourceFile) -> Value {
+    let origin = match source {
+        ResourceFile::Cached(_) => 'c',
+        ResourceFile::Filesystem(_) => 'f',
+    };
+    let argument = format!("{origin}:{argument}");
+    let tag = resource_tag(kind, &argument, source);
+    Value::str(&format!("{UI_MARK}{kind}\0{tag:016x}:{argument}\0{source}"))
+}
+
+fn browse_options(options: &str) -> String {
+    options.split([';', '&', ',']).filter_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        let value = if key == "display" && value.eq_ignore_ascii_case("false") { "0" } else { value };
+        Some(format!("{key}={value}"))
+    }).collect::<Vec<_>>().join(";")
+}
+
+fn browse_option<'a>(options: &'a str, key: &str) -> Option<&'a str> {
+    options.rsplit(';').filter_map(|param| param.split_once('='))
+        .find_map(|(k, value)| (k == key).then_some(value))
+}
+
+/// SS13's simple transport publishes copies as asset.<hash>.<ext>.
+/// A browser that has yet to receive its mapping can request the original name.
+fn copied_asset_basename<'a>(source: &'a str, alias: &str) -> Option<&'a str> {
+    let copied_name = crate::icons::generated_resource_name(source)?;
+    if copied_name.contains(['/', '\\']) { return None; }
+    let (digest, original) = copied_name.split_once('-')?;
+    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let (_, ext) = original.rsplit_once('.')?;
+    let (asset_digest, asset_ext) = alias.strip_prefix("asset.")?.split_once('.')?;
+    (asset_digest == digest && asset_ext == ext).then_some(original)
+}
+
+struct BrowserSound<'a> {
+    file: &'a str,
+    vars: &'a VarStore,
+}
+
+impl serde::Serialize for BrowserSound<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut cue = serializer.serialize_map(None)?;
+        cue.serialize_entry("t", "sound")?;
+        cue.serialize_entry("file", self.file)?;
+        for (ks, k, default) in [
+            (sym::VOLUME, "volume", 100.0), (sym::CHANNEL, "channel", 0.0), (sym::REPEAT, "repeat", 0.0),
+            (sym::WAIT, "wait", 0.0), (sym::FREQUENCY, "frequency", 0.0), (sym::PAN, "pan", 0.0),
+            (sym::STATUS, "status", 0.0), (sym::X, "x", 0.0), (sym::Y, "y", 0.0), (sym::Z, "z", 0.0),
+            (sym::FALLOFF, "falloff", 1.0), (sym::OFFSET, "offset", 0.0),
+        ] {
+            let value = self.vars.get_sym(ks).and_then(Value::as_num).unwrap_or(default);
+            if value != default || ks == sym::VOLUME {
+                cue.serialize_entry(k, &f64::from(value))?;
+            }
+        }
+        cue.end()
+    }
+}
+
+impl Vm {
+    pub(crate) fn load_resource_marker(&self, entries: &[(ResourceFile, i32)]) -> Value {
+        let mut payload = String::new();
+        for (idx, (file, keep_time)) in entries.iter().enumerate() {
+            if idx > 0 {
+                payload.push('\n');
+            }
+            let origin = match file {
+                ResourceFile::Cached(_) => 'c',
+                ResourceFile::Filesystem(_) => 'f',
+            };
+            payload.push(origin);
+            payload.push(':');
+            payload.push_str(&keep_time.to_string());
+            payload.push(':');
+            payload.push_str(file.as_ref());
+        }
+        let tag = resource_tag("load_resource", "", &payload);
+        Value::str(&format!("{UI_MARK}load_resource\0{tag:016x}\0{payload}"))
+    }
+
+    pub fn output(&mut self, target: &Value, msg: &Value) {
+        let is_ui_directive = matches!(msg, Value::Text(t) if t.flat().starts_with(UI_MARK));
+        if let Value::Resource(path) = target {
+            if is_ui_directive {
+                return;
+            }
+            // `file << text` appends a line.
+            use std::io::Write;
+            let line = format!("{}\n", text::strip_markers(&self.flat(msg)));
+            if let Some(parent) = std::path::Path::new(&**path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&**path).and_then(|mut f| f.write_all(line.as_bytes()));
+            return;
+        }
+        if matches!(target, Value::WorldLog) {
+            if is_ui_directive {
+                return;
+            }
+            // One prefix per line, so multi-line messages stay recognizable.
+            for line in text::strip_markers(&self.flat(msg)).split('\n') {
+                self.emit_world_log(line);
+            }
+            return;
+        }
+        if matches!(msg, Value::Null) {
+            return;
+        }
+        let mut clients = Vec::new();
+        self.collect_recipients(target, &mut clients, 0);
+        if let Value::Ref(id) = msg {
+            if self.obj(*id).is_some_and(|o| o.kind != Kind::Appearance && self.has_type_flag(o.ty, tflags::IMAGE)) {
+                for client in clients {
+                    if let Ok(Value::List(images)) = self.get_var_sym(&Value::Ref(client), sym::IMAGES) {
+                        if !images.borrow().contains(msg) {
+                            self.gc_list_add_all(&images, msg);
+                        }
+                    }
+                }
+                return;
+            }
+            // `<< sound(...)` sends a sound cue.
+            if self.obj(*id).is_some_and(|o| self.type_path(o.ty) == "/sound") {
+                let o = self.obj(*id).unwrap();
+                let file_value = o.vars.get_sym(sym::FILE);
+                let runtime_file = matches!(file_value, Some(Value::Resource(ResourceFile::Filesystem(_))));
+                let file = match file_value {
+                    Some(Value::Resource(r)) => r.to_string(),
+                    Some(v) => self.flat(v).to_string(),
+                    None => String::new(),
+                };
+                // BYOND's /sound vars as the client plays them (see playSound in main.ts).
+                let cue = serde_json::to_string(&BrowserSound { file: &file, vars: &o.vars })
+                    .expect("serializing a sound cue to a string");
+                if let [c] = clients.as_slice() {
+                    if let Some(cl) = self.clients.get(c).filter(|cl| cl.native.is_none()) {
+                        let _ = cl.out.send(cue);
+                        return;
+                    }
+                }
+                let mut native_sound = None;
+                let any_native = clients
+                    .iter()
+                    .any(|c| self.clients.get(c).is_some_and(|cl| cl.native.is_some()));
+                if any_native {
+                    let env_sym = self.intern("environment");
+                    let o = self.obj(*id).unwrap();
+                    let num = |ks: Sym, default: f32| {
+                        o.vars.get_sym(ks).and_then(|v| v.as_num()).unwrap_or(default)
+                    };
+                    let env = num(env_sym, -1.0);
+                    let status = num(sym::STATUS, 0.0) as i32 as u8;
+                    native_sound = Some(crate::byond_media::SoundPacket {
+                        slot: crate::byond_media::NULL_SLOT,
+                        repeat: num(sym::REPEAT, 0.0) != 0.0,
+                        wait: num(sym::WAIT, 0.0) != 0.0,
+                        channel: num(sym::CHANNEL, 0.0).clamp(0.0, f32::from(u16::MAX)) as u16,
+                        volume: num(sym::VOLUME, 100.0),
+                        pan: num(sym::PAN, 0.0),
+                        frequency: num(sym::FREQUENCY, 0.0),
+                        status,
+                        environment: env.clamp(-128.0, 127.0) as i8,
+                        x: num(sym::X, 0.0),
+                        y: num(sym::Y, 0.0),
+                        z: num(sym::Z, 0.0),
+                        falloff: num(sym::FALLOFF, 1.0),
+                        offset: num(sym::OFFSET, 0.0),
+                    });
+                }
+                let path = file.replace('\\', "/");
+                let preload = if path.is_empty() {
+                    Some(crate::byond_media::NULL_SLOT)
+                } else if runtime_file {
+                    // file("x") denotes today's contents even when 'x' was compiled.
+                    None
+                } else {
+                    self.ext.native_resources.as_ref().and_then(|r| r.slot(&path))
+                };
+                for c in clients {
+                    let Some(cl) = self.clients.get(&c) else { continue };
+                    if cl.native.is_none() {
+                        self.send_raw(c, &cue);
+                        continue;
+                    }
+                    if let Some(packet) = &mut native_sound {
+                        let slot = preload.or_else(|| crate::byond_native::browser_resource::late_sound_slot(
+                            &cl.out, &self.rsc_root, &path,
+                        )).or_else(|| (packet.status & 16 != 0).then_some(crate::byond_media::NULL_SLOT));
+                        if let Some(slot) = slot {
+                            packet.slot = slot;
+                            cl.out.send_native(crate::byond_media::SOUND, crate::byond_media::encode_sound(packet));
+                        } else {
+                            eprintln!("[sound] native audio unavailable: {file:?}");
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // browse()/output() markers become their own messages.
+        if let Value::Text(t) = msg {
+            let flat = t.flat();
+            if let Some(rest) = flat.strip_prefix(UI_MARK) {
+                let mut parts = rest.splitn(3, '\u{0}');
+                let (kind, arg1, body) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if kind == "none" {
+                    return;
+                }
+                if kind == "browse_rsc" || kind == "browse_file" {
+                    let Some((tag, argument)) = arg1.split_once(':') else { return };
+                    if u64::from_str_radix(tag, 16).ok() != Some(resource_tag(kind, argument, body)) {
+                        return;
+                    }
+                    let Some((origin, argument)) = argument.split_once(':') else { return };
+                    let source = match origin {
+                        "c" => ResourceFile::Cached(body.into()),
+                        "f" => ResourceFile::Filesystem(body.into()),
+                        _ => return,
+                    };
+                    if kind == "browse_rsc" {
+                        self.output_browser_resource(&clients, argument, &source, true);
+                    } else {
+                        let hidden = browse_option(argument, "display") == Some("0");
+                        let alias = browse_option(argument, "file").filter(|name| !name.is_empty())
+                            .or_else(|| if hidden { source.rsplit(['/', '\\']).next() } else { None });
+                        if let Some(alias) = alias {
+                            self.output_browser_resource(&clients, alias, &source, false);
+                        }
+                        if !hidden {
+                            let html = self.read_resource_text(&source).unwrap_or_default();
+                            let message = serde_json::json!({ "t": "browse", "options": argument, "html": html }).to_string();
+                            for id in clients { self.send_raw(id, &message); }
+                        }
+                    }
+                    return;
+                }
+                if kind == "browse_text_file" {
+                    let Some((tag, options)) = arg1.split_once(':') else { return };
+                    if u64::from_str_radix(tag, 16).ok() != Some(resource_tag(kind, options, body)) {
+                        return;
+                    }
+                    let Some(alias) = browse_option(options, "file").filter(|name| !name.is_empty()) else { return };
+                    let mut browsers = clients.iter().filter_map(|id| self.clients.get(id))
+                        .filter(|client| !client.out.is_native()).map(|client| &client.cache_scope).peekable();
+                    if browsers.peek().is_some() {
+                        self.cache_browser_resource(browsers, alias, CachedFile::from(Arc::from(body.as_bytes())), None, None);
+                    }
+                    let hidden = browse_option(options, "display") == Some("0");
+                    let mut message = None;
+                    for id in clients {
+                        // DreamSeeker handles the text and its file option in BROWSE.
+                        if !hidden || self.clients.get(&id).is_some_and(|client| client.out.is_native()) {
+                            let message = message.get_or_insert_with(|| {
+                                serde_json::json!({ "t": "browse", "options": options, "html": body }).to_string()
+                            });
+                            self.send_raw(id, message);
+                        }
+                    }
+                    return;
+                }
+                // ftp()/run(): the file under a one-time name only that player gets.
+                if kind == "ftp" || kind == "run" {
+                    let Some((tag, arg1)) = arg1.split_once(':') else { return };
+                    if u64::from_str_radix(tag, 16).ok() != Some(resource_tag(kind, arg1, body)) || !std::path::Path::new(body).is_file() {
+                        return;
+                    }
+                    use std::hash::BuildHasher;
+                    for c in clients {
+                        let token = std::collections::hash_map::RandomState::new().hash_one((c, body, self.time.to_bits()));
+                        let key = format!("dl-{token:016x}/{arg1}");
+                        let Some(connection) = self.clients.get(&c) else { continue };
+                        let scope = &connection.cache_scope;
+                        self.ext.rsc_cache.lock().unwrap().entry(scope.clone()).or_default().insert(key.clone(), std::path::PathBuf::from(body).into());
+                        self.send(c, serde_json::json!({ "t": kind, "url": format!("/cache/{scope}/{key}"), "name": arg1 }));
+                    }
+                    return;
+                }
+                if kind == "load_resource" {
+                    if u64::from_str_radix(arg1, 16).ok() != Some(resource_tag(kind, "", body)) {
+                        return;
+                    }
+                    let mut entries = Vec::new();
+                    for line in body.split('\n') {
+                        let mut fields = line.splitn(3, ':');
+                        let (Some(origin), Some(keep), Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+                            continue;
+                        };
+                        let Ok(keep_time) = keep.parse::<i32>() else { continue };
+                        if path.is_empty() {
+                            continue;
+                        }
+                        let file = match origin {
+                            "c" => ResourceFile::Cached(path.into()),
+                            "f" => ResourceFile::Filesystem(path.into()),
+                            _ => continue,
+                        };
+                        entries.push((file, keep_time));
+                    }
+                    self.emit_preload(&clients, &entries);
+                    return;
+                }
+                for c in clients {
+                    let m = match kind {
+                        "browse" => serde_json::json!({ "t": "browse", "options": arg1, "html": body }),
+                        "link" => serde_json::json!({ "t": "link", "url": body }),
+                        _ => serde_json::json!({ "t": "output", "control": arg1, "text": body }),
+                    };
+                    self.send(c, m);
+                }
+                return;
+            }
+        }
+        for c in clients {
+            let rendered = self.render_for(c, msg);
+            self.send(c, serde_json::json!({ "t": "msg", "text": rendered }));
+        }
+    }
+
+    fn cache_browser_resource<'a>(
+        &self,
+        scopes: impl Iterator<Item = &'a String>,
+        alias: &str,
+        mut file: CachedFile,
+        copied_basename: Option<&str>,
+        source_basename: Option<&str>,
+    ) {
+        let basename = alias.rsplit(['/', '\\']).next()
+            .filter(|base| !base.is_empty() && *base != alias && *base != "." && *base != "..");
+        self.ext.resource_pool.borrow_mut().share(&mut file);
+        let mut files = self.ext.rsc_cache.lock().unwrap();
+        for scope in scopes {
+            let entries = files.entry(scope.clone()).or_default();
+            for name in [Some(alias), basename, copied_basename].into_iter().flatten() {
+                entries.insert(name.to_owned(), file.clone());
+            }
+            if let Some(name) = source_basename.filter(|name| *name != alias) {
+                entries.entry(name.to_owned()).or_insert_with(|| file.clone());
+            }
+        }
+    }
+
+    fn output_browser_resource(&self, clients: &[ObjId], alias: &str, source: &ResourceFile, index_source_basename: bool) {
+        use crate::byond_native::browser_resource::{valid_alias, Asset};
+        use std::path::Path;
+
+        let mut browsers = Vec::new();
+        let mut native = Vec::new();
+        for client in clients.iter().filter_map(|id| self.clients.get(id)) {
+            if client.out.is_native() { native.push(&client.out); }
+            else { browsers.push(&client.cache_scope); }
+        }
+        if !native.is_empty() && !valid_alias(alias) {
+            eprintln!("[browse_rsc] native alias is not a relative cache name");
+            native.clear();
+        }
+        if native.is_empty() && browsers.is_empty() { return; }
+
+        let source = source.normalized();
+        let path = self.rsc_root.join(source.as_ref());
+        let alias_for_log = || alias.chars().take(128).collect::<String>();
+        let asset = self.compiled_browser_resource(&source).and_then(|compiled| {
+            if let Some(entry) = compiled { return Ok(entry); }
+            let relative = path.strip_prefix(&self.rsc_root).ok().and_then(Path::to_str);
+            let allowed = if native.is_empty() { None } else {
+                relative.and_then(|rel| crate::net::safe_join(&self.rsc_root, rel, true))
+            };
+            let file = if !browsers.is_empty() {
+                CachedFile::snapshot(allowed.as_deref().unwrap_or(&path))?
+            } else if let Some(path) = &allowed {
+                CachedFile::from(path.clone())
+            } else {
+                return Err(std::io::Error::other("native source is missing or outside the game resource roots"));
+            };
+            Ok((file, allowed.is_some()))
+        });
+        let (file, native_allowed) = match asset {
+            Ok(asset) => asset,
+            Err(e) => {
+                eprintln!("[browse_rsc] could not send {:?}: {e}", alias_for_log());
+                return;
+            }
+        };
+        if !browsers.is_empty() {
+            let copied_basename = match &source {
+                ResourceFile::Cached(name) => copied_asset_basename(name, alias),
+                ResourceFile::Filesystem(_) => None,
+            };
+            // Stylesheets can refer to the original filename before the game
+            // sends the mapping for a content-hashed alias.
+            let source_basename = if index_source_basename {
+                Path::new(source.as_ref()).file_name().and_then(|name| name.to_str())
+            } else {
+                None
+            };
+            self.cache_browser_resource(browsers.into_iter(), alias, file.clone(), copied_basename, source_basename);
+            if crate::skin::is_font(source.as_ref()) || crate::skin::is_font(alias) {
+                let name = Path::new(source.as_ref()).file_name().and_then(|name| name.to_str()).unwrap_or(alias);
+                for &id in clients {
+                    if self.clients.get(&id).is_some_and(|client| !client.out.is_native()) {
+                        self.send(id, serde_json::json!({ "t": "font_resource", "file": alias, "name": name }));
+                    }
+                }
+            }
+        }
+        if native.is_empty() { return; }
+        if !native_allowed {
+            eprintln!("[browse_rsc] native source outside the game resource roots for {:?}", alias_for_log());
+            return;
+        }
+        let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
+        // PNG aliases for DM icon datums address the PNG pixels of their DMI.
+        let preview_name;
+        let name = if name.to_ascii_lowercase().ends_with(".dmi") && alias.to_ascii_lowercase().ends_with(".png") {
+            preview_name = format!("{}.png", &name[..name.len() - 4]);
+            &preview_name
+        } else { name };
+        match Asset::read(&file, name) {
+            Ok(asset) => {
+                let asset = Arc::new(asset);
+                for out in native { out.send_browser_resource(alias, asset.clone()); }
+            }
+            Err(e) => eprintln!("[browse_rsc] native resource {:?} omitted: {e}", alias_for_log()),
+        }
+    }
+
+    pub fn collect_recipients(&self, t: &Value, out: &mut Vec<ObjId>, depth: u32) {
+        match t {
+            Value::Ref(id) => match self.obj(*id).map(|o| o.kind) {
+                Some(Kind::Client) => out.push(*id),
+                Some(Kind::Mob) => {
+                    if let Some(Value::Ref(c)) = self.obj(*id).unwrap().vars.get_sym(sym::CLIENT) {
+                        if self.clients.contains_key(c) {
+                            out.push(*c);
+                        }
+                    }
+                }
+                Some(Kind::World) => out.extend(self.clients.keys().copied()),
+                _ => {}
+            },
+            Value::List(l) if depth == 0 => {
+                for item in &self.list_items_vec(l) {
+                    self.collect_recipients(item, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn catalog_for(&self, client: ObjId) -> Option<&crate::i18n::Catalog> {
+        let locale = &self.clients.get(&client)?.locale;
+        if locale == "en" {
+            None
+        } else {
+            self.catalogs.get(locale)
+        }
+    }
+
+    pub fn render_for(&self, client: ObjId, msg: &Value) -> String {
+        let cat = self.catalog_for(client);
+        match msg {
+            Value::Text(t) => t.render(cat),
+            Value::Ref(id) => match (self.snapshot(*id), cat) {
+                (Some(s), Some(c)) => c.atom_name(&s),
+                _ => self.to_text(msg).render(cat),
+            },
+            other => self.to_text(other).render(cat),
+        }
+    }
+
+    pub fn send(&self, client: ObjId, msg: serde_json::Value) {
+        self.send_raw(client, &msg.to_string());
+    }
+
+    pub fn send_raw(&self, client: ObjId, text: &str) {
+        if let Some(c) = self.clients.get(&client) {
+            let _ = c.out.send(text.to_string());
+        }
+    }
+    pub(crate) fn global_output(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "output" => {
+                let control = self.flat(&arg(&a, 1)).to_string();
+                if control.is_empty() {
+                    arg(&a, 0)
+                } else {
+                    let msg = self.flat(&arg(&a, 0)).to_string();
+                    Value::str(&format!("{UI_MARK}output\u{0}{control}\u{0}{msg}"))
+                }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_rsc(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        if name != "browse_rsc" { return Ok(None); }
+        let Value::Resource(file) = self.icon_var_value(arg(a, 0)) else { return Ok(Some(Value::Null)) };
+        let alias = match arg(a, 1) {
+            Value::Null => std::path::Path::new(&*file).file_name()
+                .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            v => self.flat(&v).to_string(),
+        };
+        if alias.is_empty() || alias.contains('\0') || file.contains('\0') {
+            eprintln!("[browse_rsc] invalid empty alias or NUL in resource name");
+            return Ok(Some(Value::Null));
+        }
+        Ok(Some(browse_resource_marker("browse_rsc", &alias, &file)))
+    }
+
+    pub(crate) fn global_ui(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            // browse()/output() build a value that `<<` turns into a UI message.
+            "browse" => {
+                let opts = browse_options(&self.flat(&arg(a, 1)));
+                let named = browse_option(&opts, "file").is_some_and(|name| !name.is_empty());
+                let hidden = browse_option(&opts, "display") == Some("0");
+                let body = arg(a, 0);
+                if !opts.contains('\0') {
+                    match &body {
+                        Value::Resource(r) if !r.contains('\0') && (named || hidden) => {
+                            return Ok(Some(browse_resource_marker("browse_file", &opts, r)));
+                        }
+                        Value::Text(text) if named => {
+                            let body = text.flat();
+                            let kind = "browse_text_file";
+                            let tag = resource_tag(kind, &opts, &body);
+                            return Ok(Some(Value::str(&format!("{UI_MARK}{kind}\0{tag:016x}:{opts}\0{body}"))));
+                        }
+                        Value::Text(_) if hidden => return Ok(Some(Value::Null)),
+                        _ => {}
+                    }
+                }
+                let body = match body {
+                    Value::Resource(r) => self.read_resource_text(&r).unwrap_or_default(),
+                    v => self.flat(&v).to_string(),
+                };
+                Value::str(&format!("{UI_MARK}browse\u{0}{opts}\u{0}{body}"))
+            }
+            "winset" => {
+                // winset(player, control, params): validate client, mutate live per-client
+                // skin tree, sync winexists control table, and forward to the client.
+                let target = arg(&a, 0);
+                let clients = self.resolve_win_clients(&target)?;
+                let control = self.flat(&arg(&a, 1)).to_string();
+                let is_list_params = matches!(arg(&a, 2), Value::List(_));
+                let params = match arg(&a, 2) {
+                    Value::List(list) => {
+                        let list = list.borrow();
+                        let encode = |v: &Value| url_encode(&self.flat(v)).replace('+', "%20");
+                        list.items.iter().map(|key| match list.assoc.get(&key.key()) {
+                            Some(value) => format!("{}={}", encode(key), encode(value)),
+                            None => encode(key),
+                        }).collect::<Vec<_>>().join("&")
+                    }
+                    value => self.flat(&value).to_string(),
+                };
+                for c in clients {
+                    self.apply_client_winset(c, &control, &params, is_list_params);
+                    self.send(c, serde_json::json!({ "t": "winset", "control": control, "params": params }));
+                }
+                Value::Null
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_stat(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
+        Ok(Some(match name {
+            // stat(Name, Value) and statpanel(Panel, Name, Value): lines of the
+            // legacy info panels, filled while Stat() runs (see Vm::refresh_stat).
+            "stat" | "statpanel" => {
+                let (panel, rest) = if name == "statpanel" { (Some(s(self, 0).to_string()), &a[a.len().min(1)..]) } else { (None, a) };
+                let shown = match &panel {
+                    Some(p) => {
+                        let client = self.stat_client();
+                        let current = client.and_then(|c| self.obj(c)).and_then(|o| o.vars.get_sym(sym::STATPANEL)).map(|v| self.flat(v).to_string());
+                        Value::bool(current.as_deref().is_none_or(|c| c == p))
+                    }
+                    None => Value::bool(true),
+                };
+                if let Some(p) = panel {
+                    if let Some((current, panels)) = self.stat_collect.as_mut() {
+                        if !panels.iter().any(|(n, _)| *n == p) {
+                            panels.push((p.clone(), Vec::new()));
+                        }
+                        *current = p;
+                    }
+                }
+                if !rest.is_empty() && self.stat_collect.is_some() {
+                    let label = rest.first().map(|v| self.flat(v).to_string()).unwrap_or_default();
+                    let value = rest.get(1).cloned().unwrap_or(Value::Null);
+                    let mut lines = Vec::new();
+                    let item = |vm: &Vm, label: String, v: &Value| -> serde_json::Value {
+                        match v.as_ref().filter(|id| vm.obj(*id).is_some()) {
+                            Some(id) => {
+                                let name = vm.obj(id).and_then(|o| o.vars.get_sym(sym::NAME)).map(|n| crate::text::strip_markers(&vm.flat(n))).unwrap_or_default();
+                                serde_json::json!([label, name, id.0])
+                            }
+                            None => serde_json::json!([label, vm.flat(v).to_string()]),
+                        }
+                    };
+                    match (&value, rest.len()) {
+                        (Value::List(l), _) => {
+                            for it in &self.list_items_vec(l) {
+                                lines.push(item(self, label.clone(), it));
+                            }
+                        }
+                        // stat(object): one line naming it.
+                        (_, 1) => lines.push(item(self, String::new(), rest.first().unwrap())),
+                        _ => lines.push(item(self, label, &value)),
+                    }
+                    if let Some((current, panels)) = self.stat_collect.as_mut() {
+                        if !panels.iter().any(|(n, _)| n == current) {
+                            panels.push((current.clone(), Vec::new()));
+                        }
+                        let current = current.clone();
+                        panels.iter_mut().find(|(n, _)| *n == current).unwrap().1.extend(lines);
+                    }
+                }
+                shown
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn ext_transfer(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
+        Ok(Some(match name {
+            // ftp(file, name) offers a file for download, run(file) opens it,
+            // both to the player it is sent to (`usr << ftp(file)`).
+            "ftp" | "run" => {
+                let file = match arg(a, 0) {
+                    Value::Resource(r) => r.to_string(),
+                    v => self.flat(&v).to_string(),
+                };
+                let save_as = match arg(a, 1) {
+                    Value::Null => std::path::Path::new(&file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    v => self.flat(&v).to_string(),
+                };
+                let tag = resource_tag(name, &save_as, &file);
+                Value::str(&format!("{UI_MARK}{name}\0{tag:016x}:{save_as}\0{file}"))
+            }
+            // link(url): opened by the player it is sent to (`usr << link(url)`).
+            "link" => Value::str(&format!("{}link\u{0}\u{0}{}", UI_MARK, s(self, 0))),
+            _ => return Ok(None),
+        }))
+    }
+
+}
+
+#[cfg(test)]
+mod browser_resource_tests {
+    use super::*;
+    use crate::net::{Login, WsOut, WsPayload};
+    use std::sync::mpsc::channel;
+
+    fn cache_http(vm: &Vm, root: &std::path::Path) -> (std::net::SocketAddr, ureq::Agent) {
+        use crate::net::{spawn_http, CacheFiles};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let (events, _rx) = channel();
+        let addr = (0..5).find_map(|_| {
+            let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let files = CacheFiles::World(vm.ext.rsc_cache.clone(), Default::default());
+            spawn_http(addr, root.into(), root.into(), files, "{}".into(),
+                Default::default(), events.clone(), Default::default(), false, None, None).ok().map(|_| addr)
+        }).expect("could not bind a loopback HTTP listener");
+        let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        (addr, http)
+    }
+
+    #[test]
+    fn browse_publishes_text_and_files_with_byond_options() {
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, "/world\n    maxx = 1\n    maxy = 1\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let login = Login { key: "Manifest".into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+        let (tx, rx) = channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        let target = Value::Ref(client);
+        let scope = vm.clients[&client].cache_scope.clone();
+        rx.try_iter().for_each(drop);
+
+        let (addr, http) = cache_http(&vm, root.path());
+        let manifest_url = format!("http://{addr}/cache/{scope}/manifest.json");
+        let read_manifest = || http.get(&format!("{manifest_url}?__dmrun_cache_xhr=1")).call().unwrap();
+        assert_eq!(read_manifest().status(), 204);
+        assert!(matches!(http.get(&manifest_url).call(), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(http.get(&format!("http://{addr}/cache/unknown/manifest.json?__dmrun_cache_xhr=1")).call(),
+            Err(ureq::Error::Status(404, _))));
+
+        let manifest = r#"{"本地.png":"digest"}"#;
+        let source = root.path().join("image.png");
+        let image = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(&source, image).unwrap();
+        let resource = Value::Resource(source.to_str().unwrap().into());
+        for (body, options, alias, bytes) in [
+            (Value::str(manifest), "file=manifest.json&display=0", "manifest.json", manifest.as_bytes()),
+            (Value::str(manifest), "FILE=second.json, DISPLAY=FaLsE", "second.json", manifest.as_bytes()),
+            (resource.clone(), "File=alias.png;display=false", "alias.png", image.as_slice()),
+            (resource, "Display=0", "image.png", image.as_slice()),
+        ] {
+            let marker = vm.global_ui("browse", &[body, Value::str(options)]).unwrap().unwrap();
+            assert!(!vm.ext.rsc_cache.lock().unwrap()[&scope].contains_key(alias));
+            vm.output(&target, &marker);
+            let file = vm.ext.rsc_cache.lock().unwrap()[&scope][alias].clone();
+            assert_eq!(&*file.read_limited(bytes.len()).unwrap(), bytes);
+        }
+        assert!(rx.try_recv().is_err());
+        let response = read_manifest();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.into_string().unwrap(), manifest);
+
+        let html = "<b>Named page</b>";
+        let marker = vm.global_ui("browse", &[Value::str(html), Value::str("FILE=page.htm, WINDOW=preview")]).unwrap().unwrap();
+        vm.output(&target, &marker);
+        assert_eq!(&*vm.ext.rsc_cache.lock().unwrap()[&scope]["page.htm"].read_limited(html.len()).unwrap(), html.as_bytes());
+        let message: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(message, serde_json::json!({"t": "browse", "options": "file=page.htm;window=preview", "html": html}));
+    }
+
+    #[test]
+    fn pending_image_and_font_requests_resolve_after_browse_rsc() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, "/world\n    maxx = 1\n    maxy = 1\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let login = Login { key: "AssetReader".into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+        let (tx, rx) = channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        let target = Value::Ref(client);
+        let scope = vm.clients[&client].cache_scope.clone();
+        let (addr, http) = cache_http(&vm, root.path());
+
+        let html = r#"<style>@font-face{font-family:test;src:url(type.woff)}</style><img src=card.gif>"#;
+        let page = vm.global_ui("browse", &[Value::str(html)]).unwrap().unwrap();
+        vm.output(&target, &page);
+        assert!(rx.try_iter().any(|msg| msg.contains("\"t\":\"browse\"")));
+
+        let mut requests = Vec::new();
+        for (dest, alias, bytes) in [("image", "card.gif", "GIF89a"), ("font", "type.woff", "wOFF")] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET /cache/{scope}/{alias} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nSec-Fetch-Dest: {dest}\r\n\r\n").unwrap();
+            stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            let err = stream.read(&mut [0]).unwrap_err();
+            assert!(matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+            requests.push((stream, alias, bytes));
+        }
+        assert_eq!(http.get(&format!("http://{addr}/status")).call().unwrap().status(), 200);
+        for (_, alias, bytes) in &requests {
+            std::fs::write(root.path().join(alias), bytes).unwrap();
+            let marker = vm.ext_rsc("browse_rsc", &[Value::Resource((*alias).into())]).unwrap().unwrap();
+            vm.output(&target, &marker);
+        }
+        for (mut stream, _, bytes) in requests {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(response.ends_with(bytes), "{response}");
+        }
+    }
+
+    #[test]
+    fn splurt_spawn_menu_copy_serves_the_hashed_and_bare_urls() {
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, "/world\n    maxx = 1\n    maxy = 1\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let connect = |vm: &mut Vm, key: &str| {
+            let login = Login { key: key.into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+            let (tx, _rx) = channel();
+            let id = vm.connect(&login, WsOut::from_channel(tx));
+            (id, vm.clients[&id].cache_scope.clone())
+        };
+        let (client, scope) = connect(&mut vm, "SpawnAdmin");
+        let (_, other_scope) = connect(&mut vm, "SpawnPeer");
+
+        // Reproduce the runtime fcopy_rsc snapshot and the simple transport's
+        // hashed browse_rsc alias at the size observed in SPLURT-zh.
+        let alias = "spawn_menu_atom_data.json";
+        let mut data = br#"{"types":{"/obj/item":""#.to_vec();
+        data.resize(4_543_825 - 3, b'x');
+        data.extend_from_slice(b"\"}}");
+        let digest = crate::natives::hash("md5", &data).unwrap();
+        let copy = format!("data/dmrun-rsc/{digest}-{alias}");
+        let mapped = format!("asset.{digest}.json");
+        let source = root.path().join(&copy);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, &data).unwrap();
+        let marker = vm.ext_rsc("browse_rsc", &[Value::cached_resource(copy), Value::str(&mapped)]).unwrap().unwrap();
+        vm.output(&Value::Ref(client), &marker);
+        std::fs::remove_file(source).unwrap();
+
+        let (addr, http) = cache_http(&vm, root.path());
+        for name in [mapped.as_str(), alias] {
+            let response = http.get(&format!("http://{addr}/cache/{scope}/{name}")).call().unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.header("Content-Type"), Some("application/json"));
+            let mut received = Vec::new();
+            std::io::Read::read_to_end(&mut response.into_reader(), &mut received).unwrap();
+            assert!(received == data, "cache response bytes differ for {name}");
+            assert!(matches!(http.get(&format!("http://{addr}/cache/{other_scope}/{name}")).call(), Err(ureq::Error::Status(404, _))));
+        }
+    }
+
+    #[test]
+    fn browse_rsc_serves_font_by_alias_and_source_basename_in_its_session() {
+        use std::io::Read;
+
+        const BASENAME: &str = "FixedsysExcelsior3.01Regular.ttf";
+        const HASHED: &str = "asset.9de66fe4842edf59e46e15c90e686087.ttf";
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, format!("/var/global/fixture_font = 'fonts/{BASENAME}'\n")).unwrap();
+        let font = b"\x00\x01\x00\x00font fixture\xff";
+        let explicit = b"explicit alias fixture";
+        std::fs::create_dir(root.path().join("fonts")).unwrap();
+        std::fs::write(root.path().join("fonts").join(BASENAME), font).unwrap();
+        std::fs::write(root.path().join("explicit.ttf"), explicit).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let [(owner, messages), (peer, peer_messages)] = ["FontOwner", "FontPeer"].map(|key| {
+            let login = Login { key: key.into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+            let (tx, rx) = channel();
+            (vm.connect(&login, WsOut::from_channel(tx)), rx)
+        });
+        messages.try_iter().for_each(drop);
+        peer_messages.try_iter().for_each(drop);
+        let [scope, peer_scope] = [owner, peer].map(|id| vm.clients[&id].cache_scope.clone());
+        let publish = |vm: &mut Vm, source, alias| {
+            let message = vm.ext_rsc("browse_rsc", &[source, Value::str(alias)]).unwrap().unwrap();
+            vm.output(&Value::Ref(owner), &message);
+        };
+        let font_resource = Value::cached_resource(format!("fonts/{BASENAME}"));
+        publish(&mut vm, font_resource.clone(), HASHED);
+        let notice: serde_json::Value = serde_json::from_str(&messages.try_recv().unwrap()).unwrap();
+        assert_eq!(notice, serde_json::json!({ "t": "font_resource", "file": HASHED, "name": BASENAME }));
+        assert!(peer_messages.try_recv().is_err());
+
+
+        let (addr, http) = cache_http(&vm, root.path());
+        let request = |scope: &str, name: &str| http.get(&format!("http://{addr}/cache/{scope}/{name}")).call();
+        let check = |name, expected: &[u8]| {
+            let response = request(&scope, name).unwrap();
+            assert_eq!(response.status(), 200);
+            let mut received = Vec::new();
+            response.into_reader().read_to_end(&mut received).unwrap();
+            assert_eq!(received, expected);
+            assert!(matches!(request(&peer_scope, name), Err(ureq::Error::Status(404, _))));
+        };
+        check(HASHED, font);
+        check(BASENAME, font);
+
+        publish(&mut vm, Value::Resource("explicit.ttf".into()), BASENAME);
+        publish(&mut vm, font_resource, HASHED);
+        check(BASENAME, explicit);
+        check(HASHED, font);
+    }
+
+    #[test]
+    fn deleting_a_cloned_window_removes_only_its_controls_for_that_client() {
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, "/world\n    maxx = 1\n    maxy = 1\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let mut receivers = Vec::new();
+        let mut clients = Vec::new();
+        for key in ["WindowOwner", "WindowPeer"] {
+            let login = Login { key: key.into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+            let (tx, rx) = channel();
+            let client = vm.connect(&login, WsOut::from_channel(tx));
+            clients.push(Value::Ref(client));
+            receivers.push(rx);
+        }
+        vm.ext.skin_controls.insert("template".into(), "MAIN".into());
+        vm.ext.skin_controls.insert("template.input".into(), "INPUT".into());
+        let mut frame = Frame::new(Value::Null, Value::Null);
+        vm.ext_ui(&mut frame, "winclone", &[Value::list(clients.clone()), Value::str("template"), Value::str("copy")]).unwrap();
+        let exists = |vm: &mut Vm, client: &Value, path: &str| {
+            vm.ext_winexists("winexists", &[client.clone(), Value::str(path)]).unwrap().unwrap().truthy()
+        };
+        assert!(exists(&mut vm, &clients[0], "copy.input"));
+        vm.global_ui("winset", &[clients[0].clone(), Value::str("copy"), Value::str("parent=none")]).unwrap();
+        assert!(!exists(&mut vm, &clients[0], "copy"));
+        assert!(!exists(&mut vm, &clients[0], "copy.input"));
+        assert!(exists(&mut vm, &clients[0], "template.input"));
+        assert!(exists(&mut vm, &clients[1], "copy.input"));
+    }
+
+    #[test]
+    fn browse_rsc_uses_the_output_target_and_preserves_web_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, "/world\n    maxx = 1\n    maxy = 1\n").unwrap();
+        let ctx: &'static dm::Context = Box::leak(Box::default());
+        let pp = dm::preprocessor::Preprocessor::new(ctx, dme).unwrap();
+        let mut parser = dm::parser::Parser::new(ctx, dm::indents::IndentProcessor::new(ctx, pp.collect::<Vec<_>>()));
+        parser.enable_procs();
+        let (fatal, tree) = parser.parse_object_tree_2();
+        assert!(!fatal);
+        let mut vm = Vm::new(ctx, Box::leak(Box::new(tree)), root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let login = Login { key: "".into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+        let (tx, browser) = channel();
+        let web = vm.connect(&login, WsOut::from_channel(tx));
+        let (tx, first) = channel();
+        let native = vm.connect(&login, WsOut::from_native_channel(tx));
+        let (tx, other) = channel();
+        vm.connect(&login, WsOut::from_native_channel(tx));
+
+        let inside = root.path().join("x.js");
+        std::fs::write(&inside, "hello").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("absolute.css");
+        std::fs::write(&file, "body{}").unwrap();
+        let marker = |vm: &mut Vm, path: &std::path::Path, alias: &str| {
+            vm.ext_rsc("browse_rsc", &[Value::Resource(path.to_str().unwrap().into()), Value::str(alias)]).unwrap().unwrap()
+        };
+        let named = marker(&mut vm, &file, "style v1.css");
+        let scope = vm.clients[&web].cache_scope.clone();
+        {
+            let cache = vm.ext.rsc_cache.lock().unwrap();
+            assert_eq!(cache.len(), 1);
+            assert!(cache[&scope].is_empty());
+        }
+        vm.output(&Value::Ref(web), &named);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(&*vm.ext.rsc_cache.lock().unwrap()[&scope]["style v1.css"].read_limited(32).unwrap(), b"body{}");
+        let nested = marker(&mut vm, &inside, "browserassets/src/images/card.gif");
+        vm.output(&Value::Ref(web), &nested);
+        assert_eq!(&*vm.ext.rsc_cache.lock().unwrap()[&scope]["browserassets/src/images/card.gif"].read_limited(32).unwrap(), b"hello");
+        assert_eq!(&*vm.ext.rsc_cache.lock().unwrap()[&scope]["card.gif"].read_limited(32).unwrap(), b"hello");
+        std::fs::write(&file, "changed").unwrap();
+        let good = marker(&mut vm, &inside, "script.js");
+        let mob = vm.obj(native).unwrap().vars.get_sym(sym::MOB).unwrap().clone();
+        vm.output(&Value::list(vec![mob]), &good);
+        vm.output(&Value::Ref(native), &named);
+        assert_eq!(first.try_iter().filter(|m| matches!(m, WsPayload::BrowserResource(_))).count(), 1);
+        assert!(other.try_iter().all(|m| !matches!(m, WsPayload::BrowserResource(_))));
+        assert!(!vm.ext.rsc_cache.lock().unwrap()[&scope].contains_key("script.js"));
+        drop(browser);
+    }
+}

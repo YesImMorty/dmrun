@@ -1,0 +1,6 @@
+#define SECOND(A, B) (#B)
+#define STR_SPACED(x) # x
+/world/New()
+	world.log << "[SECOND(alpha, beta)]"
+	world.log << "[STR_SPACED(hello)]"
+	del world

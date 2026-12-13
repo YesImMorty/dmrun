@@ -1,0 +1,89 @@
+import { t } from "./i18n.ts";
+export type Query = Record<string, string | number | undefined>;
+export function buildApiUrl(path: string, query: Query = {}) {
+  const [base, existing] = path.split("?");
+  const params = new URLSearchParams(existing);
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  const suffix = params.toString();
+  return (base.startsWith("/api/v1/") ? base : "/api/v1/" + base.replace(/^\/+/, "")) +
+    (suffix ? "?" + suffix : "");
+}
+export function withBridgeToken(url: string, tok = api.bridgeToken) {
+  if (!tok || url.includes("dmrun_tok=")) return url;
+  const [body, hash] = url.split("#");
+  return body + (body.includes("?") ? "&" : "?") + "dmrun_tok=" + encodeURIComponent(tok) +
+    (hash !== undefined ? "#" + hash : "");
+}
+export function buildSseUrl(id: string, token = "") {
+  return buildApiUrl("instances/" + encodeURIComponent(id) + "/logs/stream", {
+    token: token || undefined,
+    dmrun_tok: api.bridgeToken || undefined,
+  });
+}
+export function buildAtelierImageUrl(path: string, token = "") {
+  return buildApiUrl("atelier/dmi/image", {
+    path,
+    token: token || undefined,
+    dmrun_tok: api.bridgeToken || undefined,
+  });
+}
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+export interface Options {
+  method?: string;
+  query?: Query;
+  body?: object;
+  signal?: AbortSignal;
+  wrap?: string;
+  allowFailure?: boolean;
+}
+export type DemoTransport = (path: string, options: Options) => unknown;
+export const api = {
+  token: "",
+  bridgeToken: "",
+  demo: undefined as DemoTransport | undefined,
+  onUnauthorized: () => {},
+  async request<T>(path: string, options: Options = {}): Promise<T> {
+    const { method = "GET", query, body, signal, wrap } = options;
+    signal?.throwIfAborted();
+    let payload;
+    if (this.demo) payload = this.demo(path, options);
+    else {
+      const response = await fetch(buildApiUrl(path, query), {
+        method,
+        signal,
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: {
+          Accept: "application/json",
+          ...(body && { "Content-Type": "application/json" }),
+          ...(this.token && { Authorization: "Bearer " + this.token }),
+          ...(this.bridgeToken && { "X-DMRun-Token": this.bridgeToken }),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (response.status === 401) this.onUnauthorized();
+      const raw = await response.text();
+      try {
+        payload = raw ? JSON.parse(raw) : {};
+      } catch {
+        throw new HttpError(response.status, response.ok ? t("error") : "HTTP " + response.status);
+      }
+      if (!response.ok || (payload?.ok === false && !options.allowFailure)) {
+        throw new HttpError(
+          response.status,
+          String(payload?.error ?? payload?.message ?? "HTTP " + response.status),
+        );
+      }
+    }
+    const data = payload?.data ?? payload;
+    return (wrap && data && typeof data === "object" && wrap in data ? data[wrap] : data) as T;
+  },
+};

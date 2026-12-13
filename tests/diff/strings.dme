@@ -1,0 +1,63 @@
+// Differential test: text. Every line goes to world.log; BYOND and dmrun output must match.
+/obj/apple
+	name = "apple"
+/obj/egg
+	name = "egg"
+/obj/bob
+	name = "Bob"
+	gender = MALE
+/obj/sue
+	name = "Sue"
+	gender = FEMALE
+/obj/core
+	name = "\improper AI core"
+/obj/ants
+	name = "ants"
+	gender = PLURAL
+
+/proc/out(t)
+	world.log << t
+
+/world/New()
+	..()
+	var/obj/apple/A = new
+	var/obj/egg/E = new
+	var/obj/bob/B = new
+	var/obj/sue/S = new
+	var/obj/core/C = new
+	var/obj/ants/N = new
+	out("[A] fell. I see [A]. \The [A]. \the [E]. \a [A]. \an [E]. \A [E].")
+	out("[B] waves. \The [B]. \a [B]. \He smiles at \his [A]. Ask \him.")
+	out("[S] waves. \She smiles. \His [E]. \him. \himself")
+	out("[C] hums. \a [C]. \The [C].")
+	out("[N] march. \a [N]. \He [N].")
+	for(var/n in list(0, 1, 2))
+		out("[n] apple\s")
+	out("x[null]y [1] [0] [-1] [1.5] [-0.25] [1/3] [2/3] [100] [1000000] [10000000] [123456789] [0.0001] [0.00001] [1e20]")
+	out("[length("hello")] [length("你好")] [length_char("你好")] [length(list(1,2,3))] [length(null)]")
+	out("[findtext("Hello World", "world")] [findtextEx("Hello World", "world")] [findtext("abcabc", "c", 4)] [findtext("abc", "z")]")
+	out("[copytext("Hello World", 1, 6)]|[copytext("Hello World", 7)]|[copytext("Hello", -3)]|[copytext("Hello", 2, -1)]")
+	out("[uppertext("abc")] [lowertext("ABC")] [replacetext("a-b-c", "-", "+")] [replacetextEx("aAa", "a", "x")]")
+	out("[jointext(list("a", "b", "c"), ", ")] [jointext(list(), ",")] [length(splittext("a,b,,c", ","))]")
+	out("[num2text(3.14159)] [num2text(1/3, 3)] [text2num("42")] [text2num("4.5abc")] [text2num("abc")] [text2num(" 7")]")
+	out("[ckey("Hello World_1!")] [html_encode("<a href='x'>&</a>")] [cmptext("abc", "ABC")] [sorttext("a", "b")] [sorttext("b", "a")]")
+	out("[istext("x")] [isnum(1)] [isnull(null)] [istext(1)]")
+	var/t = "abc"
+	t += "def"
+	out("[t] [t == "abcdef"] [t != "abc"] [("a" < "b")] [("B" < "a")]")
+	out("\[escaped\] \"quoted\" back\\slash tab\tend")
+	out(@"raw \n \x41 \s [x] \the")
+	out(@#with "quotes" inside#)
+	out(regex(@"^\s*(\w+)\s*$").Replace("  word  ", "<$1>"))
+	// Text indexing is by byte; a multi-byte character comes back whole.
+	var/p = "a中b文"
+	var/idx = ""
+	for(var/i in 1 to length(p))
+		idx += "[i]:[length(p[i])] "
+	var/walk = ""
+	var/ch = ""
+	for(var/i = 1, i <= length(p), i += length(ch))
+		ch = p[i]
+		walk += "<[ch]>"
+	world.log << "index [idx][walk]"
+	del(world)

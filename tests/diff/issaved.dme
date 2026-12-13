@@ -1,0 +1,17 @@
+var/global/glob = 3
+
+/datum/example
+	var/normal = 1
+	var/tmp/transient = 2
+	var/const/fixed = 3
+	var/static/shared = 4
+
+/world/New()
+	var/datum/example/a = new
+	var/list/v = a.vars
+	var/list/l = list(5)
+	var/local = 1
+	world.log << "[issaved(a.normal)] [issaved(a.transient)] [issaved(a.fixed)] [issaved(a.shared)] [issaved(global.glob)]"
+	world.log << "[issaved(v["normal"])] [issaved(v["transient"])] [issaved(v["fixed"])] [issaved(v["shared"])]"
+	world.log << "[issaved(local)] [issaved(l[1])]"
+	del world

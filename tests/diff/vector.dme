@@ -1,0 +1,23 @@
+/world/New()
+	var/vector/a = vector(3, 4)
+	var/vector/b = a
+	world.log << "[a.x] [a.y] [a.z] [a.len] [a.size] [length(a)]"
+	b.x = 9
+	world.log << "[a.x] [b.x] [a == b]"
+	var/vector/c = vector(1, 2, 3)
+	var/vector/d = a + c
+	world.log << "[d.x] [d.y] [d.z] [d.len]"
+	var/vector/e = a * 2
+	world.log << "[e.x] [e.y] [e.len]"
+	a += vector(1, 2)
+	world.log << "[a.x] [a.y] [b.x] [b.y]"
+	a.x = null
+	world.log << "[isnull(a.x)] [a.x] [a.len]"
+	a.len = 3
+	a.z = 7
+	world.log << "[a.x] [a.y] [a.z] [a.len]"
+	a.size = 10
+	world.log << "[round(a.size, 0.01)] [round(a.y, 0.01)] [round(a.z, 0.01)]"
+	a.len = 2
+	world.log << "[a.len] [a.z]"
+	del(world)

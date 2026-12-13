@@ -1,0 +1,17 @@
+# DMRun repository-wide Cargo configuration.
+# Cargo searches parent directories from any crate (server/, server/lang/,
+# native-client/, tools/dm-pack/, tools/dm-lsp/, and the root workspace), so
+# this single file accelerates every Rust crate in the repository.
+
+[target.x86_64-unknown-linux-gnu]
+# Auto-detect the fastest installed linker (mold -> lld -> system cc) with
+# zero-setup fallback and cross-compile pass-through. Override at runtime with:
+#   DMRUN_LINKER=ld|lld|mold|auto
+# Cargo resolves relative `linker` paths against the directory containing `.cargo/`.
+linker = "scripts/fast-linker.sh"
+
+# Emit split DWARF (.dwo) objects on Linux x86_64 to cut debug link I/O and
+# linker memory while keeping skeleton CU + .debug_line inside the ELF binary
+# (standalone release binaries with debug = 1 retain full file:line backtraces).
+# Scoped to x86_64-unknown-linux-gnu so Windows / macOS builds are unaffected.
+rustflags = ["-C", "split-debuginfo=unpacked"]

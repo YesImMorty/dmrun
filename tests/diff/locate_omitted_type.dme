@@ -1,0 +1,25 @@
+/world
+	maxx = 2
+	maxy = 1
+	maxz = 1
+
+/obj/sample
+
+/proc/report_container(turf/T)
+	world.log << "container evaluated"
+	return T
+
+/world/New()
+	var/turf/T = locate(2, 1, 1)
+	var/obj/sample/O = new(T)
+	var/obj/sample/world_match = locate(,)
+	var/obj/sample/in_match = locate(,) in report_container(T)
+	var/obj/sample/assigned
+	assigned = locate(, report_container(T))
+	var/obj/sample/null_type = locate(null, T)
+	var/obj/sample/null_container = locate(, null)
+	world.log << "search [world_match == O] [in_match == O] [assigned == O] [isnull(null_type)] [isnull(null_container)]"
+	var/turf/omitted_x = locate(, 1, 1)
+	var/turf/omitted_y = locate(2, , 1)
+	world.log << "coordinates [isnull(omitted_x)] [isnull(omitted_y)] [locate(2, 1, 1) == T]"
+	del(world)

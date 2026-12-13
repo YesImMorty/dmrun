@@ -1,0 +1,22 @@
+"a" = (/turf/wall,/area/hall)
+"b" = (/turf,/area/hall)
+"c" = (/turf/core,/area/core)
+"e" = (/obj/toy/mech,/turf,/area/hall)
+"f" = (/obj/toy/nuke,/turf,/area/hall)
+"g" = (/mob/cat,/turf,/area/hall)
+"h" = (/mob/cat/runtime,/turf/core,/area/core)
+"i" = (/obj/toy/ai,/turf/core,/area/core)
+
+(1,1,1) = {"
+aaaaaaaaaaaaaaa
+abbbbbbbaccccca
+abbbbbbbacchcca
+abebbbbbaccccca
+abbbbgbbaccccca
+abbbbbbbbccccca
+abbbbbbbacccica
+abbbbbfbaccccca
+abbgbbbbaccccca
+abbbbbbbaccccca
+aaaaaaaaaaaaaaa
+"}

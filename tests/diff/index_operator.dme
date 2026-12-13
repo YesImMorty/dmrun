@@ -1,0 +1,20 @@
+/datum/box
+	var/list/values = list()
+
+/datum/box/proc/operator[](key)
+	world.log << "get [key]"
+	return values[key]
+
+/datum/box/proc/operator[]=(key, value)
+	world.log << "set [key] [value]"
+	values[key] = value
+
+/world/New()
+	var/datum/box/b = new
+	b["number"] = 5
+	world.log << "value [b["number"]]"
+	b["number"] += 3
+	world.log << "value [b["number"]]"
+	var/datum/box/empty = null
+	world.log << "safe [isnull(empty?["number"])]"
+	del world

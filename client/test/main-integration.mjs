@@ -1,0 +1,3741 @@
+// Drive the compiled entry point through socket messages and shell controls.
+// The DOM records layout and iframe messages without creating a graphics context.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import { bindAnimation } from '../dist/scene-animation.js';
+import { CameraFollow } from '../dist/game-feel.js';
+import { GLCompositor } from '../dist/gl-compositor.js';
+import { WebGPUCompositor } from '../dist/wgpu-compositor.js';
+import { flatten, flattenState, icons, opFrameIndex, rawPixels, requestRawPixels } from '../dist/sprites.js';
+import { computePlaneHitModes } from '../dist/view.js';
+import { setLocale } from '../dist/shell.js';
+
+class Element extends EventTarget {
+  constructor(doc, tag) {
+    super();
+    this.ownerDocument = doc;
+    doc.nodes?.push(this);
+    this.tagName = tag.toUpperCase();
+    this.style = { display: '', visibility: '' };
+    this.dataset = {};
+    this.children = [];
+    this.attributes = new Map();
+    const classes = new Set();
+    this.classList = {
+      add: name => classes.add(name),
+      remove: name => { classes.delete(name); this.className = this.className?.split(' ').filter(c => c !== name).join(' '); },
+      contains: name => classes.has(name) || !!this.className?.split(' ').includes(name),
+      toggle: (name, force) => force ? classes.add(name) : classes.delete(name),
+    };
+    if (tag === 'iframe') {
+      this.messages = [];
+      this.contentWindow = { postMessage: data => this.messages.push(data) };
+    }
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      node.remove();
+      node.parentElement = this;
+      this.children.push(node);
+    }
+  }
+  before(node) { this.parentElement?.append(node); }
+  after(node) { this.parentElement?.append(node); }
+  remove() {
+    if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(n => n !== this);
+    this.parentElement = null;
+  }
+  get parentNode() { return this.parentElement ?? null; }
+  replaceWith(...nodes) {
+    const parent = this.parentElement;
+    if (!parent) return;
+    const idx = parent.children.indexOf(this);
+    if (idx < 0) return;
+    this.parentElement = null;
+    for (const node of nodes) {
+      node.remove();
+      node.parentElement = parent;
+    }
+    parent.children.splice(idx, 1, ...nodes);
+  }
+  contains(node) { return node === this || this.children.some(child => child.contains(node)); }
+  get childElementCount() { return this.children.length; }
+  get isConnected() { return this.ownerDocument.body.contains(this); }
+  matches(selector) { return selector.startsWith('.') && this.classList.contains(selector.slice(1)); }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  setAttribute(name, value) { this.attributes.set(name, value); }
+  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  closest(selector) {
+    if (selector === '#game') return this.id === 'game' ? this : this.parentElement?.closest(selector);
+    if (this.id === 'cmd' && selector.includes('#cmd')) return this;
+    if (this.tagName === 'IFRAME' && selector.includes('iframe')) return this;
+    if (this.tagName === 'INPUT' && selector.includes('input')) return this;
+    return null;
+  }
+  querySelector(selector) {
+    const tag = selector.toUpperCase();
+    for (const node of this.children) {
+      if (node.tagName === tag || '.' + node.className === selector) return node;
+      const child = node.querySelector(selector);
+      if (child) return child;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const tags = selector.toUpperCase().split(', ');
+    return this.children.flatMap(node => (tags.includes(node.tagName) || node.classList.contains(selector.slice(1)) && selector.startsWith('.') ? [node] : []).concat(node.querySelectorAll(selector)));
+  }
+  focus() { this.ownerDocument.activeElement = this; }
+  getContext(kind) {
+    assert.equal(kind, '2d');
+    return { canvas: this, drawImage: (...args) => { this.imageDraw = args; } };
+  }
+  get offsetLeft() { return parseFloat(this.style.left) || 0; }
+  get offsetTop() { return parseFloat(this.style.top) || 0; }
+  get offsetWidth() { return parseFloat(this.style.width) || 300; }
+  get offsetHeight() { return parseFloat(this.style.height) || 150; }
+  getBoundingClientRect() {
+    return { left: this.offsetLeft, top: this.offsetTop, width: this.offsetWidth, height: this.offsetHeight,
+      right: this.offsetLeft + this.offsetWidth, bottom: this.offsetTop + this.offsetHeight };
+  }
+}
+
+function page(t, skin) {
+  const win = new EventTarget();
+  const doc = new EventTarget();
+  doc.nodes = [];
+  const elements = new Map();
+  class Input extends Element {}
+  class Button extends Element {}
+  const get = id => {
+    if (!elements.has(id)) {
+      const e = new Element(doc, id === 'view' ? 'canvas' : 'div');
+      e.id = id;
+      elements.set(id, e);
+    }
+    return elements.get(id);
+  };
+  Object.assign(doc, {
+    defaultView: win, body: get('body'), head: get('head'), documentElement: get('html'),
+    getElementById: get, hasFocus: () => true, createElement: tag => tag === 'input' ? new Input(doc, tag) :
+      tag === 'button' ? new Button(doc, tag) : new Element(doc, tag),
+    querySelector: selector => selector.includes('.modal') ? doc.body.querySelector('.modal') ??
+      (selector.includes('#player-settings[open]') && get('player-settings').open ? get('player-settings') : null) : null,
+    querySelectorAll: selector => {
+      if (selector === '#side-tabs button') return get('side-tabs').children;
+      if (selector === '[data-i18n]') return doc.nodes.filter(node => node.dataset.i18n);
+      if (selector === '[data-localized-label]') return doc.nodes.filter(node => node.hasAttribute('data-localized-label'));
+      return [];
+    },
+  });
+  const data = new Map([['dmrun-settings.display', '{"renderer":"canvas","scaling":"fit"}']]);
+  const storage = { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) };
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    closed = [];
+    constructor(url) { this.url = url; }
+    send(text) { this.sent.push(JSON.parse(text)); }
+    receive(m) { this.onmessage({ data: JSON.stringify(m) }); }
+    close(code, reason) { this.closed.push({ code, reason }); this.readyState = 3; }
+  }
+  class Observer { observe() {} }
+  const intervals = new Map();
+  const interval = (fn, ms) => { const id = intervals.size + 1; intervals.set(id, { fn, ms }); return id; };
+  win.setInterval = interval;
+  const globals = {
+    window: win, document: doc, Element, HTMLElement: Element, HTMLInputElement: Input, HTMLButtonElement: Button, WebSocket: Socket,
+    localStorage: storage, sessionStorage: storage, innerWidth: 800, innerHeight: 600,
+    location: new URL('http://localhost/?autologin=Test'), ResizeObserver: Observer, MutationObserver: Observer,
+    requestAnimationFrame: () => 1, setInterval: interval, clearInterval: id => intervals.delete(id),
+    fetch: async url => {
+      if (url === '/auth/config') return Response.json({ mode: 'legacy' });
+      if (url === '/skin') return Response.json(await skin);
+      return Response.json({ boot: 1 });
+    },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
+  }
+  for (const panel of ['map', 'chat', 'stat', 'verbs']) {
+    const tab = new Element(doc, 'button');
+    tab.dataset.panel = panel;
+    get('side-tabs').append(tab);
+  }
+  get('stage').append(get('view-wrap'));
+  get('game').append(get('stage'), get('side'));
+  get('side').append(get('side-head'), get('side-tabs'), get('side-panes'));
+  get('side-head').append(get('side-toggle'));
+  get('side-panes').append(get('stat-pane'), get('chat-pane'));
+  get('stat-pane').append(get('verbs'));
+  get('chat-pane').append(get('out'));
+  get('view-wrap').append(get('view'), get('maptext'));
+  Object.assign(get('stage'), { clientWidth: 253, clientHeight: 290 });
+  Object.assign(get('view'), { width: 100, height: 100 });
+  const event = (target, type, fields = {}) => target.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), fields));
+  const frameMessage = (w, fields, generation = 1) =>
+    event(win, 'message', { source: w.frame.contentWindow, data: { generation, ...fields } });
+  return { win, get, storage, intervals, event, frameMessage };
+}
+
+function loadBrowseFrame(t, frame) {
+  const sent = [];
+  const virtualConsole = new VirtualConsole();
+  const errors = [];
+  virtualConsole.on('jsdomError', error => errors.push(error));
+  const { window } = new JSDOM(frame.srcdoc, { runScripts: 'dangerously', virtualConsole,
+    beforeParse: w => { w.postMessage = data => sent.push(data); } });
+  t.after(() => window.close());
+  return {
+    window, sent, errors,
+    deliver: (data, source = window) => window.dispatchEvent(new window.MessageEvent('message', { data, source })),
+  };
+}
+
+test('game entry integrates the shell, iframe bridge and wire protocol', async t => {
+  const skin = {
+    windows: {
+      mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', macro: 'base_macro' }] },
+      statwindow: { elems: [{ id: 'statbrowser', type: 'BROWSER', 'is-visible': 'false' }] },
+      infowindow: { elems: [{ id: 'info', type: 'BROWSER', 'is-visible': 'true' }] },
+      mapwindow: { elems: [{ id: 'map', type: 'MAP', 'font-family': 'Fusion Pixel 12px Mono zh_hans', 'font-size': '9',
+        style: '.spess { font-family: Spess Font; -dm-text-outline: 1px #123; }' }] },
+    },
+    macros: {
+      base_macro: { elems: [
+        { id: 'asaymacro', name: 'CTRL+T', command: 'asay' },
+        { name: 'Any', command: '.keydown [[*]]' },
+        { name: 'Any+UP', command: '.keyup [[*]]' },
+        { id: 'paused', name: 'P', command: 'pause', 'is-disabled': 'true' },
+      ] },
+      input_box_macro: { elems: [] },
+    },
+    menus: {},
+  };
+  const skinResponse = Promise.withResolvers();
+  const { win, get, storage, intervals, event, frameMessage } = page(t, skinResponse.promise);
+  await import('../dist/main.js');
+  const game = win.dmrun;
+  const ws = game.ws;
+  ws.onopen();
+  const key = (action, key, code, mods = {}) => event(win, 'key' + action, { key, code, ...mods });
+  const press = (name, code, mods) => {
+    const before = ws.sent.length;
+    key('down', name, code, mods);
+    key('up', name, code, mods);
+    return ws.sent.slice(before);
+  };
+  const winset = (control, params) => ws.receive({ t: 'winset', control, params });
+  const commands = (...lines) => lines.map(text => ({ t: 'command', text }));
+
+  await t.test('cold-login status windows mount regardless of skin and browse arrival order', async () => {
+    const browse = (id, html) => ws.receive({ t: 'browse', options: `window=${id};file=panel.html;titlebar=0`, html });
+    ws.receive({ t: 'verbs', list: ['Look', 'Say'] });
+    browse('statwindow.statbrowser', '<div class="stat-container">Status</div>');
+    assert.equal(game.windows.size, 0);
+    skinResponse.resolve(skin);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const stat = game.windows.get('statbrowser');
+    assert.equal(stat.box.parentElement, get('stat-pane'));
+    assert.equal(stat.box.style.display, 'none');
+    assert.equal(get('verbs').childElementCount, 2);
+    assert.match(stat.frame.srcdoc, /class="stat-container"/);
+    frameMessage(stat, { dmrunDocumentLoaded: 1 });
+    assert.equal(get('game').dataset.panel, 'stat');
+    assert.equal(stat.box.style.display, '');
+    assert.equal(get('verbs').style.display, 'none');
+    assert.ok(!ws.sent.some(packet => packet.href?.includes('reload_statbrowser')));
+    browse('statbrowser', '');
+    assert.equal(get('verbs').style.display, '');
+
+    get('side-tabs').children.find(tab => tab.dataset.panel === 'map').onclick();
+    winset('infowindow.info', 'is-visible=false');
+    browse('info', '<p>Custom status</p>');
+    const info = game.windows.get('info');
+    assert.equal(info.box.parentElement, get('stat-pane'));
+    frameMessage(info, { dmrunDocumentLoaded: 1 });
+    assert.equal(info.box.style.display, 'none');
+    winset('infowindow.info', 'is-visible=true');
+    assert.equal(info.box.style.display, '');
+    assert.equal(get('game').dataset.panel, 'map');
+    assert.equal(get('verbs').style.display, 'none');
+    browse('info', '');
+  });
+
+  await t.test('the active MAP control supplies font defaults and authored outline CSS', () => {
+    const css = get('head').querySelector('style').textContent;
+    assert.match(css, /#maptext\{font-family: "Fusion Pixel 12px Mono zh_hans"; font-size: 9pt\}/);
+    assert.match(css, /#maptext \.spess.*-webkit-text-stroke: 1px #123; paint-order: stroke fill/);
+    assert.match(css, /#out \.spess/);
+  });
+
+  await t.test('Goon macros start on /skin load and follow edits and main-window switching', () => {
+    get('view').focus();
+    assert.equal(game.input.gameMode, 'macros');
+    assert.equal(get('input-mode').textContent, 'Game macros');
+    assert.deepEqual(press('w', 'KeyW'), commands('.keydown W', '.keyup W'));
+    assert.deepEqual(press('t', 'KeyT', { ctrlKey: true }), commands('asay', '.keyup T'));
+    assert.deepEqual(press('p', 'KeyP'), commands('.keydown P', '.keyup P'));
+    winset('base_macro.paused', 'is-disabled=false;command=unpause');
+    assert.deepEqual(press('p', 'KeyP'), commands('unpause', '.keyup P'));
+    winset('base_macro.paused', 'is-disabled=true');
+    assert.equal(game.winget('base_macro.paused', ['is-disabled'])['is-disabled'], true);
+    winset('mainwindow', 'macro="input_box_macro"');
+    assert.equal(game.input.gameMode, 'map');
+    assert.equal(get('input-mode').textContent, 'Map');
+    assert.deepEqual(press('p', 'KeyP'), []);
+
+    winset('base_macro.asaymacro', 'command=staff-chat');
+    assert.deepEqual(press('t', 'KeyT', { ctrlKey: true }), []);
+    winset('mainwindow', 'macro=base_macro');
+    assert.equal(game.input.gameMode, 'macros');
+    assert.equal(get('input-mode').textContent, 'Game macros');
+    assert.deepEqual(press('t', 'KeyT', { ctrlKey: true }), commands('staff-chat', '.keyup T'));
+  });
+
+  await t.test('SPLURT-zh erases runtime macros through the wire and runs the preserved Shift commands', () => {
+    ws.receive({ t: 'skin', skin: {
+      windows: { mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', macro: 'default' }] } },
+      macros: { default: { elems: [
+        { id: 'Shift', name: 'SHIFT', command: '.winset :map.right-click=false\nKeyDown Shift [[map.mouse-pos]] [[map.size]]' },
+        { id: 'ShiftUp', name: 'SHIFT+UP', command: '.winset "default.Shift.is-disabled=false ? map.right-click=true"\nKeyUp Shift [[map.mouse-pos]] [[map.size]]' },
+      ] } },
+    } });
+    assert.equal(game.input.gameMode, 'map');
+    winset('default-[0x1]', 'parent=default;name=Any;command="KeyDown [[*]]\r\n \r\nsecond-line"');
+    winset('default-[0x2]', 'parent=default;name=Any+UP;command=KeyUp [[*]]');
+    assert.equal(game.input.gameMode, 'macros');
+    assert.deepEqual(press('w', 'KeyW'), commands('KeyDown W', 'second-line', 'KeyUp W'));
+    ws.receive({ t: 'winget', id: 50, controls: ['default'], props: ['children'] });
+    assert.deepEqual(ws.sent.at(-1), {
+      t: 'winget_reply', id: 50, values: { 'default.children': 'Shift;ShiftUp;default-[0x1];default-[0x2]' },
+    });
+    ws.receive({ t: 'winget', id: 51, controls: ['default.*'], props: ['command'] });
+    const wildcard = new URLSearchParams(ws.sent.at(-1).values['default.*.command']);
+    const ids = [...wildcard.keys()].map(key => key.split('.').slice(0, 2).join('.'));
+    assert.deepEqual(ids, ['default.Shift', 'default.ShiftUp', 'default.default-[0x1]', 'default.default-[0x2]']);
+    const erase = ids.filter(id => !['default.Shift', 'default.ShiftUp'].includes(id));
+    winset('', erase.map((id, i) => `${id}.parent=${i === 0 ? 'null' : 'none'}`).join(';'));
+    assert.equal(game.skinWinget('default', 'children'), 'Shift;ShiftUp');
+    assert.equal(game.input.gameMode, 'map');
+
+    const before = ws.sent.length;
+    key('down', 'Shift', 'ShiftLeft', { shiftKey: true });
+    assert.equal(game.skinWinget('map', 'right-click'), 'false');
+    key('up', 'Shift', 'ShiftLeft');
+    assert.equal(game.skinWinget('map', 'right-click'), 'true');
+    assert.deepEqual(ws.sent.slice(before), commands('KeyDown Shift 0 0 100 100', 'KeyUp Shift 0 0 100 100'));
+
+    winset('default-[0x1]', 'parent=default;name=Any;command=.keydown [[*]]');
+    assert.equal(game.input.gameMode, 'macros');
+    assert.deepEqual(press('w', 'KeyW'), commands('.keydown W'));
+    winset('default.default-[0x1]', 'parent=""');
+    assert.equal(game.input.gameMode, 'map');
+    ws.receive({ t: 'skin', skin: { windows: {} } });
+  });
+
+  await t.test('Escape runs the SPLURT-zh menu command and calls update in the browser document', st => {
+    // The Menu button command from SPLURT-zh/interface/skin.dmf, also used by SSinput for Escape.
+    const menu = String.raw`".winset \"mapwindow.escape_menu.is-visible=true?mapwindow.escape_menu.is-visible=false:mapwindow.escape_menu.is-visible=true\"\n.output mapwindow.escape_menu:update %7B%22type%22%3A%22toggle%22%2C%22payload%22%3Anull%7D"`;
+    ws.receive({ t: 'skin', skin: {
+      windows: { mapwindow: { elems: [
+        { id: 'mapwindow', type: 'MAIN', size: '640x480', macro: 'default' }, { id: 'map', type: 'MAP' },
+        { id: 'escape_menu', type: 'BROWSER', pos: '0,0', size: '640x480', anchor1: '0,0', anchor2: '100,100', 'is-visible': 'false' },
+      ] } },
+      macros: { default: { elems: [{ id: 'menu', name: 'eScApE', command: menu }] } },
+    } });
+    const control = 'MapWindow.Escape_Menu';
+    assert.equal(game.skinWinget(control, 'is-visible'), 'false');
+    ws.receive({ t: 'browse', options: 'window=mapwindow.escape_menu;file=escape_menu.html;titlebar=0',
+      html: '<script>window.received = []; function update(value) { window.received.push(value); }</script>' });
+    const menuWindow = game.windows.get('escape_menu');
+    const errors = [];
+    const console = new VirtualConsole();
+    console.on('jsdomError', error => errors.push(error));
+    const frame = new JSDOM(menuWindow.frame.srcdoc, { runScripts: 'dangerously', virtualConsole: console });
+    st.after(() => frame.window.close());
+    const deliver = () => {
+      const data = menuWindow.frame.messages.at(-1);
+      frame.window.dispatchEvent(new frame.window.MessageEvent('message', { data, source: frame.window }));
+    };
+    get('view').focus();
+    assert.deepEqual(press('Escape', 'Escape'), []);
+    assert.equal(game.skinWinget(control, 'is-visible'), 'true');
+    assert.equal(menuWindow.box.classList.contains('overlay-blur'), true);
+    assert.ok(!menuWindow.frame.messages.some(message => message.dmrunOutput));
+    frameMessage(menuWindow, { dmrunDocumentLoaded: 1 });
+    deliver();
+    assert.deepEqual(Array.from(frame.window.received), ['{"type":"toggle","payload":null}']);
+    assert.deepEqual(errors, []);
+
+    winset('default.menu', 'parent=null');
+    winset('runtime-escape', `parent=default;name=EscAPE;command=${menu.slice(0, -1)}\\nReset-Held-Keys"`);
+    get('player-settings').open = true;
+    assert.deepEqual(press('Escape', 'Escape'), []);
+    assert.equal(game.skinWinget(control, 'is-visible'), 'true');
+    get('player-settings').open = false;
+    assert.deepEqual(press('Escape', 'Escape'), commands('Reset-Held-Keys'));
+    deliver();
+    assert.equal(game.skinWinget(control, 'is-visible'), 'false');
+    assert.equal(menuWindow.box.classList.contains('overlay-blur'), false);
+    assert.equal(frame.window.received.length, 2);
+
+    press('Escape', 'Escape');
+    frameMessage(menuWindow, { dmrunEscape: true }, 2);
+    assert.equal(game.skinWinget(control, 'is-visible'), 'true');
+    frameMessage(menuWindow, { dmrunEscape: true });
+    deliver();
+    assert.equal(game.skinWinget(control, 'is-visible'), 'false');
+    assert.equal(frame.window.received.length, 3);
+    game.runCommand('.output mapwindow.escape_menu:update a & b+c');
+    deliver();
+    assert.equal(frame.window.received.at(-1), 'a & b+c');
+    game.closeWindow('escape_menu');
+    assert.equal(menuWindow.box.isConnected, false);
+    ws.receive({ t: 'skin', skin: { windows: {} } });
+  });
+
+  await t.test('T opens and focuses the preloaded TGUI Say browser through either skin name', async st => {
+    const open = encodeURIComponent(JSON.stringify({ type: 'open', payload: { channel: 'Say' } }));
+    ws.receive({ t: 'skin', skin: {
+      windows: {
+        mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', macro: 'speech' }] },
+        tgui_say: { elems: [
+          { id: 'tgui_say', type: 'MAIN', 'is-visible': 'false', size: '231x30' },
+          { id: 'browser', type: 'BROWSER', size: '231x30' },
+        ] },
+        preview: { elems: [{ id: 'preview', type: 'MAIN' }, { id: 'browser', type: 'BROWSER' }] },
+      },
+      macros: { speech: { elems: [{ name: 'T', command: `.output tgui_say.browser:update ${open}` }] } },
+    } });
+    ws.receive({ t: 'browse', options: 'window=tgui_say;file=tgui_say.html;titlebar=0', html: `
+      <script>
+        function update(payload) {
+          window.speech = JSON.parse(payload);
+          BYOND.winset('tgui_say.browser', { pos: '170,230', size: '231x42', isVisible: true, focus: true });
+        }
+      </script>` });
+    const say = game.findWindow('tgui_say');
+    assert.ok(say);
+    assert.equal(game.findWindow('TGUI_SAY.Browser'), say);
+    assert.equal(game.findWindow('preview.browser'), undefined);
+    assert.equal(game.shown(say), false);
+    const frame = loadBrowseFrame(st, say.frame);
+    get('view').focus();
+    press('t', 'KeyT');
+    assert.ok(!say.frame.messages.some(m => m.dmrunOutput));
+    frameMessage(say, { dmrunDocumentLoaded: 1 });
+    frame.deliver(say.frame.messages.find(m => m.dmrunOutput));
+    assert.deepEqual(JSON.parse(JSON.stringify(frame.window.speech)), { type: 'open', payload: { channel: 'Say' } });
+    frameMessage(say, frame.sent.find(m => m.dmrunCall?.startsWith('byond://winset')));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(document.activeElement, say.frame);
+    const geometry = { pos: { x: 170, y: 230 }, size: { x: 231, y: 42 }, 'is-visible': true, focus: true };
+    for (const control of ['tgui_say', 'tgui_say.browser']) {
+      assert.deepEqual(game.winget(control, Object.keys(geometry)), geometry);
+      assert.equal(game.skinWinget(control, 'pos'), '170,230');
+    }
+    assert.deepEqual(frame.errors, []);
+    ws.receive({ t: 'browse', options: 'window=tgui_say.browser', html: '' });
+    assert.equal(game.findWindow('tgui_say'), undefined);
+  });
+
+  await t.test('Goon and tgui ready Topics reveal only the current docked document', () => {
+    const ready = '?action=ehjax&type=datum&datum=chatOutput&proc=doneLoading';
+    for (const [id, field, href] of [
+      ['browseroutput', 'dmrunTopic', ready], ['statbrowser', 'dmrunCall', 'byond://?tgui=1&type=ready'],
+    ]) {
+      const browse = html => ws.receive({ t: 'browse', options: 'window=' + id, html });
+      const fallback = get(id === 'statbrowser' ? 'verbs' : 'out');
+      browse('<html>first</html>');
+      const firstFrame = game.windows.get(id).frame;
+      browse('<html>second</html>');
+      const w = game.windows.get(id);
+      assert.notEqual(w.frame, firstFrame);
+      assert.equal(firstFrame.parentElement, null);
+      assert.equal(w.frame.parentElement, w.box);
+      frameMessage(w, { [field]: href }, 1);
+      frameMessage({ frame: { contentWindow: {} } }, { [field]: href }, 2);
+      assert.equal(w.box.style.display, 'none');
+      const before = ws.sent.length;
+      frameMessage(w, { [field]: href }, 2);
+      assert.deepEqual(ws.sent.slice(before), [{ t: 'topic', href: href.replace('byond://', '') }]);
+      assert.equal(w.box.style.display, '');
+      assert.equal(fallback.style.display, 'none');
+      browse('');
+      assert.equal(fallback.style.display, '');
+    }
+  });
+
+  await t.test('TGUI CommandBar replaces the fallback and legacy input uses one set of aliases', async st => {
+    ws.receive({ t: 'skin', skin: { windows: {
+      output_browser: { elems: [{ id: 'output_browser', type: 'MAIN' }, { id: 'browseroutput', type: 'BROWSER' }] },
+      inputwindow: { elems: [{ id: 'inputwindow', type: 'MAIN', 'is-pane': 'true' }, { id: 'input', type: 'INPUT' }] },
+      entry: { elems: [{ id: 'entry', type: 'MAIN' }, { id: 'field', type: 'INPUT' }] },
+    } } });
+    const input = get('cmd'), bar = get('cmdbar');
+    assert.equal(bar.hidden, false);
+    winset('inputwindow.input', 'command=say');
+    winset('input', 'text=Power restored;focus=true');
+    assert.equal(document.activeElement, input);
+    assert.equal(game.skinWinget('input', 'command'), 'say');
+    assert.deepEqual(game.winget('inputwindow.input', ['text', 'focus']), { text: 'Power restored', focus: true });
+    const before = ws.sent.length;
+    event(input, 'keydown', { key: 'Enter' });
+    assert.deepEqual(ws.sent.slice(before), commands('say Power restored'));
+    assert.equal(game.skinWinget('inputwindow.input', 'text'), '');
+    winset('entry', 'is-visible=true');
+    assert.equal(bar.hidden, true);
+    winset('entry.field', 'is-visible=false');
+    assert.equal(bar.hidden, false);
+
+    ws.receive({ t: 'browse', options: 'window=output_browser', html: '<main>Chat <input class="CommandBar__input"></main>' });
+    const chat = game.findWindow('output_browser.browseroutput');
+    const frame = loadBrowseFrame(st, chat.frame);
+    assert.equal(chat.docked, 'chat');
+    assert.equal(bar.hidden, false);
+    frameMessage(chat, { dmrunCall: 'byond://?tgui=1&type=ready' }, 2);
+    assert.equal(bar.hidden, false);
+    await Promise.resolve();
+    frameMessage(chat, frame.sent.findLast(m => m.dmrunCommandInput));
+    assert.equal(bar.hidden, false, 'The panel remains hidden until it is ready');
+    frameMessage(chat, { dmrunCall: 'byond://?tgui=1&type=ready' });
+    assert.equal(bar.hidden, true);
+    const command = frame.window.document.querySelector('input');
+    command.remove();
+    await Promise.resolve();
+    frameMessage(chat, frame.sent.findLast(m => m.dmrunCommandInput === false));
+    assert.equal(bar.hidden, false);
+    frame.window.document.querySelector('main').append(command);
+    await Promise.resolve();
+    frameMessage(chat, frame.sent.findLast(m => m.dmrunCommandInput));
+    assert.equal(bar.hidden, true);
+    winset('output_browser.browseroutput', 'is-visible=false');
+    assert.equal(bar.hidden, false);
+    assert.deepEqual(frame.errors, []);
+    winset('browseroutput', 'is-visible=true');
+    assert.equal(bar.hidden, true);
+    ws.receive({ t: 'browse', options: 'window=output_browser', html: '' });
+    assert.equal(bar.hidden, false);
+    winset('input', 'command=!Look');
+    assert.equal(game.skinWinget('inputwindow.input', 'command'), '');
+    assert.equal(game.skinWinget('inputwindow.input', 'text'), 'Look');
+  });
+
+  await t.test('floating windows share focus, retain minimized documents and detach submaps', () => {
+    game.browse('window=a;size=250x120', 'a');
+    game.browse('window=b;size=230x110', 'b');
+    const a = game.windows.get('a'), b = game.windows.get('b');
+    assert.ok(+a.box.style.zIndex < +b.box.style.zIndex);
+    frameMessage(a, { dmrunFocus: true });
+    assert.ok(+a.box.style.zIndex > +b.box.style.zIndex);
+    const frame = a.frame;
+    game.winset('a', { 'is-minimized': 'true', 'can-resize': 'false' });
+    assert.equal(game.winget('a', ['is-minimized'])['is-minimized'], true);
+    assert.equal(a.box.style.visibility, 'hidden');
+    assert.equal(a.frame.parentElement, a.box);
+    a.restoreButton.onclick();
+    assert.equal(a.box.style.visibility, '');
+    assert.equal(a.frame, frame);
+    for (const parent of ['none', 'null', '']) {
+      game.winset('map-child', { parent: 'a', type: 'map', size: '32x32' });
+      const sub = game.subMaps.get('map-child');
+      game.winset('map-child', { parent });
+      assert.equal(sub.canvas.parentElement, null);
+      assert.ok(!game.subMaps.has('map-child'));
+      game.winset('browser-child', { parent: 'mapwindow', type: 'browser' });
+      game.winset('browser-child', { parent });
+      assert.ok(!game.windows.has('browser-child'));
+    }
+    game.browse('window=tgui-window-1;file=tgui;size=250x100', 'content');
+    const tg = game.windows.get('tgui-window-1');
+    game.winset(tg.id, { 'is-visible': 'true', 'is-minimized': 'true', pos: '900,400', size: '210x109' });
+    assert.equal(tg.box.style.left, '590px');
+    assert.equal(tg.frame.style.width, '210px');
+    assert.equal(game.floating.isMinimized(tg.id), false);
+
+    game.browse('window=geometry;size=230x180', 'fixture');
+    game.floating.move('geometry', 40, 60);
+    game.floating.resize('geometry', 'se', 35, 15);
+    const moved = game.floating.getBounds('geometry');
+    game.browse('window=geometry;size=230x180', 'repeat fixture');
+    assert.deepEqual(game.floating.getBounds('geometry'), moved);
+    game.closeWindow('geometry');
+    game.browse('window=geometry;size=230x180', 'reopened fixture');
+    assert.notDeepEqual(game.floating.getBounds('geometry'), moved);
+    game.closeWindow('geometry');
+  });
+
+  await t.test('top toolbar center-windows button and contextual frameless-actions bar manage open floating windows', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    assert.match(html, /id="frameless-actions"/);
+    assert.match(html, /id="btn-center-windows"/);
+    const w = game.windows.get('tgui-window-1');
+    const centerBtn = get('btn-center-windows');
+    const bar = get('frameless-actions');
+    const fTitle = get('frameless-title');
+    const fCenter = get('frameless-center');
+    const fMin = get('frameless-minimize');
+    const fClose = get('frameless-close');
+    game.floating.focus(w.id);
+    assert.equal(centerBtn.disabled, false);
+    assert.equal(bar.hidden, false);
+    assert.equal(fTitle.textContent, w.title || w.id);
+    assert.equal(fClose.hidden, true, 'selfManaged TGUI windows hide direct close in frameless bar');
+
+    // Open a second floating popup (tgui_say), drag both away from center, then center all with one click.
+    const say = game.createWindow('tgui_say', 'tgui_say', false, { size: '240x80', titlebar: 'false' }, true, true);
+    game.floating.setBounds(w.id, { x: 420, y: 310, width: 300, height: 200 });
+    game.floating.setBounds(say.id, { x: 460, y: 360, width: 240, height: 80 });
+    const beforeTgui = game.floating.getBounds(w.id);
+    const beforeSay = game.floating.getBounds(say.id);
+    centerBtn.onclick();
+    assert.notDeepEqual(game.floating.getBounds(w.id), beforeTgui);
+    assert.notDeepEqual(game.floating.getBounds(say.id), beforeSay);
+    game.closeWindow(say.id);
+
+    // Minimizing and restoring a TGUI window via #frameless-actions still preserves its iframe and focus handling.
+    game.floating.focus(w.id);
+    fMin.onclick();
+    assert.equal(w.box.style.visibility, 'hidden');
+    assert.equal(w.frame.parentElement, w.box);
+    w.restoreButton.onclick();
+    assert.equal(game.floating.activeId, w.id);
+    assert.equal(document.activeElement, w.frame);
+    game.floating.setBounds(w.id, { x: 420, y: 310, width: 300, height: 200 });
+    const movedAgain = game.floating.getBounds(w.id);
+    fCenter.onclick();
+    assert.notDeepEqual(game.floating.getBounds(w.id), movedAgain);
+    game.winset(w.id, { 'can-minimize': 'false' });
+    assert.equal(fMin.hidden, true);
+    assert.equal(game.floating.minimize(w.id, true), false);
+    assert.equal(game.floating.isMinimized(w.id), false);
+    game.winset(w.id, { 'can-minimize': 'true' });
+
+    const custom = game.createWindow('frameless-fixture', 'Fixture', false);
+    game.winset(custom.id, { 'on-close': '.closed', 'can-close': 'false' });
+    assert.equal(custom.canClose, false);
+    assert.equal(fClose.hidden, true);
+    game.winset(custom.id, { 'can-close': 'true' });
+    assert.equal(custom.canClose, true);
+    assert.equal(fClose.hidden, false);
+    fClose.onclick();
+    assert.deepEqual(ws.sent.at(-1), { t: 'command', text: '.closed' });
+    assert.ok(!game.windows.has(custom.id));
+  });
+
+  await t.test('empty-iframe map-only submap popups never steal focus and clip overhanging sprites on opaque background (#198-1, #198-6)', async st => {
+    const view = get('view');
+    view.focus();
+    // Register popupwindow in skin, winclone it for an AI 1984 camera popup (no browse HTML).
+    game.skin = {
+      windows: {
+        popupwindow: {
+          elems: [{ id: 'popupwindow', type: 'MAIN', title: '1984 Camera', size: '224x224', titlebar: 'true' }],
+        },
+      },
+    };
+    game.winclone('popupwindow', 'camera_1984');
+    const popup = game.windows.get('camera_1984');
+    assert.ok(popup);
+    game.winset('camera_1984.map', { parent: 'camera_1984', type: 'map', size: '224x224', 'background-color': '#101418' });
+    game.winset('camera_1984', { 'is-visible': 'true', focus: 'true' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // Must NEVER auto-focus the empty about:blank iframe; focus remains on map view.
+    assert.equal(document.activeElement, view);
+    assert.equal(popup.box.dataset.mapOnly, '1');
+    assert.equal(popup.frame.tabIndex, -1);
+    assert.equal(popup.frame.style.pointerEvents, 'none');
+
+    // Verify drawSubMaps paints opaque background, ignores firealarm px=+26 overhang for bounds, and clips viewport.
+    const floorPath = 'submap-floor-198.dmi';
+    const alarmPath = 'submap-alarm-198.dmi';
+    icons.set(floorPath, { img: { width: 32, height: 32 }, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.set(alarmPath, { img: { width: 32, height: 32 }, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => { icons.delete(floorPath); icons.delete(alarmPath); });
+    const sub = game.subMaps.get('camera_1984.map');
+    assert.ok(sub);
+    assert.equal(sub.background, '#101418');
+    const opsLog = [];
+    const mockCtx = {
+      fillStyle: '',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      imageSmoothingEnabled: false,
+      clearRect: (...a) => opsLog.push(['clearRect', ...a]),
+      fillRect(...a) { opsLog.push(['fillRect', this.fillStyle, ...a]); },
+      setTransform: (...a) => opsLog.push(['setTransform', ...a]),
+      save: () => opsLog.push(['save']),
+      restore: () => opsLog.push(['restore']),
+      beginPath: () => opsLog.push(['beginPath']),
+      rect: (...a) => opsLog.push(['rect', ...a]),
+      clip: () => opsLog.push(['clip']),
+      drawImage: () => opsLog.push(['drawImage']),
+    };
+    sub.canvas.width = 224;
+    sub.canvas.height = 224;
+    sub.canvas.getContext = () => mockCtx;
+    game.subOps = new Map([[
+      'camera_1984.map',
+      [
+        { id: 1, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0, tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, screen: true },
+        { id: 2, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 1, tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [192, 192], mo: 1, screen: true },
+        { id: 3, icon: alarmPath, state: '', dir: 2, plane: 0, layer: 4, sub: 0, seq: 2, tx: 0, ty: 0, px: 26, py: 0, alpha: 1, colors: [], blend: 0, abs: [192, 96], mo: 1, screen: true },
+      ],
+    ]]);
+    game.drawSubMaps(0);
+    assert.ok(opsLog.some(e => e[0] === 'fillRect' && e[1] === '#101418' && e[4] === 224 && e[5] === 224), 'fills opaque background');
+    // Scale must be 1.0 (224 / 224), NOT shrunk to 224 / 256 due to firealarm px=+26!
+    assert.ok(opsLog.some(e => e[0] === 'setTransform' && e[1] === 1 && e[4] === 1 && e[5] === 0 && e[6] === 0), 'tight 7x7 scale=1 transform');
+    assert.ok(opsLog.some(e => e[0] === 'rect' && e[1] === 0 && e[2] === 0 && e[3] === 224 && e[4] === 224), 'clips to camera viewport');
+    assert.ok(opsLog.some(e => e[0] === 'clip'), 'applies viewport clip');
+    assert.equal(opsLog.filter(e => e[0] === 'save').length, opsLog.filter(e => e[0] === 'restore').length, 'balanced save/restore');
+    game.closeWindow('camera_1984');
+  });
+
+  await t.test('tiny, hidden and off-screen utility browsers do not interrupt map input', async () => {
+    const view = get('view');
+    view.focus();
+    const active = game.floating.activeId;
+    const fixture = '<input autofocus><script>window.loaded = true;</script>';
+    winset('ime_capture', 'parent=mapwindow;type=browser;pos=0,0;size=1x1;anchor1=0,0;is-visible=true');
+    ws.receive({ t: 'browse', options: 'window=mapwindow.ime_capture', html: fixture });
+    winset('mapwindow.ime_capture', 'focus=true');
+    const ime = game.windows.get('ime_capture');
+    assert.equal(ime.box.classList.contains('win-utility'), true);
+    assert.equal(ime.box.querySelector('.win-bar'), null);
+    assert.equal(ime.box.inert, true);
+    assert.equal(ime.frame.tabIndex, -1);
+    assert.match(ime.frame.srcdoc, /window.loaded = true/);
+    assert.match(ime.frame.srcdoc, /window\.__dmrunUtility=true/);
+    assert.equal(game.shown(ime), false);
+
+    game.browse('window=tiny;size=1x1', fixture);
+    const tiny = game.windows.get('tiny');
+    assert.equal(tiny.box.querySelector('.win-bar'), null);
+    assert.equal(game.shown(tiny), false);
+    game.browse('window=offscreen;size=120x80;pos=-150,-100;titlebar=false', fixture);
+    assert.equal(game.shown(game.windows.get('offscreen')), false);
+
+    winset('hidden', 'parent=mapwindow;type=browser;size=300x240;titlebar=1;is-visible=false;focus=true');
+    game.browse('window=hidden', fixture);
+    const hidden = game.windows.get('hidden');
+    assert.equal(game.shown(hidden), false);
+    assert.equal(hidden.box.inert, true);
+    frameMessage(ime, { dmrunFocus: true });
+    frameMessage(hidden, { dmrunFocus: true });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(document.activeElement, view);
+    assert.equal(game.floating.activeId, active);
+
+    winset('hidden', 'focus=false;is-visible=true');
+    assert.equal(game.shown(hidden), true);
+    assert.equal(hidden.box.inert, false);
+    winset('mapwindow.ime_capture', 'size=150x80;focus=false');
+    assert.ok(ime.frame.messages.some(message => message.dmrunUtility === false));
+    for (const id of ['ime_capture', 'tiny', 'offscreen', 'hidden']) game.closeWindow(id);
+  });
+
+  await t.test('20 rapid TGUI drag moves clamp monotonically with no remount or visibility changes', async st => {
+    const id = 'tgui-window-drag';
+    winset(id, 'pos=100,90;size=220x110;is-visible=true');
+    game.browse(`window=${id};file=drag.html;titlebar=0`, `
+      <div class="TitleBar__dragZone">Drag</div>
+      <script>
+        const id = '${id}';
+        let offset;
+        window.reads = [];
+        window.positions = [];
+        window.saved = null;
+        window.recall = hubStorage.getItem('drag-geometry').then(value => { window.restored = value; });
+        document.querySelector('.TitleBar__dragZone').onmousedown = event => {
+          offset = [event.screenX - screenLeft, event.screenY - screenTop];
+        };
+        document.onmousemove = event => {
+          cef_to_byond('byond://winset?id=' + id + '&pos=' + (event.screenX - offset[0]) + ',' + (event.screenY - offset[1]));
+          positions.push([screenLeft, screenTop]);
+          reads.push(BYOND.winget(id, ['pos', 'size']));
+        };
+        document.onmouseup = () => {
+          window.saved = { pos: [screenLeft, screenTop], size: [innerWidth, innerHeight] };
+          hubStorage.setItem('drag-geometry', JSON.stringify(saved));
+        };
+      </script>`);
+    const w = game.findWindow(id);
+    const frame = loadBrowseFrame(st, w.frame);
+    const f = frame.window;
+    const handle = f.document.querySelector('.TitleBar__dragZone');
+    let captured;
+    handle.setPointerCapture = id => { captured = id; };
+    handle.hasPointerCapture = id => captured === id;
+    handle.releasePointerCapture = () => { captured = undefined; };
+    const send = message => frameMessage(w, message);
+    const pointer = (type, target) => target.dispatchEvent(Object.assign(new f.Event(type, { bubbles: true }),
+      { pointerId: 1, pointerType: 'mouse', button: 0 }));
+    const mouse = (type, screenX, screenY, target) =>
+      target.dispatchEvent(new f.MouseEvent(type, { bubbles: true, screenX, screenY }));
+    const drain = () => frame.sent.splice(0).forEach(send);
+    frameMessage(w, { dmrunDocumentLoaded: 1 });
+    drain(); // The geometry recall was already in flight when the drag started.
+    const initial = w.frame.messages.find(message => message.dmrunBox);
+    frame.deliver(initial);
+    assert.deepEqual([f.screenLeft, f.screenTop, f.innerWidth, f.innerHeight], [100, 90, 220, 110]);
+    const savedReply = w.frame.messages.find(message => message.dmrunStorageReply);
+    const sample = { x: f.screenLeft, y: f.screenTop };
+    const offsetRead = f.BYOND.winget(id, 'pos');
+    w.frame.messages.length = 0;
+    winset(id, 'pos=130,115');
+    drain();
+    w.frame.messages.forEach(message => frame.deliver(message));
+    assert.deepEqual(w.frame.messages.at(-1).dmrunCallback.value, { pos: { x: 130, y: 115 } });
+    const read = (await offsetRead).pos;
+    assert.deepEqual({ x: read.x, y: read.y }, sample);
+    winset(id, 'pos=100,90');
+    frame.deliver(w.frame.messages.at(-1));
+    pointer('pointerdown', handle);
+    assert.equal(captured, 1);
+    mouse('mousedown', 112, 103, handle);
+    frame.deliver(savedReply);
+    await Promise.resolve();
+    assert.equal(f.restored, undefined);
+
+    let mounts = 0;
+    Object.defineProperty(w.frame, 'srcdoc', { get: () => 'original document', set: () => { mounts++; } });
+    const visibility = st.mock.method(w.box.classList, 'toggle');
+    const expected = [];
+    const replies = [];
+    let previousX = 100;
+    for (let i = 1; i <= 20; i++) {
+      mouse('mousemove', 112 + i * 25, 103 + i * 4, f.document);
+      const x = Math.min(100 + i * 25, 580), y = 90 + i * 4;
+      expected.push([x, y]);
+      assert.ok(x > previousX);
+      previousX = x;
+      assert.deepEqual([f.screenLeft, f.screenTop], [x, y]);
+      // Hold all host acknowledgements until after the frame has predicted
+      // the clamped position. Each host query still reads its own applied box.
+      w.frame.messages.length = 0;
+      drain();
+      const [box, reply] = w.frame.messages;
+      assert.equal(w.frame.messages.length, 2);
+      assert.deepEqual([box.dmrunBox.x, box.dmrunBox.y], [x, y]);
+      assert.deepEqual(reply.dmrunCallback.value, { pos: { x, y }, size: { x: 220, y: 110 } });
+      replies.push(box, reply);
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(f.positions)), expected);
+    for (const message of replies.toReversed()) {
+      frame.deliver(message);
+      assert.deepEqual([f.screenLeft, f.screenTop], expected.at(-1));
+    }
+    await Promise.all(f.reads);
+
+    w.frame.messages.length = 0;
+    f.BYOND.winset(id, { size: '200x110' });
+    drain();
+    frame.deliver(w.frame.messages[0]);
+    assert.equal(f.screenLeft, 580, 'A size-only winset keeps the clamped position');
+
+    w.frame.messages.length = 0;
+    f.BYOND.winset(id, { size: '240x120', pos: '620,172', focus: true });
+    assert.deepEqual([f.screenLeft, f.screenTop, f.innerWidth, f.innerHeight], [560, 172, 240, 120]);
+    drain();
+    assert.equal(w.frame.messages.filter(m => m.dmrunBox).length, 1);
+    frame.deliver(w.frame.messages[0]);
+    pointer('pointerup', handle);
+    mouse('mouseup', 612, 183, f.document);
+    assert.equal(captured, undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(f.saved)), { pos: [560, 172], size: [240, 120] });
+    await new Promise(resolve => f.setTimeout(resolve, 0));
+    drain();
+    frame.deliver(w.frame.messages.find(m => m.dmrunStorageReply?.id === savedReply.dmrunStorageReply.id));
+    await f.recall;
+    assert.deepEqual(JSON.parse(f.restored), JSON.parse(JSON.stringify(f.saved)));
+    assert.equal(mounts, 0);
+    assert.ok(!visibility.mock.calls.some(call => call.arguments[0] === 'win-hidden'));
+    assert.equal(game.shown(w), true);
+    assert.equal(game.findWindow(id).frame, w.frame);
+    assert.deepEqual(frame.errors, []);
+    game.closeWindow(id);
+  });
+
+  await t.test('parent drag shield moves TGUI windows with zero feedback jump, ignores < 3px clicks, and persists final geometry', async st => {
+    const id = 'tgui-window-shield';
+    const topId = 'tgui-window-top';
+    winset(id, 'pos=100,90;size=220x110;is-visible=true');
+    game.browse(`window=${id};file=shield.html;titlebar=0`, `
+      <div class="TitleBar__dragZone">Drag</div>
+      <script>
+        const id = '${id}';
+        let offset = null;
+        let dragging = false;
+        window.tguiMoves = 0;
+        window.tguiWinsets = [];
+        window.saved = null;
+        const dragMoveHandler = event => {
+          if (!dragging) return;
+          window.tguiMoves++;
+          const pos = (event.screenX - offset[0]) + ',' + (event.screenY - offset[1]);
+          window.tguiWinsets.push(pos);
+          BYOND.winset(id, { pos });
+        };
+        const dragEndHandler = event => {
+          dragMoveHandler(event);
+          document.removeEventListener('mousemove', dragMoveHandler);
+          document.removeEventListener('mouseup', dragEndHandler);
+          dragging = false;
+          window.saved = { pos: [screenLeft, screenTop], size: [innerWidth, innerHeight] };
+          hubStorage.setItem('shield-geometry', JSON.stringify(window.saved));
+        };
+        document.querySelector('.TitleBar__dragZone').onmousedown = event => {
+          dragging = true;
+          offset = [event.screenX - screenLeft, event.screenY - screenTop];
+          document.addEventListener('mousemove', dragMoveHandler);
+          document.addEventListener('mouseup', dragEndHandler);
+        };
+      </script>`);
+    winset(topId, 'pos=140,120;size=200x100;is-visible=true');
+    game.browse(`window=${topId};file=top.html;titlebar=0`, '<div>Top</div>');
+    const w = game.findWindow(id);
+    const frame = loadBrowseFrame(st, w.frame);
+    const f = frame.window;
+    const handle = f.document.querySelector('.TitleBar__dragZone');
+    let captured;
+    handle.setPointerCapture = pid => { captured = pid; };
+    handle.hasPointerCapture = pid => captured === pid;
+    handle.releasePointerCapture = pid => { if (captured === pid) captured = undefined; };
+    const send = message => frameMessage(w, message);
+    const drain = () => frame.sent.splice(0).forEach(send);
+    const firePointer = (type, target, fields = {}) =>
+      target.dispatchEvent(Object.assign(new f.Event(type, { bubbles: true, cancelable: true }),
+        { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, ...fields }));
+
+    frameMessage(w, { dmrunDocumentLoaded: 1 });
+    const initial = w.frame.messages.find(m => m.dmrunBox);
+    frame.deliver(initial);
+    assert.deepEqual([f.screenLeft, f.screenTop, f.innerWidth, f.innerHeight], [100, 90, 220, 110]);
+    assert.equal(game.floating.activeId, topId, 'second window starts in front');
+
+    // 1) Clicking (< 3px movement) on .TitleBar__dragZone must NOT post dmrunDragStart or mount shield.
+    frame.sent.length = 0;
+    w.frame.messages.length = 0;
+    firePointer('pointerdown', handle, { clientX: 20, clientY: 10 });
+    assert.equal(captured, 1);
+    firePointer('pointermove', handle, { clientX: 21, clientY: 11 });
+    assert.equal(frame.sent.some(m => m.dmrunDragStart), false, '< 3px move must not request parent drag');
+    firePointer('pointerup', handle, { clientX: 21, clientY: 11, buttons: 0 });
+    drain();
+    assert.equal(captured, undefined);
+    assert.equal(document.body.querySelector('.dmrun-drag-shield'), null);
+    assert.equal(w.box.style.left, '100px');
+    assert.equal(w.box.style.top, '90px');
+
+    // 2) Dragging >= 3px hands off to parent drag, retains iframe pointer capture, brings window
+    //    to front, suppresses iframe mousemove & stale winset, moves monotonically via iframe-forwarded
+    //    native screen deltas (the real browser path when mousedown originated in an iframe) AND via
+    //    parent shield pointermove, and dispatches synthetic mouseup so TGUI persists exact final geometry.
+    frame.sent.length = 0;
+    w.frame.messages.length = 0;
+    firePointer('pointerdown', handle, { pointerId: 2, clientX: 20, clientY: 10, screenX: 520, screenY: 390 });
+    handle.dispatchEvent(Object.assign(new f.MouseEvent('mousedown', { bubbles: true, clientX: 20, clientY: 10 }),
+      { __dmrunUseCommittedScreen: true }));
+    firePointer('pointermove', handle, { pointerId: 2, clientX: 24, clientY: 11, screenX: 524, screenY: 391 });
+    assert.equal(captured, 2, 'iframe must retain pointer capture so browser keeps delivering drag pointermove');
+    assert.equal(frame.sent.some(m => m.dmrunDragStart), true);
+
+    drain();
+    assert.equal(game.floating.activeId, id, 'parent drag must bring dragged TGUI window to front');
+    const shield = document.body.querySelector('.dmrun-drag-shield');
+    assert.ok(shield !== null, 'parent drag shield must be mounted');
+    assert.equal(shield.style.position, 'fixed');
+    assert.equal(shield.style.zIndex, '2147483647');
+    assert.equal(w.box.style.left, '104px');
+    assert.equal(w.box.style.top, '91px');
+
+    const activeMsg = w.frame.messages.find(m => m.dmrunDragActive === true);
+    assert.ok(activeMsg !== undefined, 'parent must post dmrunDragActive back to iframe');
+    assert.equal(w.frame.messages.some(m => m.dmrunBox || m.dmrunBoxCommitted), false, 'no redundant dmrunBox during active drag');
+    frame.deliver(activeMsg);
+
+    // Iframe mousemove during parent drag is suppressed; stale TGUI pos winset is dropped on both sides.
+    f.tguiMoves = 0;
+    f.tguiWinsets.length = 0;
+    frame.sent.length = 0;
+    f.document.dispatchEvent(new f.MouseEvent('mousemove', { bubbles: true, clientX: 80, clientY: 60 }));
+    assert.equal(f.tguiMoves, 0, 'iframe mousemove must stay silent during parent drag');
+    frameMessage(w, { dmrunCall: `byond://winset?id=${id}&pos=100,90`, geometrySequence: 99 });
+    assert.equal(w.box.style.left, '104px', 'stale iframe pos winset must be ignored while parent drag is active');
+    assert.equal(w.box.style.top, '91px');
+
+    // First 10 monotonic frames arrive on the iframe (Chromium/WebView2/WebKit implicit iframe capture),
+    // with noisy clientX/Y simulating async layout lag while native screenX/Y advances monotonically.
+    w.frame.messages.length = 0;
+    let prevLeft = 104, prevTop = 91;
+    for (let i = 1; i <= 10; i++) {
+      const dx = i * 30;
+      const dy = i * 24;
+      firePointer('pointermove', handle, {
+        pointerId: 2, buttons: 1,
+        clientX: 20 + (i % 2 === 0 ? -9 : 11),
+        clientY: 10 + (i % 2 === 0 ? 7 : -6),
+        screenX: 520 + dx,
+        screenY: 390 + dy,
+      });
+      drain();
+      const expectedX = Math.min(580, Math.max(0, 100 + dx));
+      const expectedY = Math.min(490, Math.max(0, 90 + dy));
+      const actualLeft = parseInt(w.box.style.left, 10);
+      const actualTop = parseInt(w.box.style.top, 10);
+      assert.equal(actualLeft, expectedX);
+      assert.equal(actualTop, expectedY);
+      assert.ok(actualLeft >= prevLeft && actualTop >= prevTop, 'iframe-forwarded drag must never jump backward');
+      prevLeft = actualLeft;
+      prevTop = actualTop;
+    }
+
+    // Remaining 10 monotonic frames also work if delivered directly to the parent shield.
+    for (let i = 11; i <= 20; i++) {
+      const clientX = 124 + i * 30;
+      const clientY = 101 + i * 24;
+      event(shield, 'pointermove', { pointerId: 2, buttons: 1, clientX, clientY });
+      const expectedX = Math.min(580, Math.max(0, clientX - 20));
+      const expectedY = Math.min(490, Math.max(0, clientY - 10));
+      const actualLeft = parseInt(w.box.style.left, 10);
+      const actualTop = parseInt(w.box.style.top, 10);
+      assert.equal(actualLeft, expectedX);
+      assert.equal(actualTop, expectedY);
+      assert.ok(actualLeft >= prevLeft && actualTop >= prevTop, 'window coordinates must never jump backward');
+      prevLeft = actualLeft;
+      prevTop = actualTop;
+    }
+    assert.equal(w.frame.messages.length, 0, 'parent must not flood iframe with dmrunBox during active drag');
+
+    // Releasing pointer inside iframe suppresses stale compatibility mouseup and triggers authoritative dmrunDragEnd.
+    firePointer('pointerup', handle, { pointerId: 2, buttons: 0, clientX: 20, clientY: 10, screenX: 1120, screenY: 870 });
+    f.document.dispatchEvent(new f.MouseEvent('mouseup', { bubbles: true, clientX: 20, clientY: 10 }));
+    assert.equal(f.saved, null, 'pre-end compatibility mouseup must not save stale geometry');
+    drain();
+    assert.equal(document.body.querySelector('.dmrun-drag-shield'), null, 'drag shield must be removed on pointerup');
+    const endMsg = w.frame.messages.find(m => m.dmrunDragEnd);
+    assert.ok(endMsg !== undefined, 'parent must send dmrunDragEnd on release');
+    assert.deepEqual(endMsg.dmrunDragEnd, { x: 580, y: 490, offsetX: 20, offsetY: 10 });
+    assert.equal(endMsg.dmrunBox.x, 580);
+    assert.equal(endMsg.dmrunBox.y, 490);
+    assert.equal(endMsg.dmrunBoxCommitted.x, 580);
+    assert.equal(endMsg.dmrunBoxCommitted.y, 490);
+
+    frame.sent.length = 0;
+    frame.deliver(endMsg);
+    assert.equal(captured, undefined, 'iframe must release pointer capture when dmrunDragEnd arrives');
+    assert.equal(f.screenLeft, 580);
+    assert.equal(f.screenTop, 490);
+    assert.deepEqual(JSON.parse(JSON.stringify(f.saved)), { pos: [580, 490], size: [220, 110] });
+    assert.deepEqual(JSON.parse(JSON.stringify(f.tguiWinsets)), ['580,490']);
+    drain();
+    await new Promise(resolve => f.setTimeout(resolve, 0));
+
+    // 3) Hiding or closing a window mid-drag removes the drag shield cleanly.
+    w.frame.messages.length = 0;
+    frameMessage(w, { dmrunDragStart: { offsetX: 15, offsetY: 8, clientX: 20, clientY: 8 } });
+    assert.ok(document.body.querySelector('.dmrun-drag-shield') !== null);
+    game.show(w, false);
+    assert.equal(document.body.querySelector('.dmrun-drag-shield'), null, 'hiding window mid-drag must remove shield');
+    assert.equal(w.frame.messages.some(m => m.dmrunDragEnd), true, 'hiding pooled TGUI window mid-drag notifies frame');
+
+    game.show(w, true);
+    frameMessage(w, { dmrunDragStart: { offsetX: 15, offsetY: 8, clientX: 20, clientY: 8 } });
+    assert.ok(document.body.querySelector('.dmrun-drag-shield') !== null);
+    game.closeWindow(id);
+    assert.equal(document.body.querySelector('.dmrun-drag-shield'), null, 'closing window mid-drag must remove shield');
+
+    assert.deepEqual(frame.errors, []);
+    game.closeWindow(topId);
+  });
+
+  await t.test('framed browse windows (VV and Player Panel) remove win-hidden when shown', () => {
+    game.browse('window=variables[999];size=600x400', '<p>Variables</p>');
+    const vv = game.windows.get('variables[999]');
+    assert.ok(vv, 'expected framed browse window');
+    assert.equal(vv.box.classList.contains('win-hidden'), false);
+    assert.equal(game.shown(vv), true);
+    game.closeWindow('variables[999]');
+  });
+
+  await t.test('live locale updates toolbar controls, iframe titles, titlebars and minimized windows', () => {
+    const { box, frame, closeButton, minimizeButton } = game.windows.get('a');
+    const recenter = box.querySelector('.win-bar').children[1];
+    setLocale('en');
+    assert.equal(closeButton.title, 'Close window');
+    assert.equal(recenter.attributes.get('aria-label'), 'Center window');
+    game.winset('a', { title: 'Station camera' });
+    assert.equal(frame.title, 'Game window: Station camera');
+    minimizeButton.onclick();
+    const { restoreButton } = game.windows.get('a');
+    assert.equal(restoreButton.title, 'Restore window: Station camera');
+    setLocale('zh-Hans');
+    assert.equal(closeButton.title, '关闭窗口');
+    assert.equal(recenter.attributes.get('aria-label'), '将窗口移至中央');
+    assert.equal(restoreButton.title, '还原窗口：Station camera');
+    assert.equal(frame.title, '游戏窗口：Station camera');
+    assert.equal(get('quick-mute').title, '静音');
+    assert.equal(get('fullscreen').title, '全屏');
+    restoreButton.onclick();
+    assert.equal(document.activeElement, frame);
+    setLocale('en');
+  });
+
+  await t.test('frame focus follows the current document and the browser focus fallback', async () => {
+    const a = game.windows.get('a'), b = game.windows.get('b');
+    game.browse('window=a;size=250x120', 'new a document');
+    frameMessage(b, { dmrunFocus: true });
+    frameMessage(a, { dmrunFocus: true }, 1);
+    assert.equal(game.floating.activeId, 'b');
+    frameMessage(a, { dmrunFocus: true }, 2);
+    assert.equal(game.floating.activeId, 'a');
+    b.frame.focus();
+    event(win, 'blur');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(game.floating.activeId, 'b');
+  });
+
+  await t.test('sidebar width survives desktop and narrow resizes and panel tabs return focus to the map', () => {
+    const resize = (width, height) => {
+      Object.assign(globalThis, { innerWidth: width, innerHeight: height });
+      event(win, 'resize');
+    };
+    resize(1920, 1080);
+    get('vsplit').onkeydown({ key: 'ArrowLeft', preventDefault() {} });
+    assert.equal(get('side').style.width, '476px');
+    resize(1280, 720);
+    assert.equal(get('side').style.width, '476px');
+    const split = get('hsplit');
+    for (let step = 0; step < 20; step++) split.onkeydown({ key: 'ArrowDown', preventDefault() {} });
+    assert.equal(split.attributes.get('aria-valuenow'), '80');
+    assert.equal(storage.getItem('dmrun-statSplit'), '80');
+    resize(390, 844);
+    assert.equal(get('side').style.width, '293px');
+    assert.equal(get('vsplit').attributes.get('aria-valuemin'), '160');
+    assert.equal(get('vsplit').attributes.get('aria-valuemax'), '293');
+    assert.equal(storage.getItem('dmrun-sideWidth'), '476');
+    const tabs = get('side-tabs').children;
+    tabs.find(tab => tab.dataset.panel === 'chat').onclick();
+    assert.equal(get('game').dataset.panel, 'chat');
+    game.winset('mapwindow.map', { focus: 'true' });
+    assert.equal(get('game').dataset.panel, 'map');
+    tabs.find(tab => tab.dataset.panel === 'stat').onclick();
+    assert.equal(get('game').dataset.panel, 'stat');
+    tabs.find(tab => tab.dataset.panel === 'map').onclick();
+    assert.equal(get('game').dataset.panel, 'map');
+    assert.equal(document.activeElement, get('view'));
+    resize(800, 600);
+    assert.equal(get('side').style.width, '476px');
+  });
+
+  await t.test('skin splitter width survives browser reflow without replacing the saved user width', st => {
+    const resize = (width, height) => {
+      Object.assign(globalThis, { innerWidth: width, innerHeight: height });
+      event(win, 'resize');
+    };
+    const sidebar = get('side'), divider = get('vsplit');
+    const savedWidth = storage.getItem('dmrun-sideWidth');
+    st.mock.method(get('game'), 'getBoundingClientRect', () => ({ width: innerWidth, height: innerHeight }));
+    resize(1920, 1080);
+    game.winset('mainwindow.split', { splitter: '80' });
+    assert.equal(sidebar.style.width, '378px');
+    assert.equal(divider.attributes.get('aria-valuenow'), '378');
+    resize(1920, 1080);
+    resize(1921, 1080);
+    assert.equal(sidebar.style.width, '378px');
+    resize(390, 844);
+    assert.equal(sidebar.style.width, '293px');
+    resize(1920, 1080);
+    assert.equal(sidebar.style.width, '378px');
+    assert.equal(storage.getItem('dmrun-sideWidth'), savedWidth);
+    divider.onkeydown({ key: 'ArrowLeft', preventDefault() {} });
+    resize(1920, 1080);
+    assert.equal(sidebar.style.width, '394px');
+    assert.equal(storage.getItem('dmrun-sideWidth'), '394');
+  });
+
+  await t.test('the collapsed sidebar leaves one centered toggle at desktop and mobile widths', st => {
+    const dom = new JSDOM(readFileSync(new URL('../index.html', import.meta.url), 'utf8'));
+    st.after(() => dom.window.close());
+    const doc = dom.window.document;
+    const side = doc.getElementById('side');
+    const toggle = doc.getElementById('side-toggle');
+    const rules = [...doc.styleSheets[0].cssRules];
+    const desktop = rules.find(rule => rule.selectorText === '#side.collapsed');
+    assert.equal(desktop.style.width, '50px');
+    assert.equal(desktop.style.getPropertyPriority('width'), 'important');
+    assert.equal(desktop.style.getPropertyValue('min-width'), '0');
+    const mobile = [...rules.find(rule => rule.conditionText === '(max-width: 900px)').cssRules];
+    assert.equal(mobile.find(rule => rule.selectorText === '#side.collapsed').style.width, 'auto');
+
+    side.classList.add('collapsed');
+    doc.getElementById('game').classList.add('side-collapsed');
+    const visible = node => node === side || dom.window.getComputedStyle(node).display !== 'none' && visible(node.parentElement);
+    const buttons = [...side.querySelectorAll('button')];
+    assert.deepEqual(buttons.filter(visible), [toggle]);
+    assert.equal(dom.window.getComputedStyle(toggle.parentElement).justifyContent, 'center');
+    assert.ok(parseFloat(dom.window.getComputedStyle(toggle).width) < parseFloat(desktop.style.width));
+    assert.equal(dom.window.getComputedStyle(doc.getElementById('vsplit')).display, 'none');
+
+    innerWidth = 1280;
+    event(win, 'resize');
+    const split = get('vsplit');
+    split.setPointerCapture = () => {};
+    split.onpointerdown({ button: 0, pointerId: 5, preventDefault() {} });
+    split.onpointermove({ pointerId: 5, clientX: 677 });
+    split.onlostpointercapture();
+    assert.equal(get('side').style.width, '600px');
+    const button = get('side-toggle');
+    for (const width of [1280, 390]) {
+      innerWidth = width;
+      event(win, 'resize');
+      const expandedWidth = get('side').style.width;
+      button.onclick();
+      assert.equal(button.attributes.get('aria-expanded'), 'false');
+      assert.equal(get('side').style.width, expandedWidth);
+      assert.equal(document.activeElement, button);
+      button.onclick();
+      assert.equal(button.attributes.get('aria-expanded'), 'true');
+      assert.equal(document.activeElement, button);
+      assert.equal(get('side').style.width, expandedWidth);
+    }
+    assert.equal(storage.getItem('dmrun-sideWidth'), '600');
+    innerWidth = 800;
+    event(win, 'resize');
+  });
+
+  await t.test('scaled 21x15 map picks the owning atom pixel and sends exact aim parameters', st => {
+    const canvas = get('view');
+    st.mock.property(canvas, 'width', 672);
+    st.mock.property(canvas, 'height', 480);
+    st.mock.method(canvas, 'getBoundingClientRect', () => ({ left: 17, top: 43, width: 1094, height: 781, bottom: 824, right: 1111 }));
+    st.mock.property(game, 'view', { cx: 11, cy: 8, rx: 10, ry: 7, atoms: [], screen: [] });
+    st.mock.property(game, 'priorPick', undefined);
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game.settings.display, 'clickRipples', false);
+    const ops = [];
+    st.mock.property(game, 'mouseOps', ops);
+    icons.set('plate.dmi', { meta: { w:32, h:32 } });
+    st.after(() => icons.delete('plate.dmi'));
+    const click = (x, y) => ({ clientX: 17 + (x + .5) * 1094 / 672, clientY: 824 - (y + .5) * 781 / 480 });
+    for (const [dx, dy, angle] of [[1, 0, 90], [0, 1, 0], [0, -1, 180], [-1, 0, 270], [1, 1, 45]]) {
+      const tx = 11 + dx, ty = 8 + dy;
+      ops.length = 0;
+      // The offset overlay covers the point and belongs to the target.
+      flatten([82, tx, ty, 1, 'Target', { m: 2, o: [{ i: 'plate.dmi', x: 9, y: -7 }] }], ops, { n: 0 });
+      const e = click((tx - 1) * 32 + 15, (ty - 1) * 32 + 15);
+      game.sendClick(e, 'left');
+      const { t, id, ix, iy, sl } = ws.sent.at(-1);
+      assert.deepEqual([t, id, ix, iy, sl], ['click', 82, 16, 16, `${tx}:16,${ty}:16`]);
+      const [x, y] = sl.split(',').map(v => { const [tile, pixel] = v.split(':').map(Number); return (tile - 1) * 32 + pixel; });
+      assert.equal((Math.atan2(x - 336, y - 240) * 180 / Math.PI + 360) % 360, angle);
+    }
+    game.cameraOffset = [5, -3];
+    game.sendClick(click(11 * 32 + 15 + 5, 8 * 32 + 15 - 3), 'left');
+    assert.equal(ws.sent.at(-1).sl, '12:21,9:13');
+    assert.deepEqual([ws.sent.at(-1).ix, ws.sent.at(-1).iy], [16,16]);
+    // The Hyeseong selector lives on a private image anchored to the shooter.
+    // Its clickable slice owns the click even on an offset icon overlay.
+    ops.length = 0;
+    game.cameraOffset = [0, 0];
+    flatten([90, 11, 8, 2, 'selector', { o: [{ vi: 91, m: 2, x: 32,
+      o: [{ i: 'plate.dmi', x: 4 }] }] }, 0, 82], ops, { n: 0 });
+    game.sendClick(click(11 * 32 + 15, 7 * 32 + 15), 'left');
+    assert.deepEqual([ws.sent.at(-1).id, ws.sent.at(-1).ix, ws.sent.at(-1).iy], [91, 16, 16]);
+    // Top-left CSS boundary is the top canvas pixel.
+    assert.equal(Math.floor(game.canvasPoint({ clientX: 17, clientY: 43 })[1]), 479);
+  });
+
+  await t.test('NO_STEPS projectile keeps its authored pixel timeline across tile changes', st => {
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'cameraOffset', [0,0]);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'view', null);
+    st.mock.property(flattenState, 'animTime', null);
+    const tr = [0,1,0,-1,0,0];
+    const view = row => ({ cx: 3, cy: 3, rx: 2, ry: 2, tl: .5, atoms: [row], screen: [] });
+    let previous = null, lastPosition = null;
+    let oldX = 2, oldY = 2, oldOffsetX = 14, oldOffsetY = 12;
+    for (const [tileX, tileY, offsetX, offsetY] of [[2,2,14,12], [3,3,-10,-13], [6,4,-6,-7], [6,4,9,5]]) {
+      const fromX = (oldX - tileX) * 32 + oldOffsetX;
+      const fromY = (oldY - tileY) * 32 + oldOffsetY;
+      const step = { t: 1, e: 0, v: [['x', fromX, offsetX], ['y', fromY, offsetY]] };
+      const app = { i: 'projectile.dmi', x: offsetX, y: offsetY, tr, an: [{ s: 0, l: 1, st: [step] }] };
+      const row = [72, tileX, tileY, 1, 'bolt', app, -1];
+      game.view = view(row);
+      game.startGlides(previous, game.view);
+      assert.equal(game.glides.has(72), false);
+      const ops = [];
+      flattenState.animTime = 0;
+      flatten(row, ops, { n: 0 });
+      const binding = bindAnimation(row, 1, 0, 0, undefined, ops, [], []);
+      for (const fraction of [0, .25, .5, .75, 1]) {
+        binding.update(fraction, new Set());
+        assert.equal(ops.length, 1);
+        assert.deepEqual(ops[0].transform, tr);
+        assert.equal(ops[0].alpha, 1);
+        const position = game.spriteBox(ops[0]);
+        assert.deepEqual(position, [
+          (tileX - 1) * 32 + fromX + fraction * (offsetX - fromX),
+          (tileY - 1) * 32 + fromY + fraction * (offsetY - fromY),
+        ]);
+        if (fraction === 0 && lastPosition) assert.deepEqual(position, lastPosition);
+        lastPosition = position;
+      }
+      previous = game.view;
+      [oldX, oldY, oldOffsetX, oldOffsetY] = [tileX, tileY, offsetX, offsetY];
+    }
+  });
+
+  await t.test('map winset routes right clicks to secondary actions or a dismissible verb menu', st => {
+    const canvas = get('view');
+    st.mock.property(game,'view',{ cx:2, cy:2, rx:1, ry:1, screen:[], atoms:[] });
+    st.mock.property(game.settings.display,'clickRipples',false);
+    st.mock.method(game,'hit',()=>({id:7, ix:15, iy:15, op:{screen:true}}));
+    const mouse = (type, shiftKey) => event(canvas,type,{button:2,clientX:20,clientY:20,shiftKey});
+    const right = (shift, menu) => {
+      const before=ws.sent.length;
+      mouse('pointerdown',shift);
+      mouse('contextmenu',shift);
+      event(win,'pointerup',{button:2,clientX:20,clientY:20,shiftKey:shift});
+      const events=ws.sent.slice(before);
+      if (menu) {
+        assert.deepEqual(events.map(m=>m.t),['context_menu']);
+        return events[0];
+      }
+      assert.deepEqual(events.map(m=>m.t),['mouse_down','click','mouse_up']);
+      assert.equal(events[1].button,'right');
+    };
+    winset('mapwindow.map','right-click=true');
+    right(false,false);
+    const req=right(true,true);
+    const items=[{id:7,name:'Tester',verbs:[{name:'Examine',proc:'examine',cat:'IC',holder:7}]}];
+    ws.receive({...req,items});
+    const menu=document.body.querySelector('.map-context');
+    assert.ok(menu);
+    menu.querySelector('button').dispatchEvent(new Event('click'));
+    assert.deepEqual(ws.sent.at(-1),{t:'invoke_obj_verb',id:7,proc:'examine',holder:7});
+    winset('map','right-click=false');
+    const stale=right(false,true);
+    event(win,'keydown',{key:'Escape',code:'Escape'});
+    ws.receive({...stale,items});
+    assert.equal(document.body.querySelector('.map-context'),null);
+    ws.receive({t:'popup_mode',enabled:false});
+    right(false,false);
+    ws.receive({t:'popup_mode',enabled:true});
+  });
+
+  await t.test('162.5 ms eye glides stay centered across 200/150/150/150 ms arrivals', st => {
+    let time = 0;
+    st.mock.method(performance, 'now', () => time);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'frameNow', 0);
+    st.mock.property(game.settings.display, 'cameraSmoothing', false);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    for (const smooth of [false, true]) {
+      game.settings.display.cameraSmoothing = smooth;
+      game.camera = new CameraFollow();
+      let old = null;
+      time = 0;
+      const step = x => {
+        const cx = x + 10, cy = 7;
+        // A decoy with a different glide_size moves between the same centers.
+        const atoms = [[1, 10, cy, 0], [2, cx, cy, 2, '', {}, 32 / 3.25],
+          [3, cx, cy, 2, 'Other mob', {}, 32]];
+        const next = { cx, cy, rx: 7, ry: 7, tl: .5, eyeId: 2, atoms };
+        game.startGlides(old, next);
+        old = game.view = next;
+      };
+      step(0);
+      game.sampleCamera(time);
+      let worldX = -Infinity;
+      for (let i = 0; i < 16; i++) {
+        step(i + 1);
+        const arrival = time + [200, 150, 150, 150][i % 4];
+        assert.ok(game.glides.get(2).ms <= 212.5);
+        for (; time < arrival; time += 5) {
+          game.frameNow = time;
+          game.sampleCamera(time);
+          const sprite = { id: 2, tx: old.cx, ty: old.cy, px: 0, py: 0 };
+          assert.deepEqual(game.spriteBox(sprite), [224, 224]);
+          assert.deepEqual(game.spriteBox({ ...sprite, px: -6, py: 4 }), [218, 228]);
+          const x = old.cx * 32 - game.cameraOffset[0];
+          assert.ok(x > worldX, `camera stopped at ${time} ms`);
+          worldX = x;
+        }
+      }
+    }
+  });
+
+  await t.test('authored pixel steps stay centered across turf boundaries and floor changes', st => {
+    let time = 0;
+    st.mock.method(performance, 'now', () => time);
+    st.mock.property(game.settings.display, 'cameraSmoothing', false);
+    st.mock.property(game.settings.display, 'pixelMovement', true);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'frameNow', 0);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+
+    const update = (cx, sx, cz = 1, drawEye = true) => {
+      const next = { cx, cy: 7, cz, rx: 2, ry: 2, tl: .5, eyeId: 2, eyeStep: [sx, 0],
+        atoms: drawEye ? [[1, 10, 7, 0], [2, cx, 7, 2, '', { x: sx, step: [sx, 0] }, 8]] : [[1, 10, 7, 0]] };
+      game.startGlides(game.view, next);
+      game.view = next;
+    };
+    const cameraX = now => {
+      game.frameNow = time = now;
+      game.sampleCamera(now);
+      const { cx, cy, eyeStep: [sx] } = game.view;
+      assert.deepEqual(game.spriteBox({id: 2, tx: cx, ty: cy, px: sx, py: 0}), [64, 64]);
+      return cx * 32 - game.cameraOffset[0];
+    };
+
+    update(10, 24);
+    assert.equal(cameraX(0), 344);
+    update(11, 0);
+    assert.equal(cameraX(0), 344);
+    assert.equal(cameraX(25), 348);
+    update(11, 4);
+    assert.equal(cameraX(25), 348);
+    assert.equal(cameraX(125), 356);
+    assert.equal(game.gliding(125), false);
+    update(11, 12, 2);
+    assert.equal(cameraX(125), 364);
+    assert.equal(game.glides.size, 0);
+
+    update(10, 12, 3, false);
+    assert.equal(cameraX(125), 332);
+    update(11, -8, 3, false);
+    assert.equal(cameraX(125), 332);
+    assert.equal(cameraX(325), 344);
+  });
+
+  await t.test('64px override image holds its parent screen rectangle throughout the alpha animation', st => {
+    const tree = { i: 'tree64.dmi', x: -16, y: -8 };
+    const fade = { i: tree.i, a: 128, an: [{ s: 0, l: 1, st: [{ t: 10, e: 0, v: [['a', 255, 128]] }] }] };
+    st.mock.property(game, 'view', { cx: 10, cy: 10, rx: 2, ry: 2 });
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(flattenState, 'animTime', null);
+    icons.set(tree.i, { meta: { w: 64, h: 64 } });
+    st.after(() => icons.delete(tree.i));
+    const rect = row => {
+      const ops = [];
+      flatten(row, ops, { n: 0 });
+      const [op] = ops;
+      const { w, h } = icons.get(op.icon).meta;
+      return [...game.spriteBox(op), w, h, op.alpha];
+    };
+    const parent = [17, 10, 10, 1, 'Tree', tree];
+    const image = [21, 10, 10, 1, '', fade, 0, 17, -16, -8, 1];
+    const expected = rect(parent).slice(0, 4);
+    assert.deepEqual(expected, [48, 56, 64, 64]);
+    for (const time of [0, 2.5, 5, 10]) {
+      flattenState.animTime = time;
+      const sampled = rect(image);
+      assert.deepEqual(sampled.slice(0, 4), expected);
+      if (time === 5) assert.ok(sampled[4] > 128 / 255 && sampled[4] < 1);
+    }
+    image[5] = { ...fade, x: 7 };
+    assert.deepEqual(rect(image).slice(0, 4), [55, 56, 64, 64]);
+    image[5].an = [{ s: 0, l: 1, st: [{ t: 10, e: 0, v: [['x', 0, 8]] }] }];
+    flattenState.animTime = 5;
+    assert.deepEqual(rect(image).slice(0, 4), [52, 56, 64, 64]);
+  });
+
+  await t.test('only the controlled mob has a composed drag preview, including when the eye follows another mob', st => {
+    const view = get('view');
+    const oldView = game.view;
+    const oldOps = game.mouseOps;
+    const { width, height } = view;
+    const rect = { left: 10, top: 20, right: 202, bottom: 84, width: 192, height: 64 };
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 96, height: 32 });
+    const sprite = 'drag-fixture.dmi';
+    const img = { naturalWidth: 64, naturalHeight: 32 };
+    st.after(() => {
+      game.cancelMousePress();
+      icons.delete(sprite);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      Object.assign(view, { width, height });
+    });
+    const style = new JSDOM(readFileSync(new URL('../index.html', import.meta.url), 'utf8'));
+    st.after(() => style.window.close());
+    const css = [...style.window.document.styleSheets[0].cssRules].find(rule => rule.selectorText === '.drag-ghost').style;
+    assert.equal(Number(css.opacity), .48);
+    assert.equal(css.getPropertyValue('pointer-events'), 'none');
+    const pixels = new Uint8Array(64 * 32 * 4);
+    // Both atlas frames are clear except the clothing pixel at the press.
+    pixels[(14 * 64 + 32 + 10) * 4 + 3] = 255;
+    rawPixels.set(img, { data: pixels, width: 64, height: 32 });
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 2, states: {
+      base: { o: 0, d: 1, f: 1 }, coat: { o: 1, d: 1, f: 1 } } } });
+    const app = { i: sprite, s: 'base', o: [{ i: sprite, s: 'coat' }] };
+    const mob = [11, 4, 10, 2, 'Crewmember', app];
+    game.view = { t: 'view', mobId: 11, eyeId: 12, cx: 5, cy: 10, rx: 1, ry: 0, atoms: [mob], screen: [] };
+    const ops = [], seq = { n: 0 };
+    flatten([10, 4, 10, 1, 'Floor item', { i: sprite, s: 'base', m: 2 }], ops, seq);
+    flatten(mob, ops, seq);
+    const op = ops[1];
+    ops.push({ ...op, id: 17, mo: 0 }, { ...op, id: 12, mo: 2, tx: 5 }, { ...op, id: 13, mo: 2, screen: true, abs: [64, 0] });
+    game.mouseOps = game.orderOps(ops);
+    assert.equal(game.hit({ clientX: 29, clientY: 48 }).id, 10);
+    // Translate the coat alone; its opaque pixel remains the mob's hit surface.
+    const coat = ops.find(op => op.state === 'coat');
+    coat.transform = [1, 0, 4, 0, 1, 0];
+    assert.equal(game.hit({ clientX: 30, clientY: 48 }).id, 10);
+    assert.equal(game.hit({ clientX: 38, clientY: 48 }).id, 11);
+    delete coat.transform;
+    const mouse = (target, type, x, y = 48) => event(target, type, { clientX: x, clientY: y, button: 0 });
+    const ghost = () => document.body.querySelector('.drag-ghost');
+    const outline = () => document.body.querySelector('.drag-target');
+
+    for (const [x, id, expectGhost] of [[29, 10, false], [90, 12, false], [155, 13, true]]) {
+      mouse(view, 'pointerdown', x);
+      assert.deepEqual([ws.sent.at(-1).t, ws.sent.at(-1).id], ['mouse_down', id]);
+      mouse(win, 'pointermove', 38);
+      if (expectGhost) assert.equal(ghost()?.tagName, 'CANVAS');
+      else assert.equal(ghost(), null);
+      assert.equal(document.body.classList.contains('map-dragging'), true);
+      mouse(win, 'pointerup', 38);
+      assert.deepEqual(ws.sent.slice(-3).map(p => [p.t, p.id]),
+        [['mouse_drag', 10], ['mouse_drop', 10], ['mouse_up', 10]]);
+      assert.equal(ghost(), null);
+      assert.equal(document.body.classList.contains('map-dragging'), false);
+    }
+
+    mouse(view, 'pointerdown', 30);
+    assert.equal(ws.sent.at(-1).id, 11);
+    mouse(win, 'pointermove', 35);
+    assert.equal(ghost(), null);
+    mouse(win, 'pointerup', 35);
+    assert.equal(ws.sent.at(-1).t, 'mouse_up');
+    assert.notEqual(ws.sent.at(-2).t, 'mouse_drop');
+    mouse(view, 'pointerdown', 30);
+    mouse(win, 'pointermove', 36);
+    assert.equal(ghost().tagName, 'CANVAS');
+    assert.equal(ghost().childElementCount, 0);
+    assert.equal(ghost().style.left, '16px');
+    assert.equal(ghost().style.top, '20px');
+    assert.equal(ghost().style.width, '64px');
+    const content = ghost().imageDraw[0];
+    assert.deepEqual(content.imageDraw[0].imageDraw, [img, 32, 0, 32, 32, 0, 0, 32, 32]);
+    mouse(win, 'pointermove', 90);
+    mouse(win, 'pointermove', 155);
+    assert.equal(ghost().style.left, '135px');
+    assert.equal(game.mousePress.source.id, 11);
+    assert.equal(outline(), null);
+    mouse(win, 'pointerup', 155);
+    assert.deepEqual(ws.sent.slice(-2).map(p => [p.t, p.id]), [['mouse_drop', 13], ['mouse_up', 13]]);
+    const afterDragCount = ws.sent.length;
+    mouse(view, 'click', 155);
+    mouse(view, 'dblclick', 155);
+    assert.equal(ws.sent.length, afterDragCount, 'drag release suppresses both trailing click and dblclick');
+    assert.equal(ghost(), null);
+    assert.equal(outline(), null);
+
+    for (const cancel of [() => event(win, 'blur'), () => press('Escape', 'Escape'), () => mouse(win, 'contextmenu', 90)]) {
+      mouse(view, 'pointerdown', 30);
+      mouse(win, 'pointermove', 90);
+      assert.ok(ghost());
+      cancel();
+      assert.deepEqual(ws.sent.at(-1), { t: 'mouse_up', id: 0, button: 'left' });
+      assert.equal(ghost(), null);
+      assert.equal(outline(), null);
+      assert.equal(document.body.classList.contains('map-dragging'), false);
+      const sent = ws.sent.length;
+      mouse(win, 'pointerup', 90);
+      assert.equal(ws.sent.length, sent);
+    }
+  });
+
+  await t.test('ambience and quick mute share the mixer setting and retain other bus levels', () => {
+    const input = get('volume-ambience');
+    input.valueAsNumber = 35;
+    input.oninput();
+    assert.equal(game.sounds.getMixer().ambience, .35);
+    const mute = get('quick-mute');
+    mute.onclick();
+    assert.equal(mute.attributes.get('aria-pressed'), 'true');
+    assert.equal(get('mute-all').checked, true);
+    assert.equal(JSON.parse(storage.getItem('dmrun-settings.audio')).ambience, .35);
+    get('mute-all').checked = false;
+    get('mute-all').onchange();
+    assert.equal(mute.attributes.get('aria-pressed'), 'false');
+    assert.deepEqual(game.sounds.getMixer(), {
+      master: 1, music: 1, sfx: 1, ambience: .35, muted: false,
+      background: 'duck', airAbsorption: true, smoothGain: true,
+    });
+  });
+
+  await t.test('focusing a docked iframe opens its narrow-screen panel once the document is ready', async () => {
+    game.browse('window=browseroutput', '<html>chat</html>');
+    const chat = game.windows.get('browseroutput');
+    get('side-tabs').children.find(tab => tab.dataset.panel === 'map').onclick();
+    game.winset('browseroutput', { focus: 'true' });
+    assert.equal(get('game').dataset.panel, 'map');
+    frameMessage(chat, { dmrunTopic: '?action=ehjax&type=datum&datum=chatOutput&proc=doneLoading' });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(document.activeElement, chat.frame);
+    assert.equal(get('game').dataset.panel, 'chat');
+    get('side-tabs').children.find(tab => tab.dataset.panel === 'map').onclick();
+  });
+
+  await t.test('closed telemetry retains only recent network traffic throughout a long session', st => {
+    let now = performance.now() + 3000;
+    st.mock.method(performance, 'now', () => now);
+    const dev = game.devtools;
+    for (let i = 0; i < 72_000; i++) {
+      now += 50;
+      dev.recordPacket(100, { t: 'clock', wt: i });
+    }
+    assert.ok(dev.packetSamples.length < 150, 'history stayed bounded before the first HUD read');
+    assert.equal(dev.telemetryState().kbps, 16.4);
+    now += 2001;
+    assert.equal(dev.telemetryState().kbps, 0);
+  });
+
+  await t.test('open telemetry and inspector reflect live locale changes', () => {
+    get('view').focus();
+    const sparseUpdate = { t: 'view_delta', atom_order: Array(10_000), screen_order: [], atoms: [[1]], screen: [] };
+    for (let i = 0; i < 64; i++) game.devtools.recordPacket(100, sparseUpdate);
+    game.devtools.toggleTelemetry(true);
+    game.devtools.toggleInspector(true);
+    const find = (root, selector) => get(root).querySelector(selector);
+    assert.equal(find('inspector', '.insp-title').textContent, 'Live inspector');
+    assert.equal(find('telemetry', '.tel-head').children[0].textContent, 'DMRun telemetry');
+    assert.ok(find('telemetry', '.tel-grid').children.some(c => c.textContent?.endsWith('99.9% of view rows omitted')));
+    setLocale('zh-Hans');
+    assert.equal(find('inspector', '.insp-title').textContent, '实时检视器');
+    assert.equal(find('telemetry', '.tel-head').children[0].textContent, 'DMRun 性能监视器');
+    assert.ok(find('telemetry', '.tel-grid').children.some(c => c.textContent?.endsWith('省略 99.9% 的视图行')));
+    // The server echoes the same locale after a settings change.
+    const drawerHeader = find('inspector', '.insp-head');
+    setLocale('zh-Hans');
+    assert.equal(find('inspector', '.insp-head'), drawerHeader);
+    game.devtools.toggleTelemetry(false);
+    game.devtools.toggleInspector(false);
+    setLocale('en');
+  });
+
+  await t.test('F3 downloads a local trace and discards it when closed', async st => {
+    const dev = game.devtools;
+    assert.equal(dev.movement, undefined);
+    let download;
+    st.mock.method(URL, 'createObjectURL', blob => {
+      download = blob;
+      return 'blob:movement-trace-test';
+    });
+    st.mock.method(URL, 'revokeObjectURL', () => {});
+    const createElement = document.createElement.bind(document);
+    st.mock.method(document, 'createElement', tag => {
+      const node = createElement(tag);
+      if (tag === 'a') node.click = () => assert.equal(node.download, 'dmrun-movement-trace.json');
+      return node;
+    });
+    dev.toggleTelemetry(true);
+    const zone = { t: 'view', cx: 5, cy: 6, rx: 1, ry: 1, atoms: [], screen: [] };
+    st.mock.property(game, 'view', zone);
+    game.ws.receive(zone);
+    const button = get('telemetry').querySelector('.tel-download');
+    dev.toggleTelemetry(true);
+    assert.equal(button, get('telemetry').querySelector('.tel-download'));
+    button.dispatchEvent(new Event('click'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const parsed = JSON.parse(await download.text());
+    assert.deepEqual(parsed.events.map(event => event.type), ['ws-callback', 'view-applied']);
+    assert.ok(parsed.events[0].msFromStart <= parsed.events[1].msFromStart);
+    dev.toggleTelemetry(false);
+    assert.equal(dev.movement, undefined);
+    download = undefined;
+    button.dispatchEvent(new Event('click'));
+    assert.equal(download, undefined);
+    dev.toggleTelemetry(true);
+    assert.equal(JSON.parse(await (await dev.movement.exportTrace(performance.now())).text()).events.length, 0);
+    dev.toggleTelemetry(false);
+  });
+
+  await t.test('F3 reports the drawn adapter and active backing pixels including anonymous WebGL and Canvas fallback', st => {
+    const map = game.canvas, gpu = document.createElement('canvas');
+    Object.assign(gpu, { width: 1920, height: 1080 });
+    st.mock.property(map, 'width', 1344);
+    st.mock.property(map, 'height', 864);
+    st.mock.property(game, 'gpu', { canvas: gpu });
+    const values = () => get('telemetry').querySelector('.tel-grid').children.map(node => node.textContent);
+    const draw = (backend, renderer) => {
+      map.dataset.renderer = backend;
+      game.gpu.gpuInfo = { backend, renderer, tier: 'unknown' };
+      game.recordFrame(performance.now(), backend, 3);
+      game.devtools.toggleTelemetry(true);
+      return values();
+    };
+    const previousBackend = map.dataset.renderer;
+    try {
+      assert.ok(draw('webgl', 'NVIDIA GeForce RTX 4070').includes('NVIDIA GeForce RTX 4070'));
+      assert.ok(values().includes('1344×864 → 1920×1080'));
+      st.mock.property(game, 'webgpuStatus', { state: 'noAdapter' });
+      game.gpu.lastGpuMs = 42.5;
+      game.devtools.toggleTelemetry(true);
+      assert.ok(values().includes('Browser returned no adapter'));
+      assert.ok(values().includes('42.50 ms'));
+      assert.ok(draw('webgl', 'Brave').includes('Brave (model unavailable)'));
+      assert.ok(draw('webgl', 'WebKit WebGL').includes('WebKit WebGL (model unavailable)'));
+      setLocale('zh-Hans');
+      assert.ok(values().includes('WebKit WebGL（未提供型号）'));
+      assert.ok(draw('canvas', '').includes('未提供型号'));
+      assert.ok(values().includes('1344×864 → 1344×864'));
+    } finally {
+      if (previousBackend) map.dataset.renderer = previousBackend;
+      else delete map.dataset.renderer;
+      game.reportGpuInfo();
+      game.devtools.toggleTelemetry(false);
+      setLocale('en');
+    }
+  });
+
+  await t.test('browser winget returns the map pane and rendered view sizes', st => {
+    game.browse('window=map-inspector', 'inspection');
+    const w = game.windows.get('map-inspector');
+    st.mock.method(get('stage'), 'getBoundingClientRect', () => ({ width: 250, height: 180 }));
+    st.mock.method(get('view'), 'getBoundingClientRect', () => ({ width: 210, height: 150 }));
+    frameMessage(w, { dmrunCall: 'byond://winget?id=mapwindow.map&property=size,view-size&callback=BYOND.winget:1' });
+    assert.deepEqual(w.frame.messages.at(-1), {
+      dmrunCallback: {
+        name: 'BYOND.winget:1',
+        value: { size: { x: 250, y: 180 }, 'view-size': { x: 210, y: 150 } },
+      },
+      generation: 1,
+    });
+    game.browse('window=map-inspector', '');
+  });
+
+  await t.test('first-visit chat storage matches the SPLURT v5 main page', st => {
+    const request = { op: 'get', key: 'tg-chat-state' };
+    const state = JSON.parse(game.storage(request));
+    const { createdAt, ...page } = state.pageById.main;
+    assert.ok(Number.isFinite(createdAt));
+    assert.deepEqual(state, {
+      version: 5,
+      currentPageId: 'main',
+      scrollTracking: true,
+      pages: ['main'],
+      pageById: {
+        main: {
+          id: 'main', isMain: true, name: 'Main', createdAt,
+          unreadCount: 0, hideUnreadCount: false,
+          acceptedTypes: Object.fromEntries([
+            'adminchat', 'adminlog', 'adminpm', 'attacklog', 'combat', 'deadchat',
+            'debug', 'entertainment', 'info', 'localchat', 'looc', 'mentor',
+            'modchat', 'ooc', 'prayer', 'radio', 'rlooc', 'subtle', 'system',
+            'unknown', 'warning',
+          ].map(type => [type, true])),
+        },
+      },
+    });
+    st.mock.method(storage, 'getItem', () => { throw new Error('storage denied'); });
+    const { createdAt: blockedCreatedAt, ...blockedPage } = JSON.parse(game.storage(request)).pageById.main;
+    assert.ok(Number.isFinite(blockedCreatedAt));
+    assert.deepEqual(blockedPage, page);
+    assert.equal(game.storage({ op: 'get', key: 'other' }), null);
+  });
+
+  await t.test('live scaling preserves view, overlay and hit coordinates', () => {
+    const view = get('view'), scale = get('map-scaling');
+    const overlay = game.createOverlay('anchor', { pos: [10.4, 5.6], size: [33, 11], design: [253, 290], anchor1: null, anchor2: null });
+    game.gpu = { canvas: new Element(document, 'canvas'), dispose() {} };
+    for (const [mode, width, height] of [
+      ['integer', 200, 200], ['fit', 253, 253], ['pixel', 100, 100], ['stretch', 253, 290],
+    ]) {
+      scale.value = mode;
+      scale.onchange();
+      assert.ok(Math.abs(parseFloat(view.style.width) - width) < 1e-9);
+      assert.equal(game.gpu.canvas.style.width, view.style.width);
+      const [x, y] = [width / 100, height / 100], zoom = Math.max(x, y);
+      assert.equal(get('maptext').style.zoom, String(zoom));
+      assert.equal(get('maptext').style.transform, height === width ? '' : `scale(${x / zoom}, ${y / zoom})`);
+      assert.ok(Math.abs(parseFloat(view.style.height) - height) < 1e-9);
+      assert.equal(game.gpu.canvas.style.height, view.style.height);
+      const [mx, my] = game.canvasPoint({ clientX: width / 4, clientY: height / 2 });
+      assert.ok(Math.abs(mx - 25) < 1e-9 && Math.abs(my - 50) < 1e-9);
+      assert.equal(overlay.box.style.left, '10px');
+      assert.equal(overlay.box.style.top, '6px');
+    }
+    const resolution = get('quality-resolutionScale');
+    scale.value = 'fit';
+    scale.onchange();
+    resolution.value = 'auto-integer';
+    resolution.onchange();
+    assert.equal(view.style.width, '253px');
+    resolution.value = '100%';
+    resolution.onchange();
+    game.gpu = null;
+  });
+
+  await t.test('Canvas keeps relayed HiDPI maptext aligned with clicks during camera tracking and zoom', st => {
+    const canvases = new Map(), raster = { canvas: { width: 44, height: 24 }, x: -1, y: -1, width: 22, height: 12 };
+    st.mock.method(Element.prototype, 'getContext', function (kind) {
+      assert.equal(kind, '2d');
+      const context = canvases.get(this) ?? {
+        canvas: this, scale: st.mock.fn(), resetTransform() {}, clearRect() {}, save() {}, restore() {}, drawImage: st.mock.fn(),
+      };
+      canvases.set(this, context);
+      return context;
+    });
+    st.mock.method(game.maptextLayer, 'raster', () => raster);
+    st.mock.property(game, 'presentationSize', { width: 200, height: 200 });
+    st.mock.property(game, 'pipelineCanvases', new Map());
+    st.mock.property(game, 'masters', new Map([[1, { rt: '*text' }], [2, {}]]));
+    st.mock.property(game, 'maptexts', [{ id: 1, abs: [0, 0], px: 0, py: 0, plane: 1, screen: true,
+      layer: 0, sub: 0, alpha: 1, html: '你好 Hello', w: 20, h: 10, mx: 0, my: 0 }]);
+    st.mock.property(game, 'ops', [{ id: 2, abs: [0, 0], px: 0, py: 0, plane: 2, screen: true,
+      layer: 0, sub: 0, alpha: 1, source: '*text', icon: '', blend: 0, colors: [], seq: 1 }]);
+    st.after(() => { game.canvasPresentation?.remove(); game.canvasPresentation = undefined; });
+    game.drawPipeline(0);
+    const source = game.pipelineCanvases.get(1), relay = game.pipelineCanvases.get(2), display = game.canvasPresentation;
+    for (const canvas of [source, relay, display]) assert.deepEqual([canvas.width, canvas.height], [200, 200]);
+    assert.deepEqual(canvases.get(source).scale.mock.calls[0].arguments, [2, 2]);
+    assert.deepEqual(canvases.get(source).drawImage.mock.calls[0].arguments, [raster.canvas, -1, 89, 22, 12]);
+    assert.deepEqual(canvases.get(relay).drawImage.mock.calls[0].arguments, [source, 0, 0, 100, 100]);
+    assert.deepEqual(canvases.get(display).drawImage.mock.calls.at(-1).arguments, [relay, 0, 0, 200, 200]);
+
+    let now = 1000;
+    st.mock.method(performance, 'now', () => now);
+    const old = { cx: 5, cy: 5, rx: 1, ry: 1, eyeId: 100, atoms: [[99, 5, 5, 0], [100, 5, 5, 2, '', {}, 16]], screen: [] };
+    const next = { ...old, cx: 6, atoms: [old.atoms[0], [100, 6, 5, 2, '', {}, 16]] };
+    st.mock.property(game, 'view', next);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'frameNow', now);
+    game.startGlides(null, old);
+    game.startGlides(old, next);
+    const text = { ...game.maptexts[0], abs: undefined, screen: false, tx: 6, ty: 5 };
+    game.maptexts = [text];
+    st.mock.property(game, 'mouseOps', [{ ...text, mo: 2 }]);
+
+    const drawAt = time => {
+      game.frameNow = now = time;
+      game.sampleCamera(now);
+      game.drawPipeline(now);
+      const [left, bottom] = game.spriteBox(text);
+      assert.deepEqual(canvases.get(source).drawImage.mock.calls.at(-1).arguments,
+        [raster.canvas, left - 1, 89 - bottom, 22, 12]);
+      return left;
+    };
+    const left = drawAt(1032);
+    assert.ok(Number.isInteger(left) && left > 32 && left < 64);
+
+    win.devicePixelRatio = 1.25;
+    st.mock.property(game, 'presentationDpr', 1);
+    st.after(() => { delete win.devicePixelRatio; });
+    const rasterScale = st.mock.method(game.maptextLayer, 'setDisplayScale');
+    const scale = get('map-scaling');
+    scale.value = 'integer';
+    scale.onchange();
+    const zoomedLeft = drawAt(1032);
+    assert.equal(zoomedLeft, left);
+    for (const canvas of [source, relay, display]) assert.deepEqual([canvas.width, canvas.height], [300, 300]);
+    assert.deepEqual(canvases.get(source).scale.mock.calls.at(-1).arguments, [3, 3]);
+    assert.deepEqual(rasterScale.mock.calls.at(-1).arguments, [3]);
+
+    const view = get('view'), rect = view.getBoundingClientRect();
+    const point = { clientX: rect.left + rect.width * (left + 4.5) / 100,
+      clientY: rect.bottom - rect.height * 39.5 / 100 };
+    st.mock.property(game.settings.display, 'clickRipples', true);
+    game.sendClick(point, 'left');
+    const { t: type, id, ix, iy } = ws.sent.at(-1);
+    assert.deepEqual({ type, id, ix, iy }, { type: 'click', id: 1, ix: 5, iy: 8 });
+    const pulse = get('view-feedback').querySelector('.click-pulse');
+    assert.ok(pulse);
+    st.after(() => game.feedback.clearPulses());
+    scale.value = 'stretch';
+    scale.onchange();
+    const movedLeft = drawAt(1060);
+    assert.ok(movedLeft < left);
+    for (const canvas of [source, relay, display]) assert.deepEqual([canvas.width, canvas.height], [316, 363]);
+    assert.deepEqual(canvases.get(source).scale.mock.calls.at(-1).arguments, [3.16, 3.63]);
+    assert.deepEqual(rasterScale.mock.calls.at(-1).arguments, [3.63]);
+    game.feedback.update(now);
+    assert.ok(Math.abs(parseFloat(pulse.style.left) - (movedLeft + 4.5)) < 1e-9);
+  });
+
+  await t.test('selecting a renderer replaces the URL override and reports refused software adapters', async st => {
+    const select = get('renderer-pref');
+    select.value = 'webgl';
+    select.onchange();
+    assert.equal(game.gpuMode, 'webgl');
+    const oldHistory = globalThis.history;
+    location.searchParams.set('renderer', 'webgl');
+    globalThis.history = { state: {}, replaceState(_, __, url) { location.href = url.href; } };
+    try {
+      select.value = 'canvas';
+      select.onchange();
+      assert.equal(location.searchParams.has('renderer'), false);
+      assert.equal(game.gpuMode, 'canvas');
+    } finally { globalThis.history = oldHistory; }
+    const adapter = { hardware: false, gpuInfo: { tier: 'software' }, dispose: st.mock.fn() };
+    st.mock.method(WebGPUCompositor, 'create', async () => adapter);
+    st.mock.getter(globalThis, 'navigator', () => ({ gpu: {} }));
+    select.value = 'webgpu';
+    select.onchange();
+    const view = game.view;
+    game.view = { pipeline: true };
+    const render = st.mock.method(game, 'drawGPUPipeline');
+    game.draw(0);
+    assert.equal(render.mock.callCount(), 0);
+    game.view = view;
+    await game.webgpuStartup;
+    assert.equal(WebGPUCompositor.create.mock.calls[0].arguments[0], false);
+    assert.equal(adapter.dispose.mock.callCount(), 1);
+    assert.equal(game.webgpuStatus?.state, 'software');
+    assert.equal(game.gpu, null);
+    assert.equal(get('webgpu-status').textContent, 'WebGPU · Browser offered only a software adapter');
+    assert.equal(get('retry-webgpu').hidden, false);
+    get('retry-webgpu').dispatchEvent(new Event('click'));
+    await game.webgpuStartup;
+    assert.equal(WebGPUCompositor.create.mock.callCount(), 2);
+    select.value = 'canvas';
+    select.onchange();
+  });
+
+  await t.test('WebGL requests high performance and preserves its buffer only when opted in', st => {
+    const gl = new Proxy({
+      getExtension: name => name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 1 } : null,
+      getParameter: name => name === 1 ? 'ANGLE (Intel UHD Graphics 770)' : 'WebKit WebGL',
+      RENDERER: 2,
+    }, { get: (target, key) => target[key] ?? (() => ({})) });
+    const getContext = st.mock.fn(() => gl);
+    const canvas = { getContext };
+    st.mock.method(document, 'createElement', () => canvas);
+    const attributes = {
+      alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: false,
+      powerPreference: 'high-performance', desynchronized: false,
+    };
+    assert.deepEqual(new GLCompositor().gpuInfo, {
+      backend: 'webgl', renderer: 'ANGLE (Intel UHD Graphics 770)', tier: 'integrated',
+    });
+    assert.deepEqual(getContext.mock.calls.map(call => call.arguments), [['webgl2', attributes]]);
+
+    getContext.mock.resetCalls();
+    getContext.mock.mockImplementationOnce(() => null);
+    gl.getExtension = () => null;
+    game.gpuMode = 'webgl';
+    game.search.set('preserveBuffer', '1');
+    const attach = st.mock.method(game, 'attachGpu', () => {});
+    try {
+      game.ensureGpu();
+      assert.deepEqual(getContext.mock.calls.map(call => call.arguments), [
+        ['webgl2', { ...attributes, preserveDrawingBuffer: true }],
+        ['webgl2', { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true }],
+      ]);
+      assert.deepEqual(attach.mock.calls[0].arguments[0].gpuInfo, {
+        backend: 'webgl', renderer: 'WebKit WebGL', tier: 'unknown',
+      });
+    } finally {
+      game.search.delete('preserveBuffer');
+      game.gpuMode = 'canvas';
+    }
+  });
+
+  await t.test('WebGPU requests high performance first on Windows Chromium and retries adapter failures', async st => {
+    const deviceCancellation = new Error('End test before initializing a device');
+    const requestDevice = st.mock.fn(async () => { throw deviceCancellation; });
+    const hardware = { features: new Set(), info: { vendor: 'nvidia', isFallbackAdapter: false }, requestDevice };
+    const fallback = { features: new Set(), isFallbackAdapter: true, requestDevice: () => assert.fail('Software device selected') };
+    const preference = [{ powerPreference: 'high-performance' }];
+    const requestAdapter = st.mock.fn(async () => hardware);
+    st.mock.getter(globalThis, 'navigator', () => ({
+      gpu: { requestAdapter }, platform: 'Win32', userAgent: 'Chrome/158.0 Edg/158.0',
+    }));
+
+    for (const [first, expected] of [
+      [async () => hardware, [preference]],
+      [async () => null, [preference, []]],
+      [async () => { throw new Error('Adapter request rejected'); }, [preference, []]],
+      [async () => fallback, [preference, []]],
+      [async () => ({ ...fallback, isFallbackAdapter: undefined, info: { isFallbackAdapter: true } }), [preference, []]],
+    ]) {
+      requestAdapter.mock.resetCalls();
+      requestDevice.mock.resetCalls();
+      requestAdapter.mock.mockImplementationOnce(first);
+      await assert.rejects(WebGPUCompositor.create(false), deviceCancellation);
+      assert.deepEqual(requestAdapter.mock.calls.map(call => call.arguments), expected);
+      assert.equal(requestDevice.mock.callCount(), 1);
+    }
+
+    requestAdapter.mock.resetCalls();
+    requestAdapter.mock.mockImplementation(async () => null);
+    requestAdapter.mock.mockImplementationOnce(async () => fallback);
+    await assert.rejects(WebGPUCompositor.create(false), /Only software WebGPU adapter available/);
+    assert.deepEqual(requestAdapter.mock.calls.map(call => call.arguments), [preference, []]);
+  });
+
+  await t.test('automatic rendering prefers WebGPU across platforms and preserves a live fallback until presentation', async st => {
+    const make = (kind, tier) => ({
+      kind, hardware: tier !== 'unknown', gpuInfo: { backend: kind, renderer: '', tier },
+      canvas: new Element(document, 'canvas'), dispose: st.mock.fn(),
+    });
+    st.mock.getter(globalThis, 'navigator', () => ({ gpu: {}, platform: 'Linux', userAgent: 'Brave' }));
+    const create = st.mock.method(WebGPUCompositor, 'create');
+    const pending = () => {
+      const deferred = Promise.withResolvers();
+      create.mock.mockImplementationOnce(() => deferred.promise);
+      game.startWebGPU();
+      return deferred;
+    };
+    st.after(() => { game.disposeGpu(); game.gpuMode = 'canvas'; });
+    for (const mode of ['canvas', 'webgl']) {
+      game.gpuMode = mode;
+      game.startWebGPU();
+      assert.equal(create.mock.callCount(), 0);
+    }
+    game.gpuMode = 'auto';
+    for (const tier of ['integrated', 'unknown', 'discrete']) {
+      const deferred = pending(), device = make('webgpu', tier);
+      assert.equal(game.ensureGpu(), null);
+      const ready = game.webgpuStartup;
+      deferred.resolve(device);
+      await ready;
+      assert.equal(game.ensureGpu(), device);
+      game.disposeGpu();
+    }
+    for (const success of [true, false]) {
+      const fallback = make('webgl', 'integrated'), device = make('webgpu', 'unknown');
+      const deferred = pending(), ready = game.webgpuStartup;
+      // The adapter arrived after WebGL's first frame.
+      game.attachGpu(fallback);
+      deferred.resolve(device);
+      await ready;
+      assert.equal(game.ensureGpu(), fallback);
+      assert.equal(game.promoteWebGPU(() => success), success);
+      assert.equal(game.ensureGpu(), success ? device : fallback);
+      assert.equal(fallback.dispose.mock.callCount(), Number(success));
+      assert.equal(device.dispose.mock.callCount(), Number(!success));
+      game.disposeGpu();
+    }
+    const deferred = pending(), ready = game.webgpuStartup;
+    game.disposeGpu();
+    game.gpuMode = 'webgl';
+    const stale = make('webgpu', 'discrete');
+    deferred.resolve(stale);
+    await ready;
+    assert.equal(stale.dispose.mock.callCount(), 1);
+    assert.equal(game.gpu, null);
+    game.gpuMode = 'auto';
+    const lost = make('webgpu', 'integrated');
+    game.attachGpu(lost);
+    game.failedGPUFrame({ code: 'device_lost' });
+    const count = create.mock.callCount();
+    game.startWebGPU();
+    assert.equal(create.mock.callCount(), count, 'lost WebGPU is not retried before the WebGL fallback');
+    assert.equal(lost.dispose.mock.callCount(), 1);
+  });
+
+  await t.test('automatic WebGPU waits only through its startup grace period and ignores insecure origins', async st => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext');
+    st.after(() => {
+      if (old) Object.defineProperty(globalThis, 'isSecureContext', old);
+      else delete globalThis.isSecureContext;
+      game.disposeGpu();
+      game.gpuMode = 'canvas';
+    });
+    const deferred = Promise.withResolvers();
+    const create = st.mock.method(WebGPUCompositor, 'create', () => deferred.promise);
+    st.mock.getter(globalThis, 'navigator', () => ({ gpu: {} }));
+    const timer = st.mock.method(globalThis, 'setTimeout', () => 123);
+    game.gpuMode = 'auto';
+    Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: false });
+    game.startWebGPU();
+    assert.equal(create.mock.callCount(), 0);
+    assert.equal(game.webgpuStatus.state, 'insecure');
+    game.disposeGpu();
+    Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: true });
+    game.startWebGPU();
+    const ready = game.webgpuStartup;
+    assert.equal(game.ensureGpu(), null);
+    const [expire] = timer.mock.calls.at(-1).arguments;
+    expire();
+    assert.equal(game.webgpuGrace, undefined);
+    deferred.reject(new Error('adapter unavailable'));
+    await ready;
+    assert.equal(game.webgpuStartup, undefined);
+    game.startWebGPU();
+    assert.equal(create.mock.callCount(), 1);
+  });
+
+  await t.test('WebGPU selection cancels stale requests before and after device creation', async st => {
+    const device = Promise.withResolvers(), result = { destroy: st.mock.fn() };
+    const requestDevice = st.mock.fn(() => device.promise);
+    const adapter = { features: new Set(), requestDevice, info: { isFallbackAdapter: false } };
+    const requestAdapter = st.mock.fn(async () => adapter);
+    st.mock.getter(globalThis, 'navigator', () => ({ gpu: { requestAdapter } }));
+    await assert.rejects(WebGPUCompositor.create(false, () => false), /cancelled/);
+    assert.equal(requestDevice.mock.callCount(), 0);
+    let current = true;
+    const pending = WebGPUCompositor.create(false, () => current);
+    await Promise.resolve();
+    assert.equal(requestDevice.mock.callCount(), 1);
+    current = false;
+    device.resolve(result);
+    await assert.rejects(pending, /cancelled/);
+    assert.equal(result.destroy.mock.callCount(), 1);
+  });
+
+  await t.test('colored atlases exceeding 64 MiB stay resident across draws', async st => {
+    const width = 2048, height = 1024;
+    const buffer = new ArrayBuffer(8 + width * height * 4);
+    const header = new DataView(buffer);
+    header.setUint32(0, width, true);
+    header.setUint32(4, height, true);
+    const fetch = st.mock.method(globalThis, 'fetch', async () => ({
+      ok: true,
+      arrayBuffer: async () => buffer,
+    }));
+    const images = Array.from({ length: 9 }, (_, i) => ({
+      src: `http://localhost/rsc/atlas-${i}.dmi`,
+      naturalWidth: width,
+      naturalHeight: height,
+    }));
+    for (const image of images) requestRawPixels(image);
+    await new Promise(resolve => setImmediate(resolve));
+    for (const image of images) {
+      assert.equal(rawPixels.get(image)?.data.buffer, buffer);
+      requestRawPixels(image);
+    }
+    assert.equal(fetch.mock.callCount(), images.length);
+  });
+
+  await t.test('frame muting preserves game-muted media and applies to newly playing media', () => {
+    const a = game.windows.get('a');
+    const toggle = get('mute-all');
+    toggle.checked = true;
+    toggle.onchange();
+    assert.equal(game.sounds.getMixer().muted, true);
+    assert.deepEqual(a.frame.messages.at(-1), { dmrunMuted: true });
+    game.browse('window=a', 'replacement');
+    const script = [...a.frame.srcdoc.matchAll(/<script>([^]*?)<\/script>/g)].at(-1)[1];
+    const childWindow = new EventTarget(), childDoc = new EventTarget(), parent = {};
+    class Media { constructor(muted) { this.muted = muted; } }
+    const media = new Media(false), silent = new Media(true), later = new Media(false);
+    childDoc.querySelectorAll = () => [media, silent];
+    runInNewContext(script, { window: childWindow, document: childDoc, parent, HTMLMediaElement: Media });
+    assert.ok(media.muted && silent.muted);
+    const play = new Event('play');
+    Object.defineProperty(play, 'target', { value: later });
+    childDoc.dispatchEvent(play);
+    assert.ok(later.muted);
+    event(childWindow, 'message', { source: {}, data: { dmrunMuted: false } });
+    assert.ok(media.muted);
+    toggle.checked = false;
+    toggle.onchange();
+    event(childWindow, 'message', { source: parent, data: a.frame.messages.at(-1) });
+    assert.ok(!media.muted && !later.muted && silent.muted);
+    frameMessage(a, { dmrunDocumentLoaded: 2 }, 2);
+    assert.deepEqual(a.frame.messages.at(-1), { dmrunMuted: false });
+  });
+
+  await t.test('locale packets, IME guards, macros and map cursor reach their owners', st => {
+    ws.receive({ t: 'locale', locale: 'zh-Hans' });
+    assert.equal(get('live-locale').value, 'zh-Hans');
+    assert.equal(storage.getItem('dmrun-locale'), 'zh-Hans');
+    get('live-locale').value = 'en';
+    event(get('live-locale'), 'change');
+    assert.deepEqual(ws.sent.at(-1), { t: 'locale', locale: 'en' });
+    assert.equal(document.documentElement.lang, 'en');
+    game.winset('all-keys', { parent: 'default', name: 'Any', command: 'keydown [[*]]' });
+    assert.equal(game.input.gameMode, 'macros');
+    game.winset('all-keys', { parent: 'null' });
+    assert.equal(game.input.gameMode, 'map');
+    const cmd = get('cmd');
+    cmd.value = 'draft';
+    cmd.focus();
+    const before = ws.sent.length;
+    event(cmd, 'keydown', { key: 'Enter', isComposing: true });
+    assert.equal(ws.sent.length, before);
+    assert.equal(cmd.value, 'draft');
+    event(cmd, 'keydown', { key: 'Escape' });
+    assert.equal(document.activeElement, game.canvas);
+    const set = st.mock.method(game.mapCursor, 'set', async () => {});
+    ws.receive({ t: 'map_cursor', cursor: { icon: 'pointer.dmi', state: 'cross' } });
+    assert.deepEqual(set.mock.calls[0].arguments, [{ icon: 'pointer.dmi', state: 'cross' }]);
+    ws.receive({ t: 'map_cursor', cursor: null });
+    assert.deepEqual(set.mock.calls[1].arguments, [null]);
+  });
+
+  await t.test('unflagged IME commit, settings focus and iframe focus are isolated from map keys', () => {
+    const btn = get('player-settings'), cmd = get('cmd');
+    const count = () => ws.sent.filter(packet => packet.t === 'command' || packet.t === 'cmd').length;
+    const start = count();
+    cmd.focus();
+    cmd.value = '中文';
+    event(cmd, 'compositionstart');
+    event(cmd, 'keydown', { key: 'Enter' });
+    assert.equal(cmd.value, '中文');
+    assert.equal(count(), start);
+    event(cmd, 'compositionend');
+    event(cmd, 'keydown', { key: 'Enter', repeat: true });
+    assert.equal(count(), start);
+    event(cmd, 'keydown', { key: 'Enter' });
+    assert.equal(count(), start + 1);
+    assert.equal(cmd.value, '');
+    btn.open = true;
+    const view = get('view');
+    view.focus();
+    const key = () => {
+      const e = new Event('keydown', { cancelable: true });
+      Object.assign(e, { code: 'KeyW', key: 'w' });
+      e.composedPath = () => [view];
+      win.dispatchEvent(e);
+    };
+    key();
+    assert.equal(count(), start + 1);
+    const outside = new Event('pointerdown');
+    outside.composedPath = () => [view];
+    document.dispatchEvent(outside);
+    assert.equal(btn.open, false);
+    game.windows.get('a').frame.focus();
+    key();
+    assert.equal(count(), start + 1);
+    const moves = ws.sent.filter(packet => packet.t === 'move').length;
+    view.focus();
+    key();
+    event(win, 'keyup', { key: 'w', code: 'KeyW' });
+    assert.equal(ws.sent.filter(packet => packet.t === 'move').length, moves + 1);
+  });
+
+  await t.test('a prompt blocks map shortcuts and composing Enter leaves its reply pending', st => {
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    ws.receive({ t: 'prompt', id: 71, kind: 'text', message: 'Name', title: '', default: '李', choices: [] });
+    const modal = document.querySelector('.modal');
+    const input = modal.querySelector('input');
+    assert.equal(game.input.refresh(), 'window');
+    const before = ws.sent.length;
+    event(input, 'keydown', { key: 'Enter', keyCode: 229 });
+    assert.equal(ws.sent.length, before);
+    assert.equal(modal.parentElement, document.body);
+    event(input, 'keydown', { key: 'Enter' });
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 71, value: '李' });
+    assert.ok(modal.isConnected && modal.inert);
+    assert.equal(document.querySelector('.modal'), null);
+    assert.equal(game.input.refresh(), 'map');
+    event(input, 'keydown', { key: 'Enter' });
+    assert.equal(ws.sent.length, before + 1);
+    st.mock.timers.tick(119);
+    assert.ok(modal.isConnected);
+    assert.equal(document.activeElement?.id, 'view');
+    st.mock.timers.tick(1);
+    assert.equal(modal.isConnected, false);
+  });
+
+  await t.test('Tab and Shift+Tab wrap within a game prompt', () => {
+    game.prompt({ t: 'prompt', kind: 'alert', title: 'Fixture', message: 'Choose', choices: ['Yes', 'No'], id: 917 });
+    const box = document.body.querySelector('.modal').querySelector('.modal-box');
+    const [first, last] = box.querySelectorAll('button');
+    assert.equal(document.activeElement, first);
+    event(box, 'keydown', { key: 'Tab', shiftKey: true });
+    assert.equal(document.activeElement, last);
+    event(box, 'keydown', { key: 'Tab' });
+    assert.equal(document.activeElement, first);
+    first.onclick();
+    assert.equal(document.activeElement, get('view'));
+  });
+
+  await t.test('nullable lists send an explicit null and preserve choices with identical labels', st => {
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const choices = Array.from({ length: 30 }, (_, index) => `choice-${index}`);
+    const show = (id, cancelable) => game.prompt({
+      t: 'prompt', kind: 'list', title: 'Fixture', message: 'Choose', id, choices,
+      labels: choices.map(() => 'Same label'), cancelable,
+    });
+    show(918, true);
+    let box = document.querySelector('.modal').querySelector('.modal-box');
+    let list = box.querySelector('select');
+    let [ok, cancel] = box.querySelectorAll('button');
+    assert.equal(list.selectedIndex, -1);
+    assert.equal(ok.disabled, true);
+    assert.equal(document.activeElement, list);
+    event(box, 'keydown', { key: 'Escape', keyCode: 229 });
+    assert.ok(document.querySelector('.modal'));
+    event(box, 'keydown', { key: 'Escape' });
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 918, value: null });
+    cancel.onclick();
+    assert.equal(ws.sent.filter(packet => packet.t === 'prompt_reply' && packet.id === 918).length, 1);
+    st.mock.timers.tick(120);
+
+    show(919, false);
+    box = document.querySelector('.modal').querySelector('.modal-box');
+    list = box.querySelector('select');
+    [ok, cancel] = box.querySelectorAll('button');
+    assert.equal(cancel, undefined);
+    event(box, 'keydown', { key: 'Escape' });
+    assert.ok(document.querySelector('.modal'));
+    list.selectedIndex = 29;
+    list.onchange();
+    assert.equal(ok.disabled, false);
+    ok.onclick();
+    assert.deepEqual(ws.sent.at(-1), { t: 'prompt_reply', id: 919, value: choices[29] });
+    st.mock.timers.tick(120);
+  });
+
+  await t.test('a busy GPU preserves the latest view and presents its final pose when the queue drains', st => {
+    let available = true;
+    st.mock.property(game, 'gpuMode', 'webgpu');
+    st.mock.property(game, 'gpu', { kind: 'webgpu', canvas: new Element(document, 'canvas'), canPresentFrame: () => available });
+    const previousBackend = game.canvas.dataset.renderer;
+    game.canvas.dataset.renderer = 'webgpu';
+    st.after(() => { game.canvas.dataset.renderer = previousBackend; });
+    const rendered = st.mock.method(game, 'drawGPUPipeline', () => true);
+    st.mock.method(game, 'drawMaptext', () => {});
+    st.mock.method(game, 'canvasPoint', () => [16, 16]);
+    st.mock.method(game, 'spriteBox', () => [0, 0]);
+    let now = performance.now() + 100;
+    const draw = () => game.draw(now += 100);
+    const send = id => ws.receive({ t: 'view', cx: 1, cy: 1, rx: 1, ry: 1, wt: id,
+      atoms: [[id, 1, 1, 1, 'target', { m: 2 }]], screen: [], pipeline: true });
+    const cursor = { clientX: 16, clientY: 16 };
+    send(11); draw();
+    assert.equal(game.hit(cursor)?.id, 11);
+    const previousTime = game.frameNow;
+    available = false;
+    send(12); draw();
+    send(13); draw();
+    assert.equal(game.frameNow, previousTime);
+    assert.equal(game.hit(cursor)?.id, 11);
+    assert.equal(game.view.wt, 13);
+    assert.equal(rendered.mock.callCount(), 1);
+    available = true;
+    draw();
+    assert.equal(game.hit(cursor)?.id, 13);
+    assert.equal(rendered.mock.callCount(), 2);
+    draw();
+    assert.equal(rendered.mock.callCount(), 2);
+  });
+
+  await t.test('GPU draws while an alpha mask loads and applies it when the DMI arrives', async st => {
+    const path = 'generated-mask.dmi';
+    const meta = { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1, delays: [] } } };
+    const image = globalThis.Image;
+    let loadedImage;
+    globalThis.Image = class {
+      set src(url) {
+        assert.equal(url, '/rsc/' + path);
+        loadedImage = this;
+      }
+    };
+    st.after(() => {
+      globalThis.Image = image;
+      icons.delete(path);
+      game.masters.clear();
+      game.disposeGpu();
+    });
+    const fetch = st.mock.method(globalThis, 'fetch', async url => {
+      if (url === '/meta-batch?path=' + path || url === '/rsc-batch?path=' + path) {
+        return new Response(null, { status: 404 });
+      }
+      assert.equal(url, '/meta/' + path);
+      return Response.json(meta);
+    });
+    game.view = { cx: 0, cy: 0, rx: 1, ry: 1 };
+    game.masters.set(-4, { filters: [{ type: 'alpha', icon: path }] });
+    for (const kind of ['webgl', 'webgpu']) {
+      game.gpuMode = kind;
+      const gpu = {
+        kind, canvas: new Element(document, 'canvas'),
+        create: (width, height) => ({ width, height }), clear() {}, blend() {}, sprites() {},
+        unpremultiply() {}, color() {}, destroy() {}, dispose() {}, mask: st.mock.fn(), present: st.mock.fn(),
+      };
+      icons.delete(path);
+      game.attachGpu(gpu);
+      st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+      assert.equal(game.drawGPUPipeline(0), true);
+      assert.equal(game.canvas.dataset.renderer, kind);
+      assert.equal(gpu.mask.mock.callCount(), 0);
+
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(loadedImage);
+      loadedImage.onload();
+      loadedImage = undefined;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(game.drawGPUPipeline(1), true);
+      assert.equal(game.canvas.dataset.renderer, kind);
+      assert.equal(gpu.mask.mock.callCount(), 1);
+      assert.equal(gpu.present.mock.callCount(), 2);
+      game.disposeGpu();
+    }
+    assert.equal(fetch.mock.callCount(), 4);
+  });
+
+  await t.test('GPU rejects only the failing frame and disposes a lost device before retry', st => {
+    game.gpuMode = 'webgl';
+    const gpu = {
+      kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height }), clear() {}, blend() {}, color: st.mock.fn(), destroy() {},
+      displace: st.mock.fn(), present: st.mock.fn(), dispose: st.mock.fn(),
+    };
+    game.attachGpu(gpu);
+    game.view = { cx: 0, cy: 0, rx: 1, ry: 1 };
+    const region = { image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] };
+    let iconReady = false;
+    st.mock.method(game.gpuTextures, 'filterIcon', () => iconReady ? region : null);
+    const fallback = st.mock.method(game.devtools, 'setCanvasFallback');
+    game.masters.set(0, { filters: [{ type: 'displace', icon: 'mask.dmi' }] });
+    assert.equal(game.drawGPUPipeline(0), false);
+    assert.deepEqual(game.gpuFallback, { code: 'missing_resource', detail: 'mask.dmi' });
+    iconReady = true;
+    assert.equal(game.drawGPUPipeline(1), true);
+    assert.equal(gpu.present.mock.callCount(), 1);
+    const [, map, plane] = gpu.displace.mock.calls[0].arguments;
+    assert.ok(gpu.color.mock.calls.some(({arguments: [target, source]}) => target === map && source === region.image));
+    assert.equal(map.width, Math.round(32 * plane.width / game.canvas.width));
+    assert.deepEqual(fallback.mock.calls.map(c => c.arguments[0]), ['unsupported_scene', undefined]);
+    game.masters.set(0, { rt: 'loop', filters: [{ type: 'alpha', render_source: 'loop' }] });
+    assert.equal(game.drawGPUPipeline(2), false);
+    assert.equal(game.gpuFallback.code, 'cycle_detected');
+    assert.equal(gpu.dispose.mock.callCount(), 0);
+    gpu.deviceLost = true;
+    assert.equal(game.drawGPUPipeline(3), false);
+    assert.equal(game.gpuFallback.code, 'device_lost');
+    assert.equal(game.gpu, null);
+    assert.equal(game.gpuDisabled, false);
+    assert.equal(gpu.dispose.mock.callCount(), 1);
+    game.masters.clear();
+    st.mock.method(game, 'ensureGpu', () => {
+      game.attachGpu({ ...gpu, deviceLost: false });
+      return game.gpu;
+    });
+    assert.equal(game.drawGPUPipeline(4), true);
+    assert.equal(gpu.present.mock.callCount(), 2);
+  });
+
+  await t.test('guest and ticket handshakes keep per-tab bridge credentials through reloads', st => {
+    ws.receive({ t: 'bridge_login' });
+    assert.deepEqual(ws.sent.at(-1), { t: 'bridge_login', ticket: '' });
+    location.hash = '#bridge-ticket=private-fixture&other=1';
+    const previousHistory = Object.getOwnPropertyDescriptor(globalThis, 'history');
+    globalThis.history = { state: {}, replaceState(_, __, url) { location.hash = new URL(url, location).hash; } };
+    try {
+      ws.receive({ t: 'bridge_login' });
+      assert.deepEqual(ws.sent.at(-1), { t: 'bridge_login', ticket: 'private-fixture' });
+      assert.equal(location.hash, '#other=1');
+      ws.receive({ t: 'bridge_login' });
+      assert.deepEqual(ws.sent.at(-1), { t: 'bridge_login', ticket: 'private-fixture' });
+      st.mock.method(storage, 'setItem', () => { throw new Error('session storage blocked'); });
+      location.hash = '#bridge-ticket=still-usable';
+      ws.receive({ t: 'bridge_login' });
+      assert.deepEqual(ws.sent.at(-1), { t: 'bridge_login', ticket: 'still-usable' });
+      assert.equal(location.hash, '#bridge-ticket=still-usable');
+    } finally {
+      if (previousHistory) Object.defineProperty(globalThis, 'history', previousHistory);
+      else delete globalThis.history;
+      location.hash = '';
+    }
+  });
+
+  await t.test('RTT badge smooths samples and localizes quality and renderer information', () => {
+    ws.receive({ t: 'bridge_entered' });
+    const badge = get('player-rtt');
+    game.devtools.setNetworkRtt(60);
+    assert.equal(badge.textContent, '60 ms');
+    assert.equal(badge.className, 'latency good');
+    game.devtools.setNetworkRtt(220);
+    assert.equal(badge.textContent, '108 ms');
+    assert.equal(badge.className, 'latency warn');
+    game.devtools.setNetworkRtt(700);
+    assert.equal(badge.className, 'latency lag');
+    setLocale('zh-Hans');
+    assert.match(badge.title, /延迟过高/);
+    assert.match(get('player-metrics').title, /网络往返/);
+    game.devtools.setNetworkRtt(null);
+    assert.equal(badge.className, 'latency unknown');
+    setLocale('en');
+  });
+
+  await t.test('Graphics settings and badge report the renderer of the last drawn frame in both locales', () => {
+    const previous = game.gpu;
+    const badge = get('player-metrics'), diagnostic = get('gpu-diagnostics');
+    const label = get('active-gpu'), tip = get('gpu-guidance');
+    const renderer = 'NVIDIA GeForce RTX 4070';
+    try {
+      game.gpu = { gpuInfo: { backend: 'webgl', renderer, tier: 'discrete' } };
+      game.recordFrame(0, 'webgl', 2);
+      assert.equal(diagnostic.hidden, false);
+      assert.equal(label.textContent, `Active GPU: WebGL2 · ${renderer}`);
+      assert.match(badge.title, /NVIDIA GeForce RTX 4070/);
+      assert.equal(tip.hidden, true);
+
+      game.gpu = { gpuInfo: { backend: 'webgpu', renderer: 'Intel UHD Graphics 770', tier: 'integrated' } };
+      game.recordFrame(16, 'webgpu', 2);
+      assert.match(tip.textContent, /Using integrated graphics for hardware rendering/);
+      assert.match(badge.title, /WebGPU · Intel UHD Graphics 770/);
+      assert.equal(tip.hidden, false);
+      setLocale('zh-Hans');
+      assert.equal(label.textContent, '当前显卡：WebGPU · Intel UHD Graphics 770');
+      assert.match(tip.textContent, /核显进行硬件渲染.*nvidia-offload.*--ozone-platform=x11/);
+
+      game.recordFrame(32, 'canvas', 5);
+      assert.equal(label.textContent, '当前显卡：Canvas');
+      assert.match(tip.textContent, /当前正在使用 CPU 软件渲染.*严格指纹防护/);
+      assert.equal(badge.dataset.tier, 'software');
+      assert.doesNotMatch(badge.title, /Intel UHD/);
+      setLocale('en');
+      assert.equal(label.textContent, 'Active GPU: Canvas');
+      assert.match(tip.textContent, /Running on CPU software rendering.*Strict fingerprinting/);
+      assert.ok(badge.title.includes(tip.textContent));
+    } finally {
+      game.gpu = previous;
+      game.reportGpuInfo();
+      setLocale('en');
+    }
+  });
+
+  await t.test('a finite sprite and a flick keep their phase through appearance deltas', st => {
+    // Use an exact start time for assertions at cycle boundaries.
+    st.mock.method(performance, 'now', () => 1000);
+    const path = 'door-animation.dmi';
+    icons.set(path, { meta: { w: 32, h: 32, cols: 8, states: {
+      closed: { o: 0, d: 1, f: 1, delays: [1] },
+      opening: { o: 1, d: 1, f: 3, delays: [1, 2, 1], loop: 1 },
+      lights: { o: 4, d: 1, f: 3, delays: [1, 2, 1], loop: 1 },
+      open: { o: 7, d: 1, f: 1, delays: [1] },
+      flush: { o: 8, d: 1, f: 3, delays: [1, 2, 1] },
+    } } });
+    const view = { cx: 5, cy: 5, rx: 2, ry: 2, tl: 1, screen: [] };
+    const row = (state, extra = {}) => [91, 5, 5, 2, 'airlock', { i: path, s: state, ...extra }];
+    const delta = app => ws.receive({ ...view, t: 'view_delta', atoms: [app], atom_order: [91], screen_order: [] });
+    const sprite = state => game.ops.find(op => op.id === 91 && op.state === state);
+    const frame = (state, time) => opFrameIndex(icons.get(path).meta.states[state], sprite(state), time);
+    ws.receive({ ...view, t: 'view', atoms: [row('closed')] });
+    ws.receive({ t: 'flick', id: 91, kind: 'state', value: 'opening', icon: path });
+    const start = sprite('opening').playback.start;
+    assert.equal(frame('opening', start), 1);
+    delta(row('opening', { o: [{ i: path, s: 'lights' }] }));
+    assert.equal(frame('opening', start + 110), 2);
+    assert.equal(frame('lights', start + 110), 4);
+    delta(row('opening', { c: '#aaaaaa', o: [{ i: path, s: 'lights', a: 180 }] }));
+    assert.equal(frame('lights', start + 220), 5);
+    assert.equal(frame('opening', start + 320), 3);
+    assert.equal(game.updateFlicks(start + 400), true);
+    game.layout(game.view);
+    assert.equal(sprite('opening').oneShot, undefined);
+    assert.equal(frame('opening', start + 400), 3);
+    delta(row('open'));
+    assert.equal(frame('open', start + 500), 7);
+    delta(row('opening'));
+    assert.equal(frame('opening', start + 600), 1);
+
+    // A cold flick starts when its resource arrives. A loop=0 state still
+    // makes just one pass when played over another icon via flick().
+    const loaded = icons.get(path);
+    const cold = 'disposal-animation.dmi';
+    icons.set(cold, null);
+    delta(row('closed'));
+    ws.receive({ t: 'flick', id: 91, kind: 'state', value: 'flush', icon: cold });
+    assert.ok(sprite('closed'));
+    icons.set(cold, loaded);
+    const ready = start + 900;
+    assert.equal(game.updateFlicks(ready), true);
+    game.layout(game.view);
+    assert.equal(frame('flush', ready + 399), 10);
+    assert.equal(game.updateFlicks(ready + 400), true);
+    game.layout(game.view);
+    assert.ok(sprite('closed'));
+    icons.delete(cold);
+    icons.delete(path);
+  });
+
+  await t.test('an unchanged secondary map skips its clear until a resize or animation sample', st => {
+    const ctx = {clearRect: st.mock.fn()};
+    const map = {canvas:{width:64,height:48,getContext:() => ctx}};
+    st.mock.property(game, 'subMaps', new Map([['preview',map]]));
+    st.mock.property(game, 'subOps', new Map());
+    game.drawSubMaps(0);
+    game.drawSubMaps(16);
+    assert.equal(ctx.clearRect.mock.callCount(), 1);
+    map.canvas.width++;
+    game.drawSubMaps(32);
+    game.drawSubMaps(48, true);
+    assert.equal(ctx.clearRect.mock.callCount(), 3);
+  });
+
+  await t.test('sparse deltas retain static tiles, update depth order and skip unchanged layouts', st => {
+    let now = 1000;
+    st.mock.method(performance, 'now', () => now);
+    st.mock.property(game, 'clock', null);
+    const path = 'static-delta.dmi';
+    icons.set(path, { img: {}, meta: { w:32, h:32, cols:1, states: {'':{o:0,f:1,d:1}} } });
+    st.after(() => icons.delete(path));
+    const header = { cx:1,cy:1,rx:1,ry:1,tl:1,pipeline:true };
+    const tile = (id, layer) => [id,1,1,0,'tile',{i:path,l:layer}];
+    ws.receive({t:'view', ...header, wt:0, atoms:[tile(11,3),tile(12,1),tile(13,2)], screen:[]});
+    assert.deepEqual(game.clock, { wt: 0, at: now });
+    const first = game.ops;
+    const layout = st.mock.method(game,'layout');
+    const prefetch = st.mock.method(game.atlasPrefetch, 'update');
+    const delta = (atoms, wt) => ws.receive({t:'view_delta', ...header, wt, atoms, atom_order:[11,12,13], screen:[], screen_order:[]});
+    now = 1100;
+    delta([], 1);
+    assert.deepEqual(game.clock, { wt: 1, at: now });
+    assert.equal(game.ops, first);
+    assert.equal(layout.mock.callCount(), 0);
+    assert.equal(prefetch.mock.callCount(), 0);
+    delta([tile(11,0)]);
+    assert.deepEqual(game.ops.map(op => op.id), [11,12,13]);
+    assert.equal(game.ops[1], first[0]);
+    assert.equal(game.ops[2], first[1]);
+    assert.equal(layout.mock.callCount(), 1);
+    assert.equal(prefetch.mock.callCount(), 1);
+  });
+
+  await t.test('static trees and screen slots retain draw and hit identity and rebase group ordering', st => {
+    const path = 'layered-layout.dmi';
+    icons.set(path, { meta: { w:32, h:32, cols:1, states: {'':{o:0,d:1,f:1}} } });
+    st.after(() => icons.delete(path));
+    st.mock.property(game, 'departingAtoms', []);
+    const row = [31,1,1,1,'tree',{ m:2, o:[{i:path,vi:37}], u:[{i:path}] }];
+    const hud = [41,'CENTER,CENTER','HUD',{ i:path, mt:'test', filters:[{type:'blur',size:1}] }];
+    const view = { cx:1,cy:1,rx:2,ry:2,atoms:[row],screen:[hud],pipeline:true };
+    game.layout(view);
+    const original = [...game.ops, ...game.mouseOps, ...game.maptexts];
+    game.layout(view);
+    [...game.ops, ...game.mouseOps, ...game.maptexts].forEach((op, i) => assert.equal(op, original[i]));
+    const drawSlot = game.ops.find(op => op.hitId === 37);
+    const hitSlot = game.mouseOps.find(op => op.id === 31 && !op.icon && op.mo === 2);
+    const oldSeq = drawSlot.seq;
+    const oldOrder = game.opOrder;
+    const oldGroup = game.maptexts[0].group;
+    game.layout({...view,atoms:[[30,1,1,1,'first',{i:path}],row]});
+    assert.equal(game.ops.find(op => op.hitId === 37), drawSlot);
+    assert.equal(game.mouseOps.find(op => op.id === 31 && !op.icon && op.mo === 2), hitSlot);
+    assert.equal(game.drawSequence(drawSlot), oldSeq + 1);
+    assert.equal(oldOrder.get(drawSlot) ?? drawSlot.seq, oldSeq);
+    assert.equal(original.find(op => op.hitId === 37).seq, oldSeq);
+    assert.equal(game.maptexts[0].group, oldGroup + 1);
+    assert.equal(game.pickGroups.get(oldGroup + 1).id, 41);
+    assert.equal(game.ops.find(op => game.drawSequence(op) === game.maptexts[0].afterSeq).id, 41);
+    assert.ok(game.mouseOps.some(op => op.id === 31 && !op.icon && op.mo === 2));
+    const firstPos = game.maptexts[0].abs;
+    game.layout({...view,rx:3});
+    assert.notDeepEqual(game.maptexts[0].abs, firstPos);
+  });
+
+  await t.test('reordering equal-depth slots preserves prior picks and maptext attachment', st => {
+    const path = 'order-picking.dmi';
+    icons.set(path, { img: {}, meta: { w:32, h:32, cols:1, states: {'':{o:0,d:1,f:1}} } });
+    st.after(() => icons.delete(path));
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'priorPick', undefined);
+    st.mock.method(game, 'canvasPoint', () => [16, 16]);
+    st.mock.method(game, 'spriteBox', () => [0, 0]);
+    const first = [11,1,1,1,'first',{i:path,l:2,m:2}];
+    const second = [12,1,1,1,'second',{i:path,l:2,m:2}];
+    const labeled = [13,1,1,1,'label',{i:path,l:2,m:0,mt:'caption'}];
+    const view = {cx:1,cy:1,rx:1,ry:1,atoms:[first,labeled,second],screen:[],pipeline:true};
+    st.mock.property(game, 'view', view);
+    const click = {clientX:16, clientY:16};
+    game.layout(view);
+    const oldScene = game.sceneIndex();
+    const firstSlot = game.ops[0], secondSlot = game.ops[2];
+    const prior = { ops: game.mouseOps, masters: game.masters, groups: game.pickGroups, view,
+      glides: new Map(), camera: [0, 0], now: 0 };
+    assert.equal(game.hit(click).id, 12);
+    assert.equal(game.maptextSlots(game.ops, game.maptexts).after.get(game.ops[1])[0].id, 13);
+
+    game.layout({...view,atoms:[second,labeled,first]});
+    assert.deepEqual(game.ops.map(op => op.id), [12,13,11]);
+    assert.equal(game.ops[0], secondSlot);
+    assert.equal(game.ops[2], firstSlot);
+    assert.deepEqual(oldScene.ops.map(op => op.id), [11,13,12]);
+    assert.equal(game.maptextSlots(game.ops, game.maptexts).after.get(game.ops[1])[0].id, 13);
+    assert.equal(game.hit(click).id, 11);
+    game.priorPick = prior;
+    assert.equal(game.hit(click).id, 12);
+  });
+
+  await t.test('visible game relay grades its lit source once with a backdrop and additive effect', async st => {
+    const { qualityPreset } = await import('../dist/graphics-quality.js');
+    const { PostPass } = await import('../dist/gpu-types.js');
+    const title = '*Game rendering plate #0: AUTOGENERATED RENDER TGT #0';
+    const hud = title.replace('*Game ', '*Non-Game ');
+    const path = 'game-relay.dmi';
+    icons.set(path, { img:{}, meta:{ w:32,h:32,cols:1,states:{'':{o:0,d:1,f:1}} } });
+    st.after(() => { icons.delete(path); game.disposeGpu(); });
+    const view = {cx:1,cy:1,rx:1,ry:1,pipeline:true, atoms: [
+      [1,1,1,1,'backdrop',{i:path,p:-1}], [2,1,1,1,'world',{i:path,p:50}],
+      [3,1,1,1,'effect',{i:path,p:60}],
+    ], screen:[
+      [4,'CENTER,CENTER','game',{p:50,rt:title,f:128}], [5,'CENTER,CENTER','hud',{p:55,rt:hud,f:128}],
+      [6,'CENTER,CENTER','master',{p:57,f:128}], [7,'CENTER,CENTER','effect',{p:60,f:128,b:2}],
+      [8,'CENTER,CENTER','HUD sprite',{p:55,i:path}], [9,'CENTER,CENTER','game relay',{p:57,rs:title}],
+      [10,'CENTER,CENTER','HUD relay',{p:57,rs:hud}],
+    ]};
+    st.mock.property(game, 'view', view);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game.settings, 'quality', qualityPreset('ultra'));
+    const passes = [];
+    game.attachGpu({kind:'webgl',canvas:new Element(document,'canvas'),create:(width,height)=>({width,height}),
+      post:(_t,_s,_a,pass)=>passes.push(pass), clear(){},sprites(){},blend(){},unpremultiply(){},color(){},present(){},destroy(){},dispose(){}});
+    st.mock.method(game.gpuTextures, 'frame', () => ({image:{width:32,height:32},uv:[0,0,1,1]}));
+    game.layout(view);
+    assert.equal(game.drawGPUPipeline(100), true);
+    for (const pass of [PostPass.Plate, PostPass.Material, PostPass.Extract, PostPass.Kawase, PostPass.Combine])
+      assert.equal(passes.filter(p => p === pass).length, 1);
+    passes.length = 0;
+    assert.equal(game.drawGPUPipeline(116), true);
+    assert.equal(passes.includes(PostPass.Combine), false);
+    const broken = {...view, atoms:[...view.atoms, [11,1,1,1,'broken',{i:path,p:50,tr:[1,0,Infinity,0,1,0]}]]};
+    game.layout(broken);
+    assert.equal(game.drawGPUPipeline(132), false);
+    assert.equal(game.gpuFallback.code, 'non_finite_param');
+  });
+
+  await t.test('particle motion interpolates smoothly mid-tick and updates in-place without layout rebuilds', st => {
+    let now = 1000;
+    st.mock.method(performance, 'now', () => now);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game, 'hoverPoint', undefined);
+    const path = 'particle-test.dmi';
+    icons.set(path, { img: {}, meta: { w: 1, h: 1, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => icons.delete(path));
+    st.mock.property(game, 'view', { cx: 1, cy: 1, rx: 1, ry: 1, pipeline: true,
+      atoms: [[42, 1, 1, 1, 'emitter', { p: 5, particles: { id: 1, icon: path, spawning: 0, lifespan: 2, velocity: [1, 0] } }]], screen: [] });
+    st.mock.method(game, 'drawGPUPipeline', () => true);
+    const layout = st.mock.method(game, 'layout');
+    game.layout(game.view);
+    game.emitters.get('42:1').burst(1, now);
+    game.layout(game.view);
+    const ops = game.ops, particle = ops[0];
+    const initialX = particle.px;
+    now += 100;
+    game.draw(now);
+    assert.equal(game.ops, ops);
+    assert.equal(particle.px, initialX);
+    const rev1 = game.animationRevisions.get(5);
+    assert.ok(rev1 > 0);
+    assert.equal(layout.mock.callCount(), 2);
+    now += 50;
+    game.draw(now);
+    assert.equal(game.ops, ops);
+    assert.equal(particle.px, initialX + 0.5);
+    assert.ok(game.animationRevisions.get(5) > rev1);
+    assert.equal(layout.mock.callCount(), 2);
+    now += 50;
+    game.draw(now);
+    assert.equal(game.ops.length, 0);
+    assert.equal(layout.mock.callCount(), 2);
+  });
+
+  await t.test('Original preserves native world text through relays and keeps HiDPI HUD text', async st => {
+    const { qualityPreset } = await import('../dist/graphics-quality.js');
+    const view = { cx: 1, cy: 1, rx: 1, ry: 1, pipeline: true,
+      atoms: [[1, 1, 1, 1, 'speaker', { p: 5, mt: '世界' }]],
+      screen: [[2, '', 'world master', { p: 5, f: 128, rt: '*world' }],
+        [3, 'CENTER,CENTER', 'world relay', { p: 6, rs: '*world' }],
+        [4, 'CENTER,CENTER', 'HUD text', { p: 7, mt: '界面' }]] };
+    st.mock.property(game, 'view', view);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game.settings, 'quality', qualityPreset('original'));
+    game.layout(view);
+    const scene = game.sceneIndex();
+    const sources = name => `plane:${scene.targets.get(name)}`;
+    const plan = () => game.renderNodes(scene, sources, () => null).textSurfaces;
+    assert.deepEqual([...plan()], ['plane:7']);
+    assert.deepEqual(game.maptexts.map(text => [text.plane, text.html]), [[5, '世界'], [7, '界面']]);
+    game.settings.quality = qualityPreset('high');
+    assert.deepEqual([...plan()].sort(), ['plane:5', 'plane:6', 'plane:7']);
+  });
+
+  await t.test('moving filtered sprites reuse local pixels and draw at the current position', st => {
+    const path = 'moving-glow.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => { icons.delete(path); game.disposeGpu(); });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    const draws = [];
+    let blooms = 0;
+    game.attachGpu({ kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height }), dispose() {}, destroy() {},
+      sprites(_target, sprites) { draws.push(...sprites); },
+      clear() {}, blend() {}, color() {}, present() {},
+      bloom() { blooms++; } });
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+    const draw = (x, size) => {
+      game.view = { cx: 1, cy: 1, rx: 1, ry: 1, pipeline: true,
+        atoms: [[1, x, 1, 1, 'glow', { i: path, p: 5, filters: [{ type: 'bloom', size }] }]], screen: [] };
+      game.layout(game.view);
+      draws.length = 0;
+      assert.equal(game.drawGPUPipeline(100), true);
+      return draws.at(-1);
+    };
+    const first = draw(1, 2);
+    const moved = draw(2, 2);
+    assert.equal(blooms, 1);
+    assert.equal(moved.image, first.image);
+    assert.equal(moved.x, first.x + 32);
+    draw(2, 3);
+    assert.equal(blooms, 2);
+  });
+
+  await t.test('looping ghost updates its existing draw and hit slots while static GPU planes stay cached', st => {
+    let now = 1000;
+    st.mock.method(performance, 'now', () => now);
+    const path = 'ghost-test.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => { icons.delete(path); game.disposeGpu(); game.view = null; });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'hoverPoint', undefined);
+    st.mock.property(game, 'hovered', 0);
+    const gpu = { kind: 'webgl', canvas: new Element(document,'canvas'),
+      create: (width,height) => ({ width,height }), dispose() {}, destroy() {},
+      sprites() {}, clear() {}, unpremultiply() {}, blend() {}, color() {}, present() {} };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0,0,1,1] }));
+    const bob = [{ s: 0, l: -1, st: [
+      { t: 2, e: 0, v: [['z',-2,2]] }, { t: 2, e: 0, v: [['z',2,-2]] },
+    ] }];
+    ws.receive({ t: 'clock', wt: 0 });
+    const layout = st.mock.method(game,'layout'), sort = st.mock.method(game,'orderOps');
+    ws.receive({ t: 'view', cx: 1, cy: 1, rx: 1, ry: 1, tl: .5, eyeId: 2, mobId: 2, pipeline: true,
+      atoms: [[1,1,1,0,'floor',{i:path,p:0,m:0}], [2,1,1,2,'ghost',{p:3,m:2,an:bob,o:[{i:path}]}],
+        [3,1,1,1,'lighting',{i:path,p:4,m:0}]], screen: [[90,'','floor master',{p:0,f:128,rt:'floor'}]] });
+    const ops = game.ops, hits = game.mouseOps, ghost = ops.find(op => op.id === 2);
+    const hit = hits.find(op => op.id === 2 && !op.icon);
+    assert.ok(hit && ghost);
+    game.draw(now);
+    assert.equal(game.canvas.dataset.renderer,'webgl');
+    const cache = game.gpuGraph.cache;
+    const floor = cache.get(0), light = cache.get(4);
+    assert.ok(floor && light);
+    let ghostRevision = cache.get(3).revision;
+    for (const [ms, z] of [[1050,-1],[1150,1],[1250,1],[1400,-2],[1500,0]]) {
+      now = ms;
+      const previous = ghost.py;
+      game.draw(now);
+      assert.equal(game.ops,ops);
+      assert.equal(game.mouseOps,hits);
+      assert.equal(ghost.py,z);
+      assert.equal(hit.py,z);
+      assert.equal(cache.get(0),floor);
+      assert.equal(cache.get(4),light);
+      if (previous !== z) assert.notEqual(cache.get(3).revision,ghostRevision);
+      ghostRevision = cache.get(3).revision;
+    }
+    assert.equal(layout.mock.callCount(),1);
+    assert.equal(sort.mock.callCount(),2); // initial draw order and hit order
+
+    // Keep the pointer half a pixel above the eye's tile edge through a view
+    // update and a glide. The bob alone moves the ghost under the pointer.
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(game.canvas, 'getBoundingClientRect', () => rect);
+    const pointer = { clientX: 48, clientY: 63.5 };
+    const start = ws.sent.length;
+    event(game.canvas, 'mousemove', pointer);
+    const press = { ...pointer, button: 0, pointerId: 7 };
+    event(game.canvas, 'pointerdown', press);
+    const grab = game.mousePress.source;
+    assert.equal(grab.id, 2);
+    const fade = [{ s: 5, l: 1, st: [{ t: 2, e: 0, v: [['a',255,128]] }] }];
+    now = 1550;
+    game.draw(now);
+    assert.equal(ghost.py, 1);
+    assert.equal(grab.op.py, 0);
+    const moved = game.view.atoms.map(row => row[0] === 2 ? [2,2,...row.slice(2),32 / 3.25] : row);
+    moved.push([5,2,1,2,'override',{ i: path, p: 5, a: 128, an: fade },32 / 3.25,2,-16,-8,0]);
+    ws.receive({ ...game.view, cx: 2, atoms: moved });
+    const movingOps = game.ops, movingHit = game.mouseOps.find(op => op.id === 2 && !op.icon);
+    const override = movingOps.find(op => op.plane === 5);
+    game.draw(now);
+    assert.deepEqual(game.spriteBox(movingHit), [32,33]);
+    assert.deepEqual(game.spriteBox(override), [16,24]);
+    const alpha = override.alpha;
+    assert.ok(game.cameraOffset[0] > 0);
+    now = 1700;
+    game.draw(now);
+    assert.equal(game.ops, movingOps);
+    assert.deepEqual(game.spriteBox(movingHit), [32,32]);
+    assert.deepEqual(game.spriteBox(override), [16,24]);
+    assert.ok(override.alpha < alpha);
+    assert.deepEqual(ws.sent.slice(start).filter(m => /^mouse_(entered|exited)$/.test(m.t)).map(m => [m.t, m.id]),
+      [['mouse_entered', 2], ['mouse_exited', 2], ['mouse_entered', 2]]);
+    assert.equal(game.mousePress.source, grab);
+    assert.equal(grab.op.py, 0);
+    assert.equal(layout.mock.callCount(), 2);
+    event(win, 'pointerup', press);
+  });
+
+  await t.test('single-Z screen-anchored parallax plane is not overscanned and stays screen-locked under camera pan', st => {
+    const path = 'parallax-overscan-test.dmi';
+    const starPath = 'parallax-480.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.set(starPath, { img: {}, meta: { w: 480, h: 480, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => { icons.delete(path); icons.delete(starPath); game.disposeGpu(); game.view = null; });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game.settings.display, 'cameraSmoothing', true);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'cameraOffset', [13, -8]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    const gpu = { kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height }), dispose() {}, destroy() {},
+      sprites() {}, clear() {}, unpremultiply() {}, blend() {}, color() {}, present() {} };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+    const gameTitle = '*Game rendering plate #0: AUTOGENERATED RENDER TGT #0';
+    const nonGameTitle = gameTitle.replace('*Game ', '*Non-Game ');
+    // Single-Z space/lavaland graph:
+    // space backdrop (-95) -> unlit (-1) <- parallax (-90) (screen-locked 480x480)
+    // unlit (-1) & lighting (15, full-grid) -> game plate (-2, *Game) -> display (100)
+    ws.receive({ t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, tl: .5, eyeId: 2, mobId: 2, pipeline: true,
+      atoms: [
+        [1, 5, 5, 0, 'space', { i: path, p: -95, m: 0 }],
+        [2, 5, 5, 2, 'player', { i: path, p: 0, m: 0 }],
+      ],
+      screen: [
+        [90, '1,1', 'space_white', { p: -95, f: 128, rt: '*space' }],
+        [91, '1,1', 'parallax_master', { p: -90, f: 128, rt: '*parallax' }],
+        [92, 'CENTER-7,CENTER-7', 'parallax_stars', { i: starPath, p: -90, l: 1 }],
+        [93, '1,1', 'lighting_master', { p: 15, f: 128, rt: '*lighting' }],
+        [94, 'WEST,SOUTH to EAST,NORTH', 'lighting_backdrop', { i: path, p: 15, l: 2, m: 0 }],
+        [95, '1,1', 'unlit_game', { p: -1, f: 128, rt: '*unlit' }],
+        [96, '1,1', 'game_plate', { p: -2, f: 128, rt: gameTitle }],
+        [97, '1,1', 'world_floor', { p: 0, f: 128, rt: '*world' }],
+        [98, '1,1', 'non_game_plate', { p: 19, f: 128, rt: nonGameTitle }],
+        [99, '1,1', 'display', { p: 100, f: 128 }],
+        [100, '1,1', 'r_space', { p: -1, rs: '*space' }],
+        [101, '1,1', 'r_world', { p: -1, rs: '*world' }],
+        [102, '1,1', 'r_parallax', { p: -1, rs: '*parallax', b: 4 }],
+        [103, '1,1', 'r_unlit', { p: -2, rs: '*unlit' }],
+        [104, '1,1', 'r_lighting', { p: -2, rs: '*lighting', b: 4 }],
+        [105, '1,1', 'r_game', { p: 100, rs: gameTitle }],
+        [106, '1,1', 'r_nongame', { p: 100, rs: nonGameTitle }],
+      ] });
+    assert.equal(game.drawGPUPipeline(100), true);
+    let capturedPlanes;
+    const origTryRender = game.gpuGraph.tryRender.bind(game.gpuGraph);
+    st.mock.method(game.gpuGraph, 'tryRender', (planes, ...rest) => {
+      capturedPlanes = new Map(planes.map(p => [p.id, p]));
+      return origTryRender(planes, ...rest);
+    });
+    game.cameraOffset = [14, -9];
+    assert.equal(game.drawGPUPipeline(101), true);
+    const w = 96;
+    const parallaxPlane = capturedPlanes.get(-90);
+    const unlitPlane = capturedPlanes.get(-1);
+    const lightingPlane = capturedPlanes.get(15);
+    const gamePlate = capturedPlanes.get(-2);
+    assert.equal(parallaxPlane.width, undefined);
+    assert.equal(parallaxPlane.height, undefined);
+    assert.equal(unlitPlane.width, w + 128);
+    assert.equal(lightingPlane.width, w + 128);
+    assert.equal(gamePlate.width, w + 128);
+    const parallaxRelay = unlitPlane.operations.find(op => op.type === 'relay' && op.source === -90);
+    assert.ok(parallaxRelay);
+    assert.equal(parallaxRelay.x, 64 - 14);
+    assert.equal(parallaxRelay.y, 64 - (-9));
+    const displayPlane = capturedPlanes.get(100);
+    const gameRelay = displayPlane.operations.find(op => op.type === 'relay' && op.source === -2);
+    assert.ok(gameRelay?.uv);
+    assert.ok(Math.abs(gameRelay.uv[0] - (64 - 14) / (w + 128)) < 1e-12);
+    assert.ok(Math.abs(gameRelay.uv[1] - (64 + 9) / (w + 128)) < 1e-12);
+  });
+
+  await t.test('named HUD tooltip callbacks position a click-through popup under a stationary pointer', st => {
+    ws.receive({ t: 'skin', skin: { windows: { mainwindow: { elems: [
+      { id: 'mainwindow', type: 'MAIN' },
+      { id: 'tooltip', type: 'BROWSER', 'is-visible': 'false' },
+    ] } } } });
+    const view = { cx: 5, cy: 5, rx: 1, ry: 1, tl: 1, screen: [], mobId: 91 };
+    const path = 'tooltip-drag.dmi';
+    icons.set(path, { img: { naturalWidth: 32, naturalHeight: 32 }, meta: {
+      w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } },
+    } });
+    st.after(() => icons.delete(path));
+    const row = [91, 5, 5, 2, 'controlled mob', { i: path, m: 2 }];
+    const canvas = get('view');
+    st.mock.property(game, 'ctx', { ...game.ctx, fillRect() {} });
+    const draw = () => game.draw(performance.now());
+    ws.receive({ ...view, t: 'view', atoms: [row] });
+    draw();
+    const rect = canvas.getBoundingClientRect();
+    const pointer = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+    const start = ws.sent.length;
+    const hover = () => ws.sent.slice(start).filter(m => m.t === 'mouse_entered' || m.t === 'mouse_exited').map(m => [m.t, m.id]);
+    event(canvas, 'mousemove', pointer);
+    assert.deepEqual(hover(), [['mouse_entered', 91]]);
+    ws.receive({ t: 'browse', options: 'window=mainwindow.tooltip', html: `
+      <script>
+        var tooltip = {
+          calls: 0,
+          update: function () {
+            window.location = 'byond://winget?callback=tooltip.updateCallback;id=mapwindow.map;property=size,view-size';
+          },
+          updateCallback: function (map) {
+            this.calls++;
+            this.map = map;
+            window.location = 'byond://winset?id=mainwindow.tooltip;size=160x40;pos=32,32;is-visible=true';
+          }
+        };
+      </script>` });
+    const tooltip = game.findWindow('mainwindow.tooltip');
+    const frame = loadBrowseFrame(st, tooltip.frame);
+    assert.equal(game.shown(tooltip), false);
+    const active = document.activeElement;
+    frameMessage(tooltip, { dmrunDocumentLoaded: 1 });
+    ws.receive({ t: 'output', control: 'mainwindow.tooltip:tooltip.update', text: '' });
+    frame.deliver(tooltip.frame.messages.find(m => m.dmrunOutput));
+    frameMessage(tooltip, frame.sent.find(m => m.dmrunCall?.startsWith('byond://winget')));
+    const reply = tooltip.frame.messages.find(m => m.dmrunCallback);
+    frame.deliver(reply, {});
+    frame.deliver({ ...reply, generation: 2 });
+    frame.deliver({ ...reply, dmrunCallback: { ...reply.dmrunCallback, name: 'tooltip.updateCallback.constructor' } });
+    assert.equal(frame.window.tooltip.calls, 0);
+    frame.deliver(reply);
+    assert.equal(frame.window.tooltip.calls, 1);
+    assert.deepEqual(frame.window.tooltip.map, game.winget('mapwindow.map', ['size', 'view-size']));
+    frameMessage(tooltip, frame.sent.find(m => m.dmrunCall?.startsWith('byond://winset')));
+    assert.equal(tooltip.box.inert, true);
+    assert.equal(tooltip.box.style.pointerEvents, 'none');
+    assert.equal(tooltip.frame.tabIndex, -1);
+    assert.equal(game.shown(tooltip), true);
+    assert.deepEqual(game.winget('mainwindow.tooltip', ['pos', 'size']), { pos: { x: 32, y: 32 }, size: { x: 160, y: 40 } });
+    assert.ok(Number(tooltip.box.style.zIndex) > 5);
+    assert.equal(document.activeElement, active);
+    get('btn-center-windows').onclick();
+    assert.deepEqual(game.winget('mainwindow.tooltip', ['pos', 'size']), { pos: { x: 32, y: 32 }, size: { x: 160, y: 40 } });
+    ws.receive({ ...view, t: 'view_delta', atoms: [[...row.slice(0, 5), { ...row[5], a: 128 }]], atom_order: [91], screen_order: [] });
+    event(canvas, 'mousemove', pointer);
+    event(canvas, 'mousemove', { ...pointer, clientX: pointer.clientX + 1 });
+    assert.deepEqual(hover(), [['mouse_entered', 91]]);
+    assert.equal(game.shown(tooltip), true);
+    ws.receive({ ...view, t: 'view_delta', atoms: [], atom_order: [91], screen: [[92, 'CENTER,CENTER', 'HUD action', { m: 2 }]], screen_order: [92] });
+    const pressPoint = { ...pointer, button: 0, pointerId: 1 };
+    const dragPoint = { ...pressPoint, clientX: pointer.clientX + 6 };
+    event(canvas, 'pointerdown', pressPoint);
+    assert.deepEqual([ws.sent.at(-1).t, ws.sent.at(-1).id], ['mouse_down', 91]);
+    const source = game.mousePress.source;
+    event(win, 'pointermove', dragPoint);
+    const ghost = document.body.querySelector('.drag-ghost');
+    assert.ok(ghost);
+    event(canvas, 'mousemove', dragPoint);
+    assert.deepEqual(hover(), [['mouse_entered', 91]]);
+    draw();
+    assert.deepEqual(hover(), [['mouse_entered', 91], ['mouse_exited', 91], ['mouse_entered', 92]]);
+    assert.equal(game.mousePress.source, source);
+    assert.equal(document.body.querySelector('.drag-ghost'), ghost);
+    ws.receive({ ...view, t: 'view_delta', mobId: 93, atoms: [], atom_order: [91], screen: [], screen_order: [92] });
+    assert.equal(ghost.isConnected, false);
+    assert.equal(document.body.classList.contains('map-dragging'), true);
+    event(win, 'pointerup', dragPoint);
+    assert.deepEqual(ws.sent.slice(-2).map(m => [m.t, m.id]), [['mouse_drop', 92], ['mouse_up', 92]]);
+    assert.equal(document.body.classList.contains('map-dragging'), false);
+    ws.receive({ ...view, t: 'view_delta', atoms: [[91, 8, 5, ...row.slice(3)]], atom_order: [91], screen_order: [] });
+    draw();
+    assert.deepEqual(hover(), [['mouse_entered', 91], ['mouse_exited', 91], ['mouse_entered', 92], ['mouse_exited', 92]]);
+    event(canvas, 'mouseleave');
+    assert.deepEqual(hover(), [['mouse_entered', 91], ['mouse_exited', 91], ['mouse_entered', 92], ['mouse_exited', 92]]);
+    winset('mainwindow.tooltip', 'is-visible=false');
+    assert.equal(game.shown(tooltip), false);
+    assert.deepEqual(frame.errors, []);
+    game.closeWindow(tooltip.id);
+
+    winset('goon-hover', 'parent=mapwindow;type=browser;is-disabled=true;is-visible=false');
+    winset('goon-hover', 'is-visible=true');
+    assert.equal(game.windows.get('goon-hover').box.inert, true);
+    assert.equal(game.windows.get('goon-hover').frame.tabIndex, -1);
+    winset('goon-hover', 'is-disabled=false');
+    assert.equal(game.windows.get('goon-hover').box.inert, false);
+    assert.equal(game.windows.get('goon-hover').frame.tabIndex, 0);
+    game.closeWindow('goon-hover');
+  });
+
+  await t.test('live reload updates sprite caches, skin controls and the page resume ticket', async st => {
+    const path = 'hot/fixture.dmi';
+    icons.set(path, { img: { src: '/rsc/' + path }, meta: {} });
+    const audio = st.mock.method(game.sounds, 'invalidate');
+    ws.receive({ t: 'reload_assets', rev: 7, paths: [path] });
+    assert.equal(icons.has(path), false);
+    assert.deepEqual(audio.mock.calls[0].arguments, [[path]]);
+    const load = st.mock.method(globalThis, 'fetch', async () => Response.json({
+      windows: { mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', macro: 'hot' }] } },
+      macros: { hot: { elems: [{ name: 'F8', command: 'Look' }] } },
+    }));
+    ws.receive({ t: 'reload_skin', rev: 8 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(load.mock.calls[0].arguments[0], '/skin?v=8');
+    assert.equal(game.macros.get('F8').command, 'Look');
+    assert.equal(game.ws, ws);
+    let refreshed = 0;
+    location.reload = () => { refreshed++; };
+    ws.receive({ t: 'reload_client', rev: 9, resume: 'fixture-ticket' });
+    assert.equal(storage.getItem('dmrun-resume'), 'fixture-ticket');
+    assert.equal(JSON.parse(storage.getItem('dmrun-rejoin')).name, 'Test');
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.equal(refreshed, 1);
+  });
+
+  await t.test('a late skin font redraws a static view and reaches an already open tooltip', async st => {
+    const download = Promise.withResolvers();
+    const fetcher = st.mock.method(globalThis, 'fetch', url => {
+      assert.equal(url, '/play/rsc/fonts/pixel.ttf');
+      return download.promise;
+    });
+    const oldPath = location.pathname;
+    location.pathname = '/play/';
+    st.after(() => { location.pathname = oldPath; });
+    const oldFontFace = globalThis.FontFace;
+    globalThis.FontFace = class { async load() { return this; } };
+    const registered = [];
+    document.fonts = { add: face => registered.push(face) };
+    st.after(() => { globalThis.FontFace = oldFontFace; delete document.fonts; });
+    ws.receive({ t: 'skin', skin: { fonts: ['fonts/pixel.ttf'], windows: {
+      mapwindow: { elems: [{ id: 'map', type: 'MAP', 'font-family': 'Game Pixel',
+        style: '@font-face { font-family: "Game Pixel"; src: url(fonts/pixel.ttf); }' }] },
+    } } });
+    game.browse('window=tooltip', '<style>.content{font:bold 12px Arial,sans-serif}</style><div id="wrap" class="wrap"><div id="content" class="content">Tip</div></div>');
+    const tooltip = game.findWindow('tooltip');
+    const frame = loadBrowseFrame(st, tooltip.frame);
+    const source = tooltip.frame.srcdoc;
+    frameMessage(tooltip, { dmrunDocumentLoaded: 1 });
+    assert.match(source, /\.content\[id="content"\]\{font-family: "Game Pixel"\}/);
+    assert.doesNotMatch(source, /\/play\/rsc\/fonts\/pixel\.ttf/);
+
+    const rendered = st.mock.method(game, 'drawMaptext', () => {});
+    st.mock.method(game, 'drawPipeline', () => {});
+    st.mock.property(game, 'gpuMode', 'canvas');
+    st.mock.property(game, 'ctx', { fillRect() {} });
+    ws.receive({ t: 'view', cx: 10, cy: 10, rx: 1, ry: 1, atoms: [], screen: [], pipeline: true });
+    let now = performance.now() + 100;
+    const draw = () => game.draw(now += 100);
+    draw();
+    draw();
+    const before = rendered.mock.callCount();
+    assert.equal(before, 1);
+    assert.equal(fetcher.mock.callCount(), 1);
+    download.resolve(new Response(new Uint8Array(24)));
+    await game.skinFontsReady;
+    draw();
+    assert.equal(registered.length, 1);
+    assert.equal(rendered.mock.callCount(), before + 1);
+    assert.equal(tooltip.frame.srcdoc, source);
+    const update = tooltip.frame.messages.findLast(msg => msg.dmrunTooltipFonts);
+    frame.deliver(update);
+    assert.match(frame.window.document.getElementById('dmrun-tooltip-fonts').textContent,
+      /@font-face.*url\("http:\/\/localhost\/play\/rsc\/fonts\/pixel\.ttf"\)/);
+    game.closeWindow(tooltip.id);
+  });
+
+  await t.test('ByondUi type=map submap tracks reflow, scroll clipping and repeated reopen cycles without downward drift (#178)', async st => {
+    game.browse('window=tgui-window-prefs;file=tgui.html;size=920x780',
+      '<html><body><div id="scroll" style="overflow-y:auto"><div id="header">Header</div><div id="slot"><div style="min-height:22px"></div></div></div></body></html>');
+    const prefsWin = game.windows.get('tgui-window-prefs');
+    assert.ok(prefsWin);
+    const frame = loadBrowseFrame(st, prefsWin.frame);
+    const { window: fw, sent: fSent, errors } = frame;
+    const scrollEl = fw.document.getElementById('scroll');
+    const slotEl = fw.document.getElementById('slot');
+    let slotRect = { left: 12, top: 180, right: 284, bottom: 452, width: 272, height: 272 };
+    let scrollRect = { left: 0, top: 100, right: 920, bottom: 780, width: 920, height: 680 };
+    slotEl.getBoundingClientRect = () => slotRect;
+    scrollEl.getBoundingClientRect = () => scrollRect;
+    Object.defineProperty(fw.document.documentElement, 'clientWidth', { configurable: true, get: () => 920 });
+    Object.defineProperty(fw.document.documentElement, 'clientHeight', { configurable: true, get: () => 780 });
+    const flushBridge = async () => {
+      await new Promise(r => setTimeout(r, 25));
+      for (const msg of fSent.splice(0)) {
+        frameMessage(prefsWin, msg, msg.generation ?? 1);
+      }
+    };
+
+    for (let cycle = 0; cycle < 3; cycle++) {
+      const id = `character_preview_[0x30000${cycle}]`;
+      slotRect = { left: 12, top: 180, right: 284, bottom: 452, width: 272, height: 272 };
+      fw.cef_to_byond(`byond://winset?parent=tgui-window-prefs.browser&id=${encodeURIComponent(id)}&type=map&pos=12,180&size=272x272`);
+      await flushBridge();
+      const sub = game.subMaps.get(id);
+      assert.ok(sub, `cycle ${cycle} must attach submap`);
+      assert.equal(sub.parent, 'tgui-window-prefs');
+      assert.equal(sub.canvas.style.left, '12px');
+      assert.equal(sub.canvas.style.top, '180px');
+
+      // Simulate preferences.json / i18n load shifting header height -> slot moves to top: 152.
+      slotRect = { left: 12, top: 152, right: 284, bottom: 424, width: 272, height: 272 };
+      fw.document.getElementById('header').textContent = `Loaded i18n ${cycle}`;
+      await flushBridge();
+      assert.equal(sub.canvas.style.top, '152px');
+      assert.equal(sub.canvas.style.clipPath, '');
+
+      // Simulate scrolling up past scroll container top (100px): top 20px is clipped.
+      slotRect = { left: 12, top: 80, right: 284, bottom: 352, width: 272, height: 272 };
+      scrollEl.dispatchEvent(new fw.Event('scroll'));
+      await flushBridge();
+      assert.equal(sub.canvas.style.top, '80px');
+      assert.equal(sub.canvas.style.clipPath, 'inset(20px 0px 0px 0px)');
+
+      // Unmount on close.
+      fw.cef_to_byond(`byond://winset?id=${encodeURIComponent(id)}&parent=`);
+      await flushBridge();
+      assert.equal(game.subMaps.has(id), false);
+    }
+    assert.deepEqual(errors, []);
+    game.closeWindow('tgui-window-prefs');
+  });
+
+  await t.test('lighting/emissive plane masters and m=0 client.images are click-through while GAME_PLANE and HUD_PLANE stay clickable (#177/#178/#185)', st => {
+    const view = get('view');
+    const oldView = game.view;
+    const oldOps = game.mouseOps;
+    const oldMasters = game.masters;
+    const oldModes = game.planeHitModes;
+    const { width, height } = view;
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 96, height: 96 });
+    const lightIcon = 'light-hitbox-fixture.dmi';
+    const img = { naturalWidth: 32, naturalHeight: 32 };
+    const pixels = new Uint8Array(32 * 32 * 4).fill(255);
+    rawPixels.set(img, { data: pixels, width: 32, height: 32 });
+    icons.set(lightIcon, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    st.after(() => {
+      icons.delete(lightIcon);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      game.masters = oldMasters;
+      game.planeHitModes = oldModes;
+      Object.assign(view, { width, height });
+    });
+
+    const screen = [
+      [1, 'CENTER', 'pm_game', { f: 128, p: -4, rt: '*RENDER_PLANE_GAME' }],
+      [2, 'CENTER', 'pm_master', { f: 128, p: 10 }],
+      [3, '1,1', 'relay_game', { f: 1024 | 32, p: 10, rs: '*RENDER_PLANE_GAME' }],
+      [4, 'CENTER', 'pm_light', { f: 128, p: 11, m: 0, rt: '*RENDER_PLANE_LIGHT' }],
+      [5, 'CENTER', 'pm_emissive', { f: 128, p: 13, rt: '*RENDER_PLANE_EMISSIVE' }],
+      // Secondary-map popup plane master must NOT clobber main map GAME_PLANE master!
+      [6, 'character_preview_1:CENTER', 'popup_pm_game', { f: 128, p: -4, m: 0 }],
+      [7, '3,3', 'hud_btn', { i: lightIcon, p: 40, m: 1 }],
+    ];
+    const atoms = [
+      [100, 5, 5, 0, 'Floor', { i: lightIcon, p: -4 }],
+      // Mob at (4,5) carrying a huge light overlay on plane 11 and emissive on plane 13 shifted onto (5,5)!
+      [200, 4, 5, 2, 'LanternHolder', {
+        i: lightIcon, p: -4,
+        o: [
+          { i: lightIcon, p: 11, x: 32 },
+          { i: lightIcon, p: 13, x: 32 },
+        ],
+      }],
+      // client.images entry with explicit m=0 attached to interactive mob 200 (loc_mouse=1) shifted onto (5,5)
+      [201, 5, 5, 2, 'ZeroOpacityImage', { i: lightIcon, p: -4, m: 0 }, 0, 200, 0, 0, 1, -4],
+    ];
+    game.view = { t: 'view', mobId: 200, eyeId: 200, cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true, atoms, screen };
+    game.layout(game.view);
+
+    assert.equal(game.masters.get(-4)?.m, undefined, 'secondary popup plane master must not overwrite main GAME_PLANE master');
+    assert.equal(game.planeHitModes.get(-4), 'clickable');
+    assert.equal(game.planeHitModes.get(11), 'transparent');
+    assert.equal(game.planeHitModes.get(13), 'transparent');
+    assert.equal(computePlaneHitModes(game.masters, screen, atoms).get(10), 'clickable');
+
+    // Clicking center tile (5,5) hits Floor (100), NOT LanternHolder (200) via its light/emissive overlays or m=0 client.image!
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 100);
+    // Clicking mob's actual tile (4,5) hits LanternHolder (200).
+    assert.equal(game.hit({ clientX: 16, clientY: 48 })?.id, 200);
+    // Clicking HUD button at (3,3) (top-right) hits hud_btn (7).
+    assert.equal(game.hit({ clientX: 80, clientY: 16 })?.id, 7);
+  });
+
+  await t.test('child overlay/underlay with explicit mouse_opacity=0 stays click-through while siblings inherit parent opacity', st => {
+    const view = get('view');
+    const oldView = game.view;
+    const oldOps = game.mouseOps;
+    const { width, height } = view;
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 96, height: 96 });
+    const sprite = 'child-mo-fixture.dmi';
+    const img = { naturalWidth: 128, naturalHeight: 32 };
+    const pixels = new Uint8Array(128 * 32 * 4).fill(255);
+    rawPixels.set(img, { data: pixels, width: 128, height: 32 });
+    icons.set(sprite, {
+      img,
+      meta: {
+        w: 32, h: 32, cols: 4,
+        states: {
+          body: { o: 0, d: 1, f: 1 },
+          glow: { o: 1, d: 1, f: 1 },
+          cap: { o: 2, d: 1, f: 1 },
+          shadow: { o: 3, d: 1, f: 1 },
+        },
+      },
+    });
+    st.after(() => {
+      icons.delete(sprite);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      Object.assign(view, { width, height });
+    });
+
+    const mob = [501, 4, 5, 2, 'Crewmember', {
+      i: sprite, s: 'body', m: 1,
+      o: [
+        { i: sprite, s: 'glow', m: 0, x: 32 },
+        { i: sprite, s: 'cap', y: 32 },
+      ],
+      u: [
+        { i: sprite, s: 'shadow', m: 0, x: 32 },
+      ],
+    }];
+    const floorCenter = [500, 5, 5, 0, 'Floor', { i: sprite, s: 'body', m: 2 }];
+    const ops = [], seq = { n: 0 };
+    flatten(floorCenter, ops, seq);
+    flatten(mob, ops, seq);
+
+    const body = ops.find(o => o.id === 501 && o.state === 'body');
+    const cap = ops.find(o => o.id === 501 && o.state === 'cap');
+    const glow = ops.find(o => o.id === 501 && o.state === 'glow');
+    const shadow = ops.find(o => o.id === 501 && o.state === 'shadow');
+    assert.equal(body.mo, 1);
+    assert.equal(cap.mo, 1, 'sibling overlay without explicit m must inherit parent opacity');
+    assert.equal(glow.mo, 0, 'overlay with explicit m=0 must stay click-through');
+    assert.equal(shadow.mo, 0, 'underlay with explicit m=0 must stay click-through');
+
+    game.view = { t: 'view', mobId: 501, eyeId: 501, cx: 5, cy: 5, rx: 1, ry: 1, atoms: [floorCenter, mob], screen: [] };
+    game.mouseOps = game.orderOps(ops);
+    // Center tile (5,5) is covered by mob's click-through glow+shadow overlays -> hits Floor (500).
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 500);
+    // Tile above mob (4,6) is covered by sibling cap overlay -> hits Mob (501).
+    assert.equal(game.hit({ clientX: 16, clientY: 16 })?.id, 501);
+  });
+
+  await t.test('client eyePixel and clientAnim shift world sprites and hit-testing while keeping HUD pinned (#190)', st => {
+    const view = get('view');
+    const oldView = game.view;
+    const oldOps = game.mouseOps;
+    const oldClock = game.clock;
+    const { width, height } = view;
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(view, 'getBoundingClientRect', () => rect);
+    Object.assign(view, { width: 96, height: 96 });
+    let now = 1000;
+    st.mock.method(performance, 'now', () => now);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'camera', new CameraFollow());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    st.mock.property(game.settings.display, 'cameraSmoothing', false);
+    st.mock.method(game, 'drawGPUPipeline', () => true);
+    const sprite = 'lookout-fixture.dmi';
+    const img = { naturalWidth: 32, naturalHeight: 32 };
+    const pixels = new Uint8Array(32 * 32 * 4).fill(255);
+    rawPixels.set(img, { data: pixels, width: 32, height: 32 });
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    st.after(() => {
+      icons.delete(sprite);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      game.clock = oldClock;
+      Object.assign(view, { width, height });
+    });
+
+    const atoms = [
+      [1, 5, 5, 0, 'CenterFloor', { i: sprite, m: 2 }],
+      [2, 6, 5, 2, 'EastTarget', { i: sprite, m: 1 }],
+    ];
+    const screen = [
+      [9, '3,3', 'HudBtn', { i: sprite, m: 1 }],
+    ];
+    ws.receive({
+      t: 'view', wt: 100, mobId: 1, eyeId: 1, cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      eyePixel: [32, 0], atoms, screen,
+    });
+    game.draw(now);
+
+    assert.deepEqual(game.clientCameraPixel(now), [32, 0]);
+    assert.deepEqual(game.cameraOffset, [-32, 0]);
+    assert.equal(game.gliding(now), false, 'steady eyePixel pan must not keep gliding() stuck true');
+
+    const eastOp = game.ops.find(op => op.id === 2);
+    const hudOp = game.ops.find(op => op.id === 9);
+    // EastTarget at tile (6,5) normally draws at x=64; with eyePixel=[32,0] it shifts left by 32px into center (x=32).
+    assert.deepEqual(game.spriteBox(eastOp), [32, 32]);
+    // HUD button at screen_loc '3,3' stays 100% pinned at (64, 64).
+    assert.deepEqual(game.spriteBox(hudOp), [64, 64]);
+    // Clicking center (48, 48) hits shifted EastTarget (2), and top-right (80, 16) still hits pinned HudBtn (9).
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 2);
+    assert.equal(game.hit({ clientX: 80, clientY: 16 })?.id, 9);
+
+    // view_delta changing ONLY eyePixel & clientAnim with identical rows must NOT be skipped as an identical frame.
+    const sineTrack = [{ s: 100, l: 1, parallel: false, st: [{ t: 10, e: 1, v: [['x', 0, 160], ['y', 0, -64]] }] }];
+    ws.receive({
+      t: 'view_delta', wt: 100, mobId: 1, eyeId: 1, cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      eyePixel: [160, -64], clientAnim: sineTrack,
+      atoms: [], atom_order: [1, 2], screen: [], screen_order: [9],
+    });
+    assert.deepEqual(game.view.eyePixel, [160, -64]);
+    assert.equal(game.animEnd, 110, 'animEnd must cover clientAnim end time');
+
+    // Sample SINE_EASING across start (wt=100), midpoint (wt=105), and completion (wt=112),
+    // and confirm draw() actively redraws as clientAnim advances!
+    assert.deepEqual(game.clientCameraPixel(1000), [0, 0]);
+    now = 1500;
+    game.draw(now);
+    assert.equal(game.frameDecision, 'motion', 'advancing clientAnim must trigger a redraw');
+    const [midX, midY] = game.clientCameraPixel(1500);
+    assert.ok(Math.abs(midX - 80) < 0.01, `expected midpoint x≈80, got ${midX}`);
+    assert.ok(Math.abs(midY - -32) < 0.01, `expected midpoint y≈-32, got ${midY}`);
+    const [qX] = game.clientCameraPixel(1250);
+    assert.ok(qX > 0 && qX < 40, `SINE_EASING ease-in-out at t=0.25 must be below linear 40, got ${qX}`);
+    assert.deepEqual(game.clientCameraPixel(2200), [160, -64]);
+
+    // pixel_w / pixel_z animation must not double-count eyePixel.
+    ws.receive({
+      t: 'view_delta', wt: 120, mobId: 1, eyeId: 1, cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      eyePixel: [80, 40],
+      clientAnim: [{ s: 120, l: 1, st: [{ t: 10, e: 0, v: [['w', 0, 80], ['z', 0, 40]] }] }],
+      atoms: [], atom_order: [1, 2], screen: [], screen_order: [9],
+    });
+    now = 1000;
+    game.clock = { wt: 120, at: 1000 };
+    assert.deepEqual(game.clientCameraPixel(1500), [40, 20]);
+    assert.deepEqual(game.clientCameraPixel(2100), [80, 40]);
+  });
+
+  await t.test('sidebar splitter aria-valuemin and side controls permit shrinking cleanly to 160px (#181)', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const nativeCss = readFileSync(new URL('../src/native-shell.css', import.meta.url), 'utf8');
+    assert.match(html, /id="vsplit"[^>]*aria-valuemin="160"/);
+    assert.doesNotMatch(html, /id="vsplit"[^>]*aria-valuemin="300"/);
+    assert.match(html, /#player-metrics,\s*#input-mode,\s*#player-rtt\s*\{[^}]*min-width:\s*0/);
+    assert.match(nativeCss, /#side\s*\{[^}]*min-width:\s*160px/);
+    assert.match(nativeCss, /#player-rtt,\s*#input-mode\s*\{[^}]*min-width:\s*0/);
+  });
+
+  await t.test('right-click combat mode honors :map, map_screen.map defaults over secondary MAPs, and skips double-click after right-drag (#179)', () => {
+    ws.receive({
+      t: 'skin',
+      skin: {
+        windows: {
+          map_screen: {
+            elems: [
+              { id: 'map_screen', type: 'MAIN', size: '640x480' },
+              { id: 'map', type: 'MAP', 'is-default': 'true', 'right-click': 'true' },
+            ],
+          },
+          preferences_window: {
+            elems: [
+              { id: 'preferences_window', type: 'MAIN', size: '960x780' },
+              { id: 'map', type: 'MAP', 'right-click': 'false' },
+            ],
+          },
+        },
+      },
+    });
+    game.controlOverrides.delete('map');
+    assert.equal(game.skinWinget('map', 'right-click'), 'true');
+    assert.equal(game.skinWinget(':map', 'right-click'), 'true');
+    game.winset('', { ':map.right-click': 'false' });
+    assert.equal(game.skinWinget('map', 'right-click'), 'false');
+    game.winset(':map', { 'right-click': 'true' });
+    assert.equal(game.skinWinget('map_screen.map', 'right-click'), 'true');
+
+    // Right-drag sets suppressClick; trailing contextmenu must NOT fire a stray right-click.
+    ws.sent.length = 0;
+    game.suppressClick = true;
+    event(get('view'), 'contextmenu', { clientX: 48, clientY: 48, button: 2 });
+    assert.equal(ws.sent.filter(m => m.t === 'click').length, 0);
+    assert.equal(game.suppressClick, false);
+  });
+
+  await t.test('tainted-canvas SecurityError during movement surface capture never disconnects WebSocket while protocol errors still close 4002 (#182)', st => {
+    const sprite = 'tainted-move-fixture.dmi';
+    const img = { naturalWidth: 32, naturalHeight: 32 };
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    st.after(() => icons.delete(sprite));
+    const prevClosedLen = ws.closed.length;
+    const v1 = {
+      t: 'view', mobId: 50, eyeId: 50, cz: 1, cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      atoms: [[1, 4, 5, 0, '', { i: sprite }], [2, 5, 5, 0, '', { i: sprite }], [50, 5, 5, 2, '', { i: sprite }]],
+      screen: [],
+    };
+    ws.receive(v1);
+    game.presentedSurfaces = { view: v1, offset: [0, 0], lighting: false, now: performance.now(), webgpu: true };
+    // Simulate a tainted canvas throwing SecurityError on getImageData when moving one tile east.
+    const origCreate = document.createElement;
+    st.mock.method(document, 'createElement', function (tag) {
+      const el = origCreate.call(this, tag);
+      if (tag === 'canvas') {
+        el.getContext = () => ({
+          imageSmoothingEnabled: false,
+          fillStyle: '',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+          fillRect() {},
+          drawImage() {},
+          save() {},
+          restore() {},
+          translate() {},
+          transform() {},
+          getImageData() { throw Object.assign(new Error('The canvas has been tainted by cross-origin data.'), { name: 'SecurityError' }); },
+        });
+      }
+      return el;
+    });
+    const v2 = {
+      t: 'view', mobId: 50, eyeId: 50, cz: 1, cx: 6, cy: 5, rx: 1, ry: 1, pipeline: true,
+      atoms: [[2, 5, 5, 0, '', { i: sprite }], [3, 6, 5, 0, '', { i: sprite }], [50, 6, 5, 2, '', { i: sprite }]],
+      screen: [],
+    };
+    ws.receive(v2);
+    assert.equal(ws.closed.length, prevClosedLen, 'tainted surface memory readback must NOT close WebSocket');
+    assert.equal(game.view.cx, 6, 'movement view update must still apply cleanly');
+
+    // Genuine protocol violation (unknown view_delta atom ID) must still close with 4002.
+    ws.receive({
+      t: 'view_delta', cx: 6, cy: 5, rx: 1, ry: 1,
+      atoms: [], atom_order: [999999], screen: [], screen_order: [],
+    });
+    assert.equal(ws.closed.length, prevClosedLen + 1);
+    assert.equal(ws.closed.at(-1).code, 4002);
+    ws.readyState = 1; // restore mock state for remaining teardown assertions
+  });
+
+  await t.test('KeyComboModal auto-focus + dmrunRestoreFocus, winget default.* "*", F3/F4/dmrunHotkey, and PLANE_MASTER weather m=0 click-through', async st => {
+    // 1) Hidden -> visible TGUI window auto-focuses and posts dmrunRestoreFocus without focus=true;
+    //    explicit focus=false still suppresses auto-focus.
+    ws.receive({ t: 'skin', skin: {
+      windows: {
+        mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', macro: 'default' }] },
+        tgui_window: { elems: [{ id: 'tgui_window', type: 'MAIN', titlebar: 'false', size: '300x200' }, { id: 'browser', type: 'BROWSER' }] },
+      },
+      macros: {
+        default: {
+          elems: [
+            { id: 'f3bind', name: 'F3', command: 'Use-Skill "Dash"' },
+            { id: 'any', name: 'Any', command: 'KeyDown [[*]]' },
+            { id: 'anyup', name: 'Any+UP', command: 'KeyUp [[*]]' },
+          ],
+        },
+      },
+    } });
+    get('view').focus();
+    game.winclone('tgui_window', 'tgui-window-keycombo');
+    ws.receive({ t: 'browse', options: 'window=tgui-window-keycombo;file=tgui.html;titlebar=0', html: '<div tabindex="-1"></div>' });
+    const modal = game.windows.get('tgui-window-keycombo');
+    assert.ok(modal);
+    assert.equal(game.shown(modal), false);
+    frameMessage(modal, { dmrunDocumentLoaded: 1 });
+    modal.frame.messages.length = 0;
+    winset('tgui-window-keycombo', 'is-visible=true');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(document.activeElement, modal.frame);
+    assert.deepEqual(modal.frame.messages.at(-1), { dmrunRestoreFocus: true, generation: 1 });
+
+    // Non-TGUI floating interactive window opening directly visible auto-focuses on load.
+    get('view').focus();
+    ws.receive({ t: 'browse', options: 'window=plain-dialog;size=260x140', html: '<p>Dialog</p>' });
+    const dlg = game.windows.get('plain-dialog');
+    assert.ok(dlg);
+    frameMessage(dlg, { dmrunDocumentLoaded: 1 });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(document.activeElement, dlg.frame);
+    game.closeWindow('plain-dialog');
+    game.closeWindow('tgui-window-keycombo');
+
+    // 2) winget("default.*", ["*"]) returns flat quoted keys expected by tgui-core/hotkeys.js.
+    const wgAll = game.winget('default.*', ['*']);
+    assert.equal(wgAll['default.f3bind.name'], '"F3"');
+    assert.equal(wgAll['default.f3bind.command'], '"Use-Skill \\"Dash\\""');
+    assert.equal(wgAll['default.any.name'], '"Any"');
+    assert.equal(wgAll['default.any.command'], '"KeyDown [[*]]"');
+    assert.equal(typeof game.winget('default.*', ['command']).command, 'string');
+
+    // 3) F3/F4 are not hijacked by devtools when ANY macro is active; F3 from #cmd & dmrunHotkey from iframe run macros.
+    get('view').focus();
+    ws.sent.length = 0;
+    assert.deepEqual(press('F3', 'F3'), commands('Use-Skill "Dash"', 'KeyUp F3'));
+    assert.deepEqual(press('F4', 'F4'), commands('KeyDown F4', 'KeyUp F4'));
+    assert.equal(get('telemetry').hidden, true);
+    assert.equal(get('inspector').hidden, true);
+
+    // 3b) Feedback #195: Developer Mode reactively reveals debug buttons & renderer readout, and closes overlays when turned off.
+    const devInput = get('developer-mode');
+    assert.equal(get('btn-telemetry').hidden, true);
+    assert.equal(get('btn-inspector').hidden, true);
+    assert.equal(get('player-metrics').hidden, true);
+    devInput.checked = true;
+    devInput.onchange();
+    assert.equal(get('btn-telemetry').hidden, false);
+    assert.equal(get('btn-inspector').hidden, false);
+    assert.equal(get('player-metrics').hidden, false);
+    game.devtools.toggleTelemetry(true);
+    game.devtools.toggleInspector(true);
+    assert.equal(get('telemetry').hidden, false);
+    assert.equal(get('inspector').hidden, false);
+    devInput.checked = false;
+    devInput.onchange();
+    assert.equal(get('telemetry').hidden, true);
+    assert.equal(get('inspector').hidden, true);
+    assert.equal(get('btn-telemetry').hidden, true);
+    assert.equal(get('btn-inspector').hidden, true);
+    assert.equal(get('player-metrics').hidden, true);
+
+    ws.sent.length = 0;
+    const chatWin = game.windows.get('browseroutput') ?? game.createDocked('browseroutput', 'chat');
+    if (!game.frameOutput.get(chatWin.frame)) {
+      game.browse('window=browseroutput', '<html>chat</html>');
+      frameMessage(chatWin, { dmrunDocumentLoaded: 1 });
+    }
+    const chatGen = game.frameOutput.get(chatWin.frame).gen;
+    frameMessage(chatWin, { dmrunHotkey: { kind: 'down', code: 'F4', key: 'F4', shift: false, ctrl: false, alt: false, repeat: false } }, chatGen);
+    frameMessage(chatWin, { dmrunHotkey: { kind: 'up', code: 'F4', key: 'F4', shift: false, ctrl: false, alt: false, repeat: false } }, chatGen);
+    assert.deepEqual(ws.sent, commands('KeyDown F4', 'KeyUp F4'));
+
+    // 4) Lavaland weather PLANE_MASTER carrier sets m: 0 so clicks pass through to underlying turf/mob.
+    const sprite = 'weather-hit-fixture.dmi';
+    const img = { naturalWidth: 32, naturalHeight: 32 };
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    rawPixels.set(img, { data: new Uint8Array(32 * 32 * 4).fill(255), width: 32, height: 32 });
+    const viewEl = get('view');
+    const oldView = game.view, oldOps = game.mouseOps, oldMasters = game.masters, oldModes = game.planeHitModes, oldPrior = game.priorPick;
+    const { width: oldW, height: oldH } = viewEl;
+    st.mock.method(viewEl, 'getBoundingClientRect', () => ({ left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 }));
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    Object.assign(viewEl, { width: 96, height: 96 });
+    st.after(() => {
+      icons.delete(sprite);
+      rawPixels.delete(img);
+      game.view = oldView;
+      game.mouseOps = oldOps;
+      game.masters = oldMasters;
+      game.planeHitModes = oldModes;
+      game.priorPick = oldPrior;
+      Object.assign(viewEl, { width: oldW, height: oldH });
+    });
+    game.priorPick = undefined;
+    game.view = {
+      t: 'view', mobId: 50, eyeId: 50, cz: 1, cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true,
+      atoms: [[101, 5, 5, 0, 'lavaland_turf', { i: sprite, p: 0 }]],
+      screen: [
+        [200, 'CENTER,CENTER', 'weather_plane_master', { f: 128, p: 10, o: [{ i: sprite, p: 10 }] }],
+      ],
+    };
+    game.layout(game.view);
+    const weatherOps = game.ops.filter(op => op.id === 200);
+    assert.ok(weatherOps.length >= 1, 'plane master weather carrier op must be emitted');
+    assert.ok(weatherOps.every(op => op.mo === 0), 'plane master carrier overlays must be mouse_opacity=0');
+    const hit = game.hit({ clientX: 48, clientY: 48 });
+    assert.equal(hit?.id, 101, 'clicking through Lavaland weather plane master must hit underlying turf');
+    ws.receive({ t: 'skin', skin: { windows: {} } });
+  });
+
+  await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {
+    const rtt = st.mock.method(game.devtools, 'setNetworkRtt');
+    const cursor = st.mock.method(game.mapCursor, 'set');
+    const input = st.mock.method(game.input, 'dispose');
+    assert.equal(game.skinWinget('', 'dpi'), '1');
+    assert.equal(game.winget('', ['dpi']).dpi, 1);
+    assert.match(readFileSync(new URL('../index.html', import.meta.url), 'utf8'), /\.win iframe\s*\{[^}]*color-scheme:\s*light/);
+    {
+      const ops = [];
+      // client.images entry with plane = FLOAT_PLANE inherits locPlane from atom[11].
+      flatten([90, 5, 5, 2, '', { i: 'plant.dmi', s: 'potted', p: -32767 }, 0, 42, 0, 0, 1, -4], ops, { n: 0 });
+      assert.equal(ops.length, 1);
+      assert.equal(ops[0].plane, -4);
+      // An image with explicit plane 0 stays on plane 0 even when locPlane is non-zero.
+      const ops0 = [];
+      flatten([91, 5, 5, 2, '', { i: 'plant.dmi', s: 'potted', p: 0 }, 0, 42, 0, 0, 1, -4], ops0, { n: 0 });
+      assert.equal(ops0[0].plane, 0);
+    }
+    const [id, timer] = [...intervals].find(([, v]) => v.ms === 3000);
+    timer.fn();
+    const ping = ws.sent.at(-1);
+    assert.equal(ping.t, 'ping');
+    ws.receive({ ...ping, t: 'pong', id: ping.id + 1 });
+    assert.equal(rtt.mock.callCount(), 0);
+    timer.fn(); // A slow echo can arrive after the next ping has already left.
+    ws.receive({ ...ping, t: 'pong' });
+    assert.ok(rtt.mock.calls[0].arguments[0] >= 0);
+    ws.receive({ t: 'skin', skin: { windows: { mapwindow: { elems: [
+      { id: 'mapwindow', type: 'MAIN', size: '640x480' },
+      { id: 'map', type: 'MAP' },
+      { id: 'menu', type: 'BROWSER', size: '640x480', anchor1: '0,0', anchor2: '100,100',
+        'inner-background-color': 'transparent' },
+    ] } } } });
+    game.browse('window=mapwindow.menu', '<main>Menu</main>');
+    const overlay = game.findWindow('mapwindow.menu');
+    assert.equal(overlay.box.classList.contains('overlay-blur'), true);
+    ws.receive({ t: 'replaced' });
+    ws.onclose();
+    assert.equal(overlay.box.classList.contains('overlay-blur'), false);
+    assert.equal(rtt.mock.calls.at(-1).arguments[0], null);
+    assert.ok(!intervals.has(id));
+    assert.deepEqual(cursor.mock.calls.at(-1).arguments, [null]);
+    assert.equal(input.mock.callCount(), 1);
+    assert.equal(get('view').style.cursor, 'auto');
+  });
+});
+
+test('stacked popup navigates back, clamps both axes and dismisses outside', async t => {
+  const { ContextMenu } = await import('../dist/context-menu.js');
+  const { get, event } = page(t, Promise.resolve({windows:{}}));
+  const selected = [];
+  const menu = new ContextMenu(get('view'), (...v) => selected.push(v));
+  const items = [4, 7].map(id => ({id, name:'Atom ' + id, verbs:[
+    {holder:id, proc:'use', name:'Use', cat:'Object'}]}));
+  const show = () => {
+    menu.show(menu.begin(), 799, 599, items);
+    return document.body.querySelector('.map-context');
+  };
+  const popup = show();
+  assert.ok(parseInt(popup.style.left) + popup.offsetWidth <= innerWidth);
+  assert.ok(parseInt(popup.style.top) + popup.offsetHeight <= innerHeight);
+  event(popup.children[1], 'click');
+  assert.match(popup.children[0].textContent,/Atom 7/);
+  event(popup.children[0], 'click');
+  event(popup.children[0], 'click');
+  event(popup.children.at(-1), 'click');
+  assert.deepEqual(selected,[[4,'use',4]]);
+  show();
+  menu.outside(document.body);
+  assert.equal(document.body.querySelector('.map-context'),null);
+});

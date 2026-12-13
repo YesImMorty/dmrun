@@ -1,0 +1,15 @@
+/obj/box
+	var/list/contents_list
+	var/network_name
+
+#include "map_lists.dmm"
+
+/world/New()
+	var/obj/box/a = locate(/obj/box) in locate(1, 1, 1)
+	var/obj/box/b = locate(/obj/box) in locate(2, 1, 1)
+	world.log << "[istext(a.network_name)] [a.network_name]"
+	var/list/L = a.contents_list
+	world.log << "[L.len] [L[1]] [L[2]] [L["key"]] [L[/obj/box]] [L[5][1]]"
+	L["key"] = 9
+	world.log << "[a.contents_list["key"]] [b.contents_list["key"]]"
+	del world

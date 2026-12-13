@@ -1,0 +1,497 @@
+//! Persistent frontend images. Manifests describe the filesystem seen by the
+//! preprocessor. Validate the small manifest before reading the object tree.
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use bincode::Options;
+use dm::{dependencies::Dependencies, objtree::ObjectTree, preprocessor::{MacroHistory, Outputs}};
+use sha2::{Digest, Sha256};
+
+const MAGIC: &[u8; 8] = b"DMRUNC\0\x04";
+const MAX_MANIFEST: usize = 64 << 20;
+const MAX_TREE: usize = 512 << 20;
+
+pub(crate) struct Cache {
+    path: PathBuf,
+    key: [u8; 32],
+    with_history: bool,
+}
+
+pub(crate) struct Hit {
+    pub tree: ObjectTree,
+    pub outputs: Outputs,
+    pub resources: Vec<String>,
+    pub history: Option<BootHistory>,
+}
+
+/// On a warm start keep the boot image open at the journal section. A new
+/// compile can replace the cache path without changing this world's defines.
+pub(crate) enum BootHistory {
+    Ready(std::sync::Arc<MacroHistory>),
+    Cached { file: std::fs::File, offset: u64, key: [u8; 32] },
+}
+
+impl BootHistory {
+    pub fn get(&mut self) -> Result<std::sync::Arc<MacroHistory>> {
+        if let Self::Cached { file, offset, key } = self {
+            let file_len = file.metadata()?.len();
+            file.seek(std::io::SeekFrom::Start(*offset))?;
+            let (bytes, _) = read_section(file, file_len, MAX_MANIFEST, key)?;
+            let journal = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).deserialize(&bytes)?;
+            *self = Self::Ready(std::sync::Arc::new(journal));
+        }
+        match self { Self::Ready(history) => Ok(history.clone()), Self::Cached { .. } => unreachable!() }
+    }
+}
+
+pub(crate) fn enabled() -> bool {
+    crate::settings::env_var_os("DMRUN_CACHE").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && !std::env::args().any(|arg| arg == "--no-cache")
+}
+
+pub(crate) fn directory(game: &Path) -> PathBuf {
+    crate::settings::env_var_os("DMRUN_CACHE_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| game.join("data/dmrun-cache"))
+}
+
+impl Cache {
+    pub fn new(dme: &Path, defines: &[(String, String)], allow_errors: bool, lenient: bool, with_history: bool) -> Option<Self> {
+        if !enabled() { return None; }
+        // Stable sort preserves the stack of repeated definitions (#undef).
+        let mut defines = defines.to_vec();
+        defines.sort_by(|a, b| a.0.cmp(&b.0));
+        let canonical = dme.canonicalize().ok()?;
+        // The supplied spelling is observable via __FILE__. Also distinguish
+        // two symlink worlds with the same DME but different include roots.
+        let parent = dme.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let game = parent.canonicalize().ok()?;
+        let identity = (MAGIC, dm::COMPILER_SCHEMA, usize::BITS, std::env::consts::OS,
+            canonical, &game, dme, defines, allow_errors, lenient, with_history);
+        let key = Sha256::digest(bincode::serialize(&identity).ok()?);
+        Some(Self { path: directory(&game).join(format!("{key:x}.dmrunc")), key: key.into(), with_history })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn read(&self, ctx: &dm::Context) -> Result<Hit> {
+        let trace = crate::settings::env_var_os("DMRUN_STARTUP_PROFILE").is_some();
+        let start = std::time::Instant::now();
+        let mut file = std::fs::File::open(&self.path)?;
+        let file_len = file.metadata()?.len();
+        ensure!(file_len >= 40, "truncated image");
+        let mut prefix = [0; 40];
+        file.read_exact(&mut prefix)?;
+        ensure!(&prefix[..8] == MAGIC && prefix[8..] == self.key, "obsolete image");
+        let (bytes, world_key) = read_section(&mut file, file_len, MAX_MANIFEST, &self.key)?;
+        type Manifest = (Dependencies, Vec<PathBuf>, Vec<dm::DMError>, Outputs, Vec<String>);
+        let (deps, files, diagnostics, outputs, resources): Manifest =
+            bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).deserialize(&bytes)?;
+        if !deps.current() {
+            let reason = deps
+                .first_changed_reason()
+                .unwrap_or_else(|| "unknown dependency change".to_string());
+            anyhow::bail!("inputs changed: {reason}");
+        }
+        drop(deps);
+        drop(bytes);
+        ensure!(files.len() < u16::MAX as usize, "invalid file registry");
+        let validated = start.elapsed();
+        let (bytes, _) = read_section(&mut file, file_len, MAX_TREE, &world_key)?;
+        let read = start.elapsed();
+        // v4 images are stored with unused doc/return_type/body_range metadata already stripped.
+        let mut tree = ObjectTree::from_compiled_image(&bytes)?;
+        // Release the serialized image buffer before validating history or
+        // registering diagnostics so peak warm-boot RSS stays lower.
+        drop(bytes);
+        let history = if self.with_history {
+            let offset = file.stream_position()?;
+            // Validate the complete image on boot in streaming chunks (zero multi-MiB
+            // throwaway allocation). Deserialize its macro definitions only on a reload.
+            verify_section_streaming(&mut file, file_len, MAX_MANIFEST, &world_key)?;
+            ensure!(file.stream_position()? == file_len, "trailing image data");
+            Some(BootHistory::Cached { file, offset, key: world_key })
+        } else {
+            ensure!(file.stream_position()? == file_len, "trailing image data");
+            None
+        };
+        // Install registry entries only after the entire image was accepted.
+        for path in files { ctx.register_file(&path); }
+        for error in diagnostics { ctx.register_error(error); }
+        register_prunable_tree(&mut tree);
+        if trace {
+            eprintln!("[cache-profile] manifest={validated:.2?} read_hash={:.2?} restore={:.2?}",
+                read - validated, start.elapsed() - read);
+        }
+        Ok(Hit { tree, outputs, resources, history })
+    }
+
+    pub fn write(&self, deps: &Dependencies, ctx: &dm::Context, tree: &ObjectTree,
+                 outputs: &Outputs, resources: &[String], history: Option<&MacroHistory>) -> Result<Option<BootHistory>> {
+        let dir = self.path.parent().context("missing cache directory")?;
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut files = Vec::new();
+        ctx.clone_file_list().for_each(|p| files.push(p.to_owned()));
+        let errors = ctx.errors();
+        // I/O diagnostics may carry an OS error cause that cannot be serialized.
+        ensure!(errors.iter().all(|e| std::error::Error::source(e).is_none()), "transient input error");
+        let manifest = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64)
+            .serialize(&(deps, files, &errors[..], outputs, resources))?;
+        tmp.write_all(MAGIC)?;
+        tmp.write_all(&self.key)?;
+        // The filename is a stable lookup slot. Bind the compiled image to
+        // the full world key, including the observed dependency manifest.
+        let world_key = write_section(&mut tmp, &manifest, &self.key)?;
+        drop(manifest);
+        let bytes = tree.compiled_image()?;
+        ensure!(bytes.len() <= MAX_TREE, "compiled tree too large");
+        write_section(&mut tmp, &bytes, &world_key)?;
+        drop(bytes);
+        let offset = tmp.stream_position()?;
+        if let Some(history) = history {
+            let bytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(history)?;
+            write_section(&mut tmp, &bytes, &world_key)?;
+        }
+        if !deps.current() {
+            let reason = deps
+                .first_changed_reason()
+                .unwrap_or_else(|| "unknown dependency change".to_string());
+            anyhow::bail!("inputs changed during compilation: {reason}");
+        }
+        let file = tmp.persist(&self.path)?;
+        prune_stale_dmrunc(dir, &self.path, 2);
+        Ok(history.map(|_| BootHistory::Cached { file, offset, key: world_key }))
+    }
+}
+
+/// Keep only the newest `keep` `.dmrunc` files (always retaining `active_path`) so
+/// repeated deploys and branch switches never accumulate hundreds of MiB of stale images.
+fn prune_stale_dmrunc(dir: &Path, active_path: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p != active_path
+                && p.extension().and_then(|s| s.to_str()) == Some("dmrunc")
+                && p.is_file()
+        })
+        .filter_map(|p| {
+            let mtime = std::fs::metadata(&p).ok()?.modified().ok()?;
+            Some((mtime, p))
+        })
+        .collect();
+    let keep_others = keep.saturating_sub(1);
+    if candidates.len() <= keep_others {
+        return;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, stale) in candidates.into_iter().skip(keep_others) {
+        let _ = std::fs::remove_file(stale);
+    }
+}
+
+struct SendCodePtr(*mut Option<dm::ast::Block>);
+// SAFETY: Registered `ProcValue` buffers belong to single-owner leaked world trees
+// loaded via `compiled_cache` (never shared across concurrent VMs or hot-reload).
+// Access is synchronized by removing each entry once from `PRUNABLE_PROCS`.
+unsafe impl Send for SendCodePtr {}
+
+static PRUNABLE_PROCS: std::sync::OnceLock<std::sync::Mutex<crate::fast::HashMap<usize, SendCodePtr>>> =
+    std::sync::OnceLock::new();
+static PRUNED_PROCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRUNED_STMTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static KEEP_AST_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_ast_pruning_override<R>(keep_ast: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KEEP_AST_TEST_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = KEEP_AST_TEST_OVERRIDE.with(|c| c.replace(Some(keep_ast)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether post-compile AST body pruning is active for this process.
+/// Disabled when `DMRUN_KEEP_AST=1`, `DMRUN_VM=off|0`, or `--watch`/`--hot-reload` is set.
+pub(crate) fn ast_pruning_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(keep) = KEEP_AST_TEST_OVERRIDE.with(|c| c.get()) {
+        return !keep;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let keep_ast = crate::settings::env_var_os("DMRUN_KEEP_AST")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let vm_off = crate::settings::env_var_os("DMRUN_VM")
+            .is_some_and(|v| v == "off" || v == "0");
+        let hot_reload = std::env::args().any(|a| matches!(a.as_str(), "--watch" | "--hot-reload"));
+        !keep_ast && !vm_off && !hot_reload
+    })
+}
+
+pub(crate) fn register_prunable_tree(tree: &mut ObjectTree) {
+    if !ast_pruning_enabled() {
+        return;
+    }
+    use dm::ast::Statement;
+    use dm::objtree::NodeIndex;
+    let map = PRUNABLE_PROCS.get_or_init(|| std::sync::Mutex::new(crate::fast::HashMap::default()));
+    let mut guard = map.lock().unwrap();
+    for i in 0..tree.type_count() {
+        let ty = &mut tree[NodeIndex::new(i)];
+        for proc in ty.procs.values_mut() {
+            for pv in &mut proc.value {
+                let has_non_setting = pv
+                    .code
+                    .as_ref()
+                    .is_some_and(|blk| blk.iter().any(|s| !matches!(s.elem, Statement::Setting { .. })));
+                if has_non_setting {
+                    let key = pv as *const dm::objtree::ProcValue as usize;
+                    guard.insert(key, SendCodePtr(&mut pv.code as *mut Option<dm::ast::Block>));
+                }
+            }
+        }
+    }
+}
+
+fn count_block_stmts(block: &[dm::ast::Spanned<dm::ast::Statement>]) -> usize {
+    use dm::ast::Statement;
+    let mut count = 0usize;
+    for sp in block {
+        count += 1;
+        match &sp.elem {
+            Statement::While { block, .. }
+            | Statement::DoWhile { block, .. }
+            | Statement::ForInfinite { block }
+            | Statement::Spawn { block, .. }
+            | Statement::Label { block, .. } => count += count_block_stmts(block),
+            Statement::ForLoop { block, .. } => count += count_block_stmts(block),
+            Statement::ForList(fl) => count += count_block_stmts(&fl.block),
+            Statement::ForKeyValue(kv) => count += count_block_stmts(&kv.block),
+            Statement::ForRange(fr) => count += count_block_stmts(&fr.block),
+            Statement::If { arms, else_arm } => {
+                for (_, b) in arms.iter() {
+                    count += count_block_stmts(b);
+                }
+                if let Some(b) = else_arm {
+                    count += count_block_stmts(b);
+                }
+            }
+            Statement::Switch { cases, default, .. } => {
+                for (_, b) in cases.iter() {
+                    count += count_block_stmts(b);
+                }
+                if let Some(b) = default {
+                    count += count_block_stmts(b);
+                }
+            }
+            Statement::TryCatch { try_block, catch_block, .. } => {
+                count += count_block_stmts(try_block) + count_block_stmts(catch_block);
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Drop executable AST statement bodies (and their hydrated `BodyExpr` expression arenas)
+/// for a compiled `ProcValue`, retaining only `Statement::Setting` metadata (`waitfor`,
+/// verb `name`/`category`/`desc`/`hidden`/`src`) and preserving `pv.code.is_some() == true`.
+pub(crate) fn prune_proc_body(pv: &dm::objtree::ProcValue) -> (bool, usize) {
+    if !ast_pruning_enabled() {
+        return (false, 0);
+    }
+    let Some(map) = PRUNABLE_PROCS.get() else {
+        return (false, 0);
+    };
+    let key = pv as *const dm::objtree::ProcValue as usize;
+    let Some(SendCodePtr(code_ptr)) = map.lock().unwrap().remove(&key) else {
+        return (false, 0);
+    };
+    // SAFETY: `code_ptr` was captured from `&mut pv.code` inside a uniquely owned
+    // heap `Vec<ProcValue>` buffer that never reallocates or moves after load.
+    // The entry was atomically removed above so it can never be pruned twice,
+    // and callers ensure `CProc` retains zero AST references into `pv.code`.
+    unsafe {
+        let slot = &mut *code_ptr;
+        let Some(block) = slot.take() else {
+            return (false, 0);
+        };
+        let total_stmts = count_block_stmts(&block);
+        let mut settings = Vec::new();
+        for stmt in block.into_vec() {
+            if matches!(stmt.elem, dm::ast::Statement::Setting { .. }) {
+                settings.push(stmt);
+            }
+        }
+        let dropped = total_stmts.saturating_sub(settings.len());
+        *slot = Some(settings.into_boxed_slice());
+        PRUNED_PROCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PRUNED_STMTS.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+        (true, dropped)
+    }
+}
+
+pub(crate) fn pruning_stats() -> (usize, usize) {
+    (
+        PRUNED_PROCS.load(std::sync::atomic::Ordering::Relaxed),
+        PRUNED_STMTS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn strip_unused_tree_metadata(tree: &mut ObjectTree) {
+    use dm::objtree::{DocCollection, NodeIndex, ProcReturnType};
+    for i in 0..tree.type_count() {
+        let ty = &mut tree[NodeIndex::new(i)];
+        ty.docs = DocCollection::default();
+        for var in ty.vars.values_mut() {
+            var.value.docs = DocCollection::default();
+        }
+        for proc in ty.procs.values_mut() {
+            if let Some(decl) = proc.declaration.as_mut() {
+                decl.return_type = ProcReturnType::default();
+            }
+            for pv in &mut proc.value {
+                pv.docs = DocCollection::default();
+                pv.body_range = None;
+            }
+        }
+    }
+    register_prunable_tree(tree);
+}
+
+fn checksum(key: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
+    Sha256::new_with_prefix(key).chain_update(bytes).finalize().into()
+}
+
+fn write_section(out: &mut impl Write, bytes: &[u8], key: &[u8; 32]) -> Result<[u8; 32]> {
+    let sum = checksum(key, bytes);
+    out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    out.write_all(&sum)?;
+    out.write_all(bytes)?;
+    Ok(sum)
+}
+
+fn read_section_header(input: &mut std::fs::File, file_len: u64, limit: usize) -> Result<(usize, [u8; 32])> {
+    let mut header = [0u8; 40];
+    input.read_exact(&mut header)?;
+    let len = usize::try_from(u64::from_le_bytes(header[..8].try_into().unwrap()))?;
+    ensure!(len <= limit, "oversized image section");
+    let expected: [u8; 32] = header[8..40].try_into().unwrap();
+    ensure!(file_len.saturating_sub(input.stream_position()?) >= len as u64, "truncated image");
+    Ok((len, expected))
+}
+
+fn read_section(input: &mut std::fs::File, file_len: u64, limit: usize, key: &[u8; 32]) -> Result<(Vec<u8>, [u8; 32])> {
+    let (len, expected) = read_section_header(input, file_len, limit)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len)?;
+    bytes.resize(len, 0);
+    input.read_exact(&mut bytes)?;
+    ensure!(checksum(key, &bytes) == expected, "damaged image section");
+    Ok((bytes, expected))
+}
+
+fn verify_section_streaming(input: &mut std::fs::File, file_len: u64, limit: usize, key: &[u8; 32]) -> Result<[u8; 32]> {
+    let (mut remaining, expected) = read_section_header(input, file_len, limit)?;
+    let mut hasher = Sha256::new_with_prefix(key);
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        input.read_exact(&mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        remaining -= want;
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    ensure!(actual == expected, "damaged image section");
+    Ok(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_round_trips_diagnostics_with_and_without_warning_name_and_reports_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&game).unwrap();
+        let dme = game.join("world.dme");
+        let inc = game.join("body.dm");
+        std::fs::write(&dme, "#include \"body.dm\"\n").unwrap();
+        std::fs::write(&inc, "/world/New()\n    world.log << 1\n").unwrap();
+
+        let mut ctx = dm::Context::default();
+        ctx.set_print_severity(None);
+        let mut pp = dm::preprocessor::Preprocessor::with_dependencies(&ctx, dme.clone(), true).unwrap();
+        pp.record_history();
+        let tokens: Vec<_> = pp.by_ref().collect();
+        let deps = pp.take_dependencies().unwrap();
+        let journal = pp.take_history();
+        let outputs = pp.take_outputs();
+        let indents = dm::indents::IndentProcessor::new(&ctx, tokens);
+        let mut parser = dm::parser::Parser::new(&ctx, indents);
+        parser.enable_procs();
+        let (fatal, mut tree) = parser.parse_object_tree_2();
+        assert!(!fatal);
+        tree.compact_runtime_initializers();
+        strip_unused_tree_metadata(&mut tree);
+
+        // Register diagnostics exercising both `warning_name: None` (previously broke bincode!)
+        // and `warning_name: Some(...)`, plus notes.
+        let file_id = ctx.register_file(&inc);
+        let loc = dm::Location { file: file_id, line: 1, column: 1 };
+        dm::DMError::new(loc, "plain warning without name")
+            .set_severity(dm::Severity::Warning)
+            .with_note(loc, "extra context note")
+            .register(&ctx);
+        dm::DMError::new(loc, "named warning")
+            .set_severity(dm::Severity::Warning)
+            .with_warning_name("unused_var")
+            .register(&ctx);
+
+        let key = [0x42u8; 32];
+        let cache = Cache {
+            path: cache_dir.join("test.dmrunc"),
+            key,
+            with_history: true,
+        };
+        cache
+            .write(&deps, &ctx, &tree, &outputs, &[], journal.as_ref())
+            .expect("cache write with diagnostics should succeed");
+
+        let mut read_ctx = dm::Context::default();
+        read_ctx.set_print_severity(None);
+        let hit = cache
+            .read(&read_ctx)
+            .expect("cache read with DMError(warning_name=None/Some) must succeed");
+        assert!(hit.history.is_some());
+        assert_eq!(read_ctx.errors().len(), 2);
+        assert_eq!(read_ctx.errors()[0].warning_name(), None);
+        assert_eq!(read_ctx.errors()[0].notes().len(), 1);
+        assert_eq!(read_ctx.errors()[1].warning_name(), Some("unused_var"));
+
+        // Modifying an included file must report its exact path in the miss error.
+        std::fs::write(&inc, "/world/New()\n    world.log << 2\n").unwrap();
+        let err = cache
+            .read(&dm::Context::default())
+            .err()
+            .expect("modified input must miss cache");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("inputs changed:"), "unexpected miss error: {msg}");
+        assert!(msg.contains("body.dm"), "miss error should name changed file: {msg}");
+    }
+}

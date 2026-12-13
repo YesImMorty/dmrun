@@ -1,0 +1,32 @@
+// Exercise the config/readback and parent admission calls used by stickyban subsystems.
+/world/hub = "DmrunAdmission.StickyRules"
+
+/proc/report(label, name, addr)
+    var/list/rule = world.IsBanned(name, addr, "100001", "seeker")
+    if(islist(rule))
+        world.log << "[label]=[rule["type"]]/[rule["reason"]]/[rule["ckey"]]/[rule["Login"]]"
+    else
+        world.log << "[label]=clear"
+
+/world/New()
+    ..()
+    sleep(3)
+    var/name = "Dmrun.Rule"
+    var/address = "192.0.2.77"
+    var/data = list2params(list("type"="sticky", "reason"="fixture", "ckey"="dmrunrule", "keys"="One,Two"))
+    world.SetConfig("ban", name, data)
+    sleep(3)
+    var/list/rows = world.GetConfig("ban")
+    world.log << "index=[name in rows] enumerated=[rows[name] == data] exact=[world.GetConfig("ban", name) == data]"
+    report("primary", "DMRUN Rule", null)
+    world.SetConfig("ban", address, list2params(list("type"="sticky", "reason"="address", "Login"="1")))
+    sleep(3)
+    report("address", "Other", address)
+    report("both", "DMRUN Rule", address)
+    world.SetConfig("ban", address, null)
+    sleep(3)
+    report("after remove", "DMRUN Rule", address)
+    world.SetConfig("ban", name, null)
+    sleep(3)
+    report("removed", "DMRUN Rule", address)
+    shutdown()

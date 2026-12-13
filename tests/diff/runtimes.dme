@@ -1,0 +1,53 @@
+// How far does a runtime error unwind?
+/proc/out(t)
+	world.log << t
+/proc/inner()
+	out("inner start")
+	var/list/L
+	L.len = 1
+	out("inner after error (unreachable)")
+	return "inner value"
+/proc/middle()
+	out("middle calls inner")
+	var/r = inner()
+	out("middle continues, got [isnull(r) ? "null" : r]")
+	return "middle value"
+/proc/crasher()
+	CRASH("boom")
+/world/New()
+	..()
+	var/r = middle()
+	out("world got [isnull(r) ? "null" : r]")
+	var/c = crasher()
+	out("after crash [isnull(c)]")
+	try
+		inner()
+	catch(var/exception/e)
+		out("caught [e.name]")
+	try
+		var/datum/D
+		out(D.type)
+	catch(var/exception/e2)
+		out("caught [e2.name]")
+	try
+		var/datum/D2
+		D2.Topic()
+	catch(var/exception/e3)
+		out("caught [e3.name]")
+	try
+		var/list/L2 = list(1)
+		out(L2[5])
+	catch(var/exception/e4)
+		out("caught [e4.name]")
+	try
+		var/zero = 0
+		out(1 / zero)
+	catch(var/exception/e5)
+		out("caught [e5.name]")
+	try
+		var/x = "a" - 1
+		out(x)
+	catch(var/exception/e6)
+		out("caught [e6.name]")
+	out("end")
+	del(world)

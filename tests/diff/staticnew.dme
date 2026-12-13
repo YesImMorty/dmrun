@@ -1,0 +1,11 @@
+/datum/thing
+ var/n = 42
+/proc/get_thing()
+ var/static/datum/thing/item
+ if(!item)
+  item = new()
+ return item
+/world/New()
+ var/datum/thing/a = get_thing()
+ world.log << "[istype(a, /datum/thing)] [a.n] [a == get_thing()]"
+ del(world)

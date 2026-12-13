@@ -1,0 +1,23 @@
+/proc/props()
+    return list("direction", "north", weight = -4, offset = -0.5, label = "a\nb", null)
+
+/proc/rows()
+    return list(list("x", 1), list("y", 2))
+
+/proc/dynamic(value)
+    return list(value++, value++, result = value)
+
+/world/New()
+    var/list/a = props()
+    var/list/b = props()
+    a["weight"] = 7
+    a[1] = "changed"
+    b.Cut(2, 3)
+    world.log << "[a.len] [a[1]] [a[2]] [a["weight"]] [b.len] [b[1]] [b["weight"]] [b["offset"]] [length(b["label"])]"
+    var/list/x = rows()
+    var/list/y = rows()
+    x[1][2] = 99
+    world.log << "[x[1][2]] [y[1][2]]"
+    var/list/d = dynamic(4)
+    world.log << "[d[1]] [d[2]] [d["result"]]"
+    shutdown()

@@ -1,0 +1,43 @@
+/world/maxx = 3
+/world/maxy = 3
+/world/maxz = 2
+
+/proc/show_lerp(a, b, factor)
+	try
+		world.log << json_encode(lerp(a, b, factor))
+	catch(var/exception/e)
+		world.log << e.name
+
+/world/New()
+	show_lerp(1, 5, 1.5)
+	show_lerp(null, 5, 0.5)
+	show_lerp(5, null, 0.5)
+	show_lerp(null, null, null)
+	show_lerp(1, 2, null)
+	show_lerp(1, 1.#INF, 0)
+	show_lerp(1.#INF, 2, 1)
+	show_lerp(1, 2, "0.5")
+	show_lerp(1, 2, list(0.5))
+	show_lerp(1, "a", 0)
+	show_lerp("a", 1, 0)
+	show_lerp("a", 1, "b")
+	show_lerp(/datum, 1, 0.5)
+	show_lerp(new /datum, 1, 0.5)
+	show_lerp(list(1), list(2), 0)
+	var/vector/a = vector(1, 4)
+	var/vector/b = vector(2, 2, 6)
+	show_lerp(a, b, 0.5)
+	show_lerp(a, b, 0)
+	show_lerp(a, b, 1)
+	show_lerp(a, b, null)
+	show_lerp(a, b, vector(1, 2))
+	show_lerp(a, 0, 0.5)
+	show_lerp(null, b, 0.5)
+	var/result = lerp(a, b, 0)
+	world.log << "[result == a] [result == b]"
+	show_lerp(matrix(), matrix(2, 0, 4, 0, 2, 6), 0.5)
+	show_lerp(matrix(), 1, 1)
+	show_lerp(locate(1, 1, 1), pixloc(43, 23, 1), 0.5)
+	show_lerp(locate(1, 1, 1), locate(3, 3, 1), 0.5)
+	show_lerp(locate(1, 1, 1), locate(3, 3, 2), 0)
+	del world

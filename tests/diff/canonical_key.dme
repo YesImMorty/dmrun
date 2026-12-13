@@ -1,0 +1,23 @@
+// Empty input and nonempty text that normalizes to "" have different DM types.
+/proc/record(label, v)
+    var/a = ckey(v)
+    var/b = ckeyEx(v)
+    world.log << "[label] [istext(a)]/[isnull(a)] <[a]> [istext(b)]/[isnull(b)] <[b]>"
+
+/world/New()
+    record("fake", "@Test A.B-_C!99@")
+    record("empty", "")
+    record("punctuation", " .! ")
+    record("null", null)
+    record("number", 42)
+    record("list", list("A"))
+    record("path", /mob)
+    var/mob/M = new
+    M.key = "Some.Name"
+    record("mob", M)
+    var/ascii = ""
+    for(var/i in 1 to 127)
+        ascii += ascii2text(i)
+    record("ascii", ascii)
+    world.log << "extended <[ckeyEx("Åß中Ａ１２３")]>"
+    shutdown()

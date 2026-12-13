@@ -1,0 +1,383 @@
+//! DreamDaemon 516 live listings. 0xaa replaces a listing, 0xae renews it.
+//! Both identify this boot by the same 32-bit ID, including after reconnects.
+use super::{connect_stream, invalid, runsub_decrypt, runsub_encrypt};
+use md5::{Digest, Md5};
+use std::io::{self, Read, Write};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Duration;
+
+fn md5(text: &str) -> String {
+    format!("{:x}", Md5::digest(text.as_bytes()))
+}
+
+pub fn listing_password(password: &str) -> String {
+    format!("X{}", md5(&format!("hub{password}{}", md5(password))))
+}
+
+/// DM-visible hash for an explicitly assigned string, including "".
+pub fn hash_hub_password(password: &str) -> String {
+    md5(&listing_password(password))
+}
+
+pub enum Password<'a> {
+    Unset,
+    Null,
+    Text(&'a str),
+}
+
+impl Password<'_> {
+    pub fn wire(&self) -> String {
+        match self {
+            Self::Unset => String::new(),
+            Self::Null => format!("X{}", md5("hub")),
+            Self::Text(text) => listing_password(text),
+        }
+    }
+
+    pub fn runtime(&self) -> String {
+        match self {
+            Self::Text(text) => hash_hub_password(text),
+            _ => md5(&self.wire()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub hub: String,
+    pub password: String,
+    pub name: String,
+    pub status: String,
+    pub port: u16,
+    pub players: u32,
+    pub game_state: u32,
+    pub version: u32,
+}
+
+fn string(out: &mut Vec<u8>, value: &str) -> io::Result<()> {
+    if value.as_bytes().contains(&0) || value.len() + out.len() >= u16::MAX as usize {
+        return Err(invalid("invalid Hub listing string"));
+    }
+    out.extend_from_slice(value.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+impl Listing {
+    fn record(&self, id: u32, visible: bool, revision: u8) -> io::Result<Vec<u8>> {
+        let mut out = id.to_le_bytes().to_vec();
+        out.extend([visible as u8, 1]);
+        if visible {
+            out.extend(u32::from(self.port).to_le_bytes());
+            for field in [&self.name, &self.password, &self.status] {
+                string(&mut out, field)?;
+            }
+            out.extend(0u32.to_le_bytes());
+            out.extend(self.version.to_le_bytes());
+            string(&mut out, &self.hub)?;
+            string(&mut out, "default")?;
+            // DM version, dedicated daemon, OS (Windows = 1, Linux = 2).
+            for n in [516u32, 2, if cfg!(windows) { 1 } else { 2 }] {
+                out.extend(n.to_le_bytes());
+            }
+            string(&mut out, &md5(""))?;
+            out.extend(516u32.to_le_bytes());
+            out.extend(self.players.to_le_bytes());
+            out.push(revision);
+            out.extend([0; 3]); // optional host, address and auxiliary string
+            out.extend((u32::from(self.game_state == 1) << 1).to_le_bytes());
+            out.extend(self.players.to_le_bytes());
+        }
+        Ok(out)
+    }
+}
+
+fn frame(w: &mut impl Write, kind: u16, data: &[u8]) -> io::Result<()> {
+    let size = u16::try_from(data.len()).map_err(|_| invalid("Hub message too large"))?;
+    w.write_all(&kind.to_be_bytes())?;
+    w.write_all(&size.to_be_bytes())?;
+    w.write_all(data)
+}
+
+fn read(r: &mut impl Read) -> io::Result<(u16, Vec<u8>)> {
+    let mut header = [0; 4];
+    r.read_exact(&mut header)?;
+    let mut data = vec![0; u16::from_be_bytes([header[2], header[3]]) as usize];
+    r.read_exact(&mut data)?;
+    Ok((u16::from_be_bytes([header[0], header[1]]), data))
+}
+
+fn exchange(address: &str, kind: u16, body: &[u8]) -> io::Result<i8> {
+    let mut socket = connect_stream(address, Duration::from_secs(2))?;
+    frame(&mut socket, 0x7b, &[4, 2, 0, 0, 2, 0, 0, 0])?;
+    let (hello, data) = read(&mut socket)?;
+    if hello != 0x42 || data.len() < 20 {
+        return Err(invalid("invalid Hub greeting"));
+    }
+    let key = u32::from_le_bytes(data[12..16].try_into().unwrap());
+    frame(&mut socket, 0xdb, &[2, 0, 1, 0, 4, 2, 0x99, 6, 0])?;
+    frame(&mut socket, kind, &runsub_encrypt(body, key))?;
+    for _ in 0..4 {
+        let (kind, body) = read(&mut socket)?;
+        if kind == 0xdb {
+            continue;
+        }
+        if kind != 0x43 {
+            break;
+        }
+        let response = runsub_decrypt(&body, key)?;
+        if let Some(&code) = response.first() {
+            if (code as i8) >= 0 {
+                return Ok(code as i8);
+            }
+        }
+        return Err(invalid("Hub declined listing request"));
+    }
+    Err(invalid("missing Hub listing response"))
+}
+
+enum Command {
+    Publish(Option<Listing>),
+    Stop(mpsc::Sender<()>),
+}
+
+struct Publisher {
+    tx: mpsc::Sender<Command>,
+    last: Option<Listing>,
+}
+
+impl Publisher {
+    fn new(address: String, interval: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || worker(&address, interval, rx));
+        Self { tx, last: None }
+    }
+
+    fn update(&mut self, desired: Option<Listing>) {
+        if self.last != desired {
+            let _ = self.tx.send(Command::Publish(desired.clone()));
+            self.last = desired;
+        }
+    }
+
+    fn stop(self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Command::Stop(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+fn worker(address: &str, interval: Duration, rx: mpsc::Receiver<Command>) {
+    let id = rand::random::<u32>();
+    let mut desired: Option<Listing> = None;
+    let mut published: Option<Listing> = None;
+    let mut revision = 1u8;
+    let mut confirmed = false;
+    let mut delay = interval;
+    loop {
+        let mut stopping = None;
+        let command = if desired.is_none() && published.is_none() {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(delay) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        for command in command.into_iter().chain(rx.try_iter()) {
+            match command {
+                Command::Publish(listing) => desired = listing,
+                Command::Stop(done) => {
+                    stopping = Some(done);
+                    desired = None;
+                    break;
+                }
+            }
+        }
+        let result = (|| -> io::Result<()> {
+            if let Some(old) = published.as_ref() {
+                if desired
+                    .as_ref()
+                    .is_none_or(|new| new.hub != old.hub || new.port != old.port)
+                {
+                    exchange(address, 0xaa, &old.record(id, false, revision)?)?;
+                    published = None;
+                }
+            }
+            if let Some(listing) = &desired {
+                if confirmed && published.as_ref() == Some(listing) {
+                    let mut ping = id.to_le_bytes().to_vec();
+                    ping.extend(listing.players.to_le_bytes());
+                    let seconds = exchange(address, 0xae, &ping)?;
+                    if seconds > 0 {
+                        delay = interval.max(Duration::from_secs(seconds as u64));
+                        return Ok(());
+                    }
+                }
+                if published.as_ref() != Some(listing) {
+                    revision = if revision >= 254 { 1 } else { revision + 1 };
+                }
+                let record = listing.record(id, true, revision)?;
+                // A lost acknowledgment can still leave a live listing. Retain
+                // its identity so a subsequent hide or shutdown withdraws it.
+                published = Some(listing.clone());
+                confirmed = false;
+                exchange(address, 0xaa, &record)?;
+                confirmed = true;
+            }
+            delay = interval;
+            Ok(())
+        })();
+        if let Some(done) = stopping {
+            let _ = done.send(());
+            break;
+        }
+        if let Err(error) = result {
+            eprintln!("[hub] {error}");
+            delay = interval;
+        }
+    }
+}
+
+static PUBLISHER: OnceLock<Mutex<Option<Publisher>>> = OnceLock::new();
+
+pub fn update(listing: Option<Listing>) {
+    if listing.is_none() && PUBLISHER.get().is_none() {
+        return;
+    }
+    let mut publisher = PUBLISHER
+        .get_or_init(|| {
+            // DM shutdown() calls process::exit. Rust stack guards do not run there.
+            unsafe extern "C" {
+                fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+            }
+            unsafe {
+                atexit(stop);
+            }
+            Mutex::new(None)
+        })
+        .lock()
+        .unwrap();
+    let worker = publisher.get_or_insert_with(|| {
+        let address = dmrun_core::settings::env_var("DMRUN_BYOND_HUB_ADDR")
+            .ok()
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| "hub.byond.com:6001".into());
+        Publisher::new(address, Duration::from_secs(30))
+    });
+    worker.update(listing);
+}
+
+pub extern "C" fn stop() {
+    if let Some(publisher) = PUBLISHER.get().and_then(|m| m.lock().ok()?.take()) {
+        publisher.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn password_vectors_from_dreamdaemon_516_1689() {
+        assert_eq!(Password::Unset.runtime(), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(Password::Null.runtime(), "f3071cca9329a2d4e8450a15b8ab85bc");
+        assert_eq!(
+            hash_hub_password("FixtureSeed"),
+            "3ed10ba82b4004ad58863deedc6a2101"
+        );
+        assert_eq!(
+            hash_hub_password("AnotherFixture"),
+            "dd7d3d4d18ca80c5222f9a66551ccc11"
+        );
+        assert_eq!(hash_hub_password(""), "492c074e825fa743544f1d2f98869426");
+    }
+
+    #[test]
+    fn tcp_hub_register_update_heartbeat_hide_and_shutdown() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        let hub = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut peer, _) = server.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                assert_eq!(
+                    read(&mut peer).unwrap(),
+                    (123, vec![4, 2, 0, 0, 2, 0, 0, 0])
+                );
+                let mut hello = [0; 29];
+                let key = 0x9055_7722u32;
+                hello[12..16].copy_from_slice(&key.to_le_bytes());
+                frame(&mut peer, 66, &hello).unwrap();
+                assert_eq!(
+                    read(&mut peer).unwrap(),
+                    (219, vec![2, 0, 1, 0, 4, 2, 153, 6, 0])
+                );
+                let (kind, body) = read(&mut peer).unwrap();
+                frame(&mut peer, 219, &[]).unwrap();
+                frame(&mut peer, 67, &runsub_encrypt(&[30, 0], key)).unwrap();
+                tx.send((kind, runsub_decrypt(&body, key).unwrap()))
+                    .unwrap();
+            }
+        });
+        let mut world = Listing {
+            hub: "Fixture.World".into(),
+            password: listing_password("FixtureSeed"),
+            name: "FirstName".into(),
+            status: "FirstStatus".into(),
+            port: 40380,
+            players: 0,
+            game_state: 0,
+            version: 0,
+        };
+        let mut publisher = Publisher::new(address, Duration::from_millis(180));
+        let next = || rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        publisher.update(Some(world.clone()));
+        let (kind, registration) = next();
+        let id = registration[..4].to_vec();
+        assert_eq!(kind, 170);
+        // Independent plaintext capture from the stock listing serializer.
+        let mut expected = id.clone();
+        expected.extend_from_slice(
+            b"\x01\x01\xbc\x9d\0\0FirstName\0Xd4939a2debc2a28e69f6e347feba283c\0FirstStatus\0",
+        );
+        expected.extend([0; 8]);
+        expected.extend_from_slice(b"Fixture.World\0default\0\x04\x02\0\0\x02\0\0\0");
+        expected.extend((if cfg!(windows) { 1u32 } else { 2 }).to_le_bytes());
+        expected.extend_from_slice(b"d41d8cd98f00b204e9800998ecf8427e\0\x04\x02\0\0");
+        expected.extend([0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(registration, expected);
+
+        world.status = "new status".into();
+        world.players = 3;
+        publisher.update(Some(world.clone()));
+        publisher.update(Some(world.clone()));
+        let (kind, update) = next();
+        assert_eq!(kind, 170);
+        assert_eq!(&update[..4], id);
+        assert!(update.windows(11).any(|bytes| bytes == b"new status\0"));
+        assert_eq!(update[update.len() - 4..], 3u32.to_le_bytes());
+        let mut heartbeat = id.clone();
+        heartbeat.extend(3u32.to_le_bytes());
+        assert_eq!(next(), (174, heartbeat));
+        publisher.update(None);
+        let mut hide = id;
+        hide.extend([0, 1]);
+        assert_eq!(next(), (170, hide.clone()));
+        publisher.update(Some(world));
+        let (_, reopened) = next();
+        let revision_offset = update.len() - 12;
+        assert_eq!(reopened[..revision_offset], update[..revision_offset]);
+        assert_eq!(reopened[revision_offset], update[revision_offset] + 1);
+        publisher.stop();
+        assert_eq!(next(), (170, hide));
+        hub.join().unwrap();
+    }
+}

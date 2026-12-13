@@ -1,0 +1,14 @@
+/world/New()
+    var/path = "dmrun-path-probe\\leaf.txt"
+    var/F = file(path)
+    world.log << "path=[F]"
+    text2file("ok", F)
+    world.log << "exists [fexists(path)] [fexists("dmrun-path-probe/leaf.txt")]"
+    fdel(F)
+    fdel("dmrun-path-probe/")
+    var/icon_file = file("icons\\walls.dmi")
+    var/obj/O = new
+    O.icon = icon_file
+    var/icon_path = "[O.icon]"
+    world.log << "icon [!!O.icon] slash [!findtext(icon_path, ascii2text(92))] copy [!!fcopy_rsc(icon_file)]"
+    shutdown()

@@ -1,0 +1,24 @@
+/world/New()
+ var/list/a = list("first")
+ var/list/inner = list(12, list(2))
+ var/list/wrapper = list(inner)
+ var/r = a.Insert(2, wrapper)
+ world.log << "[length(a)] [islist(a[2])] [a[2][1]] [r]"
+ var/list/b = list("a" = 5, "b" = 6)
+ a.Insert(1, b)
+ world.log << "[length(a)] [a[1]] [a[2]] [a["a"]] [a["b"]]"
+ var/list/c = list(1, 2)
+ world.log << "[c.Insert(0, list(4, 5), 3)] [length(c)] [c[3]] [c[4]] [c[5]]"
+ var/list/self = list(1, 2, 3)
+ var/next = self.Insert(2, 7, self, 8)
+ var/text = ""
+ for(var/item in self)
+  text += "([item])"
+ world.log << "[next] [length(self)] [text]"
+ var/list/repeated = list(1, 2, 3)
+ next = repeated.Insert(2, repeated, repeated)
+ world.log << "[next] [repeated.len] [repeated.Join("|")]"
+ var/list/appended = list(1, 2, 3)
+ next = appended.Insert(0, appended)
+ world.log << "[next] [appended.len] [appended.Join("|")]"
+ del(world)

@@ -1,0 +1,23 @@
+/world/New()
+    ..()
+    var/obj/O = new
+    O.pixel_x = 1
+    O.alpha = 255
+    animate(O, pixel_x = 9, alpha = 100, time = 3)
+    world.log << "first [O.pixel_x] [O.alpha]"
+    animate(pixel_x = 12, alpha = 200, time = 3)
+    world.log << "second [O.pixel_x] [O.alpha]"
+    animate(O, pixel_x = 5, flags = ANIMATION_RELATIVE, time = 2)
+    world.log << "relative [O.pixel_x]"
+    sleep(10)
+    world.log << "later [O.pixel_x] [O.alpha]"
+    var/image/balloon = image(loc = O)
+    balloon.alpha = 0
+    animate(balloon, pixel_y = 38, time = 20)
+    animate(alpha = 255, time = 2, flags = ANIMATION_PARALLEL)
+    world.log << "balloon rise [balloon.pixel_y] [balloon.alpha]"
+    animate(alpha = 0, time = 18)
+    world.log << "balloon fade [balloon.pixel_y] [balloon.alpha]"
+    sleep(20)
+    world.log << "balloon final [balloon.pixel_y] [balloon.alpha]"
+    del(world)

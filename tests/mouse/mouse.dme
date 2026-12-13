@@ -1,0 +1,85 @@
+/world/New()
+ world.maxx = 3
+ world.maxy = 1
+ world.maxz = 1
+ new /obj/source(locate(1,1,1))
+ new /obj/target(locate(2,1,1))
+ new /obj/particle_only(locate(3,1,1))
+ world.log << "ready [world.maxx] [world.maxy] [world.maxz] [isturf(locate(1,1,1))]"
+/obj/source
+ icon = 'mouse.dmi'
+ name = "drag source"
+/particles/probe
+ width = 64
+ count = 7
+ icon_state = list("spark" = 3, "smoke" = 1)
+/obj/source/New()
+ ..()
+ particles = new /particles/probe
+ var/icon/I = icon('mouse.dmi')
+ I.Blend("#ff0000", ICON_ADD)
+ particles.icon = I
+ particles.position = vector(2, 3, 4)
+ particles.drift = generator("sphere", 1, 2)
+ var/generator/G = generator("vector", vector(1,2), vector(3,4))
+ particles.velocity = G.Turn(90) * 2
+/obj/particle_only
+ name = "particle only"
+/obj/particle_only/New()
+ ..()
+ particles = new /particles/probe
+ var/icon/I = icon('mouse.dmi')
+ I.Blend("#00ff00", ICON_ADD)
+ particles.icon = list()
+ particles.icon[I] = 3
+ particles.icon['mouse.dmi'] = 1
+/obj/target
+ icon = 'mouse.dmi'
+ name = "drop target"
+/client
+ var/image/probe_image
+/client/New()
+ ..()
+ probe_image = image('mouse.dmi', locate(/obj/source) in world)
+ images += probe_image
+ winset(src, null, list("mapwindow.map.focus" = 1, "input.text" = "a & b; c"))
+ winshow(src, "test-window")
+ winshow(src, "test-window", 0)
+/client/verb/skin_probe()
+ set name = ".skin-probe"
+ world.log << "skin command invoked"
+/client/verb/flick_probe()
+ set name = ".flick-probe"
+ var/obj/source/O = locate() in world
+ flick("blink", O)
+ flick('mouse.dmi', O)
+ flick("image", probe_image)
+ var/obj/hidden = new
+ flick("hidden", hidden)
+ var/obj/arriving = new /obj/target(locate(3,1,1))
+ arriving.name = "arriving"
+ flick("arrival", arriving)
+/client/verb/particle_probe()
+ set name = ".particle-probe"
+ var/obj/source/O = locate() in world
+ O.particles.count = 12
+/client/MouseDown(obj, location, control, params)
+ world.log << "client-down [obj.name] [location.x] [control] [params2list(params)["shift"]]"
+ return ..()
+/client/MouseDrag(source, over, src_location, over_location, src_control, over_control, params)
+ world.log << "client-drag [source.name] [over.name] [src_location.x] [over_location.x]"
+ return ..()
+/client/MouseDrop(source, over, src_location, over_location, src_control, over_control, params)
+ world.log << "client-drop [source.name] [over.name] [src_location.x] [over_location.x] [src_control] [over_control]"
+ return ..()
+/client/MouseUp(obj, location, control, params)
+ world.log << "client-up [obj.name] [location.x]"
+ return ..()
+/obj/source/MouseDown(location, control, params)
+ world.log << "atom-down [location.x] [control]"
+/obj/source/MouseDrag(over, src_location, over_location, src_control, over_control, params)
+ world.log << "atom-drag [over.name] [src_location.x] [over_location.x]"
+/obj/source/MouseDrop(over, src_location, over_location, src_control, over_control, params)
+ world.log << "atom-drop [over.name] [src_location.x] [over_location.x]"
+/obj/target/MouseUp(location, control, params)
+ world.log << "atom-up [location.x]"

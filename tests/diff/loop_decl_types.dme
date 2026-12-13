@@ -1,0 +1,17 @@
+/datum/item
+/datum/box
+ var/datum/item/child
+/world/New()
+ var/datum/box/B = new
+ for(var/datum/box/entry as anything in list(B))
+  entry.child = new
+  world.log << "loop [istype(entry)] [istype(entry.child)]"
+ for(var/datum/box/entry in list(B))
+  entry.child = new
+  world.log << "filtered [istype(entry)] [istype(entry.child)]"
+ var/list/association = list()
+ association[B] = 7
+ for(var/datum/box/key, value in association)
+  key.child = new
+  world.log << "pairs [istype(key)] [istype(key.child)] [value]"
+ del(world)
