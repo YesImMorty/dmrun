@@ -89,3 +89,8 @@ jobs:
         run: |
           node build.mjs
           node test/extension.test.mjs
+
+      - name: Validate federation & mirror registry schema
+        run: |
+          node --test hub/federation.test.mjs
+          node hub/validate-federation.mjs

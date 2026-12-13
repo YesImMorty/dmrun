@@ -10,8 +10,9 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="https://dmrun.org"><img src="https://img.shields.io/badge/官网-dmrun.org-f59e0b.svg" alt="官网: dmrun.org" /></a>
   <a href="README.md">English</a> ·
-  <a href="https://dmrun.org">在线门户</a> ·
+  <a href="https://dmrun.org">官方网站</a> ·
   <a href="docs/architecture.md">架构说明</a> ·
   <a href="docs/deployment.md">生产部署</a> ·
   <a href="docs/byond-compat.md">BYOND 互通</a>
@@ -19,29 +20,71 @@
 
 ---
 
-DMRun 直接从 `.dme` 入口编译并运行**未经修改的 DreamMaker 代码库**（覆盖 `/tg/station`、NovaSector、Goonstation 等大型 Space Station 13 代码库），提供：
+DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）代码库**（如 `/tg/station`、NovaSector、Goonstation 等大型 Space Station 13 项目），提供完整的现代服务端与客户端方案：
 
-- **内置浏览器客户端（`client/`）** — TypeScript 实现，支持 WebGPU / WebGL2 / Canvas 自动降级渲染、TGUI 与 `.dmf` 皮肤窗口、粒子系统、WebAudio + Tracker 模块音乐，以及增量/二进制视野流。
-- **跨平台原生桌面客户端（`native-client/`）** — 基于 Rust + `wgpu` + 系统硬件合成 WebView（Windows WebView2 / Linux WebKitGTK），内置社区启动器、空间音频、增量差分热更新与 `dmrun://` 协议唤醒。
-- **BYOND 516 双向互通** — 支持浏览器与原版 `DreamSeeker` 连接同一 DMRun 世界（`--byond-native`），也支持通过 `dmrun bridge` 从浏览器连接原版 `DreamDaemon`，兼容 `world.Export()` / `world.Topic()` 与 BYOND 516 二进制存档读取。
-- **按玩家语言的运行期本地化** — 插值字符串在输出给客户端前保留模板与实参，既不破坏 DM 代码侧的规范英文语义，又允许不同语言玩家在同一世界实时看到各自语言的文本。
-- **完整的开发与运维生态** — 包含 `dmrun-lsp` / `dmrun-dap`、VS Code 扩展、`.dmrunpkg` 打包器、DMRun Studio 控制台（服主台 / 开发者 / 绘图师 DMI-GAGS-DMM 工坊）、运行中热重载、Prometheus 指标，以及无服务器社区大厅（`services/cf-hub/`）。
+- **高性能 64 位服务端（`server/`）** — 用 Rust 重写，告别 32 位内存上限和老旧解释器卡顿；脚本运行比原版 BYOND 516 快近 9 倍，单服可轻松支撑**几百人同时在线**，支持缓存秒启、不停服热重载以及内置 `rust-g`。
+- **免安装网页客户端（`client/`）** — 打开浏览器就能玩，支持显卡硬件渲染、可选柔和光影、完整 TGUI 窗口、暗色界面与音效。
+- **跨平台原生桌面客户端（`native-client/`）** — 支持 Windows 与 Linux，现代显卡加速（稳定 60–144+ FPS），自带服务器大厅与空间音效。
+- **联邦化 Hub 与全链路镜像站支持** — 不依赖单一中心节点：社区可以自建独立的联邦 Hub 互通服务器列表，服务器大厅、网页门户与客户端下载全部支持配置区域镜像站并自动故障切换，各地玩家都能高速直连。
+- **可选的现代特性（均可自由开关）** — 支持**真实光影**、**不走格子自由移动**与**真实物体碰撞**，想开就开、想关就关，默认完全保留原版 BYOND 的经典玩法和手感。
+- **兼容原版 BYOND 516** — 支持浏览器与原版 `DreamSeeker` 进同一个服（`--byond-native`），也支持把现有 `DreamDaemon` 桥接到浏览器里玩（`dmrun bridge`），并支持读取 BYOND 516 存档。
+- **配套开发与开服工具** — 支持按玩家语言实时切换界面与文本，自带 VS Code 插件、代码提示与调试器、一键打包工具，以及集成了服主后台和素材/地图编辑的 DMRun Studio。
 
-![DMRun 原生桌面客户端实机画面：GPU 2D DDA 柔和射线光影与高级显示设置](docs/showcase-native.png)
+![DMRun 原生桌面客户端画面：柔和射线阴影与显示设置](docs/showcase-native.png)
 
-## 实机演示
+## 性能与 BYOND 516 对比
 
-### 浏览器 Web 客户端（免安装 WebGPU / WebGL2）
+传统 32 位 BYOND 服务端在在线人数超过 100–150 人后，往往会遇到 CPU 吃满、时间膨胀严重甚至触碰 3–4 GB 内存上限崩溃的问题。DMRun 用 64 位 Rust 和现代显卡渲染重做了整个链路，让单台服务器也能稳定承载**几百人同时在线**。
 
-直接在现代浏览器中进入 DMRun 世界，内置 GPU 2D DDA 柔和射线阴影、HDR 辉光、ACES 电影级色调映射、表面高光、完整 TGUI 窗口以及暗色聊天/状态栏：
+| 对比项目 | 原版 BYOND 516 / 传统方式 | DMRun | 差距 |
+| --- | --- | --- | --- |
+| **脚本运行速度**（[`bench.dme`](examples/bench/bench.dme)，100 万次循环） | 约 3.5 秒（`DreamDaemon 516.1688`） | **0.39 秒**（开启可选 JIT 后更快） | **快约 8.9 倍（耗时减少 89%）** |
+| **大型 SS13 代码库启动**（完整 255×255 空间站代码库） | 完整编译通常需要 25–60 秒以上 | 冷解析 **5.3 秒** / 热缓存 **0.15 秒**（整服就绪 **2.8 秒**） | **热解析耗时减少 97%** |
+| **300 人同服在线压测**（300 名玩家同时移动） | 传统 32 位单线程服务端容易卡顿 | **0.1 秒**全员接入，**0 次**掉帧超时，内存仅 **211 MB** | 稳定承载 **300+ 人同服** |
+| **完整 255×255 SS13 200 并发压测** | 32 位内存上限约 3–4 GB，百人以上易卡顿或爆内存 | **1.0 秒**接入 200 并发，稳态帧耗时 **0.5 毫秒**，内存 **969 MB** | 轻松支持**数百人大型服**，无 4 GB 内存上限 |
+| **画面同步网络流量**（连续移动 27 帧） | 106 KB（未压缩整帧数据） | **1.7 KB**（二进制增量 + 压缩） | **节省 98% 带宽** |
 
-![DMRun Web 浏览器客户端实机画面：柔和射线光影与画面特效设置](docs/showcase-web.png)
+*测试环境为 Linux x86_64 下的默认 Release 构建（未开启可选 JIT）；BYOND 516.1688 对比基线见 [`examples/bench/bench.log`](examples/bench/bench.log)。*
+
+## 画面展示
+
+### 浏览器网页客户端（免安装，即点即玩）
+
+直接在现代浏览器中进入游戏，支持柔和光影、画面特效、完整 TGUI 界面以及暗色聊天与状态栏：
+
+![DMRun 网页客户端画面：柔和射线阴影与画面特效设置](docs/showcase-web.png)
 
 ### 统一启动器与 DMRun Studio
 
-通过联邦大厅一键发现并进入各社区服务器（支持原生客户端增量热更新与浏览器即点即玩），并在 DMRun Studio 中进行服主运维、热重载调试以及 `.dmi` / GAGS / `.dmm` 资源工坊编辑：
+一站式浏览和进入各个社区服务器（原生客户端与浏览器均可一键启动），同时提供服主管理后台以及精灵、GAGS 与地图在线编辑：
 
-![DMRun 统一启动器与 DMRun Studio 界面展示](docs/showcase-ecosystem.png)
+![DMRun 统一启动器与 DMRun Studio](docs/showcase-ecosystem.png)
+
+## 可选特性（自由开关，默认兼容原版）
+
+下面这些特性全部是**可选的**——老代码库不改一行代码就能保持原版 BYOND 的手感与规则，服主和玩家也可以按需随时开启或关闭：
+
+### 1. 真实光影（可开关）
+支持实时计算墙体、门窗与立柱后的柔和视线阴影，并可选开启平滑光照、轻微辉光、表面高光与电影级调色。玩家在设置面板里可以逐项开关 **柔和射线光影** 及各项画面效果，也可以一键切到 **极速/低配**（核显与低配机同样流畅）或 **像素锐利** 回归经典画风。
+
+### 2. 不走格子自由移动（可开关）
+打破传统 BYOND 只能一格一格跳的限制，支持丝滑的像素级自由移动（`step_x` / `step_y` / `step_size`），即使在公网高延迟下也能保持流畅的移动过渡。普通走格子服务器默认不受任何影响；服主可通过 `DMRUN_PIXEL_MOVEMENT=0` 全局关闭，也可按世界或角色单独控制，玩家同样能在客户端设置中随时关闭平滑移动与移动预测。
+
+### 3. 真实物体碰撞（可开关）
+不再粗暴地把所有物品都当成一整个方块来挡路，支持按物体真实尺寸和像素碰撞盒进行碰撞与遮挡判定（包括跨越多个格子的超大物体），同时支持基于真实碰撞盒的范围查询（`bounds()`、`obounds()`、`bounds_dist()`）。只有配置了自定义碰撞盒或自由移动的物体才会启用，普通整格物体沿用原版碰撞逻辑，没有额外性能开销。
+
+## 联邦化 Hub 与镜像站支持
+
+DMRun 不把社区绑定在某一个中心服务器上。任何社区都可以独立部署自己的 Hub（`services/cf-hub/`），跨多个 Hub 联邦聚合服务器列表；同时，服务器目录、网页门户以及客户端下载**全部支持镜像站**，桌面启动器与网页端内置多镜像自动容灾与切换，确保不同地区的玩家都能顺畅访问。
+
+- **通过 GitHub PR 接入联邦 Hub / 种子镜像**：修改 [`hub/federation.json`](hub/federation.json) 提交 PR，CI 会自动检查 HTTPS、目录接口与公钥一致性，合并后自动同步到 `dmrun.org`。
+- **动态镜像站自助注册**：临时或自维护镜像站也可以直接调用 `POST https://dmrun.org/api/v1/mirrors/register` 免 PR 注册并自动探活，详见 [`hub/README.md`](hub/README.md)。
+
+## 已入驻社区
+
+- **TianGuan13（天关13）** — [spacestation14cn.com](https://spacestation14cn.com)
+
+如果你的社区也部署了 DMRun 公开服，欢迎接入联邦 Hub，或提交 PR 将社区添加到这里。
 
 ## 快速开始
 
@@ -112,7 +155,7 @@ dmrun/
 ├── native-client/          # 跨平台 Rust 原生桌面客户端（wgpu + egui + WebView + Rodio）
 ├── studio/                 # DMRun Studio 控制台前端
 ├── services/cf-hub/        # 无服务器社区大厅与发行版分发 CDN（Cloudflare Workers + D1）
-├── hub/byond-auth/         # 用于 BYOND 一键验签的极简 DM 世界
+├── hub/                    # 联邦 Hub 与镜像站清单 (`federation.json`) 及 BYOND 一键验签世界
 ├── tools/
 │   ├── dm-lsp/             # DreamMaker 语言服务器 (`dmrun-lsp`) 与调试适配器 (`dmrun-dap`)
 │   ├── dm-pack/            # 可移植 `.dmrunpkg` 打包与 `.rsc` 检查工具

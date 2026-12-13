@@ -779,9 +779,12 @@ assert.equal(takePosted().dmrunLog.message, 'unhandled rejection: bad value');
     assert.equal(f3Ev.defaultPrevented, true, 'window bubble shield must prevent F3 browser find');
     assert.equal(postedMsgs.some(m => m.dmrunHotkey), false, 'normal TGUI F3 should not double-post dmrunHotkey');
 
-    // Ctrl+S, Ctrl+F, Alt+ArrowLeft, BrowserBack prevented; Ctrl+C/V/A/Z/Y preserved.
+    // Ctrl+S, Ctrl+F, Ctrl+D, Ctrl+A (on body), Alt+ArrowLeft, BrowserBack prevented; Ctrl+C/V/X/A/Z/Y preserved in text inputs.
     assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyS', key: 's', ctrlKey: true }).defaultPrevented, true);
     assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyF', key: 'f', ctrlKey: true }).defaultPrevented, true);
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyD', key: 'd', ctrlKey: true }).defaultPrevented, true);
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyA', key: 'a', ctrlKey: true }).defaultPrevented, true, 'Ctrl+A must not select all outside text inputs');
+    assert.equal(fireKey(doc.body, 'keydown', { code: 'KeyC', key: 'c', ctrlKey: true }).defaultPrevented, false, 'Ctrl+C preserved for copying text');
     assert.equal(fireKey(doc.body, 'keydown', { code: 'ArrowLeft', key: 'ArrowLeft', altKey: true }).defaultPrevented, true);
     assert.equal(fireKey(doc.body, 'keydown', { code: 'BrowserBack', key: 'BrowserBack' }).defaultPrevented, true);
     for (const [code, key] of [['KeyC', 'c'], ['KeyV', 'v'], ['KeyX', 'x'], ['KeyA', 'a'], ['KeyZ', 'z'], ['KeyY', 'y']]) {

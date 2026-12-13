@@ -10,8 +10,9 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="https://dmrun.org"><img src="https://img.shields.io/badge/website-dmrun.org-f59e0b.svg" alt="Website: dmrun.org" /></a>
   <a href="README_zh.md">简体中文</a> ·
-  <a href="https://dmrun.org">Web Portal</a> ·
+  <a href="https://dmrun.org">Official Website</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="docs/deployment.md">Deployment</a> ·
   <a href="docs/byond-compat.md">BYOND Interop</a>
@@ -19,29 +20,71 @@
 
 ---
 
-DMRun compiles and executes unmodified `.dme` DreamMaker codebases (including large Space Station 13 codebases such as `/tg/station`, NovaSector, and Goonstation) on a standalone Rust server, with:
+DMRun runs unmodified DreamMaker (`.dme`) worlds — including full-scale Space Station 13 codebases like `/tg/station`, NovaSector, and Goonstation — on a modern 64-bit Rust server, with:
 
-- **Built-in Web Client (`client/`)** — TypeScript client with WebGPU / WebGL2 / Canvas rendering, TGUI and `.dmf` skin windows, particle emitters, WebAudio + tracker music, and delta/binary view streaming.
-- **Cross-Platform Native Desktop Client (`native-client/`)** — Rust + `wgpu` + OS-composited WebView (WebView2 / WebKitGTK) desktop client with built-in launcher, spatial audio, auto-updater with delta patches, and `dmrun://` protocol handling.
-- **BYOND 516 Interoperability** — Connect browsers and stock `DreamSeeker` clients to the same DMRun server (`--byond-native`), bridge browsers to stock `DreamDaemon` servers (`dmrun bridge`), exchange `world.Export()` / `world.Topic()` packets, and read BYOND 516 binary savefiles.
-- **Per-Player Runtime Localization** — Interpolated DM strings preserve their template and arguments until client output, keeping canonical DM semantics intact while rendering each player's chosen locale.
-- **Complete Developer & Operator Ecosystem** — Built-in `dmrun-lsp` / `dmrun-dap`, VS Code extension, `.dmrunpkg` bundler, DMRun Studio web console (Operator / Developer / Atelier DMI-GAGS-DMM tools), hot reload, Prometheus metrics, and a Serverless Cloudflare Workers Hub (`services/cf-hub/`).
+- **Fast 64-Bit Server (`server/`)** — Runs DM code ~9× faster than BYOND 516, with no 32-bit memory ceiling. Built to host **hundreds of players on one server**, with near-instant cached restarts, live hot reload, and built-in `rust-g`.
+- **Zero-Install Web Client (`client/`)** — Play straight in a modern browser with hardware-accelerated graphics, optional soft shadows and lighting effects, full TGUI windows, dark mode, and audio.
+- **Native Desktop Client (`native-client/`)** — Cross-platform Windows & Linux app with modern GPU acceleration (60–144+ FPS), a built-in server launcher, and spatial audio.
+- **Federated Hub & Full Mirror Support** — No single point of failure: communities can self-host independent federated hubs, and everything — server listings, web portal, and client downloads — works seamlessly through regional mirrors with automatic failover.
+- **Optional Modern Features (All Toggleable)** — Turn on **real-time lighting & shadows**, **free non-grid movement**, and **real object collision** whenever you want, or leave them off for 100% classic tile-based BYOND behavior.
+- **BYOND 516 Interop** — Let browser players and stock `DreamSeeker` clients join the same server (`--byond-native`), bridge browsers to an existing `DreamDaemon` server (`dmrun bridge`), and read BYOND 516 savefiles.
+- **Built-In Creator & Host Tools** — Per-player live localization, VS Code extension with LSP & debugger, `.dmrunpkg` packaging, and DMRun Studio (server manager + sprite/GAGS/map editor).
 
-![DMRun Native Desktop Client running Space Station 13 with GPU 2D DDA Soft Ray Shadows and Display Settings](docs/showcase-native.png)
+![DMRun Native Desktop Client running Space Station 13 with Soft Ray Shadows and Display Settings](docs/showcase-native.png)
+
+## Performance vs. BYOND 516
+
+Legacy 32-bit BYOND servers struggle with CPU bottlenecks, a ~3–4 GB memory ceiling, and heavy time dilation once population climbs past 100–150 players. DMRun replaces both the server runtime and the rendering/network stack so a single server can comfortably handle **hundreds of concurrent players**.
+
+| Benchmark | Stock BYOND 516 / Baseline | DMRun | Difference |
+| --- | --- | --- | --- |
+| **DM script execution** ([`bench.dme`](examples/bench/bench.dme), 1M loop iterations) | ~3.5 s (`DreamDaemon 516.1688`) | **0.39 s** (even faster with optional JIT) | **~8.9× faster (-89% time)** |
+| **Large SS13 codebase startup** (full 255×255 `/tg/station`-class `.dme`) | 25–60+ s typical full compile | **5.3 s** cold / **0.15 s** cached parse (**2.8 s** full boot) | **-97% warm parse time** |
+| **300 active players moving at once** (`examples/hello/hello.dme`) | Legacy 32-bit single-threaded server | **300/300** joined in **0.1 s**, **0** tick overruns, **211 MB** RAM | Scales smoothly to **300+ players** |
+| **200 concurrent connections on full 255×255 SS13** | 32-bit ~3–4 GB RAM ceiling; heavy lag above 100–150 players | **200/200** connected in **1.0 s**, **0.5 ms** steady p95 tick, **969 MB** RAM | **Hundreds of players**, no 32-bit OOM |
+| **Movement network traffic** (27 frames) | 106 KB (uncompressed full snapshots) | **1.7 KB** (binary delta + compression) | **-98% bandwidth** |
+
+*Measured on Linux x86_64 with the standard release build (before enabling optional Cranelift JIT). BYOND 516.1688 baseline is recorded in [`examples/bench/bench.log`](examples/bench/bench.log).*
 
 ## Showcase
 
-### Browser Web Client (Zero-Install WebGPU / WebGL2)
+### Browser Web Client (Play Without Installing)
 
-Join any DMRun world straight from a modern browser with GPU 2D DDA soft ray shadows, HDR bloom, ACES filmic tone mapping, surface specular highlights, full TGUI windows, and dark-mode chat/stat panels:
+Join any DMRun server right from your browser with smooth lighting, soft ray-cast shadows, full TGUI windows, and dark-mode chat and status panels:
 
 ![DMRun Web Client running Space Station 13 in the browser with Soft Ray Shadows and Picture Effects](docs/showcase-web.png)
 
 ### Unified Launcher & DMRun Studio
 
-Discover community stations across federated hubs, launch native or browser sessions with one click, and edit `.dmi` sprites, GAGS configs, and `.dmm` maps with live hot-reload in DMRun Studio:
+Browse servers, join via desktop or browser in one click, and manage servers or edit `.dmi` sprites, GAGS assets, and `.dmm` maps with live hot reload:
 
 ![DMRun Unified Launcher and DMRun Studio side-by-side](docs/showcase-ecosystem.png)
+
+## Optional Features (Toggle On or Off Anytime)
+
+Every enhancement below is completely optional. Existing tile-based BYOND worlds run with classic behavior out of the box, and servers or players can switch these features on or off individually:
+
+### 1. Real-Time Lighting & Shadows
+Walls, pillars, windows, and airlocks can cast smooth, real-time line-of-sight shadows, paired with optional smooth lighting, subtle bloom, surface highlights, and filmic color grading. Players can toggle **Soft Ray Shadows** or any visual effect individually in Settings — or pick **Performance** (great for integrated GPUs) or **Crisp Pixel** for the classic BYOND look.
+
+### 2. Free Non-Grid Movement (No Tile Snapping)
+Break free from stiff tile-by-tile movement with smooth pixel-level movement (`step_x`, `step_y`, `step_size`) and fluid interpolation even over high-ping connections. Classic grid-based worlds remain completely unaffected unless they opt in. Hosts can disable it globally (`DMRUN_PIXEL_MOVEMENT=0`) or per world/mob, and players can toggle **Smooth Movement** and **Movement Prediction** directly in client settings.
+
+### 3. Real Object Collision
+Instead of treating every object as a rigid full tile, worlds can opt into true pixel-accurate bounding boxes (`bound_x`, `bound_y`, `bound_width`, `bound_height`), multi-tile oversized objects, and accurate hit/overlap checks (`bounds()`, `obounds()`, `bounds_dist()`). Only objects with custom bounds or pixel movement use this path — standard tile objects keep classic BYOND collision with zero extra overhead.
+
+## Federated Hub & Mirrors
+
+DMRun does not lock communities into a single central hub. Any community can run its own Hub (`services/cf-hub/`), federate server lists across multiple hubs, and deploy regional mirrors for the server directory, web portal, and client downloads — with automatic failover built into both the desktop launcher and web portal.
+
+- **Add a Federated Hub or Bootstrap Mirror via PR**: Edit [`hub/federation.json`](hub/federation.json) and open a Pull Request. CI automatically verifies HTTPS, directory health, and cryptographic key parity, then syncs bootstrap mirrors to `dmrun.org` on merge.
+- **Dynamic Mirror Self-Registration**: Mirrors can also register and refresh directly via `POST https://dmrun.org/api/v1/mirrors/register` with zero PR overhead. See [`hub/README.md`](hub/README.md).
+
+## Communities on DMRun
+
+- **TianGuan13** — [spacestation14cn.com](https://spacestation14cn.com)
+
+Running a public community on DMRun? Feel free to register with the federated hub or open a PR to add your community here.
 
 ## Quick Start
 
@@ -112,7 +155,7 @@ dmrun/
 ├── native-client/          # Cross-platform Rust desktop client (wgpu + egui + WebView + Rodio)
 ├── studio/                 # DMRun Studio web frontend
 ├── services/cf-hub/        # Serverless Community Hub & Release CDN (Cloudflare Workers + D1)
-├── hub/byond-auth/         # Minimal DM world for BYOND one-click ckey verification
+├── hub/                    # Federated Hub & mirror registry (federation.json) + BYOND auth world
 ├── tools/
 │   ├── dm-lsp/             # DreamMaker Language Server (dmrun-lsp) & Debug Adapter (dmrun-dap)
 │   ├── dm-pack/            # Portable .dmrunpkg bundler & .rsc inspector

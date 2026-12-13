@@ -4117,12 +4117,15 @@ export class LauncherApp {
         }
         return;
       }
+      const target = (e.composedPath?.()[0] ?? e.target) as Element | null;
+      const inEditable = !!target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
       const code = e.code || e.key || '';
       const keyLower = (e.key || '').toLowerCase();
       if (code === 'F3' || code === 'F5' || code === 'F7' ||
           (e.altKey && !e.ctrlKey && !e.metaKey && (code === 'ArrowLeft' || code === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'ArrowRight')) ||
           ((e.ctrlKey || e.metaKey) && !e.altKey && (
-            /^(?:Key[FGPRSU])$/.test(code) || (!code && keyLower.length === 1 && 'fgprsu'.includes(keyLower))
+            /^(?:Key[BDEFGHJKLNOPRSTUW])$/.test(code) || (!code && keyLower.length === 1 && 'bdefghjklnoprstuw'.includes(keyLower)) ||
+            (!inEditable && (/^(?:Key[AQVXYZ])$/.test(code) || (!code && keyLower.length === 1 && 'aqvxyz'.includes(keyLower))))
           ))) {
         e.preventDefault();
       }

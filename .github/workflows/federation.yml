@@ -1,0 +1,56 @@
+name: Federation & Mirror Registry
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'hub/federation.json'
+      - 'hub/validate-federation.mjs'
+      - 'hub/federation.test.mjs'
+      - '.github/workflows/federation.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'hub/federation.json'
+  schedule:
+    # Keep verified bootstrap mirrors fresh on dmrun.org every 12 hours
+    - cron: '17 */12 * * *'
+  workflow_dispatch:
+    inputs:
+      sync:
+        description: 'Sync bootstrap mirrors to primary_hub after probing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: federation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-sync:
+    name: Validate & Sync Federation Registry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run validator unit tests
+        run: node --test hub/federation.test.mjs
+
+      - name: Validate schema and probe live endpoints
+        run: node hub/validate-federation.mjs --probe
+
+      - name: Sync bootstrap mirrors to primary Hub
+        if: |
+          github.event_name == 'push' ||
+          github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.sync)
+        env:
+          DMRUN_HUB_HEARTBEAT_SECRET: ${{ secrets.DMRUN_HUB_HEARTBEAT_SECRET }}
+        run: node hub/validate-federation.mjs --sync

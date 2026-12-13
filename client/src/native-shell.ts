@@ -31,6 +31,7 @@ import { guardShellInput } from './dom.js';
 import {
   compositionGuard,
   isBlockedBrowserShortcut,
+  isBlockedNonEditableShortcut,
   isCompositionKey,
   isFunctionKeyCode,
   macroCommand,
@@ -2805,7 +2806,7 @@ export class NativeShell {
       }
 
       const code = e.code || `key:${e.key}`;
-      if (PREVENT_DEFAULT_MAP_CODES.has(e.code) || fKey || (isIme && !editable && !inControl)) e.preventDefault();
+      if (PREVENT_DEFAULT_MAP_CODES.has(e.code) || fKey || e.ctrlKey || e.metaKey || (e.altKey && !editable) || (isIme && !editable && !inControl)) e.preventDefault();
       this.heldMapKeys.set(code, e.key);
       this.send({
         t: 'map_key',
@@ -2822,7 +2823,9 @@ export class NativeShell {
     // Global bubble-phase browser-shortcut shield active across ALL modes (Launcher, Settings, Controls, In-Game).
     this.win.addEventListener('keydown', (e) => {
       if (e.defaultPrevented || this.composing || isCompositionKey(e)) return;
-      if (isBlockedBrowserShortcut(e)) e.preventDefault();
+      const target = (e.composedPath()[0] ?? e.target) as Element | null;
+      const editable = this.isEditableTarget(target);
+      if (isBlockedBrowserShortcut(e) || (!editable && isBlockedNonEditableShortcut(e))) e.preventDefault();
     }, { signal });
 
     this.win.addEventListener('keyup', (e) => {

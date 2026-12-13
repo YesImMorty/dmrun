@@ -126,14 +126,17 @@ export function isFunctionKeyCode(code: string | undefined, key = ''): boolean {
 }
 
 const BLOCKED_CTRL_CODES = new Set([
-  'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyL', 'KeyN', 'KeyO', 'KeyP', 'KeyR', 'KeyS', 'KeyT', 'KeyU', 'KeyW',
+  'KeyB', 'KeyD', 'KeyE', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'KeyN', 'KeyO', 'KeyP', 'KeyR', 'KeyS', 'KeyT', 'KeyU', 'KeyW',
   'Equal', 'Minus', 'Digit0', 'NumpadAdd', 'NumpadSubtract', 'Numpad0',
+]);
+const BLOCKED_NON_EDITABLE_CTRL_CODES = new Set([
+  'KeyA', 'KeyQ', 'KeyV', 'KeyX', 'KeyY', 'KeyZ',
 ]);
 const BLOCKED_BROWSER_CODES = new Set([
   'BrowserBack', 'BrowserForward', 'BrowserRefresh', 'BrowserSearch',
 ]);
 
-/** Browser shortcuts that must never trigger Find/Reload/Print/Save/Back/Zoom inside the client. */
+/** Browser shortcuts that must never trigger Find/Reload/Print/Save/Bookmark/Back/Zoom inside the client. */
 export function isBlockedBrowserShortcut(
   e: Pick<KeyboardEvent, 'code' | 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>,
 ): boolean {
@@ -147,9 +150,21 @@ export function isBlockedBrowserShortcut(
   }
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     if (BLOCKED_CTRL_CODES.has(code)) return true;
-    if (!code && key.length === 1 && 'fghjlnoprstuw=+-0'.includes(key.toLowerCase())) return true;
+    if (!code && key.length === 1 && 'bdefghjklnoprstuw=+-0'.includes(key.toLowerCase())) return true;
   }
   return false;
+}
+
+/** Editing shortcuts (like Ctrl+A Select All) that should stay active in text inputs,
+ *  but must not trigger browser-wide selection/actions when focus is on the game or chrome. */
+export function isBlockedNonEditableShortcut(
+  e: Pick<KeyboardEvent, 'code' | 'key' | 'ctrlKey' | 'metaKey' | 'altKey'>,
+): boolean {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+  const code = e.code || '';
+  if (BLOCKED_NON_EDITABLE_CTRL_CODES.has(code)) return true;
+  const key = e.key || '';
+  return !code && key.length === 1 && 'aqvxyz'.includes(key.toLowerCase());
 }
 
 /** Track composition even when a browser omits isComposing from the commit key. */
@@ -344,13 +359,13 @@ export class GameInput {
     if (!onMap && isCompositionKey(e)) { this.releaseAll(); return; }
     if (e.defaultPrevented || this.composing) return;
     const isFKey = isFunctionKeyCode(e.code, e.key);
-    const isBlockedShortcut = isBlockedBrowserShortcut(e);
+    const isBlockedShortcut = isBlockedBrowserShortcut(e) || (!inEditable && isBlockedNonEditableShortcut(e));
     const inSidebarOrChat = !!target?.closest?.('#cmd, #side, #stat-pane, #chat-pane');
     const allowFKeyMacro = isFKey && !blocked && (onMap || inSidebarOrChat);
     const shellEscape = e.key === 'Escape' && !blocked &&
       !target?.closest?.('.win, iframe') && (target === this.doc.body || !!target?.closest?.('#game'));
     if (!onMap && !allowFKeyMacro && !shellEscape) {
-      if (!blocked && ((!inEditable && isBlockedShortcut) || (inSidebarOrChat && (isFKey || isBlockedShortcut)))) {
+      if ((!inEditable && isBlockedShortcut) || (!blocked && inSidebarOrChat && (isFKey || isBlockedShortcut))) {
         e.preventDefault();
       }
       return;

@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "primary_hub": {
+    "id": "dmrun-global",
+    "name": "DMRun Global Hub",
+    "url": "https://dmrun.org",
+    "pubkey_hex": "c2be3012cb076715cbfbbaf049889462990f4986a9b1a3da4de3f46b90a004b1",
+    "region": "GLOBAL",
+    "operator": "DMRun"
+  },
+  "bootstrap_mirrors": [
+    {
+      "id": "tianguan13-cn",
+      "url": "https://dmrun.spacestation14cn.com",
+      "operator": "TianGuan13",
+      "region": "CN",
+      "note": "China edge mirror for dmrun.org directory, web portal, and client releases"
+    }
+  ],
+  "federated_hubs": []
+}

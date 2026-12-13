@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { byondKeyName, GameInput, HeldMovement, isBlockedBrowserShortcut, macroCommand } from '../dist/input.js';
+import { byondKeyName, GameInput, HeldMovement, isBlockedBrowserShortcut, isBlockedNonEditableShortcut, macroCommand } from '../dist/input.js';
 
 test('direct movement starts immediately and follows the latest advertised tick', ({ mock }) => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -374,9 +374,13 @@ test('byondKeyName maps physical punctuation & numpad codes and forwards map-onl
   assert.equal(isBlockedBrowserShortcut({ code: 'Equal', key: '=', altKey: false, ctrlKey: true, metaKey: false }), true);
   assert.equal(isBlockedBrowserShortcut({ code: 'Minus', key: '-', altKey: false, ctrlKey: true, metaKey: false }), true);
   assert.equal(isBlockedBrowserShortcut({ code: 'Digit0', key: '0', altKey: false, ctrlKey: true, metaKey: false }), true);
-  for (const code of ['KeyH', 'KeyJ', 'KeyL', 'KeyN', 'KeyO', 'KeyT', 'KeyU', 'KeyW']) {
+  for (const code of ['KeyB', 'KeyD', 'KeyE', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'KeyN', 'KeyO', 'KeyT', 'KeyU', 'KeyW']) {
     assert.equal(isBlockedBrowserShortcut({ code, key: code.slice(3).toLowerCase(), altKey: false, ctrlKey: true, metaKey: false }), true);
   }
+  for (const code of ['KeyA', 'KeyQ', 'KeyV', 'KeyX', 'KeyY', 'KeyZ']) {
+    assert.equal(isBlockedNonEditableShortcut({ code, key: code.slice(3).toLowerCase(), altKey: false, ctrlKey: true, metaKey: false }), true);
+  }
+  assert.equal(isBlockedNonEditableShortcut({ code: 'KeyC', key: 'c', altKey: false, ctrlKey: true, metaKey: false }), false);
 
   const fixture = inputFixture(mock);
   const { doc, input, focus, down, up, commands, moves } = fixture;
@@ -385,15 +389,20 @@ test('byondKeyName maps physical punctuation & numpad codes and forwards map-onl
   const mapOnlyWin = new Control(doc, ['.win', '.win[data-map-only="1"]']);
   const mapOnlyInput = new Control(doc, ['input'], mapOnlyWin);
 
-  // Blocked browser shortcuts prevented on map & sidebar button, not inside arbitrary editable inputs.
+  // Blocked browser & non-editable shortcuts (including Ctrl+A / Ctrl+D) prevented on map & sidebar button, not inside arbitrary editable inputs.
   for (const [code, attrs] of [
     ['ArrowLeft', { altKey: true }],
     ['ArrowRight', { altKey: true }],
     ['Equal', { ctrlKey: true }],
     ['Minus', { ctrlKey: true }],
     ['Digit0', { ctrlKey: true }],
+    ['KeyA', { ctrlKey: true }],
+    ['KeyB', { ctrlKey: true }],
+    ['KeyD', { ctrlKey: true }],
+    ['KeyE', { ctrlKey: true }],
     ['KeyH', { ctrlKey: true }],
     ['KeyJ', { ctrlKey: true }],
+    ['KeyK', { ctrlKey: true }],
     ['KeyL', { ctrlKey: true }],
     ['KeyN', { ctrlKey: true }],
     ['KeyO', { ctrlKey: true }],
@@ -409,6 +418,7 @@ test('byondKeyName maps physical punctuation & numpad codes and forwards map-onl
     focus(fixture.stage);
   }
   focus(editor);
+  assert.equal(down('KeyA', { ctrlKey: true }, editor).defaultPrevented, false, 'Ctrl+A preserved inside editable input');
   assert.equal(down('KeyC', { ctrlKey: true }, editor).defaultPrevented, false);
 
   // Focusing a map-only .win popup (like AI 1984 camera) forwards movement and hotkeys to the map handler.

@@ -1399,9 +1399,12 @@ window.addEventListener('keydown', function (e) {
   var fKeyRe = /^F(?:[1-9]|1[0-2])$/;
   var browserNavCodes = { BrowserBack: 1, BrowserForward: 1, BrowserRefresh: 1, BrowserSearch: 1 };
   var blockedCtrlCodes = {
-    KeyF: 1, KeyG: 1, KeyH: 1, KeyJ: 1, KeyL: 1, KeyN: 1, KeyO: 1, KeyP: 1,
+    KeyB: 1, KeyD: 1, KeyE: 1, KeyF: 1, KeyG: 1, KeyH: 1, KeyJ: 1, KeyK: 1, KeyL: 1, KeyN: 1, KeyO: 1, KeyP: 1,
     KeyR: 1, KeyS: 1, KeyT: 1, KeyU: 1, KeyW: 1,
     Equal: 1, Minus: 1, Digit0: 1, NumpadAdd: 1, NumpadSubtract: 1, Numpad0: 1
+  };
+  var nonEditableCtrlCodes = {
+    KeyA: 1, KeyQ: 1, KeyV: 1, KeyX: 1, KeyY: 1, KeyZ: 1
   };
   var forwarded = new Set();
   function fKeyCode(e) {
@@ -1410,6 +1413,16 @@ window.addEventListener('keydown', function (e) {
     var key = e.key || '';
     return fKeyRe.test(key) ? key : '';
   }
+  function isEditableEl(el) {
+    if (!el || !el.tagName) return false;
+    var tag = String(el.tagName).toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
+    if (el.isContentEditable) return true;
+    return !!(el.closest && el.closest('input, textarea, [contenteditable]:not([contenteditable="false"])'));
+  }
+  function isEditableEvent(e) {
+    return isEditableEl(e.target) || isEditableEl(document.activeElement);
+  }
   function isBlockedShortcut(e, fCode) {
     if (fCode) return true;
     var code = e.code || '', key = e.key || '';
@@ -1417,7 +1430,11 @@ window.addEventListener('keydown', function (e) {
     if (e.altKey && !e.ctrlKey && !e.metaKey && (code === 'ArrowLeft' || code === 'ArrowRight' || key === 'ArrowLeft' || key === 'ArrowRight')) return true;
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       if (blockedCtrlCodes[code]) return true;
-      if (!code && key.length === 1 && 'fghjlnoprstuw=+-0'.indexOf(key.toLowerCase()) >= 0) return true;
+      if (!code && key.length === 1 && 'bdefghjklnoprstuw=+-0'.indexOf(key.toLowerCase()) >= 0) return true;
+      if (!isEditableEvent(e)) {
+        if (nonEditableCtrlCodes[code]) return true;
+        if (!code && key.length === 1 && 'aqvxyz'.indexOf(key.toLowerCase()) >= 0) return true;
+      }
     }
     return false;
   }
