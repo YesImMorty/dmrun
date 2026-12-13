@@ -41,7 +41,7 @@
     "UPSTREAM_DL_ORIGIN": "https://dmrun.org",
     "GITHUB_RELEASES_REPO": "sernseek/dmrun",
     "GITHUB_RELEASE_TAG": "latest",
-    "RELEASE_VERSION": "0.1.20",
+    "RELEASE_VERSION": "0.1.21",
     "GLOBAL_DL_ORIGIN": "https://dmrun.org",
     "CN_DL_ORIGIN": "https://mirror.example.org",
     "DEFAULT_DOWNLOAD_MIRROR": "cn",

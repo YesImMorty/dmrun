@@ -163,7 +163,7 @@ interface CachedGitHubRelease {
 const DEFAULT_GLOBAL_DL_ORIGIN = "https://dmrun.org";
 const DEFAULT_CN_DL_ORIGIN = "https://dmrun.org";
 const DEFAULT_GITHUB_REPO = "sernseek/dmrun";
-const DEFAULT_RELEASE_VERSION = "0.1.20";
+const DEFAULT_RELEASE_VERSION = "0.1.21";
 const DEFAULT_RELEASE_HISTORY_LIMIT = 5;
 const MAX_RELEASE_HISTORY_LIMIT = 10;
 const GITHUB_USER_AGENT = "dmrun-cf-hub";
