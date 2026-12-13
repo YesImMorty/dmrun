@@ -41,7 +41,7 @@ function copyValues(dest: Slot, src: Slot, dirty: Set<number>) {
 
 export function bindAnimation(row: Atom, end: number, time: number | null, sequence: number,
   pos: [number, number] | undefined, sprites: DrawOp[], hits: DrawOp[] | undefined,
-  texts: MaptextOp[]): AnimationBinding | undefined {
+  texts: MaptextOp[], sideMap = false): AnimationBinding | undefined {
   const app = row[5];
   if (!supported(app)) return;
   const onlyRootOffsets = app.an && animatesOnly(app.an, offsets)
@@ -79,7 +79,7 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
     flattenState.maptext = nextText;
     flattenState.sprite = select;
     try {
-      flatten(row, next, { n: sequence }, pos, hits && nextHits);
+      flatten(row, next, { n: sequence }, pos, hits && nextHits, false, sideMap);
     } finally {
       flattenState.animTime = null;
       flattenState.maptext = null;

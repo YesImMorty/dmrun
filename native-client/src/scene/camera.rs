@@ -3098,5 +3098,42 @@ mod tests {
         })
         .expect("should hit mob under TOPDOWN_MAP");
         assert_eq!(hit_top.id, 701);
+
+        // A northern mob stepped to the south edge of tile (10, 11) with step_y = -16 (plus breathing pixel_y = -2)
+        // must also stay behind the southern airlock at (10, 10) under SIDE_MAP.
+        let mut stepped_view = empty_view(10, 10, 2, 2);
+        stepped_view.atoms.push(AtomRow {
+            id: 703,
+            x: 10,
+            y: 11,
+            rank: 2,
+            name: "SteppedMob".into(),
+            app: Arc::new(App {
+                i: Some("human.dmi".into()),
+                p: Some(0),
+                l: Some(4.0),
+                f: Some(32),
+                y: Some(-18.0),
+                step: Some([0.0, -16.0]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        stepped_view.atoms.push(view.atoms[1].clone());
+        cache.set_map_format(Some(crate::scene::SIDE_MAP));
+        let ops_stepped = cache.get_ops(&stepped_view, 3, &anim, 0.0, 0.0);
+        let hit_stepped = hit_test(ops_stepped, &cam, LogicalVec2::new(80.0, 88.0), 0.0, 0.0, |_| {
+            Some(Arc::clone(&sheet))
+        })
+        .expect("should hit airlock over south-stepped mob under SIDE_MAP");
+        assert_eq!(
+            hit_stepped.id, 702,
+            "under SIDE_MAP, south-edge step_y=-16 mob must stay behind southern airlock for hit testing"
+        );
     }
 }

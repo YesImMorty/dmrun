@@ -10,14 +10,41 @@ pub const TOPDOWN_LAYER: f32 = 10_000.0;
 pub const EFFECTS_LAYER: f32 = 5_000.0;
 pub const SIDE_MAP: i32 = 2;
 
-/// Physical tile row for BYOND `SIDE_MAP` depth sorting.
+/// Physical tile row for a pixel-stepped atom (`step_y`) under BYOND `SIDE_MAP`.
 ///
-/// Offsets stay on their tile until strictly crossing half a tile (`> 16px`),
-/// keeping table-top item placements (`[-15, +16]`) on the table's row while
-/// placing north/south wall mounts (`±24..32`) and adjacent tiles on separate rows.
+/// Matches both DMRun's centered step range (`[-16, +15]` staying on tile `ty`)
+/// and BYOND pixel movement (`[0, 15]` on `ty`, `[16, 31]` advancing to `ty + 1`),
+/// keeping world-Y row transitions continuous across tile boundaries.
+#[inline]
+pub fn side_map_step_row(ty: i32, step_y: f32) -> i32 {
+    ty + ((step_y + 16.0) / 32.0).floor() as i32
+}
+
+/// Apply BYOND `SIDE_MAP`'s half-tile `pixel_y` rounding to a base tile row.
+///
+/// Per BYOND's `SIDE_MAP` rules, `pixel_y` only shifts depth row after strictly
+/// crossing half a tile (`|pixel_y| > 16px`), so both table-top items (`[-16, +16]`)
+/// and south-shifted / centered large sprites (`pixel_y = -16`) stay on their own row,
+/// while wall mounts (`±24..32`) and status-display text (`-32`) move to adjacent rows.
+#[inline]
+pub fn side_map_offset_row(base_row: i32, pixel_y: f32) -> i32 {
+    let abs = pixel_y.abs();
+    if abs <= 16.0 {
+        return base_row;
+    }
+    let delta = ((abs - 16.0) / 32.0).ceil() as i32;
+    if pixel_y > 0.0 {
+        base_row + delta
+    } else {
+        base_row - delta
+    }
+}
+
+/// Fallback physical tile row from combined `side_y` when an explicit `side_row`
+/// is not provided. Rounds half-up so `-16px` stays on its tile row.
 #[inline]
 pub fn side_map_row(side_y: f32) -> i32 {
-    ((side_y + 15.5) / 32.0).floor() as i32
+    ((side_y + 16.0) / 32.0).floor() as i32
 }
 
 /// Infer BYOND `SIDE_MAP` when connected to a server that has not sent `t: "map_format"`.
@@ -67,12 +94,14 @@ pub fn compare_depth(
     sub_a: f64,
     screen_a: bool,
     side_y_a: Option<f32>,
+    side_row_a: Option<i32>,
     seq_a: u64,
     plane_b: i32,
     layer_b: f32,
     sub_b: f64,
     screen_b: bool,
     side_y_b: Option<f32>,
+    side_row_b: Option<i32>,
     seq_b: u64,
     ignore_side: bool,
 ) -> Ordering {
@@ -99,7 +128,9 @@ pub fn compare_depth(
     }
     if !ignore_side && !screen_a && !bg_a && band_a <= 0 {
         if let (Some(sy_a), Some(sy_b)) = (side_y_a, side_y_b) {
-            let row_ord = side_map_row(sy_b).cmp(&side_map_row(sy_a));
+            let row_a = side_row_a.unwrap_or_else(|| side_map_row(sy_a));
+            let row_b = side_row_b.unwrap_or_else(|| side_map_row(sy_b));
+            let row_ord = row_b.cmp(&row_a);
             if row_ord != Ordering::Equal {
                 return row_ord;
             }
@@ -126,8 +157,8 @@ pub fn compare_depth(
 #[inline]
 pub fn compare_draw_ops(a: &DrawOp, b: &DrawOp) -> Ordering {
     compare_depth(
-        a.plane, a.layer, a.sub, a.screen, a.side_y, a.seq,
-        b.plane, b.layer, b.sub, b.screen, b.side_y, b.seq,
+        a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+        b.plane, b.layer, b.sub, b.screen, b.side_y, b.side_row, b.seq,
         false,
     )
 }
@@ -135,8 +166,8 @@ pub fn compare_draw_ops(a: &DrawOp, b: &DrawOp) -> Ordering {
 #[inline]
 fn compare_group_members(a: &DrawOp, b: &DrawOp) -> Ordering {
     compare_depth(
-        a.plane, a.layer, a.sub, a.screen, a.side_y, a.seq,
-        b.plane, b.layer, b.sub, b.screen, b.side_y, b.seq,
+        a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+        b.plane, b.layer, b.sub, b.screen, b.side_y, b.side_row, b.seq,
         true,
     )
 }
@@ -317,12 +348,128 @@ mod tests {
 
     #[test]
     fn side_map_row_keeps_table_items_on_row_and_separates_adjacent_tiles() {
-        assert_eq!(side_map_row(10.0 * 32.0 - 15.0), 10);
+        for (pixel_y, expected) in [
+            (-49.0, 8), (-48.0, 9), (-32.0, 9), (-24.0, 9), (-17.0, 9),
+            (-16.0, 10), (-15.0, 10), (0.0, 10), (15.0, 10), (16.0, 10),
+            (17.0, 11), (24.0, 11), (32.0, 11), (48.0, 11), (49.0, 12),
+        ] {
+            assert_eq!(
+                side_map_offset_row(10, pixel_y),
+                expected,
+                "side_map_offset_row(10, {pixel_y})"
+            );
+        }
+        assert_eq!(side_map_step_row(11, -16.0), 11);
+        assert_eq!(side_map_step_row(10, 16.0), 11);
+        assert_eq!(side_map_step_row(10, 15.0), 10);
+        assert_eq!(side_map_step_row(11, -17.0), 10);
+
+        assert_eq!(side_map_row(10.0 * 32.0 - 16.0), 10);
         assert_eq!(side_map_row(10.0 * 32.0), 10);
-        assert_eq!(side_map_row(10.0 * 32.0 + 16.0), 10);
-        assert_eq!(side_map_row(10.0 * 32.0 + 24.0), 11);
+        assert_eq!(side_map_row(10.0 * 32.0 + 15.0), 10);
+        assert_eq!(side_map_row(10.0 * 32.0 + 16.0), 11);
         assert_eq!(side_map_row(10.0 * 32.0 - 24.0), 9);
         assert_eq!(side_map_row(10.0 * 32.0 - 32.0), 9);
+    }
+
+    #[test]
+    fn side_map_keeps_south_edge_stepped_and_shifted_mobs_behind_doors_and_tables() {
+        let airlock = mk_atom(
+            601,
+            10,
+            10,
+            1,
+            App {
+                i: Some("door.dmi".into()),
+                s: Some("closed_door".into()),
+                p: Some(-4),
+                l: Some(3.1),
+                ..Default::default()
+            },
+        );
+        let table = mk_atom(
+            602,
+            10,
+            10,
+            1,
+            App {
+                i: Some("table.dmi".into()),
+                s: Some("wood_table".into()),
+                p: Some(-4),
+                l: Some(2.8),
+                ..Default::default()
+            },
+        );
+        let cases = [
+            (
+                "free-move south edge (step_y=-16)",
+                mk_atom(701, 10, 11, 2, App {
+                    i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+                    f: Some(32), y: Some(-16.0), step: Some([0.0, -16.0]), ..Default::default()
+                }),
+            ),
+            (
+                "free-move south edge + breathing (step_y=-16, pixel_y=-2)",
+                mk_atom(702, 10, 11, 2, App {
+                    i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+                    f: Some(32), y: Some(-18.0), step: Some([0.0, -16.0]), ..Default::default()
+                }),
+            ),
+            (
+                "BYOND pixel-move halfway north (ty=10, step_y=+16)",
+                mk_atom(703, 10, 10, 2, App {
+                    i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+                    f: Some(32), y: Some(16.0), step: Some([0.0, 16.0]), ..Default::default()
+                }),
+            ),
+            (
+                "pixel_shift / 64x64 sprite (ty=11, pixel_y=-16)",
+                mk_atom(704, 10, 11, 2, App {
+                    i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+                    f: Some(32), y: Some(-16.0), ..Default::default()
+                }),
+            ),
+            (
+                "48x48 sprite stepped south (ty=11, step_y=-8, pixel_y=-8)",
+                mk_atom(705, 10, 11, 2, App {
+                    i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+                    f: Some(32), y: Some(-16.0), step: Some([0.0, -8.0]), ..Default::default()
+                }),
+            ),
+            (
+                "scaled KEEP_TOGETHER mob (ty=11, pixel_z=-8, body_size=1.2)",
+                mk_atom(706, 10, 11, 2, App {
+                    i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+                    f: Some(32), z: Some(-8.0), tr: Some([1.2, 0.0, 0.0, 0.0, 1.2, 3.2]),
+                    o: Some(vec![App {
+                        i: Some("tail.dmi".into()), s: Some("shark_tail".into()),
+                        l: Some(-170.0), y: Some(-16.0), ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (label, mob) in cases {
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut seq = 1u64;
+            for a in [&mob, &airlock, &table] {
+                flatten_atom_with_side_map(a, &mut ops, &mut mt, &mut seq, None, None, true);
+            }
+            let ordered = order_grouped_ops(ops);
+            let states: Vec<&str> = ordered
+                .iter()
+                .filter(|o| !o.group_anchor)
+                .map(|o| o.state.as_str())
+                .collect();
+            let mob_i = states.iter().position(|&s| s == "mob").unwrap();
+            let tbl_i = states.iter().position(|&s| s == "wood_table").unwrap();
+            let door_i = states.iter().position(|&s| s == "closed_door").unwrap();
+            assert!(
+                mob_i < tbl_i && tbl_i < door_i,
+                "{label}: mob must sort behind wood_table and closed_door, got {states:?}"
+            );
+        }
     }
 
     #[test]
@@ -498,7 +645,7 @@ mod tests {
                 s: Some("cup_bot".into()),
                 p: Some(0),
                 l: Some(3.0),
-                y: Some(-15.0),
+                y: Some(-16.0),
                 ..Default::default()
             },
         );

@@ -4,6 +4,7 @@ import { resourceKey, serverPath } from './server-path.js';
 import { applyColorMatrix, colorMatrix, type Color } from './color.js';
 import { compose, type Transform } from './transform.js';
 import { sample } from './animate.js';
+import { sideMapOffsetRow, sideMapStepRow } from './layer.js';
 import type { ParticleSpec } from './particles.js';
 import type { App, AppearanceFilter, Atom, ViewMsg } from './protocol.js';
 
@@ -24,6 +25,8 @@ export interface DrawOp {
   py: number;
   /** Physical ground Y in pixels (`ty * TILE + step_y + pixel_y`, excluding `pixel_z`) under BYOND SIDE_MAP. */
   sideY?: number;
+  /** Physical tile row under BYOND SIDE_MAP (symmetric half-tile `pixel_y` and `step_y` threshold). */
+  sideRow?: number;
   alpha: number;
   colors: Color[];
   blend: number;
@@ -69,6 +72,7 @@ export const FLOAT_PLANE = -32767;
 export interface MaptextOp {
   id: number; tx: number; ty: number; abs?: [number, number]; px: number; py: number;
   sideY?: number;
+  sideRow?: number;
   plane: number; layer: number; sub: number; screen: boolean;
   alpha: number; html: string; w: number; h: number; mx: number; my: number;
   group?: number;
@@ -128,7 +132,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     };
     return visit(parent.u) || visit(parent.o);
   };
-  const walk = (app: App, dir: number, ctx: Ctx, plane: number, px: number, py: number, sideY: number | undefined, lockedSideY: boolean, alpha: number, colors: Color[], blend: number, transform: Transform | undefined, top: boolean, under: boolean, groups: readonly number[], parentHit?: Hit) => {
+  const walk = (app: App, dir: number, ctx: Ctx, plane: number, px: number, py: number, sideY: number | undefined, baseStepRow: number, pixelAccum: number, sideRow: number | undefined, lockedSideY: boolean, alpha: number, colors: Color[], blend: number, transform: Transform | undefined, top: boolean, under: boolean, groups: readonly number[], parentHit?: Hit) => {
     if (flattenState.animTime !== null && app.an) {
       const values = sample(app.an, flattenState.animTime, app.as, app);
       if (values) app = { ...app, ...values };
@@ -145,9 +149,30 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       here = { layer: ctx.layer, sub: ctx.sub + off, scale: ctx.scale / (BAND * 4) };
     }
     const pl = app.p === undefined || app.p <= FLOAT_PLANE ? plane : app.p;
+    const effY = app.y ?? 0;
     const x = px + (app.x ?? 0) + (app.w ?? 0);
-    const y = py + (app.y ?? 0) + (app.z ?? 0);
-    const sy = sideY === undefined ? undefined : (lockedSideY ? sideY : sideY + (app.y ?? 0));
+    const y = py + effY + (app.z ?? 0);
+    let sy: number | undefined;
+    let sr: number | undefined;
+    let nextBaseStepRow = baseStepRow;
+    let nextPixelAccum = pixelAccum;
+    if (sideY !== undefined) {
+      if (top) {
+        const stepY = app.step?.[1] ?? 0;
+        const pixelY = effY - stepY;
+        nextBaseStepRow = sideMapStepRow(ty, stepY);
+        nextPixelAccum = pixelAccum + pixelY;
+        sy = sideY + effY;
+        sr = sideMapOffsetRow(nextBaseStepRow, nextPixelAccum);
+      } else if (lockedSideY) {
+        sy = sideY;
+        sr = sideRow;
+      } else {
+        nextPixelAccum = pixelAccum + effY;
+        sy = sideY + effY;
+        sr = sideMapOffsetRow(nextBaseStepRow, nextPixelAccum);
+      }
+    }
     const a = ((app.f ?? 0) & 4 ? 1 : alpha) * ((app.a ?? 255) / 255);
     const inherited = (app.f ?? 0) & 2 ? [] : colors;
     const c = app.c ? [app.c, ...inherited] : inherited;
@@ -167,7 +192,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     const groupId = groupStack[0];
     if (openGroup) {
       ops.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: groupId,
-        tx, ty, px: x, py: y, sideY: sy,
+        tx, ty, px: x, py: y, sideY: sy, sideRow: sr,
         // KEEP_TOGETHER applies its own color/alpha/transform to the composite;
         // a plain filtered icon keeps per-sprite appearance values.
         alpha: keepTogether ? a : 1, colors: keepTogether ? c : [], blend: b, transform: keepTogether ? tr : undefined,
@@ -196,7 +221,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       const keepApart = ((capp.f ?? 0) & 64) !== 0;
       const detached = keepApart || planeChange;
       const childLockedSideY = !detached && (lockedSideY || keepTogether);
-      walk(capp, d, here, pl, x, y, sy, childLockedSideY,
+      walk(capp, d, here, pl, x, y, sy, nextBaseStepRow, nextPixelAccum, sr, childLockedSideY,
         detached ? a : memberAlpha,
         detached ? c : memberColors,
         detached || !keepTogether ? b : 0,
@@ -211,7 +236,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       // maptext is a composite member, and the anchor applies color/alpha/
       // transform. Otherwise the maptext carries its own inherited values.
       flattenState.maptext.push({
-        id, tx, ty, abs, px: x, py: y, sideY: sy,
+        id, tx, ty, abs, px: x, py: y, sideY: sy, sideRow: sr,
         plane: pl, layer: here.layer, sub: here.sub, screen: !!abs,
         alpha: openGroup && keepTogether ? 1 : a,
         html: app.mt, w: app.mw ?? 32, h: app.mh ?? 32, mx: app.mx ?? 0, my: app.my ?? 0,
@@ -226,7 +251,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     const opacity = hit?.opacity ?? mo;
     const sprites = sprite.icon || app.rs ? ops : (top || app.vi !== undefined) && opacity === 2 ? hitBoxes : undefined;
     if (sprites) {
-      sprites.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: seq.n++, tx, ty, px: x, py: y, sideY: sy,
+      sprites.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: seq.n++, tx, ty, px: x, py: y, sideY: sy, sideRow: sr,
         alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b, source: app.rs, target: openGroup ? undefined : app.rt, transform: memberTransform,
         abs, mo: opacity, hitId: hit.id,
         hitOrigin: hit === parentHit ? { dx: x - hit.x, dy: y - hit.y, icon: hit.icon, transform: hit.transform, group: hit.group } : undefined,
@@ -235,15 +260,16 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     if (app.particles && flattenState.particles) {
       // A visual-contents child keeps its own particle-stream identity.
       const base: DrawOp = { id, icon: '', state: '', dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: 0,
-        tx, ty, px: x, py: y, sideY: sy, alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b,
+        tx, ty, px: x, py: y, sideY: sy, sideRow: sr, alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b,
         transform: memberTransform, abs, mo: 0, screen: !!abs, group: groupId };
       const clip = flattenState.particles(app.oid ?? atom[0], app.particles, base, seq, ops);
       if (includeParticleSurface) ops.push({ ...base, seq: seq.n++, clip, particleSurface: true });
     }
     for (const o of app.o ?? []) child(o, false);
   };
-  const rootSideY = !abs && sideMap ? ty * TILE + (atom[9] ?? 0) : undefined;
-  walk(atom[5], 2, { layer: baseLayer, sub: 0, scale: 1 }, atom[11] ?? 0, atom[8] ?? 0, atom[9] ?? 0, rootSideY, false, 1, [], 0, undefined, true, false, []);
+  const anchorY = atom[9] ?? 0;
+  const rootSideY = !abs && sideMap ? ty * TILE + anchorY : undefined;
+  walk(atom[5], 2, { layer: baseLayer, sub: 0, scale: 1 }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty, anchorY, undefined, false, 1, [], 0, undefined, true, false, []);
 }
 
 export function blendMode(blend: number): GlobalCompositeOperation {

@@ -1013,6 +1013,8 @@ pub struct ClientConn {
     pub stat_ids: crate::fast::HashSet<ObjId>,
     pub locale: String,
     pub last_view: String,
+    /// Last BYOND `world.map_format` sent to a browser/WebSocket client (0 = TOPDOWN_MAP, 2 = SIDE_MAP).
+    pub last_map_format: i32,
     /// Visible IDs for native sessions. Browser sessions use their row indexes.
     pub view_ids: crate::fast::HashSet<ObjId>,
     pub delta_enabled: bool,

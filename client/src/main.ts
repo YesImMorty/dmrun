@@ -433,6 +433,7 @@ class Game {
         failDelivery: () => this.ws.close(4002, 'Invalid rescued game message'),
       });
     }
+    this.mapFormat = undefined;
     this.ws = new WebSocket(socketUrl(location.href, primaryPort, params).href);
     this.ws.binaryType = 'arraybuffer';
     const appearances = new ViewAppearances();
@@ -3276,7 +3277,7 @@ class Game {
       if (end === -Infinity || end <= (this.lastAnimationSample ?? -Infinity)) return;
       this.animEnd = Math.max(this.animEnd, end);
       const binding = bindAnimation(row, end, this.lastAnimationSample, sequence, pos,
-        target.slice(start), hits?.slice(hit), maptexts.slice(text));
+        target.slice(start), hits?.slice(hit), maptexts.slice(text), sideMap);
       if (binding && target !== ops) {
         const secondaryPlanes = new Set<number>();
         this.bindings.push({ end, update: wt => binding.update(wt, secondaryPlanes) });

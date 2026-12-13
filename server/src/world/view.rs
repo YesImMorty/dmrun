@@ -2098,9 +2098,23 @@ impl Vm {
             let mut browser_count = 0usize;
             let opacity_rev = self.opacity_rev;
             let view_now = self.caches.view_time.unwrap_or(self.time);
+            let world_map_format = self.world_map_format();
             for &client in &pass.clients {
-                let conn = &self.clients[&client];
-                if conn.native.is_none() {
+                let is_browser = {
+                    let conn = self.clients.get_mut(&client).unwrap();
+                    if conn.native.is_none() {
+                        if conn.last_map_format != world_map_format {
+                            conn.last_map_format = world_map_format;
+                            let _ = conn.out.send(
+                                serde_json::json!({"t": "map_format", "format": world_map_format}).to_string(),
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_browser {
                     browser_count += 1;
                     if let Some((mob, eye, center @ (cx, cy, z), extent @ (rx, ry))) = self.view_window(client) {
                         let shift @ (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, icon_size, view_now);

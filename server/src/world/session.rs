@@ -249,16 +249,18 @@ impl Vm {
         }
         let native = out.is_native();
         let cache_scope = uuid::Uuid::new_v4().to_string();
+        let mut last_map_format = 0;
         if !native {
             self.ext.rsc_cache.lock().unwrap().entry(cache_scope.clone()).or_default();
             let _ = out.send(serde_json::json!({"t": "world_cache_scope", "id": cache_scope}).to_string());
             let _ = out.send(serde_json::json!({"t": "clock", "wt": self.time, "tl": self.tick_lag()}).to_string());
             let map_format = self.world_map_format();
+            last_map_format = map_format;
             if map_format != 0 {
                 let _ = out.send(serde_json::json!({"t": "map_format", "format": map_format}).to_string());
             }
         }
-        self.clients.insert(client, ClientConn { cache_scope, out, locale: locale.to_string(), last_view: String::new(), view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), delta_enabled: login.view_delta, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
+        self.clients.insert(client, ClientConn { cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), delta_enabled: login.view_delta, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
         // New sees the returning mob as usr before its parent attaches client.mob.
         self.top_level(move |vm| {
             let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);
@@ -590,7 +592,7 @@ mod tests {
         vm.gc_assign_own_sym(vm.world, sym::MAP_FORMAT, Value::Num(2.0));
         assert_eq!(vm.world_map_format(), 2);
         let (tx2, rx2) = std::sync::mpsc::channel();
-        let _c2 = vm.connect(&login, WsOut::from_channel(tx2));
+        let c2 = vm.connect(&login, WsOut::from_channel(tx2));
         let msgs2: Vec<String> = rx2.try_iter().collect();
         assert!(
             msgs2.iter().any(|m| {
@@ -600,5 +602,30 @@ mod tests {
             }),
             "SIDE_MAP world must send {{\"t\":\"map_format\",\"format\":2}} on connect, got: {msgs2:?}"
         );
+
+        // Runtime world.map_format mutation must sync on the next send_views() pass.
+        vm.gc_assign_own_sym(vm.world, sym::MAP_FORMAT, Value::Num(0.0));
+        vm.send_views();
+        let msgs_back: Vec<String> = rx2.try_iter().collect();
+        assert!(
+            msgs_back.iter().any(|m| {
+                serde_json::from_str::<serde_json::Value>(m)
+                    .ok()
+                    .is_some_and(|v| v["t"] == "map_format" && v["format"] == 0)
+            }),
+            "runtime change back to TOPDOWN_MAP must emit map_format=0, got: {msgs_back:?}"
+        );
+        vm.gc_assign_own_sym(vm.world, sym::MAP_FORMAT, Value::Num(2.0));
+        vm.send_views();
+        let msgs_side: Vec<String> = rx2.try_iter().collect();
+        assert!(
+            msgs_side.iter().any(|m| {
+                serde_json::from_str::<serde_json::Value>(m)
+                    .ok()
+                    .is_some_and(|v| v["t"] == "map_format" && v["format"] == 2)
+            }),
+            "runtime change to SIDE_MAP must emit map_format=2, got: {msgs_side:?}"
+        );
+        vm.disconnect(c2);
     }
 }

@@ -2,7 +2,7 @@ use crate::protocol::{App, AppearanceFilter, AtomRow, DecodedView, ScreenObjRow,
 use crate::scene::animate_state::{
     AnimationState, sample_app_at, sample_core_tracks_for_app, sampled_color_to_wire,
 };
-use crate::scene::layer::order_grouped_ops;
+use crate::scene::layer::{order_grouped_ops, side_map_offset_row, side_map_step_row};
 use crate::scene::transform::{Affine2D, compose_transform};
 use dmrun_client_core::animate::SampledAnim;
 use serde::Serialize;
@@ -208,6 +208,8 @@ pub struct DrawOp {
     pub py: f32,
     /// Physical ground Y in pixels (`ty * 32 + step_y + pixel_y`, excluding `pixel_z`) under BYOND `SIDE_MAP`.
     pub side_y: Option<f32>,
+    /// Physical tile row under BYOND `SIDE_MAP` (symmetric half-tile `pixel_y` and `step_y` threshold).
+    pub side_row: Option<i32>,
     pub alpha: f32,
     pub colors: Vec<WireColor>,
     pub blend: u8,
@@ -248,6 +250,7 @@ pub struct MaptextOp {
     pub px: f32,
     pub py: f32,
     pub side_y: Option<f32>,
+    pub side_row: Option<i32>,
     pub plane: i32,
     pub layer: f32,
     pub sub: f64,
@@ -386,6 +389,9 @@ pub fn flatten_atom_with_side_map(
         px: f32,
         py: f32,
         side_y: Option<f32>,
+        base_step_row: i32,
+        pixel_accum: f32,
+        side_row: Option<i32>,
         locked_side_y: bool,
         alpha: f32,
         colors: &[WireColor],
@@ -498,7 +504,27 @@ pub fn flatten_atom_with_side_map(
             .unwrap_or(0.0);
         let x = px + eff_x + eff_w;
         let y = py + eff_y + eff_z;
-        let sy = side_y.map(|base| if locked_side_y { base } else { base + eff_y });
+        let (sy, sr, next_base_step_row, next_pixel_accum) = if let Some(base) = side_y {
+            if top {
+                let step_y = app.step.map_or(0.0, |s| s[1]);
+                let pixel_y = eff_y - step_y;
+                let bsr = side_map_step_row(ty, step_y);
+                let acc = pixel_accum + pixel_y;
+                (Some(base + eff_y), Some(side_map_offset_row(bsr, acc)), bsr, acc)
+            } else if locked_side_y {
+                (Some(base), side_row, base_step_row, pixel_accum)
+            } else {
+                let acc = pixel_accum + eff_y;
+                (
+                    Some(base + eff_y),
+                    Some(side_map_offset_row(base_step_row, acc)),
+                    base_step_row,
+                    acc,
+                )
+            }
+        } else {
+            (None, None, base_step_row, pixel_accum)
+        };
         let flags = app.f.unwrap_or(0);
         let eff_alpha = sampled
             .as_ref()
@@ -607,6 +633,7 @@ pub fn flatten_atom_with_side_map(
                 px: x,
                 py: y,
                 side_y: sy,
+                side_row: sr,
                 alpha: if keep_together { a } else { 1.0 },
                 colors: if keep_together { c.clone() } else { Vec::new() },
                 blend: b,
@@ -697,6 +724,9 @@ pub fn flatten_atom_with_side_map(
                 x,
                 y,
                 sy,
+                next_base_step_row,
+                next_pixel_accum,
+                sr,
                 child_locked_side_y,
                 if detached { a } else { member_alpha },
                 if detached { &c } else { member_colors },
@@ -729,6 +759,7 @@ pub fn flatten_atom_with_side_map(
                 px: x,
                 py: y,
                 side_y: sy,
+                side_row: sr,
                 plane: pl,
                 layer: here.layer,
                 sub: here.sub,
@@ -788,6 +819,7 @@ pub fn flatten_atom_with_side_map(
                 px: x,
                 py: y,
                 side_y: sy,
+                side_row: sr,
                 alpha: member_alpha,
                 colors: member_colors.to_vec(),
                 blend: if open_group { 0 } else { b },
@@ -838,6 +870,9 @@ pub fn flatten_atom_with_side_map(
         anchor_x,
         anchor_y,
         root_side_y,
+        ty,
+        anchor_y,
+        None,
         false,
         1.0,
         &[],
@@ -934,6 +969,9 @@ pub struct SubmapDrawOp {
     /// Physical ground Y in pixels (`ty * 32 + step_y + pixel_y`, excluding `pixel_z`) under BYOND `SIDE_MAP`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_y: Option<f32>,
+    /// Physical tile row under BYOND `SIDE_MAP`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_row: Option<i32>,
     pub alpha: f32,
     pub colors: Vec<WireColor>,
     pub blend: u8,
@@ -974,6 +1012,7 @@ impl From<&DrawOp> for SubmapDrawOp {
             px: op.px,
             py: op.py,
             side_y: op.side_y,
+            side_row: op.side_row,
             alpha: op.alpha,
             colors: op.colors.clone(),
             blend: op.blend,
@@ -1584,6 +1623,7 @@ impl DragGhostState {
                 px: 0.0,
                 py: 0.0,
                 side_y: None,
+                side_row: None,
                 alpha: self.alpha,
                 colors: Vec::new(),
                 blend: 0,

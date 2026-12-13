@@ -7,12 +7,29 @@ export const EFFECTS_LAYER = 5000;
 export const TOPDOWN_LAYER = 10000;
 export const SIDE_MAP = 2;
 
-/** Physical tile row for BYOND SIDE_MAP depth sorting.
- * Offsets stay on their tile until strictly crossing half a tile (`> 16px`),
- * keeping table-top item placements (`[-15, +16]`) on the table's row while
- * placing north/south wall mounts (`±24..32`) and south tiles on adjacent rows. */
+/** Physical tile row for a pixel-stepped atom (`step_y`) under BYOND SIDE_MAP.
+ * Matches both DMRun's centered step range (`[-16, +15]` staying on tile `ty`)
+ * and BYOND pixel movement (`[0, 15]` on `ty`, `[16, 31]` advancing to `ty + 1`),
+ * keeping world-Y row transitions continuous across tile boundaries. */
+export function sideMapStepRow(ty: number, stepY: number): number {
+  return ty + Math.floor((stepY + 16) / 32);
+}
+
+/** Apply BYOND SIDE_MAP's half-tile `pixel_y` rounding to a base tile row.
+ * Per BYOND's SIDE_MAP rules, `pixel_y` only shifts depth row after strictly
+ * crossing half a tile (`|pixel_y| > 16px`), so both table-top items (`[-16, +16]`)
+ * and south-shifted / centered large sprites (`pixel_y = -16`) stay on their own row,
+ * while wall mounts (`±24..32`) and status-display text (`-32`) move to adjacent rows. */
+export function sideMapOffsetRow(baseRow: number, pixelY: number): number {
+  const abs = Math.abs(pixelY);
+  if (abs <= 16) return baseRow;
+  return baseRow + Math.sign(pixelY) * Math.ceil((abs - 16) / 32);
+}
+
+/** Fallback physical tile row from combined `sideY` when an explicit `sideRow`
+ * is not provided. Rounds half-up so `-16px` stays on its tile row. */
 export function sideMapRow(sideY: number): number {
-  return Math.floor((sideY + 15.5) / 32);
+  return Math.floor((sideY + 16) / 32);
 }
 
 /** Screen objects normally draw above map objects on the same plane.
@@ -34,12 +51,13 @@ export interface DepthSortable {
   sub: number;
   screen: boolean;
   sideY?: number;
+  sideRow?: number;
 }
 
 /** Compare two sprites or maptexts by BYOND plane, layer band, and SIDE_MAP depth.
  * Under SIDE_MAP (`sideY !== undefined` on non-screen, non-background, band <= 0 sprites),
- * tiles further north (larger `sideMapRow`) draw behind tiles further south (smaller
- * `sideMapRow`) regardless of layer; within the same row, `layer` is primary and
+ * tiles further north (larger `sideRow`) draw behind tiles further south (smaller
+ * `sideRow`) regardless of layer; within the same row, `layer` is primary and
  * descending exact `sideY` breaks equal-layer ties (matching BYOND's physical Y rules). */
 export function compareDepth(a: DepthSortable, b: DepthSortable, ignoreSide = false): number {
   if (a.plane !== b.plane) return a.plane - b.plane;
@@ -51,7 +69,9 @@ export function compareDepth(a: DepthSortable, b: DepthSortable, ignoreSide = fa
   if (bandA !== bandB) return bandA - bandB;
   if (a.screen !== b.screen) return a.screen ? 1 : -1;
   if (!ignoreSide && !a.screen && !backgroundA && bandA <= 0 && a.sideY !== undefined && b.sideY !== undefined) {
-    const rowDiff = sideMapRow(b.sideY) - sideMapRow(a.sideY);
+    const rowA = a.sideRow ?? sideMapRow(a.sideY);
+    const rowB = b.sideRow ?? sideMapRow(b.sideY);
+    const rowDiff = rowB - rowA;
     if (rowDiff !== 0) return rowDiff;
     if (a.layer !== b.layer) return a.layer - b.layer;
     if (a.sideY !== b.sideY) return b.sideY - a.sideY;

@@ -6,7 +6,9 @@ import {
   compareDrawOps,
   compareLayers,
   orderGroupedDrawOps,
+  sideMapOffsetRow,
   sideMapRow,
+  sideMapStepRow,
   sortDrawOps,
 } from '../dist/layer.js';
 import { flatten } from '../dist/sprites.js';
@@ -49,12 +51,25 @@ assert.deepEqual(ordered.map(op => op.groupAnchor ? `anchor:${op.group}` : op.st
 assert.equal(SIDE_MAP, 2);
 assert.equal(TOPDOWN_LAYER, 10000);
 
-// Table item placement tolerance: offsets in [-15, +16] stay on the same row,
-// while wall mounts (±24..32) and adjacent tiles (±32) move to adjacent rows.
-assert.equal(sideMapRow(10 * 32 - 15), 10);
+// Symmetric half-tile pixel_y threshold: offsets in [-16, +16] stay on the same row
+// (table items, south-max pixel_shift, 64x64 sprites), while |pixel_y| > 16 shifts rows.
+for (const [pixelY, expected] of [
+  [-49, 8], [-48, 9], [-32, 9], [-24, 9], [-17, 9],
+  [-16, 10], [-15, 10], [0, 10], [15, 10], [16, 10],
+  [17, 11], [24, 11], [32, 11], [48, 11], [49, 12],
+]) {
+  assert.equal(sideMapOffsetRow(10, pixelY), expected, `sideMapOffsetRow(10, ${pixelY})`);
+}
+// Step-based row transition is continuous across tile boundaries for both centered
+// DMRun free movement ([-16, +15]) and BYOND pixel movement ([0, 31]).
+assert.equal(sideMapStepRow(11, -16), 11);
+assert.equal(sideMapStepRow(10, 16), 11);
+assert.equal(sideMapStepRow(10, 15), 10);
+assert.equal(sideMapStepRow(11, -17), 10);
+assert.equal(sideMapRow(10 * 32 - 16), 10);
 assert.equal(sideMapRow(10 * 32), 10);
-assert.equal(sideMapRow(10 * 32 + 16), 10);
-assert.equal(sideMapRow(10 * 32 + 24), 11);
+assert.equal(sideMapRow(10 * 32 + 15), 10);
+assert.equal(sideMapRow(10 * 32 + 16), 11);
 assert.equal(sideMapRow(10 * 32 - 24), 9);
 assert.equal(sideMapRow(10 * 32 - 32), 9);
 
@@ -111,16 +126,46 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
 }
 
 {
-  // 2) Same-tile table (TABLE_LAYER=2.8) + item placed anywhere on top (pixel_y in [-15, +16], OBJ_LAYER=3.0):
+  // 2) Same-tile table (TABLE_LAYER=2.8) + item placed anywhere on top (pixel_y in [-16, +16], OBJ_LAYER=3.0):
   //    item must stay on top of the table.
   const table = [201, 5, 5, 1, 'Table', { i: 't.dmi', s: 'table', p: 0, l: 2.8 }];
   const topEdgeItem = [202, 5, 5, 1, 'CupTop', { i: 't.dmi', s: 'cup_top', p: 0, l: 3.0, y: 16 }];
-  const botEdgeItem = [203, 5, 5, 1, 'CupBot', { i: 't.dmi', s: 'cup_bot', p: 0, l: 3.0, y: -15 }];
+  const botEdgeItem = [203, 5, 5, 1, 'CupBot', { i: 't.dmi', s: 'cup_bot', p: 0, l: 3.0, y: -16 }];
   const ops = [];
   const seq = { n: 1 };
   for (const row of [topEdgeItem, table, botEdgeItem]) flatten(row, ops, seq, undefined, undefined, false, true);
   const ids = sortDrawOps(ops).map(op => op.state);
-  assert.deepEqual(ids, ['table', 'cup_top', 'cup_bot'], 'items placed anywhere on a table must draw on top of the table and Y-sort among themselves');
+  assert.deepEqual(ids, ['table', 'cup_top', 'cup_bot'], 'items placed anywhere in [-16, +16] on a table must draw on top of the table and Y-sort among themselves');
+}
+
+{
+  // 2b) Northern mob at the south edge of tile ty=11 (free movement step_y=-16, breathing pixel_y=-2,
+  //     pixel_shift south max pixel_y=-16, 48x48 stepped south, scaled KEEP_TOGETHER transform,
+  //     and BYOND pixel movement ty=10 step_y=+16) must ALL draw BEHIND southern closed airlock & table at ty=10.
+  const airlock = [601, 10, 10, 1, 'Airlock', { i: 'door.dmi', s: 'closed_door', p: -4, l: 3.1 }];
+  const table = [602, 10, 10, 1, 'Table', { i: 'table.dmi', s: 'wood_table', p: -4, l: 2.8 }];
+  const cases = [
+    ['free-move south edge (step_y=-16)', [701, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16, step: [0, -16] }]],
+    ['free-move south edge + breathing (step_y=-16, pixel_y=-2)', [702, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -18, step: [0, -16] }]],
+    ['BYOND pixel-move halfway north (ty=10, step_y=+16)', [703, 10, 10, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: 16, step: [0, 16] }]],
+    ['pixel_shift / 64x64 sprite (ty=11, pixel_y=-16)', [704, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16 }]],
+    ['48x48 sprite stepped south (ty=11, step_y=-8, pixel_y=-8)', [705, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16, step: [0, -8] }]],
+    ['scaled KEEP_TOGETHER mob (ty=11, pixel_z=-8, body_size=1.2)', [706, 10, 11, 2, 'Mob', {
+      i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, z: -8, tr: [1.2, 0, 0, 0, 1.2, 3.2],
+      o: [{ i: 'tail.dmi', s: 'shark_tail', l: -170, y: -16 }],
+    }]],
+  ];
+  for (const [label, mob] of cases) {
+    const ops = [];
+    const seq = { n: 1 };
+    for (const row of [mob, airlock, table]) flatten(row, ops, seq, undefined, undefined, false, true);
+    const orderedStates = orderGroupedDrawOps(ops).filter(op => !op.groupAnchor).map(op => op.state);
+    assert.ok(
+      orderedStates.indexOf('mob') < orderedStates.indexOf('wood_table') &&
+      orderedStates.indexOf('wood_table') < orderedStates.indexOf('closed_door'),
+      `${label}: mob must sort behind wood_table and closed_door, got ${JSON.stringify(orderedStates)}`,
+    );
+  }
 }
 
 {

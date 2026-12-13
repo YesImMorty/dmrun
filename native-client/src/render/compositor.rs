@@ -41,6 +41,7 @@ use crate::scene::{
     extract_submap_batches_from_view, flatten_atom_with_side_map, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
     parse_screen_positions, sample_app_at, sampled_color_to_wire, select_active_game_color_plate,
+    side_map_offset_row, side_map_step_row,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -394,6 +395,7 @@ struct ParticleAnchorEntry {
     layer: f32,
     sub: f64,
     side_y: Option<f32>,
+    side_row: Option<i32>,
     seq: u64,
     group: Option<u64>,
     transform: Option<Affine2D>,
@@ -437,6 +439,7 @@ struct OpSortKey {
     sub: f64,
     screen: bool,
     side_y: Option<f32>,
+    side_row: Option<i32>,
     seq: u64,
 }
 
@@ -449,6 +452,7 @@ impl OpSortKey {
             sub: op.sub,
             screen: op.screen,
             side_y: op.side_y,
+            side_row: op.side_row,
             seq: op.seq,
         }
     }
@@ -461,12 +465,14 @@ impl OpSortKey {
             self.sub,
             self.screen,
             self.side_y,
+            self.side_row,
             self.seq,
             other.plane,
             other.layer,
             other.sub,
             other.screen,
             other.side_y,
+            other.side_row,
             other.seq,
             false,
         )
@@ -3694,6 +3700,7 @@ impl WgpuCompositor {
                     sub: mt.sub + 1e-6,
                     screen: mt.screen,
                     side_y: mt.side_y,
+                    side_row: mt.side_row,
                     seq: sort_seq,
                 },
                 pos_size: [qx, qy, raster.logical_w, raster.logical_h],
@@ -3747,6 +3754,7 @@ impl WgpuCompositor {
                 layer,
                 sub,
                 side_y,
+                side_row,
                 seq,
                 group,
                 owner_tr,
@@ -3766,6 +3774,7 @@ impl WgpuCompositor {
                     pa.layer,
                     pa.sub,
                     pa.side_y,
+                    pa.side_row,
                     pa.seq,
                     pa.group,
                     pa.transform,
@@ -3814,6 +3823,7 @@ impl WgpuCompositor {
                 sub: sub + 2e-6,
                 screen: abs.is_some(),
                 side_y,
+                side_row,
                 seq: seq.saturating_add(2),
             };
 
@@ -8900,10 +8910,18 @@ fn collect_particle_anchors(
     let py = atom.anchor_y.unwrap_or(0.0)
         + atom.app.y.unwrap_or(0.0)
         + atom.app.z.unwrap_or(0.0);
-    let side_y = if side_map && abs.is_none() {
-        Some((atom.y as f32) * 32.0 + atom.anchor_y.unwrap_or(0.0) + atom.app.y.unwrap_or(0.0))
+    let anchor_y = atom.anchor_y.unwrap_or(0.0);
+    let eff_y = atom.app.y.unwrap_or(0.0);
+    let (side_y, side_row) = if side_map && abs.is_none() {
+        let step_y = atom.app.step.map_or(0.0, |s| s[1]);
+        let bsr = side_map_step_row(atom.y, step_y);
+        let acc = anchor_y + (eff_y - step_y);
+        (
+            Some((atom.y as f32) * 32.0 + anchor_y + eff_y),
+            Some(side_map_offset_row(bsr, acc)),
+        )
     } else {
-        None
+        (None, None)
     };
     let plane = atom.app.p.or(atom.loc_plane).unwrap_or(0);
     let default_layer = match atom.rank {
@@ -8923,6 +8941,7 @@ fn collect_particle_anchors(
         layer,
         sub: 0.0,
         side_y,
+        side_row,
         seq,
         group: None,
         transform: atom.app.tr,
@@ -8951,34 +8970,53 @@ fn collect_nested_particle_anchors(
         layer: f32,
         alpha: f32,
         side_y: Option<f32>,
-        locked_side_y: Option<f32>,
+        base_step_row: i32,
+        pixel_accum: f32,
+        side_row: Option<i32>,
+        locked_side: Option<(f32, Option<i32>)>,
         seq: u64,
         out: &mut Vec<ParticleAnchorEntry>,
     ) {
         let keep_together = (app.f.unwrap_or(0) & 32) != 0;
         let child_lock = if keep_together {
-            locked_side_y.or(side_y)
+            locked_side.or_else(|| side_y.map(|sy| (sy, side_row)))
         } else {
-            locked_side_y
+            locked_side
         };
         for child_list in [&app.u, &app.o] {
             let Some(children) = child_list else {
                 continue;
             };
             for c in children {
+                let cy_off = c.y.unwrap_or(0.0);
                 let cpx = px + c.x.unwrap_or(0.0) + c.w.unwrap_or(0.0);
-                let cpy = py + c.y.unwrap_or(0.0) + c.z.unwrap_or(0.0);
+                let cpy = py + cy_off + c.z.unwrap_or(0.0);
                 let cpl = c.p.filter(|&p| p > -32767).unwrap_or(plane);
                 let cl = c.l.filter(|&l| l > 0.0).unwrap_or(layer);
                 let detached = (c.f.unwrap_or(0) & 64) != 0 || cpl != plane;
-                let c_side_y = side_y.map(|sy| {
-                    if let Some(lsy) = child_lock {
+                let (c_side_y, c_side_row, c_pixel_accum) = if let Some(sy) = side_y {
+                    if let Some((lsy, lsr)) = child_lock {
                         if !detached {
-                            return lsy;
+                            (Some(lsy), lsr, pixel_accum)
+                        } else {
+                            let acc = pixel_accum + cy_off;
+                            (
+                                Some(sy + cy_off),
+                                Some(side_map_offset_row(base_step_row, acc)),
+                                acc,
+                            )
                         }
+                    } else {
+                        let acc = pixel_accum + cy_off;
+                        (
+                            Some(sy + cy_off),
+                            Some(side_map_offset_row(base_step_row, acc)),
+                            acc,
+                        )
                     }
-                    sy + c.y.unwrap_or(0.0)
-                });
+                } else {
+                    (None, None, pixel_accum)
+                };
                 let c_lock = if detached { None } else { child_lock };
                 let ca = if (c.f.unwrap_or(0) & 4) != 0 {
                     1.0
@@ -8997,6 +9035,7 @@ fn collect_nested_particle_anchors(
                         layer: cl,
                         sub: 0.0,
                         side_y: c_side_y,
+                        side_row: c_side_row,
                         seq,
                         group: None,
                         transform: c.tr,
@@ -9006,21 +9045,41 @@ fn collect_nested_particle_anchors(
                     });
                 }
                 walk(
-                    atom, c, abs, cpx, cpy, cpl, cl, ca, c_side_y, c_lock, seq, out,
+                    atom,
+                    c,
+                    abs,
+                    cpx,
+                    cpy,
+                    cpl,
+                    cl,
+                    ca,
+                    c_side_y,
+                    base_step_row,
+                    c_pixel_accum,
+                    c_side_row,
+                    c_lock,
+                    seq,
+                    out,
                 );
             }
         }
     }
+    let anchor_y = atom.anchor_y.unwrap_or(0.0);
+    let eff_y = atom.app.y.unwrap_or(0.0);
     let px = atom.anchor_x.unwrap_or(0.0)
         + atom.app.x.unwrap_or(0.0)
         + atom.app.w.unwrap_or(0.0);
-    let py = atom.anchor_y.unwrap_or(0.0)
-        + atom.app.y.unwrap_or(0.0)
-        + atom.app.z.unwrap_or(0.0);
-    let side_y = if side_map && abs.is_none() {
-        Some((atom.y as f32) * 32.0 + atom.anchor_y.unwrap_or(0.0) + atom.app.y.unwrap_or(0.0))
+    let py = anchor_y + eff_y + atom.app.z.unwrap_or(0.0);
+    let step_y = atom.app.step.map_or(0.0, |s| s[1]);
+    let base_step_row = side_map_step_row(atom.y, step_y);
+    let pixel_accum = anchor_y + (eff_y - step_y);
+    let (side_y, side_row) = if side_map && abs.is_none() {
+        (
+            Some((atom.y as f32) * 32.0 + anchor_y + eff_y),
+            Some(side_map_offset_row(base_step_row, pixel_accum)),
+        )
     } else {
-        None
+        (None, None)
     };
     let plane = atom.app.p.or(atom.loc_plane).unwrap_or(0);
     let default_layer = match atom.rank {
@@ -9031,7 +9090,21 @@ fn collect_nested_particle_anchors(
     let layer = atom.app.l.unwrap_or(default_layer);
     let alpha = (atom.app.a.unwrap_or(255.0) / 255.0).clamp(0.0, 1.0);
     walk(
-        atom, &atom.app, abs, px, py, plane, layer, alpha, side_y, None, seq, out,
+        atom,
+        &atom.app,
+        abs,
+        px,
+        py,
+        plane,
+        layer,
+        alpha,
+        side_y,
+        base_step_row,
+        pixel_accum,
+        side_row,
+        None,
+        seq,
+        out,
     );
 }
 
@@ -10912,6 +10985,7 @@ mod tests {
                 sub: 0.0,
                 screen: false,
                 side_y: None,
+                side_row: None,
                 seq: id,
             },
             kind: PreparedStaticKind::Sprite {

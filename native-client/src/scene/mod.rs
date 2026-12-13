@@ -34,7 +34,8 @@ pub use flatten::{
 };
 pub use layer::{
     BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, TOPDOWN_LAYER, compare_depth, compare_draw_ops,
-    compare_layers, infer_side_map, order_grouped_ops, side_map_row, sort_draw_ops,
+    compare_layers, infer_side_map, order_grouped_ops, side_map_offset_row, side_map_row,
+    side_map_step_row, sort_draw_ops,
 };
 pub use overscan::{
     PlateMasterInfo, PlateRelayOp, compute_overscan_planes, is_game_color_plate,
