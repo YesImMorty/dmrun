@@ -296,7 +296,12 @@ jobs:
             patchelf \
             mold \
             rpm \
+            rpm2cpio \
+            cpio \
             zstd
+
+      - name: Check package inventories after Linux ELF and installer changes
+        run: bash tests/linux-installer-checksums.sh
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

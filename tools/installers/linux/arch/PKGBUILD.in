@@ -15,6 +15,7 @@ optdepends=(
 options=('!strip' '!debug')
 install=dmrun-client.install
 source=("dmrun-client-linux-@ARCH@.tar.gz")
+noextract=("${source[0]}")
 sha256sums=('@TARBALL_SHA256@')
 
 package() {
@@ -26,16 +27,12 @@ package() {
         "${pkgdir}/usr/share/icons/hicolor" \
         "${pkgdir}/usr/share/metainfo"
 
-    # Extract payload contents into /opt/dmrun-client
-    cp -a -- "${srcdir}/bin" "${pkgdir}/opt/dmrun-client/"
-    install -m 0755 -- "${srcdir}/run-dmrun-client.sh" "${pkgdir}/opt/dmrun-client/run-dmrun-client.sh"
-    [[ -f "${srcdir}/dmrun-client-launcher.sh" ]] && \
-        install -m 0755 -- "${srcdir}/dmrun-client-launcher.sh" "${pkgdir}/opt/dmrun-client/dmrun-client-launcher.sh"
-    [[ -f "${srcdir}/lib/integrate-linux.sh" ]] && \
-        install -m 0755 -- "${srcdir}/lib/integrate-linux.sh" "${pkgdir}/opt/dmrun-client/lib/integrate-linux.sh"
-    for meta in README.txt manifest.json SHA256SUMS; do
-        [[ -f "${srcdir}/${meta}" ]] && install -m 0644 -- "${srcdir}/${meta}" "${pkgdir}/opt/dmrun-client/${meta}"
-    done
+    # Preserve the complete checksummed payload, including Studio and presets.
+    local home="${pkgdir}/opt/dmrun-client"
+    tar -xzf "${srcdir}/${source[0]}" -C "$home"
+    if [[ -f "$home/SHA256SUMS" ]]; then
+        (cd "$home" && sha256sum -c --quiet SHA256SUMS)
+    fi
 
     if [[ -x "${pkgdir}/opt/dmrun-client/dmrun-client-launcher.sh" ]]; then
         ln -s /opt/dmrun-client/dmrun-client-launcher.sh "${pkgdir}/usr/bin/dmrun-client"
@@ -51,11 +48,11 @@ EOF
     chmod 0644 -- "${pkgdir}/etc/profile.d/dmrun-client.sh"
 
     # Multi-size hicolor icons
-    if [[ -d "${srcdir}/share/icons/hicolor" ]]; then
-        cp -a -- "${srcdir}/share/icons/hicolor/." "${pkgdir}/usr/share/icons/hicolor/"
+    if [[ -d "$home/share/icons/hicolor" ]]; then
+        cp -a -- "$home/share/icons/hicolor/." "${pkgdir}/usr/share/icons/hicolor/"
     fi
-    if [[ -f "${srcdir}/share/metainfo/io.dmrun.Client.appdata.xml" ]]; then
-        install -m 0644 -- "${srcdir}/share/metainfo/io.dmrun.Client.appdata.xml" \
+    if [[ -f "$home/share/metainfo/io.dmrun.Client.appdata.xml" ]]; then
+        install -m 0644 -- "$home/share/metainfo/io.dmrun.Client.appdata.xml" \
             "${pkgdir}/usr/share/metainfo/io.dmrun.Client.appdata.xml"
     fi
 

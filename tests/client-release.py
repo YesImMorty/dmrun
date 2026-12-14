@@ -37,15 +37,34 @@ class Assets(unittest.TestCase):
         self.windows_archive()
         self.linux_archive()
 
-    def windows_archive(self, *, name="dmrun-client.exe", data=None, symlink=False):
+    @staticmethod
+    def inventory(platform, name, payload, *, stale=None):
+        size = len(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            "version": VERSION, "platform": platform, "arch": "x86_64",
+            "binary_path": name, "binary_size_bytes": size,
+            "files": [{"path": name, "size_bytes": size, "sha256": "0" * 64 if stale == "files" else sha}],
+        }
+        if stale == "version":
+            manifest["version"] = "1.2.2"
+        raw = json.dumps(manifest).encode()
+        sums = "SHA256SUMS.txt" if platform == "windows" else "SHA256SUMS"
+        lines = f"{sha}  {name}\n{hashlib.sha256(raw).hexdigest()}  manifest.json\n"
+        return {"manifest.json": raw, sums: lines.encode() if stale != "checksums" else b"stale\n"}
+
+    def windows_archive(self, *, name="dmrun-client.exe", data=None, symlink=False, stale=None):
         with zipfile.ZipFile(self.root / release.WINDOWS, "w") as package:
             item = zipfile.ZipInfo(name)
             # .NET on Windows need not record any POSIX file permissions.
             item.create_system = 3 if symlink else 0
             item.external_attr = ((stat.S_IFLNK | 0o777) << 16) if symlink else 0x20
-            package.writestr(item, self.bin["windows"] if data is None else data)
+            payload = self.bin["windows"] if data is None else data
+            package.writestr(item, payload)
+            for path, value in self.inventory("windows", name, payload, stale=stale).items():
+                package.writestr(path, value)
 
-    def linux_archive(self, *, mode=0o755, data=None, paths=("./bin/dmrun-client",)):
+    def linux_archive(self, *, mode=0o755, data=None, paths=("./bin/dmrun-client",), stale=None):
         with tarfile.open(self.root / release.LINUX, "w:gz") as tar:
             payload = self.bin["linux"] if data is None else data
             for path in paths:
@@ -53,6 +72,11 @@ class Assets(unittest.TestCase):
                 info.size = len(payload)
                 info.mode = mode
                 tar.addfile(info, io.BytesIO(payload))
+            inventory = self.inventory("linux", "bin/dmrun-client", payload, stale=stale)
+            for path, value in inventory.items():
+                info = tarfile.TarInfo("./" + path)
+                info.size = len(value)
+                tar.addfile(info, io.BytesIO(value))
 
     def delta(self, platform="linux", target=None):
         name = f"dmrun-client-{platform}-x86_64-1.2.2-to-1.2.3.dmrpatch"
@@ -76,6 +100,16 @@ class Assets(unittest.TestCase):
 
 
 class Manifest(Assets):
+    def test_rejects_stale_inner_inventory_before_publishing_outer_checksums(self):
+        for build in (self.linux_archive, self.windows_archive):
+            for stale in ("checksums", "files", "version"):
+                with self.subTest(platform=build.__name__, stale=stale):
+                    build(stale=stale)
+                    with self.assertRaisesRegex(ValueError, "stale|wrong"):
+                        self.assemble("")
+                    self.assertFalse((self.root / release.SUMS).exists())
+            build()
+
     def test_both_deltas_are_checksummed_and_match_the_portable_clients(self):
         self.delta()
         self.delta("windows")

@@ -10,11 +10,9 @@
 %{!?_dmrun_stage:%define _dmrun_stage %{_builddir}/dmrun-stage}
 
 %global debug_package %{nil}
-%global __brp_check_rpaths %{nil}
-%global __brp_strip %{nil}
-%global __brp_strip_comment_note %{nil}
-%global __brp_strip_static_archive %{nil}
-%global __brp_mangle_shebangs %{nil}
+# Ship the already finalized payload verbatim. Distribution-specific buildroot
+# scripts may strip binaries, rewrite shebangs or byte-compile Python helpers.
+%global __os_install_post %{nil}
 
 Name:           dmrun-client
 Version:        %{_dmrun_version}
@@ -49,6 +47,12 @@ studio/dist), and system-wide dmrun:// & dmruns:// URI protocol handlers.
 rm -rf %{buildroot}
 mkdir -p %{buildroot}
 cp -a "%{_dmrun_stage}/." %{buildroot}/
+
+%check
+cd "%{buildroot}/opt/dmrun-client"
+if [ -f SHA256SUMS ]; then
+    sha256sum -c --quiet SHA256SUMS
+fi
 
 %post
 if command -v update-desktop-database >/dev/null 2>&1; then

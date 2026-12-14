@@ -43,6 +43,8 @@ done
 [[ -n "$OUT_DIR" ]]    || { echo "error: --out-dir is required" >&2; exit 1; }
 
 mkdir -p -- "$OUT_DIR"
+python3 "$SCRIPT_DIR/refresh-manifest.py" --check-source "$SOURCE_DIR"
+
 WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 
@@ -108,6 +110,8 @@ EOF
 sed -i "s|@VERSION@|${VERSION}|g" "$APPDIR/dmrun-client.desktop"
 chmod 0644 -- "$APPDIR/dmrun-client.desktop"
 cp -f -- "$APPDIR/dmrun-client.desktop" "$APPDIR/usr/share/applications/dmrun-client.desktop"
+
+python3 "$SCRIPT_DIR/refresh-manifest.py" "$CLIENT_HOME"
 
 # Publish atomic DMRunClient.AppDir in OUT_DIR so users/CI can always run or pack it.
 FINAL_APPDIR="$OUT_DIR/DMRunClient.AppDir"

@@ -877,42 +877,10 @@ fi
 RUSTC_VERSION=$(rustc --version 2>/dev/null || echo "unknown")
 
 python3 - "$STAGE" "$PKG_VERSION" "$ARCH" "$PROFILE" "$RESOLVED_FEATURES" "$GIT_COMMIT" "$GIT_SHORT" "$GIT_DIRTY" "$RUSTC_VERSION" <<'PY'
-import datetime, hashlib, json, os, sys
+import datetime, json, os, sys
 
 stage, version, arch, profile, features_csv, git_commit, git_short, git_dirty, rustc_ver = sys.argv[1:]
 features = [f.strip() for f in features_csv.split(",") if f.strip()]
-
-files = []
-binary_size = 0
-webview_host_size = 0
-engine_size = 0
-has_studio_dist = os.path.isfile(os.path.join(stage, "studio", "dist", "index.html"))
-has_presets = os.path.isfile(os.path.join(stage, "launcher-presets.json"))
-for dirpath, dirnames, filenames in os.walk(stage):
-    dirnames.sort()
-    for name in sorted(filenames):
-        full = os.path.join(dirpath, name)
-        rel = os.path.relpath(full, stage).replace(os.sep, "/")
-        if rel in ("manifest.json", "SHA256SUMS"):
-            continue
-        h = hashlib.sha256()
-        with open(full, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        size = os.path.getsize(full)
-        if rel == "bin/dmrun-client":
-            binary_size = size
-        elif rel == "bin/dmrun-webview-host":
-            webview_host_size = size
-        elif rel == "bin/dmrun":
-            engine_size = size
-        files.append({
-            "path": rel,
-            "size_bytes": size,
-            "sha256": h.hexdigest(),
-        })
-
-files.sort(key=lambda item: item["path"])
 
 manifest = {
     "schema_version": 2,
@@ -927,16 +895,6 @@ manifest = {
     "profile": profile,
     "features": features,
     "rustc_version": rustc_ver,
-    "binary_path": "bin/dmrun-client",
-    "binary_size_bytes": binary_size,
-    "webview_host_path": "bin/dmrun-webview-host" if webview_host_size else None,
-    "webview_host_size_bytes": webview_host_size,
-    "engine_bundled": engine_size > 0,
-    "engine_path": "bin/dmrun" if engine_size else None,
-    "engine_size_bytes": engine_size,
-    "studio_dist_bundled": has_studio_dist,
-    "presets_bundled": has_presets,
-    "files": files,
 }
 
 manifest_path = os.path.join(stage, "manifest.json")
@@ -944,19 +902,7 @@ with open(manifest_path, "w", encoding="utf-8", newline="\n") as fh:
     json.dump(manifest, fh, indent=2)
     fh.write("\n")
 PY
-chmod 0644 "$STAGE/manifest.json"
-
-(
-    cd -- "$STAGE"
-    LC_ALL=C find . -type f ! -name 'SHA256SUMS' -printf '%P\n' \
-        | LC_ALL=C sort \
-        | xargs -r sha256sum -- \
-        > "$STAGE/SHA256SUMS"
-)
-chmod 0644 "$STAGE/SHA256SUMS"
-
-# Verify staged SHA256SUMS before publishing outputs.
-(cd -- "$STAGE" && sha256sum -c --quiet SHA256SUMS)
+python3 "$ROOT/tools/installers/linux/refresh-manifest.py" "$STAGE"
 
 mkdir -p -- "$OUT_DIR"
 

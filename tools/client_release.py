@@ -121,33 +121,67 @@ def fingerprint(file):
         return file.stat().st_size, digest(stream)
 
 
-def portable_digest(root, platform):
-    # Only read the client entry. Never extract or execute an uploaded archive.
-    if platform == "windows":
+def portable_digest(root, platform, version):
+    """Hash the shipped bytes, including post-link changes, without extracting the archive."""
+    windows = platform == "windows"
+    binary = "dmrun-client.exe" if windows else "bin/dmrun-client"
+    sums = "SHA256SUMS.txt" if windows else "SHA256SUMS"
+    label = f"{platform.title()} client"
+    files, metadata, seen = {}, {}, set()
+
+    def record(name, size, stream):
+        key = name.casefold() if windows else name
+        require(not any(part in ("", ".", "..") for part in name.split("/"))
+                and "\\" not in name and key not in seen, f"invalid or duplicate {label} path: {name}")
+        seen.add(key)
+        if name in (sums, "manifest.json"):
+            require(0 < size <= 4 * 1024 * 1024, f"invalid {label} metadata size")
+            metadata[name] = stream.read()
+            checksum = hashlib.sha256(metadata[name]).hexdigest()
+        else:
+            checksum = digest(stream)
+        files[name] = size, checksum
+
+    if windows:
         with zipfile.ZipFile(root / WINDOWS) as package:
-            items = [i for i in package.infolist() if i.filename.casefold() == "dmrun-client.exe"]
-            require(len(items) == 1, "expected a single Windows client")
-            item = items[0]
-            # .NET ZIPs can have only DOS attributes. If a Unix file type
-            # is present, it must describe a regular file, not a symlink.
-            kind = stat.S_IFMT(item.external_attr >> 16) if item.create_system == 3 else 0
-            require(item.filename == "dmrun-client.exe" and item.file_size > 0
-                    and not (item.external_attr & 0x10) and kind in (0, stat.S_IFREG),
-                    "invalid Windows client entry")
-            with package.open(item) as client:
-                return item.file_size, digest(client)
-    result = None
-    # Stream the tarball once, continuing after the client to detect duplicates.
-    with tarfile.open(root / LINUX, "r|gz") as package:
-        for item in package:
-            if item.name.removeprefix("./") != "bin/dmrun-client":
-                continue
-            require(result is None and item.isfile() and item.size > 0 and item.mode & stat.S_IXUSR,
-                    "expected a single executable Linux client")
-            with package.extractfile(item) as client:
-                result = item.size, digest(client)
-    require(result, "missing Linux client")
-    return result
+            for item in package.infolist():
+                if item.is_dir():
+                    continue
+                # .NET ZIPs can have only DOS attributes. Reject links and special files.
+                kind = stat.S_IFMT(item.external_attr >> 16) if item.create_system == 3 else 0
+                require(not (item.external_attr & 0x10) and kind in (0, stat.S_IFREG),
+                        "invalid Windows client entry")
+                with package.open(item) as stream:
+                    record(item.filename, item.file_size, stream)
+    else:
+        with tarfile.open(root / LINUX, "r|gz") as package:
+            for item in package:
+                if item.isdir():
+                    continue
+                name = item.name.removeprefix("./")
+                require(item.isfile() and (name != binary or item.mode & stat.S_IXUSR),
+                        "invalid Linux client entry")
+                with package.extractfile(item) as stream:
+                    record(name, item.size, stream)
+
+    require(binary in files and files[binary][0] > 0, f"missing or empty {label}")
+    require(sums in metadata and "manifest.json" in metadata, f"missing {label} metadata")
+    # The checksum file covers the manifest too. The manifest lists only payload files.
+    lines = metadata[sums].decode("utf-8").splitlines()
+    require(sorted(lines) == sorted(f"{sha}  {name}" for name, (_, sha) in files.items() if name != sums),
+            f"stale {label} {sums}")
+    manifest = json.loads(metadata["manifest.json"])
+    require(isinstance(manifest, dict) and manifest.get("version") == version
+            and manifest.get("platform") == platform and manifest.get("arch") == "x86_64"
+            and manifest.get("binary_path") == binary and manifest.get("binary_size_bytes") == files[binary][0],
+            f"wrong {label} manifest metadata")
+    listed = manifest.get("files")
+    expected = {name: fp for name, fp in files.items() if name not in metadata}
+    require(isinstance(listed, list) and len(listed) == len(expected)
+            and all(isinstance(entry, dict) and isinstance(entry.get("path"), str) for entry in listed)
+            and {e["path"]: (e.get("size_bytes"), e.get("sha256")) for e in listed} == expected,
+            f"stale {label} manifest files")
+    return files[binary]
 
 
 def check_delta(root, version, previous, name, files, clients):
@@ -190,7 +224,7 @@ def bundle(root, version, previous, *, build):
         f"dmrun-client-{version.replace('-', '_')}-1.x86_64.rpm",
     ]
     require(set(names) <= files.keys(), f"missing payload: {sorted(set(names) - files.keys())}")
-    clients = {platform: portable_digest(root, platform) for platform in ("windows", "linux")}
+    clients = {platform: portable_digest(root, platform, version) for platform in ("windows", "linux")}
     entries = [check_delta(root, version, previous, name, files, clients)
                for name in files if name.endswith(".dmrpatch.json")]
     entries.sort(key=lambda entry: (entry["platform"] != "windows", entry["filename"]))

@@ -206,6 +206,8 @@ if [[ ! -d "$SOURCE_DIR" || ! -x "$SOURCE_DIR/bin/dmrun-client" ]]; then
     exit 1
 fi
 
+python3 "$LINUX_INST_DIR/refresh-manifest.py" --check-source "$SOURCE_DIR"
+
 # Resolve version from manifest.json or native-client/Cargo.toml
 if [[ -z "$VERSION" ]]; then
     VERSION=$(
@@ -402,6 +404,7 @@ if (( WANT_TAR || WANT_ARCH )); then
     install -m 0644 -- "$LINUX_INST_DIR/io.dmrun.Client.appdata.xml" "$TAR_STAGE/share/metainfo/io.dmrun.Client.appdata.xml"
     cp -a -- "$ICONS_DIR/." "$TAR_STAGE/share/icons/hicolor/"
 
+    python3 "$LINUX_INST_DIR/refresh-manifest.py" "$TAR_STAGE"
     TMP_TAR=$(mktemp -- "$OUT_DIR/.dmrun-tar.XXXXXXXX")
     TAR_FLAGS=()
     if tar --version 2>/dev/null | grep -qi 'GNU tar'; then

@@ -50,6 +50,8 @@ case "$ARCH" in
     *)             DEB_ARCH="$ARCH" ;;
 esac
 
+python3 "$SCRIPT_DIR/refresh-manifest.py" --check-source "$SOURCE_DIR"
+
 WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 
@@ -126,6 +128,8 @@ Name[zh_CN]=开启 2D 全局光照 (GI) 启动
 Exec=/usr/bin/dmrun-client --gi
 EOF
 chmod 0644 -- "$PKG_ROOT/usr/share/applications/dmrun-client.desktop"
+
+python3 "$SCRIPT_DIR/refresh-manifest.py" "$OPT_DIR"
 
 # Compute Installed-Size in KiB.
 INSTALLED_KB=$(du -sk --exclude=DEBIAN "$PKG_ROOT" | awk '{print $1}')
@@ -217,9 +221,9 @@ chmod 0755 -- "$PKG_ROOT/DEBIAN/postrm"
 if command -v md5sum >/dev/null 2>&1; then
     (
         cd -- "$PKG_ROOT"
-        LC_ALL=C find . -path './DEBIAN' -prune -o -type f -printf '%P\n' \
-            | LC_ALL=C sort \
-            | xargs -r md5sum -- \
+        LC_ALL=C find . -path './DEBIAN' -prune -o -type f -printf '%P\0' \
+            | LC_ALL=C sort -z \
+            | xargs -0 -r md5sum -- \
             > "$PKG_ROOT/DEBIAN/md5sums"
     )
     chmod 0644 -- "$PKG_ROOT/DEBIAN/md5sums"

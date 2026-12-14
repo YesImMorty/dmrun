@@ -38,6 +38,8 @@ done
 [[ -d "$SOURCE_DIR" ]] || { echo "error: --source directory not found: $SOURCE_DIR" >&2; exit 1; }
 [[ -n "$OUT_RUN" ]]    || { echo "error: --out path is required" >&2; exit 1; }
 
+python3 "$SCRIPT_DIR/refresh-manifest.py" --check-source "$SOURCE_DIR"
+
 WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 
@@ -69,6 +71,8 @@ elif [[ -f "$STAGE/bin/assets/app-icon.png" ]]; then
     python3 "$SCRIPT_DIR/make-icons.py" "$STAGE/bin/assets/app-icon.png" \
         "$STAGE/share/icons/hicolor" --name dmrun-client --sizes 32,48,64,128,256 --include-original >/dev/null
 fi
+
+python3 "$SCRIPT_DIR/refresh-manifest.py" "$STAGE"
 
 # Pack deterministic gzip payload.
 PAYLOAD_TAR="$WORK/payload.tar.gz"

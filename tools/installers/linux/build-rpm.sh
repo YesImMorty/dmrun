@@ -44,6 +44,8 @@ if [[ -z "$RPMBUILD" ]]; then
     exit 3
 fi
 
+python3 "$SCRIPT_DIR/refresh-manifest.py" --check-source "$SOURCE_DIR"
+
 WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 
@@ -113,6 +115,8 @@ Name[zh_CN]=开启 2D 全局光照 (GI) 启动
 Exec=/usr/bin/dmrun-client --gi
 EOF
 chmod 0644 -- "$STAGE/usr/share/applications/dmrun-client.desktop"
+
+python3 "$SCRIPT_DIR/refresh-manifest.py" "$OPT_DIR"
 
 TOPDIR="$WORK/rpmbuild"
 mkdir -p "$TOPDIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}

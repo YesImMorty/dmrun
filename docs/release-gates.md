@@ -200,14 +200,25 @@ release, including the first or a full-download-only build, it reads the
 actual client entries inside both portable archives. Windows requires
 one nonempty regular `dmrun-client.exe` at the ZIP root. Linux requires
 one nonempty regular `bin/dmrun-client` with owner execute permission.
-The Windows ZIP may have only DOS attributes. Each optional
+The Windows ZIP may have only DOS attributes. The final job also checks
+each archive's version, platform, binary size and complete file inventory
+against the bytes it will publish. The inner checksums cover `manifest.json`
+and every payload file. Linux packaging regenerates both inventories after
+ELF edits and overlays. Run `bash tests/linux-installer-checksums.sh` for the
+offline installer fixture with `patchelf`, a C compiler, GNU archive tools
+and, for RPM coverage, `rpmbuild`, `rpm2cpio` and `cpio`.
+
+Each optional
 delta must have its matching JSON sidecar. The verifier checks the DMRP0001
 header, lengths, codec, manifest fields and target hash against the
 corresponding executable inside the new portable archive. It checksums the
 sidecars as well. The Rust codec round trip in the native job uses test
 binaries. Before releasing, rehearse applying the real delta to the exact
 previous binary, and verify the resulting executable and signature.
-Set `previous_tag=none` to ship only full downloads.
+Set `previous_tag=none` to ship only full downloads. Use this for releases
+such as 0.1.22 that require a new bundled engine or Studio assets. The
+0.1.21 updater applies a binary delta to the desktop client executable
+alone. The full installer updates the other components as well.
 
 Only an unpublished draft on the expected channel can receive missing
 files. Previously uploaded files must match by name, size, uploaded state and
