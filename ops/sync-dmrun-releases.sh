@@ -35,6 +35,7 @@ PRUNE_OLD="${PRUNE_OLD:-0}"
 KEEP_HISTORY="${KEEP_HISTORY:-5}"
 DRY_RUN="${DRY_RUN:-0}"
 REQUIRE_CHECKSUM="${REQUIRE_CHECKSUM:-1}"
+SYNC_WEB="${SYNC_WEB:-1}"
 
 usage() {
   cat <<'EOF'
@@ -52,6 +53,8 @@ Options:
   --allow-missing-checksum Allow syncing artifacts without an upstream SHA-256 digest
   --prune                 Remove stale binaries in releases/ not in the latest manifest (and old v* history dirs)
   --keep-history <N>      Number of recent releases to mirror under releases/<tag>/ (default: 5, 0 to disable)
+  --sync-web              Sync Web Launcher static assets into <mirror-root>/web/ (default)
+  --no-sync-web           Skip syncing Web Launcher static assets
   --dry-run               Fetch manifest & print planned downloads without writing files
   -h, --help              Show this help message
 
@@ -116,6 +119,14 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "[sync] ERROR: --keep-history requires an integer (0..10)" >&2; exit 2; }
       KEEP_HISTORY="$2"
       shift 2
+      ;;
+    --sync-web)
+      SYNC_WEB=1
+      shift
+      ;;
+    --no-sync-web)
+      SYNC_WEB=0
+      shift
       ;;
     --dry-run)
       DRY_RUN=1
@@ -1294,6 +1305,98 @@ PY
       rm -rf "$existing_dir"
     fi
   done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
+fi
+
+sync_web_launcher() {
+  local web_dir="${MIRROR_ROOT}/web"
+  local stage_dir="${WORK_DIR}/web-stage"
+  local -a web_files=(
+    "index.html"
+    "app.js"
+    "style.css"
+    "brand/dmrun-icon.png"
+    "brand/dmrun-icon.svg"
+    "brand/hero-station.webp"
+  )
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "[dry-run] would sync ${#web_files[@]} Web Launcher assets from ${UPSTREAM_HUB_ORIGIN} -> ${web_dir} (preserving launcher-presets.json)"
+    return 0
+  fi
+
+  mkdir -p "${stage_dir}/brand" "${web_dir}/brand"
+  local rel url dst
+  for rel in "${web_files[@]}"; do
+    url="${UPSTREAM_HUB_ORIGIN}/${rel}"
+    dst="${stage_dir}/${rel}"
+    if ! curl --fail --silent --show-error --location \
+      --retry 3 --retry-delay 2 \
+      --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+      --max-time 60 \
+      -H "Cache-Control: no-cache" \
+      -H "User-Agent: dmrun-cn-mirror-sync/1.0" \
+      -o "$dst" \
+      "$url"; then
+      log "WARN: failed to fetch Web Launcher asset ${url}; keeping existing ${web_dir}"
+      return 0
+    fi
+    if [[ ! -s "$dst" ]]; then
+      log "WARN: empty Web Launcher asset ${url}; keeping existing ${web_dir}"
+      return 0
+    fi
+  done
+
+  if ! python3 - "$stage_dir" <<'PY'
+import os, sys
+root = sys.argv[1]
+def read_bytes(rel):
+    with open(os.path.join(root, rel), "rb") as f:
+        return f.read()
+
+idx = read_bytes("index.html").lstrip().lower()
+if not (idx.startswith(b"<!doctype html") or idx.startswith(b"<html")):
+    raise SystemExit("index.html is not HTML")
+for asset in ("app.js", "style.css"):
+    head = read_bytes(asset)[:256].lstrip().lower()
+    if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+        raise SystemExit(f"{asset} looks like an HTML error page")
+png = read_bytes("brand/dmrun-icon.png")
+if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+    raise SystemExit("dmrun-icon.png is not PNG")
+svg = read_bytes("brand/dmrun-icon.svg").lower()
+if b"<svg" not in svg:
+    raise SystemExit("dmrun-icon.svg is not SVG")
+webp = read_bytes("brand/hero-station.webp")
+if not (len(webp) >= 12 and webp[:4] == b"RIFF" and webp[8:12] == b"WEBP"):
+    raise SystemExit("hero-station.webp is not WebP")
+PY
+  then
+    log "WARN: staged Web Launcher assets failed validation; keeping existing ${web_dir}"
+    return 0
+  fi
+
+  local updated=0
+  for rel in "${web_files[@]}"; do
+    local src="${stage_dir}/${rel}"
+    local target="${web_dir}/${rel}"
+    local new_sha old_sha=""
+    new_sha="$(file_sha256 "$src")"
+    if [[ -f "$target" ]]; then
+      old_sha="$(file_sha256 "$target")"
+    fi
+    if [[ "$new_sha" != "$old_sha" ]]; then
+      local tmp="${target}.tmp.$$"
+      cp -f "$src" "$tmp"
+      chmod 0644 "$tmp"
+      mv -f "$tmp" "$target"
+      updated=$((updated + 1))
+    fi
+  done
+  log "web launcher sync complete: ${updated} updated, $((${#web_files[@]} - updated)) unchanged in ${web_dir}"
+}
+
+if [[ "$SYNC_WEB" == "1" ]]; then
+  sync_web_launcher
 fi
 
 ARTIFACT_COUNT="$(wc -l < "$SYNCED_RESULTS" | tr -d ' ')"
