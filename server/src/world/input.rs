@@ -941,9 +941,22 @@ impl Vm {
     }
 
     fn handle_inspect(&mut self, client: ObjId, mob: ObjId, id: ObjId) {
+        if !client_inspect_enabled() {
+            self.send(
+                client,
+                json!({ "t": "inspect_reply", "id": id.0, "error": "forbidden" }),
+            );
+            return;
+        }
         let reply = self.inspect_atom_json(client, mob, id);
         self.send(client, reply);
     }
+}
+
+fn client_inspect_enabled() -> bool {
+    crate::settings::env_var("DMRUN_ALLOW_INSPECT")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 #[cfg(test)]
@@ -1179,6 +1192,36 @@ mod tests {
         let stats = vm.server_stats_json();
         assert_eq!(stats["t"], "stats");
         assert_eq!(stats["clients"], 1);
+    }
+
+    #[test]
+    fn websocket_inspect_is_disabled_by_default_for_players() {
+        let mut vm = test_vm(
+            "world/maxx = 10\nworld/maxy = 10\nworld/maxz = 1\n\
+             /obj/item/safe\n  name = \"Vault\"\n  var/code = \"9999\"\n\
+             /mob/New()\n  loc = locate(5, 5, 1)\n  ..()\n"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "Player".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "198.51.100.42".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let safe_ty = vm.tree.find("/obj/item/safe").unwrap().index();
+        let turf = vm.grid.get(&(5, 5, 1)).copied().unwrap();
+        let safe = vm.create(safe_ty, vec![(None, Value::Ref(turf))], Value::Null).unwrap();
+        while rx.try_recv().is_ok() {}
+        vm.handle_input(client, &format!(r#"{{"t":"inspect","id":{}}}"#, safe.0));
+        let msg: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(msg["t"], "inspect_reply");
+        assert_eq!(msg["error"], "forbidden");
+        assert!(msg.get("vars").is_none());
     }
 
     #[test]

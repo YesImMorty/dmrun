@@ -420,16 +420,27 @@ impl Auth {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).ok()?;
         let time = now();
         let _ = tx.execute("DELETE FROM byond_web_sessions WHERE expires_at<=?", [time]);
-        let pending: Option<(String, String, Option<i64>)> = tx
-            .query_row(
-                "SELECT session_id,mode,user_id FROM byond_web_sessions
-                 WHERE peer_ip=? AND status='pending' AND expires_at>?
-                 ORDER BY expires_at DESC LIMIT 1",
-                params![peer_ip, time],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .ok()?;
+        // Guard against shared-IP (CGNAT/NAT/VPN) session hijacking: only auto-match when
+        // strictly ONE pending session exists for this peer IP.
+        let pending_rows: Vec<(String, String, Option<i64>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT session_id,mode,user_id FROM byond_web_sessions
+                     WHERE peer_ip=? AND status='pending' AND expires_at>?
+                     ORDER BY expires_at DESC LIMIT 2",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map(params![peer_ip, time], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let ambiguous = pending_rows.len() > 1;
+        let pending = if ambiguous {
+            None
+        } else {
+            pending_rows.into_iter().next()
+        };
         let (key, ckey) = (&identity.key, &identity.ckey);
         let mut conflict = false;
         let mut linked_mode = false;
@@ -480,6 +491,11 @@ impl Auth {
         } else {
             String::new()
         };
+        if ambiguous {
+            return Some(format!(
+                "BYOND verified as {key} ({ckey}), but multiple pending browser sessions share your IP. Use the fallback code instead.{code_note}"
+            ));
+        }
         Some(format!(
             "BYOND verified as {key} ({ckey}). You can return to your browser now.{code_note}"
         ))

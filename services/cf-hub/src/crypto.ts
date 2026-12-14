@@ -92,6 +92,7 @@ export interface HubEnv {
   GITHUB_TOKEN?: string;
   BYOND_VERIFIER_SECRET?: string;
   MIRROR_FORWARD_SECRET?: string;
+  MIRROR_REGISTER_SECRET?: string;
   // Optional test-only hooks (never set in production Workers)
   now?: () => number;
   fetchReleaseUpstream?: typeof fetch;
@@ -955,4 +956,59 @@ export async function verifyVerificationCode(code: string, storedHash: string): 
   const actualDigest = await sha256Bytes(`${saltHex}:${code}`);
   const expectedDigest = hexToBytes(expectedHex);
   return constantTimeEqualBytes(actualDigest, expectedDigest);
+}
+
+export function normalizeClientIp(raw: string): string {
+  let ip = raw.trim();
+  if (ip.startsWith("[")) {
+    const closeBracket = ip.indexOf("]");
+    if (closeBracket > 1) {
+      ip = ip.slice(1, closeBracket);
+    }
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
+    ip = ip.slice(0, ip.lastIndexOf(":"));
+  }
+  ip = ip.toLowerCase();
+  const mappedV4 = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (mappedV4?.[1]) {
+    return mappedV4[1];
+  }
+  const mappedHex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+  if (mappedHex?.[1] && mappedHex?.[2]) {
+    const hi = Number.parseInt(mappedHex[1], 16);
+    const lo = Number.parseInt(mappedHex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return ip || "unknown";
+}
+
+export async function resolveClientIp(
+  request: Request,
+  env: Pick<HubEnv, "MIRROR_FORWARD_SECRET">,
+): Promise<string> {
+  const mirrorSecret = env.MIRROR_FORWARD_SECRET?.trim();
+  if (mirrorSecret) {
+    const providedSecret = request.headers.get("X-DMRun-Mirror-Secret")?.trim();
+    const forwardedIp = request.headers.get("X-DMRun-Client-IP")?.split(",")[0]?.trim();
+    if (
+      providedSecret &&
+      forwardedIp &&
+      (await constantTimeEqualString(providedSecret, mirrorSecret))
+    ) {
+      return normalizeClientIp(forwardedIp);
+    }
+  }
+  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
+  if (cfIp) {
+    return normalizeClientIp(cfIp);
+  }
+  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
+  if (xff) {
+    return normalizeClientIp(xff);
+  }
+  const realIp = request.headers.get("X-Real-IP")?.trim();
+  if (realIp) {
+    return normalizeClientIp(realIp);
+  }
+  return "unknown";
 }

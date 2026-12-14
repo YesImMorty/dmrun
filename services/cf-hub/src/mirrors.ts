@@ -11,6 +11,7 @@ import {
   getNowMs,
   loadSigningKeyMaterial,
   parsePositiveInt,
+  resolveClientIp,
   sha256Hex,
 } from "./crypto.ts";
 import type { D1DatabaseLike, HubEnv, WorkerExecutionContextLike } from "./crypto.ts";
@@ -109,14 +110,12 @@ function extractBearerToken(request: Request): string | null {
   return token && token.length > 0 ? token : null;
 }
 
-function getClientIp(request: Request): string {
-  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
-  if (cfIp) return cfIp;
-  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
-  if (xff) return xff;
-  const realIp = request.headers.get("X-Real-IP")?.trim();
-  if (realIp) return realIp;
-  return "unknown";
+function mirrorHostname(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 async function readBoundedJsonStream(
@@ -331,12 +330,13 @@ function rowToPublicMirror(row: PublicMirrorDbRow): PublicMirrorEntry {
 async function consumeIpRateLimit(
   db: D1DatabaseLike,
   request: Request,
+  env: HubEnv,
   bucket: string,
   nowMs: number,
   maxPerWindow: number,
   windowMs: number,
 ): Promise<{ allowed: true } | { allowed: false; retryAfterSecs: number }> {
-  const ip = getClientIp(request);
+  const ip = await resolveClientIp(request, env);
   const ipHash = await sha256Hex(ip);
   const key = `${bucket}:${ipHash}`;
 
@@ -588,6 +588,7 @@ export async function handleRegisterMirror(
   const rateCheck = await consumeIpRateLimit(
     env.DB,
     request,
+    env,
     "mirror_reg",
     nowMs,
     RATE_LIMIT_MAX_PER_HOUR,
@@ -639,16 +640,35 @@ export async function handleRegisterMirror(
       }
     }
   } else {
+    const regSecret = env.MIRROR_REGISTER_SECRET?.trim();
+    if (regSecret) {
+      let authorized = false;
+      if (bearerToken) {
+        authorized = await constantTimeEqualString(bearerToken, regSecret);
+        if (!authorized && env.HEARTBEAT_SECRET?.trim()) {
+          authorized = await constantTimeEqualString(bearerToken, env.HEARTBEAT_SECRET.trim());
+        }
+      }
+      if (!authorized) {
+        return jsonResponse({ error: "unauthorized" }, 401, "no-store");
+      }
+    }
     if (!parsedOperator) {
       return jsonResponse({ error: "invalid_operator" }, 400, "no-store");
     }
-    const countRow = await env.DB.prepare(
-      "SELECT COUNT(*) AS count FROM mirrors WHERE status = 'verified' AND last_verified_ms >= ?1",
+    // Enforce at most one active mirror per hostname so a single domain cannot flood
+    // capacity with distinct subpaths (/m1../m100).
+    const activeRows = await env.DB.prepare(
+      "SELECT url FROM mirrors WHERE status = 'verified' AND last_verified_ms >= ?1",
     )
       .bind(minLastVerifiedMs)
-      .first<{ count: number }>();
-    if (Number(countRow?.count ?? 0) >= MAX_ACTIVE_MIRRORS) {
+      .all<{ url: string }>();
+    if (activeRows.results.length >= MAX_ACTIVE_MIRRORS) {
       return jsonResponse({ error: "mirror_capacity_reached" }, 409, "no-store");
+    }
+    const targetHost = mirrorHostname(normalizedUrl);
+    if (targetHost && activeRows.results.some((row) => mirrorHostname(row.url) === targetHost)) {
+      return jsonResponse({ error: "mirror_host_registered" }, 409, "no-store");
     }
   }
 
@@ -771,6 +791,7 @@ export async function handleVerifyMirror(
   const rateCheck = await consumeIpRateLimit(
     env.DB,
     request,
+    env,
     "mirror_reg",
     nowMs,
     RATE_LIMIT_MAX_PER_HOUR,

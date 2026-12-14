@@ -85,7 +85,8 @@ impl Counts {
         true
     }
     fn begin_handshake(&mut self) -> bool {
-        if !self.admitting() { return false; }
+        const MAX_CONCURRENT_HANDSHAKES: usize = 256;
+        if !self.admitting() || self.handshakes >= MAX_CONCURRENT_HANDSHAKES { return false; }
         self.serial = self.serial.wrapping_add(1);
         self.handshakes += 1;
         true

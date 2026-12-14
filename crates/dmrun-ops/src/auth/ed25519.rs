@@ -193,8 +193,11 @@ struct PendingChallenge {
     ckey: String,
     display_key: String,
     pubkey_hex: String,
+    ip: String,
     expiry: Instant,
 }
+
+const MAX_TOFU_CHALLENGES_PER_IP: usize = 16;
 
 impl Default for TofuChallenges {
     fn default() -> Self {
@@ -205,10 +208,20 @@ impl Default for TofuChallenges {
 }
 
 impl TofuChallenges {
-    fn mint(&self, ckey: String, display_key: String, pubkey_hex: String) -> Result<String> {
+    fn mint(
+        &self,
+        ckey: String,
+        display_key: String,
+        pubkey_hex: String,
+        ip: &str,
+    ) -> Result<String> {
         let mut pending = self.pending.lock().unwrap();
         let current = Instant::now();
         pending.retain(|_, entry| entry.expiry > current);
+        let ip_count = pending.values().filter(|entry| entry.ip == ip).count();
+        if ip_count >= MAX_TOFU_CHALLENGES_PER_IP {
+            return Err(Error(429, "rate_limited"));
+        }
         if pending.len() >= MAX_TOFU_CHALLENGES {
             return Err(Error(503, "busy"));
         }
@@ -220,6 +233,7 @@ impl TofuChallenges {
                 ckey,
                 display_key,
                 pubkey_hex,
+                ip: ip.to_owned(),
                 expiry: current + TOFU_CHALLENGE_TTL,
             },
         );
@@ -488,16 +502,22 @@ fn map_constraint_conflict(err: rusqlite::Error) -> Error {
 }
 
 impl Auth {
-    pub(super) fn pubkey_challenge(&self, body: &Value) -> Result<Value> {
+    pub(super) fn pubkey_challenge(
+        &self,
+        db: &mut Connection,
+        body: &Value,
+        ip: &str,
+    ) -> Result<Value> {
         if !self.pubkey_enabled() {
             return Err(Error(403, "pubkey_disabled"));
         }
+        limit(db, "pubkey_challenge", &[(ip, 30, 600)], 0)?;
         let (display_key, ckey) = registered_key(field(body, "key")?)?;
         let pubkey_bytes = unhex::<32>(field(body, "pubkey")?.trim()).ok_or(INVALID)?;
         let pubkey_hex = hex(&pubkey_bytes);
         let nonce =
             self.tofu_challenges
-                .mint(ckey.clone(), display_key.to_owned(), pubkey_hex)?;
+                .mint(ckey.clone(), display_key.to_owned(), pubkey_hex, ip)?;
         Ok(json!({
             "nonce": nonce,
             "expires_in": TOFU_CHALLENGE_EXPIRES_IN,
@@ -893,26 +913,42 @@ mod tests {
         let challenges = TofuChallenges::default();
         let pubkey_hex = "a".repeat(64);
         let nonce = challenges
-            .mint("alice".into(), "Alice".into(), pubkey_hex.clone())
+            .mint("alice".into(), "Alice".into(), pubkey_hex.clone(), "198.51.100.1")
             .unwrap();
         challenges.expire(&nonce);
         assert_eq!(challenges.consume(&nonce, "alice", &pubkey_hex).err(), Some(DENIED));
 
         let nonce2 = challenges
-            .mint("alice".into(), "Alice".into(), pubkey_hex.clone())
+            .mint("alice".into(), "Alice".into(), pubkey_hex.clone(), "198.51.100.1")
             .unwrap();
         assert_eq!(challenges.consume(&nonce2, "bob", &pubkey_hex).err(), Some(DENIED));
         // Consumed on first attempt (even mismatched), cannot be replayed.
         assert_eq!(challenges.consume(&nonce2, "alice", &pubkey_hex).err(), Some(DENIED));
 
-        for _ in 0..MAX_TOFU_CHALLENGES {
+        // One IP cannot exhaust the global challenge map.
+        for _ in 0..MAX_TOFU_CHALLENGES_PER_IP {
             challenges
-                .mint("alice".into(), "Alice".into(), pubkey_hex.clone())
+                .mint("alice".into(), "Alice".into(), pubkey_hex.clone(), "203.0.113.9")
                 .unwrap();
         }
         assert_eq!(
             challenges
-                .mint("alice".into(), "Alice".into(), pubkey_hex)
+                .mint("alice".into(), "Alice".into(), pubkey_hex.clone(), "203.0.113.9")
+                .err(),
+            Some(Error(429, "rate_limited"))
+        );
+
+        // Distinct IPs still succeed until the global MAX_TOFU_CHALLENGES ceiling is reached.
+        let remaining = MAX_TOFU_CHALLENGES - MAX_TOFU_CHALLENGES_PER_IP;
+        for i in 0..remaining {
+            let ip = format!("198.51.{}.{}", (i / 250) + 1, (i % 250) + 1);
+            challenges
+                .mint("alice".into(), "Alice".into(), pubkey_hex.clone(), &ip)
+                .unwrap();
+        }
+        assert_eq!(
+            challenges
+                .mint("alice".into(), "Alice".into(), pubkey_hex, "198.51.254.254")
                 .err(),
             Some(Error(503, "busy"))
         );

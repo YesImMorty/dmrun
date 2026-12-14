@@ -26,6 +26,7 @@ MIRROR_ORIGIN="${MIRROR_ORIGIN:-https://mirror.example.org}"
 GITHUB_REPO="${GITHUB_REPO:-sernseek/dmrun}"
 GITHUB_TAG="${GITHUB_TAG:-latest}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+MIRROR_SYNC_SECRET="${MIRROR_SYNC_SECRET:-}"
 SYNC_SOURCE="${SYNC_SOURCE:-auto}" # auto | hub | github
 SYNC_JOBS="${SYNC_JOBS:-4}"
 CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-15}"
@@ -224,14 +225,21 @@ is_safe_tag() {
 # Fetch a release manifest from UPSTREAM_HUB_ORIGIN/api/v1/releases
 fetch_hub_manifest() {
   local out_file="$1"
-  local url="${UPSTREAM_HUB_ORIGIN}/api/v1/releases?prefer=global&fresh=1"
+  local url="${UPSTREAM_HUB_ORIGIN}/api/v1/releases?prefer=global"
+  local -a headers=(
+    -H "Accept: application/json"
+    -H "User-Agent: dmrun-cn-mirror-sync/1.0"
+  )
+  if [[ -n "$MIRROR_SYNC_SECRET" ]]; then
+    url="${url}&fresh=1"
+    headers+=(-H "X-DMRun-Mirror-Secret: ${MIRROR_SYNC_SECRET}")
+  fi
   log "fetching manifest from Hub: ${url}"
   curl --fail --silent --show-error --location \
     --retry 3 --retry-delay 2 \
     --connect-timeout "$CURL_CONNECT_TIMEOUT" \
     --max-time 30 \
-    -H "Accept: application/json" \
-    -H "User-Agent: dmrun-cn-mirror-sync/1.0" \
+    "${headers[@]}" \
     -o "$out_file" \
     "$url"
 }

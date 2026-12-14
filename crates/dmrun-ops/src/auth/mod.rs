@@ -568,14 +568,12 @@ impl Auth {
         if path == "hub/exchange" {
             return self.exchange_hub(body, ip);
         }
-        if path == "pubkey/challenge" {
-            return self.pubkey_challenge(body);
-        }
         if path == "passport/exchange" {
             return self.exchange_passport(body, ip);
         }
         let mut db = self.connect()?;
         match path {
+            "pubkey/challenge" => self.pubkey_challenge(&mut db, body, ip),
             "pubkey/verify" => self.pubkey_verify(&mut db, body, ip),
             "register" if self.email_auth_enabled() => self.register(&mut db, body, ip),
             "login" if self.email_auth_enabled() => self.login(&mut db, body, ip),

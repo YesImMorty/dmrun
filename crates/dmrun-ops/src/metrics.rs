@@ -337,11 +337,25 @@ pub fn authorize_request(
         return if ok { Ok(()) } else { Err(401) };
     }
     let loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback());
-    if loopback && !(behind_proxy && has_forwarded_header) {
+    let _ = behind_proxy;
+    if loopback && !has_forwarded_header {
         Ok(())
     } else {
         Err(403)
     }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let hostname = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        raw.split(':').next().unwrap_or("")
+    };
+    hostname.eq_ignore_ascii_case("localhost")
+        || hostname.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn header(name: &str, value: &str) -> Header {
@@ -375,12 +389,25 @@ pub fn serve_http_with(
         .iter()
         .find(|h| h.field.equiv("Authorization"))
         .map(|h| h.value.as_str());
-    let has_forwarded = req
+    let host_header = req
         .headers()
         .iter()
-        .any(|h| h.field.equiv("X-Forwarded-For") || h.field.equiv("X-Real-IP"));
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str());
+    let has_forwarded = req.headers().iter().any(|h| {
+        h.field.equiv("X-Forwarded-For")
+            || h.field.equiv("X-Real-IP")
+            || h.field.equiv("Forwarded")
+            || h.field.equiv("CF-Connecting-IP")
+    });
+    let host_ok = configured_token.is_some_and(|s| !s.is_empty()) || is_loopback_host(host_header);
 
-    if let Err(status) = authorize_request(peer, auth_header, has_forwarded, behind_proxy, configured_token) {
+    let auth_result = if !host_ok {
+        Err(403)
+    } else {
+        authorize_request(peer, auth_header, has_forwarded, behind_proxy, configured_token)
+    };
+    if let Err(status) = auth_result {
         let msg = if status == 401 { "unauthorized\n" } else { "forbidden\n" };
         let mut resp = Response::from_string(msg)
             .with_status_code(status)

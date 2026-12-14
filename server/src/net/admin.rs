@@ -38,7 +38,8 @@ fn authorize_parts(
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
         });
-    peer_is_loopback && local_host && origin.is_none() && !(behind_proxy && has_forwarded_for)
+    let _ = behind_proxy;
+    peer_is_loopback && local_host && origin.is_none() && !has_forwarded_for
 }
 
 fn authorized(req: &Request) -> bool {
@@ -53,13 +54,17 @@ fn authorized(req: &Request) -> bool {
     let peer_is_loopback = req
         .remote_addr()
         .is_some_and(|a| a.ip().to_canonical().is_loopback());
+    let has_proxy_header = header("X-Forwarded-For").is_some()
+        || header("X-Real-IP").is_some()
+        || header("Forwarded").is_some()
+        || header("CF-Connecting-IP").is_some();
     authorize_parts(
         token_str,
         peer_is_loopback,
         header("Host"),
         header("Authorization"),
         header("Origin"),
-        header("X-Forwarded-For").is_some(),
+        has_proxy_header,
         admission::behind_proxy(),
     )
 }

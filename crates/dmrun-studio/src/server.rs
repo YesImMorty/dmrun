@@ -125,6 +125,16 @@ pub(crate) fn start_server(
     let server_loop = Arc::clone(&server);
     let shared_loop = Arc::clone(&shared);
     let shutdown_loop = Arc::clone(&shutdown);
+    let active_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    const MAX_STUDIO_CONCURRENT_REQUESTS: usize = 128;
+
+    struct StudioReqSlot(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for StudioReqSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     let accept_thread = thread::Builder::new()
         .name("studio-http-accept".to_string())
         .spawn(move || {
@@ -132,10 +142,20 @@ pub(crate) fn start_server(
                 shared_loop.worlds.reap();
                 match server_loop.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(req)) => {
+                        let prev = active_reqs.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_STUDIO_CONCURRENT_REQUESTS {
+                            active_reqs.fetch_sub(1, Ordering::AcqRel);
+                            let _ = req.respond(Response::empty(503));
+                            continue;
+                        }
+                        let slot = StudioReqSlot(Arc::clone(&active_reqs));
                         let st = Arc::clone(&shared_loop);
                         let _ = thread::Builder::new()
                             .name("studio-http-req".to_string())
-                            .spawn(move || handle_request(req, st));
+                            .spawn(move || {
+                                let _slot = slot;
+                                handle_request(req, st);
+                            });
                     }
                     Ok(None) => {}
                     Err(_) => break,

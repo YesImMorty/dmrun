@@ -5,9 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,7 @@ const DEFAULT_TTL_SECS: u64 = 90;
 const MIN_TTL_SECS: u64 = 30;
 const MAX_TTL_SECS: u64 = 300;
 const MAX_DYNAMIC_SERVERS: usize = 1024;
+const MAX_HUB_CONCURRENT_REQUESTS: usize = 256;
 const MAX_RATE_BUCKETS: usize = 16_384;
 const MIGRATION_CHALLENGE_TTL_SECS: u64 = 900;
 const CHALLENGE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -1607,20 +1608,15 @@ impl HubState {
             if tok.is_empty() {
                 return json_response(req, 401, json!({ "error": "invalid_credentials" }));
             }
+            // Only explicitly configured static servers (never self-registered dynamic
+            // server_tokens) may attest legacy BYOND ownership.
             let static_actor = self.static_specs.iter().find_map(|s| {
                 s.secret
                     .as_deref()
                     .filter(|sec| !sec.is_empty() && constant_time_secret_eq(sec, tok))
                     .map(|_| format!("server:{}", s.id))
             });
-            let actor = static_actor.or_else(|| {
-                self.dynamic
-                    .read()
-                    .unwrap()
-                    .find_by_token(tok, now)
-                    .map(|id| format!("server:{id}"))
-            });
-            match actor {
+            match static_actor {
                 Some(a) => (a, "server_attestation"),
                 None => return json_response(req, 401, json!({ "error": "invalid_credentials" })),
             }
@@ -1663,18 +1659,17 @@ impl HubState {
             return rate_limited_response(req, retry);
         }
         let params = parse_query_map(query);
-        let now = self.clock.now_secs();
         let token = bearer_token(&req);
 
-        // Server or Hub admin lookup by `?legacy_byond_ckey=<ckey>`.
+        // Trusted static server or Hub admin lookup by `?legacy_byond_ckey=<ckey>`.
         if let Some(raw_legacy) = params.get("legacy_byond_ckey").filter(|s| !s.trim().is_empty()) {
             let authorized_service = self.is_admin(&req)
                 || (!token.is_empty()
-                    && (self.static_specs.iter().any(|s| {
+                    && self.static_specs.iter().any(|s| {
                         s.secret
                             .as_deref()
                             .is_some_and(|sec| !sec.is_empty() && constant_time_secret_eq(sec, token))
-                    }) || self.dynamic.read().unwrap().find_by_token(token, now).is_some()));
+                    }));
             if !authorized_service {
                 return json_response(req, 401, json!({ "error": "invalid_credentials" }));
             }
@@ -2023,18 +2018,43 @@ pub fn run(cfg: HubConfig) -> anyhow::Result<()> {
     });
 
     let addr = SocketAddr::new(cfg.bind, cfg.http_port);
-    let listener = TcpListener::bind(addr)?;
+    let listener = dmrun_core::http_listener::http_listener(addr)?;
     let server = tiny_http::Server::from_listener(listener, None).map_err(|e| anyhow::anyhow!("{e}"))?;
     eprintln!(
         "[hub] JSON API & federated directory listening on http://{addr}/ (static_servers={})",
         state.static_specs.len()
     );
     let bind_loopback = cfg.bind.is_loopback();
+    let active_workers = Arc::new(AtomicUsize::new(0));
+
+    struct WorkerSlot(Arc<AtomicUsize>);
+    impl Drop for WorkerSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     for req in server.incoming_requests() {
+        let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_HUB_CONCURRENT_REQUESTS {
+            active_workers.fetch_sub(1, Ordering::AcqRel);
+            json_response(req, 503, json!({ "error": "server_busy" }));
+            continue;
+        }
+        let slot = WorkerSlot(active_workers.clone());
         let state = state.clone();
         let ip = client_ip(&req, bind_loopback);
-        std::thread::spawn(move || state.handle_request(req, &ip));
+        if std::thread::Builder::new()
+            .name("dmrun-hub-req".into())
+            .spawn(move || {
+                let _slot = slot;
+                state.handle_request(req, &ip);
+            })
+            .is_err()
+        {
+            // WorkerSlot was moved into the closure only if spawn succeeded; on Err it's dropped here.
+            eprintln!("[hub] failed to spawn request worker thread");
+        }
     }
     Ok(())
 }
@@ -2055,12 +2075,20 @@ mod tests {
 
     impl TestHub {
         fn start(policy: RatePolicy, admin_token: Option<&str>) -> Self {
+            Self::start_with_specs(policy, admin_token, Vec::new())
+        }
+
+        fn start_with_specs(
+            policy: RatePolicy,
+            admin_token: Option<&str>,
+            static_specs: Vec<ServerSpec>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let auth = Arc::new(Auth::open_hub(&dir.path().join("auth.sqlite"), Some(8382)).unwrap());
             let migrations = Arc::new(MigrationStore::open(dir.path().join("hub-migrations.sqlite")).unwrap());
             let state = Arc::new(HubState {
                 auth,
-                static_specs: Arc::new(Vec::new()),
+                static_specs: Arc::new(static_specs),
                 static_cache: Arc::new(RwLock::new(Vec::new())),
                 dynamic: Arc::new(RwLock::new(DynamicDirectory::default())),
                 limiter: Arc::new(RateLimiter::new()),
@@ -2522,7 +2550,25 @@ mod tests {
 
     #[test]
     fn unified_account_byond_migration_audit_persistence_and_sso() {
-        let hub = TestHub::start(RatePolicy::default(), Some("super-admin-token"));
+        let trusted_server_secret = "static-trusted-server-secret-99";
+        let hub = TestHub::start_with_specs(
+            RatePolicy::default(),
+            Some("super-admin-token"),
+            vec![ServerSpec {
+                id: "trusted-ss13".into(),
+                name: "Trusted SS13".into(),
+                kind: "dmrun".into(),
+                description: String::new(),
+                play_url: Some("https://trusted.example/".into()),
+                status_url: None,
+                host: None,
+                port: None,
+                bridge_url: None,
+                secret: Some(trusted_server_secret.into()),
+                tags: Vec::new(),
+                region: None,
+            }],
+        );
 
         // Register two DMRun accounts via Hub auth API.
         let (status, _, u1) = hub.call(
@@ -2591,11 +2637,35 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(self_v["error"], "byond_verification_required");
 
-        // Wrong challenge code on attest -> 400 invalid_code.
-        let (status, _, bad_code) = hub.call(
+        // Self-registered dynamic server_token MUST NOT be trusted to attest BYOND ownership
+        // or query privileged legacy_byond_ckey migration records (prevents forgery).
+        let (status, _, untrusted_att) = hub.call(
             "POST",
             "/api/hub/accounts/byond-migration/attest",
             &[("Authorization", &format!("Bearer {srv_token}"))],
+            Some(json!({
+                "migration_id": mig_id,
+                "challenge_code": code,
+                "verified_byond_key": "Legacy Captain"
+            })),
+        );
+        assert_eq!(status, 401);
+        assert_eq!(untrusted_att["error"], "invalid_credentials");
+
+        let (status, _, untrusted_lookup) = hub.call(
+            "GET",
+            "/api/hub/accounts/byond-migration/status?legacy_byond_ckey=legacycaptain",
+            &[("Authorization", &format!("Bearer {srv_token}"))],
+            None,
+        );
+        assert_eq!(status, 401);
+        assert_eq!(untrusted_lookup["error"], "invalid_credentials");
+
+        // Wrong challenge code on attest from trusted static server -> 400 invalid_code.
+        let (status, _, bad_code) = hub.call(
+            "POST",
+            "/api/hub/accounts/byond-migration/attest",
+            &[("Authorization", &format!("Bearer {trusted_server_secret}"))],
             Some(json!({
                 "migration_id": mig_id,
                 "challenge_code": "DMRUN-0000-0000",
@@ -2605,11 +2675,11 @@ mod tests {
         assert_eq!(status, 400);
         assert_eq!(bad_code["error"], "invalid_code");
 
-        // 2. Registered server attests verified BYOND identity -> transitions to verified with timestamp & audit log.
+        // 2. Trusted static server attests verified BYOND identity -> transitions to verified with timestamp & audit log.
         let (status, _, att) = hub.call(
             "POST",
             "/api/hub/accounts/byond-migration/attest",
-            &[("Authorization", &format!("Bearer {srv_token}"))],
+            &[("Authorization", &format!("Bearer {trusted_server_secret}"))],
             Some(json!({
                 "migration_id": mig_id,
                 "challenge_code": code,
@@ -2638,11 +2708,11 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(hijack["error"], "byond_ckey_already_migrated");
 
-        // 4. Server queries verified legacy binding -> resolves to Alice's DMRun account.
+        // 4. Trusted static server queries verified legacy binding -> resolves to Alice's DMRun account.
         let (status, _, lookup) = hub.call(
             "GET",
             "/api/hub/accounts/byond-migration/status?legacy_byond_ckey=legacycaptain",
-            &[("Authorization", &format!("Bearer {srv_token}"))],
+            &[("Authorization", &format!("Bearer {trusted_server_secret}"))],
             None,
         );
         assert_eq!(status, 200);

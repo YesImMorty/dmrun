@@ -1471,7 +1471,13 @@ describe("5. Release Distribution (/api/v1/releases, R2 + Range, GitHub streamin
     assert.equal(downloads, 1);
     entries.set(url, new Response("v1")); // Legacy cache from the previous Worker.
     version = 2;
-    const refreshed = await h.req("GET", "/api/v1/releases?fresh=1");
+    // Unauthenticated ?fresh=1 must NOT bypass the edge cache (prevents GitHub API quota DoS).
+    const unauthFresh = await h.req("GET", "/api/v1/releases?fresh=1");
+    assert.equal(unauthFresh.json.version, "1.0.0");
+    // Authorized ?fresh=1 refreshes the cached release manifest immediately.
+    const refreshed = await h.req("GET", "/api/v1/releases?fresh=1", undefined, {
+      Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}`,
+    });
     assert.equal(refreshed.json.version, "2.0.0");
     assert.equal(await download(), "v2");
     assert.equal(await download("https://dmrun.org/dl/setup.exe?tag=v1.0.0&id=1"), "v2");
@@ -3752,5 +3758,220 @@ describe("11. Recent-5 Release History Archive & Version-Scoped Downloads", () =
       stripPgpSignature(raw),
       "DMRun v0.1.18\n\n- 修复斜俯视地图纵向深度排序问题",
     );
+  });
+});
+
+describe("12. Security Hardening Regressions (Claim Hijack, Shared-IP BYOND, Mirror Flood, Auth Rate Limits)", () => {
+  it("blocks claiming active HEARTBEAT_SECRET servers, rejects ?/# probe bypasses, and constrains post-claim heartbeats", async () => {
+    const h = await createTestHarness({
+      fetchClaimProbe: async () => Response.json({ name: "Live", players: 1 }),
+    });
+
+    // Official server registered via shared HEARTBEAT_SECRET (token_hash IS NULL, expires_at_ms > now)
+    const officialHb = await h.req(
+      "POST",
+      "/api/v1/servers/heartbeat",
+      {
+        id: "official-cn-1",
+        name: "Official Station",
+        address: "https://official.example.org/play/",
+        players: 50,
+      },
+      { Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}` },
+    );
+    assert.equal(officialHb.status, 200);
+
+    // Attacker tries to claim the active HEARTBEAT_SECRET-managed ID -> 409 server_id_claimed
+    const hijackOfficial = await h.req(
+      "POST",
+      "/api/v1/servers/claim",
+      {
+        id: "official-cn-1",
+        name: "Hijacked Station",
+        address: "https://attacker.example.org/",
+      },
+      { "CF-Connecting-IP": "198.51.100.70" },
+    );
+    assert.equal(hijackOfficial.status, 409);
+    assert.equal(hijackOfficial.json.error, "server_id_claimed");
+
+    // Query/fragment claim address bypasses (? / #) must be rejected with 400
+    for (const badAddr of [
+      "https://dmrun.org/healthz?",
+      "https://dmrun.org/healthz?foo=1",
+      "https://dmrun.org/healthz#frag",
+    ]) {
+      const bad = await h.req(
+        "POST",
+        "/api/v1/servers/claim",
+        { id: "probe-bypass", name: "Bypass", address: badAddr },
+        { "CF-Connecting-IP": "198.51.100.71" },
+      );
+      assert.equal(bad.status, 400);
+      assert.equal(bad.json.error, "invalid_address");
+    }
+
+    // Legitimate claim succeeds, then per-server token cannot rewrite address to loopback, query URL, or byond://
+    const claimed = await h.req(
+      "POST",
+      "/api/v1/servers/claim",
+      {
+        id: "community-ok",
+        name: "Community Station",
+        address: "https://community.example.org/play/",
+      },
+      { "CF-Connecting-IP": "198.51.100.72" },
+    );
+    assert.equal(claimed.status, 201);
+    const tok = claimed.json.server_token;
+
+    for (const badRewrite of [
+      "http://127.0.0.1:8380/",
+      "byond://evil.example.org:1337",
+      "https://evil.example.org/?phish=1",
+    ]) {
+      const rw = await h.req(
+        "POST",
+        "/api/v1/servers/heartbeat",
+        { id: "community-ok", name: "Community Station", address: badRewrite },
+        { Authorization: `Bearer ${tok}` },
+      );
+      assert.equal(rw.status, 400);
+      assert.equal(rw.json.error, "invalid_address");
+    }
+  });
+
+  it("aborts BYOND IP auto-matching when multiple concurrent pending sessions share one egress IP", async () => {
+    const BYOND_VERIFIER_SECRET = "byond-verifier-secret-shared-ip-test";
+    const h = await createTestHarness({
+      BYOND_AUTH_URL: "byond://auth.dmrun.org:8382",
+      BYOND_VERIFIER_SECRET,
+    });
+    const sharedIp = "198.51.100.200";
+
+    // Attacker pre-seeds a pending session on the shared CGNAT IP.
+    const attackerStart = await h.req(
+      "POST",
+      "/api/v1/auth/byond/start",
+      { mode: "login" },
+      { "CF-Connecting-IP": sharedIp },
+    );
+    assert.equal(attackerStart.status, 200);
+
+    // Victim starts a legitimate session from the same CGNAT IP.
+    const victimStart = await h.req(
+      "POST",
+      "/api/v1/auth/byond/start",
+      { mode: "login" },
+      { "CF-Connecting-IP": sharedIp },
+    );
+    assert.equal(victimStart.status, 200);
+
+    // Victim verifies in DreamSeeker -> must NOT auto-bind either session!
+    const complete = await h.req(
+      "POST",
+      "/api/v1/auth/byond/complete",
+      {
+        byond_key: "StationAdmin",
+        byond_ckey: "stationadmin",
+        peer_ip: sharedIp,
+        hub_verified: true,
+      },
+      { Authorization: `Bearer ${BYOND_VERIFIER_SECRET}` },
+    );
+    assert.equal(complete.status, 200);
+    assert.equal(complete.json.matched, false);
+    assert.equal(complete.json.ambiguous, true);
+    assert.match(complete.json.fallback_code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+
+    // Attacker polling their session gets pending (never the victim's identity!)
+    const attackerPoll = await h.req(
+      "GET",
+      `/api/v1/auth/byond/poll?session_id=${attackerStart.json.session_id}`,
+    );
+    assert.equal(attackerPoll.json.status, "pending");
+
+    // Victim can still safely complete sign-in via the one-time 8-char fallback code.
+    const redeem = await h.req(
+      "POST",
+      "/api/v1/auth/byond/redeem",
+      { mode: "login", code: complete.json.fallback_code },
+      { "CF-Connecting-IP": sharedIp },
+    );
+    assert.equal(redeem.status, 200);
+    assert.equal(redeem.json.user.byond_ckey, "stationadmin");
+  });
+
+  it("blocks single-hostname mirror subpath flooding and honors trusted mirror client IP headers", async () => {
+    const h = await createTestHarness({
+      MIRROR_FORWARD_SECRET: "trusted-mirror-secret-xyz",
+      fetchMirrorProbe: async () =>
+        Response.json({ pubkey_hex: h.keypair.pubkeyHex }),
+    });
+
+    const first = await h.req(
+      "POST",
+      "/api/v1/mirrors/register",
+      { url: "https://flood.example.org/m1", operator: "Flooder", region: "CN" },
+      {
+        "CF-Connecting-IP": "198.51.100.1",
+        "X-DMRun-Mirror-Secret": "trusted-mirror-secret-xyz",
+        "X-DMRun-Client-IP": "203.0.113.10",
+      },
+    );
+    assert.equal(first.status, 201);
+
+    // Same hostname with different subpath -> 409 mirror_host_registered
+    const second = await h.req(
+      "POST",
+      "/api/v1/mirrors/register",
+      { url: "https://flood.example.org/m2", operator: "Flooder", region: "CN" },
+      { "CF-Connecting-IP": "203.0.113.11" },
+    );
+    assert.equal(second.status, 409);
+    assert.equal(second.json.error, "mirror_host_registered");
+  });
+
+  it("rate-limits login brute force and send-code per IP", async () => {
+    const h = await createTestHarness();
+    const attackerIp = "203.0.113.222";
+
+    // 10 login attempts against the same email hit per-email rate limit on attempt 11
+    for (let i = 0; i < 10; i++) {
+      const res = await h.req(
+        "POST",
+        "/api/v1/auth/login",
+        { email: "victim@example.com", password: `wrong-password-${i}` },
+        { "CF-Connecting-IP": `203.0.113.${i + 1}` },
+      );
+      assert.equal(res.status, 401);
+    }
+    const blockedEmail = await h.req(
+      "POST",
+      "/api/v1/auth/login",
+      { email: "victim@example.com", password: "wrong-password-11" },
+      { "CF-Connecting-IP": "203.0.113.50" },
+    );
+    assert.equal(blockedEmail.status, 429);
+    assert.equal(blockedEmail.json.error, "rate_limited");
+
+    // 10 send-code calls across distinct emails from one IP hit per-IP limit on attempt 11
+    for (let i = 0; i < 10; i++) {
+      const res = await h.req(
+        "POST",
+        "/api/v1/auth/send-code",
+        { email: `spam-${i}@example.com`, purpose: "register" },
+        { "CF-Connecting-IP": attackerIp },
+      );
+      assert.equal(res.status, 200);
+    }
+    const blockedSend = await h.req(
+      "POST",
+      "/api/v1/auth/send-code",
+      { email: "spam-10@example.com", purpose: "register" },
+      { "CF-Connecting-IP": attackerIp },
+    );
+    assert.equal(blockedSend.status, 429);
+    assert.equal(blockedSend.json.error, "rate_limited");
   });
 });

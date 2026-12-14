@@ -443,72 +443,310 @@ pub fn noise_poisson_map(seed: &str, w_arg: &str, h_arg: &str, rad_arg: &str) ->
     String::from_utf8(out).unwrap()
 }
 
+const BLOCKED_HTML_TAGS: &[&str] = &[
+    "script", "style", "iframe", "object", "embed", "applet", "template",
+    "noframes", "noscript", "svg", "math", "xmp", "base", "meta", "link",
+    "form", "input", "button", "textarea", "select", "option",
+];
+
+const RAW_DROP_HTML_TAGS: &[&str] = &[
+    "script", "style", "iframe", "object", "embed", "applet", "template",
+    "noframes", "noscript", "svg", "math", "xmp", "textarea", "title",
+];
+
+const URL_ATTRS: &[&str] = &[
+    "href", "src", "action", "formaction", "cite", "poster", "background",
+    "lowsrc", "dynsrc", "xlink:href",
+];
+
+fn escape_html_text(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_html_attr(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = raw[i..].find(';').filter(|&r| r <= 12) {
+                let entity = &raw[i + 1..i + semi_rel];
+                let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    match entity.to_ascii_lowercase().as_str() {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "colon" => Some(':'),
+                        "tab" => Some('\t'),
+                        "newline" => Some('\n'),
+                        _ => None,
+                    }
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_safe_url_attr(decoded_val: &str) -> bool {
+    // Strip ASCII whitespace and control chars before inspecting URL scheme (HTML5 URL parsing rules).
+    let compact: String = decoded_val
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    if let Some(colon) = lower.find(':') {
+        let prefix = &lower[..colon];
+        // Relative URLs containing ':' only after '/', '?', or '#' have no scheme.
+        if !prefix.contains('/') && !prefix.contains('?') && !prefix.contains('#') {
+            return matches!(prefix, "http" | "https" | "mailto");
+        }
+    }
+    true
+}
+
+fn is_safe_style_attr(decoded_val: &str) -> bool {
+    let lower = decoded_val.to_ascii_lowercase();
+    // Strip CSS comments and backslash escapes that could split forbidden keywords.
+    let mut cleaned = String::with_capacity(lower.len());
+    let mut chars = lower.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(cc) = chars.next() {
+                if cc == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\\' || c.is_ascii_control() || c.is_ascii_whitespace() {
+            continue;
+        }
+        cleaned.push(c);
+    }
+    !cleaned.contains("expression(")
+        && !cleaned.contains("url(")
+        && !cleaned.contains("javascript:")
+        && !cleaned.contains("vbscript:")
+        && !cleaned.contains("@import")
+        && !cleaned.contains("behavior:")
+        && !cleaned.contains("-moz-binding")
+}
+
+fn find_closing_tag_end(haystack: &str, tag: &str) -> Option<usize> {
+    let lower = haystack.to_ascii_lowercase();
+    let needle = format!("</{tag}");
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel;
+        let after = start + needle.len();
+        let boundary_ok = lower[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/');
+        if boundary_ok {
+            if let Some(gt_rel) = lower[after..].find('>') {
+                return Some(after + gt_rel + 1);
+            }
+            return None;
+        }
+        pos = after;
+    }
+    None
+}
+
+fn find_tag_close(slice: &str) -> Option<(usize, bool)> {
+    // Scan from after '<' for the matching '>' outside quoted attribute values.
+    // Returns (offset_of_gt, saw_unquoted_lt).
+    let mut quote: Option<u8> = None;
+    for (idx, b) in slice.bytes().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'<' => return Some((idx, true)),
+                b'>' => return Some((idx, false)),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
 pub fn sanitize_html(text: &str, attr_json: &str, tag_json: &str) -> String {
     let tags: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(tag_json)
-        .unwrap_or_default().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|t| !BLOCKED_HTML_TAGS.contains(&t.as_str()))
+        .collect();
     let attrs: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(attr_json)
-        .unwrap_or_default().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|a| !a.starts_with("on") && a != "srcdoc" && a != "formaction")
+        .collect();
+
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while let Some(rel) = text[i..].find('<') {
-        out.push_str(&text[i..i + rel]);
+    while i < text.len() {
+        let Some(rel) = text[i..].find('<') else {
+            escape_html_text(&text[i..], &mut out);
+            break;
+        };
+        escape_html_text(&text[i..i + rel], &mut out);
         let start = i + rel;
-        let Some(end_rel) = text[start..].find('>') else { break };
-        let inside = text[start + 1..start + end_rel].trim();
-        let closing = inside.starts_with('/');
-        let rest = inside.trim_start_matches('/').trim();
-        let self_close = rest.ends_with('/');
+        let Some((inner_end, saw_unquoted_lt)) = find_tag_close(&text[start + 1..]) else {
+            // Never leak unclosed '<' raw into output (prevents attribute/tag injection when
+            // embedded inside surrounding HTML).
+            out.push_str("&lt;");
+            i = start + 1;
+            continue;
+        };
+        if saw_unquoted_lt {
+            // Unquoted '<' before '>' (e.g. `<<script>alert(1)</script>`): treat the
+            // outer '<' as literal text so nested tags cannot be smuggled.
+            out.push_str("&lt;");
+            i = start + 1;
+            continue;
+        }
+        let end_rel = inner_end + 1;
+        let inside = &text[start + 1..start + end_rel];
+        let trimmed = inside.trim();
+        let closing = trimmed.starts_with('/');
+        let rest = trimmed.trim_start_matches('/').trim();
+        let self_close = !closing && rest.ends_with('/');
         let body = rest.trim_end_matches('/').trim();
-        let mut parts = body.split_whitespace();
-        let tag = parts.next().unwrap_or("").to_ascii_lowercase();
-        if tags.contains(&tag) {
+        let tag_end = body
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(body.len());
+        let tag = body[..tag_end].to_ascii_lowercase();
+
+        // Drop dangerous raw-text elements along with their entire body up to </tag>.
+        if !closing && RAW_DROP_HTML_TAGS.contains(&tag.as_str()) {
+            let after_open = start + end_rel + 1;
+            if self_close {
+                i = after_open;
+            } else if let Some(close_end) = find_closing_tag_end(&text[after_open..], &tag) {
+                i = after_open + close_end;
+            } else {
+                // Unclosed <script>/<style> consumes to end of input.
+                break;
+            }
+            continue;
+        }
+
+        if !tag.is_empty() && tags.contains(&tag) {
             if closing {
-                out.push_str(&format!("</{tag}>"));
+                out.push_str("</");
+                out.push_str(&tag);
+                out.push('>');
             } else {
                 out.push('<');
                 out.push_str(&tag);
-                let attr_str = body[body.find(char::is_whitespace).unwrap_or(body.len())..].trim();
-                let mut cur = attr_str;
+                let mut cur = body[tag_end..].trim();
                 while !cur.is_empty() {
-                    cur = cur.trim_start();
-                    let eq = cur.find('=');
-                    let ws = cur.find(char::is_whitespace).unwrap_or(cur.len());
-                    if let Some(ei) = eq.filter(|&e| e < ws) {
-                        let name = cur[..ei].trim().to_ascii_lowercase();
-                        let after = cur[ei + 1..].trim_start();
-                        let (val, next) = if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    cur = cur.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+                    if cur.is_empty() {
+                        break;
+                    }
+                    let name_end = cur
+                        .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
+                        .unwrap_or(cur.len());
+                    let name = cur[..name_end].to_ascii_lowercase();
+                    cur = cur[name_end..].trim_start();
+                    let raw_val = if let Some(after_eq) = cur.strip_prefix('=') {
+                        let after = after_eq.trim_start();
+                        if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
                             if let Some(endq) = after[1..].find(q) {
-                                (&after[..endq + 2], &after[endq + 2..])
+                                let v = &after[1..1 + endq];
+                                cur = &after[2 + endq..];
+                                Some(v)
                             } else {
-                                ("\"\"", "")
+                                let v = &after[1..];
+                                cur = "";
+                                Some(v)
                             }
                         } else {
-                            let endv = after.find(char::is_whitespace).unwrap_or(after.len());
-                            (&after[..endv], &after[endv..])
-                        };
-                        if attrs.contains(&name) && !val.to_ascii_lowercase().contains("javascript:") {
-                            out.push(' ');
-                            out.push_str(&name);
-                            out.push('=');
-                            out.push_str(val);
+                            let endv = after
+                                .find(|c: char| c.is_ascii_whitespace())
+                                .unwrap_or(after.len());
+                            let v = &after[..endv];
+                            cur = &after[endv..];
+                            Some(v)
                         }
-                        cur = next;
                     } else {
-                        let name = cur[..ws].to_ascii_lowercase();
-                        if attrs.contains(&name) {
-                            out.push(' ');
-                            out.push_str(&name);
+                        None
+                    };
+
+                    if name.is_empty() || name.starts_with("on") || !attrs.contains(&name) {
+                        continue;
+                    }
+                    if let Some(v) = raw_val {
+                        let decoded = decode_html_entities(v);
+                        if URL_ATTRS.contains(&name.as_str()) && !is_safe_url_attr(&decoded) {
+                            continue;
                         }
-                        cur = &cur[ws..];
+                        if name == "style" && !is_safe_style_attr(&decoded) {
+                            continue;
+                        }
+                        out.push(' ');
+                        out.push_str(&name);
+                        out.push_str("=\"");
+                        escape_html_attr(&decoded, &mut out);
+                        out.push('"');
+                    } else if !URL_ATTRS.contains(&name.as_str()) && name != "style" {
+                        out.push(' ');
+                        out.push_str(&name);
                     }
                 }
-                if self_close { out.push_str(" /"); }
+                if self_close {
+                    out.push_str(" /");
+                }
                 out.push('>');
             }
         }
         i = start + end_rel + 1;
     }
-    out.push_str(&text[i..]);
     out
 }
 
@@ -541,7 +779,18 @@ mod tests {
         assert!((0.0..=1.0).contains(&n1));
         assert_eq!(cnoise_generate("50", "2", "4", "3", "10", "8").len(), 80);
         assert_eq!(noise_poisson_map("seed", "12", "12", "3").len(), 144);
-        assert_eq!(sanitize_html("<b onclick=alert(1)>hi</b><script>bad</script>", r#"[]"#, r#"["b"]"#), "<b>hi</b>bad");
+        assert_eq!(sanitize_html("<b onclick=alert(1)>hi</b><script>bad</script>", r#"[]"#, r#"["b"]"#), "<b>hi</b>");
+        // Unclosed '<' must be escaped, never leaked raw.
+        assert_eq!(sanitize_html("ok<img src=x onerror=alert(1)", r#"["src"]"#, r#"["img"]"#), "ok&lt;img src=x onerror=alert(1)");
+        // Encoded/whitespace/data/byond URI schemes must be stripped on href/src.
+        assert_eq!(sanitize_html("<a href=\"&#106;avascript:alert(1)\">x</a>", r#"["href"]"#, r#"["a"]"#), "<a>x</a>");
+        assert_eq!(sanitize_html("<a href=\"java&#x09;script:alert(1)\">x</a>", r#"["href"]"#, r#"["a"]"#), "<a>x</a>");
+        assert_eq!(sanitize_html("<a href=\"data:text/html,<script>1</script>\">x</a>", r#"["href"]"#, r#"["a"]"#), "<a>x</a>");
+        assert_eq!(sanitize_html("<a href=\"byond://?src=1;cmd=evil\">x</a>", r#"["href"]"#, r#"["a"]"#), "<a>x</a>");
+        assert_eq!(sanitize_html("<a href=\"https://dmrun.org\">ok</a>", r#"["href"]"#, r#"["a"]"#), "<a href=\"https://dmrun.org\">ok</a>");
+        // Nested '<' smuggling and <style>/<script> bodies are stripped cleanly.
+        assert_eq!(sanitize_html("<<script>alert(1)</script>hi", r#"[]"#, r#"["b"]"#), "&lt;hi");
+        assert_eq!(sanitize_html("<style>body{background:url(javascript:1)}</style>ok", r#"[]"#, r#"["style"]"#), "ok");
     }
 
     #[test]

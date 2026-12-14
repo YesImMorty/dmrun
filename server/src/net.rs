@@ -560,28 +560,53 @@ fn dispatch_topic(stream: &mut TcpStream, key: Option<u32>, query: crate::byond:
     }
 }
 
+const MAX_CONCURRENT_TOPICS: usize = 64;
+
+fn try_acquire_topic_slot(active: &Arc<std::sync::atomic::AtomicUsize>) -> Option<TopicSlot> {
+    let prev = active.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_TOPICS {
+        active.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(TopicSlot(active.clone()))
+}
+
+struct TopicSlot(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for TopicSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn spawn_byond_topic(bind: std::net::SocketAddr, events: Sender<NetEvent>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
-    thread::spawn(move || {
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    thread::Builder::new().name("dmrun-topic-accept".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
+            let Some(slot) = try_acquire_topic_slot(&active) else { continue };
             let events = events.clone();
-            thread::spawn(move || { let _ = serve_byond_topic(stream, &[], events); });
+            let _ = thread::Builder::new().name("dmrun-topic-req".into()).spawn(move || {
+                let _slot = slot;
+                let _ = serve_byond_topic(stream, &[], events);
+            });
         }
-    });
+    })?;
     Ok(())
 }
 
 pub fn spawn_ws(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
-    thread::spawn(move || {
+    thread::Builder::new().name("dmrun-ws-accept".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
             let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             let events = events.clone();
             if let Some(handshake) = admission::handshake() {
-                thread::spawn(move || serve_ws(stream, conn, events, handshake));
+                let _ = thread::Builder::new()
+                    .name("dmrun-ws-session".into())
+                    .spawn(move || serve_ws(stream, conn, events, handshake));
             }
         }
-    });
+    })?;
     Ok(())
 }
 
@@ -3085,8 +3110,9 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
     let rsc_root = Arc::new(rsc_root);
     let admin_workers = std::sync::OnceLock::new();
     let movement_workers = std::sync::OnceLock::new();
-    let movement = matches!(cache, CacheFiles::World(..))
+    let movement = (matches!(cache, CacheFiles::World(..)) && movement_trace::Store::is_enabled())
         .then(|| Arc::new(movement_trace::Store::new(&rsc_root)));
+    let active_http_topics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let client = Arc::new(ClientAssets { client_dir, skin, status, cdn, admin: admin.clone(),
         tile_dir: std::env::var_os("DMRUN_TILE_ATLAS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from),
         branding: ServerBranding::from_env() });
@@ -3173,15 +3199,30 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                 let events = events.clone();
                 let conn = next_conn.fetch_add(1, Ordering::Relaxed);
                 if let Some(handshake) = admission::handshake() {
-                    thread::spawn(move || upgrade_ws(req, events, conn, handshake));
+                    if thread::Builder::new()
+                        .name("dmrun-ws-upgrade".into())
+                        .spawn(move || upgrade_ws(req, events, conn, handshake))
+                        .is_err()
+                    {
+                        eprintln!("[http] failed to spawn websocket upgrade thread");
+                    }
                 } else {
                     let _ = req.respond(tiny_http::Response::empty(503));
                 }
                 continue;
             }
             if topic_enabled && req.url().split('?').next() == Some("/byond-topic") {
-                let events = events.clone();
-                thread::spawn(move || respond_http_topic(req, events));
+                if let Some(slot) = try_acquire_topic_slot(&active_http_topics) {
+                    let events = events.clone();
+                    let _ = thread::Builder::new()
+                        .name("dmrun-http-topic".into())
+                        .spawn(move || {
+                            let _slot = slot;
+                            respond_http_topic(req, events);
+                        });
+                } else {
+                    let _ = req.respond(tiny_http::Response::empty(503));
+                }
                 continue;
             }
             let url = req.url().split('?').next().unwrap_or("/").to_string();

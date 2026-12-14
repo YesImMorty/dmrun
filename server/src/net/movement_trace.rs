@@ -1,15 +1,20 @@
 //! Anonymous, write-only browser diagnostics. Storage and request bodies stay on HTTP workers.
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tiny_http::{Method, Request, Response};
 
+use super::admission;
 use super::http_asset::header;
 
 pub(super) const PATH: &str = "/api/diagnostics/movement";
@@ -20,6 +25,9 @@ const DEFAULT_BUDGET_MIB: u64 = 512;
 const DEFAULT_SESSIONS: u64 = 128;
 const INACTIVE_MS: i64 = 10 * 60 * 1_000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const RATE_MAX_PER_IP: u32 = 30;
+const MAX_RATE_IPS: usize = 4096;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -347,11 +355,22 @@ impl Batch {
 pub(super) struct Store {
     dir: PathBuf,
     db: Mutex<Option<Connection>>,
+    rate: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     budget_bytes: u64,
     max_sessions: u64,
 }
 
 impl Store {
+    /// Movement diagnostic persistence is opt-in (`DMRUN_MOVEMENT_TRACE=1` or explicit
+    /// `DMRUN_MOVEMENT_TRACE_DIR`) so public game servers do not expose unauthenticated disk writes.
+    pub(super) fn is_enabled() -> bool {
+        crate::settings::env_var("DMRUN_MOVEMENT_TRACE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || crate::settings::env_var_os("DMRUN_MOVEMENT_TRACE_DIR")
+                .is_some_and(|v| !v.is_empty())
+    }
+
     pub(super) fn new(game_dir: &Path) -> Self {
         let dir = crate::settings::env_var_os("DMRUN_MOVEMENT_TRACE_DIR")
             .map(PathBuf::from)
@@ -359,6 +378,7 @@ impl Store {
         Self {
             dir,
             db: Mutex::new(None),
+            rate: Mutex::new(HashMap::new()),
             budget_bytes: limit(
                 "DMRUN_MOVEMENT_TRACE_MAX_MIB",
                 DEFAULT_BUDGET_MIB,
@@ -370,6 +390,27 @@ impl Store {
                 1..=1024,
             ),
         }
+    }
+
+    fn check_rate_limit(&self, ip: IpAddr) -> bool {
+        let mut map = self.rate.lock().unwrap();
+        let now = Instant::now();
+        if map.len() >= MAX_RATE_IPS {
+            map.retain(|_, (start, _)| now.duration_since(*start) < RATE_WINDOW);
+            if map.len() >= MAX_RATE_IPS && !map.contains_key(&ip) {
+                return false;
+            }
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= RATE_WINDOW {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= RATE_MAX_PER_IP {
+            return false;
+        }
+        entry.1 += 1;
+        true
     }
 
     fn open(&self) -> anyhow::Result<Connection> {
@@ -523,12 +564,41 @@ impl Store {
         if req.method() != &Method::Post {
             return 405;
         }
-        if req
+        let sec_fetch = req
             .headers()
             .iter()
-            .any(|h| h.field.equiv("Sec-Fetch-Site") && h.value.as_str() != "same-origin")
-        {
+            .find(|h| h.field.equiv("Sec-Fetch-Site"))
+            .map(|h| h.value.as_str());
+        if sec_fetch.is_some_and(|v| v != "same-origin") {
             return 403;
+        }
+        let admin_ok = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .is_some_and(|expected| {
+                req.headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Authorization"))
+                    .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+                    .is_some_and(|tok| {
+                        bool::from(Sha256::digest(expected.as_bytes()).ct_eq(&Sha256::digest(tok.as_bytes())))
+                    })
+            });
+        let peer = req.remote_addr().map(|a| a.ip());
+        let forwarded = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("X-Forwarded-For"))
+            .or_else(|| req.headers().iter().find(|h| h.field.equiv("X-Real-IP")))
+            .map(|h| h.value.as_str());
+        if peer.is_some() {
+            let ip = admission::address(peer, forwarded);
+            if !admin_ok && !ip.to_canonical().is_loopback() && sec_fetch != Some("same-origin") {
+                return 403;
+            }
+            if !admin_ok && !self.check_rate_limit(ip) {
+                return 429;
+            }
         }
         if !req.headers().iter().any(|h| {
             h.field.equiv("Content-Type")
@@ -614,6 +684,7 @@ mod tests {
         Store {
             dir: dir.to_owned(),
             db: Mutex::new(None),
+            rate: Mutex::new(HashMap::new()),
             budget_bytes: DEFAULT_BUDGET_MIB * MIB,
             max_sessions: DEFAULT_SESSIONS,
         }

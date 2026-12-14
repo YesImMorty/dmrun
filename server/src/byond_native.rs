@@ -876,11 +876,13 @@ pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Ar
             let resources = resources.clone();
             let initial_view = initial_view.clone();
             let skin = skin.clone();
-            thread::spawn(move || {
-                if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, icon_size, caps) {
-                    eprintln!("[byond] native session ended: {e}");
-                }
-            });
+            let _ = thread::Builder::new()
+                .name("dmrun-byond-session".into())
+                .spawn(move || {
+                    if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, icon_size, caps) {
+                        eprintln!("[byond] native session ended: {e}");
+                    }
+                });
         }
     });
     Ok(())

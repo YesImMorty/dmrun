@@ -134,6 +134,16 @@ impl ClientConnection {
         let mut data_source = self.source.next().unwrap();
         std::mem::swap(&mut self.next_header_source, &mut data_source);
 
+        let remote_addr = match &self.remote_addr {
+            Ok(addr) => *addr,
+            Err(err) => {
+                return Err(ReadError::ReadIoError(std::io::Error::new(
+                    err.kind(),
+                    err.to_string(),
+                )));
+            }
+        };
+
         // building the next reader
         let limit = (self.body_limit)(&method, &path);
         let request = crate::request::new_request(
@@ -142,7 +152,7 @@ impl ClientConnection {
             path,
             version.clone(),
             headers,
-            *self.remote_addr.as_ref().unwrap(),
+            remote_addr,
             data_source,
             writer,
             SequentialReader::abandon,

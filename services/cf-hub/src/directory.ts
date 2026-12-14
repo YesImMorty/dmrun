@@ -11,6 +11,7 @@ import {
   getNowMs,
   loadSigningKeyMaterial,
   parsePositiveInt,
+  resolveClientIp,
   sha256Hex,
 } from "./crypto.ts";
 import type { D1DatabaseLike, HubEnv, WorkerExecutionContextLike } from "./crypto.ts";
@@ -66,6 +67,7 @@ interface ServerDbRow {
 
 interface TokenLookupRow {
   token_hash: string | null;
+  expires_at_ms?: number | null;
 }
 
 interface RateLimitRow {
@@ -485,9 +487,11 @@ export async function handleHeartbeat(
     return jsonResponse({ error: "invalid_server_id" }, 400, "no-store");
   }
 
+  let authorizedByHeartbeatSecret = false;
   let authorized = false;
   if (env.HEARTBEAT_SECRET && env.HEARTBEAT_SECRET.length > 0) {
-    authorized = await constantTimeEqualString(bearerToken, env.HEARTBEAT_SECRET);
+    authorizedByHeartbeatSecret = await constantTimeEqualString(bearerToken, env.HEARTBEAT_SECRET);
+    authorized = authorizedByHeartbeatSecret;
   }
   if (!authorized) {
     const existing = await env.DB.prepare("SELECT token_hash FROM servers WHERE id = ?1")
@@ -507,13 +511,20 @@ export async function handleHeartbeat(
     return jsonResponse({ error: "invalid_name" }, 400, "no-store");
   }
 
-  const address = validateHeartbeatAddress(payload["address"]);
+  // Self-claimed per-server tokens must stay within public claim-safe HTTP(S) endpoints
+  // (preventing post-claim address rewrites to loopback/internal hosts, query URLs, or byond://).
+  const address = authorizedByHeartbeatSecret
+    ? validateHeartbeatAddress(payload["address"])
+    : validateClaimAddress(payload["address"]);
   if (!address) {
     return jsonResponse({ error: "invalid_address" }, 400, "no-store");
   }
 
   const parsedWebUrl = parseOptionalWebUrl(payload["web_url"]);
   if (!parsedWebUrl.ok) {
+    return jsonResponse({ error: "invalid_web_url" }, 400, "no-store");
+  }
+  if (!authorizedByHeartbeatSecret && parsedWebUrl.value !== null && !validateClaimAddress(parsedWebUrl.value)) {
     return jsonResponse({ error: "invalid_web_url" }, 400, "no-store");
   }
   const webUrl = parsedWebUrl.value;
@@ -819,7 +830,13 @@ export function validateClaimAddress(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > 512) return null;
-  if (/[\s\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
+  if (
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    /[\s\u0000-\u001f\u007f\\]/.test(trimmed)
+  ) {
+    return null;
+  }
 
   let parsed: URL;
   try {
@@ -831,6 +848,9 @@ export function validateClaimAddress(raw: unknown): string | null {
     return null;
   }
   if (!parsed.hostname || parsed.username !== "" || parsed.password !== "") {
+    return null;
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
     return null;
   }
 
@@ -897,22 +917,14 @@ export function validateClaimAddress(raw: unknown): string | null {
   return parsed.toString();
 }
 
-function getClientIp(request: Request): string {
-  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
-  if (cfIp) return cfIp;
-  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
-  if (xff) return xff;
-  const realIp = request.headers.get("X-Real-IP")?.trim();
-  if (realIp) return realIp;
-  return "unknown";
-}
-
 async function consumeClaimRateLimit(
   db: D1DatabaseLike,
   request: Request,
+  env: HubEnv,
   nowMs: number,
 ): Promise<{ allowed: true } | { allowed: false; retryAfterSecs: number }> {
-  const ipHash = await sha256Hex(getClientIp(request));
+  const clientIp = await resolveClientIp(request, env);
+  const ipHash = await sha256Hex(clientIp);
   const key = `server_claim:${ipHash}`;
 
   const existing = await db
@@ -964,7 +976,17 @@ async function probeServerStatus(
   address: string,
   env: HubEnv,
 ): Promise<{ ok: true } | { ok: false; detail: string }> {
-  const probeUrl = `${address.replace(/\/+$/, "")}/status`;
+  let parsed: URL;
+  try {
+    parsed = new URL(address);
+  } catch {
+    return { ok: false, detail: "invalid_probe_url" };
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return { ok: false, detail: "invalid_probe_url" };
+  }
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  const probeUrl = `${parsed.origin}${basePath}/status`;
   const fetchFn = env.fetchClaimProbe ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CLAIM_PROBE_TIMEOUT_MS);
@@ -1068,6 +1090,9 @@ export async function handleClaimServer(
   if (!parsedWebUrl.ok) {
     return jsonResponse({ error: "invalid_web_url" }, 400, "no-store");
   }
+  if (parsedWebUrl.value !== null && !validateClaimAddress(parsedWebUrl.value)) {
+    return jsonResponse({ error: "invalid_web_url" }, 400, "no-store");
+  }
   const webUrl = parsedWebUrl.value;
 
   let bannerUrl: string | null = null;
@@ -1117,7 +1142,7 @@ export async function handleClaimServer(
 
   const nowMs = getNowMs(env);
 
-  const rateCheck = await consumeClaimRateLimit(env.DB, request, nowMs);
+  const rateCheck = await consumeClaimRateLimit(env.DB, request, env, nowMs);
   if (!rateCheck.allowed) {
     return jsonResponse(
       { error: "rate_limited", retry_after: rateCheck.retryAfterSecs },
@@ -1128,10 +1153,10 @@ export async function handleClaimServer(
   }
   ctx.waitUntil(pruneClaimRateLimits(env.DB, nowMs));
 
-  const existing = await env.DB.prepare("SELECT token_hash FROM servers WHERE id = ?1")
+  const existing = await env.DB.prepare("SELECT token_hash, expires_at_ms FROM servers WHERE id = ?1")
     .bind(id)
     .first<TokenLookupRow>();
-  if (existing?.token_hash) {
+  if (existing && (existing.token_hash || Number(existing.expires_at_ms ?? 0) > nowMs)) {
     return jsonResponse({ error: "server_id_claimed" }, 409, "no-store");
   }
 
@@ -1182,7 +1207,7 @@ export async function handleClaimServer(
            last_seen_ms = excluded.last_seen_ms,
            expires_at_ms = excluded.expires_at_ms,
            token_hash = excluded.token_hash
-         WHERE servers.token_hash IS NULL`,
+         WHERE servers.token_hash IS NULL AND servers.expires_at_ms <= ?15`,
       )
         .bind(
           id,
@@ -1228,7 +1253,7 @@ export async function handleClaimServer(
          last_seen_ms = excluded.last_seen_ms,
          expires_at_ms = excluded.expires_at_ms,
          token_hash = excluded.token_hash
-       WHERE servers.token_hash IS NULL`,
+       WHERE servers.token_hash IS NULL AND servers.expires_at_ms <= ?14`,
     )
       .bind(
         id,

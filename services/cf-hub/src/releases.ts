@@ -8,6 +8,7 @@
 // Strictly streams large installer binaries without ever buffering payloads in Worker memory.
 
 import {
+  constantTimeEqualString,
   loadSigningKeyMaterial,
   parseReleaseManifestSignature,
   signReleaseManifest,
@@ -126,6 +127,8 @@ export interface ReleaseEnvLike {
   HUB_SIGNING_KEY_PKCS8_B64?: string;
   HUB_ISSUER?: string;
   HUB_KEY_ID?: string;
+  HEARTBEAT_SECRET?: string;
+  MIRROR_FORWARD_SECRET?: string;
   fetchReleaseUpstream?: typeof fetch;
 }
 
@@ -1636,13 +1639,41 @@ function resolvePreferredMirror(request: Request, env: ReleaseEnvLike): Download
   return "global";
 }
 
+async function isAuthorizedFreshBypass(
+  request: Request,
+  env: ReleaseEnvLike,
+): Promise<boolean> {
+  const mirrorSecret = env.MIRROR_FORWARD_SECRET?.trim();
+  const heartbeatSecret = env.HEARTBEAT_SECRET?.trim();
+  const providedMirror = request.headers.get("X-DMRun-Mirror-Secret")?.trim();
+  const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
+  const providedBearer = bearerMatch?.[1]?.trim();
+
+  if (mirrorSecret) {
+    if (providedMirror && (await constantTimeEqualString(providedMirror, mirrorSecret))) {
+      return true;
+    }
+    if (providedBearer && (await constantTimeEqualString(providedBearer, mirrorSecret))) {
+      return true;
+    }
+  }
+  if (heartbeatSecret && providedBearer) {
+    if (await constantTimeEqualString(providedBearer, heartbeatSecret)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function handleListReleases(
   request: Request,
   env: ReleaseEnvLike,
   ctx?: WorkerExecutionContextLike,
 ): Promise<Response> {
   const reqUrl = new URL(request.url);
-  const bypassCache = reqUrl.searchParams.get("fresh") === "1";
+  const bypassCache =
+    reqUrl.searchParams.get("fresh") === "1" && (await isAuthorizedFreshBypass(request, env));
   const preferredMirror = resolvePreferredMirror(request, env);
   let rawManifest: unknown = null;
 

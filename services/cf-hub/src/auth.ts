@@ -21,13 +21,16 @@ import {
   hashPassword,
   hashVerificationCode,
   loadSigningKeyMaterial,
+  normalizeClientIp,
   parsePositiveInt,
+  resolveClientIp,
   sha256Hex,
   signPassport,
   verifyPassport,
   verifyPassword,
   verifyVerificationCode,
 } from "./crypto.ts";
+export { normalizeClientIp };
 import type { HubEnv, PassportClaims } from "./crypto.ts";
 
 type EmailCodePurpose = "register" | "reset" | "bind";
@@ -106,10 +109,16 @@ const MAX_CODE_ATTEMPTS = 5;
 const DEFAULT_PASSPORT_TTL_SECS = 7 * 24 * 3600;
 const MAX_AUTH_BODY_BYTES = 8 * 1024;
 const BYOND_SESSION_TTL_MS = 300_000;
+const BYOND_AUTO_MATCH_WINDOW_MS = 120_000;
 const BYOND_TICKET_TTL_MS = 600_000;
 const BYOND_RATE_WINDOW_MS = 600_000;
 const BYOND_START_MAX_PER_WINDOW = 30;
 const BYOND_REDEEM_MAX_PER_WINDOW = 20;
+const LOGIN_RATE_WINDOW_MS = 600_000;
+const LOGIN_IP_MAX_PER_WINDOW = 20;
+const LOGIN_EMAIL_MAX_PER_WINDOW = 10;
+const SEND_CODE_IP_WINDOW_MS = 3_600_000;
+const SEND_CODE_IP_MAX_PER_WINDOW = 10;
 
 const SIX_DIGIT_RE = /^[0-9]{6}$/;
 const EMAIL_LOCAL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
@@ -264,54 +273,6 @@ export function validateNewPassword(raw: unknown): string | null {
     return null;
   }
   return raw;
-}
-
-export function normalizeClientIp(raw: string): string {
-  let ip = raw.trim();
-  if (ip.startsWith("[")) {
-    const closeBracket = ip.indexOf("]");
-    if (closeBracket > 1) {
-      ip = ip.slice(1, closeBracket);
-    }
-  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
-    ip = ip.slice(0, ip.lastIndexOf(":"));
-  }
-  ip = ip.toLowerCase();
-  const mappedV4 = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
-  if (mappedV4?.[1]) {
-    return mappedV4[1];
-  }
-  const mappedHex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
-  if (mappedHex?.[1] && mappedHex?.[2]) {
-    const hi = Number.parseInt(mappedHex[1], 16);
-    const lo = Number.parseInt(mappedHex[2], 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  }
-  return ip || "unknown";
-}
-
-async function resolveClientIp(request: Request, env: HubEnv): Promise<string> {
-  const mirrorSecret = env.MIRROR_FORWARD_SECRET?.trim();
-  if (mirrorSecret) {
-    const providedSecret = request.headers.get("X-DMRun-Mirror-Secret")?.trim();
-    const forwardedIp = request.headers.get("X-DMRun-Client-IP")?.split(",")[0]?.trim();
-    if (
-      providedSecret &&
-      forwardedIp &&
-      (await constantTimeEqualString(providedSecret, mirrorSecret))
-    ) {
-      return normalizeClientIp(forwardedIp);
-    }
-  }
-  const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
-  if (cfIp) {
-    return normalizeClientIp(cfIp);
-  }
-  const xff = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim();
-  if (xff) {
-    return normalizeClientIp(xff);
-  }
-  return "unknown";
 }
 
 async function hashByondIp(normIp: string): Promise<string> {
@@ -564,6 +525,20 @@ async function verifyAndConsumeCode(
   if (typeof rawCode !== "string" || !SIX_DIGIT_RE.test(rawCode)) {
     return { ok: false, error: "invalid_code" };
   }
+  // Atomically claim one verification attempt before comparing hashes so concurrent
+  // request bursts cannot bypass MAX_CODE_ATTEMPTS.
+  const attemptRes = await env.DB.prepare(
+    `UPDATE email_codes
+     SET attempts = attempts + 1
+     WHERE email = ?1 AND purpose = ?2 AND used = 0 AND expires_at_ms > ?3 AND attempts < ?4`,
+  )
+    .bind(email, purpose, nowMs, MAX_CODE_ATTEMPTS)
+    .run();
+
+  if ((attemptRes.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: "invalid_code" };
+  }
+
   const row = await env.DB.prepare(
     `SELECT email, purpose, code_hash, sent_at_ms, expires_at_ms, attempts, used
      FROM email_codes
@@ -572,15 +547,9 @@ async function verifyAndConsumeCode(
     .bind(email, purpose)
     .first<EmailCodeRow>();
 
-  if (!row || row.used !== 0 || row.expires_at_ms <= nowMs || row.attempts >= MAX_CODE_ATTEMPTS) {
+  if (!row || row.used !== 0 || row.expires_at_ms <= nowMs) {
     return { ok: false, error: "invalid_code" };
   }
-
-  await env.DB.prepare(
-    "UPDATE email_codes SET attempts = attempts + 1 WHERE email = ?1 AND purpose = ?2",
-  )
-    .bind(email, purpose)
-    .run();
 
   const matches = await verifyVerificationCode(rawCode, row.code_hash);
   if (!matches) {
@@ -798,6 +767,24 @@ export async function handleSendCode(request: Request, env: HubEnv): Promise<Res
     );
   }
 
+  const clientIp = await resolveClientIp(request, env);
+  const ipHash = await sha256Hex(`send-code-ip:${clientIp}`);
+  const ipLimit = await consumeAuthRateLimit(
+    env,
+    "send_code_ip",
+    ipHash,
+    nowMs,
+    SEND_CODE_IP_MAX_PER_WINDOW,
+    SEND_CODE_IP_WINDOW_MS,
+  );
+  if (!ipLimit.allowed) {
+    return authJson(
+      { error: "rate_limited", retry_after: ipLimit.retryAfterSecs },
+      429,
+      { "Retry-After": String(ipLimit.retryAfterSecs) },
+    );
+  }
+
   const code = generateSixDigitCode();
   const codeHash = await hashVerificationCode(code);
   const expiresAtMs = nowMs + CODE_TTL_MS;
@@ -938,6 +925,41 @@ export async function handleLogin(request: Request, env: HubEnv): Promise<Respon
     return authJson({ error: "invalid_credentials" }, 401);
   }
 
+  const nowMs = getNowMs(env);
+  const clientIp = await resolveClientIp(request, env);
+  const ipHash = await sha256Hex(`login-ip:${clientIp}`);
+  const ipLimit = await consumeAuthRateLimit(
+    env,
+    "login_ip",
+    ipHash,
+    nowMs,
+    LOGIN_IP_MAX_PER_WINDOW,
+    LOGIN_RATE_WINDOW_MS,
+  );
+  if (!ipLimit.allowed) {
+    return authJson(
+      { error: "rate_limited", retry_after: ipLimit.retryAfterSecs },
+      429,
+      { "Retry-After": String(ipLimit.retryAfterSecs) },
+    );
+  }
+  const emailHash = await sha256Hex(`login-email:${email}`);
+  const emailLimit = await consumeAuthRateLimit(
+    env,
+    "login_email",
+    emailHash,
+    nowMs,
+    LOGIN_EMAIL_MAX_PER_WINDOW,
+    LOGIN_RATE_WINDOW_MS,
+  );
+  if (!emailLimit.allowed) {
+    return authJson(
+      { error: "rate_limited", retry_after: emailLimit.retryAfterSecs },
+      429,
+      { "Retry-After": String(emailLimit.retryAfterSecs) },
+    );
+  }
+
   const userRow = await env.DB.prepare(
     `SELECT ${USER_SELECT_COLS}
      FROM users
@@ -952,7 +974,6 @@ export async function handleLogin(request: Request, env: HubEnv): Promise<Respon
     return authJson({ error: "invalid_credentials" }, 401);
   }
 
-  const nowMs = getNowMs(env);
   await env.DB.prepare("UPDATE users SET last_login_at_ms = ?1 WHERE id = ?2")
     .bind(nowMs, userRow.id)
     .run();
@@ -1026,11 +1047,16 @@ export async function handleResetPassword(request: Request, env: HubEnv): Promis
   }
 
   const passwordHash = await hashPassword(newPassword);
-  await env.DB.prepare(
-    "UPDATE email_codes SET used = 1 WHERE email = ?1 AND purpose = 'reset' AND code_hash = ?2",
+  const consumeRes = await env.DB.prepare(
+    `UPDATE email_codes
+     SET used = 1
+     WHERE email = ?1 AND purpose = 'reset' AND code_hash = ?2 AND used = 0 AND expires_at_ms > ?3`,
   )
-    .bind(email, codeCheck.codeHash)
+    .bind(email, codeCheck.codeHash, nowMs)
     .run();
+  if ((consumeRes.meta?.changes ?? 0) !== 1) {
+    return authJson({ error: "invalid_code" }, 400);
+  }
   await env.DB.prepare("UPDATE users SET password_hash = ?1, email_verified = 1 WHERE id = ?2")
     .bind(passwordHash, user.id)
     .run();
@@ -1179,15 +1205,26 @@ export async function handleByondComplete(request: Request, env: HubEnv): Promis
     .bind(ticketHash, identity.byondCkey, identity.byondKey, nowMs, nowMs + BYOND_TICKET_TTL_MS)
     .run();
 
-  const pendingSession = await env.DB.prepare(
-    `SELECT session_id, mode, user_id
+  // Guard against shared-IP (CGNAT / NAT / VPN) session hijacking: only auto-match when
+  // strictly ONE fresh pending session exists for this IP hash. When multiple concurrent
+  // pending sessions share an egress IP, abort auto-matching and require the 8-char fallback code.
+  const pendingResult = await env.DB.prepare(
+    `SELECT session_id, mode, user_id, created_at_ms
      FROM byond_auth_sessions
      WHERE client_ip_hash = ?1 AND status = 'pending' AND expires_at_ms > ?2
      ORDER BY created_at_ms DESC, rowid DESC
-     LIMIT 1`,
+     LIMIT 2`,
   )
     .bind(peerIpHash, nowMs)
-    .first<{ session_id: string; mode: ByondAuthMode; user_id: string | null }>();
+    .all<{ session_id: string; mode: ByondAuthMode; user_id: string | null; created_at_ms: number }>();
+
+  const pendingRows = pendingResult.results;
+  const ambiguous = pendingRows.length > 1;
+  const candidate = !ambiguous && pendingRows.length === 1 ? pendingRows[0]! : null;
+  const pendingSession =
+    candidate && nowMs - Number(candidate.created_at_ms) <= BYOND_AUTO_MATCH_WINDOW_MS
+      ? candidate
+      : null;
 
   let matched = false;
   let conflict = false;
@@ -1234,6 +1271,8 @@ export async function handleByondComplete(request: Request, env: HubEnv): Promis
   let message: string;
   if (conflict) {
     message = `该 BYOND 账号 (${identity.byondKey}) 已绑定到其他 DMRun 账号，无法重复绑定。 / BYOND account (${identity.byondKey}) is already linked to another DMRun account.`;
+  } else if (ambiguous) {
+    message = `检测到当前出口 IP 存在多个并发 BYOND 登录会话，为保障账号安全已暂停自动匹配。请在 DMRun 启动器手动输入一次性备用口令：${ticket.formatted}（10 分钟内有效）。 / Multiple pending BYOND sessions share this egress IP; automatic IP matching was skipped for safety. Enter one-time code ${ticket.formatted} in DMRun Launcher (valid 10 min).`;
   } else if (matched) {
     message = `BYOND 验证成功！欢迎 ${identity.byondKey}，请返回 DMRun 启动器，登录将自动完成。（备用口令：${ticket.formatted}） / BYOND verified! Welcome ${identity.byondKey}, return to DMRun Launcher — sign-in will complete automatically. (Fallback code: ${ticket.formatted})`;
   } else {
@@ -1245,6 +1284,7 @@ export async function handleByondComplete(request: Request, env: HubEnv): Promis
       ok: true,
       matched,
       conflict,
+      ...(ambiguous ? { ambiguous: true } : {}),
       fallback_code: ticket.formatted,
       message,
     },
