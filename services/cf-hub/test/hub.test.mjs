@@ -1423,6 +1423,61 @@ describe("5. Release Distribution (/api/v1/releases, R2 + Range, GitHub streamin
     assert.equal(ghDelta.urls.global, `https://dl.dmrun.org/releases/${winPatchName}`);
   });
 
+  it("refreshes same-name installers after a release switch without trusting URL cache keys", async (t) => {
+    const entries = new Map();
+    const url = "https://dmrun.org/releases/setup.exe";
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, "caches", previous);
+      else delete globalThis.caches;
+    });
+    globalThis.caches = {
+      default: {
+        async match(key) { return entries.get(key.url)?.clone(); },
+        async put(key, response) { entries.set(key.url, response); },
+      },
+    };
+
+    let version = 1;
+    let downloads = 0;
+    const h = await createTestHarness({
+      GITHUB_RELEASES_REPO: "sernseek/dmrun",
+      fetchReleaseUpstream: async (input) => {
+        const release = {
+          tag_name: `v${version}.0.0`,
+          assets: [{
+            name: "setup.exe", id: version, size: 2,
+            digest: `sha256:${String(version).repeat(64)}`,
+            browser_download_url: `https://cdn.example.org/v${version}/setup.exe`,
+          }],
+        };
+        if (input.endsWith("/releases/latest")) return Response.json(release);
+        if (input.includes("/releases?per_page=")) return Response.json([release]);
+        assert.equal(input, release.assets[0].browser_download_url);
+        downloads++;
+        return new Response(`v${version}`);
+      },
+    });
+    async function download(path = url) {
+      const response = await worker.fetch(new Request(path), h.env, h.ctx);
+      await h.ctx.flush();
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("Cache-Control"), "no-store");
+      return response.text();
+    }
+
+    assert.equal(await download(), "v1");
+    assert.equal(await download(), "v1");
+    assert.equal(downloads, 1);
+    entries.set(url, new Response("v1")); // Legacy cache from the previous Worker.
+    version = 2;
+    const refreshed = await h.req("GET", "/api/v1/releases?fresh=1");
+    assert.equal(refreshed.json.version, "2.0.0");
+    assert.equal(await download(), "v2");
+    assert.equal(await download("https://dmrun.org/dl/setup.exe?tag=v1.0.0&id=1"), "v2");
+    assert.equal(downloads, 2);
+  });
+
   it("streams binaries from R2 with Range 206 support and from GitHub Releases (public + private GITHUB_TOKEN 302 CDN streaming) with strict asset allowlist", async () => {
     const payloadBytes = new TextEncoder().encode("MZ-DMRUN-INSTALLER-PAYLOAD-0123456789");
     const r2 = createMockR2Bucket({
@@ -1565,7 +1620,7 @@ describe("5. Release Distribution (/api/v1/releases, R2 + Range, GitHub streamin
     assert.equal(ghRange.status, 206);
     assert.equal(ghRange.headers.get("X-DMRun-Release-Source"), "github");
     assert.equal(ghRange.headers.get("Content-Type"), "application/octet-stream");
-    assert.equal(ghRange.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.equal(ghRange.headers.get("Cache-Control"), "no-store");
     assert.equal(
       ghRange.headers.get("Content-Disposition"),
       'attachment; filename="dmrun-client-linux-x86_64.tar.gz"',
@@ -1680,7 +1735,7 @@ describe("5. Release Distribution (/api/v1/releases, R2 + Range, GitHub streamin
       privDl.headers.get("Content-Disposition"),
       'attachment; filename="dmrun-client-linux-x86_64.tar.gz"',
     );
-    assert.equal(privDl.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.equal(privDl.headers.get("Cache-Control"), "no-store");
     assert.equal(privDl.headers.get("Access-Control-Allow-Origin"), "*");
     assert.equal(privDl.headers.get("Content-Range"), "bytes 0-9/14");
     assert.equal(await privDl.text(), "PRIV-RANGE");
@@ -1808,6 +1863,10 @@ describe("6. China Edge Mirror Worker (dmrun-cn-mirror)", () => {
       CN_DL_ORIGIN: "https://mirror.example.org",
       RELEASE_VERSION: "0.3.0",
       fetchUpstream: async (url, init) => {
+        if (String(url).endsWith("/releases/DMRun-Client-Setup-x86_64.exe")) {
+          assert.equal(init.cache, "no-store");
+          assert.equal(init.cf, undefined);
+        }
         const req = new Request(String(url), init);
         const res = await worker.fetch(req, hubHarness.env, hubHarness.ctx);
         await hubHarness.ctx.flush();
@@ -1873,7 +1932,7 @@ describe("6. China Edge Mirror Worker (dmrun-cn-mirror)", () => {
       mirrorCtx,
     );
     assert.equal(dlResp.status, 200);
-    assert.equal(dlResp.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.equal(dlResp.headers.get("Cache-Control"), "no-store");
     assert.equal(await dlResp.text(), "STREAMED-RELEASE-BYTES");
 
     // 5. /launcher-presets.json returns China Mirror unified domain presets

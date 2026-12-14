@@ -2020,11 +2020,12 @@ export async function handleReleaseDownload(
     if (r2Resp) return r2Resp;
   }
 
-  // 2. Check Cloudflare edge cache for non-range GET requests before streaming upstream.
+  // Only tagged URLs can be reused directly. A latest URL may still have
+  // the previous release's bytes in the edge cache after a manifest refresh.
   const hasRange = Boolean(request.headers.get("Range"));
-  const edgeCache = getDefaultEdgeCache();
-  const cacheKey = new Request(request.url, { method: "GET" });
-  if (edgeCache && request.method === "GET" && !hasRange) {
+  const edgeCache = request.method === "GET" && !hasRange ? getDefaultEdgeCache() : null;
+  let cacheKey = tag ? new Request(request.url, { method: "GET" }) : null;
+  if (edgeCache && cacheKey) {
     const cached = await edgeCache.match(cacheKey);
     if (cached) {
       return cached;
@@ -2047,7 +2048,7 @@ export async function handleReleaseDownload(
       method: request.method,
       headers: upstreamHeaders,
       redirect: "follow",
-      cf: { cacheEverything: true, cacheTtl: 3600 },
+      ...(tag ? { cf: { cacheEverything: true, cacheTtl: 3600 } } : { cache: "no-store" }),
     };
 
     let upstreamResp: Response;
@@ -2085,7 +2086,8 @@ export async function handleReleaseDownload(
     }
 
     const streamed = finalizeStreamedResponse(request, upstreamResp, filename, "mirror-upstream");
-    if (edgeCache && request.method === "GET" && !hasRange && upstreamResp.status === 200) {
+    if (!tag) streamed.headers.set("Cache-Control", "no-store");
+    if (edgeCache && cacheKey && upstreamResp.status === 200) {
       ctx.waitUntil(edgeCache.put(cacheKey, streamed.clone()));
     }
     return streamed;
@@ -2168,13 +2170,28 @@ export async function handleReleaseDownload(
     });
   }
 
+  // Derive the key solely from trusted release metadata, never a client query,
+  // signed CDN URL or credential. Both /dl and /releases share this entry.
+  if (!tag && edgeCache && (asset.id > 0 || SHA256_HEX_RE.test(asset.sha256))) {
+    const repo = env.GITHUB_RELEASES_REPO?.trim() || DEFAULT_GITHUB_REPO;
+    cacheKey = new Request(
+      `https://dmrun-internal.cache/github-asset/${repo}/${encodeURIComponent(targetRelease.tag_name)}/${asset.id}/${asset.sha256 || "-"}/${asset.name}`,
+    );
+    const cached = await edgeCache.match(cacheKey);
+    if (cached) {
+      const response = new Response(cached.body, cached);
+      response.headers.set("Cache-Control", "no-store");
+      return response;
+    }
+  }
+
   // Fast HEAD response directly from verified release metadata (also avoids GET-only S3 presigned URL 403s).
   if (request.method === "HEAD" && !hasRange) {
     const { contentType, inline } = inferReleaseContentType(filename);
     const headers = new Headers({
       "Content-Type": contentType,
       "Content-Disposition": buildContentDisposition(filename, inline),
-      "Cache-Control": BINARY_CACHE_CONTROL,
+      "Cache-Control": tag ? BINARY_CACHE_CONTROL : "no-store",
       "Accept-Ranges": "bytes",
       "Content-Length": String(asset.size),
       "Access-Control-Allow-Origin": "*",
@@ -2231,9 +2248,12 @@ export async function handleReleaseDownload(
   const sourceLabel = env.GITHUB_TOKEN?.trim() ? "github-private" : "github";
   const streamed = finalizeStreamedResponse(request, upstreamResp, filename, sourceLabel, asset.size);
 
-  if (edgeCache && request.method === "GET" && !hasRange && upstreamResp.status === 200) {
+  if (edgeCache && cacheKey && upstreamResp.status === 200) {
     ctx.waitUntil(edgeCache.put(cacheKey, streamed.clone()));
   }
 
+  // Only the internal copy has a versioned key. Never let a browser or
+  // downstream proxy cache new bytes under the mutable alias.
+  if (!tag) streamed.headers.set("Cache-Control", "no-store");
   return streamed;
 }
