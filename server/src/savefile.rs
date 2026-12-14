@@ -928,11 +928,28 @@ impl AsyncIo {
         {
             st = cond.wait(st).unwrap();
         }
+        // remove_dir_all can unlink children and then fail to remove the
+        // directory itself (e.g. a writable mount under a read-only parent).
+        // After draining the worker, record only actual files below this
+        // directory. An earlier external loss must still fail a strict flush.
+        let mut children: Vec<_> = st.undurable_saves.keys()
+            .filter(|p| p.as_path() != key && matches(p))
+            .cloned()
+            .collect();
         drop(st);
+        children.retain(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()));
         let result = remove();
+        if result.is_err() {
+            children.retain(|p| p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        }
         let mut guard = lock.lock().unwrap();
         let st = &mut *guard;
         if result.is_err() {
+            // Only the completed unlinks waive sync. Retain every failed
+            // write and resume queued writes as for any other failed delete.
+            for path in children {
+                st.undurable_saves.remove(&path);
+            }
             st.save_order.extend(st.save_pending.keys().filter(|p| matches(p)).cloned());
             for path in st.append_pending.keys().filter(|p| matches(p)) {
                 st.known_append_ok.insert(path.clone());
@@ -946,7 +963,11 @@ impl AsyncIo {
         st.append_pending.retain(|p, _| !matches(p));
         // An in-flight save may have failed or become undurable while we waited.
         st.failed_saves.retain(|p, _| !matches(p));
-        st.undurable_saves.retain(|p, _| !matches(p));
+        // Cancelling an unpublished write to a missing path is allowed, but a
+        // no-op fdel is not proof that it unlinked a published save.
+        if matches!(result, Ok(true)) {
+            st.undurable_saves.retain(|p, _| !matches(p));
+        }
         result.map(|removed| removed || cancelled_exact)
     }
 
@@ -3654,6 +3675,83 @@ mod tests {
         io.flush_all_durable().unwrap();
         assert_eq!(std::fs::read(&save).unwrap(), b"original");
         assert!(io.shared.0.lock().unwrap().undurable_saves.is_empty());
+    }
+
+    #[test]
+    fn partial_tree_delete_forgets_only_syncs_for_files_it_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = canonical_io_key(tmp.path());
+        let deleted = tree.join("deleted.sav");
+        let kept = tree.join("kept.sav");
+        let missing = tree.join("missing.sav");
+        let io = paused_io();
+        for path in [&deleted, &kept, &missing] {
+            std::fs::write(path, b"original").unwrap();
+            io.overwrite_completed(path.clone(), true);
+        }
+        std::fs::remove_file(&missing).unwrap();
+        let result = io.delete(&tree, |p| p.starts_with(&tree), || {
+            std::fs::remove_file(&deleted)?;
+            Err(std::io::ErrorKind::ResourceBusy.into())
+        });
+        assert!(result.is_err());
+        let pending: Vec<_> = io.shared.0.lock().unwrap().undurable_saves.keys().cloned().collect();
+        assert!(!pending.contains(&deleted));
+        assert!(pending.contains(&kept));
+        assert!(pending.contains(&missing));
+        assert!(io.flush_all_durable().unwrap_err().contains("missing.sav"));
+        std::fs::write(&missing, b"original").unwrap();
+        io.flush_all_durable().unwrap();
+        assert!(!deleted.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fdel_inside_read_only_parent_allows_exit_but_external_removal_blocks_reboot() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("game");
+        let tree = parent.join("scratch");
+        std::fs::create_dir_all(&tree).unwrap();
+        let path = tree.join("slot.sav");
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let id = ObjId(301);
+        let arg = Value::str(path.to_str().unwrap());
+        let dir = Value::str(&format!("{}/", tree.display()));
+        for n in 1..=3 {
+            vm.savefile_open(id, std::slice::from_ref(&arg)).unwrap();
+            vm.savefile_write(id, Some("n"), &Value::Num(n as f32)).unwrap();
+            vm.savefile_closed(id);
+            vm.ext.sf.io_flush_path(&path);
+            let written = std::fs::read(&path).unwrap();
+            match n {
+                1 => assert!(vm.ext_io("fdel", std::slice::from_ref(&arg)).unwrap().unwrap().truthy()),
+                2 => {
+                    // Like a mounted directory, its contents are writable but rmdir fails.
+                    let permissions = std::fs::metadata(&parent).unwrap().permissions();
+                    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+                    let removed = vm.ext_io("fdel", std::slice::from_ref(&dir)).unwrap().unwrap().truthy();
+                    std::fs::set_permissions(&parent, permissions).unwrap();
+                    // Privileged test runners can remove the directory too.
+                    assert_eq!(removed, !tree.exists());
+                }
+                _ => {
+                    std::fs::remove_file(&path).unwrap();
+                    assert!(vm.prepare_reboot().unwrap_err().msg.contains("slot.sav"));
+                    assert!(!vm.ext_io("fdel", std::slice::from_ref(&arg)).unwrap().unwrap().truthy());
+                    assert!(vm.flush_savefiles_at_exit().is_err());
+                    assert!(!path.exists());
+                    std::fs::write(&path, written).unwrap();
+                }
+            }
+            vm.flush_savefiles_at_exit().unwrap();
+            assert_eq!(path.exists(), n == 3);
+        }
     }
 
     #[test]
