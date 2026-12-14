@@ -1,0 +1,24 @@
+// Startup reuses a positional mapload flag across InitAtom calls.
+/datum/mapload_fixture
+    var/value = 7
+
+/datum/mapload_fixture/proc/initialize_probe(mapload, extra = 3)
+    return mapload + extra
+
+/proc/report_args(a, b, c, d)
+    var/datum/mapload_fixture/ref_arg = b
+    var/list/items = d
+    world.log << "args [a] [ref_arg.value] [c] [items.len] [items[1] == b]"
+
+/world/New()
+    var/datum/mapload_fixture/target = new
+    var/list/passed = list(1)
+    var/count = 0
+    for(var/i in 1 to 4)
+        count += target.initialize_probe(arglist(passed))
+    world.log << "map [count] [passed.len] [passed[1]]"
+    var/list/named = list("d" = list(target), "b" = target, "c" = "third", "a" = 5)
+    report_args(arglist(named))
+    var/list/positional = list("first", target, "third", list(target))
+    report_args(arglist(positional))
+    del(world)

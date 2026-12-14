@@ -8,10 +8,13 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-#[cfg(any(feature = "audio", test))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+
+#[cfg(feature = "audio")]
+mod output;
+#[cfg(test)]
+mod recovery_tests;
 
 /// BYOND sound status flags & mixer math re-exported from `dmrun-client-core`
 /// so Native and Web WASM never diverge on `SOUND_STREAM = 4` vs `SOUND_UPDATE = 16`.
@@ -903,6 +906,8 @@ impl SpatialDspProcessor {
 #[derive(Debug)]
 pub struct LiveSpatialControl {
     generation: AtomicU64,
+    #[cfg(feature = "audio")]
+    seek_bits: AtomicU64,
     params: parking_lot::RwLock<SpatialAcousticParams>,
 }
 
@@ -910,6 +915,8 @@ impl LiveSpatialControl {
     pub fn new(initial: SpatialAcousticParams) -> Self {
         Self {
             generation: AtomicU64::new(1),
+            #[cfg(feature = "audio")]
+            seek_bits: AtomicU64::new(0),
             params: parking_lot::RwLock::new(initial),
         }
     }
@@ -1177,6 +1184,11 @@ impl<S: rodio::Source<Item = f32>> SpatialRodioSource<S> {
         if current_gen != self.last_gen {
             self.last_gen = current_gen;
             self.dsp.set_params(self.control.params());
+            let seek = self.control.seek_bits.swap(0, Ordering::Relaxed);
+            if seek != 0 {
+                let _ =
+                    rodio::Source::try_seek(self, Duration::from_secs_f64(f64::from_bits(seek)));
+            }
         }
     }
 }
@@ -1942,7 +1954,7 @@ pub struct AudioHost {
     sound_cache: LruCache<String, CachedSoundEntry>,
     sound_cache_bytes: usize,
     in_flight: HashSet<String>,
-    failed_files: HashSet<String>,
+    failed_files: HashMap<String, Instant>,
     pending_cues: HashMap<String, Vec<PendingSoundCue>>,
     channel_seq: HashMap<i32, u64>,
     next_seq: u64,
@@ -1960,9 +1972,7 @@ pub struct AudioHost {
     last_focus_ramp: Instant,
 
     #[cfg(feature = "audio")]
-    _stream_shutdown: Option<std::sync::mpsc::Sender<()>>,
-    #[cfg(feature = "audio")]
-    _stream_handle: Option<rodio::OutputStreamHandle>,
+    output: output::Output,
     #[cfg(feature = "audio")]
     sinks: HashMap<i32, rodio::Sink>,
 }
@@ -1988,45 +1998,6 @@ impl AudioHost {
     }
 
     fn with_disk_cache_inner(disk_cache: Option<Arc<DiskCache>>) -> Self {
-        #[cfg(feature = "audio")]
-        let (stream_shutdown, handle) = {
-            // `rodio::OutputStream` wraps `cpal::Stream`, which is `!Send` on
-            // Linux, Windows, and macOS. Keep the stream alive on a dedicated
-            // background thread while passing the `Send` `OutputStreamHandle`
-            // back to `AudioHost` so `AudioHost: Send` holds cross-platform.
-            let (init_tx, init_rx) =
-                std::sync::mpsc::sync_channel::<Result<rodio::OutputStreamHandle, String>>(1);
-            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-            match std::thread::Builder::new()
-                .name("dmrun-audio-out".to_string())
-                .spawn(move || match rodio::OutputStream::try_default() {
-                    Ok((_stream, handle)) => {
-                        let _ = init_tx.send(Ok(handle));
-                        // Keep `_stream` alive until `AudioHost` is dropped.
-                        let _ = stop_rx.recv();
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e.to_string()));
-                    }
-                }) {
-                Ok(_) => match init_rx.recv() {
-                    Ok(Ok(handle)) => (Some(stop_tx), Some(handle)),
-                    Ok(Err(e)) => {
-                        tracing::warn!("Audio output device unavailable: {e}");
-                        (None, None)
-                    }
-                    Err(e) => {
-                        tracing::warn!("Audio output thread terminated unexpectedly: {e}");
-                        (None, None)
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!("Failed to spawn audio output thread: {e}");
-                    (None, None)
-                }
-            }
-        };
-
         let (fetch_tx, fetch_rx) = mpsc::channel();
         #[cfg(feature = "audio")]
         let (decode_tx, decode_rx) = mpsc::channel();
@@ -2048,7 +2019,7 @@ impl AudioHost {
             sound_cache: LruCache::new(NonZeroUsize::new(MAX_SOUND_CACHE_ENTRIES).unwrap()),
             sound_cache_bytes: 0,
             in_flight: HashSet::new(),
-            failed_files: HashSet::new(),
+            failed_files: HashMap::new(),
             pending_cues: HashMap::new(),
             channel_seq: HashMap::new(),
             next_seq: 1,
@@ -2065,9 +2036,7 @@ impl AudioHost {
             focus_gain_target: 1.0,
             last_focus_ramp: Instant::now(),
             #[cfg(feature = "audio")]
-            _stream_shutdown: stream_shutdown,
-            #[cfg(feature = "audio")]
-            _stream_handle: handle,
+            output: output::Output::new(),
             #[cfg(feature = "audio")]
             sinks: HashMap::new(),
         }
@@ -2097,7 +2066,8 @@ impl AudioHost {
         self.logged_unsupported_trackers.clear();
         self.pending_cues.clear();
         self.channel_seq.clear();
-        while self.fetch_rx.try_recv().is_ok() {}
+        // Late HTTP completions belong to the old endpoint, even for matching file keys.
+        (self.fetch_tx, self.fetch_rx) = mpsc::channel();
         #[cfg(feature = "audio")]
         while self.decode_rx.try_recv().is_ok() {}
     }
@@ -2113,7 +2083,8 @@ impl AudioHost {
         self.logged_unsupported_trackers.clear();
         self.pending_cues.clear();
         self.channel_seq.clear();
-        while self.fetch_rx.try_recv().is_ok() {}
+        // Late HTTP completions belong to the old endpoint, even for matching file keys.
+        (self.fetch_tx, self.fetch_rx) = mpsc::channel();
         #[cfg(feature = "audio")]
         while self.decode_rx.try_recv().is_ok() {}
     }
@@ -2197,10 +2168,21 @@ impl AudioHost {
     pub fn advance_channel_finished(&mut self, chan_id: i32, mixer: &AudioMixerConfig) -> bool {
         #[cfg(feature = "audio")]
         self.sinks.remove(&chan_id);
-        let next = self
-            .channel_queues
-            .get_mut(&chan_id)
-            .and_then(VecDeque::pop_front);
+        // Skip unavailable wait cues iteratively. A burst of failures must
+        // neither recurse nor leave a logical channel with no possible sink.
+        let next = loop {
+            let Some(next) = self
+                .channel_queues
+                .get_mut(&chan_id)
+                .and_then(VecDeque::pop_front)
+            else {
+                break None;
+            };
+            let key = normalize_sound_path(next.file.as_deref().unwrap_or(""));
+            if !self.fetch_backoff(&key) {
+                break Some(next);
+            }
+        };
         if let Some(mut next_cue) = next {
             if self
                 .channel_queues
@@ -2261,10 +2243,21 @@ impl AudioHost {
         entry
     }
 
+    fn fetch_backoff(&mut self, key: &str) -> bool {
+        let Some(deadline) = self.failed_files.get(key) else {
+            return false;
+        };
+        if *deadline > Instant::now() {
+            return true;
+        }
+        self.failed_files.remove(key);
+        false
+    }
+
     fn enqueue_prefetch(&mut self, file_key: String) {
         if file_key.is_empty()
             || self.sound_cache.contains(&file_key)
-            || self.failed_files.contains(&file_key)
+            || self.fetch_backoff(&file_key)
         {
             return;
         }
@@ -2408,6 +2401,8 @@ impl AudioHost {
     /// and advance finished channels into their queued `wait` successors.
     pub fn poll_playback(&mut self, mixer: &AudioMixerConfig) {
         self.step_focus_gain_ramp(mixer);
+        #[cfg(feature = "audio")]
+        self.poll_output(mixer, Instant::now());
         while let Ok(fetched) = self.fetch_rx.try_recv() {
             self.in_flight.remove(&fetched.key);
             let queued = self.pending_cues.remove(&fetched.key).unwrap_or_default();
@@ -2418,15 +2413,20 @@ impl AudioHost {
                         if self.channel_seq.get(&pending.chan_id) != Some(&pending.seq) {
                             continue;
                         }
-                        if !self.channels.contains_key(&pending.chan_id) {
+                        let Some(ch) = self.channels.get(&pending.chan_id) else {
                             continue;
-                        }
+                        };
+                        // SOUND_UPDATE can arrive during the fetch, including mute or pause.
+                        let mut pending = pending;
+                        pending.cue = ch.cue.clone();
+                        pending.cue.file = Some(ch.file.clone());
                         self.dispatch_cached_entry(&pending, cached.clone(), mixer);
                     }
                 }
                 Err(err) => {
                     tracing::debug!("Sound fetch/decode failed ({}): {err}", fetched.key);
-                    self.failed_files.insert(fetched.key);
+                    self.failed_files
+                        .insert(fetched.key, Instant::now() + Duration::from_secs(5));
                     for pending in queued {
                         if self.channel_seq.get(&pending.chan_id) == Some(&pending.seq) {
                             self.advance_channel_finished(pending.chan_id, mixer);
@@ -2442,12 +2442,17 @@ impl AudioHost {
             if self.channel_seq.get(&ready.pending.chan_id) != Some(&ready.pending.seq) {
                 continue;
             }
-            if !self.channels.contains_key(&ready.pending.chan_id) {
+            let Some(ch) = self.channels.get(&ready.pending.chan_id) else {
                 continue;
-            }
+            };
             match ready.result {
                 Ok(prepared) => {
-                    self.attach_prepared_stream(&ready.pending, &ready.file_key, prepared, mixer);
+                    let mut pending = ready.pending;
+                    let offset = pending.cue.offset;
+                    pending.cue = ch.cue.clone();
+                    pending.cue.file = Some(ch.file.clone());
+                    pending.cue.offset = offset;
+                    self.attach_prepared_stream(&pending, &ready.file_key, prepared, mixer);
                 }
                 Err(err) => {
                     tracing::debug!("Failed decoding audio stream '{}': {err}", ready.file_key);
@@ -2472,8 +2477,11 @@ impl AudioHost {
 
         // In headless builds (or when audio hardware is unavailable), advance non-repeating
         // channels whose known duration has elapsed so `wait` queues still progress cleanly.
+        #[cfg(feature = "audio")]
+        let unavailable = !self.output.ready();
         #[cfg(not(feature = "audio"))]
-        {
+        let unavailable = true;
+        if unavailable {
             let now = Instant::now();
             let finished: Vec<i32> = self
                 .channels
@@ -2492,6 +2500,78 @@ impl AudioHost {
                 .collect();
             for chan_id in finished {
                 self.advance_channel_finished(chan_id, mixer);
+            }
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    fn poll_output(&mut self, mixer: &AudioMixerConfig, now: Instant) {
+        let wanted = !mixer.muted
+            && mixer.master > 0.0
+            && self.focus_gain_target > 0.0
+            && !self.channels.is_empty();
+        let restored = self.output.poll(now, wanted, !self.sinks.is_empty());
+        if !self.output.ready() {
+            self.sinks.clear();
+        } else if restored {
+            self.restore_output(mixer, now);
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    fn restore_output(&mut self, mixer: &AudioMixerConfig, now: Instant) {
+        // Only restore channels still owned by this session. A new sequence
+        // revokes outstanding stream decoders from the previous device.
+        let ids: Vec<_> = self.channel_seq.keys().copied().collect();
+        for id in ids {
+            let Some(ch) = self.channels.get(&id) else {
+                continue;
+            };
+            let key = normalize_sound_path(&ch.file);
+            if self.pending_cues.get(&key).is_some_and(|queue| {
+                queue
+                    .iter()
+                    .any(|cue| cue.chan_id == id && cue.seq == self.channel_seq[&id])
+            }) {
+                continue;
+            }
+            let position = ch.current_media_position(now);
+            if !ch.paused && !ch.repeating && ch.duration_secs.is_some_and(|d| position >= d) {
+                self.advance_channel_finished(id, mixer);
+                continue;
+            }
+            let mut cue = ch.cue.clone();
+            cue.file = Some(ch.file.clone());
+            cue.offset = position as f32;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            self.channel_seq.insert(id, seq);
+            let pending = PendingSoundCue {
+                chan_id: id,
+                seq,
+                cue,
+                bus: ch.bus,
+                dsp_control: Arc::clone(&ch.dsp_control),
+            };
+            pending.dsp_control.seek_bits.store(0, Ordering::Relaxed);
+            if let Some(entry) = self.sound_cache.get(&key).cloned() {
+                self.dispatch_cached_entry(&pending, entry, mixer);
+            } else if (ch.repeating || ch.paused)
+                && !is_unsupported_tracker_module(&key)
+                && self.endpoint.is_some()
+                && !self.fetch_backoff(&key)
+            {
+                // Long-running loops may have fallen out of the bounded LRU.
+                if let Some(ch) = self.channels.get_mut(&id) {
+                    ch.cue.offset = pending.cue.offset;
+                }
+                self.pending_cues
+                    .entry(key.clone())
+                    .or_default()
+                    .push(pending);
+                self.enqueue_prefetch(key);
+            } else {
+                self.advance_channel_finished(id, mixer);
             }
         }
     }
@@ -2523,9 +2603,9 @@ impl AudioHost {
             self.register_known_duration(&file_key, clip.duration_secs, clip.sample_rate);
         }
 
-        let Some(handle) = self._stream_handle.clone() else {
+        if !self.output.ready() {
             return;
-        };
+        }
 
         let raw_offset = finite_nonneg_offset(pending.cue.offset);
         let effective_offset = if clip.duration_secs > 0.0 {
@@ -2541,12 +2621,8 @@ impl AudioHost {
             raw_offset
         };
 
-        let sink = match rodio::Sink::try_new(&handle) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Failed creating rodio sink for PCM clip: {e}");
-                return;
-            }
+        let Some(sink) = self.output.sink() else {
+            return;
         };
 
         let muted = (pending.cue.status & SOUND_MUTE) != 0;
@@ -2626,7 +2702,7 @@ impl AudioHost {
         #[cfg(feature = "audio")]
         {
             let _ = mixer;
-            if self._stream_handle.is_none() {
+            if !self.output.ready() {
                 return;
             }
             // Offload Symphonia container probing & seek onto a background worker thread so
@@ -2690,9 +2766,9 @@ impl AudioHost {
         mixer: &AudioMixerConfig,
     ) {
         use rodio::Source;
-        let Some(handle) = self._stream_handle.clone() else {
+        if !self.output.ready() {
             return;
-        };
+        }
         let PreparedRodioStream {
             decoder,
             sample_rate,
@@ -2711,12 +2787,8 @@ impl AudioHost {
             }
         }
 
-        let sink = match rodio::Sink::try_new(&handle) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Failed creating rodio sink: {e}");
-                return;
-            }
+        let Some(sink) = self.output.sink() else {
+            return;
         };
 
         let muted = (pending.cue.status & SOUND_MUTE) != 0;
@@ -2778,9 +2850,9 @@ impl AudioHost {
         module: Arc<ProTrackerModule>,
         mixer: &AudioMixerConfig,
     ) {
-        let Some(handle) = self._stream_handle.as_ref() else {
+        if !self.output.ready() {
             return;
-        };
+        }
         let mut tracker = ProTrackerSource::new(module, pending.cue.repeat != 0);
         let dur = tracker.total_duration_secs();
         let raw_offset = finite_nonneg_offset(pending.cue.offset);
@@ -2794,12 +2866,8 @@ impl AudioHost {
         }
         let spatial =
             SpatialRodioSource::with_control(tracker, Arc::clone(&pending.dsp_control));
-        let sink = match rodio::Sink::try_new(handle) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Failed creating rodio sink for MOD: {e}");
-                return;
-            }
+        let Some(sink) = self.output.sink() else {
+            return;
         };
         let muted = (pending.cue.status & SOUND_MUTE) != 0;
         let paused = (pending.cue.status & SOUND_PAUSED) != 0;
@@ -2940,7 +3008,16 @@ impl AudioHost {
                     let safe_offset = finite_nonneg_offset(cue.offset);
                     if safe_offset > 0.0 {
                         ch.position_secs = safe_offset;
+                        ch.cue.offset = safe_offset as f32;
                         ch.mark = now;
+                        // Sink::try_seek waits for the callback. A lost device
+                        // may never acknowledge it, blocking the game thread.
+                        #[cfg(feature = "audio")]
+                        if self.sinks.contains_key(&ch_id) {
+                            ch.dsp_control
+                                .seek_bits
+                                .store(safe_offset.to_bits(), Ordering::Relaxed);
+                        }
                     }
 
                     // Push live pan, lowpass cutoff, distance/wall/vacuum gain, and reverb
@@ -2960,11 +3037,6 @@ impl AudioHost {
                     if let Some(sink) = self.sinks.get(&ch_id) {
                         sink.set_volume(bus_gain);
                         sink.set_speed(rate);
-                        if safe_offset > 0.0 {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                sink.try_seek(Duration::from_secs_f64(safe_offset))
-                            }));
-                        }
                         if paused {
                             sink.pause();
                         } else {
@@ -3083,10 +3155,9 @@ impl AudioHost {
             if let Some(cached) = self.sound_cache.get(&file_key).cloned() {
                 self.cache_hits = self.cache_hits.saturating_add(1);
                 self.dispatch_cached_entry(&pending, cached, mixer);
-            } else if self.rt.is_some()
-                && self.endpoint.is_some()
-                && !self.failed_files.contains(&file_key)
-            {
+            } else if self.fetch_backoff(&file_key) {
+                self.advance_channel_finished(chan_id, mixer);
+            } else if self.rt.is_some() && self.endpoint.is_some() {
                 self.pending_cues
                     .entry(file_key.clone())
                     .or_default()
@@ -3119,9 +3190,9 @@ impl AudioHost {
     ) -> Result<SpatialAcousticParams, String> {
         use rodio::Source;
         let acoustics = self.handle_spatial_cue(cue, mixer);
-        let Some(handle) = self._stream_handle.clone() else {
+        if !self.output.ready() {
             return Ok(acoustics);
-        };
+        }
         let chan_id = if cue.channel != 0 {
             cue.channel
         } else {
@@ -3161,8 +3232,7 @@ impl AudioHost {
         } else {
             true
         };
-        let sink = rodio::Sink::try_new(&handle)
-            .map_err(|e| format!("failed to create rodio sink: {e}"))?;
+        let sink = self.output.sink().ok_or("audio device lost")?;
         let bus = classify_sound_bus(cue);
         let muted = (cue.status & SOUND_MUTE) != 0;
         let paused = (cue.status & SOUND_PAUSED) != 0;
@@ -3269,11 +3339,15 @@ impl AudioEngine for AudioHost {
     fn backend_name(&self) -> &'static str {
         #[cfg(feature = "audio")]
         {
-            if self._stream_handle.is_some() {
+            if self.output.ready() {
                 return "Rodio + Symphonia + ProTracker MOD (3A Spatial DSP)";
             }
         }
-        "Software Spatial DSP Mixer + ProTracker MOD (audio feature off)"
+        if cfg!(feature = "audio") {
+            "Audio output unavailable (retry pending)"
+        } else {
+            "Software Spatial DSP Mixer + ProTracker MOD (audio feature off)"
+        }
     }
 
     fn query_active_channels(&self) -> Vec<SoundQueryState> {

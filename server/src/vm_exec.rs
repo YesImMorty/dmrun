@@ -3127,6 +3127,19 @@ impl Vm {
             }
         }
         match base {
+            // Keep the interpreter as the fallback for owners, alists and
+            // keys whose GC retention can recursively traverse containers.
+            Value::List(l) if matches!(&idx, Value::Text(_) | Value::Ref(_) | Value::Path(_))
+                && l.borrow().is_plain() =>
+            {
+                self.gc_list_retain_item(&l, &val);
+                let old = l.borrow_mut().put_plain_assoc(&idx, val, || self.gc_list_retain_item(&l, &idx));
+                // A replaced value may alias the list. Release it after dropping RefMut.
+                if let Some(old) = old {
+                    self.gc_list_release_item(&l, &old);
+                }
+                Ok(())
+            }
             Value::List(l) => self.write(f, &Place::ListIdx(l, idx), val),
             other if self.is_vector(&other) => err("cannot write to indexed value in this type of list"),
             other => self.write(f, &Place::OverloadIdx(other, idx), val),
@@ -3290,7 +3303,11 @@ impl Vm {
         if matches!(name, sym::X | sym::Y | sym::Z) && obj.kind.is_atom() {
             let (x, y, z) = match obj.kind {
                 Kind::Turf => obj.xyz,
-                Kind::Area => self.atom_var_coords(*id),
+                Kind::Area => {
+                    let xyz = self.atom_var_coords(*id);
+                    if xyz.2 == 0 { return Ok(Value::Null) }
+                    xyz
+                }
                 _ => obj
                     .loc
                     .and_then(|loc| self.obj(loc))
@@ -3428,7 +3445,7 @@ impl Vm {
                 }
             }
             NativeOp::Length => match v0 {
-                Value::Text(t) => Ok(Value::Num(t.as_str().len() as f32)),
+                Value::Text(t) => Ok(Value::Num(t.dm_byte_len() as f32)),
                 Value::List(l) => Ok(Value::Num(self.list_len(l) as f32)),
                 _ => self.native_global_pos(f, "length", a),
             },

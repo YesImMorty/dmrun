@@ -20,7 +20,12 @@ async function page(scenario, t) {
     }
     return elements.get(id);
   };
-  globalThis.document = { getElementById: element };
+  element('toast-message').prepend = child => elements.set(child.id, child);
+  globalThis.document = {
+    documentElement: element('root'),
+    getElementById: id => id === 'last-frame-note' ? elements.get(id) ?? null : element(id),
+    createElement: tag => ({ tagName: tag.toUpperCase(), dataset: {} }),
+  };
   const timers = t.mock.method(globalThis, 'setTimeout', () => 0);
   t.mock.method(globalThis, 'setInterval', () => 0);
   const fetches = t.mock.method(globalThis, 'fetch', async () => Response.json({ boot: 1 }));
@@ -39,6 +44,7 @@ test('upstream ban stays visible as plain text after close, with manual retry', 
   shell.nameRefused(name, 'world_ban', message);
   shell.connection(name, 'disconnected');
   assert.equal(element('toast-text').textContent, message);
+  assert.equal(element('root').classList.contains('dm-last-frame'), false);
   assert.ok(element('toast').classList.contains('on'));
   assert.equal(element('conn').className, 'dot bad');
   assert.equal(element('toast-action').hidden, false);
@@ -76,6 +82,8 @@ for (const [route, kinds] of [['gateway', ['cache_scope', 'bridge_entered']], ['
     assert.equal(fetches.mock.callCount(), 1);
     const beforeClose = timers.mock.callCount(); // Entry already scheduled the HTTP probe timeout.
     shell.connection(name, 'disconnected');
+    assert.ok(element('root').classList.contains('dm-last-frame'));
+    assert.match(element('last-frame-note').textContent, /非实时|Not live/);
     assert.equal(timers.mock.callCount(), beforeClose + 1);
     assert.equal(timers.mock.calls.at(-1).arguments[1], 3000);
   });

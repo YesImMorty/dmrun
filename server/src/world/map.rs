@@ -1,10 +1,58 @@
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use anyhow::Context;
 use rayon::prelude::*;
 use dm::objtree::NodeIndex;
 use crate::fast::HashMap;
 use crate::interp::*;
 use crate::value::*;
-use super::dmm::{literal_value, parse_dmm, Dmm};
+use super::dmm::{literal_value, parse_dmm, Dmm, Prefab};
+
+type Overrides = Rc<[(String, String)]>;
+
+/// Held startup can span several ticks. A map variable initializer can
+/// suspend the boot task before the next map has even been applied.
+#[derive(Default)]
+pub(crate) enum StartupMaps {
+    #[default]
+    Ready,
+    Loading,
+    Failed(anyhow::Error),
+}
+
+impl StartupMaps {
+    pub(crate) fn pending(&self) -> anyhow::Result<bool> {
+        match self {
+            Self::Ready => Ok(false),
+            Self::Loading => Ok(true),
+            Self::Failed(error) => anyhow::bail!("{error:#}"),
+        }
+    }
+}
+
+fn read_map(path: &Path, strict: bool) -> anyhow::Result<Dmm> {
+    parse_dmm(&std::fs::read_to_string(path)?, strict)
+}
+
+/// Parser-only prewarm must not run world/New or instantiate any objects.
+/// Check the active maps on every attempt, including compiler cache hits.
+pub(crate) fn check_startup_maps(maps: &[PathBuf]) -> anyhow::Result<()> {
+    let mut levels = 0i32;
+    for path in maps {
+        let map = read_map(path, true)
+            .with_context(|| format!("invalid startup map {}", path.display()))?;
+        let depth = map.blocks.iter().map(|((_, _, z), _)| *z).max().unwrap_or(0);
+        levels = levels.checked_add(depth).context("combined DMM z overflow")?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct CellTemplate<'a> {
+    area: Option<(NodeIndex, &'a Prefab)>,
+    turf: Option<(NodeIndex, &'a Prefab)>,
+    movables: Vec<(NodeIndex, Overrides)>,
+}
 
 /// The map's areas and turfs exist for static initializers. Mapped movables
 /// are constructed later, after area and turf New calls.
@@ -13,7 +61,7 @@ struct PendingMap {
     areas: Vec<ObjId>,
     area_variants: HashMap<(NodeIndex, Vec<(String, MapConstant)>), ObjId>,
     turfs: Vec<ObjId>,
-    movables: Vec<(NodeIndex, Vec<(String, String)>, ObjId)>,
+    movables: Vec<(NodeIndex, Overrides, ObjId)>,
 }
 
 // Compare mapped area prototypes by the values of their overrides. A list
@@ -39,6 +87,42 @@ impl MapConstant {
 }
 
 impl Vm {
+    // Mapped /area and /turf use an empty native New when there is no DM
+    // implementation. These two kinds are also excluded from GC candidates,
+    // so the temporary native root has no observable retain/release effects.
+    // Never extend this to movables, whose New and GC rules are different.
+    fn empty_mapped_new(&self, id: ObjId, declarations: &mut Vec<Option<bool>>) -> bool {
+        let Some(o) = self.obj(id) else { return false };
+        if !matches!(o.kind, Kind::Area | Kind::Turf) { return false }
+        // A previous constructor may have deleted or replaced this turf.
+        // Cache only immutable tree facts by the current type, never by id.
+        let i = o.ty.index();
+        if declarations.len() <= i {
+            declarations.resize(i + 1, None);
+        }
+        *declarations[i].get_or_insert_with(|| self.empty_mapped_declaration(o.ty))
+            && self.overrides.is_empty() && self.hot_procs.is_empty()
+            && !self.profile.enabled && !self.profile.maps_enabled
+            && !trace_active() && !proc_stats_enabled() && !native_stats_enabled()
+    }
+
+    fn empty_mapped_declaration(&self, ty: NodeIndex) -> bool {
+        if self.has_type_flag(ty, tflags::IMAGE) { return false }
+        let path = self.type_path(ty);
+        if !(path == "/turf" || path.starts_with("/turf/") || path == "/area" || path.starts_with("/area/")) {
+            return false;
+        }
+        let Some(new) = self.sym_opt("New") else { return false };
+        match self.find_proc_sym(ty, new) {
+            None => true,
+            Some((owner, idx)) => {
+                let proc = &self.tree[owner].procs["New"].value[idx];
+                proc.location.is_builtins() && proc.code.is_none()
+                    && matches!(self.type_path(owner), "/datum" | "/atom" | "/area" | "/turf")
+            }
+        }
+    }
+
     pub fn boot(&mut self, maps: &[std::path::PathBuf]) -> anyhow::Result<()> {
         self.snapshot_declared_resources(maps)?;
         let world_ty = self.find_type("/world").expect("/world");
@@ -63,12 +147,14 @@ impl Vm {
         // Boot is one task: world/New may sleep (tg's does), and the server
         // starts accepting clients as soon as it does, like BYOND.
         let maps = maps.to_vec();
+        let held = crate::net::admission::verifying();
+        self.startup_maps = if held { StartupMaps::Loading } else { StartupMaps::Ready };
         self.top_level(move |vm| {
             let mut pending = PendingMap::default();
             vm.map_preinit = true;
             // Workers only build DMM dictionaries and coordinate blocks. Apply
             // them on this task in include order; z offsets and IDs depend on it.
-            let parse = |path: &PathBuf| parse_dmm(&std::fs::read_to_string(path)?);
+            let parse = |path: &PathBuf| read_map(path, held);
             for batch in maps.chunks(8) {
                 let parsed: Vec<_> = if batch.len() == 1 {
                     vec![parse(&batch[0])]
@@ -77,6 +163,11 @@ impl Vm {
                 };
                 for (path, dmm) in batch.iter().zip(parsed) {
                     if let Err(e) = dmm.and_then(|dmm| vm.load_map(path, dmm, &mut pending)) {
+                        if held {
+                            vm.startup_maps = StartupMaps::Failed(e.context(format!("invalid startup map {}", path.display())));
+                            vm.map_preinit = false;
+                            return Ok(Value::Null);
+                        }
                         eprintln!("[map] {}: {e}", path.display());
                     }
                 }
@@ -84,7 +175,14 @@ impl Vm {
             vm.map_preinit = false;
             vm.init_proc_statics();
             vm.init_globals();
+            let mut declarations = Vec::new();
             for id in pending.areas.into_iter().chain(pending.turfs) {
+                if vm.empty_mapped_new(id, &mut declarations) {
+                    // Preserve task identities (including later sleeping tasks
+                    // and snapshots) without constructing an empty coroutine.
+                    vm.task_count += 1;
+                    continue;
+                }
                 // A mapped atom's New() can sleep without delaying other map
                 // constructors or world/New(). Start each on its own task.
                 if let Some(Err(e)) = vm.run_task(move |vm| vm.call_proc(Value::Ref(id), "New", Vec::new(), Value::Null)) {
@@ -126,9 +224,13 @@ impl Vm {
                     vm.report(&e);
                 }
             }
+            // Subsequent sleeps inside world/New follow normal DM behavior.
+            // A game needing a later milestone can set DMRUN_READY_WHEN.
+            vm.startup_maps = StartupMaps::Ready;
             let world = vm.world;
             vm.call_proc(Value::Ref(world), "New", Vec::new(), Value::Null)
         });
+        self.startup_maps.pending()?;
         Ok(())
     }
 
@@ -136,31 +238,36 @@ impl Vm {
         let z_base = self.maxz;
         let mut modified_areas = HashMap::default();
         let mut unknown = std::collections::BTreeSet::new();
+        // Resolve each used dictionary entry once, in first-use order. Only
+        // share the literal source: DM lists and objects must stay per-cell.
+        let mut templates = HashMap::default();
         for ((x0, y0, z0), rows) in &dmm.blocks {
+            let z = z0.checked_add(z_base).context("combined DMM z overflow")?;
             let n = rows.len() as i32;
             for (r, row) in rows.iter().enumerate() {
                 for c in 0..row.len() / dmm.keylen.max(1) {
                     let key = &row[c * dmm.keylen..(c + 1) * dmm.keylen];
-                    let (x, y, z) = (x0 + c as i32, y0 + (n - 1 - r as i32), z0 + z_base);
+                    let (x, y) = (x0 + c as i32, y0 + (n - 1 - r as i32));
                     self.maxx = self.maxx.max(x);
                     self.maxy = self.maxy.max(y);
                     self.maxz = self.maxz.max(z);
-                    let Some(prefabs) = dmm.dict.get(key) else { continue };
-                    let mut area = None;
-                    let mut turf = None;
-                    let mut movables = Vec::new();
-                    for p in prefabs {
-                        let Some(ty) = self.find_type(&p.path) else {
-                            unknown.insert(p.path.clone());
-                            continue;
-                        };
-                        match self.kind_of_type(ty) {
-                            Kind::Area => area = Some((ty, p)),
-                            Kind::Turf => turf = Some((ty, p)),
-                            _ => movables.push((ty, p)),
+                    let cell = templates.entry(key).or_insert_with(|| {
+                        let mut cell = CellTemplate::default();
+                        for p in dmm.dict.get(key)? {
+                            let Some(ty) = self.find_type(&p.path) else {
+                                unknown.insert(p.path.clone());
+                                continue;
+                            };
+                            match self.kind_of_type(ty) {
+                                Kind::Area => cell.area = Some((ty, p)),
+                                Kind::Turf => cell.turf = Some((ty, p)),
+                                _ => cell.movables.push((ty, Rc::from(p.vars.as_slice()))),
+                            }
                         }
-                    }
-                    let area_id = match area {
+                        Some(cell)
+                    });
+                    let Some(cell) = cell else { continue };
+                    let area_id = match cell.area {
                         Some((ty, p)) if !p.vars.is_empty() => {
                             let id = match modified_areas.get(key) {
                                 Some(&id) => id,
@@ -192,15 +299,15 @@ impl Vm {
                             area
                         }
                     };
-                    let Some((tty, tp)) = turf else { continue };
+                    let Some((tty, tp)) = cell.turf else { continue };
                     let t = self.instantiate(tty).map_err(|e| anyhow::anyhow!(e.msg))?;
                     self.apply_map_vars(t, &tp.vars);
                     self.obj_mut(t).unwrap().xyz = (x, y, z);
                     self.grid.insert((x, y, z), t);
                     self.relocate(t, area_id);
                     pending.turfs.push(t);
-                    for (ty, p) in movables {
-                        pending.movables.push((ty, p.vars.clone(), t));
+                    for (ty, vars) in &cell.movables {
+                        pending.movables.push((*ty, vars.clone(), t));
                     }
                 }
             }
@@ -377,6 +484,85 @@ impl Vm {
         self.objs[old.0 as usize] = Some(new_obj);
         for (_, value) in old_obj.vars.own {
             self.gc_release(&value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mapped_new_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_new_matches_coroutines_with_inheritance_sleep_and_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        let map = dir.path().join("world.dmm");
+        std::fs::write(&dme, r#"
+/area/plain
+/area/active/New()
+    ..()
+    world.log << "area"
+/turf/plain
+/turf/active/New()
+    ..()
+    world.log << "start [x] [loc.type]"
+    if(x == 2)
+        sleep(1)
+        world.log << "awake [x] [loc.type]"
+/turf/active/child
+/obj/marker/New()
+    ..()
+    world.log << "marker [x] [loc.type]"
+/world/New()
+    ..()
+    world.log << "world"
+"#).unwrap();
+        std::fs::write(&map, r#"
+"a" = (/turf/plain,/area/plain)
+"b" = (/obj/marker,/turf/active/child,/area/active)
+"c" = (/turf/active,/area/plain)
+(1,1,1) = {"
+abac
+"}
+"#).unwrap();
+        let run = |compiled, profile| {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.profile.maps_enabled = profile; // Profiling always takes the original coroutine path.
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(std::slice::from_ref(&map)).unwrap();
+            let plain = *vm.grid.get(&(1, 1, 1)).unwrap();
+            let inherited = *vm.grid.get(&(2, 1, 1)).unwrap();
+            let live = !profile && !trace_active() && !proc_stats_enabled() && !native_stats_enabled();
+            let mut cached = Vec::new();
+            assert_eq!(vm.empty_mapped_new(plain, &mut cached), live);
+            assert_eq!(vm.empty_mapped_new(vm.obj(plain).unwrap().loc.unwrap(), &mut cached), live);
+            assert!(!vm.empty_mapped_new(inherited, &mut cached));
+            assert!(!vm.empty_mapped_new(vm.obj(inherited).unwrap().loc.unwrap(), &mut cached));
+            assert!(!vm.empty_mapped_new(vm.world, &mut cached));
+            assert!(!vm.empty_mapped_new(ObjId(u32::MAX), &mut cached));
+            vm.profile.enabled = true;
+            assert!(!vm.empty_mapped_new(plain, &mut cached));
+            vm.profile.enabled = false;
+            let mut tasks = vec![vm.task_count];
+            for _ in 0..4 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+                tasks.push(vm.task_count);
+            }
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                ["area", "start 2 /area/active", "start 4 /area/plain",
+                 "marker 2 /turf/active/child", "world", "awake 2 /area/active"]
+            );
+            (tasks, output, plain, inherited)
+        };
+        for compiled in [true, false] {
+            assert_eq!(run(compiled, false), run(compiled, true));
         }
     }
 }

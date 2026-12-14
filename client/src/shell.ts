@@ -1,4 +1,5 @@
 import { protectGameExit, reloadGamePage } from './exit-confirmation.js';
+import { bindDiagnosticSummary } from './diagnostic-summary.js';
 import { namedPreset, overrideQuality, selectKeys, toggles, loadQuality, qualityPreset, saveQuality, type GraphicsQuality } from './graphics-quality.js';
 import { serverPath } from './server-path.js';
 // The page around the game: login screen, layout splitters, connection banner.
@@ -35,6 +36,11 @@ const BASE_STRINGS = {
     language: '语言',
     enter: '进入游戏',
     hint: '按 Enter 进入 · 成功登录的昵称会保存在本机',
+    serverAddress: "服务器地址",
+    sendMessage: "发送消息或命令",
+    jumpLatest: "回到最新消息",
+    verbSearch: "搜索指令",
+    verbEmpty: "未找到指令",
     brandDescription: '直接运行原版 DM 源码',
     offline: '暂时无法连接服务器',
     connected: '已连接',
@@ -79,6 +85,21 @@ const BASE_STRINGS = {
     unknownPlayers: "在线人数未知",
     httpTime: "HTTP {ms} ms",
     serverOnline: "服务器在线",
+    admissionWait: '服务器暂未开放，正在自动刷新',
+    admissionBooting: '正在准备世界和地图，暂未开放',
+    admissionVerifying: '正在校验，暂未开放',
+    admissionEnding: '本轮正在结束，暂未开放',
+    lastFrame: '上次画面 · 非实时状态',
+    admissionPending: '等待开放',
+    admissionAuto: '开放后自动进入游戏',
+    admissionManual: '已取消自动进入，开放后请手动进入。',
+    cancel: '取消',
+    cancelRetry: '取消自动重试',
+    retryPaused: '自动重试已取消',
+    notJoined: '未进入游戏',
+    lastCheck: '上次检查显示{stage}',
+    retryUnavailable: '暂时无法进入，请稍后重试。',
+    admissionHint: '可以先填写昵称，开放后按 Enter 进入。',
     remembered: "已记住的账号",
     chooseAccount: "选择昵称",
     forgetAccount: "移除",
@@ -121,8 +142,15 @@ const BASE_STRINGS = {
     performanceReadout: "{renderer} · {callbacks} · {draws} · 回调间隔 {frame} ms · 绘制 {draw} ms · RTT {rtt} ms · ↓ {downlink} KB/s",
     controlsHelp: "操作速查",
     closeControlsHelp: "关闭操作速查",
+    diagnosticPreview: "预览诊断摘要",
+    diagnosticPrivacy: "只在本机生成。包含显示、连接和音频状态，不含账号、地址或聊天内容。请先核对，再复制到反馈中。",
+    diagnosticCopy: "复制诊断摘要",
+    diagnosticCancel: "取消",
+    diagnosticCopied: "已复制。可自行粘贴到反馈中。",
+    diagnosticManual: "无法自动复制。请用系统复制菜单或 Ctrl+C（Mac 上为 ⌘C）。",
     controlsWorldNote: "以下是常见 SS13 键位，实际操作以服务器和个人键位设置为准。",
     controlsMove: "移动",
+    holdWalk: "按住 Alt 行走，或点击侧栏 Alt 保持，再点一次或离开地图即松开。具体动作由游戏决定。",
     controlsExamine: "查看物体",
     controlsPull: "拉动",
     controlsTile: "查看地块",
@@ -146,10 +174,11 @@ const BASE_STRINGS = {
     rendererCanvas: "Canvas",
     rendererUnknown: "等待渲染器",
     activeGpu: "当前显卡：{renderer}",
-    gpuSoftware: "当前正在使用 CPU 软件渲染（帧率会很低）。请开启浏览器硬件加速；使用 Brave 时请关闭“严格指纹防护”或为浏览器指定独立显卡。",
+    gpuSoftware: '当前正在用 CPU 绘制地图。操作延迟时可切回自动模式或选择 Canvas。',
     gpuIntegrated: "当前正在使用核显进行硬件渲染。Windows 可在“图形设置”为浏览器选高性能。NixOS 双显卡设备可用 nvidia-offload 以独立用户目录和 --ozone-platform=x11 启动 Chrome，再用 F3 核对显卡。",
     applyRenderer: "重载并应用",
     canvasGpuUnavailable: 'GPU 渲染不可用，正在使用 Canvas。',
+    canvasSoftwareWebGL: '检测到软件 WebGL，自动模式已使用 Canvas。可在显示设置中手动选择 WebGL2。',
     canvasUnsupportedScene: '当前场景需要 Canvas 支持的渲染效果。',
     canvasRenderError: 'GPU 绘制失败，已切换到 Canvas。',
     canvasLegacyView: '服务器发送了简化视图，正在使用 Canvas。',
@@ -204,7 +233,7 @@ const BASE_STRINGS = {
     tipLanguage: "切换客户端界面语言，并向服务器同步首选语言。",
     tipTheme: "切换深色、浅色或自动跟随操作系统的界面主题。",
     tipUiScale: "调整登录页、侧边栏与弹窗控件的界面缩放比例（90%–140%），不影响地图原始像素。",
-    tipRenderer: "选择地图渲染后端：WebGPU、WebGL2 或 Canvas 软件回退（修改后需重载生效）。",
+    tipRenderer: '切换后即刻生效。自动模式识别到软件 WebGL 时会使用 Canvas。',
     tipScale: "控制地图在视口内的缩放方式：适应窗口、整数像素倍率、原始像素或拉伸填满。",
     tipQuality: "一键切换画质预设：低配性能会简化高开销滤镜；原始保持经典像素；高/超级逐步开启光影与后处理。",
     tipFpsLimit: "限制客户端最大渲染帧率，或选择垂直同步以跟随显示器刷新率。",
@@ -399,6 +428,11 @@ const BASE_STRINGS = {
     language: 'Language',
     enter: 'Play',
     hint: 'Press Enter to play · successful sign-ins are remembered on this device',
+    serverAddress: "Server address",
+    sendMessage: "Send message or command",
+    jumpLatest: "Jump to latest",
+    verbSearch: "Search verbs",
+    verbEmpty: "No matching verbs",
     brandDescription: 'Runs unmodified DM source',
     offline: 'The server is not reachable right now',
     connected: 'Connected',
@@ -443,6 +477,21 @@ const BASE_STRINGS = {
     unknownPlayers: "Players: —",
     httpTime: "HTTP {ms} ms",
     serverOnline: "Server online",
+    admissionWait: 'Not accepting players yet. Checking automatically.',
+    admissionBooting: 'Preparing the world and map. Entry is closed.',
+    admissionVerifying: 'Running checks before opening for players.',
+    admissionEnding: 'This round is ending. Entry is closed.',
+    lastFrame: 'Last view · Not live',
+    admissionPending: 'Waiting to join',
+    admissionAuto: 'Join automatically when the server opens',
+    admissionManual: 'Auto-join is off. Join manually when the server opens.',
+    cancel: 'Cancel',
+    cancelRetry: 'Cancel auto-retry',
+    retryPaused: 'Automatic retries cancelled',
+    notJoined: 'Not in game',
+    lastCheck: 'Last check — {stage}',
+    retryUnavailable: 'Unable to join yet. Try again later.',
+    admissionHint: 'Enter your name now. Press Enter when the server opens.',
     remembered: "Remembered accounts",
     chooseAccount: "Choose a name",
     forgetAccount: "Remove",
@@ -485,8 +534,15 @@ const BASE_STRINGS = {
     performanceReadout: "{renderer} · {callbacks} · {draws} · Callback interval {frame} ms · Draw {draw} ms · RTT {rtt} ms · ↓ {downlink} KB/s",
     controlsHelp: "Controls quick reference",
     closeControlsHelp: "Close controls quick reference",
+    diagnosticPreview: "Preview diagnostics",
+    diagnosticPrivacy: "Generated locally. Includes display, connection and audio status. No account, address or chat content. Review before copying into feedback.",
+    diagnosticCopy: "Copy diagnostics",
+    diagnosticCancel: "Cancel",
+    diagnosticCopied: "Copied. You can paste it into your feedback.",
+    diagnosticManual: "Automatic copy unavailable. Use the system Copy menu, Ctrl+C or ⌘C.",
     controlsWorldNote: "These are common SS13 bindings. Your world and personal keybind settings may differ.",
     controlsMove: "Move",
+    holdWalk: "Hold Alt to walk. Click Alt in the sidebar to hold it until the next click or focus change. The game controls its action.",
     controlsExamine: "Examine",
     controlsPull: "Pull",
     controlsTile: "Inspect tile",
@@ -510,10 +566,11 @@ const BASE_STRINGS = {
     rendererCanvas: "Canvas",
     rendererUnknown: "Waiting for renderer",
     activeGpu: "Active GPU: {renderer}",
-    gpuSoftware: "Running on CPU software rendering (low FPS). Enable browser hardware acceleration; in Brave, avoid Strict fingerprinting or assign your discrete GPU.",
+    gpuSoftware: 'The CPU is drawing the map. If input lags, choose Auto or Canvas.',
     gpuIntegrated: "Using integrated graphics for hardware rendering. On Windows, choose High Performance for the browser in Graphics Settings. On hybrid NixOS systems, try Chrome through nvidia-offload with a separate user-data directory and --ozone-platform=x11. Check the adapter in F3.",
     applyRenderer: "Reload to apply",
     canvasGpuUnavailable: 'GPU rendering is unavailable. Using Canvas.',
+    canvasSoftwareWebGL: 'WebGL is running in software. Auto selected Canvas. You can still choose WebGL2 in Display.',
     canvasUnsupportedScene: 'The scene needs a rendering effect provided by Canvas.',
     canvasRenderError: 'GPU rendering failed. Switched to Canvas.',
     canvasLegacyView: 'The server sent a simplified view. Using Canvas.',
@@ -568,7 +625,7 @@ const BASE_STRINGS = {
     tipLanguage: "Switch the client interface language and notify the server of your locale.",
     tipTheme: "Choose Dark, Light, or follow your operating system appearance.",
     tipUiScale: "Scale login, sidebar, and dialog interface text and controls (90%–140%) without altering map pixels.",
-    tipRenderer: "Select the map rendering backend: WebGPU, WebGL2, or Canvas fallback (reload to apply).",
+    tipRenderer: 'Changes take effect immediately. Auto uses Canvas when WebGL runs in software.',
     tipScale: "Choose how the map fits the viewport: Fit, Integer multiples, Pixel-perfect 1×, or Stretch.",
     tipQuality: "Quick visual preset: Performance simplifies heavy filters for weak GPUs; Original keeps crisp classic pixels; High and Ultra enable post-processing and GI.",
     tipFpsLimit: "Cap the maximum client render frame rate or choose VSync to match display refresh.",
@@ -763,6 +820,11 @@ const BASE_STRINGS = {
     language: '語言',
     enter: '進入遊戲',
     hint: '按 Enter 進入 · 成功登入的暱稱會儲存在本機',
+    serverAddress: "伺服器位址",
+    sendMessage: "送出訊息或指令",
+    jumpLatest: "回到最新訊息",
+    verbSearch: "搜尋指令",
+    verbEmpty: "找不到指令",
     brandDescription: '直接執行原版 DM 原始碼',
     offline: '暫時無法連線伺服器',
     connected: '已連線',
@@ -807,6 +869,21 @@ const BASE_STRINGS = {
     unknownPlayers: '線上人數未知',
     httpTime: 'HTTP {ms} ms',
     serverOnline: '伺服器線上',
+    admissionWait: '伺服器暫未開放，正在自動更新',
+    admissionBooting: '正在準備世界和地圖，暫未開放',
+    admissionVerifying: '正在驗證，暫未開放',
+    admissionEnding: '本輪即將結束，暫未開放',
+    lastFrame: '上次畫面 · 非即時狀態',
+    admissionPending: '等待開放',
+    admissionAuto: '開放後自動進入遊戲',
+    admissionManual: '已取消自動進入，開放後請手動進入。',
+    cancel: '取消',
+    cancelRetry: '取消自動重試',
+    retryPaused: '自動重試已取消',
+    notJoined: '未進入遊戲',
+    lastCheck: '上次檢查顯示{stage}',
+    retryUnavailable: '暫時無法進入，請稍後重試。',
+    admissionHint: '可以先填寫暱稱，開放後按 Enter 進入。',
     remembered: '已記住的帳號',
     chooseAccount: '選擇暱稱',
     forgetAccount: '移除',
@@ -849,8 +926,15 @@ const BASE_STRINGS = {
     performanceReadout: '{renderer} · {callbacks} · {draws} · 回呼間隔 {frame} ms · 繪製 {draw} ms · RTT {rtt} ms · ↓ {downlink} KB/s',
     controlsHelp: '操作速查',
     closeControlsHelp: '關閉操作速查',
+    diagnosticPreview: "預覽診斷摘要",
+    diagnosticPrivacy: "僅在本機產生。包含顯示、連線和音訊狀態，不含帳號、位址或聊天內容。請核對後再複製到意見回饋。",
+    diagnosticCopy: "複製診斷摘要",
+    diagnosticCancel: "取消",
+    diagnosticCopied: "已複製，可自行貼到意見回饋。",
+    diagnosticManual: "無法自動複製。請使用系統複製選單或 Ctrl+C（Mac 為 ⌘C）。",
     controlsWorldNote: '以下為常見 SS13 鍵位，實際操作以伺服器與個人鍵位設定為準。',
     controlsMove: '移動',
+    holdWalk: "按住 Alt 行走，或點擊側欄 Alt 保持，再點一次或離開地圖即鬆開。實際動作由遊戲決定。",
     controlsExamine: '查看物體',
     controlsPull: '拉動',
     controlsTile: '查看地塊',
@@ -874,10 +958,11 @@ const BASE_STRINGS = {
     rendererCanvas: 'Canvas',
     rendererUnknown: '等待算繪器',
     activeGpu: '目前顯示卡：{renderer}',
-    gpuSoftware: '目前正在使用 CPU 軟體算繪（影格率會偏低）。請開啟瀏覽器硬體加速；使用 Brave 時請關閉「嚴格指紋防護」或為瀏覽器指定獨立顯示卡。',
+    gpuSoftware: '目前由 CPU 繪製地圖。若操作延遲，可改用自動模式或 Canvas。',
     gpuIntegrated: '目前正在使用內顯進行硬體算繪。Windows 可在「圖形設定」為瀏覽器選擇高效能。',
     applyRenderer: '重載並套用',
     canvasGpuUnavailable: 'GPU 算繪不可用，正在使用 Canvas。',
+    canvasSoftwareWebGL: '偵測到軟體 WebGL，自動模式使用 Canvas。可在顯示設定中手動選取 WebGL2。',
     canvasUnsupportedScene: '目前場景需要 Canvas 支援的算繪效果。',
     canvasRenderError: 'GPU 繪製失敗，已切換至 Canvas。',
     canvasLegacyView: '伺服器傳送了簡化檢視，正在使用 Canvas。',
@@ -932,7 +1017,7 @@ const BASE_STRINGS = {
     tipLanguage: '切換用戶端介面語言，並向伺服器同步偏好語言。',
     tipTheme: '切換深色、淺色或自動跟隨作業系統的介面主題。',
     tipUiScale: '調整登入頁、側邊欄與彈窗控制項的介面縮放比例（90%–140%），不影響地圖原始像素。',
-    tipRenderer: '選擇地圖算繪後端：WebGPU、WebGL2 或 Canvas 軟體回退（修改後需重載生效）。',
+    tipRenderer: '切換後立即生效。自動模式偵測到軟體 WebGL 時會使用 Canvas。',
     tipScale: '控制地圖在視埠內的縮放方式：符合視窗、整數像素倍率、原始像素或拉伸填滿。',
     tipQuality: '一鍵切換畫質預設：低配效能會簡化高開銷濾鏡；原始保持經典像素；高/極致逐步開啟光影與後處理。',
     tipFpsLimit: '限制用戶端最大算繪影格率，或選擇垂直同步以跟隨顯示器更新率。',
@@ -1127,6 +1212,11 @@ const BASE_STRINGS = {
     language: '言語',
     enter: 'プレイ',
     hint: 'Enter で開始 · ログイン済みの名前はこの端末に保存されます',
+    serverAddress: "サーバーアドレス",
+    sendMessage: "メッセージ・コマンド送信",
+    jumpLatest: "最新のメッセージへ",
+    verbSearch: "動詞を検索",
+    verbEmpty: "一致なし",
     brandDescription: '未改変の DM ソースをそのまま実行',
     offline: 'サーバーに接続できません',
     connected: '接続済み',
@@ -1171,6 +1261,21 @@ const BASE_STRINGS = {
     unknownPlayers: 'オンライン人数: —',
     httpTime: 'HTTP {ms} ms',
     serverOnline: 'オンライン',
+    admissionWait: '現在は参加できません。自動で再確認します。',
+    admissionBooting: 'ワールドとマップを準備中です。参加開始までお待ちください。',
+    admissionVerifying: '参加受付の開始前に確認を行っています。',
+    admissionEnding: 'このラウンドは終了処理中です。現在は参加できません。',
+    lastFrame: '切断前の画面 · 更新停止中',
+    admissionPending: '受付開始待ち',
+    admissionAuto: '受付開始時に自動で参加する',
+    admissionManual: '自動参加はオフです。受付開始後に手動で参加してください。',
+    cancel: 'キャンセル',
+    cancelRetry: '自動再試行を停止',
+    retryPaused: '自動再試行を停止しました',
+    notJoined: '未参加',
+    lastCheck: '前回の確認結果：{stage}',
+    retryUnavailable: 'まだ参加できません。後でもう一度お試しください。',
+    admissionHint: '先に名前を入力し、受付開始後に Enter を押してください。',
     remembered: '保存済みアカウント',
     chooseAccount: '名前を選択',
     forgetAccount: '削除',
@@ -1213,8 +1318,15 @@ const BASE_STRINGS = {
     performanceReadout: '{renderer} · {callbacks} · {draws} · コールバック間隔 {frame} ms · 描画 {draw} ms · RTT {rtt} ms · ↓ {downlink} KB/s',
     controlsHelp: '操作リファレンス',
     closeControlsHelp: '操作リファレンスを閉じる',
+    diagnosticPreview: "診断概要を確認",
+    diagnosticPrivacy: "端末内で表示・接続・音声の状態をまとめます。アカウント、アドレス、チャット内容は含みません。確認してから報告に貼り付けてください。",
+    diagnosticCopy: "診断概要をコピー",
+    diagnosticCancel: "キャンセル",
+    diagnosticCopied: "コピーしました。報告に貼り付けられます。",
+    diagnosticManual: "自動コピーができません。端末のコピー操作、Ctrl+C または ⌘C をお使いください。",
     controlsWorldNote: '一般的な SS13 の操作です。サーバーや個人設定により異なる場合があります。',
     controlsMove: '移動',
+    holdWalk: "Alt を押しながら歩きます。サイドバーの Alt は再度クリックするかフォーカスを外すまで押したままになります。動作はゲームによって異なります。",
     controlsExamine: '調べる',
     controlsPull: '引く',
     controlsTile: 'タイルを確認',
@@ -1238,10 +1350,12 @@ const BASE_STRINGS = {
     rendererCanvas: 'Canvas',
     rendererUnknown: 'レンダラー待機中',
     activeGpu: '使用中の GPU: {renderer}',
-    gpuSoftware: 'CPU ソフトウェア描画中です（低 FPS）。ブラウザのハードウェアアクセラレーションを有効にしてください。',
+    gpuSoftware: 'CPU でマップを描画しています。操作が遅い場合は自動か Canvas を選んでください。',
+    tipRenderer: '変更はすぐに反映されます。自動では WebGL がソフトウェア描画の場合に Canvas を使用します。',
     gpuIntegrated: '内蔵 GPU で描画中です。OS のグラフィック設定で高パフォーマンス GPU を割り当てられます。',
     applyRenderer: '再読み込みして適用',
     canvasGpuUnavailable: 'GPU 描画が利用できないため Canvas を使用しています。',
+    canvasSoftwareWebGL: 'ソフトウェア WebGL を検出したため、自動設定で Canvas を使用します。表示設定で WebGL2 を選択できます。',
     canvasUnsupportedScene: 'このシーンには Canvas 対応エフェクトが必要です。',
     canvasRenderError: 'GPU 描画に失敗したため Canvas に切り替えました。',
     canvasLegacyView: '簡易ビューのため Canvas を使用しています。',
@@ -1455,6 +1569,11 @@ const BASE_STRINGS = {
     language: '언어',
     enter: '플레이',
     hint: 'Enter 로 입장 · 로그인에 성공한 닉네임은 이 기기에 저장됩니다',
+    serverAddress: "서버 주소",
+    sendMessage: "메시지 또는 명령 보내기",
+    jumpLatest: "최신 메시지로",
+    verbSearch: "명령 검색",
+    verbEmpty: "일치하는 명령 없음",
     brandDescription: '원본 DM 소스를 수정 없이 실행',
     offline: '현재 서버에 연결할 수 없습니다',
     connected: '연결됨',
@@ -1499,6 +1618,21 @@ const BASE_STRINGS = {
     unknownPlayers: '접속자: —',
     httpTime: 'HTTP {ms} ms',
     serverOnline: '서버 온라인',
+    admissionWait: '아직 입장할 수 없습니다. 자동으로 다시 확인합니다.',
+    admissionBooting: '월드와 지도를 준비 중입니다. 아직 입장할 수 없습니다.',
+    admissionVerifying: '입장 시작 전 점검 중입니다.',
+    admissionEnding: '이번 라운드가 종료 중입니다. 아직 입장할 수 없습니다.',
+    lastFrame: '마지막 화면 · 업데이트 중지',
+    admissionPending: '입장 대기 중',
+    admissionAuto: '서버가 열리면 자동 입장',
+    admissionManual: '자동 입장이 꺼졌습니다. 서버가 열리면 직접 입장하세요.',
+    cancel: '취소',
+    cancelRetry: '자동 재시도 취소',
+    retryPaused: '자동 재시도 취소됨',
+    notJoined: '미입장',
+    lastCheck: '마지막 확인 결과: {stage}',
+    retryUnavailable: '아직 입장할 수 없습니다. 나중에 다시 시도하세요.',
+    admissionHint: '이름을 미리 입력하고 입장이 가능해지면 Enter를 누르세요.',
     remembered: '저장된 계정',
     chooseAccount: '닉네임 선택',
     forgetAccount: '제거',
@@ -1541,8 +1675,15 @@ const BASE_STRINGS = {
     performanceReadout: '{renderer} · {callbacks} · {draws} · 콜백 간격 {frame} ms · 그리기 {draw} ms · RTT {rtt} ms · ↓ {downlink} KB/s',
     controlsHelp: '조작 빠른 안내',
     closeControlsHelp: '조작 안내 닫기',
+    diagnosticPreview: "진단 요약 미리 보기",
+    diagnosticPrivacy: "기기에서만 생성됩니다. 화면, 연결 및 오디오 상태가 포함되며 계정, 주소, 채팅 내용은 제외됩니다. 확인 후 피드백에 붙여넣으세요.",
+    diagnosticCopy: "진단 요약 복사",
+    diagnosticCancel: "취소",
+    diagnosticCopied: "복사했습니다. 피드백에 붙여넣을 수 있습니다.",
+    diagnosticManual: "자동 복사를 사용할 수 없습니다. 복사 메뉴나 Ctrl+C 또는 ⌘C를 사용하세요.",
     controlsWorldNote: '일반적인 SS13 단축키입니다. 서버 및 개인 설정에 따라 다를 수 있습니다.',
     controlsMove: '이동',
+    holdWalk: "Alt를 누르고 걸으세요. 사이드바의 Alt를 클릭하면 다시 클릭하거나 포커스가 바뀔 때까지 유지됩니다. 동작은 게임에 따라 달라집니다.",
     controlsExamine: '살펴보기',
     controlsPull: '당기기',
     controlsTile: '타일 검사',
@@ -1566,10 +1707,12 @@ const BASE_STRINGS = {
     rendererCanvas: 'Canvas',
     rendererUnknown: '렌더러 대기 중',
     activeGpu: '활성 GPU: {renderer}',
-    gpuSoftware: 'CPU 소프트웨어 렌더링 중입니다(낮은 FPS). 브라우저 하드웨어 가속을 켜세요.',
+    gpuSoftware: 'CPU로 지도를 그리고 있습니다. 입력이 느리면 자동 모드나 Canvas를 선택하세요.',
+    tipRenderer: '변경 사항은 즉시 적용됩니다. 자동 모드는 소프트웨어 WebGL을 감지하면 Canvas를 사용합니다.',
     gpuIntegrated: '내장 그래픽으로 렌더링 중입니다. OS 그래픽 설정에서 고성능 GPU를 선택할 수 있습니다.',
     applyRenderer: '새로고침하여 적용',
     canvasGpuUnavailable: 'GPU 렌더링을 사용할 수 없어 Canvas 를 사용합니다.',
+    canvasSoftwareWebGL: '소프트웨어 WebGL이 감지되어 자동 모드가 Canvas를 선택했습니다. 화면 설정에서 WebGL2를 직접 선택할 수 있습니다.',
     canvasUnsupportedScene: '이 장면은 Canvas 지원 렌더링 효과가 필요합니다.',
     canvasRenderError: 'GPU 렌더링 실패로 Canvas 로 전환했습니다.',
     canvasLegacyView: '서버가 단순 뷰를 전송하여 Canvas 를 사용합니다.',
@@ -1783,6 +1926,11 @@ const BASE_STRINGS = {
     language: 'Язык',
     enter: 'Играть',
     hint: 'Нажмите Enter для входа · успешные имена сохраняются на устройстве',
+    serverAddress: "Адрес сервера",
+    sendMessage: "Отправить сообщение или команду",
+    jumpLatest: "К последнему сообщению",
+    verbSearch: "Найти команду",
+    verbEmpty: "Нет совпадений",
     brandDescription: 'Запуск исходного кода DM без изменений',
     offline: 'Сервер сейчас недоступен',
     connected: 'Подключено',
@@ -1827,6 +1975,21 @@ const BASE_STRINGS = {
     unknownPlayers: 'Игроков: —',
     httpTime: 'HTTP {ms} мс',
     serverOnline: 'Сервер в сети',
+    admissionWait: 'Вход пока закрыт. Статус обновляется автоматически.',
+    admissionBooting: 'Идёт подготовка мира и карты. Вход пока закрыт.',
+    admissionVerifying: 'Идёт проверка перед открытием входа.',
+    admissionEnding: 'Раунд завершается. Вход пока закрыт.',
+    lastFrame: 'Последний кадр · Нет обновлений',
+    admissionPending: 'Ожидание входа',
+    admissionAuto: 'Войти автоматически при открытии сервера',
+    admissionManual: 'Автовход отключён. Когда сервер откроется, войдите вручную.',
+    cancel: 'Отмена',
+    cancelRetry: 'Отменить автоповтор',
+    retryPaused: 'Автоповтор отменён',
+    notJoined: 'Вход не выполнен',
+    lastCheck: 'Последняя проверка — {stage}',
+    retryUnavailable: 'Войти пока нельзя. Повторите попытку позже.',
+    admissionHint: 'Введите имя и нажмите Enter, когда вход откроется.',
     remembered: 'Сохранённые аккаунты',
     chooseAccount: 'Выберите имя',
     forgetAccount: 'Удалить',
@@ -1869,8 +2032,15 @@ const BASE_STRINGS = {
     performanceReadout: '{renderer} · {callbacks} · {draws} · Интервал {frame} мс · Отрисовка {draw} мс · RTT {rtt} мс · ↓ {downlink} КБ/с',
     controlsHelp: 'Справка по управлению',
     closeControlsHelp: 'Закрыть справку по управлению',
+    diagnosticPreview: "Просмотреть сводку диагностики",
+    diagnosticPrivacy: "Сводка создаётся на устройстве и содержит данные об экране, подключении и звуке. Аккаунт, адрес и переписка исключены. Проверьте её перед копированием.",
+    diagnosticCopy: "Скопировать сводку",
+    diagnosticCancel: "Отмена",
+    diagnosticCopied: "Скопировано. Можно вставить в отзыв.",
+    diagnosticManual: "Автокопирование недоступно. Используйте меню копирования, Ctrl+C или ⌘C.",
     controlsWorldNote: 'Типовые клавиши SS13. Фактические назначения зависят от сервера и ваших настроек.',
     controlsMove: 'Движение',
+    holdWalk: "Удерживайте Alt для ходьбы. Кнопка Alt в боковой панели удерживает клавишу до повторного нажатия или потери фокуса. Действие зависит от игры.",
     controlsExamine: 'Осмотреть',
     controlsPull: 'Тащить',
     controlsTile: 'Осмотреть тайл',
@@ -1894,10 +2064,12 @@ const BASE_STRINGS = {
     rendererCanvas: 'Canvas',
     rendererUnknown: 'Ожидание рендерера',
     activeGpu: 'Активный GPU: {renderer}',
-    gpuSoftware: 'Используется программный рендеринг CPU (низкий FPS). Включите аппаратное ускорение браузера.',
+    gpuSoftware: 'Карта рисуется на ЦП. Если управление запаздывает, выберите автоматический режим или Canvas.',
+    tipRenderer: 'Настройка применяется сразу. При программном WebGL автоматический режим использует Canvas.',
     gpuIntegrated: 'Используется встроенная графика. В настройках графики ОС можно выбрать дискретный GPU.',
     applyRenderer: 'Перезагрузить и применить',
     canvasGpuUnavailable: 'GPU-рендеринг недоступен. Используется Canvas.',
+    canvasSoftwareWebGL: 'WebGL работает программно. В автоматическом режиме выбран Canvas. WebGL2 можно выбрать в настройках экрана.',
     canvasUnsupportedScene: 'Сцена требует эффектов, доступных в Canvas.',
     canvasRenderError: 'Сбой GPU-рендеринга. Переключено на Canvas.',
     canvasLegacyView: 'Сервер прислал упрощённый вид. Используется Canvas.',
@@ -2111,6 +2283,11 @@ const BASE_STRINGS = {
     language: 'Idioma',
     enter: 'Jugar',
     hint: 'Pulsa Enter para entrar · los nombres iniciados se guardan en este dispositivo',
+    serverAddress: "Dirección del servidor",
+    sendMessage: "Enviar mensaje o comando",
+    jumpLatest: "Ir al último mensaje",
+    verbSearch: "Buscar acciones",
+    verbEmpty: "Sin resultados",
     brandDescription: 'Ejecuta código fuente DM sin modificar',
     offline: 'El servidor no está disponible ahora mismo',
     connected: 'Conectado',
@@ -2155,6 +2332,21 @@ const BASE_STRINGS = {
     unknownPlayers: 'Jugadores: —',
     httpTime: 'HTTP {ms} ms',
     serverOnline: 'Servidor en línea',
+    admissionWait: 'El acceso está cerrado. Se comprobará de nuevo automáticamente.',
+    admissionBooting: 'Preparando el mundo y el mapa. El acceso sigue cerrado.',
+    admissionVerifying: 'Comprobaciones en curso antes de abrir el acceso.',
+    admissionEnding: 'La ronda está terminando. El acceso sigue cerrado.',
+    lastFrame: 'Última vista · Sin actualizar',
+    admissionPending: 'En espera',
+    admissionAuto: 'Entrar automáticamente cuando abra el servidor',
+    admissionManual: 'Entrada automática desactivada. Entra manualmente cuando abra el servidor.',
+    cancel: 'Cancelar',
+    cancelRetry: 'Cancelar reintentos',
+    retryPaused: 'Reintentos automáticos cancelados',
+    notJoined: 'Fuera de la partida',
+    lastCheck: 'Última comprobación — {stage}',
+    retryUnavailable: 'Aún no puedes entrar. Vuelve a intentarlo más tarde.',
+    admissionHint: 'Escribe tu nombre y pulsa Enter cuando se abra el acceso.',
     remembered: 'Cuentas recordadas',
     chooseAccount: 'Elige un nombre',
     forgetAccount: 'Quitar',
@@ -2197,8 +2389,15 @@ const BASE_STRINGS = {
     performanceReadout: '{renderer} · {callbacks} · {draws} · Intervalo {frame} ms · Dibujo {draw} ms · RTT {rtt} ms · ↓ {downlink} KB/s',
     controlsHelp: 'Referencia rápida de controles',
     closeControlsHelp: 'Cerrar referencia de controles',
+    diagnosticPreview: "Ver resumen de diagnóstico",
+    diagnosticPrivacy: "Se genera en este dispositivo e incluye pantalla, conexión y audio. No incluye cuenta, dirección ni mensajes. Revísalo antes de copiarlo.",
+    diagnosticCopy: "Copiar diagnóstico",
+    diagnosticCancel: "Cancelar",
+    diagnosticCopied: "Copiado. Puedes pegarlo en tus comentarios.",
+    diagnosticManual: "No se pudo copiar automáticamente. Usa el menú Copiar, Ctrl+C o ⌘C.",
     controlsWorldNote: 'Estos son atajos comunes de SS13. El servidor y tus ajustes personales pueden variar.',
     controlsMove: 'Mover',
+    holdWalk: "Mantén Alt para caminar. Pulsa Alt en la barra lateral para mantenerlo hasta volver a pulsar o cambiar de foco. La acción depende del juego.",
     controlsExamine: 'Examinar',
     controlsPull: 'Tirar',
     controlsTile: 'Inspeccionar casilla',
@@ -2222,10 +2421,12 @@ const BASE_STRINGS = {
     rendererCanvas: 'Canvas',
     rendererUnknown: 'Esperando renderizador',
     activeGpu: 'GPU activa: {renderer}',
-    gpuSoftware: 'Usando renderizado por software en CPU (FPS bajos). Activa la aceleración por hardware del navegador.',
+    gpuSoftware: 'La CPU dibuja el mapa. Si el juego tarda en responder, elige Auto o Canvas.',
+    tipRenderer: 'El cambio se aplica al instante. El modo automático usa Canvas cuando WebGL se ejecuta por software.',
     gpuIntegrated: 'Usando gráficos integrados. Puedes asignar la GPU de alto rendimiento en la configuración gráfica del sistema.',
     applyRenderer: 'Recargar para aplicar',
     canvasGpuUnavailable: 'GPU no disponible. Usando Canvas.',
+    canvasSoftwareWebGL: 'WebGL se ejecuta por software. El modo automático eligió Canvas. Puedes seleccionar WebGL2 en Pantalla.',
     canvasUnsupportedScene: 'La escena requiere un efecto compatible con Canvas.',
     canvasRenderError: 'Error de GPU. Cambiado a Canvas.',
     canvasLegacyView: 'El servidor envió una vista simplificada. Usando Canvas.',
@@ -2622,7 +2823,23 @@ export function computerId(): string {
   return id;
 }
 
+export type AdmissionNotice = 'admissionWait' | 'admissionBooting' | 'admissionVerifying' | 'admissionEnding';
+
+// Only a literal closed gate makes a phase meaningful. Never display arbitrary server text.
+export function admissionNotice(status: unknown): AdmissionNotice | undefined {
+  const raw = status as { admission_open?: unknown; admission_phase?: unknown } | null;
+  if (raw?.admission_open !== false) return;
+  switch (raw.admission_phase) {
+    case 'booting': return 'admissionBooting';
+    case 'verifying': return 'admissionVerifying';
+    case 'shutting_down': return 'admissionEnding';
+    default: return 'admissionWait';
+  }
+}
+
 export interface ServerStatus {
+  admissionNotice?: AdmissionNotice;
+  admissionOpen?: false;
   name: string | null;
   players: number | null;
   boot: number | null;
@@ -2644,12 +2861,14 @@ export function safeStatusBannerUrl(raw: unknown): string | undefined {
 export function parseStatus(value: unknown): ServerStatus {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid /status response');
   const raw = value as Partial<ServerStatus> & { banner_url?: unknown; bannerUrl?: unknown };
+  const notice = admissionNotice(raw);
   const bannerUrl = safeStatusBannerUrl(raw.banner_url ?? raw.bannerUrl);
   return {
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : null,
     players: typeof raw.players === 'number' && Number.isSafeInteger(raw.players) && raw.players >= 0 ? raw.players : null,
     boot: typeof raw.boot === 'number' && Number.isSafeInteger(raw.boot) && raw.boot > 0 ? raw.boot : null,
     ...(bannerUrl ? { bannerUrl } : {}),
+    ...(notice ? { admissionOpen: false as const, admissionNotice: notice } : {}),
   };
 }
 
@@ -2682,6 +2901,16 @@ export interface RecoverySnapshot {
   deadline: number;
   probing: boolean;
   waitingForBoot: boolean;
+  admissionNotice?: AdmissionNotice;
+  paused?: boolean;
+}
+
+/** A stopped retry has no countdown. Only describe a stage after a manual check. */
+export function pausedRetryMessage(hadSession: boolean, probing: boolean, notice?: AdmissionNotice): string {
+  const label = [text(hadSession ? 'disconnected' : 'notJoined'), text('retryPaused')];
+  if (probing) label.push(text('checkingRetry'));
+  else if (notice) label.push(notice === 'admissionWait' ? text('retryUnavailable') : text('lastCheck', { stage: text(notice) }));
+  return label.join(' · ');
 }
 
 /** A gateway boot ID identifies the gateway process, not the stock upstream world. */
@@ -2712,11 +2941,21 @@ export class Recovery {
     this.schedule(this.reason === 'rebooting');
   }
 
-  cancel() {
-    this.active = false;
+  private stopCheck() {
     clearTimeout(this.timer);
     this.pending?.abort();
     this.pending = undefined;
+  }
+
+  cancel() {
+    this.active = false;
+    this.stopCheck();
+  }
+
+  pause() {
+    if (!this.active) return;
+    this.stopCheck();
+    this.publish({ deadline: 0, probing: false, waitingForBoot: false, paused: true });
   }
 
   async retryNow() {
@@ -2734,11 +2973,17 @@ export class Recovery {
       this.cancel();
       this.onReady();
     } else {
-      this.schedule(!!status && this.reason === 'rebooting');
+      const notice = status?.admissionOpen === false ? status.admissionNotice ?? 'admissionWait' : undefined;
+      if (this.snapshot.paused) {
+        this.publish({ ...this.snapshot, probing: false, admissionNotice: notice ?? 'admissionWait' });
+      } else {
+        this.schedule(!!status && (this.reason === 'rebooting' || status.admissionOpen === false), notice);
+      }
     }
   }
 
   private ready(status: ServerStatus): boolean {
+    if (status.admissionOpen === false) return false;
     if (this.reason !== 'rebooting') return true;
     if (this.previousBoot !== null) return status.boot !== null && status.boot !== this.previousBoot;
     // If the prior boot was unobserved, a recovered outage or a grace period
@@ -2755,9 +3000,9 @@ export class Recovery {
     this.onChange(snapshot);
   }
 
-  private schedule(waitingForBoot: boolean) {
+  private schedule(waitingForBoot: boolean, admissionNotice?: AdmissionNotice) {
     this.timer = setTimeout(() => void this.retryNow(), this.intervalMs);
-    this.publish({ deadline: Date.now() + this.intervalMs, probing: false, waitingForBoot });
+    this.publish({ deadline: Date.now() + this.intervalMs, probing: false, waitingForBoot, admissionNotice });
   }
 }
 
@@ -2780,6 +3025,7 @@ export function refusalMessage(reason: string): { state: ConnectionState; key: T
 
 let player = '';
 let state: ConnectionState = 'connecting_http';
+let hadSession = false;
 let ending: 'refused' | 'bridge_busy' | 'reboot' | 'replaced' | null = null;
 let gateway = false;
 let socketClosed = false;
@@ -2816,6 +3062,16 @@ function updateConnection(next: ConnectionState) {
   renderConnection();
 }
 
+// Mark just the old map and status surfaces. Keep the transcript and controls usable.
+export function showLastFrame(doc: Document, visible: boolean) {
+  doc.documentElement.classList.toggle('dm-last-frame', visible);
+  if (!visible || doc.getElementById('last-frame-note')) return;
+  const note = doc.createElement('span');
+  note.id = 'last-frame-note';
+  translatedText(note, 'lastFrame');
+  doc.getElementById('toast-message')?.prepend(note);
+}
+
 function renderConnection() {
   $('who').textContent = player;
   const bad = state === 'disconnected' || state === 'rejected' || state === 'replaced' || state === 'hub_certificate_failed';
@@ -2825,12 +3081,26 @@ function renderConnection() {
   connectionLabel.title = text(state);
   const toast = $('toast');
   if (shellReady && !banner && toast.contains(document.activeElement)) focusGameControl('view');
+  const paused = !!recoveryStatus?.paused;
+  showLastFrame(document, hadSession && !!recoveryStatus && (state === 'rebooting' || state === 'reconnecting' || paused));
   toast.classList.toggle('on', !!banner);
   const action = $<HTMLButtonElement>('toast-action');
   action.hidden = !banner?.action;
   action.setAttribute('aria-disabled', String(!!recoveryStatus?.probing));
   const toastText = $('toast-text');
-  const message = banner ? banner.detail || text(banner.key, { name: player }) : '';
+  const cancel = $<HTMLButtonElement>('toast-cancel');
+  cancel.hidden = !recoveryStatus || paused;
+  cancel.onclick = cancel.hidden ? null : () => {
+    if (!recovery) return;
+    state = 'disconnected';
+    clearInterval(countdown);
+    countdown = undefined;
+    recovery.pause();
+    action.focus();
+  };
+  const message = recoveryStatus?.paused
+    ? pausedRetryMessage(hadSession, recoveryStatus.probing, recoveryStatus.admissionNotice)
+    : banner ? banner.detail || text(recoveryStatus?.admissionNotice ?? banner.key, { name: player }) : '';
   if (toastText.textContent !== message) toastText.textContent = message;
   action.textContent = banner?.action ? text(banner.action.key) : '';
   action.onclick = banner?.action?.run ?? null;
@@ -2840,14 +3110,14 @@ function renderConnection() {
 
 function renderCountdown() {
   const label = $('toast-countdown');
-  if (!recoveryStatus) {
+  if (!recoveryStatus || recoveryStatus.paused) {
     label.textContent = '';
     return;
   }
   const { probing, waitingForBoot, deadline } = recoveryStatus;
   const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
   const labelText = probing ? text('checkingRetry')
-    : [waitingForBoot ? text('waitingForBoot') : '', text('retryIn', { seconds })].filter(Boolean).join(' ');
+    : [waitingForBoot && !recoveryStatus.admissionNotice ? text('waitingForBoot') : '', text('retryIn', { seconds })].filter(Boolean).join(' ');
   if (label.textContent !== labelText) label.textContent = labelText;
 }
 
@@ -3017,6 +3287,7 @@ export function connection(name: string, next: 'connecting' | 'connected' | 'dis
   clearTimeout(entryNotice);
   cancelRecovery();
   banner = undefined;
+  hadSession = true;
   rememberAccount(name);
   try { sessionStorage.removeItem(RECOVERY_ATTEMPT_KEY); } catch { /* storage unavailable */ }
   rememberBoot();
@@ -3182,7 +3453,7 @@ function refreshInputMode() {
   pill.setAttribute('aria-label', pill.title);
 }
 
-export type CanvasFallbackReason = 'gpu_unavailable' | 'unsupported_scene' | 'render_error' | 'legacy_view';
+export type CanvasFallbackReason = 'gpu_unavailable' | 'software_webgl' | 'unsupported_scene' | 'render_error' | 'legacy_view';
 export interface PlayerMetrics {
   backend?: string;
   fps?: number;
@@ -3266,23 +3537,28 @@ function renderMetrics() {
   latency.className = `latency ${level}`;
   latency.title = level === 'unknown' ? rtt : `${text(levels[level])} · ${rtt}`;
   const reasons: Record<CanvasFallbackReason, TextKey> = {
-    gpu_unavailable: 'canvasGpuUnavailable', unsupported_scene: 'canvasUnsupportedScene',
+    gpu_unavailable: 'canvasGpuUnavailable', software_webgl: 'canvasSoftwareWebGL',
+    unsupported_scene: 'canvasUnsupportedScene',
     render_error: 'canvasRenderError', legacy_view: 'canvasLegacyView',
   };
   const gpu = metrics.gpuInfo;
   const gpuLabel = gpu ? text('activeGpu', {
     renderer: [rendererName(gpu.backend), gpu.renderer].filter(Boolean).join(' · '),
   }) : '';
-  const guidance = gpu?.tier === 'software' ? text('gpuSoftware') : gpu?.tier === 'integrated' ? text('gpuIntegrated') : '';
   const fallback = metrics.backend === 'canvas' && activeRenderer !== 'canvas'
     ? text(metrics.canvasFallback ? reasons[metrics.canvasFallback] : 'canvasFallback') : '';
+  // Canvas can be an explicit choice. Only describe software GPU rendering
+  // when the WebGL adapter identified itself as such.
+  const guidance = metrics.backend === 'canvas' ? fallback
+    : gpu?.tier === 'software' ? text('gpuSoftware')
+    : gpu?.tier === 'integrated' ? text('gpuIntegrated') : '';
   const diagnostics = $('gpu-diagnostics');
   const info = $('active-gpu');
   const tip = $('gpu-guidance');
   const webgpu = metrics.webgpuStatus;
   const selection = $('webgpu-status');
   const reason = webgpu && webgpu.state !== 'ready' ? 'WebGPU · ' + webgpuStatusText(webgpu) : '';
-  diagnostics.hidden = !gpu && !reason;
+  diagnostics.hidden = !gpu && !reason && !guidance;
   if (selection.textContent !== reason) selection.textContent = reason;
   selection.hidden = !reason;
   $('retry-webgpu').hidden = !webgpu || webgpu.state === 'pending' || webgpu.state === 'ready';
@@ -3292,7 +3568,7 @@ function renderMetrics() {
   const tier = gpu?.tier ?? 'unknown';
   if (diagnostics.dataset.tier !== tier) diagnostics.dataset.tier = tier;
   if (badge.dataset.tier !== tier) badge.dataset.tier = tier;
-  badge.title = [label, text('drawRateHint'), gpuLabel, guidance, reason, fallback].filter(Boolean).join('\n');
+  badge.title = [label, text('drawRateHint'), gpuLabel, guidance, reason].filter(Boolean).join('\n');
   badge.setAttribute('aria-label', badge.title);
   renderPerformanceHud();
 }
@@ -3301,14 +3577,26 @@ let currentSettings: PlayerSettings;
 let shellReady = false;
 let loginStatus: StatusProbe | null | undefined;
 let loginPoll: AbortController | undefined;
+let loginClosed = false;
+let autoEntry: { enter: () => void; toggle?: HTMLInputElement } | undefined;
 let loginNameError: TextKey | undefined;
 let backdropPage: Document | undefined;
 
 function updateLoginStatus() {
   const dot = $('server-dot'), label = $('server-state');
   if (!dot) return;
-  dot.className = loginStatus ? 'dot ok' : loginStatus === null ? 'dot bad' : 'dot';
-  const segments = loginStatus
+  if (loginClosed && autoEntry && !autoEntry.toggle) renderWaitingEntry();
+  const join = document.getElementById('connect') as HTMLButtonElement | null;
+  if (join && (loginClosed || join.dataset.waiting)) {
+    join.disabled = loginClosed;
+    if (loginClosed) join.dataset.waiting = 'true';
+    else delete join.dataset.waiting;
+    translatedText($('connect-label'), loginClosed && autoEntry?.toggle?.checked !== false ? 'admissionPending' : 'enter');
+    const hint = document.getElementById('login-hint');
+    if (hint) translatedText(hint, loginClosed ? 'admissionHint' : 'hint');
+  }
+  dot.className = loginClosed ? 'dot waiting' : loginStatus ? 'dot ok' : loginStatus === null ? 'dot bad' : 'dot';
+  const segments = loginClosed ? [text(loginStatus?.admissionNotice ?? 'admissionWait')] : loginStatus
     ? [text('serverOnline'), loginStatus.players === null ? text('unknownPlayers') : text('players', { n: loginStatus.players }),
       text('httpTime', { ms: loginStatus.httpMs })]
     : [text(loginStatus === null ? 'offline' : 'connecting_http')];
@@ -3345,6 +3633,68 @@ function updateLoginStatus() {
   }
 }
 
+// Auto-login and authenticated entry share the existing status request.
+// Only an explicit false closes entry. A network failure cannot clear it.
+export function whenWorldOpens(enter: () => void) {
+  if (!loginPoll || loginPoll.signal.aborted || (!loginClosed && loginStatus !== undefined)) {
+    enter();
+    return;
+  }
+  autoEntry = { enter };
+  if (loginClosed) updateLoginStatus();
+}
+
+function tryAutomaticEntry(manual = false) {
+  if (!autoEntry || loginClosed || (!manual && autoEntry.toggle?.checked === false)) return;
+  const { enter } = autoEntry;
+  autoEntry = undefined;
+  enter();
+}
+
+function renderWaitingEntry() {
+  const card = document.querySelector<HTMLElement>('#login-form, #login .auth-card');
+  if (!card || !autoEntry) return;
+  const heading = card.querySelector('h1');
+  const status = card.querySelector('#server-meta');
+  const languages = card.querySelector('#locale-seg')?.parentElement;
+  if (!heading || !status || !languages) return;
+  const choice = document.createElement('label');
+  choice.className = 'auth-note auto-entry';
+  const label = document.createElement('span');
+  translatedText(label, 'admissionAuto');
+  const toggle = autoEntry.toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.checked = true;
+  choice.append(toggle, label);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'primary';
+  button.id = 'connect';
+  const note = document.createElement('p');
+  note.id = 'entry-choice';
+  note.className = 'auth-note';
+  note.setAttribute('role', 'status');
+  toggle.setAttribute('aria-describedby', note.id);
+  button.setAttribute('aria-describedby', 'server-state entry-choice');
+  const title = document.createElement('span');
+  title.id = 'connect-label';
+  button.append(title);
+  button.hidden = true;
+  toggle.onchange = () => {
+    button.hidden = toggle.checked;
+    updateLoginStatus();
+    if (toggle.checked) {
+      delete note.dataset.i18n;
+      note.textContent = '';
+      tryAutomaticEntry();
+    } else {
+      translatedText(note, 'admissionManual');
+    }
+  };
+  button.onclick = () => tryAutomaticEntry(true);
+  card.replaceChildren(heading, status, languages, choice, note, button);
+}
+
 function pollLoginStatus(controller: AbortController) {
   const clock = document.defaultView?.setTimeout ? document.defaultView : globalThis;
   let timer: number | undefined;
@@ -3354,12 +3704,14 @@ function pollLoginStatus(controller: AbortController) {
       const result = await probeStatus({ signal: controller.signal });
       if (controller.signal.aborted) return;
       loginStatus = result;
+      loginClosed = result.admissionOpen === false;
     } catch {
       if (controller.signal.aborted) return;
       loginStatus = null;
     }
     updateLoginStatus();
-    timer = clock.setTimeout(update, 5000);
+    tryAutomaticEntry();
+    if (!controller.signal.aborted) timer = clock.setTimeout(update, 5000);
   };
   updateLoginStatus();
   void update();
@@ -3420,8 +3772,10 @@ export function applyShellTheme(mode: string | null | undefined = store.get('the
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = effective;
     document.documentElement.style.colorScheme = effective;
-    const select = document.getElementById('live-theme') as HTMLSelectElement | null;
-    if (select) select.value = normalized;
+    for (const id of ['live-theme', 'login-theme']) {
+      const select = document.getElementById(id) as HTMLSelectElement | null;
+      if (select) select.value = normalized;
+    }
   }
   return effective;
 }
@@ -3660,7 +4014,13 @@ export function initLoginBackdrop() {
   if (backdropPage === document && loginPoll && !loginPoll.signal.aborted) return;
   loginPoll?.abort();
   backdropPage = document;
+  const address = document.getElementById('login-address');
+  if (address) address.textContent = document.location?.host || 'DMRun';
+  const theme = document.getElementById('login-theme') as HTMLSelectElement | null;
+  if (theme) theme.onchange = () => setShellTheme(normalizeThemeMode(theme.value));
   loginStatus = undefined;
+  loginClosed = false;
+  autoEntry = undefined;
   upgradeLoginLocalePicker();
   const saved = store.get('locale');
   const initialLocale = saved
@@ -3745,7 +4105,7 @@ export function login(play: (key: string, locale: Locale) => void) {
   });
   form.onsubmit = (e) => {
     e.preventDefault();
-    if (submitting || composing() || imeSubmit) return;
+    if (submitting || loginClosed || composing() || imeSubmit) return;
     const name = key.value.trim();
     loginNameError = !name ? 'nameRequired' : !/[\p{Alphabetic}\p{Number}]/u.test(name) ? 'nameInvalid' : undefined;
     showNameError();
@@ -3897,6 +4257,7 @@ export function autologin(next: Locale) {
 /** Switch from the login screen to the game layout. */
 export function enterGame() {
   joinedBoot = loginStatus?.boot ?? null;
+  autoEntry = undefined;
   loginPoll?.abort();
   const overlay = $('login');
   if (overlay) {
@@ -4053,6 +4414,13 @@ function setupPlayerControls() {
   }
   $('apply-renderer').onclick = () => rejoin(player, currentSettings.display.renderer);
   $('toast-login').onclick = backToLogin;
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Tab' || !banner?.action || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
+        e.defaultPrevented || isCompositionKey(e) || (e.target !== $('view') && e.target !== document.body) ||
+        document.querySelector('.modal, dialog[open], #player-settings[open]')) return;
+    e.preventDefault();
+    $('toast-action').focus();
+  });
   const authAccount = document.getElementById('auth-account');
   const settingsSession = document.getElementById('settings-session');
   const settingsSignout = document.getElementById('settings-signout') as HTMLButtonElement | null;
@@ -4096,11 +4464,28 @@ function setupPlayerControls() {
   renderSettings();
 }
 
+type SummaryReader = () => { renderer?: string; requested?: string; fallback?: string; audio?: string };
+let readSummary: SummaryReader = () => ({});
+export function setSummaryReader(reader: SummaryReader) { readSummary = reader; }
+
 function setupControlsHelp() {
   const dialog = $<HTMLDialogElement>('controls-help');
   const button = $('help-toggle');
   const closeButton = $('help-close');
   const composing = compositionGuard(document.documentElement);
+  const resetSummary = bindDiagnosticSummary(dialog, () => {
+    const { display, quality, audio } = currentSettings;
+    const runtime = readSummary();
+    return {
+      client: 'web', connected: state === 'connected', fullscreen: !!document.fullscreenElement,
+      theme: document.documentElement.dataset.theme, width: window.innerWidth, density: window.devicePixelRatio,
+      uiScale: display.uiScale / 100, scaling: quality.scalingMode, resolution: quality.resolutionScale, preset: quality.preset,
+      renderer: runtime.renderer ?? metrics.backend, requested: runtime.requested ?? activeRenderer,
+      fallback: runtime.fallback ?? metrics.canvasFallback, chatOwnedByGame: $('cmdbar').hidden,
+      audio: runtime.audio, muted: audio.muted, master: audio.master, background: audio.background,
+      music: audio.music, sfx: audio.sfx, ambience: audio.ambience,
+    };
+  });
   const toggle = (show: boolean) => {
     if (show === dialog.open) return;
     if (show) {
@@ -4108,6 +4493,7 @@ function setupControlsHelp() {
       button.setAttribute('aria-expanded', 'true');
       dialog.showModal();
     } else {
+      resetSummary();
       dialog.close();
       button.setAttribute('aria-expanded', 'false');
     }
@@ -4117,7 +4503,7 @@ function setupControlsHelp() {
   closeButton.onclick = () => toggle(false);
   dialog.addEventListener('cancel', event => {
     event.preventDefault();
-    toggle(false);
+    if (!resetSummary(true)) toggle(false);
   });
   dialog.addEventListener('click', event => {
     if (event.target === dialog) toggle(false);
@@ -4130,7 +4516,7 @@ function setupControlsHelp() {
     if (helpKey && !dialog.open && document.querySelector('.modal, dialog[open]')) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) toggle(!dialog.open);
+    if (!event.repeat && !(event.key === 'Escape' && resetSummary(true))) toggle(!dialog.open);
   }, { capture: true });
 }
 

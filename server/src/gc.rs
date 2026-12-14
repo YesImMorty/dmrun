@@ -593,10 +593,10 @@ impl Census {
         for generator in vm.ext.generators.values() {
             census.generator(vm, generator);
         }
-        for value in vm.ext.sf.read.values() {
+        for value in vm.ext.sf.read_values() {
             census.value(vm, value);
         }
-        for id in vm.ext.sf.written.keys() {
+        for id in vm.ext.sf.written_ids() {
             census.add(*id);
         }
 

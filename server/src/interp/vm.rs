@@ -74,6 +74,7 @@ impl Vm {
             icon_size: (32, 32),
             areas: HashMap::default(),
             map_preinit: false,
+            startup_maps: Default::default(),
             time: 0.0,
             clock_tick: 0,
             clock_tick_lag: 1.0,

@@ -129,15 +129,17 @@ impl ShortIntern {
             return None;
         }
         let rc = existing_rc.cloned().unwrap_or_else(|| Rc::from(s));
-        let node = Rc::new(Node::Plain { text: rc.clone(), hash: Cell::new(0) });
+        let node = Rc::new(Node::Plain { text: rc.clone(), hash: Cell::new(0), markers: Cell::new(u32::MAX) });
         self.map.insert(rc, Rc::downgrade(&node));
         Some(Text(node))
     }
 }
 
 enum Node {
-    Plain { text: Rc<str>, hash: Cell<u64> },
-    Rich(Box<RichNode>),
+    // A name marker takes three UTF-8 bytes here and two bytes in DM.
+    // Cache its count in the enum's spare space for repeated byte indexing.
+    Plain { text: Rc<str>, hash: Cell<u64>, markers: Cell<u32> },
+    Rich(Box<RichNode>, Cell<u32>),
 }
 
 enum RichNode {
@@ -150,7 +152,7 @@ enum RichNode {
 const _: () = assert!(std::mem::size_of::<Node>() <= 32);
 
 thread_local! {
-    static EMPTY_NODE: Rc<Node> = Rc::new(Node::Plain { text: Rc::from(""), hash: Cell::new(0) });
+    static EMPTY_NODE: Rc<Node> = Rc::new(Node::Plain { text: Rc::from(""), hash: Cell::new(0), markers: Cell::new(0) });
     static SHORT_PLAIN_INTERN: RefCell<ShortIntern> = Default::default();
 }
 
@@ -211,7 +213,7 @@ impl TextHeap {
                 self.string(text);
                 return;
             }
-            Node::Rich(rich) => rich,
+            Node::Rich(rich, _) => rich,
         };
         self.bytes += size_of::<RichNode>();
         let flat = match &**rich {
@@ -350,110 +352,60 @@ pub struct AtomSnap {
 }
 
 impl Text {
-    /// Decode raw DM bytes to UTF-8, keeping valid UTF-8 sequences intact and
-    /// promoting only ill-formed bytes to Latin-1 code points (BYOND 516.1689).
-    fn append_dm_bytes(out: &mut String, bytes: &[u8]) {
-        for chunk in bytes.utf8_chunks() {
-            out.push_str(chunk.valid());
-            out.extend(chunk.invalid().iter().copied().map(char::from));
+    /// BYOND 516.1689 falls back to Latin-1 for the entire result, including
+    /// valid UTF-8 on either side of a broken sequence or a formatting pair.
+    fn from_legacy_bytes(bytes: &[u8]) -> Self {
+        let mut out = String::with_capacity(bytes.len());
+        for (i, &byte) in bytes.iter().enumerate() {
+            // In fallback mode each 0xff is tested separately. The second
+            // byte of 0xff 0xff can itself begin another formatting pair.
+            if byte == 0xff && matches!(bytes.get(i + 1), None | Some(1..=45 | 0xff)) {
+                out.push(LEGACY_ESCAPE);
+            } else {
+                out.push(char::from(byte));
+            }
         }
+        Self::plain(&out)
     }
 
-    /// Byte-indexed regex operations can split a UTF-8 sequence. Valid UTF-8
-    /// sequences remain decoded while stray invalid bytes become Latin-1.
+    /// Validate each regex capture or completed replacement as one string.
+    /// A backreference may reassemble bytes split by a byte-indexed match.
     pub(crate) fn from_dm_bytes(bytes: &[u8]) -> Self {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            return Self::plain(text);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Self::plain(text),
+            Err(_) => Self::from_legacy_bytes(bytes),
         }
-        let mut out = String::with_capacity(bytes.len());
-        Self::append_dm_bytes(&mut out, bytes);
-        Self::plain(&out)
     }
 
     pub(crate) fn from_encoded_bytes(bytes: &[u8]) -> Self {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            return Self::plain(text);
+        let mut i = match std::str::from_utf8(bytes) {
+            Ok(text) => return Self::plain(text),
+            Err(error) => error.valid_up_to(),
+        };
+        if bytes[i] != 0xff {
+            return Self::from_legacy_bytes(bytes);
         }
-        // A formatting pair (0xff followed by 1..=45, 0xff, or EOF) is exempt
-        // from UTF-8 validation. When the rest is valid UTF-8, keep pairs as-is.
-        let mut parts = Vec::new();
-        let mut needs_repair = false;
-        let mut start = 0;
-        let mut at = 0;
-        while at < bytes.len() {
-            if bytes[at] != 255 {
-                at += 1;
-                continue;
-            }
-            let next = bytes.get(at + 1).copied();
-            if next.is_some_and(|b| !matches!(b, 1..=45 | 255)) {
-                at += 1;
-                continue;
-            }
-            let segment = &bytes[start..at];
-            needs_repair |= std::str::from_utf8(segment).is_err();
-            parts.push((segment, next));
-            at += if next.is_some() { 2 } else { 1 };
-            start = at;
-        }
-        if parts.is_empty() {
-            return Self::from_dm_bytes(bytes);
-        }
-        let tail = &bytes[start..];
-        needs_repair |= std::str::from_utf8(tail).is_err();
-        let mut out = String::with_capacity(bytes.len());
-        if !needs_repair {
-            for (segment, next) in parts {
-                out.push_str(std::str::from_utf8(segment).unwrap());
-                out.push(LEGACY_ESCAPE);
-                if let Some(next) = next {
-                    out.push(if next == 255 {
-                        LEGACY_ESCAPE
-                    } else {
-                        char::from(next)
-                    });
-                }
-            }
-            out.push_str(std::str::from_utf8(tail).unwrap());
-            return Self::plain(&out);
-        }
-        // When validation fails, BYOND repairs per UTF-8 sequence (promoting only
-        // ill-formed bytes to Latin-1). In repair mode, 0xff followed by 0xff
-        // keeps only the first 0xff and re-evaluates the second against what follows.
-        let mut seg_start = 0;
-        let mut i = 0;
+        // URL and HTML decoding can introduce raw formatting pairs. Translate
+        // complete pairs before validating UTF-8, keeping the original bytes
+        // for fallback. A trailing unpaired 0xff also triggers fallback.
+        let mut translated = bytes.to_vec();
         while i < bytes.len() {
-            if bytes[i] == 255 {
-                match bytes.get(i + 1).copied() {
-                    None => {
-                        Self::append_dm_bytes(&mut out, &bytes[seg_start..i]);
-                        out.push(LEGACY_ESCAPE);
-                        i += 1;
-                        seg_start = i;
-                        continue;
-                    }
-                    Some(next @ 1..=45) => {
-                        Self::append_dm_bytes(&mut out, &bytes[seg_start..i]);
-                        out.push(LEGACY_ESCAPE);
-                        out.push(char::from(next));
-                        i += 2;
-                        seg_start = i;
-                        continue;
-                    }
-                    Some(255) => {
-                        Self::append_dm_bytes(&mut out, &bytes[seg_start..i]);
-                        out.push(LEGACY_ESCAPE);
-                        i += 1;
-                        seg_start = i;
-                        continue;
-                    }
-                    Some(_) => {}
-                }
+            if bytes[i] != 0xff {
+                i += 1;
+                continue;
             }
-            i += 1;
+            match bytes.get(i + 1) {
+                Some(1..=45) => {}
+                Some(0xff) => translated[i + 1] = LEGACY_ESCAPE as u8,
+                _ => return Self::from_legacy_bytes(bytes),
+            }
+            translated[i] = LEGACY_ESCAPE as u8;
+            i += 2;
         }
-        Self::append_dm_bytes(&mut out, &bytes[seg_start..]);
-        Self::plain(&out)
+        match std::str::from_utf8(&translated) {
+            Ok(text) => Self::plain(text),
+            Err(_) => Self::from_legacy_bytes(bytes),
+        }
     }
 
     pub fn plain(s: &str) -> Text {
@@ -467,7 +419,7 @@ impl Text {
                 return hit;
             }
         }
-        Text(Rc::new(Node::Plain { text: s.into(), hash: Cell::new(0) }))
+        Text(Rc::new(Node::Plain { text: s.into(), hash: Cell::new(0), markers: Cell::new(u32::MAX) }))
     }
 
     pub fn plain_rc(text: Rc<str>) -> Text {
@@ -481,14 +433,14 @@ impl Text {
                 return hit;
             }
         }
-        Text(Rc::new(Node::Plain { text, hash: Cell::new(0) }))
+        Text(Rc::new(Node::Plain { text, hash: Cell::new(0), markers: Cell::new(u32::MAX) }))
     }
 
     #[inline]
     pub fn flat_ptr_eq(&self, other: &Rc<str>) -> bool {
         match &*self.0 {
             Node::Plain { text, .. } => Rc::ptr_eq(text, other),
-            Node::Rich(rich) => match &**rich {
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Interp { flat, .. } | RichNode::Concat { flat, .. } | RichNode::List { flat, .. } => {
                     flat.get().is_some_and(|f| Rc::ptr_eq(f, other))
                 }
@@ -509,7 +461,7 @@ impl Text {
     }
 
     pub fn interp(tpl: Rc<Template>, args: Vec<Arg>) -> Text {
-        Text(Rc::new(Node::Rich(Box::new(RichNode::Interp { tpl, args, flat: OnceCell::new(), hash: Cell::new(0) }))))
+        Text(Rc::new(Node::Rich(Box::new(RichNode::Interp { tpl, args, flat: OnceCell::new(), hash: Cell::new(0) }), Cell::new(u32::MAX))))
     }
 
     pub fn concat(a: &Text, b: &Text) -> Text {
@@ -546,7 +498,7 @@ impl Text {
     fn append_concat_part(parts: &mut Vec<Text>, text: Text) {
         match &*text.0 {
             // A long concatenation is kept as one part rather than copied.
-            Node::Rich(rich) => match &**rich {
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Concat { parts: inner, .. } if inner.len() <= CONCAT_PART_LIMIT => parts.extend(inner.iter().cloned()),
                 _ => parts.push(text),
             },
@@ -556,7 +508,7 @@ impl Text {
     }
 
     fn from_parts(parts: Vec<Text>) -> Text {
-        Text(Rc::new(Node::Rich(Box::new(RichNode::Concat { parts, flat: OnceCell::new(), hash: Cell::new(0) }))))
+        Text(Rc::new(Node::Rich(Box::new(RichNode::Concat { parts, flat: OnceCell::new(), hash: Cell::new(0) }), Cell::new(u32::MAX))))
     }
 
     /// Merge runs of plain parts into one string; rich parts stay as they are.
@@ -566,7 +518,7 @@ impl Text {
         for p in parts {
             match &*p.0 {
                 Node::Plain { text: s, .. } => run.push_str(s),
-                Node::Rich(rich) if matches!(&**rich, RichNode::Concat { parts: inner, .. } if inner.iter().all(|x| matches!(&*x.0, Node::Plain { .. }))) => {
+                Node::Rich(rich, _) if matches!(&**rich, RichNode::Concat { parts: inner, .. } if inner.iter().all(|x| matches!(&*x.0, Node::Plain { .. }))) => {
                     run.push_str(p.as_str())
                 }
                 _ => {
@@ -584,7 +536,7 @@ impl Text {
     }
 
     pub fn list(items: Vec<Arg>, or: bool) -> Text {
-        Text(Rc::new(Node::Rich(Box::new(RichNode::List { items, or, flat: OnceCell::new(), hash: Cell::new(0) }))))
+        Text(Rc::new(Node::Rich(Box::new(RichNode::List { items, or, flat: OnceCell::new(), hash: Cell::new(0) }), Cell::new(u32::MAX))))
     }
 
     pub fn is_rich(&self) -> bool {
@@ -636,7 +588,7 @@ impl Text {
     pub fn as_str(&self) -> &str {
         match &*self.0 {
             Node::Plain { text, .. } => text,
-            Node::Rich(rich) => match &**rich {
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Interp { tpl, args, flat, .. } => flat.get_or_init(|| render_template_en(tpl, args).into()),
                 RichNode::Concat { parts, flat, .. } => flat.get_or_init(|| Self::flat_concat(parts)),
                 RichNode::List { items, or, flat, .. } => flat.get_or_init(|| Self::flat_list(items, *or)),
@@ -644,11 +596,57 @@ impl Text {
         }
     }
 
+    #[inline]
+    fn marker_count(&self, s: &str) -> usize {
+        let cached = match &*self.0 {
+            Node::Plain { markers, .. } | Node::Rich(_, markers) => markers,
+        };
+        let n = cached.get();
+        if n != u32::MAX { return n as usize; }
+        // Both private-use code points start with 0xee.
+        let n = if s.as_bytes().contains(&0xee) { s.matches([PROPER, IMPROPER]).count() } else { 0 };
+        cached.set(u32::try_from(n).unwrap_or(u32::MAX));
+        n
+    }
+
+    #[inline]
+    pub(crate) fn dm_byte_len(&self) -> usize {
+        let s = self.as_str();
+        s.len() - self.marker_count(s)
+    }
+
+    /// Match raw name controls from a savefile or DM string literal. Keep
+    /// the private-use representation available for articles and translation.
+    pub(crate) fn indexed_text(&self) -> std::borrow::Cow<'_, str> {
+        let s = self.as_str();
+        let count = self.marker_count(s);
+        if count == 0 { return std::borrow::Cow::Borrowed(s); }
+        let mut out = String::with_capacity(s.len() - count);
+        for ch in s.chars() {
+            match ch {
+                PROPER => out.push_str("\0\x15"),
+                IMPROPER => out.push_str("\0\x16"),
+                _ => out.push(ch),
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Name controls survive concatenation but are consumed by interpolation.
+    fn append_interpolated(&self, out: &mut String) {
+        let s = self.as_str();
+        if self.marker_count(s) == 0 {
+            out.push_str(s);
+        } else {
+            out.extend(s.chars().filter(|&c| !matches!(c, PROPER | IMPROPER)));
+        }
+    }
+
     /// The canonical English string: what DM code observes.
     pub fn flat(&self) -> Rc<str> {
         match &*self.0 {
             Node::Plain { text, .. } => text.clone(),
-            Node::Rich(rich) => match &**rich {
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Interp { tpl, args, flat, .. } => flat.get_or_init(|| render_template_en(tpl, args).into()).clone(),
                 RichNode::Concat { parts, flat, .. } => flat.get_or_init(|| Self::flat_concat(parts)).clone(),
                 RichNode::List { items, or, flat, .. } => flat.get_or_init(|| Self::flat_list(items, *or)).clone(),
@@ -660,7 +658,7 @@ impl Text {
     fn cached_hash(&self) -> u64 {
         match &*self.0 {
             Node::Plain { hash, .. } => hash.get(),
-            Node::Rich(rich) => match &**rich {
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Interp { hash, .. }
                 | RichNode::Concat { hash, .. }
                 | RichNode::List { hash, .. } => hash.get(),
@@ -672,8 +670,8 @@ impl Text {
     #[inline]
     pub fn flat_hashed(&self) -> HashedText {
         let (text, cell) = match &*self.0 {
-            Node::Plain { text, hash } => (text.clone(), hash),
-            Node::Rich(rich) => match &**rich {
+            Node::Plain { text, hash, .. } => (text.clone(), hash),
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Interp { tpl, args, flat, hash } => {
                     (flat.get_or_init(|| render_template_en(tpl, args).into()).clone(), hash)
                 }
@@ -713,7 +711,7 @@ impl Text {
                 Some(t) => t.to_string(),
                 None => strip_markers(s),
             },
-            Node::Rich(rich) => match &**rich {
+            Node::Rich(rich, _) => match &**rich {
                 RichNode::Interp { tpl, args, .. } => match cat.text(&tpl.key) {
                     Some(tr) => fill_translation(tr, args, cat),
                     // No translation for the frame: whole sentence stays English
@@ -964,6 +962,14 @@ pub fn fmt_num_prec(n: f32, prec: usize) -> String {
     if n.is_infinite() {
         return if n > 0.0 { "inf".into() } else { "-inf".into() };
     }
+    // With six significant digits these exact integers never round or
+    // switch to scientific notation. Both signs of zero render as "0".
+    if prec == 6 && n.abs() < 1_000_000.0 {
+        let whole = n as i32;
+        if whole as f32 == n {
+            return whole.to_string();
+        }
+    }
     fmt_g(n as f64, prec.max(1))
 }
 
@@ -1131,7 +1137,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                         Some(art @ (Macro::The { .. } | Macro::A { .. })) => {
                             out.push_str(&article_text(t.as_str(), art));
                         }
-                        _ => out.push_str(t.as_str()),
+                        _ => t.append_interpolated(&mut out),
                     },
                     Arg::Num(n) => {
                         if matches!(pending.take(), Some(Macro::The { .. } | Macro::A { .. })) {
@@ -1280,5 +1286,52 @@ fn render_arg(a: &Arg, cat: &Catalog) -> String {
         Arg::Num(n) => fmt_num(*n),
         Arg::Datum(r, _) => r.to_string(),
         Arg::Atom(s) => cat.atom_name(s),
+    }
+}
+
+#[cfg(test)]
+mod num2text_tests {
+    use super::{fmt_g, fmt_num_prec};
+
+    #[test]
+    fn six_digit_integers_and_neighbors_match_general_formatting() {
+        for n in [
+            -1_000_000.0_f32, -999_999.0, -25.0, -0.0, 0.0, 1.0, 25.0, 123_456.0, 999_999.0,
+            1_000_000.0, 1_234_567.0, 16_777_216.0, 0.125, -0.125, 999_999.5,
+            f32::from_bits(1), f32::MAX,
+        ] {
+            for prec in [0, 1, 3, 5, 6, 7, 12] {
+                assert_eq!(fmt_num_prec(n, prec), fmt_g(n.into(), prec.max(1)), "{n} p={prec}");
+            }
+        }
+        assert_eq!(fmt_num_prec(f32::NAN, 6), "nan");
+        assert_eq!(fmt_num_prec(f32::INFINITY, 6), "inf");
+        assert_eq!(fmt_num_prec(f32::NEG_INFINITY, 6), "-inf");
+    }
+}
+
+#[cfg(test)]
+mod byte_decoding_tests {
+    use super::Text;
+
+    #[test]
+    fn regex_validates_the_completed_byte_string() {
+        let input = "éA你".as_bytes();
+        assert_eq!(Text::from_dm_bytes(&input[1..]).as_str(), "\u{a9}A\u{e4}\u{bd}\u{a0}");
+        assert_eq!(Text::from_dm_bytes(input).as_str(), "éA你");
+    }
+
+    #[test]
+    fn formatted_bytes_fall_back_as_one_string() {
+        for (bytes, expected) in [
+            (&b"\xc3\xa9\xff\x2d"[..], "é\0-"),
+            (b"\xc3\xa9\xff\x2e", "\u{c3}\u{a9}\u{ff}."),
+            (b"\xc3\xa9\xff", "\u{c3}\u{a9}\0"),
+            (b"\xc3\xa9\xff\xff", "é\0\0"),
+            (b"\xfe\xff\xff\xc3\xa9", "\u{fe}\0\u{ff}\u{c3}\u{a9}"),
+            (b"\xc3\xa9\xff\x01\xfe", "\u{c3}\u{a9}\0\x01\u{fe}"),
+        ] {
+            assert_eq!(Text::from_encoded_bytes(bytes).as_str(), expected, "{bytes:x?}");
+        }
     }
 }

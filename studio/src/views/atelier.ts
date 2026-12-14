@@ -1,24 +1,42 @@
-import { api } from "../api";
+import {
+  api,
+  btn,
+  el,
+  field,
+  input,
+  muted,
+  run,
+  scoped,
+  segment,
+  stack,
+  t,
+} from "../tools-host";
 import type { Context } from "../context";
-import { t } from "../i18n";
-import { btn, el, field, input, muted, run, scoped, segment, stack } from "../ui";
 import { createDmi, dmiEditor } from "./dmi";
 import { dmm, gags } from "./inspectors";
 
-let current = "dmi";
+import { world } from "../load-world";
+import type { Crop } from "../world/model";
+
+let current = "world";
 const last: Record<string, string> = {};
 export function atelier(ctx: Context) {
   if (ctx.initialTool) current = ctx.initialTool;
   const tabs = el("div", ctx.embedded ? "embed-subtabs" : ""), work = el("div", "atelier-layout");
-  if (!ctx.embedded) ctx.root.append(el("h1", "", t("atelier")));
-  ctx.root.append(tabs, work);
+  const top = el("div","atelier-top row", !ctx.embedded && el("h1", "", t("atelier")), tabs);
+  ctx.root.append(top, work);
   let section = scoped(ctx.signal);
-  function show(key: string) {
+  function show(key: string, crop?: Crop) {
     section.abort();
     section = scoped(ctx.signal);
     current = key;
     const signal = section.signal;
-    tabs.replaceChildren(segment(["dmi", "gags", "dmm"], key, show));
+    tabs.replaceChildren(segment(["world", "dmm", "dmi", "gags"], key, show));
+    work.className=key==="world" ? "world-root" : "atelier-layout";
+    if (key==="world") {
+      run(()=>world(work,signal,crop));
+      return;
+    }
     const rail = el("aside", "rail stack"),
       editor = el("div", "atelier-editor stack"),
       tree = stack(),
@@ -34,7 +52,8 @@ export function atelier(ctx: Context) {
       for (const b of tree.querySelectorAll("button")) {
         b.classList.toggle("current", b.dataset.path === path);
       }
-      run(() => ({ dmi: dmiEditor, gags, dmm }[key]!)(ctx, editor, path, asset.signal));
+      run(() => key==="dmm" ? dmm(ctx,editor,path,asset.signal,crop=>show("world",crop))
+        : (key==="dmi" ? dmiEditor : gags)(ctx,editor,path,asset.signal));
     }
     async function load() {
       const seq = ++sequence;

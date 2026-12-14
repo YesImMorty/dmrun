@@ -61,6 +61,48 @@ pub enum TimerDeadline {
     Tick(u64),
 }
 
+/// The most recent scheduler pass, from work already ordered by deadline.
+/// A continuation slice resumes its interrupted task without scanning timers.
+#[derive(Default)]
+pub(crate) struct TimerSample {
+    pub(crate) ready: usize,
+    pub(crate) skipped: usize,
+    pub(crate) late_ds: f32,
+}
+
+/// A leading run of future spawns needs no re-scan until either clock
+/// reaches its first deadline. Appends and swap-removals in the suffix leave
+/// this prefix unchanged. Replacing the queue (snapshot restore) clears it.
+#[derive(Clone, Copy)]
+pub(crate) struct SleepingPrefix {
+    len: usize,
+    tick: u64,
+    time: f32,
+}
+
+impl Default for SleepingPrefix {
+    fn default() -> Self {
+        Self { len: 0, tick: u64::MAX, time: f32::INFINITY }
+    }
+}
+
+impl SleepingPrefix {
+    fn start(&mut self, len: usize, tick: u64, time: f32) -> usize {
+        if self.len > len || tick >= self.tick || time >= self.time {
+            *self = Self::default();
+        }
+        self.len
+    }
+
+    fn extend(&mut self, due: TimerDeadline) {
+        match due {
+            TimerDeadline::Tick(tick) => self.tick = self.tick.min(tick),
+            TimerDeadline::Time(time) => self.time = self.time.min(time),
+        }
+        self.len += 1;
+    }
+}
+
 impl TimerDeadline {
     // A tick deadline remains tied to the number of world updates when fps
     // changes. Convert to the current time scale only to order ready work
@@ -219,9 +261,18 @@ impl Vm {
         // A bug in the runtime (Rust panic) kills this task, not the server.
         let (ylen, depth, try_depth, frames) = (self.yielders.len(), self.depth, self.try_depth, self.call_stack.len());
         let r = loop {
+            // A waitfor=FALSE call runs synchronously until its first yield.
+            // Bill just this slice to the resumer's children. The nested
+            // task's own accumulators can include work from earlier ticks.
+            let child_start = ((ylen != 0 || depth != 0)
+                && (self.profile.enabled || crate::interp::proc_stats_enabled()))
+                .then(Instant::now);
             let parent_timing = (std::mem::take(&mut self.child_ns), std::mem::take(&mut self.profile.paused_ns));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(turn)));
             (self.child_ns, self.profile.paused_ns) = parent_timing;
+            if let Some(start) = child_start {
+                self.child_ns = self.child_ns.saturating_add(start.elapsed().as_nanos() as u64);
+            }
             let result = match r {
                 Ok(r) => r,
                 Err(p) => {
@@ -235,6 +286,7 @@ impl Vm {
                     if p.is::<crate::WorldStopped>() {
                         std::panic::resume_unwind(p);
                     }
+                    self.abort_savefile_task(task_id);
                     let msg = p
                         .downcast_ref::<String>()
                         .cloned()
@@ -260,6 +312,13 @@ impl Vm {
                     self.spare_stacks.push(co.into_stack());
                 }
                 self.gc_finish_task(task_id);
+                if r.is_err() { self.ext.sf.cancel_exit(task_id); }
+                if self.ext.sf.deferred_exit.is_some() {
+                    if let Err(e) = self.finish_savefile_exit(task_id) {
+                        eprintln!("[savefile] deferred world stop failed: {}", e.msg);
+                        return Some(Err(e));
+                    }
+                }
                 Some(r)
             }
             CoroutineResult::Yield(delay) => {
@@ -365,7 +424,9 @@ impl Vm {
             self.gc_release(&old);
         }
         let timing = (self.child_ns, self.profile.paused_ns, std::time::Instant::now());
+        let trace = crate::profiler::park_procs(ctx.id);
         let turn = park(self, ctx.y, delay);
+        drop(trace);
         self.child_ns = timing.0;
         self.profile.paused_ns = timing.1 + timing.2.elapsed().as_nanos() as u64;
         if let Some(old) = self.suspend_dot.take() {
@@ -442,6 +503,7 @@ impl Vm {
 
     /// Return false if the last runnable turn still needs another host slice.
     pub fn run_scheduler(&mut self) -> bool {
+        self.caches.timer_sample = TimerSample::default();
         if let Some(logical_start) = self.tasks.first().and_then(|t| t.interrupted_tick) {
             let t = self.tasks.swap_remove(0);
             let start = std::mem::replace(&mut self.tick_start, logical_start);
@@ -463,12 +525,19 @@ impl Vm {
         // Keep due spawn frames in self.spawns until their turn: an earlier
         // task can run the collector, and the detached frame is not a root.
         let mut slots = crate::fast::HashMap::default();
-        for (index, spawn) in self.spawns.iter().enumerate() {
+        let mut sleeping = self.caches.sleeping_spawns;
+        let start = sleeping.start(self.spawns.len(), self.clock_tick, self.time);
+        for (index, spawn) in self.spawns.iter().enumerate().skip(start) {
             if let Some(deadline) = spawn.due.ready(self) {
                 slots.insert(spawn.seq, index);
                 due.push((deadline, spawn.seq, Entry::Spawn(spawn.seq)));
+            } else if index == sleeping.len {
+                // Stop at the first runnable slot. A later swap_remove can
+                // move a reentrant spawn into that slot during this pass.
+                sleeping.extend(spawn.due);
             }
         }
+        self.caches.sleeping_spawns = sleeping;
         let mut i = 0;
         while i < self.tasks.len() {
             if let Some(deadline) = self.tasks[i].due.ready(self) {
@@ -479,6 +548,11 @@ impl Vm {
             }
         }
         due.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        self.caches.timer_sample = TimerSample {
+            ready: due.len(),
+            skipped: start,
+            late_ds: due.first().map_or(0.0, |(deadline, ..)| (now - deadline).max(0.0)),
+        };
         let mut entries = due.into_iter().peekable();
         while let Some((_, _, entry)) = entries.next() {
             let turn = TaskTurn {
@@ -529,6 +603,63 @@ mod tests {
     }
 
     #[test]
+    fn sleeping_prefix_expires_exactly_on_either_deadline_or_queue_replacement() {
+        let mut prefix = SleepingPrefix::default();
+        prefix.extend(TimerDeadline::Tick(70));
+        prefix.extend(TimerDeadline::Time(6.5));
+        prefix.extend(TimerDeadline::Tick(23));
+        prefix.extend(TimerDeadline::Time(8.0));
+        assert_eq!(prefix.start(4, 22, 6.49), 4);
+        assert_eq!(prefix.start(5, 22, 6.49), 4, "new tail must be scanned");
+        let mut by_time = prefix;
+        let mut shorter = prefix;
+        assert_eq!(by_time.start(4, 22, 6.5), 0);
+        assert_eq!(shorter.start(3, 22, 6.49), 0);
+        assert_eq!(prefix.start(4, 23, 6.49), 0);
+        prefix.extend(TimerDeadline::Tick(40));
+        assert_eq!(prefix.start(4, 39, 20.0), 1, "old minima must not persist");
+    }
+
+    #[test]
+    fn profiled_resumer_charges_only_the_active_slice_of_nested_tasks() {
+        let mut vm = test_vm();
+        let charges = Rc::new(Cell::new([0u64; 3]));
+        let output = charges.clone();
+        let resumed = Rc::new(Cell::new(false));
+        let finished = resumed.clone();
+        vm.child_ns = 13;
+        vm.profile.enabled = true;
+        vm.profile.paused_ns = 17;
+        let result = vm.run_task(move |vm| {
+            vm.child_ns = 29;
+            let start = vm.child_ns;
+            let immediate = vm.run_task(|_| Ok(Value::Null));
+            let first = vm.child_ns;
+            let sleeping = vm.run_task(move |vm| {
+                vm.child_ns = 1 << 59; // Distinct sentinel on the child's stack.
+                vm.sleep_task(1.0);
+                finished.set(vm.child_ns == 1 << 59);
+                Ok(Value::Null)
+            });
+            if matches!(immediate, Some(Ok(_))) && sleeping.is_none() {
+                output.set([start, first, vm.child_ns]);
+            }
+            Ok(Value::Null)
+        });
+        assert!(matches!(result, Some(Ok(_))));
+        let [start, first, second] = charges.get();
+        assert_eq!(start, 29);
+        assert!(first > start && second > first && second < 1 << 59);
+        assert_eq!((vm.child_ns, vm.profile.paused_ns), (13, 17));
+        vm.time = 3.0;
+        vm.tick_start = Instant::now();
+        vm.run_scheduler();
+        assert_eq!((vm.child_ns, vm.profile.paused_ns), (13, 17));
+        assert!(resumed.get());
+        assert!(vm.parked.is_empty());
+    }
+
+    #[test]
     fn negative_sleep_services_overdue_work_and_refreshes_the_resumed_turn() {
         let mut vm = test_vm();
         let order = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -558,9 +689,12 @@ mod tests {
         vm.tick_start = Instant::now();
         vm.run_scheduler();
         assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        assert_eq!(vm.caches.timer_sample.ready, 2);
+        assert_eq!(vm.caches.timer_sample.late_ds, 4.0);
         vm.tick_start = Instant::now();
         vm.run_scheduler();
         assert_eq!(order.borrow().as_slice(), &[1, 2, 3]);
+        assert_eq!(vm.caches.timer_sample.late_ds, 0.0);
     }
 
     #[test]

@@ -6,7 +6,8 @@ pub mod git;
 pub mod store;
 pub mod supervisor;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use dmrun_core::deployment::{WorkspaceLock, lock_workspace, lock_workspace_parent};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -31,6 +32,49 @@ pub struct DeployResult {
     pub arm_upgrade: Option<ArmUpgradeResult>,
     pub restarted_pid: Option<u32>,
     pub message: String,
+}
+
+/// Take the directory lock before any checkout mutation. Missing clone
+/// destinations get a shared lock on the nearest existing parent first,
+/// allowing sibling instances but never nesting work in an active world.
+fn lock_checkout(path: &Path, create: bool) -> anyhow::Result<Arc<WorkspaceLock>> {
+    let _parent = if create && !path.try_exists()? {
+        let absolute = std::path::absolute(path)?;
+        let mut parent = absolute.parent().context("missing checkout parent")?;
+        while !parent.try_exists()? {
+            parent = parent.parent().context("missing checkout parent")?;
+        }
+        let lock = lock_workspace_parent(parent).context("check managed checkout parent")?;
+        std::fs::create_dir_all(path)?;
+        Some(lock)
+    } else { None };
+    Ok(Arc::new(lock_workspace(path).context("lock managed working directory")?))
+}
+
+fn retry_delay_ms(failures: u32, random: u32) -> u64 {
+    let base = 30_000u64 << failures.saturating_sub(1).min(6);
+    base + u64::from(random) % (base / 4)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncIntent {
+    Manual,
+    Deploy,
+    Automatic,
+}
+
+/// Recheck under the instance lock. A restoring child may still be
+/// serving even when rollback confirmation failed, so its presence does
+/// not permit automatic sync to overwrite the outstanding review.
+fn automatic_sync_blocker(d: &store::DeploymentStatus) -> Option<&'static str> {
+    if d.blocked.as_deref() == Some("rollback_blocked") {
+        return Some("rollback awaiting operator");
+    }
+    match d.phase.as_str() {
+        "prepared_offline" => Some("offline candidate awaiting operator"),
+        "interrupted" | "recovering" => Some("deployment recovery pending"),
+        _ => None,
+    }
 }
 
 /// High-level Operator coordinator wiring Store + Git + ConfigFiles + Supervisor + background loops.
@@ -111,20 +155,41 @@ impl OperatorManager {
             }
             let interval_ms = u64::from(rec.config.auto_pull_interval_mins) * 60_000;
             let last = rec.runtime.last_pull_at_ms.unwrap_or(0);
-            if now.saturating_sub(last) < interval_ms {
+            if rec.runtime.next_pull_at_ms.map_or(now.saturating_sub(last) < interval_ms, |at| now < at)
+                || rec.runtime.pending_deploy
+                || automatic_sync_blocker(&rec.runtime.deployment).is_some()
+            {
                 continue;
             }
             let id = rec.config.id.clone();
+            let deployment = self.supervisor.deployment_lock(&id);
+            let Ok(_guard) = deployment.try_lock() else {
+                continue;
+            };
+            // A manual action since list_records() may have changed mode,
+            // scheduled a deployment or pinned an offline candidate.
+            let Some(latest) = self.store.get(&id) else { continue };
+            if latest.runtime.pending_deploy
+                || automatic_sync_blocker(&latest.runtime.deployment).is_some()
+                || latest.runtime.last_pull_at_ms != rec.runtime.last_pull_at_ms
+                || latest.runtime.next_pull_at_ms != rec.runtime.next_pull_at_ms
+                || latest.config.auto_pull_interval_mins != rec.config.auto_pull_interval_mins
+                || latest.config.auto_deploy_mode != rec.config.auto_deploy_mode
+            {
+                continue;
+            }
             self.supervisor
                 .push_studio_log(&id, "auto-pull timer triggered; syncing git repository...");
-            match self.sync_git(&id) {
+            match self.sync_git_locked(&id, SyncIntent::Automatic) {
                 Ok(sync_res) => {
                     let changed = sync_res
                         .previous_commit
                         .as_deref()
                         .is_none_or(|prev| prev != sync_res.commit);
                     if changed && rec.config.auto_deploy_mode != "manual" {
-                        let _ = self.deploy_after_sync(&id, &rec.config.auto_deploy_mode, Some(sync_res));
+                        if let Err(e) = self.deploy_after_sync(&id, &rec.config.auto_deploy_mode, Some(sync_res)) {
+                            self.supervisor.push_studio_log(&id, format!("automatic deployment failed: {e:#}"));
+                        }
                     }
                 }
                 Err(e) => {
@@ -137,6 +202,8 @@ impl OperatorManager {
 
     /// Inspect live git worktree status for `instance_id` and sync cached runtime metadata.
     pub fn git_status(&self, instance_id: &str) -> anyhow::Result<GitStatusInfo> {
+        let lock = self.supervisor.deployment_lock(instance_id);
+        let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("deployment in progress"))?;
         let rec = self
             .store
             .get(instance_id)
@@ -155,58 +222,117 @@ impl OperatorManager {
 
     /// Sync git branch & enabled PR test-merges, persisting updated commits & merge statuses.
     pub fn sync_git(&self, instance_id: &str) -> anyhow::Result<GitSyncResult> {
-        let rec = self
-            .store
-            .get(instance_id)
-            .with_context(|| format!("instance '{instance_id}' not found"))?;
+        let deployment = self.supervisor.deployment_lock(instance_id);
+        let _guard = deployment.lock().unwrap();
+        self.sync_git_locked(instance_id, SyncIntent::Manual)
+    }
+
+    // Only a manual sync on a stopped world intentionally updates its
+    // checkout directly (including the partial PR merge report). Deploys
+    // and background pulls always prepare a separate checkout.
+    fn sync_git_locked(&self, instance_id: &str, intent: SyncIntent) -> anyhow::Result<GitSyncResult> {
+        self.supervisor.require_mutable(instance_id)?;
+        let rec = self.store.get(instance_id).context("instance missing")?;
+        if rec.runtime.deployment.phase == "interrupted" {
+            bail!("review the interrupted deployment before synchronizing");
+        }
         if rec.config.repo_url.trim().is_empty() {
             bail!("instance '{instance_id}' has no repo_url configured");
         }
-        let worktree = self.store.resolve_worktree_dir(&rec.config);
-        self.supervisor.push_studio_log(
-            instance_id,
-            format!(
-                "syncing {} (branch={}, {} test-merges)",
-                rec.config.repo_url,
-                rec.config.branch,
-                rec.test_merges.iter().filter(|t| t.enabled).count()
-            ),
-        );
+        let live = self.store.resolve_worktree_dir(&rec.config);
+        let staged = intent != SyncIntent::Manual || self.supervisor.is_running(instance_id);
+        let target = if staged { self.store.candidate_dir(&rec.config)? } else { live.clone() };
+        self.supervisor.push_studio_log(instance_id, format!(
+            "syncing {} ({} enabled test merges, isolated={staged})",
+            rec.config.branch, rec.test_merges.iter().filter(|t| t.enabled).count()
+        ));
 
-        let res = git::sync_instance(
-            &worktree,
-            &rec.config.repo_url,
-            &rec.config.branch,
-            &rec.test_merges,
-            rec.runtime.git_commit.as_deref(),
-        )?;
-
-        let pulled_at = now_ms();
-        let _ = self.store.mutate_record(instance_id, true, |r| {
-            if let Some(ref prev) = res.previous_commit {
-                if prev != &res.commit {
-                    r.runtime.previous_commit = Some(prev.clone());
-                }
+        let _checkout = lock_checkout(&target, true)?;
+        let sync = git::sync_worktree(
+            &target, &rec.config.repo_url, &rec.config.branch, &rec.test_merges,
+            rec.runtime.git_commit.as_deref(), staged,
+        ).and_then(|mut result| {
+            if result.commit.is_empty() || (staged && result.merge_results.iter().any(|m| m.enabled && m.status != "merged")) {
+                bail!("candidate revision or enabled test merge unavailable");
             }
-            r.runtime.git_commit = Some(res.commit.clone());
-            r.runtime.git_branch = Some(res.branch.clone());
-            r.runtime.git_dirty = false;
-            r.runtime.last_pull_at_ms = Some(pulled_at);
-            for mr in &res.merge_results {
-                if let Some(tm) = r
-                    .test_merges
-                    .iter_mut()
-                    .find(|t| t.pr_number == mr.pr_number)
-                {
-                    tm.commit_sha = mr.commit_sha.clone();
-                    tm.last_status = mr.status.clone();
-                    tm.last_message = mr.message.clone();
+            if staged {
+                if live.join(".git").exists() {
+                    // This only imports objects, never checking out candidate
+                    // code. Fail before reporting success on a data conflict.
+                    let _live = self.supervisor.live_workspace(&rec.config)?;
+                    let base = git::prepare_switch(&live, &target, &result.commit)?;
+                    result.changed_files = git::diff_name_only(&live, &base, &result.commit);
+                    result.previous_commit = Some(base);
+                } else {
+                    if self.supervisor.is_running(instance_id)
+                        || (live.try_exists()? && std::fs::read_dir(&live)?.next().is_some()) {
+                        bail!("refusing to install over an unversioned instance");
+                    }
+                    result.previous_commit = None;
                 }
+                result.message = format!("isolated candidate: {}", result.message);
             }
+            Ok(result)
         });
-
-        self.supervisor
-            .push_studio_log(instance_id, res.message.clone());
+        let now = now_ms();
+        let res = match sync {
+            Ok(r) => r,
+            Err(e) => {
+                self.supervisor.cancel_pending(instance_id)?;
+                let failures = rec.runtime.pull_failures.saturating_add(1);
+                let retry = retry_delay_ms(failures, rand::random());
+                self.store.mutate_record(instance_id, true, |r| {
+                    r.runtime.pull_failures = failures;
+                    r.runtime.next_pull_at_ms = Some(now.saturating_add(retry));
+                    r.runtime.deployment.candidate_commit = None;
+                    r.runtime.deployment.candidate_sha256 = None;
+                    r.runtime.deployment.base_commit = None;
+                    r.runtime.deployment.transition("failed", Some("sync_failed"));
+                })?;
+                return Err(e);
+            }
+        };
+        let unchanged = staged && rec.runtime.deployment.candidate_commit.as_ref() == Some(&res.commit)
+            && res.previous_commit == rec.runtime.deployment.base_commit;
+        if !unchanged {
+            self.supervisor.cancel_pending(instance_id)?;
+        }
+        self.store.mutate_record(instance_id, true, |r| {
+            let runtime = &mut r.runtime;
+            if staged {
+                runtime.git_commit.clone_from(&res.previous_commit);
+                let already_live = intent == SyncIntent::Automatic
+                    && res.previous_commit.as_ref() == Some(&res.commit)
+                    && runtime.deployment.candidate_commit.is_none();
+                if !already_live && (!unchanged || !runtime.pending_deploy) {
+                    runtime.deployment.candidate_commit = Some(res.commit.clone());
+                    runtime.deployment.base_commit.clone_from(&res.previous_commit);
+                    runtime.deployment.candidate_sha256 = None;
+                    runtime.deployment.transition("staged", None);
+                }
+            } else {
+                if let Some(ref prev) = res.previous_commit {
+                    if prev != &res.commit { runtime.previous_commit = Some(prev.clone()); }
+                }
+                runtime.git_commit = Some(res.commit.clone());
+                runtime.deployment.candidate_commit = None;
+                runtime.deployment.base_commit = None;
+                runtime.deployment.transition("synced", None);
+            }
+            runtime.git_branch = Some(res.branch.clone());
+            runtime.git_dirty = false;
+            runtime.last_pull_at_ms = Some(now);
+            runtime.next_pull_at_ms = None;
+            runtime.pull_failures = 0;
+            for mr in &res.merge_results {
+                if let Some(tm) = r.test_merges.iter_mut().find(|t| t.pr_number == mr.pr_number) {
+                    tm.commit_sha.clone_from(&mr.commit_sha);
+                    tm.last_status.clone_from(&mr.status);
+                    tm.last_message.clone_from(&mr.message);
+                }
+            }
+        })?;
+        self.supervisor.push_studio_log(instance_id, res.message.clone());
         Ok(res)
     }
 
@@ -216,6 +342,8 @@ impl OperatorManager {
         instance_id: &str,
         target_commit: Option<&str>,
     ) -> anyhow::Result<GitRollbackResult> {
+        let deployment = self.supervisor.deployment_lock(instance_id);
+        let _guard = deployment.lock().unwrap();
         let rec = self
             .store
             .get(instance_id)
@@ -228,6 +356,25 @@ impl OperatorManager {
             .context("no target commit provided and no previous_commit recorded")?;
 
         let worktree = self.store.resolve_worktree_dir(&rec.config);
+        self.supervisor.cancel_pending(instance_id)?;
+        let _live = self.supervisor.live_workspace(&rec.config)?;
+        if self.supervisor.is_running(instance_id) {
+            let staged = self.store.candidate_dir(&rec.config)?;
+            let res = {
+                let _candidate = lock_checkout(&staged, false)?;
+                git::stage_rollback(&worktree, &staged, &commit)?
+            };
+            self.store.mutate_record(instance_id, true, |r| {
+                let d = &mut r.runtime.deployment;
+                d.base_commit.clone_from(&res.previous_commit);
+                d.candidate_commit = Some(res.commit.clone());
+                d.candidate_sha256 = None;
+                d.transition("staged", None);
+            })?;
+            self.supervisor.prewarm_checked(instance_id)?;
+            self.supervisor.arm_upgrade_locked(instance_id)?;
+            return Ok(res);
+        }
         let res = git::rollback_instance(&worktree, &commit)?;
 
         let _ = self.store.mutate_record(instance_id, true, |r| {
@@ -247,6 +394,8 @@ impl OperatorManager {
         instance_id: &str,
         mode_override: Option<&str>,
     ) -> anyhow::Result<DeployResult> {
+        let deployment = self.supervisor.deployment_lock(instance_id);
+        let _guard = deployment.lock().unwrap();
         let rec = self
             .store
             .get(instance_id)
@@ -258,8 +407,11 @@ impl OperatorManager {
             .to_string();
         store::validate_deploy_mode(&mode)?;
 
+        // A new explicit deployment supersedes the previous local plan even
+        // if it targets the same commit, or does not use Git at all.
+        self.supervisor.cancel_pending(instance_id)?;
         let sync_res = if !rec.config.repo_url.trim().is_empty() {
-            Some(self.sync_git(instance_id)?)
+            Some(self.sync_git_locked(instance_id, SyncIntent::Deploy)?)
         } else {
             None
         };
@@ -272,28 +424,21 @@ impl OperatorManager {
         mode: &str,
         sync_res: Option<GitSyncResult>,
     ) -> anyhow::Result<DeployResult> {
-        // Attempt cache prewarm if dmrun binary is available (non-fatal if not configured).
-        let prewarm = if self.supervisor.dmrun_bin().is_some() {
-            match self.supervisor.prewarm(instance_id) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    self.supervisor
-                        .push_studio_log(instance_id, format!("prewarm skipped/error: {e:#}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
+        if sync_res.as_ref().is_some_and(|s| s.merge_results.iter().any(|m| m.enabled && m.status != "merged")) {
+            bail!("deployment cancelled because an enabled test merge failed");
+        }
+        let prewarm = self.supervisor.prewarm_checked(instance_id)?;
         let running = self.supervisor.is_running(instance_id);
+        if !running {
+            self.store.mutate_record(instance_id, true, |r| {
+                r.runtime.deployment.transition("prepared_offline", None);
+            })?;
+        }
+        // Never turn an automatic "immediate" pull into a mid-session kill.
+        // An explicit Stop/Restart is still available to the operator.
         match mode {
-            "immediate" => {
-                let pid = if running {
-                    Some(self.supervisor.restart(instance_id)?)
-                } else {
-                    Some(self.supervisor.start(instance_id)?)
-                };
+            "immediate" if !running => {
+                let pid = Some(self.supervisor.start_prepared(instance_id)?);
                 Ok(DeployResult {
                     ok: true,
                     mode: mode.to_string(),
@@ -307,17 +452,17 @@ impl OperatorManager {
                     ),
                 })
             }
-            "round_end" => {
+            "round_end" | "immediate" => {
                 if running {
-                    let arm = self.supervisor.arm_upgrade(instance_id)?;
+                    let arm = self.supervisor.arm_upgrade_locked(instance_id)?;
                     Ok(DeployResult {
                         ok: true,
                         mode: mode.to_string(),
                         sync: sync_res,
                         prewarm,
+                        message: arm.message.clone(),
                         arm_upgrade: Some(arm),
                         restarted_pid: None,
-                        message: "round-end deploy staged (prewarmed & armed)".to_string(),
                     })
                 } else {
                     Ok(DeployResult {
@@ -327,7 +472,7 @@ impl OperatorManager {
                         prewarm,
                         arm_upgrade: None,
                         restarted_pid: None,
-                        message: "sync & prewarm complete (instance is stopped)".to_string(),
+                        message: "deploy prepared (instance is stopped)".to_string(),
                     })
                 }
             }
@@ -338,13 +483,17 @@ impl OperatorManager {
                 prewarm,
                 arm_upgrade: None,
                 restarted_pid: None,
-                message: "manual deploy synced & prewarmed (restart manually to activate)".to_string(),
+                message: if running { "manual deploy prepared (arm upgrade to activate on a running instance)" }
+                    else { "manual deploy prepared (start to verify and activate)" }.to_string(),
             }),
         }
     }
 
     pub fn delete_instance(&self, instance_id: &str) -> anyhow::Result<bool> {
-        let _ = self.supervisor.stop(instance_id);
+        let deployment = self.supervisor.deployment_lock(instance_id);
+        let _guard = deployment.lock().unwrap();
+        self.supervisor.require_mutable(instance_id)?;
+        let _ = self.supervisor.stop_locked(instance_id)?;
         self.store.delete(instance_id)
     }
 
@@ -391,7 +540,22 @@ impl OperatorManager {
                         "reason": "instance has no repo_url configured",
                     }));
                 }
-                let deploy = self.deploy_instance(instance_id, None)?;
+                let lock = self.supervisor.deployment_lock(instance_id);
+                let _guard = lock.lock().unwrap();
+                let latest = self.store.get(instance_id).context("missing instance")?;
+                if let Some(reason) = automatic_sync_blocker(&latest.runtime.deployment) {
+                    return Ok(serde_json::json!({"ok":true, "event":"push", "action":"ignored",
+                        "instance_id":instance_id, "reason":reason}));
+                }
+                let sync = self.sync_git_locked(instance_id, SyncIntent::Automatic)?;
+                let current = self.store.get(instance_id).context("missing instance")?;
+                if sync.previous_commit.as_ref() == Some(&sync.commit) || current.runtime.pending_deploy {
+                    return Ok(serde_json::json!({
+                        "ok": true, "event": "push", "instance_id": instance_id,
+                        "action": "unchanged", "sync": sync,
+                    }));
+                }
+                let deploy = self.deploy_after_sync(instance_id, &current.config.auto_deploy_mode, Some(sync))?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "event": "push",
@@ -424,7 +588,14 @@ impl OperatorManager {
                         "reason": "PR is not an enabled test-merge on this instance",
                     }));
                 }
-                let sync = self.sync_git(instance_id)?;
+                let lock = self.supervisor.deployment_lock(instance_id);
+                let _guard = lock.lock().unwrap();
+                let latest = self.store.get(instance_id).context("missing instance")?;
+                if let Some(reason) = automatic_sync_blocker(&latest.runtime.deployment) {
+                    return Ok(serde_json::json!({"ok":true, "event":"pull_request", "action":"ignored",
+                        "instance_id":instance_id, "reason":reason}));
+                }
+                let sync = self.sync_git_locked(instance_id, SyncIntent::Automatic)?;
                 Ok(serde_json::json!({
                     "ok": true,
                     "event": "pull_request",
@@ -439,6 +610,54 @@ impl OperatorManager {
                 "instance_id": instance_id,
                 "action": "ignored",
             })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn automation_cannot_replace_a_recovery_or_review_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = OperatorManager::new(dir.path().join("studio"), None,
+            Arc::new(AtomicBool::new(false)), false).unwrap();
+        let id = "review";
+        mgr.store.create(serde_json::from_value(json!({
+            "id":id, "name":"Review", "branch":"main",
+            "repo_url":dir.path().join("unused-local-source"),
+            "auto_pull_interval_mins":1, "auto_deploy_mode":"immediate",
+            "test_merges":[{"pr_number":7, "enabled":true}]
+        })).unwrap()).unwrap();
+        for (phase, reason) in [
+            ("prepared_offline", None), ("recovering", None),
+            ("interrupted", Some("opening_unknown")), ("failed", Some("rollback_blocked")),
+        ] {
+            mgr.store.mutate_record(id, false, |rec| {
+                rec.runtime.deployment.transition(phase, reason);
+                rec.runtime.deployment.candidate_commit = Some("retained".into());
+            }).unwrap();
+            mgr.run_due_auto_pulls();
+            for (event, payload) in [
+                ("push", json!({"ref":"refs/heads/main"})),
+                ("pull_request", json!({"number":7})),
+            ] {
+                let reply = mgr.handle_github_webhook_event(id, event, &payload).unwrap();
+                assert_eq!(reply["action"], "ignored", "{phase} {event}: {reply}");
+            }
+            let rt = mgr.store.get(id).unwrap().runtime;
+            assert_eq!(rt.deployment.phase, phase);
+            assert_eq!(rt.deployment.blocked.as_deref(), reason);
+            assert_eq!(rt.deployment.candidate_commit.as_deref(), Some("retained"));
+            assert_eq!(rt.pull_failures, 0);
+            assert!(rt.last_pull_at_ms.is_none() && !rt.pending_deploy);
+        }
+        let mut d = store::DeploymentStatus::default();
+        for (phase, reason) in [("active", None), ("failed", Some("sync_failed"))] {
+            d.transition(phase, reason);
+            assert_eq!(automatic_sync_blocker(&d), None);
         }
     }
 }

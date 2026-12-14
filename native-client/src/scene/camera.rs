@@ -1584,7 +1584,9 @@ where
             ));
         }
 
-        // `mouse_opacity == 1`: inspect pixel alpha in decoded sprite sheet.
+        // Only explicit boxes (above) may hit without a decoded image. A
+        // pending or evicted secondary atlas must not turn a wall fixture
+        // into a 32x32 mouse target while its visible base is still resident.
         if let Some(sheet) = sheet {
             let moving = !op.screen && camera.is_atom_moving(op.id, now_ms);
             let frame_slot = if sheet.meta.states.is_empty() {
@@ -1633,19 +1635,6 @@ where
                     }
                 }
             }
-        } else {
-            // Sheet not yet loaded: fall back to bounding box so clicks remain responsive.
-            return Some((
-                HitResult {
-                    id: target_id,
-                    ix,
-                    iy,
-                    screen: op.screen,
-                    plane: op.plane,
-                    layer: op.layer,
-                },
-                root_idx,
-            ));
         }
     }
     None
@@ -2160,6 +2149,91 @@ mod tests {
         let dep = departing_view_edge(&prev, &next, 32.0, 0.0, &[]);
         let ids: Vec<u64> = dep.iter().map(|a| a.id).collect();
         assert_eq!(ids, vec![1], "must deduplicate IDs and never retain interior tiles");
+    }
+
+    #[test]
+    fn wall_fixture_picks_only_visible_pixels_214() {
+        let mut view = empty_view(5, 5, 1, 1);
+        let row = |id, y, app| AtomRow {
+            id, x: 5, y, rank: 1, name: "fixture".into(), app: Arc::new(app),
+            glide: None, loc: None, anchor_x: None, anchor_y: None, loc_mouse: None, loc_plane: None,
+        };
+        let item = App { p: Some(-4), m: Some(2), ..Default::default() };
+        view.atoms.push(row(601, 5, item.clone()));
+        view.atoms.push(row(602, 6, item));
+        view.screen.push(ScreenObjRow {
+            id: 604, screen_loc: "CENTER".into(), name: "emissive".into(),
+            app: Arc::new(App { f: Some(PLANE_MASTER), p: Some(-46), m: Some(0), ..Default::default() }),
+        });
+        // Synthetic four-direction atlas: only one wall pixel per frame.
+        let marks = [(2, 16, 0), (1, 16, 31), (4, 31, 16), (8, 0, 16)];
+        let mut rgba = vec![0; 128 * 32 * 4];
+        for (n, &(_, x, y)) in marks.iter().enumerate() {
+            rgba[((31 - y) * 128 + n * 32 + x) * 4 + 3] = 255;
+        }
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "fixture.dmi".into(), width: 128, height: 32, rgba,
+            meta: crate::scene::dmi::parse_dmi_description("state = \"tube\"\ndirs = 4\nframes = 1"),
+        });
+        let glow = Arc::new(DecodedSpriteSheet {
+            path: "spill.dmi".into(), width: 32, height: 32, rgba: vec![90; 32 * 32 * 4],
+            meta: DmiMetadata::default(),
+        });
+        let mut camera = CameraFollow::default();
+        camera.on_view(&view, 0.0);
+        let pick = |app, x: f32, y: f32| {
+            let mut scene = view.clone();
+            scene.atoms.push(row(603, 5, app));
+            let ops = build_hit_test_ops(&scene);
+            let cursor = LogicalVec2::new(32.5 + x, 32.5 + y);
+            hit_test(&ops, &camera, cursor, 0.0, 0.0, |path| match path {
+                "fixture.dmi" => Some(Arc::clone(&sheet)),
+                "spill.dmi" => Some(Arc::clone(&glow)),
+                _ => None,
+            }).map(|hit| hit.id)
+        };
+        let base = App {
+            i: Some("fixture.dmi".into()), s: Some("tube".into()), p: Some(-4), l: Some(4.25),
+            ..Default::default()
+        };
+        let spill = App { i: Some("spill.dmi".into()), ..Default::default() };
+        for (dir, x, y) in marks {
+            let (x, y) = (x as f32, y as f32);
+            let offset = |v| if v == 16.0 { 0.0 } else if v < 16.0 { -24.0 } else { 24.0 };
+            for (dx, dy) in [(0.0, 0.0), (offset(x), offset(y))] {
+                let lamp = App {
+                    d: Some(dir), x: Some(dx), y: Some(dy),
+                    o: Some(vec![
+                        App { p: Some(-46), f: Some(98), ..spill.clone() },
+                        App { i: Some("pending.dmi".into()), ..Default::default() },
+                    ]),
+                    ..base.clone()
+                };
+                assert_eq!(pick(lamp.clone(), 16.0, 16.0), Some(601), "pending image is not a box");
+                assert_eq!(pick(lamp, x + dx, y + dy), Some(603));
+            }
+        }
+        let inset = App {
+            d: Some(1), f: Some(32), o: Some(vec![App { b: Some(5), ..spill.clone() }]),
+            ..base.clone()
+        };
+        assert_eq!(pick(inset.clone(), 16.0, 16.0), Some(601));
+        assert_eq!(pick(inset, 16.0, 31.0), Some(603));
+        let projection = App { p: Some(25), y: Some(32.0), s: Some("unres_1".into()), ..spill };
+        let door = |overlay| App { o: Some(vec![overlay]), ..base.clone() };
+        assert_eq!(pick(door(projection.clone()), 16.0, 33.0), Some(602));
+        assert_eq!(pick(door(App { vi: Some(605), ..projection.clone() }), 16.0, 33.0), Some(605));
+        assert_eq!(pick(door(App { s: Some("panel".into()), ..projection.clone() }), 16.0, 33.0), Some(603));
+        assert_eq!(pick(door(App { m: Some(1), ..projection.clone() }), 16.0, 33.0), Some(603));
+        let cone = App {
+            i: Some("spill.dmi".into()), p: Some(11), z: Some(32.0), b: Some(2), f: Some(14),
+            ..Default::default()
+        };
+        assert_eq!(pick(App { u: Some(vec![cone.clone()]), ..base.clone() }, 16.0, 33.0), Some(602));
+        assert_eq!(pick(door(App { f: None, ..cone }), 16.0, 33.0), Some(603));
+        let boxed = App { m: Some(2), ..door(projection) };
+        assert_eq!(pick(boxed.clone(), 16.0, 16.0), Some(603));
+        assert_eq!(pick(boxed, 16.0, 33.0), Some(602));
     }
 
     #[test]

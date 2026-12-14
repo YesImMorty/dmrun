@@ -84,6 +84,8 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
         "-c",
         "user.email=test@example.com",
         "-c",
+        "commit.gpgSign=false",
+        "-c",
         "init.defaultBranch=master",
     ])
     .args(args)
@@ -362,7 +364,7 @@ fn operator_e2e_git_test_merge_rollback_config_editor_supervisor_and_sse() {
         "#!/usr/bin/env sh\n\
          echo \"[dmrun-mock] boot args: $*\"\n\
          echo \"[dmrun-mock] stderr ready\" >&2\n\
-         if echo \"$*\" | grep -q -- \"--ticks 0\"; then\n\
+         if [ \"$1\" = prewarm ]; then\n\
            echo \"[dmrun-mock] prewarm done\"\n\
            exit 0\n\
          fi\n\
@@ -427,6 +429,8 @@ fn operator_e2e_git_test_merge_rollback_config_editor_supervisor_and_sse() {
     assert_eq!(st, 200, "{sync1}");
     assert_eq!(sync1["commit"], c2);
     assert_eq!(sync1["has_conflicts"], false);
+    // Only the throwaway clone used by this test should opt out of signing.
+    git_in(&worktree, &["config", "--local", "commit.gpgSign", "false"]);
 
     // 3. Add PR #42 (clean) and PR #99 (conflict) test-merges & sync again.
     let (st, _) = http_json(
@@ -985,7 +989,8 @@ fn webhook_push_triggers_round_end_deploy_and_structured_config_entries_save() {
     fs::write(
         &mock_dmrun,
         "#!/usr/bin/env sh\n\
-         if echo \"$*\" | grep -q -- \"--ticks 0\"; then\n\
+         if [ \"$1\" = prewarm ]; then\n\
+           if [ -f \"$0.fail\" ]; then exit 42; fi\n\
            echo \"prewarm ok\"\n\
            exit 0\n\
          fi\n\
@@ -1019,6 +1024,10 @@ fn webhook_push_triggers_round_end_deploy_and_structured_config_entries_save() {
         Some(&json!({
             "id": "deploy-inst",
             "name": "Deploy Station",
+            // Keep prewarm enabled with a fixture-specific cache directory.
+            // The shell fixture needs its adjacent .fail marker. The private
+            // namespace is tested with a real binary in studio-offline.mjs.
+            "extra_env": {"DMRUN_CACHE_DIR": tmp.path().join("mock-cache")},
             "repo_url": bare_url,
             "branch": "master",
             "auto_deploy_mode": "round_end",
@@ -1049,6 +1058,23 @@ fn webhook_push_triggers_round_end_deploy_and_structured_config_entries_save() {
     );
     assert_eq!(st, 200);
 
+    // A failed prewarm must not activate or queue the newly synced tree.
+    let fail_marker = tmp.path().join("mock-dmrun-deploy.sh.fail");
+    fs::write(&fail_marker, "").unwrap();
+    for mode in ["round_end", "immediate"] {
+        let (st, err) = http_json(
+            "POST",
+            &format!("{base}/api/v1/instances/deploy-inst/deploy"),
+            tok,
+            &[],
+            Some(&json!({"mode": mode})),
+        );
+        assert_eq!(st, 400, "{err}");
+        assert!(err.to_string().contains("prewarm failed"), "{err}");
+        assert!(err.to_string().contains("exited with code 42"), "{err}");
+    }
+    fs::remove_file(fail_marker).unwrap();
+
     // Push a new commit to origin master.
     fs::write(seed.join("new_patch.dm"), "// hotfix\n").unwrap();
     git_in(&seed, &["add", "."]);
@@ -1076,6 +1102,38 @@ fn webhook_push_triggers_round_end_deploy_and_structured_config_entries_save() {
     assert_eq!(reply["deploy"]["sync"]["commit"], c2);
     assert_eq!(reply["deploy"]["prewarm"]["ok"], true);
     assert_eq!(reply["deploy"]["arm_upgrade"]["pending_deploy"], true);
+
+    // An unchanged pull preserves the plan. A later broken candidate cannot
+    // inherit it, even when the first deploy was armed successfully.
+    let instance = format!("{base}/api/v1/instances/deploy-inst");
+    let (st, _) = http_json("POST", &format!("{instance}/git/sync"), tok, &[], None);
+    assert_eq!(st, 200);
+    let (_, before) = http_json("GET", &instance, tok, &[], None);
+    let before = &before["instance"]["runtime"];
+    assert_eq!(before["pending_deploy"], true);
+    assert!(before["pid"].is_number());
+    fs::write(seed.join("new_patch.dm"), "#error broken candidate\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v3"]);
+    let c3 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+    fs::write(tmp.path().join("mock-dmrun-deploy.sh.fail"), "").unwrap();
+    let (st, err) = http_json(
+        "POST", &format!("{instance}/deploy"), tok, &[], Some(&json!({"mode":"round_end"})),
+    );
+    assert_eq!(st, 400, "{err}");
+    assert!(err.to_string().contains("prewarm failed"), "{err}");
+    let (_, after) = http_json("GET", &instance, tok, &[], None);
+    let after = &after["instance"]["runtime"];
+    assert_eq!(after["git_commit"], before["git_commit"]);
+    assert_ne!(after["git_commit"], c3);
+    assert_eq!(after["deployment"]["candidate_commit"], c3);
+    assert_eq!(after["deployment"]["blocked"], "prewarm_failed");
+    let live = tmp.path().join("studio-webhook-deploy/instances/deploy-inst/repo");
+    assert!(!live.join("new_patch.dm").exists());
+    assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), before["git_commit"]);
+    assert_eq!(after["pid"], before["pid"]);
+    assert_eq!(after["pending_deploy"], false);
 
     // Verify structured `entries` save works for SS13 config AND `dmrun.json`.
     let (st, saved_entries) = http_json(

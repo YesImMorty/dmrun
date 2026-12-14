@@ -1,0 +1,84 @@
+// Move keeps its requested area as the callback destination. Resolving
+// that destination probes candidate turfs only after detaching the mover.
+/world
+    maxx = 4
+    maxy = 2
+    maxz = 2
+
+var/list/events
+var/atom/refuse
+var/area/zone
+
+/proc/at(atom/p)
+    if(!p)
+        return "-"
+    if(isturf(p))
+        return "[p.x][p.y][p.z]"
+    return p == zone ? "A" : "S"
+
+/atom/Exit(atom/movable/m, atom/target)
+    if(events)
+        events += "[at(src)]-([at(target)])"
+    return ..()
+
+/atom/Enter(atom/movable/m, atom/from)
+    if(events)
+        events += "[at(src)]+([at(from)]/[at(m.loc)])"
+    if(src == refuse)
+        return 0
+    return ..()
+
+/atom/Exited(atom/movable/m, atom/target)
+    if(events)
+        events += "[at(src)]<([at(target)]/[at(m.loc)])"
+    return ..()
+
+/atom/Entered(atom/movable/m, atom/from)
+    if(events)
+        events += "[at(src)]>([at(from)]/[at(m.loc)])"
+    return ..()
+
+/proc/trial(label, obj/O, atom/start, method = "move")
+    O.loc = start
+    events = list()
+    var/ok = "-"
+    if(method == "move")
+        ok = O.Move(zone)
+    else if(method == "contents")
+        zone.contents += O
+    else
+        O.loc = zone
+    world.log << "[label] [ok] [at(O.loc)] [jointext(events, " ")]"
+    events = null
+
+/world/New()
+    var/turf/start = locate(1,1,1)
+    var/turf/first = locate(2,1,1)
+    var/turf/next = locate(3,1,1)
+    var/obj/O = new()
+    O.density = 1
+    zone = new /area
+    trial("empty", O, start)
+    zone.contents += first
+    trial("one", O, start)
+    first.density = 1
+    trial("blocked", O, start)
+    zone.contents += locate(4,2,2)
+    zone.contents += next
+    trial("skip", O, start)
+    first.density = 0
+    trial("multi", O, start)
+    trial("placed", O, next, "contents")
+    trial("placed-loc", O, next, "loc")
+    trial("same", O, first)
+    refuse = first
+    trial("refused-turf", O, start)
+    refuse = zone
+    trial("refused-area", O, start)
+    refuse = null
+    var/obj/obstacle = new(first)
+    obstacle.density = 1
+    trial("obstacle", O, start)
+    O.density = 0
+    trial("passive", O, start)
+    del(world)

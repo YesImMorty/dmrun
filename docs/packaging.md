@@ -63,6 +63,30 @@ bash tools/build-installer-linux.sh \
   --out dist/installers
 ```
 
+#### Updating an existing Linux installation
+
+Install into a dedicated directory. Keep the install manifest, launcher and
+client together. The `.run` installer checks its embedded payload hash,
+the existing manifest and the staged client's version before upgrading.
+Verify the installer against the trusted release manifest separately. A
+checksum stored inside the installer alone cannot establish its origin.
+
+Allow space for both versions. Updating uses `flock` and an atomic exchange
+of two directories on the same filesystem. Use GNU `mv --exchange --no-copy`
+or Python 3 with a libc exposing Linux `renameat2`. Linked paths, an unrelated
+nonempty directory, an unreadable installation or a downgrade relative to
+the installed manifest stop the upgrade. An extracted portable archive
+without a matching manifest needs a fresh, empty installation directory.
+
+On success, keep the sibling `.dmrun-client-previous.*` directory named in
+the installer output until you have checked launch, user data and any extra
+files in the old directory. These backups are retained until you remove them.
+On a desktop integration error the installer attempts to exchange the old
+directory back. If that fails, keep both directories and use the recovery
+path printed by the installer. A failed first install retains the candidate
+separately for diagnosis. Check any XDG, desktop shortcut and shell changes
+outside the installation directory independently.
+
 ### Nix Flake (Linux)
 
 ```sh
@@ -93,3 +117,11 @@ Communities distributing a customized desktop bundle can pass `--presets-file` /
 ## 4. Incremental Binary Delta Patches (`.dmrpatch`)
 
 The `dmrun-delta` binary inside `native-client/` computes compact binary delta patches between releases so the auto-updater downloads only changed bytes and verifies SHA-256 checksums before swapping binaries. Automated GitHub Release packaging and delta generation are configured in [`.github/workflows/release-client.yml`](../.github/workflows/release-client.yml).
+
+Create deltas from the executable **inside the published archive**. Packaging
+may rewrite the interpreter and library search path. On Linux the updater
+uses a temporary hard link to the old executable until spawning its replacement
+succeeds. A failed spawn restores the previous file. A later crash needs a
+separate recovery decision. A binary delta changes only the program, so
+check its actual version as well as the installation manifest when planning
+a rollback. See the [isolated update rehearsal](release-gates.md#linux-update-rehearsal).

@@ -1,0 +1,7 @@
+bare #323b45 #e5be82 #e5be82 #e5be82 #e5be82 #323b45
+equipped #723776 #e5be82 #11a8c8 #ffc424 #ffc424 #11a8c8
+reordered #723776 #e5be82 #11a8c8 #11a8c8 #ffc424 #11a8c8
+removed #323b45 #e5be82 #e5be82 #e5be82 #e5be82 #323b45
+reequipped #723776 #e5be82 #11a8c8 #ffc424 #ffc424 #11a8c8
+tint #282e41 #1b2a36 #0d253d #102722 #16291f #182d44
+matrix #43764c #dee541 #c81164 #e4ff12 #e4ff12 #c81164

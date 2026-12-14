@@ -134,6 +134,26 @@ pub struct TestMerge {
 /// Live telemetry polled from `/status`, `/healthz`, `/readyz` on a running instance.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LiveTelemetry {
+    // Derived from a single successful poll. Never restore permission to
+    // restart from persisted telemetry or a dashboard fallback value.
+    #[serde(skip)]
+    pub readiness_verified: bool,
+    #[serde(skip)]
+    pub idle_verified: bool,
+    #[serde(skip)]
+    pub epoch: Option<u64>,
+    #[serde(skip)]
+    pub serial: Option<u64>,
+    #[serde(default)]
+    pub admission_idle: Option<bool>,
+    #[serde(skip)]
+    pub last_drain_result: Option<(u64, String)>,
+    #[serde(default)]
+    pub save_warnings: Option<u64>,
+    #[serde(default)]
+    pub runtime_errors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<serde_json::Value>,
     pub online: bool,
     pub ready: bool,
     pub phase: String,
@@ -147,6 +167,38 @@ pub struct LiveTelemetry {
     pub sampled_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_status: Option<serde_json::Value>,
+}
+
+/// Persisted evidence for the operator, never authority to end a process.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeploymentStatus {
+    pub phase: String,
+    pub plan: Option<u64>,
+    pub candidate_commit: Option<String>,
+    pub base_commit: Option<String>,
+    pub candidate_sha256: Option<String>,
+    pub active_sha256: Option<String>,
+    pub previous_sha256: Option<String>,
+    pub last_success_ms: Option<u64>,
+    pub last_change_ms: Option<u64>,
+    pub blocked: Option<String>,
+    pub last_failure: Option<String>,
+    pub rollback_count: u32,
+    /// No prior version existed to restore after a held boot failed.
+    /// A plain Start must not bypass validation of that checkout.
+    pub retry_held: bool,
+}
+
+impl DeploymentStatus {
+    pub fn transition(&mut self, phase: &str, reason: Option<&str>) {
+        self.phase = phase.into();
+        self.last_change_ms = Some(crate::now_ms());
+        self.blocked = reason.map(str::to_owned);
+        if matches!(phase, "failed" | "rolled_back" | "interrupted") {
+            self.last_failure.clone_from(&self.blocked);
+        }
+    }
 }
 
 /// Live and recent runtime metadata for an instance.
@@ -169,6 +221,12 @@ pub struct InstanceRuntime {
     #[serde(default)]
     pub last_pull_at_ms: Option<u64>,
     #[serde(default)]
+    pub next_pull_at_ms: Option<u64>,
+    #[serde(default)]
+    pub pull_failures: u32,
+    #[serde(default)]
+    pub deployment: DeploymentStatus,
+    #[serde(default)]
     pub pending_deploy: bool,
     #[serde(default)]
     pub crash_count: u32,
@@ -187,6 +245,9 @@ impl Default for InstanceRuntime {
             git_branch: None,
             git_dirty: false,
             last_pull_at_ms: None,
+            next_pull_at_ms: None,
+            pull_failures: 0,
+            deployment: DeploymentStatus::default(),
             pending_deploy: false,
             crash_count: 0,
             telemetry: None,
@@ -331,6 +392,65 @@ pub struct Store {
     data_dir: PathBuf,
     state_path: PathBuf,
     state: RwLock<StudioState>,
+    _owner: std::fs::File,
+}
+
+fn exclusive(path: &Path) -> anyhow::Result<std::fs::File> {
+    if let Ok(meta) = path.symlink_metadata() {
+        anyhow::ensure!(meta.is_file(), "expected regular Studio lock");
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(file.metadata()?.nlink() == 1, "linked Studio lock");
+    }
+    // A concurrent Git spawn can hold an inherited descriptor between
+    // fork and exec even after its owner closed it. Bound the wait, and
+    // still require an actual exclusive OS lock on every success.
+    for attempt in 0..=4 {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 4 =>
+                std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) => return Err(e).context("another Studio or managed world still holds this lock"),
+        }
+    }
+    Ok(file)
+}
+
+/// Resolve aliases even before a clone has created its destination.
+fn checkout_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut existing = path.as_path();
+    let mut suffix = Vec::new();
+    while !existing.try_exists()? {
+        anyhow::ensure!(!existing.is_symlink(), "broken checkout link");
+        suffix.push(existing.file_name().context("ambiguous checkout path")?);
+        existing = existing.parent().context("missing checkout parent")?;
+    }
+    let mut resolved = existing.canonicalize()?;
+    resolved.extend(suffix.into_iter().rev());
+    Ok(resolved)
+}
+
+// A second config must not reserve a listener already assigned to another
+// instance. Check only on create/update, not while loading old state. This
+// leaves existing pairs manageable so an operator can correct either one.
+fn listener_owner<'a>(state: &'a StudioState, cfg: &InstanceConfig) -> Option<&'a str> {
+    let normalize = |value: &str| match value.trim().trim_matches(['[', ']']) {
+        "localhost" => "127.0.0.1".to_string(),
+        v => v.to_ascii_lowercase(),
+    };
+    let host = normalize(&cfg.bind_addr);
+    let wildcard = |s: &str| matches!(s, "" | "*" | "0.0.0.0" | "::");
+    state.instances.values().find_map(|r| {
+        let other = &r.config;
+        let bind = normalize(&other.bind_addr);
+        (other.id != cfg.id && other.http_port == cfg.http_port
+            && (host == bind || wildcard(&host) || wildcard(&bind)))
+            .then_some(other.id.as_str())
+    })
 }
 
 impl Store {
@@ -338,6 +458,7 @@ impl Store {
         let data_dir = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("create studio data dir {}", data_dir.display()))?;
+        let owner = exclusive(&data_dir.join(".studio.lock"))?;
         let state_path = data_dir.join(STATE_FILE_NAME);
         let mut state = if state_path.exists() {
             let raw = std::fs::read_to_string(&state_path)
@@ -358,22 +479,84 @@ impl Store {
         for rec in state.instances.values_mut() {
             if matches!(
                 rec.runtime.state.as_str(),
-                "running" | "starting" | "deploying"
+                "running" | "starting" | "deploying" | "orphaned"
             ) {
                 rec.runtime.state = "stopped".to_string();
             }
             rec.runtime.pid = None;
             rec.runtime.started_at_ms = None;
             rec.runtime.telemetry = None;
+            if rec.runtime.pending_deploy || matches!(rec.runtime.deployment.phase.as_str(),
+                "draining" | "verifying" | "opening" | "switching" | "waiting" | "recovering")
+            {
+                rec.runtime.pending_deploy = false;
+                rec.runtime.deployment.transition("interrupted", Some("supervisor_changed"));
+            }
             if rec.config.webhook_secret.trim().is_empty() {
                 rec.config.webhook_secret = generate_hex_token(16);
             }
         }
-        Ok(Self {
+        let store = Self {
             data_dir,
             state_path,
             state: RwLock::new(state),
-        })
+            _owner: owner,
+        };
+        let mut interrupted = Vec::new();
+        for rec in store.list_records() {
+            if store.reserve_world(&rec.config, None).is_err() {
+                interrupted.push(rec.config.id);
+            }
+        }
+        if !interrupted.is_empty() {
+            let mut state = store.state.write().unwrap();
+            for id in interrupted {
+                let rec = state.instances.get_mut(&id).context("invalid Studio instance id")?;
+                rec.runtime.state = "orphaned".into();
+                rec.runtime.deployment.transition("interrupted", Some("world_lease_held"));
+            }
+            // Another Studio restart after the child exits must still require
+            // explicit review of the interrupted checkout before auto-pull.
+            store.persist_locked(&state)?;
+        }
+        Ok(store)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn prepared_cache_dir(&self, config: &InstanceConfig, create: bool) -> anyhow::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        validate_instance_id(&config.id)?;
+        self.validate_checkout(config, &self.state.read().unwrap())?;
+        let mut dir = self.data_dir.canonicalize()?;
+        for name in ["instances", &config.id, "prepared-cache"] {
+            dir.push(name);
+            if create && !dir.try_exists()? {
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            }
+            anyhow::ensure!(dir.is_dir() && dir.canonicalize()? == dir, "redirected Studio cache directory");
+        }
+        Ok(dir)
+    }
+
+    /// Acquire the instance exclusively before its checkout can be reused.
+    /// Invalidate every pending ticket while locked, including a child that
+    /// was spawned but not yet scheduled when the prior Studio disappeared.
+    pub(super) fn reserve_world(&self, config: &InstanceConfig, ticket: Option<&str>) -> anyhow::Result<PathBuf> {
+        use std::io::Write;
+        validate_instance_id(&config.id)?;
+        self.validate_checkout(config, &self.state.read().unwrap())?;
+        let root = self.data_dir.canonicalize()?;
+        let dir = root.join("instances").join(&config.id);
+        std::fs::create_dir_all(&dir)?;
+        anyhow::ensure!(dir.canonicalize()? == dir, "redirected Studio instance directory");
+        let path = dir.join(".world.lock");
+        let mut file = exclusive(&path)?;
+        file.set_len(0)?;
+        if let Some(token) = ticket { file.write_all(token.as_bytes())?; }
+        // A concurrent fork can briefly inherit this descriptor before
+        // exec. Release the reservation before joining it in shared mode.
+        file.unlock()?;
+        Ok(path)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -396,6 +579,39 @@ impl Store {
         } else {
             self.data_dir.join("instances").join(&config.id).join("repo")
         }
+    }
+
+    fn validate_checkout(&self, config: &InstanceConfig, state: &StudioState) -> anyhow::Result<()> {
+        let live = checkout_path(&self.resolve_worktree_dir(config))?;
+        let root = self.data_dir.canonicalize()?;
+        let own = root.join("instances").join(&config.id).join("repo");
+        anyhow::ensure!(!root.starts_with(&live) && !live.starts_with(root.join("candidates"))
+            && (!live.starts_with(root.join("instances")) || live == own),
+            "keep Studio locks and staged checkouts separate from live worlds");
+        for rec in state.instances.values().filter(|r| r.config.id != config.id) {
+            let other = checkout_path(&self.resolve_worktree_dir(&rec.config))?;
+            anyhow::ensure!(!live.starts_with(&other) && !other.starts_with(&live),
+                "checkout overlaps instance '{}'", rec.config.id);
+        }
+        Ok(())
+    }
+
+    /// This directory is never watched or used as the live world's cwd.
+    pub(super) fn candidate_dir(&self, config: &InstanceConfig) -> anyhow::Result<PathBuf> {
+        validate_instance_id(&config.id)?;
+        let root = self.data_dir.join("candidates");
+        let dir = root.join(&config.id);
+        if !dir.try_exists()? {
+            super::lock_checkout(&dir, true)?;
+        }
+        let dir = dir.canonicalize()?;
+        let live = checkout_path(&self.resolve_worktree_dir(config))?;
+        if dir != self.data_dir.canonicalize()?.join("candidates").join(&config.id)
+            || dir.starts_with(&live) || live.starts_with(&dir)
+        {
+            bail!("candidate must be a separate checkout outside the live world");
+        }
+        Ok(dir)
     }
 
     pub fn to_view(&self, rec: &InstanceRecord) -> InstanceView {
@@ -527,7 +743,7 @@ impl Store {
             }
         }
 
-        let record = InstanceRecord {
+        let mut record = InstanceRecord {
             config,
             test_merges,
             runtime: InstanceRuntime {
@@ -540,18 +756,28 @@ impl Store {
         if guard.instances.contains_key(&id) {
             bail!("instance '{id}' already exists");
         }
+        self.validate_checkout(&record.config, &guard)?;
+        while let Some(owner) = listener_owner(&guard, &record.config) {
+            if req.http_port.is_some() {
+                bail!("HTTP listener already configured for instance '{owner}'");
+            }
+            record.config.http_port = record.config.http_port.checked_add(1)
+                .context("no default HTTP port available")?;
+        }
         guard.instances.insert(id.clone(), record.clone());
-        self.persist_locked(&guard)?;
+        if let Err(error) = self.persist_locked(&guard) {
+            guard.instances.remove(&id);
+            return Err(error);
+        }
         Ok(self.to_view(&record))
     }
 
     pub fn update(&self, id: &str, patch: UpdateInstanceRequest) -> anyhow::Result<InstanceView> {
         let mut guard = self.state.write().unwrap();
-        let rec = guard
-            .instances
-            .get_mut(id)
+        // Validate the full patch on a copy. Failed edits cannot partially
+        // change the configuration underneath an already prepared plan.
+        let mut rec = guard.instances.get(id).cloned()
             .with_context(|| format!("instance '{id}' not found"))?;
-
         if let Some(name) = patch.name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -666,9 +892,21 @@ impl Store {
             rec.config.extra_env = v;
         }
 
-        let updated = rec.clone();
-        self.persist_locked(&guard)?;
-        Ok(self.to_view(&updated))
+        rec.runtime.next_pull_at_ms = None;
+        rec.runtime.pull_failures = 0;
+        self.validate_checkout(&rec.config, &guard)?;
+        let current = &guard.instances[id].config;
+        if (current.http_port, &current.bind_addr) != (rec.config.http_port, &rec.config.bind_addr) {
+            if let Some(owner) = listener_owner(&guard, &rec.config) {
+                bail!("HTTP listener already configured for instance '{owner}'");
+            }
+        }
+        let prior = guard.instances.insert(id.to_string(), rec.clone()).unwrap();
+        if let Err(error) = self.persist_locked(&guard) {
+            guard.instances.insert(id.to_string(), prior);
+            return Err(error);
+        }
+        Ok(self.to_view(&rec))
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
@@ -754,9 +992,13 @@ impl Store {
             .instances
             .get_mut(id)
             .with_context(|| format!("instance '{id}' not found"))?;
+        let before = persist.then(|| rec.clone());
         let result = f(rec);
-        if persist {
-            self.persist_locked(&guard)?;
+        if let Some(before) = before {
+            if let Err(error) = self.persist_locked(&guard) {
+                guard.instances.insert(id.to_string(), before);
+                return Err(error);
+            }
         }
         Ok(result)
     }
@@ -826,6 +1068,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_boot_cannot_reuse_a_superseded_launch_ticket() {
+        use dmrun_core::deployment::join_world;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let cfg = store.create(CreateInstanceRequest {
+            id: Some("game".into()), name: "Game".into(), ..Default::default()
+        }).unwrap().config;
+        let old = "a".repeat(32);
+        let new = "b".repeat(32);
+        let path = store.reserve_world(&cfg, Some(&old)).unwrap();
+        let parent = join_world(&path, &old).unwrap();
+        let child = join_world(&path, &old).unwrap();
+        assert!(store.reserve_world(&cfg, Some(&new)).is_err());
+        drop(parent);
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.get("game").unwrap().runtime.state, "orphaned");
+        assert!(store.reserve_world(&cfg,None).is_err());
+        drop(child);
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        let runtime = store.get("game").unwrap().runtime;
+        assert_eq!(runtime.state,"stopped");
+        assert_eq!(runtime.deployment.phase,"interrupted");
+        store.reserve_world(&cfg,None).unwrap();
+        assert!(join_world(&path,&old).is_err());
+        store.reserve_world(&cfg,Some(&new)).unwrap();
+        assert!(join_world(&path,&old).is_err());
+        assert!(join_world(&path,&new).is_ok());
+    }
+
+    #[test]
+    fn another_id_cannot_mutate_a_live_checkout_through_an_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("control")).unwrap();
+        let live = dir.path().join("worktree");
+        let request = |id: &str, path: &Path| CreateInstanceRequest {
+            id: Some(id.into()), name: id.into(), worktree_dir: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        store.create(request("main", &live)).unwrap();
+        assert!(store.create(request("other", &live.join("nested"))).is_err());
+        assert!(store.create(request("other", &dir.path().join("control/candidates/main"))).is_err());
+        store.create(request("other", &dir.path().join("separate"))).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        #[cfg(unix)]
+        let live = {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&live, &alias).unwrap();
+            alias
+        };
+        assert!(store.update("other", UpdateInstanceRequest {
+            worktree_dir: Some(Some(live.display().to_string())), ..Default::default()
+        }).is_err());
+    }
+
+    #[test]
     fn store_crud_persists_atomically_and_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -863,6 +1162,8 @@ mod tests {
             .unwrap();
 
         // Reopen from disk and verify persistence.
+        assert!(Store::open(dir.path()).is_err());
+        drop(store);
         let reopened = Store::open(dir.path()).unwrap();
         let loaded = reopened.get_view("tg-main").unwrap();
         assert_eq!(loaded.config.auto_deploy_mode, "round_end");

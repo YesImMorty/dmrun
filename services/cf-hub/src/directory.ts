@@ -557,7 +557,10 @@ export async function handleHeartbeat(
     typeof payload["sso_label"] === "string" && payload["sso_label"].trim().length > 0
       ? payload["sso_label"].trim().slice(0, 80)
       : null;
-  const online = payload["online"] === undefined ? true : Boolean(payload["online"]);
+  // A responsive instance can still be booting, verifying a release or
+  // shutting down. Keep existing heartbeat semantics for older senders.
+  const online = payload["admission_open"] !== false &&
+    (payload["online"] === undefined || Boolean(payload["online"]));
 
   const defaultTtlMs = parsePositiveInt(env.SERVER_STALE_TTL_MS, DEFAULT_STALE_TTL_MS);
   const requestedTtlMs = parseNonNegInt(payload["ttl_ms"], defaultTtlMs, MAX_HEARTBEAT_TTL_MS);
@@ -1016,6 +1019,9 @@ async function probeServerStatus(
     }
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       return { ok: false, detail: "status endpoint JSON must be an object" };
+    }
+    if ("admission_open" in parsed && parsed.admission_open === false) {
+      return { ok: false, detail: "server is not accepting players yet" };
     }
     return { ok: true };
   } catch (error) {

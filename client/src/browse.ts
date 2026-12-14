@@ -539,6 +539,13 @@ function dmrunClearInFlight() {
     dmrunInFlightTimer = 0;
   }
 }
+function dmrunIsHiddenFocusSink(el) {
+  if (!el || !el.isConnected || el.tagName !== 'DIV' || el.tabIndex !== -1) return false;
+  if (el.textContent) return false;
+  if (typeof el.getBoundingClientRect !== 'function') return false;
+  var rect = el.getBoundingClientRect();
+  return rect.width === 0 && rect.height === 0;
+}
 if (window.__dmrunTgui) (function () {
   var styleHost = document.head || document.documentElement;
   if (styleHost && typeof styleHost.appendChild === 'function' && typeof document.createElement === 'function') {
@@ -591,13 +598,6 @@ if (window.__dmrunTgui) (function () {
       });
     }
   });
-  function dmrunIsHiddenFocusSink(el) {
-    if (!el || !el.isConnected || el.tagName !== 'DIV' || el.tabIndex !== -1) return false;
-    if (el.textContent) return false;
-    if (typeof el.getBoundingClientRect !== 'function') return false;
-    var rect = el.getBoundingClientRect();
-    return rect.width === 0 && rect.height === 0;
-  }
   document.addEventListener('click', function (e) {
     if (!dmrunNativeFocus || !dmrunIsHiddenFocusSink(dmrunLastFocusTarget)) return;
     if (document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement) return;
@@ -1423,6 +1423,77 @@ window.addEventListener('keydown', function (e) {
   function isEditableEvent(e) {
     return isEditableEl(e.target) || isEditableEl(document.activeElement);
   }
+  // TGUI sends the direction keys itself, but hotkeys.js deliberately drops
+  // modifier-only events. Pass just the missing Alt state to the owner. Never
+  // send a second direction or intercept a shortcut consumed by the panel.
+  if (window.__dmrunTgui && !window.__dmrunUtility) {
+    var heldAlt = new Set();
+    var walking = false;
+    var composing = false;
+    function setWalk(active) {
+      if (!active) heldAlt.clear();
+      if (walking === active) return;
+      walking = active;
+      parent.postMessage({ dmrunWalk: active, generation: window.__dmrunDocument }, '*');
+    }
+    // Releasing Alt alone must not stop a still-held direction. A focus
+    // boundary instead ends both, even when the input swallows keyup.
+    var mayHaveDirections = false;
+    var pressedDirections = new Set();
+    function endMovement() {
+      pressedDirections.clear();
+      if (mayHaveDirections) {
+        mayHaveDirections = false;
+        parent.postMessage({ dmrunReleaseDirections: true, generation: window.__dmrunDocument }, '*');
+      }
+      setWalk(false);
+    }
+    function walkControl(el) {
+      return isEditableEl(el) || dmrunIsHiddenFocusSink(el) || !!el?.closest?.('select, [role="textbox"], [role="combobox"], [aria-modal="true"], dialog[open]');
+    }
+    function canWalk(e, direction) {
+      // A CJK IME can report Process/229 for physical WASD on the panel body
+      // without composing. Never infer Alt from a bare 229 or an editor.
+      return !e.defaultPrevented && !composing && !e.isComposing &&
+        (e.keyCode !== 229 || (direction && e.key === 'Process')) &&
+        !e.ctrlKey && !e.metaKey && e.key !== 'AltGraph' && !e.getModifierState?.('AltGraph') &&
+        !walkControl(e.target) && !walkControl(document.activeElement);
+    }
+    window.addEventListener('keydown', function (e) {
+      if (e.key !== 'Alt' || e.repeat || !canWalk(e)) return;
+      heldAlt.add(e.code || e.key);
+      setWalk(true);
+      e.preventDefault();
+    });
+    // Focus may have moved between the map and this frame with Alt held.
+    // Queue the modifier before TGUI's document listener sends KeyDown.
+    window.addEventListener('keydown', function (e) {
+      if (!/^Key[WASD]$/.test(e.code)) return;
+      if (canWalk(e, true)) {
+        // On focus change or reboot the OS may continue auto-repeat, but
+        // the new TGUI document has no record of the original keydown.
+        if (e.repeat && !pressedDirections.has(e.code)) {
+          e.preventDefault();
+          return;
+        }
+        pressedDirections.add(e.code);
+        if (e.altKey && !walking) setWalk(true);
+      }
+      mayHaveDirections = true;
+    }, true);
+    window.addEventListener('keyup', function (e) {
+      pressedDirections.delete(e.code);
+      if (e.key !== 'Alt' && e.code !== 'AltLeft' && e.code !== 'AltRight') return;
+      heldAlt.delete(e.code || e.key);
+      if (!heldAlt.size) setWalk(false);
+    }, true);
+    document.addEventListener('focusin', function (e) { if (walkControl(e.target)) endMovement(); }, true);
+    document.addEventListener('compositionstart', function () { composing = true; endMovement(); }, true);
+    document.addEventListener('compositionend', function () { composing = false; }, true);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) endMovement(); });
+    window.addEventListener('blur', function () { composing = false; endMovement(); });
+    window.addEventListener('pagehide', function () { endMovement(); });
+  }
   function isBlockedShortcut(e, fCode) {
     if (fCode) return true;
     var code = e.code || '', key = e.key || '';
@@ -1613,6 +1684,57 @@ export function isSubMapSyncPayload(value: unknown): value is SubMapSyncPayload 
   return typeof v.id === 'string' && v.id.length > 0 &&
     Array.isArray(v.pos) && v.pos.length >= 2 && Number.isFinite(v.pos[0]) && Number.isFinite(v.pos[1]) &&
     Array.isArray(v.size) && v.size.length >= 2 && Number.isFinite(v.size[0]) && Number.isFinite(v.size[1]);
+}
+
+/** TGUI retains ownership of its winset direction commands. This message
+ * can only hold or release Alt, never supply a key name or a command. */
+export function isIframeWalkMessage(value: unknown, generation?: number): value is { dmrunWalk: boolean; generation: number } {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || generation === undefined) return false;
+  const msg = value as Record<string, unknown>;
+  return Object.keys(msg).length === 2 && msg.generation === generation && typeof msg.dmrunWalk === 'boolean';
+}
+
+/** The TGUI protocol puts movement verbs on winset instead of the map input
+ * path. Scope an outstanding down to one FrameState (one document generation).
+ * A new document must never inherit a hold, including on the same iframe. */
+export class TguiDirections {
+  private held = new WeakMap<object, Map<string, string>>();
+  constructor(
+    private readonly macros: ReadonlyMap<string, { command: string }>,
+    private readonly send: (command: string) => void,
+  ) {}
+
+  private supportsMovement() {
+    const args = ' [[*]] [[map.mouse-pos]] [[map.size]]';
+    return this.macros.get('ANY')?.command === 'KeyDown' + args &&
+      this.macros.get('ANY+UP')?.command === 'KeyUp' + args;
+  }
+
+  /** Preserve arbitrary commands, other bindings and nonzero map arguments. */
+  accept(owner: object, command: string, focused: boolean): boolean {
+    const match = /^Key(Down|Up) ("[WASD]"|[WASD]) 0 0 0 0$/.exec(command);
+    if (!match || !this.supportsMovement()) return true;
+    const key = match[2].replace(/"/g, '');
+    let keys = this.held.get(owner);
+    // A late input-focus/blur KeyUp is redundant after forced cleanup.
+    if (match[1] === 'Up') return keys?.delete(key) ?? false;
+    if (!focused || keys?.has(key)) return false;
+    if (!keys) this.held.set(owner, keys = new Map());
+    keys.set(key, 'KeyUp ' + match[2] + ' 0 0 0 0');
+    return true;
+  }
+
+  release(owner?: object): void {
+    if (!owner) return;
+    const keys = this.held.get(owner);
+    if (!keys) return;
+    this.held.delete(owner);
+    if (this.supportsMovement()) for (const command of keys.values()) this.send(command);
+  }
+
+  reset(): void {
+    this.held = new WeakMap();
+  }
 }
 
 export interface IframeHotkeyPayload {

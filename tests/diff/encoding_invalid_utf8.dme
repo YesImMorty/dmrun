@@ -1,0 +1,27 @@
+// A broken byte switches the entire returned string to single-byte text.
+// Record code points without relying on the log's encoding or marker stripping.
+/proc/show(label, value)
+	var/list/points = list()
+	for(var/i in 1 to length_char(value))
+		points += text2ascii_char(value, i)
+	world.log << "[label] [length(value)] [jointext(points,",")]"
+
+/proc/replace_capture(whole, group)
+	show("callback", group)
+	return "é"
+
+/world/New()
+	var/regex/r = regex("(.+)")
+	var/s = "éA你"
+	r.Find(s, 2)
+	show("match", r.match)
+	show("group", r.group[1])
+	show("replacement", r.Replace(s, /proc/replace_capture, 2))
+	show("reassembled", r.Replace(s, "$1", 2))
+	var/regex/empty = regex(@"\B", "g")
+	show("zero width", empty.Replace_char(s, "é"))
+	for(var/encoded in list("%fe%c3%a9", "%c3%a9%fe", "%fe%ff%01%c3%a9", "%c3%a9%ff%2d", "%c3%a9%ff%2e", "%c3%a9%ff", "%c3%a9%ff%ff", "%fe%ff%ff%c3%a9"))
+		show(encoded, url_decode(encoded))
+	show("html", html_decode("é&#255;b"))
+	world.log << json_encode(params2list("a=%c3%a9&b=%c3%a9%fe&c=%e4%bd%a0"))
+	del world

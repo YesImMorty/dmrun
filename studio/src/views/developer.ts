@@ -1,8 +1,5 @@
-import { api } from "../api";
-import type { Context } from "../context";
-import type { Hot, Profile, ProfileRow, Repro } from "../types";
-import { t } from "../i18n";
 import {
+  api,
   area,
   badge,
   btn,
@@ -10,6 +7,7 @@ import {
   el,
   field,
   grid,
+  imports,
   mono,
   muted,
   panel,
@@ -18,11 +16,13 @@ import {
   run,
   select,
   stack,
+  t,
   toast,
-} from "../ui";
+} from "../tools-host";
+import type { Context } from "../context";
+import type { Hot, Profile, ProfileRow, Repro } from "../types";
 import { computeLineDiff } from "../pixel-core";
 import { snippets } from "../samples";
-import { imports } from "./overview";
 
 function profileReport(p: Profile) {
   const phases = Object.entries(p.phases_ms ?? {}),

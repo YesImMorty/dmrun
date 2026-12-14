@@ -205,6 +205,13 @@ fn address_parser_handles_all_schemes_and_preserves_mount_paths() {
     assert!(!local.secure);
 
     let byond = parse_address("byond://game.example.org:2500").unwrap();
+    for (address, expected) in [
+        ("byond://game.example.org:80", 80),
+        ("byond://[::1]:80?join", 80),
+        ("byond://[::1]", 1337),
+    ] {
+        assert!(matches!(parse_address(address), Ok(ParsedAddress::Byond { port, .. }) if port == expected));
+    }
     assert!(matches!(
         byond,
         ParsedAddress::Byond {

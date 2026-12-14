@@ -233,7 +233,7 @@ export class SkinWindows {
     close.hidden = !canClose;
     minimize.hidden = !canMinimize;
     bar.hidden = !titlebar;
-    bar.append(title, windowButton('⌖', 'windowRecenter', () => this.floating.recenter(id)), minimize, close);
+    bar.append(title, windowButton('+', 'windowRecenter', () => this.floating.recenter(id)), minimize, close);
     const body = document.createElement('div');
     body.className = 'skin-window-body';
     box.tabIndex = -1;

@@ -395,12 +395,16 @@ impl Vm {
             let backing = self.resolve_args_list(&l);
             let list = backing.as_ref().unwrap_or(&l).borrow();
             for item in &list.items {
-                let (name, value) = match (item, list.assoc.get(&item.key())) {
-                    (Value::Text(k), Some(v)) => (Some(k.as_str().to_owned()), v.clone()),
-                    _ => (None, item.clone()),
+                // Only an associated text key contributes a named argument.
+                // Positional mapload flags need neither a hash lookup nor a GC root.
+                let named = match item {
+                    Value::Text(k) if !list.assoc.is_empty() => list.assoc.get(&item.key())
+                        .map(|v| (Some(k.as_str().to_owned()), v)),
+                    _ => None,
                 };
-                self.gc_push_expression_root(value.clone());
-                out.push((name, value));
+                let (name, value) = named.unwrap_or((None, item));
+                if value.is_gc() { self.gc_push_expression_root(value.clone()); }
+                out.push((name, value.clone()));
             }
         }
     }

@@ -2355,6 +2355,15 @@ impl LauncherState {
         // Built-in Studio tool cards (always native in-app; never launches an external browser)
         for (persona, title, subtitle, action_label) in [
             (
+                "atelier-world",
+                l.tr("世界建造", "World Builder"),
+                l.tr(
+                    "布置舱室和气闸，随时进站试走。可另存 DMM 副本。",
+                    "Build rooms and airlocks, walk the station, and save a DMM copy.",
+                ),
+                l.tr("开始建造", "Start building"),
+            ),
+            (
                 "atelier-dmi",
                 l.tr("DMI 像素与动画工坊", "DMI Sprite & Animation Atelier"),
                 l.tr(
@@ -4914,8 +4923,11 @@ mod tests {
                 let cards: Vec<_> = surfaces(&frame, ThemeColors::launcher(dark).bg_card)
                     .filter(|r| r.width() > 300.)
                     .collect();
-                assert_eq!(cards.len(), 6);
-                for (a, card) in open.iter().zip(&cards[2..5]) {
+                assert_eq!(cards.len(), 7);
+                let world = labels(&frame, l.tr("开始建造", "Start building"));
+                assert_eq!(world.len(), 1);
+                assert!(cards[2].contains_rect(button_rect(&frame, world[0])));
+                for (a, card) in open.iter().zip(&cards[3..6]) {
                     let a = button_rect(&frame, *a);
                     assert_eq!(a.x_range(), button_rect(&frame, open[0]).x_range());
                     assert!(card.contains_rect(a));

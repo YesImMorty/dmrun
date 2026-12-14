@@ -51,6 +51,13 @@
 /client/verb/flick_probe()
  set name = ".flick-probe"
  var/obj/source/O = locate() in world
+ // The source DMI has only a default state. Missing named states are suppressed.
+ flick("missing", O)
+ var/icon/probe = icon('mouse.dmi')
+ for(var/state in list("blink", "image", "arrival"))
+  probe.Insert(icon('mouse.dmi'), state)
+ O.icon = probe
+ probe_image.icon = probe
  flick("blink", O)
  flick('mouse.dmi', O)
  flick("image", probe_image)
@@ -58,6 +65,7 @@
  flick("hidden", hidden)
  var/obj/arriving = new /obj/target(locate(3,1,1))
  arriving.name = "arriving"
+ arriving.icon = probe
  flick("arrival", arriving)
 /client/verb/particle_probe()
  set name = ".particle-probe"

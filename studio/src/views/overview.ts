@@ -4,16 +4,19 @@ import { t } from "../i18n";
 import { action, badge, btn, el, mono, muted, poll, row, stack } from "../ui";
 import type { Instance } from "../types";
 import { api, withBridgeToken } from "../api";
+import { live, needsReview } from "./release";
 export const personas = ["operator", "developer", "atelier"] as const;
 export function fleetCard(i: Instance, open: () => void) {
   const b = action("", open, "fleet-card");
+  const tele = live(i.runtime);
   b.append(
-    el("span", "dot " + (i.runtime.state === "running" ? "live" : "")),
+    el("span", "dot " + (i.runtime.state === "running" && tele?.ready !== false && tele ? "live" : "")),
     stack(
       el("strong", "", i.name),
+      needsReview(i.runtime) && badge(t("interrupted"), "amber"),
       mono(i.branch + " · " + (i.runtime.git_commit?.slice(0, 7) ?? "—") + " · :" + i.http_port),
     ),
-    el("span", "fleet-count", mono(i.runtime.telemetry?.players ?? 0), muted(t("players"))),
+    el("span", "fleet-count", mono(tele?.players), muted(t("players"))),
   );
   return b;
 }
@@ -39,13 +42,14 @@ export function imports(ctx: Context) {
 export function overview(ctx: Context) {
   const counts = [mono(""), mono("")];
   function totals(fleet: Instance[]) {
-    [
-      fleet.filter((i) => i.runtime.state === "running").length,
-      fleet.reduce((n, i) => n + (i.runtime.telemetry?.players ?? 0), 0),
-    ].forEach((n, i) => counts[i].textContent = String(n).padStart(2, "0"));
+    const running = fleet.filter(i => i.runtime.state === "running");
+    const unknown = fleet.some(i => needsReview(i.runtime) || i.runtime.state === "deploying");
+    counts[0].textContent = unknown ? "—" : String(running.length).padStart(2, "0");
+    counts[1].textContent = unknown || running.some(i => !live(i.runtime)) ? "—" :
+      String(running.reduce((n, i) => n + live(i.runtime)!.players, 0)).padStart(2, "0");
   }
   totals(ctx.instances);
-  const health = badge(t(api.demo ? "demo" : "health"), "ok");
+  const health = badge(t(api.demo ? "demo" : "health"), api.demo ? "amber" : "ok");
   health.title = [t(api.demo ? "demo" : "health"), ctx.info.version, ctx.info.workspace_root]
     .filter(Boolean).join(" · ");
   const hero = el(
@@ -103,10 +107,8 @@ export function overview(ctx: Context) {
   }
   update(ctx.instances);
   poll(ctx.signal, 5000, async () => {
-    const items = await api.request<Instance[]>("instances", {
-      wrap: "instances",
-      signal: ctx.signal,
-    });
+    const items = await ctx.sampleFleet();
+    if (!items) return;
     if (!records.contains(document.activeElement)) update(items);
     else totals(items);
   });

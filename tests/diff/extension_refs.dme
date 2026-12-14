@@ -15,4 +15,15 @@
         world.log << "reference [istext(r)] [isnum(r)] [isnull(r)] <[r]> [r == load_ext(lib,"uuid_v4")]"
         world.log << "invoked [length(call_ext(r)())]"
         world.log << "unknown symbol [try_symbol(lib,"absent_dmrun_test_symbol",0)] [try_symbol(lib,"absent_dmrun_test_symbol",1)]"
+        // The extension validates the parsed tree separately from DM json_decode.
+        var/seven = "0"
+        for(var/i in 1 to 7)
+            seven = "\[[seven]]"
+        var/list/samples = list(
+            seven, "\[[seven]]", "{\"deep\":[seven]}",
+            "{\"k\":[seven],\"k\":1}", "{\"k\":1,\"k\":[seven]}",
+            "{\"bad\":}", json_encode(seven),
+        )
+        for(var/raw in samples)
+            world.log << "json [call_ext(lib,"json_is_valid")(raw)]"
     shutdown()

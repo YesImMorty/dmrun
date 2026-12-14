@@ -383,7 +383,12 @@ impl Vm {
             "ismovable" => Value::bool(self.kind(&arg(a, 0)).is_some_and(|k| k.is_movable())),
             "hascall" => {
                 let name = s(self, 1);
-                Value::bool(arg(a, 0).as_ref().and_then(|id| self.obj(id)).is_some_and(|o| self.find_proc(o.ty, &name).is_some()))
+                let ty = match arg(a, 0) {
+                    Value::Ref(id) => self.reflected_type(id),
+                    Value::List(l) => self.find_type(if l.borrow().alist { "/alist" } else { "/list" }),
+                    _ => None,
+                };
+                Value::bool(ty.is_some_and(|ty| self.find_proc(ty, &name).is_some()))
             }
             _ => return Ok(None),
         }))
@@ -488,8 +493,9 @@ impl Vm {
         if name != "shutdown" {
             return Ok(None);
         }
+        if self.defer_savefile_exit(false) { return Ok(Some(Value::Null)); }
         self.flush_extension_audit();
-        self.flush_savefiles(true)?;
+        self.flush_savefiles_at_exit()?;
         crate::exit_world(0, None)
     }
 

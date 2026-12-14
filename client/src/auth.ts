@@ -1055,6 +1055,8 @@ function loginCard(
   const passportSection = passportHub ? el('div', 'auth-sso auth-passport-byond') : null;
   const pubkeyNotice = isPubkey ? el('p', 'auth-note auth-pubkey-notice') : null;
   const nodes: Element[] = [heading, status, languages, feedbackSection];
+  const banner = old.querySelector('#server-banner-wrap');
+  if (banner) nodes.unshift(banner);
   if (passportSection) nodes.push(passportSection);
   if (pubkeyNotice) {
     pubkeyNotice.style.marginTop = '12px';

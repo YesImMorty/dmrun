@@ -164,8 +164,14 @@ prepare_work() {
             mkdir -p "$work/native/protocol-probe"
             ln -s "$here/native/protocol-probe/beep.wav" "$work/native/protocol-probe/beep.wav"
             ;;
+        ref_all_types)
+            # These two .dme files are explicitly loaded as resources.
+            cp --remove-destination "$fixture"/{list_ref,locate}.dme "$work/diff/"
+            ;;
         fcopy_rsc_identity)
-            # The fixture rewrites its compiled resource inputs.
+            # DreamMaker resolves map resources next to the *real* .dmm
+            # file. Keep the map and all rewritten resources in this run.
+            cp --remove-destination "$fixture/$n.dmm" "$work/diff/$n.dmm"
             cp "$fixture/icons/facings_rect.dmi" "$work/diff/out/fcopy_rsc_identity-source.dmi"
             printf 'map literal\n' > "$work/diff/out/fcopy_rsc_identity-map.txt"
             printf 'compiled literal\n' > "$work/diff/out/fcopy_rsc_identity-source.txt"
@@ -203,7 +209,9 @@ run_case() {
         init_order_compat)
             sum="$sum.$(sha1sum init_order_compat/*.dm | sha1sum | cut -c1-12)" ;;
         fcopy_rsc_identity)
-            sum="$sum.$(sha1sum icons/facings_rect.dmi | cut -c1-12)" ;;
+            sum="$sum.$(sha1sum icons/{walls,facings_rect}.dmi | sha1sum | cut -c1-12)" ;;
+        ref_all_types)
+            sum="$sum.$(sha1sum list_ref.dme locate.dme | sha1sum | cut -c1-12)" ;;
         icon_facings|icon_scale_alpha|icon_blend_bounds)
             sum="$sum.$(sha1sum icons/facings_*.dmi | sha1sum | cut -c1-12)" ;;
         # Directory enumeration order differs between filesystems.

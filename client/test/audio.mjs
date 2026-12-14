@@ -389,3 +389,173 @@ test('audioAcceptHeader negotiates Opus for modern browsers and Vorbis as fallba
     'audio/*;q=0.8',
   );
 });
+
+function lifecycle(t, Audio = Context) {
+  const window = new EventTarget();
+  const document = new EventTarget();
+  document.visibilityState = 'visible';
+  mockGlobal(t, 'window', window);
+  mockGlobal(t, 'document', document);
+  fakeAudio(t, Audio);
+  const fire = type => window.dispatchEvent(new Event(type));
+  const visibility = state => {
+    document.visibilityState = state;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  return { player: new SoundPlayer(file => file), fire, visibility };
+}
+
+test('foreground recovery requires prior playback and respects mute, hidden pages and denied activation', async t => {
+  let attempts = 0, instances = 0;
+  class Interrupted extends Context {
+    state = 'suspended';
+    constructor() { super(); instances++; }
+    async resume() {
+      if (++attempts === 1) throw new Error('activation denied');
+      this.state = 'running';
+      this.onstatechange?.();
+    }
+  }
+  const { player, fire, visibility } = lifecycle(t, Interrupted);
+  fire('focus');
+  assert.equal(instances, 0);
+  player.play({ file: 'hum.wav', channel: 12, repeat: 1 });
+  await until(() => player.query().length === 1);
+  const ctx = Context.last;
+  fire('pageshow');
+  assert.equal(attempts, 0);
+  fire('keydown');
+  await nextTurn();
+  fire('focus');
+  assert.equal(attempts, 1);
+  fire('pointerdown');
+  await nextTurn();
+  assert.equal(ctx.state, 'running');
+  visibility('hidden');
+  ctx.state = 'interrupted';
+  ctx.onstatechange?.();
+  fire('focus');
+  player.setMixer({ muted: true });
+  visibility('visible');
+  fire('pointerdown');
+  player.setMixer({ muted: false, master: 0 });
+  fire('pageshow');
+  assert.equal(attempts, 2);
+  assert.equal(ctx.gains[0].gain.value, 0);
+  player.setVolume(.45);
+  assert.equal(attempts, 3);
+  assert.equal(ctx.gains[0].gain.value, .45);
+  visibility('hidden');
+  ctx.state = 'suspended';
+  visibility('visible');
+  assert.equal(attempts, 4);
+  assert.equal(instances, 1);
+  assert.equal(ctx.sources.length, 1);
+});
+
+test('foreground resume is coalesced, a stuck attempt cannot consume the next real gesture', async t => {
+  let attempts = 0;
+  class Interrupted extends Context {
+    resume() {
+      if (++attempts === 1) return new Promise(() => {});
+      this.state = 'running';
+      return Promise.resolve();
+    }
+  }
+  const { fire } = lifecycle(t, Interrupted);
+  fire('pointerdown');
+  const ctx = Context.last;
+  ctx.state = 'interrupted';
+  fire('focus');
+  fire('pageshow');
+  assert.equal(attempts, 1);
+  fire('keydown');
+  assert.equal(ctx.state, 'running');
+  assert.equal(attempts, 2);
+});
+
+test('closed output rebuilds voices once, preserving offsets, mute, pause and queued replacements', async t => {
+  const { player, fire } = lifecycle(t);
+  player.play({ file: 'loop.wav', channel: 7, repeat: 1, offset: 8, status: 1 });
+  player.play({ file: 'paused.wav', channel: 8, offset: 5, status: 2 });
+  player.play({ file: 'old.wav', channel: 9 });
+  await until(() => player.query().length === 3);
+  const old = Context.last;
+  old.currentTime = 3;
+  const endOld = old.sources[1].onended;
+  player.play({ file: 'replacement.wav', channel: 9 });
+  player.play({ file: 'next.wav', channel: 9, wait: 1 });
+  old.state = 'closed';
+  fire('focus');
+  assert.equal(Context.last, old);
+  fire('pointerdown');
+  const fresh = Context.last;
+  assert.notEqual(fresh, old);
+  await until(() => player.query().length === 3);
+  endOld();
+  const byChannel = n => player.query().find(p => p.channel === n);
+  assert.equal(byChannel(7).offset, 1);
+  assert.equal(byChannel(8).offset, 5);
+  assert.equal(byChannel(8).status, 2);
+  assert.equal(byChannel(9).file, 'replacement.wav');
+  assert.equal(fresh.sources.length, 2);
+  assert.equal(fresh.sources.find(s => s.loop).output.gain.value, 0);
+  fresh.sources.find(s => !s.loop).onended();
+  await until(() => byChannel(9)?.file === 'next.wav');
+  assert.equal(fresh.sources.length, 3);
+  assert.equal(old.sources.length, 2);
+});
+
+test('an audio fetch outage backs off and a later cue for the same file can succeed', async t => {
+  fakeAudio(t);
+  let now = 0;
+  mockGlobal(t, 'performance', { now: () => now });
+  const warn = t.mock.method(console, 'warn', () => {});
+  fetch.mock.mockImplementationOnce(async () => new Response('', { status: 503 }));
+  const player = new SoundPlayer(file => file);
+  const cue = { file: 'flaky.wav', channel: 3 };
+  player.play(cue);
+  await until(() => warn.mock.callCount() === 1);
+  player.play(cue);
+  await nextTurn();
+  assert.equal(fetch.mock.callCount(), 1);
+  now += 5500;
+  player.play(cue);
+  await until(() => player.query().length === 1);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('pending replacements obey late pause, global mute and explicit stop before decode', async t => {
+  fakeAudio(t);
+  const player = new SoundPlayer(file => file);
+  player.play({ file: 'first.wav', channel: 12 });
+  await until(() => player.query().length === 1);
+  player.play({ file: 'second.wav', channel: 12 });
+  player.play({ file: '', channel: 12, status: 18, offset: 4 });
+  player.play({ file: 'stopped.wav', channel: 13 });
+  player.play({ file: '', channel: 13 });
+  await until(() => player.query()[0]?.file === 'second.wav');
+  assert.equal(player.query()[0].status, 2);
+  assert.equal(player.query()[0].offset, 4);
+  assert.equal(Context.last.sources.length, 1);
+  player.play({ file: 'muted.wav', channel: 1 });
+  player.play({ file: '', channel: 0, status: 17 });
+  await until(() => player.query().length === 2);
+  const muted = Context.last.sources.at(-1);
+  assert.equal(muted.output.gain.value, 0);
+  assert.equal(muted.output.output.output, Context.last.gains[1]);
+  assert.deepEqual(player.query().map(p => p.channel), [12, 1]);
+});
+
+test('an expired one-shot is never restarted when a closed device is replaced', async t => {
+  const { player, fire } = lifecycle(t);
+  for (const channel of [7, 8]) player.play({ file: 'expired.wav', channel });
+  player.play({ file: 'queued.wav', channel: 7, wait: 1 });
+  await until(() => player.query().length === 2);
+  Context.last.currentTime = 11;
+  Context.last.state = 'closed';
+  fire('keydown');
+  await until(() => player.query()[0]?.file === 'queued.wav');
+  assert.equal(Context.last.sources.length, 1);
+  assert.deepEqual(player.query().map(p => p.channel), [7]);
+});

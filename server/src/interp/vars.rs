@@ -750,6 +750,7 @@ impl Vm {
             sym::VARS => return self.vars_list(id),
             sym::X | sym::Y | sym::Z if kind.is_atom() => {
                 let (x, y, z) = self.atom_var_coords(id);
+                if kind == Kind::Area && z == 0 { return Ok(Value::Null) }
                 return Ok(Value::Num(match sym {
                     sym::X => x,
                     sym::Y => y,
@@ -1063,8 +1064,7 @@ impl Vm {
             sym::LOC if !atom => {}
             sym::LOC => {
                 let new = v.as_ref();
-                self.relocate(id, new);
-                return Ok(());
+                return self.place_at(id, new);
             }
             sym::X | sym::Y | sym::Z if k.is_movable() => {
                 let (x, y, z) = self.atom_var_coords(id);
@@ -1081,8 +1081,7 @@ impl Vm {
             }
             sym::X | sym::Y | sym::Z if !atom => {}
             sym::CONTENTS if atom => {
-                self.contents_assign(id, &v);
-                return Ok(());
+                return self.contents_assign(id, &v);
             }
             sym::CONTENTS if k != Kind::World => {}
             sym::TYPE | sym::PARENT_TYPE | sym::CONTENTS | sym::X | sym::Y | sym::Z => {

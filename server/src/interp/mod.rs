@@ -1366,6 +1366,8 @@ pub struct Vm {
     /// Initial values on map turfs and areas are constructed before statics;
     /// BYOND does not call New on datums constructed by those values.
     pub(crate) map_preinit: bool,
+    /// Separate from map_preinit, which controls DM construction semantics.
+    pub(crate) startup_maps: crate::world::StartupMaps,
     pub time: f32,
     pub(crate) clock_tick: u64,
     pub(crate) clock_tick_lag: f32,
@@ -1534,6 +1536,8 @@ pub fn native_stats_enabled() -> bool {
 
 #[derive(Default)]
 pub(crate) struct Caches {
+    pub(crate) sleeping_spawns: crate::tasks::SleepingPrefix,
+    pub(crate) timer_sample: crate::tasks::TimerSample,
     pub(crate) view_pass: Option<Box<crate::world::view::ViewPass>>,
     pub(crate) early_observer_budget: crate::world::view::EarlyObserverBudget,
     pub(crate) input_observer_steps: crate::world::view::InputObserverSteps,

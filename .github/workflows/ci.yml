@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -18,79 +19,85 @@ env:
 
 jobs:
   rust-workspace:
-    name: Rust Workspace Tests
+    name: Full runtime, workspace and deployment checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-workspace
-
-      - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+      - run: npm ci --prefix client
+      - name: Run full local gate including cargo test --workspace --locked
+        env:
+          DMRUN_PROFILE: dev-fast
+        run: bash tests/check.sh --json="$RUNNER_TEMP/check.json"
+      - name: Record untested stock comparisons
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/check.json" ]]; then
+            cat "$RUNNER_TEMP/check.json"
+            if grep -q '"byond_oracle":"not_run"' "$RUNNER_TEMP/check.json"; then
+              echo "::notice::BYOND oracle NOT RUN. Formal releases require the trusted 516.1689 runner."
+              echo 'BYOND comparisons **not run** on this runner.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - name: Exercise round transitions, browser gameplay, world editor and role release on loopback only
+        run: |
+          sudo -n unshare --net -- bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+              env HOME="$1" PATH="$2" bash tools/release-check.sh isolated
+          ' _ "$HOME" "$PATH"
 
   native-client:
-    name: Native Client Tests (headless)
+    name: Native library, protocol, live view and shader checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-native-client
           workspaces: |
+            .
             native-client
+      - run: bash tools/release-check.sh native
 
-      - name: Run native-client unit tests
-        run: cargo test --manifest-path native-client/Cargo.toml --no-default-features --lib
-
-  web-and-services:
-    name: Web Client, Studio, CF Hub & VS Code Ext
+  jit:
+    name: Interpreter, bytecode and Cranelift parity
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-jit
+      - run: bash tools/release-check.sh jit
 
+  web-and-services:
+    name: Web, shell, Studio, CF Hub, extension and registry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: 'npm'
+          node-version: '24'
+          cache: npm
           cache-dependency-path: client/package-lock.json
-
-      - name: Install web client dependencies
-        working-directory: client
-        run: npm ci
-
-      - name: Build & test web client + native-shell + launcher-web
-        working-directory: client
+      - run: npm ci --prefix client
+      - name: Verify release checks reject absent SDK, incompatible libraries and stale assets
         run: |
-          npm run typecheck
-          npm run build
-          npm run build:native-shell
-          npm run build:launcher-web
-          npm test
-
-      - name: Build & test DMRun Studio frontend
+          bash tests/release-gates.sh
+          python3 -B tests/client-release.py Manifest Metadata Publication
+      - name: Reproduce committed assets and test services and browser layouts
         run: |
-          node studio/build.mjs
-          node --test studio/test/studio.test.mjs
-
-      - name: Typecheck & test Serverless Hub (cf-hub)
-        run: |
-          ./client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
-          node --test services/cf-hub/test/hub.test.mjs
-
-      - name: Build & test VS Code extension
-        working-directory: tools/vscode-dmrun
-        run: |
-          node build.mjs
-          node test/extension.test.mjs
-
-      - name: Validate federation & mirror registry schema
-        run: |
-          node --test hub/federation.test.mjs
-          node hub/validate-federation.mjs
+          bash tools/release-check.sh web
+          git diff --exit-code HEAD -- client/dist/launcher-web client/dist/native-shell studio/dist
+          find client/dist/launcher-web client/dist/native-shell studio/dist -type f -print0 |
+            xargs -0 git ls-files --error-unmatch --

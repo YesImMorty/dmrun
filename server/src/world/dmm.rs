@@ -17,115 +17,8 @@ pub(super) struct Dmm {
     pub(super) keylen: usize,
 }
 
-pub(super) fn parse_dmm(src: &str) -> anyhow::Result<Dmm> {
-    let b = src.as_bytes();
-    let mut i = 0;
-    let mut dict = HashMap::default();
-    let mut blocks = Vec::new();
-    let mut keylen = 0;
-    let read_string = |i: &mut usize| -> String {
-        // at opening quote
-        *i += 1;
-        let start = *i;
-        while *i < b.len() && b[*i] != b'"' {
-            if b[*i] == b'\\' {
-                *i += 1;
-            }
-            *i += 1;
-        }
-        let s = String::from_utf8_lossy(&b[start..*i]).into_owned();
-        *i += 1;
-        s
-    };
-    while i < b.len() {
-        match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                let key = read_string(&mut i);
-                keylen = key.len();
-                while i < b.len() && b[i] != b'(' {
-                    i += 1;
-                }
-                i += 1;
-                let mut prefabs = Vec::new();
-                loop {
-                    while i < b.len() && (b[i] as char).is_whitespace() || b.get(i) == Some(&b',') {
-                        i += 1;
-                    }
-                    if i >= b.len() || b[i] == b')' {
-                        i += 1;
-                        break;
-                    }
-                    let start = i;
-                    while i < b.len() && !matches!(b[i], b'{' | b',' | b')') && !(b[i] as char).is_whitespace() {
-                        i += 1;
-                    }
-                    let path = String::from_utf8_lossy(&b[start..i]).into_owned();
-                    let mut vars = Vec::new();
-                    while i < b.len() && (b[i] as char).is_whitespace() {
-                        i += 1;
-                    }
-                    if b.get(i) == Some(&b'{') {
-                        i += 1;
-                        let mut cur = String::new();
-                        while i < b.len() && b[i] != b'}' {
-                            if b[i] == b'"' {
-                                let s0 = i;
-                                read_string(&mut i);
-                                cur.push_str(&String::from_utf8_lossy(&b[s0..i]));
-                                continue;
-                            }
-                            if b[i] == b';' {
-                                vars.push(std::mem::take(&mut cur));
-                            } else {
-                                cur.push(b[i] as char);
-                            }
-                            i += 1;
-                        }
-                        vars.push(cur);
-                        i += 1;
-                    }
-                    let vars = vars
-                        .into_iter()
-                        .filter_map(|v| {
-                            let (k, val) = v.split_once('=')?;
-                            Some((k.trim().to_string(), val.trim().to_string()))
-                        })
-                        .collect();
-                    prefabs.push(Prefab { path, vars });
-                }
-                dict.insert(key, prefabs);
-            }
-            b'(' => {
-                let start = i + 1;
-                while i < b.len() && b[i] != b')' {
-                    i += 1;
-                }
-                let coords: Vec<i32> = String::from_utf8_lossy(&b[start..i]).split(',').filter_map(|s| s.trim().parse().ok()).collect();
-                while i < b.len() && b[i] != b'"' {
-                    i += 1;
-                }
-                i += 1;
-                let body_start = i;
-                while i + 1 < b.len() && !(b[i] == b'"' && b[i + 1] == b'}') {
-                    i += 1;
-                }
-                let body = String::from_utf8_lossy(&b[body_start..i]).into_owned();
-                i += 2;
-                let rows: Vec<String> = body.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-                if coords.len() == 3 {
-                    blocks.push(((coords[0], coords[1], coords[2]), rows));
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    Ok(Dmm { dict, blocks, keylen })
-}
+mod reader;
+pub(super) use reader::parse_dmm;
 
 pub(super) fn literal_value(vm: &Vm, raw: &str) -> Option<Value> {
     let mut raw = raw.trim();
@@ -141,7 +34,19 @@ pub(super) fn literal_value(vm: &Vm, raw: &str) -> Option<Value> {
         for entry in split_map_literal(body, ',')? {
             if entry.trim().is_empty() { continue; }
             let pair = split_map_literal(entry, '=')?;
-            let key = literal_value(vm, pair[0])?;
+            let raw_key = pair[0].trim();
+            // Match DM's list(name = value) before f32 parsing can turn a
+            // name like Inf or NaN into a number. Keep null a literal.
+            let key = if pair.len() == 2
+                && raw_key != "null"
+                && raw_key.len() <= 128
+                && raw_key.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && raw_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                Value::str(raw_key)
+            } else {
+                literal_value(vm, raw_key)?
+            };
             let value = match pair.as_slice() {
                 [_] => None,
                 [_, value] => Some(literal_value(vm, value)?),

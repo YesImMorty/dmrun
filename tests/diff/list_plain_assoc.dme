@@ -1,0 +1,27 @@
+/datum/assoc_probe
+	var/label = "before"
+
+/world/New()
+	var/datum/assoc_probe/key = new
+	var/datum/assoc_probe/value = new
+	var/list/table = list("ab", 9, "ab", key)
+	var/part = "a"
+	table["[part]b"] = null
+	table["ab"] = 10
+	table[key] = value
+	table[/datum/assoc_probe] = 20
+	var/list/snapshot = table.Copy()
+	var/returned = (table[key] = key)
+	var/code = table["ab"]
+	world.log << "mixed [table.len] [table[1]] [table[2]] [table[3]] [table[4] == key] [table[5] == /datum/assoc_probe] [code]"
+	world.log << "copy [returned == key] [table[key] == key] [snapshot[key] == value] [snapshot[/datum/assoc_probe]]"
+	table[value] = list(key)
+	table[value] = table
+	table[value] = null
+	world.log << "gc [table.len] [table[6] == value] [isnull(table[value])]"
+	// Measure after logging so BYOND has released its last subscript temporary.
+	world.log << "retained [refcount(key)] [refcount(value)]"
+	var/list/fields = key.vars
+	fields["label"] = "after"
+	world.log << "owner [key.label]"
+	del(world)

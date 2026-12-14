@@ -355,9 +355,9 @@ impl StudioBridge {
 /// Build the direct Studio SPA URL for a target persona, matching `studio/src/main.ts`
 /// routing (`?token=<token>` + exact `#overview|#operator|#developer|#atelier` hash).
 ///
-/// Sub-personas like `"atelier-dmi"`, `"atelier-gags"`, and `"atelier-dmm"` resolve to
+/// Sub-personas like `"atelier-dmi"`, `"atelier-gags"`, `"atelier-dmm"`, and `"atelier-world"` resolve to
 /// `#atelier` (which `studio/src/main.ts` recognizes in its `views` table) while carrying
-/// `&tool=dmi|gags|dmm` in the query string.
+/// `&tool=dmi|gags|dmm|world` in the query string.
 pub fn build_studio_view_url(base_url: &str, token: &str, persona: &str) -> String {
     let (route_hash, sub_tool) = resolve_persona_route(persona);
     let trimmed_base = base_url.trim();
@@ -478,6 +478,9 @@ pub fn studio_window_title(persona: &str, is_zh: bool) -> String {
             } else {
                 "GAGS Palette Atelier".to_string()
             }
+        }
+        "atelier-world" | "world" => {
+            if is_zh { "世界建造" } else { "World Builder" }.to_string()
         }
         "atelier-dmm" | "dmm" => {
             if is_zh {
@@ -1176,6 +1179,7 @@ fn resolve_persona_route(persona: &str) -> (&'static str, Option<&'static str>) 
     match clean.as_str() {
         "atelier-dmi" | "dmi" => ("atelier", Some("dmi")),
         "atelier-gags" | "gags" => ("atelier", Some("gags")),
+        "atelier-world" | "world" => ("atelier", Some("world")),
         "atelier-dmm" | "dmm" => ("atelier", Some("dmm")),
         "atelier" => ("atelier", None),
         "operator" => ("operator", None),
@@ -1345,6 +1349,20 @@ mod tests {
             build_studio_view_url("http://127.0.0.1:8400", "", "unknown-tab"),
             "http://127.0.0.1:8400/#overview"
         );
+    }
+
+    #[test]
+    fn world_builder_routes_to_the_same_tool_locally_and_through_the_proxy() {
+        let base = "http://127.0.0.1:41234";
+        for persona in ["world", "atelier-world"] {
+            assert_eq!(build_studio_view_url(base, "", persona), format!("{base}/?tool=world#atelier"));
+            assert_eq!(
+                build_studio_proxy_url(base, persona),
+                format!("{base}/studio-proxy/?embed=1&persona={persona}&tool=world#atelier")
+            );
+            assert_eq!(studio_window_title(persona, true), "世界建造");
+            assert_eq!(studio_window_title(persona, false), "World Builder");
+        }
     }
 
     #[test]

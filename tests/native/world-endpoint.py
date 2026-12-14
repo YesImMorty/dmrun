@@ -14,9 +14,9 @@ DMRUN = Path(os.environ.get("DMRUN_BIN", HERE.parents[1] / "server/target/releas
 ROW = re.compile(r"ENDPOINT (New|tick) port=(\d+) address=(\S*) internet_null=([01]) url_null=([01]) join=(\S+)")
 
 
-def run(args, folder):
+def run(args, folder, *, timeout=20):
     process = subprocess.run(args, cwd=folder, env={**os.environ, "HOME": str(folder)},
-                             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     if process.returncode:
         raise RuntimeError(process.stdout)
     return process.stdout
@@ -50,8 +50,10 @@ def main():
         folder = Path(tmp)
         shutil.copy(HERE / "world-endpoint.dme", folder / "room.dme")
         run([compiler, "room.dme"], folder)
+        # An offline 516.1689 daemon can emit both rows and still take
+        # 21 seconds to exit. Keep the shorter limit for the engine.
         stock = rows(run([daemon, "room.dmb", str(game),
-                          "-invisible", "-safe", "-once"], folder), game)
+                          "-invisible", "-safe", "-once"], folder, timeout=40), game)
         print(f"stock game={game}: {stock}")
         for mode, native, flags, expected in (
             ("split", game, ["--byond-topic", str(topic)], game),

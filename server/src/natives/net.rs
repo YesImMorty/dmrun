@@ -124,10 +124,7 @@ impl Vm {
                 .savefile_var(id, "name")
                 .map(|name| self.flat(&name).to_string())
                 .unwrap_or_default();
-            let contents = self.savefile_export(id, &[Value::str("/")])?;
-            // The savefile resource loader recognizes the same format as disk saves.
-            let bytes = format!("{}\n{}", crate::savefile::MARKER, self.flat(&contents)).into_bytes();
-            (name, bytes)
+            (name, self.savefile_resource_bytes(id)?)
         } else {
             let converted = match file {
                 Value::Icon(_) => self.icon_var_value(file.clone()),

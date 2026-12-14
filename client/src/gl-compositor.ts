@@ -37,6 +37,9 @@ const SPRITE_INDEX_BYTES = SPRITE_INDICES * Uint32Array.BYTES_PER_ELEMENT;
 
 type Uniform = WebGLUniformLocation | null;
 
+// Auto mode can use Canvas without compiling the entire shader set on the CPU.
+export class SoftwareWebGL extends Error {}
+
 export class GLCompositor implements GPUBackend {
   readonly kind = 'webgl' as const;
   private readonly hardwareDevice: boolean;
@@ -87,7 +90,9 @@ export class GLCompositor implements GPUBackend {
   private readonly tmpMat4 = new Float32Array(16);
   private readonly tmpVec4 = new Float32Array(4);
 
-  constructor({ preserveDrawingBuffer = false }: { preserveDrawingBuffer?: boolean } = {}) {
+  constructor({ preserveDrawingBuffer = false, skipSoftware = false }: {
+    preserveDrawingBuffer?: boolean; skipSoftware?: boolean;
+  } = {}) {
     this.canvas = document.createElement('canvas');
     const attributes: WebGLContextAttributes = { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer };
     const preferred: WebGLContextAttributes = { ...attributes, powerPreference: 'high-performance', desynchronized: false };
@@ -99,6 +104,10 @@ export class GLCompositor implements GPUBackend {
     const info = gl.getExtension('WEBGL_debug_renderer_info');
     const renderer = (info && gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '';
     this.gpuInfo = { backend: this.kind, renderer, tier: classifyGpuTier(renderer) };
+    if (skipSoftware && this.gpuInfo.tier === 'software') {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      throw new SoftwareWebGL('WebGL2 is running in software');
+    }
     this.hardwareDevice = hardwareAdapter(renderer) ?? false;
     const compile = (type: number, source: string) => {
       const shader = gl.createShader(type);

@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { copyFile, readdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
@@ -61,6 +61,7 @@ export async function buildFast(options = {}) {
     }),
   ]);
 
+  await copyFile(resolve(srcDir, 'brand/hero-station.webp'), resolve(outdir, 'hero-station.webp'));
   const ms = Math.round((performance.now() - started) * 10) / 10;
   return { ms, modules: modules.length, bundles: bundled.length, outdir };
 }

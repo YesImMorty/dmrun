@@ -5,16 +5,9 @@
 //! `AtomicBool::load(Ordering::Relaxed)` so normal execution pays zero
 //! allocations, zero mutex locks, and zero `Instant::now()` calls.
 //!
-//! # Optional Nested Call-Stack Hook
-//!
-//! Tick phases and VM `world.Profile()` / `proc_stats` / `native_stats`
-//! snapshots work out of the box. To capture full nested DM call stacks in
-//! flamegraphs and Chrome traces, add two lines at proc entry (e.g. in
-//! `server/src/interp/profile.rs` or `server/src/interp/call.rs`):
-//!
-//! ```ignore
-//! let _prof = crate::profiler::enter_proc_with(|| format!("{}/{name}", self.type_path(ty)));
-//! ```
+//! VM calls carry their task identity. Each yield closes the current trace
+//! slices and saves their stack on that coroutine. Resuming opens new slices
+//! for the same calls, excluding work performed by other tasks during sleep.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -22,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use dm::objtree::NodeIndex;
@@ -34,6 +27,7 @@ use crate::metrics::{sample_proc_self, ProcSample};
 
 pub const MAX_TICK_SAMPLES: usize = 20_000;
 pub const MAX_SPAN_EVENTS: usize = 100_000;
+const MAX_VM_LABELS: usize = 16_384;
 const TOP_N_LIMIT: usize = 50;
 const CHROME_SUMMARY_LIMIT: usize = 100;
 const VM_SYNC_INTERVAL_TICKS: u32 = 4;
@@ -131,9 +125,27 @@ struct RecordedTick {
     sample: TickPhaseSample,
 }
 
+#[derive(Debug)]
+struct TraceLabel {
+    raw: Cow<'static, str>,
+    escaped: Option<Box<str>>,
+}
+
+impl TraceLabel {
+    fn new(raw: Cow<'static, str>) -> Arc<Self> {
+        let escaped = (raw.is_empty() || raw.trim() != raw || raw.contains([';', '\n', '\r']))
+            .then(|| sanitize_frame(&raw).into_boxed_str());
+        Arc::new(Self { raw, escaped })
+    }
+
+    fn folded(&self) -> &str {
+        self.escaped.as_deref().unwrap_or(&self.raw)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SpanEvent {
-    name: Cow<'static, str>,
+    label: Arc<TraceLabel>,
     cat: &'static str,
     ts_us: u64,
     dur_us: u64,
@@ -183,6 +195,7 @@ pub struct Profiler {
     flush_completed_seq: u64,
 
     ticks_total: u64,
+    tick_latency: PhaseAccum,
     ticks_overruns: u64,
     ticks_dropped: u64,
     ticks: VecDeque<RecordedTick>,
@@ -200,11 +213,14 @@ pub struct Profiler {
     span_capacity: usize,
 
     /// Folded stack samples in nanoseconds (`stack -> self_ns`).
-    folded_stacks: BTreeMap<String, u64>,
+    folded_stacks: HashMap<String, u64>,
+    /// Per-session labels shared by stack frames and the bounded Chrome ring.
+    /// Key by text, never by a type index that can change across VM reloads.
+    vm_labels: HashMap<(&'static str, &'static str), Arc<TraceLabel>>,
     /// Direct span-based proc aggregates (`enter_proc` / `record_proc_duration`).
-    span_procs: BTreeMap<String, ProcAggregate>,
+    span_procs: HashMap<String, ProcAggregate>,
     /// Snapshot-based VM proc aggregates (`world.Profile()` / `proc_stats`).
-    vm_procs: BTreeMap<String, ProcAggregate>,
+    vm_procs: HashMap<String, ProcAggregate>,
     /// Native builtin aggregates (`native_stats` / `record_native_aggregate`).
     natives: BTreeMap<String, NativeAggregate>,
 }
@@ -230,6 +246,7 @@ impl Profiler {
             flush_requested: false,
             flush_completed_seq: 0,
             ticks_total: 0,
+            tick_latency: PhaseAccum::default(),
             ticks_overruns: 0,
             ticks_dropped: 0,
             ticks: VecDeque::new(),
@@ -243,9 +260,10 @@ impl Profiler {
             spans_dropped: 0,
             spans: VecDeque::new(),
             span_capacity: span_capacity.max(1),
-            folded_stacks: BTreeMap::new(),
-            span_procs: BTreeMap::new(),
-            vm_procs: BTreeMap::new(),
+            folded_stacks: HashMap::default(),
+            vm_labels: HashMap::default(),
+            span_procs: HashMap::default(),
+            vm_procs: HashMap::default(),
             natives: BTreeMap::new(),
         }
     }
@@ -261,6 +279,7 @@ impl Profiler {
         self.end_proc = None;
         self.flush_requested = false;
         self.ticks_total = 0;
+        self.tick_latency = PhaseAccum::default();
         self.ticks_overruns = 0;
         self.ticks_dropped = 0;
         self.ticks.clear();
@@ -272,9 +291,10 @@ impl Profiler {
         self.spans_total = 0;
         self.spans_dropped = 0;
         self.spans.clear();
-        self.folded_stacks.clear();
-        self.span_procs.clear();
-        self.vm_procs.clear();
+        self.folded_stacks = HashMap::default();
+        self.vm_labels = HashMap::default();
+        self.span_procs = HashMap::default();
+        self.vm_procs = HashMap::default();
         self.natives.clear();
         self.session_id
     }
@@ -284,6 +304,7 @@ impl Profiler {
             self.active = false;
             self.stopped_at = Some(Instant::now());
             self.end_proc = Some(sample_proc_self());
+            self.vm_labels = HashMap::default();
             self.flush_requested = false;
         }
     }
@@ -340,6 +361,7 @@ impl Profiler {
             }
         }
         self.ticks_total += 1;
+        self.tick_latency.add(sample.total_us);
         if sample.budget_us > 0 && sample.total_us > sample.budget_us {
             self.ticks_overruns += 1;
         }
@@ -367,6 +389,7 @@ impl Profiler {
             self.auto_stopped = true;
             self.stopped_at = Some(Instant::now());
             self.end_proc = Some(sample_proc_self());
+            self.vm_labels = HashMap::default();
             return true;
         }
         false
@@ -384,26 +407,38 @@ impl Profiler {
         if !self.active {
             return;
         }
+        let event = SpanEvent {
+            label: TraceLabel::new(name),
+            cat,
+            ts_us,
+            dur_us: ns_to_us_nonzero(total_ns),
+        };
+        self.record_segment(event, stack, self_ns, total_ns, true);
+    }
+
+    fn record_segment(&mut self, event: SpanEvent, stack: &str, self_ns: u64, total_ns: u64, first: bool) {
         self.spans_total += 1;
         if self.spans.len() >= self.span_capacity {
             self.spans.pop_front();
             self.spans_dropped += 1;
         }
-        self.spans.push_back(SpanEvent {
-            name: name.clone(),
-            cat,
-            ts_us,
-            dur_us: ns_to_us_nonzero(total_ns),
-        });
         if !stack.is_empty() && self_ns > 0 {
-            *self.folded_stacks.entry(stack.to_owned()).or_default() += self_ns;
+            if let Some(ns) = self.folded_stacks.get_mut(stack) {
+                *ns = ns.saturating_add(self_ns);
+            } else {
+                self.folded_stacks.insert(stack.to_owned(), self_ns);
+            }
         }
-        if cat == "proc" {
-            let entry = self.span_procs.entry(name.into_owned()).or_default();
-            entry.calls += 1;
+        if event.cat == "proc" {
+            let entry = match self.span_procs.get_mut(event.label.raw.as_ref()) {
+                Some(entry) => entry,
+                None => self.span_procs.entry(event.label.raw.to_string()).or_default(),
+            };
+            entry.calls += u64::from(first);
             entry.self_ns = entry.self_ns.saturating_add(self_ns);
             entry.total_ns = entry.total_ns.saturating_add(total_ns);
         }
+        self.spans.push_back(event);
     }
 
     pub fn record_proc_duration(&mut self, name: &str, duration: Duration) {
@@ -437,7 +472,19 @@ impl Profiler {
         entry.total_ns = entry.total_ns.saturating_add(total_ns);
     }
 
-    fn effective_procs(&self) -> &BTreeMap<String, ProcAggregate> {
+    fn vm_label(&mut self, owner: &'static str, name: &'static str) -> Arc<TraceLabel> {
+        if let Some(label) = self.vm_labels.get(&(owner, name)) {
+            return label.clone();
+        }
+        let path = if owner.is_empty() { "/proc" } else { owner };
+        let label = TraceLabel::new(Cow::Owned(format!("{path}/{name}")));
+        if self.vm_labels.len() < MAX_VM_LABELS {
+            self.vm_labels.insert((owner, name), label.clone());
+        }
+        label
+    }
+
+    fn effective_procs(&self) -> &HashMap<String, ProcAggregate> {
         if !self.span_procs.is_empty() {
             &self.span_procs
         } else {
@@ -604,7 +651,7 @@ impl Profiler {
         if !self.spans.is_empty() {
             for span in &self.spans {
                 events.push(json!({
-                    "name": span.name.as_ref(),
+                    "name": span.label.raw.as_ref(),
                     "cat": span.cat,
                     "ph": "X",
                     "ts": span.ts_us,
@@ -683,10 +730,19 @@ impl Profiler {
 
     /// Export structured JSON summary with tick latency percentiles, phase
     /// breakdown, top-N slow procs/natives, and RSS/FD deltas.
+    /// The legacy flat tick counters cover the session, but their latency
+    /// fields only cover the retained tail. Keep both intact for consumers.
+    /// New readers should use ticks.session (same scope as phases_ms) and
+    /// ticks.window (exact percentiles over retained samples only).
     pub fn export_json_summary(&self) -> Value {
         let mut tick_us: Vec<u64> = self.ticks.iter().map(|t| t.sample.total_us).collect();
         tick_us.sort_unstable();
         let n = tick_us.len();
+        let window_overruns = self
+            .ticks
+            .iter()
+            .filter(|t| t.sample.budget_us > 0 && t.sample.total_us > t.sample.budget_us)
+            .count();
         let (mean_ms, p50_ms, p95_ms, p99_ms, max_ms) = if n == 0 {
             (0.0, 0.0, 0.0, 0.0, 0.0)
         } else {
@@ -799,6 +855,22 @@ impl Profiler {
                 "p95_ms": p95_ms,
                 "p99_ms": p99_ms,
                 "max_ms": max_ms,
+                "session": {
+                    "count": self.ticks_total,
+                    "overruns": self.ticks_overruns,
+                    "total_ms": round3(self.tick_latency.total_us as f64 / 1000.0),
+                    "mean_ms": round3((self.tick_latency.total_us as f64 / ticks_div) / 1000.0),
+                    "max_ms": round3(self.tick_latency.max_us as f64 / 1000.0),
+                },
+                "window": {
+                    "count": n,
+                    "overruns": window_overruns,
+                    "mean_ms": mean_ms,
+                    "p50_ms": p50_ms,
+                    "p95_ms": p95_ms,
+                    "p99_ms": p99_ms,
+                    "max_ms": max_ms,
+                },
             },
             "phases_ms": {
                 "hot_reload": phase_entry(self.phase_hot_reload),
@@ -946,14 +1018,66 @@ pub fn record_native_aggregate(name: &str, calls: u64, total_ns: u64) {
 
 struct StackFrame {
     session_id: u64,
-    name: Cow<'static, str>,
+    label: Arc<TraceLabel>,
     start: Instant,
     ts_us: u64,
     child_ns: u64,
+    task: Option<u64>,
+    first: bool,
+    path_start: usize,
+    restore_len: usize,
+}
+
+// A single reusable path avoids formatting every ancestor on every return.
+// A profile that starts while an older frame is alive has its own prefix.
+struct TraceStack {
+    frames: Vec<StackFrame>,
+    path: String,
+}
+
+impl TraceStack {
+    fn push(&mut self, mut entry: StackFrame) {
+        entry.restore_len = self.path.len();
+        entry.path_start = match self.frames.last() {
+            Some(parent) if entry.session_id == parent.session_id => parent.path_start,
+            _ => {
+                self.path.push_str("tick;vm");
+                entry.restore_len
+            }
+        };
+        self.path.push(';');
+        self.path.push_str(entry.label.folded());
+        self.frames.push(entry);
+    }
+
+    fn finish(&mut self, end: Instant, park: bool) -> Option<StackFrame> {
+        let entry = self.frames.pop()?;
+        let elapsed = end.saturating_duration_since(entry.start).as_nanos().min(u64::MAX as u128) as u64;
+        let own = elapsed.saturating_sub(entry.child_ns);
+        if let Some(parent) = self.frames.last_mut().filter(|p| p.session_id == entry.session_id) {
+            parent.child_ns = parent.child_ns.saturating_add(elapsed);
+        }
+        if is_active() {
+            let mut state = GLOBAL.state.lock().unwrap();
+            if state.active && state.session_id == entry.session_id {
+                let event = SpanEvent {
+                    label: entry.label.clone(),
+                    cat: "proc",
+                    ts_us: entry.ts_us,
+                    dur_us: ns_to_us_nonzero(elapsed),
+                };
+                state.record_segment(event, &self.path[entry.path_start..], own, elapsed, entry.first);
+            }
+        }
+        self.path.truncate(entry.restore_len);
+        park.then_some(entry)
+    }
 }
 
 thread_local! {
-    static CALL_STACK: RefCell<Vec<StackFrame>> = const { RefCell::new(Vec::new()) };
+    static CALL_STACK: RefCell<TraceStack> = const {
+        RefCell::new(TraceStack { frames: Vec::new(), path: String::new() })
+    };
     static PENDING_HOST_PHASES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static TICK_GC_NS: Cell<u64> = const { Cell::new(0) };
     static VM_BRIDGE: RefCell<VmProfileBridge> = RefCell::new(VmProfileBridge::default());
@@ -971,7 +1095,7 @@ pub fn enter_proc(name: &'static str) -> ProcGuard {
     if !is_active() {
         return ProcGuard { active: false };
     }
-    enter_proc_slow(Cow::Borrowed(name))
+    enter_proc_slow(|_| TraceLabel::new(Cow::Borrowed(name)), None)
 }
 
 /// Enter a profiled proc span with lazy name formatting; `name_fn` is never
@@ -981,25 +1105,43 @@ pub fn enter_proc_with(name_fn: impl FnOnce() -> String) -> ProcGuard {
     if !is_active() {
         return ProcGuard { active: false };
     }
-    enter_proc_slow(Cow::Owned(name_fn()))
+    let name = name_fn();
+    enter_proc_slow(|_| TraceLabel::new(Cow::Owned(name)), None)
 }
 
 #[cold]
-fn enter_proc_slow(name: Cow<'static, str>) -> ProcGuard {
-    let (session_id, ts_us) = {
-        let state = GLOBAL.state.lock().unwrap();
+pub(crate) fn enter_vm_proc(vm: &Vm, ty: NodeIndex, name: &'static str) -> ProcGuard {
+    if !is_active() {
+        return ProcGuard { active: false };
+    }
+    let owner = vm.type_path(ty).trim_end_matches('/');
+    let task = vm.yielders.last().map(|ctx| ctx.identity());
+    enter_proc_slow(|state| state.vm_label(owner, name), task)
+}
+
+#[cold]
+fn enter_proc_slow(
+    label: impl FnOnce(&mut Profiler) -> Arc<TraceLabel>,
+    task: Option<u64>,
+) -> ProcGuard {
+    let (label, session_id, ts_us) = {
+        let mut state = GLOBAL.state.lock().unwrap();
         if !state.active {
             return ProcGuard { active: false };
         }
-        (state.session_id, state.current_ts_us())
+        (label(&mut state), state.session_id, state.current_ts_us())
     };
     CALL_STACK.with(|stack| {
         stack.borrow_mut().push(StackFrame {
             session_id,
-            name,
+            label,
             start: Instant::now(),
             ts_us,
             child_ns: 0,
+            task,
+            first: true,
+            path_start: 0,
+            restore_len: 0,
         });
     });
     ProcGuard { active: true }
@@ -1007,32 +1149,48 @@ fn enter_proc_slow(name: Cow<'static, str>) -> ProcGuard {
 
 #[cold]
 fn exit_proc_slow() {
-    let finished = CALL_STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        let entry = stack.pop()?;
-        let elapsed_ns = entry.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let self_ns = elapsed_ns.saturating_sub(entry.child_ns);
-        if let Some(parent) = stack.last_mut() {
-            parent.child_ns = parent.child_ns.saturating_add(elapsed_ns);
-        }
-        let mut folded = String::from("tick;vm");
-        for ancestor in stack.iter() {
-            folded.push(';');
-            push_sanitized_frame(&mut folded, &ancestor.name);
-        }
-        folded.push(';');
-        push_sanitized_frame(&mut folded, &entry.name);
-        Some((entry.session_id, entry.name, folded, entry.ts_us, self_ns, elapsed_ns))
+    CALL_STACK.with(|stack| {
+        stack.borrow_mut().finish(Instant::now(), false);
     });
-    let Some((session_id, name, folded, ts_us, self_ns, elapsed_ns)) = finished else {
-        return;
-    };
-    if !is_active() {
-        return;
-    }
-    let mut state = GLOBAL.state.lock().unwrap();
-    if state.active && state.session_id == session_id {
-        state.record_span(name, "proc", &folded, ts_us, self_ns, elapsed_ns);
+}
+
+// Park only the yielding task. For a nested waitfor=FALSE the caller
+// continues on this same thread and must keep its own trace open. This
+// scope also restores the frames on forced coroutine unwinding.
+pub(crate) struct ParkedProcs(Vec<StackFrame>);
+
+pub(crate) fn park_procs(task: u64) -> ParkedProcs {
+    let mut parked = Vec::new();
+    CALL_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if !stack.frames.last().is_some_and(|frame| frame.task == Some(task)) {
+            return;
+        }
+        let end = Instant::now();
+        while stack.frames.last().is_some_and(|frame| frame.task == Some(task)) {
+            parked.push(stack.finish(end, true).unwrap());
+        }
+    });
+    ParkedProcs(parked)
+}
+
+impl Drop for ParkedProcs {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        CALL_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let now = Instant::now();
+            for mut frame in self.0.drain(..).rev() {
+                let gap = now.duration_since(frame.start).as_micros().min(u64::MAX as u128) as u64;
+                frame.ts_us = frame.ts_us.saturating_add(gap);
+                frame.start = now;
+                frame.child_ns = 0;
+                frame.first = false;
+                stack.push(frame);
+            }
+        });
     }
 }
 
@@ -1165,7 +1323,23 @@ impl VmProfileBridge {
         self.last_native_stats.clear();
     }
 
+    fn sync_due(&mut self) -> bool {
+        let due = self.ticks_since_sync == 0;
+        self.ticks_since_sync = (self.ticks_since_sync + 1) % VM_SYNC_INTERVAL_TICKS;
+        due
+    }
+
     fn ingest_deltas(&mut self, vm: &mut Vm, state: &mut Profiler) {
+        // Once direct spans exist, effective_procs uses them for the rest
+        // of this session. Avoid serializing and parsing world.Profile for
+        // thousands of procedures just to throw away the fallback data.
+        if state.span_procs.is_empty() {
+            self.ingest_proc_deltas(vm, state);
+        }
+        self.ingest_native_deltas(vm, state);
+    }
+
+    fn ingest_proc_deltas(&mut self, vm: &mut Vm, state: &mut Profiler) {
         let mut got_world_profile = false;
         if vm.profile.enabled {
             let current = Self::snapshot_world_profile(vm);
@@ -1207,7 +1381,9 @@ impl VmProfileBridge {
             }
             self.last_proc_stats = vm.proc_stats.clone();
         }
+    }
 
+    fn ingest_native_deltas(&mut self, vm: &Vm, state: &mut Profiler) {
         if !vm.native_stats.is_empty() {
             let mut current_natives = HashMap::default();
             for (name, &(calls, dur)) in &vm.native_stats {
@@ -1293,16 +1469,7 @@ pub(crate) fn on_vm_tick_end(vm: &mut Vm, vm_dur: Duration, view_dur: Duration, 
     let should_sync = flush_now
         || will_hit_ticks
         || will_hit_time
-        || VM_BRIDGE.with(|b| {
-            let mut bridge = b.borrow_mut();
-            bridge.ticks_since_sync += 1;
-            if bridge.ticks_since_sync == 1 || bridge.ticks_since_sync >= VM_SYNC_INTERVAL_TICKS {
-                bridge.ticks_since_sync = 0;
-                true
-            } else {
-                false
-            }
-        });
+        || VM_BRIDGE.with(|b| b.borrow_mut().sync_due());
 
     if should_sync {
         VM_BRIDGE.with(|b| b.borrow_mut().ingest_deltas(vm, &mut state));
@@ -1591,6 +1758,136 @@ mod tests {
     }
 
     #[test]
+    fn labels_are_scoped_to_owner_and_session_and_exports_remain_ordered() {
+        let mut p = Profiler::with_capacities(2, 2);
+        p.start(ProfileConfig::default());
+        let root = p.vm_label("", "work");
+        assert!(Arc::ptr_eq(&root, &p.vm_label("", "work")));
+        assert_eq!(root.raw, "/proc/work");
+        let mob = p.vm_label("/mob", "work");
+        assert_eq!(mob.raw, "/mob/work");
+        let escaped = p.vm_label("/obj", "a;中\nb");
+        assert_eq!(escaped.raw, "/obj/a;中\nb");
+        assert_eq!(escaped.folded(), "/obj/a,中 b");
+        for label in [&root, &mob, &escaped] {
+            let event = SpanEvent {
+                label: label.clone(),
+                cat: "proc",
+                ts_us: 1,
+                dur_us: 1,
+            };
+            p.record_segment(
+                event,
+                &format!("tick;vm;{}", label.folded()),
+                1000,
+                1000,
+                true,
+            );
+        }
+        assert_eq!(
+            p.export_folded(),
+            "tick;vm;/mob/work 1\ntick;vm;/obj/a,中 b 1\ntick;vm;/proc/work 1\n"
+        );
+        let summary = p.export_json_summary();
+        let names: Vec<_> = summary["top_procs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["/mob/work", "/obj/a;中\nb", "/proc/work"]);
+        let chrome = p.export_chrome_trace();
+        let retained: Vec<_> = chrome["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["cat"] == "proc")
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(retained, ["/mob/work", "/obj/a;中\nb"]);
+        p.stop();
+        assert_eq!(p.vm_labels.capacity(), 0);
+        assert_eq!(p.export_chrome_trace(), chrome);
+        p.start(ProfileConfig::default());
+        assert!(p.vm_labels.is_empty());
+        assert!(!Arc::ptr_eq(&root, &p.vm_label("", "work")));
+    }
+
+    #[test]
+    fn vm_label_cache_is_bounded_and_auto_stop_releases_it() {
+        const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+        let mut p = Profiler::with_capacities(2, 2);
+        p.start(ProfileConfig {
+            max_ticks: Some(1),
+            ..Default::default()
+        });
+        for start in 0..LETTERS.len() {
+            for end in start + 1..=LETTERS.len() {
+                for n in 1..=9 {
+                    p.vm_label(&LETTERS[start..end], &LETTERS[..n]);
+                }
+            }
+        }
+        assert_eq!(p.vm_labels.len(), MAX_VM_LABELS);
+        assert_eq!(p.vm_label("/overflow", "work").raw, "/overflow/work");
+        assert_eq!(p.vm_labels.len(), MAX_VM_LABELS);
+        assert!(p.record_tick(TickPhaseSample::default()));
+        assert_eq!(p.vm_labels.capacity(), 0);
+    }
+
+    #[test]
+    fn json_summary_distinguishes_retained_tail_from_session_and_resets_both() {
+        let mut p = Profiler::with_capacities(2, 1);
+        p.start(ProfileConfig {
+            max_ticks: Some(4),
+            ..Default::default()
+        });
+        for (total_us, budget_us) in [
+            (1_000_000, 50_000),
+            (2_000, 2_000),
+            (3_000, 0),
+            (7_000, 5_000),
+        ] {
+            p.record_tick(TickPhaseSample {
+                total_us,
+                budget_us,
+                vm_us: total_us,
+                ..Default::default()
+            });
+        }
+        let summary = p.export_json_summary();
+        let t = &summary["ticks"];
+        assert_eq!(
+            t["session"],
+            json!({
+                "count": 4, "overruns": 2, "total_ms": 1012.0, "mean_ms": 253.0, "max_ms": 1000.0
+            })
+        );
+        assert_eq!(t["session"]["max_ms"], summary["phases_ms"]["vm"]["max_ms"]);
+        assert_eq!(
+            t["window"],
+            json!({
+                "count": 2, "overruns": 1, "mean_ms": 5.0, "p50_ms": 3.0,
+                "p95_ms": 7.0, "p99_ms": 7.0, "max_ms": 7.0
+            })
+        );
+        for field in ["count", "overruns"] {
+            assert_eq!(t[field], t["session"][field]);
+        }
+        for field in ["mean_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms"] {
+            assert_eq!(t[field], t["window"][field]);
+        }
+        p.start(ProfileConfig::default());
+        let empty = p.export_json_summary();
+        for scope in ["window", "session"] {
+            assert_eq!(empty["ticks"][scope]["count"], 0);
+            assert_eq!(empty["ticks"][scope]["overruns"], 0);
+            assert_eq!(empty["ticks"][scope]["mean_ms"], 0.0);
+            assert_eq!(empty["ticks"][scope]["max_ms"], 0.0);
+        }
+    }
+
+    #[test]
     fn json_summary_computes_percentiles_overruns_and_top_n() {
         let mut p = Profiler::with_capacities(100, 100);
         p.start(ProfileConfig {
@@ -1664,6 +1961,76 @@ mod tests {
             folded.contains("tick;vm;/mob/Life "),
             "expected outer folded stack, got:\n{folded}"
         );
+    }
+
+    #[test]
+    fn sleeping_waitfor_calls_do_not_nest_unrelated_ticks() {
+        // A suspended coroutine is still alive while other procs run on
+        // the same OS thread. Neither the call count nor the stack should
+        // depend on how many times it stops and resumes.
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("suspend.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+    fps = 10
+var/started = 0
+/proc/awake()
+    return 5
+/proc/pause_once()
+    set waitfor = FALSE
+    sleep(2)
+    awake()
+    sleep(2)
+    awake()
+/proc/parallel()
+    return 7
+/world/Tick()
+    if(!started)
+        started = 1
+        pause_once()
+    parallel()
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        start(ProfileConfig {
+            max_ticks: Some(9),
+            ..Default::default()
+        });
+        for _ in 0..9 {
+            vm.tick_start = Instant::now();
+            vm.tick();
+        }
+
+        let profile = GLOBAL.state.lock().unwrap();
+        let folded = profile.export_folded();
+        let counters = profile.span_procs.clone();
+        let slices = profile.spans.iter().filter(|s| s.label.raw == "/proc/pause_once").count();
+        drop(profile);
+        assert!(!is_active());
+        assert!(!folded.contains("/world/Tick;/world/Tick"), "{folded}");
+        assert!(!folded.contains("/proc/pause_once;/proc/parallel"), "{folded}");
+        assert!(folded.contains("tick;vm;/proc/pause_once;/proc/awake "), "{folded}");
+        assert!(folded.contains("tick;vm;/world/Tick;/proc/parallel "), "{folded}");
+        assert_eq!(counters["/proc/parallel"].calls, 9);
+        assert_eq!(counters["/proc/pause_once"].calls, 1);
+        assert_eq!(counters["/proc/awake"].calls, 2);
+        assert_eq!(slices, 3, "trace must exclude both sleeps");
+    }
+
+    #[test]
+    fn vm_snapshots_use_the_configured_interval() {
+        let mut bridge = VmProfileBridge::default();
+        let ticks: Vec<_> = (1..=10).filter(|_| bridge.sync_due()).collect();
+        assert_eq!(ticks, [1, 5, 9]);
     }
 
     #[test]

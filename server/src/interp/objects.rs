@@ -573,7 +573,8 @@ impl Vm {
         let fresh = self.instantiate(ty)?;
         if kind.is_movable() {
             if let Some(Value::Ref(loc)) = args.first_value() {
-                self.relocate(fresh, Some(*loc));
+                self.place_at(fresh, Some(*loc))?;
+                if self.obj(fresh).is_none() { return Ok(fresh) }
             }
         }
         let mut id = fresh;
@@ -609,8 +610,9 @@ impl Vm {
         }
         if id == self.world {
             // del(world) shuts the server down.
+            if self.defer_savefile_exit(false) { return Ok(()); }
             self.flush_extension_audit();
-            self.flush_savefiles(true)?;
+            self.flush_savefiles_at_exit()?;
             crate::exit_world(0, None);
         }
         // Del() edits and the relocation/value releases below update the
@@ -712,17 +714,18 @@ impl Vm {
     }
 
     /// `owner.contents += v`: v moves into owner (a turf into an area).
-    pub fn contents_add(&mut self, owner: ObjId, v: &Value) {
-        let Some(id) = v.as_ref() else { return };
-        let (Some(ok), Some(ik)) = (self.obj(owner).map(|o| o.kind), self.obj(id).map(|o| o.kind)) else { return };
+    pub fn contents_add(&mut self, owner: ObjId, v: &Value) -> RtResult<()> {
+        let Some(id) = v.as_ref() else { return Ok(()) };
+        let (Some(ok), Some(ik)) = (self.obj(owner).map(|o| o.kind), self.obj(id).map(|o| o.kind)) else { return Ok(()) };
         let fits = match ik {
             Kind::Turf => ok == Kind::Area,
             Kind::Obj | Kind::Mob | Kind::Movable => ok.is_atom(),
             _ => false,
         };
-        if fits && self.obj(id).and_then(|o| o.loc) != Some(owner) {
-            self.relocate(id, Some(owner));
+        if fits && ((ok == Kind::Area && ik.is_movable()) || self.obj(id).and_then(|o| o.loc) != Some(owner)) {
+            self.place_at(id, Some(owner))?;
         }
+        Ok(())
     }
 
     /// Return the canonical lazy live-view `DmList` for `id.contents` (`atom` or `world`).
@@ -1052,7 +1055,7 @@ impl Vm {
 
     /// `owner.contents = list(...)`: what is not in the list leaves (to a null
     /// loc, also an area's turfs), the rest moves in.
-    pub fn contents_assign(&mut self, owner: ObjId, v: &Value) {
+    pub fn contents_assign(&mut self, owner: ObjId, v: &Value) -> RtResult<()> {
         let items: Vec<Value> = match v {
             Value::List(l) => self.list_items_vec(l),
             _ => Vec::new(),
@@ -1075,8 +1078,9 @@ impl Vm {
             }
         }
         for x in &items {
-            self.contents_add(owner, x);
+            self.contents_add(owner, x)?;
         }
+        Ok(())
     }
 
     /// `owner.contents -= v`: a movable inside owner leaves to null.
@@ -1243,6 +1247,76 @@ impl Vm {
         }
     }
 
+    /// `new /obj(A)`, `loc = A`, `A.contents += obj` and `Move(A)`
+    /// probe turf.Enter after unlinking the mover. Keep the original area
+    /// as the constructor argument / Move event target. Map assembly, raw
+    /// containment maintenance and turf reassignment never run these hooks.
+    pub(crate) fn place_at(&mut self, id: ObjId, new: Option<ObjId>) -> RtResult<()> {
+        if let Some(dest) = new {
+            if self.obj(dest).is_some_and(|o| o.kind == Kind::Area)
+                && self.obj(id).is_some_and(|o| o.kind.is_movable()) {
+                return self.place_in_area(id, dest);
+            }
+        }
+        self.relocate(id, new);
+        Ok(())
+    }
+
+    fn place_in_area(&mut self, id: ObjId, area: ObjId) -> RtResult<()> {
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_id_root(id);
+        self.gc_push_id_root(area);
+        self.relocate(id, None);
+        // Areas can acquire tiles in arbitrary order. Probe a snapshot of
+        // their coordinates, never hold a contents borrow across DM code.
+        let mut tiles: Vec<_> = self.obj(area).unwrap().contents.iter().filter_map(|t| {
+            let tile = self.obj(t)?;
+            let (x, y, z) = tile.xyz;
+            (tile.kind == Kind::Turf).then_some((z, y, x, t))
+        }).collect();
+        tiles.sort_unstable();
+        // The 516 search starts at the area's actual first (z,y,x)
+        // coordinate. The lower x/y bounds stay fixed across rows and z.
+        let (min_x, min_y) = tiles.first().map(|&(_, y, x, _)| (x, y)).unwrap_or_default();
+        let usr = if self.obj(id).is_some_and(|o| o.kind == Kind::Mob) { Value::Ref(id) } else { Value::Null };
+        let mut dest = area;
+        for (_, y, x, tile) in tiles {
+            if x < min_x || y < min_y { continue }
+            if !self.obj(tile).is_some_and(|t| t.loc == Some(area)) { continue }
+            // An Enter probe is not a failed Move. Don't leak its obstacle
+            // to a surrounding Move or dispatch a Bump for rejected tiles.
+            let previous = self.last_obstacle.take();
+            // An outer Enter may already have found a blocker. Transfer
+            // its reference to this task while nested DM runs or sleeps.
+            // A local ObjId alone is invisible to the GC census.
+            let saved = previous.map(|blocker| {
+                let guard = crate::gc::TemporaryRoots::new(self);
+                self.gc_push_id_root(blocker);
+                self.gc_release_id(blocker);
+                guard
+            });
+            let result = self.call_proc(Value::Ref(tile), "Enter",
+                vec![(None, Value::Ref(id)), (None, Value::Null)], usr.clone());
+            if let Some(obstacle) = self.last_obstacle.take() {
+                self.gc_release_id(obstacle);
+            }
+            if let Some(blocker) = previous.filter(|&b| self.obj(b).is_some()) {
+                self.gc_retain_id(blocker);
+                self.last_obstacle = Some(blocker);
+            }
+            drop(saved);
+            let accepted = result?.truthy();
+            if self.obj(id).is_none() { return Ok(()) }
+            if accepted && self.obj(tile).is_some() {
+                dest = tile;
+                break;
+            }
+        }
+        // An empty area, or one with no accessible turf, is itself a loc.
+        self.relocate(id, Some(dest));
+        Ok(())
+    }
+
     pub fn relocate(&mut self, id: ObjId, new: Option<ObjId>) {
         // New() may receive a client or another datum as its first argument.
         // Constructors still see that argument, but only atoms can be a loc.
@@ -1390,12 +1464,21 @@ impl Vm {
         Ok(Value::Ref(self.create_for_global(ty, args, usr, global)?))
     }
 
+    // BYOND exposes fields on appearances and filters, but no datum
+    // membership or methods. The /dm_filter type path itself still exists.
+    #[inline]
+    pub(crate) fn reflected_type(&self, id: ObjId) -> Option<NodeIndex> {
+        let o = self.obj(id)?;
+        (o.kind != Kind::Appearance && self.ty_dm_filter != Some(o.ty)).then_some(o.ty)
+    }
+
     pub fn istype(&self, v: &Value, t: NodeIndex) -> bool {
         match v {
-            // Appearances are not of any type, though they read as /image.
-            Value::Ref(id) => self.obj(*id).is_some_and(|o| o.kind != Kind::Appearance && self.is_subtype(o.ty, t)),
+            Value::Ref(id) => self.reflected_type(*id).is_some_and(|ty| self.is_subtype(ty, t)),
             Value::List(l) => match self.type_path(t) {
-                "/list" => true,
+                // A filters collection supports islist() and list operations
+                // but does not pass istype(collection, /list) on 516.
+                "/list" => l.borrow().filters_of().is_none(),
                 "/alist" => l.borrow().alist,
                 _ => false,
             },

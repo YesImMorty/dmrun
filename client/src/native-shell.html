@@ -108,14 +108,14 @@ try {
     <div id="performance-hud" hidden aria-live="off"></div>
     <div id="maptext" aria-hidden="true"></div>
   </div>
-  <div id="vsplit" class="splitter v" role="separator" aria-orientation="vertical" aria-label="Resize side panel" tabindex="0" data-shell-control></div>
+  <div id="vsplit" aria-controls="side" class="splitter v" role="separator" aria-orientation="vertical" aria-label="Resize side panel" tabindex="0" data-shell-control></div>
   <aside id="side" aria-label="Side panel">
     <header id="side-head" data-shell-control>
       <div id="side-primary" class="side-row">
         <div class="side-identity">
           <span class="dot" id="conn" aria-hidden="true"></span>
           <span id="who">DMRun</span>
-          <span id="conn-text"></span>
+          <span id="conn-text" role="status"></span>
         </div>
         <span id="player-rtt" class="latency unknown">— ms</span>
         <span id="input-mode" title="输入模式">游戏宏</span>
@@ -139,7 +139,12 @@ try {
       </div>
       <div id="frameless-actions" class="side-row" hidden>
         <span id="frameless-title"></span>
-        <button id="frameless-center" type="button" class="icon-btn compact-icon" title="居中窗口" aria-label="居中窗口">⌖</button>
+        <button id="frameless-center" type="button" class="icon-btn compact-icon" title="居中窗口" aria-label="居中窗口">
+          <svg viewBox="0 0 14 14" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4.5" width="6" height="5" rx="1"/>
+            <path d="M7 1.5v1.5M7 11v1.5M1.5 7H3M11 7h1.5"/>
+          </svg>
+        </button>
         <button id="frameless-minimize" type="button" class="icon-btn compact-icon" title="最小化" aria-label="最小化">−</button>
         <button id="frameless-close" type="button" class="icon-btn compact-icon" title="关闭" aria-label="关闭">×</button>
       </div>
@@ -147,15 +152,26 @@ try {
     </header>
     <div id="side-panes">
       <section id="stat-pane" aria-label="Status">
-        <div id="verbs"></div>
+        <div id="verbs" role="group" data-i18n-label="verbs"></div>
       </section>
-      <div id="hsplit" class="splitter h" role="separator" aria-orientation="horizontal" aria-label="Resize status and chat" tabindex="0" data-shell-control></div>
-      <section id="chat-pane" aria-label="Chat">
-        <div id="out" role="log" aria-live="polite"></div>
+      <div id="hsplit" aria-controls="stat-pane" class="splitter h" role="separator" aria-orientation="horizontal" aria-label="Resize status and chat" tabindex="0" data-shell-control></div>
+      <section id="chat-pane" data-i18n-label="chat">
+        <div id="out" role="log" aria-live="polite" aria-relevant="additions" tabindex="0" data-shell-control data-i18n-label="chat"></div>
+        <button type="button" id="jump-latest" data-shell-control hidden aria-controls="out" data-i18n-title="jumpLatest" data-i18n-label="jumpLatest">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2v9m-4-4 4 4 4-4m-9 7h10"/>
+          </svg>
+          <span data-i18n="jumpLatest"></span>
+        </button>
       </section>
     </div>
     <div id="cmdbar" data-shell-control>
-      <input id="cmd" type="text" autocomplete="off" spellcheck="false" placeholder="输入命令或对话…" aria-label="Command input">
+      <input id="cmd" type="text" enterkeyhint="send" autocomplete="off" spellcheck="false" placeholder="输入命令或对话…" data-i18n-label="cmdLabel">
+      <button type="button" id="cmd-send" data-shell-control data-i18n-title="sendMessage" data-i18n-label="sendMessage" disabled>
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m3 3 15 7L3 17l2-7-2-7Zm2 7h8"/>
+        </svg>
+      </button>
     </div>
   </aside>
 </div>
@@ -166,6 +182,20 @@ try {
       <button id="help-close" type="button" class="icon-btn compact-icon" autofocus title="关闭操作速查" aria-label="关闭操作速查">×</button>
     </header>
     <p id="controls-note" class="controls-note"></p>
+    <button type="button" id="diagnostic-open" aria-controls="diagnostic-preview" data-i18n="diagnosticPreview"></button>
+    <section id="diagnostic-preview" data-i18n-label="diagnosticPreview" hidden>
+      <p id="diagnostic-notice" data-i18n="diagnosticPrivacy"></p>
+      <textarea id="diagnostic-text" readonly spellcheck="false" autocomplete="off" autocapitalize="off" translate="no"
+        aria-describedby="diagnostic-notice" data-i18n-label="diagnosticPreview" dir="ltr" rows="8"></textarea>
+      <div class="diagnostic-actions">
+        <button type="button" id="diagnostic-copy" data-i18n="diagnosticCopy"></button>
+        <button type="button" id="diagnostic-cancel" data-i18n="diagnosticCancel"></button>
+      </div>
+      <div id="diagnostic-status" role="status" aria-live="polite">
+        <span id="diagnostic-copied" data-i18n="diagnosticCopied" hidden></span>
+        <span id="diagnostic-manual" data-i18n="diagnosticManual" hidden></span>
+      </div>
+    </section>
     <dl class="controls-list">
       <dt data-help-i18n="controlsMove"></dt><dd><kbd>WASD</kbd> / <kbd>↑ ← ↓ →</kbd></dd>
       <dt data-help-i18n="controlsExamine"></dt><dd><kbd>Shift</kbd> + <span data-help-i18n="controlsLeftClick"></span></dd>
@@ -184,9 +214,9 @@ try {
     </dl>
   </div>
 </dialog>
-<div id="toast" role="status" aria-live="polite" data-shell-control>
+<div id="toast" data-shell-control>
   <div id="toast-message">
-    <span id="toast-text"></span>
+    <span id="toast-text" role="status"></span>
     <div id="toast-countdown" hidden></div>
   </div>
   <div id="toast-actions">

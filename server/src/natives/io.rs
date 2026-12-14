@@ -49,10 +49,15 @@ impl Vm {
             },
             "fdel" => {
                 let p = path_of(self, &arg(a, 0));
-                let path = std::path::Path::new(&p);
-                let cancelled = self.ext.sf.io_before_delete(path);
+                // A trailing slash makes symlink_metadata follow directory links.
+                let trimmed = std::path::Path::new(p.trim_end_matches('/'));
+                let path = if p.ends_with('/') && trimmed.is_symlink() {
+                    trimmed
+                } else {
+                    std::path::Path::new(&p)
+                };
                 self.snapshot_file_icons(&p);
-                let removed = if path.is_dir() { std::fs::remove_dir_all(path).is_ok() } else { std::fs::remove_file(path).is_ok() } || cancelled;
+                let removed = self.ext.sf.io_delete(path);
                 if removed { crate::icons::invalidate(&p); }
                 Value::bool(removed)
             }
@@ -77,7 +82,10 @@ impl Vm {
                     if std::fs::File::create(&to).is_ok() { crate::icons::invalidate(&to); }
                 }
                 let copied = result.is_ok();
-                if copied { crate::icons::invalidate(&to); }
+                if copied {
+                    self.ext.sf.io_overwrite_completed(std::path::Path::new(&to), false);
+                    crate::icons::invalidate(&to);
+                }
                 Value::bool(copied)
             }
             "flist" => {

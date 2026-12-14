@@ -58,6 +58,36 @@ try {
 }
 console.log('PASS particle surfaces stay fixed inside their secondary maps');
 
+test('a single multi-tile canvas fits its root without shifting a scaled character (#213)', () => {
+  for (const [size, scale] of [[32, .8], [32, 1], [32, 1.1], [64, 1.11], [64, 1.5], [96, 2]]) {
+    const ops = subMapOps([[31, 'portrait_[0x23]:1,1', 'avatar', {
+      i: 'canvas.dmi', u: [{ i: 'shade.dmi', x: -28, y: -40 }],
+      o: [{ i: 'actor.dmi', x: (size - 32) / 2, tr: [scale, 0, 0, 0, scale, (scale - 1) * 16] }],
+    }]]).get('portrait_[0x23]');
+    const base = ops.find(op => op.icon === 'canvas.dmi');
+    const body = ops.find(op => op.icon === 'actor.dmi');
+    const fit = subMapFitBox(base, size, size);
+    assert.deepEqual(fit, [0, 0, size, size]);
+    if (size > 32) assert.equal(ops.filter(op => op.submapRoot).length, 1);
+    assert.deepEqual(subMapFitBox(ops.find(op => op.icon === 'shade.dmi'), 128, 128), [0, 0, 32, 32]);
+    const ctx = recordingContext();
+    let center, matrix;
+    ctx.translate = (...v) => { center = v; };
+    ctx.transform = (...v) => { matrix = v; };
+    drawSubmapFrame(ctx, { op: body, ic: { img: {}, meta: { w: 32, h: 32 } },
+      sx: 0, sy: 0, x: body.abs[0] + body.px, y: body.abs[1] + body.py }, fit[0], fit[3], () => null);
+    const zoom = 192 / fit[2];
+    assert.equal((center[0] + matrix[4]) * zoom, 96, 'horizontal center');
+    assert.ok(Math.abs((center[1] + matrix[5] + matrix[3] * 16) * zoom - 192) < 1e-6, 'feet stay anchored');
+    assert.equal(ctx.draws.length, 1);
+  }
+  const offset = subMapOps([[4, 'device:1,1', '', { i: 'big.dmi', x: -16 }]]).get('device')[0];
+  assert.deepEqual(subMapFitBox(offset, 64, 64), [0, 0, 32, 32]);
+  const range = subMapOps([[5, 'map:1,1 to 2,1', '', { i: 'wide.dmi' }]]).get('map');
+  assert.equal(range.length, 2);
+  for (const op of range) assert.equal(subMapFitBox(op, 64, 64)[2], 32);
+});
+
 test('subMapFitBox uses tile-grid screen_loc base extents and ignores child pixel_x/pixel_y & oversized overhang (#198-6)', () => {
   // 7x7 camera viewport (tiles 1,1..7,7 -> 0..224px) with an east-wall firealarm at px=+26
   // and a 64x64 machine at px=-16 on the rightmost turf (abs=[192,96]).

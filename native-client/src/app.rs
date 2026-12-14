@@ -96,6 +96,28 @@ struct WebServerProbe {
     byond: Option<ByondStatusProbe>,
 }
 
+impl WebServerProbe {
+    fn append_status(&self, obj: &mut serde_json::Value) {
+        if let Some(st) = &self.status {
+            if let Some(open) = st.admission_open {
+                obj["admissionOpen"] = serde_json::json!(open);
+                if self.online && !open {
+                    if let Some(phase) = st.admission_phase {
+                        obj["admissionPhase"] = serde_json::json!(phase);
+                    }
+                }
+            }
+            obj["name"] = serde_json::json!(st.name);
+            obj["players"] = serde_json::json!(st.players);
+            obj["tagline"] = serde_json::json!(st.tagline);
+            obj["bannerUrl"] = serde_json::json!(st.banner_url);
+            obj["codebase"] = serde_json::json!(st.codebase);
+            obj["language"] = serde_json::json!(st.language);
+            obj["tags"] = serde_json::json!(st.tags);
+        }
+    }
+}
+
 struct RunningLocalDme {
     path: String,
     http_url: String,
@@ -126,8 +148,12 @@ impl Drop for HubByondPendingState {
 }
 
 enum WebLauncherBgMsg {
-    Directory(Result<(String, DirectoryResponse), String>),
+    Directory {
+        request: u64,
+        result: Result<(String, DirectoryResponse), String>,
+    },
     ServerProbe {
+        request: u64,
         address: String,
         probe: WebServerProbe,
     },
@@ -186,12 +212,20 @@ enum WebLauncherBgMsg {
     UpdaterInstallLaunched,
 }
 
+#[derive(Default)]
+struct ProbeSlot {
+    request: u64,
+    last_address: Option<String>,
+}
+
 struct WebLauncherState {
+    directory_request: u64,
     directory_servers: Vec<DirectoryServerEntry>,
     directory_active_mirror: Option<String>,
     discovered_mirrors: Vec<DirectoryMirrorEntry>,
     directory_loading: bool,
     directory_error: Option<String>,
+    probe_slots: HashMap<String, ProbeSlot>,
     probes: HashMap<String, WebServerProbe>,
     sso: Option<(String, String, DesktopSsoListener)>,
     hub_byond_pending: Option<HubByondPendingState>,
@@ -222,15 +256,126 @@ impl Drop for WebLauncherState {
 }
 
 impl WebLauncherState {
+    // Deduplicate requests by endpoint, but keep the caller's actual address for SSO lookup.
+    fn probe_key(address: &str) -> String {
+        match parse_address(address) {
+            Ok(ParsedAddress::Dmrun(ep)) => ep.http_base,
+            _ => address.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    fn begin_probe(&mut self, address: &str) -> u64 {
+        let slot = self
+            .probe_slots
+            .entry(Self::probe_key(address))
+            .or_default();
+        slot.request = slot.request.wrapping_add(1);
+        slot.request
+    }
+
+    fn finish_probe(&mut self, address: String, request: u64, probe: WebServerProbe) {
+        let Some(slot) = self.probe_slots.get_mut(&Self::probe_key(&address)) else {
+            return;
+        };
+        if slot.request != request {
+            return;
+        }
+        if let Some(previous) = slot.last_address.replace(address.clone()) {
+            self.probes.remove(&previous);
+        }
+        self.probes.insert(address, probe);
+        self.dirty = true;
+    }
+
+    fn begin_directory_refresh(
+        &mut self,
+        configured: &[String],
+        preferred: Option<&str>,
+    ) -> (u64, Vec<String>) {
+        let mut mirrors = if configured.is_empty() {
+            default_directory_mirrors()
+        } else {
+            configured.to_vec()
+        };
+        // A manual choice only reorders this lookup. The configured order and
+        // the Hub used for authentication must stay independent of discovery.
+        if let Some(target) = preferred.and_then(|url| normalize_directory_mirror_url(url).ok()) {
+            let same = |url: &str| normalize_directory_mirror_url(url).is_ok_and(|u| u == target);
+            // A selected discovery mirror need not list itself in its response.
+            if mirrors.iter().any(|m| same(m))
+                || self.discovered_mirrors.iter().any(|m| same(&m.url))
+                || self.directory_active_mirror.as_deref().is_some_and(same)
+            {
+                mirrors.retain(|m| !same(m));
+                mirrors.insert(0, target);
+            }
+        }
+        self.directory_request = self.directory_request.wrapping_add(1);
+        self.directory_active_mirror = mirrors.first().cloned();
+        self.directory_loading = true;
+        self.directory_error = None;
+        self.dirty = true;
+        (self.directory_request, mirrors)
+    }
+
+    fn finish_directory_refresh(
+        &mut self,
+        request: u64,
+        result: Result<(String, DirectoryResponse), String>,
+    ) {
+        if request != self.directory_request {
+            return;
+        }
+        self.directory_loading = false;
+        self.dirty = true;
+        match result {
+            Ok((mirror, resp)) => {
+                self.directory_active_mirror = Some(mirror);
+                self.directory_servers = resp.servers;
+                self.discovered_mirrors = resp.mirrors;
+                self.directory_error = None;
+            }
+            Err(error) => self.directory_error = Some(error),
+        }
+    }
+
+    fn directory_servers_json(&self) -> Vec<serde_json::Value> {
+        self.directory_servers
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "address": s.address,
+                    "webUrl": s.web_url,
+                    "tagline": s.tagline,
+                    "bannerUrl": s.banner_url,
+                    "codebase": s.codebase,
+                    "language": s.language,
+                    "tags": s.tags,
+                    "players": s.players,
+                    "maxPlayers": s.max_players,
+                    "authMode": s.auth_mode,
+                    "pubkeyAuth": s.pubkey_auth,
+                    "ssoLabel": s.sso_label,
+                    "online": s.online,
+                    "lastSeenMs": s.last_seen_ms,
+                })
+            })
+            .collect()
+    }
+
     fn new() -> Self {
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
         let local_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
+            directory_request: 0,
             directory_servers: Vec::new(),
             directory_active_mirror: None,
             discovered_mirrors: Vec::new(),
             directory_loading: false,
             directory_error: None,
+            probe_slots: HashMap::new(),
             probes: HashMap::new(),
             sso: None,
             hub_byond_pending: None,
@@ -387,7 +532,7 @@ pub struct LaunchOptions {
 }
 
 /// Parse a `dmrun://studio` or `dmruns://studio` URI into a Studio persona string
-/// (`"atelier"`, `"atelier-dmi"`, `"atelier-gags"`, `"atelier-dmm"`, `"developer"`, `"operator"`,
+/// (`"atelier"`, `"atelier-dmi"`, `"atelier-gags"`, `"atelier-dmm"`, `"atelier-world"`, `"developer"`, `"operator"`,
 /// or `"overview"`). Returns `None` for normal server URLs (including `dmrun://studio:8380` or
 /// `dmrun://studio.example.com`).
 pub fn parse_studio_deep_link(input: &str) -> Option<String> {
@@ -432,6 +577,7 @@ fn normalize_studio_deep_link_persona(raw: &str) -> &'static str {
     {
         "dmi" | "atelier-dmi" | "sprite" | "sprites" => "atelier-dmi",
         "gags" | "atelier-gags" | "palette" => "atelier-gags",
+        "world" | "atelier-world" => "atelier-world",
         "dmm" | "atelier-dmm" | "map" | "maps" => "atelier-dmm",
         "dev" | "developer" | "code" => "developer",
         "operator" | "tgs" | "fleet" | "server" => "operator",
@@ -1554,6 +1700,7 @@ pub struct DmrunApp {
     pending_quit: bool,
     quitting: bool,
     exit_confirm_pending: bool,
+    studio_draft_dirty: bool,
     last_disconnect_intentional: bool,
     last_disconnect_suppressed: bool,
     pending_initial_reveal: Option<Instant>,
@@ -1785,6 +1932,7 @@ impl DmrunApp {
             pending_quit: false,
             quitting: false,
             exit_confirm_pending: false,
+            studio_draft_dirty: false,
             last_disconnect_intentional: false,
             last_disconnect_suppressed: false,
             pending_initial_reveal: None,
@@ -3829,7 +3977,7 @@ impl DmrunApp {
             }
         }
         if !self.is_automated_run() {
-            self.refresh_directory_async();
+            self.refresh_directory_async(None);
             self.refresh_studio_async(false);
             if !self.updater_auto_checked && !self.launch_opts.is_game_window_mode() {
                 self.trigger_update_check(true);
@@ -3838,19 +3986,15 @@ impl DmrunApp {
         self.web_launcher.dirty = true;
     }
 
-    fn refresh_directory_async(&mut self) {
-        let mirrors = if self.config.directory_mirrors.is_empty() {
-            default_directory_mirrors()
-        } else {
-            self.config.directory_mirrors.clone()
-        };
-        self.web_launcher.directory_loading = true;
-        self.web_launcher.directory_error = None;
-        self.web_launcher.dirty = true;
+    fn refresh_directory_async(&mut self, preferred: Option<&str>) {
+        let (request, mirrors) = self.web_launcher.begin_directory_refresh(
+            &self.config.directory_mirrors,
+            preferred,
+        );
         let tx = self.web_launcher.bg_tx.clone();
         self.rt.spawn_blocking(move || {
-            let res = fetch_directory_with_fallback(&mirrors);
-            let _ = tx.send(WebLauncherBgMsg::Directory(res));
+            let result = fetch_directory_with_fallback(&mirrors);
+            let _ = tx.send(WebLauncherBgMsg::Directory { request, result });
         });
     }
 
@@ -3859,6 +4003,7 @@ impl DmrunApp {
         if trimmed.is_empty() {
             return;
         }
+        let request = self.web_launcher.begin_probe(&trimmed);
         match parse_address(&trimmed) {
             Ok(ParsedAddress::Dmrun(ep)) => {
                 let tx = self.web_launcher.bg_tx.clone();
@@ -3895,6 +4040,7 @@ impl DmrunApp {
                         },
                     };
                     let _ = tx.send(WebLauncherBgMsg::ServerProbe {
+                        request,
                         address: trimmed,
                         probe,
                     });
@@ -3922,14 +4068,16 @@ impl DmrunApp {
                         },
                     };
                     let _ = tx.send(WebLauncherBgMsg::ServerProbe {
+                        request,
                         address: trimmed,
                         probe,
                     });
                 });
             }
             Err(err) => {
-                self.web_launcher.probes.insert(
+                self.web_launcher.finish_probe(
                     trimmed,
+                    request,
                     WebServerProbe {
                         online: false,
                         rtt_ms: None,
@@ -3939,7 +4087,6 @@ impl DmrunApp {
                         byond: None,
                     },
                 );
-                self.web_launcher.dirty = true;
             }
         }
     }
@@ -3993,30 +4140,7 @@ impl DmrunApp {
             return;
         };
         let is_zh = UiLocale::from_code(&self.config.locale).is_zh();
-        let servers_json: Vec<serde_json::Value> = self
-            .web_launcher
-            .directory_servers
-            .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "id": s.id,
-                    "name": s.name,
-                    "address": s.address,
-                    "tagline": s.tagline,
-                    "bannerUrl": s.banner_url,
-                    "codebase": s.codebase,
-                    "language": s.language,
-                    "tags": s.tags,
-                    "players": s.players,
-                    "maxPlayers": s.max_players,
-                    "authMode": s.auth_mode,
-                    "pubkeyAuth": s.pubkey_auth,
-                    "ssoLabel": s.sso_label,
-                    "online": s.online,
-                    "lastSeenMs": s.last_seen_ms,
-                })
-            })
-            .collect();
+        let servers_json = self.web_launcher.directory_servers_json();
         let mirrors_json: Vec<serde_json::Value> = self
             .web_launcher
             .discovered_mirrors
@@ -4077,15 +4201,7 @@ impl DmrunApp {
                 "authConfig": auth_cfg,
                 "byond": byond,
             });
-            if let Some(st) = &probe.status {
-                obj["name"] = serde_json::json!(st.name);
-                obj["players"] = serde_json::json!(st.players);
-                obj["tagline"] = serde_json::json!(st.tagline);
-                obj["bannerUrl"] = serde_json::json!(st.banner_url);
-                obj["codebase"] = serde_json::json!(st.codebase);
-                obj["language"] = serde_json::json!(st.language);
-                obj["tags"] = serde_json::json!(st.tags);
-            }
+            probe.append_status(&mut obj);
             let trimmed = addr.trim_end_matches('/');
             if !trimmed.is_empty() && trimmed != addr.as_str() {
                 probes_map.insert(trimmed.to_string(), obj.clone());
@@ -4347,23 +4463,14 @@ impl DmrunApp {
         while let Ok(msg) = self.web_launcher.bg_rx.try_recv() {
             let locale = UiLocale::from_code(&self.config.locale);
             match msg {
-                WebLauncherBgMsg::Directory(Ok((mirror, resp))) => {
-                    self.web_launcher.directory_loading = false;
-                    self.web_launcher.directory_active_mirror = Some(mirror);
-                    self.web_launcher.directory_servers = resp.servers;
-                    self.web_launcher.discovered_mirrors = resp.mirrors;
-                    self.web_launcher.directory_error = None;
-                    self.web_launcher.dirty = true;
+                WebLauncherBgMsg::Directory { request, result } => {
+                    self.web_launcher.finish_directory_refresh(request, result);
                 }
-                WebLauncherBgMsg::Directory(Err(err)) => {
-                    self.web_launcher.directory_loading = false;
-                    self.web_launcher.directory_error = Some(err);
-                    self.web_launcher.dirty = true;
-                }
-                WebLauncherBgMsg::ServerProbe { address, probe } => {
-                    self.web_launcher.probes.insert(address, probe);
-                    self.web_launcher.dirty = true;
-                }
+                WebLauncherBgMsg::ServerProbe {
+                    request,
+                    address,
+                    probe,
+                } => self.web_launcher.finish_probe(address, request, probe),
                 WebLauncherBgMsg::AuthDone { address, result } => match result {
                     Ok((key, token)) => {
                         let ep_base = parse_address(&address).ok().and_then(|p| match p {
@@ -6320,7 +6427,7 @@ impl DmrunApp {
         let locale = UiLocale::from_code(&self.config.locale);
         match action {
             "launcher_refresh_directory" => {
-                self.refresh_directory_async();
+                self.refresh_directory_async(payload.get("mirror").and_then(|m| m.as_str()));
                 true
             }
             "launcher_probe_server" => {
@@ -6951,7 +7058,7 @@ impl DmrunApp {
                         cfg.directory_mirrors = next_mirrors;
                     });
                     self.push_settings_state();
-                    self.refresh_directory_async();
+                    self.refresh_directory_async(None);
                     self.emit_toast(
                         locale.tr("已更新站点目录镜像源。", "Updated directory mirrors."),
                         ToastSeverity::Success,
@@ -7004,16 +7111,22 @@ impl DmrunApp {
             .apply_to_viewport(self.workspace.map_viewport_config())
     }
 
-    /// True when closing the window should first ask for lightweight in-shell confirmation
-    /// (actively connected in-game, interactive, shell ready, and not already confirming).
-    fn should_confirm_in_game_exit(&self) -> bool {
-        !self.quitting
-            && !self.is_automated_run()
-            && !self.updater_exiting
-            && matches!(self.screen, AppScreen::Workspace)
+    fn exit_needs_confirmation(&self, shell_ready: bool) -> bool {
+        if !shell_ready || self.quitting || self.is_automated_run() || self.updater_exiting {
+            return false;
+        }
+        // A second game close keeps its existing fast-exit behavior. In the
+        // editor, repeated close events must not discard a user's draft.
+        if self.studio_draft_dirty && matches!(self.screen, AppScreen::Launcher) {
+            return true;
+        }
+        matches!(self.screen, AppScreen::Workspace)
             && self.workspace.connected
             && !self.exit_confirm_pending
-            && self.ui_bridge.as_ref().is_some_and(|b| b.is_shell_ready())
+    }
+
+    fn should_confirm_window_exit(&self) -> bool {
+        self.exit_needs_confirmation(self.ui_bridge.as_ref().is_some_and(|b| b.is_shell_ready()))
     }
 
     fn disconnect(&mut self) {
@@ -7229,6 +7342,15 @@ impl DmrunApp {
             std::process::exit(0);
         }
         event_loop.exit();
+    }
+
+    /// The server ended this session even if the transport stays open during
+    /// shutdown. A periodic status packet in that interval must not revive
+    /// the old connection or cancel the shell's pending reboot recovery.
+    fn mark_server_session_ended(&mut self) {
+        self.workspace.connected = false;
+        self.last_disconnect_suppressed = true;
+        self.exit_confirm_pending = false;
     }
 
     fn drain_network_events(&mut self, now_ms: f64) {
@@ -7490,8 +7612,7 @@ impl DmrunApp {
                     }
                 }
                 SessionEvent::Denied { reason, message } => {
-                    self.last_disconnect_suppressed = true;
-                    self.exit_confirm_pending = false;
+                    self.mark_server_session_ended();
                     let locale = UiLocale::from_code(&self.config.locale);
                     let raw = message.clone().unwrap_or_else(|| reason.clone());
                     let friendly = localize_auth_error(locale, &raw);
@@ -7557,22 +7678,19 @@ impl DmrunApp {
                     self.workspace.total_inflated_bytes += inflated_bytes as u64;
                 }
                 SessionEvent::Reboot => {
-                    self.last_disconnect_suppressed = true;
-                    self.exit_confirm_pending = false;
+                    self.mark_server_session_ended();
                     self.toasts
                         .push("Server is rebooting...", ToastSeverity::Warning, 5.0);
                     self.workspace
                         .push_system_note("World is rebooting...", Palette::STATUS_AMBER);
                 }
                 SessionEvent::Replaced => {
-                    self.last_disconnect_suppressed = true;
-                    self.exit_confirm_pending = false;
+                    self.mark_server_session_ended();
                     self.toasts.push(
                         "Session replaced by another connection.",
                         ToastSeverity::Warning,
                         5.0,
                     );
-                    self.workspace.connected = false;
                 }
                 SessionEvent::Skin(val) => {
                     if val.get("t").and_then(|v| v.as_str()) == Some("winclone") {
@@ -8003,6 +8121,11 @@ impl DmrunApp {
                     }
                 }
                 UiBridgeEvent::NativeAction { action, payload } => match action.as_str() {
+                    "studio_draft_dirty" => {
+                        if let Some(dirty) = payload.get("dirty").and_then(serde_json::Value::as_bool) {
+                            self.studio_draft_dirty = dirty;
+                        }
+                    }
                     "window_drag" => {
                         self.pending_window_drag = true;
                     }
@@ -8032,7 +8155,7 @@ impl DmrunApp {
                             .unwrap_or(false);
                         if cancel {
                             self.exit_confirm_pending = false;
-                        } else if !confirmed && self.should_confirm_in_game_exit() {
+                        } else if !confirmed && self.should_confirm_window_exit() {
                             self.exit_confirm_pending = true;
                             if let Some(bridge) = self.ui_bridge.as_ref() {
                                 bridge.send_json(&serde_json::json!({ "t": "confirm_exit" }));
@@ -10711,7 +10834,7 @@ impl ApplicationHandler for DmrunApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if self.should_confirm_in_game_exit() {
+                if self.should_confirm_window_exit() {
                     self.exit_confirm_pending = true;
                     if let Some(bridge) = self.ui_bridge.as_ref() {
                         bridge.send_json(&serde_json::json!({ "t": "confirm_exit" }));
@@ -13221,6 +13344,139 @@ mod tests {
     use super::*;
 
     #[test]
+    fn web_launcher_phase_requires_a_reachable_closed_probe_and_known_status() {
+        let snapshot = |online, status| {
+            let probe = WebServerProbe {
+                online,
+                rtt_ms: None,
+                error: None,
+                status: Some(serde_json::from_value(status).unwrap()),
+                auth_config: None,
+                byond: None,
+            };
+            let mut obj = serde_json::json!({});
+            probe.append_status(&mut obj);
+            obj
+        };
+        for phase in ["booting", "verifying", "shutting_down"] {
+            let status = serde_json::json!({"admission_open":false,"admission_phase":phase});
+            assert_eq!(snapshot(true, status.clone())["admissionPhase"], phase);
+            assert!(snapshot(false, status).get("admissionPhase").is_none());
+        }
+        for open in [
+            serde_json::json!(true),
+            serde_json::json!("false"),
+            serde_json::Value::Null,
+        ] {
+            let status = serde_json::json!({"admission_open":open,"admission_phase":"booting"});
+            assert!(snapshot(true, status).get("admissionPhase").is_none());
+        }
+        for phase in
+            serde_json::json!(["unknown", "Booting", 0, null, [], {}, {"booting": null}, false])
+                .as_array()
+                .unwrap()
+        {
+            let obj = snapshot(
+                true,
+                serde_json::json!({"admission_open":false,"admission_phase":phase}),
+            );
+            assert_eq!(obj["admissionOpen"], false);
+            assert!(obj.get("admissionPhase").is_none());
+        }
+    }
+
+    #[test]
+    fn web_launcher_admission_is_optional_and_latest_probe_wins_per_address() {
+        let mut state = WebLauncherState::new();
+        let probe = |admission_open| WebServerProbe {
+            online: true,
+            rtt_ms: None,
+            error: None,
+            status: Some(ServerStatus {
+                admission_open,
+                ..Default::default()
+            }),
+            auth_config: None,
+            byond: None,
+        };
+        let snapshot = |probe: &WebServerProbe| {
+            let mut obj = serde_json::json!({});
+            probe.append_status(&mut obj);
+            obj
+        };
+        let a = "https://alpha.test";
+        let b = "https://beta.test";
+        let alias = "https://alpha.test/";
+        let old = state.begin_probe(alias);
+        let latest = state.begin_probe(a);
+        let other = state.begin_probe(b);
+        state.finish_probe(a.into(), latest, probe(Some(false)));
+        state.finish_probe(alias.into(), old, probe(None));
+        assert!(!state.probes.contains_key(alias));
+        state.finish_probe(b.into(), other, probe(Some(true)));
+        assert_eq!(snapshot(&state.probes[a])["admissionOpen"], false);
+        assert_eq!(snapshot(&state.probes[b])["admissionOpen"], true);
+        let next = state.begin_probe(alias);
+        state.finish_probe(alias.into(), next, probe(None));
+        assert!(
+            snapshot(&state.probes[alias])
+                .get("admissionOpen")
+                .is_none()
+        );
+        assert!(!state.probes.contains_key(a));
+    }
+
+    #[test]
+    fn web_launcher_mirror_choice_is_temporary_and_last_request_wins() {
+        let mut state = WebLauncherState::new();
+        let first = "https://a.test/servers.json".to_string();
+        let second = "https://b.test/api/v1/servers".to_string();
+        let mirrors = vec![first.clone(), second.clone()];
+        let (old, _) = state.begin_directory_refresh(&mirrors, None);
+        let (current, order) = state.begin_directory_refresh(&mirrors, Some("https://b.test"));
+        assert_eq!(order, [second.clone(), first.clone()]);
+        state.finish_directory_refresh(old, Err("slow".into()));
+        assert!(state.directory_loading);
+        assert!(state.directory_error.is_none());
+        let mut response = DirectoryResponse::default();
+        response.mirrors.push(DirectoryMirrorEntry {
+            url: "https://c.test/servers.json".into(),
+            operator: String::new(),
+            region: String::new(),
+            last_verified_ms: 0,
+        });
+        state.finish_directory_refresh(current, Ok((second.clone(), response)));
+        assert!(!state.directory_loading);
+        assert_eq!(state.directory_active_mirror, Some(second));
+        let (next, order) = state.begin_directory_refresh(&mirrors, Some("https://c.test/servers.json"));
+        assert_eq!(order[0], "https://c.test/servers.json");
+        state.finish_directory_refresh(next, Err("unavailable".into()));
+        state.finish_directory_refresh(current, Ok((first, DirectoryResponse::default())));
+        assert_eq!(state.directory_error.as_deref(), Some("unavailable"));
+        assert_eq!(state.discovered_mirrors.len(), 1);
+        let selected = "https://c.test/servers.json";
+        let (retry, _) = state.begin_directory_refresh(&mirrors, Some(selected));
+        let response: DirectoryResponse = serde_json::from_value(serde_json::json!({
+            "mirrors": [],
+            "servers": [
+                {"address":"byond://game.test:1337","web_url":"https://bridge.test/"},
+                {"address":"byond://classic.test:1337"}
+            ]
+        })).unwrap();
+        state.finish_directory_refresh(retry, Ok((selected.into(), response)));
+        assert!(state.discovered_mirrors.is_empty());
+        let rows = state.directory_servers_json();
+        assert_eq!(rows[0]["address"], "byond://game.test:1337");
+        assert_eq!(rows[0]["webUrl"], "https://bridge.test/");
+        assert!(rows[1]["webUrl"].is_null());
+        let (_, order) = state.begin_directory_refresh(&mirrors, Some(selected));
+        assert_eq!(order[0], selected);
+        assert_eq!(&order[1..], mirrors.as_slice());
+        let (_, order) = state.begin_directory_refresh(&mirrors, Some("https://unknown.test"));
+        assert_eq!(order, mirrors);
+    }
+
+    #[test]
     fn legacy_webview_host_is_disabled_unless_explicitly_opted_in() {
         // Unified shell compiled -> NEVER spawn legacy companion
         assert!(!should_enable_legacy_webview_host(false, true, false));
@@ -13292,6 +13548,9 @@ mod tests {
     #[test]
     fn parse_studio_deep_link_routes_to_launcher_studio_instead_of_game_server() {
         assert_eq!(parse_studio_deep_link("dmrun://studio").as_deref(), Some("atelier"));
+        for link in ["dmrun://studio?tool=world", "dmruns://studio/atelier-world", "dmrun://studio?persona=world"] {
+            assert_eq!(parse_studio_deep_link(link).as_deref(), Some("atelier-world"));
+        }
         assert_eq!(
             parse_studio_deep_link("dmrun://studio?tool=dmi").as_deref(),
             Some("atelier-dmi")
@@ -14276,22 +14535,55 @@ mod tests {
     }
 
     #[test]
+    fn launcher_close_protects_a_dirty_studio_draft_only_with_an_active_shell() {
+        let mut app = DmrunApp::new(LaunchOptions::default()).expect("init app");
+        app.screen = AppScreen::Launcher;
+        assert!(!app.exit_needs_confirmation(true));
+        app.studio_draft_dirty = true;
+        assert!(app.exit_needs_confirmation(true));
+        assert!(!app.exit_needs_confirmation(false));
+        app.exit_confirm_pending = true;
+        assert!(app.exit_needs_confirmation(true));
+        app.studio_draft_dirty = false;
+        assert!(!app.exit_needs_confirmation(true));
+        app.screen = AppScreen::Workspace;
+        app.workspace.connected = true;
+        assert!(!app.exit_needs_confirmation(true));
+        app.exit_confirm_pending = false;
+        assert!(app.exit_needs_confirmation(true));
+    }
+
+    #[test]
+    fn server_ending_a_session_clears_status_before_the_transport_closes() {
+        let mut app = DmrunApp::new(LaunchOptions::default()).expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.workspace.connected = true;
+        app.exit_confirm_pending = true;
+        app.mark_server_session_ended();
+        assert!(!app.workspace.connected);
+        assert!(app.last_disconnect_suppressed);
+        assert!(!app.exit_confirm_pending);
+        assert!(!app.exit_needs_confirmation(true));
+        assert!(!app.last_disconnect_intentional);
+    }
+
+    #[test]
     fn confirm_exit_triggers_only_when_connected_in_game_and_allows_instant_second_close() {
         let mut app = DmrunApp::new(LaunchOptions::default()).expect("init app");
         // Launcher / disconnected -> immediate exit (no confirmation).
-        assert!(!app.should_confirm_in_game_exit());
+        assert!(!app.should_confirm_window_exit());
 
         // Start bridge and simulate connected workspace state.
         let _ = app.start_ui_bridge_if_needed().expect("start bridge");
         app.screen = AppScreen::Workspace;
         app.workspace.connected = true;
         // Without a connected shell client yet, never block close!
-        assert!(!app.should_confirm_in_game_exit());
+        assert!(!app.should_confirm_window_exit());
 
         // Pending confirmation flag allows an instant second close.
         app.exit_confirm_pending = true;
         assert!(
-            !app.should_confirm_in_game_exit(),
+            !app.should_confirm_window_exit(),
             "second close while confirmation is pending must exit immediately"
         );
     }

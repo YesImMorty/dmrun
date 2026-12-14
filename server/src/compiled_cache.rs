@@ -8,7 +8,7 @@ use bincode::Options;
 use dm::{dependencies::Dependencies, objtree::ObjectTree, preprocessor::{MacroHistory, Outputs}};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"DMRUNC\0\x04";
+const MAGIC: &[u8; 8] = b"DMRUNC\0\x05";
 const MAX_MANIFEST: usize = 64 << 20;
 const MAX_TREE: usize = 512 << 20;
 
@@ -29,16 +29,22 @@ pub(crate) struct Hit {
 /// compile can replace the cache path without changing this world's defines.
 pub(crate) enum BootHistory {
     Ready(std::sync::Arc<MacroHistory>),
-    Cached { file: std::fs::File, offset: u64, key: [u8; 32] },
+    Cached {
+        file: std::fs::File,
+        offset: u64,
+        key: [u8; 32],
+        changes: std::collections::HashMap<PathBuf, dm::dependencies::FileStamp>,
+    },
 }
 
 impl BootHistory {
     pub fn get(&mut self) -> Result<std::sync::Arc<MacroHistory>> {
-        if let Self::Cached { file, offset, key } = self {
+        if let Self::Cached { file, offset, key, changes } = self {
             let file_len = file.metadata()?.len();
             file.seek(std::io::SeekFrom::Start(*offset))?;
             let (bytes, _) = read_section(file, file_len, MAX_MANIFEST, key)?;
-            let journal = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).deserialize(&bytes)?;
+            let mut journal: MacroHistory = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).deserialize(&bytes)?;
+            journal.refresh_stamps(changes);
             *self = Self::Ready(std::sync::Arc::new(journal));
         }
         match self { Self::Ready(history) => Ok(history.clone()), Self::Cached { .. } => unreachable!() }
@@ -77,9 +83,31 @@ impl Cache {
     }
 
     pub fn read(&self, ctx: &dm::Context) -> Result<Hit> {
+        // A held Studio launch can supply an image built at the same absolute
+        // path, but in a private namespace. Never write the normal cache there
+        // and never install diagnostics/tree state from a rejected image.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os(dmrun_core::deployment::WORLD_LEASE).is_some() {
+            if let Some(dir) = std::env::var_os(dmrun_core::deployment::PREPARED_CACHE) {
+                let path = PathBuf::from(dir).join(self.path.file_name().context("missing image name")?);
+                if path.is_absolute() && path != self.path && path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    match self.read_image(ctx, &path) {
+                        Ok(hit) => {
+                            eprintln!("[cache] prepared image accepted");
+                            return Ok(hit);
+                        }
+                        Err(err) => eprintln!("[cache] prepared image rejected: {err:#}"),
+                    }
+                }
+            }
+        }
+        self.read_image(ctx, &self.path)
+    }
+
+    fn read_image(&self, ctx: &dm::Context, path: &Path) -> Result<Hit> {
         let trace = crate::settings::env_var_os("DMRUN_STARTUP_PROFILE").is_some();
         let start = std::time::Instant::now();
-        let mut file = std::fs::File::open(&self.path)?;
+        let mut file = std::fs::File::open(path)?;
         let file_len = file.metadata()?.len();
         ensure!(file_len >= 40, "truncated image");
         let mut prefix = [0; 40];
@@ -87,21 +115,32 @@ impl Cache {
         ensure!(&prefix[..8] == MAGIC && prefix[8..] == self.key, "obsolete image");
         let (bytes, world_key) = read_section(&mut file, file_len, MAX_MANIFEST, &self.key)?;
         type Manifest = (Dependencies, Vec<PathBuf>, Vec<dm::DMError>, Outputs, Vec<String>);
-        let (deps, files, diagnostics, outputs, resources): Manifest =
-            bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).deserialize(&bytes)?;
-        if !deps.current() {
-            let reason = deps
-                .first_changed_reason()
-                .unwrap_or_else(|| "unknown dependency change".to_string());
-            anyhow::bail!("inputs changed: {reason}");
-        }
-        drop(deps);
-        drop(bytes);
-        ensure!(files.len() < u16::MAX as usize, "invalid file registry");
-        let validated = start.elapsed();
-        let (bytes, _) = read_section(&mut file, file_len, MAX_TREE, &world_key)?;
+        // The manifest's checksum is already verified. For larger manifests
+        // decode it and verify the sources while reading the separately
+        // bounded, checksummed tree. Neither path publishes anything here.
+        let overlap = bytes.len() >= 8 * 1024 && rayon::current_num_threads() > 1;
+        let validate = move || {
+            let (deps, files, diagnostics, outputs, resources): Manifest =
+                bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).deserialize(&bytes)?;
+            drop(bytes);
+            ensure!(files.len() < u16::MAX as usize, "invalid file registry");
+            let changes = deps.validate_cache().map_err(|reason| anyhow::anyhow!("inputs changed: {reason}"))?;
+            drop(deps);
+            Ok::<_, anyhow::Error>((files, diagnostics, outputs, resources, changes, start.elapsed()))
+        };
+        let mut image = || {
+            let since = std::time::Instant::now();
+            let (bytes, _) = read_section(&mut file, file_len, MAX_TREE, &world_key)?;
+            Ok::<_, anyhow::Error>((bytes, since.elapsed()))
+        };
+        let ((files, diagnostics, outputs, resources, changes, validated), (bytes, hash_time)) = if overlap {
+            let (tree, manifest) = rayon::join(image, validate);
+            (manifest?, tree?)
+        } else {
+            (validate()?, image()?)
+        };
         let read = start.elapsed();
-        // v4 images are stored with unused doc/return_type/body_range metadata already stripped.
+        // Compiled images are stored with unused doc/return_type/body_range metadata already stripped.
         let mut tree = ObjectTree::from_compiled_image(&bytes)?;
         // Release the serialized image buffer before validating history or
         // registering diagnostics so peak warm-boot RSS stays lower.
@@ -112,7 +151,7 @@ impl Cache {
             // throwaway allocation). Deserialize its macro definitions only on a reload.
             verify_section_streaming(&mut file, file_len, MAX_MANIFEST, &world_key)?;
             ensure!(file.stream_position()? == file_len, "trailing image data");
-            Some(BootHistory::Cached { file, offset, key: world_key })
+            Some(BootHistory::Cached { file, offset, key: world_key, changes })
         } else {
             ensure!(file.stream_position()? == file_len, "trailing image data");
             None
@@ -122,8 +161,8 @@ impl Cache {
         for error in diagnostics { ctx.register_error(error); }
         register_prunable_tree(&mut tree);
         if trace {
-            eprintln!("[cache-profile] manifest={validated:.2?} read_hash={:.2?} restore={:.2?}",
-                read - validated, start.elapsed() - read);
+            eprintln!("[cache-profile] manifest={validated:.2?} read_hash={hash_time:.2?} restore={:.2?} overlap={overlap} before_restore={read:.2?}",
+                start.elapsed() - read);
         }
         Ok(Hit { tree, outputs, resources, history })
     }
@@ -155,15 +194,12 @@ impl Cache {
             let bytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(history)?;
             write_section(&mut tmp, &bytes, &world_key)?;
         }
-        if !deps.current() {
-            let reason = deps
-                .first_changed_reason()
-                .unwrap_or_else(|| "unknown dependency change".to_string());
+        if let Some(reason) = deps.first_changed_reason() {
             anyhow::bail!("inputs changed during compilation: {reason}");
         }
         let file = tmp.persist(&self.path)?;
         prune_stale_dmrunc(dir, &self.path, 2);
-        Ok(history.map(|_| BootHistory::Cached { file, offset, key: world_key }))
+        Ok(history.map(|_| BootHistory::Cached { file, offset, key: world_key, changes: Default::default() }))
     }
 }
 
@@ -424,6 +460,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlays_and_edits_during_compilation_are_not_publishable() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("game.dme");
+        let inc = dir.path().join("body.dm");
+        std::fs::write(&dme, "#include \"body.dm\"\n").unwrap();
+        std::fs::write(&inc, "/world/name = \"old\"\n").unwrap();
+        let ctx = dm::Context::default();
+        let observe = |overlays| {
+            let mut pp = dm::preprocessor::Preprocessor::with_overlays(
+                &ctx, dme.clone(), true, overlays,
+            ).unwrap();
+            pp.by_ref().for_each(drop);
+            pp.take_dependencies().unwrap()
+        };
+        for path in [&dme, &inc] {
+            let observed = observe([(path.clone(), std::fs::read(path).unwrap())].into());
+            assert!(!observed.current());
+            assert!(observed.validate_cache().is_err());
+        }
+        let deps = observe(Default::default());
+        assert!(deps.current());
+        let stamp = inc.metadata().unwrap().modified().unwrap();
+        std::fs::write(&inc, "/world/name = \"new\"\n").unwrap();
+        std::fs::File::options().write(true).open(&inc).unwrap().set_modified(stamp).unwrap();
+        assert!(!deps.current());
+        assert!(deps.validate_cache().unwrap_err().contains("source content changed"));
+    }
+
+    #[test]
     fn cache_round_trips_diagnostics_with_and_without_warning_name_and_reports_changed_file() {
         let dir = tempfile::tempdir().unwrap();
         let game = dir.path().join("game");
@@ -483,6 +548,15 @@ mod tests {
         assert_eq!(read_ctx.errors()[0].warning_name(), None);
         assert_eq!(read_ctx.errors()[0].notes().len(), 1);
         assert_eq!(read_ctx.errors()[1].warning_name(), Some("unused_var"));
+
+        // Even a complete, checksummed image with the old schema marker is stale.
+        let mut bytes = std::fs::read(&cache.path).unwrap();
+        bytes[7] = 4;
+        std::fs::write(&cache.path, &bytes).unwrap();
+        let err = cache.read(&dm::Context::default()).err().unwrap();
+        assert!(err.to_string().contains("obsolete image"));
+        bytes[7] = MAGIC[7];
+        std::fs::write(&cache.path, bytes).unwrap();
 
         // Modifying an included file must report its exact path in the miss error.
         std::fs::write(&inc, "/world/New()\n    world.log << 2\n").unwrap();

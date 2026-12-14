@@ -24,6 +24,19 @@ use crate::{detect_dmrun_bin, resolve_web_dir, AtelierHandler, StudioConfig, Stu
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
 const MAX_ATELIER_BODY: usize = 16 * 1024 * 1024;
 
+// The vendored transport checks lengths before routing. Only the two
+// bounded, potentially large editor payloads need more than its default.
+fn editor_body_limit(method: &Method, url: &str) -> Option<usize> {
+    if *method != Method::Post {
+        return None;
+    }
+    match url.split_once('?').map_or(url, |(path, _)| path) {
+        "/api/v1/atelier/dmm/export" => Some(4 << 20),
+        "/api/v1/atelier/world" => Some(crate::preview::MAX_BODY),
+        _ => None,
+    }
+}
+
 struct SharedState {
     started_at: Instant,
     auth: AuthGuard,
@@ -32,6 +45,7 @@ struct SharedState {
     web_dir: PathBuf,
     dmrun_bin: Option<PathBuf>,
     atelier_handler: Option<AtelierHandler>,
+    worlds: crate::preview::Worlds,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -91,7 +105,7 @@ pub(crate) fn start_server(
         .with_context(|| format!("bind studio HTTP listener on {}:{}", config.bind, config.http_port))?;
     let addr = listener.local_addr().context("read bound studio addr")?;
     let server = Arc::new(
-        Server::from_listener(listener, None)
+        Server::from_listener_with_body_limit(listener, None, editor_body_limit)
             .map_err(|e| anyhow::anyhow!("create tiny_http server: {e}"))?,
     );
 
@@ -104,6 +118,7 @@ pub(crate) fn start_server(
         web_dir,
         dmrun_bin,
         atelier_handler: config.atelier_handler,
+        worlds: crate::preview::Worlds::default(),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -114,6 +129,7 @@ pub(crate) fn start_server(
         .name("studio-http-accept".to_string())
         .spawn(move || {
             while !shutdown_loop.load(Ordering::Relaxed) {
+                shared_loop.worlds.reap();
                 match server_loop.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(req)) => {
                         let st = Arc::clone(&shared_loop);
@@ -366,6 +382,20 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         return;
     }
 
+    // A transient Studio playtest never passes through the operator supervisor.
+    if path == "/api/v1/atelier/world" && state.atelier_handler.is_none() {
+        let resp = if method != Method::Post {
+            StudioResponse::error(405, "POST required")
+        } else {
+            match read_body_limited(&mut req, crate::preview::MAX_BODY) {
+                Ok(body) => state.worlds.request(state.dmrun_bin.as_deref(), &body),
+                Err(resp) => resp,
+            }
+        };
+        respond_studio(req, resp);
+        return;
+    }
+
     // 6. Atelier routes (`/api/v1/atelier` and `/api/v1/atelier/*`):
     //    Uses custom `config.atelier_handler` if injected, otherwise built-in `dmrun-atelier`.
     if path == "/api/v1/atelier" || path.starts_with("/api/v1/atelier/") {
@@ -552,6 +582,25 @@ fn dispatch_instance_api(
         return StudioResponse::error(404, format!("instance '{id}' not found"));
     }
 
+    // Config and test-merge mutations must not race a drain, source switch
+    // or held boot. A changed launch definition needs a new preflight.
+    let edits_plan = matches!((method, sub),
+        (Method::Put | Method::Patch, [])
+        | (Method::Put | Method::Post, ["configs", "file"] | ["config"])
+        | (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]));
+    let lock = state.operator.supervisor.deployment_lock(id);
+    let _guard = if edits_plan {
+        let Ok(guard) = lock.try_lock() else {
+            return StudioResponse::error(409, "deployment in progress");
+        };
+        if !sub.is_empty() {
+            if let Err(error) = state.operator.supervisor.cancel_pending(id) {
+                return StudioResponse::error(409, format!("{error:#}"));
+            }
+        }
+        Some(guard)
+    } else { None };
+
     match (method, sub) {
         // CRUD
         (Method::Get, []) => match state.operator.get_view(id) {
@@ -559,10 +608,35 @@ fn dispatch_instance_api(
             None => StudioResponse::error(404, format!("instance '{id}' not found")),
         },
         (Method::Put | Method::Patch, []) => {
-            let patch: UpdateInstanceRequest = match parse_json_body(req, MAX_JSON_BODY) {
+            let body: serde_json::Value = match parse_json_body(req, MAX_JSON_BODY) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            let port_only = body.as_object().is_some_and(|v| v.len() == 1 && v.contains_key("http_port"));
+            let patch: UpdateInstanceRequest = match serde_json::from_value(body) {
+                Ok(v) => v,
+                Err(error) => return StudioResponse::error(400, format!("invalid configuration: {error}")),
+            };
+            if state.operator.supervisor.is_running(id)
+                && (patch.worktree_dir.is_some() || patch.dme_path.is_some()
+                    || patch.http_port.is_some() || patch.bind_addr.is_some())
+            {
+                let current = state.operator.store.get(id).unwrap().config;
+                if patch.worktree_dir.as_ref().is_some_and(|d| d != &current.worktree_dir)
+                    || patch.dme_path.as_ref().is_some_and(|p| *p != current.dme_path)
+                    || patch.http_port.is_some_and(|p| p != current.http_port)
+                    || patch.bind_addr.as_ref().is_some_and(|a| *a != current.bind_addr)
+                {
+                    return StudioResponse::error(409, "stop before changing the live project or listener");
+                }
+            }
+            if let Err(error) = state.operator.supervisor.cancel_pending(id) {
+                if !port_only || !patch.http_port.is_some_and(|port|
+                    state.operator.supervisor.repairable_listener(id, port))
+                {
+                    return StudioResponse::error(409, format!("{error:#}"));
+                }
+            }
             match state.operator.store.update(id, patch) {
                 Ok(view) => StudioResponse::json(200, json!({ "ok": true, "instance": view })),
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
@@ -611,6 +685,10 @@ fn dispatch_instance_api(
         (Method::Post, ["prewarm"]) => match state.operator.supervisor.prewarm(id) {
             Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
             Err(e) => StudioResponse::error(400, format!("{e:#}")),
+        },
+        (Method::Post, ["cancel-deploy"]) => match state.operator.supervisor.cancel_upgrade(id) {
+            Ok(()) => StudioResponse::json(200, json!({"ok": true})),
+            Err(e) => StudioResponse::error(409, format!("{e:#}")),
         },
         (Method::Post, ["arm-upgrade"]) => match state.operator.supervisor.arm_upgrade(id) {
             Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
@@ -798,6 +876,10 @@ fn dispatch_instance_api(
             };
             let rec = state.operator.store.get(id).unwrap();
             let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            let _workspace = match state.operator.supervisor.live_workspace(&rec.config) {
+                Ok(lock) => lock,
+                Err(error) => return StudioResponse::error(409, format!("{error:#}")),
+            };
             match config_files::save_config_file(
                 &root,
                 state.operator.store.data_dir(),

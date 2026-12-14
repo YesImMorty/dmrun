@@ -115,12 +115,22 @@ struct GitOutput {
 }
 
 fn run_git(cwd: Option<&Path>, args: &[&str]) -> anyhow::Result<GitOutput> {
+    run_dated_git(cwd, args, None)
+}
+
+fn run_dated_git(cwd: Option<&Path>, args: &[&str], date: Option<&str>) -> anyhow::Result<GitOutput> {
     let mut cmd = Command::new("git");
+    if let Some(date) = date {
+        cmd.env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Keep read-only inspection from refreshing an index in use by
+        // an externally managed world.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -155,7 +165,7 @@ fn rev_parse_head(worktree: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn diff_name_only(worktree: &Path, from: &str, to: &str) -> Vec<String> {
+pub(super) fn diff_name_only(worktree: &Path, from: &str, to: &str) -> Vec<String> {
     if from == to {
         return Vec::new();
     }
@@ -193,7 +203,7 @@ pub fn inspect_repo_status(worktree_dir: &Path) -> GitStatusInfo {
         &["status", "--porcelain", "--untracked-files=no"],
     )
     .map(|s| !s.trim().is_empty())
-    .unwrap_or(false);
+    .unwrap_or(true);
     GitStatusInfo {
         initialized: true,
         commit,
@@ -212,6 +222,17 @@ pub fn sync_instance(
     test_merges: &[TestMerge],
     known_previous_commit: Option<&str>,
 ) -> anyhow::Result<GitSyncResult> {
+    sync_worktree(worktree_dir, repo_url, branch, test_merges, known_previous_commit, false)
+}
+
+pub(super) fn sync_worktree(
+    worktree_dir: &Path,
+    repo_url: &str,
+    branch: &str,
+    test_merges: &[TestMerge],
+    known_previous_commit: Option<&str>,
+    isolated: bool,
+) -> anyhow::Result<GitSyncResult> {
     let repo_url = repo_url.trim();
     let branch = branch.trim();
     validate_repo_url(repo_url)?;
@@ -226,12 +247,11 @@ pub fn sync_instance(
         let dir_str = worktree_dir.to_string_lossy().into_owned();
         run_git_checked(
             None,
-            &["clone", "--branch", branch, "--", repo_url, &dir_str],
+            &["clone", "--no-hardlinks", "--branch", branch, "--", repo_url, &dir_str],
         )?;
         before_commit = known_previous_commit.map(str::to_string);
     } else {
-        // Clear any leftover partial merge state before inspecting or fetching.
-        let _ = run_git(Some(worktree_dir), &["merge", "--abort"]);
+        require_clean(worktree_dir)?;
         before_commit = rev_parse_head(worktree_dir)
             .or_else(|| known_previous_commit.map(str::to_string));
 
@@ -240,15 +260,15 @@ pub fn sync_instance(
             .ok()
             .map(|s| s.trim().to_string());
         if current_origin.as_deref() != Some(repo_url) {
-            let _ = run_git_checked(
-                Some(worktree_dir),
-                &["remote", "set-url", "origin", "--", repo_url],
-            );
+            run_git_checked(Some(worktree_dir), &["remote", "set-url", "origin", "--", repo_url])?;
         }
 
         run_git_checked(Some(worktree_dir), &["fetch", "origin", "--", branch])?;
-        run_git_checked(Some(worktree_dir), &["checkout", "-B", branch, "FETCH_HEAD"])?;
-        run_git_checked(Some(worktree_dir), &["reset", "--hard", "FETCH_HEAD"])?;
+        if let Some(before) = &before_commit {
+            let target = run_git_checked(Some(worktree_dir), &["rev-parse", "FETCH_HEAD"])?;
+            check_checkout(worktree_dir, before, target.trim(), isolated)?;
+        }
+        run_git_checked(Some(worktree_dir), &["checkout", "--no-overwrite-ignore", "-B", branch, "FETCH_HEAD"])?;
     }
 
     let mut merge_results = Vec::with_capacity(test_merges.len());
@@ -301,7 +321,18 @@ pub fn sync_instance(
             .filter(|s| !s.is_empty());
 
         let commit_msg = format!("DMRun Studio test-merge PR #{}", tm.pr_number);
-        let merge_out = run_git(
+        if let (Some(base), Some(target)) = (rev_parse_head(worktree_dir), &pr_sha) {
+            check_checkout(worktree_dir, &base, target, isolated)?;
+        }
+        // Generated merge commits represent fixed inputs. Using wall time
+        // here would generate a new revision at every poll and re-arm idle
+        // worlds even when neither the branch nor any PR changed.
+        let dates = run_git_checked(Some(worktree_dir),
+            &["show", "--no-patch", "--format=%ct", "HEAD", "FETCH_HEAD"])?;
+        let newest = dates.lines().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>()?
+            .into_iter().max().context("missing merge parent date")?;
+        let date = format!("@{newest} +0000");
+        let merge_out = run_dated_git(
             Some(worktree_dir),
             &[
                 "-c",
@@ -315,6 +346,7 @@ pub fn sync_instance(
                 &commit_msg,
                 "FETCH_HEAD",
             ],
+            Some(&date),
         )?;
 
         if merge_out.status == 0 {
@@ -398,10 +430,138 @@ pub fn sync_instance(
     })
 }
 
+fn require_clean(dir: &Path) -> anyhow::Result<()> {
+    let status = run_git_checked(Some(dir), &["status", "--porcelain", "--untracked-files=no"])?;
+    if !status.trim().is_empty() || run_git(Some(dir), &["rev-parse", "--verify", "MERGE_HEAD"])?.status == 0 {
+        bail!("refusing to replace a modified checkout or unfinished merge");
+    }
+    Ok(())
+}
+
+/// Prepare a prior commit from the active object database, including revisions
+/// no longer present on the configured remote. The running tree is untouched.
+pub(super) fn stage_rollback(live: &Path, dir: &Path, target: &str) -> anyhow::Result<GitRollbackResult> {
+    validate_commit_sha(target)?;
+    let base = rev_parse_head(live).context("missing live git revision")?;
+    let target = run_git_checked(Some(live), &["rev-parse", "--verify", &format!("{target}^{{commit}}")])?;
+    let target = target.trim();
+    validate_commit_sha(target)?;
+    let source = live.canonicalize()?;
+    let source = source.to_str().context("invalid working directory")?;
+    if !dir.join(".git").exists() {
+        run_git_checked(None, &["clone", "--no-hardlinks", "--", source, dir.to_str().context("invalid candidate path")?])?;
+    }
+    run_git_checked(Some(dir), &["fetch", "--no-tags", "--", source, target])?;
+    let mut result = rollback_worktree(dir, target, true)?;
+    result.changed_files = diff_name_only(live, &base, target);
+    result.previous_commit = Some(base);
+    result.message = format!("rollback staged @ {}", short_sha(target));
+    Ok(result)
+}
+
+/// Initial deploy only. Clone the exact prepared checkout into a new
+/// directory or an empty directory. Git refuses a non-empty destination.
+pub(super) fn install_first(live: &Path, staged: &Path, target: &str, origin: &str) -> anyhow::Result<()> {
+    validate_repo_url(origin)?;
+    validate_commit_sha(target)?;
+    require_clean(staged)?;
+    anyhow::ensure!(rev_parse_head(staged).as_deref() == Some(target), "staged checkout changed");
+    let source = staged.to_str().context("invalid candidate path")?;
+    let dir = live.to_str().context("invalid live path")?;
+    run_git_checked(None, &["clone", "--no-hardlinks", "--", source, dir])?;
+    run_git_checked(Some(live), &["remote", "set-url", "origin", "--", origin])?;
+    check_switch(live, target, target)
+}
+
+/// Import a fixed object into the active object database without changing its
+/// index, refs or files. Only the process exit monitor may switch a live tree.
+pub(super) fn prepare_switch(live: &Path, staged: &Path, target: &str) -> anyhow::Result<String> {
+    validate_commit_sha(target)?;
+    require_clean(live)?;
+    require_clean(staged)?;
+    let base = rev_parse_head(live).context("missing live git revision")?;
+    if rev_parse_head(staged).as_deref() != Some(target) {
+        bail!("staged checkout changed since sync");
+    }
+    if base != target {
+        let source = staged.canonicalize()?;
+        let source = source.to_str().context("invalid candidate path")?;
+        run_git_checked(Some(live), &["fetch", "--no-tags", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--", source, target])?;
+        check_switch(live, &base, target)?;
+    }
+    Ok(base)
+}
+
+pub(super) fn storage_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let file = name.rsplit('/').next().unwrap_or_default();
+    if file == "preferences.json" || file.starts_with("preferences.json.") {
+        return true;
+    }
+    name.contains(".sav.") || [".sav", ".dmrun-sidecar", ".sqlite", ".sqlite3", ".db", ".db3",
+        "-wal", "-shm", "-journal"].iter().any(|ext| name.ends_with(ext))
+}
+
+pub(super) fn storage_component(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "data" | "saves" | "savefiles" | ".env")
+}
+
+pub(super) fn check_switch(live: &Path, base: &str, target: &str) -> anyhow::Result<()> {
+    check_checkout(live, base, target, false)
+}
+
+// A never-booted candidate can discard tracked inputs rejected by the
+// live storage guard, so a corrected upstream revision can be retried.
+// Dirty files, ignored additions and untracked collisions remain protected.
+fn check_checkout(live: &Path, base: &str, target: &str, isolated: bool) -> anyhow::Result<()> {
+    validate_commit_sha(base)?;
+    validate_commit_sha(target)?;
+    require_clean(live)?;
+    if rev_parse_head(live).as_deref() != Some(base) {
+        bail!("live checkout changed after candidate preparation");
+    }
+    if base == target { return Ok(()); }
+    let paths = run_git_checked(Some(live), &["diff", "--no-renames", "--name-only", "-z", base, target, "--"])?;
+    for name in paths.split('\0').filter(|name| !name.is_empty()) {
+        if name.contains('\u{fffd}') || (!isolated && (storage_file(name) || name.split('/').any(storage_component)))
+        {
+            bail!("candidate touches runtime data; use an offline data migration");
+        }
+    }
+    let additions = run_git_checked(Some(live), &["diff", "--no-renames", "--name-only",
+        "--diff-filter=A", "-z", base, target, "--"])?;
+    for path in additions.split('\0').filter(|name| !name.is_empty()) {
+        if live.join(path).symlink_metadata().is_ok() {
+            bail!("candidate would overwrite an untracked or ignored path");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn switch(live: &Path, base: &str, target: &str) -> anyhow::Result<()> {
+    check_switch(live, base, target)?;
+    if base != target {
+        run_git_checked(Some(live), &["checkout", "--no-overwrite-ignore", "--detach", target])?;
+    }
+    if rev_parse_head(live).as_deref() != Some(target) {
+        bail!("activation did not select the staged commit");
+    }
+    require_clean(live)
+}
+
 /// Roll back an instance worktree to `target_commit`.
 pub fn rollback_instance(
     worktree_dir: &Path,
     target_commit: &str,
+) -> anyhow::Result<GitRollbackResult> {
+    rollback_worktree(worktree_dir, target_commit, false)
+}
+
+fn rollback_worktree(
+    worktree_dir: &Path,
+    target_commit: &str,
+    isolated: bool,
 ) -> anyhow::Result<GitRollbackResult> {
     if !worktree_dir.join(".git").exists() {
         bail!(
@@ -412,14 +572,15 @@ pub fn rollback_instance(
     let target_commit = target_commit.trim();
     validate_commit_sha(target_commit)?;
 
-    let _ = run_git(Some(worktree_dir), &["merge", "--abort"]);
+    require_clean(worktree_dir)?;
     let before_commit = rev_parse_head(worktree_dir);
     let verify_arg = format!("{target_commit}^{{commit}}");
     let resolved = run_git_checked(Some(worktree_dir), &["rev-parse", "--verify", &verify_arg])?
         .trim()
         .to_string();
 
-    run_git_checked(Some(worktree_dir), &["reset", "--hard", &resolved])?;
+    if let Some(before) = &before_commit { check_checkout(worktree_dir, before, &resolved, isolated)?; }
+    run_git_checked(Some(worktree_dir), &["checkout", "--no-overwrite-ignore", "--detach", &resolved])?;
     let changed_files = match before_commit.as_deref() {
         Some(prev) => diff_name_only(worktree_dir, prev, &resolved),
         None => Vec::new(),
@@ -454,6 +615,8 @@ mod tests {
             "-c",
             "user.email=test@example.com",
             "-c",
+            "commit.gpgSign=false",
+            "-c",
             "init.defaultBranch=master",
         ])
         .args(args)
@@ -468,6 +631,25 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn manual_rollback_cannot_remove_persistent_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        git_in(repo, &["init"]);
+        git_in(repo, &["commit", "--allow-empty", "-m", "initial"]);
+        for name in ["character.SAV", "game.SQLITE3", "test.db-wal", "slot.dmrun-sidecar"] {
+            let before = git_in(repo, &["rev-parse", "HEAD"]);
+            fs::write(repo.join(name), b"progress").unwrap();
+            git_in(repo, &["add", "-f", "--", name]);
+            git_in(repo, &["commit", "-m", "synthetic tracked storage"]);
+            let current = git_in(repo, &["rev-parse", "HEAD"]);
+            let error = rollback_instance(repo, &before).unwrap_err();
+            assert!(error.to_string().contains("runtime data"), "{error:#}");
+            assert_eq!(fs::read(repo.join(name)).unwrap(), b"progress");
+            assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), current);
+        }
     }
 
     #[test]
@@ -536,6 +718,8 @@ mod tests {
         assert!(res1.ok);
         assert_eq!(res1.commit, c2);
         assert!(!res1.has_conflicts);
+        // Test merges in this temporary clone must not invoke the user's signing agent.
+        git_in(&worktree, &["config", "--local", "commit.gpgSign", "false"]);
 
         // Place an untracked runtime config file to ensure sync/rollback never wipes it.
         fs::create_dir_all(worktree.join("config")).unwrap();

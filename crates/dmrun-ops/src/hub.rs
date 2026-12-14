@@ -853,6 +853,10 @@ fn validate_server_id(raw: &str) -> Result<String, Error> {
 }
 
 fn validate_optional_http_url(val: Option<&str>) -> Result<Option<String>, Error> {
+    Ok(parse_http_url(val)?.map(|(raw, _)| raw.to_owned()))
+}
+
+fn parse_http_url(val: Option<&str>) -> Result<Option<(&str, url::Url)>, Error> {
     let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -866,7 +870,7 @@ fn validate_optional_http_url(val: Option<&str>) -> Result<Option<String>, Error
     if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(Error(400, "invalid_url"));
     }
-    Ok(Some(raw.to_owned()))
+    Ok(Some((raw, parsed)))
 }
 
 fn normalize_tags(val: Option<&Value>) -> Result<Vec<String>, Error> {
@@ -930,6 +934,10 @@ fn poll_dmrun(agent: &ureq::Agent, url: &str) -> Option<(u64, Option<String>)> {
     let mut bytes = Vec::new();
     resp.into_reader().take(65536).read_to_end(&mut bytes).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
+    // Older servers have no gate field. Only an explicit boolean false opts out.
+    if v["admission_open"] == false {
+        return None;
+    }
     let players = v["players"].as_u64()?;
     let name = v["name"].as_str().map(str::to_owned);
     Some((players, name))
@@ -1027,6 +1035,72 @@ fn poll_all_servers(specs: &[ServerSpec], agent: &ureq::Agent, now: u64) -> Vec<
         .collect()
 }
 
+// Convert only public connection metadata. The self-hosted registry uses seconds,
+// optional counts and separate bridge URLs. Launcher v1 expects milliseconds,
+// numeric counts and an explicit address even for a BYOND-only world.
+fn launcher_server(s: &PublicServer) -> Option<Value> {
+    // A malformed primary target must not hide a usable bridge or native address.
+    // Match the launcher's authority checks without tightening legacy registration.
+    let http = |url: &Option<String>| {
+        let (raw, parsed) = parse_http_url(url.as_deref()).ok()??;
+        let (_, endpoint) = raw.split_once("://")?;
+        (parsed.port() != Some(0) && !endpoint.starts_with('/') && !endpoint.contains('\\'))
+            .then(|| raw.to_owned())
+    };
+    let web = http(&s.play_url).or_else(|| http(&s.bridge_url));
+    let byond = || {
+        let port = s.byond_port.or(s.port.filter(|_| s.kind == "byond"))?;
+        let host = s.host.as_deref()?.trim();
+        if port == 0 || host.is_empty() {
+            return None;
+        }
+        let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+            format!("[{ip}]")
+        } else {
+            url::Host::parse(host).ok()?.to_string()
+        };
+        Some(format!("byond://{host}:{port}"))
+    };
+    let address = if s.kind == "dmrun" {
+        web.clone().or_else(byond)?
+    } else {
+        byond().or_else(|| web.clone())?
+    };
+    Some(json!({
+        "id": s.id, "name": s.name, "address": address, "web_url": web,
+        "tagline": s.description, "banner_url": null, "codebase": "", "language": "",
+        "tags": s.tags, "players": s.players.unwrap_or(0), "max_players": s.max_players.unwrap_or(0),
+        "auth_mode": "legacy", "pubkey_auth": false, "sso_label": null,
+        "online": true, "last_seen_ms": s.checked_at.saturating_mul(1000),
+    }))
+}
+
+fn launcher_directory(mut servers: Vec<PublicServer>, query: &str, now_ms: u64) -> Value {
+    let params = parse_query_map(query);
+    let filter = |key| params.get(key).map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let q = filter("q");
+    let tags = filter("tag");
+    // The original registry has no language or codebase fields. Do not infer
+    // them from a tag, a region or the server kind.
+    if !filter("lang").is_empty() || !filter("codebase").is_empty() {
+        servers.clear();
+    }
+    servers.retain(|s| {
+        s.online && s.status == "online"
+            && tags.split(',').map(str::trim).filter(|t| !t.is_empty())
+                .all(|tag| s.tags.iter().any(|t| t.to_lowercase() == tag))
+            && (q.is_empty() || format!("{} {} {} {}", s.id, s.name, s.description, s.tags.join(" "))
+                .to_lowercase().contains(&q))
+    });
+    servers.sort_by(|a, b| b.players.unwrap_or(0).cmp(&a.players.unwrap_or(0))
+        .then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id)));
+    let entries: Vec<Value> = servers.iter().filter_map(launcher_server).collect();
+    json!({
+        "schema_version": 1, "generated_at": now_ms, "hub_name": "DMRun Hub",
+        "servers": entries, "mirrors": [],
+    })
+}
+
 fn filter_and_sort_servers(mut servers: Vec<PublicServer>, params: &HashMap<String, String>) -> Vec<PublicServer> {
     if let Some(status) = params.get("status").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "all") {
         servers.retain(|s| s.status.eq_ignore_ascii_case(&status));
@@ -1103,7 +1177,7 @@ impl HubState {
         req_header(req, "X-Hub-Admin-Token").is_some_and(|tok| constant_time_secret_eq(expected, tok))
     }
 
-    fn handle_list_servers(&self, req: tiny_http::Request, query: &str, ip: &str) {
+    fn handle_list_servers(&self, req: tiny_http::Request, query: &str, ip: &str, launcher: bool) {
         if let Err(retry) = self.check_rate("directory", ip, self.policy.directory_per_ip) {
             return rate_limited_response(req, retry);
         }
@@ -1119,6 +1193,9 @@ impl HubState {
                 }
                 combined.push(srv);
             }
+        }
+        if launcher {
+            return json_response(req, 200, launcher_directory(combined, query, self.clock.now_ms()));
         }
         let params = parse_query_map(query);
         let servers = filter_and_sort_servers(combined, &params);
@@ -1748,6 +1825,7 @@ impl HubState {
                         "servers": { "static": static_count, "dynamic": dyn_count },
                         "endpoints": {
                             "servers": "/api/hub/servers",
+                            "directory": "/api/v1/servers",
                             "register": "/api/hub/servers/register",
                             "heartbeat": "/api/hub/servers/heartbeat",
                             "unregister": "/api/hub/servers/unregister",
@@ -1775,7 +1853,11 @@ impl HubState {
                 );
             }
             (&tiny_http::Method::Get, "/api/servers" | "/api/hub/servers") => {
-                self.handle_list_servers(req, query, ip);
+                self.handle_list_servers(req, query, ip, false);
+            }
+            (&tiny_http::Method::Get, "/api/v1/servers" | "/servers.json") => {
+                let filters = if path == "/servers.json" { "" } else { query };
+                self.handle_list_servers(req, filters, ip, true);
             }
             (&tiny_http::Method::Post, "/api/hub/servers/register") => {
                 self.handle_register_server(req, ip);
@@ -2053,6 +2135,96 @@ mod tests {
                 let _ = h.join();
             }
         }
+    }
+
+    #[test]
+    fn static_dmrun_poll_honors_closed_admission_and_accepts_legacy_status() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/status", server.server_addr().to_ip().unwrap());
+        let worker = thread::spawn(move || {
+            for body in [
+                json!({"players": 0, "admission_open": false}),
+                json!({"players": 0, "name": "Legacy"}),
+                json!({"players": 4, "admission_open": true}),
+                json!({"players": 2, "admission_open": "false"}),
+            ] {
+                let req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                req.respond(tiny_http::Response::from_string(body.to_string())).unwrap();
+            }
+        });
+        let agent = ureq::AgentBuilder::new().try_proxy_from_env(false)
+            .timeout(Duration::from_secs(5)).build();
+        assert_eq!(poll_dmrun(&agent, &url), None);
+        assert_eq!(poll_dmrun(&agent, &url), Some((0, Some("Legacy".into()))));
+        assert_eq!(poll_dmrun(&agent, &url), Some((4, None)));
+        assert_eq!(poll_dmrun(&agent, &url), Some((2, None)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn launcher_skips_zero_port_before_falling_back_without_changing_legacy_registration() {
+        let hub = TestHub::start(RatePolicy::default(), None);
+        for body in [
+            json!({"id":"primary","name":"Primary","play_url":"https://primary.test:0/",
+                "bridge_url":"https://bridge.test/path/","players":4}),
+            json!({"id":"native","name":"Native","play_url":"https://invalid.test:0/",
+                "host":"native.test","byond_port":8382,"players":2}),
+            json!({"id":"invalid","name":"Invalid","play_url":"http://invalid.test:0/"}),
+        ] {
+            let (status, _, _) = hub.call("POST", "/api/hub/servers/register", &[], Some(body));
+            assert_eq!(status, 201);
+        }
+        let (_, _, response) = hub.call("GET", "/api/v1/servers", &[], None);
+        let servers = response["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "{response}");
+        assert_eq!(servers[0]["address"], "https://bridge.test/path/");
+        assert_eq!(servers[0]["web_url"], servers[0]["address"]);
+        assert_eq!(servers[1]["address"], "byond://native.test:8382");
+        assert!(servers[1]["web_url"].is_null());
+        let (_, _, legacy) = hub.call("GET", "/api/hub/servers", &[], None);
+        assert_eq!(legacy["total"], 3);
+        assert!(legacy["servers"].as_array().unwrap().iter()
+            .any(|s| s["play_url"] == "https://primary.test:0/"));
+    }
+
+    #[test]
+    fn launcher_directory_handles_http_and_byond_without_changing_legacy_api() {
+        let hub = TestHub::start(RatePolicy::default(), None);
+        for body in [
+            json!({"id":"web","name":"Station","play_url":"https://example.test/","players":2,
+                   "tags":["rp","cn"], "description":"测试服", "ttl_seconds":45}),
+            json!({"id":"classic","name":"Classic","kind":"byond","host":"::1","port":8382,
+                   "bridge_url":"https://bridge.example.test/","players":5,"ttl_seconds":45}),
+            json!({"id":"bad","name":"No target","kind":"byond","host":"bad/path","port":1234}),
+            json!({"id":"busy","name":"Draining","play_url":"https://busy.test/","status":"draining"}),
+        ] {
+            let (status, _, _) = hub.call("POST", "/api/hub/servers/register", &[], Some(body));
+            assert_eq!(status, 201);
+        }
+        let (status, _, response) = hub.call("GET", "/api/v1/servers", &[], None);
+        assert_eq!(status, 200);
+        assert_eq!(response["schema_version"], 1);
+        assert_eq!(response["mirrors"], json!([]));
+        let servers = response["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "{response}");
+        assert_eq!(servers[0]["address"], "byond://[::1]:8382");
+        assert_eq!(servers[0]["web_url"], "https://bridge.example.test/");
+        assert_eq!(servers[1]["address"], "https://example.test/");
+        assert_eq!(servers[1]["web_url"], servers[1]["address"]);
+        assert_eq!(servers[1]["max_players"], 0);
+        assert_eq!(servers[1]["tagline"], "测试服");
+        assert!(servers[1]["last_seen_ms"].as_u64().unwrap() > 1_000_000_000_000);
+        assert!(response["generated_at"].as_u64() >= servers[1]["last_seen_ms"].as_u64());
+        assert!(!response.to_string().contains("token"));
+        let (_, _, filtered) = hub.call("GET", "/api/v1/servers?tag=rp,CN&q=Station", &[], None);
+        assert_eq!(filtered["servers"], json!([servers[1]]));
+        let (_, _, all) = hub.call("GET", "/servers.json?tag=other", &[], None);
+        assert_eq!(all["servers"], response["servers"]);
+        let (_, _, legacy) = hub.call("GET", "/api/hub/servers", &[], None);
+        assert_eq!(legacy["total"], 4);
+        assert!(legacy["generated_at"].as_u64().unwrap() < 1_000_000_000_000);
+        hub.state.clock.advance_secs(46);
+        assert_eq!(hub.call("GET", "/api/v1/servers", &[], None).2["servers"], json!([]));
     }
 
     #[test]

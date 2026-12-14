@@ -12,7 +12,8 @@ fn normalize_config_set(raw: &str) -> &str {
 impl Vm {
     pub(crate) fn prepare_reboot(&mut self) -> RtResult<()> {
         self.flush_extension_audit();
-        self.flush_savefiles(true)?;
+        self.flush_savefiles_at_exit()?;
+        crate::begin_reboot();
         for c in self.clients.keys() {
             self.send(*c, serde_json::json!({ "t": "reboot" }));
         }
@@ -140,6 +141,7 @@ impl Vm {
                 }
             }
             ("/world", "Reboot") => {
+                if self.defer_savefile_exit(true) { return Ok(Some(Value::Null)); }
                 self.prepare_reboot()?;
                 crate::reboot()
             }

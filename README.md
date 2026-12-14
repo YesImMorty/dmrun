@@ -41,10 +41,10 @@ Legacy 32-bit BYOND servers struggle with CPU bottlenecks, a ~3–4 GB memory ce
 | **DM script execution** ([`bench.dme`](examples/bench/bench.dme), 1M loop iterations) | ~3.5 s (`DreamDaemon 516.1688`) | **0.39 s** (even faster with optional JIT) | **~8.9× faster (-89% time)** |
 | **Large SS13 codebase startup** (full 255×255 `/tg/station`-class `.dme`) | 25–60+ s typical full compile | **5.3 s** cold / **0.15 s** cached parse (**2.8 s** full boot) | **-97% warm parse time** |
 | **300 active players moving at once** (`examples/hello/hello.dme`) | Legacy 32-bit single-threaded server | **300/300** joined in **0.1 s**, **0** tick overruns, **211 MB** RAM | Scales smoothly to **300+ players** |
-| **200 concurrent connections on full 255×255 SS13** | 32-bit ~3–4 GB RAM ceiling; heavy lag above 100–150 players | **200/200** connected in **1.0 s**, **0.5 ms** steady p95 tick, **969 MB** RAM | **Hundreds of players**, no 32-bit OOM |
+| **200 concurrent connections on full 255×255 SS13** | 32-bit ~3–4 GB RAM ceiling; heavy lag above 100–150 players | **200/200** connected in **1.0 s**, **0.5 ms** steady p95 tick, **969 MB** RAM | Connection test on one map |
 | **Movement network traffic** (27 frames) | 106 KB (uncompressed full snapshots) | **1.7 KB** (binary delta + compression) | **-98% bandwidth** |
 
-*Measured on Linux x86_64 with the standard release build (before enabling optional Cranelift JIT). BYOND 516.1688 baseline is recorded in [`examples/bench/bench.log`](examples/bench/bench.log).*
+*These historical measurements used a standard Linux x86_64 release build without the optional Cranelift JIT. The [script benchmark](examples/bench/bench.dme) is available for repeat runs. Measure connections, time to the first playable frame and sustained movement separately. Capacity depends on the world, map, hardware and player workload.*
 
 ## Showcase
 
@@ -75,7 +75,7 @@ Instead of treating every object as a rigid full tile, worlds can opt into true 
 
 ## Federated Hub & Mirrors
 
-DMRun does not lock communities into a single central hub. Any community can run its own Hub (`services/cf-hub/`), federate server lists across multiple hubs, and deploy regional mirrors for the server directory, web portal, and client downloads — with automatic failover built into both the desktop launcher and web portal.
+Communities can run a [Worker Hub](services/cf-hub/) or a [Rust Hub](docs/deployment.md#7-authentication--federated-hub). Both provide a read-only launcher directory. Registration and heartbeat APIs still differ. The desktop and Web launchers use the first available directory in mirror priority order. The registry and parallel merge utilities support independent Hubs, but the default launchers do not yet aggregate every issuer.
 
 - **Add a Federated Hub or Bootstrap Mirror via PR**: Edit [`hub/federation.json`](hub/federation.json) and open a Pull Request. CI automatically verifies HTTPS, directory health, and cryptographic key parity, then syncs bootstrap mirrors to `dmrun.org` on merge.
 - **Dynamic Mirror Self-Registration**: Mirrors can also register and refresh directly via `POST https://dmrun.org/api/v1/mirrors/register` with zero PR overhead. See [`hub/README.md`](hub/README.md).
@@ -91,7 +91,7 @@ Running a public community on DMRun? Feel free to register with the federated hu
 ### Prerequisites
 
 - **Rust** (stable)
-- **Node.js 22+** and **npm**
+- **Node.js 22.13+** (Node.js 24 LTS recommended) and **npm**
 - Linux/macOS/Windows (a Nix flake devShell is also provided via `nix develop`)
 
 ### Run the Demo World from Source
@@ -173,26 +173,36 @@ dmrun/
 
 - **[Architecture](docs/architecture.md)** — Workspace crates, DM compiler & bytecode/JIT VM, reference-counted GC, rendering pipelines, and shared client core.
 - **[BYOND 516 Compatibility](docs/byond-compat.md)** — Native listener, `dmrun bridge`, Topic/Export, savefiles, built-in `rust-g`, FFI extension host, and known limits.
-- **[Production Deployment](docs/deployment.md)** — Docker, systemd, reverse proxy, Prometheus/Grafana monitoring, hot reload, zero-downtime upgrades, auth, and federated Hub.
+- **[Production Deployment](docs/deployment.md)** — Docker, systemd, reverse proxy, Prometheus/Grafana monitoring, hot reload, staged upgrades, auth, and federated Hub.
 - **[Client & Server Packaging](docs/packaging.md)** — Building portable server bundles, Linux/Windows desktop installers, Nix packages, delta patches, and custom presets.
-- **[Studio & Developer Toolchain](docs/studio-and-toolchain.md)** — DMRun Studio, `dmrun-lsp`, `dmrun-dap`, VS Code extension, and `dmrun-pack`.
+- **[Studio & Developer Toolchain](docs/studio-and-toolchain.md)** — DMRun Studio, World Builder, `dmrun-lsp`, `dmrun-dap`, VS Code extension, and `dmrun-pack`.
+- **[DMM / TGM Editing API](docs/dmm-edit.md)** — Studio region read and byte-preserving `.dmm` export endpoints.
+- **[Studio Recovery & Prewarming](docs/studio-recovery.md)** — Handling interrupted deployments, parser prewarming, Windows round handoffs, and storage locks.
+- **[Per-Role Service Staging](docs/role-release.md)** — Isolated per-instance binary staging and rollback via `ops/dmrun-stage-bin.sh`.
+- **[Release Qualification Checks](docs/release-gates.md)** — CI gates, offline browser asset verification, and desktop release publication checks.
 
 ## Testing
 
 ```sh
 # Rust workspace unit & integration tests
-cargo test --workspace
+cargo test --workspace --locked
 
 # Native desktop client headless unit tests
-cargo test --manifest-path native-client/Cargo.toml --no-default-features --lib
+cargo test --locked --manifest-path native-client/Cargo.toml --no-default-features --lib
 
 # Web client TypeScript check & unit tests
 (cd client && npm run typecheck && npm test)
 
-# Studio, Serverless Hub, and VS Code extension tests
-node --test studio/test/studio.test.mjs
+# Studio, Serverless Hub, Federation Registry, and VS Code extension tests
+node --test studio/test/*.test.mjs
 node --test services/cf-hub/test/hub.test.mjs
+node --test hub/federation.test.mjs && node hub/validate-federation.mjs
 (cd tools/vscode-dmrun && node test/extension.test.mjs)
+
+# Optional Chromium layout & renderer tests (requires local Chromium / Chrome)
+DMRUN_CHROMIUM="$(command -v chromium)" npm --prefix client run test:layout
+DMRUN_CHROMIUM="$(command -v chromium)" npm --prefix client run test:studio
+DMRUN_CHROMIUM="$(command -v chromium)" node --test studio/test/world-renderer.mjs
 
 # BYOND differential tests (requires DreamMaker & DreamDaemon 516)
 DM=/path/to/DreamMaker DD=/path/to/DreamDaemon bash tests/difftest.sh
@@ -205,4 +215,9 @@ DM=/path/to/DreamMaker DD=/path/to/DreamDaemon bash tests/difftest.sh
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+DMRun source code is licensed under the [MIT License](LICENSE).
+
+Third-party exceptions:
+
+- Example and differential-test sprite sheets in [`examples/hello/icons/`](examples/hello/icons/LICENSE.txt) and [`tests/diff/icons/`](tests/diff/icons/LICENSE.txt) are copied unmodified from `/tg/station` / NovaSector under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
+- Vendored crates and license notices under [`server/vendor/`](server/vendor/) (`tiny_http`, `dbpnoise`, and `RUST-G-LICENSE`) retain their original licenses (MIT / Apache-2.0).

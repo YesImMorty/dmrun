@@ -57,9 +57,9 @@ impl Sources {
     pub fn boot_stamp(
         &mut self,
         path: &Path,
-    ) -> anyhow::Result<Option<(std::time::SystemTime, u64)>> {
+    ) -> anyhow::Result<Option<dm::dependencies::FileStamp>> {
         let history = self.history.get()?;
-        Ok(self.context.get_file(path).and_then(|id| history.stamp(id)))
+        Ok(self.context.get_file(path).and_then(|id| history.source_stamp(id)))
     }
 
     fn layouts(world: &'static ObjectTree) -> HashMap<FileId, Layout> {

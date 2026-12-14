@@ -1,5 +1,5 @@
 /* DMRun Unified Design System Tokens
- * Original DMRun warm amber/copper + deep slate (dark) and warm parchment (light)
+ * Orbital navy and teal (dark) and mist blue (light)
  * palette from native-client/src/ui/theme.rs, shared across:
  *   1. Native Launcher & In-Game WebView Shell (`client/dist/native-shell/`)
  *   2. Standalone Web Launcher (`client/dist/launcher-web/`, dmrun.org)
@@ -8,32 +8,32 @@
 
 :root,
 :root[data-theme="dark"] {
-  --bg: #101219;
-  --bg-2: #1c2029;
-  --panel: #222630;
-  --panel-2: #313440;
-  --card: #222630;
-  --panel-glass: rgb(28 32 41 / .9);
-  --hover: #313440;
-  --line: #2c313f;
-  --line-2: #3e4456;
-  --fg: #f5f6fa;
-  --ink: #f5f6fa;
-  --ink-2: #c5ccdc;
-  --muted: #a2acc1;
-  --faint: #7d879d;
-  --accent: #ffc58a;
-  --accent-rgb: 255 197 138;
-  --accent-2: #965021;
-  --accent-hover: #a95b25;
-  --accent-strong: #a95b25;
-  --accent-warm: #ffb578;
-  --accent-warm-rgb: 255 181 120;
-  --accent-ink: #ffffff;
-  --cyan: #ffb578;
-  --ok: #68dba3;
-  --warn: #ffcc80;
-  --bad: #ff92a0;
+  --bg: #081421;
+  --bg-2: #0d1e30;
+  --panel: #102437;
+  --panel-2: #18334a;
+  --card: #102437;
+  --panel-glass: rgb(13 30 48 / .95);
+  --hover: #1b394f;
+  --line: #264257;
+  --line-2: #385970;
+  --fg: #edf7fc;
+  --ink: #edf7fc;
+  --ink-2: #cfe0ec;
+  --muted: #acc2d2;
+  --faint: #8ba5b9;
+  --accent: #66e6dc;
+  --accent-rgb: 102 230 220;
+  --accent-2: #007674;
+  --accent-hover: #006364;
+  --accent-strong: #006364;
+  --accent-warm: #ffc485;
+  --accent-warm-rgb: 255 196 133;
+  --accent-ink: #06282e;
+  --cyan: #66e6dc;
+  --ok: #64dcab;
+  --warn: #ffc485;
+  --bad: #ff9aab;
   --radius-sm: 6px;
   --radius: 10px;
   --radius-lg: 14px;
@@ -47,32 +47,32 @@
 }
 
 :root[data-theme="light"] {
-  --bg: #f7f5ee;
-  --bg-2: #edeae1;
+  --bg: #eef5f8;
+  --bg-2: #f8fcff;
   --panel: #ffffff;
-  --panel-2: #e5e1d5;
+  --panel-2: #e4eef4;
   --card: #ffffff;
-  --panel-glass: rgb(255 255 255 / .94);
-  --hover: #e5e1d5;
-  --line: #d5d2c6;
-  --line-2: #bfbba9;
-  --fg: #272820;
-  --ink: #272820;
-  --ink-2: #46473f;
-  --muted: #595b52;
-  --faint: #75776c;
-  --accent: #87440d;
-  --accent-rgb: 135 68 13;
-  --accent-2: #8a4219;
-  --accent-hover: #733813;
-  --accent-strong: #733813;
-  --accent-warm: #82400e;
-  --accent-warm-rgb: 130 64 14;
+  --panel-glass: rgb(248 252 255 / .97);
+  --hover: #d9eaf0;
+  --line: #c5d7e1;
+  --line-2: #9ebac8;
+  --fg: #10283b;
+  --ink: #10283b;
+  --ink-2: #29465d;
+  --muted: #436276;
+  --faint: #526e80;
+  --accent: #006c70;
+  --accent-rgb: 0 108 112;
+  --accent-2: #007674;
+  --accent-hover: #00555e;
+  --accent-strong: #00555e;
+  --accent-warm: #954607;
+  --accent-warm-rgb: 149 70 7;
   --accent-ink: #ffffff;
-  --cyan: #82400e;
-  --ok: #12683f;
+  --cyan: #006c70;
+  --ok: #087046;
   --warn: #855000;
-  --bad: #a22540;
+  --bad: #b72849;
   --shadow: 0 16px 40px rgb(39 40 32 / .14), 0 2px 6px rgb(39 40 32 / .08);
   --shadow-sm: 0 4px 14px rgb(39 40 32 / .09);
   color-scheme: light;

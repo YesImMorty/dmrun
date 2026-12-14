@@ -295,7 +295,8 @@ impl Vm {
         if self.ext.native_resources.is_some() {
             let hub_path = self.world_string_var("hub");
             let visible = self.get_var(&world, "visibility").is_ok_and(|v| v.truthy());
-            hub::update((visible && !hub_path.is_empty()).then(|| {
+            let publish = visible && !hub_path.is_empty() && crate::net::admission::can_advertise();
+            hub::update(publish.then(|| {
                 let password = self.hub_password().wire();
                 hub::Listing {
                     hub: hub_path, password, name: crate::text::strip_markers(&name).to_string(),

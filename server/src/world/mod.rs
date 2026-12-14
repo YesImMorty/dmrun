@@ -7,6 +7,7 @@ mod eval;
 mod input;
 pub(crate) mod grid;
 mod map;
+pub(crate) use map::{check_startup_maps, StartupMaps};
 mod movement;
 pub(crate) mod move_trace;
 pub(crate) use movement::player_pixel_movement_enabled;

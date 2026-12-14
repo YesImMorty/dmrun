@@ -1,21 +1,10 @@
-import { api, buildAtelierImageUrl } from "../api";
-import type { Context } from "../context";
-import { blankState, demoImage } from "../demo-atelier";
-import { t } from "../i18n";
-import {
-  bresenhamLine,
-  dirOrderForCount,
-  dmiAnimationSequence,
-  dmiSlotIndex,
-  floodFillRGBA,
-  type RGBA,
-  UndoStack,
-} from "../pixel-core";
-import { type Cell, readCell, repack, writeCell } from "../sheet";
-import type { Sheet } from "../types";
 import {
   action,
+  api,
+  blankState,
   btn,
+  buildAtelierImageUrl,
+  demoImage,
   el,
   field,
   form,
@@ -28,9 +17,22 @@ import {
   row,
   select,
   stack,
+  t,
   toast,
   toggle,
-} from "../ui";
+} from "../tools-host";
+import type { Context } from "../context";
+import {
+  bresenhamLine,
+  dirOrderForCount,
+  dmiAnimationSequence,
+  dmiSlotIndex,
+  floodFillRGBA,
+  type RGBA,
+  UndoStack,
+} from "../pixel-core";
+import { type Cell, readCell, repack, writeCell } from "../sheet";
+import type { Sheet } from "../types";
 
 function canvas(w: number, h: number) {
   const c = el("canvas");

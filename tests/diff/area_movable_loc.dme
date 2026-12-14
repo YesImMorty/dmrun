@@ -1,0 +1,37 @@
+// A container is temporarily assigned to a populated or unpopulated area.
+/area/holding
+/area/empty
+/obj/box
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+    area = /area/holding
+    turf = /turf
+
+/proc/inspect(label, obj/box/box, area/target, turf/floor)
+    var/list/chain = list()
+    var/atom/location = box.loc
+    var/turf/tile = get_step(box, 0)
+    while(location && location != tile)
+        chain += location
+        location = location.loc
+    world.log << "[label] area=[box.loc == target] tile=[box.loc == floor] null=[isnull(box.loc)] step=[tile == floor]/[isnull(tile)] xy=[box.x],[box.y],[box.z] chain=[length(chain)] [!!(target in chain)]"
+
+/world/New()
+    var/turf/floor = locate(1,1,1)
+    var/area/holding = floor.loc
+    var/area/empty = new /area/empty
+    var/obj/box/box = new()
+    box.loc = holding
+    inspect("assign",box,holding,floor)
+    var/obj/box/other = new(holding)
+    inspect("new",other,holding,floor)
+    box.loc = empty
+    inspect("unmapped",box,empty,floor)
+    other.loc = floor
+    other.loc = holding
+    inspect("from-turf",other,holding,floor)
+    other.loc = empty
+    inspect("from-empty",other,empty,floor)
+    del(world)

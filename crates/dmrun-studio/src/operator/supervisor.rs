@@ -16,6 +16,16 @@ use serde::Serialize;
 use crate::now_ms;
 
 use super::store::{InstanceConfig, LiveTelemetry, Store};
+use super::{lock_checkout, WorkspaceLock};
+use dmrun_core::deployment::{
+    join_world, DRAINED, PROTOCOL, REBOOT_CHANNEL, REBOOT_PROTOCOL, REBOOT_REQUESTED,
+    WORLD_LEASE, WORLD_TICKET,
+};
+
+mod release;
+#[cfg(target_os = "linux")]
+mod prewarm;
+use release::{Binary, Plan};
 
 const MAX_LOG_LINES: usize = 2_000;
 const STOP_GRACE_MS: u64 = 5_000;
@@ -29,7 +39,7 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Result of running cache prewarm (`dmrun run <dme> --headless --fast --ticks 0`).
+/// Result of compiling the parser cache without starting a world.
 #[derive(Clone, Debug, Serialize)]
 pub struct PrewarmResult {
     pub ok: bool,
@@ -38,7 +48,7 @@ pub struct PrewarmResult {
     pub message: String,
 }
 
-/// Result of attempting `/admin/arm-upgrade` on a running instance.
+/// Result of preparing a cooperative deployment on a running instance.
 #[derive(Clone, Debug, Serialize)]
 pub struct ArmUpgradeResult {
     pub ok: bool,
@@ -134,6 +144,19 @@ struct ManagedChild {
     pid: u32,
     stop_requested: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    binary: Binary,
+    // The monitor may outlive an explicit stop. Detach its copy only
+    // after the supervised process has exited, or transfer it directly
+    // through activation and rollback.
+    workspace: Mutex<Option<Arc<WorkspaceLock>>>,
+    plan: Mutex<Option<Plan>>,
+    accepted: AtomicBool,
+}
+
+// Never treat the Windows handoff as a crash, a successful drain, or
+// permission to relaunch a held/uncertain candidate with admission open.
+fn can_resume_reboot(code: Option<i32>, supervised: bool, stopped: bool, accepted: bool) -> bool {
+    supervised && code == Some(REBOOT_REQUESTED) && !stopped && accepted
 }
 
 /// Manages live child processes, log buffers, telemetry polling, and lifecycle actions.
@@ -141,7 +164,9 @@ pub struct Supervisor {
     store: Arc<Store>,
     dmrun_bin: RwLock<Option<PathBuf>>,
     processes: Mutex<HashMap<String, Arc<ManagedChild>>>,
+    deployments: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     logs: Mutex<HashMap<String, Arc<LogHub>>>,
+    crashes: Mutex<HashMap<String, VecDeque<Instant>>>,
     next_gen: AtomicU64,
     shutdown: Arc<AtomicBool>,
 }
@@ -156,7 +181,9 @@ impl Supervisor {
             store,
             dmrun_bin: RwLock::new(dmrun_bin),
             processes: Mutex::new(HashMap::new()),
+            deployments: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
+            crashes: Mutex::default(),
             next_gen: AtomicU64::new(1),
             shutdown,
         }
@@ -164,6 +191,36 @@ impl Supervisor {
 
     pub fn dmrun_bin(&self) -> Option<PathBuf> {
         self.dmrun_bin.read().unwrap().clone()
+    }
+
+    // Serialize changes to one checkout with both consumers of its pending
+    // restart. Never keep the global map or the store locked across I/O.
+    pub(crate) fn deployment_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.deployments.lock().unwrap().entry(id.to_owned()).or_default().clone()
+    }
+
+    /// Called under the deployment lock before submitting a drain.
+    pub(crate) fn cancel_pending(&self, id: &str) -> anyhow::Result<()> {
+        self.require_mutable(id)?;
+        if let Some(child) = self.processes.lock().unwrap().get(id) {
+            child.plan.lock().unwrap().take();
+        }
+        if self.store.get(id).is_some_and(|rec| rec.runtime.pending_deploy || rec.runtime.deployment.phase == "prepared_offline") {
+            self.store.mutate_record(id, true, |r| {
+                r.runtime.pending_deploy = false;
+                if r.runtime.deployment.phase == "prepared_offline" {
+                    r.runtime.deployment.candidate_commit = None;
+                    r.runtime.deployment.candidate_sha256 = None;
+                    r.runtime.deployment.base_commit = None;
+                }
+                r.runtime.deployment.transition("cancelled", None);
+                if let Some(t) = &mut r.runtime.telemetry {
+                    t.idle_verified = false;
+                }
+            })?;
+            self.push_studio_log(id, "previous deployment cancelled");
+        }
+        Ok(())
     }
 
     pub fn log_hub(&self, instance_id: &str) -> Arc<LogHub> {
@@ -181,8 +238,63 @@ impl Supervisor {
         self.processes.lock().unwrap().contains_key(instance_id)
     }
 
+    pub(crate) fn live_workspace(&self, config: &InstanceConfig) -> anyhow::Result<Arc<WorkspaceLock>> {
+        let path = self.store.resolve_worktree_dir(config);
+        let child = self.processes.lock().unwrap().get(&config.id).cloned();
+        if let Some(child) = child {
+            let lock = child.workspace.lock().unwrap().clone().context("world lock unavailable")?;
+            lock.verify(&path).context("managed checkout changed")?;
+            Ok(lock)
+        } else {
+            lock_checkout(&path, false)
+        }
+    }
+
     /// Start the managed `dmrun` process for `instance_id`.
     pub fn start(self: &Arc<Self>, instance_id: &str) -> anyhow::Result<u32> {
+        let lock = self.deployment_lock(instance_id);
+        let _guard = lock.lock().unwrap();
+        self.start_requested(instance_id)
+    }
+
+    fn start_requested(self: &Arc<Self>, instance_id: &str) -> anyhow::Result<u32> {
+        let rec = self.store.get(instance_id).context("missing instance")?;
+        let d = rec.runtime.deployment;
+        if d.phase == "prepared_offline" {
+            return self.start_prepared(instance_id);
+        }
+        if d.retry_held && !self.is_running(instance_id) {
+            // Validate the currently selected checkout again, even after a
+            // manual rollback, cancellation or supervisor restart.
+            self.check_unmanaged(&rec.config)?;
+            let binary = self.resolve_binary()?;
+            self.store.mutate_record(instance_id, true, |r| {
+                let d = &mut r.runtime.deployment;
+                d.candidate_commit = None;
+                d.base_commit = None;
+                d.candidate_sha256 = Some(binary.sha256);
+                d.transition("prepared_offline", None);
+            })?;
+            return self.start_prepared(instance_id);
+        }
+        if self.is_running(instance_id) { bail!("instance '{instance_id}' is already running"); }
+        self.check_unmanaged(&rec.config)?;
+        let workspace = self.live_workspace(&rec.config)?;
+        self.start_claimed(instance_id, None, None, workspace)
+    }
+
+    fn start_claimed(
+        self: &Arc<Self>, instance_id: &str, selected: Option<Binary>, hold: Option<u64>,
+        workspace: Arc<WorkspaceLock>,
+    ) -> anyhow::Result<u32> {
+        self.start_generation(instance_id, selected, hold, workspace, None)
+    }
+
+    fn start_generation(
+        self: &Arc<Self>, instance_id: &str, selected: Option<Binary>, hold: Option<u64>,
+        workspace: Arc<WorkspaceLock>, resume: Option<InstanceConfig>,
+    ) -> anyhow::Result<u32> {
+        if self.shutdown.load(Ordering::Relaxed) { bail!("supervisor is stopping"); }
         let rec = self
             .store
             .get(instance_id)
@@ -190,9 +302,12 @@ impl Supervisor {
         if self.is_running(instance_id) {
             bail!("instance '{instance_id}' is already running");
         }
-        let dmrun_bin = self
-            .dmrun_bin()
-            .context("dmrun executable not found; pass --dmrun-bin or build dmrun")?;
+        self.check_unmanaged(&rec.config)?;
+        let binary = match selected {
+            Some(binary) => { binary.verify()?; binary }
+            None => self.resolve_binary()?,
+        };
+        let dmrun_bin = &binary.path;
         let worktree = self.store.resolve_worktree_dir(&rec.config);
         if !worktree.exists() {
             bail!(
@@ -201,8 +316,33 @@ impl Supervisor {
             );
         }
 
-        let mut cmd = build_run_command(&dmrun_bin, &worktree, &rec.config);
-        cmd.stdin(Stdio::null())
+        let ticket = format!("{:032x}", rand::random::<u128>());
+        let lease = self.store.reserve_world(&rec.config, Some(&ticket))?;
+        let _reservation = join_world(&lease, &ticket)?;
+        // Continue with the effective settings of this generation. Edits
+        // intended for a later deployment must not become live on reboot.
+        let launch = resume.unwrap_or(rec.config);
+        let mut cmd = build_run_command(dmrun_bin, &worktree, &launch);
+        cmd.env_remove(REBOOT_CHANNEL);
+        if cfg!(windows) { cmd.env(REBOOT_CHANNEL, REBOOT_PROTOCOL); }
+        // Never accept a staged cache path from the per-instance environment.
+        cmd.env_remove(dmrun_core::deployment::PREPARED_CACHE)
+            .env_remove("DMRUN_STUDIO_PREWARM_BWRAP");
+        #[cfg(target_os = "linux")]
+        if hold.is_some() && rec.runtime.deployment.candidate_commit.is_some() && prewarm::enabled(&launch) {
+            if let Ok(dir) = self.store.prepared_cache_dir(&launch, false) {
+                cmd.env(dmrun_core::deployment::PREPARED_CACHE, dir);
+            }
+        }
+        cmd.env(WORLD_LEASE, &lease).env(WORLD_TICKET, &ticket)
+            .env("DMRUN_STUDIO_ORPHAN_POLICY", if launch.auto_restart { "serve" } else { "drain" });
+        // Pin natural reboots to the managed version. A role symlink changing
+        // under a running Studio child must not bypass its verification gate.
+        cmd.env("DMRUN_REBOOT_EXE", dmrun_bin)
+            .env("DMRUN_DEPLOY_CHANNEL", PROTOCOL)
+            .env_remove("DMRUN_DEPLOY_HOLD");
+        if let Some(plan) = hold { cmd.env("DMRUN_DEPLOY_HOLD", plan.to_string()); }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -211,13 +351,16 @@ impl Supervisor {
             "studio",
             format!(
                 "starting {} (dme={}, http={}:{})",
-                rec.config.id, rec.config.dme_path, rec.config.bind_addr, rec.config.http_port
+                launch.id, launch.dme_path, launch.bind_addr, launch.http_port
             ),
         );
 
+        workspace.verify(&worktree).context("managed checkout changed before startup")?;
+        workspace.pass_to(&mut cmd)?;
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", dmrun_bin.display()))?;
+        drop(cmd);
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -230,11 +373,15 @@ impl Supervisor {
             pid,
             stop_requested: stop_requested.clone(),
             child: child_slot.clone(),
+            binary: binary.clone(),
+            workspace: Mutex::new(Some(workspace)),
+            plan: Mutex::default(),
+            accepted: AtomicBool::new(hold.is_none()),
         });
 
         {
             let mut map = self.processes.lock().unwrap();
-            map.insert(instance_id.to_string(), managed);
+            map.insert(instance_id.to_string(), managed.clone());
         }
 
         let started_at = now_ms();
@@ -242,6 +389,13 @@ impl Supervisor {
             r.runtime.state = "starting".to_string();
             r.runtime.pid = Some(pid);
             r.runtime.started_at_ms = Some(started_at);
+            if hold.is_none() {
+                r.runtime.deployment.active_sha256 = Some(binary.sha256.clone());
+                if r.runtime.deployment.phase == "interrupted"
+                    || r.runtime.deployment.blocked.as_deref() == Some("rollback_blocked") {
+                    r.runtime.deployment.transition("recovering", None);
+                }
+            }
             r.runtime.telemetry = None;
         });
 
@@ -271,6 +425,7 @@ impl Supervisor {
         let sup = Arc::clone(self);
         let id_owned = instance_id.to_string();
         let hub_watch = hub;
+        let reboot_config = cfg!(windows).then_some(launch);
         let _ = thread::Builder::new()
             .name(format!("studio-watch-{instance_id}"))
             .spawn(move || {
@@ -289,6 +444,9 @@ impl Supervisor {
                     thread::sleep(Duration::from_millis(75));
                 };
 
+                // Do not take a pending restart from a checkout being replaced.
+                let deployment = sup.deployment_lock(&id_owned);
+                let _guard = deployment.lock().unwrap();
                 // Remove from active table only if we are still the active generation.
                 let removed_self = {
                     let mut map = sup.processes.lock().unwrap();
@@ -306,77 +464,84 @@ impl Supervisor {
                     return;
                 }
 
+                let Some(workspace) = managed.workspace.lock().unwrap().take() else { return };
                 let was_stopped = stop_requested.load(Ordering::Relaxed)
                     || sup.shutdown.load(Ordering::Relaxed);
                 let code = exit_status.and_then(|s| s.code());
-                let crashed = !was_stopped && code != Some(0);
-
-                let (should_auto_restart, had_pending_deploy) = sup
-                    .store
-                    .mutate_record(&id_owned, true, |r| {
-                        r.runtime.pid = None;
-                        r.runtime.telemetry = None;
-                        if crashed {
-                            r.runtime.state = "crashed".to_string();
-                            r.runtime.crash_count = r.runtime.crash_count.saturating_add(1);
-                        } else {
-                            r.runtime.state = "stopped".to_string();
-                        }
-                        let pending = r.runtime.pending_deploy;
-                        if !was_stopped && pending {
-                            r.runtime.pending_deploy = false;
-                        }
-                        (r.config.auto_restart && crashed, pending && !was_stopped)
-                    })
-                    .unwrap_or((false, false));
-
-                if crashed {
-                    hub_watch.push(
-                        "studio",
-                        format!(
-                            "process exited unexpectedly (pid={pid}, code={})",
-                            code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
-                        ),
-                    );
-                } else {
-                    hub_watch.push(
-                        "studio",
-                        format!(
-                            "process stopped cleanly (pid={pid}, code={})",
-                            code.map(|c| c.to_string()).unwrap_or_else(|| "0".into())
-                        ),
-                    );
-                }
-
-                if had_pending_deploy && !sup.shutdown.load(Ordering::Relaxed) {
-                    hub_watch.push(
-                        "studio",
-                        "pending deploy detected after exit; restarting instance...".into(),
-                    );
-                    thread::sleep(Duration::from_millis(400));
-                    if !sup.shutdown.load(Ordering::Relaxed) {
-                        if let Err(e) = sup.start(&id_owned) {
-                            hub_watch.push(
-                                "studio",
-                                format!("pending deploy restart failed: {e:#}"),
-                            );
+                let mut plan = managed.plan.lock().unwrap().take();
+                let authorized = !was_stopped && code == Some(DRAINED)
+                    && plan.as_ref().is_some_and(|p| p.sent.is_some());
+                let accepted = managed.accepted.load(Ordering::Acquire);
+                let reboot = can_resume_reboot(code, reboot_config.is_some(), was_stopped, accepted);
+                let crashed = !was_stopped && !authorized && !reboot && code != Some(0);
+                let auto_restart = sup.store.mutate_record(&id_owned, true, |r| {
+                    let runtime = &mut r.runtime;
+                    runtime.pid = None;
+                    runtime.telemetry = None;
+                    runtime.pending_deploy = false;
+                    if authorized {
+                        runtime.state = "deploying".into();
+                        runtime.deployment.transition("switching", None);
+                    } else {
+                        runtime.state = if crashed { "crashed" } else { "stopped" }.into();
+                        if crashed { runtime.crash_count = runtime.crash_count.saturating_add(1); }
+                        if plan.is_some() && !reboot {
+                            runtime.deployment.transition("failed", Some("unconfirmed_exit"));
                         }
                     }
-                } else if should_auto_restart && !sup.shutdown.load(Ordering::Relaxed) {
-                    hub_watch.push(
-                        "studio",
-                        "auto_restart enabled; restarting in 2 seconds...".into(),
-                    );
-                    for _ in 0..20 {
-                        if sup.shutdown.load(Ordering::Relaxed) {
-                            return;
+                    r.config.auto_restart && accepted
+                });
+                hub_watch.push("studio", format!(
+                    "process exited (pid={pid}, code={}, drained={authorized})",
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into())
+                ));
+                if was_stopped || sup.shutdown.load(Ordering::Relaxed) { return; }
+                if reboot {
+                    // This is a game-requested new round even when automatic
+                    // crash recovery is disabled. Only the old image may run.
+                    let result = (|| -> anyhow::Result<()> {
+                        auto_restart?;
+                        anyhow::ensure!(sup.allow_restart(&id_owned), "reboot limit reached");
+                        let pid = sup.start_generation(&id_owned, Some(managed.binary.clone()),
+                            None, workspace, reboot_config)?;
+                        if let Some(mut pending) = plan {
+                            // No drain was confirmed. Discard its timestamp and
+                            // require two *new* idle samples before another attempt.
+                            pending.sent = None;
+                            let next = sup.processes.lock().unwrap().get(&id_owned).cloned()
+                                .context("missing replacement process")?;
+                            anyhow::ensure!(next.pid == pid, "replacement process changed");
+                            sup.store.mutate_record(&id_owned, true, |r| {
+                                r.runtime.pending_deploy = true;
+                                r.runtime.deployment.transition("waiting", Some("confirming"));
+                            })?;
+                            *next.plan.lock().unwrap() = Some(pending);
                         }
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        let _ = sup.store.mutate_record(&id_owned, true, |r| {
+                            r.runtime.pending_deploy = false;
+                            r.runtime.deployment.transition("interrupted", Some("reboot_failed"));
+                        });
+                        hub_watch.push("studio", format!("managed reboot failed: {e:#}"));
+                    }
+                } else if authorized && auto_restart.is_ok() {
+                    let plan = plan.take().unwrap();
+                    if let Err(e) = sup.activate(&id_owned, &plan, Some(&managed.binary), workspace) {
+                        hub_watch.push("studio", format!("activation failed: {e:#}"));
+                    }
+                } else if authorized || (crashed && auto_restart.unwrap_or(false)) {
+                    if !sup.allow_restart(&id_owned) {
+                        hub_watch.push("studio", "auto restart blocked by crash limit".into());
+                        return;
+                    }
+                    for _ in 0..20 {
+                        if sup.shutdown.load(Ordering::Relaxed) { return; }
                         thread::sleep(Duration::from_millis(100));
                     }
-                    if !sup.shutdown.load(Ordering::Relaxed) && !sup.is_running(&id_owned) {
-                        if let Err(e) = sup.start(&id_owned) {
-                            hub_watch.push("studio", format!("auto_restart failed: {e:#}"));
-                        }
+                    if let Err(e) = sup.start_claimed(&id_owned, Some(managed.binary.clone()), None, workspace) {
+                        hub_watch.push("studio", format!("restart of previous version failed: {e:#}"));
                     }
                 }
             });
@@ -386,7 +551,16 @@ impl Supervisor {
 
     /// Gracefully stop a managed instance (`SIGTERM`, then `SIGKILL` after grace period).
     pub fn stop(&self, instance_id: &str) -> anyhow::Result<bool> {
-        let managed = { self.processes.lock().unwrap().remove(instance_id) };
+        let lock = self.deployment_lock(instance_id);
+        let _guard = lock.lock().unwrap();
+        self.cancel_pending(instance_id)?;
+        self.stop_locked(instance_id)
+    }
+
+    pub(super) fn stop_locked(&self, instance_id: &str) -> anyhow::Result<bool> {
+        // Retain the handle and checkout on any uncertain wait. Callers
+        // must not treat a failed wait as authority to roll back Git.
+        let managed = { self.processes.lock().unwrap().get(instance_id).cloned() };
         let Some(managed) = managed else {
             let _ = self.store.mutate_record(instance_id, false, |r| {
                 r.runtime.state = "stopped".to_string();
@@ -399,10 +573,16 @@ impl Supervisor {
         managed.stop_requested.store(true, Ordering::Relaxed);
         self.push_studio_log(instance_id, format!("stopping pid {}...", managed.pid));
 
-        // Send SIGTERM on Unix for graceful world shutdown.
+        // Hold the child slot until the signal is sent so a concurrent waiter
+        // cannot reap the process and allow reuse of this PID in between.
         #[cfg(unix)]
-        unsafe {
-            libc::kill(managed.pid as libc::pid_t, libc::SIGTERM);
+        {
+            let mut guard = managed.child.lock().unwrap();
+            if let Some(c) = guard.as_mut() {
+                if matches!(c.try_wait(), Ok(None)) {
+                    unsafe { libc::kill(managed.pid as libc::pid_t, libc::SIGTERM); }
+                }
+            }
         }
 
         let deadline = Instant::now() + Duration::from_millis(STOP_GRACE_MS);
@@ -416,7 +596,7 @@ impl Supervisor {
                             true
                         }
                         Ok(None) => false,
-                        Err(_) => true,
+                        Err(e) => return Err(e).context("cannot confirm managed process exit"),
                     },
                     None => true,
                 }
@@ -427,8 +607,12 @@ impl Supervisor {
             if Instant::now() >= deadline {
                 let mut guard = managed.child.lock().unwrap();
                 if let Some(ch) = guard.as_mut() {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
+                    if let Err(e) = ch.kill() {
+                        if ch.try_wait()?.is_none() {
+                            return Err(e).context("cannot stop managed process");
+                        }
+                    }
+                    ch.wait().context("cannot confirm managed process exit")?;
                 }
                 *guard = None;
                 break;
@@ -441,56 +625,76 @@ impl Supervisor {
             r.runtime.pid = None;
             r.runtime.telemetry = None;
         });
+        self.processes.lock().unwrap().remove(instance_id);
+        managed.workspace.lock().unwrap().take();
         self.push_studio_log(instance_id, format!("stopped pid {}", managed.pid));
         Ok(true)
     }
 
     pub fn restart(self: &Arc<Self>, instance_id: &str) -> anyhow::Result<u32> {
-        let _ = self.stop(instance_id)?;
-        self.start(instance_id)
+        let lock = self.deployment_lock(instance_id);
+        let _guard = lock.lock().unwrap();
+        if self.store.get(instance_id).is_some_and(|r| r.runtime.deployment.phase == "prepared_offline") {
+            return self.start_prepared(instance_id);
+        }
+        self.cancel_pending(instance_id)?;
+        if self.is_running(instance_id) {
+            let rec = self.store.get(instance_id).context("missing instance")?;
+            let workspace = self.live_workspace(&rec.config)?;
+            self.stop_locked(instance_id)?;
+            return self.start_claimed(instance_id, None, None, workspace);
+        }
+        self.start_requested(instance_id)
     }
 
     pub fn stop_all(&self) {
         let ids: Vec<String> = self.processes.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            let _ = self.stop(&id);
+            let lock = self.deployment_lock(&id);
+            let _guard = lock.lock().unwrap();
+            let _ = self.stop_locked(&id);
         }
     }
 
-    /// Run `dmrun run <dme> --headless --fast --ticks 0` to warm `.dmrunc` compiled cache.
+    /// Never fall back to run --ticks 0. That invokes world/New on the live worktree.
     pub fn prewarm(&self, instance_id: &str) -> anyhow::Result<PrewarmResult> {
+        let lock = self.deployment_lock(instance_id);
+        let _guard = lock.lock().unwrap();
+        self.require_mutable(instance_id)?;
+        self.prewarm_locked(instance_id, &self.resolve_binary()?)
+    }
+
+    fn prewarm_locked(&self, instance_id: &str, binary: &Binary) -> anyhow::Result<PrewarmResult> {
         let rec = self
             .store
             .get(instance_id)
             .with_context(|| format!("instance '{instance_id}' not found"))?;
-        let dmrun_bin = self
-            .dmrun_bin()
-            .context("dmrun executable not found; pass --dmrun-bin or build dmrun")?;
-        let worktree = self.store.resolve_worktree_dir(&rec.config);
+        let dmrun_bin = &binary.path;
+        let worktree = if rec.runtime.deployment.candidate_commit.is_some() {
+            self.store.candidate_dir(&rec.config)?
+        } else {
+            self.store.resolve_worktree_dir(&rec.config)
+        };
         if !worktree.exists() {
             bail!("worktree directory does not exist: {}", worktree.display());
         }
 
-        let dme_arg = resolve_dme_arg(&worktree, &rec.config.dme_path);
-        let mut cmd = Command::new(&dmrun_bin);
-        cmd.arg("run")
-            .arg(&dme_arg)
-            .args(["--headless", "--fast", "--ticks", "0"]);
-        if rec.config.lenient {
-            cmd.arg("--lenient");
+        let _lock = if rec.runtime.deployment.candidate_commit.is_some() {
+            lock_checkout(&worktree, false)?
+        } else {
+            self.live_workspace(&rec.config)?
+        };
+        let hub = self.log_hub(instance_id);
+        let mut cmd = build_prewarm_command(dmrun_bin, &worktree, &rec.config)?;
+        #[cfg(target_os = "linux")]
+        if rec.runtime.deployment.candidate_commit.is_some() && prewarm::enabled(&rec.config) {
+            cmd = prewarm::project(&self.store, &rec.config, dmrun_bin, &worktree)?;
+            hub.push("studio", "preparing parser image at the live path in a private namespace".into());
         }
-        for def in &rec.config.defines {
-            let trimmed = def.trim();
-            if !trimmed.is_empty() {
-                cmd.arg("-D").arg(trimmed);
-            }
-        }
-        cmd.current_dir(&worktree)
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let hub = self.log_hub(instance_id);
         hub.push(
             "studio",
             format!("prewarming cache for {} ({})", rec.config.id, rec.config.dme_path),
@@ -524,96 +728,49 @@ impl Supervisor {
         })
     }
 
-    /// Ask a running instance to arm round-end upgrade via `POST /admin/arm-upgrade`,
-    /// and record `pending_deploy = true` in instance runtime state.
-    pub fn arm_upgrade(&self, instance_id: &str) -> anyhow::Result<ArmUpgradeResult> {
-        let rec = self
-            .store
-            .get(instance_id)
-            .with_context(|| format!("instance '{instance_id}' not found"))?;
-        let base = instance_http_base(&rec.config);
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(3))
-            .build();
-        let mut req = agent.post(&format!("{base}/admin/arm-upgrade"));
-        if !rec.config.admin_token.trim().is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", rec.config.admin_token.trim()));
-        }
-        let armed_on_server = match req.call() {
-            Ok(resp) => resp.status() < 300,
-            Err(_) => false,
-        };
-        let _ = self.store.mutate_record(instance_id, true, |r| {
-            r.runtime.pending_deploy = true;
-        });
-        let message = if armed_on_server {
-            "armed round-end upgrade on target dmrun instance".to_string()
-        } else {
-            "marked pending_deploy=true (will restart cleanly when players reach 0 or round exits)"
-                .to_string()
-        };
-        self.push_studio_log(instance_id, message.clone());
-        Ok(ArmUpgradeResult {
-            ok: true,
-            armed_on_server,
-            pending_deploy: true,
-            message,
-        })
+    pub(crate) fn cancel_upgrade(&self, id: &str) -> anyhow::Result<()> {
+        let lock = self.deployment_lock(id);
+        let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("deployment in progress"))?;
+        self.cancel_pending(id)
     }
 
-    /// Poll `/healthz`, `/readyz`, and `/status` for all active instances, updating telemetry
-    /// and triggering deferred round-end deploys when the lobby empties.
+    /// A pending plan is local to this child. No public endpoint can request
+    /// the privileged drain and no legacy HTTP poll is a stop instruction.
+    pub fn arm_upgrade(&self, instance_id: &str) -> anyhow::Result<ArmUpgradeResult> {
+        let deployment = self.deployment_lock(instance_id);
+        let _guard = deployment.lock().unwrap();
+        self.cancel_pending(instance_id)?;
+        self.prewarm_checked(instance_id)?;
+        self.arm_upgrade_locked(instance_id)
+    }
+
     pub fn poll_telemetry_tick(self: &Arc<Self>) {
-        let active_ids: Vec<String> = self.processes.lock().unwrap().keys().cloned().collect();
-        if active_ids.is_empty() {
-            return;
-        }
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(1200))
-            .build();
-
-        for id in active_ids {
-            let Some(rec) = self.store.get(&id) else {
-                continue;
-            };
+        let ids: Vec<_> = self.processes.lock().unwrap().keys().cloned().collect();
+        if ids.is_empty() { return; }
+        let agent = ureq::AgentBuilder::new().redirects(0)
+            .timeout(Duration::from_millis(1200)).build();
+        for id in ids {
+            let lock = self.deployment_lock(&id);
+            let Ok(_guard) = lock.try_lock() else { continue };
+            let Some(rec) = self.store.get(&id) else { continue };
             let base = instance_http_base(&rec.config);
-            let telemetry = poll_instance_telemetry(&agent, &base);
-            let prev_boot = rec
-                .runtime
-                .telemetry
-                .as_ref()
-                .map(|t| t.boot)
-                .unwrap_or(0);
-
-            let mut should_swap = false;
-            let _ = self.store.mutate_record(&id, false, |r| {
-                if let Some(ref t) = telemetry {
-                    if r.runtime.state == "starting" && (t.ready || t.online) {
-                        r.runtime.state = "running".to_string();
-                    }
-                    if r.runtime.pending_deploy {
-                        if prev_boot > 0 && t.boot > 0 && t.boot != prev_boot {
-                            // Server self-rebooted via armed upgrade.
-                            r.runtime.pending_deploy = false;
-                        } else if t.online && t.ready && t.players == 0 {
-                            should_swap = true;
-                        }
-                    }
+            let current = poll_instance_telemetry(&agent, &base, rec.runtime.pid);
+            let recovered = rec.runtime.deployment.phase == "recovering"
+                && rec.runtime.telemetry.as_ref().zip(current.as_ref())
+                    .is_some_and(|(prev, next)| confirmed_recovery(prev, next));
+            let _ = self.store.mutate_record(&id, recovered, |r| {
+                if r.runtime.pid != rec.runtime.pid { return; }
+                if recovered {
+                    r.runtime.deployment.transition("active", None);
                 }
-                r.runtime.telemetry = telemetry.clone();
+                if r.runtime.state == "starting" && current.as_ref().is_some_and(|t| t.ready) {
+                    r.runtime.state = "running".into();
+                }
+                r.runtime.telemetry.clone_from(&current);
             });
-
-            if should_swap && !self.shutdown.load(Ordering::Relaxed) {
-                let _ = self.store.mutate_record(&id, true, |r| {
-                    r.runtime.pending_deploy = false;
-                    r.runtime.state = "deploying".to_string();
-                });
-                self.push_studio_log(
-                    &id,
-                    "round-end deploy: 0 players online, restarting instance to apply update",
-                );
-                if let Err(e) = self.restart(&id) {
-                    self.push_studio_log(&id, format!("round-end deploy restart failed: {e:#}"));
+            if rec.runtime.pending_deploy && !self.shutdown.load(Ordering::Relaxed) {
+                if let Err(error) = self.try_drain(&rec, current.as_ref()) {
+                    self.push_studio_log(&id, format!("deployment deferred: {error:#}"));
                 }
             }
         }
@@ -656,6 +813,53 @@ impl Supervisor {
             })
             .collect())
     }
+}
+
+pub(super) fn cache_enabled(config: &InstanceConfig) -> bool {
+    let cache = config.extra_env.iter().rev()
+        .find(|(key, _)| key.trim() == "DMRUN_CACHE")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("DMRUN_CACHE"));
+    !config.no_cache && !config.extra_args.iter().any(|arg| arg == "--no-cache")
+        && cache.as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
+fn build_prewarm_command(
+    dmrun_bin: &Path,
+    worktree: &Path,
+    config: &InstanceConfig,
+) -> anyhow::Result<Command> {
+    if !cache_enabled(config) {
+        bail!("cache disabled for this instance");
+    }
+    // Project the normal launch onto the parser's inputs. Preserve repeated
+    // definitions and config overrides without forwarding credentials or
+    // run-only options such as replay, snapshot and network flags.
+    let run = build_run_command(dmrun_bin, worktree, config);
+    let mut cmd = Command::new(dmrun_bin);
+    cmd.current_dir(worktree).arg("prewarm").arg(resolve_dme_arg(worktree, &config.dme_path));
+    let mut args = run.get_args().skip(2);
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().context("invalid parser argument")?;
+        match flag {
+            "-D" | "--config" => {
+                let value = args.next().filter(|v| !v.to_string_lossy().starts_with("--"))
+                    .with_context(|| format!("{flag} requires a value"))?;
+                cmd.arg(arg).arg(value);
+            }
+            "--lenient" | "--no-lenient" | "--allow-parse-errors" => { cmd.arg(arg); }
+            _ if flag.starts_with("-D") || flag.starts_with("--config=") => { cmd.arg(arg); }
+            _ => {}
+        }
+    }
+    for (key, value) in run.get_envs() {
+        if matches!(key.to_str(), Some("DMRUN_CACHE" | "DMRUN_CACHE_DIR" | "DMRUN_LENIENT" | "DMRUN_READY_WHEN")) {
+            if let Some(value) = value {
+                cmd.env(key, value);
+            }
+        }
+    }
+    Ok(cmd)
 }
 
 /// Build the `Command` used to spawn a managed `dmrun` instance.
@@ -778,10 +982,38 @@ fn resolve_dme_arg(worktree_dir: &Path, dme_path: &str) -> PathBuf {
     }
 }
 
-fn poll_instance_telemetry(agent: &ureq::Agent, base: &str) -> Option<LiveTelemetry> {
+fn confirmed_idle(prev: &LiveTelemetry, next: &LiveTelemetry) -> bool {
+    prev.idle_verified && next.idle_verified && fresh_progress(prev, next)
+}
+
+// Recovery can restore a world with players. It needs progress from the
+// managed child, never an empty player list or a legacy display fallback.
+fn confirmed_recovery(prev: &LiveTelemetry, next: &LiveTelemetry) -> bool {
+    let healthy = |t: &LiveTelemetry| t.readiness_verified && t.epoch.is_some_and(|v| v != 0)
+        && t.save_warnings == Some(0) && t.runtime_errors == Some(0);
+    healthy(prev) && healthy(next) && prev.epoch == next.epoch && fresh_progress(prev, next)
+}
+
+fn fresh_progress(prev: &LiveTelemetry, next: &LiveTelemetry) -> bool {
+    next.boot == prev.boot
+        && next.tick > prev.tick
+        && next.sampled_at_ms > prev.sampled_at_ms
+        && next.sampled_at_ms - prev.sampled_at_ms <= 15_000
+}
+
+fn poll_instance_telemetry(agent: &ureq::Agent, base: &str, pid: Option<u32>) -> Option<LiveTelemetry> {
     let health = get_json_opt(agent, &format!("{base}/healthz"));
     let ready = get_json_opt(agent, &format!("{base}/readyz"));
     let status = get_json_opt(agent, &format!("{base}/status"));
+    decode_telemetry(health, ready, status, pid)
+}
+
+fn decode_telemetry(
+    health: Option<serde_json::Value>,
+    ready: Option<serde_json::Value>,
+    status: Option<serde_json::Value>,
+    pid: Option<u32>,
+) -> Option<LiveTelemetry> {
     if health.is_none() && ready.is_none() && status.is_none() {
         return None;
     }
@@ -798,17 +1030,22 @@ fn poll_instance_telemetry(agent: &ureq::Agent, base: &str) -> Option<LiveTeleme
         .or_else(|| status.as_ref().and_then(|v| v.get("boot")).and_then(|v| v.as_u64()))
         .unwrap_or(0);
 
-    let is_ready = ready
-        .as_ref()
-        .and_then(|v| v.get("ready"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(status.is_some());
+    // Preserve the status-only display for legacy servers. A deployed
+    // world's missing readiness response or explicit closure cannot be
+    // overridden by an older, still available status snapshot.
+    let deployment = health.as_ref().and_then(|h| h.get("deployment"));
+    let holding = deployment.is_some_and(|d| d["holding"] == true);
+    let closed = status.as_ref().is_some_and(|s| s["admission_open"] == false);
+    let is_ready = !closed && !holding && ready.as_ref()
+        .and_then(|r| r["ready"].as_bool())
+        .unwrap_or(deployment.is_none() && ready.is_none() && status.is_some());
     let phase = ready
         .as_ref()
         .and_then(|v| v.get("phase"))
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| if is_ready { "ready".into() } else { "booting".into() });
+        .filter(|p| is_ready || *p != "ready")
+        .unwrap_or(if is_ready { "ready" } else if holding { "verifying" } else { "booting" })
+        .to_string();
     let players = ready
         .as_ref()
         .and_then(|v| v.get("players"))
@@ -836,7 +1073,31 @@ fn poll_instance_telemetry(agent: &ureq::Agent, base: &str) -> Option<LiveTeleme
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
+    // A partial or legacy response can still drive the display. Only a complete
+    // set of consistent probes from the managed process can authorize a swap.
+    let readiness_verified = match (&health, &ready, &status, pid) {
+        (Some(h), Some(r), Some(s), Some(pid)) => {
+            h["status"] == "ok" && h["pid"].as_u64() == Some(u64::from(pid))
+                && boot > 0 && h["boot"].as_u64() == Some(boot) && s["boot"].as_u64() == Some(boot)
+                && is_ready && r["ready"] == true && tick > 0
+        }
+        _ => false,
+    };
+    let idle_verified = readiness_verified
+        && ready.as_ref().is_some_and(|r| r["players"].as_u64() == Some(0))
+        && status.as_ref().is_some_and(|s| s["players"].as_u64() == Some(0));
+    let deploy = deployment
+        .filter(|v| v["protocol"] == dmrun_core::deployment::PROTOCOL && v["holding"] == false);
     Some(LiveTelemetry {
+        readiness_verified,
+        idle_verified,
+        epoch: deploy.and_then(|v| v["epoch"].as_u64()),
+        serial: deploy.and_then(|v| v["serial"].as_u64()),
+        admission_idle: deploy.and_then(|v| v["idle"].as_bool()),
+        last_drain_result: deploy.and_then(|v| Some((v["plan"].as_u64()?, v["result"].as_str()?.to_owned()))),
+        save_warnings: deploy.and_then(|v| v["save_warnings"].as_u64()),
+        runtime_errors: deploy.and_then(|v| v["runtime_errors"].as_u64()),
+        round: deploy.and_then(|v| v.get("round")).filter(|v| v.is_object()).cloned(),
         online: true,
         ready: is_ready,
         phase,
@@ -853,8 +1114,15 @@ fn poll_instance_telemetry(agent: &ureq::Agent, base: &str) -> Option<LiveTeleme
 
 fn get_json_opt(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
     let resp = match agent.get(url).call() {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-        Err(_) => return None,
+        Ok(r) if (200..300).contains(&r.status()) => r,
+        // The runtime returns 503 while booting or shutting down. Preserve
+        // its phase for the UI without trusting error responses for a restart.
+        Err(ureq::Error::Status(503, r)) if url.ends_with("/readyz") => {
+            let body: serde_json::Value = serde_json::from_str(&r.into_string().ok()?).ok()?;
+            return Some(serde_json::json!({"ready": false, "phase": body["phase"],
+                "players": body["players"], "tick": body["tick"]}));
+        }
+        _ => return None,
     };
     let text = resp.into_string().ok()?;
     serde_json::from_str(&text).ok()
@@ -899,6 +1167,112 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn parent_reboot_requires_an_accepted_child_and_a_distinct_exit() {
+        let restart = Some(REBOOT_REQUESTED);
+        assert!(can_resume_reboot(restart, true, false, true));
+        assert!(!can_resume_reboot(restart, false, false, true));
+        assert!(!can_resume_reboot(restart, true, true, true));
+        assert!(!can_resume_reboot(restart, true, false, false));
+        for code in [None, Some(0), Some(1), Some(DRAINED)] {
+            assert!(!can_resume_reboot(code, true, false, true));
+        }
+    }
+
+    #[test]
+    fn confirmed_idle_requires_two_fresh_consistent_samples_from_the_managed_world() {
+        use serde_json::json;
+        let health = json!({"status":"ok","pid":42,"boot":800});
+        let ready = json!({"ready":true,"players":0,"tick":51});
+        let status = json!({"players":0,"boot":800});
+        let sample = |h, r, s| decode_telemetry(h, r, s, Some(42)).unwrap();
+        let mut prev = sample(Some(health.clone()), Some(ready.clone()), Some(status.clone()));
+        prev.sampled_at_ms = 10_000;
+        assert!(prev.idle_verified);
+        let mut next = prev.clone();
+        next.sampled_at_ms += 3_000;
+        assert!(!confirmed_idle(&prev, &next));
+        next.tick += 1;
+        assert!(confirmed_idle(&prev, &next));
+        let saved = serde_json::to_value(&prev).unwrap();
+        assert!(saved.get("idle_verified").is_none());
+        let restored = serde_json::from_value(saved).unwrap();
+        assert!(!confirmed_idle(&restored, &next));
+        next.boot += 1;
+        assert!(!confirmed_idle(&prev, &next));
+        next.boot = prev.boot;
+        next.sampled_at_ms += 20_000;
+        assert!(!confirmed_idle(&prev, &next));
+        for (h, r, s) in [
+            (None, Some(ready.clone()), Some(status.clone())),
+            (Some(health.clone()), None, Some(status.clone())),
+            (Some(health.clone()), Some(ready.clone()), None),
+            (Some(json!({"status":"ok","pid":99,"boot":800})), Some(ready.clone()), Some(status.clone())),
+            (Some(health.clone()), Some(ready.clone()), Some(json!({"players":0,"boot":801}))),
+            (Some(health.clone()), Some(ready.clone()), Some(json!({"players":2,"boot":800}))),
+            (Some(health.clone()), Some(ready.clone()), Some(json!({"boot":800}))),
+            (Some(health.clone()), Some(json!({"ready":true,"tick":52})), Some(status.clone())),
+            (Some(health.clone()), Some(json!({"ready":false,"players":0,"tick":52})), Some(status.clone())),
+            (Some(health.clone()), Some(json!({"ready":true,"players":1,"tick":52})), Some(status.clone())),
+            (Some(health.clone()), Some(json!({"ready":true,"players":0,"tick":0})), Some(status.clone())),
+        ] {
+            let current = sample(h, r, s);
+            assert!(!current.idle_verified, "{current:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_needs_live_identity_and_progress_even_when_status_looks_ready() {
+        use serde_json::json;
+        let health = json!({"status":"ok","pid":42,"boot":800,"deployment":{
+            "protocol":PROTOCOL,"epoch":9,"holding":false,"runtime_errors":0,"save_warnings":0
+        }});
+        let status = json!({"boot":800,"players":1});
+        let ready = json!({"ready":true,"tick":31,"players":1});
+        let sample = |h, r, s| decode_telemetry(h, r, s, Some(42)).unwrap();
+        let legacy = sample(None, None, Some(status.clone()));
+        assert!(legacy.ready && !legacy.readiness_verified);
+        let mut held = health.clone();
+        held["deployment"]["holding"] = json!(true);
+        let closed = json!({"boot":800,"players":0,"admission_open":false});
+        for (h, r, s) in [
+            (None, None, closed.clone()),
+            (Some(held.clone()), None, status.clone()),
+            (Some(held), Some(ready.clone()), status.clone()),
+            (Some(health.clone()), None, status.clone()),
+            (Some(health.clone()), Some(json!({"ready":true,"players":0,"tick":31})), closed),
+        ] {
+            let t = sample(h, r, Some(s));
+            assert!(!t.ready && !t.readiness_verified && !t.idle_verified && t.phase != "ready");
+        }
+        let mut prev = sample(Some(health.clone()), Some(ready.clone()), Some(status.clone()));
+        prev.sampled_at_ms = 10_000;
+        let mut next = prev.clone();
+        next.sampled_at_ms += 3_000;
+        assert!(!confirmed_recovery(&prev, &next));
+        next.tick += 1;
+        assert!(confirmed_recovery(&prev, &next));
+        assert!(!confirmed_idle(&prev, &next));
+        let saved = serde_json::to_value(&prev).unwrap();
+        assert!(saved.get("readiness_verified").is_none());
+        assert!(!confirmed_recovery(&serde_json::from_value(saved).unwrap(), &next));
+        for mut bad in [
+            sample(Some(json!({"status":"ok","pid":99,"boot":800,"deployment":health["deployment"]})),
+                Some(ready.clone()), Some(status.clone())),
+            sample(Some(health.clone()), Some(ready.clone()), Some(json!({"boot":801}))),
+            sample(Some(health.clone()), Some(ready.clone()), None),
+            sample(Some(json!({"status":"ok","pid":42,"boot":800})), Some(ready), Some(status)),
+        ] {
+            bad.sampled_at_ms = prev.sampled_at_ms;
+            assert!(!confirmed_recovery(&bad, &next));
+        }
+        let mut bad = next.clone();
+        bad.runtime_errors = Some(1);
+        assert!(!confirmed_recovery(&prev, &bad));
+        next.epoch = Some(10);
+        assert!(!confirmed_recovery(&prev, &next));
+    }
+
+    #[test]
     fn log_hub_caps_at_2000_and_broadcasts_to_subscribers() {
         let hub = LogHub::new();
         for i in 1..=2050 {
@@ -918,6 +1292,43 @@ mod tests {
         assert_eq!(received.stream, "stderr");
         assert_eq!(received.text, "live-event");
         assert_eq!(received.seq, 2051);
+    }
+
+    #[test]
+    fn prewarm_uses_run_parser_inputs_only_and_respects_cache_overrides() {
+        let mut cfg: InstanceConfig = serde_json::from_value(serde_json::json!({
+            "id":"test", "name":"Test", "lenient":false, "defines":["BASE=1"],
+            "extra_args":["--config","first.toml","--config=active.toml","-D","BASE=2","-DBROKEN",
+                          "--no-lenient","--allow-parse-errors","--hub-token","private","--watch"],
+            "extra_env":{"DMRUN_LENIENT":"0","DMRUN_CACHE":"1","DMRUN_CACHE_DIR":"cache",
+                         "DMRUN_READY_WHEN":"Stage.ready=1","CUSTOM":"private"},
+            "admin_token":"private"
+        })).unwrap();
+        let build = |cfg: &InstanceConfig| build_prewarm_command(Path::new("dmrun"), Path::new("game"), cfg);
+        let cmd = build(&cfg).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args[0], "prewarm");
+        assert_eq!(Path::new(args[1]), Path::new("game").join("tgstation.dme"));
+        assert_eq!(&args[2..], [
+            "-D", "BASE=1", "--config", "first.toml", "--config=active.toml",
+            "-D", "BASE=2", "-DBROKEN", "--no-lenient", "--allow-parse-errors",
+        ]);
+        let envs: HashMap<_, _> = cmd.get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(envs, HashMap::from([
+            ("DMRUN_CACHE", "1"), ("DMRUN_CACHE_DIR", "cache"), ("DMRUN_LENIENT", "0"),
+            ("DMRUN_READY_WHEN", "Stage.ready=1")
+        ]));
+        cfg.extra_args.push("--no-cache".into());
+        assert!(!cache_enabled(&cfg));
+        assert!(build(&cfg).is_err());
+        cfg.extra_args.pop();
+        cfg.extra_env.insert("DMRUN_CACHE".into(), "0".into());
+        assert!(!cache_enabled(&cfg));
+        cfg.extra_env.insert("DMRUN_CACHE".into(), "1".into());
+        cfg.extra_args.push("--config".into());
+        assert!(build(&cfg).is_err());
     }
 
     #[test]

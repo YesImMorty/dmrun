@@ -203,7 +203,7 @@ impl Vm {
                         RUSTG_LOGS.with(|logs| { logs.borrow_mut().remove(target); });
                         let res = write_rustg_file(target, &data);
                         if res.is_ok() {
-                            self.ext.sf.io_mark_undurable(target);
+                            self.ext.sf.io_overwrite_completed(target, true);
                         }
                         res
                     }
@@ -239,7 +239,7 @@ impl Vm {
                 self.ext.sf.io_flush_path(Path::new(&p));
                 Value::str(&rustg_ext::file_seek_line(&p, &s(self, 1)))
             },
-            "json_is_valid" => truthy(serde_json::from_str::<serde_json::Value>(&s(self, 0)).is_ok()),
+            "json_is_valid" => truthy(rustg_json_is_valid(&s(self, 0))),
             "url_encode" => Value::str(&url_encode(&s(self, 0))),
             "url_decode" => Value::str(&url_decode(&s(self, 0))),
             "hash_string" => Value::str(&hash(&s(self, 0), s(self, 1).as_bytes()).unwrap_or_default()),
@@ -449,6 +449,20 @@ impl Vm {
 
 thread_local! {
     static RUSTG_LOGS: RefCell<HashMap<std::path::PathBuf, std::fs::File>> = RefCell::default();
+}
+
+// rust-g 6.2.0 counts containers (including empty ones) after parsing, so
+// overwritten duplicate keys do not contribute. DM json_decode has its own limit.
+fn rustg_json_is_valid(input: &str) -> bool {
+    const MAX_CONTAINERS: usize = 7;
+    fn fits(value: &Json, depth: usize) -> bool {
+        match value {
+            Json::Array(items) => depth < MAX_CONTAINERS && items.iter().all(|v| fits(v, depth + 1)),
+            Json::Object(fields) => depth < MAX_CONTAINERS && fields.values().all(|v| fits(v, depth + 1)),
+            _ => true,
+        }
+    }
+    serde_json::from_str::<Json>(input).is_ok_and(|value| fits(&value, 0))
 }
 
 fn rustg_parent(path: &Path) -> &Path {
@@ -2343,6 +2357,23 @@ mod tests {
             assert!(Instant::now() < limit, "job {id} did not finish");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn rustg_json_depth_counts_containers_after_duplicate_keys_resolve() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = world(root.path());
+        let mut valid = |text: &str| call(&mut vm, "json_is_valid", &[text]);
+        let seven = "[[[[[[[0]]]]]]]";
+        assert_eq!(valid(seven), "true");
+        assert_eq!(valid(&format!("[{seven}]")), "false");
+        assert_eq!(valid(r#"{"deep":[[[[[["end"]]]]]]}"#), "true");
+        assert_eq!(valid(r#"{"deep":[[[[[[{}]]]]]]}"#), "false");
+        assert_eq!(valid(&format!(r#"{{"a":{seven},"a":1}}"#)), "true");
+        assert_eq!(valid(&format!(r#"{{"a":1,"a":{seven}}}"#)), "false");
+        assert_eq!(valid(r#"{"text":"[[[[[[[["}"#), "true");
+        assert_eq!(valid(r#"{"broken":[1,]}"#), "false");
+        assert_eq!(valid(&format!("[{}0]", "0,".repeat(16_383))), "true");
     }
 
     #[test]

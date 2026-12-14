@@ -225,11 +225,13 @@ pub fn new_request<R, W>(
     mut source_data: R,
     writer: W,
     abort_read: fn(&mut R),
+    limit: Option<usize>,
 ) -> Result<Request, RequestCreationError>
 where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    let max_body = limit.unwrap_or(MAX_REQUEST_BODY).min(16 << 20);
     let header = |name| {
         let mut values = headers.iter().filter(|h| h.field.equiv(name));
         let value = values.next().map(|h| h.value.as_str());
@@ -248,7 +250,7 @@ where
         Some(_) if chunked => return Err(RequestCreationError::InvalidBody),
         Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
             let len = value.parse::<usize>().map_err(|_| RequestCreationError::BodyTooLarge)?;
-            if len > MAX_REQUEST_BODY {
+            if len > max_body {
                 return Err(RequestCreationError::BodyTooLarge);
             }
             Some(len)
@@ -326,7 +328,7 @@ where
         Box::new(ChunkedBody {
             source: StreamedBody { source: source_data, abort: abort_read, discard },
             chunk_left: 0,
-            body_left: MAX_REQUEST_BODY,
+            body_left: max_body,
             framing_left: 64 << 10,
             done: false,
         }) as Box<dyn Read + Send + 'static>

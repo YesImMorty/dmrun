@@ -1092,30 +1092,19 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         std::process::id()
     );
     let tmp_path = dest.with_file_name(tmp_name);
-    let write_res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("Failed creating {}: {e}", tmp_path.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("Failed writing {}: {e}", tmp_path.display()))?;
-        f.flush()
-            .map_err(|e| format!("Failed flushing {}: {e}", tmp_path.display()))?;
-        let _ = f.sync_all();
-        Ok(())
-    })();
-    if let Err(err) = write_res {
+    // Do not truncate another writer's staging file, or remove it on a
+    // failed open. The OS replacement either succeeds or leaves dest alone.
+    let mut f = File::create_new(&tmp_path)
+        .map_err(|e| format!("Failed creating {}: {e}", tmp_path.display()))?;
+    let write = f.write_all(bytes).and_then(|_| f.flush()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(err) = write {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(format!("Failed staging {}: {err}", dest.display()));
     }
-
     if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(dest);
-        if let Err(err2) = fs::rename(&tmp_path, dest) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Failed committing {} ({err}; retry: {err2})",
-                dest.display()
-            ));
-        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed committing {}: {err}", dest.display()));
     }
     Ok(())
 }
@@ -1131,6 +1120,28 @@ mod tests {
     fn temp_dir(prefix: &str) -> PathBuf {
         let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn atomic_write_preserves_busy_outputs_and_failed_replacements() {
+        let dir = temp_dir("dmrun-delta-busy");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("result");
+        let staged = dir.join(format!(".result.tmp.{}", std::process::id()));
+        fs::write(&target, b"previous").unwrap();
+        fs::write(&staged, b"busy").unwrap();
+        assert!(write_file_atomic(&target, b"new").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert_eq!(fs::read(&staged).unwrap(), b"busy");
+        fs::remove_file(&staged).unwrap();
+        write_file_atomic(&target, b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(write_file_atomic(&target, b"bad").is_err());
+        assert!(target.is_dir());
+        assert!(!staged.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn assert_valid_suffix_array(data: &[u8]) {

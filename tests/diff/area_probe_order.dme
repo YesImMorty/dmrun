@@ -1,0 +1,37 @@
+// The candidate search bounds are not necessarily the full area contents.
+/world
+    maxx = 6
+    maxy = 6
+    maxz = 4
+var/list/probes
+
+/proc/coords(atom/a)
+    return "[a.x][a.y][a.z]"
+
+/turf/Enter(atom/movable/m, atom/old)
+    if(probes)
+        probes += coords(src)
+        return 0
+    return ..()
+
+/proc/sample(label, list/numbers)
+    var/area/A = new
+    for(var/p in numbers)
+        var/turf/T = locate(round(p/100), round(p/10)%10, p%10)
+        A.contents += T
+    var/obj/item = new
+    probes = list()
+    item.loc = A
+    world.log << "[label] area=[coords(A)] checked=[jointext(probes,",")] fallback=[item.loc==A]"
+    probes = null
+    del(item)
+
+/world/New()
+    sample("x", list(431,321,111,311,521,121,221))
+    sample("y", list(262,231,242,622,112,632,642))
+    sample("xy", list(411,121,112,232,522,432))
+    sample("xyz", list(331,541,551,661,332,342,352,422,323,633,563,344))
+    sample("later", list(334,222,622,642,223,233,213,113,124,224,322))
+    sample("other", list(451,112,221,113,634,312,111))
+    sample("empty", list())
+    del(world)

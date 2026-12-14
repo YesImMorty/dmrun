@@ -132,8 +132,9 @@ stream_payload() {
 }
 
 verify_payload() {
-    if [[ "$DMRUN_PAYLOAD_SHA256" == "@"* || -z "$DMRUN_PAYLOAD_SHA256" ]]; then
-        return 0
+    if [[ ! "$DMRUN_PAYLOAD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "error: invalid or missing installer payload SHA-256" >&2
+        return 1
     fi
     local actual=""
     if command -v sha256sum >/dev/null 2>&1; then
@@ -141,7 +142,8 @@ verify_payload() {
     elif command -v shasum >/dev/null 2>&1; then
         actual=$(stream_payload | shasum -a 256 | awk '{print $1}')
     else
-        return 0
+        echo "error: SHA-256 verification requires sha256sum or shasum" >&2
+        return 1
     fi
     if [[ "$actual" != "$DMRUN_PAYLOAD_SHA256" ]]; then
         echo "error: payload SHA-256 mismatch!" >&2
@@ -183,6 +185,81 @@ extract_helper_to_tmp() {
         stream_payload | tar -xzf - -C "$WORK_TMP"
 }
 
+# Both directories must already exist on the same filesystem. Never emulate
+# exchange by deleting the old installation or by copying between mounts.
+exchange_install_dirs() {
+    if [[ "$(LC_ALL=C mv --help 2>/dev/null)" == *"--exchange"* ]]; then
+        mv --exchange --no-copy -T -- "$1" "$2"
+    elif command -v python3 >/dev/null 2>&1; then
+        # Older GNU coreutils have no --exchange. Use Linux renameat2 directly.
+        python3 - "$1" "$2" <<'PY'
+import ctypes, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+exchange = getattr(lib, "renameat2", None)
+if exchange is None:
+    sys.exit("error: atomic directory exchange unavailable")
+if exchange(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2):
+    sys.exit("error: atomic directory exchange: " + os.strerror(ctypes.get_errno()))
+PY
+    else
+        echo "error: updating requires mv --exchange or Python 3 with renameat2" >&2
+        return 1
+    fi
+}
+
+# Compare release numbers with pre-release identifiers before a stable
+# release, ignoring build metadata. Unknown versions require manual review.
+upgrade_allowed() {
+    local LC_ALL=C old="$1" new="$2" re
+    re='^v?([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?(\+[0-9A-Za-z.-]+)?$'
+    [[ "$old" =~ $re ]] || return 1
+    local a="${BASH_REMATCH[1]}" ap="${BASH_REMATCH[3]}"
+    [[ "$new" =~ $re ]] || return 1
+    local b="${BASH_REMATCH[1]}" bp="${BASH_REMATCH[3]}"
+    if [[ "$a" != "$b" ]]; then
+        printf '%s\n%s\n' "$a" "$b" | LC_ALL=C sort -V -C
+        return $?
+    fi
+    [[ -n "$bp" ]] || return 0
+    [[ -n "$ap" ]] || return 1
+    local -a left right
+    local i x y
+    IFS=. read -ra left <<< "$ap"
+    IFS=. read -ra right <<< "$bp"
+    for ((i=0; i < ${#left[@]}; i++)); do
+        (( i < ${#right[@]} )) || return 1
+        x=${left[i]} y=${right[i]}
+        [[ "$x" != "$y" ]] || continue
+        if [[ "$x" =~ ^[0-9]+$ ]]; then
+            [[ "$y" =~ ^[0-9]+$ ]] || return 0
+            printf '%s\n%s\n' "$x" "$y" | LC_ALL=C sort -n -C
+            return $?
+        fi
+        [[ ! "$y" =~ ^[0-9]+$ && "$x" < "$y" ]]
+        return $?
+    done
+    return 0
+}
+
+check_install_prefix() {
+    local manifest="$PREFIX/.dmrun-install-manifest" old
+    [[ "$PREFIX" != / && "$PREFIX" != "$HOME" && "$PREFIX" != /opt && "$PREFIX" != /usr &&
+       ! -L "$PREFIX" && "$(realpath -sm -- "$PREFIX")" == "$(realpath -m -- "$PREFIX")" ]] || return 1
+    [[ -e "$PREFIX" ]] || return 0
+    [[ -d "$PREFIX" && -r "$PREFIX" ]] || return 1
+    local first
+    first=$(find "$PREFIX" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    [[ -n "$first" ]] || return 0
+    [[ -f "$manifest" && ! -L "$manifest" && ! -L "$PREFIX/bin" &&
+       -f "$PREFIX/bin/dmrun-client" && ! -L "$PREFIX/bin/dmrun-client" &&
+       -f "$PREFIX/dmrun-client-launcher.sh" && ! -L "$PREFIX/dmrun-client-launcher.sh" ]] || return 1
+    grep -Fxq -- "MODE=$MODE" "$manifest" &&
+        grep -Fxq -- "PREFIX=$PREFIX" "$manifest" &&
+        grep -Fxq -- "LAUNCHER=$PREFIX/dmrun-client-launcher.sh" "$manifest" || return 1
+    old=$(sed -n 's/^VERSION=//p' "$manifest") || return 1
+    [[ "$ACTION" == uninstall ]] || upgrade_allowed "$old" "$DMRUN_VERSION" || return 1
+}
+
 perform_install() {
     local progress_cb="${1:-}"
     _emit() {
@@ -201,25 +278,44 @@ perform_install() {
     fi
 
     _emit 10 "$(tr_msg "正在校验安装包完整性..." "Verifying installer integrity...")"
-    verify_payload
+    verify_payload || return 1
 
     _emit 30 "$(tr_msg "正在解压 DMRun 客户端文件..." "Extracting DMRun Client files...")"
     local stage_parent
     stage_parent=$(dirname -- "$PREFIX")
-    mkdir -p -- "$stage_parent"
-    local stage_dir
-    stage_dir=$(mktemp -d -- "${stage_parent}/.dmrun-client-stage.XXXXXXXX")
+    check_install_prefix || { echo "error: refusing linked, unrecognized or newer installation at $PREFIX" >&2; return 1; }
+    mkdir -p -- "$stage_parent" || return 1
+    local stage_dir install_lock
+    exec {install_lock}<"$stage_parent" || return 1
+    flock -n "$install_lock" || { echo "error: cannot lock installation directory" >&2; return 1; }
+    if ! check_install_prefix; then
+        echo "error: refusing linked, unrecognized or newer installation at $PREFIX" >&2
+        return 1
+    fi
+    stage_dir=$(mktemp -d -- "${stage_parent}/.dmrun-client-previous.XXXXXXXX") || return 1
     if ! stream_payload | tar -xzf - -C "$stage_dir"; then
         rm -rf -- "$stage_dir"
         return 1
     fi
 
+    if [[ -L "$stage_dir/uninstall.sh" || -L "$stage_dir/lib" || -L "$stage_dir/lib/integrate-linux.sh" ||
+          -L "$stage_dir/dmrun-client-launcher.sh" || ! -x "$stage_dir/lib/integrate-linux.sh" ||
+          ! -x "$stage_dir/dmrun-client-launcher.sh" ]]; then
+        echo "error: invalid installer helpers" >&2
+        rm -rf -- "$stage_dir"
+        return 1
+    fi
     # Write standalone uninstall.sh inside the install directory so users can uninstall later.
-    cat > "$stage_dir/uninstall.sh" <<'UNINST_EOF'
+    cat > "$stage_dir/uninstall.sh" <<'UNINST_EOF' || return 1
 #!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 INTEGRATE="$SCRIPT_DIR/lib/integrate-linux.sh"
+if [[ -L "$SCRIPT_DIR/.dmrun-install-manifest" ]] ||
+    ! grep -Fxq -- "PREFIX=$SCRIPT_DIR" "$SCRIPT_DIR/.dmrun-install-manifest"; then
+    echo "error: refusing to uninstall from a moved or unrecognized installation" >&2
+    exit 1
+fi
 if [[ ! -x "$INTEGRATE" ]]; then
     echo "error: integrate-linux.sh missing under $SCRIPT_DIR/lib/" >&2
     exit 1
@@ -291,15 +387,32 @@ if (( ! FORCE_CLI )) && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
     fi
 fi
 UNINST_EOF
-    chmod 0755 -- "$stage_dir/uninstall.sh"
+    chmod 0755 -- "$stage_dir/uninstall.sh" || return 1
 
     _emit 60 "$(tr_msg "正在写入安装目录..." "Installing payload to target directory...")"
-    # Preserve existing install manifest flags during reinstall.
-    if [[ -f "$PREFIX/.dmrun-install-manifest" ]]; then
-        cp -f -- "$PREFIX/.dmrun-install-manifest" "$stage_dir/.dmrun-install-manifest"
+    # Confirm an upgrade is runnable before exposing it. Fresh installations
+    # still allow the dependency diagnostics to help set up missing libraries.
+    local upgrading=0 version_output
+    if [[ ! -x "$stage_dir/bin/dmrun-client" || ! -f "$stage_dir/bin/dmrun-client" ||
+          -L "$stage_dir/bin/dmrun-client" || -L "$stage_dir/bin" || -L "$stage_dir/.dmrun-install-manifest" ]]; then
+        echo "error: invalid client payload" >&2
+        rm -rf -- "$stage_dir"
+        return 1
     fi
-    rm -rf -- "$PREFIX"
-    mv -- "$stage_dir" "$PREFIX"
+    if [[ -f "$PREFIX/.dmrun-install-manifest" ]]; then
+        if ! version_output=$(DMRUN_CLIENT_HOME="$stage_dir" timeout 20 "$stage_dir/dmrun-client-launcher.sh" --version) ||
+            [[ "$version_output" != "dmrun-client ${DMRUN_VERSION#v}" ]]; then
+            echo "error: staged client version check failed; old installation preserved" >&2
+            rm -rf -- "$stage_dir"
+            return 1
+        fi
+        cp -f -- "$PREFIX/.dmrun-install-manifest" "$stage_dir/.dmrun-install-manifest" || return 1
+        upgrading=1
+        exchange_install_dirs "$stage_dir" "$PREFIX" || return 1
+        echo "Previous installation retained at $stage_dir" >&2
+    else
+        mv -T -- "$stage_dir" "$PREFIX" || return 1
+    fi
 
     _emit 80 "$(tr_msg "正在注册桌面图标、环境变量与 dmrun:// 协议..." "Registering desktop icons, environment, and dmrun:// handlers...")"
     local int_args=(
@@ -316,7 +429,24 @@ UNINST_EOF
     (( ! DO_ENV )) && int_args+=(--no-env)
     [[ -n "$progress_cb" ]] && int_args+=(--quiet)
 
-    "$PREFIX/lib/integrate-linux.sh" "${int_args[@]}"
+    if ! "$PREFIX/lib/integrate-linux.sh" "${int_args[@]}"; then
+        if (( upgrading )); then
+            if exchange_install_dirs "$stage_dir" "$PREFIX"; then
+                echo "error: integration failed; previous installation restored" >&2
+                rm -rf -- "$stage_dir"
+            else
+                echo "error: automatic recovery failed; previous installation retained at $stage_dir" >&2
+            fi
+        else
+            # Do not leave a failed first install shadowing future retries.
+            # Keep the candidate for diagnosis, without deleting the prefix.
+            mv -nT -- "$PREFIX" "$stage_dir" || return 1
+            echo "error: first install failed; candidate retained at $stage_dir" >&2
+        fi
+        return 1
+    fi
+    flock -u "$install_lock" || return 1
+    exec {install_lock}<&-
 
     _emit 95 "$(tr_msg "正在检测系统运行库依赖..." "Checking system runtime dependencies...")"
     local dep_rc=0
@@ -353,6 +483,13 @@ perform_uninstall() {
         return 1
     fi
 
+    if [[ ! -r "$PREFIX/.dmrun-install-manifest" ]] || ! check_install_prefix; then
+        echo "error: refusing to uninstall an unrecognized installation at $PREFIX" >&2
+        return 1
+    fi
+    local install_lock
+    exec {install_lock}<"$(dirname -- "$PREFIX")" || return 1
+    flock -n "$install_lock" || return 1
     _emit 25 "$(tr_msg "正在移除桌面图标、环境变量与 dmrun:// 协议..." "Removing desktop icons, environment, and dmrun:// handlers...")"
     local helper=""
     if [[ -x "$PREFIX/lib/integrate-linux.sh" ]]; then
@@ -368,7 +505,7 @@ perform_uninstall() {
 
     local uninst_args=(uninstall "--$MODE" --prefix "$PREFIX" --remove-prefix)
     [[ -n "$progress_cb" ]] && uninst_args+=(--quiet)
-    "$helper" "${uninst_args[@]}"
+    "$helper" "${uninst_args[@]}" || return 1
 
     _emit 100 "$(tr_msg "卸载完成！" "Uninstall complete!")"
 }

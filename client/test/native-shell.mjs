@@ -452,7 +452,10 @@ test('skin installs nova_title_browser & escape_menu overlays with controlBox an
   shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
   shell.handleHostMessage({ t: 'cache_scope', id: '11111111-2222-3333-4444-555555555555' });
 
-  // Macro mode detected from skin ANY macro.
+  // Macro mode comes from the skin's ANY macro, independent of the host locale.
+  shell.handleHostMessage({ t: 'locale', locale: 'en' });
+  assert.equal(document.getElementById('input-mode').textContent, 'Game macros');
+  shell.handleHostMessage({ t: 'locale', locale: 'zh-Hans' });
   assert.equal(document.getElementById('input-mode').textContent, '游戏宏');
 
   shell.handleHostMessage({
@@ -478,6 +481,10 @@ test('skin installs nova_title_browser & escape_menu overlays with controlBox an
   const escWin = shell.windows.get('escape_menu');
   assert.ok(escWin);
   assert.equal(shell.shown(escWin), true);
+  assert.equal(escWin.box.classList.contains('overlay-blur'), true);
+  shell.handleHostMessage({ t: 'native_disconnected', intentional: true });
+  assert.equal(escWin.box.classList.contains('overlay-blur'), false);
+  shell.handleHostMessage({ t: 'native_session_connected' });
   assert.equal(escWin.box.classList.contains('overlay-blur'), true);
 
   sent.length = 0;
@@ -766,6 +773,34 @@ test('secondary map (<ByondUi type=map> / character_preview_map) mounts canvas a
   assert.equal(shell.subMaps.has('character_preview_map'), false);
 });
 
+test('native submaps fit loaded canvas frames through repeated size changes (#213)', (t) => {
+  const { shell } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  shell.handleHostMessage({ t: 'winclone', src: 'tgui_window', id: 'prefs' });
+  shell.handleHostMessage({ t: 'browse', options: 'window=prefs;file=tgui.html', html: '<html><body>Prefs</body></html>' });
+  shell.handleHostMessage({ t: 'winset', control: 'prefs', params: 'is-visible=true' });
+  shell.handleHostMessage({ t: 'winset', control: 'avatar', params: 'parent=prefs;type=map;pos=10,12;size=192x192;is-visible=true' });
+  const { canvas } = shell.subMaps.get('avatar');
+  const ctx = canvas.getContext('2d');
+  canvas.getContext = () => ctx;
+  const base = { id: 23, dir: 2, state: '', plane: 0, layer: 0, sub: 0, tx: 0, ty: 0, px: 0, py: 0,
+    alpha: 1, colors: [], blend: 1, abs: [0, 0], mo: 1, screen: true };
+  for (const size of [32, 64, 96, 64, 32]) {
+    const path = 'icons/test/canvas' + size + '.dmi';
+    icons.set(path, { img: {}, meta: { w: size, h: size, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    t.after(() => icons.delete(path));
+    const transforms = [], clips = [];
+    ctx.setTransform = (...m) => transforms.push(m);
+    ctx.rect = (...rect) => clips.push(rect);
+    shell.handleHostMessage({ t: 'native_submap_ops', maps: { avatar: { width: 32, height: 32, iconSize: 32,
+      ops: [{ ...base, icon: path, submapRoot: true, seq: 1 },
+        { ...base, icon: 'icons/test/canvas32.dmi', px: (size - 32) / 2, seq: 2 }] } } });
+    shell.drawSubMaps(performance.now());
+    assert.ok(transforms.some(m => m[0] === 192 / size && m[3] === 192 / size));
+    assert.deepEqual(clips, [[0, 0, size, size]]);
+  }
+});
+
 test('character_preview_map stays aligned across reopen cycles, reflow/scroll dmrunSubmap sync, and frame reload (#178)', (t) => {
   const { window, shell } = createHarness(t);
   shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
@@ -856,6 +891,217 @@ test('native shell :map right-click parity ignores secondary MAP defaults (#179)
   assert.equal(document.getElementById('side').style.width, '160px');
   shell.setSidebarWidth(100);
   assert.equal(document.getElementById('side').style.width, '160px');
+});
+
+test('focusing chat releases initial body-targeted movement before the first map click', (t) => {
+  const { window, document, sent } = createHarness(t);
+  for (const [code, key] of [['AltLeft', 'Alt'], ['KeyW', 'w']]) {
+    document.body.dispatchEvent(new window.KeyboardEvent('keydown', { code, key, altKey: true, bubbles: true }));
+  }
+  document.getElementById('cmd').focus();
+  assert.deepEqual(sent.filter(m => m.t === 'map_key').map(m => [m.kind, m.code]), [
+    ['down', 'AltLeft'], ['down', 'KeyW'], ['up', 'AltLeft'], ['up', 'KeyW'],
+  ]);
+});
+
+test('map walking forwards Alt + physical WASD, releases on blur and excludes unbound AltGr and Meta', (t) => {
+  const { window, document, shell, sent } = createHarness(t);
+  const view = document.getElementById('view');
+  view.focus();
+  const press = (code, key, modifiers, altGraph = false) => {
+    const event = new window.KeyboardEvent('keydown', { code, key, bubbles: true, ...modifiers });
+    if (altGraph) Object.defineProperty(event, 'getModifierState', { value: name => name === 'AltGraph' });
+    view.dispatchEvent(event);
+  };
+  const keys = () => sent.filter(m => m.t === 'map_key').map(m => [m.kind, m.code, m.alt]);
+  press('AltRight', 'AltGraph', { altKey: true });
+  press('KeyW', 'ł', { altKey: true }, true);
+  press('KeyA', 'æ', {}, true);
+  press('KeyD', 'd', { metaKey: true });
+  press('ArrowUp', 'ArrowUp', { metaKey: true });
+  assert.deepEqual(keys(), []);
+
+  press('AltLeft', 'Alt', { altKey: true });
+  press('KeyW', 'Dead', { altKey: true });
+  window.dispatchEvent(new window.Event('blur'));
+  view.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'KeyW', key: 'w', bubbles: true }));
+  assert.deepEqual(keys(), [
+    ['down', 'AltLeft', true], ['down', 'KeyW', true],
+    ['up', 'AltLeft', false], ['up', 'KeyW', false],
+  ]);
+
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  sent.length = 0;
+  press('KeyW', 'ł', { altKey: true }, true);
+  assert.deepEqual(keys(), [['down', 'KeyW', true]], 'Any macro still receives the key');
+});
+
+test('only a live, focused self-managed TGUI bridges Alt, leaving direction commands to the frame', (t) => {
+  const { window, document, shell, sent, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  const open = (id) => {
+    shell.browse('window=' + id + ';is-visible=true', '<div>game</div>');
+    const w = shell.windows.get(id);
+    postFromFrame(w.frame, { dmrunDocumentLoaded: 1 });
+    return w;
+  };
+  const plain = open('other');
+  const w = open('tgui-window-1');
+  const second = open('tgui-window-2');
+  const down = { dmrunWalk: true, generation: 1 };
+  const up = { dmrunWalk: false, generation: 1 };
+  const keys = () => sent.filter(m => m.t === 'map_key' || m.t === 'command');
+  sent.length = 0;
+  w.frame.focus();
+  postFromFrame(w.frame, down); // no session
+  shell.handleHostMessage({ t: 'native_status', connected: true });
+  plain.frame.focus();
+  postFromFrame(plain.frame, down);
+  postFromFrame(w.frame, down);
+  w.frame.focus();
+  postFromFrame(document.createElement('iframe'), down);
+  postFromFrame(w.frame, { dmrunWalk: true });
+  postFromFrame(w.frame, { ...down, generation: 2 });
+  postFromFrame(w.frame, { ...down, dmrunWalk: 'true' });
+  postFromFrame(w.frame, { ...down, dmrunCall: 'byond://winset?command=malformed' });
+  const modal = document.createElement('dialog');
+  modal.open = true;
+  document.body.append(modal);
+  postFromFrame(w.frame, down);
+  modal.remove();
+  w.frame.inert = true;
+  postFromFrame(w.frame, down);
+  w.frame.inert = false;
+  w.box.inert = true;
+  postFromFrame(w.frame, down);
+  w.box.inert = false;
+  document.getElementById('cmd').dispatchEvent(new window.CompositionEvent('compositionstart'));
+  postFromFrame(w.frame, down);
+  document.dispatchEvent(new window.CompositionEvent('compositionend'));
+  assert.deepEqual(keys(), []);
+
+  postFromFrame(w.frame, down);
+  postFromFrame(w.frame, down);
+  postFromFrame(second.frame, up);
+  postFromFrame(w.frame, { ...up, generation: 0 });
+  postFromFrame(w.frame, { dmrunCall: 'byond://winset?command=KeyDown%20%22A%22%200%200%200%200', generation: 1 });
+  w.box.classList.add('win-hidden');
+  postFromFrame(w.frame, up); // releases are valid even after hiding
+  postFromFrame(w.frame, up);
+  postFromFrame(w.frame, down);
+  assert.deepEqual(keys(), [
+    { t: 'map_key', kind: 'down', code: 'AltLeft', key: 'Alt', shift: false, ctrl: false, alt: true, repeat: false },
+    { t: 'command', text: 'KeyDown "A" 0 0 0 0' },
+    { t: 'map_key', kind: 'up', code: 'AltLeft', key: 'Alt', shift: false, ctrl: false, alt: false, repeat: false },
+  ]);
+});
+
+test('held TGUI directions end once, before a frame is closed or replaced, never in the next session', t => {
+  const { shell, sent, postFromFrame } = createHarness(t);
+  const send = command => ({ dmrunCall: 'byond://winset?command=' + encodeURIComponent(command), generation: 1 });
+  const open = (id, generation = 1) => {
+    shell.browse('window=' + id + ';is-visible=true', '<div>Panel</div>');
+    const frame = shell.windows.get(id).frame;
+    postFromFrame(frame, { dmrunDocumentLoaded: generation });
+    frame.focus();
+    return frame;
+  };
+  shell.handleHostMessage({ t: 'native_session_connected' });
+  const args = ' [[*]] [[map.mouse-pos]] [[map.size]]';
+  shell.macros.set('ANY', { control: 'down', command: 'KeyDown' + args });
+  shell.macros.set('ANY+UP', { control: 'up', command: 'KeyUp' + args });
+  const commands = () => sent.filter(m => m.t === 'command').map(m => m.text);
+  const id = 'tgui-window-1';
+  const down = 'KeyDown "A" 0 0 0 0', up = 'KeyUp "A" 0 0 0 0';
+  const first = open(id);
+  postFromFrame(first, send(down));
+  postFromFrame(first, { dmrunReleaseDirections: true, generation: 2 });
+  assert.deepEqual(commands(), [down]);
+  const next = open(id, 2);
+  assert.deepEqual(commands(), [down, up]);
+  postFromFrame(first, send(up));
+  const post = command => postFromFrame(next, { ...send(command), generation: 2 });
+  post(down);
+  postFromFrame(next, { dmrunReleaseDirections: true, generation: 2 });
+  post(up); // tgui-core's delayed window-blur release
+  post(down);
+  post(up); // normal TGUI input-focus release, before teardown
+  post('KeyDown F 0 0 0 0');
+  post('KeyDown W 1 2 3 4');
+  post('KeyDown D 0 0 0 0');
+  shell.closeWindow(id);
+  assert.deepEqual(commands(), [down, up, down, up, down, up, 'KeyDown F 0 0 0 0',
+    'KeyDown W 1 2 3 4', 'KeyDown D 0 0 0 0', 'KeyUp D 0 0 0 0']);
+  const old = open(id);
+  postFromFrame(old, send(down));
+  shell.handleHostMessage({ t: 'native_disconnected', intentional: true });
+  shell.handleHostMessage({ t: 'native_session_connected' });
+  postFromFrame(old, send(up));
+  shell.closeWindow(id);
+  assert.equal(commands().at(-1), down);
+  const other = open(id);
+  shell.macros.set('ANY+UP', { control: 'up', command: 'Other [[*]]' });
+  postFromFrame(other, send(down));
+  shell.closeWindow(id);
+  assert.deepEqual(commands().slice(-2), [down, down], 'custom verbs receive no fabricated release');
+});
+
+test('TGUI walk ownership ends on focus loss, replacement, hide, disconnect, session reset or disposal', (t) => {
+  const { window, document, shell, sent, postFromFrame } = createHarness(t);
+  const id = 'tgui-window-1';
+  const open = () => {
+    shell.browse('window=' + id + ';is-visible=true', '<div>game</div>');
+    return shell.windows.get(id);
+  };
+  const status = connected => shell.handleHostMessage({ t: 'native_status', connected });
+  status(true);
+  const w = open();
+  const first = w.frame;
+  postFromFrame(first, { dmrunDocumentLoaded: 1 });
+  const keys = () => sent.filter(m => m.t === 'map_key').map(m => m.kind);
+  const hold = (frame, end, generation = 1) => {
+    sent.length = 0;
+    frame.focus();
+    postFromFrame(frame, { dmrunWalk: true, generation });
+    assert.deepEqual(keys(), ['down']);
+    end();
+    assert.deepEqual(keys(), ['down', 'up']);
+    postFromFrame(frame, { dmrunWalk: false, generation });
+    assert.deepEqual(keys(), ['down', 'up']);
+  };
+  hold(first, () => document.getElementById('cmd').focus());
+  hold(first, () => window.dispatchEvent(new window.Event('blur')));
+  hold(first, () => shell.focusMap());
+  const visibility = hidden => {
+    Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+    document.dispatchEvent(new window.Event('visibilitychange'));
+  };
+  hold(first, () => visibility(true));
+  postFromFrame(first, { dmrunWalk: true, generation: 1 });
+  assert.deepEqual(keys(), ['down', 'up']);
+  visibility(false);
+  hold(first, () => shell.toggleSettingsDrawer());
+  shell.toggleSettingsDrawer();
+  hold(first, () => shell.show(w, false));
+  shell.show(w, true);
+  hold(first, () => status(false));
+  status(true);
+  hold(first, () => shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' }));
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  hold(first, () => open());
+  postFromFrame(w.frame, { dmrunDocumentLoaded: 2 });
+  hold(w.frame, () => {
+    postFromFrame(first, { dmrunWalk: false, generation: 1 });
+    assert.deepEqual(keys(), ['down']);
+    shell.closeWindow(id);
+  }, 2);
+  const next = open();
+  postFromFrame(next.frame, { dmrunDocumentLoaded: 1 });
+  hold(next.frame, () => shell.resetSessionUi());
+  status(true);
+  const last = open();
+  postFromFrame(last.frame, { dmrunDocumentLoaded: 1 });
+  hold(last.frame, () => shell.dispose());
 });
 
 test('IME-guarded map_key, map_pointer, SkinWindows, context_menu, prompt, link, measure, and render_icon', async (t) => {
@@ -1317,6 +1563,192 @@ test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay t
   assert.equal(document.getElementById('dm-studio-embed-frame'), null);
 });
 
+test('stale view stays marked while paused and clears on return, reset or replacement', t => {
+  const { shell, document } = createHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ boot: 7 }));
+  const emit = t => shell.handleHostMessage({ t });
+  const lastFrame = () => document.documentElement.classList.contains('dm-last-frame');
+  emit('native_disconnected');
+  const el = id => document.getElementById(id);
+  shell.applyLocale('zh-Hans');
+  el('toast-cancel').click();
+  assert.match(el('toast-text').textContent, /未进入游戏.*自动重试已取消/);
+  assert.equal(lastFrame(), false, 'no previous frame during an initial failure');
+  emit('native_session_connected');
+  assert.equal(lastFrame(), false);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'launcher' });
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  emit('native_disconnected');
+  assert.equal(lastFrame(), true);
+  el('toast-cancel').click();
+  assert.equal(lastFrame(), true);
+  assert.match(el('toast-text').textContent, /已断开.*自动重试已取消/);
+  shell.applyLocale('en');
+  assert.match(el('toast-text').textContent, /Disconnected.*cancelled/);
+  emit('native_session_reset');
+  assert.ok(!el('toast').classList.contains('on'));
+  assert.equal(lastFrame(), false);
+  emit('native_session_connected');
+  emit('reboot');
+  assert.equal(lastFrame(), true);
+  emit('native_session_connected');
+  assert.equal(lastFrame(), false);
+  emit('reboot');
+  emit('replaced');
+  assert.equal(lastFrame(), false);
+  emit('reboot');
+  emit('native_session_reset');
+  assert.equal(lastFrame(), false);
+  emit('reboot');
+  assert.equal(lastFrame(), false);
+});
+
+test('a final connected telemetry sample from the old round cannot end reboot recovery', async t => {
+  const { shell, document, sent } = createHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const emit = (type, fields = {}) => shell.handleHostMessage({ t: type, ...fields });
+  const reconnects = () => sent.filter(m => m.t === 'native_action' && m.action === 'reconnect').length;
+  const frame = () => document.documentElement.classList.contains('dm-last-frame');
+  let status = { boot: 7 };
+  const fetches = t.mock.method(globalThis, 'fetch', async () => Response.json(status));
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  emit('native_session_connected');
+  await tick(0);
+  // Recorded GTK host order, relative to the reboot packet. The old
+  // socket still exists for a short time after world.Reboot().
+  emit('reboot');
+  await tick(167);
+  emit('native_status', { connected: true });
+  assert.ok(frame());
+  assert.equal(document.getElementById('cmd-send').disabled, true);
+  await tick(331);
+  emit('native_disconnected', { suppressed: true });
+  await tick(166);
+  emit('native_status', { connected: false });
+  assert.equal(fetches.mock.callCount(), 1, 'no false join or recapture of the boot id');
+  status = { boot: 8, admission_open: false, admission_phase: 'booting' };
+  await tick(2336);
+  assert.ok(frame());
+  assert.equal(reconnects(), 0);
+  assert.equal(fetches.mock.callCount(), 2);
+  status = { boot: 8 };
+  await tick(3000);
+  assert.equal(reconnects(), 1);
+  emit('native_session_connected');
+  assert.equal(frame(), false);
+  assert.equal(document.getElementById('cmd-send').disabled, false);
+  await tick(6000);
+  assert.equal(reconnects(), 1);
+});
+
+test('late telemetry cannot replace cancel, replaced or denied states and reset accepts a new session', async t => {
+  const { shell, document, sent } = createHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ boot: 7 }));
+  const emit = (type, fields = {}) => shell.handleHostMessage({ t: type, ...fields });
+  const el = id => document.getElementById(id);
+  for (const end of ['reboot', 'replaced', 'denied']) {
+    emit('native_session_connected');
+    emit(end, { message: 'Denied' });
+    if (end === 'reboot') el('toast-cancel').click();
+    const message = el('toast-text').textContent;
+    emit('native_status', { connected: true });
+    assert.equal(el('cmd-send').disabled, true);
+    assert.ok(el('toast').classList.contains('on'));
+    assert.equal(el('toast-text').textContent, message);
+    emit('native_disconnected', { suppressed: true });
+    t.mock.timers.tick(6000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!sent.some(m => m.t === 'native_action' && m.action === 'reconnect'));
+    emit('native_session_connected');
+    assert.equal(el('cmd-send').disabled, false);
+    assert.ok(!el('toast').classList.contains('on'));
+  }
+  emit('reboot');
+  emit('native_session_reset');
+  emit('native_status', { connected: true });
+  assert.equal(el('cmd-send').disabled, false);
+});
+
+test('manual checks after cancel respect a closed world without restarting the clock', async t => {
+  const { shell, sent, document } = createHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const el = id => document.getElementById(id);
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const attempts = () => sent.filter(m => m.action === 'reconnect').length;
+  let status = { boot: 7 };
+  const probes = t.mock.method(globalThis, 'fetch', async () => Response.json(status));
+  shell.applyLocale('zh-Hans');
+  shell.handleHostMessage({ t: 'native_session_connected' });
+  await tick(0);
+  status = { boot: 8, admission_open: false, admission_phase: 'verifying' };
+  shell.handleHostMessage({ t: 'reboot' });
+  await tick(3000);
+  el('toast-cancel').click();
+  assert.equal(document.activeElement, el('toast-action'));
+  assert.equal(el('toast-countdown').textContent, '');
+  assert.doesNotMatch(el('toast-text').textContent, /正在校验|等待/);
+  el('toast-action').click();
+  el('gtb-reconnect').click();
+  await tick(0);
+  assert.match(el('toast-text').textContent, /自动重试已取消.*正在校验/);
+  status = { boot: 8 };
+  await tick(30000);
+  assert.deepEqual([probes.mock.callCount(), attempts()], [3, 0]);
+  el('gtb-reconnect').click();
+  await tick(0);
+  assert.deepEqual([probes.mock.callCount(), attempts()], [4, 1]);
+  shell.handleHostMessage({ t: 'native_session_connected' });
+  assert.ok(!el('toast').classList.contains('on'));
+});
+
+test('native reboot waits for admission even with a changed boot and a manual retry', async t => {
+  const { shell, sent, document } = createHarness(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  let open = false;
+  let probes = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    probes++;
+    if (probes === 3) throw new Error('offline');
+    return Response.json({ boot: 9, admission_open: open, admission_phase: probes === 1 ? 'shutting_down' : 'verifying' });
+  });
+  shell.joinedBoot = 8;
+  shell.handleHostMessage({ t: 'locale', locale: 'zh-Hans' });
+  shell.handleHostMessage({ t: 'reboot' });
+  const count = () => sent.filter(m => m.t === 'native_action' && m.action === 'reconnect').length;
+  t.mock.timers.tick(3000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([probes, count()], [1, 0]);
+  const label = document.getElementById('toast-text');
+  assert.match(label.textContent, /本轮正在结束/);
+  document.getElementById('toast-action').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([probes, count()], [2, 0]);
+  assert.match(label.textContent, /正在校验/);
+  t.mock.timers.tick(3000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([probes, count()], [3, 0]);
+  assert.match(label.textContent, /服务器暂未开放/);
+  document.getElementById('toast-action').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([probes, count()], [4, 0]);
+  open = true;
+  t.mock.timers.tick(3000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([probes, count()], [5, 1]);
+  assert.doesNotMatch(label.textContent, /正在校验|暂未开放/);
+  t.mock.timers.tick(6000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([probes, count()], [5, 1]);
+});
+
 test('in-game launcher_toast auto-dismisses & hides launcher button; blocking reboot/replaced/denied banners keep actions and close', async (t) => {
   const { document, shell, sent } = createHarness(t);
 
@@ -1565,4 +1997,230 @@ test('native_session_reset clears stale statbrowser/TGUI windows, mounts replace
 
   // Error boundary prevents malformed host packets from crashing the shell loop.
   assert.doesNotThrow(() => shell.handleHostMessage(null));
+});
+
+test('fallback status keeps focus and refreshed actions while chat history stays local to this world', (t) => {
+  const { shell, sent, document, window } = createHarness(t);
+  const key = (el, key, options = {}) => el.dispatchEvent(new window.KeyboardEvent('keydown', {
+    key, code: key, cancelable: true, bubbles: true, ...options,
+  }));
+  const update = (time, id) => shell.handleHostMessage({
+    t: 'statpanels', active: 'Station', panels: [
+      { name: 'Station', lines: [['Time', time], ['Here', 'Location', id]] },
+      { name: 'Other', lines: [['Updated', time]] },
+    ],
+  });
+  update('10:00', 7);
+  const action = document.querySelector('#stat-body a');
+  action.focus();
+  update('10:01', 7);
+  assert.equal(document.activeElement, action);
+  key(action, 'Enter');
+  key(action, 'Enter', { repeat: true });
+  assert.deepEqual(sent.filter(m => m.t === 'stat_click'), [{ t: 'stat_click', id: 7 }]);
+  update('10:02', 9);
+  assert.equal(action.isConnected, false);
+  key(document.querySelector('#stat-body a'), ' ');
+  assert.equal(sent.findLast(m => m.t === 'stat_click').id, 9);
+  const tabs = document.querySelectorAll('#stat-tabs button');
+  tabs[0].focus();
+  key(tabs[0], 'ArrowRight');
+  assert.equal(document.activeElement, tabs[1]);
+  tabs[1].click();
+  assert.equal(tabs[1].getAttribute('aria-pressed'), 'true');
+  assert.match(document.querySelector('#stat-body').textContent, /10:02/);
+  shell.handleHostMessage({ t: 'native_status', connected: true });
+  shell.handleHostMessage({ t: 'verbs', list: ['run'] });
+  const cmd = document.querySelector('#cmd');
+  cmd.focus();
+  cmd.value = '测试';
+  key(cmd, 'Enter');
+  cmd.value = 'run example';
+  key(cmd, 'Enter');
+  cmd.value = '草稿';
+  key(cmd, 'ArrowUp', { isComposing: true });
+  key(cmd, 'ArrowUp', { shiftKey: true });
+  assert.equal(cmd.value, '草稿');
+  key(cmd, 'ArrowUp');
+  assert.equal(cmd.value, '测试');
+  key(cmd, 'ArrowDown');
+  assert.equal(cmd.value, '草稿');
+  assert.equal(sent.some(m => m.t === 'map_key'), false);
+  shell.handleHostMessage({ t: 'native_session_reset' });
+  assert.equal(document.querySelector('#stat-tabs,#stat-body'), null);
+  key(cmd, 'ArrowUp');
+  assert.equal(cmd.value, '');
+});
+
+test('settings respects composing Escape, restores its trigger and splitters expose keyboard bounds', t => {
+  const { document, window, shell } = createHarness(t);
+  const button = document.getElementById('gtb-settings');
+  button.focus();
+  button.click();
+  assert.equal(document.activeElement.id, 'dm-settings-close');
+  const escape = () => document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', {
+    key: 'Escape', code: 'Escape', bubbles: true,
+  }));
+  document.activeElement.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  escape();
+  assert.equal(shell.settingsOverlay.isOpen, true);
+  document.activeElement.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+  escape();
+  assert.equal(document.activeElement, button);
+  const split = document.getElementById('hsplit');
+  for (const [key, value] of [['Home', '12'], ['End', '80'], ['ArrowUp', '76']]) {
+    split.dispatchEvent(new window.KeyboardEvent('keydown', { key, code: key, bubbles: true }));
+    assert.equal(split.getAttribute('aria-valuenow'), value);
+    assert.equal(window.localStorage.getItem('dmrun-native:statSplit'), value);
+  }
+});
+
+test('native verb search survives host refreshes, locale changes and composing keys without map input', t => {
+  const { shell, sent, document, window } = createHarness(t);
+  const deliver = list => shell.handleHostMessage({ t: 'verbs', list });
+  const list = ['Alpha', 'Beta', 'find', 'status', 'me', 'who', 'inspect', 'say', '查看'];
+  deliver(list.slice(0, 8));
+  assert.equal(document.querySelector('.verb-search'), null);
+  deliver(list);
+  const search = document.querySelector('.verb-search');
+  const cmd = document.querySelector('#cmd');
+  const key = (key, options = {}) => search.dispatchEvent(new window.KeyboardEvent('keydown', {
+    key, code: key, bubbles: true, cancelable: true, ...options,
+  }));
+  search.focus();
+  search.value = '查';
+  search.dispatchEvent(new window.Event('input'));
+  const matched = document.querySelector('#verbs button:not([hidden])');
+  deliver(list.slice());
+  assert.equal(document.querySelector('#verbs button:not([hidden])'), matched);
+  search.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  deliver([...list, 'settings']);
+  assert.equal(document.activeElement, search);
+  assert.equal(search.value, '查');
+  key('Enter');
+  key('Escape');
+  assert.equal(search.value, '查');
+  assert.equal(document.activeElement, search);
+  search.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+  key('Enter', { keyCode: 229 });
+  key('Enter', { repeat: true });
+  assert.equal(cmd.value, '');
+  shell.handleHostMessage({ t: 'locale', locale: 'en' });
+  assert.equal(search.getAttribute('aria-label'), 'Search verbs');
+  assert.equal(document.querySelector('#cmd-send').getAttribute('aria-label'), 'Send message or command');
+  key('Enter');
+  assert.equal(cmd.value, '查看 ');
+  assert.equal(document.activeElement, cmd);
+  search.focus();
+  key('Escape');
+  assert.equal(search.value, '');
+  assert.equal(document.querySelectorAll('#verbs button:not([hidden])').length, 10);
+  key('Escape');
+  assert.equal(document.activeElement.id, 'view');
+  assert.equal(sent.filter(m => m.t === 'map_key' || m.t === 'command').length, 0);
+  shell.handleHostMessage({ t: 'native_session_reset' });
+  deliver(list);
+  assert.notEqual(document.querySelector('.verb-search'), search);
+});
+
+test('click and Enter share native submission, protecting IME, recovery drafts, skin input and game focus', t => {
+  const { shell, sent, document, window } = createHarness(t);
+  const cmd = document.querySelector('#cmd');
+  const button = document.querySelector('#cmd-send');
+  const delivered = () => sent.filter(m => m.t === 'command').map(m => m.text);
+  const key = (key, options = {}) => cmd.dispatchEvent(new window.KeyboardEvent('keydown', {
+    key, code: key, bubbles: true, cancelable: true, ...options,
+  }));
+  assert.equal(button.disabled, true);
+  shell.handleHostMessage({ t: 'native_session_connected' });
+  assert.equal(button.disabled, false);
+  cmd.focus();
+  cmd.value = '草稿';
+  cmd.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  key('Enter');
+  key('Escape');
+  assert.equal(document.activeElement, cmd);
+  button.dispatchEvent(new window.Event('pointerdown'));
+  cmd.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+  button.click();
+  assert.equal(cmd.value, '草稿');
+  key('Enter', { repeat: true });
+  assert.deepEqual(delivered(), []);
+  button.click();
+  assert.deepEqual(delivered(), ['say 草稿']);
+  assert.equal(cmd.value, '');
+  assert.equal(document.activeElement, cmd);
+  shell.handleHostMessage({ t: 'verbs', list: ['bytes'] });
+  cmd.value = 'bytes proof';
+  shell.handleHostMessage({ t: 'native_disconnected', intentional: true });
+  key('Enter');
+  button.click();
+  assert.equal(button.disabled, true);
+  assert.equal(cmd.value, 'bytes proof');
+  shell.handleHostMessage({ t: 'native_status', connected: true });
+  assert.deepEqual(delivered(), ['say 草稿']);
+  button.click();
+  assert.deepEqual(delivered(), ['say 草稿', 'bytes proof']);
+  shell.winset('input', { command: 'custom' });
+  cmd.value = 'private';
+  button.click();
+  assert.equal(delivered().at(-1), 'custom private');
+  shell.winset('input', { command: '' });
+  key('ArrowUp');
+  assert.equal(cmd.value, '草稿');
+  key('ArrowDown');
+  assert.equal(cmd.value, '');
+  assert.equal(sent.some(m => m.t === 'map_key'), false);
+  cmd.value = 'keep';
+  shell.handleHostMessage({ t: 'replaced' });
+  button.click();
+  assert.equal(cmd.value, 'keep');
+  shell.handleHostMessage({ t: 'native_session_reset' });
+  assert.equal(cmd.value, '');
+});
+
+test('chat follow state survives docked TGUI and respects the game-owned command input', t => {
+  const { document, shell, postFromFrame, sent, window } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_status', connected: true });
+  shell.handleHostMessage({ t: 'skin', skin: NOVA_SKIN });
+  const out = document.querySelector('#out'), jump = document.querySelector('#jump-latest');
+  const cmd = document.querySelector('#cmd'), send = document.querySelector('#cmd-send');
+  let top = 0;
+  Object.defineProperties(out, {
+    clientHeight: { get: () => out.style.display === 'none' ? 0 : 80 },
+    scrollHeight: { get: () => out.style.display === 'none' ? 0 : out.children.length * 20 },
+    scrollTop: { get: () => top, set: value => { top = Math.max(0, Math.min(value, out.scrollHeight - out.clientHeight)); } },
+  });
+  for (let i = 0; i < 12; i++) shell.print('line ' + i);
+  assert.equal(top, 160);
+  out.scrollTop = 20;
+  out.dispatchEvent(new window.Event('scroll'));
+  shell.print('new');
+  assert.equal(top, 20);
+  assert.equal(jump.hidden, false);
+  shell.handleHostMessage({ t: 'browse', options: 'window=browseroutput', html: '<p>game-owned chat</p>' });
+  const chat = shell.windows.get('browseroutput');
+  postFromFrame(chat.frame, { dmrunDocumentLoaded: 1 });
+  postFromFrame(chat.frame, { dmrunTopic: '?tgui=1&type=ready', generation: 1 });
+  assert.equal(jump.hidden, true);
+  send.focus();
+  postFromFrame(chat.frame, { dmrunCommandInput: true, generation: 1 });
+  assert.equal(document.activeElement.id, 'view');
+  cmd.value = 'hidden draft';
+  send.click();
+  assert.equal(cmd.value, 'hidden draft');
+  assert.equal(sent.some(m => m.t === 'command'), false);
+  shell.print('arrival while hidden');
+  shell.show(chat, false);
+  assert.equal(top, 20);
+  assert.equal(jump.hidden, false);
+  jump.click();
+  assert.equal(top, out.scrollHeight - out.clientHeight);
+  assert.equal(jump.hidden, true);
+  assert.equal(document.activeElement, cmd);
+  shell.show(chat, true);
+  shell.print('another hidden arrival');
+  shell.show(chat, false);
+  assert.equal(top, out.scrollHeight - out.clientHeight);
+  assert.equal(jump.hidden, true);
 });

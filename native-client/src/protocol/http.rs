@@ -24,8 +24,48 @@ where
     })
 }
 
+// An unknown extension must not turn a reachable legacy server into an offline one.
+fn deserialize_admission_open<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Value::deserialize(deserializer)?.as_bool())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionPhase {
+    Booting,
+    Verifying,
+    ShuttingDown,
+}
+
+fn deserialize_admission_phase<'de, D>(deserializer: D) -> Result<Option<AdmissionPhase>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Future phase names and malformed hints must not fail the status probe.
+    let phase = Value::deserialize(deserializer)?;
+    if !phase.is_string() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(phase).ok())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStatus {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_admission_open",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admission_open: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_admission_phase",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admission_phase: Option<AdmissionPhase>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]

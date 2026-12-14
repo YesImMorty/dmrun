@@ -560,8 +560,8 @@ fn dispatch_topic(stream: &mut TcpStream, key: Option<u32>, query: crate::byond:
     }
 }
 
-pub fn spawn_byond_topic(port: u16, events: Sender<NetEvent>) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
+pub fn spawn_byond_topic(bind: std::net::SocketAddr, events: Sender<NetEvent>) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let events = events.clone();
@@ -577,7 +577,9 @@ pub fn spawn_ws(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn:
         for stream in listener.incoming().flatten() {
             let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             let events = events.clone();
-            thread::spawn(move || serve_ws(stream, conn, events));
+            if let Some(handshake) = admission::handshake() {
+                thread::spawn(move || serve_ws(stream, conn, events, handshake));
+            }
         }
     });
     Ok(())
@@ -608,7 +610,7 @@ fn reserve_ws(query: &str, address: std::net::IpAddr)
     }
 }
 
-fn serve_ws(stream: TcpStream, conn: u64, events: Sender<NetEvent>) {
+fn serve_ws(stream: TcpStream, conn: u64, events: Sender<NetEvent>, handshake: admission::Handshake) {
     if stream.set_nodelay(true).is_err()
         || stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
@@ -637,6 +639,7 @@ fn serve_ws(stream: TcpStream, conn: u64, events: Sender<NetEvent>) {
     let (reader, worker) = spawn_reader(reader_tcp);
     ws.get_mut().channel = Some(reader);
     let Some((_player, aux)) = slot else { return; };
+    drop(handshake);
     let via_quic_bridge = query_param(&query, "quic") == "1" && peer.is_some_and(|p| p.is_loopback());
     ws_session(ws, query, ip.unwrap(), conn, events, aux, via_quic_bridge);
     let _ = shutdown_sock.shutdown(Shutdown::Both);
@@ -1112,7 +1115,7 @@ fn http_address(req: &tiny_http::Request, peer: Option<std::net::IpAddr>) -> std
     admission::address(peer, forwarded.map(|h| h.value.as_str()))
 }
 
-fn upgrade_ws(req: tiny_http::Request, events: Sender<NetEvent>, conn: u64) {
+fn upgrade_ws(req: tiny_http::Request, events: Sender<NetEvent>, conn: u64, handshake: admission::Handshake) {
     let mut builder = tungstenite::handshake::server::Request::builder()
         .method(req.method().as_str()).uri(req.url())
         .version(if req.http_version().1 >= 1 { tungstenite::http::Version::HTTP_11 } else { tungstenite::http::Version::HTTP_10 });
@@ -1131,6 +1134,7 @@ fn upgrade_ws(req: tiny_http::Request, events: Sender<NetEvent>, conn: u64) {
         let _ = req.respond(tiny_http::Response::from_string("Player limit reached").with_status_code(429));
         return;
     };
+    drop(handshake);
     let mut upgrade = tiny_http::Response::empty(101);
     for (name, value) in response.headers() {
         if name.as_str() != "connection" && name.as_str() != "upgrade" {
@@ -2498,21 +2502,23 @@ pub(crate) fn save_cached_hub_token(
     Ok(())
 }
 
+type HubStop = (std::sync::Mutex<bool>, std::sync::Condvar);
+
 /// Handle to one or more background Hub heartbeat threads; sends best-effort `online: false`
 /// heartbeats to every configured Hub in parallel on clean shutdown without blocking the VM tick loop.
 pub struct HubHeartbeatHandle {
-    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    stop: Arc<HubStop>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl HubHeartbeatHandle {
+    fn request_stop((lock, cv): &HubStop) {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
     pub fn shutdown(&mut self) {
-        {
-            let (lock, cv) = &*self.stop;
-            let mut stopped = lock.lock().unwrap();
-            *stopped = true;
-            cv.notify_all();
-        }
+        Self::request_stop(&self.stop);
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -2575,7 +2581,7 @@ fn post_hub_claim(
             Err(ClaimError::AlreadyClaimed(if brief.is_empty() {
                 "HTTP 409 Conflict".into()
             } else {
-                format!("HTTP 409: {}", &brief[..brief.len().min(160)])
+                format!("HTTP 409: {}", &brief[..brief.floor_char_boundary(160.min(brief.len()))])
             }))
         }
         Err(ureq::Error::Status(code, resp)) => {
@@ -2584,7 +2590,7 @@ fn post_hub_claim(
             Err(ClaimError::Transient(if brief.is_empty() {
                 format!("HTTP {code}")
             } else {
-                format!("HTTP {code}: {}", &brief[..brief.len().min(160)])
+                format!("HTTP {code}: {}", &brief[..brief.floor_char_boundary(160.min(brief.len()))])
             }))
         }
         Err(ureq::Error::Transport(err)) => Err(ClaimError::Transient(format!("transport error: {err}"))),
@@ -2612,7 +2618,7 @@ fn post_hub_heartbeat(
             if brief.is_empty() {
                 Err(format!("HTTP {code}"))
             } else {
-                Err(format!("HTTP {code}: {}", &brief[..brief.len().min(160)]))
+                Err(format!("HTTP {code}: {}", &brief[..brief.floor_char_boundary(160.min(brief.len()))]))
             }
         }
         Err(ureq::Error::Transport(err)) => Err(format!("transport error: {err}")),
@@ -2644,6 +2650,14 @@ pub fn spawn_hub_heartbeats(
     cfgs: Vec<HubHeartbeatConfig>,
     status: ServerStatus,
 ) -> HubHeartbeatHandle {
+    start_hub_workers(cfgs, status, Arc::new(HubStop::default()))
+}
+
+fn start_hub_workers(
+    cfgs: Vec<HubHeartbeatConfig>,
+    status: ServerStatus,
+    stop: Arc<HubStop>,
+) -> HubHeartbeatHandle {
     if let Some(first) = cfgs.first() {
         if first.public_url_is_fallback {
             eprintln!(
@@ -2653,7 +2667,6 @@ pub fn spawn_hub_heartbeats(
         }
     }
 
-    let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let mut workers = Vec::with_capacity(cfgs.len());
 
     for (idx, cfg) in cfgs.into_iter().enumerate() {
@@ -2676,6 +2689,22 @@ pub fn spawn_hub_heartbeats(
     HubHeartbeatHandle { stop, workers }
 }
 
+/// Bind only the serving world's workers to its lifecycle. Library callers
+/// of spawn_hub_heartbeats still control their independent handles.
+pub(crate) fn spawn_world_heartbeats(
+    cfgs: Vec<HubHeartbeatConfig>,
+    status: ServerStatus,
+) -> HubHeartbeatHandle {
+    // Register before spawning. A new thread may run after the old world
+    // has already sealed admission, even if the caller saw Ready.
+    let stop = Arc::new(HubStop::default());
+    *probe().hub_stop.lock().unwrap() = Some(Arc::downgrade(&stop));
+    if probe().phase() == ProbePhase::ShuttingDown {
+        HubHeartbeatHandle::request_stop(&stop);
+    }
+    start_hub_workers(cfgs, status, stop)
+}
+
 /// Spawn a single background Hub heartbeat thread (convenience wrapper around [`spawn_hub_heartbeats`]).
 #[allow(dead_code)]
 pub fn spawn_hub_heartbeat(cfg: HubHeartbeatConfig, status: ServerStatus) -> HubHeartbeatHandle {
@@ -2685,7 +2714,7 @@ pub fn spawn_hub_heartbeat(cfg: HubHeartbeatConfig, status: ServerStatus) -> Hub
 fn run_hub_heartbeat_loop(
     cfg: HubHeartbeatConfig,
     status: ServerStatus,
-    stop_worker: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    stop_worker: Arc<HubStop>,
 ) {
     let agent = build_hub_agent(&cfg.heartbeat_url, HUB_HEARTBEAT_TIMEOUT);
     let claim_agent = build_hub_agent(&cfg.claim_url, HUB_CLAIM_TIMEOUT);
@@ -2706,6 +2735,11 @@ fn run_hub_heartbeat_loop(
 
     loop {
         let (live_name, players) = read_live_status_snapshot(&status);
+        // A stop can predate the first iteration or arrive while reading
+        // the snapshot. Never hold this lock across a network request.
+        if *stop_worker.0.lock().unwrap() {
+            break;
+        }
         let wait_dur = if active_token.is_none() {
             let claim_payload = cfg.build_claim_payload(live_name.as_deref(), players);
             match post_hub_claim(&claim_agent, &cfg.claim_url, &claim_payload) {
@@ -2873,13 +2907,14 @@ pub enum ProbePhase {
     ShuttingDown = 2,
 }
 
-/// Lock-free liveness and readiness state for `/healthz` and `/readyz`.
+/// Liveness and readiness state with lock-free reads for `/healthz` and `/readyz`.
 pub struct ProbeState {
     started_at: Instant,
     phase: AtomicU8,
     players: AtomicU64,
     tick: AtomicU64,
     tick_lag_us: AtomicU64,
+    hub_stop: std::sync::Mutex<Option<std::sync::Weak<HubStop>>>,
 }
 
 impl ProbeState {
@@ -2890,6 +2925,7 @@ impl ProbeState {
             players: AtomicU64::new(0),
             tick: AtomicU64::new(0),
             tick_lag_us: AtomicU64::new(100_000),
+            hub_stop: std::sync::Mutex::new(None),
         }
     }
 
@@ -2913,6 +2949,12 @@ impl ProbeState {
     pub fn set_shutting_down(&self) {
         self.phase
             .store(ProbePhase::ShuttingDown as u8, Ordering::Release);
+        // exec skips Drop. Wake the old round's workers in the existing
+        // reboot notice interval. Never make a restart wait on a remote Hub.
+        let stop = self.hub_stop.lock().unwrap().take().and_then(|weak| weak.upgrade());
+        if let Some(stop) = stop {
+            HubHeartbeatHandle::request_stop(&stop);
+        }
     }
 
     pub fn phase(&self) -> ProbePhase {
@@ -2925,12 +2967,16 @@ impl ProbeState {
 
     pub fn healthz_json(&self) -> serde_json::Value {
         let uptime_secs = (self.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-        serde_json::json!({
+        let mut body = serde_json::json!({
             "status": "ok",
             "pid": std::process::id(),
             "uptime_secs": uptime_secs,
             "boot": crate::BOOT_TIME.get().copied().unwrap_or(0),
-        })
+        });
+        if let Some(deployment) = crate::rollout::status() {
+            body["deployment"] = deployment;
+        }
+        body
     }
 
     pub fn readyz_payload(&self, shutdown_requested: bool) -> (u16, serde_json::Value) {
@@ -2940,6 +2986,14 @@ impl ProbeState {
             self.phase()
         };
         match phase {
+            ProbePhase::Ready if admission::verifying() => (
+                503,
+                serde_json::json!({
+                    "ready": false, "phase": "verifying",
+                    "players": self.players.load(Ordering::Relaxed),
+                    "tick": self.tick.load(Ordering::Relaxed),
+                }),
+            ),
             ProbePhase::Ready => {
                 let lag_ms =
                     (self.tick_lag_us.load(Ordering::Relaxed) as f64 / 1000.0 * 100.0).round()
@@ -3018,7 +3072,10 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
             let rx = auth_rx.clone();
             thread::spawn(move || loop {
                 let request = rx.lock().unwrap().recv();
-                match request { Ok(req) => auth_request(req, crate::auth::http_service()), Err(_) => break }
+                match request {
+                    Ok((req, _handshake)) => auth_request(req, crate::auth::http_service()),
+                    Err(_) => break,
+                }
             });
         }
     }
@@ -3095,9 +3152,13 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
                 let http_auth = crate::auth::http_service();
                 if http_auth.is_none() || req_path == "/auth/config" {
                     auth_request(req, http_auth);
-                } else if let Err(error) = auth_tx.try_send(req) {
-                    use std::sync::mpsc::TrySendError::{Disconnected, Full};
-                    let (Disconnected(req) | Full(req)) = error;
+                } else if let Some(handshake) = admission::handshake() {
+                    if let Err(error) = auth_tx.try_send((req, handshake)) {
+                        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+                        let (Disconnected((req, _)) | Full((req, _))) = error;
+                        auth_response(req,503,serde_json::json!({"error":"busy"}));
+                    }
+                } else {
                     auth_response(req,503,serde_json::json!({"error":"busy"}));
                 }
                 continue;
@@ -3111,7 +3172,11 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
             if req.headers().iter().any(|h| h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket")) {
                 let events = events.clone();
                 let conn = next_conn.fetch_add(1, Ordering::Relaxed);
-                thread::spawn(move || upgrade_ws(req, events, conn));
+                if let Some(handshake) = admission::handshake() {
+                    thread::spawn(move || upgrade_ws(req, events, conn, handshake));
+                } else {
+                    let _ = req.respond(tiny_http::Response::empty(503));
+                }
                 continue;
             }
             if topic_enabled && req.url().split('?').next() == Some("/byond-topic") {
@@ -3281,12 +3346,19 @@ impl ClientAssets {
             (Some(admin.as_ref().map_or_else(|| skin.as_bytes().to_vec(), |a| a.skin.read().unwrap().as_bytes().to_vec())), "application/json")
         } else if url == "/status" {
             let mut body = status.lock().unwrap().clone();
-            if admin.is_some() || !branding.is_empty() {
+            // The cached world snapshot can predate admission or a drain. Preserve
+            // the legacy payload while open and sample the live gate on this request.
+            let closed_phase = admission::closed_phase();
+            if closed_phase.is_some() || admin.is_some() || !branding.is_empty() {
                 let mut data = serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
                 if let Some(admin) = admin {
                     admin.status(&mut data);
                 }
                 branding.apply(&mut data);
+                if let Some(phase) = closed_phase {
+                    data["admission_open"] = serde_json::Value::Bool(false);
+                    data["admission_phase"] = serde_json::Value::from(phase);
+                }
                 body = data.to_string();
             }
             (Some(body.into_bytes()), "application/json")
@@ -3973,7 +4045,7 @@ mod websocket_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (events, _received) = channel();
-        let worker = thread::spawn(move || serve_ws(listener.accept().unwrap().0, 1, events));
+        let worker = thread::spawn(move || serve_ws(listener.accept().unwrap().0, 1, events, admission::handshake().unwrap()));
         let mut ws = connect_ws(addr, "Idle");
         ws.get_ref().set_read_timeout(Some(Duration::from_secs(35))).unwrap();
         assert_eq!(ws.read().unwrap(), Message::Ping(b"dmrun".to_vec()));
@@ -3988,7 +4060,7 @@ mod websocket_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (events, received) = channel();
-        let worker = thread::spawn(move || serve_ws(listener.accept().unwrap().0, 41, events));
+        let worker = thread::spawn(move || serve_ws(listener.accept().unwrap().0, 41, events, admission::handshake().unwrap()));
         let mut ws = connect_ws(addr, "Rtt");
         // The application event receiver is intentionally idle during ping.
         ping(
@@ -4067,7 +4139,7 @@ mod websocket_tests {
                 let events = events.clone();
                 let worker_done = worker_done.clone();
                 workers.push(thread::spawn(move || {
-                    upgrade_ws(req, events, conn);
+                    upgrade_ws(req, events, conn, admission::handshake().unwrap());
                     let _ = worker_done.send(conn);
                 }));
             }
@@ -4384,6 +4456,64 @@ mod probe_tests {
         assert_eq!(branded_resp["language"], "zh-Hans");
         assert_eq!(branded_resp["tags"], serde_json::json!(["HRP", "zh", "tgstation"]));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn hub_diagnostics_truncate_multibyte_errors_between_characters() {
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.server_addr().to_ip().unwrap());
+        let mock = thread::spawn(move || {
+            for code in [409, 503, 503] {
+                let request = listener.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                request.respond(tiny_http::Response::from_string("重".repeat(90)).with_status_code(code)).unwrap();
+            }
+        });
+        let agent = build_hub_agent(&url, Duration::from_secs(5));
+        let body = serde_json::json!({});
+        let brief = "重".repeat(53);
+        let Err(ClaimError::AlreadyClaimed(message)) = post_hub_claim(&agent, &url, &body) else { panic!("expected a conflict"); };
+        assert_eq!(message, format!("HTTP 409: {brief}"));
+        let Err(ClaimError::Transient(message)) = post_hub_claim(&agent, &url, &body) else { panic!("expected a retryable error"); };
+        assert_eq!(message, format!("HTTP 503: {brief}"));
+        assert_eq!(post_hub_heartbeat(&agent, &url, None, &body).unwrap_err(), message);
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_hub_worker_never_advertises_a_retiring_world() {
+        // A reboot can seal the world before a new worker first runs. With
+        // an existing token its only request should be the offline notice.
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let args = vec![
+            "dmrun".into(), "run".into(), "station.dme".into(),
+            "--hub".into(), format!("http://{addr}"),
+            "--hub-token".into(), "local-test-token".into(),
+            "--server-id".into(), "retired-world".into(),
+            "--public-url".into(), "https://play.example.org/".into(),
+        ];
+        let cfg = HubHeartbeatConfig::from_sources(
+            &args, |_| None, 8380, "station", &serde_json::json!({}),
+        ).unwrap().unwrap();
+        let stop = Arc::new(HubStop::default());
+        HubHeartbeatHandle::request_stop(&stop);
+        let status: ServerStatus = Arc::new(std::sync::Mutex::new("{}".to_string()));
+        let worker = thread::spawn(move || run_hub_heartbeat_loop(cfg, status, stop));
+        let mut online = Vec::new();
+        loop {
+            let mut req = listener.recv_timeout(Duration::from_secs(5)).unwrap().expect("offline notice");
+            assert_eq!(req.url(), "/api/v1/servers/heartbeat");
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let message: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let advertised = message["online"].as_bool().unwrap();
+            online.push(advertised);
+            req.respond(tiny_http::Response::from_string("{}")).unwrap();
+            if !advertised { break; }
+            assert_eq!(online.len(), 1, "no ongoing heartbeats after shutdown");
+        }
+        worker.join().unwrap();
+        assert_eq!(online, [false]);
     }
 
     #[test]

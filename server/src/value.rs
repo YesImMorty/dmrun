@@ -763,6 +763,22 @@ impl DmList {
         v
     }
 
+    /// Plain indexed assignment. A stored null still counts as a replacement.
+    #[inline]
+    pub(crate) fn put_plain_assoc(&mut self, key: &Value, value: Value, retain_key: impl FnOnce()) -> Option<Value> {
+        debug_assert!(self.is_plain() && matches!(key, Value::Text(_) | Value::Ref(_) | Value::Path(_)));
+        let (items, assoc) = self.entries_mut();
+        let full_index = assoc.len() == items.len();
+        let old = assoc.insert(key.key(), value);
+        // For a new association only, check whether the key was positional.
+        // contains() would now always see the association just inserted.
+        if old.is_none() && (full_index || !items.iter().any(|item| item.dm_eq(key))) {
+            retain_key();
+            items.push(key.clone());
+        }
+        old
+    }
+
     pub fn contains(&self, v: &Value) -> bool {
         if !self.assoc.is_empty() {
             if self.assoc.contains_key(&v.key()) {
@@ -1035,6 +1051,46 @@ impl DmList {
 #[cfg(test)]
 mod compact_list_tests {
     use super::*;
+
+    #[test]
+    fn plain_assoc_matches_interpreter_order_retention_and_replacement() {
+        let mut actual = DmList::default();
+        actual.items.extend([Value::str("ab"), Value::Num(9.0), Value::str("ab")]);
+        let mut reference = actual.copy();
+        let mut writes = vec![
+            (Value::Text(Text::concat(&Text::plain("a"), &Text::plain("b"))), Value::Null),
+            (Value::str("ab"), Value::Ref(ObjId(2))),
+            (Value::str("new"), Value::Num(3.0)),
+        ];
+        for id in (1..=12).chain(1..=12) {
+            writes.push((Value::Ref(ObjId(id)), Value::Num(id as f32)));
+        }
+        for (key, value) in writes {
+            let before = actual.copy();
+            let previous = before.assoc.get(&key.key()).cloned();
+            let known = reference.contains(&key);
+            if !known {
+                reference.items.push(key.clone());
+            }
+            let expected = reference.assoc.insert(key.key(), value.clone());
+            let watcher = Rc::new(std::cell::Cell::new(true));
+            actual.watch_items(&watcher);
+            let mut retained = false;
+            let old = actual.put_plain_assoc(&key, value.clone(), || retained = true);
+            assert!(!watcher.get());
+            assert_eq!(retained, !known);
+            assert_eq!(actual.items.len(), reference.items.len());
+            assert!(actual.items.iter().zip(&reference.items).all(|(a, b)| a.dm_eq(b)));
+            assert_eq!(actual.assoc.len(), reference.assoc.len());
+            assert!(actual.assoc.get(&key.key()).unwrap().dm_eq(&value));
+            for prior in [old.as_ref(), previous.as_ref(), before.assoc.get(&key.key())] {
+                assert_eq!(prior.is_some(), expected.is_some());
+                if let Some(prior) = prior {
+                    assert!(prior.dm_eq(expected.as_ref().unwrap()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn values_sum_follows_item_and_association_edits_through_aliases() {

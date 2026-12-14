@@ -1,3 +1,4 @@
+import { copyFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -16,3 +17,4 @@ await build({
   outdir,
   tsconfig: resolve(clientDir, 'tsconfig.json'),
 });
+await copyFile(resolve(clientDir, 'src/brand/hero-station.webp'), resolve(outdir, 'hero-station.webp'));

@@ -4511,7 +4511,22 @@ mod tests {
                             false,
                         )
                         .await;
-                    } else if req.path == "/api/v1/atelier/dmi/save" && req.method == "POST" {
+                    } else if req.path == "/world.js" && req.method == "GET" && authed && req.query.is_empty() {
+                        let _ = write_http_response(
+                            &mut s, 200, "OK", "text/javascript", &[], b"window.worldLoaded = true;", false,
+                        ).await;
+                    } else if req.path == "/api/v1/atelier/dmm/export" && authed
+                        && req.method == "POST" && !req.headers.contains_key(AUTH_HEADER_NAME)
+                        && req.headers.get("accept").is_some_and(|value| value == "application/octet-stream")
+                    {
+                        let _ = write_http_response(
+                            &mut s, 200, "OK", "application/octet-stream", &[], b"// QA map\r\n", false,
+                        ).await;
+                    } else if (req.path == "/api/v1/atelier/dmi/save"
+                        || (req.path == "/api/v1/atelier/world" && req.query.is_empty()
+                            && req.headers.get("content-type").is_some_and(|ct| ct == "application/json")))
+                        && req.method == "POST"
+                    {
                         if !authed {
                             let _ = write_http_response(
                                 &mut s,
@@ -4652,6 +4667,34 @@ mod tests {
         let saved_json: Value = save.into_json().unwrap();
         assert_eq!(saved_json["ok"], true);
         assert_eq!(saved_json["saved"]["path"], "icons/test.dmi");
+
+        // The nested world editor uses the SPA prefix for the script, but
+        // sends JSON playtest commands to the root API. Neither path carries
+        // the bridge token upstream.
+        let script = agent
+            .get(&format!("{}/studio-proxy/world.js?dmrun_tok={}", bridge.base_url(), bridge.token()))
+            .call()
+            .unwrap();
+        assert_eq!(script.header("Content-Type"), Some("text/javascript"));
+        assert_eq!(script.into_string().unwrap(), "window.worldLoaded = true;");
+        let world: Value = agent
+            .post(&format!("{}/api/v1/atelier/world", bridge.base_url()))
+            .set("X-DMRun-Token", bridge.token())
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"op":"load","map":"Deck A\nDeck B"}"#)
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(world["saved"]["map"], "Deck A\nDeck B");
+        let dmm = agent
+            .post(&format!("{}/api/v1/atelier/dmm/export", bridge.base_url()))
+            .set("X-DMRun-Token", bridge.token())
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/octet-stream")
+            .send_string(r#"{"map":"fixture"}"#)
+            .unwrap();
+        assert_eq!(dmm.header("Content-Type"), Some("application/octet-stream"));
+        assert_eq!(dmm.into_string().unwrap(), "// QA map\r\n");
 
         // 5. SSE log stream passes through live events with `text/event-stream`.
         let sse = agent

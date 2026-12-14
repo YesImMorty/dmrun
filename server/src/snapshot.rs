@@ -47,6 +47,13 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSNAP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 const COMPRESSION_NONE: u8 = 0;
 const COMPRESSION_ZLIB: u8 = 1;
+// The first reserved byte of DMRSNAP1 is a flag field. The optional trailer
+// follows the single zlib member, inside both the payload length and SHA-256.
+// Original v1 readers stop at that member. They can still load the heap and
+// reproduce their seed-based behavior. Never change the v1 bincode layout.
+const FLAG_RNG_CURSOR: u8 = 1;
+const RNG_TRAILER: &[u8; 4] = b"RNG1";
+const RNG_TRAILER_LEN: usize = RNG_TRAILER.len() + 8;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 const MAX_PAYLOAD_BYTES: u64 = 1024 << 20;
 
@@ -111,6 +118,9 @@ pub struct SnapshotHeader {
     pub created_unix_ms: u64,
     pub rng_seed: u64,
     pub explicit_rng_seed: bool,
+    /// Populated from the optional checksummed payload trailer.
+    #[serde(skip)]
+    pub rng_cursor: Option<std::num::NonZeroU64>,
     pub maxx: i32,
     pub maxy: i32,
     pub maxz: i32,
@@ -699,7 +709,7 @@ pub fn validate_quiescent(vm: &Vm) -> Result<()> {
             vm.ext.jobs.len()
         );
     }
-    if !vm.ext.sf.handles.is_empty() || !vm.ext.sf.read.is_empty() || !vm.ext.sf.written.is_empty() {
+    if vm.ext.sf.busy() || !vm.ext.sf.handles.is_empty() {
         bail!(
             "cannot snapshot VM with {} open /savefile handle(s)",
             vm.ext.sf.handles.len()
@@ -1436,12 +1446,15 @@ pub fn save_snapshot(
 ) -> Result<SaveSummary> {
     let start = Instant::now();
     // Flush any buffered savefiles and finish any pending soft-deletions first.
-    vm.flush_savefiles(true).map_err(|e| anyhow::anyhow!(e.msg))?;
+    vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
     vm.collect_garbage().map_err(|e| anyhow::anyhow!(e.msg))?;
     validate_quiescent(vm)?;
 
-    let state_hash = crate::replay::compute_world_state_hash(vm);
-    let (rng_seed, explicit_rng_seed) = match crate::replay::active_rng_seed() {
+    let seed = crate::replay::active_rng_seed();
+    let state_hash = crate::replay::snapshot_state_hash(vm, seed);
+    let cursor = std::num::NonZeroU64::new(crate::natives::rng_cursor())
+        .context("cannot save a zero random generator state")?;
+    let (rng_seed, explicit_rng_seed) = match seed {
         Some(seed) => (seed, true),
         None => {
             let derived = u64::from_le_bytes(state_hash[..8].try_into().unwrap());
@@ -1485,6 +1498,7 @@ pub fn save_snapshot(
         created_unix_ms,
         rng_seed,
         explicit_rng_seed,
+        rng_cursor: Some(cursor),
         maxx: vm.maxx,
         maxy: vm.maxy,
         maxz: vm.maxz,
@@ -1513,16 +1527,19 @@ pub fn save_snapshot(
     enc.write_all(&payload_raw).context("compress snapshot heap")?;
     let payload_compressed = enc.finish().context("finish snapshot compression")?;
 
-    let total_len = 16 + 4 + header_bytes.len() + 8 + payload_compressed.len() + 32;
+    let payload_len = payload_compressed.len() + RNG_TRAILER_LEN;
+    let total_len = 16 + 4 + header_bytes.len() + 8 + payload_len + 32;
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
     out.push(COMPRESSION_ZLIB);
-    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&[FLAG_RNG_CURSOR, 0, 0]);
     out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&header_bytes);
-    out.extend_from_slice(&(payload_compressed.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(payload_len as u64).to_le_bytes());
     out.extend_from_slice(&payload_compressed);
+    out.extend_from_slice(RNG_TRAILER);
+    out.extend_from_slice(&cursor.get().to_le_bytes());
     let digest: [u8; 32] = Sha256::digest(&out).into();
     out.extend_from_slice(&digest);
 
@@ -1535,8 +1552,12 @@ pub fn save_snapshot(
         .with_context(|| format!("create temp snapshot in {}", parent.display()))?;
     tmp.write_all(&out).context("write snapshot file")?;
     tmp.flush().context("flush snapshot file")?;
+    tmp.as_file().sync_all().context("sync snapshot before replacement")?;
     tmp.persist(path)
         .map_err(|e| anyhow::anyhow!("persist snapshot {}: {}", path.display(), e.error))?;
+    #[cfg(unix)]
+    std::fs::File::open(parent).and_then(|dir| dir.sync_all())
+        .context("snapshot replaced but could not sync its directory")?;
 
     Ok(SaveSummary {
         path: path.to_path_buf(),
@@ -1600,13 +1621,21 @@ fn parse_and_verify_bytes(
     if header_end + 8 > footer_offset {
         return Err(invalid("truncated snapshot header".into()));
     }
-    let header: SnapshotHeader = bincode::DefaultOptions::new()
+    let mut header: SnapshotHeader = bincode::DefaultOptions::new()
         .with_varint_encoding()
         .with_limit(MAX_HEADER_BYTES)
         .deserialize(&bytes[20..header_end])
         .map_err(|e| SnapshotLoadError::Invalid(anyhow::Error::new(e).context("decode snapshot header")))?;
 
-    let payload_len = u64::from_le_bytes(bytes[header_end..header_end + 8].try_into().unwrap()) as usize;
+    if header.version != version {
+        return Err(invalid("inconsistent snapshot header version".into()));
+    }
+    let flags = bytes[13];
+    if flags & !FLAG_RNG_CURSOR != 0 || bytes[14..16] != [0, 0] {
+        return Err(invalid("unsupported snapshot extension flags".into()));
+    }
+    let payload_len = usize::try_from(u64::from_le_bytes(bytes[header_end..header_end + 8].try_into().unwrap()))
+        .map_err(|_| invalid("snapshot payload length overflow".into()))?;
     let payload_start = header_end + 8;
     let payload_end = payload_start
         .checked_add(payload_len)
@@ -1614,7 +1643,21 @@ fn parse_and_verify_bytes(
     if payload_end != footer_offset {
         return Err(invalid("snapshot payload length mismatch".into()));
     }
-    Ok((header, compression, &bytes[payload_start..payload_end]))
+    let mut payload = &bytes[payload_start..payload_end];
+    if flags & FLAG_RNG_CURSOR != 0 {
+        if compression != COMPRESSION_ZLIB || payload.len() <= RNG_TRAILER_LEN {
+            return Err(invalid("invalid snapshot RNG extension".into()));
+        }
+        let (compressed, trailer) = payload.split_at(payload.len() - RNG_TRAILER_LEN);
+        if !trailer.starts_with(RNG_TRAILER) {
+            return Err(invalid("missing snapshot RNG trailer".into()));
+        }
+        let raw = u64::from_le_bytes(trailer[RNG_TRAILER.len()..].try_into().unwrap());
+        header.rng_cursor = Some(std::num::NonZeroU64::new(raw)
+            .ok_or_else(|| invalid("invalid zero snapshot RNG cursor".into()))?);
+        payload = compressed;
+    }
+    Ok((header, compression, payload))
 }
 
 /// Inspect a `.dmsnap` file and return a JSON summary string.
@@ -1630,6 +1673,7 @@ pub fn inspect_file_json(path: &Path) -> Result<String> {
         "created_unix_ms": h.created_unix_ms,
         "rng_seed": h.rng_seed,
         "explicit_rng_seed": h.explicit_rng_seed,
+        "rng_cursor_saved": h.rng_cursor.is_some(),
         "dimensions": [h.maxx, h.maxy, h.maxz],
         "world_time": h.world_time,
         "tick_count": h.tick_count,
@@ -1939,6 +1983,11 @@ pub fn load_and_restore(
                     "decompressed snapshot exceeds limit"
                 )));
             }
+            if dec.into_inner().total_in() != payload_slice.len() as u64 {
+                return Err(SnapshotLoadError::Invalid(anyhow::anyhow!(
+                    "unexpected bytes after compressed snapshot heap"
+                )));
+            }
             std::borrow::Cow::Owned(out)
         }
         _ => unreachable!(),
@@ -1958,14 +2007,8 @@ pub fn load_and_restore(
     let gc_verified = verify_restored_gc(vm)
         .map_err(SnapshotLoadError::Invalid)?;
 
-    // Restore deterministic RNG state matching the snapshot header.
-    if header.explicit_rng_seed {
-        crate::replay::seed_rng(header.rng_seed);
-    } else {
-        crate::natives::seed(header.rng_seed);
-    }
-
-    let actual_hash = crate::replay::compute_world_state_hash(vm);
+    let seed = header.explicit_rng_seed.then_some(header.rng_seed);
+    let actual_hash = crate::replay::snapshot_state_hash(vm, seed);
     if actual_hash != header.state_hash {
         return Err(SnapshotLoadError::Invalid(anyhow::anyhow!(
             "restored heap state hash mismatch (expected {}, got {})",
@@ -1973,6 +2016,11 @@ pub fn load_and_restore(
             crate::replay::hex32(&actual_hash),
         )));
     }
+
+    if header.rng_cursor.is_none() {
+        eprintln!("[snapshot] legacy snapshot has no RNG cursor; restarting its random stream from the saved seed");
+    }
+    crate::replay::restore_snapshot_rng(header.rng_seed, header.explicit_rng_seed, header.rng_cursor);
 
     Ok(RestoreSummary {
         path: path.to_path_buf(),
@@ -2469,6 +2517,7 @@ fn restore_heap_into_vm(
 
     // 8b. Restore pending delayed `spawn()` blocks (compiled or tree-walk).
     vm.spawns.clear();
+    vm.caches.sleeping_spawns = Default::default();
     if !heap.spawns.is_empty() {
         let need_ast_blocks = heap
             .spawns

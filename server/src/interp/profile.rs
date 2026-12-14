@@ -35,10 +35,7 @@ impl Vm {
         body: impl FnOnce(&mut Vm) -> T,
     ) -> T {
         let start = Instant::now();
-        let _prof = crate::profiler::enter_proc_with(|| {
-            let o = self.type_path(ty).trim_end_matches('/');
-            if o.is_empty() { format!("/proc/{name}") } else { format!("{o}/{name}") }
-        });
+        let _prof = crate::profiler::enter_vm_proc(self, ty, name);
         let previous = std::mem::take(&mut self.child_ns);
         let generation = self.profile.generation;
         let enabled = self.profile.enabled;

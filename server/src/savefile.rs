@@ -6,18 +6,28 @@
 //!
 //! Files are kept on disk in BYOND's ExportText format behind a marker line
 //! for new saves. Stock 516 binary files are decoded into a shared in-memory
-//! tree. Even an explicit Flush after a mutation preserves the binary original.
+//! tree. The original remains immutable. Opt-in sidecars and migrated snapshots
+//! preserve stock buffers in full, including bytes not representable as text.
 //! tests/diff/savefile*.dme.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::fast::{HashMap, HashSet};
+
+mod generation;
+mod snapshot;
+
+#[derive(Clone)]
+enum SaveGuard {
+    Snapshot(Arc<snapshot::Guard>),
+    Text(Arc<generation::Guard>),
+}
 
 use crate::interp::{err, Kind, RtResult, Vm};
 use crate::value::{ObjId, Value};
@@ -62,9 +72,16 @@ pub struct Node {
     /// read or changed into are not.
     pub keep: bool,
     locations: HashMap<u32, Rc<SVal>>,
+    stock_prefix: usize,
 }
 
 impl Node {
+    fn clear_buffer(&mut self) {
+        self.stock_prefix = 0;
+        self.locations.clear();
+        self.buf.clear();
+    }
+
     fn child(&self, name: &str) -> Option<&Node> {
         self.kids.iter().find(|(k, _)| k == name).map(|(_, n)| n)
     }
@@ -91,22 +108,135 @@ impl Node {
     }
 }
 
+// Only values that actually allocate a hidden .N directory need an undo
+// record. Keep ordinary values off the callback path, including flat lists.
+// Moving the old buffer avoids copying file contents or unrelated subtrees.
+type GraphId = (u64, ObjId);
+
+#[derive(Default)]
+struct Graph {
+    depth: usize,
+    // A callback can close the handle before unwinding. Keep the original
+    // buffer alive independently until its last provisional record is gone.
+    writing: Option<Rc<RefCell<Data>>>,
+    written: HashMap<ObjId, Vec<String>>,
+    read: HashMap<(Vec<String>, Option<u32>), Value>,
+}
+
+impl Graph {
+    fn is_object_type(&self, path: &[String]) -> bool {
+        path.split_last().is_some_and(|(key, parent)| {
+            key == "type" && self.written.values().any(|dir| dir.as_slice() == parent)
+        })
+    }
+
+    // Relative object references may already have escaped into other buffers
+    // of this operation. Replacing their .N directories would silently make
+    // them resolve to null or to a different object. A value replacement
+    // preserves named children, whereas dir.Remove drops the whole subtree.
+    fn protects(&self, root: &Node, path: &[String], subtree: bool) -> bool {
+        if self.written.is_empty() { return false; }
+        if self.is_object_type(path) { return true; }
+        // Do not scan aliases when writing ordinary scalar fields.
+        if !subtree && !root.at(path).is_some_and(|n| n.kids.iter().any(|(k, _)| k.starts_with('.'))) {
+            return false;
+        }
+        self.written.values().any(|dir| {
+            dir.strip_prefix(path).is_some_and(|rest| {
+                subtree || rest.first().is_some_and(|part| part.starts_with('.'))
+            })
+        })
+    }
+}
+
+struct ActiveWrite {
+    owner: GraphId,
+    path: Vec<String>,
+    failed: bool,
+    undo: ObjectUndo,
+}
+
+struct WritePlan {
+    owner: GraphId,
+    replace: bool,
+    remaining: usize,
+    started: bool,
+}
+
+struct ObjectUndo {
+    old: Option<Node>,
+    children: usize,
+    missing: Option<usize>,
+}
+
+impl ObjectUndo {
+    fn begin(data: &mut Data, owner: GraphId, path: &[String], replace: bool) {
+        let mut missing = None;
+        let mut node = &mut data.root;
+        for (i, key) in path.iter().enumerate() {
+            if missing.is_none() && node.child(key).is_none() { missing = Some(i); }
+            node = node.child_mut(key);
+        }
+        let old = replace.then(|| {
+            let mut saved = std::mem::take(node);
+            node.keep = saved.keep;
+            for (key, child) in &mut saved.kids {
+                if !key.starts_with('.') {
+                    node.kids.push((key.clone(), std::mem::take(child)));
+                }
+            }
+            saved
+        });
+        let undo = Self { old, children: node.kids.len(), missing };
+        data.writes.push(ActiveWrite { owner, path: path.to_vec(), failed: false, undo });
+    }
+
+    fn restore(self, root: &mut Node, path: &[String]) {
+        let node = root.at_mut(path);
+        if let Some(mut saved) = self.old {
+            let mut visible = node.kids.drain(..).filter(|(k, _)| !k.starts_with('.'));
+            saved.kids.retain_mut(|item| {
+                if item.0.starts_with('.') { return true; }
+                if let Some(child) = visible.next() { *item = child; true } else { false }
+            });
+            saved.kids.extend(visible);
+            *node = saved;
+        } else {
+            node.kids.truncate(self.children);
+        }
+        if let Some(i) = self.missing {
+            root.at_mut(&path[..i]).kids.retain(|(k, n)| k != &path[i] || n.has_data());
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Data {
+    writes: Vec<ActiveWrite>,
+    object_flush: bool,
     pub root: Node,
     /// The file on disk; None for temporary savefiles.
     pub disk: Option<PathBuf>,
     binary_version: Option<(u16, u16)>,
+    read_only_binary: bool,
     binary_mutation_warned: Cell<bool>,
+    snapshot: Option<snapshot::Snapshot>,
+    text_guard: Option<Arc<generation::Guard>>,
     retry_after: Option<std::time::Instant>,
 }
 
 pub struct Handle {
     pub data: Rc<RefCell<Data>>,
     pub name: String,
-    pub cd: Vec<String>,
+    cursor: Stream,
+    // A sleeping .N callback cannot redirect other tasks into its subtree.
+    callbacks: HashMap<u64, Stream>,
     version: Cell<(f32, f32)>,
     pending_version: Cell<Option<(u16, u16)>>,
+}
+
+struct Stream {
+    cd: Vec<String>,
     /// Read position in the current buffer.
     pub pos: usize,
     /// The current buffer is replaced by the next `F << v` (cd was set).
@@ -114,20 +244,80 @@ pub struct Handle {
 }
 
 impl Data {
+    fn fail(&mut self, owner: GraphId) {
+        for w in &mut self.writes {
+            if w.owner == owner { w.failed = true; }
+        }
+    }
+
+    fn conflicts(&self, owner: GraphId, path: &[String]) -> bool {
+        self.writes.iter().any(|w| w.owner != owner
+            && (path.starts_with(&w.path) || w.path.starts_with(path)))
+    }
+
+    fn text_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = MARKER.as_bytes().to_vec();
+        let format = disk_format(&self.root, MAX_NODES, MAX_VALUES)?;
+        bytes.extend_from_slice(&write_text(&self.root, format));
+        if bytes.len() > MAX_SAVE_BYTES { return Err("savefile exceeds size limit".into()); }
+        std::str::from_utf8(&bytes).map_err(|e| format!("cannot encode text savefile: {e}"))?;
+        Ok(bytes)
+    }
+
+    fn persist(&self, path: &Path, io: Option<&AsyncIo>, durable: bool) -> Result<(), String> {
+        if self.read_only_binary {
+            return Err(format!("read-only binary savefile {}", path.display()));
+        }
+        let (bytes, guard) = if let Some(snapshot) = &self.snapshot {
+            let bytes = snapshot.encode(&self.root).map_err(|e| format!("encode {}: {e}", path.display()))?;
+            (bytes, Some(SaveGuard::Snapshot(snapshot.guard.clone())))
+        } else {
+            (self.text_bytes()?, self.text_guard.clone().map(SaveGuard::Text))
+        };
+        if let Some(io) = io {
+            io.enqueue_save(path.to_path_buf(), bytes.into(), durable, guard)
+        } else {
+            persist_bytes(path, &bytes, true, guard.as_ref())
+                .map_err(|e| format!("write savefile {}: {e}", path.display()))
+        }
+    }
+
     fn load(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if let Some(body) = bytes.strip_prefix(MARKER.as_bytes()) {
-            import(std::str::from_utf8(body).map_err(|e| e.to_string())?, &mut self.root)?;
+        if snapshot::is_snapshot(bytes) {
+            snapshot::load(self, bytes, None)?;
+        } else if let Some(body) = bytes.strip_prefix(MARKER.as_bytes()) {
+            if let Some(quoted) = body.strip_prefix(QUOTED_KEYS) {
+                read_text(quoted, &mut self.root, TextFormat::Quoted)?;
+            } else {
+                read_text(body, &mut self.root, TextFormat::Legacy)?;
+            }
         } else if !bytes.is_empty() {
             let (root, version) = binary::decode(bytes)?;
             self.root = root;
             self.binary_version = Some(version);
-            self.disk = None; // No binary writer. Never enqueue this path for text persistence.
+            // A resource handle is deliberately temporary, even for a binary file.
+            self.read_only_binary = self.disk.take().is_some();
         }
         Ok(())
     }
 }
 
 impl Handle {
+    fn stream(&self, task: u64) -> &Stream {
+        self.callbacks.get(&task).unwrap_or(&self.cursor)
+    }
+
+    fn stream_mut(&mut self, task: u64) -> &mut Stream {
+        self.callbacks.get_mut(&task).unwrap_or(&mut self.cursor)
+    }
+
+    // The VM may log and absorb a DM runtime error at a callback boundary.
+    // Propagate rejected writes to the outer object operation on this file.
+    fn reject<T>(&self, owner: GraphId, message: &str) -> RtResult<T> {
+        self.data.borrow_mut().fail(owner);
+        err(message.to_owned())
+    }
+
     // Stock exposes the header version after the first directory operation.
     fn touch(&self) {
         if let Some((v, b)) = self.pending_version.take() {
@@ -135,12 +325,20 @@ impl Handle {
         }
     }
 
-    fn queue_write(&self, data: &Data, pending: &mut HashMap<PathBuf, Rc<RefCell<Data>>>) {
+    fn queue_write(&self, data: &Data, at: &[String], pending: &mut HashMap<PathBuf, Rc<RefCell<Data>>>) {
+        // Changes inside .N are provisional. A rejected callback must not
+        // even create an empty sidecar or rewrite a legacy text file.
+        if data.writes.iter().any(|w| at.strip_prefix(w.path.as_slice())
+            .and_then(|rest| rest.first()).is_some_and(|k| k.starts_with('.')))
+        {
+            return;
+        }
         if let Some(path) = &data.disk {
             if !pending.contains_key(path) {
                 pending.insert(path.clone(), self.data.clone());
             }
-        } else if data.binary_version.is_some() && !data.binary_mutation_warned.replace(true) {
+        } else if data.read_only_binary && !data.binary_mutation_warned.replace(true) {
+            crate::metrics::global().inc_binary_savefile_warnings();
             eprintln!("[savefile] changes to binary savefile {} are in memory only", self.name);
         }
     }
@@ -157,10 +355,30 @@ pub struct Savefiles {
     /// Lazily spawned background disk writer shared by savefile persistence and
     /// buffered `text2file()` appends so the tick thread never stalls on disk sync.
     io: OnceCell<AsyncIo>,
-    /// Objects written and read during the current top-level operation.
-    pub(crate) written: HashMap<ObjId, Vec<String>>,
-    pub(crate) read: HashMap<(ObjId, Vec<String>, Option<u32>), Value>,
-    depth: usize,
+    // Only recursive calls on the same task and handle share aliases.
+    graphs: HashMap<GraphId, Graph>,
+    pub(crate) deferred_exit: Option<(u64, bool)>,
+}
+
+impl Savefiles {
+    pub(crate) fn read_values(&self) -> impl Iterator<Item = &Value> {
+        self.graphs.values().flat_map(|g| g.read.values())
+    }
+
+    pub(crate) fn written_ids(&self) -> impl Iterator<Item = &ObjId> {
+        self.graphs.values().flat_map(|g| g.written.keys())
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.deferred_exit.is_some() || !self.graphs.is_empty()
+    }
+
+    pub(crate) fn cancel_exit(&mut self, task: u64) {
+        if self.deferred_exit.is_some_and(|(owner, _)| owner == task) {
+            self.deferred_exit = None;
+            eprintln!("[savefile] deferred world stop cancelled after failed operation");
+        }
+    }
 }
 
 const MAX_OPEN_APPEND_FILES: usize = 64;
@@ -169,45 +387,37 @@ const MAX_PENDING_APPEND_BYTES: usize = 4 << 20;
 /// Normalize a path (including one that does not exist yet) into a stable
 /// absolute key so savefile writes and `text2file`/`fdel`/`fexists` match.
 pub(crate) fn canonical_io_key(path: &Path) -> PathBuf {
+    // Cache lookups for an invalid path must not match a different file.
+    resolve_io_key(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn resolve_io_key(path: &Path) -> std::io::Result<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return Ok(canon);
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
+        std::env::current_dir()?.join(path)
     };
-    let mut clean = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other.as_os_str()),
-        }
-    }
-    // Resolve symlinks on the deepest existing ancestor while preserving
-    // non-existent trailing components.
+    // Only strip ordinary names. Resolve "link/.." as a unit even when the
+    // leaf is new: dropping it lexically could alias another player's handle.
+    // If ".." itself cannot resolve, do not guess which tree to write into.
     let mut tail = Vec::new();
-    let mut cur = clean.as_path();
-    loop {
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
         if let Ok(canon) = std::fs::canonicalize(cur) {
             let mut out = canon;
             for part in tail.into_iter().rev() {
                 out.push(part);
             }
-            return out;
+            return Ok(out);
         }
-        let Some(name) = cur.file_name() else {
-            return clean;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return clean;
-        };
-        cur = parent;
     }
+    Err(std::io::Error::other("cannot resolve parent of savefile or I/O path"))
 }
 
 /// Atomic file replacement without synchronous fsync for background tick writes.
@@ -229,13 +439,34 @@ fn replace_atomic_fast(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn persist_bytes(
+    path: &Path, bytes: &[u8], durable: bool, guard: Option<&SaveGuard>,
+) -> std::io::Result<()> {
+    if let Some(guard) = guard {
+        return match guard {
+            SaveGuard::Snapshot(s) => s.commit(path, bytes),
+            SaveGuard::Text(t) => t.commit(path, bytes, durable),
+        };
+    }
+    if bytes.starts_with(MARKER.as_bytes()) {
+        snapshot::check_text_target(path)?;
+    }
+    if durable {
+        crate::persistence::replace(path, bytes)
+    } else {
+        replace_atomic_fast(path, bytes)
+    }
+}
+
 struct PendingSave {
+    guard: Option<SaveGuard>,
     seq: u64,
     bytes: Arc<[u8]>,
     durable: bool,
 }
 
 struct FailedSave {
+    guard: Option<SaveGuard>,
     seq: u64,
     bytes: Arc<[u8]>,
     error: String,
@@ -247,9 +478,9 @@ struct FailedSave {
 struct IoState {
     save_order: VecDeque<PathBuf>,
     save_pending: HashMap<PathBuf, PendingSave>,
-    save_in_flight: HashMap<PathBuf, (u64, Arc<[u8]>)>,
+    save_in_flight: HashMap<PathBuf, (u64, Arc<[u8]>, Option<SaveGuard>)>,
     failed_saves: HashMap<PathBuf, FailedSave>,
-    undurable_saves: HashSet<PathBuf>,
+    undurable_saves: HashMap<PathBuf, Option<Arc<generation::Guard>>>,
 
     append_order: VecDeque<PathBuf>,
     append_pending: HashMap<PathBuf, Vec<u8>>,
@@ -304,6 +535,7 @@ enum IoJob {
         handle: Option<std::fs::File>,
     },
     Save {
+        guard: Option<SaveGuard>,
         path: PathBuf,
         seq: u64,
         bytes: Arc<[u8]>,
@@ -359,8 +591,9 @@ impl AsyncIo {
                     if let Some(path) = st.save_order.pop_front() {
                         if let Some(save) = st.save_pending.remove(&path) {
                             st.save_in_flight
-                                .insert(path.clone(), (save.seq, save.bytes.clone()));
+                                .insert(path.clone(), (save.seq, save.bytes.clone(), save.guard.clone()));
                             break IoJob::Save {
+                                guard: save.guard,
                                 path,
                                 seq: save.seq,
                                 bytes: save.bytes,
@@ -439,20 +672,16 @@ impl AsyncIo {
                     }
                     cond.notify_all();
                 }
-                IoJob::Save { path, seq, bytes, durable } => {
+                IoJob::Save { path, seq, bytes, durable, guard } => {
                     if open_files.remove(&path).is_some() {
                         if let Some(pos) = open_lru.iter().position(|p| p == &path) {
                             open_lru.remove(pos);
                         }
                     }
-                    let res = if durable {
-                        crate::persistence::replace(&path, &bytes)
-                    } else {
-                        replace_atomic_fast(&path, &bytes)
-                    };
+                    let res = persist_bytes(&path, &bytes, durable, guard.as_ref());
                     let mut st = lock.lock().unwrap();
                     st.known_append_ok.remove(&path);
-                    if st.save_in_flight.get(&path).is_some_and(|(s, _)| *s == seq) {
+                    if st.save_in_flight.get(&path).is_some_and(|(s, _, _)| *s == seq) {
                         st.save_in_flight.remove(&path);
                     }
                     match res {
@@ -460,10 +689,11 @@ impl AsyncIo {
                             if st.failed_saves.get(&path).is_some_and(|f| f.seq <= seq) {
                                 st.failed_saves.remove(&path);
                             }
-                            if durable {
+                            if durable || matches!(guard, Some(SaveGuard::Snapshot(_))) {
                                 st.undurable_saves.remove(&path);
                             } else if !st.save_pending.contains_key(&path) {
-                                st.undurable_saves.insert(path);
+                                let text = match guard { Some(SaveGuard::Text(g)) => Some(g), _ => None };
+                                st.undurable_saves.insert(path, text);
                             }
                         }
                         Err(err) => {
@@ -471,6 +701,7 @@ impl AsyncIo {
                                 st.failed_saves.insert(
                                     path,
                                     FailedSave {
+                                        guard,
                                         seq,
                                         bytes,
                                         error: err.to_string(),
@@ -487,19 +718,22 @@ impl AsyncIo {
         }
     }
 
-    fn enqueue_save(&self, path: PathBuf, bytes: Arc<[u8]>, durable: bool) -> Result<(), String> {
+    fn enqueue_save(
+        &self, path: PathBuf, bytes: Arc<[u8]>, durable: bool, guard: Option<SaveGuard>,
+    ) -> Result<(), String> {
         if self.worker.is_none() {
-            let res = if durable {
-                crate::persistence::replace(&path, &bytes)
-            } else {
-                replace_atomic_fast(&path, &bytes)
-            };
-            return res.map_err(|e| format!("write savefile {}: {e}", path.display()));
+            // Without a worker there is no completion callback to track files
+            // that still need a sync. Finish the synchronous fallback here.
+            return persist_bytes(&path, &bytes, true, guard.as_ref())
+                .map_err(|e| format!("write savefile {}: {e}", path.display()));
         }
         let (lock, cond) = &*self.shared;
         let mut st = lock.lock().unwrap();
         st.next_seq += 1;
         let seq = st.next_seq;
+        // A newer snapshot supersedes the failed one even while the worker
+        // is still writing it. Never enqueue the stale retry behind it.
+        st.failed_saves.remove(&path);
         // Close any open text2file handle on the same path before replacing it.
         if st.known_append_ok.remove(&path) {
             st.close_handles.insert(path.clone());
@@ -509,12 +743,13 @@ impl AsyncIo {
             Some(existing) => {
                 existing.seq = seq;
                 existing.bytes = bytes;
+                existing.guard = guard;
                 existing.durable |= durable;
             }
             None => {
                 st.save_pending.insert(
                     path.clone(),
-                    PendingSave { seq, bytes, durable },
+                    PendingSave { seq, bytes, durable, guard },
                 );
                 st.save_order.push_back(path);
             }
@@ -600,25 +835,38 @@ impl AsyncIo {
         self.append_text_result(key, bytes).is_ok()
     }
 
-    fn mark_undurable(&self, key: PathBuf) {
+    fn overwrite_completed(&self, key: PathBuf, sync: bool) {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap().undurable_saves.insert(key);
+        let mut st = lock.lock().unwrap();
+        // A paired binary writes a different file. Keep its retry and let
+        // the original fingerprint decide whether the pair is still valid.
+        let replaced = st.failed_saves.get(&key).is_some_and(|f| !snapshot::is_sidecar(&f.bytes));
+        if replaced { st.failed_saves.remove(&key); }
+        // Outstanding sync obligations follow the replacement. The previous
+        // text generation guard no longer describes this file.
+        if sync || replaced || st.undurable_saves.contains_key(&key) {
+            st.undurable_saves.insert(key, None);
+        }
     }
 
     fn latest_savefile_bytes(&self, key: &Path) -> Option<Arc<[u8]>> {
+        self.latest_write(key).map(|(bytes, _)| bytes)
+    }
+
+    fn latest_write(&self, key: &Path) -> Option<(Arc<[u8]>, Option<SaveGuard>)> {
         let (lock, _) = &*self.shared;
         let st = lock.lock().unwrap();
         if st.append_pending.contains_key(key) || st.append_in_flight.contains(key) {
             return None;
         }
         if let Some(p) = st.save_pending.get(key) {
-            return Some(p.bytes.clone());
+            return Some((p.bytes.clone(), p.guard.clone()));
         }
-        if let Some((_, bytes)) = st.save_in_flight.get(key) {
-            return Some(bytes.clone());
+        if let Some((_, bytes, guard)) = st.save_in_flight.get(key) {
+            return Some((bytes.clone(), guard.clone()));
         }
         if let Some(failed) = st.failed_saves.get(key) {
-            return Some(failed.bytes.clone());
+            return Some((failed.bytes.clone(), failed.guard.clone()));
         }
         None
     }
@@ -648,51 +896,20 @@ impl AsyncIo {
         }
     }
 
-    /// Cancel queued writes to `key` (or children of `key`), close any cached
-    /// worker file descriptors, and wait for any overlapping in-flight I/O.
-    /// Returns true if a queued savefile creation for `key` itself was cancelled.
-    fn before_delete(&self, key: &Path) -> bool {
+    /// Pause queued writes without discarding their data until removal succeeds.
+    fn delete(
+        &self, key: &Path, matches: impl Fn(&Path) -> bool,
+        remove: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<bool> {
         let (lock, cond) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        let mut cancelled_exact = false;
-
-        let match_save: Vec<PathBuf> = st
-            .save_pending
-            .keys()
-            .filter(|p| IoState::path_matches(p, key))
-            .cloned()
-            .collect();
-        for p in match_save {
-            if p == key {
-                cancelled_exact = true;
-            }
-            st.save_pending.remove(&p);
-        }
-        let match_failed: Vec<PathBuf> = st
-            .failed_saves
-            .keys()
-            .filter(|p| IoState::path_matches(p, key))
-            .cloned()
-            .collect();
-        for p in match_failed {
-            st.failed_saves.remove(&p);
-        }
-        st.undurable_saves.retain(|p| !IoState::path_matches(p, key));
-
-        let match_append: Vec<PathBuf> = st
-            .append_pending
-            .keys()
-            .filter(|p| IoState::path_matches(p, key))
-            .cloned()
-            .collect();
-        for p in match_append {
-            st.append_pending.remove(&p);
-        }
+        st.save_order.retain(|p| !matches(p));
+        st.append_order.retain(|p| !matches(p));
 
         let match_open: Vec<PathBuf> = st
             .known_append_ok
             .iter()
-            .filter(|p| IoState::path_matches(p, key))
+            .filter(|p| matches(p))
             .cloned()
             .collect();
         let mut need_notify = false;
@@ -705,24 +922,40 @@ impl AsyncIo {
         if need_notify {
             cond.notify_one();
         }
-        while st.save_in_flight.keys().any(|p| IoState::path_matches(p, key))
-            || st.append_in_flight.iter().any(|p| IoState::path_matches(p, key))
-            || st.close_handles.iter().any(|p| IoState::path_matches(p, key))
+        while st.save_in_flight.keys().any(|p| matches(p))
+            || st.append_in_flight.iter().any(|p| matches(p))
+            || st.close_handles.iter().any(|p| matches(p))
         {
             st = cond.wait(st).unwrap();
         }
-        cancelled_exact
+        drop(st);
+        let result = remove();
+        let mut guard = lock.lock().unwrap();
+        let st = &mut *guard;
+        if result.is_err() {
+            st.save_order.extend(st.save_pending.keys().filter(|p| matches(p)).cloned());
+            for path in st.append_pending.keys().filter(|p| matches(p)) {
+                st.known_append_ok.insert(path.clone());
+                st.append_order.push_back(path.clone());
+            }
+            cond.notify_one();
+            return result;
+        }
+        let cancelled_exact = st.save_pending.contains_key(key);
+        st.save_pending.retain(|p, _| !matches(p));
+        st.append_pending.retain(|p, _| !matches(p));
+        // An in-flight save may have failed or become undurable while we waited.
+        st.failed_saves.retain(|p, _| !matches(p));
+        st.undurable_saves.retain(|p, _| !matches(p));
+        result.map(|removed| removed || cancelled_exact)
     }
 
-    /// Before overwriting `key`, ensure any ancestor file writes finish and any
-    /// queued write/open fd for `key` itself is cancelled and closed.
+    /// Wait for prior writes, then close the append descriptor. An overwrite
+    /// attempt is not proof that any newer bytes reached the destination.
     fn before_overwrite(&self, key: &Path) {
+        self.flush_overlapping(key);
         let (lock, cond) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        st.save_pending.remove(key);
-        st.failed_saves.remove(key);
-        st.undurable_saves.remove(key);
-        st.append_pending.remove(key);
         if st.known_append_ok.remove(key) {
             st.new_handles.remove(key);
             st.close_handles.insert(key.to_path_buf());
@@ -746,17 +979,17 @@ impl AsyncIo {
                 failed.logged = true;
             }
             if now >= failed.retry_after {
-                retry.push((path.clone(), failed.bytes.clone()));
+                retry.push((path.clone(), failed.bytes.clone(), failed.guard.clone()));
             }
         }
-        for (path, bytes) in retry {
+        for (path, bytes, guard) in retry {
             st.failed_saves.remove(&path);
             st.next_seq += 1;
             let seq = st.next_seq;
             if !st.save_pending.contains_key(&path) {
                 st.save_pending.insert(
                     path.clone(),
-                    PendingSave { seq, bytes, durable: false },
+                    PendingSave { seq, bytes, durable: false, guard },
                 );
                 st.save_order.push_back(path);
                 cond.notify_one();
@@ -777,14 +1010,16 @@ impl AsyncIo {
             }
         }
         let failed: Vec<(PathBuf, FailedSave)> = st.failed_saves.drain().collect();
-        let undurable: Vec<PathBuf> = st.undurable_saves.drain().collect();
+        let mut undurable = std::mem::take(&mut st.undurable_saves);
         drop(st);
 
         let mut first_error: Option<String> = None;
         let mut still_failed = Vec::new();
         for (path, mut f) in failed {
-            match crate::persistence::replace(&path, &f.bytes) {
-                Ok(()) => {}
+            match persist_bytes(&path, &f.bytes, true, f.guard.as_ref()) {
+                // A successful durable retry supersedes an older background
+                // rename, possibly made by a now-closed handle.
+                Ok(()) => { undurable.remove(&path); }
                 Err(error) => {
                     let message = format!("write savefile {}: {error}", path.display());
                     if !f.logged {
@@ -804,20 +1039,34 @@ impl AsyncIo {
                 st.failed_saves.insert(path, f);
             }
         }
-        // Sync any previously written non-durable savefiles that still exist.
+        // A fast replacement is not durable until both file and directory
+        // sync succeed. Preserve failed paths for the next explicit flush.
         #[cfg(unix)]
         let mut synced_dirs: HashSet<PathBuf> = HashSet::default();
-        for path in undurable {
-            if let Ok(file) = std::fs::File::open(&path) {
-                let _ = file.sync_all();
+        for (path, text) in undurable {
+            let result = (|| -> std::io::Result<()> {
+                #[cfg(unix)]
+                let (mut file, _) = crate::net::open_regular(&path)?
+                    .ok_or_else(|| std::io::Error::other("expected a regular file"))?;
+                #[cfg(not(unix))]
+                let mut file = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&path)?;
+                if let Some(g) = &text { g.verify_sync(&mut file, &path)?; }
+                if !file.metadata()?.is_file() {
+                    return Err(std::io::Error::other("expected a regular file"));
+                }
+                file.sync_all()?;
                 #[cfg(unix)]
                 if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    if synced_dirs.insert(dir.to_path_buf()) {
-                        if let Ok(d) = std::fs::File::open(dir) {
-                            let _ = d.sync_all();
-                        }
+                    if !synced_dirs.contains(dir) {
+                        std::fs::File::open(dir)?.sync_all()?;
+                        synced_dirs.insert(dir.to_path_buf());
                     }
                 }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                first_error.get_or_insert_with(|| format!("sync savefile {}: {error}", path.display()));
+                lock.lock().unwrap().undurable_saves.insert(path, text);
             }
         }
         match first_error {
@@ -850,18 +1099,13 @@ impl Savefiles {
     }
 
     pub(crate) fn io_append_text(&self, path: &Path, bytes: Vec<u8>) -> bool {
-        let key = canonical_io_key(path);
+        let Ok(key) = resolve_io_key(path) else { return false };
         self.io_worker().append_text(key, bytes)
     }
 
     pub(crate) fn io_append_text_result(&self, path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
-        let key = canonical_io_key(path);
+        let key = resolve_io_key(path)?;
         self.io_worker().append_text_result(key, bytes)
-    }
-
-    pub(crate) fn io_mark_undurable(&self, path: &Path) {
-        let key = canonical_io_key(path);
-        self.io_worker().mark_undurable(key);
     }
 
     pub(crate) fn io_path_pending_exists(&self, path: &Path) -> bool {
@@ -871,7 +1115,7 @@ impl Savefiles {
 
     pub(crate) fn io_latest_savefile_bytes(&self, path: &Path) -> Option<Arc<[u8]>> {
         let io = self.io.get()?;
-        io.latest_savefile_bytes(&canonical_io_key(path))
+        io.latest_savefile_bytes(&canonical_io_key(path)).filter(|b| !snapshot::is_sidecar(b))
     }
 
     pub(crate) fn io_flush_path(&self, path: &Path) {
@@ -886,14 +1130,93 @@ impl Savefiles {
         }
     }
 
-    pub(crate) fn io_before_delete(&self, path: &Path) -> bool {
-        let Some(io) = self.io.get() else { return false };
-        io.before_delete(&canonical_io_key(path))
+    pub(crate) fn io_delete(&mut self, path: &Path) -> bool {
+        // An empty path would otherwise normalize to the entire working tree.
+        if path.file_name().is_none() {
+            return false;
+        }
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_symlink() => {
+                // Unlinking a symlink must not cancel writes to its target.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileTypeExt;
+                    if m.file_type().is_symlink_dir() {
+                        return std::fs::remove_dir(path).is_ok();
+                    }
+                }
+                return std::fs::remove_file(path).is_ok();
+            }
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        };
+        let remove = || {
+            let result = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            match result {
+                Ok(()) => Ok(true),
+                Err(e) if metadata.is_none() && e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        if self.pending.is_empty() && self.io.get().is_none() && self.handles.is_empty() {
+            return remove().unwrap_or(false);
+        }
+        let Ok(key) = resolve_io_key(path) else { return false };
+        // A regular file can be blocking creation of a save directory. Removing
+        // that file must let queued child writes retry. For directories and
+        // not-yet-created trees, fdel still cancels the whole subtree.
+        let recursive = metadata.as_ref().is_none_or(|m| m.is_dir());
+        let matches = |p: &Path| p == key || (recursive && p.starts_with(&key));
+        let result = match self.io.get() {
+            Some(io) => io.delete(&key, matches, remove),
+            None => remove(),
+        };
+        let Ok(removed) = result else { return false };
+        let cancelled = self.pending.contains_key(&key);
+        self.pending.retain(|p, _| !matches(p));
+        // Explicit fdel cancels queued writes and allows an existing handle
+        // to create a fresh file on the next mutation. Failed deletes do not.
+        let reset = |data: &RefCell<Data>| {
+            let mut d = data.borrow_mut();
+            if d.text_guard.is_some() { d.text_guard = Some(Arc::default()); }
+        };
+        if recursive {
+            // Iterate live handles, not every filename ever opened.
+            for handle in self.handles.values() {
+                if handle.data.borrow().disk.as_deref().is_some_and(&matches) {
+                    reset(&handle.data);
+                }
+            }
+        } else if let Some(data) = self.files.get(&key).and_then(std::rc::Weak::upgrade) {
+            reset(&data);
+        }
+        removed || cancelled
     }
 
     pub(crate) fn io_before_overwrite(&self, path: &Path) {
         if let Some(io) = self.io.get() {
             io.before_overwrite(&canonical_io_key(path));
+        }
+    }
+
+    /// Only a successful direct write supersedes pending data. Resolve again
+    /// because an atomic rename can replace a symlink rather than its target.
+    pub(crate) fn io_overwrite_completed(&mut self, path: &Path, sync: bool) {
+        if !sync && self.pending.is_empty() && self.io.get().is_none() { return; }
+        let key = canonical_io_key(path);
+        let replaced = self.pending.get(&key).is_some_and(|d| {
+            !d.borrow().snapshot.as_ref().is_some_and(snapshot::Snapshot::is_paired)
+        });
+        if replaced { self.pending.remove(&key); }
+        if sync || replaced {
+            self.io_worker().overwrite_completed(key, true);
+        } else if let Some(io) = self.io.get() {
+            io.overwrite_completed(key, false);
         }
     }
 
@@ -1198,8 +1521,61 @@ fn value_text(out: &mut Vec<u8>, v: &SVal, indent: Option<usize>) {
     }
 }
 
-fn export_bytes(node: &Node, persist: bool) -> Vec<u8> {
-    fn walk(node: &Node, depth: usize, persist: bool, out: &mut Vec<u8>) {
+// A leading '=' is deliberately invalid to earlier readers. They must fail
+// instead of reopening the file with quotes or escapes as parts of its keys.
+const QUOTED_KEYS: &[u8] = b"\n=dmrun-quoted-keys-v1\n";
+
+#[derive(Clone, Copy, PartialEq)]
+enum TextFormat {
+    ByondFile,
+    ByondString,
+    Legacy,
+    Quoted,
+}
+
+// Check the same budgets as read_text while choosing the key grammar.
+// A directory may be implicit (e.g. a hidden object payload), and a valid
+// imported subtree may become too deep when attached below the root.
+fn disk_format(node: &Node, mut entries: usize, mut values: usize) -> Result<TextFormat, &'static str> {
+    fn value(v: &SVal, remaining: &mut usize, depth: usize) -> Result<(), &'static str> {
+        if depth > MAX_NESTING { return Err("savefile value nesting limit exceeded"); }
+        *remaining = remaining.checked_sub(1).ok_or("savefile value count limit exceeded")?;
+        if let SVal::List(items) | SVal::Alist(items) = v {
+            for (k, v) in items {
+                value(k, remaining, depth + 1)?;
+                if let Some(v) = v { value(v, remaining, depth + 1)?; }
+            }
+        }
+        Ok(())
+    }
+    fn visit(
+        node: &Node, depth: usize, entries: &mut usize, values: &mut usize, format: &mut TextFormat,
+    ) -> Result<bool, &'static str> {
+        if depth > MAX_NESTING { return Err("directory depth limit exceeded"); }
+        let mut stored = node.keep || !node.buf.is_empty();
+        for v in &node.buf { value(v, values, 0)?; }
+        for (name, child) in &node.kids {
+            if !visit(child, depth + 1, entries, values, format)? { continue; }
+            stored = true;
+            if matches!(name.as_str(), "" | "." | "..")
+                || name.bytes().any(|c| c <= b' ' || b"(),=/\\\"".contains(&c))
+            {
+                *format = TextFormat::Quoted;
+            }
+        }
+        if (depth > 0 && stored) || (depth == 0 && !node.buf.is_empty()) {
+            *entries = entries.checked_sub(1).ok_or("directory count limit exceeded")?;
+        }
+        Ok(stored)
+    }
+    let mut format = TextFormat::Legacy;
+    visit(node, 0, &mut entries, &mut values, &mut format)?;
+    Ok(format)
+}
+
+fn write_text(node: &Node, format: TextFormat) -> Vec<u8> {
+    fn walk(node: &Node, depth: usize, format: TextFormat, out: &mut Vec<u8>) {
+        let persist = matches!(format, TextFormat::Legacy | TextFormat::Quoted);
         if !node.buf.is_empty() {
             out.extend_from_slice(b" = ");
             values_text(out, &node.buf, (!persist).then_some(depth + 1));
@@ -1210,25 +1586,85 @@ fn export_bytes(node: &Node, persist: bool) -> Vec<u8> {
                 continue;
             }
             out.resize(out.len() + depth, b'\t');
-            for c in name.bytes() {
-                if !persist && !c.is_ascii_alphanumeric() && !matches!(c, b'.' | b'_') {
-                    out.push(b'\\');
+            match format {
+                TextFormat::Quoted => serde_json::to_writer(&mut *out, name).unwrap(),
+                TextFormat::Legacy => out.extend_from_slice(name.as_bytes()),
+                _ => {
+                    // Stock ExportText(file) quotes each octet, even inside
+                    // UTF-8. A DM string must keep each UTF-8 run together.
+                    for c in name.bytes() {
+                        if !c.is_ascii_alphanumeric() && !matches!(c, b'.' | b'_')
+                            && (c.is_ascii() || format == TextFormat::ByondFile) {
+                            out.push(b'\\');
+                        }
+                        out.push(c);
+                    }
                 }
-                out.push(c);
             }
-            walk(kid, depth + 1, persist, out);
+            walk(kid, depth + 1, format, out);
         }
     }
     let mut out = Vec::new();
+    if format == TextFormat::Quoted {
+        out.extend_from_slice(QUOTED_KEYS);
+    }
     if !node.buf.is_empty() {
         out.push(b'.');
     }
-    walk(node, 0, persist, &mut out);
+    walk(node, 0, format, &mut out);
     out
 }
 
-pub fn export(node: &Node, persist: bool) -> String {
-    dm_text(&export_bytes(node, persist))
+#[cfg(test)]
+fn export_bytes(node: &Node, persist: bool) -> Vec<u8> {
+    let format = if persist {
+        disk_format(node, MAX_NODES, MAX_VALUES).unwrap()
+    } else {
+        TextFormat::ByondFile
+    };
+    write_text(node, format)
+}
+
+fn filedata(header: &str, mut body: String) -> Option<SVal> {
+    // Old DMRun files had no CRC, and their filenames were not URL-encoded.
+    // Stock 516 and the current writer use BYOND's MSB-first CRC, not zlib.
+    let mut fields = HashMap::default();
+    for field in header.split(';').filter(|part| !part.is_empty()) {
+        let (key, value) = field.split_once('=')?;
+        if fields.insert(key, value).is_some() { return None; }
+    }
+    if fields.get("encoding").is_some_and(|&v| v != "base64") { return None; }
+    body.retain(|c| !c.is_ascii_whitespace());
+    let data = crate::natives::decode_base64(&body)?;
+    if let Some(length) = fields.get("length") {
+        if length.parse::<usize>().ok()? != data.len() { return None; }
+    }
+    let name = fields.get("name").copied().unwrap_or("");
+    let name = if let Some(crc) = fields.get("crc32") {
+        let hex = crc.strip_prefix("0x").or_else(|| crc.strip_prefix("0X"))?;
+        if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || u32::from_str_radix(hex, 16).ok()? != crate::byond_auth::byond_crc32(&data) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let mut it = name.bytes();
+        while let Some(c) = it.next() {
+            bytes.push(match c {
+                b'+' => b' ',
+                b'%' => {
+                    let a = (it.next()? as char).to_digit(16)?;
+                    let b = (it.next()? as char).to_digit(16)?;
+                    (a * 16 + b) as u8
+                }
+                c => c,
+            });
+        }
+        String::from_utf8(bytes).ok()?
+    } else {
+        name.to_string()
+    };
+    let kind = if fields.get("ext") == Some(&".dmi") { 3 } else { 0 };
+    Some(SVal::File { name, data, kind })
 }
 
 struct Parser<'a> {
@@ -1252,6 +1688,57 @@ impl Parser<'_> {
         } else {
             false
         }
+    }
+
+    // Directory names and value words have different grammars. The older
+    // disk writer emitted raw names with exactly " = " before a buffer.
+    fn key(&mut self, format: TextFormat) -> Result<Option<String>, String> {
+        let rest = &self.s[self.i..];
+        if format == TextFormat::Quoted && rest.first() == Some(&b'"') {
+            let mut decoder = serde_json::Deserializer::from_slice(rest).into_iter::<String>();
+            let name = decoder.next().ok_or("missing quoted key")?.map_err(|e| e.to_string())?;
+            self.i += decoder.byte_offset();
+            return Ok(Some(name));
+        }
+        let name = if format == TextFormat::Legacy {
+            let line = rest.split(|&c| c == b'\n').next().unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let first = line.iter().position(|&c| c == b'=').unwrap_or(line.len());
+            let end = match line.windows(3).position(|s| s == b" = ") {
+                Some(at) if at < first => at,
+                // An old raw key may contain '='. A compact assignment may
+                // instead contain " = " in its string or list value.
+                Some(at) if !line[first..at].iter().any(|c| matches!(c, b'"' | b'(')) => at,
+                _ => first,
+            };
+            self.i += end;
+            if line[..end].iter().any(|&c| c < b' ') {
+                return Err("invalid control in legacy savefile key".into());
+            }
+            std::str::from_utf8(&line[..end]).map_err(|e| e.to_string())?.to_owned()
+        } else {
+            let mut bytes = Vec::new();
+            while let Some(&c) = self.s.get(self.i) {
+                if c.is_ascii_whitespace() || c == b'=' { break; }
+                self.i += 1;
+                if c == b'\\' {
+                    let &escaped = self.s.get(self.i).ok_or("dangling savefile key escape")?;
+                    if escaped.is_ascii_alphanumeric() {
+                        return Err("ambiguous savefile key escape".into());
+                    }
+                    self.i += 1;
+                    bytes.push(escaped);
+                } else {
+                    bytes.push(c);
+                }
+            }
+            String::from_utf8(bytes).map_err(|e| e.to_string())?
+        };
+        if name == "." { return Ok(None); }
+        if format == TextFormat::Quoted || matches!(name.as_str(), "" | "..") || name.contains('/') {
+            return Err("invalid savefile entry name".into());
+        }
+        Ok(Some(name))
     }
 
     fn string(&mut self) -> Option<String> {
@@ -1278,7 +1765,7 @@ impl Parser<'_> {
                     if braced {
                         self.i += 1;
                     }
-                    return Some(String::from_utf8_lossy(&out).into_owned());
+                    return String::from_utf8(out).ok();
                 }
                 c => out.push(c),
             }
@@ -1286,13 +1773,13 @@ impl Parser<'_> {
         None
     }
 
-    fn word(&mut self) -> String {
+    fn word(&mut self) -> Option<&str> {
         self.ws();
         let start = self.i;
         while self.i < self.s.len() && !matches!(self.s[self.i], b',' | b')' | b'(' | b'=' | b'\n' | b' ' | b'\t' | b'\r') {
             self.i += 1;
         }
-        String::from_utf8_lossy(&self.s[start..self.i]).into_owned()
+        std::str::from_utf8(&self.s[start..self.i]).ok()
     }
 
     fn value(&mut self, depth: usize) -> Option<SVal> {
@@ -1302,17 +1789,18 @@ impl Parser<'_> {
         match self.s.get(self.i)? {
             b'"' | b'{' => self.string().map(SVal::Text),
             _ => {
-                let w = self.word();
-                match w.as_str() {
+                match self.word()? {
                     "null" => Some(SVal::Null),
-                    "list" | "alist" => {
+                    w @ ("list" | "alist") => {
                         let list = if w == "alist" { SVal::Alist } else { SVal::List };
-                        self.eat(b'(');
+                        if !self.eat(b'(') { return None; }
                         let mut items = Vec::new();
                         if self.eat(b')') {
                             return Some(list(items));
                         }
                         loop {
+                            // ExportText wraps long lists at item boundaries.
+                            while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) { self.i += 1; }
                             let k = self.value(depth + 1)?;
                             let v = if self.eat(b'=') { Some(self.value(depth + 1)?) } else { None };
                             items.push((k, v));
@@ -1326,9 +1814,9 @@ impl Parser<'_> {
                         Some(list(items))
                     }
                     "object" => {
-                        self.eat(b'(');
+                        if !self.eat(b'(') { return None; }
                         let p = self.string()?;
-                        self.eat(b')');
+                        if !self.eat(b')') { return None; }
                         Some(SVal::Obj(p))
                     }
                     "filedata" => {
@@ -1337,16 +1825,7 @@ impl Parser<'_> {
                         if !self.eat(b',') { return None; }
                         let body = self.string()?;
                         if !self.eat(b')') { return None; }
-                        let length = header.split(';').find_map(|p| p.strip_prefix("length="));
-                        let length = length.map(str::parse::<usize>).transpose().ok()?;
-                        if length.is_some_and(|len| len > body.len()) { return None; }
-                        let name = header.split(';').find_map(|p| p.strip_prefix("name=")).unwrap_or("").to_string();
-                        let data = base64_decode(&body);
-                        if length.is_some_and(|len| len != data.len()) { return None; }
-                        let kind = if header.split(';').any(|p| p == "ext=.dmi") { 3 } else { 0 };
-                        // Older dmrun files preceded the crc32 header and stored raw filenames.
-                        let name = if header.contains(";crc32=") { crate::natives::url_decode(&name) } else { name };
-                        Some(SVal::File { name, data, kind })
+                        filedata(&header, body)
                     }
                     w if w.starts_with('/') => Some(SVal::Path(w.to_string())),
                     w => {
@@ -1364,28 +1843,35 @@ impl Parser<'_> {
 }
 
 /// ImportText: lines of `name = value[,value...]` or `name`, nested by tabs.
-pub fn import(text: &str, into: &mut Node) -> Result<(), String> {
-    if text.len() > MAX_SAVE_BYTES { return Err("savefile exceeds size limit".into()); }
-    let bytes = text.as_bytes();
+fn read_text(bytes: &[u8], into: &mut Node, format: TextFormat) -> Result<(), String> {
+    read_text_at(bytes, into, format, 0)
+}
+
+fn read_text_at(bytes: &[u8], into: &mut Node, format: TextFormat, base: usize) -> Result<(), String> {
+    if base > MAX_NESTING { return Err("directory depth limit exceeded".into()); }
+    if bytes.len() > MAX_SAVE_BYTES { return Err("savefile exceeds size limit".into()); }
+    if format != TextFormat::ByondFile {
+        std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    }
     let mut p = Parser { s: bytes, i: 0, remaining: MAX_VALUES };
     let mut entries = 0;
-    // The chain of directories at each indentation depth.
-    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+    let mut path = Vec::new();
+    let mut siblings = vec![HashSet::default()];
     while p.i < bytes.len() {
         let mut depth = 0;
         while p.i < bytes.len() && bytes[p.i] == b'\t' {
             depth += 1;
             p.i += 1;
         }
-        p.ws();
+        if format == TextFormat::ByondString || format == TextFormat::ByondFile { p.ws(); }
         if p.i >= bytes.len() {
             break;
         }
-        if bytes[p.i] == b'\n' {
-            p.i += 1;
+        if bytes[p.i] == b'\n' || bytes[p.i..].starts_with(b"\r\n") {
+            p.i += if bytes[p.i] == b'\r' { 2 } else { 1 };
             continue;
         }
-        if bytes[p.i..].starts_with(b"//") {
+        if format != TextFormat::Quoted && bytes[p.i..].starts_with(b"//") {
             while p.i < bytes.len() && bytes[p.i] != b'\n' {
                 p.i += 1;
             }
@@ -1393,28 +1879,34 @@ pub fn import(text: &str, into: &mut Node) -> Result<(), String> {
         }
         entries += 1;
         if entries > MAX_NODES { return Err("directory count limit exceeded".into()); }
-        let name = p.word();
-        if name.is_empty() { return Err("missing savefile entry name".into()); }
-        let parent = stack[depth.min(stack.len() - 1)].clone();
-        let path: Vec<String> = if name == "." { parent.clone() } else { parent.iter().cloned().chain([name]).collect() };
-        if path.len() > MAX_NESTING { return Err("directory depth limit exceeded".into()); }
+        if depth > path.len() { return Err("invalid savefile indentation".into()); }
+        path.truncate(depth);
+        siblings.truncate(depth + 1);
+        if let Some(name) = p.key(format)? {
+            if base + depth >= MAX_NESTING { return Err("directory depth limit exceeded".into()); }
+            if !siblings[depth].insert(name.clone()) { return Err("duplicate savefile key".into()); }
+            path.push(name);
+            siblings.push(HashSet::default());
+        } else if entries != 1 {
+            return Err("unexpected savefile root".into());
+        }
         let node = into.at_mut(&path);
         if p.eat(b'=') {
             let mut buf = vec![p.value(0).ok_or("bad savefile value")?];
             while p.eat(b',') {
                 buf.push(p.value(0).ok_or("bad savefile value")?);
             }
-            node.locations.clear();
+            node.clear_buffer();
             node.buf = buf;
         } else {
+            if path.is_empty() { return Err("missing root value".into()); }
             node.keep = true;
         }
         p.ws();
-        if p.i < bytes.len() && bytes[p.i] == b'\n' {
+        if p.i < bytes.len() {
+            if bytes[p.i] != b'\n' { return Err("trailing data on savefile line".into()); }
             p.i += 1;
         }
-        stack.truncate(depth + 1);
-        stack.push(path);
     }
     Ok(())
 }
@@ -1424,17 +1916,17 @@ pub fn import(text: &str, into: &mut Node) -> Result<(), String> {
 mod binary {
     use super::*;
 
-    struct Cursor<'a> {
+    pub(super) struct Cursor<'a> {
         bytes: &'a [u8],
         pos: usize,
     }
 
     impl<'a> Cursor<'a> {
-        fn new(bytes: &'a [u8]) -> Self {
+        pub(super) fn new(bytes: &'a [u8]) -> Self {
             Self { bytes, pos: 0 }
         }
 
-        fn take(&mut self, size: usize) -> Result<&'a [u8], String> {
+        pub(super) fn take(&mut self, size: usize) -> Result<&'a [u8], String> {
             let end = self.pos.checked_add(size).ok_or("size overflow")?;
             let slice = self
                 .bytes
@@ -1444,16 +1936,17 @@ mod binary {
             Ok(slice)
         }
 
-        fn byte(&mut self) -> Result<u8, String> {
+        pub(super) fn byte(&mut self) -> Result<u8, String> {
             Ok(self.take(1)?[0])
         }
+        pub(super) fn done(&self) -> bool { self.pos == self.bytes.len() }
         fn short(&mut self) -> Result<u16, String> {
             Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
         }
-        fn word(&mut self) -> Result<u32, String> {
+        pub(super) fn word(&mut self) -> Result<u32, String> {
             Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
         }
-        fn number(&mut self) -> Result<f32, String> {
+        pub(super) fn number(&mut self) -> Result<f32, String> {
             Ok(f32::from_bits(self.word()?))
         }
         fn string_bytes(&mut self) -> Result<&'a [u8], String> {
@@ -1763,6 +2256,7 @@ mod binary {
                     buffer.value(0).map_err(|e| format!("directory {id} ({name:?}), block at {offset}: {e}"))?;
                 buffer.node.buf.push(value);
             }
+            node.stock_prefix = node.buf.len();
             if entries.insert(id, Entry { name, node, parent }).is_some() {
                 return Err(format!("duplicate live directory ID {id}"));
             }
@@ -1814,6 +2308,12 @@ impl Vm {
 
     /// new /savefile(filename, timeout)
     pub fn savefile_open(&mut self, id: ObjId, args: &[Value]) -> RtResult<()> {
+        // Reopening the same path may return the very same Rc.
+        if let Some(h) = self.ext.sf.handles.get(&id) {
+            if self.ext.sf.graphs.keys().any(|&(_, handle)| handle == id) {
+                return h.reject(self.graph_id(id), "savefile closed or reopened during Write or Read");
+            }
+        }
         let arg = args.first().cloned().unwrap_or(Value::Null);
         let (name, data) = match &arg {
             Value::Null => (format!("{:X}", crate::natives::rand_below(u32::MAX)), Rc::new(RefCell::new(Data::default()))),
@@ -1834,22 +2334,42 @@ impl Vm {
                 let name = self.flat(&arg).to_string();
                 let norm = name.replace('\\', "/");
                 let path = PathBuf::from(&norm);
-                let key = canonical_io_key(&path);
+                let key = match resolve_io_key(&path) {
+                    Ok(key) => key,
+                    Err(e) => return err(format!("open savefile {name}: {e}")),
+                };
                 let shared = self.ext.sf.files.get(&key).and_then(|w| w.upgrade());
                 let data = match shared {
                     Some(d) => d,
                     None => {
                         let mut data = Data { disk: Some(key.clone()), ..Default::default() };
-                        if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(&key) {
+                        let mut queued = self.ext.sf.io.get().and_then(|io| io.latest_write(&key));
+                        // A new handle needs the hash of the committed generation.
+                        // Never treat a failed guarded write as an on-disk snapshot.
+                        if queued.as_ref().is_some_and(|(bytes, _)| snapshot::is_snapshot(bytes)) {
+                            self.ext.sf.io_flush_path(&key);
+                            if self.ext.sf.io.get().and_then(|io| io.latest_savefile_bytes(&key)).is_some() {
+                                return err(format!("uncommitted snapshot for {name}; check previous save failure"));
+                            }
+                            queued = None;
+                        }
+                        if let Some((bytes, guard)) = queued {
+                            if let Some(SaveGuard::Text(g)) = guard { data.text_guard = Some(g); }
                             if let Err(e) = data.load(&bytes) { return err(format!("invalid savefile {name}: {e}")); }
                         } else {
                             self.ext.sf.io_flush_path(&key);
-                            match crate::net::CachedFile::from(path).read_vec(MAX_SAVE_BYTES) {
-                                Ok(bytes) => {
-                                    if let Err(e) = data.load(&bytes) { return err(format!("invalid savefile {name}: {e}")); }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            let (bytes, stamp) = match generation::read(&path) {
+                                Ok(read) => read,
                                 Err(e) => return err(format!("open savefile {name}: {e}")),
+                            };
+                            let enabled = std::env::var_os("DMRUN_BINARY_SAVEFILE_SIDECARS").as_deref()
+                                == Some(std::ffi::OsStr::new("1"));
+                            if let Err(e) = snapshot::load_disk(&mut data, &bytes, &key, enabled) {
+                                eprintln!("[savefile] invalid savefile {name}: {e}");
+                                return err(format!("invalid savefile {name}: {e}"));
+                            }
+                            if data.binary_version.is_none() {
+                                data.text_guard = Some(generation::Guard::opened(&bytes, stamp));
                             }
                         }
                         let d = Rc::new(RefCell::new(data));
@@ -1861,8 +2381,43 @@ impl Vm {
             }
         };
         let pending_version = Cell::new(data.borrow().binary_version);
-        self.ext.sf.handles.insert(id, Handle { data, name, version: Cell::default(), pending_version, cd: Vec::new(), pos: 0, fresh: true });
+        self.ext.sf.handles.insert(id, Handle {
+            data, name, version: Cell::default(), pending_version,
+            cursor: Stream { cd: Vec::new(), pos: 0, fresh: true }, callbacks: HashMap::default(),
+        });
         Ok(())
+    }
+
+    /// An explicit DM Flush may postpone an in-progress object. A checkpoint,
+    /// handoff or final flush must never report that postponement as success.
+    pub(crate) fn flush_savefiles_at_exit(&mut self) -> RtResult<()> {
+        self.flush_savefiles(true)?;
+        if self.ext.sf.graphs.values().any(|g| g.writing.is_some()) || self.ext.sf.deferred_exit.is_some() {
+            return err("savefile Write or deferred shutdown still active");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn defer_savefile_exit(&mut self, reboot: bool) -> bool {
+        let Some(task) = self.gc_task() else { return false };
+        if let Some((owner, _)) = self.ext.sf.deferred_exit { return owner == task; }
+        if !self.ext.sf.graphs.iter().any(|(&(owner, _), g)| owner == task && g.writing.is_some()) {
+            return false;
+        }
+        self.ext.sf.deferred_exit.get_or_insert((task, reboot));
+        true
+    }
+
+    pub(crate) fn finish_savefile_exit(&mut self, task: u64) -> RtResult<()> {
+        if self.ext.sf.deferred_exit.is_none_or(|(owner, _)| owner != task) { return Ok(()); }
+        let Some((_, reboot)) = self.ext.sf.deferred_exit.take() else { return Ok(()) };
+        if reboot {
+            self.prepare_reboot()?;
+            crate::reboot()
+        }
+        self.flush_extension_audit();
+        self.flush_savefiles_at_exit()?;
+        crate::exit_world(0, None)
     }
 
     /// Explicit flushes (`force = true`) drain all queued background I/O and
@@ -1871,82 +2426,52 @@ impl Vm {
     /// background writer thread so the tick thread never blocks on fsync.
     pub fn flush_savefiles(&mut self, force: bool) -> RtResult<()> {
         let now = Instant::now();
+        if force && self.ext.sf.graphs.values().any(|g| g.writing.is_some()) {
+            for handle in self.ext.sf.handles.values() {
+                let mut data = handle.data.borrow_mut();
+                if !data.writes.is_empty() { data.object_flush = true; }
+            }
+        }
         if !force {
             if let Some(io) = self.ext.sf.io.get() {
                 io.poll_background_failures(now);
             }
-            if self.ext.sf.pending.is_empty() {
-                return Ok(());
-            }
-            let pending = std::mem::take(&mut self.ext.sf.pending);
-            let mut keep = HashMap::default();
-            for (path, data) in pending {
-                let mut d = data.borrow_mut();
-                if d.retry_after.is_some_and(|deadline| now < deadline) {
-                    drop(d);
-                    keep.insert(path, data);
-                    continue;
-                }
-                let text = format!("{MARKER}{}", export(&d.root, true));
-                let bytes: Arc<[u8]> = text.into_bytes().into();
-                if let Err(message) = self.ext.sf.io_worker().enqueue_save(path.clone(), bytes, false) {
-                    if d.retry_after.is_none() {
-                        eprintln!("[savefile] {message}");
-                    }
-                    d.retry_after = Some(now + Duration::from_secs(1));
-                    drop(d);
-                    keep.insert(path, data);
-                } else {
-                    d.retry_after = None;
-                }
-            }
-            self.ext.sf.pending = keep;
-            return Ok(());
+            if self.ext.sf.pending.is_empty() { return Ok(()); }
+            self.ext.sf.io_worker();
         }
-
         let mut first_error = None;
         let pending = std::mem::take(&mut self.ext.sf.pending);
         let mut keep = HashMap::default();
-        if let Some(io) = self.ext.sf.io.get() {
-            for (path, data) in pending {
-                let mut d = data.borrow_mut();
-                let text = format!("{MARKER}{}", export(&d.root, true));
-                let bytes: Arc<[u8]> = text.into_bytes().into();
-                if let Err(message) = io.enqueue_save(path.clone(), bytes, true) {
-                    if d.retry_after.is_none() {
-                        eprintln!("[savefile] {message}");
-                    }
-                    first_error.get_or_insert(message);
+        let io = self.ext.sf.io.get();
+        for (path, data) in pending {
+            let mut d = data.borrow_mut();
+            // A Write() callback can sleep or Flush. Never publish a partial
+            // object graph: honour an explicit barrier when its outer write
+            // returns. Other files can still flush independently.
+            if !d.writes.is_empty() {
+                d.object_flush |= force;
+                drop(d);
+                keep.insert(path, data);
+                continue;
+            }
+            if !force && d.retry_after.is_some_and(|deadline| now < deadline) {
+                drop(d);
+                keep.insert(path, data);
+                continue;
+            }
+            match d.persist(&path, io, force) {
+                Ok(()) => d.retry_after = None,
+                Err(message) => {
+                    if d.retry_after.is_none() { eprintln!("[savefile] {message}"); }
+                    if force { first_error.get_or_insert(message); }
                     d.retry_after = Some(now + Duration::from_secs(1));
                     drop(d);
                     keep.insert(path, data);
-                } else {
-                    d.retry_after = None;
                 }
             }
-            if let Err(message) = io.flush_all_durable() {
-                first_error.get_or_insert(message);
-            }
-        } else {
-            for (path, data) in pending {
-                let mut d = data.borrow_mut();
-                let text = format!("{MARKER}{}", export(&d.root, true));
-                match crate::persistence::replace(&path, text.as_bytes()) {
-                    Ok(()) => {
-                        d.retry_after = None;
-                    }
-                    Err(error) => {
-                        let message = format!("write savefile {}: {error}", path.display());
-                        if d.retry_after.is_none() {
-                            eprintln!("[savefile] {message}");
-                        }
-                        first_error.get_or_insert(message);
-                        d.retry_after = Some(now + Duration::from_secs(1));
-                        drop(d);
-                        keep.insert(path, data);
-                    }
-                }
-            }
+        }
+        if let Some(io) = io.filter(|_| force) {
+            if let Err(message) = io.flush_all_durable() { first_error.get_or_insert(message); }
         }
         self.ext.sf.pending = keep;
         if let Some(message) = first_error {
@@ -1964,17 +2489,18 @@ impl Vm {
     pub fn savefile_var(&self, id: ObjId, name: &str) -> Option<Value> {
         let h = self.ext.sf.handles.get(&id)?;
         if matches!(name, "cd" | "dir" | "eof") { h.touch(); }
+        let cursor = h.stream(self.graph_id(id).0);
         Some(match name {
-            "cd" => Value::str(&format!("/{}", h.cd.join("/"))),
+            "cd" => Value::str(&format!("/{}", cursor.cd.join("/"))),
             "name" => Value::str(&h.name),
             "eof" => {
                 let d = h.data.borrow();
-                let len = d.root.at(&h.cd).map_or(0, |n| n.buf.len());
-                Value::bool(h.pos >= len)
+                let len = d.root.at(&cursor.cd).map_or(0, |n| n.buf.len());
+                Value::bool(cursor.pos >= len)
             }
             "dir" => {
                 let d = h.data.borrow();
-                let names: Vec<Value> = d.root.at(&h.cd).map(|n| n.kids.iter().filter(|(k, _)| !k.starts_with('.')).map(|(k, _)| Value::str(k)).collect()).unwrap_or_default();
+                let names: Vec<Value> = d.root.at(&cursor.cd).map(|n| n.kids.iter().filter(|(k, _)| !k.starts_with('.')).map(|(k, _)| Value::str(k)).collect()).unwrap_or_default();
                 let l = Value::list(names);
                 if let Value::List(r) = &l {
                     r.borrow_mut().set_savedir_of(id);
@@ -1990,30 +2516,47 @@ impl Vm {
     /// Returns false when `name` is not a savefile var.
     pub fn savefile_set_var(&mut self, id: ObjId, name: &str, v: &Value) -> bool {
         let text = self.flat(v).to_string();
+        let owner = self.graph_id(id);
         let Some(h) = self.ext.sf.handles.get_mut(&id) else { return false };
         if matches!(name, "cd" | "eof") { h.touch(); }
         match name {
             "byond_version" => h.version.set((v.as_num().unwrap_or(0.0), h.version.get().1)),
             "byond_build" => h.version.set((h.version.get().0, v.as_num().unwrap_or(0.0))),
             "cd" => {
-                h.cd = resolve(&h.cd, &text);
-                h.pos = 0;
-                h.fresh = true;
+                let cursor = h.stream_mut(owner.0);
+                cursor.cd = resolve(&cursor.cd, &text);
+                cursor.pos = 0;
+                cursor.fresh = true;
             }
             "eof" => {
+                let cursor = h.callbacks.get_mut(&owner.0).unwrap_or(&mut h.cursor);
                 let n = v.as_num().unwrap_or(0.0);
+                // An out-of-range cd has no buffer. Do not materialize it on eof.
+                if cursor.cd.len() > MAX_NESTING { return true; }
                 let mut d = h.data.borrow_mut();
-                let node = d.root.at_mut(&h.cd);
+                if n < 0.0 && self.ext.sf.graphs.get(&owner).is_some_and(|g| g.is_object_type(&cursor.cd)) {
+                    d.fail(owner);
+                    eprintln!("[savefile] cannot clear an active object type");
+                    return true;
+                }
+                if n < 0.0 && d.conflicts(owner, &cursor.cd) {
+                    d.fail(owner);
+                    eprintln!("[savefile] refused eof mutation during another Write");
+                    return true;
+                }
+                let node = d.root.at_mut(&cursor.cd);
                 if n < 0.0 {
-                    node.locations.clear();
-                    node.buf.clear();
-                    h.queue_write(&d, &mut self.ext.sf.pending);
-                    h.pos = 0;
+                    cursor.pos = 0;
+                    let changed = !node.buf.is_empty();
+                    node.clear_buffer();
+                    if changed || !d.read_only_binary {
+                        h.queue_write(&d, &h.stream(owner.0).cd, &mut self.ext.sf.pending);
+                    }
                 } else if n > 0.0 {
-                    h.pos = node.buf.len();
-                    h.fresh = false;
+                    cursor.pos = node.buf.len();
+                    cursor.fresh = false;
                 } else {
-                    h.pos = 0;
+                    cursor.pos = 0;
                 }
             }
             _ => return false,
@@ -2022,83 +2565,200 @@ impl Vm {
     }
 
     /// `F.dir.Add(name)` / `F.dir.Remove(name)`.
-    pub fn savefile_dir_edit(&mut self, id: ObjId, add: bool, names: &[Value]) {
+    pub fn savefile_dir_edit(&mut self, id: ObjId, add: bool, names: &[Value]) -> RtResult<()> {
         let names: Vec<String> = names.iter().map(|n| self.flat(n).to_string()).collect();
-        let Some(h) = self.ext.sf.handles.get(&id) else { return };
+        let Some(h) = self.ext.sf.handles.get(&id) else { return Ok(()) };
         h.touch();
+        let owner = self.graph_id(id);
+        let cursor = h.stream(owner.0);
+        if names.is_empty() { return Ok(()); }
+        if cursor.cd.len() >= MAX_NESTING {
+            return if add { h.reject(owner, "directory depth limit exceeded") } else { Ok(()) };
+        }
         let mut d = h.data.borrow_mut();
-        let node = d.root.at_mut(&h.cd);
+        if !d.writes.is_empty() && names.iter().any(|name| {
+            let mut path = cursor.cd.clone();
+            path.push(name.clone());
+            d.conflicts(owner, &path)
+                || (!add && self.ext.sf.graphs.get(&owner).is_some_and(|g| g.protects(&d.root, &path, true)))
+        }) {
+            d.fail(owner);
+            return err("savefile directory in use by an active Write");
+        }
+        let node = d.root.at_mut(&cursor.cd);
+        let mut changed = false;
         for n in names {
             if add {
-                node.child_mut(&n).keep = true;
+                let child = node.child_mut(&n);
+                changed |= !child.keep;
+                child.keep = true;
             } else {
+                let before = node.kids.len();
                 node.kids.retain(|(k, _)| *k != n);
+                changed |= node.kids.len() != before;
             }
         }
-        h.queue_write(&d, &mut self.ext.sf.pending);
+        // The operator uses read-only binary mutation warnings to veto a
+        // restart. Idempotent directory cleanup must not trigger that veto.
+        if changed || !d.read_only_binary {
+            h.queue_write(&d, &cursor.cd, &mut self.ext.sf.pending);
+        }
+        Ok(())
     }
 
-    fn sf_begin(&mut self) {
-        self.ext.sf.depth += 1;
+    fn graph_id(&self, sf: ObjId) -> GraphId {
+        (self.gc_task().unwrap_or(0), sf)
     }
 
-    fn sf_end(&mut self) {
-        self.ext.sf.depth -= 1;
-        if self.ext.sf.depth == 0 {
-            let written = std::mem::take(&mut self.ext.sf.written);
-            let read = std::mem::take(&mut self.ext.sf.read);
-            for id in written.into_keys() {
-                self.gc_release_id(id);
+    fn graph(&mut self, sf: ObjId) -> &mut Graph {
+        let key = self.graph_id(sf);
+        self.ext.sf.graphs.get_mut(&key).expect("active savefile operation")
+    }
+
+    fn sf_begin(&mut self, key: GraphId) -> usize {
+        let g = self.ext.sf.graphs.entry(key).or_default();
+        g.depth += 1;
+        g.depth - 1
+    }
+
+    fn sf_end(&mut self, key: GraphId) {
+        let g = self.ext.sf.graphs.get_mut(&key).unwrap();
+        g.depth -= 1;
+        if g.depth == 0 {
+            let g = self.ext.sf.graphs.remove(&key).unwrap();
+            self.release_savefile_roots(g);
+        }
+    }
+
+    fn release_savefile_roots(&mut self, g: Graph) {
+        for id in g.written.into_keys() { self.gc_release_id(id); }
+        for value in g.read.into_values() { self.gc_release(&value); }
+    }
+
+    fn start_object_write(&mut self, owner: GraphId, path: &[String], replace: bool) {
+        let data = &self.ext.sf.handles[&owner.1].data;
+        let g = self.ext.sf.graphs.get_mut(&owner).unwrap();
+        g.writing.get_or_insert_with(|| data.clone());
+        ObjectUndo::begin(&mut data.borrow_mut(), owner, path, replace);
+    }
+
+    /// A Rust panic destroys the local WritePlan before the scheduler sees
+    /// it. Roll back this task's active directories in reverse order. A
+    /// sleeping sibling can own a disjoint subtree in the very same file.
+    pub(crate) fn abort_savefile_task(&mut self, task: u64) {
+        self.ext.sf.cancel_exit(task);
+        let owners: Vec<_> = self.ext.sf.graphs.keys().copied().filter(|k| k.0 == task).collect();
+        let mut flush = false;
+        for owner in owners {
+            if let Some(h) = self.ext.sf.handles.get_mut(&owner.1) {
+                h.callbacks.remove(&task);
             }
-            for (_, value) in read {
-                self.gc_release(&value);
+            let Some(g) = self.ext.sf.graphs.remove(&owner) else { continue };
+            if let Some(data) = &g.writing {
+                let mut d = data.borrow_mut();
+                while let Some(slot) = d.writes.iter().rposition(|w| w.owner == owner) {
+                    let w = d.writes.remove(slot);
+                    w.undo.restore(&mut d.root, &w.path);
+                }
+                if d.writes.is_empty() { flush |= std::mem::take(&mut d.object_flush); }
+            }
+            self.release_savefile_roots(g);
+        }
+        if flush {
+            if let Err(e) = self.flush_savefiles(true) {
+                eprintln!("[savefile] post-rollback flush failed: {}", e.msg);
             }
         }
     }
 
     /// `F << v` (path None) or `F["path"] << v`.
     pub fn savefile_write(&mut self, id: ObjId, path: Option<&str>, v: &Value) -> RtResult<()> {
-        let Some(h) = self.ext.sf.handles.get_mut(&id) else { return err("not a savefile") };
+        let Some(h) = self.ext.sf.handles.get(&id) else { return err("not a savefile") };
         h.touch();
+        let owner = self.graph_id(id);
+        let cursor = h.stream(owner.0);
         let target = match path {
-            Some(p) => resolve(&h.cd, p),
-            None => h.cd.clone(),
+            Some(p) => resolve(&cursor.cd, p),
+            None => cursor.cd.clone(),
         };
-        let replace = path.is_some() || h.fresh;
-        if path.is_none() {
-            h.fresh = false;
+        let replace = path.is_some() || cursor.fresh;
+        if replace && self.ext.sf.graphs.get(&owner).is_some_and(|g| g.protects(&h.data.borrow().root, &target, false)) {
+            return h.reject(owner, "cannot replace an active savefile object reference");
         }
-        {
-            let mut d = h.data.borrow_mut();
-            let node = d.root.at_mut(&target);
-            if replace {
-                node.locations.clear();
-                node.buf.clear();
-                node.kids.retain(|(k, _)| !k.starts_with('.'));
+        if h.data.borrow().conflicts(owner, &target) {
+            return h.reject(owner, "savefile target in use by another Write");
+        }
+        if target.len() > MAX_NESTING { return h.reject(owner, "directory depth limit exceeded"); }
+        // Write can delete or reopen the handle. Always unwind the original
+        // transaction, never a newly installed handle's data or cursor.
+        let data = h.data.clone();
+        let mut plan = WritePlan { owner, replace, remaining: MAX_VALUES, started: false };
+        let depth = self.sf_begin(owner);
+        let result = self.to_sval(id, &target, v, depth, &mut plan);
+        let applied = self.finish_savefile_write(data, &target, path.is_none(), plan, result);
+        self.sf_end(owner);
+        applied
+    }
+
+    fn finish_savefile_write(
+        &mut self, data: Rc<RefCell<Data>>, target: &[String], stream: bool,
+        plan: WritePlan, result: RtResult<SVal>,
+    ) -> RtResult<()> {
+        let owner = plan.owner;
+        let id = owner.1;
+        let mut d = data.borrow_mut();
+        let mut flush = false;
+        if plan.started {
+            let slot = d.writes.iter().rposition(|w| w.owner == owner).unwrap();
+            let record = d.writes.remove(slot);
+            if !d.writes.iter().any(|w| w.owner == owner) {
+                self.ext.sf.graphs.get_mut(&owner).unwrap().writing = None;
             }
-            h.queue_write(&d, &mut self.ext.sf.pending);
+            let failed = record.failed || result.is_err();
+            if d.writes.is_empty() {
+                flush = std::mem::take(&mut d.object_flush);
+            }
+            if failed {
+                self.ext.sf.cancel_exit(owner.0);
+                record.undo.restore(&mut d.root, target);
+                d.fail(owner);
+                drop(d);
+                if flush { self.flush_savefiles(true)?; }
+                result?;
+                return err("savefile object Write failed; previous buffer retained");
+            }
+        } else if result.is_err() {
+            d.fail(owner);
+        } else if plan.replace {
+            let node = d.root.at_mut(target);
+            node.clear_buffer();
+            node.kids.retain(|(k, _)| !k.starts_with('.'));
         }
-        self.sf_begin();
-        let r = self.to_sval(id, &target, v, self.ext.sf.depth);
-        self.sf_end();
-        let sval = r?;
-        let h = self.ext.sf.handles.get_mut(&id).unwrap();
-        let mut d = h.data.borrow_mut();
-        d.root.at_mut(&target).buf.push(sval);
-        // An object's DM Write() can sleep or flush while to_sval is running.
-        h.queue_write(&d, &mut self.ext.sf.pending);
-        if path.is_none() {
-            h.pos = d.root.at(&target).map_or(0, |n| n.buf.len());
+        let value = result?;
+        let Some(h) = self.ext.sf.handles.get_mut(&id).filter(|h| Rc::ptr_eq(&h.data, &data)) else {
+            return err("savefile closed or reopened during Write");
+        };
+        let node = d.root.at_mut(target);
+        node.buf.push(value);
+        if stream {
+            let cursor = h.stream_mut(owner.0);
+            cursor.fresh = false;
+            cursor.pos = node.buf.len();
         }
+        h.queue_write(&d, target, &mut self.ext.sf.pending);
+        drop(d);
+        if flush { self.flush_savefiles(true)?; }
         Ok(())
     }
 
-    fn to_sval(&mut self, sf: ObjId, at: &[String], v: &Value, depth: usize) -> RtResult<SVal> {
+    fn to_sval(&mut self, sf: ObjId, at: &[String], v: &Value, depth: usize, plan: &mut WritePlan) -> RtResult<SVal> {
         if depth > MAX_NESTING { return err("savefile value nesting limit exceeded"); }
         if let Value::Icon(id) = v {
             let file = self.icon_resource(*id);
-            return self.to_sval(sf, at, &file, depth + 1);
+            return self.to_sval(sf, at, &file, depth, plan);
         }
+        if plan.remaining == 0 { return err("savefile value count limit exceeded"); }
+        plan.remaining -= 1;
         Ok(match v {
             Value::Null => SVal::Null,
             Value::Num(n) => SVal::Num(*n),
@@ -2120,9 +2780,9 @@ impl Vm {
                 };
                 let mut out = Vec::new();
                 for (k, a) in items.iter().zip(assoc) {
-                    let k = self.to_sval(sf, at, k, depth + 1)?;
+                    let k = self.to_sval(sf, at, k, depth + 1, plan)?;
                     let a = match a {
-                        Some(a) => Some(self.to_sval(sf, at, &a, depth + 1)?),
+                        Some(a) => Some(self.to_sval(sf, at, &a, depth + 1, plan)?),
                         None => None,
                     };
                     out.push((k, a));
@@ -2131,19 +2791,33 @@ impl Vm {
             }
             Value::Ref(oid) if self.obj(*oid).is_some() => {
                 let oid = *oid;
-                if let Some(dir) = self.ext.sf.written.get(&oid) {
+                if let Some(dir) = self.graph(sf).written.get(&oid) {
                     return Ok(SVal::Obj(relative(at, dir)));
                 }
+                // The object needs both .N and .N/type. A backreference
+                // above does not allocate any directories.
+                if at.len() + 2 > MAX_NESTING { return err("directory depth limit exceeded"); }
+                if !plan.started {
+                    self.start_object_write(plan.owner, at, plan.replace);
+                    plan.started = true;
+                }
                 // A new hidden directory ".N" beside the value.
-                let n = {
+                let name = {
                     let h = &self.ext.sf.handles[&sf];
                     let d = h.data.borrow();
-                    d.root.at(at).map_or(0, |n| n.kids.iter().filter(|(k, _)| k.starts_with('.')).count())
+                    // A stock file or directory edit can leave a gap in
+                    // .N. The count alone could replace an unrelated object.
+                    let node = d.root.at(at);
+                    let mut n = node.map_or(0, |n| n.kids.iter().filter(|(k, _)| k.starts_with('.')).count());
+                    loop {
+                        let candidate = format!(".{n}");
+                        if node.and_then(|v| v.child(&candidate)).is_none() { break candidate; }
+                        n += 1;
+                    }
                 };
-                let name = format!(".{n}");
                 let dir: Vec<String> = at.iter().cloned().chain([name.clone()]).collect();
                 self.gc_retain_id(oid);
-                self.ext.sf.written.insert(oid, dir.clone());
+                self.graph(sf).written.insert(oid, dir.clone());
                 let ty = self.type_path(self.obj(oid).unwrap().ty).to_string();
                 let turf = self.obj(oid).filter(|o| o.kind == Kind::Turf).map(|o| o.xyz);
                 {
@@ -2170,37 +2844,51 @@ impl Vm {
 
     /// Object callbacks operate in a hidden directory with their own stream cursor.
     fn object_io(&mut self, sf: ObjId, cd: Vec<String>, obj: Value, method: &str) -> RtResult<()> {
-        let h = self.ext.sf.handles.get_mut(&sf).unwrap();
-        let previous = (std::mem::replace(&mut h.cd, cd), h.pos, h.fresh);
-        h.pos = 0;
-        h.fresh = true;
+        let task = self.graph_id(sf).0;
+        let Some(h) = self.ext.sf.handles.get_mut(&sf) else { return err("savefile closed before callback") };
+        let data = h.data.clone();
+        let previous = h.callbacks.insert(task, Stream { cd, pos: 0, fresh: true });
         let result = self.call_proc(obj, method, vec![(None, Value::Ref(sf))], Value::Null);
-        let h = self.ext.sf.handles.get_mut(&sf).unwrap();
-        (h.cd, h.pos, h.fresh) = previous;
+        let Some(h) = self.ext.sf.handles.get_mut(&sf).filter(|h| Rc::ptr_eq(&h.data, &data)) else {
+            result?;
+            return err(format!("savefile closed or reopened during {method}"));
+        };
+        if let Some(stream) = previous {
+            h.callbacks.insert(task, stream);
+        } else {
+            h.callbacks.remove(&task);
+        }
         result.map(|_| ())
     }
 
     /// `F >> v` (path None: the next value in the current buffer) or `F["path"] >> v`.
     pub fn savefile_read(&mut self, id: ObjId, path: Option<&str>) -> RtResult<Value> {
+        let owner = self.graph_id(id);
         let Some(h) = self.ext.sf.handles.get_mut(&id) else { return err("not a savefile") };
         h.touch();
+        let cursor = h.stream_mut(owner.0);
         let (target, index) = match path {
-            Some(p) => (resolve(&h.cd, p), 0),
+            Some(p) => (resolve(&cursor.cd, p), 0),
             None => {
-                h.pos += 1;
-                h.fresh = false;
-                (h.cd.clone(), h.pos - 1)
+                cursor.pos += 1;
+                cursor.fresh = false;
+                (cursor.cd.clone(), cursor.pos - 1)
             }
         };
+        if target.len() > MAX_NESTING { return err("directory depth limit exceeded"); }
         let sval = {
             let mut d = h.data.borrow_mut();
+            if d.conflicts(owner, &target) {
+                d.fail(owner);
+                return err("savefile target in use by another Write");
+            }
             // Reading a missing directory creates it (it is not saved while empty).
             d.root.at_mut(&target).buf.get(index).cloned()
         };
         let Some(sval) = sval else { return Ok(Value::Null) };
-        self.sf_begin();
-        let r = self.from_sval(id, &target, &sval, self.ext.sf.depth);
-        self.sf_end();
+        let depth = self.sf_begin(owner);
+        let r = self.from_sval(id, &target, &sval, depth);
+        self.sf_end(owner);
         r
     }
 
@@ -2283,7 +2971,7 @@ impl Vm {
             SVal::List(_) | SVal::Alist(_) => self.read_list(sf, at, v, None, depth)?,
             SVal::Obj(rel) => {
                 let dir = resolve(at, rel);
-                if let Some(v) = self.ext.sf.read.get(&(sf, dir.clone(), None)) {
+                if let Some(v) = self.graph(sf).read.get(&(dir.clone(), None)) {
                     return Ok(v.clone());
                 }
                 let (ty, xyz) = {
@@ -2301,7 +2989,7 @@ impl Vm {
                 }
                 let obj = self.new_value(t, crate::interp::CallArgs::Pos(&[]), Value::Null, None)?;
                 self.gc_retain(&obj);
-                self.ext.sf.read.insert((sf, dir.clone(), None), obj.clone());
+                self.graph(sf).read.insert((dir.clone(), None), obj.clone());
                 self.object_io(sf, dir, obj.clone(), "Read")?;
                 obj
             }
@@ -2309,15 +2997,15 @@ impl Vm {
     }
 
     fn read_inline(&mut self, sf: ObjId, dir: &[String], offset: u32, value: &SVal, depth: usize) -> RtResult<Value> {
-        let key = (sf, dir.to_vec(), Some(offset));
-        if let Some(v) = self.ext.sf.read.get(&key) { return Ok(v.clone()); }
+        let key = (dir.to_vec(), Some(offset));
+        if let Some(v) = self.graph(sf).read.get(&key) { return Ok(v.clone()); }
         if matches!(value, SVal::List(_) | SVal::Alist(_)) {
             return self.read_list(sf, dir, value, Some(offset), depth);
         }
-        self.ext.sf.read.insert(key.clone(), Value::Null);
+        self.graph(sf).read.insert(key.clone(), Value::Null);
         let result = self.from_sval(sf, dir, value, depth)?;
         self.gc_retain(&result);
-        self.ext.sf.read.insert(key, result.clone());
+        self.graph(sf).read.insert(key, result.clone());
         Ok(result)
     }
 
@@ -2335,7 +3023,7 @@ impl Vm {
         if let Some(offset) = offset {
             // Publish the shell before decoding children, including a reference to itself.
             self.gc_retain(&list);
-            self.ext.sf.read.insert((sf, at.to_vec(), Some(offset)), list.clone());
+            self.graph(sf).read.insert((at.to_vec(), Some(offset)), list.clone());
         }
         for (k, a) in items {
             let k = self.from_sval(sf, at, k, depth + 1)?;
@@ -2395,7 +3083,7 @@ impl Vm {
         let present: Vec<String> = {
             let Some(h) = self.ext.sf.handles.get(&sf) else { return Ok(()) };
             let d = h.data.borrow();
-            d.root.at(&h.cd).map(|n| n.kids.iter().filter(|(_, k)| !k.buf.is_empty()).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
+            d.root.at(&h.stream(self.graph_id(sf).0).cd).map(|n| n.kids.iter().filter(|(_, k)| !k.buf.is_empty()).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
         };
         for name in self.saved_var_names(obj) {
             if !present.contains(&name) {
@@ -2467,17 +3155,43 @@ impl Vm {
         self.type_var_default(o.ty, name).unwrap_or(Value::Null)
     }
 
+    // Topic and client resources are reopened through Data::load, not
+    // ImportText. Use the private key grammar and never include raw source
+    // blocks (a binary file may still contain deleted records).
+    pub(crate) fn savefile_resource_bytes(&self, id: ObjId) -> RtResult<Vec<u8>> {
+        let Some(h) = self.ext.sf.handles.get(&id) else { return err("not a savefile") };
+        h.touch();
+        let data = h.data.borrow();
+        if !data.writes.is_empty() { return err("savefile Write still active"); }
+        let bytes = match data.text_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) => return err(e),
+        };
+        if data.binary_version.is_some() {
+            let mut copy = Data::default();
+            if copy.load(&bytes).is_err() || write_text(&copy.root, TextFormat::ByondFile) != write_text(&data.root, TextFormat::ByondFile) {
+                return err("binary savefile cannot be represented as a text resource");
+            }
+        }
+        Ok(bytes)
+    }
+
     /// ExportText(path = cd, file)
     pub fn savefile_export(&mut self, id: ObjId, args: &[Value]) -> RtResult<Value> {
         let Some(h) = self.ext.sf.handles.get(&id) else { return Ok(Value::Null) };
         h.touch();
+        let owner = self.graph_id(id);
+        let cursor = h.stream(owner.0);
         let path = match args.first() {
-            Some(v @ Value::Text(_)) => resolve(&h.cd, &self.flat(v)),
-            _ => h.cd.clone(),
+            Some(v @ Value::Text(_)) => resolve(&cursor.cd, &self.flat(v)),
+            _ => cursor.cd.clone(),
         };
         let text = {
             let d = h.data.borrow();
-            d.root.at(&path).map(|n| export_bytes(n, false)).unwrap_or_else(|| vec![b'\n'])
+            if d.conflicts(owner, &path) { return err("savefile export overlaps another Write"); }
+            let file = matches!(args.get(1), Some(Value::Resource(_) | Value::Text(_)));
+            let format = if file { TextFormat::ByondFile } else { TextFormat::ByondString };
+            d.root.at(&path).map(|n| write_text(n, format)).unwrap_or_else(|| vec![b'\n'])
         };
         match args.get(1) {
             Some(f @ (Value::Resource(_) | Value::Text(_))) => {
@@ -2486,6 +3200,7 @@ impl Vm {
                 if let Err(e) = std::fs::write(&file, &text) {
                     return err(format!("export savefile to {file}: {e}"));
                 }
+                self.ext.sf.io_overwrite_completed(Path::new(&file), false);
                 Ok(Value::Num(1.0))
             }
             _ => Ok(Value::str(&dm_text(&text))),
@@ -2496,25 +3211,44 @@ impl Vm {
     pub fn savefile_import(&mut self, id: ObjId, args: &[Value]) -> RtResult<Value> {
         let Some(h) = self.ext.sf.handles.get(&id) else { return Ok(Value::Null) };
         h.touch();
+        let owner = self.graph_id(id);
+        let cursor = h.stream(owner.0);
         let (path, source) = match args {
-            [p, s, ..] => (resolve(&h.cd, &self.flat(p)), s.clone()),
-            [s] => (h.cd.clone(), s.clone()),
+            [p, s, ..] => (resolve(&cursor.cd, &self.flat(p)), s.clone()),
+            [s] => (cursor.cd.clone(), s.clone()),
             [] => return Ok(Value::Null),
         };
         let text = match &source {
-            Value::Resource(r) => match self.read_resource_text(r) {
+            Value::Resource(r) => match self.read_resource_limited(r, MAX_SAVE_BYTES) {
                 Ok(text) => text,
                 Err(_) => return Ok(Value::Num(0.0)),
             },
-            v => self.flat(v).to_string(),
+            v => self.flat(v).as_bytes().to_vec(),
         };
         let mut d = h.data.borrow_mut();
+        if d.conflicts(owner, &path) {
+            d.fail(owner);
+            return err("savefile import overlaps another Write");
+        }
         let mut imported = d.root.at(&path).cloned().unwrap_or_default();
-        if let Err(e) = import(&text, &mut imported) {
+        if let Err(e) = read_text_at(&text, &mut imported, TextFormat::ByondFile, path.len()) {
+            d.fail(owner);
             return err(e);
         }
+        // ImportText merges fields without deleting children. Only refuse
+        // changes to a type record currently used by an object reference.
+        if self.ext.sf.graphs.get(&owner).is_some_and(|g| {
+            g.is_object_type(&path) || g.written.values().any(|dir| {
+                let Some(rel) = dir.strip_prefix(path.as_slice()) else { return false };
+                imported.at(rel).and_then(|n| n.child("type")).map(|n| &n.buf)
+                    != d.root.at(dir).and_then(|n| n.child("type")).map(|n| &n.buf)
+            })
+        }) {
+            d.fail(owner);
+            return err("cannot import over an active savefile object type");
+        }
         *d.root.at_mut(&path) = imported;
-        h.queue_write(&d, &mut self.ext.sf.pending);
+        h.queue_write(&d, &path, &mut self.ext.sf.pending);
         Ok(Value::Null)
     }
 }
@@ -2530,7 +3264,191 @@ mod tests {
 
 
     #[test]
+    fn panic_unwinds_only_dropped_tasks_savefile_graphs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let path = tmp.path().join("panic.sav");
+        let a = ObjId(100);
+        let b = ObjId(101);
+        for handle in [a, b] {
+            vm.savefile_open(handle, &[Value::str(path.to_str().unwrap())]).unwrap();
+        }
+        vm.savefile_write(a, Some("a"), &Value::Num(71.)).unwrap();
+        vm.savefile_write(b, Some("b"), &Value::Num(72.)).unwrap();
+        vm.savefile_write(b, Some("b/visible"), &Value::Num(73.)).unwrap();
+        let stage = Rc::new(Cell::new(0));
+        let observed = stage.clone();
+        // Exercise the real scheduler catch boundary. Build the hidden stream
+        // with the same helpers as Write, without adding a product panic hook.
+        let _ = vm.run_task(move |vm| {
+            let parent = vm.graph_id(a);
+            vm.sf_begin(parent);
+            vm.start_object_write(parent, &["a".into()], true);
+            let stream = Stream { cd: vec!["a".into(), ".0".into()], pos: 0, fresh: true };
+            vm.ext.sf.handles.get_mut(&a).unwrap().callbacks.insert(parent.0, stream);
+            vm.savefile_write(a, Some("partial"), &Value::Num(81.))?;
+            let child_stage = observed.clone();
+            let _ = vm.run_task(move |vm| {
+                let child = vm.graph_id(b);
+                vm.sf_begin(child);
+                vm.start_object_write(child, &["b".into()], true);
+                let stream = Stream { cd: vec!["b".into(), ".0".into()], pos: 0, fresh: true };
+                vm.ext.sf.handles.get_mut(&b).unwrap().callbacks.insert(child.0, stream);
+                vm.savefile_write(b, Some("partial"), &Value::Num(82.))?;
+                vm.sf_begin(child);
+                vm.start_object_write(child, &["b".into(), ".0".into(), "nested".into()], true);
+                vm.savefile_write(b, Some("nested/.0/partial"), &Value::Num(83.))?;
+                vm.graph(b).read.insert((vec![], None), Value::Num(1.));
+                let world = vm.world;
+                vm.gc_retain_id(world);
+                vm.graph(b).written.insert(world, vec![]);
+                assert!(vm.defer_savefile_exit(true));
+                vm.flush_savefiles(true)?;
+                vm.savefile_closed(b);
+                child_stage.set(1);
+                panic!("simulated nested Write panic after closing handle");
+            });
+            assert_eq!(observed.get(), 1);
+            assert_eq!(vm.ext.sf.graphs.len(), 1);
+            assert!(vm.ext.sf.graphs.contains_key(&parent));
+            assert!(vm.ext.sf.deferred_exit.is_none());
+            assert!(vm.ext.sf.read_values().next().is_none());
+            assert!(vm.ext.sf.written_ids().next().is_none());
+            assert!(vm.flush_savefiles_at_exit().is_err());
+            vm.savefile_write(a, Some("still_private"), &Value::Num(84.))?;
+            observed.set(2);
+            panic!("simulated outer Write panic");
+        });
+        assert_eq!(stage.get(), 2);
+        assert!(!vm.ext.sf.busy());
+        let h = &vm.ext.sf.handles[&a];
+        assert!(h.callbacks.is_empty());
+        assert!(h.data.borrow().writes.is_empty());
+        assert!(!h.data.borrow().object_flush);
+        // The deferred barrier ran only after both partial graphs rolled back.
+        let restored = std::fs::read_to_string(&path).unwrap();
+        assert!(restored.contains("a = 71") && restored.contains("b = 72"));
+        assert!(restored.contains("visible = 73"));
+        assert!(!restored.contains("partial") && !restored.contains("still_private"));
+        vm.savefile_write(a, Some("after"), &Value::Num(99.)).unwrap();
+        vm.flush_savefiles_at_exit().unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().contains("after = 99"));
+    }
+
+
+    #[test]
+    fn savefile_resource_reopens_mixed_unicode_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let handle = ObjId(100);
+        vm.savefile_open(handle, &[]).unwrap();
+        let key = "舰桥 α/值=7, \\🛰️ (e\u{301})";
+        vm.savefile_write(handle, Some(key), &Value::Num(41.)).unwrap();
+        let payload = vm.topic_export_file(&Value::Ref(handle)).unwrap().unwrap();
+        let mut copied = Data::default();
+        copied.load(&payload.bytes).unwrap();
+        assert_eq!(copied.root.at(&resolve(&[], key)).unwrap().buf, [SVal::Num(41.)]);
+        assert_eq!(copied.text_bytes().unwrap(), payload.bytes);
+    }
+
+    #[test]
+    fn text_persistence_respects_reopen_limits_before_replacement() {
+        let mut data = Data::default();
+        let path = vec!["branch".to_string(); MAX_NESTING];
+        let nested = SVal::List(vec![(SVal::Num(3.), Some(SVal::Null))]);
+        data.root.at_mut(&path).buf.push(nested);
+        assert!(disk_format(&data.root, MAX_NESTING, 3).is_ok());
+        assert!(disk_format(&data.root, MAX_NESTING - 1, 3).is_err());
+        assert!(disk_format(&data.root, MAX_NESTING, 2).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("edge.sav");
+        data.persist(&file, None, true).unwrap();
+        let good = std::fs::read(&file).unwrap();
+        Data::default().load(&good).unwrap();
+        data.root.at_mut(&path).child_mut("too_deep").keep = true;
+        assert!(data.persist(&file, None, true).unwrap_err().contains("depth"));
+        assert_eq!(std::fs::read(&file).unwrap(), good);
+    }
+
+    #[test]
+    fn text_keys_round_trip_legacy_disk_and_both_export_text_variants() {
+        let mut data = Data::default();
+        let old = format!("{MARKER}. = 1\r\nplayer name\r\n\t中文 (A,B) = \"test\"\r\npath\\folder = 3\r\nid=5 = 4\r\n");
+        data.load(old.as_bytes()).unwrap();
+        assert_eq!(data.root.buf, [SVal::Num(1.)]);
+        assert_eq!(data.root.child("player name").unwrap().child("中文 (A,B)").unwrap().buf,
+            [SVal::Text("test".into())]);
+        assert_eq!(data.root.child("path\\folder").unwrap().buf, [SVal::Num(3.)]);
+        assert_eq!(data.root.child("id=5").unwrap().buf, [SVal::Num(4.)]);
+        let mut stored = MARKER.as_bytes().to_vec();
+        stored.extend_from_slice(&export_bytes(&data.root, true));
+        assert!(stored[MARKER.len()..].starts_with(QUOTED_KEYS));
+        let mut restored = Data::default();
+        restored.load(&stored).unwrap();
+        for format in [TextFormat::ByondFile, TextFormat::ByondString] {
+            let bytes = write_text(&data.root, format);
+            if format == TextFormat::ByondString {
+                assert!(std::str::from_utf8(&bytes).unwrap().contains("中文"));
+            }
+            let mut imported = Node::default();
+            read_text(&bytes, &mut imported, format).unwrap();
+            assert_eq!(export_bytes(&imported, true), export_bytes(&restored.root, true));
+        }
+    }
+
+    #[test]
+    fn text_rejects_ambiguous_rows_without_changing_their_meaning() {
+        for bad in [
+            "a = 1\n\t\tskipped = 2", "\tbogus = 1", "a = 1 next = 2",
+            "a = 1\na = 2", "a\n\tb = 1\n\tb = 2", "a = 1\n. = 2",
+            ". = 1\n\toops = 2", "a = object(\".0\"", "a = list 1)",
+            "a = \"lost\" garbage", "a = 1 = 2",
+        ] {
+            for mode in [TextFormat::Legacy, TextFormat::ByondFile] {
+                assert!(read_text(bad.as_bytes(), &mut Node::default(), mode).is_err(), "{bad:?}");
+            }
+        }
+        for bad in [&b"a\\\xff = 2"[..], b"a = \"\xff\"", b"a = /\xff", b"a\\"] {
+            assert!(read_text(bad, &mut Node::default(), TextFormat::ByondFile).is_err());
+        }
+        for bad in ["a = 1", "\"a\" = 1\n\"\\u0061\" = 2", "\"a = 1", "\"a\" = 1\n\t\t\"b\" = 2"] {
+            assert!(read_text(bad.as_bytes(), &mut Node::default(), TextFormat::Quoted).is_err());
+        }
+    }
+
+    #[test]
+    fn text_filedata_verifies_stock_crc_and_keeps_legacy_raw_names() {
+        let at = EXPECTED.windows(9).position(|w| w == b"filedata(").unwrap();
+        let mut p = Parser { s: EXPECTED, i: at, remaining: 1 };
+        let Some(SVal::File { data, .. }) = p.value(0) else { panic!("stock filedata rejected") };
+        assert_eq!(data.len(), 334);
+        assert_eq!(crate::byond_auth::byond_crc32(&data), 0x735d5c40);
+        let raw = filedata("name=a%20+b;length=0", "".into()).unwrap();
+        assert!(matches!(raw, SVal::File { name, data, .. } if name == "a%20+b" && data.is_empty()));
+        let empty = filedata("name=a%20+b;length=0;crc32=0xffffffff;encoding=base64", "\n".into()).unwrap();
+        assert!(matches!(empty, SVal::File { name, data, .. } if name == "a  b" && data.is_empty()));
+        for header in [
+            "crc32=0x00000000", "crc32=0xgggggggg", "crc32=", "crc32=0xffffffff;crc32=0xffffffff",
+            "name=%ff;crc32=0xffffffff", "length=1;length=0", "length=0;encoding=bad",
+        ] {
+            assert!(filedata(header, "".into()).is_none(), "{header}");
+        }
+        assert!(filedata("length=1", "eA=!=".into()).is_none());
+    }
+
+    #[test]
     fn savefile_text_limits_nesting_and_rejects_truncated_filedata() {
+        let import = |s: &str, node: &mut Node| read_text(s.as_bytes(), node, TextFormat::ByondString);
         let text = format!(". = {}null{}", "list(".repeat(MAX_NESTING + 1), ")".repeat(MAX_NESTING + 1));
         assert!(import(&text, &mut Node::default()).is_err());
 
@@ -2687,6 +3605,350 @@ mod tests {
             let file = [STOCK[..21].to_vec(), record(0, u32::MAX, b"", &payload)].concat();
             assert!(binary::decode(&file).is_err(), "accepted {payload:?}");
         }
+    }
+
+    // Keep the worker paused so tests can exercise a specific queue interleaving.
+    fn paused_io() -> AsyncIo {
+        AsyncIo {
+            shared: Arc::new((Mutex::new(IoState::default()), Condvar::new())),
+            worker: Some(std::thread::spawn(|| {})),
+        }
+    }
+
+    #[test]
+    fn failed_snapshot_cannot_retry_behind_newer_in_flight_save() {
+        let io = paused_io();
+        let key = PathBuf::from("player.sav");
+        let now = Instant::now();
+        let (lock, _) = &*io.shared;
+        lock.lock().unwrap().failed_saves.insert(key.clone(), FailedSave {
+            guard: None, seq: 0, bytes: Arc::from(&b"old"[..]), error: "blocked".into(),
+            logged: true, retry_after: now,
+        });
+        io.enqueue_save(key.clone(), Arc::from(&b"new"[..]), false, None).unwrap();
+        {
+            let mut st = lock.lock().unwrap();
+            let path = st.save_order.pop_front().unwrap();
+            let save = st.save_pending.remove(&path).unwrap();
+            st.save_in_flight.insert(path, (save.seq, save.bytes, save.guard));
+        }
+        io.poll_background_failures(now);
+        assert_eq!(&*io.latest_savefile_bytes(&key).unwrap(), b"new");
+        let st = lock.lock().unwrap();
+        assert!(st.failed_saves.is_empty() && st.save_pending.is_empty());
+    }
+
+    #[test]
+    fn forced_flush_retains_failed_sync_without_recreating_the_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let save = tmp.path().join("player.sav");
+        let aside = tmp.path().join("aside");
+        std::fs::write(&save, b"original").unwrap();
+        let io = paused_io();
+        io.overwrite_completed(save.clone(), true);
+        std::fs::rename(&save, &aside).unwrap();
+        assert!(io.flush_all_durable().is_err());
+        assert!(io.flush_all_durable().is_err(), "the failed sync was forgotten");
+        assert!(!save.exists());
+        std::fs::rename(&aside, &save).unwrap();
+        io.flush_all_durable().unwrap();
+        assert_eq!(std::fs::read(&save).unwrap(), b"original");
+        assert!(io.shared.0.lock().unwrap().undurable_saves.is_empty());
+    }
+
+    #[test]
+    fn failed_delete_keeps_queued_writes_and_empty_path_cancels_nothing() {
+        let mut sf = Savefiles::default();
+        let key = canonical_io_key(Path::new("player.sav"));
+        sf.pending.insert(key.clone(), Rc::default());
+        assert!(!sf.io_delete(Path::new("")));
+        assert!(sf.pending.contains_key(&key));
+
+        let io = paused_io();
+        let log = PathBuf::from("log.txt");
+        io.enqueue_save(key.clone(), Arc::from(&b"new"[..]), false, None).unwrap();
+        let (lock, _) = &*io.shared;
+        {
+            let mut st = lock.lock().unwrap();
+            st.append_pending.insert(log.clone(), b"log".to_vec());
+            st.append_order.push_back(log.clone());
+        }
+        let result = io.delete(&key, |_| true, || Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(result.is_err());
+        let st = lock.lock().unwrap();
+        assert_eq!(st.save_order.front(), Some(&key));
+        assert_eq!(&*st.save_pending[&key].bytes, b"new");
+        assert_eq!(st.append_order.front(), Some(&log));
+        assert_eq!(st.append_pending[&log], b"log");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_save_after_symlink_parent_does_not_share_an_unrelated_binary_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("pool/characters")).unwrap();
+        std::os::unix::fs::symlink("pool/characters", root.join("link")).unwrap();
+        let other = root.join("player.sav");
+        let side = root.join("player.sav.dmrun-sidecar");
+        std::fs::write(&other, STOCK).unwrap();
+        let mut data = Data { disk: Some(other.clone()), ..Data::default() };
+        snapshot::load_disk(&mut data, STOCK, &other, true).unwrap();
+        data.root.child_mut("other_progress").buf.push(SVal::Num(73.));
+        data.persist(&other, None, true).unwrap();
+        let previous = std::fs::read(&side).unwrap();
+        let alias = root.join("link/../player.sav");
+        let actual = root.join("pool/player.sav");
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            root.into(),
+            Default::default(),
+        );
+        let arg = |path: &Path| Value::str(path.to_str().unwrap());
+        let (first, second, third) = (ObjId(301), ObjId(302), ObjId(303));
+        vm.savefile_open(first, &[arg(&other)]).unwrap();
+        vm.savefile_open(second, &[arg(&alias)]).unwrap();
+        assert!(matches!(vm.savefile_read(second, Some("other_progress")).unwrap(), Value::Null));
+        vm.savefile_write(second, Some("score"), &Value::Num(41.)).unwrap();
+        assert!(matches!(vm.savefile_read(first, Some("score")).unwrap(), Value::Null));
+        vm.savefile_open(third, &[arg(&actual)]).unwrap();
+        assert_eq!(vm.savefile_read(third, Some("score")).unwrap().as_num(), Some(41.));
+        vm.flush_savefiles(true).unwrap();
+        vm.savefile_closed(second);
+        vm.savefile_closed(third);
+        assert_eq!(std::fs::read(&alias).unwrap(), std::fs::read(&actual).unwrap());
+        vm.savefile_open(second, &[arg(&alias)]).unwrap();
+        assert_eq!(vm.savefile_read(second, Some("score")).unwrap().as_num(), Some(41.));
+        assert_eq!(std::fs::read(other).unwrap(), STOCK);
+        assert_eq!(std::fs::read(side).unwrap(), previous);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_delete_cancels_only_the_resolved_pending_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("pool/characters")).unwrap();
+        std::os::unix::fs::symlink("pool/characters", root.join("link")).unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            root.into(),
+            Default::default(),
+        );
+        for (id, rel) in [(ObjId(311), "slots/a.sav"), (ObjId(312), "pool/slots/a.sav")] {
+            vm.savefile_open(id, &[Value::str(root.join(rel).to_str().unwrap())]).unwrap();
+            vm.savefile_write(id, Some("score"), &Value::Num(23.)).unwrap();
+        }
+        // Neither directory exists yet. fdel on the parent still cancels its pending children.
+        vm.ext.sf.io_delete(&root.join("link/../slots"));
+        vm.flush_savefiles(true).unwrap();
+        assert!(std::fs::read_to_string(root.join("slots/a.sav")).unwrap().contains("score = 23"));
+        assert!(!root.join("pool/slots/a.sav").exists());
+        assert!(vm.ext.sf.io_append_text(&root.join("link/../nested/log"), b"hello".to_vec()));
+        vm.flush_savefiles(true).unwrap();
+        assert_eq!(std::fs::read(root.join("pool/nested/log")).unwrap(), b"hello");
+        assert!(!root.join("nested/log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_parent_never_aliases_a_live_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            root.into(),
+            Default::default(),
+        );
+        let save = root.join("player.sav");
+        vm.savefile_open(ObjId(321), &[Value::str(save.to_str().unwrap())]).unwrap();
+        vm.savefile_write(ObjId(321), Some("score"), &Value::Num(37.)).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+        for rel in ["missing/../player.sav", "dangling/../player.sav"] {
+            let alias = root.join(rel);
+            assert!(vm.savefile_open(ObjId(322), &[Value::str(alias.to_str().unwrap())]).is_err());
+            assert!(!vm.ext.sf.io_delete(&alias));
+            assert!(!vm.ext.sf.io_append_text(&alias, b"wrong".to_vec()));
+        }
+        vm.flush_savefiles(true).unwrap();
+        assert!(std::fs::read_to_string(save).unwrap().contains("score = 37"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_directory_symlink_preserves_target_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("saves");
+        let link = tmp.path().join("alias");
+        std::fs::create_dir(&tree).unwrap();
+        std::os::unix::fs::symlink(&tree, &link).unwrap();
+        let save = tree.join("player.sav");
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let id = ObjId(200);
+        vm.savefile_open(id, &[Value::str(save.to_str().unwrap())]).unwrap();
+        vm.savefile_write(id, Some("role"), &Value::str("Janitor")).unwrap();
+        let arg = Value::str(&format!("{}/", link.display()));
+        assert!(vm.ext_io("fdel", &[arg]).unwrap().unwrap().truthy());
+        assert!(!link.is_symlink() && tree.is_dir());
+        vm.flush_savefiles(true).unwrap();
+        assert!(std::fs::read_to_string(save).unwrap().contains("Janitor"));
+    }
+
+    #[test]
+    fn deleting_a_blocking_file_preserves_child_retries_but_deleting_a_directory_cancels_them() {
+        for (background, delete_tree) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let tree = tmp.path().join("saves");
+            std::fs::create_dir(&tree).unwrap();
+            let blocker = tree.join("slot");
+            let save = blocker.join("player.sav");
+            let mut vm = Vm::new(
+                Box::leak(Box::default()),
+                Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+                tmp.path().into(),
+                Default::default(),
+            );
+            let id = ObjId(200);
+            vm.savefile_open(id, &[Value::str(save.to_str().unwrap())]).unwrap();
+            vm.savefile_write(id, Some("role"), &Value::str("Janitor")).unwrap();
+            std::fs::write(&blocker, "not a directory").unwrap();
+            if background {
+                vm.ext.sf.io_worker();
+            }
+            assert!(vm.flush_savefiles(true).is_err());
+            vm.savefile_closed(id);
+            let target = if delete_tree { &tree } else { &blocker };
+            let arg = Value::str(target.to_str().unwrap());
+            assert!(vm.ext_io("fdel", &[arg]).unwrap().unwrap().truthy());
+            vm.flush_savefiles(true).unwrap();
+            if delete_tree {
+                assert!(!tree.exists(), "fdel(directory) must not resurrect deleted saves");
+            } else {
+                assert!(std::fs::read_to_string(&save).unwrap().contains("Janitor"));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_overwrite_keeps_retries_and_successful_overwrite_supersedes_them() {
+        for background in [false, true] {
+            for replace in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut vm = Vm::new(
+                    Box::leak(Box::default()),
+                    Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+                    tmp.path().into(),
+                    Default::default(),
+                );
+                let blocker = tmp.path().join("slot");
+                let save = blocker.join("player.sav");
+                let donor = tmp.path().join("other.sav");
+                let newer = format!("{MARKER}\npoints = 812\n");
+                std::fs::write(&donor, &newer).unwrap();
+                let args = [Value::str(donor.to_str().unwrap()), Value::str(save.to_str().unwrap())];
+                let id = ObjId(200);
+                vm.savefile_open(id, &args[1..]).unwrap();
+                vm.savefile_write(id, Some("points"), &Value::Num(731.)).unwrap();
+                std::fs::write(&blocker, "not a directory").unwrap();
+                if background {
+                    vm.savefile_closed(id);
+                    vm.ext.sf.io_flush_path(&save);
+                }
+                assert!(vm.flush_savefiles(true).is_err());
+                assert!(!vm.ext_io("fcopy", &args).unwrap().unwrap().truthy());
+                assert!(vm.flush_savefiles(true).is_err(), "failed fcopy must not clear the failure");
+                std::fs::remove_file(&blocker).unwrap();
+                if replace {
+                    assert!(vm.ext_io("fcopy", &args).unwrap().unwrap().truthy());
+                    let io = vm.ext.sf.io.get().unwrap();
+                    assert!(io.shared.0.lock().unwrap().undurable_saves.contains_key(&canonical_io_key(&save)));
+                }
+                vm.flush_savefiles(true).unwrap();
+                if !background { vm.savefile_closed(id); }
+                vm.flush_savefiles(true).unwrap();
+                if replace { assert_eq!(std::fs::read_to_string(&save).unwrap(), newer); }
+                vm.savefile_open(id, &args[1..]).unwrap();
+                let expected = if replace { 812. } else { 731. };
+                assert_eq!(vm.savefile_read(id, Some("points")).unwrap().as_num(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_fcopy_truncation_does_not_hide_a_sync_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let path = tmp.path().join("player.sav");
+        let missing = tmp.path().join("missing");
+        let args = [Value::str(missing.to_str().unwrap()), Value::str(path.to_str().unwrap())];
+        let id = ObjId(201);
+        vm.savefile_open(id, &args[1..]).unwrap();
+        vm.savefile_write(id, Some("points"), &Value::Num(731.)).unwrap();
+        vm.savefile_closed(id);
+        vm.ext.sf.io_flush_path(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!vm.ext_io("fcopy", &args).unwrap().unwrap().truthy());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "stock missing-source behavior");
+        assert!(vm.flush_savefiles(true).is_err());
+        assert!(vm.flush_savefiles(true).is_err());
+        std::fs::write(&path, bytes).unwrap();
+        vm.flush_savefiles(true).unwrap();
+    }
+
+    #[test]
+    fn replacing_the_binary_does_not_discard_a_sidecar_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = canonical_io_key(&tmp.path().join("player.sav"));
+        let mut sf = Savefiles::default();
+        let mut data = Data { disk: Some(path.clone()), ..Data::default() };
+        snapshot::load_disk(&mut data, STOCK, &path, true).unwrap();
+        // The original is missing, so this commit must fail.
+        data.persist(&path, Some(sf.io_worker()), false).unwrap();
+        sf.io_flush_path(&path);
+        assert!(sf.io_worker().shared.0.lock().unwrap().failed_saves.contains_key(&path));
+        std::fs::write(&path, b"different").unwrap();
+        sf.io_overwrite_completed(&path, false);
+        assert!(sf.io_worker().flush_all_durable().is_err());
+        std::fs::write(&path, STOCK).unwrap();
+        sf.io_overwrite_completed(&path, false);
+        sf.io_worker().flush_all_durable().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), STOCK);
+        let companion = path.with_extension("sav.dmrun-sidecar");
+        assert!(snapshot::is_sidecar(&std::fs::read(companion).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_overwrite_of_symlink_does_not_cancel_the_original_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = canonical_io_key(&tmp.path().join("original.sav"));
+        let link = tmp.path().join("alias");
+        let replacement = tmp.path().join("replacement");
+        std::fs::write(&path, b"original").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        std::fs::write(&replacement, b"replacement").unwrap();
+        let mut sf = Savefiles::default();
+        sf.pending.insert(path.clone(), Rc::default());
+        sf.io_before_overwrite(&link);
+        std::fs::rename(&replacement, &link).unwrap();
+        sf.io_overwrite_completed(&link, true);
+        assert!(sf.pending.contains_key(&path));
+        sf.io_worker().flush_all_durable().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&link).unwrap(), b"replacement");
     }
 
     #[test]

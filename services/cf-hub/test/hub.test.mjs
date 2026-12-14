@@ -289,6 +289,26 @@ describe("1. Ed25519 Passport (dmrp1) crypto & public key endpoints", () => {
 });
 
 describe("2. Directory heartbeat auth, filtering, stale TTL pruning & /servers.json mirror", () => {
+  it("removes an explicitly closed world from both listings, then accepts a legacy heartbeat", async () => {
+    const h = await createTestHarness();
+    const entry = { id: "managed-world", name: "Managed World", address: "https://managed.example.org/" };
+    const headers = { Authorization: `Bearer ${h.env.HEARTBEAT_SECRET}` };
+    for (const [status, visible] of [
+      [{ admission_open: true }, true],
+      [{ online: true, admission_open: false, admission_phase: "verifying" }, false],
+      [{ admission_open: false }, false],
+      [{ online: false, admission_open: true }, false],
+      [{}, true],
+    ]) {
+      const updated = await h.req("POST", "/api/v1/servers/heartbeat", { ...entry, ...status }, headers);
+      assert.equal(updated.status, 200);
+      for (const endpoint of ["/api/v1/servers", "/servers.json"]) {
+        const listing = await h.req("GET", endpoint);
+        assert.deepEqual(listing.json.servers.map((row) => row.id), visible ? [entry.id] : []);
+      }
+    }
+  });
+
   it("enforces Bearer auth, validates URLs, supports filters, prunes stale servers, and serves /servers.json", async () => {
     const h = await createTestHarness();
 
@@ -1997,11 +2017,14 @@ describe("7. One-Click Hub Self-Claim (POST /api/v1/servers/claim)", () => {
       fetchClaimProbe: async () => {
         if (failMode === "status503") return new Response("down", { status: 503 });
         if (failMode === "badjson") return new Response("<html>not json</html>", { status: 200 });
+        if (failMode === "closed") {
+          return Response.json({ players: 0, admission_open: false, admission_phase: "booting" });
+        }
         throw new Error("connection refused");
       },
     });
 
-    for (const mode of ["status503", "badjson", "network"]) {
+    for (const mode of ["status503", "badjson", "network", "closed"]) {
       failMode = mode;
       const res = await h.req(
         "POST",

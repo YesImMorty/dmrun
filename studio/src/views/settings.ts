@@ -102,7 +102,7 @@ export function configuration(
     env.append(r);
   }
   Object.entries(i.extra_env).forEach(([k, v]) => envRow(k, v));
-  root.append(form("save", [
+  const settings=form("save", [
     panel(
       "network",
       grid(
@@ -151,6 +151,15 @@ export function configuration(
       ),
     ),
   ], async () => {
+    const body = values();
+    // Narrow patches allow a stopped legacy instance to repair a port conflict
+    // and avoid sending unchanged settings from a stale page.
+    for (const key of Object.keys(body)) if (JSON.stringify(body[key]) === JSON.stringify(initial[key])) delete body[key];
+    if(Object.keys(body).length) await api.request(path, { method: "PUT", body });
+    await ctx.refresh();
+    toast(t("saved"));
+  });
+  function values(){
     const body = Object.fromEntries(Object.entries(getters).map(([k, get]) => [k, get()]));
     body.auth_mode = auth.value;
     body.extra_args = extra.value.split("\n").filter(Boolean);
@@ -158,10 +167,10 @@ export function configuration(
       Array.from(env.children).map((r) => Array.from(r.querySelectorAll("input"), (n) => n.value))
         .filter(([key]) => key),
     );
-    await api.request(path, { method: "PUT", body });
-    await ctx.refresh();
-    toast(t("saved"));
-  }));
+    return body;
+  }
+  const initial = values();
+  root.append(settings);
   run(() => configFiles(path, root, signal));
 }
 async function configFiles(path: string, root: HTMLElement, signal: AbortSignal) {

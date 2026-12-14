@@ -11,7 +11,7 @@ import { GLCompositor } from '../dist/gl-compositor.js';
 import { WebGPUCompositor } from '../dist/wgpu-compositor.js';
 import { flatten, flattenState, icons, opFrameIndex, rawPixels, requestRawPixels } from '../dist/sprites.js';
 import { computePlaneHitModes } from '../dist/view.js';
-import { setLocale } from '../dist/shell.js';
+import { setLocale, text } from '../dist/shell.js';
 
 class Element extends EventTarget {
   constructor(doc, tag) {
@@ -315,6 +315,16 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     winset('default-[0x2]', 'parent=default;name=Any+UP;command=KeyUp [[*]]');
     assert.equal(game.input.gameMode, 'macros');
     assert.deepEqual(press('w', 'KeyW'), commands('KeyDown W', 'second-line', 'KeyUp W'));
+    for (const [name, alt] of [['a','AltLeft'], ['s','AltRight'], ['w','AltLeft'], ['d','AltRight']]) {
+      const beforeWalk = ws.sent.length;
+      key('down', 'Alt', alt, { altKey: true });
+      const letter = name.toUpperCase();
+      key('down', name === 'a' ? 'Dead' : name, 'Key'+letter, { altKey: true });
+      key('down', name, 'Key'+letter, { altKey: true, repeat: true });
+      key('up', name, 'Key'+letter, { altKey: true });
+      key('up', 'Alt', alt);
+      assert.deepEqual(ws.sent.slice(beforeWalk), commands('KeyDown Alt', 'second-line', 'KeyDown '+letter, 'second-line', 'KeyUp '+letter, 'KeyUp Alt'));
+    }
     ws.receive({ t: 'winget', id: 50, controls: ['default'], props: ['children'] });
     assert.deepEqual(ws.sent.at(-1), {
       t: 'winget_reply', id: 50, values: { 'default.children': 'Shift;ShiftUp;default-[0x1];default-[0x2]' },
@@ -1958,6 +1968,90 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     }
   });
 
+  await t.test('Auto avoids a known software WebGL driver, but permits explicit WebGL and redacted adapters', st => {
+    const released = st.mock.fn();
+    const shader = st.mock.fn(() => ({}));
+    let name = 'ANGLE (Google, Vulkan SwiftShader Device)';
+    const gl = new Proxy({
+      getExtension: ext => ext === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 1 }
+        : ext === 'WEBGL_lose_context' ? { loseContext: released } : null,
+      getParameter: key => key === 1 ? name : key === 2 ? 'WebKit WebGL' : 8,
+      createShader: shader, RENDERER: 2,
+    }, { get: (target, key) => target[key] ?? (() => ({})) });
+    const canvas = new Element(document, 'canvas');
+    canvas.getContext = st.mock.fn(() => gl);
+    const create = document.createElement.bind(document);
+    st.mock.method(document, 'createElement', tag => tag === 'canvas' ? canvas : create(tag));
+    st.mock.method(game, 'startWebGPU', () => {});
+    st.mock.method(game, 'attachGpu', backend => { game.gpu = backend; });
+    const select = get('renderer-pref');
+    const choose = value => { select.value = value; select.onchange(); };
+    try {
+      choose('auto');
+      assert.equal(game.ensureGpu(), null);
+      assert.equal(game.gpuDisabled, 'software_webgl');
+      assert.equal(game.ensureGpu(), null);
+      assert.equal(game.drawGPUPipeline(0), false);
+      assert.equal(game.canvasFallback, 'software_webgl');
+      game.recordFrame(0, 'canvas', 2);
+      const tip = get('gpu-guidance'), badge = get('player-metrics');
+      for (const locale of ['en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'ru', 'es']) {
+        setLocale(locale);
+        assert.equal(tip.hidden, false);
+        assert.equal(tip.textContent, text('canvasSoftwareWebGL'));
+        assert.match(tip.textContent, /Canvas/);
+        assert.match(text('tipRenderer'), /Canvas/);
+        assert.equal(badge.title.split(tip.textContent).length, 2, locale + ': one reason in the badge');
+      }
+      setLocale('en');
+      assert.equal(released.mock.callCount(), 1, 'one context released, no frame-by-frame retries');
+      assert.equal(canvas.getContext.mock.callCount(), 1);
+      assert.equal(shader.mock.callCount(), 0, 'no shader compilation on CPU');
+      choose('webgl');
+      assert.equal(game.ensureGpu().gpuInfo.tier, 'software');
+      assert.ok(shader.mock.callCount() > 0);
+      choose('auto');
+      assert.equal(game.gpu, null, 'explicit software backend detached when Auto resumes');
+      assert.equal(game.ensureGpu(), null);
+      assert.equal(game.gpuDisabled, 'software_webgl');
+      choose('canvas');
+      game.recordFrame(1, 'canvas', 2);
+      assert.equal(tip.hidden, true, 'no warnings when Canvas was selected deliberately');
+      for (const [renderer, tier] of [['WebKit WebGL', 'unknown'], ['Intel UHD Graphics 770', 'integrated'], ['RTX 4070', 'discrete']]) {
+        name = renderer;
+        choose('auto');
+        assert.equal(game.ensureGpu().gpuInfo.tier, tier);
+        choose('canvas');
+      }
+    } finally {
+      setLocale('en');
+      choose('canvas');
+      game.setFallback();
+    }
+  });
+
+  await t.test('a late hardware WebGPU device can recover after software WebGL was skipped', async st => {
+    st.mock.getter(globalThis, 'navigator', () => ({ gpu: {} }));
+    const pending = Promise.withResolvers();
+    st.mock.method(WebGPUCompositor, 'create', () => pending.promise);
+    const select = get('renderer-pref');
+    const backend = { kind: 'webgpu', gpuInfo: { backend: 'webgpu', renderer: 'GPU', tier: 'integrated' },
+      canvas: new Element(document, 'canvas'), hardware: true, dispose: st.mock.fn() };
+    try {
+      select.value = 'auto';
+      select.onchange();
+      const loading = game.webgpuStartup;
+      game.gpuDisabled = 'software_webgl';
+      pending.resolve(backend);
+      await loading;
+      assert.equal(game.ensureGpu(), backend);
+      assert.equal(game.gpuDisabled, false);
+    } finally {
+      select.value = 'canvas';
+      select.onchange();
+    }
+  });
+
   await t.test('WebGPU requests high performance first on Windows Chromium and retries adapter failures', async st => {
     const deviceCancellation = new Error('End test before initializing a device');
     const requestDevice = st.mock.fn(async () => { throw deviceCancellation; });
@@ -2495,13 +2589,17 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
 
       game.recordFrame(32, 'canvas', 5);
       assert.equal(label.textContent, '当前显卡：Canvas');
-      assert.match(tip.textContent, /当前正在使用 CPU 软件渲染.*严格指纹防护/);
+      assert.doesNotMatch(tip.textContent, /CPU|严格指纹防护/);
       assert.equal(badge.dataset.tier, 'software');
       assert.doesNotMatch(badge.title, /Intel UHD/);
       setLocale('en');
       assert.equal(label.textContent, 'Active GPU: Canvas');
-      assert.match(tip.textContent, /Running on CPU software rendering.*Strict fingerprinting/);
+      assert.doesNotMatch(tip.textContent, /CPU|fingerprinting/);
       assert.ok(badge.title.includes(tip.textContent));
+
+      game.gpu = { gpuInfo: { backend: 'webgl', renderer: 'SwiftShader', tier: 'software' } };
+      game.recordFrame(48, 'webgl', 4);
+      assert.match(tip.textContent, /CPU.*Auto or Canvas/);
     } finally {
       game.gpu = previous;
       game.reportGpuInfo();
@@ -3278,6 +3376,77 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(game.hit({ clientX: 16, clientY: 48 })?.id, 200);
     // Clicking HUD button at (3,3) (top-right) hits hud_btn (7).
     assert.equal(game.hit({ clientX: 80, clientY: 16 })?.id, 7);
+  });
+
+  await t.test('wall fixtures pick only their displayed pixels, not light spill or a clipped inset (#214)', st => {
+    const view = get('view');
+    const { width, height } = view;
+    const saved = Object.fromEntries(['view', 'mouseOps', 'masters', 'planeHitModes', 'priorPick', 'pickGroups'].map(k => [k, game[k]]));
+    st.mock.method(view, 'getBoundingClientRect', () => ({ left: 8, top: 12, bottom: 156, width: 144, height: 144 }));
+    Object.assign(view, { width: 96, height: 96 });
+    game.priorPick = null;
+    const sprite = 'wall-fixtures-test.dmi', pending = 'wall-fixtures-pending.dmi';
+    // Synthetic four-direction atlas (one visible pixel at each wall), then
+    // one translucent projection frame. No station assets are required.
+    const img = { naturalWidth: 160, naturalHeight: 32 };
+    const pixels = new Uint8Array(160 * 32 * 4);
+    const marks = [[2, 16, 0], [1, 16, 31], [4, 31, 16], [8, 0, 16]];
+    marks.forEach(([, x, y], n) => { pixels[((31 - y) * 160 + n * 32 + x) * 4 + 3] = 255; });
+    for (let y = 0; y < 32; y++) for (let x = 128; x < 160; x++) pixels[(y * 160 + x) * 4 + 3] = 90;
+    rawPixels.set(img, { data: pixels, width: 160, height: 32 });
+    const fixture = { o: 0, d: 4, f: 1 }, spill = { o: 4, d: 1, f: 1 };
+    icons.set(sprite, { img, meta: { w: 32, h: 32, cols: 5, states: {
+      tube: fixture, camera_on: fixture, unres_1: spill, inset: spill, panel: spill,
+    } } });
+    icons.set(pending, null);
+    st.after(() => {
+      for (const path of [sprite, pending]) icons.delete(path);
+      rawPixels.delete(img);
+      Object.assign(game, saved);
+      Object.assign(view, { width, height });
+    });
+    const draw = app => {
+      const atoms = [
+        [601, 5, 5, 1, 'Item', { p: -4, m: 2 }],
+        [602, 5, 6, 1, 'Item above', { p: -4, m: 2 }],
+        [603, 5, 5, 1, 'Wall fixture', { p: -4, l: 4.25, i: sprite, s: 'tube', ...app }],
+      ];
+      game.view = { t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, pipeline: true, atoms,
+        screen: [[604, 'CENTER', 'emissive', { f: 128, p: -46, m: 0 }]] };
+      game.layout(game.view);
+    };
+    const pick = (x, y) => game.hit({ clientX: 8 + (32.5 + x) * 1.5, clientY: 156 - (32.5 + y) * 1.5 })?.id;
+    for (const [d, x, y] of marks) {
+      for (const [dx, dy] of [[0, 0], [Math.sign(x - 16) * 24, Math.sign(y - 16) * 24]]) {
+        draw({ d, x: dx, y: dy, o: [
+          { i: sprite, s: 'panel', p: -46, f: 98 },
+          { i: sprite, s: 'camera_on' },
+          { i: pending },
+        ] });
+        assert.equal(pick(16, 16), 601, 'transparent tile center remains available');
+        assert.equal(pick(x + dx, y + dy), 603, 'visible wall pixel remains interactive');
+      }
+    }
+    draw({ d: 1, f: 32, o: [{ i: sprite, s: 'inset', b: 5 }] });
+    assert.equal(pick(16, 16), 601, 'source-atop cannot add alpha outside the silhouette');
+    assert.equal(pick(16, 31), 603);
+    const glow = { i: sprite, s: 'unres_1', p: 25, y: 32 };
+    draw({ o: [glow] });
+    assert.equal(pick(16, 33), 602, 'airlock spill on the tile above is visual only');
+    draw({ o: [{ ...glow, vi: 605 }] });
+    assert.equal(pick(16, 33), 605, 'vis_contents with an input owner keeps its own ID');
+    draw({ o: [{ ...glow, s: 'panel' }] });
+    assert.equal(pick(16, 33), 603, 'ordinary elevated panels stay clickable');
+    draw({ o: [{ ...glow, m: 1 }] });
+    assert.equal(pick(16, 33), 603, 'explicit mouse input is respected');
+    const cone = { i: sprite, s: 'panel', b: 2, f: 14, p: 11, z: 32 };
+    draw({ u: [cone] });
+    assert.equal(pick(16, 33), 602, 'detached additive light stays visual without a plane master');
+    draw({ o: [{ ...cone, f: 0 }] });
+    assert.equal(pick(16, 33), 603, 'ordinary additive objects remain clickable');
+    draw({ m: 2, o: [glow] });
+    assert.equal(pick(16, 16), 603, 'explicit box still covers its own tile');
+    assert.equal(pick(16, 33), 602, 'a projected light does not duplicate the box');
   });
 
   await t.test('child overlay/underlay with explicit mouse_opacity=0 stays click-through while siblings inherit parent opacity', st => {

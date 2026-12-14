@@ -1,0 +1,4 @@
+# The self-hosted SDK and GPU worker is registered separately from hosted builders.
+self-hosted-runner:
+  labels:
+    - dmrun-release-516

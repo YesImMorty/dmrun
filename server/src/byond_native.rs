@@ -634,7 +634,7 @@ fn phase_err(phase: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{phase}: {err}"))
 }
 
-fn native_session(mut stream: TcpStream, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<Vec<u8>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<Vec<u8>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -650,6 +650,7 @@ fn native_session(mut stream: TcpStream, conn: u64, events: Sender<NetEvent>, wo
     };
     let address = crate::net::admission::address(Some(stream.peer_addr()?.ip()), None);
     let _slot = crate::net::admission::reserve(address).ok_or_else(|| invalid("player limit reached"))?;
+    drop(handshake);
     let version = hello_version(&hello)?;
     let minor = u32::from_le_bytes(hello.data[4..8].try_into().unwrap());
     let seed = u32::from_le_bytes(hello.data[8..12].try_into().unwrap());
@@ -863,11 +864,12 @@ fn native_session(mut stream: TcpStream, conn: u64, events: Sender<NetEvent>, wo
     result
 }
 
-pub fn spawn(port: u16, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<Vec<u8>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<Vec<u8>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let Some(handshake) = crate::net::admission::handshake() else { continue };
             let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             let events = events.clone();
             let world_name = world_name.clone();
@@ -875,7 +877,7 @@ pub fn spawn(port: u16, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, wor
             let initial_view = initial_view.clone();
             let skin = skin.clone();
             thread::spawn(move || {
-                if let Err(e) = native_session(stream, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, icon_size, caps) {
+                if let Err(e) = native_session(stream, handshake, conn, events, world_name, initial_view, resources, skin, allow_topic, tick_ms, icon_size, caps) {
                     eprintln!("[byond] native session ended: {e}");
                 }
             });

@@ -15,6 +15,8 @@ import {
   isIframeDragMovePayload,
   isIframeDragStartPayload,
   isIframeHotkeyPayload,
+  isIframeWalkMessage,
+  TguiDirections,
   isSubMapSyncPayload,
   prepareDocument,
   startIframeMoveDrag,
@@ -26,9 +28,12 @@ import {
   type Win,
 } from './browse.js';
 import { applyColorMatrix, colorMatrix } from './color.js';
+import { bindChatHistory, bindCommandBar, showCommands } from './command-panel.js';
 import { ContextMenu } from './context-menu.js';
+import { bindDiagnosticSummary } from './diagnostic-summary.js';
 import { guardShellInput } from './dom.js';
 import {
+  byondKeyName,
   compositionGuard,
   isBlockedBrowserShortcut,
   isBlockedNonEditableShortcut,
@@ -84,6 +89,10 @@ import {
   type SettingsSectionFilter,
 } from './settings-overlay.js';
 import {
+  admissionNotice,
+  pausedRetryMessage,
+  type AdmissionNotice,
+  showLastFrame,
   clampSidebarWidth,
   labelControl,
   latencyLevel,
@@ -693,7 +702,7 @@ const PREVENT_DEFAULT_MAP_CODES = new Set([
 ]);
 
 const CONTROL_FOCUS_SELECTOR = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
-const CHAT_FOCUS_SELECTOR = '#cmd, #chat-pane iframe';
+const CHAT_FOCUS_SELECTOR = '#cmd, #cmd-send, #out, #jump-latest, #chat-pane iframe';
 const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open, .dm-modal-back.open, #gtb-locale-menu:not([hidden])';
 
 export interface NativeShellOptions {
@@ -723,6 +732,8 @@ export class NativeShell {
   readonly outEl: HTMLElement;
   readonly cmdBarEl: HTMLElement;
   readonly cmdEl: HTMLInputElement;
+  private readonly sendButton: HTMLButtonElement;
+  private readonly appendChat: ReturnType<typeof bindChatHistory>;
   readonly maptextEl: HTMLElement;
   readonly perfHudEl: HTMLElement;
 
@@ -755,15 +766,24 @@ export class NativeShell {
   private inputCommand = '';
   private verbs: string[] = [];
   private statTab: string | null = null;
+  // Only fallback chat participates. Never retain skin inputs or command arguments.
+  private readonly chatHistory: string[] = [];
+  private historyCursor = 0;
+  private chatDraft = '';
   private macroState = loadSkinMacros();
   readonly macros = activeSkinMacros(this.macroState);
+  private readonly panelKeys = new TguiDirections(this.macros, text => this.send({ t: 'command', text }));
 
   // Native host state
   private locale: Locale = 'zh-Hans';
   private themeMode: ThemeMode = 'dark';
   private mode: 'ingame' | 'launcher' = 'ingame';
   private connected = false;
+  private hadSession = false;
+  private sessionEnded = false;
   private muted = false;
+  private summarySettingsReady = false;
+  private resetSummary?: (focus?: boolean) => boolean;
   private fullscreen = false;
   private windowMaximized = false;
   private windowFrameless = true;
@@ -776,13 +796,17 @@ export class NativeShell {
   private recoveryAbort: AbortController | undefined;
   private recoveryDeadline = 0;
   private recoveryProbing = false;
+  private recoveryPaused = false;
+  private admissionNotice?: AdmissionNotice;
   private recoveryStartedAt = 0;
   private recoveryWentOffline = false;
   private recoveryObservedBoot: number | null = null;
   private reconnectAttempt = 0;
   private joinedBoot: number | null = null;
   private bootProbe: AbortController | undefined;
-  private exitConfirmEl: HTMLDivElement | null = null;
+  private exitConfirmEl: HTMLDialogElement | null = null;
+  private exitReturnFocus: HTMLElement | null = null;
+  private recoveryToast = false;
   private serverName = 'DMRun';
   private playerKey = '';
   private lastStatus: NativeStatusMsg = { t: 'native_status', connected: false };
@@ -793,6 +817,7 @@ export class NativeShell {
   private stageOrigin: [number, number] | null = null;
   private composing = false;
   private readonly heldMapKeys = new Map<string, string>();
+  private walkFrame?: HTMLIFrameElement;
   private readonly hubStore = new Map<string, string>();
   private popupMenusEnabled = true;
   private sideWidth = 460;
@@ -833,6 +858,10 @@ export class NativeShell {
     this.outEl = this.el('out');
     this.cmdBarEl = this.el('cmdbar');
     this.cmdEl = this.el<HTMLInputElement>('cmd');
+    this.sendButton = this.el<HTMLButtonElement>('cmd-send');
+    this.appendChat = bindChatHistory(this.outEl, {
+      signal: this.listeners.signal, focus: id => this.focusPanelControl(id),
+    });
     this.maptextEl = this.el('maptext');
     this.perfHudEl = this.el('performance-hud');
 
@@ -939,7 +968,7 @@ export class NativeShell {
         },
         onClose: () => {
           this.renderSettingsButtons();
-          if (this.mode === 'ingame') this.focusMap();
+          if (this.mode === 'ingame' && this.doc.activeElement === this.doc.body) this.focusMap();
         },
       },
     });
@@ -1040,6 +1069,11 @@ export class NativeShell {
     if (localeSelect) localeSelect.value = normalized;
     this.settingsOverlay.setLocale(normalized);
     this.launcher?.setLocale(normalized);
+    if (this.recoveryToast && this.recoveryMode !== 'none') {
+      this.el('toast-action').textContent = this.t('retryNow');
+      this.el('toast-cancel').textContent = this.t('cancel');
+      this.updateRecoveryCountdown();
+    }
     this.renderStatus();
     this.renderChromeLabels();
     this.renderLocaleMenu();
@@ -1058,6 +1092,9 @@ export class NativeShell {
   }
 
   private onBridgeClose(): void {
+    this.panelKeys.reset();
+    this.connected = false;
+    this.renderStatus();
     this.releaseHeldMapKeys();
     for (const w of this.windows.values()) w.box.classList.remove('overlay-blur');
     this.verbMenu.close();
@@ -1079,7 +1116,7 @@ export class NativeShell {
         this.resetSessionUi();
         return;
       case 'native_session_connected':
-        this.onSessionConnected();
+        this.updateConnection(true, true);
         return;
       case 'native_disconnected':
         this.handleNativeDisconnected(msg);
@@ -1224,11 +1261,11 @@ export class NativeShell {
         }
         return;
       case 'reboot':
-        this.closeExitConfirmDialog(false);
+        this.endSession();
         this.startRebootRecovery();
         return;
       case 'replaced':
-        this.closeExitConfirmDialog(false);
+        this.endSession();
         this.cancelRecovery();
         this.showToast(this.t('replacedNotice'), {
           actionLabel: this.t('reconnect'),
@@ -1242,7 +1279,7 @@ export class NativeShell {
         });
         return;
       case 'denied':
-        this.closeExitConfirmDialog(false);
+        this.endSession();
         this.cancelRecovery();
         this.showToast(msg.message || msg.reason || this.t('disconnected'), {
           actionLabel: this.t('reconnect'),
@@ -1279,6 +1316,13 @@ export class NativeShell {
   /** Tear down all session-scoped windows, docked iframes (`statbrowser`, `browseroutput`),
    *  skin controls, overrides, and caches before starting a fresh session or returning to launcher. */
   resetSessionUi(): void {
+    this.panelKeys.reset();
+    this.connected = false;
+    this.hadSession = false;
+    this.sessionEnded = false;
+    if (this.recoveryPaused) this.hideToast();
+    this.cancelRecovery();
+    this.renderStatus();
     if (this.activeIframeDrag) {
       this.activeIframeDrag.stop(false);
       this.activeIframeDrag = undefined;
@@ -1316,18 +1360,38 @@ export class NativeShell {
     this.inputCommand = '';
     this.verbs = [];
     this.statTab = null;
+    this.maybeEl('stat-tabs')?.remove();
+    this.maybeEl('stat-body')?.remove();
+    this.cmdEl.value = '';
+    this.chatHistory.length = this.historyCursor = 0;
+    this.chatDraft = '';
     this.verbsEl.innerHTML = '';
     this.verbsEl.style.display = '';
     this.outEl.style.display = '';
+    this.appendChat.resize();
     this.updateCommandBar();
     this.updateCenterWindowsButton();
   }
 
+  private endSession(): void {
+    // A reboot or refusal can precede socket closure by several telemetry ticks.
+    // Cancelling a retry does not turn the old socket into a new session.
+    this.sessionEnded = true;
+    this.updateConnection(false);
+    this.closeExitConfirmDialog(false);
+  }
+
   private handleNativeStatus(m: NativeStatusMsg): void {
-    const wasConnected = this.connected;
     this.lastStatus = m;
-    this.connected = !!m.connected;
-    if (!wasConnected && this.connected) {
+    this.updateConnection(!!m.connected && !this.sessionEnded);
+  }
+
+  private updateConnection(connected: boolean, newSession = false): void {
+    const wasConnected = this.connected;
+    if (newSession || (!connected && wasConnected)) this.panelKeys.reset();
+    if (!connected || newSession) this.releaseFrameWalk();
+    this.connected = connected;
+    if ((!wasConnected || newSession) && connected) {
       this.onSessionConnected();
     }
     this.renderStatus();
@@ -1339,11 +1403,14 @@ export class NativeShell {
   }
 
   private onSessionConnected(): void {
-    const wasRecovering = this.recoveryMode !== 'none';
+    this.sessionEnded = false;
+    this.hadSession = true;
     this.cancelRecovery();
     this.reconnectAttempt = 0;
     this.closeExitConfirmDialog(false);
-    if (wasRecovering) this.hideToast();
+    // The retry handler stops the timer *before* the new session connects.
+    // Only clear a connection notice, never an unrelated launcher notification.
+    if (this.recoveryToast) this.hideToast();
     this.captureCurrentServerBoot();
   }
 
@@ -1381,10 +1448,9 @@ export class NativeShell {
   }
 
   private handleNativeDisconnected(m: NativeDisconnectedMsg): void {
-    this.connected = false;
+    this.updateConnection(false);
     this.closeExitConfirmDialog(false);
-    this.renderStatus();
-    if (m.intentional || m.suppressed || this.recoveryMode === 'reboot') return;
+    if (m.intentional || m.suppressed || this.recoveryPaused || this.recoveryMode === 'reboot') return;
     this.startDisconnectBackoff(m.reason);
   }
 
@@ -1405,10 +1471,7 @@ export class NativeShell {
         this.send({ t: 'native_action', action: 'reconnect' });
       },
       cancelLabel: this.t('cancel'),
-      onCancel: () => {
-        this.cancelRecovery();
-        this.setToastCountdown('');
-      },
+      onCancel: () => this.pauseRecovery(),
       severity: 'error',
       showLauncher: true,
       autoDismissMs: 0,
@@ -1434,14 +1497,12 @@ export class NativeShell {
     this.showToast(this.t('rebootNotice'), {
       actionLabel: this.t('retryNow'),
       onAction: () => {
+        if (this.checkRebootBeforeRetry()) return;
         this.cancelRecovery();
         this.send({ t: 'native_action', action: 'reconnect' });
       },
       cancelLabel: this.t('cancel'),
-      onCancel: () => {
-        this.cancelRecovery();
-        this.setToastCountdown('');
-      },
+      onCancel: () => this.pauseRecovery(),
       severity: 'warning',
       showLauncher: true,
       autoDismissMs: 0,
@@ -1451,9 +1512,21 @@ export class NativeShell {
     this.scheduleRebootPoll();
   }
 
+  private checkRebootBeforeRetry(): boolean {
+    if (this.recoveryMode !== 'reboot' || (!this.recoveryPaused && !this.admissionNotice)) return false;
+    if (!this.recoveryProbing) void this.runRebootProbe();
+    return true;
+  }
+
   private scheduleRebootPoll(): void {
     clearTimeout(this.recoveryTimer);
     if (this.recoveryMode !== 'reboot' || this.listeners.signal.aborted) return;
+    if (this.recoveryPaused) {
+      // A manual check failed. Keep the action, never restart polling.
+      this.admissionNotice ??= 'admissionWait';
+      this.updateRecoveryCountdown();
+      return;
+    }
     if (Date.now() - this.recoveryStartedAt >= REBOOT_POLL_TIMEOUT_MS) {
       this.cancelRecovery();
       this.setToastCountdown(this.t('rebootTimeout'));
@@ -1474,14 +1547,17 @@ export class NativeShell {
     this.updateRecoveryCountdown();
 
     let ok = false;
+    let notice: AdmissionNotice | undefined;
     let boot: number | null = null;
     if (typeof fetch === 'function') {
       const timeout = setTimeout(() => ctrl.abort(), 3500);
       try {
         const resp = await fetch(serverPath('/status'), { cache: 'no-store', signal: ctrl.signal });
         if (resp.ok) {
+          const status: unknown = await resp.json();
           ok = true;
-          boot = parseServerBoot(await resp.json());
+          notice = admissionNotice(status);
+          boot = parseServerBoot(status);
         }
       } catch {
         ok = false;
@@ -1495,6 +1571,12 @@ export class NativeShell {
 
     if (!ok) {
       this.recoveryWentOffline = true;
+      if (this.admissionNotice) this.admissionNotice = 'admissionWait';
+      this.scheduleRebootPoll();
+      return;
+    }
+    this.admissionNotice = notice;
+    if (notice) {
       this.scheduleRebootPoll();
       return;
     }
@@ -1518,15 +1600,30 @@ export class NativeShell {
     }
   }
 
+  private renderRebootNotice(): void {
+    if (this.recoveryMode !== 'reboot' || !this.recoveryToast) return;
+    const label = this.maybeEl('toast-text');
+    const message = this.admissionNotice ? text(this.admissionNotice) : this.t('rebootNotice');
+    if (label && label.textContent !== message) label.textContent = message;
+  }
+
   private updateRecoveryCountdown(): void {
     if (this.recoveryMode === 'none') return;
+    if (this.recoveryPaused) {
+      if (this.recoveryToast) {
+        this.el('toast-text').textContent = pausedRetryMessage(this.hadSession, this.recoveryProbing, this.admissionNotice);
+        this.el('toast-action').setAttribute('aria-disabled', String(this.recoveryProbing));
+      }
+      return;
+    }
+    this.renderRebootNotice();
     if (this.recoveryProbing) {
       this.setToastCountdown(text('checkingRetry'));
       return;
     }
     const seconds = Math.max(1, Math.ceil((this.recoveryDeadline - Date.now()) / 1000));
     const retryPart = text('retryIn', { seconds });
-    const full = this.recoveryMode === 'reboot'
+    const full = this.recoveryMode === 'reboot' && !this.admissionNotice
       ? `${text('waitingForBoot')} · ${retryPart}`
       : retryPart;
     this.setToastCountdown(full);
@@ -1539,8 +1636,26 @@ export class NativeShell {
     el.textContent = message;
   }
 
+  private pauseRecovery(): void {
+    if (this.recoveryMode === 'none') return;
+    this.recoveryPaused = true;
+    this.admissionNotice = undefined;
+    this.stopRecoveryTimers();
+    this.updateRecoveryCountdown();
+    this.maybeEl('toast-action')?.focus();
+  }
+
   private cancelRecovery(): void {
+    showLastFrame(this.doc, false);
+    this.admissionNotice = undefined;
+    if (this.recoveryPaused) this.maybeEl('toast-action')?.removeAttribute('aria-disabled');
+    else this.renderRebootNotice();
+    this.recoveryPaused = false;
     this.recoveryMode = 'none';
+    this.stopRecoveryTimers();
+  }
+
+  private stopRecoveryTimers(): void {
     this.recoveryProbing = false;
     clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
@@ -1550,32 +1665,40 @@ export class NativeShell {
     }
     this.recoveryAbort?.abort();
     this.recoveryAbort = undefined;
+    this.setToastCountdown('');
     const cancelBtn = this.maybeEl<HTMLButtonElement>('toast-cancel');
+    if (cancelBtn && this.doc.activeElement === cancelBtn) this.maybeEl('toast-action')?.focus();
     if (cancelBtn) cancelBtn.hidden = true;
   }
 
   private showExitConfirmDialog(): void {
     if (this.exitConfirmEl && this.exitConfirmEl.isConnected) {
-      this.exitConfirmEl.querySelector<HTMLButtonElement>('.modal-btn-danger')?.focus();
+      this.exitConfirmEl.querySelector<HTMLButtonElement>('#confirm-exit-cancel')?.focus();
       return;
     }
-    const back = this.doc.createElement('div');
+    // The host can request exit while help is already in the browser's top
+    // layer. A z-index on an ordinary element cannot place it above help.
+    this.exitReturnFocus = this.doc.activeElement as HTMLElement | null;
+    const back = this.doc.createElement('dialog');
     back.id = 'confirm-exit-modal';
     back.className = 'modal';
     back.setAttribute('data-shell-control', '');
+    back.setAttribute('aria-modal', 'true');
+    back.setAttribute('aria-labelledby', 'confirm-exit-title');
+    back.setAttribute('aria-describedby', 'confirm-exit-description');
     const box = this.doc.createElement('div');
     box.className = 'modal-box';
-    box.setAttribute('role', 'dialog');
-    box.setAttribute('aria-modal', 'true');
-    box.setAttribute('aria-label', this.t('exitConfirmTitle'));
 
+    const discard = this.launcher?.studioDiscardPrompt();
     const title = this.doc.createElement('div');
+    title.id = 'confirm-exit-title';
     title.style.fontWeight = '700';
     title.style.fontSize = '15px';
-    title.textContent = this.t('exitConfirmTitle');
+    title.textContent = discard ? this.t('winClose') + ' DMRun' : this.t('exitConfirmTitle');
     const body = this.doc.createElement('p');
+    body.id = 'confirm-exit-description';
     body.className = 'muted';
-    body.textContent = this.t('exitConfirmBody');
+    body.textContent = discard ?? this.t('exitConfirmBody');
 
     const actions = this.doc.createElement('div');
     actions.className = 'modal-buttons modal-actions';
@@ -1592,21 +1715,30 @@ export class NativeShell {
     const cancelBtn = this.doc.createElement('button');
     cancelBtn.id = 'confirm-exit-cancel';
     cancelBtn.type = 'button';
-    cancelBtn.textContent = this.t('exitStayAction');
+    cancelBtn.autofocus = true;
+    cancelBtn.textContent = this.t(discard ? 'cancel' : 'exitStayAction');
     cancelBtn.onclick = () => this.closeExitConfirmDialog(true);
 
     actions.append(confirmBtn, cancelBtn);
     box.append(title, body, actions);
     back.append(box);
 
-    back.addEventListener('pointerdown', (e) => {
+    back.addEventListener('click', (e) => {
       if (e.target === back) this.closeExitConfirmDialog(true);
     });
-    box.addEventListener('keydown', (e) => {
+    back.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      this.closeExitConfirmDialog(true);
+    });
+    back.addEventListener('keydown', (e) => {
+      if (isCompositionKey(e) || this.composing) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        this.closeExitConfirmDialog(true);
+        if (!e.repeat) this.closeExitConfirmDialog(true);
+      } else if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        (this.doc.activeElement === cancelBtn ? confirmBtn : cancelBtn).focus();
       }
     });
 
@@ -1614,6 +1746,8 @@ export class NativeShell {
     this.doc.body.append(back);
     this.releaseHeldMapKeys();
     this.setStageFocus(false);
+    if (typeof back.showModal === 'function') back.showModal();
+    else back.setAttribute('open', '');
     this.refreshInputMode();
     cancelBtn.focus();
   }
@@ -1622,11 +1756,17 @@ export class NativeShell {
     const el = this.exitConfirmEl;
     this.exitConfirmEl = null;
     if (!el) return;
+    const previous = this.exitReturnFocus;
+    this.exitReturnFocus = null;
+    if (el.open) el.close?.();
     el.remove();
     if (notifyCancel) {
       this.send({ t: 'native_action', action: 'window_close', payload: { cancel: true } });
     }
-    if (this.mode === 'ingame' && !this.doc.querySelector(BLOCKING_SELECTOR)) {
+    if (previous && previous !== this.doc.body && this.doc.activeElement === this.doc.body) {
+      (previous.isConnected ? previous : this.maybeEl(previous.id))?.focus({ preventScroll: true });
+    }
+    if (this.mode === 'ingame' && this.doc.activeElement === this.doc.body && !this.doc.querySelector(BLOCKING_SELECTOR)) {
       this.focusMap();
     }
     this.refreshInputMode();
@@ -1635,6 +1775,7 @@ export class NativeShell {
   private handleNativeMode(m: NativeModeMsg): void {
     this.mode = m.mode === 'launcher' ? 'launcher' : 'ingame';
     this.doc.body.dataset.nativeMode = this.mode;
+    this.refreshSendButton();
     if (this.mode === 'launcher') {
       this.cancelRecovery();
       this.closeExitConfirmDialog(false);
@@ -1669,6 +1810,8 @@ export class NativeShell {
   }
 
   private handleNativeSettingsState(m: NativeSettingsStateMsg): void {
+    // Avoid reporting the settings drawer's illustrative defaults as live data.
+    if (m.render && m.audio && m.backends) this.summarySettingsReady = true;
     const rawMsg = m as unknown as Record<string, unknown>;
     const themeRaw = rawMsg.themeMode ?? rawMsg.theme_mode;
     if (themeRaw === 'system' || themeRaw === 'light' || themeRaw === 'dark') {
@@ -1851,6 +1994,7 @@ export class NativeShell {
     const dialog = this.maybeEl<HTMLDialogElement>('controls-help');
     const button = this.maybeEl('help-toggle');
     if (!dialog || !this.isControlsHelpOpen()) return;
+    this.resetSummary?.();
     if (typeof dialog.close === 'function') {
       try { dialog.close(); } catch { dialog.removeAttribute('open'); }
     } else {
@@ -1901,6 +2045,7 @@ export class NativeShell {
   }
 
   private renderStatus(): void {
+    this.refreshSendButton();
     this.renderIdentity();
     const dot = this.maybeEl('conn');
     const dotCls = this.connected ? 'dot ok' : 'dot bad';
@@ -1911,6 +2056,7 @@ export class NativeShell {
     if (connText) {
       const label = this.connected ? this.t('connected') : this.t('disconnected');
       if (connText.textContent !== label) connText.textContent = label;
+      if (gtbDot && gtbDot.title !== label) gtbDot.title = label;
     }
     const { backend, fps, gpu, frameMs, pingMs, protocol } = this.lastStatus;
     const gtbMetrics = this.maybeEl('gtb-metrics');
@@ -1974,6 +2120,9 @@ export class NativeShell {
     this.toastTimer = undefined;
 
     const severity = opts.severity ?? 'info';
+    this.recoveryToast = !!opts.showLauncher;
+    showLastFrame(this.doc, this.mode === 'ingame' && this.hadSession && this.recoveryToast && this.recoveryMode !== 'none');
+    toast.inert = false;
     toast.dataset.severity = severity;
     const msgEl = this.maybeEl('toast-text');
     if (msgEl) msgEl.textContent = message;
@@ -1988,6 +2137,7 @@ export class NativeShell {
 
     const cancelBtn = this.maybeEl<HTMLButtonElement>('toast-cancel');
     if (cancelBtn) {
+      if (opts.cancelLabel) labelControl(cancelBtn, 'cancelRetry');
       cancelBtn.hidden = !opts.cancelLabel;
       cancelBtn.textContent = opts.cancelLabel ?? '';
       cancelBtn.onclick = opts.onCancel ?? null;
@@ -2015,12 +2165,20 @@ export class NativeShell {
     clearTimeout(this.toastTimer);
     this.toastTimer = undefined;
     this.setToastCountdown('');
-    this.maybeEl('toast')?.classList.remove('on');
+    this.recoveryToast = false;
+    showLastFrame(this.doc, false);
+    const toast = this.maybeEl('toast');
+    if (!toast) return;
+    if (toast.contains(this.doc.activeElement)) this.focusPanelControl('view');
+    toast.inert = true;
+    toast.classList.remove('on');
   }
 
   private setupSidebar(): void {
     const vsplit = this.el('vsplit');
     const hsplit = this.el('hsplit');
+    hsplit.setAttribute('aria-valuemin', '12');
+    hsplit.setAttribute('aria-valuemax', '80');
     const savedWidth = Number(this.safePrefGet('sideWidth'));
     if (Number.isFinite(savedWidth) && savedWidth > 0) this.sideWidth = savedWidth;
     const savedSplit = Number(this.safePrefGet('statSplit'));
@@ -2046,6 +2204,7 @@ export class NativeShell {
       this.statSplit = Math.round(Math.max(12, Math.min(80, pct)));
       this.statPaneEl.style.flexBasis = `${this.statSplit}%`;
       hsplit.setAttribute('aria-valuenow', String(this.statSplit));
+      hsplit.setAttribute('aria-valuetext', this.statSplit + '%');
     };
 
     applyWidth();
@@ -2071,6 +2230,7 @@ export class NativeShell {
           el.removeEventListener('pointermove', onMove);
           el.removeEventListener('lostpointercapture', onEnd);
           el.removeEventListener('pointerup', onEnd);
+          el.removeEventListener('pointercancel', onEnd);
           el.classList.remove('dragging');
           this.doc.body.classList.remove('splitting');
           done();
@@ -2078,6 +2238,7 @@ export class NativeShell {
         el.addEventListener('pointermove', onMove);
         el.addEventListener('lostpointercapture', onEnd);
         el.addEventListener('pointerup', onEnd);
+        el.addEventListener('pointercancel', onEnd);
       }, { signal: this.listeners.signal });
     };
 
@@ -2092,18 +2253,28 @@ export class NativeShell {
       this.safePrefSet('statSplit', String(this.statSplit));
     });
 
-    vsplit.addEventListener('keydown', (e) => {
-      if (isCompositionKey(e) || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
-      e.preventDefault();
-      resizeWidth(this.sideEl.offsetWidth + (e.key === 'ArrowLeft' ? 16 : -16));
+    const bindResize = (split: HTMLElement, increase: string, decrease: string, step: number,
+      apply: (value: number) => void) => {
+      split.addEventListener('keydown', (e) => {
+        if (isCompositionKey(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+        const delta = e.shiftKey ? 1 : step;
+        const value = Number(split.getAttribute('aria-valuenow'));
+        const next = e.key === increase ? value + delta : e.key === decrease ? value - delta
+          : e.key === 'Home' ? Number(split.getAttribute('aria-valuemin'))
+          : e.key === 'End' ? Number(split.getAttribute('aria-valuemax')) : null;
+        if (next === null) return;
+        e.preventDefault();
+        apply(next);
+      }, { signal: this.listeners.signal });
+    };
+    bindResize(vsplit, 'ArrowLeft', 'ArrowRight', 16, (value) => {
+      resizeWidth(value);
       this.safePrefSet('sideWidth', String(this.sideWidth));
-    }, { signal: this.listeners.signal });
-    hsplit.addEventListener('keydown', (e) => {
-      if (isCompositionKey(e) || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
-      e.preventDefault();
-      setSplit(this.statSplit + (e.key === 'ArrowDown' ? 4 : -4));
+    });
+    bindResize(hsplit, 'ArrowDown', 'ArrowUp', 4, (value) => {
+      setSplit(value);
       this.safePrefSet('statSplit', String(this.statSplit));
-    }, { signal: this.listeners.signal });
+    });
 
     this.win.addEventListener('resize', () => {
       applyWidth();
@@ -2116,6 +2287,7 @@ export class NativeShell {
   setSidebarWidth(width: number): void {
     this.sideWidth = clampSidebarWidth(width, this.win.innerWidth || 1280);
     this.sideEl.style.width = `${this.sideWidth}px`;
+    this.el('vsplit').setAttribute('aria-valuenow', String(this.sideWidth));
     this.reportStageRect();
     this.layoutOverlays();
     this.fitWindows();
@@ -2314,6 +2486,7 @@ export class NativeShell {
       this.hideToast();
     }, { signal });
     this.maybeEl('gtb-reconnect')?.addEventListener('click', () => {
+      if (this.checkRebootBeforeRetry()) return;
       this.cancelRecovery();
       reconnect();
     }, { signal });
@@ -2334,20 +2507,34 @@ export class NativeShell {
     this.maybeEl('help-close')?.addEventListener('click', () => this.closeControlsHelp(), { signal });
     const helpDialog = this.maybeEl<HTMLDialogElement>('controls-help');
     if (helpDialog) {
+      this.resetSummary = bindDiagnosticSummary(helpDialog, () => {
+        const settings = this.summarySettingsReady ? this.settingsOverlay.getState() : undefined;
+        const audio = settings?.audio;
+        return {
+          client: 'native', connected: this.connected, fullscreen: this.fullscreen,
+          theme: this.doc.documentElement.dataset.theme, width: this.win.innerWidth, density: this.win.devicePixelRatio,
+          uiScale: settings?.uiScale, scaling: settings?.render.mapScaling,
+          resolution: settings?.render.resolutionScale, preset: settings?.render.preset,
+          renderer: this.lastStatus.backend ?? settings?.backends.gpuBackend,
+          chatOwnedByGame: this.cmdBarEl.hidden, audio: settings?.backends.audio,
+          muted: audio ? this.muted : undefined, master: audio?.master, background: audio?.backgroundAudio,
+          music: audio?.music, sfx: audio?.sfx, ambience: audio?.ambience,
+        };
+      }, signal);
       helpDialog.addEventListener('cancel', (e) => {
         e.preventDefault();
-        this.closeControlsHelp();
+        if (!this.resetSummary?.(true)) this.closeControlsHelp();
       }, { signal });
       helpDialog.addEventListener('click', (e) => {
         if (e.target === helpDialog) this.closeControlsHelp();
       }, { signal });
     }
     this.win.addEventListener('keydown', (e) => {
-      if (!this.isControlsHelpOpen()) return;
+      if (this.exitConfirmEl || !this.isControlsHelpOpen() || this.composing || isCompositionKey(e)) return;
       if (e.key === 'Escape' || ((e.code === 'F1' || e.key === 'F1') && !e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey)) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (!e.repeat) this.closeControlsHelp();
+        if (!e.repeat && !(e.key === 'Escape' && this.resetSummary?.(true))) this.closeControlsHelp();
       }
     }, { capture: true, signal });
     this.renderQuickMuteButton();
@@ -2382,6 +2569,7 @@ export class NativeShell {
         item.append(nameEl, checkEl);
         item.addEventListener('click', () => {
           this.closeLocaleMenu();
+          localeBtn.focus();
           this.safePrefSet('locale', opt.code);
           this.applyLocale(opt.code);
           this.send({ t: 'native_action', action: 'update_settings', payload: { locale: opt.code } });
@@ -2391,6 +2579,25 @@ export class NativeShell {
       localeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.toggleLocaleMenu();
+        if (e.detail === 0 && this.isLocaleMenuOpen()) {
+          localeMenu.querySelector<HTMLButtonElement>('[aria-checked=true]')?.focus();
+        }
+      }, { signal });
+      localeWrap?.addEventListener('keydown', (e) => {
+        if (isCompositionKey(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+        const items = [...localeMenu.querySelectorAll('button')];
+        if (!items.length) return;
+        e.preventDefault();
+        if (!this.isLocaleMenuOpen()) this.toggleLocaleMenu();
+        const index = items.findIndex(item => item === this.doc.activeElement);
+        const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1
+          : e.key === 'ArrowDown' ? (index + 1) % items.length
+          : ((index < 0 ? 0 : index) + items.length - 1) % items.length;
+        items[next].focus();
+      }, { signal });
+      localeWrap?.addEventListener('focusout', (e) => {
+        if (e.relatedTarget && !localeWrap.contains(e.relatedTarget as Node)) this.closeLocaleMenu();
       }, { signal });
       this.doc.addEventListener('pointerdown', (e) => {
         if (!this.isLocaleMenuOpen()) return;
@@ -2399,7 +2606,7 @@ export class NativeShell {
         this.closeLocaleMenu();
       }, { capture: true, signal });
       this.win.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && this.isLocaleMenuOpen()) {
+        if (e.key === 'Escape' && !isCompositionKey(e) && this.isLocaleMenuOpen()) {
           e.preventDefault();
           e.stopImmediatePropagation();
           this.closeLocaleMenu();
@@ -2483,13 +2690,23 @@ export class NativeShell {
   }
 
   private setStageFocus(focused: boolean): void {
+    // The body accepts map keys before the first map click. In that case
+    // moving to chat must still release them even if stageFocused was false.
+    if (!focused) this.releaseHeldMapKeys();
+    else this.releaseFrameWalk();
     if (this.stageFocused === focused) return;
     this.stageFocused = focused;
-    if (!focused) this.releaseHeldMapKeys();
     this.send({ t: 'stage_focus', focused });
   }
 
+  private releaseFrameWalk(frame = this.walkFrame): void {
+    if (!frame || frame !== this.walkFrame) return;
+    this.walkFrame = undefined;
+    this.send({ t: 'map_key', kind: 'up', code: 'AltLeft', key: 'Alt', shift: false, ctrl: false, alt: false, repeat: false });
+  }
+
   private releaseHeldMapKeys(): void {
+    this.releaseFrameWalk();
     if (!this.heldMapKeys.size) return;
     const entries = [...this.heldMapKeys.entries()];
     this.heldMapKeys.clear();
@@ -2720,7 +2937,9 @@ export class NativeShell {
         active === this.viewEl || active === this.stageEl || active === this.doc.body || active === null ||
         this.isMapOnlyPopupElement(active)
       );
-      this.setStageFocus(onStage);
+      // The delayed parent blur check can run after a focused iframe has
+      // already sent Alt. Don't release that same document's new hold.
+      if (!this.walkFrame || this.walkFrame !== active || blocked || !windowFocused) this.setStageFocus(onStage);
       this.refreshInputMode(active);
     };
 
@@ -2793,6 +3012,17 @@ export class NativeShell {
       const allowFKeyInControl = fKey && !!target?.closest?.('#cmd, #side, .win');
       if (inControl && !allowFKeyInControl) return;
 
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey && !isIme && !inMapOnlyPopup) {
+        // Don't move focus on a network event. Offer retry on the player's
+        // next Tab instead. In a live game preserve down, up and ANY macros.
+        if (!this.connected && this.recoveryToast && !e.shiftKey) {
+          e.preventDefault();
+          this.maybeEl('toast-action')?.focus();
+          return;
+        }
+        if (!macroCommand(this.macros, e, false) && !macroCommand(this.macros, e, true)) return;
+      }
+
       // Local F3 / Alt+F3 HUD toggle in developer mode (bare F3 yields to game macros; Alt+F3 always works as fallback).
       const isF3 = e.code === 'F3' || e.key === 'F3';
       if (isF3 && !e.ctrlKey && !e.metaKey && !e.shiftKey && this.developerMode) {
@@ -2806,6 +3036,11 @@ export class NativeShell {
       }
 
       const code = e.code || `key:${e.key}`;
+      // map_key carries Alt/Ctrl/Shift only. Keep AltGr and OS shortcuts out
+      // of direct movement without stealing a game's down or release macro.
+      if ((e.metaKey || e.key === 'AltGraph' || e.getModifierState?.('AltGraph')) &&
+          /^(?:[WASD]|North|South|East|West|Alt)$/.test(byondKeyName(e)) &&
+          !macroCommand(this.macros, e, false, true, true) && !macroCommand(this.macros, e, true, true, true)) return;
       if (PREVENT_DEFAULT_MAP_CODES.has(e.code) || fKey || e.ctrlKey || e.metaKey || (e.altKey && !editable) || (isIme && !editable && !inControl)) e.preventDefault();
       this.heldMapKeys.set(code, e.key);
       this.send({
@@ -2845,37 +3080,72 @@ export class NativeShell {
     }, { capture: true, signal });
 
     // Fallback command bar (#cmd).
-    const cmdComposing = compositionGuard(this.cmdEl);
+    const cmdComposing = bindCommandBar(
+      this.cmdEl, line => this.submitLine(line), e => !!macroCommand(this.macros, e, false, false),
+      { signal, focus: id => this.focusPanelControl(id) },
+    );
+    this.cmdEl.addEventListener('input', () => {
+      this.historyCursor = this.chatHistory.length;
+      this.chatDraft = '';
+    }, { signal });
     this.cmdEl.addEventListener('keydown', (e) => {
       if (cmdComposing(e)) return;
-      if (e.key === 'Escape') {
-        if (!macroCommand(this.macros, e, false, false)) e.preventDefault();
-        this.focusMap();
+      if (!this.inputCommand && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
+          (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        const end = this.chatHistory.length;
+        const next = Math.min(end, Math.max(0, this.historyCursor + (e.key === 'ArrowUp' ? -1 : 1)));
+        if (next === this.historyCursor) return;
+        e.preventDefault();
+        if (this.historyCursor === end) this.chatDraft = this.cmdEl.value;
+        this.historyCursor = next;
+        this.cmdEl.value = next === end ? this.chatDraft : this.chatHistory[next];
         return;
-      }
-      if (e.key !== 'Enter' || e.repeat) return;
-      e.preventDefault();
-      const line = this.cmdEl.value.trim();
-      this.cmdEl.value = '';
-      if (!line) return;
-      if (this.inputCommand) {
-        const sep = this.inputCommand.endsWith(' ') || this.inputCommand.endsWith('"') ? '' : ' ';
-        this.runCommand(`${this.inputCommand}${sep}${line}`);
-        return;
-      }
-      const [first, ...rest] = line.split(' ');
-      if (this.verbs.includes(first)) {
-        this.send({ t: 'command', text: rest.length ? `${first} ${rest.join(' ')}` : first });
-      } else {
-        this.send({ t: 'command', text: `say ${line}` });
       }
     }, { signal });
+  }
+
+  private focusPanelControl(id: 'view' | 'cmd'): void {
+    if (this.mode !== 'ingame' || this.doc.querySelector(BLOCKING_SELECTOR)) return;
+    if (id === 'view') this.focusMap();
+    else if (!this.cmdBarEl.hidden) this.cmdEl.focus({ preventScroll: true });
+    else if (this.outEl.style.display !== 'none') this.outEl.focus({ preventScroll: true });
+  }
+
+  private canSendLine(): boolean {
+    return this.mode === 'ingame' && this.connected && (!this.bridge || this.bridge.connected);
+  }
+
+  private refreshSendButton(): void {
+    const disabled = !this.canSendLine();
+    if (disabled !== this.sendButton.disabled) this.sendButton.disabled = disabled;
+  }
+
+  private submitLine(line: string): boolean {
+    // The bridge queues most traffic during a reconnect. Never enqueue a chat
+    // line or a command for the next world, and leave the unsent draft intact.
+    if (!this.canSendLine() || this.doc.querySelector(BLOCKING_SELECTOR)) return false;
+    if (this.inputCommand) {
+      const sep = this.inputCommand.endsWith(' ') || this.inputCommand.endsWith('"') ? '' : ' ';
+      this.runCommand(`${this.inputCommand}${sep}${line}`);
+    } else if (this.verbs.includes(line.split(' ', 1)[0])) {
+      this.send({ t: 'command', text: line });
+    } else {
+      this.send({ t: 'command', text: `say ${line}` });
+      if (line !== this.chatHistory.at(-1) && line.length <= 4096) {
+        this.chatHistory.push(line);
+        if (this.chatHistory.length > 50) this.chatHistory.shift();
+      }
+    }
+    this.historyCursor = this.chatHistory.length;
+    this.chatDraft = '';
+    return true;
   }
 
   private refreshInputMode(active: Element | null = this.doc.activeElement): void {
     const pill = this.maybeEl('input-mode');
     if (!pill) return;
     const gameMode: 'map' | 'macros' = this.macros.has('ANY') || this.macros.has('ANY+UP') ? 'macros' : 'map';
+    if (pill.dataset.gameMode !== gameMode) pill.dataset.gameMode = gameMode;
     const mode: InputMode = this.doc.querySelector(BLOCKING_SELECTOR) ? 'window'
       : active?.closest?.(CHAT_FOCUS_SELECTOR) ? 'chat'
       : this.isMapOnlyPopupElement(active) ? gameMode
@@ -2893,6 +3163,30 @@ export class NativeShell {
       const from = [...this.windows.values()].find((w) => w.frame.contentWindow === e.source);
       if (!from || !e.data || typeof e.data !== 'object') return;
       const state = this.frameOutput.get(from.frame);
+
+      if ('dmrunReleaseDirections' in e.data) {
+        if (e.source && from.selfManaged && state && state.gen === e.data.generation &&
+            e.data.dmrunReleaseDirections === true && Object.keys(e.data).length === 2) this.panelKeys.release(state);
+        return;
+      }
+      if ('dmrunWalk' in e.data) {
+        if (!e.source || !from.selfManaged || !isIframeWalkMessage(e.data, state?.gen)) return;
+        if (!e.data.dmrunWalk) {
+          this.releaseFrameWalk(from.frame);
+          return;
+        }
+        // The sandboxed bridge checks its own editable fields and IME. TGUI
+        // sends directions via winset; only supply its missing Alt to Rust.
+        if (this.walkFrame === from.frame || !this.canSendLine() || this.composing ||
+            this.doc.hidden || !this.doc.hasFocus() || this.doc.activeElement !== from.frame ||
+            !this.shown(from) || from.frame.inert || from.box.inert || this.doc.querySelector(BLOCKING_SELECTOR)) return;
+        // Rust releases held keys on stage_focus(false), so finish that handoff first.
+        if (this.stageFocused) this.setStageFocus(false);
+        else this.releaseFrameWalk();
+        this.walkFrame = from.frame;
+        this.send({ t: 'map_key', kind: 'down', code: 'AltLeft', key: 'Alt', shift: false, ctrl: false, alt: true, repeat: false });
+        return;
+      }
 
       if (state && e.data.dmrunDocumentLoaded === state.gen) {
         state.ready = true;
@@ -3134,6 +3428,8 @@ export class NativeShell {
   }
 
   private upgradeWindowToOverlay(w: NativeWindow, control: MapControl): void {
+    this.panelKeys.release(this.frameOutput.get(w.frame));
+    this.releaseFrameWalk(w.frame);
     this.floating.unregister(w.id);
     w.restoreButton?.remove();
     w.restoreButton = undefined;
@@ -3272,7 +3568,7 @@ export class NativeShell {
       w.closeButton = windowButton('×', 'windowClose', () => this.closeWindow(id, true));
       w.minimizeButton.hidden = !options.canMinimize;
       w.closeButton.hidden = !options.canClose;
-      bar.append(windowButton('⌖', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
+      bar.append(windowButton('+', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
       box.append(bar);
     }
     this.titleWindow(w, title);
@@ -3368,6 +3664,8 @@ export class NativeShell {
   private setWindowHtml(w: NativeWindow, html: string): void {
     if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
     const oldFrame = w.frame;
+    this.panelKeys.release(this.frameOutput.get(oldFrame));
+    this.releaseFrameWalk(oldFrame);
     const prev = this.frameOutput.get(oldFrame);
     if (prev?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(prev.commitRaf);
@@ -3485,9 +3783,7 @@ export class NativeShell {
     const div = this.doc.createElement('div');
     div.append(this.sanitizeOutput(html, (href) => this.send({ t: 'topic', href })));
     if (muted) div.className = 'muted';
-    const stick = this.outEl.scrollTop + this.outEl.clientHeight >= this.outEl.scrollHeight - 4;
-    this.outEl.append(div);
-    if (stick) this.outEl.scrollTop = this.outEl.scrollHeight;
+    this.appendChat(div);
   }
 
   private updateFramelessActions(id = this.floating.activeId): void {
@@ -3696,7 +3992,11 @@ export class NativeShell {
     if (w.docked) {
       const fallback = w.docked === 'stat' ? this.verbsEl : this.outEl;
       const dockVisible = visible || [...this.windows.values()].some((other) => other !== w && other.docked === w.docked && this.shown(other));
+      const moveFocus = dockVisible && (fallback.contains(this.doc.activeElement) ||
+        (w.docked === 'chat' && this.doc.activeElement?.id === 'jump-latest'));
       fallback.style.display = dockVisible ? 'none' : '';
+      if (w.docked === 'chat') this.appendChat.resize();
+      if (moveFocus) this.focusPanelControl('view');
       if (w.docked === 'stat') {
         const tabs = this.maybeEl('stat-tabs');
         const body = this.maybeEl('stat-body');
@@ -3720,8 +4020,9 @@ export class NativeShell {
   private updateCommandBar(): void {
     const hasInput = this.skinWindows?.hasVisibleInput() ||
       [...this.windows.values()].some((w) => w.docked === 'chat' && w.providesInput && this.shown(w));
+    const moveFocus = hasInput && this.cmdBarEl.contains(this.doc.activeElement);
     this.cmdBarEl.hidden = !!hasInput;
-    if (hasInput && this.doc.activeElement === this.cmdEl) this.focusMap();
+    if (moveFocus) this.focusPanelControl('view');
   }
 
   private showDocked(w: NativeWindow): void {
@@ -3736,6 +4037,10 @@ export class NativeShell {
     const disabled = w.disabled ?? skinFlag(this.controlProps(w.id)?.['is-disabled'], w.id === 'tooltip');
     const inert = !!w.utility || (!visible && !w.selfManaged) || disabled;
     const mapOnly = this.isMapOnlyWindow(w);
+    if (!visible || inert) {
+      this.panelKeys.release(this.frameOutput.get(w.frame));
+      this.releaseFrameWalk(w.frame);
+    }
     if ((!visible || inert) && w.box.contains(this.doc.activeElement)) this.focusMap();
     if (mapOnly && this.doc.activeElement === w.frame) this.focusMap();
     w.box.inert = inert;
@@ -4293,6 +4598,10 @@ export class NativeShell {
       if (p.id === undefined && p.command === undefined) return;
       const { id = '', ...props } = p;
       const state = this.frameOutput.get(from.frame);
+      if (state && from.selfManaged && !id && props.command && Object.keys(props).length === 1 &&
+          !this.panelKeys.accept(state, props.command,
+            this.canSendLine() && this.doc.hasFocus() && this.doc.activeElement === from.frame &&
+            !from.frame.inert && !from.box.inert && this.shown(from))) return;
       if (this.activeIframeDrag?.windowId === from.id && this.findWindow(id) === from && props.pos !== undefined) {
         delete props.pos;
         if (!Object.keys(props).length) return;
@@ -4322,6 +4631,10 @@ export class NativeShell {
   closeWindow(id: string, byPlayer = false): void {
     if (this.activeIframeDrag?.windowId === id) this.activeIframeDrag.stop(false);
     const w = this.windows.get(id);
+    if (w) {
+      this.panelKeys.release(this.frameOutput.get(w.frame));
+      this.releaseFrameWalk(w.frame);
+    }
     if (byPlayer && w?.onClose) this.send({ t: 'command', text: w.onClose });
     if (w && (w.box.contains(this.doc.activeElement) || w.restoreButton === this.doc.activeElement)) this.focusMap();
     if (w?.docked) this.show(w, false);
@@ -4675,6 +4988,13 @@ export class NativeShell {
     if (!tabs || !body) {
       tabs = this.doc.createElement('div');
       tabs.id = 'stat-tabs';
+      const strip = tabs;
+      strip.addEventListener('wheel', event => {
+        if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return;
+        if (strip.scrollWidth <= strip.clientWidth) return;
+        event.preventDefault();
+        strip.scrollLeft += event.deltaY * (event.deltaMode === 0 ? 1 : 32);
+      }, { passive: false });
       body = this.doc.createElement('div');
       body.id = 'stat-body';
       this.statPaneEl.prepend(body);
@@ -4684,47 +5004,88 @@ export class NativeShell {
     tabs.style.display = statDockVisible ? 'none' : '';
     body.style.display = statDockVisible ? 'none' : '';
 
-    const current = panels.find((p) => p.name === (this.statTab ?? active)) ?? panels[0];
-    tabs.replaceChildren(...panels.map((p) => {
-      const b = this.doc.createElement('button');
-      b.type = 'button';
-      b.textContent = p.name;
-      b.className = p === current ? 'on' : '';
-      b.onclick = () => {
-        this.statTab = p.name;
-        this.send({ t: 'statpanel', name: p.name });
-        this.renderStatPanels(panels, p.name);
+    if (!panels.some(panel => panel.name === this.statTab)) this.statTab = null;
+    const current = panels.find(panel => panel.name === (this.statTab ?? active)) ?? panels[0];
+    // Status snapshots arrive during play. Keep surviving controls in the DOM
+    // so refreshes never steal keyboard focus or reset the horizontal scroll.
+    panels.forEach((panel, index) => {
+      let button = tabs.children[index] as HTMLButtonElement | undefined;
+      if (!button) {
+        button = this.doc.createElement('button');
+        button.type = 'button';
+        button.setAttribute('aria-controls', 'stat-body');
+        button.onkeydown = (e) => {
+          if (isCompositionKey(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+          const count = tabs.childElementCount;
+          const next = e.key === 'Home' ? 0 : e.key === 'End' ? count - 1
+            : e.key === 'ArrowLeft' ? (index + count - 1) % count
+            : e.key === 'ArrowRight' ? (index + 1) % count : null;
+          if (next === null) return;
+          e.preventDefault();
+          (tabs.children[next] as HTMLButtonElement).focus();
+        };
+        tabs.append(button);
+      }
+      if (button.textContent !== panel.name) button.textContent = button.title = panel.name;
+      const pressed = String(panel === current);
+      if (button.getAttribute('aria-pressed') !== pressed) {
+        button.classList.toggle('on', panel === current);
+        button.setAttribute('aria-pressed', pressed);
+      }
+      button.onclick = () => {
+        this.statTab = panel.name;
+        this.send({ t: 'statpanel', name: panel.name });
+        this.renderStatPanels(panels, panel.name);
       };
-      return b;
-    }));
-    const rows = (current?.lines ?? []).map(([label, value, id]) => {
-      const row = this.doc.createElement('div');
-      row.className = 'stat-line';
-      const l = this.doc.createElement('span');
-      l.textContent = label;
-      const v = this.doc.createElement(id ? 'a' : 'span');
-      v.textContent = value;
-      if (id) v.addEventListener('click', () => this.send({ t: 'stat_click', id }));
-      row.append(l, v);
-      return row;
     });
-    body.replaceChildren(...rows);
+    while (tabs.childElementCount > panels.length) tabs.lastElementChild!.remove();
+    const lines = current?.lines ?? [];
+    lines.forEach(([label, value, id], index) => {
+      let row = body.children[index];
+      if (!row) {
+        row = this.doc.createElement('div');
+        row.className = 'stat-line';
+        row.append(this.doc.createElement('span'));
+        body.append(row);
+      }
+      const name = row.children[0];
+      if (name.textContent !== label) name.textContent = label;
+      // Never reuse a focused action for a different target at the same index.
+      const target = typeof id === 'number' && id ? id : null;
+      let field = row.children[1] as HTMLElement | undefined;
+      if (!field || (field.dataset.statId ?? '') !== String(target ?? '')) {
+        field?.remove();
+        field = this.doc.createElement(target === null ? 'span' : 'a');
+        if (target !== null) {
+          field.dataset.statId = String(target);
+          field.dataset.shellControl = '';
+          field.tabIndex = 0;
+          field.setAttribute('role', 'button');
+          field.onclick = () => this.send({ t: 'stat_click', id: target });
+          field.onkeydown = (e) => {
+            if (isCompositionKey(e) || (e.key !== 'Enter' && e.key !== ' ')) return;
+            e.preventDefault();
+            if (!e.repeat) (e.currentTarget as HTMLElement).click();
+          };
+        }
+        row.append(field);
+      }
+      if (field.textContent !== value) field.textContent = value;
+    });
+    while (body.childElementCount > lines.length) body.lastElementChild!.remove();
   }
 
   renderVerbs(list: string[]): void {
     this.verbs = list;
-    this.verbsEl.replaceChildren();
-    for (const v of list) {
-      const b = this.doc.createElement('button');
-      b.type = 'button';
-      b.textContent = v;
-      b.onclick = () => {
-        this.cmdEl.value = `${v} `;
-        this.setSidebarCollapsed(false);
-        this.cmdEl.focus({ preventScroll: true });
-      };
-      this.verbsEl.append(b);
-    }
+    showCommands(list, this.verbsEl, verb => {
+      if (this.cmdBarEl.hidden || this.verbsEl.style.display === 'none' ||
+          this.mode !== 'ingame' || this.doc.querySelector(BLOCKING_SELECTOR)) return;
+      this.cmdEl.value = verb + ' ';
+      this.historyCursor = this.chatHistory.length;
+      this.chatDraft = '';
+      if (this.sideEl.classList.contains('collapsed')) this.setSidebarCollapsed(false);
+      this.focusPanelControl('cmd');
+    });
   }
 
   prompt(m: Extract<ServerMsg, { t: 'prompt' }>): void {
@@ -4919,6 +5280,8 @@ export class NativeShell {
   }
 
   dispose(): void {
+    this.panelKeys.reset();
+    this.releaseFrameWalk();
     this.activeIframeDrag?.stop(false);
     this.cancelRecovery();
     this.bootProbe?.abort();

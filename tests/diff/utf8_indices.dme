@@ -1,0 +1,22 @@
+// Cross-check byte positions, negative indices, multibyte boundaries and
+// formatting prefixes. Keep inputs dynamic to expose differences in VM opcodes.
+/world/New()
+    var/proper_name = "\proper Alpha"
+    var/improper_name = "\improper Beta"
+    var/interleaved = "a[proper_name]:[improper_name]b"
+    for (var/input in list(
+        "你", "éx", "ёж", "a𐐷é", "A👾a", "👩‍🚀", "a\n\t ", "ß", "", "éZ", " 站",
+        url_decode("%ff"), url_decode("a%ff%26b"), url_decode("a%ffb"),
+        url_decode("%ff%ff"), url_decode("%ff%ff%ff"), url_decode("a%ff"),
+        proper_name, improper_name, interleaved, proper_name + improper_name,
+        null, 123, list(), /obj
+    ))
+        var/list/bytes = list()
+        var/list/chars = list()
+        for (var/p in list(-42,-12,-8,-7,-6,-5,-4,-3,-2.9,-1,-0.5,null,0,0.5,1,1.5,2,3,4,5,6,7,8,9,10,12,14,15,18,19,99,9999999,"-1","2"))
+            bytes += text2ascii(input, p)
+            chars += text2ascii_char(input, p)
+        world.log << "[json_encode(input)] [length(input)] [length_char(input)] [lentext(input)]"
+        world.log << "B=[jointext(bytes, ",")]"
+        world.log << "C=[jointext(chars, ",")]"
+    shutdown()

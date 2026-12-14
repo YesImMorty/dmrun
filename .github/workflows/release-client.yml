@@ -23,18 +23,18 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-client-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  prepare:
-    name: Prepare metadata & frontend bundles
+  metadata:
+    name: Resolve version and required release checks
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -44,76 +44,61 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve release metadata and previous tag
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PREV_TAG: ${{ inputs.previous_tag }}
-          INPUT_PUBLISH: ${{ inputs.publish_release }}
-        run: |
-          set -euo pipefail
-          CARGO_VERSION=$(python3 - native-client/Cargo.toml <<'PY'
-          import re, sys
-          in_pkg = False
-          for line in open(sys.argv[1], encoding="utf-8"):
-              s = line.strip()
-              if s.startswith("["):
-                  in_pkg = (s == "[package]")
-                  continue
-              if in_pkg:
-                  m = re.match(r'^version\s*=\s*"([^"]+)"', s)
-                  if m:
-                      print(m.group(1))
-                      sys.exit(0)
-          sys.exit("failed to parse version from native-client/Cargo.toml")
-          PY
-          )
+          INPUT_PUBLISH: ${{ github.event.inputs.publish_release }}
+          TRUSTED_RUNNER_READY: ${{ vars.DMRUN_RELEASE_RUNNER_READY }}
+        run: python3 -B tools/client_release.py metadata
 
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            PUBLISH="true"
-            TAG_VER="${TAG#v}"
-            if [[ "$TAG_VER" != "$CARGO_VERSION" ]]; then
-              echo "::error::Tag $TAG does not match native-client/Cargo.toml version $CARGO_VERSION"
-              exit 1
-            fi
-          else
-            TAG="${INPUT_TAG:-v${CARGO_VERSION}}"
-            PUBLISH="${INPUT_PUBLISH:-true}"
-          fi
+  checks:
+    needs: metadata
+    uses: ./.github/workflows/ci.yml
 
-          PREV_TAG=""
-          if [[ "${INPUT_PREV_TAG:-}" == "none" ]]; then
-            PREV_TAG=""
-          elif [[ -n "${INPUT_PREV_TAG:-}" ]]; then
-            PREV_TAG="${INPUT_PREV_TAG}"
-          else
-            PREV_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" | python3 -c '
-          import json, sys
-          cur = sys.argv[1]
-          rels = json.load(sys.stdin)
-          for r in rels:
-              if r.get("draft") or r.get("prerelease"):
-                  continue
-              t = (r.get("tag_name") or "").strip()
-              if t and t != cur:
-                  print(t)
-                  break
-          ' "$TAG") || true
-          fi
+  trusted:
+    name: Stock 516.1689, 32-bit rust-g and discrete GPU
+    needs: [metadata, checks]
+    if: needs.metadata.outputs.publish_release == 'true'
+    environment: dmrun-release
+    runs-on: [self-hosted, linux, x64, dmrun-release-516]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify locally provisioned SDK and fixtures before building
+        run: bash tools/release-check.sh stock-preflight
+      - run: npm ci --prefix client
+      - run: bash tools/release-check.sh stock
+      - run: bash tools/release-check.sh gpu
 
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "previous_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
-          echo "publish_release=${PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=${TAG} version=${CARGO_VERSION} previous_tag=${PREV_TAG:-<none>} publish=${PUBLISH}"
-
+  prepare:
+    name: Prepare verified frontend bundles
+    needs: [metadata, checks, trusted]
+    if: >-
+      !cancelled() && needs.metadata.result == 'success' && needs.checks.result == 'success' &&
+      ((needs.metadata.outputs.publish_release == 'true' && needs.trusted.result == 'success') ||
+       (needs.metadata.outputs.publish_release == 'false' && needs.trusted.result == 'skipped'))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ needs.metadata.outputs.tag }}
+      version: ${{ needs.metadata.outputs.version }}
+      previous_tag: ${{ needs.metadata.outputs.previous_tag }}
+      publish_release: ${{ needs.metadata.outputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v4
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: client/package-lock.json
 
@@ -128,6 +113,7 @@ jobs:
             npm run build:launcher-web
           )
           node studio/build.mjs
+          git diff --exit-code HEAD -- client/dist/launcher-web client/dist/native-shell studio/dist
           test -f client/dist/native-shell/index.html
           test -f client/dist/native-shell/app.js
           test -f client/dist/native-shell/style.css
@@ -146,6 +132,7 @@ jobs:
   package-windows:
     name: Build & package Windows x86_64
     needs: prepare
+    if: "!cancelled() && needs.prepare.result == 'success'"
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -249,6 +236,10 @@ jobs:
           }
           & .\tools\package-client-windows.ps1 @pkgArgs
 
+      - name: Verify managed reboot and world restores on Windows
+        shell: pwsh
+        run: cargo test --locked --profile release -p dmrun --test studio_reboot --test world_snapshot -- --test-threads=1
+
       - name: Inspect built Windows binaries and stage release assets
         shell: pwsh
         run: |
@@ -280,6 +271,7 @@ jobs:
   package-linux:
     name: Build & package Linux x86_64
     needs: prepare
+    if: "!cancelled() && needs.prepare.result == 'success'"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -352,7 +344,7 @@ jobs:
             PREV_BIN="$PREV_DIR/bin/dmrun-client"
             NEW_BIN="$NEW_DIR/bin/dmrun-client"
             if [[ -f "$PREV_BIN" && -f "$NEW_BIN" ]]; then
-              PREV_VER="${PREV_TAG#v}"
+              PREV_VER="${PREV_TAG#[vV]}"
               cargo build \
                 --manifest-path native-client/Cargo.toml \
                 --no-default-features \
@@ -411,10 +403,25 @@ jobs:
           retention-days: 7
 
   publish-release:
+    permissions:
+      contents: write
     name: Assemble checksums, deltas.json & publish GitHub Release
     needs: [prepare, package-windows, package-linux]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.package-windows.result == 'success' && needs.package-linux.result == 'success'
     runs-on: ubuntu-latest
+    concurrency:
+      # The stable channel is shared by all tags. Do not discard an older pending run.
+      group: client-assets-${{ needs.prepare.outputs.publish_release == 'true' && 'publish' || github.run_id }}
+      queue: max
     steps:
+      - name: Check out manifest tools at the tested revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools
       - name: Download Windows release assets
         uses: actions/download-artifact@v4
         with:
@@ -430,68 +437,10 @@ jobs:
       - name: Assemble deltas.json and SHA256SUMS.txt
         env:
           CUR_VER: ${{ needs.prepare.outputs.version }}
+          PREV_TAG: ${{ needs.prepare.outputs.previous_tag }}
         run: |
           set -euo pipefail
-          python3 - release-out "$CUR_VER" <<'PY'
-          import glob, hashlib, json, os, sys
-
-          out_dir, version = sys.argv[1], sys.argv[2]
-          sidecars = sorted(glob.glob(os.path.join(out_dir, "*.dmrpatch.json")))
-          if sidecars:
-              platforms = {}
-              all_deltas = []
-              # Order Windows before Linux to match existing manifest conventions.
-              entries = [json.load(open(p, encoding="utf-8")) for p in sidecars]
-              entries.sort(key=lambda d: (0 if d.get("platform") == "windows" else 1, d.get("filename", "")))
-              for entry in entries:
-                  key = f"{entry['platform']}-{entry['arch']}"
-                  platforms.setdefault(key, {"deltas": []})["deltas"].append(entry)
-                  all_deltas.append(entry)
-              deltas_doc = {
-                  "version": version,
-                  "platforms": platforms,
-                  "deltas": all_deltas,
-              }
-              with open(os.path.join(out_dir, "deltas.json"), "w", encoding="utf-8", newline="\n") as fh:
-                  json.dump(deltas_doc, fh, indent=2)
-                  fh.write("\n")
-
-          def sha256_file(path: str) -> str:
-              h = hashlib.sha256()
-              with open(path, "rb") as fh:
-                  for chunk in iter(lambda: fh.read(65536), b""):
-                      h.update(chunk)
-              return h.hexdigest()
-
-          # Deterministic canonical order matching dmrun-cf-hub / updater expectations.
-          preferred = [
-              "DMRun-Client-Setup-x86_64.exe",
-              "dmrun-client-windows-x86_64.zip",
-              "dmrun-client-linux-x86_64-installer.run",
-              "dmrun-client-linux-x86_64.tar.gz",
-          ]
-          all_files = sorted(os.listdir(out_dir))
-          ordered = []
-          for name in preferred:
-              if name in all_files:
-                  ordered.append(name)
-          for pattern_fn in [
-              lambda n: n.endswith(".deb"),
-              lambda n: n.endswith(".rpm"),
-              lambda n: n.endswith(".dmrpatch") and "windows" in n,
-              lambda n: n.endswith(".dmrpatch") and "linux" in n,
-              lambda n: n == "deltas.json",
-          ]:
-              for name in all_files:
-                  if name not in ordered and pattern_fn(name):
-                      ordered.append(name)
-
-          lines = [f"{sha256_file(os.path.join(out_dir, name))}  {name}" for name in ordered]
-          sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
-          with open(sums_path, "w", encoding="utf-8", newline="\n") as fh:
-              fh.write("\n".join(lines) + "\n")
-          PY
-
+          python3 -B tools/client_release.py assemble release-out "$CUR_VER" --previous="$PREV_TAG"
           (cd release-out && sha256sum -c SHA256SUMS.txt)
           echo "=== Final release-out contents ==="
           ls -lh release-out/
@@ -511,36 +460,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          CUR_VER: ${{ needs.prepare.outputs.version }}
+          PREV_TAG: ${{ needs.prepare.outputs.previous_tag }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release $TAG already exists — uploading assets with --clobber and preserving release notes."
-            gh release upload "$TAG" -R "$GH_REPO" release-out/* --clobber
-            IS_DRAFT=$(gh release view "$TAG" -R "$GH_REPO" --json isDraft -q .isDraft)
-            if [[ "$IS_DRAFT" == "true" ]]; then
-              gh release edit "$TAG" -R "$GH_REPO" --draft=false --latest
-            fi
-          else
-            echo "Creating new GitHub Release $TAG with built assets."
-            TAG_NOTES=""
-            REF_JSON=$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" 2>/dev/null || true)
-            if [[ -n "$REF_JSON" ]]; then
-              TAG_TYPE=$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("type",""))' 2>/dev/null || true)
-              TAG_SHA=$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("sha",""))' 2>/dev/null || true)
-              if [[ "$TAG_TYPE" == "tag" && -n "$TAG_SHA" ]]; then
-                TAG_NOTES=$(gh api "repos/${GH_REPO}/git/tags/${TAG_SHA}" --jq '.message // ""' 2>/dev/null \
-                  | python3 -c 'import re,sys; s=re.sub(r"\r?\n?-----BEGIN PGP SIGNATURE-----[\s\S]*?-----END PGP SIGNATURE-----\s*", "", sys.stdin.read()); print(s.strip())' \
-                  2>/dev/null || true)
-              fi
-            fi
-            if [[ -n "${TAG_NOTES//[[:space:]]/}" ]]; then
-              printf '%s\n' "$TAG_NOTES" > release-notes.md
-              gh release create "$TAG" -R "$GH_REPO" release-out/* \
-                --title "DMRun ${TAG}" \
-                --notes-file release-notes.md
-            else
-              gh release create "$TAG" -R "$GH_REPO" release-out/* \
-                --title "DMRun ${TAG}" \
-                --generate-notes
-            fi
-          fi
+          python3 -B tools/client_release.py publish release-out "$CUR_VER" --previous="$PREV_TAG"

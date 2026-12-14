@@ -4,7 +4,10 @@ import { labelControl, type TextKey } from './shell.js';
 export function windowButton(symbol: string, label: TextKey, run: () => void): HTMLButtonElement {
   const button = document.createElement('button');
   button.type = 'button';
-  button.textContent = symbol;
+  // Use the same font-independent artwork as the toolbar in both shells.
+  const icon = label === 'windowRecenter' && document.querySelector('#btn-center-windows svg');
+  if (icon) button.append(icon.cloneNode(true));
+  else button.textContent = symbol;
   labelControl(button, label);
   button.onclick = run;
   return button;

@@ -1,4 +1,27 @@
+export interface RoundWindow {
+  ticks: number;
+  overruns: number;
+  max_ms: number;
+  input_wait_ms: number;
+}
+export interface Deployment {
+  phase: string;
+  plan?: number;
+  candidate_commit?: string;
+  candidate_sha256?: string;
+  active_sha256?: string;
+  previous_sha256?: string;
+  last_success_ms?: number;
+  last_change_ms?: number;
+  blocked?: string;
+  last_failure?: string;
+  rollback_count: number;
+}
 export interface Telemetry {
+  admission_idle?: boolean;
+  save_warnings?: number;
+  runtime_errors?: number;
+  round?: Record<"fast_init" | "first" | "second" | "steady", RoundWindow> & { first_view_ms: number };
   online: boolean;
   ready: boolean;
   phase: string;
@@ -20,6 +43,9 @@ export interface Runtime {
   git_dirty: boolean;
   last_pull_at_ms?: number;
   pending_deploy: boolean;
+  next_pull_at_ms?: number;
+  pull_failures?: number;
+  deployment?: Deployment;
   crash_count: number;
   telemetry?: Telemetry;
 }
@@ -165,6 +191,7 @@ export interface MapSummary {
   minimap_height: number;
   scale: number;
   minimap_png_base64: string;
+  suggested_center?: [number, number];
   legend: { id: string; label: string; color: string; count: number }[];
 }
 export interface Tile {

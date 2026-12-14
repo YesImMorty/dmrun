@@ -383,7 +383,8 @@ impl Vm {
             None
         };
 
-        self.relocate(id, Some(new));
+        self.place_at(id, Some(new))?;
+        if self.obj(id).is_none() { return Ok(Value::bool(false)) }
         if let Some(((sx, sy), _)) = pixel_move {
             self.set_var_sym(&me, sym::STEP_X, Value::Num(sx as f32))?;
             self.set_var_sym(&me, sym::STEP_Y, Value::Num(sy as f32))?;
@@ -399,7 +400,7 @@ impl Vm {
                 self.call_proc(Value::Ref(t), "Exited", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?;
             }
         }
-        if let (true, Some(a)) = (area_change, old_area) {
+        if let (true, Some(a)) = (area_change && old_area != Some(new), old_area) {
             self.call_proc(Value::Ref(a), "Exited", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?;
         }
         if self.overridden("Uncrossed") {

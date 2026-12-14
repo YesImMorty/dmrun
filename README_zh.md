@@ -41,10 +41,10 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）代码库**（�
 | **脚本运行速度**（[`bench.dme`](examples/bench/bench.dme)，100 万次循环） | 约 3.5 秒（`DreamDaemon 516.1688`） | **0.39 秒**（开启可选 JIT 后更快） | **快约 8.9 倍（耗时减少 89%）** |
 | **大型 SS13 代码库启动**（完整 255×255 空间站代码库） | 完整编译通常需要 25–60 秒以上 | 冷解析 **5.3 秒** / 热缓存 **0.15 秒**（整服就绪 **2.8 秒**） | **热解析耗时减少 97%** |
 | **300 人同服在线压测**（300 名玩家同时移动） | 传统 32 位单线程服务端容易卡顿 | **0.1 秒**全员接入，**0 次**掉帧超时，内存仅 **211 MB** | 稳定承载 **300+ 人同服** |
-| **完整 255×255 SS13 200 并发压测** | 32 位内存上限约 3–4 GB，百人以上易卡顿或爆内存 | **1.0 秒**接入 200 并发，稳态帧耗时 **0.5 毫秒**，内存 **969 MB** | 轻松支持**数百人大型服**，无 4 GB 内存上限 |
+| **完整 255×255 SS13 200 并发压测** | 32 位内存上限约 3–4 GB，百人以上易卡顿或爆内存 | **1.0 秒**接入 200 并发，稳态帧耗时 **0.5 毫秒**，内存 **969 MB** | 反映该地图的接入能力 |
 | **画面同步网络流量**（连续移动 27 帧） | 106 KB（未压缩整帧数据） | **1.7 KB**（二进制增量 + 压缩） | **节省 98% 带宽** |
 
-*测试环境为 Linux x86_64 下的默认 Release 构建（未开启可选 JIT）；BYOND 516.1688 对比基线见 [`examples/bench/bench.log`](examples/bench/bench.log)。*
+*表中为 Linux x86_64 默认 Release 构建的历史测量值，未开启可选 JIT。[脚本基准](examples/bench/bench.dme) 可供重跑。连接完成、首个可操作帧和持续移动需要分别测量，具体容量取决于世界、地图、硬件和玩家行为。*
 
 ## 画面展示
 
@@ -75,7 +75,7 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）代码库**（�
 
 ## 联邦化 Hub 与镜像站支持
 
-DMRun 不把社区绑定在某一个中心服务器上。任何社区都可以独立部署自己的 Hub（`services/cf-hub/`），跨多个 Hub 联邦聚合服务器列表；同时，服务器目录、网页门户以及客户端下载**全部支持镜像站**，桌面启动器与网页端内置多镜像自动容灾与切换，确保不同地区的玩家都能顺畅访问。
+社区可以部署自己的 [Worker Hub](services/cf-hub/) 或 [Rust Hub](docs/deployment.md#7-authentication--federated-hub)。两者均提供启动器只读目录，注册和心跳接口仍有差异。桌面与网页大厅当前按镜像优先级回退，使用首个可用的目录。独立 Hub 的注册表和并发合并工具已提供，默认大厅尚未自动聚合所有来源。
 
 - **通过 GitHub PR 接入联邦 Hub / 种子镜像**：修改 [`hub/federation.json`](hub/federation.json) 提交 PR，CI 会自动检查 HTTPS、目录接口与公钥一致性，合并后自动同步到 `dmrun.org`。
 - **动态镜像站自助注册**：临时或自维护镜像站也可以直接调用 `POST https://dmrun.org/api/v1/mirrors/register` 免 PR 注册并自动探活，详见 [`hub/README.md`](hub/README.md)。
@@ -91,7 +91,7 @@ DMRun 不把社区绑定在某一个中心服务器上。任何社区都可以�
 ### 环境要求
 
 - **Rust**（stable 工具链）
-- **Node.js 22+** 与 **npm**
+- **Node.js 22.13+**（推荐 Node.js 24 LTS）与 **npm**
 - 支持 Linux / macOS / Windows（仓库同时提供 `nix develop` 开发环境）
 
 ### 从源码启动示例世界
@@ -171,28 +171,40 @@ dmrun/
 
 ## 文档导航
 
+以下技术文档目前以英文为主：
+
 - **[系统架构](docs/architecture.md)** — Workspace 模块划分、DM 编译器与字节码/JIT 虚拟机、引用计数 GC、渲染管线与共享核心。
-- **[BYOND 516 协议兼容](docs/byond-compat.md)** — 原生监听、桥接网关、Topic/Export、二进制存档、内置 `rust-g`、FFI 扩展与已知边界。
-- **[生产部署指南](docs/deployment.md)** — Docker、systemd、反向代理、Prometheus/Grafana 监控、热重载、平滑升级、账号体系与联邦 Hub。
+- **[BYOND 516 协议兼容](docs/byond-compat.md)** — 原生监听、桥接网关、Topic/Export、二进制存档迁移、内置 `rust-g`、FFI 扩展与已知边界。
+- **[生产部署指南](docs/deployment.md)** — Docker、systemd、反向代理、Prometheus/Grafana 监控、热重载、分阶段升级、账号体系与联邦 Hub。
 - **[打包与客户端分发](docs/packaging.md)** — Linux/Windows 服务端便携包、桌面端安装包、Nix 构建、增量补丁与自定义启动器预设。
-- **[Studio 与开发工具链](docs/studio-and-toolchain.md)** — DMRun Studio、`dmrun-lsp` / `dmrun-dap`、VS Code 扩展与 `dmrun-pack`。
+- **[Studio 与开发工具链](docs/studio-and-toolchain.md)** — DMRun Studio、世界建造器、`dmrun-lsp` / `dmrun-dap`、VS Code 扩展与 `dmrun-pack`。
+- **[DMM / TGM 编辑接口](docs/dmm-edit.md)** — Studio 区域读取与字节保留的 `.dmm` 导出接口规范。
+- **[Studio 中断恢复与预热](docs/studio-recovery.md)** — 异常部署恢复、解析缓存预热、Windows 自然换轮与存储锁边界。
+- **[按角色独立发布与回退](docs/role-release.md)** — 使用 `ops/dmrun-stage-bin.sh` 进行分实例隔离发布与回退。
+- **[发行检查与验收](docs/release-gates.md)** — CI 门禁、离线浏览器资源核对以及桌面端发行校验流程。
 
 ## 运行测试
 
 ```sh
 # Rust Workspace 单元测试与集成测试
-cargo test --workspace
+cargo test --workspace --locked
 
 # 原生桌面客户端无头单元测试
-cargo test --manifest-path native-client/Cargo.toml --no-default-features --lib
+cargo test --locked --manifest-path native-client/Cargo.toml --no-default-features --lib
 
 # 浏览器客户端类型检查与单元测试
 (cd client && npm run typecheck && npm test)
 
-# Studio、Serverless Hub 与 VS Code 扩展测试
-node --test studio/test/studio.test.mjs
+# Studio、Serverless Hub、联邦注册表与 VS Code 扩展测试
+node --test studio/test/*.test.mjs
 node --test services/cf-hub/test/hub.test.mjs
+node --test hub/federation.test.mjs && node hub/validate-federation.mjs
 (cd tools/vscode-dmrun && node test/extension.test.mjs)
+
+# 可选：离线大厅、Studio 与渲染器浏览器检查（需要本地 Chromium / Chrome 与已构建前端产物）
+DMRUN_CHROMIUM="$(command -v chromium)" npm --prefix client run test:layout
+DMRUN_CHROMIUM="$(command -v chromium)" npm --prefix client run test:studio
+DMRUN_CHROMIUM="$(command -v chromium)" node --test studio/test/world-renderer.mjs
 
 # BYOND 差分测试（需本机具备 DreamMaker / DreamDaemon 516）
 DM=/path/to/DreamMaker DD=/path/to/DreamDaemon bash tests/difftest.sh
@@ -205,4 +217,9 @@ DM=/path/to/DreamMaker DD=/path/to/DreamDaemon bash tests/difftest.sh
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+DMRun 源码基于 [MIT License](LICENSE) 开源。
+
+第三方例外说明：
+
+- [`examples/hello/icons/`](examples/hello/icons/LICENSE.txt) 与 [`tests/diff/icons/`](tests/diff/icons/LICENSE.txt) 中的示例与差分测试精灵图来自 `/tg/station` / NovaSector（未经修改），沿用 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) 许可。
+- [`server/vendor/`](server/vendor/) 下的内嵌依赖与许可声明（`tiny_http`、`dbpnoise`、`RUST-G-LICENSE`）保留其原有开源协议（MIT / Apache-2.0）。

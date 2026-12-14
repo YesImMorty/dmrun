@@ -18,8 +18,12 @@ use tiny_http::{Header, Method, Request, Response};
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const TICK_RING_LEN: usize = 1024;
 
+mod round;
+pub use round::{RoundMetrics, RoundPhase, RoundTick, Startup};
+
 /// Lock-free runtime metrics registry.
 pub struct Metrics {
+    pub round: RoundMetrics,
     up: AtomicU64,
     boot_epoch_ms: AtomicU64,
     started_at: Instant,
@@ -34,6 +38,7 @@ pub struct Metrics {
     byond_native_sessions_active: AtomicU64,
     http_requests_total: AtomicU64,
     runtime_errors_total: AtomicU64,
+    binary_savefile_warnings_total: AtomicU64,
 }
 
 static GLOBAL: OnceLock<Metrics> = OnceLock::new();
@@ -89,6 +94,7 @@ impl Metrics {
 
     pub fn with_boot_epoch_ms(boot_epoch_ms: u64) -> Self {
         Self {
+            round: RoundMetrics::default(),
             up: AtomicU64::new(0),
             boot_epoch_ms: AtomicU64::new(boot_epoch_ms),
             started_at: Instant::now(),
@@ -103,6 +109,7 @@ impl Metrics {
             byond_native_sessions_active: AtomicU64::new(0),
             http_requests_total: AtomicU64::new(0),
             runtime_errors_total: AtomicU64::new(0),
+            binary_savefile_warnings_total: AtomicU64::new(0),
         }
     }
 
@@ -137,9 +144,20 @@ impl Metrics {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn inc_runtime_errors(&self) {
         self.runtime_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_binary_savefile_warnings(&self) {
+        self.binary_savefile_warnings_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn binary_savefile_warnings(&self) -> u64 {
+        self.binary_savefile_warnings_total.load(Ordering::Relaxed)
+    }
+
+    pub fn runtime_errors(&self) -> u64 {
+        self.runtime_errors_total.load(Ordering::Relaxed)
     }
 
     /// Compute `(max_ms, p95_ms)` over the recent tick ring buffer.
@@ -177,7 +195,8 @@ impl Metrics {
         let ws_active = self.ws_connections_active.load(Ordering::Relaxed);
         let native_active = self.byond_native_sessions_active.load(Ordering::Relaxed);
         let http_requests = self.http_requests_total.load(Ordering::Relaxed);
-        let runtime_errors = self.runtime_errors_total.load(Ordering::Relaxed);
+        let runtime_errors = self.runtime_errors();
+        let save_warnings = self.binary_savefile_warnings();
 
         let mut out = String::with_capacity(2048);
         let _ = writeln!(out, "# HELP dmrun_up Whether the DMRun game server is up and serving (1 = up, 0 = stopping).");
@@ -240,10 +259,15 @@ impl Metrics {
         let _ = writeln!(out, "# TYPE dmrun_http_requests_total counter");
         let _ = writeln!(out, "dmrun_http_requests_total {http_requests}");
 
-        let _ = writeln!(out, "# HELP dmrun_runtime_errors_total Total number of DM runtime errors recorded since boot.");
+        let _ = writeln!(out, "# HELP dmrun_runtime_errors_total Uncaught DM proc errors since boot, including those routed to world/Error.");
         let _ = writeln!(out, "# TYPE dmrun_runtime_errors_total counter");
         let _ = writeln!(out, "dmrun_runtime_errors_total {runtime_errors}");
 
+        let _ = writeln!(out, "# HELP dmrun_binary_savefile_warnings_total First in-memory mutation of each loaded binary savefile tree since boot.");
+        let _ = writeln!(out, "# TYPE dmrun_binary_savefile_warnings_total counter");
+        let _ = writeln!(out, "dmrun_binary_savefile_warnings_total {save_warnings}");
+
+        self.round.render(&mut out);
         out
     }
 }
@@ -404,6 +428,7 @@ mod tests {
         m.inc_http_requests();
         m.inc_http_requests();
         m.inc_runtime_errors();
+        m.inc_binary_savefile_warnings();
 
         let text = m.render_prometheus_with_proc(ProcSample {
             rss_bytes: 128 * 1024 * 1024,
@@ -428,6 +453,7 @@ mod tests {
             "# TYPE dmrun_process_threads gauge\ndmrun_process_threads 12\n",
             "# TYPE dmrun_http_requests_total counter\ndmrun_http_requests_total 2\n",
             "# TYPE dmrun_runtime_errors_total counter\ndmrun_runtime_errors_total 1\n",
+            "# TYPE dmrun_binary_savefile_warnings_total counter\ndmrun_binary_savefile_warnings_total 1\n",
         ];
         for snippet in required {
             assert!(text.contains(snippet), "missing expected snippet:\n{snippet}\nin:\n{text}");

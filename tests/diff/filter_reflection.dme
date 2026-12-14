@@ -1,0 +1,39 @@
+// A filter exposes fields but cannot be inspected like a /datum. Test both
+// the direct value and the copy retained by an atom's special filters list.
+/datum
+    var/probe_flags = 9
+
+/datum/proc/ProbeAction()
+    return 1
+
+/proc/check(label, v, dm_filter/template)
+    var/datum/d = v
+    var/dm_filter/f = v
+    world.log << "[label] datum=[istype(v, /datum)] filter=[istype(v, /dm_filter)] declared=[istype(d)],[istype(f)] template=[istype(v, template)]"
+    world.log << "list=[islist(v)],[istype(v, /list)] as=[!!astype(v, /datum)],[!!astype(v, /dm_filter)]"
+    var/list/names = list("Add","Copy","Cut","Find","Insert","Join","Remove","RemoveAll","Splice","Swap","Read","Write","cut","ProbeAction")
+    var/list/results = list()
+    for(var/n in names)
+        if(hascall(v, n))
+            results += n
+    world.log << "methods=[jointext(results, ",")]"
+    if(istype(d))
+        world.log << "flags=[d.probe_flags]"
+
+/world/New()
+    var/dm_filter/F = filter(type="angular_blur")
+    var/obj/O = new
+    O.filters = list(F)
+    world.log << "path=[ispath(/dm_filter, /datum)]"
+    check("filter", F, F)
+    check("attached", O.filters[1], F)
+    check("filters", O.filters, F)
+    check("list", list(1), F)
+    check("overlays", O.overlays, F)
+    check("appearance", O.appearance, F)
+    check("image", new /image, F)
+    check("atom", O, F)
+    check("datum", new /datum, F)
+    var/list/values = list(F, O.filters[1])
+    world.log << "located=[!!(locate(/datum) in values)],[!!(locate(/dm_filter) in values)]"
+    del(world)

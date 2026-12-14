@@ -111,18 +111,27 @@ fn repo_root() -> PathBuf {
         .unwrap()
 }
 
-fn find_dmrun_bin() -> Option<PathBuf> {
+fn find_dmrun_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("DMRUN_BIN") {
+        let path = PathBuf::from(path);
+        assert!(path.is_file(), "invalid DMRUN_BIN: {}", path.display());
+        return path.canonicalize().unwrap();
+    }
+    // Cargo puts the workspace binaries next to each other, including with a
+    // custom profile, target triple, or CARGO_TARGET_DIR.
+    let name = format!("dmrun{}", std::env::consts::EXE_SUFFIX);
+    let dap = Path::new(env!("CARGO_BIN_EXE_dmrun-dap"));
     let root = repo_root();
-    for rel in [
-        "server/target/fast-release/dmrun",
-        "server/target/release/dmrun",
+    for path in [
+        dap.with_file_name(&name),
+        root.join("server/target/fast-release").join(&name),
+        root.join("server/target/release").join(&name),
     ] {
-        let cand = root.join(rel);
-        if cand.is_file() {
-            return Some(cand);
+        if path.is_file() {
+            return path;
         }
     }
-    None
+    panic!("build dmrun in the current workspace profile or set DMRUN_BIN")
 }
 
 #[test]
@@ -130,7 +139,7 @@ fn dap_launch_breakpoints_stack_variables_and_disconnect() {
     let root = repo_root();
     let dme = root.join("examples/hello/hello.dme");
     let world_dm = root.join("examples/hello/code/world.dm");
-    let dmrun_bin = find_dmrun_bin().expect("expected built dmrun binary in server/target/");
+    let dmrun_bin = find_dmrun_bin();
 
     let mut client = DapClient::spawn();
 
@@ -280,7 +289,7 @@ fn dap_launch_breakpoints_stack_variables_and_disconnect() {
 fn dap_live_runtime_evaluate_over_eval_file() {
     let root = repo_root();
     let dme = root.join("examples/hello/hello.dme");
-    let dmrun_bin = find_dmrun_bin().expect("expected built dmrun binary in server/target/");
+    let dmrun_bin = find_dmrun_bin();
 
     let mut client = DapClient::spawn();
     let init = client.request("initialize", Some(json!({ "adapterID": "dmrun" })));

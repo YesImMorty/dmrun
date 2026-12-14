@@ -46,12 +46,22 @@ export interface Options {
 }
 export type DemoTransport = (path: string, options: Options) => unknown;
 export const api = {
+  // A previous session can still have an in-flight request after a workspace
+  // switch. Even a late 401 must not lock the new editor.
+  session: 0,
   token: "",
   bridgeToken: "",
   demo: undefined as DemoTransport | undefined,
   onUnauthorized: () => {},
+  // Registered only while the optional world editor is in memory.
+  worldDraft: undefined as {
+    confirmSwitch(): boolean;
+    forget(): void;
+    recovery(): HTMLElement | undefined;
+  } | undefined,
   async request<T>(path: string, options: Options = {}): Promise<T> {
     const { method = "GET", query, body, signal, wrap } = options;
+    const session = this.session;
     signal?.throwIfAborted();
     let payload;
     if (this.demo) payload = this.demo(path, options);
@@ -69,8 +79,11 @@ export const api = {
         },
         body: body ? JSON.stringify(body) : undefined,
       });
+      signal?.throwIfAborted();
+      if (session !== api.session) throw new DOMException("Stale session", "AbortError");
       if (response.status === 401) this.onUnauthorized();
       const raw = await response.text();
+      if (session !== api.session) throw new DOMException("Stale session", "AbortError");
       try {
         payload = raw ? JSON.parse(raw) : {};
       } catch {

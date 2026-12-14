@@ -176,10 +176,12 @@ export function compositionGuard(control: HTMLElement): (event?: KeyboardEvent) 
   return event => composing || !!event && isCompositionKey(event);
 }
 
+type MacroKey = Pick<KeyboardEvent, 'code' | 'key' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'isComposing' | 'keyCode'>;
+
 // The most specific macro: "Ctrl+W", then "W", then "Any" (with "+UP" on release).
 export function macroCommand(
   macros: ReadonlyMap<string, Macro>,
-  e: KeyboardEvent,
+  e: MacroKey,
   up: boolean,
   any = true,
   allowComposition = false,
@@ -223,6 +225,7 @@ interface GameInputOptions {
   runMacro: (command: string, key: string) => void;
   bindings?: MovementBindings; // Overrides by physical code, with 0 disabling a default.
   onMode?: (mode: InputMode) => void;
+  onWalk?: (active: boolean) => void;
   shortcut?: (event: KeyboardEvent) => boolean;
 }
 
@@ -234,6 +237,9 @@ export class GameInput {
   private heldMacros = new Map<string, MacroMatch | null>();
   private mode: InputMode | undefined;
   private composing = false;
+  // The physical keys, a focused game panel and the on-screen hold share one Alt.
+  private readonly altSources = new Set<string>();
+  private walkFrame?: HTMLIFrameElement;
   private lastMovementDirection = 0;
   movementRevision = 0;
 
@@ -263,7 +269,12 @@ export class GameInput {
     this.heldMovement = new HeldMovement(dir => {
       // A delayed timer can run before the browser delivers a focus or dialog event.
       if (this.refresh() === 'map' && !this.composing) options.move(dir);
-    }, tickLag, bindings, options.tickPhase);
+    }, () => {
+      // A game with key macros controls speed itself. Only slow the fallback
+      // direct-move timer, and never add extra move packets to game macros.
+      const lag = tickLag();
+      return this.altSources.size ? 2 * (lag || .5) : lag;
+    }, bindings, options.tickPhase);
     win?.addEventListener('keydown', e => {
       this.keyDown(e);
       this.recordDirection();
@@ -313,7 +324,9 @@ export class GameInput {
   }
 
   private updateFocus(active: Element | null, focused = this.doc.hasFocus()): InputMode {
-    if (this.listeners.signal.aborted || this.doc.hidden || this.doc.querySelector(blockingWindow)) {
+    const blocked = this.listeners.signal.aborted || this.doc.hidden || !!this.doc.querySelector(blockingWindow);
+    if (this.walkFrame && (blocked || !focused || active !== this.walkFrame)) this.setFrameWalk(this.walkFrame, false);
+    if (blocked) {
       return this.setMode('window');
     }
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
@@ -339,8 +352,53 @@ export class GameInput {
     this.movementRevision++;
   }
 
+  toggleWalk() {
+    const mode = this.refresh();
+    if (this.composing || (mode !== 'map' && mode !== 'macros')) return;
+    this.setAlt('screen', !this.altSources.has('screen'));
+  }
+
+  /** Only the currently focused TGUI document can hold its own modifier.
+   * A late release from a previous window must not cancel a new press. */
+  setFrameWalk(frame: HTMLIFrameElement, active: boolean) {
+    if (active) {
+      this.refresh();
+      if (this.composing || this.listeners.signal.aborted || this.doc.hidden || !this.doc.hasFocus() ||
+          this.doc.activeElement !== frame || this.doc.querySelector(blockingWindow)) return;
+      this.walkFrame = frame;
+    } else {
+      if (frame !== this.walkFrame) return;
+      this.walkFrame = undefined;
+    }
+    this.setAlt('frame', active);
+  }
+
+  private setAlt(source: string, active: boolean, event?: KeyboardEvent) {
+    const wasDown = this.altSources.size > 0;
+    if (active) this.altSources.add(source);
+    else this.altSources.delete(source);
+    if (wasDown === !!this.altSources.size) return;
+    this.options.onWalk?.(active);
+    if (active) {
+      const key = event ?? { code: 'AltLeft', key: 'Alt', altKey: true, ctrlKey: false, shiftKey: false, isComposing: false, keyCode: 0 };
+      const down = macroCommand(this.options.macros, key, false, true, true);
+      const up = macroCommand(this.options.macros, key, true, true, true);
+      this.heldMacros.set('Alt', up);
+      if (down) this.options.runMacro(...down);
+    } else {
+      const up = this.heldMacros.get('Alt');
+      this.heldMacros.delete('Alt');
+      if (up) this.options.runMacro(...up);
+    }
+  }
+
   private releaseAll() {
     this.heldMovement.clear();
+    this.walkFrame = undefined;
+    if (this.altSources.size) {
+      this.altSources.clear();
+      this.options.onWalk?.(false);
+    }
     const held = this.heldMacros;
     if (held.size) this.heldMacros = new Map();
     this.recordDirection();
@@ -373,22 +431,39 @@ export class GameInput {
     const code = e.code || `key:${e.key}`;
     if (this.heldMacros.has(code) || this.heldMovement.has(code)) { e.preventDefault(); return; }
     const keyName = byondKeyName(e);
-    if (e.repeat || e.key === 'Dead' || !keyName || keyName === 'Unidentified' || keyName === 'Process' || keyName === 'Dead') {
+    const altGraph = e.getModifierState?.('AltGraph') || e.key === 'AltGraph';
+    const walkChord = onMap && (e.altKey || this.altSources.size > 0) && !e.metaKey && !e.ctrlKey &&
+      !altGraph && /^Key[WASD]$/.test(code);
+    if (e.repeat || (e.key === 'Dead' && !walkChord) || !keyName || keyName === 'Unidentified' || keyName === 'Process' || keyName === 'Dead') {
       if (isBlockedShortcut) e.preventDefault();
       return;
     }
+    if (onMap && keyName === 'Alt' && !altGraph) {
+      e.preventDefault();
+      this.setAlt(code, true, e);
+      return;
+    }
+    // The physical Alt key may have gone down in a panel that lost focus.
+    // Recover it from a direction chord, then release on either physical Alt.
+    if (walkChord && e.altKey && !this.altSources.size) this.setAlt('inherited', true);
     if (onMap && this.options.shortcut?.(e)) {
       e.preventDefault();
       return;
     }
     const { macros, runMacro } = this.options;
-    const down = macroCommand(macros, e, false, onMap || allowFKeyMacro, onMap);
-    const up = macroCommand(macros, e, true, onMap || allowFKeyMacro, onMap);
+    // Read the physical code even when Option/Alt produces a layout-specific
+    // symbol or dead key. Snapshot the resolved release before running a macro.
+    const key = this.altSources.size && !e.altKey
+      ? { code: e.code, key: e.key, altKey: true, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, isComposing: e.isComposing, keyCode: e.keyCode }
+      : e;
+    const down = macroCommand(macros, key, false, onMap || allowFKeyMacro, onMap);
+    const up = macroCommand(macros, key, true, onMap || allowFKeyMacro, onMap);
     if (down || up) {
       this.heldMacros.set(code, up);
       e.preventDefault();
       if (down) runMacro(...down);
-    } else if (mode === 'map' && !e.ctrlKey && !e.altKey && !e.metaKey && this.heldMovement.press(code)) {
+    } else if (mode === 'map' && onMap && !e.ctrlKey && !e.metaKey && !altGraph &&
+               (!e.altKey || walkChord) && this.heldMovement.press(code)) {
       e.preventDefault();
     } else if (isBlockedShortcut) {
       e.preventDefault();
@@ -398,6 +473,8 @@ export class GameInput {
   private keyUp(e: KeyboardEvent) {
     this.refresh();
     const code = e.code || `key:${e.key}`;
+    if (e.key === 'Alt' || code === 'AltLeft' || code === 'AltRight') this.setAlt('inherited', false);
+    if (this.altSources.has(code)) this.setAlt(code, false);
     this.heldMovement.release(code);
     const up = this.heldMacros.get(code);
     this.heldMacros.delete(code);

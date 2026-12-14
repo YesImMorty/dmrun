@@ -723,6 +723,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .dm-meter-fill.indeterminate { animation: none; }
   .dm-settings-backdrop,
   .dm-settings-drawer,
   .dm-settings-tooltip,

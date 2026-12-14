@@ -95,6 +95,10 @@ pub struct NativeView {
 }
 
 impl NativeView {
+    pub(crate) fn has_view(&self) -> bool {
+        self.geometry.is_some()
+    }
+
     pub(crate) fn movable_stat_info(&self, id: ObjId) -> Option<(u8, u16, u32)> {
         let &(wire_kind, _, dir, _, app_id) = self.movables.get(&id)?;
         let kind = if wire_kind == T_MOB_POSITION { 1 } else { 2 };

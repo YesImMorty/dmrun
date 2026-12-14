@@ -22,6 +22,51 @@ fn text_only(value: &Value) -> &str {
     }
 }
 
+// Valid 0xff formatting pairs still use the one-byte-per-position
+// path. A lone escape or a multibyte character selects the UTF-8 path.
+fn needs_char_offsets(input: &str) -> bool {
+    if !input.is_ascii() { return true; }
+    let mut bytes = input.bytes();
+    while let Some(b) = bytes.next() {
+        if b == text::LEGACY_ESCAPE as u8 && !matches!(bytes.next(), Some(0..=45)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// text2ascii treats zero as one and counts negative positions from the
+/// end. A byte inside a UTF-8 character decodes as U+FFFD on 516.1689.
+fn text_code(value: Option<&Value>, pos: i64, char_index: bool) -> u32 {
+    let Some(Value::Text(text)) = value else { return 0 };
+    let input = text.indexed_text();
+    let replacement = char::REPLACEMENT_CHARACTER;
+    let code = if char_index {
+        let mut chars = input.chars();
+        match pos {
+            ..0 => chars.nth_back((pos.unsigned_abs() - 1) as usize),
+            0 | 1 => chars.next(),
+            // The UTF-8 path reports zero at the end, but a position
+            // strictly beyond that wraps to the first character.
+            p if chars.nth((p - 2) as usize).is_some() => chars.next(),
+            _ if needs_char_offsets(&input) => input.chars().next(),
+            _ => None,
+        }
+    } else {
+        let i = if pos < 0 { input.len() as i64 + pos } else { (pos - 1).max(0) };
+        if i < 0 || i >= input.len() as i64 { return 0; }
+        match input.get(i as usize..) {
+            Some(tail) => tail.chars().next(),
+            None => Some(replacement),
+        }
+    };
+    match code {
+        None => 0,
+        Some(text::LEGACY_ESCAPE) => replacement as u32,
+        Some(ch) => ch as u32,
+    }
+}
+
 /// Convert BYOND's 1-based offsets, with zero at the end, to slice bounds.
 fn text_bounds(len: usize, start: f32, end: f32) -> Range<usize> {
     let offset = |n: f32| {
@@ -366,14 +411,10 @@ impl Vm {
         Ok(Some(match name {
             "length" | "lentext" | "length_char" => match a.first().unwrap_or(&Value::Null) {
                 Value::Text(t) => {
-                    let flat = t.as_str();
-                    let len = if flat.is_ascii() {
-                        flat.len()
-                    } else if name == "length_char" {
-                        flat.chars().filter(|&c| c != text::IMPROPER && c != text::PROPER).count()
+                    let len = if name == "length_char" {
+                        t.indexed_text().chars().count()
                     } else {
-                        // The proper and improper markers take three UTF-8 bytes each.
-                        flat.len() - 3 * flat.matches([text::IMPROPER, text::PROPER]).count()
+                        t.dm_byte_len()
                     };
                     Value::Num(len as f32)
                 }
@@ -524,23 +565,7 @@ impl Vm {
                 let code = num(a, 0, 0.0) as u32;
                 Value::str(&char::from_u32(code).filter(|&c| c != '\0').map(String::from).unwrap_or_default())
             }
-            "text2ascii" => {
-                let input = text_arg(self, a.first());
-                let t = input.as_str();
-                let i = (num(a, 1, 1.0) as usize).saturating_sub(1);
-                let Some(&byte) = t.as_bytes().get(i) else {
-                    return Ok(Some(Value::Num(0.0)));
-                };
-                // ASCII and UTF-8 continuation bytes give their own value.
-                let code = if byte == text::LEGACY_ESCAPE as u8 {
-                    65533
-                } else if byte < 0xc0 {
-                    u32::from(byte)
-                } else {
-                    t[i..].chars().next().unwrap() as u32
-                };
-                Value::Num(code as f32)
-            }
+            "text2ascii" => Value::Num(text_code(a.first(), num(a, 1, 1.0) as i64, false) as f32),
             "jointext" => {
                 let Value::List(l) = arg(&a, 0) else { return err("jointext() needs a list") };
                 let glue = text_arg(self, a.get(1));
@@ -713,17 +738,7 @@ impl Vm {
                 text_only(&arg(a, 3)), name == "splicetext_char",
             )?,
             // Character-position versions.
-            "text2ascii_char" => {
-                let pos = num(a, 1, 1.0) as i64;
-                let input = text_arg(self, a.first());
-                let mut chars = input.as_str().chars();
-                let code = match pos {
-                    0 => None,
-                    p if p < 0 => chars.nth_back((p.unsigned_abs() - 1) as usize),
-                    p => chars.nth((p - 1) as usize),
-                };
-                Value::Num(code.map_or(0, |c| if c == text::LEGACY_ESCAPE { 65533 } else { c as u32 }) as f32)
-            }
+            "text2ascii_char" => Value::Num(text_code(a.first(), num(a, 1, 1.0) as i64, true) as f32),
             "addtext" => {
                 let mut out = String::new();
                 for value in a {

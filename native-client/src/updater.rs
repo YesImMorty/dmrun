@@ -3605,7 +3605,8 @@ pub fn commit_delta_binary_replace(
             if let Ok(meta) = fs::metadata(staged_exe) {
                 let mut perms = meta.permissions();
                 perms.set_mode(mode);
-                let _ = fs::set_permissions(staged_exe, perms);
+                fs::set_permissions(staged_exe, perms)
+                    .map_err(|e| format!("Cannot set staged executable permissions: {e}"))?;
             }
         }
         fs::rename(staged_exe, target_exe).map_err(|e| {
@@ -3619,6 +3620,43 @@ pub fn commit_delta_binary_replace(
     }
 }
 
+/// Keep a separate link to the previous Linux executable until exec succeeds.
+/// The name is outside the Windows backup sweep. A pre-existing recovery file
+/// blocks this attempt rather than being removed or reused.
+#[cfg(target_os = "linux")]
+fn linux_delta_backup(
+    target: &Path,
+    staged: &Path,
+    patch: &Path,
+) -> Result<(File, PathBuf), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = target.parent().ok_or("Missing application directory")?;
+    if staged.parent() != Some(dir) || target == staged {
+        return Err("Delta replacement requires distinct sibling files".into());
+    }
+    // Use the same directory lock as .run for a managed installation.
+    let lock_dir = dir.parent()
+        .filter(|root| root.join(".dmrun-install-manifest").is_file())
+        .and_then(Path::parent)
+        .unwrap_or(dir);
+    let lock = File::open(lock_dir).map_err(|e| format!("Cannot open update directory: {e}"))?;
+    lock.try_lock().map_err(|e| format!("Cannot lock update directory: {e}"))?;
+    let old = fs::symlink_metadata(target).map_err(|e| format!("Missing installed client: {e}"))?;
+    let new = fs::symlink_metadata(staged).map_err(|e| format!("Missing staged client: {e}"))?;
+    if !old.is_file() || !new.is_file() || old.dev() != new.dev() || old.ino() == new.ino() {
+        return Err("Delta replacement requires two regular files on the same filesystem".into());
+    }
+    // A different client may have updated the installation since staging.
+    let (header, _) = crate::delta_update::inspect_patch_file(patch)?;
+    verify_file_sha256(target, &header.from_sha256_hex())?;
+    verify_file_sha256(staged, &header.to_sha256_hex())?;
+    let backup = dir.join(format!(".dmrun-rollback-{}", std::process::id()));
+    fs::hard_link(target, &backup)
+        .map_err(|e| format!("Cannot preserve previous executable at {}: {e}", backup.display()))?;
+    Ok((lock, backup))
+}
+
 /// Atomically replace the running executable with the verified delta binary and spawn the
 /// new executable directly with ZERO console/CMD/PowerShell popups.
 pub fn apply_delta_and_relaunch(
@@ -3626,7 +3664,16 @@ pub fn apply_delta_and_relaunch(
     staged_exe: &Path,
     patch_file: &Path,
 ) -> Result<(), String> {
-    let backup_opt = commit_delta_binary_replace(target_exe, staged_exe)?;
+    #[cfg(target_os = "linux")]
+    let (_lock, recovery) = linux_delta_backup(target_exe, staged_exe, patch_file)?;
+    let backup_opt = match commit_delta_binary_replace(target_exe, staged_exe) {
+        Ok(backup) => backup,
+        Err(e) => {
+            #[cfg(target_os = "linux")]
+            let _ = fs::remove_file(recovery);
+            return Err(e);
+        }
+    };
 
     let spawn_res = std::process::Command::new(target_exe)
         .stdin(std::process::Stdio::null())
@@ -3636,10 +3683,18 @@ pub fn apply_delta_and_relaunch(
 
     match spawn_res {
         Ok(_child) => {
+            #[cfg(target_os = "linux")]
+            if let Err(e) = fs::remove_file(&recovery) {
+                tracing::warn!("Retained executable backup at {}: {e}", recovery.display());
+            }
             let _ = fs::remove_file(patch_file);
             Ok(())
         }
         Err(err) => {
+            #[cfg(target_os = "linux")]
+            fs::rename(&recovery, target_exe).map_err(|e| {
+                format!("Failed launching updated executable ({err}); failed restoring {} ({e}); previous version retained at {}", target_exe.display(), recovery.display())
+            })?;
             // Roll back on Windows if spawning the newly installed executable fails.
             if let Some(backup) = backup_opt {
                 let _ = fs::rename(target_exe, staged_exe);
@@ -3671,10 +3726,19 @@ pub fn cleanup_stale_update_artifacts_in_dir(dir: &Path, exe_name: &str) -> (usi
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let is_stale = name_str.eq_ignore_ascii_case(&old_exact)
-            || name_str.starts_with(&old_prefix)
-            || name_str.starts_with(&new_prefix)
-            || name_str.starts_with(&tmp_prefix);
+        // Only Windows generates the .old family. On Linux these may be
+        // manual backups. Skip active staging files owned by other processes.
+        let is_stale = if cfg!(target_os = "linux") {
+            name_str.strip_prefix(&new_prefix)
+                .or_else(|| name_str.strip_prefix(&tmp_prefix))
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .is_some_and(|pid| matches!(fs::metadata(format!("/proc/{pid}")), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        } else {
+            name_str.eq_ignore_ascii_case(&old_exact)
+                || name_str.starts_with(&old_prefix)
+                || name_str.starts_with(&new_prefix)
+                || name_str.starts_with(&tmp_prefix)
+        };
         if !is_stale {
             continue;
         }
@@ -4475,13 +4539,65 @@ mod tests {
         fs::write(exe_dir.join("dmrun-client.old.1234"), b"old2").unwrap();
         fs::write(exe_dir.join(".dmrun-client.new.9999"), b"staged").unwrap();
         let (removed, remaining) = cleanup_stale_update_artifacts_in_dir(&exe_dir, "dmrun-client");
-        assert_eq!(removed, 3);
+        if cfg!(target_os = "linux") {
+            assert!(removed <= 1);
+            assert_eq!(fs::read(exe_dir.join("dmrun-client.old")).unwrap(), b"old1");
+            assert_eq!(fs::read(exe_dir.join("dmrun-client.old.1234")).unwrap(), b"old2");
+        } else {
+            assert_eq!(removed, 3);
+        }
         assert_eq!(remaining, 0);
         assert!(exe_path.is_file());
 
         let _ = ureq::get(&format!("{base_url}/done")).call();
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_delta_launch_failure_rolls_back_without_clobbering_other_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = unique_temp_dir("dmrun-delta-recovery");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("dmrun-client");
+        let stage = dir.join("staged");
+        let patch = dir.join("fixture.dmrpatch");
+        let recovery = dir.join(format!(".dmrun-rollback-{}", std::process::id()));
+        let old = b"#!/bin/sh\nexit 0\n";
+        let bad = b"#!/dmrun-test-missing-interpreter\n";
+        fs::write(&exe, old).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&stage, bad).unwrap();
+        fs::write(&patch, crate::delta_update::create_patch_bytes(old, bad).unwrap()).unwrap();
+
+        fs::write(&recovery, b"previous recovery").unwrap();
+        assert!(apply_delta_and_relaunch(&exe, &stage, &patch).is_err());
+        assert_eq!(fs::read(&recovery).unwrap(), b"previous recovery");
+        fs::remove_file(&recovery).unwrap();
+        let lock = File::open(&dir).unwrap();
+        lock.try_lock().unwrap();
+        assert!(apply_delta_and_relaunch(&exe, &stage, &patch).is_err());
+        drop(lock);
+        let alias = dir.join("link");
+        symlink(&exe, &alias).unwrap();
+        assert!(apply_delta_and_relaunch(&alias, &stage, &patch).is_err());
+        assert!(alias.is_symlink());
+        fs::write(&exe, b"newer generation").unwrap();
+        assert!(apply_delta_and_relaunch(&exe, &stage, &patch).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"newer generation");
+        fs::write(&exe, old).unwrap();
+        fs::write(&stage, b"changed after verification").unwrap();
+        assert!(apply_delta_and_relaunch(&exe, &stage, &patch).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), old);
+        fs::write(&stage, bad).unwrap();
+        let e = apply_delta_and_relaunch(&exe, &stage, &patch).unwrap_err();
+        assert!(e.contains("Failed launching"), "{e}");
+        assert_eq!(fs::read(&exe).unwrap(), old);
+        assert!(std::process::Command::new(&exe).status().unwrap().success());
+        assert!(patch.is_file());
+        assert!(!recovery.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn encode_base64url_nopad(bytes: &[u8]) -> String {

@@ -18,14 +18,14 @@ import {
   numeric,
   row,
   run,
+  scoped,
   select,
-  stack,
+  svg,
   toast,
 } from "./ui";
 import { overview } from "./views/overview";
 import { operator } from "./views/operator";
-import { developer } from "./views/developer";
-import { atelier } from "./views/atelier";
+import { toolView } from "./load-tools";
 
 function preference(key: string, value?: string) {
   try {
@@ -44,9 +44,9 @@ api.bridgeToken =
   q.get("dmrun_tok")?.trim() ||
   decodeURIComponent((location.port && readCookie("dmrun_tok_" + location.port)) || readCookie("dmrun_tok") || "");
 api.token = q.get("token") ?? preference("token") ?? "";
-const views = { overview, operator, developer, atelier };
+const views = { overview, operator, developer: toolView("developer"), atelier: toolView("atelier") };
 const parseTool = (r?: string | null) =>
-  /^(?:atelier-)?(dmi|gags|dmm)$/i.exec(r?.trim() ?? "")?.[1].toLowerCase() as AtelierTool | undefined;
+  /^(?:atelier-)?(world|dmi|gags|dmm)$/i.exec(r?.trim() ?? "")?.[1].toLowerCase() as AtelierTool | undefined;
 const parseView = (r?: string | null): View | undefined => {
   const s = (r ?? "").trim().toLowerCase().replace(/^#/, "");
   return parseTool(s) || s.startsWith("atelier")
@@ -97,12 +97,13 @@ let view = route(),
   info: Info = {},
   instances: Instance[] = [],
   life = new AbortController();
-let status = "connecting", bannerVisible = true, authDialog: HTMLDialogElement | undefined;
+let status = "connecting", authDialog: HTMLDialogElement | undefined;
 const header = el("header", "topbar"),
   banner = el("aside", "demo-banner"),
   main = el("main", "main"),
   toasts = el("div", "toasts");
 toasts.id = "toasts";
+toasts.setAttribute("aria-live", "polite");
 document.querySelector("#studio")!.append(header, banner, main, toasts);
 function shell() {
   rootEl.lang = language;
@@ -124,6 +125,7 @@ function shell() {
     langSel.className = "utility";
     langSel.style.cssText = "width:auto;padding:3px 6px";
     langSel.title = t("language");
+    langSel.setAttribute("aria-label", langSel.title);
     langSel.setAttribute("aria-label", t("language"));
     langSel.onchange = () => {
       setLanguage(langSel.value as Locale);
@@ -155,39 +157,48 @@ function shell() {
       ),
     );
   }
-  banner.hidden = !api.demo || !bannerVisible;
-  banner.replaceChildren(
-    el("span", "", t("banner")),
-    iconButton("×", "close", () => {
-      bannerVisible = false;
-      banner.hidden = true;
-    }),
-  );
+  // Embedded Studio has no header, so keep the sample-data warning visible.
+  banner.hidden = !api.demo;
+  banner.replaceChildren(t("banner"), location.protocol !== "file:" ? action(t("refresh") + " API", boot) : "");
 }
 function lockIcon() {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("width", "14");
-  svg.setAttribute("aria-hidden", "true");
-  const p = document.createElementNS(svg.namespaceURI, "path");
-  p.setAttribute("d", "M4.5 7V5a3.5 3.5 0 017 0v2M3 7h10v7H3z");
-  p.setAttribute("fill", "none");
-  p.setAttribute("stroke", "currentColor");
-  svg.append(p);
-  return svg;
+  return svg("svg", { viewBox: "0 0 16 16", width: "14", "aria-hidden": "true" },
+    svg("path", { d: "M4.5 7V5a3.5 3.5 0 017 0v2M3 7h10v7H3z", fill: "none", stroke: "currentColor" }),
+  );
 }
 let listVersion = 0;
-async function list() {
-  const version = ++listVersion,
-    next = await api.request<Instance[]>("instances", { wrap: "instances" });
-  if (!Array.isArray(next)) throw Error(t("error"));
-  if (version !== listVersion) return;
-  instances = next;
-  if (!next.some((i) => i.id === selected)) selected = next[0]?.id ?? "";
+async function list(parent?: AbortSignal) {
+  const version = ++listVersion, request = parent ? scoped(parent) : new AbortController();
+  const timer = setTimeout(() => request.abort(), 10000);
+  try {
+    const next = await api.request<Instance[]>("instances", { wrap: "instances", signal: request.signal });
+    if (!Array.isArray(next)) throw Error(t("error"));
+    if (version !== listVersion || parent?.aborted) return;
+    instances = next;
+    if (parent && status === "offline") {
+      status = api.demo ? "demo" : "online";
+      shell();
+    }
+    if (!next.some((i) => i.id === selected)) selected = next[0]?.id ?? "";
+    return next;
+  } catch (e) {
+    if (!parent) throw e;
+    // A failed overview sample must not leave a green badge and old player
+    // counts. Navigation or a 401 already replaced this view.
+    if (!parent.aborted && version === listVersion) {
+      status = "offline";
+      // Keep local edits in the operator view. Its controls are suspended
+      // until this same list request succeeds again.
+      if (view === "operator") shell();
+      else render();
+    }
+  } finally {
+    clearTimeout(timer);
+    request.abort();
+  }
 }
 async function refresh() {
-  await list();
-  render();
+  if (await list()) render();
 }
 function navigate(v: View, id?: string) {
   if (id) selected = id;
@@ -237,9 +248,14 @@ function render() {
   }
   if (status === "locked" || status === "offline") {
     main.append(
-      stack(
-        muted(t(status)),
-        btn(status === "locked" ? "lock" : "refresh", status === "locked" ? unlock : boot),
+      el("section", "hero",
+        el("div", "hero-content",
+          badge(t("brand"), "amber"),
+          el("h1", "", t(status)),
+          status === "locked" ? row(btn("lock", unlock, "primary"),
+            view === "atelier" && activeAtelierTool === "world" && btn("demo", () => boot(true))) :
+            row(btn("refresh", boot, "primary"), btn("demo", () => boot(true))),
+        ),
       ),
     );
     return;
@@ -256,6 +272,7 @@ function render() {
     initialTool: activeAtelierTool,
     navigate,
     refresh,
+    sampleFleet: () => list(ctx.signal),
     create,
   };
   run(() => views[view](ctx));
@@ -325,29 +342,71 @@ function unlock() {
   const token = input(api.token, "password");
   token.autocomplete = "off";
   token.required = true;
+  const error = muted("");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  let probe: AbortController | undefined;
+  token.addEventListener("input", () => {
+    probe?.abort();
+    error.hidden = true;
+  });
   const dialog = modal(
     "unlockTitle",
     muted(t("tokenHint")),
-    form("lock", [field("token", token)], async () => {
-      const old = api.token;
-      api.token = token.value.trim();
-      try {
-        if (!api.demo) await list();
-      } catch (e) {
-        api.token = old;
-        throw e;
+    api.worldDraft?.recovery(),
+    form("lock", [field("token", token), error], async () => {
+      const next = token.value.trim();
+      const session = api.session;
+      error.hidden = true;
+      if (location.protocol !== "file:") {
+        // The editor, playtest and periodic requests keep using their current
+        // credentials. A rejected candidate must not sign out that session.
+        const candidate = { ...api, demo: undefined, token: next, onUnauthorized: () => {} };
+        const check = probe = new AbortController();
+        const timer = setTimeout(() => check.abort(new DOMException(t("error"), "TimeoutError")), 10000);
+        const current = () => dialog.open && dialog === authDialog && api.session === session &&
+          token.value.trim() === next && probe === check;
+        try {
+          const result = await candidate.request<Instance[]>("instances", {
+            wrap: "instances", signal: check.signal,
+          });
+          if (!current() || check.signal.aborted) return;
+          if (!Array.isArray(result)) throw Error(t("error"));
+        } catch (e) {
+          if (current() && (e as Error).name !== "AbortError") {
+            error.textContent = (e as Error).message || t("error");
+            error.hidden = false;
+            token.focus();
+          }
+          return;
+        } finally {
+          clearTimeout(timer);
+          probe = undefined;
+        }
+      }
+      if (next !== api.token) {
+        if (api.worldDraft?.confirmSwitch() === false) return;
+        api.worldDraft?.forget();
+        api.token = next;
+      } else if (status === "online" && view === "atelier") {
+        // Rechecking the current token need not stop play or reset the viewport.
+        dialog.close();
+        return;
       }
       preference("token", api.token);
       dialog.close();
       await boot();
     }),
     btn("signout", async () => {
+      if (api.worldDraft?.confirmSwitch() === false) return;
+      api.worldDraft?.forget();
       api.token = "";
       preference("token", "");
       dialog.close();
       await boot();
     }, "text-btn"),
   );
+  dialog.addEventListener("close", () => probe?.abort(), { once: true });
   authDialog = dialog;
   token.focus();
 }
@@ -356,41 +415,42 @@ api.onUnauthorized = () => {
   render();
   unlock();
 };
-async function boot() {
+async function boot(demo = location.protocol === "file:") {
+  if (!!api.demo !== demo) {
+    if (api.worldDraft?.confirmSwitch() === false) return;
+    api.worldDraft?.forget();
+  }
+  const session = ++api.session;
+  listVersion++;
   status = "connecting";
-  api.demo = undefined;
+  api.demo = demo ? demoTransport : undefined;
   render();
   try {
-    if (location.protocol === "file:") throw new TypeError("file");
-    let err: unknown;
-    for (const path of ["studio/info", "health"]) {
-      try {
-        info = await api.request<Info>(path, { wrap: "info", signal: AbortSignal.timeout(5000) });
-        err = undefined;
-        break;
-      } catch (e) {
-        if (e instanceof HttpError && e.status === 401) throw e;
-        err = e;
+    if (demo) {
+      info = { mode: "demo" };
+    } else {
+      for (const path of ["studio/info", "health"]) {
+        try {
+          const next = await api.request<Info>(path, { wrap: "info", signal: AbortSignal.timeout(5000) });
+          if (api.session !== session) return;
+          info = next;
+          break;
+        } catch (e) {
+          if (api.session !== session) return;
+          if (path === "health" || (e instanceof HttpError && e.status === 401)) throw e;
+        }
       }
     }
-    if (err) throw err;
-  } catch (e) {
-    if (e instanceof HttpError && e.status === 401) return;
-    api.demo = demoTransport;
-    info = { mode: "demo" };
-  }
-  try {
     await list();
-    status = api.demo ? "demo" : "online";
-    render();
-    if (embedded && parent !== window) {
-      parent.postMessage({ type: "dmrun-studio-ready", status, view }, location.origin);
-    }
+    if (api.session !== session) return;
+    status = demo ? "demo" : "online";
   } catch (e) {
-    if (e instanceof HttpError && e.status === 401) return;
-    status = "offline";
-    render();
-    toast(t("error"), true);
+    if (api.session !== session) return;
+    status = e instanceof HttpError && e.status === 401 ? "locked" : "offline";
+  }
+  render();
+  if (embedded && parent !== window) {
+    parent.postMessage({ type: "dmrun-studio-ready", status, view }, location.origin);
   }
 }
 run(boot);

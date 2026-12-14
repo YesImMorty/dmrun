@@ -1367,6 +1367,7 @@ export class SettingsOverlay {
   private filter: SettingsSectionFilter = 'all';
   private addingSso = false;
   private restoringFocus = false;
+  private returnFocus: HTMLElement | null = null;
 
   // Live DOM references updated without full re-render on 4 Hz telemetry ticks.
   private sparkCanvas: HTMLCanvasElement | null = null;
@@ -1428,7 +1429,10 @@ export class SettingsOverlay {
     options.mount.append(this.root);
 
     this.root.addEventListener('pointerdown', (e) => {
-      if (e.target === this.root) this.close();
+      if (e.target === this.root) {
+        e.preventDefault(); // Do not blur the restored trigger on pointerdown.
+        this.close();
+      }
     }, { signal: this.listeners.signal });
 
     this.drawer.addEventListener('mouseover', (e) => {
@@ -1462,11 +1466,28 @@ export class SettingsOverlay {
       this.hideTooltip();
     }, { passive: true, signal: this.listeners.signal });
 
+    let composing = false;
+    this.root.addEventListener('compositionstart', () => { composing = true; }, { signal: this.listeners.signal });
+    this.root.addEventListener('compositionend', () => { composing = false; }, { signal: this.listeners.signal });
+    this.root.addEventListener('focusout', () => { composing = false; }, { signal: this.listeners.signal });
     this.win.addEventListener('keydown', (e) => {
-      if (this.openState && e.key === 'Escape') {
+      if (!this.openState || composing || e.isComposing || e.keyCode === 229) return;
+      // A host-requested exit confirmation can open above this drawer.
+      if (this.doc.activeElement?.closest('dialog[open]')) return;
+      if (e.key === 'Tab') {
+        const controls = Array.from(this.drawer.querySelectorAll<HTMLElement>(
+          'button:enabled, input:enabled:not([type=hidden]), select:enabled, textarea:enabled, a[href], [tabindex="0"]',
+        )).filter(control => control.tabIndex >= 0 && !control.closest('[hidden]') && control.getClientRects().length);
+        const first = controls[0], last = controls[controls.length - 1];
+        const active = this.doc.activeElement;
+        if (first && (!this.drawer.contains(active) || active === (e.shiftKey ? first : last))) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        this.close();
+        if (!e.repeat) this.close();
       }
     }, { capture: true, signal: this.listeners.signal });
 
@@ -1499,10 +1520,12 @@ export class SettingsOverlay {
       this.filter = section === 'telemetry' && !this.state.developerMode ? 'all' : section;
     }
     const wasOpen = this.openState;
+    if (!wasOpen) this.returnFocus = this.doc.activeElement as HTMLElement | null;
     this.openState = true;
     this.root.classList.add('open');
     this.root.setAttribute('aria-hidden', 'false');
     this.render({ resetScroll: !wasOpen || (section !== undefined && this.filter !== prevFilter) });
+    if (!wasOpen) this.drawer.querySelector<HTMLButtonElement>('#dm-settings-close')?.focus({ preventScroll: true });
     if (!wasOpen && this.isNative) {
       this.callbacks.onSetTelemetryStream(true);
     }
@@ -1514,6 +1537,12 @@ export class SettingsOverlay {
     this.openState = false;
     this.addingSso = false;
     this.hideTooltip();
+    // Language and theme updates can rebuild the trigger while the drawer is open.
+    const previous = this.returnFocus;
+    this.returnFocus = null;
+    const trigger = previous?.isConnected ? previous : previous?.id ? this.doc.getElementById(previous.id) : null;
+    trigger?.focus({ preventScroll: true });
+    if (this.root.contains(this.doc.activeElement)) (this.doc.activeElement as HTMLElement)?.blur();
     this.root.classList.remove('open');
     this.root.setAttribute('aria-hidden', 'true');
     if (this.isNative) {

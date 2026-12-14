@@ -5,7 +5,28 @@ pub use dmrun_protocol::{
     byond, byond_auth, byond_client, byond_media, byond_resources, byond_ui, skin,
 };
 
+// Studio's log readers disappear if its process crashes. Losing a log line
+// must not unwind the world, skip a disconnect, or abort a savefile flush.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        if crate::rollout::studio_logs() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), $($arg)*);
+        } else { std::eprintln!($($arg)*); }
+    }};
+}
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        if crate::rollout::studio_logs() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout(), $($arg)*);
+        } else { std::println!($($arg)*); }
+    }};
+}
+
 mod appearance;
+mod atelier_index;
+mod atelier_preview;
 mod batch_diff;
 mod bridge;
 mod byond_api;
@@ -27,6 +48,8 @@ mod perf_census;
 pub mod profiler;
 pub mod replay;
 mod pixloc;
+mod rollout;
+mod readiness;
 mod savefile;
 pub mod snapshot;
 mod tasks;
@@ -220,6 +243,7 @@ struct InputLane {
 struct InputSlice {
     turns: usize,
     processed: usize,
+    max_input_wait: Duration,
     limit: usize,
     soft_deadline: Instant,
     hard_deadline: Instant,
@@ -230,6 +254,7 @@ impl InputSlice {
         Self {
             turns,
             processed: 0,
+            max_input_wait: Duration::ZERO,
             limit: (clients * 2).max(turns).max(64),
             soft_deadline: start + budget / 3,
             hard_deadline: start + budget * 2 / 3,
@@ -333,7 +358,10 @@ impl InputQueue {
         }
         let key = self.ready.pop_front()?;
         let lane = self.lanes.get_mut(&key).unwrap();
-        let (_, event) = lane.events.pop_front().unwrap();
+        let (queued, event) = lane.events.pop_front().unwrap();
+        if matches!(event, net::NetEvent::Input { .. }) {
+            slice.max_input_wait = slice.max_input_wait.max(now.saturating_duration_since(queued));
+        }
         if key.is_some() {
             if let net::NetEvent::Input { text, .. } = &event {
                 lane.input_bytes -= text.capacity();
@@ -564,11 +592,9 @@ pub fn parse_headless_world(
             .unwrap_or_default()
     };
 
-    let mut maps = outputs.maps;
-    if maps.is_empty() {
-        maps = maps_in_dme_source(&dme_dir, &dme_source);
-    }
-    let maps = maps.into_iter().map(|m| m.canonicalize().unwrap_or(m)).collect();
+    // An empty output list is also authoritative. Re-scanning the DME text
+    // would bring back includes behind inactive conditionals or in comments.
+    let maps = outputs.maps;
 
     Ok(ParsedHeadlessWorld {
         ctx,
@@ -611,7 +637,7 @@ pub fn run_parsed_headless_case(
             vm.tick();
             vm.flush_extension_audit();
         }
-        vm.flush_savefiles(true).map_err(|e| anyhow::anyhow!(e.msg))?;
+        vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
         Ok(())
     }));
 
@@ -650,7 +676,7 @@ pub fn run_headless_case(dme: &Path, config: &HeadlessConfig) -> anyhow::Result<
 pub fn load(dme: &Path, allow_parse_errors: bool, resources: Option<&mut Vec<String>>) -> anyhow::Result<(&'static dm::Context, &'static dm::objtree::ObjectTree, dm::preprocessor::Outputs)> {
     let defines = predefines(dme);
     let lenient = std::env::args().any(|arg| arg == "--lenient");
-    load_with_history(dme, &defines, allow_parse_errors, lenient, resources, None, None)
+    load_with_history(dme, &defines, allow_parse_errors, lenient, resources, None)
 }
 
 fn load_with_history(
@@ -660,7 +686,6 @@ fn load_with_history(
     lenient: bool,
     resources: Option<&mut Vec<String>>,
     history: Option<&mut Option<compiled_cache::BootHistory>>,
-    dme_source_out: Option<&mut String>,
 ) -> anyhow::Result<(&'static dm::Context, &'static dm::objtree::ObjectTree, dm::preprocessor::Outputs)> {
     let ctx: &'static mut dm::Context = Box::leak(Box::default());
     ctx.set_print_severity(Some(dm::Severity::Error));
@@ -673,9 +698,6 @@ fn load_with_history(
         let mut w = l.split_whitespace();
         w.next() == Some("#define") && w.next() == Some("DEBUG")
     });
-    if let Some(slot) = dme_source_out {
-        *slot = dme_source;
-    }
     let _ = DEBUG_INFO.set(in_dme || defines.iter().any(|(k, _)| k == "DEBUG"));
     let cache = compiled_cache::Cache::new(dme, defines, allow_parse_errors,
         lenient, history.is_some());
@@ -740,14 +762,11 @@ fn load_with_history(
     Ok((ctx, Box::leak(Box::new(tree)), outputs))
 }
 
-fn maps_in_dme_source(dir: &Path, source: &str) -> Vec<PathBuf> {
-    source
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("#include"))
-        .filter_map(|l| l.trim().strip_prefix('"').and_then(|l| l.strip_suffix('"')))
-        .filter(|p| p.ends_with(".dmm"))
-        .map(|p| dir.join(p.replace('\\', "/")))
-        .collect()
+fn require_includes(outputs: &dm::preprocessor::Outputs) -> anyhow::Result<()> {
+    if let Some(path) = outputs.missing_includes.first() {
+        anyhow::bail!("incomplete deployment: missing active #include {}", path.display());
+    }
+    Ok(())
 }
 
 // The native listener binds IPv4. As on DD, the local hostname may resolve
@@ -1392,7 +1411,65 @@ heartbeat_secs = 45
     Ok((target_path, detected_dme))
 }
 
+/// Build the same parser cache as a normal launch, without constructing a VM.
+/// In particular, run --headless --ticks 0 would still execute world/New.
+fn prewarm(settings: ResolvedRunSettings) -> anyhow::Result<()> {
+    anyhow::ensure!(compiled_cache::enabled(), "prewarm requires the compiled cache");
+    let dme = settings.dme.as_path();
+    let parent = dme.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let config = compat::load_config(&parent.canonicalize()?)?;
+    let defines = build_predefines(&config.defines, &settings.extra_defines);
+    let mut history = None;
+    let allow_parse_errors = std::env::args().any(|arg| arg == "--allow-parse-errors");
+    let (_, tree, outputs) = load_with_history(dme, &defines, allow_parse_errors, settings.lenient, None, Some(&mut history))?;
+    readiness::preflight(tree)?;
+    require_includes(&outputs)?;
+    if !outputs.skins.is_empty() {
+        skin::parse(&skin::read_interfaces(&outputs.skins)?).map_err(anyhow::Error::msg)
+            .context("invalid startup interface")?;
+    }
+    world::check_startup_maps(&outputs.maps)?;
+    // A normal run can continue after a cache write failure. Prewarm cannot.
+    anyhow::ensure!(matches!(history, Some(compiled_cache::BootHistory::Cached { .. })),
+        "prewarm could not store the compiled cache");
+    Ok(())
+}
+
+fn game_bind_ip(value: Option<&str>) -> anyhow::Result<std::net::IpAddr> {
+    use std::net::Ipv4Addr;
+    let value = value.unwrap_or_default().trim();
+    match value {
+        "" | "*" => Ok(Ipv4Addr::UNSPECIFIED.into()),
+        "localhost" => Ok(Ipv4Addr::LOCALHOST.into()),
+        _ => value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value)
+            .parse().context("DMRUN_BIND must be an IP address or localhost"),
+    }
+}
+
+/// Resolve symlinks and ".." before comparing outputs. Both files may be
+/// new, so compare the not-yet-created suffixes under their real ancestors.
+/// An unresolvable parent is an error, never evidence of separate targets.
+fn same_world_file(a: &Path, b: &Path) -> anyhow::Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let key = |p: &Path| savefile::resolve_io_key(p)
+        .with_context(|| format!("cannot safely compare world file {}", p.display()));
+    let (a, b) = (key(a)?, key(b)?);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let fold = |path: &Path| path.components()
+            .map(|c| c.as_os_str().to_string_lossy().trim_end_matches([' ', '.']).to_uppercase())
+            .collect::<Vec<_>>();
+        Ok(fold(&a) == fold(&b))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Ok(a == b)
+}
+
 fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
+    let _world_lease = rollout::acquire_world_lease()?;
+    use metrics::{RoundPhase, RoundTick, Startup};
     let args: Vec<_> = std::env::args().collect();
     let dme = settings.dme.as_path();
     let http_port = settings.http_port;
@@ -1427,12 +1504,14 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         .map(|i| net::AssetCdn::parse(args.get(i + 1).context("--asset-cdn-url requires a URL")?))
         .transpose()?;
     let opt_path = |flag: &str| -> anyhow::Result<Option<PathBuf>> {
-        match args.iter().position(|a| a == flag) {
-            Some(i) => Ok(Some(PathBuf::from(
-                args.get(i + 1).with_context(|| format!("{flag} requires a file path"))?,
-            ))),
-            None => Ok(None),
-        }
+        let prefix = format!("{flag}=");
+        anyhow::ensure!(
+            args.iter().filter(|arg| *arg == flag || arg.starts_with(&prefix)).count() <= 1,
+            "{flag} specified more than once",
+        );
+        let Some(path) = parse_cli_flag_str(&args, flag)? else { return Ok(None) };
+        anyhow::ensure!(!path.trim().is_empty(), "{flag} requires a file path");
+        Ok(Some(PathBuf::from(path)))
     };
     if let Some(inspect_path) = opt_path("--replay-inspect")? {
         println!("{}", replay::inspect_file_json(&inspect_path)?);
@@ -1449,12 +1528,12 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         .map(std::path::absolute)
         .transpose()?;
     let replay_verify = args.iter().any(|a| a == "--replay-verify");
-    let replay_checkpoint_interval = args
-        .iter()
-        .position(|a| a == "--replay-checkpoint-interval")
-        .map(|i| {
-            args.get(i + 1)
-                .and_then(|s| s.parse::<u64>().ok())
+    let max_ticks = parse_cli_flag_str(&args, "--ticks")?
+        .map(|value| value.parse::<u64>().context("--ticks requires a non-negative integer"))
+        .transpose()?;
+    let replay_checkpoint_interval = parse_cli_flag_str(&args, "--replay-checkpoint-interval")?
+        .map(|value| {
+            value.parse::<u64>().ok()
                 .filter(|&n| n > 0)
                 .context("--replay-checkpoint-interval requires a positive integer")
         })
@@ -1466,9 +1545,39 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let load_snapshot_path = opt_path("--load-snapshot")?
         .map(std::path::absolute)
         .transpose()?;
+    // An explicit restore is a request for a specific world. Do not boot and
+    // overwrite that world merely because restoration or verification failed.
+    let allow_snapshot_fallback = args.iter().any(|a| a == "--allow-snapshot-fallback");
+    if allow_snapshot_fallback {
+        anyhow::ensure!(load_snapshot_path.is_some(), "--allow-snapshot-fallback requires --load-snapshot");
+        anyhow::ensure!(save_snapshot_path.is_none() && record_replay_path.is_none(),
+            "--allow-snapshot-fallback cannot be used with --save-snapshot or --record-replay");
+        anyhow::ensure!(_world_lease.is_none() && std::env::var_os("DMRUN_DEPLOY_CHANNEL").is_none()
+            && std::env::var_os("DMRUN_DEPLOY_HOLD").is_none(),
+            "--allow-snapshot-fallback is only available for standalone worlds");
+    }
+    anyhow::ensure!(
+        replay_path.is_none() || (load_snapshot_path.is_none() && save_snapshot_path.is_none()),
+        "snapshot paths cannot be used with --replay",
+    );
+    let check_world_outputs = || -> anyhow::Result<()> {
+        if let Some(record) = &record_replay_path {
+            for snap in load_snapshot_path.iter().chain(&save_snapshot_path) {
+                anyhow::ensure!(!same_world_file(snap, record)?,
+                    "snapshot and replay output paths must be distinct");
+            }
+            // DMRPLAY1 reconstructs its starting state from world/New and
+            // the seed. It cannot embed an arbitrary restored heap.
+            anyhow::ensure!(load_snapshot_path.is_none(),
+                "--record-replay cannot start from --load-snapshot; record a fresh world");
+        }
+        Ok(())
+    };
+    check_world_outputs()?;
     if replay_path.is_some() && record_replay_path.is_some() {
         anyhow::bail!("--replay and --record-replay cannot be used together");
     }
+    anyhow::ensure!(!replay_verify || replay_path.is_some(), "--replay-verify requires --replay");
     let replay_file = replay_path
         .as_deref()
         .map(replay::ReplayFile::load)
@@ -1478,6 +1587,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     net::probe().set_booting();
     let mut profile_out = profiler::init_from_env();
     let t0 = Instant::now();
+    let round = &metrics::global().round;
     let effective_seed = if let Some(ref rf) = replay_file {
         replay::seed_rng(rf.header.random_seed);
         Some(rf.header.random_seed)
@@ -1512,7 +1622,6 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
 
     let mut history = None;
     let mut declared_resources = Vec::new();
-    let mut dme_source = String::new();
     let (ctx, tree, outputs) = load_with_history(
         dme,
         &defines,
@@ -1520,21 +1629,20 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         lenient,
         Some(&mut declared_resources),
         Some(&mut history),
-        Some(&mut dme_source),
     )?;
+    round.mark(Startup::Parsed, t0.elapsed());
+    let headless = std::env::args().any(|a| a == "--headless") || replay_file.is_some();
+    let deployment = if headless { None } else { rollout::configure()? };
+    let held_at_start = !headless && net::admission::verifying();
+    if held_at_start { require_includes(&outputs)?; }
     let skins = outputs.skins.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
-    let mut maps = outputs.maps;
+    let maps = outputs.maps;
     let skin_source = if skins.is_empty() { None } else {
         skin::read_interfaces(&skins).map_err(|e| eprintln!("[skin] {e:#}")).ok()
     };
     host_ops::startup(&dme_dir, &args)?;
     let dme = dme_dir.join(dme.file_name().context("DME has no filename")?);
     let _ = START_DME.set(dme.to_string_lossy().into_owned());
-    // Maps #included anywhere (in active #if branches), like BYOND compiles them in.
-    if maps.is_empty() {
-        maps = maps_in_dme_source(&dme_dir, &dme_source);
-    }
-    let maps: Vec<PathBuf> = maps.into_iter().map(|m| m.canonicalize().unwrap_or(m)).collect();
     // BYOND runs with the .dmb's directory as the working directory.
     let gags_cache = compiled_cache::enabled().then(|| compiled_cache::directory(&dme_dir))
         .and_then(|dir| std::path::absolute(dir.join("gags")).ok());
@@ -1547,9 +1655,18 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         skin["fonts"] = skin_fonts.clone();
         Some(skin)
     });
+    anyhow::ensure!(!held_at_start || skins.is_empty() || skin_json.is_some(), "invalid startup interface");
     let skin_source = skin_source.filter(|_| skin_json.is_some());
     let mut vm = interp::Vm::new(ctx, tree, dme_dir.clone(), catalogs);
-    let headless = std::env::args().any(|a| a == "--headless") || replay_file.is_some();
+    let bind = if headless { None } else { crate::settings::env_var("DMRUN_BIND").ok() };
+    let bind_ip = game_bind_ip(bind.as_deref())?;
+    let game_ready = if headless { None } else { readiness::Signal::configured(&vm)? };
+    let mut awaiting_startup = game_ready.is_some() || held_at_start;
+    if awaiting_startup {
+        // Install before the first listener can reserve a slot, including the
+        // legacy WebSocket port and native BYOND connections.
+        net::admission::set_initializing(true);
+    }
     let need_fingerprint = record_replay_path.is_some()
         || replay_file.is_some()
         || save_snapshot_path.is_some()
@@ -1559,11 +1676,23 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     } else {
         [0u8; 32]
     };
+    // Verification must fail before running world/New or any recorded input.
+    if let Some(rf) = replay_file.as_ref() {
+        if rf.header.dme_fingerprint != world_fingerprint {
+            anyhow::ensure!(!replay_verify, "replay world fingerprint differs from recording");
+            eprintln!(
+                "[replay] warning: world fingerprint differs from recording (recorded={}.., current={}..)",
+                &replay::hex32(&rf.header.dme_fingerprint)[..16],
+                &replay::hex32(&world_fingerprint)[..16],
+            );
+        }
+        if replay_verify { rf.require_checkpoints(max_ticks)?; }
+    }
     if save_snapshot_path.is_some() || load_snapshot_path.is_some() {
         // Capture proc-static AST addresses before `vm.boot` prunes compiled proc bodies.
         snapshot::capture_proc_static_index(tree);
     }
-    let declared_resources_copy = if load_snapshot_path.is_some() {
+    let declared_resources_copy = if allow_snapshot_fallback {
         declared_resources.clone()
     } else {
         Vec::new()
@@ -1644,8 +1773,12 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             watch.then_some(Duration::from_millis(interval)), boot,
         )?)
     };
+    round.mark(Startup::VmPrepared, t0.elapsed());
     let mut loaded_from_snapshot = false;
-    if let Some(snap_path) = load_snapshot_path.as_deref().filter(|_| replay_file.is_none()) {
+    if let Some(snap_path) = load_snapshot_path.as_deref() {
+        // A matching snapshot may have been made by an unmanaged world
+        // that tolerated a malformed DMM. Restore bypasses Vm::boot.
+        if held_at_start { world::check_startup_maps(&maps)?; }
         match snapshot::load_and_restore(&mut vm, snap_path, &world_fingerprint, &maps) {
             Ok(summary) => {
                 loaded_from_snapshot = true;
@@ -1659,8 +1792,12 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     &replay::hex32(&summary.state_hash)[..16],
                 );
             }
+            Err(err) if !allow_snapshot_fallback => {
+                return Err(anyhow::Error::new(err))
+                    .with_context(|| format!("snapshot restore failed for {}", snap_path.display()));
+            }
             Err(err) => {
-                eprintln!("[snapshot] {err}; falling back to normal boot");
+                eprintln!("[snapshot] {err}; falling back to normal boot by explicit request");
                 let fresh_catalogs = i18n::load_dir(&dme_dir.join("i18n"));
                 vm = interp::Vm::new(ctx, tree, dme_dir.clone(), fresh_catalogs);
                 init_vm_shell(&mut vm, &declared_resources_copy, false)?;
@@ -1671,38 +1808,72 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         vm.boot(&maps)?;
     }
 
-    let max_ticks: Option<u64> = std::env::args()
-        .position(|a| a == "--ticks")
-        .and_then(|i| std::env::args().nth(i + 1))
-        .and_then(|v| v.parse().ok());
-
+    round.mark(Startup::WorldBoot, t0.elapsed());
     if let Some(rf) = replay_file {
-        if rf.header.dme_fingerprint != world_fingerprint {
-            eprintln!(
-                "[replay] warning: world fingerprint differs from recording (recorded={}.., current={}..)",
-                &replay::hex32(&rf.header.dme_fingerprint)[..16],
-                &replay::hex32(&world_fingerprint)[..16],
-            );
-        }
         let player = replay::ReplayPlayer::new(rf, replay_verify, true);
         let report = player.run(&mut vm, max_ticks)?;
+        let check = if replay_verify {
+            format!("{} checkpoints verified", report.checkpoints_verified)
+        } else {
+            format!("{} checkpoints observed, verification disabled", report.checkpoint_hashes.len())
+        };
         eprintln!(
-            "[replay] completed {} ticks ({} input events, {} checkpoints verified, {:.2?}, final_hash={})",
+            "[replay] completed {} ticks ({} input events, {}, {:.2?}, final_hash={})",
             report.ticks_executed,
             report.input_events_replayed,
-            report.checkpoints_verified,
+            check,
             report.elapsed,
             replay::hex32(&report.final_hash),
         );
-        vm.flush_savefiles(true).map_err(|e| anyhow::anyhow!(e.msg))?;
+        vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
         return Ok(());
     }
+
+    let recording = record_replay_path.as_ref().map(|rec_path| {
+        let seed = effective_seed.unwrap_or_else(replay::generate_seed);
+        let mut recorder = replay::ReplayRecorder::new(
+            rec_path.clone(),
+            dme.to_string_lossy().into_owned(),
+            world_fingerprint,
+            seed,
+            vm.tick_lag(),
+            defines.clone(),
+            replay_checkpoint_interval,
+            true,
+        );
+        // Record tick-0 checkpoint so replay verifies boot determinism as well.
+        recorder.record_checkpoint(&vm);
+        recorder
+    });
+
+    let finish_recording = |recorder: Option<replay::ReplayRecorder>, vm: &interp::Vm| -> anyhow::Result<()> {
+        if let Some(recorder) = recorder {
+            // Files and directories can also be created by the running world.
+            check_world_outputs()?;
+            let summary = recorder.finish(vm)?;
+            eprintln!(
+                "[replay] saved {} ({} ticks, {} events, {} checkpoints, {} bytes, final_hash={})",
+                summary.path.display(),
+                summary.total_ticks,
+                summary.total_events,
+                summary.checkpoints,
+                summary.bytes_written,
+                replay::hex32(&summary.final_hash),
+            );
+        }
+        Ok(())
+    };
 
     // Immediate post-boot snapshot save (when --ticks is omitted or 0).
     let mut deferred_save_snapshot = save_snapshot_path.clone();
     if let Some(snap_path) = save_snapshot_path.as_deref() {
         if max_ticks.is_none_or(|m| m == 0) {
-            if !loaded_from_snapshot {
+            check_world_outputs()?;
+            let unchanged = match load_snapshot_path.as_deref() {
+                Some(input) if loaded_from_snapshot => same_world_file(input, snap_path)?,
+                _ => false,
+            };
+            if !unchanged {
                 let summary = snapshot::save_snapshot(
                     &mut vm,
                     snap_path,
@@ -1723,26 +1894,13 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             }
             deferred_save_snapshot = None;
             if headless || max_ticks == Some(0) {
-                vm.flush_savefiles(true).map_err(|e| anyhow::anyhow!(e.msg))?;
-                return Ok(());
+                vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
+                return finish_recording(recording, &vm);
             }
         }
     }
 
-    if let Some(rec_path) = record_replay_path {
-        let seed = effective_seed.unwrap_or_else(replay::generate_seed);
-        let mut recorder = replay::ReplayRecorder::new(
-            rec_path,
-            dme.to_string_lossy().into_owned(),
-            world_fingerprint,
-            seed,
-            vm.tick_lag(),
-            defines.clone(),
-            replay_checkpoint_interval,
-            true,
-        );
-        // Record tick-0 checkpoint so replay verifies boot determinism as well.
-        recorder.record_checkpoint(&vm);
+    if let Some(recorder) = recording {
         replay::install_recorder(recorder);
     }
 
@@ -1761,7 +1919,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let mut hub_heartbeat: Option<net::HubHeartbeatHandle> = None;
     if !headless && !shutdown::requested() {
         if let Some(port) = byond_topic_port.filter(|p| Some(*p) != byond_native_port) {
-            net::spawn_byond_topic(port, tx.clone())?;
+            net::spawn_byond_topic((bind_ip, port).into(), tx.clone())?;
             eprintln!("[net] BYOND world.Topic listening on port {port}");
         }
         *status.lock().unwrap() = vm.server_status().to_string();
@@ -1795,7 +1953,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             };
             let tick_ms = (vm.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
             let caps = vm.native_client_caps();
-            byond_native::spawn(port, tx.clone(), next_conn.clone(), world_name,
+            byond_native::spawn((bind_ip, port).into(), tx.clone(), next_conn.clone(), world_name,
                 std::sync::Arc::new(view), resources, skin_source, world_hub,
                 byond_topic_port == Some(port), tick_ms, icon_size, caps)?;
             if byond_topic_port == Some(port) {
@@ -1803,16 +1961,23 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             }
             eprintln!("[net] BYOND native sessions on port {port}");
         }
-        net::spawn_http(([0, 0, 0, 0], http_port).into(), client_dir, dme_dir.clone(), net::CacheFiles::World(vm.ext.rsc_cache.clone(), web_icons), skin, status.clone(), tx.clone(), next_conn.clone(), byond_topic_port.is_some(), asset_cdn, reload.as_ref().map(|r| r.admin.clone()))?;
-        if ws_port != http_port { net::spawn_ws(([0, 0, 0, 0], ws_port).into(), tx.clone(), next_conn)?; }
+        net::spawn_http((bind_ip, http_port).into(), client_dir, dme_dir.clone(), net::CacheFiles::World(vm.ext.rsc_cache.clone(), web_icons), skin, status.clone(), tx.clone(), next_conn.clone(), byond_topic_port.is_some(), asset_cdn, reload.as_ref().map(|r| r.admin.clone()))?;
+        if ws_port != http_port { net::spawn_ws((bind_ip, ws_port).into(), tx.clone(), next_conn)?; }
         SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
         metrics::global().set_up(true);
-        net::probe().set_ready(0, 0, f64::from(vm.tick_lag()) * 100.0);
-        if !hub_heartbeat_cfgs.is_empty() {
-            let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
-            hub_heartbeat = Some(net::spawn_hub_heartbeats(cfgs, status.clone()));
+        round.mark(Startup::Listening, t0.elapsed());
+        if awaiting_startup {
+            eprintln!("[boot] waiting for gameplay readiness (signal={}, supervised={held_at_start})", game_ready.is_some());
+        } else {
+            net::probe().set_ready(0, 0, f64::from(vm.tick_lag()) * 100.0);
         }
-        eprintln!("[net] open http://localhost:{http_port}/");
+        if !awaiting_startup && !hub_heartbeat_cfgs.is_empty() && !net::admission::verifying() {
+            let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
+            hub_heartbeat = Some(net::spawn_world_heartbeats(cfgs, status.clone()));
+        }
+        let host = if bind_ip.is_unspecified() { "localhost".to_owned() }
+            else if bind_ip.is_ipv6() { format!("[{bind_ip}]") } else { bind_ip.to_string() };
+        eprintln!("[net] open http://{host}:{http_port}/");
     }
     let mut ticks = 0u64;
 
@@ -1827,12 +1992,20 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     if fast_init.is_active() {
         vm.set_fast_init_tick_budget_scale(FAST_INIT_TICK_BUDGET_SCALE);
     }
+    let mut normal_since = (!fast_init.is_active()).then(Instant::now);
+    if normal_since.is_some() {
+        round.mark(Startup::Normal, t0.elapsed());
+    }
+    let mut waiting_for_view = true;
     let mut tick_times = Vec::with_capacity(600);
+    let mut overruns = 0u64;
     let mut stats_start = Instant::now();
     const STAGED_BIN_CHECK_INTERVAL: Duration = Duration::from_secs(10);
     let mut staged_bin_pending = if headless { false } else { staged_binary_pending() };
     let mut last_staged_bin_check = Instant::now();
     let mut idle_since: Option<Instant> = None;
+    let mut idle_serial = 0;
+    let mut drained = None;
     let trace_ticks = crate::settings::env_var_os("DMRUN_TRACE_TICKS").is_some();
     let trace_phases = crate::settings::env_var_os("DMRUN_TRACE_PHASES").is_some();
     let heap_stats = crate::settings::env_var_os("DMRUN_HEAP_STATS").is_some();
@@ -1843,7 +2016,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         let reload_start = prof_active.then(Instant::now);
         if let Some(reload) = reload.as_mut() { reload.tick(&mut vm, &conns); }
         let reload_dur = reload_start.map_or(Duration::ZERO, |t| t.elapsed());
-        let input_start = prof_active.then(Instant::now);
+        let input_start = (!headless || prof_active).then(Instant::now);
         #[cfg(target_os = "linux")]
         let usage_start = trace_ticks.then(thread_usage).flatten();
         let tick_budget = Duration::from_secs_f32(vm.tick_lag() / 10.0);
@@ -1973,14 +2146,17 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         if let Some(summary) = fast_init.on_clients_connected(Instant::now(), !conns.is_empty()) {
             vm.set_fast_init_tick_budget_scale(1.0);
             log_fast_init_complete(summary);
+            normal_since = Some(start);
+            round.mark(Startup::Normal, t0.elapsed());
         }
-        let input_done = (trace_ticks || trace_phases).then(Instant::now);
+        let input_done = (!headless || trace_ticks || trace_phases).then(Instant::now);
         if prof_active {
             let input_dur = input_start.map_or(Duration::ZERO, |t| t.elapsed());
             profiler::set_pending_host_phases(reload_dur, input_dur);
         }
         let views = vm.tick();
-        let tick_done = trace_phases.then(Instant::now);
+        let loading_maps = held_at_start && awaiting_startup && vm.startup_maps.pending()?;
+        let tick_done = (!headless || trace_phases).then(Instant::now);
         vm.flush_extension_audit();
         ticks += 1;
         let dm_needs_reboot = reload.as_ref().is_some_and(|r| r.needs_reboot_pending());
@@ -2009,13 +2185,15 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             eprintln!("[tick-trace] end_us={} tick={} clients={} input_us={} work_us={}",
                 end.as_micros(), ticks, conns.len(), (input_done.unwrap() - start).as_micros(), work.as_micros());
         }
-        if let Some(tick_done) = tick_done {
+        if let Some(tick_done) = tick_done.filter(|_| trace_phases) {
             let input_done = input_done.unwrap();
             let tick_work = tick_done - input_done;
             let views = views.min(tick_work);
-            eprintln!("[tick-phases] tick={} clients={} input_us={} tick_us={} views_us={} periodic_us={} oldest_input_ms={} input_events={}",
+            let timers = &vm.caches.timer_sample;
+            eprintln!("[tick-phases] tick={} clients={} input_us={} tick_us={} views_us={} periodic_us={} oldest_input_ms={} input_events={} timers_pending={} timers_ready={} earliest_late_ds={} spawns_skipped={}",
                 ticks, conns.len(), (input_done - start).as_micros(), (tick_work - views).as_micros(),
-                views.as_micros(), (work_done.unwrap() - tick_done).as_micros(), oldest_input.as_millis(), slice.processed);
+                views.as_micros(), (work_done.unwrap() - tick_done).as_micros(), oldest_input.as_millis(), slice.processed,
+                vm.tasks.len() + vm.spawns.len(), timers.ready, timers.late_ds, timers.skipped);
         }
         if max_ticks.is_some_and(|m| ticks >= m) {
             if std::env::args().any(|a| a == "--dump-tasks") {
@@ -2030,18 +2208,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             if vm_code::vm_stats_enabled() {
                 vm.dump_vm_stats();
             }
-            if let Some(rec) = replay::take_recorder() {
-                let summary = rec.finish(&vm)?;
-                eprintln!(
-                    "[replay] saved {} ({} ticks, {} events, {} checkpoints, {} bytes, final_hash={})",
-                    summary.path.display(),
-                    summary.total_ticks,
-                    summary.total_events,
-                    summary.checkpoints,
-                    summary.bytes_written,
-                    replay::hex32(&summary.final_hash),
-                );
-            }
+            let recorded = finish_recording(replay::take_recorder(), &vm);
             if let Some(snap_path) = deferred_save_snapshot.as_deref() {
                 let summary = snapshot::save_snapshot(
                     &mut vm,
@@ -2062,13 +2229,33 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 );
             }
             profiler::finish_env_session(&mut profile_out, &mut vm);
-            vm.flush_savefiles(true).map_err(|e| anyhow::anyhow!(e.msg))?;
-            return Ok(());
+            vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
+            return recorded;
         }
         let mut fast_init_async_yield = false;
         if !headless {
             let now = work_done.unwrap();
             let tick_work = now - start;
+            let phase = RoundPhase::at(normal_since.map(|t| start.saturating_duration_since(t)));
+            if ticks == 1 {
+                round.mark(Startup::FirstTick, now - t0);
+            }
+            // A server-side snapshot is not an acknowledgement of receipt.
+            if waiting_for_view && vm.clients.values().any(|c| {
+                c.last_snapshot.is_some() || c.native.as_ref().is_some_and(|v| v.has_view())
+            }) {
+                waiting_for_view = false;
+                round.mark(Startup::FirstView, now - t0);
+            }
+            let vm_work = tick_done.unwrap() - input_done.unwrap();
+            round.record(phase, RoundTick {
+                work: tick_work,
+                budget: tick_budget,
+                input: input_done.unwrap() - input_start.unwrap(),
+                vm: vm_work.saturating_sub(views),
+                views: views.min(vm_work),
+                max_input_wait: slice.max_input_wait,
+            });
             let continuing = vm.continuing_pass();
             let has_async_jobs = !vm.ext.jobs.is_empty();
             if let Some(summary) = fast_init.on_tick(
@@ -2081,25 +2268,67 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             ) {
                 vm.set_fast_init_tick_budget_scale(1.0);
                 log_fast_init_complete(summary);
+                normal_since = Some(now);
+                round.mark(Startup::Normal, now - t0);
             }
             fast_init_async_yield = fast_init.is_active()
                 && has_async_jobs
                 && !continuing
                 && tick_work < FAST_INIT_IDLE_WORK_THRESHOLD;
-            if !conns.is_empty() || fast_init.is_active() {
+            let busy = loading_maps || !conns.is_empty() || !pending.is_empty() || !vm.clients.is_empty()
+                || fast_init.is_active() || continuing || has_async_jobs;
+            // Latch once at a tick boundary. A later controller restart or
+            // stage change must never eject players or close an active round.
+            if awaiting_startup && (!held_at_start || !busy) && !shutdown::requested()
+                && game_ready.as_ref().is_none_or(|condition| condition.satisfied(&vm)) {
+                awaiting_startup = false;
+                net::admission::set_initializing(false);
+                net::probe().set_ready(0, ticks, f64::from(vm.tick_lag()) * 100.0);
+                eprintln!("[boot] gameplay ready after {:.2?} ({ticks} ticks)", t0.elapsed());
+            }
+            let queue_empty = || input.as_ref().is_none_or(|q| q.lock().unwrap().ready.is_empty());
+            if let Some(channel) = &deployment {
+                drained = channel.poll(ticks, busy, || {
+                    queue_empty() && vm.flush_savefiles_at_exit().is_ok() && queue_empty()
+                });
+                if drained.is_some() {
+                    break;
+                }
+            }
+            if !awaiting_startup && !hub_heartbeat_cfgs.is_empty() && !net::admission::verifying() && !shutdown::requested() {
+                let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
+                hub_heartbeat = Some(net::spawn_world_heartbeats(cfgs, status.clone()));
+            }
+            if busy || awaiting_startup || auto_reboot_idle_secs == 0 || !(staged_bin_pending || dm_needs_reboot) {
                 idle_since = None;
             } else {
+                let (serial, idle, verifying) = net::admission::snapshot();
+                if serial != idle_serial || !idle || verifying || !queue_empty() {
+                    idle_since = None;
+                    idle_serial = serial;
+                }
                 let since = *idle_since.get_or_insert_with(Instant::now);
-                if auto_reboot_idle_secs > 0
-                    && !shutdown::requested()
-                    && (staged_bin_pending || dm_needs_reboot)
+                if idle && !verifying && !shutdown::requested()
                     && since.elapsed() >= Duration::from_secs(auto_reboot_idle_secs)
                 {
-                    eprintln!(
-                        "[dmrun] idle server ({auto_reboot_idle_secs}s with 0 players) has pending update (staged_binary={staged_bin_pending}, hot_reload_needs_reboot={dm_needs_reboot}): rebooting cleanly"
-                    );
-                    let _ = vm.flush_savefiles(true);
-                    reboot();
+                    if metrics::global().binary_savefile_warnings() > 0 {
+                        idle_since = None;
+                        eprintln!("[dmrun] idle reboot deferred: memory-only binary savefile changes");
+                    } else if vm.flush_savefiles_at_exit().is_err() {
+                        // An idle update is optional. Keep the pending writes alive
+                        // and wait another full idle interval before retrying.
+                        idle_since = Some(Instant::now());
+                        eprintln!("[dmrun] idle reboot deferred: savefile flush failed");
+                    } else if shutdown::requested() || !queue_empty() || !net::admission::close_if_idle(serial) {
+                        idle_since = None;
+                    } else {
+                        // close_if_idle already fenced admission atomically.
+                        net::probe().set_shutting_down();
+                        eprintln!(
+                            "[dmrun] idle server ({auto_reboot_idle_secs}s with 0 players) has pending update (staged_binary={staged_bin_pending}, hot_reload_needs_reboot={dm_needs_reboot}): rebooting cleanly"
+                        );
+                        reboot();
+                    }
                 }
             }
             let native_sessions = vm.clients.values().filter(|c| c.out.is_native()).count() as u64;
@@ -2107,15 +2336,15 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             metrics::global().set_sessions(vm.clients.len() as u64, native_sessions);
             net::probe().update_tick(vm.clients.len() as u64, ticks, f64::from(vm.tick_lag()) * 100.0);
             tick_times.push(tick_work.as_secs_f64() * 1000.0);
+            overruns += u64::from(tick_work > tick_budget);
             if stats_start.elapsed() >= Duration::from_secs(60) {
                 tick_times.sort_unstable_by(|a, b| a.total_cmp(b));
                 let n = tick_times.len();
                 let mean = tick_times.iter().sum::<f64>() / n as f64;
-                let budget_ms = vm.tick_lag() as f64 * 100.0;
-                let overruns = tick_times.iter().filter(|&&ms| ms > budget_ms).count();
                 eprintln!("[tick] samples={n} clients={} mean_ms={mean:.2} p95_ms={:.2} max_ms={:.2} overruns={overruns}",
                     conns.len(), tick_times[(n - 1) * 95 / 100], tick_times[n - 1]);
                 tick_times.clear();
+                overruns = 0;
                 if heap_stats {
                     perf_census::dump(&vm);
                 }
@@ -2139,34 +2368,32 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     }
     SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
     metrics::global().set_up(false);
-    if let Some(rec) = replay::take_recorder() {
-        match rec.finish(&vm) {
-            Ok(summary) => eprintln!(
-                "[replay] saved {} ({} ticks, {} events, {} checkpoints, {} bytes, final_hash={})",
-                summary.path.display(),
-                summary.total_ticks,
-                summary.total_events,
-                summary.checkpoints,
-                summary.bytes_written,
-                replay::hex32(&summary.final_hash),
-            ),
-            Err(err) => eprintln!("[replay] failed to save on shutdown: {err:#}"),
-        }
-    }
+    let recorded = finish_recording(replay::take_recorder(), &vm);
     profiler::finish_env_session(&mut profile_out, &mut vm);
     net::admission::stop();
-    eprintln!("[dmrun] stopping world after shutdown signal");
+    if let Some(plan) = drained {
+        eprintln!("[dmrun] stopping drained world for plan {plan}");
+    } else {
+        eprintln!("[dmrun] stopping world after shutdown signal");
+    }
     for client in conns.into_values() {
         vm.disconnect(client);
     }
     vm.finish_world();
     vm.flush_extension_audit();
-    vm.flush_savefiles(true).map_err(|e| anyhow::anyhow!(e.msg))?;
+    vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
     net::admission::drain(Duration::from_secs(1));
+    recorded.context("save replay on shutdown")?;
+    if drained.is_some() && !shutdown::requested() && metrics::global().binary_savefile_warnings() == 0 {
+        // Only a successful final flush and teardown permit activation.
+        DRAINED.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok(())
 }
 
 static START_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static DRAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Canonical path of the binary that booted this process (for staged-upgrade detection).
 static BOOT_EXE_CANONICAL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// The working directory dmrun started in (run() changes to the game's directory).
@@ -2238,6 +2465,10 @@ fn staged_binary_pending_for(boot_canonical: Option<&Path>, reboot_exe: Option<&
 /// Returns `true` when the reboot target currently resolves to a different
 /// canonical executable on disk than the one that started this process.
 pub fn staged_binary_pending() -> bool {
+    #[cfg(target_os = "linux")]
+    if rollout::managed() {
+        return false;
+    }
     let env_override = std::env::var_os("DMRUN_REBOOT_EXE");
     let target = resolve_reboot_exe(
         None,
@@ -2251,20 +2482,30 @@ pub fn staged_binary_pending() -> bool {
     )
 }
 
-fn restart_process() -> anyhow::Result<()> {
-    let dir = START_DIR.get().context("initial working directory unavailable for world restart")?;
-    // Allow ops to override the reboot target dynamically via DMRUN_REBOOT_EXE;
+fn restart_target(dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if rollout::managed() {
+        // exec opens the kernel's reference to this image. A check of the
+        // release pathname followed by exec(path) would still race a rename.
+        return Ok(PathBuf::from("/proc/self/exe"));
+    }
+    // Allow standalone operators to override the reboot target via DMRUN_REBOOT_EXE;
     // otherwise use the symlink-preserving startup path captured in START_EXE
     // (after an atomic Unix upgrade, current_exe() points to the old release).
     let env_override = std::env::var_os("DMRUN_REBOOT_EXE");
-    let exe = resolve_reboot_exe(
+    resolve_reboot_exe(
         None,
-        Some(dir.as_path()),
+        Some(dir),
         env_override.as_deref(),
         START_EXE.get().cloned(),
     )
     .or_else(|| std::env::args_os().next().map(PathBuf::from))
-    .context("missing executable for world restart")?;
+    .context("missing executable for world restart")
+}
+
+fn restart_process() -> anyhow::Result<()> {
+    let dir = START_DIR.get().context("initial working directory unavailable for world restart")?;
+    let exe = restart_target(dir)?;
     if let (Some(old), Some(new)) = (BOOT_EXE_CANONICAL.get(), std::fs::canonicalize(&exe).ok()) {
         if old != &new {
             eprintln!(
@@ -2276,6 +2517,9 @@ fn restart_process() -> anyhow::Result<()> {
     }
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1)).current_dir(dir);
+    if !net::admission::verifying() {
+        command.env_remove("DMRUN_DEPLOY_HOLD");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2284,6 +2528,15 @@ fn restart_process() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         reboot_windows::spawn(command)
+    }
+}
+
+/// After successful persistence, stop new arrivals before notifying existing
+/// clients or waiting for Hub shutdown. Keep the hold bit intact across exec.
+pub(crate) fn begin_reboot() {
+    if SERVING.load(std::sync::atomic::Ordering::Relaxed) {
+        net::admission::stop();
+        net::probe().set_shutting_down();
     }
 }
 
@@ -2299,6 +2552,15 @@ pub fn reboot() -> ! {
             std::process::exit(0);
         }
         eprintln!("[dmrun] world.Reboot(): restarting");
+        #[cfg(windows)]
+        if rollout::studio_logs() {
+            use dmrun_core::deployment::{REBOOT_CHANNEL, REBOOT_PROTOCOL, REBOOT_REQUESTED};
+            if std::env::var(REBOOT_CHANNEL).as_deref() == Ok(REBOOT_PROTOCOL) {
+                // A held candidate that exits before verification is rejected.
+                // Only Studio can continue an accepted generation.
+                std::process::exit(REBOOT_REQUESTED);
+            }
+        }
         if let Err(err) = restart_process() {
             eprintln!("[dmrun] restart failed: {err:#}");
             std::process::exit(1);
@@ -2308,6 +2570,10 @@ pub fn reboot() -> ! {
 }
 
 pub fn cli_main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "atelier-preview") {
+        anyhow::ensure!(std::env::args_os().count() == 2, "atelier-preview accepts only stdin");
+        return atelier_preview::run();
+    }
     #[cfg(windows)]
     reboot_windows::wait_for_previous_process()?;
     let start_dir = std::env::current_dir().ok();
@@ -2361,6 +2627,20 @@ pub fn cli_main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        (Some("deployment-protocol"), _) => {
+            #[cfg(windows)]
+            if args.get(2).is_some_and(|v| v == "--studio-reboot") {
+                println!("{}", dmrun_core::deployment::REBOOT_PROTOCOL);
+                return Ok(());
+            }
+            println!("{}", dmrun_core::deployment::PROTOCOL);
+            Ok(())
+        }
+        (Some("atelier-index"), _) => atelier_index::run(&args),
+        (Some("prewarm"), _) => {
+            let cwd = std::env::current_dir()?;
+            prewarm(resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?)
+        }
         (Some("run"), _) => {
             if let Some(inspect_path) = parse_cli_flag_str(&args, "--replay-inspect")? {
                 println!("{}", replay::inspect_file_json(Path::new(&inspect_path))?);
@@ -2372,7 +2652,11 @@ pub fn cli_main() -> anyhow::Result<()> {
             }
             let cwd = std::env::current_dir()?;
             let settings = resolve_run_settings(&args, &cwd, |k| crate::settings::env_var(k).ok())?;
-            run(settings)
+            run(settings)?;
+            if DRAINED.load(std::sync::atomic::Ordering::Acquire) {
+                std::process::exit(dmrun_core::deployment::DRAINED);
+            }
+            Ok(())
         }
         (Some("bridge"), Some(upstream)) => {
             let arg_value = |key| args.iter().position(|a| a == key).and_then(|i| args.get(i + 1));
@@ -2461,7 +2745,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap>]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }

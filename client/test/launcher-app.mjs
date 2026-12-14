@@ -26,6 +26,7 @@ import {
   resolveHeroArtUrl,
   resolveServerWebUrl,
   safeImageUrl,
+  usableStationAddress,
 } from '../dist/launcher-app.js';
 import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
 import { renderMarkdownInto } from '../dist/markdown-lite.js';
@@ -83,52 +84,46 @@ function setupDom(t) {
   return { dom, window, document, sparkOps };
 }
 
-test('design token parity between theme-tokens.css and Web client index.html (warm amber/copper, zero purple)', () => {
+test('Web, launcher and native shell share legible light and dark theme tokens', () => {
   const tokensCss = readFileSync(resolve(clientDir, 'src/theme-tokens.css'), 'utf8');
   const indexHtml = readFileSync(resolve(clientDir, 'index.html'), 'utf8');
   const launcherCss = readFileSync(resolve(clientDir, 'src/launcher-app.css'), 'utf8');
   const settingsCss = readFileSync(resolve(clientDir, 'src/settings-overlay.css'), 'utf8');
   const nativeCss = readFileSync(resolve(clientDir, 'src/native-shell.css'), 'utf8');
   const webHtml = readFileSync(resolve(clientDir, 'src/launcher-web.html'), 'utf8');
-  const requiredTokens = [
-    '--bg: #101219',
-    '--bg-2: #1c2029',
-    '--panel: #222630',
-    '--panel-2: #313440',
-    '--card: #222630',
-    '--line: #2c313f',
-    '--line-2: #3e4456',
-    '--fg: #f5f6fa',
-    '--ink: #f5f6fa',
-    '--ink-2: #c5ccdc',
-    '--muted: #a2acc1',
-    '--accent: #ffc58a',
-    '--accent-rgb: 255 197 138',
-    '--accent-2: #965021',
-    '--accent-hover: #a95b25',
-    '--accent-warm: #ffb578',
-    '--ok: #68dba3',
-    '--warn: #ffcc80',
-    '--bad: #ff92a0',
-  ];
-  for (const token of requiredTokens) {
-    assert.ok(tokensCss.includes(token), `theme-tokens.css missing ${token}`);
-    assert.ok(indexHtml.includes(token), `index.html missing synced token ${token}`);
+  const palette = (text, theme) => {
+    const rule = text.split(':root[data-theme="' + theme + '"] {')[1].split('}')[0];
+    return Object.fromEntries([...rule.matchAll(/--([\w-]+):\s*([^;]+);/g)].map(([, key, value]) => [key, value]));
+  };
+  const luminance = color => {
+    assert.match(color, /^#[\da-f]{6}$/i);
+    const [r, g, b] = color.slice(1).match(/../g).map(hex => {
+      const value = parseInt(hex, 16) / 255;
+      return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
+    });
+    return r * .2126 + g * .7152 + b * .0722;
+  };
+  for (const [theme, bg, accent] of [['dark', '#081421', '#66e6dc'], ['light', '#eef5f8', '#006c70']]) {
+    const tokens = palette(tokensCss, theme);
+    const web = palette(indexHtml, theme);
+    assert.equal(tokens.bg, bg);
+    assert.equal(tokens.accent, accent);
+    assert.ok(Object.keys(tokens).length >= 25);
+    for (const [key, value] of Object.entries(tokens)) {
+      assert.equal(web[key], value, theme + ' mismatch for ' + key);
+    }
+    const contrast = (a, b) => {
+      const l1 = luminance(tokens[a] ?? a), l2 = luminance(tokens[b] ?? b);
+      assert.ok((Math.max(l1, l2) + .05) / (Math.min(l1, l2) + .05) >= 4.5, theme + ' ' + a + ' on ' + b);
+    };
+    for (const key of ['fg', 'muted', 'faint', 'accent', 'ok', 'warn', 'bad']) {
+      for (const surface of ['bg', 'bg-2', 'panel']) contrast(key, surface);
+    }
+    contrast('accent-ink', 'accent');
+    contrast('#ffffff', 'accent-2');
+    contrast('#ffffff', 'accent-hover');
   }
-  const lightTokens = [
-    '--bg: #f7f5ee',
-    '--bg-2: #edeae1',
-    '--panel: #ffffff',
-    '--panel-2: #e5e1d5',
-    '--accent: #87440d',
-    '--accent-2: #8a4219',
-    '--fg: #272820',
-    '--line: #d5d2c6',
-  ];
-  for (const token of lightTokens) {
-    assert.ok(tokensCss.includes(token), `theme-tokens.css missing light token ${token}`);
-    assert.ok(indexHtml.includes(token), `index.html missing light token ${token}`);
-  }
+  assert.doesNotMatch(launcherCss, /--(?:bg|panel|fg|accent|muted):/, 'keep the shared palette in theme-tokens.css');
   // Zero purple tones anywhere across Launcher, Settings, Native Shell, or Web Client.
   for (const [name, text] of [
     ['theme-tokens.css', tokensCss],
@@ -179,6 +174,8 @@ test('URL normalization, dmrun:// builder, safeImageUrl, and dynamic SSO provide
     'dmrun://connect?url=https%3A%2F%2Fstation.example.org&title=Alpha',
   );
   assert.equal(buildDmrunStudioProtocolUrl('dmi'), 'dmrun://studio?tool=dmi');
+  assert.equal(buildDmrunStudioProtocolUrl('world'), 'dmrun://studio?tool=world');
+  assert.equal(buildStudioRemoteUrl('http://127.0.0.1:8394', 'world'), 'http://127.0.0.1:8394/?tool=world#atelier');
   assert.equal(buildDmrunStudioProtocolUrl('developer'), 'dmrun://studio?tool=dev');
   assert.equal(
     buildStudioRemoteUrl('http://127.0.0.1:8394/', 'gags'),
@@ -428,11 +425,30 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
     [['launcher_probe_server', 'https://custom.example'], ['launcher_launch_game', 'https://custom.example']],
   );
 
-  // Workshop tab: unified 6-card hub with Local Worlds + Operator Console sub-views + 4 studio ateliers.
+  // The builder is distinct from the existing read-only DMM inspector.
   app.selectTab('studio');
   assert.match(document.getElementById('dm-studio-header').textContent, /\.dmi 120/);
   assert.ok(document.querySelector('[data-studio-open-card="local"]'));
   assert.ok(document.querySelector('[data-studio-open-card="host"]'));
+
+  assert.equal(document.querySelector('[data-studio-card]').dataset.studioCard, 'world');
+  assert.ok(document.querySelector('button[data-studio-persona="dmm"]'));
+  sent.length = 0;
+  document.querySelector('button[data-studio-persona="world"]').click();
+  const request = sent.find(m => m.action === 'launcher_open_studio').payload;
+  assert.equal(request.persona, 'world');
+  assert.equal(request.remote, false);
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=atelier-world&tool=world#atelier',
+    rawUrl: 'http://127.0.0.1:8394/?token=example&tool=world&dmrun_tok=loopback#atelier',
+    persona: 'atelier-world',
+  });
+  assert.equal(app.getEmbeddedStudio().persona, 'world');
+  assert.equal(document.getElementById('dm-studio-embed-badge').textContent, '世界建造');
+  document.getElementById('dm-studio-world-browser').click();
+  assert.deepEqual(sent.at(-1), { t: 'open_external', url: 'http://127.0.0.1:8394/?tool=world#atelier' });
+  document.getElementById('dm-studio-embed-back').click();
+  assert.equal(document.activeElement.dataset.studioPersona, 'world');
 
   // Open Local Worlds sub-view inside Workshop and navigate back.
   document.querySelector('[data-studio-open-card="local"]').click();
@@ -784,6 +800,10 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   assert.match(document.getElementById('dm-web-features-hosting').textContent, /dmrun init/);
   assert.match(document.getElementById('dm-web-features-hosting').textContent, /dmrun\.toml/);
 
+  assert.equal(document.querySelector('[data-studio-card]').dataset.studioCard, 'world');
+  opened.length = 0;
+  document.querySelector('button[data-studio-persona="world"]').click();
+  assert.deepEqual(opened, [{ url: 'dmrun://studio?tool=world', newTab: false }]);
   // Clicking Studio showcase card wakes dmrun://studio?tool=dmi!
   opened.length = 0;
   document.querySelector('[data-studio-persona="dmi"]').click();
@@ -1231,6 +1251,12 @@ test('Hero Station UI, banner resolution + fallback, Station Ribbon, Dossier mod
   // Bottom Station Line Ribbon checks: local orbital SVG thumb, remote default station art, selection + dblclick + Add Station modal.
   const ribbon = document.getElementById('dm-station-ribbon');
   assert.ok(ribbon);
+  const custom = ribbon.querySelector('img[data-thumb-kind="banner"]');
+  assert.equal(custom.dataset.stationView, undefined);
+  assert.equal(custom.getAttribute('src'), 'https://cdn.example/prime-banner.webp');
+  custom.dispatchEvent(new window.Event('error'));
+  assert.equal(custom.getAttribute('src'), './hero-station.webp');
+  assert.ok(custom.dataset.stationView);
   const localCard = ribbon.querySelector('[data-ribbon-station="http://127.0.0.1:8380"]');
   assert.ok(localCard);
   assert.ok(localCard.querySelector('[data-thumb-kind="orbital-local"] svg'), '127.0.0.1 station card must show orbital wireframe globe SVG');
@@ -2522,8 +2548,9 @@ test('built native-shell and launcher-web bundles exist when built', () => {
   const webIndex = resolve(clientDir, 'dist/launcher-web/index.html');
   if (existsSync(nativeStyle)) {
     const css = readFileSync(nativeStyle, 'utf8');
-    assert.match(css, /--bg:\s*#101219/);
-    assert.match(css, /--accent:\s*#ffc58a/);
+    assert.match(css, /--bg:\s*#081421/);
+    assert.match(css, /--accent:\s*#66e6dc/);
+    assert.match(css, /--accent:\s*#006c70/);
     assert.doesNotMatch(css, /#b9a6ff|#674bc4|#8e75f5/i);
     assert.match(css, /\.dm-launcher-root/);
     assert.match(css, /\.dm-hero-stage/);
@@ -2533,8 +2560,637 @@ test('built native-shell and launcher-web bundles exist when built', () => {
   }
   if (existsSync(webIndex)) {
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/app.js')));
-    assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/style.css')));
+    const css = readFileSync(resolve(clientDir, 'dist/launcher-web/style.css'), 'utf8');
+    assert.match(css, /--bg:\s*#081421/);
+    assert.match(css, /--accent:\s*#66e6dc/);
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/dmrun-icon.png')));
     assert.ok(existsSync(resolve(clientDir, 'dist/launcher-web/brand/hero-station.webp')));
   }
+});
+
+test('Home direct connect and directory retry survive probes, text composition and station drafts', async (t) => {
+  const { window, document } = setupDom(t);
+  const sent = [];
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter: new NativeLauncherAdapter((msg) => sent.push(msg)),
+    locale: 'zh-Hans',
+  });
+  t.after(() => app.dispose());
+  const el = (id) => document.getElementById(id);
+  const mirror = 'https://mirror.test/servers';
+  const state = (servers = [], error = null) => ({
+    t: 'launcher_state',
+    directory: { loading: false, activeMirror: mirror, servers, error },
+  });
+  const type = (field, text) => {
+    field.value = text;
+    field.dispatchEvent(new window.Event('input', { bubbles: true }));
+  };
+  app.applyLauncherState(state([], 'unreachable'));
+  assert.equal(document.querySelector('.dm-directory-notice').dataset.state, 'error');
+  assert.equal(el('dm-direct-connect').closest('.dm-home-stage-shell') !== null, true);
+  el('dm-directory-retry').click();
+  assert.deepEqual(sent.at(-1), { t: 'native_action', action: 'launcher_refresh_directory', payload: { mirror } });
+  el('dm-hero-play').click();
+  const address = el('dm-direct-input');
+  assert.equal(document.activeElement, address);
+  type(address, 'https://station.test');
+  address.setSelectionRange(3, 7, 'backward');
+  app.applyLauncherState(state());
+  assert.equal(document.activeElement, el('dm-direct-input'));
+  assert.equal(document.activeElement.selectionStart, 3);
+  assert.equal(document.activeElement.selectionEnd, 7);
+  assert.equal(document.activeElement.selectionDirection, 'backward');
+  el('dm-direct-go').click();
+  assert.equal(sent.at(-1).payload.address, 'https://station.test');
+
+  app.selectTab('sites');
+  assert.equal(document.querySelectorAll('#dm-direct-input').length, 1);
+  const server = { id: 'a', name: '星港', address: 'https://station.test', players: 2, online: true };
+  const search = el('dm-sites-search');
+  search.focus();
+  search.dispatchEvent(new window.CompositionEvent('compositionstart', { bubbles: true }));
+  type(search, 'xing');
+  app.applyLauncherState(state([server]));
+  app.applyLauncherState(state([server], 'timeout'));
+  assert.equal(el('dm-sites-search'), search, 'the composing node must stay attached');
+  search.dispatchEvent(new window.CompositionEvent('compositionend', { bubbles: true }));
+  type(search, '星港');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(document.activeElement, el('dm-sites-search'));
+  assert.equal(document.activeElement.value, '星港');
+  assert.equal(document.querySelector('.dm-directory-notice').dataset.state, 'stale');
+  assert.equal(document.querySelectorAll('.dm-station-card').length, 1);
+
+  el('dm-add-station-toggle').click();
+  type(el('dm-add-name'), 'My station');
+  type(el('dm-add-address'), 'https://my.test');
+  el('dm-add-description').focus();
+  type(el('dm-add-description'), 'draft');
+  app.applyLauncherState(state([server]));
+  assert.equal(el('dm-add-name').value, 'My station');
+  assert.equal(el('dm-add-address').value, 'https://my.test');
+  assert.equal(document.activeElement.value, 'draft');
+  document.querySelector('.dm-add-form button[type=button]').click();
+  el('dm-add-station-toggle').click();
+  assert.equal(el('dm-add-name').value, '', 'cancel discards the draft');
+});
+
+test('Web directory ignores a superseded response, falls back on bad JSON shape and aborts on dispose', async (t) => {
+  const cases = JSON.parse(readFileSync(resolve(clientDir, '../native-client/tests/launcher-addresses.json'), 'utf8'));
+  for (const key of ['valid', 'invalid']) {
+    for (const address of cases[key]) assert.equal(usableStationAddress(address), key === 'valid', address);
+  }
+  const { document } = setupDom(t);
+  const primary = 'https://one.test/directory';
+  const secondary = 'https://two.test/directory';
+  const hub = 'https://hub.test/';
+  let resolveBody;
+  let signal;
+  let mode = 'delayed';
+  const attempts = [];
+  const adapter = new WebLauncherAdapter({
+    defaultMirrors: [primary, secondary],
+    fetchImpl: async (url, options) => {
+      if (url === hub) return Response.json({ service: 'dmrun-hub', protocol: 'dmrun-hub/v1', servers: { dynamic: 1 } });
+      if (url === hub + 'api/v1/servers') {
+        return Response.json({ schema_version: 1, servers: [{ name: 'Self-hosted', address: 'byond://station.test:8382' }] });
+      }
+      if (url !== primary && url !== secondary) return new Response('', { status: 404 });
+      attempts.push(url);
+      if (url === primary) {
+        if (mode === 'invalid') return Response.json({ unexpected: [] });
+        if (mode === 'bad-address') return Response.json({ servers: cases.invalid.map(address => ({ address })) });
+        if (mode === 'legacy-admin') return Response.json({ servers: [{ name: 'Wrong format', play_url: 'https://one.test/' }] });
+        signal = options.signal;
+        // Deliberately ignore the abort so a late body still settles.
+        return { ok: true, json: () => new Promise((done) => { resolveBody = done; }) };
+      }
+      const servers = [{ name: 'Latest', address: 'https://latest.test', online: false }];
+      return Response.json(mode === 'invalid' ? servers : { servers });
+    },
+    openUrl: () => {},
+  });
+  const app = new LauncherApp({ doc: document, mount: document.getElementById('mount'), adapter });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  t.after(() => app.dispose());
+  await flush();
+  assert.equal(document.querySelector('.dm-directory-notice').dataset.state, 'loading');
+  assert.equal(typeof resolveBody, 'function');
+  adapter.refreshDirectory(secondary);
+  assert.equal(signal.aborted, true);
+  await flush();
+  resolveBody({ servers: [] });
+  await flush();
+  assert.equal(document.getElementById('dm-mirror-select').value, secondary);
+  assert.match(document.querySelector('.dm-station-card').textContent, /Latest/);
+  mode = 'invalid';
+  adapter.refreshDirectory(primary);
+  await flush();
+  assert.deepEqual(attempts.slice(-2), [primary, secondary]);
+  assert.equal(document.getElementById('dm-mirror-select').value, secondary);
+  assert.match(document.querySelector('.dm-station-card').textContent, /Latest/, 'legacy array mirrors remain usable');
+  for (mode of ['legacy-admin', 'bad-address']) {
+    adapter.refreshDirectory(primary);
+    await flush();
+    assert.deepEqual(attempts.slice(-2), [primary, secondary]);
+    assert.equal(document.getElementById('dm-mirror-select').value, secondary);
+  }
+  adapter.refreshDirectory(hub);
+  await flush();
+  assert.match(document.querySelector('.dm-station-card').textContent, /Self-hosted/);
+  mode = 'delayed';
+  adapter.refreshDirectory(primary);
+  await flush();
+  app.dispose();
+  assert.equal(signal.aborted, true);
+  resolveBody({ servers: [] });
+  await flush();
+  assert.equal(document.querySelector('.dm-launcher-root'), null);
+});
+
+test('Web refresh replaces stale probes, bounds warmups and tolerates malformed optional fields', async (t) => {
+  const { document } = setupDom(t);
+  const mirror = 'https://directory.test/servers';
+  const first = { name: 'Port', address: 'https://port.test', players: 12, online: true,
+    web_url: 42, banner_url: {}, tagline: [], codebase: 7, auth_mode: true };
+  let servers = [first];
+  let round = 0;
+  let completeOldBody;
+  let oldSignal;
+  const requests = [];
+  const adapter = new WebLauncherAdapter({
+    defaultMirrors: [mirror],
+    fetchImpl: async (url, options) => {
+      if (url === mirror) return Response.json({ servers });
+      if (!url.endsWith('/status')) return new Response('', { status: 404 });
+      requests.push(url);
+      if (round === 0) return new Response('', { status: 503 });
+      if (round === 1) {
+        oldSignal = options.signal;
+        return { ok: true, json: () => new Promise((resolve) => { completeOldBody = resolve; }) };
+      }
+      return Response.json({ players: 37 });
+    },
+  });
+  const app = new LauncherApp({ doc: document, mount: document.getElementById('mount'), adapter });
+  t.after(() => app.dispose());
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const meta = () => document.querySelector('.dm-hero-meta');
+  await flush();
+  assert.match(document.querySelector('.dm-station-card').textContent, /Port/);
+  assert.ok(meta().querySelector('.offline'));
+  assert.equal(document.getElementById('dm-hero-play').disabled, false);
+
+  round = 1;
+  adapter.refreshDirectory(mirror);
+  await flush();
+  assert.ok(meta().querySelector('.online'), 'new directory overrides previous failed probe');
+  assert.match(meta().textContent, /12/);
+  assert.equal(typeof completeOldBody, 'function');
+  round = 2;
+  adapter.refreshDirectory(mirror);
+  await flush();
+  assert.equal(oldSignal.aborted, true);
+  completeOldBody({ players: 99 });
+  await flush();
+  assert.match(meta().textContent, /37/);
+  assert.equal(requests.length, 3);
+
+  servers = [{ ...first, online: false, players: 0 }];
+  adapter.refreshDirectory(mirror);
+  await flush();
+  assert.ok(meta().querySelector('.offline'));
+  assert.doesNotMatch(meta().textContent, /37/);
+  assert.equal(requests.length, 3, 'offline stations are not probed');
+
+  requests.length = 0;
+  servers = [first, first, ...Array.from({ length: 9 }, (_, i) => ({ address: 'https://s' + i + '.test' }))];
+  adapter.refreshDirectory(mirror);
+  await flush();
+  assert.equal(requests.length, 8);
+  assert.equal(new Set(requests).size, 8);
+});
+
+test('station updates preserve DOM identity and remove stale status without disabling connections', t => {
+  const { document } = setupDom(t);
+  const launched = [];
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'), heroRotateIntervalMs: 0,
+    adapter: { mode: 'web', launchGame: opts => launched.push(opts), probeServer: () => {} },
+  });
+  t.after(() => app.dispose());
+  const first = { address: 'https://alpha.test', name: 'Alpha', online: true, players: 22, webUrl: 'https://web.test/play' };
+  const second = { address: 'https://beta.test', name: 'Beta', online: true, players: 10 };
+  const apply = (players, error = null) => app.applyLauncherState({
+    t: 'launcher_state', recentAddresses: [first.address], directory: {
+      activeMirror: 'https://mirror.test/', servers: [first, { ...second, players }], loading: false, error,
+    },
+  });
+  apply(10);
+  const el = selector => document.querySelector(selector);
+  const keep = ['#dm-direct-input', '#dm-sites-search', '#dm-home-hero', '.dm-ribbon-rail',
+    '.dm-ribbon-card', '.dm-station-card', '#dm-lbar-account', '#dm-resume'].map(selector => [selector, el(selector)]);
+  const input = el('#dm-direct-input');
+  input.focus();
+  input.value = 'https://cursor.test';
+  input.dispatchEvent(new document.defaultView.Event('input'));
+  input.setSelectionRange(3, 9);
+  apply(11);
+  for (const [selector, original] of keep) {
+    if (selector === '#dm-resume') continue; // Direct panel changed when the user typed.
+    assert.equal(el(selector), original, selector + ' should survive an unrelated probe');
+  }
+  assert.equal(document.activeElement, input);
+  assert.equal(input.selectionStart, 3);
+  assert.match(document.querySelectorAll('.dm-station-card')[1].textContent, /11/);
+  const beta = document.querySelectorAll('[data-ribbon-station]')[1];
+  beta.focus();
+  beta.click();
+  assert.equal(document.activeElement, beta);
+  assert.equal(beta.getAttribute('aria-current'), 'true');
+  apply(11, 'unavailable');
+  assert.ok(el('.dm-directory-notice[data-state=stale]'));
+  assert.ok(el('.dm-ribbon-head time').dateTime);
+  assert.equal(el('.dm-ribbon-count'), null);
+  assert.equal(el('.dm-status-dot.online'), null);
+  assert.doesNotMatch(el('.dm-hero-meta').textContent, /11/);
+  el('#dm-resume').click();
+  assert.deepEqual(launched.at(-1), { address: first.address, title: first.name, webUrl: first.webUrl });
+  apply(27);
+  assert.ok(el('.dm-ribbon-count'));
+  assert.equal(el('.dm-directory-notice'), null);
+  assert.equal(el('.dm-station-card .dm-station-name').textContent, 'Beta');
+});
+
+test('keyboard navigation restores focus, keeps web browser commands, and never launches on IME confirmation', t => {
+  const { document, window } = setupDom(t);
+  const launched = [];
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'),
+    adapter: { mode: 'web', launchGame: opts => launched.push(opts) },
+  });
+  t.after(() => app.dispose());
+  const press = (key, options = {}) => {
+    const e = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    document.activeElement.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  const focus = id => document.getElementById(id).focus();
+  focus('dm-lbar-theme');
+  assert.ok(press('ArrowDown'));
+  assert.equal(document.activeElement.getAttribute('role'), 'menuitemradio');
+  press('End');
+  assert.equal(document.activeElement.dataset.themeOption, 'dark');
+  press('Escape');
+  assert.equal(document.activeElement.id, 'dm-lbar-theme');
+  focus('dm-tab-home');
+  press('ArrowRight');
+  assert.equal(app.getTab(), 'download');
+  assert.equal(document.activeElement.id, 'dm-tab-download');
+  press('Home');
+  assert.equal(app.getTab(), 'home');
+  assert.equal(press('F5'), false);
+  assert.equal(press('f', { code: 'KeyF', ctrlKey: true }), false);
+  focus('dm-lbar-search');
+  assert.ok(press('k', { ctrlKey: true }));
+  const quick = document.activeElement;
+  assert.equal(quick.id, 'dm-quick-input');
+  quick.value = 'station.test';
+  quick.dispatchEvent(new window.Event('input', { bubbles: true }));
+  press('Enter', { isComposing: true });
+  press('Escape', { isComposing: true });
+  assert.equal(launched.length, 0);
+  assert.equal(document.activeElement, quick);
+  press('ArrowDown');
+  assert.ok(document.activeElement.classList.contains('dm-palette-item'));
+  press('Escape');
+  assert.equal(document.activeElement.id, 'dm-lbar-search');
+  assert.equal(launched.length, 0);
+});
+
+test('paused desktop stations stay inspectable and refresh never queues a login', t => {
+  const { document, window } = setupDom(t);
+  const sent = [];
+  const adapter = new NativeLauncherAdapter(msg => sent.push(msg));
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'), adapter, heroRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+  const address = 'https://port.test/map';
+  const station = { address, name: 'Port', online: true, players: 9 };
+  const update = (probe, error = null) => app.applyLauncherState({
+    t: 'launcher_state', favorites: [station], recentAddresses: [address],
+    probes: { [address + '/']: { online: true, ...probe } }, directory: { servers: [station], error },
+  });
+  const el = selector => document.querySelector(selector);
+  update({ admissionOpen: false });
+  for (const { code } of SUPPORTED_LOCALES) {
+    app.setLocale(code);
+    const label = LAUNCHER_COPY[code].admissionClosed;
+    assert.ok(label && el('.dm-hero-meta').textContent.includes(label), code);
+    assert.ok(el('.dm-ribbon-card').getAttribute('aria-label').includes(label), code);
+    assert.equal(el('#dm-hero-play').textContent, LAUNCHER_COPY[code].refresh);
+    assert.equal(el('.dm-status-dot.online, .dm-status-dot.offline'), null);
+  }
+  app.setLocale('zh-Hans');
+  sent.length = 0;
+  el('#dm-hero-play').click();
+  el('.dm-ribbon-card').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  el('#dm-hero-dossier').click();
+  assert.match(el('#dm-dossier-modal').textContent, /暂未开放/);
+  assert.match(el('#dm-dossier-modal').textContent, /port\.test/);
+  assert.equal(el('#dm-dossier-play').disabled, true);
+  el('#dm-dossier-probe').click();
+  app.closeModals();
+  app.selectTab('sites');
+  const input = el('#dm-direct-input');
+  input.value = address;
+  input.dispatchEvent(new window.Event('input'));
+  assert.match(el('.dm-probe-strip').textContent, /暂未开放/);
+  assert.equal(el('#dm-direct-go').disabled, true);
+  el('#dm-direct-probe').click();
+  assert.equal(input.value, address);
+  assert.match(el('#dm-resume').textContent, /暂未开放/);
+  el('#dm-resume').click();
+  assert.equal(sent.filter(msg => msg.action === 'launcher_probe_server' && msg.payload.address === address).length, 5);
+  input.value = 'https://other.test';
+  input.dispatchEvent(new window.Event('input'));
+  assert.equal(el('#dm-direct-go').disabled, false);
+  update({ admissionOpen: false }, 'unavailable');
+  assert.match(el('.dm-station-card').textContent, /暂未开放/);
+  app.openQuickConnect();
+  el('.dm-palette-item').click();
+  const pausedCard = el('.dm-station-card');
+  assert.ok(el('.dm-ltoast.on'));
+  update({}, 'unavailable');
+  assert.equal(el('.dm-ltoast.on, .dm-ltoast-close'), null);
+  assert.notEqual(el('.dm-station-card'), pausedCard, 'status changed while offline and online dots both stay neutral');
+  assert.doesNotMatch(el('.dm-station-card').textContent, /暂未开放/);
+  update({});
+  assert.equal(sent.some(msg => msg.action === 'launcher_launch_game'), false);
+  assert.doesNotMatch(el('.dm-station-card').textContent, /暂未开放/);
+  app.openQuickConnect();
+  const stale = el('.dm-palette-item');
+  stale.focus();
+  update({ admissionOpen: false });
+  stale.click();
+  assert.equal(sent.at(-1).action, 'launcher_probe_server');
+  app.showToast('新的消息');
+  update({ online: false, admissionOpen: false });
+  assert.equal(el('.dm-ltoast.on .dm-ltoast-text').textContent, '新的消息');
+  assert.doesNotMatch(el('.dm-station-card').textContent, /暂未开放/);
+  update({ admissionOpen: 'false' });
+  el('#dm-resume').click();
+  assert.equal(sent.filter(msg => msg.action === 'launcher_launch_game').length, 1);
+});
+
+test('saving a Web favorite follows the directory mount and its admission signal across releases', async t => {
+  const { document } = setupDom(t);
+  const mirror = 'https://directory.test/servers';
+  const address = 'https://port.test';
+  let web = address + '/first';
+  const opened = [], probes = [];
+  const adapter = new WebLauncherAdapter({
+    defaultMirrors: [mirror], openUrl: url => opened.push(url),
+    fetchImpl: async url => {
+      if (url === mirror) return Response.json({ servers: [{ id: 'port', name: 'Port', address, web_url: web }] });
+      if (!url.endsWith('/status')) return new Response('', { status: 404 });
+      probes.push(url);
+      return Response.json({ admission_open: web.endsWith('/next') });
+    },
+  });
+  const app = new LauncherApp({ doc: document, mount: document.getElementById('mount'), adapter });
+  t.after(() => app.dispose());
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const el = id => document.getElementById(id);
+  await flush();
+  el('dm-hero-dossier').click();
+  el('dm-dossier-fav').click();
+  assert.equal(el('dm-dossier-play').disabled, true);
+  app.closeModals();
+  assert.equal(el('dm-hero-native').disabled, true);
+  el('dm-hero-play').click();
+  await flush();
+  assert.deepEqual(probes, [web + '/status', web + '/status']);
+  assert.deepEqual(opened, []);
+  web = address + '/next';
+  adapter.refreshDirectory(mirror);
+  await flush();
+  assert.equal(probes.at(-1), web + '/status');
+  assert.deepEqual(opened, [], 'reopening never launches automatically');
+  el('dm-hero-play').click();
+  assert.deepEqual(opened, [web]);
+});
+
+test('explicit favorite mounts win and a standalone address remains playable', t => {
+  const { document } = setupDom(t);
+  const launched = [];
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'),
+    adapter: { mode: 'web', launchGame: opts => launched.push(opts.webUrl) },
+  });
+  t.after(() => app.dispose());
+  const address = 'https://port.test/';
+  const saved = address + 'saved';
+  const listed = address + 'listed';
+  const apply = (webUrl, servers) => app.applyLauncherState({
+    t: 'launcher_state', favorites: [{ address, name: 'Port', webUrl }], directory: { servers },
+    probes: { [listed]: { online: true, admissionOpen: false } },
+  });
+  apply(saved, [{ address, webUrl: listed, name: 'Port', online: true }]);
+  document.getElementById('dm-hero-play').click();
+  apply(undefined, []);
+  document.getElementById('dm-hero-play').click();
+  assert.deepEqual(launched, [saved, address]);
+});
+
+test('a focused quick-connect result cannot open a replaced or removed station', t => {
+  const { document } = setupDom(t);
+  const launched = [];
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'),
+    adapter: { mode: 'web', launchGame: opts => launched.push(opts.webUrl) },
+  });
+  t.after(() => app.dispose());
+  const address = 'https://port.test';
+  const update = webUrl => app.applyLauncherState({
+    t: 'launcher_state', directory: { servers: webUrl ? [{ id: 'port', name: 'Port', address, webUrl }] : [] },
+  });
+  const row = () => document.querySelector('.dm-palette-item');
+  const input = () => document.getElementById('dm-quick-input');
+  update(address + '/first');
+  app.openQuickConnect();
+  const old = row();
+  old.focus();
+  update(address + '/next');
+  assert.equal(document.activeElement, old);
+  old.click();
+  assert.deepEqual(launched, []);
+  assert.ok(input());
+  assert.equal(document.activeElement, input());
+  assert.notEqual(row(), old);
+  row().click();
+  assert.deepEqual(launched, [address + '/next']);
+  app.openQuickConnect();
+  const removed = row();
+  removed.focus();
+  update(null);
+  removed.click();
+  assert.deepEqual(launched, [address + '/next']);
+  assert.ok(input());
+  assert.equal(document.activeElement, input());
+  assert.equal(row(), null);
+});
+
+test('a deferred IME render cannot launch the previous Web mount', t => {
+  const { document, window } = setupDom(t);
+  const launched = [];
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'),
+    adapter: { mode: 'web', launchGame: opts => launched.push(opts.webUrl) },
+  });
+  t.after(() => app.dispose());
+  const address = 'https://port.test';
+  const update = webUrl => app.applyLauncherState({
+    t: 'launcher_state', directory: { servers: [{ id: 'port', name: 'Port', address, webUrl }] },
+  });
+  update(address + '/first');
+  const input = document.getElementById('dm-direct-input');
+  const before = document.getElementById('dm-hero-play');
+  input.focus();
+  input.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  update(address + '/next');
+  assert.equal(document.getElementById('dm-hero-play'), before);
+  input.dispatchEvent(new window.Event('compositionend', { bubbles: true }));
+  before.click();
+  assert.deepEqual(launched, []);
+  document.getElementById('dm-hero-play').click();
+  assert.deepEqual(launched, [address + '/next']);
+});
+
+test('desktop cards localize only the phase from the endpoint pausing entry', t => {
+  const { document } = setupDom(t);
+  const sent = [];
+  const app = new LauncherApp({
+    doc: document, mount: document.getElementById('mount'), heroRotateIntervalMs: 0,
+    adapter: new NativeLauncherAdapter(msg => sent.push(msg)),
+  });
+  t.after(() => app.dispose());
+  const address = 'https://probe.test/port', webUrl = address + '/play';
+  const station = { address, webUrl, name: 'Port', online: true, players: 2 };
+  const update = (probe, webProbe) => app.applyLauncherState({
+    t: 'launcher_state', favorites: [station], directory: { servers: [station] },
+    probes: { [address + '/']: probe, ...(webProbe ? { [webUrl]: webProbe } : {}) },
+  });
+  const paused = admissionPhase => ({ online: true, admissionOpen: false, admissionPhase });
+  const el = selector => document.querySelector(selector);
+  const phases = [['booting', 'admissionBooting'], ['verifying', 'admissionVerifying'], ['shutting_down', 'admissionShuttingDown']];
+  for (const { code } of SUPPORTED_LOCALES) {
+    app.setLocale(code);
+    const copy = LAUNCHER_COPY[code];
+    assert.equal(new Set([copy.admissionClosed, ...phases.map(([, key]) => copy[key])]).size, 4);
+    for (const [phase, key] of phases) {
+      update(paused(phase));
+      assert.ok(copy[key] && el('.dm-hero-meta').textContent.includes(copy[key]), code);
+      assert.ok(el('.dm-ribbon-card').getAttribute('aria-label').includes(copy[key]), code);
+      assert.ok(el('.dm-ribbon-host').textContent.startsWith(copy[key]), code);
+      assert.equal(el('#dm-hero-play').textContent, copy.refresh);
+    }
+  }
+  app.setLocale('zh-Hans');
+  update(paused('booting'), paused('shutting_down'));
+  el('#dm-hero-dossier').click();
+  assert.equal(el('#dm-dossier-modal .dm-pill').textContent, '启动中');
+  update(paused('verifying'));
+  assert.equal(el('#dm-dossier-play').title, '验证中');
+  assert.equal(el('#dm-dossier-play').disabled, true);
+  app.closeModals();
+  app.selectTab('sites');
+  assert.equal(el('.dm-station-card .dm-status-dot').getAttribute('aria-label'), '验证中');
+  update(paused('shutting_down'));
+  assert.match(el('.dm-station-stats').textContent, /^正在关闭/);
+  update(paused('<unknown>'), paused('booting'));
+  assert.match(el('.dm-station-stats').textContent, /^暂未开放/);
+  assert.doesNotMatch(document.body.textContent, /<unknown>/);
+  update({ online: true, admissionOpen: true, admissionPhase: 'verifying' }, paused('booting'));
+  assert.match(el('.dm-station-stats').textContent, /^启动中/);
+  update({ ...paused('booting'), online: false });
+  assert.ok(el('.dm-station-card .offline'));
+  assert.doesNotMatch(el('.dm-station-stats').textContent, /启动中|暂未开放/);
+  assert.equal(sent.some(msg => ['launcher_probe_server', 'launcher_launch_game'].includes(msg.action)), false);
+});
+
+test('Web adapter only pauses for literal false and rechecks the exact mount before manual entry', async t => {
+  const { document } = setupDom(t);
+  const mirror = 'https://directory.test/servers';
+  const address = 'https://port.test';
+  const web = address + '/play';
+  const opened = [], probes = [];
+  let status = { admission_open: false };
+  const adapter = new WebLauncherAdapter({
+    defaultMirrors: [mirror], openUrl: url => opened.push(url),
+    fetchImpl: async (url, options) => {
+      if (url === mirror) return Response.json({ servers: [{ name: 'Port', address, online: true, web_url: web }] });
+      if (url.endsWith('/auth/config')) return new Response('broken');
+      if (!url.endsWith('/status')) return new Response('', { status: 404 });
+      probes.push([url, options.cache]);
+      return { ok: true, json: () => status };
+    },
+  });
+  const app = new LauncherApp({ doc: document, mount: document.getElementById('mount'), adapter, locale: 'zh-Hans' });
+  t.after(() => app.dispose());
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const el = selector => document.querySelector(selector);
+  await flush();
+  assert.match(el('.dm-hero-meta').textContent, /暂未开放/);
+  assert.match(el('.dm-station-card').textContent, /暂未开放/);
+  assert.equal(el('#dm-hero-native').disabled, true);
+  assert.equal(el('[data-station-action="launch-native"]').disabled, true);
+  const retry = el('[data-station-action="play-web"]');
+  retry.click();
+  await flush();
+  assert.deepEqual(probes, [[web + '/status', 'no-store'], [web + '/status', 'no-store']]);
+  let finishOld;
+  status = new Promise(resolve => { finishOld = resolve; });
+  adapter.refreshDirectory(mirror);
+  await flush();
+  assert.match(el('.dm-hero-meta').textContent, /暂未开放/, 'a directory refresh cannot briefly release a pending check');
+  status = {};
+  el('#dm-hero-play').click();
+  assert.ok(el('.dm-ltoast.on'));
+  await flush();
+  assert.equal(el('.dm-ltoast.on, .dm-ltoast-close'), null, 'fresh availability cancels the pending notice');
+  assert.equal(el('.dm-ltoast').textContent, '');
+  finishOld({ admission_open: false });
+  await flush();
+  assert.notEqual(el('[data-station-action="play-web"]'), retry);
+  assert.equal(el('#dm-hero-native').disabled, false);
+  const before = probes.length;
+  for (const [phase, label] of [
+    ['booting', '启动中'], ['verifying', '验证中'], ['shutting_down', '正在关闭'],
+    ['<future>', '暂未开放'], [{ booting: null }, '暂未开放'], [['booting'], '暂未开放'],
+  ]) {
+    status = { admission_open: false, admission_phase: phase };
+    adapter.probeServer(web);
+    await flush();
+    assert.ok(el('.dm-station-stats').textContent.startsWith(label));
+    assert.equal(el('#dm-hero-native').title, label);
+    assert.equal(el('[data-station-action="launch-native"]').title, label);
+    assert.equal(el('[data-station-action="launch-native"]').disabled, true);
+    assert.doesNotMatch(document.body.textContent, /<future>/);
+  }
+  assert.equal(probes.length, before + 6);
+  for (const value of [true, 'false', 0, null, {}, []]) {
+    status = { admission_open: value, admission_phase: 'booting' };
+    adapter.probeServer(web);
+    await flush();
+    assert.ok(el('.dm-hero-meta .online'));
+    assert.doesNotMatch(el('.dm-station-card').textContent, /暂未开放|启动中/);
+  }
+  assert.deepEqual(opened, []);
+  el('[data-station-action="play-web"]').click();
+  assert.deepEqual(opened, [web]);
 });

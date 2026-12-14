@@ -58,6 +58,18 @@ pub fn active_rng_seed() -> Option<u64> {
     ACTIVE_RNG_SEED.with(Cell::get)
 }
 
+/// Install the snapshot's seed metadata only after successful validation.
+/// A seed supplied for a fresh boot must not leak into an unseeded restore.
+pub(crate) fn restore_snapshot_rng(
+    seed: u64, explicit: bool, cursor: Option<std::num::NonZeroU64>,
+) {
+    ACTIVE_RNG_SEED.with(|s| s.set(explicit.then_some(seed)));
+    match cursor {
+        Some(cursor) => crate::natives::restore_rng_cursor(cursor),
+        None => crate::natives::seed(seed),
+    }
+}
+
 /// Generate a fresh non-zero 64-bit seed when the user did not supply `DMRUN_RANDOM_SEED`.
 pub fn generate_seed() -> u64 {
     let nanos = SystemTime::now()
@@ -422,6 +434,28 @@ impl ReplayFile {
         self.header.total_ticks.max(max_ev)
     }
 
+    /// Check the requested verification range before executing any DM code.
+    /// Short replay runs may stop between checkpoints, but full runs need
+    /// a recorded final state to compare with.
+    pub(crate) fn require_checkpoints(&self, max_ticks: Option<u64>) -> Result<()> {
+        let total = self.effective_total_ticks();
+        let until = max_ticks.unwrap_or(total);
+        ensure!(until <= total, "cannot verify beyond the last recorded tick {total}");
+        let mut previous = 0;
+        let mut last = None;
+        for entry in &self.events {
+            ensure!(entry.tick >= previous, "replay events are out of order");
+            previous = entry.tick;
+            if let ReplayEvent::Checkpoint { tick, .. } = &entry.event {
+                ensure!(*tick == entry.tick, "inconsistent replay checkpoint tick");
+                if *tick <= until { last = Some(*tick); }
+            }
+        }
+        ensure!(until < total || last == Some(total), "replay has no final checkpoint at tick {total}");
+        ensure!(last.is_some(), "no recorded checkpoint in the requested replay interval");
+        Ok(())
+    }
+
     /// Return a structured JSON summary for `--replay-inspect`.
     pub fn inspect_json(&self, file_bytes: u64) -> serde_json::Value {
         let mut by_kind: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::new();
@@ -712,7 +746,7 @@ impl<'a> StateHasher<'a> {
         }
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    fn finish(mut self, seed: Option<u64>, include_log: bool) -> [u8; 32] {
         let vm = self.vm;
 
         // 1. World clock, dimensions, and active RNG seed metadata.
@@ -726,7 +760,7 @@ impl<'a> StateHasher<'a> {
         self.u32(vm.world.0);
         self.u64(vm.world_atom_count as u64);
         self.u64(vm.deleted_count as u64);
-        match active_rng_seed() {
+        match seed {
             Some(seed) => {
                 self.u8(1);
                 self.u64(seed);
@@ -873,7 +907,7 @@ impl<'a> StateHasher<'a> {
 
         // 10. world.log digest (when captured in log_sink).
         self.h.update(b"WORLDLOG");
-        if let Some(sink) = &vm.log_sink {
+        if let Some(sink) = vm.log_sink.as_ref().filter(|_| include_log) {
             let lines = sink.borrow();
             self.u64(lines.len() as u64);
             for line in lines.iter() {
@@ -892,7 +926,13 @@ impl<'a> StateHasher<'a> {
 /// Pure and non-mutating: calling this at any checkpoint never perturbs RNG,
 /// object layouts, or GC state.
 pub fn compute_world_state_hash(vm: &Vm) -> [u8; 32] {
-    StateHasher::new(vm).finish()
+    StateHasher::new(vm).finish(active_rng_seed(), true)
+}
+
+/// A replay captures the log. A snapshot serializes only the game state,
+/// so hash the empty log exactly as a standalone v1 snapshot always did.
+pub(crate) fn snapshot_state_hash(vm: &Vm, seed: Option<u64>) -> [u8; 32] {
+    StateHasher::new(vm).finish(seed, false)
 }
 
 /// Produce a human-readable first-difference summary between two VM states for diagnostics.
@@ -1602,7 +1642,9 @@ impl ReplayPlayer {
             self.checkpoint_hashes.push((cp_tick, actual_hash));
             if self.verify {
                 let actual_objs = live_obj_count(vm);
-                if actual_hash != state_hash || actual_objs != obj_count {
+                if actual_hash != state_hash || actual_objs != obj_count || cp_tick != tick
+                    || canonical_f32_bits(vm.time) != canonical_f32_bits(world_time)
+                {
                     return Err(ReplayMismatch {
                         tick: cp_tick,
                         expected_hash: state_hash,
@@ -1613,8 +1655,8 @@ impl ReplayPlayer {
                         actual_world_time: vm.time,
                     });
                 }
+                self.checkpoints_verified += 1;
             }
-            self.checkpoints_verified += 1;
         }
         Ok(())
     }
@@ -1634,6 +1676,7 @@ impl ReplayPlayer {
         let target_ticks = max_ticks.unwrap_or_else(|| self.file.effective_total_ticks());
         for tick in 1..=target_ticks {
             if crate::shutdown::requested() {
+                ensure!(!self.verify, "replay verification interrupted before tick {tick}");
                 break;
             }
             vm.tick_start = std::time::Instant::now();
@@ -1643,6 +1686,10 @@ impl ReplayPlayer {
             if let Err(mismatch) = self.verify_tick_checkpoints(vm, tick) {
                 bail!("{mismatch}");
             }
+        }
+        if self.verify {
+            ensure!(!self.file.events.get(self.cursor).is_some_and(|e| e.tick <= target_ticks),
+                "replay stopped before all requested checkpoints and inputs were processed");
         }
         let final_hash = compute_world_state_hash(vm);
         Ok(ReplayReport {

@@ -1,0 +1,40 @@
+// Independent BYOND 516.1689 icon arithmetic for pixels.mjs, not a screenshot.
+// Copy this file and tests/native/{equipment,garments}.dmi into one fresh
+// temporary directory. There run DreamMaker icon-reference.dme, then
+// DreamDaemon icon-reference.dmb -close -once -logself
+// Compare the seven lines matching '^[a-z]+ #' in icon-reference.log to icon-reference.txt.
+//
+// 516.1689.frames: Wearer appearances 10, 9, 12, 10, 9, 13, 14. Model stays
+// equipped (8). A pack (6) goes under the body, jacket (3) then badge (5)
+// over it, except in 12. Apply local colors before the parent's tint or matrix.
+/proc/outfit(stage)
+    var/icon/floor = icon('equipment.dmi', "floor")
+    var/icon/body = icon('equipment.dmi', "body")
+    var/icon/pack = icon('garments.dmi', "pack")
+    var/icon/jacket = icon('garments.dmi', "jacket")
+    var/icon/badge = icon('equipment.dmi', "badge")
+    pack.Blend("#ffffff80", ICON_MULTIPLY)
+    jacket.Blend("#80ffff", ICON_MULTIPLY)
+    for(var/icon/I in list(body, pack, jacket, badge))
+        if(stage == "tint")
+            I.Blend("#1234568a", ICON_MULTIPLY)
+        if(stage == "matrix")
+            I.MapColors(0,1,0,0, 1,0,0,0, 0,0,0.5,0, 0,0,0,1, 0.125,0,0,0)
+    var/equipped = stage != "bare" && stage != "removed"
+    if(equipped)
+        floor.Blend(pack, ICON_OVERLAY)
+    floor.Blend(body, ICON_OVERLAY)
+    if(equipped)
+        if(stage == "reordered")
+            floor.Blend(badge, ICON_OVERLAY)
+        floor.Blend(jacket, ICON_OVERLAY, 5, 1)
+        if(stage != "reordered")
+            floor.Blend(badge, ICON_OVERLAY)
+    return floor
+
+/world/New()
+    for(var/stage in list("bare", "equipped", "reordered", "removed", "reequipped", "tint", "matrix"))
+        var/icon/I = outfit(stage)
+        // Canvas (dx,dy) maps to one-based bottom-left (dx+1,32-dy).
+        world.log << "[stage] [I.GetPixel(6,14)] [I.GetPixel(13,21)] [I.GetPixel(16,12)] [I.GetPixel(19,17)] [I.GetPixel(19,22)] [I.GetPixel(28,12)]"
+    del(world)

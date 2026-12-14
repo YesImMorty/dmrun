@@ -22,7 +22,7 @@
 //!     `output(json, "tgui-window-1:updateMessage")` JS push (zero chat leak) + TGUI `Topic()` round-trip
 //!  9. True sRGB lighting contrast on real GPU (`Bgra8UnormSrgb`: dark shadowed floors stay dark,
 //!     lamp contrast > 2x, red HUD button crisp, zero double-gamma milky washout)
-//! 10. Unlocked frame pacing default (`vsync == false` selects `Mailbox` over `Fifo`/`AutoVsync`)
+//! 10. VSync by default without a second FPS cap, plus explicit unlocked Mailbox mode.
 
 use dmrun_client::app::select_present_mode;
 use dmrun_client::audio::{AudioEngine, AudioHost, AudioMixerConfig};
@@ -41,6 +41,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "live_gameplay_qa/wall_fixtures.rs"]
+mod wall_fixtures;
 
 struct ChildGuard(Child);
 
@@ -244,6 +247,23 @@ fn world_tile_to_screen_pos(
     )
 }
 
+fn qa_present_target(gpu: &GpuContext, w: u32, h: u32) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("qa_present_bgra8_srgb"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
 /// Render `view` through `WgpuCompositor` + real `egui_wgpu::Renderer` into a `Bgra8UnormSrgb`
 /// swapchain-equivalent texture on GPU and read back RGBA8 pixels.
 #[allow(clippy::too_many_arguments)]
@@ -325,6 +345,17 @@ fn render_presented_rgba(
         egui_renderer.render(&mut rpass, &tris, &screen_desc);
     }
 
+    read_presented_rgba(gpu, encoder, present_tex)
+}
+
+// Shared by the egui player journey and the native shell stage presentation test.
+fn read_presented_rgba(
+    gpu: &GpuContext,
+    mut encoder: wgpu::CommandEncoder,
+    present_tex: &wgpu::Texture,
+) -> Vec<u8> {
+    let (w, h) = (present_tex.width(), present_tex.height());
+    assert_eq!(present_tex.format(), wgpu::TextureFormat::Bgra8UnormSrgb);
     let unpadded_bpr = w * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let padded_bpr = unpadded_bpr.div_ceil(align) * align;
@@ -1194,20 +1225,7 @@ fn live_end_to_end_native_client_gameplay_qa_suite() {
                 "Stage 9: compositor egui view MUST be Rgba8UnormSrgb to prevent double-gamma washout"
             );
 
-            let present_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("qa_present_bgra8_srgb"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            let present_tex = qa_present_target(&gpu, w, h);
             let present_view = present_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
             compositor.notify_view_revision(ctx.view_rev);
@@ -1549,14 +1567,12 @@ fn live_end_to_end_native_client_gameplay_qa_suite() {
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // STAGE 10: Unlocked `Mailbox` Present Mode Default
+    // STAGE 10: Default frame pacing and the unlocked Mailbox option
     // ════════════════════════════════════════════════════════════════════════
     let stage10_t0 = Instant::now();
     let default_render = RenderSettings::default();
-    assert!(
-        !default_render.vsync,
-        "Stage 10: native client must default to vsync=false for fluid >60 FPS"
-    );
+    assert!(default_render.vsync, "Stage 10: VSync must default to on");
+    assert_eq!(default_render.max_fps, 0, "Stage 10: no additional FPS cap");
     assert_eq!(
         select_present_mode(
             &[
@@ -1577,7 +1593,7 @@ fn live_end_to_end_native_client_gameplay_qa_suite() {
         wgpu::PresentMode::AutoVsync
     );
     eprintln!(
-        "[Stage 10/10 PASS] Unlocked Mailbox present mode default verified (vsync=false -> Mailbox) in {:.0}ms",
+        "[Stage 10/10 PASS] Verified VSync default and unlocked Mailbox option in {:.0}ms",
         stage10_t0.elapsed().as_secs_f64() * 1000.0
     );
 

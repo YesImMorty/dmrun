@@ -70,9 +70,9 @@ fi
 if [[ ${DMRUN_SKIP_RUST:-0} != 1 ]]; then
     log_info "== Rust build ($profile) =="
     if (( json_stdout )); then
-        cargo build -p dmrun --profile "$profile" >&2
+        cargo build --locked -p dmrun --profile "$profile" >&2
     else
-        cargo build -p dmrun --profile "$profile"
+        cargo build --locked -p dmrun --profile "$profile"
     fi
 fi
 dmrun=${DMRUN:-"$target/$profile_dir/dmrun"}
@@ -180,14 +180,23 @@ for path in "$here/tests"/*; do
     esac
 done
 
-# Reserve all selected ports together so the fixed-port fixtures get distinct
-# ephemeral defaults. Explicit overrides may request shared ports.
+# Probe fixed listener ports together. Between this probe and each fixture's
+# startup, parallel checks also make connections and bind to port zero. Avoid
+# the kernel's dynamic port range so those sockets cannot reuse our defaults.
+# Explicit overrides may request shared ports.
 ports=$(python3 - "${SMOKE_HTTP:-0}" "${SMOKE_WS:-0}" "${NATIVE_TEST_PORT:-0}" "${INPUT_TEST_PORT:-0}" <<'PY'
 from contextlib import ExitStack
+from pathlib import Path
+import random
 import socket
 import sys
 
 requests = list(zip(map(int, sys.argv[1:]), (1, 1, 3, 1)))
+try:
+    low, high = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+except (OSError, ValueError):
+    low, high = 32768, 65535
+rng = random.SystemRandom()
 
 def bind(stack, port):
     listener = stack.enter_context(socket.socket())
@@ -202,6 +211,19 @@ with ExitStack() as stack:
         bind(stack, port)
 
     def reserve(width):
+        ranges = [range(20000, low - width + 1), range(high + 1, 65537 - width)]
+        for candidates in sorted(ranges, key=len, reverse=True):
+            for base in rng.sample(candidates, min(100, len(candidates))):
+                with ExitStack() as attempt:
+                    try:
+                        for offset in range(width):
+                            bind(attempt, base + offset)
+                    except OSError:
+                        continue
+                    stack.enter_context(attempt.pop_all())
+                    return base
+        # Very wide dynamic ranges can leave no suitable high ports.
+        print("No separate listener range available, using a kernel-selected port", file=sys.stderr)
         for _ in range(100):
             with ExitStack() as attempt:
                 base = bind(attempt, 0)
@@ -220,10 +242,11 @@ with ExitStack() as stack:
 PY
 )
 read -r http ws native_port input_port <<< "$ports"
+log_info "Test listeners: http=$http ws=$ws native=$native_port..$((native_port+2)) input=$input_port"
 
 run_rust() {
     cd "$here"
-    cargo test --workspace --profile "$profile"
+    cargo test --workspace --locked --profile "$profile"
 }
 
 run_client() {
@@ -238,6 +261,7 @@ run_client() {
         done
         node --test "${node_tests[@]}" tests/native/bridge-entry.mjs
     fi
+    node "$here/tests/release-scene.mjs" "$dmrun"
 }
 
 run_native() {
@@ -254,12 +278,30 @@ run_extensions() {
     python3 tests/rustg_http.py
     python3 tests/rustg_git.py
     python3 tests/rustg_uuid.py
-    if [[ -n ${RUST_G_LIB:-} ]]; then
-        bash tests/rustg_cave.sh
-        bash tests/rustg_dbp.sh
-        bash tests/rustg_sound.sh
-    else
-        echo "SKIP stock rust-g cave, noise and sound oracles (set RUST_G_LIB to the 32-bit library)."
+}
+
+run_stock_extensions() {
+    cd "$fixtures"
+    bash tests/rustg_cave.sh
+    bash tests/rustg_dbp.sh
+    bash tests/rustg_sound.sh
+}
+
+run_deployment() {
+    cd "$here"
+    node tests/deployment.mjs "$dmrun"
+    node tests/studio-deployment.mjs "$dmrun"
+    node tests/studio-world.mjs "$dmrun"
+    node tests/studio-offline.mjs "$dmrun"
+    # Separate checkout paths need no sandbox helper. Exercise them on Linux
+    # even on ordinary CI hosts without permission to create mount namespaces.
+    if [[ $(uname -s) == Linux ]]; then
+        env -u DMRUN_CACHE_DIR -u DMRUN_CACHE node tests/studio-offline.mjs "$dmrun" --cache
+        if [[ -n "${DMRUN_STUDIO_PREWARM_BWRAP:-}" ]]; then
+            env -u DMRUN_CACHE_DIR -u DMRUN_CACHE node tests/studio-offline.mjs "$dmrun" --projected
+        else
+            echo 'SKIP Studio projected cache in this phase (requires DMRUN_STUDIO_PREWARM_BWRAP).'
+        fi
     fi
 }
 
@@ -282,6 +324,8 @@ DM
     echo "PASS parse error handling"
     bash tests/symlink-dme.sh
     bash tests/savefile-persistence.sh "$dmrun"
+    python3 -B "$here/tools/migrate-savefiles.py" self-test --dmrun "$dmrun"
+    DMRUN_TEST_BINARY="$dmrun" python3 -B "$here/tests/savefile/migration.py"
     node tests/graceful-shutdown.mjs "$dmrun"
     node tests/hot_reload.mjs "$dmrun"
 }
@@ -305,10 +349,11 @@ run_smoke() {
         sleep 0.05
     done
     grep -qF "[net] open http://localhost:$http/" "$TMPDIR/$label.log"
-    if [[ $# != 0 ]]; then
-        WS_PORT=$ws WS_PORT_SECOND=$http node client/test/smoke.mjs > "$TMPDIR/$label.out" 2>&1
-    else
-        WS_PORT=$http node client/test/smoke.mjs > "$TMPDIR/$label.out" 2>&1
+    local primary=$http
+    if [[ $# != 0 ]]; then primary=$ws; fi
+    if ! WS_PORT=$primary WS_PORT_SECOND=$http node client/test/smoke.mjs > "$TMPDIR/$label.out" 2>&1; then
+        tail -n 35 "$TMPDIR/$label.out" >&2
+        return 1
     fi
     stop_server
     grep -Eq '你周围有：(Alice.*猫.*猫|猫.*Alice.*猫|猫.*猫.*Alice)' "$TMPDIR/$label.out"
@@ -322,8 +367,8 @@ run_smokes() {
     pid=
     trap stop_server EXIT
     (cd "$fixtures" && MOUSE_HTTP=$http MOUSE_WS=$ws node tests/mouse/mouse.mjs)
-    cp -a examples/hello "$TMPDIR/hello"
-    rm -rf "$TMPDIR/hello/data"
+    mkdir -p "$TMPDIR/hello"
+    cp -a examples/hello/{code,icons,i18n,maps,dmrun.json,hello.dme} "$TMPDIR/hello/"
     run_smoke smoke --ws "$ws"
     run_smoke shared-port
 }
@@ -347,7 +392,12 @@ start_phase() {
         export TMPDIR=$scratch/$label SMOKE_TMP=$scratch/$label
         local t0 t1 rc=0
         t0=$(date +%s%3N)
-        "$@" || rc=$?
+        # A function on the left of || runs with errexit suppressed throughout.
+        # Isolate it so an early failure survives later successful commands,
+        # while this wrapper can still record elapsed time and the exit status.
+        set +e
+        (set -e; "$@")
+        rc=$?
         t1=$(date +%s%3N)
         printf '%d\n' "$((t1 - t0))" > "$scratch/$label.ms"
         exit "$rc"
@@ -398,6 +448,12 @@ if [[ $check_mode == full ]]; then
         start_phase smokes run_smokes
     fi
     start_phase extensions run_extensions
+    if (( has_byond )) && [[ -n ${RUST_G_LIB:-} ]]; then
+        start_phase extensions-stock run_stock_extensions
+    else
+        log_info "SKIP stock rust-g cave, noise and sound oracles (requires DM, DD and 32-bit RUST_G_LIB)."
+    fi
+    start_phase deployment run_deployment
     start_phase world-checks run_world_checks
 else
     start_phase smokes run_smokes
@@ -444,8 +500,10 @@ log_info "== $phase_passes phases passed, $phase_failures phases failed"
 
 if (( json_stdout )) || [[ -n $json_file ]]; then
     phases_json=$(IFS=,; printf '[%s]' "${phase_records[*]}")
-    summary_json=$(printf '{"mode":"%s","profile":"%s","passed":%d,"failed":%d,"elapsed_ms":%d,"phases":%s}' \
-        "$check_mode" "$profile" "$phase_passes" "$phase_failures" "$gate_elapsed_ms" "$phases_json")
+    byond=not_run
+    if (( has_byond )); then byond=attempted; fi
+    summary_json=$(printf '{"mode":"%s","profile":"%s","byond_oracle":"%s","passed":%d,"failed":%d,"elapsed_ms":%d,"phases":%s}' \
+        "$check_mode" "$profile" "$byond" "$phase_passes" "$phase_failures" "$gate_elapsed_ms" "$phases_json")
     if [[ -n $json_file ]]; then
         printf '%s\n' "$summary_json" > "$json_file"
     fi

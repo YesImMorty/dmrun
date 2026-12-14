@@ -1368,6 +1368,22 @@ fn live_dmrun_server_view_bin_e2e_matches_json_delta_and_measures_wire_bytes() {
 }
 
 #[test]
+fn server_status_admission_accepts_only_json_booleans() {
+    use dmrun_client::protocol::ServerStatus;
+
+    for raw in ["false", "true", "null", "0", r#""false""#, "[]", "{}"] {
+        let json = format!(r#"{{"players":3,"admission_open":{raw}}}"#);
+        let status: ServerStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(status.players, 3);
+        assert_eq!(status.admission_open, raw.parse::<bool>().ok());
+    }
+    let legacy: ServerStatus = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.admission_open, None);
+    let encoded = serde_json::to_value(legacy).unwrap();
+    assert!(encoded.get("admission_open").is_none());
+}
+
+#[test]
 fn live_qa_protocol_fixes_status_boot_winget_and_cache_scope() {
     use dmrun_client::protocol::{ServerPacket, ServerStatus, answer_winget_single};
 

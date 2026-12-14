@@ -1,0 +1,57 @@
+// The area remains the argument to New even when the location is a
+// turf. Its Enter probe sees the mover as usr only for mobs.
+/world
+    maxx = 4
+    maxy = 1
+    maxz = 1
+
+var/area/target
+var/list/trace
+var/mob/actor
+
+/turf/Enter(atom/movable/item, atom/previous)
+    if(trace)
+        trace += "tile[x]([isnull(item.loc)],[isnull(previous)],[isnull(usr)]/[usr==actor]/[usr==item])"
+    return ..()
+
+/obj/crate
+    density = 1
+    New(destination)
+        trace += "new([destination == target],[x],[usr == actor])"
+        ..()
+
+/world/New()
+    target = new
+    trace = list()
+    actor = new()
+    usr = actor
+    var/obj/crate/C = new(target)
+    world.log << "empty [isnull(target.x)] [isnull(target.y)] [isnull(target.z)] [C.loc == target] [jointext(trace,",")]"
+    target.contents += locate(4,1,1)
+    target.contents += locate(2,1,1)
+    world.log << "added [target.x] [C.loc == target] xyz=[C.x],[C.y],[C.z]"
+    trace.Cut()
+    C.loc = target
+    world.log << "reassigned [C.x] [jointext(trace,",")]"
+    var/turf/tile = locate(2,1,1)
+    tile.density = 1
+    trace.Cut()
+    var/obj/crate/second = new(target)
+    world.log << "created [second.x] [jointext(trace,",")]"
+    trace.Cut()
+    var/mob/m = new(target)
+    world.log << "mob [m.x] [jointext(trace,",")]"
+    trace.Cut()
+    tile.density = 0
+    C.loc = null
+    m.loc = target
+    world.log << "mob-assign [m.x] [jointext(trace,",")]"
+    trace.Cut()
+    m.loc = null
+    m.Move(target)
+    world.log << "mob-move [m.x] [jointext(trace,",")]"
+    trace.Cut()
+    m.loc = null
+    target.contents += m
+    world.log << "mob-contents [m.x] [jointext(trace,",")]"
+    del(world)

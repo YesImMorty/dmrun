@@ -263,6 +263,12 @@ export function subMapOps(screen: ScreenObj[], append = flatten): Map<string, Dr
       for (const pos of screenPositions(loc, 15, 15)) append([oid, 0, 0, 3, name, top], ops, seq, pos, undefined, true);
     }
     const kept = ops.filter((op) => !op.source && !op.target?.startsWith('*') && visible(op.plane));
+    // Preserve camera grids, including a single screen_loc range. Only an
+    // isolated screen atom can define the canvas with its actual DMI size.
+    const first = kept[0];
+    if (kept.some(op => op.id !== first.id || op.abs?.[0] !== first.abs?.[0] || op.abs?.[1] !== first.abs?.[1])) {
+      for (const op of kept) delete op.submapRoot;
+    }
     kept.sort((a, b) => a.plane - b.plane || compareLayers(a.layer, b.layer, a.screen, b.screen) || a.sub - b.sub || a.seq - b.seq);
     out.set(id, kept);
   }
@@ -358,8 +364,8 @@ export function computePlaneHitModes(
   return memo;
 }
 
-/** Fit to the tile-grid / screen_loc base extent (ignoring child movable pixel_x/pixel_y
- * and oversized sprite overhang), or the stationary emitter surface for particles. */
+/** Fit to the screen_loc grid, an isolated root canvas or a fixed emitter surface.
+ * Child offsets and oversized overlay overhang never determine the viewport. */
 export function subMapFitBox(op: DrawOp, w = 0, h = 0, tile = TILE): [number, number, number, number] | null {
   if (op.groupAnchor || (op.clip && !op.particleSurface)) return null;
   if (op.clip) {
@@ -368,7 +374,15 @@ export function subMapFitBox(op: DrawOp, w = 0, h = 0, tile = TILE): [number, nu
     return [(place.abs?.[0] ?? 0) + place.px, (place.abs?.[1] ?? 0) + place.py, place.w, place.h];
   }
   if (!(w > 0 && h > 0)) return null;
-  if (op.abs) return [op.abs[0], op.abs[1], tile, tile];
+  if (op.abs) {
+    // A 64/96 px root may carry a 32 px actor centered at +16/+32.
+    // Keep a fixed bottom-left origin regardless of child transforms,
+    // offsets, filters or animations. Offset machinery still fits its tile.
+    if (op.submapRoot && !op.px && !op.py) {
+      return [op.abs[0], op.abs[1], Math.max(tile, w), Math.max(tile, h)];
+    }
+    return [op.abs[0], op.abs[1], tile, tile];
+  }
   if (Number.isFinite(op.tx) && Number.isFinite(op.ty) && (op.tx !== 0 || op.ty !== 0)) {
     return [op.tx * tile, op.ty * tile, tile, tile];
   }

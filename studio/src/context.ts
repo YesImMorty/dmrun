@@ -1,6 +1,6 @@
 import type { Info, Instance } from "./types";
 export type View = "overview" | "operator" | "developer" | "atelier";
-export type AtelierTool = "dmi" | "gags" | "dmm";
+export type AtelierTool = "world" | "dmi" | "gags" | "dmm";
 export interface Context {
   root: HTMLElement;
   signal: AbortSignal;
@@ -11,6 +11,7 @@ export interface Context {
   initialTool?: AtelierTool;
   navigate: (view: View, id?: string) => void;
   refresh: () => Promise<void>;
+  sampleFleet: () => Promise<Instance[] | undefined>;
   create: (preset?: string) => void;
 }
 export const presets: Record<string, { name: string; repo: string }> = {

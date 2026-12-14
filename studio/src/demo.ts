@@ -54,6 +54,9 @@ function instance(id: string, name: string): Instance {
 const flagship = instance("nova-sector", "NovaSector");
 flagship.runtime.state = "running";
 flagship.runtime.started_at_ms = Date.now() - 7_240_000;
+flagship.runtime.last_pull_at_ms = Date.now() - 260_000;
+flagship.runtime.deployment = { phase: "active", last_success_ms: flagship.runtime.started_at_ms,
+  active_sha256: "abc4a1bdef", previous_sha256: "9c616ff240", rollback_count: 0 };
 flagship.test_merges.push({
   pr_number: 516,
   title: "Engineering shuttle lighting",
@@ -78,6 +81,15 @@ function telemetry(i: Instance) {
     boot: 1,
     world_name: i.name,
     sampled_at_ms: Date.now(),
+    save_warnings: 0,
+    runtime_errors: 0,
+    round: online ? {
+      first_view_ms: 870,
+      fast_init: {ticks: 42, overruns: 1, max_ms: 56, input_wait_ms: 0},
+      first: {ticks: 1200, overruns: 6, max_ms: 62, input_wait_ms: 26},
+      second: {ticks: 1200, overruns: 0, max_ms: 20, input_wait_ms: 7},
+      steady: {ticks: 122500, overruns: 0, max_ms: 13.4, input_wait_ms: 6.5},
+    } : undefined,
   };
 }
 const configs = new Map<string, string>();
@@ -210,10 +222,25 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
     return i;
   }
   if (["start", "restart", "stop"].includes(op)) {
+    const d = i.runtime.deployment;
+    if (op === "start" && d?.phase === "prepared_offline") {
+      i.runtime.previous_commit = i.runtime.git_commit;
+      i.runtime.git_commit = d.candidate_commit;
+      i.runtime.deployment = {...d, phase: "active", candidate_commit: undefined, last_success_ms: Date.now()};
+    }
     i.runtime.state = op === "stop" ? "stopped" : "running";
     i.runtime.started_at_ms = Date.now();
     i.runtime.pending_deploy = false;
-  } else if (op === "deploy-round-end") i.runtime.pending_deploy = true;
+  } else if (op === "deploy" && i.runtime.state === "stopped" && b.mode === "manual") {
+    i.runtime.deployment = {rollback_count:0, ...i.runtime.deployment,
+      phase:"prepared_offline", blocked:undefined, candidate_commit:"f41d313"};
+  } else if (op === "deploy-round-end" || op === "cancel-deploy") {
+    const pending = op === "deploy-round-end";
+    i.runtime.pending_deploy = pending;
+    i.runtime.deployment = { rollback_count: 0, ...i.runtime.deployment,
+      phase: pending ? "waiting" : "cancelled", blocked: pending ? "players" : undefined,
+      candidate_commit: pending ? "f41d313" : undefined };
+  }
   else if (op === "git/sync" || op === "git/rollback") {
     const rt = i.runtime, prev = rt.git_commit;
     rt.git_commit = op.endsWith("sync")

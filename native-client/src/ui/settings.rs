@@ -117,8 +117,10 @@ impl SettingsDrawerState {
         let drawer_w = ctx.screen_rect().width().min(396.0);
         let screen = ctx.screen_rect();
         let x = screen.right() - drawer_w * t;
-        let top = screen.top() + 56.0;
-        let height = (screen.height() - 64.0).max(200.0);
+        // Logical height shrinks with UI scaling. Keep room for scrolling
+        // instead of forcing the bottom of the drawer past a small window.
+        let top = screen.top() + if screen.height() < 280.0 { 4.0 } else { 56.0 };
+        let height = (screen.bottom() - top - 8.0).max(32.0);
 
         egui::Area::new(egui::Id::new("dmrun_settings_drawer"))
             .fixed_pos(Pos2::new(x, top))
@@ -165,7 +167,7 @@ impl SettingsDrawerState {
                                 use crate::config::ThemeMode;
                                 // ── Section 1: Appearance ──
                                 section_card(ui, cur_locale.tr("外观与语言", "Appearance"), |ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         for (mode, label, tip_zh, tip_en) in [
                                             (
                                                 ThemeMode::System,
@@ -923,7 +925,7 @@ fn settings_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, tooltip
         let border = if dark {
             Color32::from_white_alpha(95)
         } else {
-            Color32::from_rgb(0x8c, 0x82, 0x72)
+            Color32::from_rgb(0x56, 0x78, 0x8A)
         };
         let widgets = &mut ui.visuals_mut().widgets;
         for state in [

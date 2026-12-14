@@ -22,14 +22,28 @@ function join(key, locale, clientPort = port, delta = false) {
     }
   };
   c.send = (o) => ws.send(JSON.stringify(o));
-  c.ready = new Promise((r) => (ws.onopen = r));
   return c;
 }
 
 const alice = join('Alice', 'en');
 const bob = join('李雷', 'zh-Hans', process.env.WS_PORT_SECOND ?? port, true);
-await Promise.all([alice.ready, bob.ready]);
-await sleep(400);
+const clients = [alice, bob];
+async function waitUntil(condition, description) {
+  const end = performance.now() + 10000;
+  while (!condition()) {
+    if (performance.now() >= end || clients.some(c => c.ws.readyState >= WebSocket.CLOSING)) {
+      const state = clients.map(c => ({
+        key: c.key, socket: c.ws.readyState, view: !!c.view, messages: c.log.length, deltas: c.deltas,
+      }));
+      throw new Error(description + ': ' + JSON.stringify(state));
+    }
+    await sleep(20);
+  }
+}
+
+// An open transport does not mean Login() finished. Both perspectives must be
+// ready before the initial commands, including under a saturated build host.
+await waitUntil(() => clients.every(c => c.view?.atoms?.length), 'missing initial views');
 
 const near = (c, pred) => c.view.atoms.find(pred);
 alice.send({ t: 'cmd', verb: 'say', arg: 'hello there' });
@@ -38,7 +52,8 @@ bob.send({ t: 'cmd', verb: 'count_cats', arg: '' });
 bob.send({ t: 'cmd', verb: 'bytes', arg: '你好 cat' });
 alice.send({ t: 'cmd', verb: 'who', arg: '' });
 bob.send({ t: 'cmd', verb: 'who', arg: '' });
-await sleep(300);
+await waitUntil(() => alice.log.some(s => s.includes('Around you:')) &&
+  bob.log.some(s => s.includes('你周围有：')), 'missing localized who replies');
 const toy = near(bob, (a) => a[5].i?.includes('toy'));
 if (toy) bob.send({ t: 'click', id: toy[0] });
 const wall = near(alice, (a) => a[5].s === 'riveted');
@@ -48,14 +63,14 @@ for (let i = 0; i < 6; i++) { bob.send({ t: 'move', dir: 4 }); await sleep(120);
 bob.send({ t: 'click', id: 999999 }); // not in view: must be ignored
 bob.send({ t: 'cmd', verb: 'rename', arg: '' });
 bob.send({ t: 'cmd', verb: 'notebook', arg: '' });
-await sleep(300);
+await waitUntil(() => Object.values(bob.windows).some(s => s?.includes('action=wave')), 'notebook not opened');
 const page = Object.values(bob.windows)[0] ?? '';
 const wave = page.match(/href='([^']*action=wave)'/);
 if (wave) bob.send({ t: 'topic', href: wave[1] });
 console.log(`[notebook window] ${Object.keys(bob.windows).join(', ')} link=${wave ? wave[1] : 'none'}`);
 bob.send({ t: 'locale', locale: 'en' });
 bob.send({ t: 'cmd', verb: 'look', arg: '' });
-await sleep(2500);
+await waitUntil(() => bob.deltas > 0 && bob.log.some(s => s.startsWith('You see ')), 'locale change or delta missing');
 
 for (const c of [alice, bob]) {
   console.log(`\n===== ${c.key} =====`);

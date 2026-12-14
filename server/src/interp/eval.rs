@@ -712,7 +712,7 @@ impl Vm {
                 match op {
                     AssignOp::AddAssign | AssignOp::BitOrAssign => {
                         for it in &items {
-                            self.contents_add(owner, it);
+                            self.contents_add(owner, it)?;
                         }
                     }
                     AssignOp::SubAssign => {

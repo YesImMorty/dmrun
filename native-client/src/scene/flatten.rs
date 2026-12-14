@@ -21,6 +21,18 @@ const KEEP_TOGETHER: u32 = 32;
 const KEEP_APART: u32 = 64;
 const PASS_MOUSE: u32 = 1024;
 
+// TG airlocks project a direction marker one tile onto an adjacent floor,
+// sometimes on a clickable plane. Do not suppress ordinary elevated panels.
+fn is_floor_light(state: &str, dx: f32, dy: f32) -> bool {
+    match state {
+        "unres_1" | "unres_n" => dx == 0.0 && dy == 32.0,
+        "unres_2" | "unres_s" => dx == 0.0 && dy == -32.0,
+        "unres_4" | "unres_e" => dx == 32.0 && dy == 0.0,
+        "unres_8" | "unres_w" => dx == -32.0 && dy == 0.0,
+        _ => false,
+    }
+}
+
 /// Effective mouse hit-test clickability of a BYOND plane derived from its `PLANE_MASTER`
 /// and offscreen `*` render-target relay graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -225,6 +237,8 @@ pub struct DrawOp {
     pub group: Option<u64>,
     pub parent_group: Option<u64>,
     pub group_anchor: bool,
+    /// True only for a screen atom's own icon, never its overlays or underlays.
+    pub screen_root: bool,
     /// When driven by an active `flick()`, holds elapsed one-shot deciseconds since flick start.
     pub flick_elapsed_ds: Option<f64>,
     /// Pre-flick `(icon, state)` fallback so a nonexistent state flick received before DMI load
@@ -648,6 +662,7 @@ pub fn flatten_atom_with_side_map(
                 group: Some(gid),
                 parent_group: groups.first().copied(),
                 group_anchor: true,
+                screen_root: false,
                 flick_elapsed_ds,
                 flick_fallback: flick_fallback.clone(),
             });
@@ -672,10 +687,20 @@ pub fn flatten_atom_with_side_map(
             }
         } else {
             match (parent_hit, app.vi) {
-                (Some(ph), None) => HitCtx {
-                    id: ph.id,
-                    opacity: if app.m == Some(0) { 0 } else { ph.opacity },
-                },
+                (Some(ph), None) => {
+                    // Source-atop cannot extend the isolated group's silhouette.
+                    // Let the group's underlying pixels decide the target.
+                    const LIGHT_RESET: u32 = RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM;
+                    let visual_child = abs.is_none() && app.m.is_none()
+                        && ((b == 5 && !groups.is_empty())
+                            || (pl > plane
+                                && (is_floor_light(state, x - px, y - py)
+                                    || (b == 2 && flags & LIGHT_RESET == LIGHT_RESET))));
+                    HitCtx {
+                        id: ph.id,
+                        opacity: if app.m == Some(0) || visual_child { 0 } else { ph.opacity },
+                    }
+                }
                 (_, vi) => HitCtx {
                     id: vi,
                     opacity: match vi {
@@ -834,6 +859,7 @@ pub fn flatten_atom_with_side_map(
                 group: group_id,
                 parent_group: None,
                 group_anchor: false,
+                screen_root: top && abs.is_some(),
                 flick_elapsed_ds,
                 flick_fallback,
             });
@@ -989,6 +1015,9 @@ pub struct SubmapDrawOp {
     pub parent_group: Option<u64>,
     #[serde(skip_serializing_if = "is_false")]
     pub group_anchor: bool,
+    /// The shell has the loaded DMI dimensions needed to fit this canvas.
+    #[serde(skip_serializing_if = "is_false")]
+    pub submap_root: bool,
 }
 
 #[inline]
@@ -1024,6 +1053,7 @@ impl From<&DrawOp> for SubmapDrawOp {
             group: op.group,
             parent_group: op.parent_group,
             group_anchor: op.group_anchor,
+            submap_root: op.screen_root,
         }
     }
 }
@@ -1192,6 +1222,13 @@ pub fn extract_submap_batches(
             .collect();
 
         let ordered = order_grouped_ops(visible_ops);
+        // A single screen atom can be a multi-tile canvas. A multi-position
+        // camera must still fit its grid, ignoring oversized sprite overhang.
+        let single_canvas = ordered.first().is_some_and(|first| {
+            ordered
+                .iter()
+                .all(|op| op.id == first.id && op.abs == first.abs)
+        });
 
         // Compute tight tile-grid / `screen_loc` base bounds strictly from each op's base tile
         // anchor (`op.abs`), ignoring child movable `pixel_x`/`pixel_y` and oversized sprite
@@ -1233,7 +1270,14 @@ pub fn extract_submap_batches(
         out.insert(
             map_id,
             SubmapBatch {
-                ops: ordered.iter().map(SubmapDrawOp::from).collect(),
+                ops: ordered
+                    .iter()
+                    .map(|op| {
+                        let mut wire = SubmapDrawOp::from(op);
+                        wire.submap_root &= single_canvas;
+                        wire
+                    })
+                    .collect(),
                 width,
                 height,
                 icon_size: 32,
@@ -1638,6 +1682,7 @@ impl DragGhostState {
                 group: Some(DRAG_GHOST_GROUP_ID),
                 parent_group: None,
                 group_anchor: true,
+                screen_root: false,
                 flick_elapsed_ds: None,
                 flick_fallback: None,
             });
@@ -1741,6 +1786,39 @@ impl DragGhostState {
 mod tests {
     use super::*;
     use crate::protocol::{App, ScreenObjRow};
+
+    #[test]
+    fn submap_marks_only_a_single_screen_roots_intrinsic_canvas() {
+        let layer = |path: &str| App {
+            i: Some(path.into()),
+            ..Default::default()
+        };
+        let canvas = ScreenObjRow {
+            id: 4,
+            screen_loc: "portrait_[0x123]:1,1".into(),
+            name: "canvas".into(),
+            app: Arc::new(App {
+                u: Some(vec![layer("shadow.dmi")]),
+                o: Some(vec![layer("person.dmi")]),
+                ..layer("backdrop.dmi")
+            }),
+        };
+        let result = extract_submap_batches(std::slice::from_ref(&canvas), None);
+        let batch = &result["portrait_[0x123]"];
+        assert_eq!(batch.ops.len(), 3);
+        for op in &batch.ops {
+            let expected = op.icon == "backdrop.dmi";
+            assert_eq!(op.submap_root, expected);
+            let json = serde_json::to_value(op).unwrap();
+            assert_eq!(json.get("submapRoot").is_some(), expected);
+        }
+        let mut adjacent = canvas.clone();
+        adjacent.screen_loc = "portrait_[0x123]:2,1".into();
+        let camera = extract_submap_batches(&[canvas, adjacent], None);
+        let batch = &camera["portrait_[0x123]"];
+        assert_eq!(batch.width, 64.0);
+        assert!(batch.ops.iter().all(|op| !op.submap_root));
+    }
 
     #[test]
     fn extract_submap_batches_handles_character_preview_map_and_star_planes() {

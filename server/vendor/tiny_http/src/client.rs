@@ -34,6 +34,7 @@ pub struct ClientConnection {
 
     // true if the connection goes through SSL
     secure: bool,
+    body_limit: fn(&Method, &str) -> Option<usize>,
 }
 
 /// Error that can happen when reading a request.
@@ -52,6 +53,7 @@ impl ClientConnection {
     pub fn new(
         write_socket: RefinedTcpStream,
         mut read_socket: RefinedTcpStream,
+        body_limit: fn(&Method, &str) -> Option<usize>,
     ) -> ClientConnection {
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
@@ -66,6 +68,7 @@ impl ClientConnection {
             next_header_source: first_header,
             no_more_requests: false,
             secure,
+            body_limit,
         }
     }
 
@@ -132,6 +135,7 @@ impl ClientConnection {
         std::mem::swap(&mut self.next_header_source, &mut data_source);
 
         // building the next reader
+        let limit = (self.body_limit)(&method, &path);
         let request = crate::request::new_request(
             self.secure,
             method,
@@ -142,6 +146,7 @@ impl ClientConnection {
             data_source,
             writer,
             SequentialReader::abandon,
+            limit,
         )
         .map_err(|e| {
             use crate::request;

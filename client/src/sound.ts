@@ -150,6 +150,7 @@ interface Playing {
 /** A start whose file/worklet is still loading; it can accept wait cues. */
 interface PendingStart {
   id: number;
+  cue: SoundCue;
   queue: SoundCue[];
 }
 
@@ -204,7 +205,10 @@ export function audioAcceptHeader(canPlay?: (mime: string) => string): string {
 
 export class SoundPlayer {
   private ctx: AudioContext | null = null;
+  private ran = false;
+  private resuming?: { gesture: boolean; at: number };
   private buffers = new Map<string, Promise<AudioBuffer | null>>();
+  private retryAt = new Map<string, number>();
   private trackerFiles = new Map<string, Promise<ArrayBuffer>>();
   private channels = new Map<number, Playing>();
   private masterGain: GainNode | null = null;
@@ -227,9 +231,11 @@ export class SoundPlayer {
   constructor(private url: (file: string) => string, private options: SoundPlayerOptions = {}) {
     // Browsers start audio only after a user gesture.
     if (typeof window !== 'undefined') {
-      const unlock = () => { void this.context()?.resume().catch(() => {}); };
+      const unlock = () => this.resumeAudio(true);
       window.addEventListener('pointerdown', unlock, { capture: true });
       window.addEventListener('keydown', unlock, { capture: true });
+      window.addEventListener('pageshow', this.visibilityChanged);
+      window.addEventListener('focus', this.visibilityChanged);
       window.addEventListener('dmrun:mixer', (event) => this.setMixer((event as CustomEvent<MixerSettings>).detail));
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.visibilityChanged);
@@ -237,12 +243,34 @@ export class SoundPlayer {
 
   invalidate(paths: readonly string[]) {
     const changed = new Set(paths.map(resourceKey));
-    for (const cache of [this.buffers, this.trackerFiles, this.durations]) {
+    for (const cache of [this.buffers, this.retryAt, this.trackerFiles, this.durations]) {
       for (const file of cache.keys()) if (changed.has(resourceKey(file))) cache.delete(file);
     }
   }
 
-  private visibilityChanged = () => this.applyMixer();
+  private visibilityChanged = () => {
+    this.applyMixer();
+    this.resumeAudio(false);
+  };
+
+  /** Return from interruption is not permission to start a new audio session. */
+  private resumeAudio(gesture: boolean) {
+    if (this.mixer.muted || !this.mixer.master ||
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+    const ctx = gesture ? this.context() : this.ctx;
+    if (!ctx || ctx.state === 'closed' || ctx.state === 'running' || (!gesture && !this.ran)) return;
+    // Some browsers leave resume() pending until activation. A real gesture must
+    // be able to supersede a pending foreground attempt, even in the same frame.
+    const at = performance.now();
+    const prior = this.resuming;
+    if (prior && at - prior.at < 1500 && (!gesture || prior.gesture)) return;
+    const attempt = this.resuming = { gesture, at };
+    void ctx.resume().then(() => {
+      if (ctx === this.ctx && ctx.state === 'running') this.ran = true;
+    }, () => { /* A future input can retry under the browser's policy. */ }).finally(() => {
+      if (attempt === this.resuming) this.resuming = undefined;
+    });
+  }
 
   /** Overall volume, 0..1 (the page's own control). */
   setVolume(v: number) {
@@ -251,8 +279,10 @@ export class SoundPlayer {
 
   setMixer(settings: Partial<MixerSettings>) {
     const absorption = this.mixer.airAbsorption;
+    const silent = this.mixer.muted || !this.mixer.master;
     this.mixer = normalizeMixerSettings({ ...this.mixer, ...settings });
     this.applyMixer();
+    if (silent) this.resumeAudio(typeof navigator !== 'undefined' && !!navigator.userActivation?.isActive);
     if (absorption !== this.mixer.airAbsorption) {
       for (const playing of this.channels.values()) this.routeVoice(playing);
     }
@@ -260,6 +290,11 @@ export class SoundPlayer {
 
   getMixer(): MixerSettings {
     return { ...this.mixer };
+  }
+
+  /** Reading a diagnostic must not create or resume an audio context. */
+  get outputState(): string {
+    return this.ctx?.state ?? 'idle';
   }
 
   /** Overrides routing for one DM channel. Pass null to restore automatic routing. */
@@ -318,29 +353,77 @@ export class SoundPlayer {
   }
 
   private context(): AudioContext | null {
-    if (this.ctx) return this.ctx;
+    if (this.ctx && this.ctx.state !== 'closed') return this.ctx;
+    const old = this.ctx;
+    let ctx: AudioContext;
     try {
-      const ctx = new AudioContext();
+      ctx = new AudioContext();
       this.masterGain = ctx.createGain();
       this.busGains = { music: ctx.createGain(), sfx: ctx.createGain(), ambience: ctx.createGain() };
       this.applyMixer(true);
       for (const gain of Object.values(this.busGains)) gain.connect(this.masterGain);
       this.masterGain.connect(ctx.destination);
       this.ctx = ctx;
-      return ctx;
     } catch {
       return null;
+    }
+    this.resuming = undefined;
+    this.ran = ctx.state === 'running';
+    ctx.onstatechange = () => {
+      if (ctx !== this.ctx) return;
+      if (ctx.state === 'running') {
+        this.ran = true;
+        this.resuming = undefined;
+      }
+    };
+    if (old) this.restoreVoices(old);
+    return ctx;
+  }
+
+  /** A closed context cannot be resumed or share nodes with its replacement. */
+  private restoreVoices(old: AudioContext) {
+    old.onstatechange = null;
+    for (const [channel, p] of this.channels) {
+      this.channels.delete(channel);
+      this.disposeVoice(p);
+      // A replacement already being fetched owns the queue and wins the channel.
+      if (this.pending.has(channel)) continue;
+      const offset = p.position + (p.paused ? 0 : (old.currentTime - p.mark) * p.rate);
+      const expired = !p.cue.repeat && p.duration > 0 && offset >= p.duration;
+      const cue = expired ? p.queue.shift() : { ...p.cue, offset };
+      if (!cue) {
+        this.starts.delete(channel);
+        continue;
+      }
+      this.pending.set(channel, { id: p.id, cue, queue: p.queue });
+    }
+    for (const [channel, pending] of this.pending) {
+      pending.id = this.begin(channel);
+      void this.start(channel, pending.cue, pending.queue, pending.id);
     }
   }
 
   private buffer(file: string): Promise<AudioBuffer | null> {
+    const retry = this.retryAt.get(file);
+    if (retry !== undefined) {
+      if (performance.now() < retry) return Promise.resolve(null);
+      this.retryAt.delete(file);
+    }
     let b = this.buffers.get(file);
     if (!b) {
       const ctx = this.context();
-      b = !ctx ? Promise.resolve(null) : fetch(this.url(file), { headers: { Accept: audioAcceptHeader() } })
+      if (!ctx) return Promise.resolve(null);
+      b = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: AbortSignal.timeout?.(15_000) })
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
-        .then((data) => ctx.decodeAudioData(data))
-        .catch((e) => { console.warn(`sound ${file}: ${e}`); return null; });
+        .then((data) => (this.ctx ?? ctx).decodeAudioData(data))
+        .catch((e) => {
+          if (this.buffers.get(file) === b) {
+            this.buffers.delete(file);
+            this.retryAt.set(file, performance.now() + 5000);
+          }
+          console.warn(`sound ${file}: ${e}`);
+          return null;
+        });
       this.buffers.set(file, b);
     }
     return b;
@@ -405,7 +488,7 @@ export class SoundPlayer {
 
   private async fetchBytes(file: string): Promise<ArrayBuffer | null> {
     try {
-      const r = await fetch(this.url(file), { headers: { Accept: audioAcceptHeader() } });
+      const r = await fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: AbortSignal.timeout?.(15_000) });
       return r.ok ? await r.arrayBuffer() : null;
     } catch {
       return null;
@@ -436,10 +519,15 @@ export class SoundPlayer {
     const channel = cue.channel ?? 0;
     const status = cue.status ?? 0;
     if (status & SOUND_UPDATE) {
+      // A replacement still decoding must honor a subsequent pause or mute
+      // even if the old voice is still finishing on this channel.
       if (channel) {
+        const pending = this.pending.get(channel);
+        if (pending) this.updatePending(pending, cue);
         const p = this.channels.get(channel);
         if (p) this.updatePlaying(p, cue, status);
       } else if (!cue.file) {
+        for (const pending of this.pending.values()) this.updatePending(pending, cue);
         for (const p of this.channels.values()) this.updatePlaying(p, cue, status);
       }
       return;
@@ -472,7 +560,7 @@ export class SoundPlayer {
     // already waiting there, exactly like a replacement of a playing sound.
     const prior = playing?.queue ?? this.pending.get(target)?.queue ?? [];
     const id = this.begin(target);
-    this.pending.set(target, { id, queue: prior });
+    this.pending.set(target, { id, cue, queue: prior });
     for (const queued of prior) this.probeDuration(queued.file);
     void this.start(target, cue, prior, id);
   }
@@ -507,7 +595,7 @@ export class SoundPlayer {
       this.starts.delete(channel);
       return;
     }
-    this.pending.set(channel, { id, queue: pending.queue });
+    this.pending.set(channel, { id, cue: next, queue: pending.queue });
     for (const queued of pending.queue) this.probeDuration(queued.file);
     void Promise.resolve().then(() => this.start(channel, { ...next, wait: 0 }, pending.queue, id));
   }
@@ -583,6 +671,11 @@ export class SoundPlayer {
     source.start(0, offset);
   }
 
+  private updatePending(pending: PendingStart, cue: SoundCue) {
+    const { channel, file } = pending.cue;
+    pending.cue = { ...pending.cue, ...cue, channel, file };
+  }
+
   private updatePlaying(p: Playing, cue: SoundCue, status: number) {
     const seek = typeof cue.offset === 'number' ? cue.offset : undefined;
     p.cue = { ...p.cue, ...cue, file: cue.file || p.cue.file };
@@ -608,16 +701,18 @@ export class SoundPlayer {
     if (this.starts.get(channel) !== id) return;
     if (isTracker(cue.file)) return this.startTracker(channel, cue, queued, id);
     const ctx = this.context();
+    if (this.starts.get(channel) !== id) return;
     if (!ctx) {
       this.failPending(channel, id);
       return;
     }
     const buffer = await this.buffer(cue.file);
-    if (this.starts.get(channel) !== id) return;
+    if (this.starts.get(channel) !== id || ctx.state === 'closed') return;
     if (!buffer) {
       this.failPending(channel, id);
       return;
     }
+    cue = this.pending.get(channel)?.cue ?? cue;
     const previous = this.channels.get(channel);
     const queue = previous?.queue ?? queued;
     this.noteDuration(cue.file, buffer.duration, buffer.sampleRate);
@@ -643,6 +738,7 @@ export class SoundPlayer {
   /** Tracker modules stream from an AudioWorklet; libopenmpt owns song position. */
   private async startTracker(channel: number, cue: SoundCue, queued: SoundCue[], id: number) {
     const ctx = this.context();
+    if (this.starts.get(channel) !== id) return;
     if (!ctx) {
       this.failPending(channel, id);
       return;
@@ -656,15 +752,16 @@ export class SoundPlayer {
       if (this.starts.get(channel) !== id) return;
       voice = await openTracker(ctx, data, !!cue.repeat);
     } catch (error) {
-      if (this.starts.get(channel) !== id) return;
+      if (this.starts.get(channel) !== id || ctx.state === 'closed') return;
       this.failPending(channel, id);
       this.report({ file: cue.file, channel, phase: 'tracker-start', error });
       return;
     }
-    if (this.starts.get(channel) !== id) {
+    if (this.starts.get(channel) !== id || ctx.state === 'closed') {
       voice.stop();
       return;
     }
+    cue = this.pending.get(channel)?.cue ?? cue;
     const previous = this.channels.get(channel);
     const queue = previous?.queue ?? queued;
     this.noteDuration(cue.file, voice.duration, ctx.sampleRate);
@@ -716,7 +813,7 @@ export class SoundPlayer {
       this.starts.delete(channel);
       return;
     }
-    this.pending.set(channel, { id: entry.id, queue: entry.queue });
+    this.pending.set(channel, { id: entry.id, cue: next, queue: entry.queue });
     for (const queued of entry.queue) this.probeDuration(queued.file);
     void this.start(channel, { ...next, wait: 0 }, entry.queue, entry.id);
   }

@@ -52,17 +52,50 @@ fn resolve(peer: Option<IpAddr>, forwarded: Option<&str>, proxy: bool) -> IpAddr
 #[derive(Default)]
 struct Counts {
     stopping: bool,
+    verifying: bool,
+    initializing: bool,
+    handshakes: usize,
+    serial: u64,
     total: usize,
     ips: HashMap<IpAddr, usize>,
 }
 
 impl Counts {
+    fn closed_phase(&self) -> Option<&'static str> {
+        if self.stopping {
+            Some("shutting_down")
+        } else if self.initializing {
+            Some("booting")
+        } else if self.verifying {
+            Some("verifying")
+        } else {
+            None
+        }
+    }
+    fn admitting(&self) -> bool {
+        self.closed_phase().is_none()
+    }
     fn take(&mut self, ip: IpAddr, opt: &Options) -> bool {
-        if self.stopping || (opt.max > 0 && self.total >= opt.max) { return false; }
+        if !self.admitting() || (opt.max > 0 && self.total >= opt.max) { return false; }
         let n = self.ips.entry(ip).or_default();
         if !ip.is_loopback() && opt.per_ip > 0 && *n >= opt.per_ip { return false; }
         *n += 1;
         self.total += 1;
+        self.serial = self.serial.wrapping_add(1);
+        true
+    }
+    fn begin_handshake(&mut self) -> bool {
+        if !self.admitting() { return false; }
+        self.serial = self.serial.wrapping_add(1);
+        self.handshakes += 1;
+        true
+    }
+    fn idle(&self) -> bool {
+        !self.stopping && self.handshakes == 0 && self.total == 0
+    }
+    fn close_if_idle(&mut self, serial: u64) -> bool {
+        if !self.idle() || self.initializing || self.verifying || serial != self.serial { return false; }
+        self.stopping = true;
         true
     }
     fn release(&mut self, ip: IpAddr) {
@@ -82,6 +115,63 @@ pub(crate) fn reserve(ip: IpAddr) -> Option<Slot> {
     if SLOTS.lock().unwrap().take(ip, options()) { Some(Slot(ip)) } else { None }
 }
 
+/// Covers the gap between accepting a dedicated game socket or HTTP upgrade
+/// and knowing the forwarded address, transport kind and player slot.
+pub(crate) struct Handshake;
+impl Drop for Handshake {
+    fn drop(&mut self) { SLOTS.lock().unwrap().handshakes -= 1; }
+}
+
+pub(crate) fn handshake() -> Option<Handshake> {
+    SLOTS.lock().unwrap().begin_handshake().then(|| Handshake)
+}
+
+pub(crate) fn hold() {
+    SLOTS.lock().unwrap().verifying = true;
+}
+
+/// Gameplay startup and the supervisor's private hold are independent. Reaching
+/// the game's readiness signal must not release a pending deployment.
+pub(crate) fn set_initializing(value: bool) {
+    SLOTS.lock().unwrap().initializing = value;
+}
+
+/// Listing eligibility follows the lifecycle gates, independent of player capacity.
+pub(crate) fn closed_phase() -> Option<&'static str> {
+    if crate::shutdown::requested() {
+        Some("shutting_down")
+    } else {
+        SLOTS.lock().unwrap().closed_phase()
+    }
+}
+
+pub(crate) fn can_advertise() -> bool {
+    closed_phase().is_none()
+}
+
+pub(crate) fn verifying() -> bool {
+    SLOTS.lock().unwrap().verifying
+}
+
+pub(crate) fn open(serial: u64) -> bool {
+    let mut slots = SLOTS.lock().unwrap();
+    if !slots.verifying || slots.initializing || !slots.idle() || serial != slots.serial { return false; }
+    slots.verifying = false;
+    true
+}
+
+pub(crate) fn snapshot() -> (u64, bool, bool) {
+    let slots = SLOTS.lock().unwrap();
+    (slots.serial, slots.idle(), slots.verifying)
+}
+
+/// Linearization point shared with both transport admission paths. Do the
+/// potentially slow save flush first. A join during it invalidates the serial
+/// even if that client has already left again when the flush completes.
+pub(crate) fn close_if_idle(serial: u64) -> bool {
+    SLOTS.lock().unwrap().close_if_idle(serial)
+}
+
 pub(crate) fn stop() {
     SLOTS.lock().unwrap().stopping = true;
 }
@@ -96,6 +186,49 @@ pub(crate) fn drain(timeout: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_describes_the_gate_even_when_multiple_conditions_apply() {
+        let mut c = Counts::default();
+        assert_eq!(c.closed_phase(), None);
+        c.verifying = true;
+        assert_eq!(c.closed_phase(), Some("verifying"));
+        c.initializing = true;
+        assert_eq!(c.closed_phase(), Some("booting"));
+        c.stopping = true;
+        assert_eq!(c.closed_phase(), Some("shutting_down"));
+    }
+
+    #[test]
+    fn a_join_during_flush_revokes_the_grant_even_after_disconnect() {
+        let mut c = Counts::default();
+        assert!(c.admitting());
+        c.initializing = true;
+        assert!(!c.admitting());
+        assert!(!c.begin_handshake());
+        assert!(!c.take(UNKNOWN, &Options::default()));
+        assert!(!c.close_if_idle(c.serial));
+        c.initializing = false;
+        let sample = c.serial;
+        assert!(c.begin_handshake());
+        assert!(!c.close_if_idle(c.serial));
+        assert!(c.take(UNKNOWN, &Options::default()));
+        c.handshakes -= 1;
+        assert!(!c.close_if_idle(c.serial));
+        c.release(UNKNOWN);
+        assert!(!c.close_if_idle(sample));
+        c.verifying = true;
+        assert!(!c.admitting());
+        assert!(!c.close_if_idle(c.serial));
+        assert!(!c.begin_handshake());
+        assert!(!c.take(UNKNOWN, &Options::default()));
+        c.verifying = false;
+        assert!(c.admitting());
+        assert!(c.close_if_idle(c.serial));
+        assert!(!c.admitting());
+        assert!(!c.take(UNKNOWN, &Options::default()));
+        assert!(!c.begin_handshake());
+        assert!(!c.close_if_idle(c.serial));
+    }
     #[test]
     fn proxy_headers_and_mapped_addresses_never_grant_local_trust_in_proxy_mode() {
         let local = Some(Ipv4Addr::LOCALHOST.into());

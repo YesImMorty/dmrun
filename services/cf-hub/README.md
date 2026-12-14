@@ -12,6 +12,7 @@
   - `GET /api/v1/servers`（支持 `?lang=`、`?codebase=`、`?tag=`、`?q=` 过滤，响应内嵌已校验健康镜像列表 `mirrors`）
   - `GET /servers.json`（适合中国大陆 CDN / Nginx 缓存的静态镜像路径，同样内嵌 `mirrors`）
   - `POST /api/v1/servers/heartbeat`（Bearer 鉴权，支持全局 `HEARTBEAT_SECRET` 或 D1 单服 `token_hash`，自动按 180 秒 TTL 过期清理离线服）
+  - 游戏启动、验证或关闭时，`/status` 即使返回 HTTP 200，也可能带有布尔值 `admission_open: false`。自助注册探测遇到该值时返回 422。已注册的服上报该值或 `online: false` 时，新生成的两个目录均隐藏该服。下一次正常上报可恢复显示。省略准入字段的旧客户端兼容。已有缓存可能仍显示上一版目录，最终由游戏服务控制连接。
 - **自愿社区镜像网（密码学防投毒）**：
   - `GET /api/v1/mirrors`（支持 `?region=CN` 过滤，`CN` 区域优先并按最近校验时间倒序，60 秒边缘缓存，自动隐藏超过 7 天未校验的失联镜像）
   - `POST /api/v1/mirrors/register`（向所有 SS13 社区开放自愿注册；SSRF 严审 + 主动 4 秒探针校验 `<url>/api/v1/pubkey` 的 `pubkey_hex` + 每 IP 每小时 10 次限流 + 最多 100 个活跃镜像）

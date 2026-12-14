@@ -1736,6 +1736,138 @@ fn run_parallel_determinism_scenario(threads: usize) -> Vec<Vec<Vec<String>>> {
 }
 
 #[test]
+fn interleaved_types_and_bucket_collisions_keep_each_objects_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("interleaved.dme");
+    let mut source = String::from(r#"
+/world
+    maxx = 9
+    maxy = 9
+    maxz = 1
+    view = 4
+/turf
+    icon = 'floor.dmi'
+/obj/panel
+    icon = 'panel.dmi'
+/mob/Login()
+    ..()
+    loc = locate(5, 5, 1)
+"#);
+    // More types than cache buckets ensures that a hash match alone
+    // cannot certify these rows. The oracle draws every object directly.
+    for n in 0..40 {
+        writeln!(source, "/obj/panel/t{n}\n    name = \"P{n}\"\n    icon_state = \"S{n}\"").unwrap();
+    }
+    source.push_str("/world/New()\n    ..()\n    for(var/turf/T in world)\n        new /obj/panel/t0(T)\n        new /obj/panel/t1(T)\n");
+    for n in 0..40 {
+        writeln!(source, "    new /obj/panel/t{n}(locate(5,5,1))").unwrap();
+    }
+    std::fs::write(&dme, source).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let mut peers = vec![join(&mut vm, "First", false), join(&mut vm, "Second", true)];
+    rows::EXAMPLE_HITS.set(0);
+    check(&mut vm, &mut peers);
+    assert!(rows::EXAMPLE_HITS.get() > 160, "interleaved panels should reuse both types");
+    let tile = vm.grid.get(&(3, 5, 1)).copied().unwrap();
+    let owner = vm.obj(tile).unwrap().contents.iter().next().unwrap();
+    vm.set_var(&Value::Ref(owner), "pixel_x", Value::Num(-4.0)).unwrap();
+    vm.set_var(&Value::Ref(owner), "alpha", Value::Num(120.0)).unwrap();
+    check(&mut vm, &mut peers);
+    vm.set_var(&Value::Ref(owner), "overlays", Value::list(vec![Value::str("selected")])).unwrap();
+    check(&mut vm, &mut peers);
+    check(&mut vm, &mut peers);
+}
+
+#[test]
+fn repeated_map_first_frames_keep_per_object_appearance_and_witnesses() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("first.dme");
+    std::fs::write(&dme, r#"
+/world
+    maxx = 80
+    maxy = 20
+    maxz = 1
+    view = 4
+/turf
+    icon = 'floor.dmi'
+/obj/lamp
+    icon = 'lamp.dmi'
+    var/v = 0
+var/arrivals = 0
+/world/New()
+    ..()
+    for(var/turf/T in world)
+        var/obj/lamp/L = new(T)
+        L.v = 7
+/mob/Login()
+    ..()
+    var/n = arrivals++
+    loc = locate(5 + (n % 8) * 10, 5 + round(n / 8) * 10, 1)
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let mut peers = (0..16).map(|i| join(&mut vm, &format!("P{i}"), i % 2 == 0)).collect::<Vec<_>>();
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut baseline = None;
+    // Alternate order on the same world. Clear the renderer's cross-pass
+    // caches and reset each peer to request a real full frame. Never make
+    // correctness conditional on timing in shared CI.
+    for round in 0..9 {
+        for optimized in [round % 2 == 1, round % 2 == 0] {
+            rows::EXAMPLE_REUSE.set(optimized);
+            rows::EXAMPLE_HITS.set(0);
+            vm.caches.view_pass = None;
+            for peer in &peers {
+                vm.clients.get_mut(&peer.id).unwrap().last_snapshot = None;
+            }
+            let start = Instant::now();
+            vm.send_views();
+            samples[usize::from(optimized)].push(start.elapsed().as_micros());
+            let wires = peers.iter().map(|peer| {
+                peer.rx.try_iter().find(|s| s.starts_with("{\"t\":\"view\"")).unwrap()
+            }).collect::<Vec<_>>();
+            if let Some(reference) = baseline.as_ref() {
+                assert!(reference == &wires, "first-frame bytes changed");
+            } else {
+                baseline = Some(wires);
+            }
+            if optimized {
+                assert!(rows::EXAMPLE_HITS.get() > 1000, "expected repeated map appearances");
+            }
+        }
+    }
+    rows::EXAMPLE_REUSE.set(true);
+    for sample in &mut samples { sample.sort_unstable(); }
+    eprintln!("first-frame us disabled={:?} enabled={:?}", samples[0], samples[1]);
+    for peer in &mut peers {
+        peer.previous = Some(frame(&mut vm, peer.id));
+    }
+    let turf = *vm.grid.get(&(4, 5, 1)).unwrap();
+    let lamp = vm.obj(turf).unwrap().contents.iter().find(|&id| vm.obj(id).unwrap().kind == Kind::Obj).unwrap();
+    vm.set_var(&Value::Ref(lamp), "alpha", Value::Num(127.0)).unwrap();
+    vm.set_var(&Value::Ref(turf), "icon_state", Value::str("worn")).unwrap();
+    check(&mut vm, &mut peers);
+    vm.set_var(&Value::Ref(lamp), "overlays", Value::list(vec![Value::str("highlight")])).unwrap();
+    check(&mut vm, &mut peers);
+}
+
+#[test]
+fn simple_world_appearance_reuse_preserves_independent_wires() {
+    for threads in [1, 4] {
+        rows::EXAMPLE_REUSE.set(false);
+        let baseline = run_parallel_determinism_scenario(threads);
+        rows::EXAMPLE_REUSE.set(true);
+        rows::EXAMPLE_HITS.set(0);
+        let optimized = run_parallel_determinism_scenario(threads);
+        assert!(rows::EXAMPLE_HITS.get() > 0, "exercise shared fragments on actual map rows");
+        assert_eq!(baseline, optimized, "wire mismatch with {threads} view workers");
+    }
+}
+
+#[test]
 fn parallel_view_matches_single_thread_byte_for_byte() {
     let single = run_parallel_determinism_scenario(1);
     let parallel = run_parallel_determinism_scenario(4);

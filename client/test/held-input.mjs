@@ -598,3 +598,123 @@ test('a tick of arrival jitter causes fewer visual hitches over a ten-second wal
   assert(after.slowFrames < before.slowFrames);
   assert(after.velocitySD < before.velocitySD);
 });
+test('Alt walking accepts all four physical directions before or after Alt and stops on focus changes', ({ mock }) => {
+  const f = inputFixture(mock);
+  for (const alt of ['AltLeft', 'AltRight']) {
+    f.down(alt, { key: 'Alt', altKey: true });
+    for (const [key, dir] of [['A',8], ['S',2], ['W',1], ['D',4]]) {
+      const attrs = { altKey: true, key: key === 'A' ? 'Dead' : 'Process', keyCode: 229 };
+      const before = f.moves.length;
+      assert.ok(f.down('Key'+key, attrs).defaultPrevented, alt+'+'+key);
+      f.down('Key'+key, { ...attrs, repeat: true });
+      mock.timers.tick(100);
+      assert.deepEqual(f.moves.slice(before), [dir, dir]);
+      f.up('Key'+key, { altKey: true });
+    }
+    f.up(alt, { key: 'Alt' });
+  }
+  f.down('KeyA');
+  f.down('AltLeft', { key: 'Alt', altKey: true });
+  f.down('KeyS', { altKey: true });
+  mock.timers.tick(100);
+  assert.equal(f.moves.at(-1), 10);
+  f.up('AltLeft', { key: 'Alt' });
+  f.up('KeyA');
+  mock.timers.tick(100);
+  assert.equal(f.moves.at(-1), 2);
+  f.focus(new Control(f.doc, ['#cmd','input']));
+  const last = f.moves.length;
+  f.down('KeyA', { altKey: true });
+  mock.timers.tick(200);
+  f.focus(f.stage);
+  for (const mods of [{ ctrlKey: true }, { metaKey: true }, { getModifierState: k => k === 'AltGraph' }]) {
+    f.down('KeyA', { altKey: true, ...mods });
+    f.up('KeyA');
+  }
+  f.down('ArrowLeft', { altKey: true });
+  assert.equal(f.moves.length, last);
+  f.input.dispose();
+});
+
+test('walk button and physical Alt own one macro pair, including modifier-first release', ({ mock }) => {
+  const status = [];
+  const f = inputFixture(mock, { onWalk: active => status.push(active) });
+  installCatchAll(f);
+  f.input.toggleWalk();
+  f.down('KeyS');
+  f.down('AltLeft', { altKey: true, key: 'Alt' });
+  f.up('KeyS', { altKey: true });
+  f.input.toggleWalk();
+  f.down('KeyA', { altKey: true, key: 'Dead' });
+  f.up('AltLeft', { key: 'Alt' });
+  f.up('KeyA');
+  assert.deepEqual(f.commands.map(([cmd,k]) => cmd.split(' ')[0]+' '+k),
+    ['.keydown Alt','.keydown S','.keyup S','.keydown A','.keyup Alt','.keyup A']);
+  assert.deepEqual(status, [true,false]);
+  f.macros.set('ALT+S', { control: 'special', command: 'custom' });
+  f.macros.set('ALT+S+UP', { control: 'special', command: 'custom-up' });
+  f.input.toggleWalk();
+  f.down('KeyS');
+  f.blur();
+  f.up('KeyS');
+  f.input.toggleWalk();
+  assert.deepEqual(f.commands.slice(-4), [['.keydown [[*]]','Alt'],['custom','S'],['.keyup [[*]]','Alt'],['custom-up','S']]);
+  assert.deepEqual(status, [true,false,true,false]);
+  assert.deepEqual(f.moves, []);
+  f.input.dispose();
+});
+
+test('a TGUI Alt hold belongs to one focused frame and ends on input boundaries', ({ mock }) => {
+  const status = [];
+  const f = inputFixture(mock, { onWalk: active => status.push(active) });
+  installCatchAll(f);
+  const a = new Control(f.doc, ['iframe']);
+  const b = new Control(f.doc, ['iframe']);
+  const press = () => f.input.setFrameWalk(a, true);
+  press();
+  assert.deepEqual(status, []);
+  f.focus(a);
+  press();
+  press();
+  f.focus(b);
+  f.input.setFrameWalk(b, true);
+  f.input.setFrameWalk(a, false);
+  assert.deepEqual(status, [true, false, true]);
+  f.blur();
+  f.input.setFrameWalk(b, false);
+  f.restore();
+  f.focus(a);
+  press();
+  f.hide(true);
+  press();
+  f.hide(false);
+  press();
+  f.block(new Control(f.doc, ['.modal']));
+  press();
+  f.block(null);
+  press();
+  f.input.dispose();
+  press();
+  assert.deepEqual(status, Array.from({ length: 5 }, () => [true, false]).flat());
+  assert.deepEqual(f.commands, status.map(on => [on ? '.keydown [[*]]' : '.keyup [[*]]', 'Alt']));
+  assert.deepEqual(f.moves, []);
+});
+
+
+test('returning to the map with Alt held re-establishes one modifier for WASD', ({ mock }) => {
+  const f = inputFixture(mock);
+  installCatchAll(f);
+  const frame = new Control(f.doc, ['iframe']);
+  f.focus(frame);
+  f.input.setFrameWalk(frame, true);
+  f.focus(f.stage);
+  f.down('KeyA', { altKey: true });
+  f.up('KeyA', { altKey: true });
+  f.down('KeyS', { altKey: true });
+  f.up('AltRight', { key: 'Alt' });
+  f.up('KeyS');
+  assert.deepEqual(f.commands.map(([cmd, key]) => cmd.split(' ')[0] + ' ' + key), [
+    '.keydown Alt', '.keyup Alt', '.keydown Alt', '.keydown A', '.keyup A', '.keydown S', '.keyup Alt', '.keyup S',
+  ]);
+  f.input.dispose();
+});

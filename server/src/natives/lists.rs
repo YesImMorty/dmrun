@@ -142,7 +142,7 @@ impl Vm {
         };
         if let Some(sf) = l.borrow().savedir_of() {
             if matches!(name, "Add" | "Remove") {
-                self.savefile_dir_edit(sf, name == "Add", &args);
+                self.savefile_dir_edit(sf, name == "Add", &args)?;
             }
         }
         if l.borrow().vis_contents_of().is_some() || l.borrow().vis_locs_of().is_some() {
@@ -227,7 +227,7 @@ impl Vm {
                             v => vec![v.clone()],
                         };
                         for it in &items {
-                            self.contents_add(owner, it);
+                            self.contents_add(owner, it)?;
                         }
                     }
                     Value::Null

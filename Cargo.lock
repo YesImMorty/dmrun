@@ -989,6 +989,7 @@ dependencies = [
  "lodepng",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -1019,6 +1020,7 @@ dependencies = [
  "lodepng",
  "rayon",
  "serde",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -601,8 +601,26 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
+
+    # A full stderr pipe stalls the server. Drain continuously without retaining
+    # player logs. Diagnostic lines can duplicate a single DM error, so keep
+    # them separate from the server counter.
+    diagnostic_lines = 0
+
+    def drain_stderr() -> None:
+        nonlocal diagnostic_lines
+        assert proc.stderr is not None
+        with proc.stderr:
+            for line in proc.stderr:
+                text = line.lower()
+                if "runtime error" in text or "panicked at" in text or "[world.log] runtime in " in text:
+                    diagnostic_lines += 1
+
+    reader = threading.Thread(target=drain_stderr, daemon=True)
+    reader.start()
 
     try:
         initial_status = wait_for_status(base_url, prev_boot=None, timeout=30.0)
@@ -626,6 +644,7 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
         for round_idx in range(1, args.rounds + 1):
             round_start = time.monotonic()
             round_stop = threading.Event()
+            round_errors = int(baseline_metrics.get("dmrun_runtime_errors_total", 0)) if round_idx == 1 else 0
 
             # Spawn mixed WebSocket + BYOND native bots.
             ws_bots = [
@@ -687,6 +706,7 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
                     code, body = http_request(f"{base_url}/metrics", headers=metrics_headers, timeout=3.0)
                     if code == 200:
                         m = parse_prometheus(body)
+                        round_errors = max(round_errors, int(m.get("dmrun_runtime_errors_total", 0)))
                         metrics_scrapes_ok += 1
                         pinfo = sample_proc_pid(proc.pid)
                         max_players_round = max(max_players_round, int(m.get("dmrun_players_online", 0)))
@@ -774,6 +794,7 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
                 "post_drain_rss_mib": round(drain.get("dmrun_process_rss_bytes", 0.0) / (1024 * 1024), 2),
                 "ticks_total": int(drain.get("dmrun_ticks_total", 0)),
                 "tick_overruns_total": int(drain.get("dmrun_tick_overruns_total", 0)),
+                "runtime_errors_total": max(round_errors, int(drain.get("dmrun_runtime_errors_total", 0))),
             })
 
             # Trigger real world.Reboot() between rounds.
@@ -806,13 +827,7 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
                 proc.wait(timeout=5.0)
         else:
             proc.wait(timeout=5.0)
-        stderr_tail = ""
-        if proc.stderr is not None:
-            try:
-                stderr_tail = proc.stderr.read()[-4000:]
-            except OSError:
-                pass
-            proc.stderr.close()
+        reader.join(timeout=5.0)
 
     elapsed_total = round(time.monotonic() - started_mono, 2)
     rss_values_mib = [s["rss_bytes"] / (1024 * 1024) for s in samples] or [0.0]
@@ -822,10 +837,12 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
     max_tick_values = [s["tick_max_ms"] for s in samples] or [0.0]
     zombies_max = max((s["zombie_children"] for s in samples), default=0)
     zombies_max = max(zombies_max, final_proc["zombie_children"])
-    runtime_errors_total = sum(
-        1 for line in stderr_tail.splitlines() if "runtime error" in line.lower() or "panicked at" in line.lower()
-    )
-    metrics_runtime_errors = max((s["runtime_errors_total"] for s in samples), default=0)
+    # world.Reboot() execs a new process image and resets the counter each round.
+    if round_reports:
+        round_reports[-1]["runtime_errors_total"] = max(
+            round_reports[-1]["runtime_errors_total"], int(final_drain.get("dmrun_runtime_errors_total", 0))
+        )
+    metrics_runtime_errors = sum(r["runtime_errors_total"] for r in round_reports)
     total_ticks_all_rounds = sum(r["ticks_total"] for r in round_reports)
     total_overruns_all_rounds = sum(r["tick_overruns_total"] for r in round_reports)
     overrun_ratio = total_overruns_all_rounds / max(1, total_ticks_all_rounds)
@@ -846,7 +863,9 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
         "slow_clients_reaped_every_round": slow_clients_reaped_rounds == args.rounds,
         "metrics_auth_enforced": auth_401_verified,
         "zero_metrics_scrape_failures": metrics_scrapes_failed == 0,
-        "zero_runtime_errors": runtime_errors_total == 0 and metrics_runtime_errors == 0,
+        "stderr_drained": not reader.is_alive(),
+        "runtime_counter_present": "dmrun_runtime_errors_total" in baseline_metrics,
+        "zero_runtime_errors": diagnostic_lines == 0 and metrics_runtime_errors == 0,
         "zero_zombie_children": zombies_max == 0,
         "fd_growth_within_budget": fd_growth <= args.max_fd_growth,
         "rss_growth_within_budget": rss_growth_mib <= args.max_rss_growth_mib,
@@ -899,7 +918,8 @@ def run_endurance(args: argparse.Namespace) -> dict[str, Any]:
             "peak_threads": max(thread_values),
             "final_idle_threads": int(final_drain.get("dmrun_process_threads", final_proc["threads"])),
             "zombie_children_max": zombies_max,
-            "runtime_errors": runtime_errors_total + metrics_runtime_errors,
+            "runtime_errors": metrics_runtime_errors,
+            "runtime_diagnostic_lines": diagnostic_lines,
         },
         "checks": checks,
         "rounds": round_reports,
@@ -937,7 +957,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| Open FDs Baseline / Peak / Final Idle (Delta) | `{s['baseline_open_fds']}` / `{s['peak_open_fds']}` / `{s['final_idle_open_fds']}` (`{s['fd_growth']:+d}`) |",
         f"| Peak / Final Threads | `{s['peak_threads']}` / `{s['final_idle_threads']}` |",
         f"| Zombie Children Max | `{s['zombie_children_max']}` |",
-        f"| Runtime Errors | `{s['runtime_errors']}` |",
+        f"| DM Runtime Errors / Diagnostic Lines | `{s['runtime_errors']}` / `{s['runtime_diagnostic_lines']}` |",
         "",
         "## Per-Round Breakdown",
         "",

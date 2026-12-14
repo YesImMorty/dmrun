@@ -1,0 +1,30 @@
+// /mob defaults to dense before New. Both area placement and a normal
+// Move must respect that default, including explicit subtype overrides.
+/mob/solid
+    density = 1
+/mob/ghost
+    density = 0
+/obj/plain
+/world
+    maxx = 3
+    maxy = 1
+    maxz = 1
+
+/turf/Enter(atom/movable/mover, atom/from)
+    var/ok = ..()
+    world.log << "enter [mover.type] [mover.density] [isnull(mover.density)] ok=[ok]"
+    return ok
+
+/world/New()
+    var/area/a = new()
+    var/turf/T = locate(1,1,1)
+    a.contents += T
+    T.density = 1
+    for(var/typepath in list(/mob, /mob/solid, /mob/ghost, /obj/plain))
+        var/atom/movable/M = new typepath(a)
+        world.log << "new [typepath] dens=[M.density] null=[isnull(M.density)] initial=[initial(M.density)] area=[M.loc==a]"
+        M.loc = locate(2,1,1)
+        var/move = M.Move(T)
+        world.log << "Move [move] [M.x]"
+        del(M)
+    del(world)

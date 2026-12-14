@@ -10,6 +10,14 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", ...c
   }
   return node;
 }
+export function svg<K extends keyof SVGElementTagNameMap>(
+  tag: K, attributes: Record<string, string>, ...children: SVGElement[]
+) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const key in attributes) node.setAttribute(key, attributes[key]);
+  node.append(...children);
+  return node;
+}
 export const row = (...items: Child[]) => el("div", "row", ...items);
 export const stack = (...items: Child[]) => el("div", "stack", ...items);
 export const mono = (value: unknown) => el("span", "mono", String(value ?? "—"));
@@ -105,16 +113,28 @@ export function iconButton(symbol: string, key: string, callback: Action) {
   b.setAttribute("aria-label", t(key));
   return b;
 }
-export async function copy(value: string) {
-  if (navigator.clipboard) await navigator.clipboard.writeText(value);
+export async function copy(value: string, scope?: HTMLElement) {
+  if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value);
   else {
     const area = el("textarea");
     area.value = value;
-    document.body.append(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    if (!ok) throw Error(t("error"));
+    // A modal makes controls attached to the rest of the document inert.
+    // Some browsers return true for copy even with no selection at all.
+    const previous = document.activeElement;
+    area.readOnly = true;
+    area.style.cssText = "position:fixed;inset:0;opacity:0;pointer-events:none";
+    (scope ?? previous?.closest("dialog[open]") ?? document.body).append(area);
+    try {
+      area.focus({ preventScroll: true });
+      area.select();
+      if (document.activeElement !== area || area.selectionStart !== 0 ||
+        area.selectionEnd !== area.value.length || !document.execCommand("copy")) {
+        throw Error(t("error"));
+      }
+    } finally {
+      area.remove();
+      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+    }
   }
   toast(t("copied"));
 }

@@ -191,10 +191,11 @@ assert.equal(mouseup, null, 'a physical mouseup should be the only normal drag e
 posted.length = 0;
 
 const unloadEvents = [];
+const initialPageHide = [...(listeners.window.pagehide ?? [])];
 sandbox.onLegacyUnload = event => unloadEvents.push(event.type);
 run("window.addEventListener('unload', onLegacyUnload)");
 assert.equal(listeners.window.unload, undefined);
-assert.deepEqual(listeners.window.pagehide, [sandbox.onLegacyUnload]);
+assert.deepEqual(listeners.window.pagehide, [...initialPageHide, sandbox.onLegacyUnload]);
 windowEvents.dispatchEvent(new Event('pagehide'));
 run("window.removeEventListener('unload', onLegacyUnload)");
 windowEvents.dispatchEvent(new Event('pagehide'));
@@ -847,6 +848,103 @@ assert.equal(takePosted().dmrunLog.message, 'unhandled rejection: bad value');
     assert.deepEqual(errs, []);
   } finally {
     tguiFrame.dom.window.close();
+  }
+
+  // TGUI sends WASD itself. Only the omitted modifier should cross the bridge.
+  for (const managed of [false, true]) {
+    const { w, doc, postedMsgs, dom, errs } = makeFrame(managed,
+      '<html><body><input><select></select><div contenteditable></div><div tabindex="-1"></div></body></html>', 37);
+    try {
+      const walk = () => postedMsgs.filter(m => 'dmrunWalk' in m).map(m => [m.dmrunWalk, m.generation]);
+      const key = (type, init = {}) => doc.activeElement.dispatchEvent(new w.KeyboardEvent(type, {
+        bubbles: true, cancelable: true, altKey: type === 'keydown', code: 'AltLeft', key: 'Alt', ...init,
+      }));
+      for (const opts of [{ ctrlKey: true }, { metaKey: true }, { isComposing: true }, { key: 'AltGraph' }]) {
+        key('keydown', opts);
+        key('keyup');
+      }
+      doc.addEventListener('keydown', e => e.preventDefault(), { once: true });
+      key('keydown');
+      key('keyup');
+      const imeDirection = { code: 'KeyA', key: 'Process', keyCode: 229 };
+      for (const overrides of [{ isComposing: true }, { ctrlKey: true }, { metaKey: true },
+        { modifierAltGraph: true }, { key: 'AltGraph' }, { key: 'a' }, { code: 'KeyX' }, { altKey: false }]) {
+        key('keydown', { ...imeDirection, ...overrides });
+        key('keyup');
+      }
+      doc.dispatchEvent(new w.Event('compositionstart'));
+      key('keydown', imeDirection);
+      doc.dispatchEvent(new w.Event('compositionend'));
+      key('keyup');
+      for (const control of doc.querySelectorAll('input,select,div')) {
+        control.focus();
+        assert.equal(doc.activeElement, control);
+        key('keydown');
+        key('keydown', { code: 'KeyA', key: 'a' });
+        key('keydown', imeDirection);
+        key('keyup');
+        control.blur();
+      }
+      assert.deepEqual(walk(), []);
+      key('keydown');
+      key('keydown', { repeat: true });
+      key('keydown', { code: 'AltRight' });
+      key('keyup');
+      assert.deepEqual(walk(), managed ? [[true,37]] : []);
+      key('keyup', { code: 'AltRight' });
+      for (const stop of [
+        () => doc.querySelector('input').focus(),
+        () => w.dispatchEvent(new w.Event('blur')),
+        () => doc.dispatchEvent(new w.Event('compositionstart')),
+        () => w.dispatchEvent(new w.Event('pagehide')),
+      ]) {
+        key('keydown', { code: 'KeyS', key: 's' });
+        stop();
+        key('keyup');
+        doc.activeElement.blur();
+        doc.dispatchEvent(new w.Event('compositionend'));
+      }
+      assert.deepEqual(walk(), managed ? Array.from({ length: 5 }, () => [[true,37], [false,37]]).flat() : []);
+      // A new document (or a refocused panel) can receive auto-repeat
+      // without its own keydown. TGUI's per-document held map is then empty.
+      for (const altKey of [true, false]) {
+        const press = { code: 'KeyW', key: 'w', altKey };
+        const repeat = { ...press, repeat: true };
+        const start = walk().length;
+        assert.equal(key('keydown', repeat), !managed);
+        assert.equal(walk().length, start);
+        assert.equal(key('keydown', press), true);
+        assert.equal(key('keydown', repeat), true);
+        // Repeats for another direction remain stale.
+        assert.equal(key('keydown', { ...repeat, code: 'KeyS', key: 's' }), !managed);
+        w.dispatchEvent(new w.Event('blur'));
+        assert.equal(key('keydown', repeat), !managed);
+        assert.deepEqual(walk().slice(start), managed && altKey ? [[true,37], [false,37]] : []);
+        key('keydown', press);
+        key('keyup', press);
+        assert.equal(key('keydown', repeat), !managed);
+        key('keyup');
+        for (const target of doc.querySelectorAll('input,select,div')) {
+          target.focus();
+          assert.equal(key('keydown', repeat), true);
+          target.blur();
+        }
+      }
+      // The panel gained focus while Alt was already down. Some IMEs label
+      // these physical keys as Process without an active composition.
+      for (const code of ['KeyW', 'KeyA', 'KeyS', 'KeyD']) {
+        const start = walk().length;
+        assert.equal(key('keydown', { ...imeDirection, code }), true);
+        key('keydown', { ...imeDirection, code, repeat: true });
+        w.dispatchEvent(new w.Event('blur'));
+        assert.deepEqual(walk().slice(start), managed ? [[true,37], [false,37]] : []);
+        key('keyup');
+        assert.equal(walk().length, start + (managed ? 2 : 0));
+      }
+      assert.deepEqual(errs, []);
+    } finally {
+      dom.window.close();
+    }
   }
 
   // 2) Non-TGUI iframe (e.g. browseroutput chat / statbrowser) forwards F1-F12 via dmrunHotkey.

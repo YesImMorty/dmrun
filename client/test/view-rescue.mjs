@@ -3,6 +3,8 @@ import { ViewRescue } from '../dist/view-rescue.js';
 
 const OriginalSocket = globalThis.WebSocket;
 const originalDocument = globalThis.document;
+const originalPerformance = globalThis.performance;
+let packetTime = 0;
 const endpoint = new URL('ws://localhost:8380/?rescue=aux');
 const sockets = [];
 globalThis.document = { hidden: false };
@@ -29,6 +31,9 @@ const clock = { t: 'clock', wt: 5 };
 const step = (cx) => ({ cx, cy: 1, cz: 1, atoms: [] });
 
 try {
+  // Callbacks and poll() must use the same clock, independent of Node startup
+  // time. A busy runner can exceed the entire lease before importing this test.
+  globalThis.performance = { now: () => packetTime };
   rescue.poll(0);
   assert.equal(offers, 0);
   rescue.capable = true;
@@ -45,7 +50,8 @@ try {
   assert.deepEqual(rescue.primary(wrapped(1, clock), 100), clock);
   rescue.noteView(50, step(0), step(1));
   rescue.noteView(100, step(1), step(2));
-  rescue.poll(165);
+  packetTime = 165;
+  rescue.poll(packetTime);
   assert.deepEqual(socket.sent.at(-1), { t: 'rescue_get', from: 2, grace: 0 });
 
   // A future packet must wait; it cannot seed an appearance or view cache.
@@ -60,7 +66,8 @@ try {
   assert.deepEqual(rescue.primary(wrapped(4, orderedEffect), 195), orderedEffect);
 
   rescue.noteView(195, step(2), step(3));
-  rescue.poll(285);
+  packetTime = 285;
+  rescue.poll(packetTime);
   assert.equal(rescue.stats.requests, 2);
   // A key release and re-press can take place between two animation frames.
   // A delayed side response belongs to the old hold even if its direction matches.
@@ -68,11 +75,20 @@ try {
   socket.message(wrapped(5, delta));
   assert.deepEqual(delivered, [delta, clock]);
   assert.deepEqual(rescue.primary(wrapped(5, clock), 293), clock);
+  // A late copy cannot update the view even with unchanged input.
+  rescue.noteView(360, step(3), step(4));
+  packetTime = 450;
+  rescue.poll(packetTime);
+  assert.equal(rescue.stats.requests, 3);
+  packetTime += 200;
+  socket.message(wrapped(6, delta));
+  assert.deepEqual(delivered, [delta, clock]);
+  direction = 0;
+  rescue.poll(packetTime);
+  assert.equal(rescue.stats.timeouts, 1);
   socket.message(wrapped(6, orderedEffect));
   assert.deepEqual(delivered, [delta, clock]);
-  assert.deepEqual(rescue.primary(wrapped(6, orderedEffect), 295), orderedEffect);
-  direction = 0;
-  rescue.poll(300);
+  assert.deepEqual(rescue.primary(wrapped(6, orderedEffect), 655), orderedEffect);
   assert.equal(rescue.stats.auxiliary, 2);
   assert.equal(rescue.stats.duplicate, 2);
   rescue.close();
@@ -81,6 +97,7 @@ try {
 
   // Proactive QUIC mode delivers without a RescueGet lease, dedupes primary, and falls back silently.
   const proactiveDelivered = [];
+  packetTime = 0;
   let closed = false;
   const pRescue = new ViewRescue(endpoint, () => 0, () => offers++, { failDelivery: () => { closed = true; } });
   pRescue.capable = true;
@@ -104,4 +121,5 @@ try {
   rescue.close();
   globalThis.WebSocket = OriginalSocket;
   globalThis.document = originalDocument;
+  globalThis.performance = originalPerformance;
 }

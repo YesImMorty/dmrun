@@ -242,6 +242,17 @@ impl Server {
         listener: L,
         ssl_config: Option<SslConfig>,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        Self::from_listener_with_body_limit(listener, ssl_config, |_, _| None)
+    }
+
+    /// Select a request body limit in bytes from the method and raw URL.
+    /// Returning None retains the 1 MiB default. Overrides cannot exceed
+    /// 16 MiB and apply to both fixed-length and chunked request bodies.
+    pub fn from_listener_with_body_limit<L: Into<Listener>>(
+        listener: L,
+        ssl_config: Option<SslConfig>,
+        body_limit: fn(&Method, &str) -> Option<usize>,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
         let listener = listener.into();
         // building the "close" variable
         let close_trigger = Arc::new(AtomicBool::new(false));
@@ -315,7 +326,7 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        Ok(ClientConnection::new(write_closable, read_closable))
+                        Ok(ClientConnection::new(write_closable, read_closable, body_limit))
                     }
                     Err(e) => Err(e),
                 };

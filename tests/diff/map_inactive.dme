@@ -1,0 +1,18 @@
+// A DME that emitted no active maps must not load an inactive one.
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/turf/unused/New()
+    world.log << "unexpected map constructor"
+    ..()
+
+#if 0
+#include "map_inactive.dmm"
+#endif
+
+/world/New()
+    ..()
+    world.log << "dimensions=[maxx],[maxy],[maxz] unused=[istype(locate(1,1,1), /turf/unused)]"
+    del(world)

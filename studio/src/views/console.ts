@@ -1,28 +1,18 @@
 import { api, buildSseUrl } from "../api";
 import { t } from "../i18n";
 import type { Instance, Telemetry } from "../types";
-import { badge, btn, el, field, input, mono, muted, panel, poll, row, select } from "../ui";
+import { badge, btn, el, field, input, mono, muted, panel, poll, row, select, svg } from "../ui";
 
 function chart(key: string, values: number[], unit: string) {
-  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 240 56");
-  svg.setAttribute("preserveAspectRatio", "none");
-  svg.setAttribute("aria-hidden", "true");
   const peak = Math.max(...values, 1) * 1.15,
     points = values.map((v, i) =>
       [240 * i / Math.max(1, values.length - 1), 52 - v / peak * 50].join(",")
     ).join(" ");
-  const fill = document.createElementNS(ns, "polygon");
-  fill.setAttribute("points", "0,56 " + points + " 240,56");
-  fill.setAttribute("fill", "currentColor");
-  fill.setAttribute("opacity", ".14");
-  const line = document.createElementNS(ns, "polyline");
-  line.setAttribute("points", points);
-  line.setAttribute("fill", "none");
-  line.setAttribute("stroke", "currentColor");
-  line.setAttribute("stroke-width", "2");
-  svg.append(fill, line);
-  return el("div", "metric", muted(t(key)), mono((values.at(-1) ?? "—") + " " + unit), svg);
+  const graph = svg("svg", { viewBox: "0 0 240 56", preserveAspectRatio: "none", "aria-hidden": "true" },
+    svg("polygon", { points: "0,56 " + points + " 240,56", fill: "currentColor", opacity: ".14" }),
+    svg("polyline", { points, fill: "none", stroke: "currentColor", "stroke-width": "2" }),
+  );
+  return el("div", "metric", muted(t(key)), mono((values.at(-1) ?? "—") + " " + unit), graph);
 }
 interface Log {
   seq?: number;
@@ -52,7 +42,7 @@ export async function consoleView(
   });
   const logs: Log[] = [], times: number[] = [], players: number[] = [];
   function update(tele?: Telemetry) {
-    if (!tele) return;
+    if (!tele || !Number.isFinite(tele.tick_lag_ms)) { metrics.replaceChildren(muted(t("outdated"))); return; }
     times.push(tele.tick_lag_ms);
     players.push(tele.players);
     if (times.length > 60) {
@@ -193,5 +183,6 @@ export async function consoleView(
   };
   sse.onerror = () => {
     connection.textContent = t("connecting");
+    update();
   };
 }

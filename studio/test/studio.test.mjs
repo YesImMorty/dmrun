@@ -225,6 +225,10 @@ test("distribution is self-contained, preserves artwork, and meets the 80 KiB ap
   assert.match(css.toString(), /url\(\.\/assets\/hero-orbital-blueprint\.png\)/);
   assert.ok(js.length && css.length);
   assert.ok(js.length + css.length <= 80 * 1024);
+  const tools = (await read("dist/tools.js")).toString();
+  for (const selector of [".pixel-board", ".gags-stage", ".map-pins"]) {
+    assert.ok(!css.includes(selector) && tools.includes(selector), `load ${selector} with workbench`);
+  }
   assert.ok(gzipSync(js).length + gzipSync(css).length < 35 * 1024);
   for (
     const f of [
@@ -264,6 +268,22 @@ test("offline operator actions retain independent instance settings, PRs, revisi
   assert.ok(saved.backup_path.endsWith(".bak"));
   assert.equal(op("/configs/file", "GET", undefined, { path }).raw, raw);
   assert.notEqual(call("instances/nova-sector/configs/file", { query: { path } }).raw, raw);
+  op("/stop", "POST");
+  const old = op("").runtime.git_commit;
+  op("/deploy","POST",{mode:"manual"});
+  assert.equal(op("").runtime.state,"stopped");
+  assert.equal(op("").runtime.deployment.phase,"prepared_offline");
+  op("/cancel-deploy","POST");
+  assert.equal(op("").runtime.deployment.phase,"cancelled");
+  assert.equal(op("").runtime.git_commit,old);
+  op("/deploy","POST",{mode:"manual"});
+  const candidate=op("").runtime.deployment.candidate_commit;
+  assert.ok(candidate);
+  op("/start","POST");
+  assert.equal(op("").runtime.git_commit,candidate);
+  assert.equal(op("").runtime.previous_commit,old);
+  assert.equal(op("").runtime.deployment.phase,"active");
+  assert.equal(op("").runtime.state,"running");
   op("", "DELETE");
   assert.ok(!call("instances", {}).some((i) => i.id === id));
 });

@@ -12,6 +12,7 @@
 pub mod auth;
 pub mod developer;
 pub mod operator;
+mod preview;
 pub mod server;
 
 use std::fmt;

@@ -44,6 +44,10 @@ test('showing a clone fires its input focus command and blur uses the current co
   const document = {
     activeElement: null,
     body: new Element(),
+    querySelector: selector => {
+      assert.equal(selector, '#btn-center-windows svg');
+      return null; // A skin can be used without the shell's toolbar.
+    },
     createElement: tag => tag === 'input' ? new Input() : tag === 'button' ? new Button() : new Element(),
   };
   const globals = { document, HTMLInputElement: Input, HTMLButtonElement: Button };

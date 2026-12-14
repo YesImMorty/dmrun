@@ -10,6 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node scripts/test-fast.mjs --all",
     "test:changed": "node scripts/test-fast.mjs --changed",
+    "test:layout": "node scripts/check-launcher-layout.mjs",
+    "test:studio": "node scripts/check-studio-connection.mjs",
     "smoke": "node test/smoke.mjs"
   },
   "devDependencies": {

@@ -61,6 +61,15 @@ test('status preserves a real zero, missing bridge counts, and validated boot id
     { name: 'Station', players: 5, boot: 9, bannerUrl: 'https://cdn.example/banner.webp' });
   assert.deepEqual(parseStatus({ name: 'Station', players: 5, boot: 9, banner_url: 'javascript:alert(1)' }),
     { name: 'Station', players: 5, boot: 9 });
+  assert.equal(parseStatus({ admission_open: false }).admissionOpen, false);
+  for (const value of [undefined, true, 0, null, 'false', {}]) {
+    const status = parseStatus({ admission_open: value, admission_phase: 'booting' });
+    assert.equal(status.admissionOpen, undefined);
+    assert.equal(status.admissionNotice, undefined);
+  }
+  for (const phase of [undefined, 'unknown', 'toString', ['verifying'], { phase: 'booting' }]) {
+    assert.equal(parseStatus({ admission_open: false, admission_phase: phase }).admissionNotice, 'admissionWait');
+  }
   assert.throws(() => parseStatus(null), /Invalid/);
   const status = await probeStatus({
     fetcher: async (url, options) => {
@@ -139,6 +148,32 @@ test('unknown reboot ID establishes a baseline and gateway recovery accepts an u
   } finally {
     direct.cancel();
     gateway.cancel();
+  }
+});
+
+test('a new boot ID and the grace period never bypass a closed world', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  for (const reason of ['rebooting', 'gateway_reboot', 'reconnecting', 'bridge_busy']) {
+    for (const previous of [7, null]) {
+      let open = false;
+      let entered = 0;
+      const snapshots = [];
+      const recovery = new Recovery(reason, previous,
+        async () => parseStatus({ boot: 8, admission_open: open, admission_phase: 'verifying' }),
+        s => snapshots.push(s), () => entered++);
+      try {
+        recovery.start();
+        t.mock.timers.tick(16_000);
+        await recovery.retryNow();
+        assert.equal(entered, 0);
+        assert.equal(snapshots.at(-1).waitingForBoot, true);
+        assert.equal(snapshots.at(-1).admissionNotice, 'admissionVerifying');
+        open = true;
+        await recovery.retryNow();
+        await recovery.retryNow();
+        assert.equal(entered, 1);
+      } finally { recovery.cancel(); }
+    }
   }
 });
 
@@ -458,18 +493,139 @@ test('login localizes live status and validation, remembers choices and waits fo
   assert.equal(get('login-form').attrs.get('aria-busy'), 'true');
 });
 
+test('held login keeps typed names, ignores Enter and enables it on the next open status', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { get, submit } = shellPage(t);
+  let response = { boot: 13, admission_open: false };
+  t.mock.method(globalThis, 'fetch', async () => response ? Response.json(response) : Promise.reject(new Error('offline')));
+  const shell = await import('../dist/shell.js?held-entry');
+  const joined = [];
+  shell.login(key => joined.push(key));
+  get('key').value = '迟到的站员';
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get('connect').disabled, true);
+  assert.equal(get('server-dot').className, 'dot waiting');
+  assert.match(get('server-state').textContent, /暂未开放/);
+  submit();
+  for (const [phase, message] of [['shutting_down', /本轮正在结束/], ['booting', /准备世界和地图/], ['verifying', /正在校验/]]) {
+    response = { boot: 14, admission_open: false, admission_phase: phase };
+    t.mock.timers.tick(5000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(get('server-state').textContent, message);
+    assert.equal(get('connect').disabled, true);
+    submit();
+  }
+  response = null;
+  t.mock.timers.tick(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get('connect').disabled, true);
+  assert.equal(get('server-state').textContent, shell.text('admissionWait'));
+  submit();
+  assert.deepEqual(joined, []);
+  response = { boot: 13 };
+  t.mock.timers.tick(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get('connect').disabled, false);
+  assert.equal(get('connect-label').textContent, shell.text('enter'));
+  submit();
+  assert.deepEqual(joined, ['迟到的站员']);
+});
+
+test('automatic entry shares the in-flight status request and runs only once after release', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  shellPage(t);
+  let checks = 0, joined = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ admission_open: ++checks >= 3, admission_phase: 'booting' }));
+  const shell = await import('../dist/shell.js?auto-held-entry');
+  shell.initLoginBackdrop();
+  shell.whenWorldOpens(() => joined++);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([checks, joined], [1, 0]);
+  for (const count of [0, 1, 1]) {
+    t.mock.timers.tick(5000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(joined, count);
+  }
+  assert.equal(checks, 4);
+});
+
+test('cancel stops pending checks, keeps the last frame and allows a single manual attempt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { get } = shellPage(t);
+  let release, rebooted = false, open = false, reloads = 0, probes = 0;
+  location.reload = () => reloads++;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (!String(url).endsWith('/status')) return Response.json({});
+    if (!rebooted) return Response.json({ boot: 7 });
+    if (++probes === 1) return new Promise(resolve => { release = () => resolve(Response.json({ boot: 8 })); });
+    return Response.json({ boot: 8, admission_open: open, admission_phase: 'verifying' });
+  });
+  const shell = await import('../dist/shell.js?cancel-reboot');
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  shell.setLocale('zh-Hans');
+  shell.enterGame();
+  shell.connection('Crew', 'connected');
+  await settle();
+  rebooted = true;
+  shell.serverRebooting();
+  get('toast-action').onclick();
+  get('toast-cancel').onclick();
+  release();
+  await settle();
+  assert.equal(get('toast-countdown').textContent, '');
+  assert.equal(get('toast-cancel').hidden, true);
+  assert.equal(document.activeElement, get('toast-action'));
+  assert.ok(document.documentElement.classList.contains('dm-last-frame'));
+  assert.equal(get('conn-text').textContent, '已断开');
+  assert.match(get('toast-text').textContent, /自动重试已取消/);
+  assert.deepEqual([probes, reloads], [1, 0]);
+  get('toast-action').onclick();
+  await settle();
+  assert.match(get('toast-text').textContent, /自动重试已取消.*正在校验/);
+  open = true;
+  t.mock.timers.tick(30000);
+  await settle();
+  assert.deepEqual([probes, reloads], [2, 0]);
+  get('toast-action').onclick();
+  await settle();
+  assert.deepEqual([probes, reloads], [3, 1]);
+  assert.ok(!document.documentElement.classList.contains('dm-last-frame'));
+});
+
+test('cancel before world entry does not claim a last frame or override later refusals', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const { get } = shellPage(t);
+  const shell = await import('../dist/shell.js?cancel-first');
+  shell.enterGame();
+  shell.connection('Crew', 'disconnected');
+  get('toast-cancel').onclick();
+  for (const locale of Object.keys(STRINGS)) {
+    shell.setLocale(locale);
+    assert.equal(get('toast-text').textContent, STRINGS[locale].notJoined + ' · ' + STRINGS[locale].retryPaused);
+  }
+  assert.ok(!document.documentElement.classList.contains('dm-last-frame'));
+  shell.nameRefused('Crew', 'world_ban', 'No access');
+  assert.equal(get('toast-text').textContent, 'No access');
+  assert.equal(get('toast-cancel').hidden, true);
+});
+
 test('reboot banner stays live across close and locale changes, then clears before the next entry', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10 });
   const { get, session } = shellPage(t);
-  let boot = 7, reloads = 0;
+  let boot = 7, reloads = 0, phase;
   location.reload = () => reloads++;
-  const fetches = t.mock.method(globalThis, 'fetch', async () => Response.json({ boot }));
+  const fetches = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    boot, ...(phase ? { admission_open: false, admission_phase: phase } : {}),
+  }));
   const shell = await import('../dist/shell.js?reboot-banner');
   shell.setLocale('en');
   shell.enterGame();
   shell.connection('Crew', 'connected');
   await new Promise(resolve => setImmediate(resolve));
+  const lastFrame = () => document.documentElement.classList.contains('dm-last-frame');
+  assert.equal(lastFrame(), false);
   shell.serverRebooting();
+  assert.equal(lastFrame(), true);
   assert.equal(get('toast-action').textContent, 'Reconnect now');
   assert.match(get('toast-countdown').textContent, /Retrying in 3s/);
   assert.ok(get('toast').classList.contains('on'));
@@ -488,9 +644,21 @@ test('reboot banner stays live across close and locale changes, then clears befo
   assert.equal(reloads, 0);
   assert.match(get('toast-countdown').textContent, /等待新一局/);
   boot = 8;
+  phase = 'verifying';
+  get('toast-action').onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(get('toast-text').textContent, /正在校验/);
+  assert.equal(lastFrame(), true);
+  assert.doesNotMatch(get('toast-countdown').textContent, /等待新一局/);
+  shell.setLocale('en');
+  assert.match(get('toast-text').textContent, /Running checks/);
+  shell.setLocale('zh-Hans');
+  assert.equal(reloads, 0);
+  phase = undefined;
   get('toast-action').onclick();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(reloads, 1);
+  assert.equal(lastFrame(), false);
   assert.equal(get('toast-countdown').textContent, '');
   assert.equal(get('toast-action').onclick, null);
   assert.equal(get('toast-action').hidden, true);

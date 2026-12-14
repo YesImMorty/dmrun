@@ -122,7 +122,7 @@ pub fn parse_address(input: &str) -> Result<ParsedAddress, String> {
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("byond://") {
         let rest = &raw[8..];
-        let host_port = rest.split('/').next().unwrap_or("").trim();
+        let host_port = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
         if host_port.is_empty() {
             return Err("Missing host in byond:// address".to_string());
         }
@@ -132,7 +132,11 @@ pub fn parse_address(input: &str) -> Result<ParsedAddress, String> {
             .host_str()
             .ok_or_else(|| "Missing host in byond:// address".to_string())?
             .to_string();
-        let port = parsed.port().unwrap_or(1337);
+        // The HTTP URL parser validates the authority but drops explicit :80.
+        // Preserve the BYOND port. A bracketed IPv6 host ends in ']' without one.
+        let port = host_port.rsplit_once(':')
+            .and_then(|(_, suffix)| suffix.parse::<u16>().ok())
+            .unwrap_or(1337);
         return Ok(ParsedAddress::Byond {
             host,
             port,
@@ -212,7 +216,7 @@ pub fn parse_address(input: &str) -> Result<ParsedAddress, String> {
 }
 
 fn strip_scheme_ci<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
-    if input.len() >= scheme.len() && input[..scheme.len()].eq_ignore_ascii_case(scheme) {
+    if input.get(..scheme.len())?.eq_ignore_ascii_case(scheme) {
         Some(&input[scheme.len()..])
     } else {
         None

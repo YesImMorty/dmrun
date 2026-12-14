@@ -191,7 +191,7 @@ impl Census {
             .chain(vm.suspend_dot.iter())
             .chain(vm.float_fields_cache.iter().flatten())
             .chain(vm.ext.walks.iter().map(|walk| &walk.target))
-            .chain(vm.ext.sf.read.values())
+            .chain(vm.ext.sf.read_values())
         {
             self.value(value);
         }

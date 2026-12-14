@@ -2,6 +2,7 @@
 
 pub mod base64;
 pub mod dmi_codec;
+mod dmm_edit;
 pub mod dmm_inspector;
 pub mod gags_preview;
 
@@ -371,6 +372,7 @@ pub fn dispatch_http(
             },
             Err(err) => json_error(400, &format!("invalid gags/render JSON: {err}")),
         },
+        ("POST", "dmm/region" | "dmm/export") => dmm_edit::dispatch(sub, body, workspace_root),
         ("GET", "dmm/list") => {
             let q = params.get("q").map(String::as_str);
             let limit = parse_limit(&params, 500, 5000);
@@ -442,6 +444,8 @@ pub fn dispatch_http(
                     | "gags/config"
                     | "gags/render"
                     | "dmm/list"
+                    | "dmm/region"
+                    | "dmm/export"
                     | "dmm/summary"
                     | "dmm/tile"
                     | "dmm/search"

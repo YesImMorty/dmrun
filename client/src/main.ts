@@ -21,7 +21,7 @@ import { alphaMaskOffset } from './mask.js';
 import { buildFogGrid, freezeSurface, isFullXray, ordinaryEye, SEE_MOBS, SEE_OBJS, SEE_TURFS, sightShadeAtlas, sightShadeBlocks, sightShadeCells, sightShadeFades, sightShadeLights, SurfaceMemory, SURFACE_PAGE_TILES, xrayRevealsOp, type RememberedSurface } from './sight-shade.js';
 import { applyBloom, bloomOptions, hasAuthoredBloom } from './filter-bloom.js';
 import { applyPoses, applyRows, ViewAppearances } from './view-delta.js';
-import { displaceCanvas, GLCompositor } from './gl-compositor.js';
+import { displaceCanvas, GLCompositor, SoftwareWebGL } from './gl-compositor.js';
 import { WebGPUCompositor } from './wgpu-compositor.js';
 import { canvasGpuInfo, WebGPUUnavailable, type GpuInfo, type WebGPUStatus } from './gpu-info.js';
 import type { GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip } from './gpu-types.js';
@@ -39,7 +39,7 @@ import { parseParticleCommand } from './particle-command.js';
 import {
   autologin, computerId, connection, focusGameControl, labelControl, login, mapDisplaySize, nameRefused, nameToken,
   onPlayerSettingsChange, pendingRejoin, playerSettings, rendererPreference, reloadClient, replacedElsewhere, revealDockedPanel,
-  saveNameToken, serverRebooting, setGameInputMode, setLocale, setPerformanceSample, setPlayerMetrics, setSkinSidebarWidth, showInitialStatusPanel, trackWorldEntry, translatedText,
+  saveNameToken, serverRebooting, setGameInputMode, setLocale, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, showInitialStatusPanel, trackWorldEntry, translatedText, whenWorldOpens,
   type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
 import { $ } from './dom.js';
@@ -48,7 +48,7 @@ import { alphaAt, assetRevision, invalidateSprites, resourceQuery, blendMode, fa
 import { computePlaneHitModes, departingViewEdge, glideAt, isSecondaryMapScreenLoc, screenPositions, subMapFitBox, subMapOps, type PlaneHitMode } from './view.js';
 import { cacheResourceUrl, safeStyle, sanitize } from './sanitize.js';
 import { activeSkinMacros, controlBox, dockedBrowserPanel, editSkinMacros, isDetachedParent, isMacroMainControl, loadSkinMacros, mapOverlayControls, parseParams, parseWinsetParams, skinBrowserAliases, skinCommandLines, skinControlDefaults, skinFlag, skinMacroProperty, skinMacroWildcardProperties, skinWindowOptions, type MapControl, type Skin } from './skin.js';
-import { browserGeometry, createReplacementFrame, extractExternalIframe, extractExternalRedirect, floatingPosition, hiddenBrowserGeometry, isDockedBrowserReadyMessage, isIframeDragMovePayload, isIframeDragStartPayload, isIframeHotkeyPayload, isSubMapSyncPayload, prepareDocument, startIframeMoveDrag, windowBox, type IframeDragStartPayload, type IframeMoveDragHandle, type SubMap, type SubMapSyncPayload, type Win } from './browse.js';
+import { browserGeometry, createReplacementFrame, extractExternalIframe, extractExternalRedirect, floatingPosition, hiddenBrowserGeometry, isDockedBrowserReadyMessage, isIframeDragMovePayload, isIframeDragStartPayload, isIframeHotkeyPayload, isIframeWalkMessage, TguiDirections, isSubMapSyncPayload, prepareDocument, startIframeMoveDrag, windowBox, type IframeDragStartPayload, type IframeMoveDragHandle, type SubMap, type SubMapSyncPayload, type Win } from './browse.js';
 import { FloatingWindowManager, type WindowBounds } from './window-manager.js';
 import { nameRestoreButton, windowButton, windowRestoreButton } from './window-chrome.js';
 import { canvasSurfaceClip, clipFilteredSurface, drawSubmapFrame, particleSurfaceClip, placeParticleClip, shiftSurfaceClip, submapClip, withSurfaceClip } from './submap-renderer.js';
@@ -56,6 +56,7 @@ import { MapCursor } from './map-cursor.js';
 import { MAX_STEP_INTERVAL_MS, MAX_THROW_GLIDE_TILES, stepGlide, throwGlide, trajectoryGlide, type StepGlide } from './movement-glide.js';
 import type { SlowFrameStages, SocketReceipt } from './movement-telemetry.js';
 import { MapFrameMotion } from './map-frame-motion.js';
+import { bindChatHistory, bindCommandBar, showCommands } from './command-panel.js';
 import { GameInput, compositionGuard, isCompositionKey, macroCommand, mouseButton, screenLoc } from './input.js';
 
 export { mapOverlayControls, controlBox } from './skin.js';
@@ -175,6 +176,7 @@ class Game {
   canvas = $<HTMLCanvasElement>('view');
   ctx = this.canvas.getContext('2d')!;
   out = $<HTMLDivElement>('out');
+  private readonly appendChat = bindChatHistory(this.out);
   verbs: string[] = [];
   windows = new Map<string, GameWindow>();
   private frameOutput = new WeakMap<HTMLIFrameElement, FrameState>();
@@ -317,10 +319,11 @@ class Game {
   private canvasPresentation?: HTMLCanvasElement;
   private canvasLogicalSizes = new WeakMap<HTMLCanvasElement, MapSize>();
   private gpuSize = '';
-  private gpuDisabled = false;
+  private gpuDisabled: false | 'software_webgl' | 'gpu_unavailable' | 'render_error' = false;
   private macroState = loadSkinMacros();
   /** Active key bindings. GameInput retains this map across skin changes. */
   readonly macros = activeSkinMacros(this.macroState);
+  private readonly panelKeys = new TguiDirections(this.macros, text => this.send({ t: 'command', text }));
   /** Mouse position over the map, in pixels (for [[map.mouse-pos]]). */
   mouse: [number, number] = [0, 0];
   private input!: GameInput;
@@ -470,6 +473,7 @@ class Game {
       }
       // The name's token (first login under it), or a name that is someone else's.
       if (m.t === 'token') { saveNameToken(key, m.token); return; }
+      if (m.t === 'denied' || m.t === 'reboot' || m.t === 'replaced') this.panelKeys.reset();
       if (m.t === 'denied' && m.reason === 'session_expired' && session) { reloadGamePage(); return; }
       if (m.t === 'denied') { nameRefused(key, m.reason, m.message); return; }
       if (m.t === 'reboot') { serverRebooting(); return; }
@@ -586,6 +590,7 @@ class Game {
     let pingTimer: number | undefined;
     let pingId = 0;
     this.ws.onclose = async () => {
+      this.panelKeys.reset();
       this.viewRescue?.close();
       for (const w of this.windows.values()) w.box.classList.remove('overlay-blur');
       this.verbMenu.close();
@@ -640,6 +645,12 @@ class Game {
     this.updateCenterWindowsButton();
     this.updateFramelessActions();
     this.bindInput();
+    setSummaryReader(() => ({
+      renderer: this.canvas.dataset.renderer,
+      requested: this.gpuMode,
+      fallback: this.canvasFallback,
+      audio: this.sounds.outputState,
+    }));
     // Debugging from the console or automation: the running game.
     (window as unknown as { dmrun: Game }).dmrun = this;
     $<HTMLSelectElement>('live-locale').value = locale;
@@ -654,7 +665,8 @@ class Game {
   private applySettings(settings: PlayerSettings) {
     const mode = rendererPreference(new URLSearchParams(location.search), settings.display.renderer);
     if (mode !== this.gpuMode) {
-      if (this.gpu?.kind === 'webgl' && (mode === 'auto' || mode === 'webgpu')) this.cancelWebGPURequest();
+      // Switching back from an explicit software WebGL choice must reapply Auto.
+      if (this.gpu?.kind === 'webgl' && (mode === 'webgpu' || (mode === 'auto' && this.gpu.gpuInfo.tier !== 'software'))) this.cancelWebGPURequest();
       else this.disposeGpu();
       this.gpuMode = mode;
       this.webgpuPresented = false;
@@ -869,9 +881,7 @@ class Game {
     const div = document.createElement('div');
     div.append(this.sanitizeOutput(text, href => this.send({ t: 'topic', href })));
     if (muted) div.className = 'muted';
-    const stick = this.out.scrollTop + this.out.clientHeight >= this.out.scrollHeight - 4;
-    this.out.append(div);
-    if (stick) this.out.scrollTop = this.out.scrollHeight;
+    this.appendChat(div);
   }
 
   private noteAppliedMovement(previous: ViewMsg | null | undefined, next: ViewMsg, delta?: ViewDelta) {
@@ -1134,18 +1144,7 @@ class Game {
           autoCmdSent = true;
           setTimeout(() => this.send({ t: 'cmd', verb: autoCmd, arg: '' }), 3000);
         }
-        const box = $('verbs');
-        box.replaceChildren();
-        for (const v of m.list) {
-          const b = document.createElement('button');
-          b.textContent = v;
-          b.onclick = () => {
-            const cmd = $<HTMLInputElement>('cmd');
-            cmd.value = `${v} `;
-            focusGameControl('cmd');
-          };
-          box.append(b);
-        }
+        showCommands(m.list);
         break;
       }
     }
@@ -1248,6 +1247,8 @@ class Game {
   private setWindowHtml(w: GameWindow, html: string) {
     if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
     const oldFrame = w.frame;
+    this.panelKeys.release(this.frameOutput.get(oldFrame));
+    this.input?.setFrameWalk(oldFrame, false);
     const prev = this.frameOutput.get(oldFrame);
     if (prev?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(prev.commitRaf);
@@ -1285,6 +1286,14 @@ class Game {
       }
     }
     this.frameOutput.set(frame, state);
+    // A hit on the iframe element while Chromium swaps surfaces can leave
+    // the host focused but route no keys to the panel's own document.
+    if (w.selfManaged) frame.addEventListener('click', e => {
+      if (e.isTrusted && document.hasFocus() && document.activeElement === frame &&
+          w.frame === frame && this.shown(w) && !w.box.inert && !frame.inert) {
+        frame.contentWindow?.focus();
+      }
+    });
 
     const mountReplacement = () => {
       if (!replacing) return;
@@ -1369,7 +1378,7 @@ class Game {
       w.closeButton = windowButton('×', 'windowClose', () => this.closeWindow(id, true));
       w.minimizeButton.hidden = !options.canMinimize;
       w.closeButton.hidden = !options.canClose;
-      bar.append(windowButton('⌖', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
+      bar.append(windowButton('+', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
       box.append(bar);
     }
     this.titleWindow(w, title);
@@ -1705,6 +1714,10 @@ class Game {
     else delete w.box.dataset.mapOnly;
     const disabled = w.disabled ?? skinFlag(this.controlProps(w.id)?.['is-disabled'], w.id === 'tooltip');
     const inert = !!w.utility || (!visible && !w.selfManaged) || disabled;
+    if (!visible || inert) {
+      this.panelKeys.release(this.frameOutput.get(w.frame));
+      this.input?.setFrameWalk(w.frame, false);
+    }
     if ((!visible || inert) && w.box.contains(document.activeElement)) focusGameControl('view');
     w.box.inert = inert;
     w.box.style.pointerEvents = disabled ? 'none' : '';
@@ -2341,6 +2354,10 @@ class Game {
       if (p.id === undefined && p.command === undefined) return;
       const { id = '', ...props } = p;
       const state = this.frameOutput.get(from.frame);
+      if (state && from.selfManaged && !id && props.command && Object.keys(props).length === 1 &&
+          !this.panelKeys.accept(state, props.command,
+            this.ws.readyState === WebSocket.OPEN && document.hasFocus() && document.activeElement === from.frame &&
+            !from.frame.inert && !from.box.inert && this.shown(from))) return;
       if (this.activeIframeDrag?.windowId === from.id && this.findWindow(id) === from && props.pos !== undefined) {
         delete props.pos;
         if (!Object.keys(props).length) return;
@@ -2460,6 +2477,10 @@ class Game {
   closeWindow(id: string, byPlayer = false) {
     if (this.activeIframeDrag?.windowId === id) this.activeIframeDrag.stop(false);
     const w = this.windows.get(id);
+    if (w) {
+      this.panelKeys.release(this.frameOutput.get(w.frame));
+      this.input?.setFrameWalk(w.frame, false);
+    }
     if (byPlayer && w?.onClose) this.send({ t: 'command', text: w.onClose });
     if (w && (w.box.contains(document.activeElement) || w.restoreButton === document.activeElement)) focusGameControl('view');
     if (w?.docked) this.show(w, false);
@@ -3821,7 +3842,15 @@ class Game {
 
   bindInput() {
     const cmd = $<HTMLInputElement>('cmd');
+    const walk = $<HTMLButtonElement>('walk-toggle');
+    // Avoid focusing the chrome (and releasing held keys) on a pointer click.
+    walk.onmousedown = event => event.preventDefault();
+    walk.onclick = () => {
+      focusGameControl('view');
+      this.input.toggleWalk();
+    };
     this.input = new GameInput({
+      onWalk: active => walk.setAttribute('aria-pressed', String(active)),
       stage: $('stage'), macros: this.macros,
       move: dir => {
         this.lastWalkingStep = performance.now();
@@ -3844,28 +3873,18 @@ class Game {
       },
     });
     this.refreshInputMode();
-    const composing = compositionGuard(cmd);
-    cmd.addEventListener('keydown', (e) => {
-      if (composing(e)) return;
-      if (e.key === 'Escape') {
-        if (!macroCommand(this.macros, e, false, false)) e.preventDefault();
-        focusGameControl('view');
-        return;
-      }
-      if (e.key !== 'Enter' || e.repeat) return;
-      e.preventDefault();
-      const line = cmd.value.trim();
-      cmd.value = '';
-      if (!line) return;
+    bindCommandBar(cmd, line => {
+      if (this.ws.readyState !== WebSocket.OPEN) return false;
       if (this.inputCommand) {
         const sep = this.inputCommand.endsWith(' ') || this.inputCommand.endsWith('"') ? '' : ' ';
         this.runCommand(`${this.inputCommand}${sep}${line}`);
-        return;
+      } else {
+        const [first, ...rest] = line.split(' ');
+        if (this.verbs.includes(first)) this.send({ t: 'cmd', verb: first, arg: rest.join(' ') });
+        else this.send({ t: 'cmd', verb: 'say', arg: line });
       }
-      const [first, ...rest] = line.split(' ');
-      if (this.verbs.includes(first)) this.send({ t: 'cmd', verb: first, arg: rest.join(' ') });
-      else this.send({ t: 'cmd', verb: 'say', arg: line });
-    });
+      return true;
+    }, e => !!macroCommand(this.macros, e, false, false));
     const wantsMenu = (e: MouseEvent) =>
       !this.bridge && this.popupMenusEnabled && (e.shiftKey || !skinFlag(this.skinWinget('map', 'right-click'), false));
     const requestMenu = (e: MouseEvent) => {
@@ -4028,6 +4047,18 @@ class Game {
       const from = [...this.windows.values()].find((w) => w.frame.contentWindow === e.source);
       if (!from || !e.data || typeof e.data !== 'object') return;
       const state = this.frameOutput.get(from.frame);
+      if ('dmrunReleaseDirections' in e.data) {
+        if (e.source && from.selfManaged && state && state.gen === e.data.generation &&
+            e.data.dmrunReleaseDirections === true && Object.keys(e.data).length === 2) this.panelKeys.release(state);
+        return;
+      }
+      if ('dmrunWalk' in e.data) {
+        if (!e.source || !from.selfManaged || !isIframeWalkMessage(e.data, state?.gen)) return;
+        if (!e.data.dmrunWalk || (this.shown(from) && !from.frame.inert && !from.box.inert)) {
+          this.input.setFrameWalk(from.frame, e.data.dmrunWalk);
+        }
+        return;
+      }
       if (state && e.data?.dmrunDocumentLoaded === state.gen) {
         state.ready = true;
         if (from.id === 'tooltip') this.syncTooltipFonts(from);
@@ -4547,12 +4578,15 @@ class Game {
     this.startWebGPU();
     if (this.webgpuGrace !== undefined) return null;
     try {
-      const gl = new GLCompositor({ preserveDrawingBuffer: this.search.get('preserveBuffer') === '1' });
+      const gl = new GLCompositor({
+        preserveDrawingBuffer: this.search.get('preserveBuffer') === '1',
+        skipSoftware: this.gpuMode === 'auto',
+      });
       this.attachGpu(gl);
     }
     catch (error) {
-      console.warn('GPU renderer unavailable; using Canvas', error);
-      this.gpuDisabled = true;
+      this.gpuDisabled = error instanceof SoftwareWebGL ? 'software_webgl' : 'gpu_unavailable';
+      if (this.gpuDisabled === 'gpu_unavailable') console.warn('GPU renderer unavailable; using Canvas', error);
     }
     return this.gpu;
   }
@@ -5012,7 +5046,7 @@ class Game {
   }
 
   private drawGPUPipeline(now: number, timing?: SlowFrameStages): boolean {
-    if (this.gpuDisabled) return this.setFallback(this.canvasFallback === 'render_error' ? 'render_error' : 'gpu_unavailable');
+    if (this.gpuDisabled) return this.setFallback(this.gpuDisabled);
     if (this.gpu?.deviceLost) return this.failedGPUFrame({ code: 'device_lost', detail: this.gpu.kind });
     const w = this.canvas.width, h = this.canvas.height;
     const scene = this.sceneIndex();
@@ -5317,7 +5351,7 @@ class Game {
     }
     const { revisions, cycleNode } = this.gpuRevisions.update(nodes);
     if (cycleNode !== undefined) return this.failedGPUFrame({ code: 'cycle_detected', detail: cycleNode });
-    if (!this.ensureGpu()) return this.setFallback('gpu_unavailable');
+    if (!this.ensureGpu()) return this.setFallback(this.gpuDisabled || 'gpu_unavailable');
     for (const [id, plane] of planes) {
       plane.revision = revisions.get(`plane:${id}`);
     }
@@ -6164,7 +6198,7 @@ class Game {
       console.warn('GPU renderer failed', error);
       this.disposeGpu();
       this.attemptedWebGPU = true;
-      this.gpuDisabled = !retryWebGL;
+      this.gpuDisabled = retryWebGL ? false : 'render_error';
       return this.setFallback('render_error');
     }
   }
@@ -7069,16 +7103,22 @@ await startAuth(() => {
   const rejoin = pendingRejoin();
   if (rejoin) {
     // Back after a server restart or a dropped connection.
-    autologin(rejoin.locale);
-    new Game(rejoin.name, rejoin.locale);
+    whenWorldOpens(() => {
+      autologin(rejoin.locale);
+      new Game(rejoin.name, rejoin.locale);
+    });
   } else if (qs.get('autologin')) {
     const locale: Locale = qs.get('locale') === 'zh-Hans' ? 'zh-Hans' : 'en';
-    autologin(locale);
-    new Game(qs.get('autologin')!, locale);
+    whenWorldOpens(() => {
+      autologin(locale);
+      new Game(qs.get('autologin')!, locale);
+    });
   } else {
     login((key, locale) => new Game(key, locale));
   }
 }, (key, locale, session) => {
-  autologin(locale);
-  new Game(key, locale, session);
+  whenWorldOpens(() => {
+    autologin(locale);
+    new Game(key, locale, session);
+  });
 });

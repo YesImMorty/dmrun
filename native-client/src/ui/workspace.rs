@@ -64,6 +64,7 @@ pub struct WorkspaceState {
     pub unread_chat_count: usize,
     pub command_history: Vec<String>,
     pub history_cursor: Option<usize>,
+    history_draft: String,
 
     // Status & Verbs
     pub stat_panels: Vec<StatPanel>,
@@ -79,6 +80,7 @@ pub struct WorkspaceState {
     pub server_tl: f64,
     held_macros: HashMap<String, Option<(String, String)>>,
     held_move_keys: HashMap<String, u8>,
+    direct_walk_alt: bool,
     next_move_repeat_ms: Option<f64>,
     last_modifiers: (bool, bool, bool),
     last_map_mouse_px: [i32; 2],
@@ -127,6 +129,7 @@ impl WorkspaceState {
             unread_chat_count: 0,
             command_history: Vec::new(),
             history_cursor: None,
+            history_draft: String::new(),
             stat_panels: Vec::new(),
             active_stat_panel: 0,
             verbs: Vec::new(),
@@ -136,6 +139,7 @@ impl WorkspaceState {
             server_tl: 1.0,
             held_macros: HashMap::new(),
             held_move_keys: HashMap::new(),
+            direct_walk_alt: false,
             next_move_repeat_ms: None,
             last_modifiers: (false, false, false),
             last_map_mouse_px: [0, 0],
@@ -176,12 +180,17 @@ impl WorkspaceState {
         self.command_input.clear();
         self.active_chat_channel = "say".into();
         self.unread_chat_count = 0;
+        self.command_history.clear();
+        self.history_cursor = None;
+        self.history_draft.clear();
+        self.active_stat_panel = 0;
         self.stat_panels.clear();
         self.verbs.clear();
         self.pending_prompt = None;
         self.server_tl = 1.0;
         self.held_macros.clear();
         self.held_move_keys.clear();
+        self.direct_walk_alt = false;
         self.next_move_repeat_ms = None;
         self.last_modifiers = (false, false, false);
         self.pending_webview_winsets.clear();
@@ -237,7 +246,12 @@ impl WorkspaceState {
 
     /// Current repeat cadence (ms) for direct `HeldMovement` when not using skin macros.
     pub fn move_repeat_period_ms(&self) -> f64 {
-        (self.server_tl * 100.0).clamp(25.0, 200.0)
+        let normal = (self.server_tl * 100.0).clamp(25.0, 200.0);
+        if self.direct_walk_alt {
+            normal * 2.0
+        } else {
+            normal
+        }
     }
 
     fn held_move_dir(&self) -> u8 {
@@ -278,8 +292,15 @@ impl WorkspaceState {
             }
             return true;
         }
-        if !ctrl && !alt {
+        // Keep skin macros authoritative. Only the direct WASD fallback
+        // supports Alt walking, leaving Alt+arrows and Ctrl+Alt untouched.
+        if token == "ALT" && !ctrl {
+            self.direct_walk_alt = true;
+        }
+        if !ctrl && (!alt || matches!(token.as_str(), "W" | "A" | "S" | "D")) {
             if let Some(bit) = byond_key_to_move_dir(byond_key) {
+                // The map may have gained focus while Alt was already down.
+                self.direct_walk_alt = alt;
                 self.held_move_keys.insert(token, bit);
                 let dir = self.held_move_dir();
                 if dir != 0 {
@@ -296,6 +317,9 @@ impl WorkspaceState {
     /// Handle a physical key release, firing the `+UP` macro chosen at keydown if any.
     pub fn handle_key_up(&mut self, byond_key: &str, actions: &mut Vec<WorkspaceAction>) {
         let token = byond_key.to_ascii_uppercase();
+        if token == "ALT" {
+            self.direct_walk_alt = false;
+        }
         if self.held_move_keys.remove(&token).is_some() && self.held_move_keys.is_empty() {
             self.next_move_repeat_ms = None;
         }
@@ -331,6 +355,7 @@ impl WorkspaceState {
     /// Release all currently held keys & fire pending `+UP` macros (on focus loss or text input focus).
     pub fn release_all_keys(&mut self, actions: &mut Vec<WorkspaceAction>) {
         self.held_move_keys.clear();
+        self.direct_walk_alt = false;
         self.next_move_repeat_ms = None;
         if !self.held_macros.is_empty() {
             let held: Vec<_> = self.held_macros.drain().collect();
@@ -1421,10 +1446,30 @@ impl WorkspaceState {
             });
     }
 
+    fn browse_chat_history(&mut self, older: bool) {
+        if self.command_history.is_empty() { return; }
+        let index = match (self.history_cursor, older) {
+            (None, false) => return,
+            (None, true) => {
+                self.history_draft = std::mem::take(&mut self.command_input);
+                self.command_history.len() - 1
+            }
+            (Some(index), true) => index.saturating_sub(1),
+            (Some(index), false) => index + 1,
+        };
+        if let Some(line) = self.command_history.get(index) {
+            self.history_cursor = Some(index);
+            self.command_input.clone_from(line);
+        } else {
+            self.history_cursor = None;
+            self.command_input = std::mem::take(&mut self.history_draft);
+        }
+    }
+
     fn show_composer(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WorkspaceAction>) {
         let colors = ThemeColors::launcher(ui.visuals().dark_mode);
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             for (label, prefix) in [
                 (self.locale.tr("说话", "Say"), "say"),
@@ -1462,6 +1507,7 @@ impl WorkspaceState {
                     self.active_chat_channel = prefix.into();
                     self.command_input = format!("{prefix} {draft}");
                     self.history_cursor = None;
+                    self.history_draft.clear();
                     ui.memory_mut(|m| m.request_focus(egui::Id::new("station-chat-input")));
                 }
             }
@@ -1471,31 +1517,20 @@ impl WorkspaceState {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.command_input)
                     .id(egui::Id::new("station-chat-input"))
-                    .desired_width((ui.available_width() - 62.0).max(100.0))
+                    .desired_width((ui.available_width() - 76.0).max(48.0))
                     .hint_text(
                         self.locale
                             .tr("说话 / OOC / 输入命令...", "Say / OOC / command..."),
                     ),
             );
-            if edit.has_focus() {
-                if ui.input(|i| i.key_pressed(Key::ArrowUp)) && !self.command_history.is_empty() {
-                    let next_idx = match self.history_cursor {
-                        None => self.command_history.len() - 1,
-                        Some(0) => 0,
-                        Some(i) => i - 1,
-                    };
-                    self.history_cursor = Some(next_idx);
-                    self.command_input = self.command_history[next_idx].clone();
+            if edit.changed() {
+                self.history_cursor = None;
+                self.history_draft.clear();
+            } else if edit.has_focus() && ui.input(|i| i.modifiers.is_none()) {
+                if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                    self.browse_chat_history(true);
                 } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                    if let Some(i) = self.history_cursor {
-                        if i + 1 < self.command_history.len() {
-                            self.history_cursor = Some(i + 1);
-                            self.command_input = self.command_history[i + 1].clone();
-                        } else {
-                            self.history_cursor = None;
-                            self.command_input.clear();
-                        }
-                    }
+                    self.browse_chat_history(false);
                 }
             }
             let submit = (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
@@ -1508,6 +1543,7 @@ impl WorkspaceState {
                         self.command_history.remove(0);
                     }
                     self.history_cursor = None;
+                    self.history_draft.clear();
                     self.command_input.clear();
                     dispatch_command_line(&line, &self.verbs, &self.active_chat_channel, actions);
                 }
@@ -1528,6 +1564,7 @@ impl WorkspaceState {
             );
             return;
         }
+        self.active_stat_panel = self.active_stat_panel.min(self.stat_panels.len() - 1);
         ui.horizontal_wrapped(|ui| {
             for (idx, panel) in self.stat_panels.iter().enumerate() {
                 let active = idx == self.active_stat_panel;
@@ -4321,6 +4358,27 @@ mod workspace_tests {
     }
 
     #[test]
+    fn history_returns_to_unsent_draft_and_resets_between_worlds() {
+        let mut ws = WorkspaceState::new();
+        ws.command_input = "say 未发送".into();
+        ws.command_history = vec!["say first".into(), "me second".into()];
+        ws.browse_chat_history(true);
+        assert_eq!(ws.command_input, "me second");
+        ws.browse_chat_history(true);
+        ws.browse_chat_history(true);
+        assert_eq!(ws.command_input, "say first");
+        ws.browse_chat_history(false);
+        ws.browse_chat_history(false);
+        assert_eq!(ws.command_input, "say 未发送");
+        ws.browse_chat_history(true);
+        ws.active_stat_panel = 3;
+        ws.reset_for_connection("next".into());
+        ws.browse_chat_history(true);
+        assert_eq!(ws.active_stat_panel, 0);
+        assert!(ws.command_input.is_empty() && ws.command_history.is_empty() && ws.history_draft.is_empty());
+    }
+
+    #[test]
     fn latency_and_composer_preserve_channel_and_explicit_commands() {
         for (sample, label) in [
             (None, "— ms"),
@@ -5262,6 +5320,70 @@ mod workspace_tests {
             .map_text_style()
             .expect("text-style fallback should be extracted");
         assert_eq!(css_legacy, "font-family: 'TinyUnicode'; font-size: 8px;");
+    }
+
+    #[test]
+    fn direct_alt_walk_repeats_at_half_speed_and_clears_on_focus_loss() {
+        let mut ws = WorkspaceState::new();
+        let mut actions = Vec::new();
+        for (key, dir) in [("W", 1), ("A", 8), ("S", 2), ("D", 4)] {
+            assert!(ws.handle_key_down(key, true, false, false, 0.0, &mut actions));
+            assert!(matches!(
+                actions.pop(),
+                Some(WorkspaceAction::SendPacket(ClientPacket::Move { dir: d })) if d == dir
+            ));
+            ws.handle_key_down(key, true, false, false, 50.0, &mut actions);
+            ws.tick_held_movement(199.0, &mut actions);
+            assert!(actions.is_empty());
+            ws.tick_held_movement(200.0, &mut actions);
+            assert_eq!(actions.len(), 1);
+            ws.handle_key_up("Alt", &mut actions);
+            assert_eq!(ws.move_repeat_period_ms(), 100.0);
+            ws.tick_held_movement(400.0, &mut actions);
+            ws.tick_held_movement(500.0, &mut actions);
+            assert_eq!(actions.len(), 3);
+            ws.handle_key_down("Alt", true, false, false, 520.0, &mut actions);
+            assert_eq!(ws.move_repeat_period_ms(), 200.0);
+            ws.release_all_keys(&mut actions);
+            actions.clear();
+            ws.tick_held_movement(800.0, &mut actions);
+            assert!(actions.is_empty());
+            assert_eq!(ws.move_repeat_period_ms(), 100.0);
+        }
+        assert!(!ws.handle_key_down("West", true, false, false, 0.0, &mut actions));
+        assert!(!ws.handle_key_down("W", true, true, false, 0.0, &mut actions));
+        assert!(!ws.handle_key_down("S", false, true, false, 0.0, &mut actions));
+        assert!(actions.is_empty());
+        ws.handle_key_down("W", true, false, false, 0.0, &mut actions);
+        ws.reset_for_connection("Next".into());
+        assert_eq!(ws.move_repeat_period_ms(), 100.0);
+    }
+
+    #[test]
+    fn alt_walk_defers_to_skin_down_and_release_macros() {
+        for (binding, expected) in [("Alt+W", "AltWalk"), ("W", "Walk"), ("Any", "AnyWalk")] {
+            let mut ws = WorkspaceState::new();
+            ws.handle_skin_packet(&serde_json::json!({
+                "windows": {"mainwindow": {"elems": [
+                    {"id":"mainwindow", "type":"MAIN", "is-default":"true", "macro":"default"}
+                ]}},
+                "macros": {"default": {"elems": [
+                    {"id":"down", "name":binding, "command":expected},
+                    {"id":"up", "name":"Any+UP", "command":"Release [[*]]"}
+                ]}}
+            }));
+            let mut actions = Vec::new();
+            ws.handle_key_down("W", true, false, false, 0.0, &mut actions);
+            ws.tick_held_movement(500.0, &mut actions);
+            ws.release_all_keys(&mut actions);
+            ws.handle_key_up("W", &mut actions);
+            assert!(matches!(
+                actions.as_slice(),
+                [WorkspaceAction::SendPacket(ClientPacket::Command { text: down }),
+                 WorkspaceAction::SendPacket(ClientPacket::Command { text: up })]
+                if down == expected && up == "Release W"
+            ));
+        }
     }
 
     #[test]

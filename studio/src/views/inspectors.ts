@@ -1,10 +1,6 @@
-import { api } from "../api";
-import type { Context } from "../context";
-import type { Gags, Hit, MapSummary, Render, Tile } from "../types";
-import { t } from "../i18n";
-import { dirOrderForCount, dmmPixelToTile, dmmTileToPercent } from "../pixel-core";
 import {
   action,
+  api,
   badge,
   btn,
   el,
@@ -20,7 +16,11 @@ import {
   run,
   select,
   stack,
-} from "../ui";
+  t,
+} from "../tools-host";
+import type { Context } from "../context";
+import type { Gags, Hit, MapSummary, Render, Tile } from "../types";
+import { dirOrderForCount, dmmPixelToTile, dmmTileToPercent } from "../pixel-core";
 
 export async function gags(_ctx: Context, root: HTMLElement, path: string, signal: AbortSignal) {
   const config = await api.request<Gags>("atelier/gags/config", {
@@ -108,7 +108,8 @@ export async function gags(_ctx: Context, root: HTMLElement, path: string, signa
   );
   await render();
 }
-export async function dmm(_ctx: Context, root: HTMLElement, path: string, signal: AbortSignal) {
+import { near, type Crop } from "../world/model";
+export async function dmm(_ctx: Context, root: HTMLElement, path: string, signal: AbortSignal, build:(r:Crop)=>void) {
   const level = select(["1"]),
     zoom = select(["1", "2", "4", "8"].map((v) => [v, v + "×"])),
     legend = stack(),
@@ -285,7 +286,10 @@ export async function dmm(_ctx: Context, root: HTMLElement, path: string, signal
   });
   root.append(
     mono(path),
-    panel("dmm", row(field("level", level), field("zoom", zoom), info), viewport),
+    panel("dmm", row(field("level", level), field("zoom", zoom), info, !api.demo && btn("editRegion",()=>{
+      if (summary) build(near(path,selected?.x ?? Math.ceil(summary.width/2),selected?.y ?? Math.ceil(summary.height/2),
+        summary.z_level,summary.width,summary.height));
+    },"primary")), viewport),
     grid(panel("tile", detail), panel("legend", legend)),
     panel("mapSearch", search, count, results),
   );

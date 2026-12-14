@@ -15,6 +15,8 @@ await mkdir("dist", { recursive: true });
 for (
   const [entry, out, flags] of [
     ["src/main.ts", "app.js", ["--format=iife", "--target=es2022"]],
+    ["src/tools.ts", "tools.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]],
+    ["src/world/editor.ts", "world.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]],
     ["src/styles.css", "app.css", ["--external:./assets/*"]],
   ]
 ) {

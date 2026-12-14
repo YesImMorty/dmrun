@@ -1,0 +1,33 @@
+{
+  "files": [
+    "tgui/public/tgui.html",
+    "tgui/public/iframe.html",
+    "tgui/public/helpers.min.js",
+    "tgui/public/tgui.bundle.css",
+    "tgui/public/tgui.bundle.js",
+    "tgui/public/tgui-panel.bundle.css",
+    "tgui/public/tgui-panel.bundle.js",
+    "tgui/public/tgui-escape-menu.bundle.css",
+    "tgui/public/tgui-escape-menu.bundle.js",
+    "tgui/public/tgui-say.bundle.css",
+    "tgui/public/tgui-say.bundle.js",
+    "tgui/public/tgui-chat-dark.bundle.css",
+    "tgui/public/tgui-chat-dark.bundle.js",
+    "html/font-awesome/css/v4-shims.min.css"
+  ],
+  "font_styles": {
+    "tgui/packages/tgfont/dist/tgfont.css": {
+      "tgfont.woff2": "tgui/packages/tgfont/dist/tgfont.woff2"
+    },
+    "tgui/packages/tgui-escape-menu/styles/fonts.css": {
+      "Pixellari.ttf": "interface/fonts/Pixellari.ttf",
+      "Grand9K_Pixel.ttf": "interface/fonts/Grand9K_Pixel.ttf",
+      "escape_menu_zh.woff2": "modular_zh/modules/i18n/fonts/escape_menu_zh.woff2"
+    },
+    "html/font-awesome/css/all.min.css": {
+      "fa-regular-400.ttf": "html/font-awesome/webfonts/fa-regular-400.ttf",
+      "fa-solid-900.ttf": "html/font-awesome/webfonts/fa-solid-900.ttf",
+      "fa-v4compatibility.ttf": "html/font-awesome/webfonts/fa-v4compatibility.ttf"
+    }
+  }
+}

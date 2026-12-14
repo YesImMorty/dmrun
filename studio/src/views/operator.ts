@@ -16,6 +16,7 @@ import {
   muted,
   numeric,
   panel,
+  poll,
   row,
   run,
   scoped,
@@ -28,6 +29,7 @@ import {
 import { fleetCard, imports } from "./overview";
 import { configuration } from "./settings";
 import { consoleView } from "./console";
+import { drawRelease, live, needsReview } from "./release";
 
 const recent = new Map<string, Sync>();
 let active = "git";
@@ -37,11 +39,18 @@ export function operator(ctx: Context) {
     "rail stack",
     row(el("h2", "", t("fleet")), btn("newInstance", () => ctx.create(), "text-btn")),
   );
-  for (const i of ctx.instances) {
+  const fleet = stack();
+  rail.append(fleet);
+  function redraw(items: Instance[]) {
+    if (fleet.contains(document.activeElement)) return;
+    fleet.replaceChildren();
+    for (const i of items) {
     const card = fleetCard(i, () => ctx.navigate("operator", i.id));
     card.classList.toggle("current", i.id === ctx.selected);
-    rail.append(card);
+    fleet.append(card);
+    }
   }
+  redraw(ctx.instances);
   const content = stack();
   ctx.root.append(el("div", "work-layout", rail, content));
   const i = ctx.instances.find((i) => i.id === ctx.selected);
@@ -50,11 +59,8 @@ export function operator(ctx: Context) {
     return;
   }
   const path = "instances/" + encodeURIComponent(i.id);
-  const title = row(
-    el("h1", "", i.name),
-    badge(t(i.runtime.state), i.runtime.state === "running" ? "ok" : ""),
-    i.runtime.pending_deploy && badge(t("pendingDeploy"), "amber"),
-  );
+  const state = badge("");
+  const title = row(el("h1", "", i.name), state);
   const game = el("a", "button", t("game") + (ctx.embedded ? "" : " ↗"));
   game.href = "http://127.0.0.1:" + i.http_port + "/";
   if (ctx.embedded && parent !== window) {
@@ -66,7 +72,10 @@ export function operator(ctx: Context) {
     game.target = "_blank";
     game.rel = "noopener noreferrer";
   }
+  let suspended = false, review = false, switching = false, prepared = false;
   async function command(suffix: string, body?: object) {
+    if (suspended) throw Error(t("noProbe"));
+    if (switching || review && suffix !== "start") throw Error(t("interrupted"));
     let result: Sync;
     try {
       result = await api.request<Sync>(path + "/" + suffix, {
@@ -88,30 +97,83 @@ export function operator(ctx: Context) {
     await ctx.refresh();
     toast(result?.message || t("done"));
   }
-  const actions = row(
-    ...[
-      ["start", "start"],
-      ["stop", "stop"],
-      ["restart", "restart"],
-      ["deploy", "deploy-round-end"],
-      ["prewarm", "prewarm"],
-      ["rollback", "git/rollback"],
-    ].map(([key, route]) =>
-      btn(
-        key,
-        () => command(route, route === "git/rollback" ? {} : undefined),
-        key === "start" ? "primary" : "",
-      )
-    ),
-    game,
-  );
+  function ask(key: string) {
+    const problem = el("p", "bad");
+    problem.hidden = true;
+    problem.setAttribute("role", "alert");
+    const recovery = key === "start";
+    const confirm = modal(recovery ? "reviewStart" : key, el("p", "", t(recovery ? "reviewConfirm" : "confirmAction")), problem, row(
+      btn("cancel", () => confirm.close()), btn("confirm", async () => {
+        try {
+          await command(key);
+          confirm.close();
+        } catch (error) {
+          problem.hidden = false;
+          problem.textContent = error instanceof Error ? error.message : t("error");
+        }
+      }, recovery ? "primary" : "danger"),
+    ));
+    ctx.signal.addEventListener("abort", () => confirm.close(), { once: true });
+  }
+  const start = btn("start", () => review ? ask("start") : command("start"), "primary");
+  const stop = btn("stop", () => ask("stop"), "danger");
+  const restart = btn("restart", () => ask("restart"));
+  const deploy = btn("deploy", () => command("deploy-round-end"), "primary");
+  const cancel = btn("cancelDeploy", () => command("cancel-deploy"));
+  const prepare = btn("prepareOffline", () => command("deploy", { mode: "manual" }));
+  const prewarm = btn("prewarm", () => command("prewarm"));
+  const rollback = btn("rollback", () => command("git/rollback", {}));
+  const actions = row(start, deploy, prepare, cancel, prewarm, rollback, game, restart, stop);
+  actions.classList.add("instance-actions");
+  const telemetry = el("section", "release");
+  const warning = el("div", "badge amber", t("noProbe"), btn("refresh", refreshStatus));
+  warning.setAttribute("role", "alert");
   const tabs = el("div"), body = stack();
-  content.append(title, actions, tabs, body);
+  content.append(title, warning, actions, telemetry, tabs, body);
+  function showStatus(current?: Instance) {
+    suspended = !current;
+    if (warning.hidden === suspended) warning.hidden = !suspended;
+    body.inert = tabs.inert = actions.inert = suspended;
+    telemetry.hidden = actions.hidden = suspended;
+    const rt = current?.runtime;
+    const running = !!rt && ["starting", "running", "deploying", "stopping"].includes(rt.state);
+    const fresh = rt && live(rt);
+    review = !!rt && needsReview(rt);
+    prepared = rt?.deployment?.phase === "prepared_offline";
+    switching = !!rt && (["starting","deploying","stopping"].includes(rt.state) ||
+      ["draining","verifying","opening","switching","recovering"].includes(rt.deployment?.phase ?? ""));
+    body.inert = suspended || (review || switching || prepared) && active !== "console";
+    state.className = "badge " + (rt?.state === "running" && fresh?.ready && !switching ? "ok" : "amber");
+    state.textContent = t(rt && (rt.state !== "running" || fresh) ? rt.state : "outdated");
+    if (!current || !rt) {
+      fleet.replaceChildren();
+      return;
+    }
+    start.hidden = running || switching;
+    start.textContent = t(review ? "reviewStart" : prepared ? "activateOffline" : "start");
+    stop.hidden = restart.hidden = !running || review || switching;
+    deploy.hidden = !running || review || switching || rt.pending_deploy;
+    prepare.hidden = running || switching || prepared || review || !current.repo_url;
+    cancel.hidden = review || switching || !(prepared || rt.pending_deploy && rt.deployment?.phase === "waiting");
+    prewarm.hidden = rollback.hidden = review || switching || prepared;
+    prewarm.hidden ||= current.no_cache === true;
+    game.hidden = !fresh?.ready;
+    drawRelease(telemetry, current);
+  }
+  async function refreshStatus() {
+    const items = await ctx.sampleFleet();
+    if (ctx.signal.aborted) return;
+    if (items) redraw(items);
+    showStatus(items?.find(item => item.id === i!.id));
+  }
+  showStatus(i);
+  poll(ctx.signal, 3500, refreshStatus);
   let zone = scoped(ctx.signal);
   function show(key: string) {
     zone.abort();
     zone = scoped(ctx.signal);
     active = key;
+    body.inert = suspended || (review || switching || prepared) && key !== "console";
     tabs.replaceChildren(segment(["git", "engine", "console"], key, show));
     body.replaceChildren();
     if (key === "git") git(ctx, i!, path, body, command);
@@ -200,7 +262,7 @@ function git(
       await ctx.refresh();
     }),
   );
-  for (const m of i.test_merges) {
+  for (const m of i.test_merges ?? []) {
     const endpoint = path + "/test-merges/" + m.pr_number;
     const enabled = toggle("enabled", m.enabled);
     enabled.querySelector("input")!.onchange = () =>
@@ -250,7 +312,6 @@ function git(
       last?.has_conflicts && badge(t("conflict"), "bad"),
       last?.message && muted(last.message),
       ...(last?.changed_files ?? []).map(mono),
-      btn("rollback", () => command("git/rollback", {})),
     ),
   );
   root.append(btn("remove", () => {

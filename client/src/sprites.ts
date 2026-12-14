@@ -45,6 +45,8 @@ export interface DrawOp {
   clip?: ClipAnchor;
   /** An emitter's fixed extent in a secondary map, without a sprite to paint. */
   particleSurface?: true;
+  /** The single screen atom's own icon defines a secondary map's canvas. */
+  submapRoot?: true;
   /** Repeated, non-interactive screen sprite, starting at abs. */
   grid?: [number, number];
   /** Filters for this appearance's own icon, or for a grouped composite. */
@@ -100,6 +102,21 @@ export const flattenState = {
 const hasTransformTrack = (tracks?: App['an']) =>
   !!tracks?.some(track => track.st.some(step => step.v.some(([key]) => key === 'tr')));
 
+const LIGHT_RESET = 2 | 4 | 8; // RESET_COLOR | RESET_ALPHA | RESET_TRANSFORM
+
+/** TG airlocks project direction markers a tile away, sometimes on a
+ * clickable above-lighting plane. A normal panel can also occupy a separate
+ * plane, so require both the light state and its matching relative offset. */
+function isFloorLight(state: string, dx: number, dy: number): boolean {
+  switch (state) {
+    case 'unres_1': case 'unres_n': return dx === 0 && dy === TILE;
+    case 'unres_2': case 'unres_s': return dx === 0 && dy === -TILE;
+    case 'unres_4': case 'unres_e': return dx === TILE && dy === 0;
+    case 'unres_8': case 'unres_w': return dx === -TILE && dy === 0;
+    default: return false;
+  }
+}
+
 /** Turn an atom's appearance tree into sprites, BYOND-style: underlays, the
  * atom, then overlays; float layers/planes take the parent's; offsets add up;
  * children inherit the nearest ancestor's direction unless they supply one.
@@ -108,7 +125,7 @@ const hasTransformTrack = (tracks?: App['an']) =>
  * still ordered among themselves (tg stacks a human from -BODY_LAYER up to
  * -HAIR_LAYER): `sub` encodes that ordering, overlays above the parent and
  * underlays below it, each nesting level in a finer band. */
-export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [number, number], hitBoxes?: DrawOp[], includeParticleSurface = false, sideMap = false) {
+export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [number, number], hitBoxes?: DrawOp[], secondaryMap = false, sideMap = false) {
   // An image in client.images draws, glides and is clicked as its loc (BYOND).
   const [, tx, ty, rank] = atom;
   const id = atom[7] ?? atom[0];
@@ -207,10 +224,17 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     // KEEP_APART escapes only that group; a plane change escapes every group.
     // Detached children inherit the parent normally (RESET_* applies again).
     const passMouseRelay = ((app.f ?? 0) & 1024) !== 0 && !!app.rs;
+    // Source-atop in an isolated group cannot add to the silhouette. Let
+    // the underlying pixels decide the target. Never mask an independent vi.
+    const visualChild = !top && !abs && app.m === undefined && (
+      (b === 5 && groups.length > 0) ||
+      (pl > plane && (isFloorLight(sprite.state, x - px, y - py) ||
+        (b === 2 && ((app.f ?? 0) & LIGHT_RESET) === LIGHT_RESET)))
+    );
     const hit: Hit = passMouseRelay
       ? { id: app.vi, opacity: 0, x, y, icon: sprite.icon, transform: memberTransform, group: groupId }
       : parentHit && app.vi === undefined
-        ? (app.m === 0 ? { ...parentHit, opacity: 0 } : parentHit)
+        ? (app.m === 0 || visualChild ? { ...parentHit, opacity: 0 } : parentHit)
         : {
             id: app.vi, opacity: app.vi === undefined ? mo : app.vi ? app.m ?? 1 : 0,
             x, y, icon: sprite.icon, transform: memberTransform, group: groupId,
@@ -256,6 +280,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
         abs, mo: opacity, hitId: hit.id,
         hitOrigin: hit === parentHit ? { dx: x - hit.x, dy: y - hit.y, icon: hit.icon, transform: hit.transform, group: hit.group } : undefined,
         screen: !!abs, filters: openGroup ? undefined : filters, group: groupId });
+      if (secondaryMap && top && abs) sprites[sprites.length - 1].submapRoot = true;
     }
     if (app.particles && flattenState.particles) {
       // A visual-contents child keeps its own particle-stream identity.
@@ -263,7 +288,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
         tx, ty, px: x, py: y, sideY: sy, sideRow: sr, alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b,
         transform: memberTransform, abs, mo: 0, screen: !!abs, group: groupId };
       const clip = flattenState.particles(app.oid ?? atom[0], app.particles, base, seq, ops);
-      if (includeParticleSurface) ops.push({ ...base, seq: seq.n++, clip, particleSurface: true });
+      if (secondaryMap) ops.push({ ...base, seq: seq.n++, clip, particleSurface: true });
     }
     for (const o of app.o ?? []) child(o, false);
   };

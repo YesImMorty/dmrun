@@ -202,6 +202,9 @@ export interface ServerAuthConfigInfo {
 
 export interface ServerProbeItem {
   online: boolean;
+  /** A reachable /status may explicitly pause new admissions. Absent on legacy servers. */
+  admissionOpen?: boolean;
+  admissionPhase?: 'booting' | 'verifying' | 'shutting_down';
   rttMs?: number | null;
   error?: string | null;
   name?: string | null;
@@ -496,6 +499,7 @@ export type NativeActionKind =
   | 'window_minimize'
   | 'window_toggle_maximize'
   | 'window_close'
+  | 'studio_draft_dirty'
   | 'update_settings'
   | 'set_telemetry_stream'
   | 'register_protocol'

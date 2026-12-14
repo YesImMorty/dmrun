@@ -218,6 +218,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     var(tree, "turf/var/tmp/list/vis_locs", None);
     var(tree, "obj/layer", number(3.0));
     var(tree, "mob/layer", number(4.0));
+    var(tree, "mob/density", number(1.0));
     for name in ["tmp/ckey", "tmp/client/client", "list/group", "key", "see_invisible", "sight"] {
         var(tree, &format!("mob/var/{name}"), None);
     }

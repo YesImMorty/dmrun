@@ -319,11 +319,40 @@ fn build_fails_on_missing_include_or_missing_resource() {
 
 #[test]
 fn inspect_and_extract_stock_hello_rsc() {
+    use sha2::{Digest, Sha256};
+
     let root = repo_root();
-    let rsc = root.join("examples/hello/hello.rsc");
     let icons_dir = root.join("examples/hello/icons");
     let tmp = tempfile::tempdir().unwrap();
     let extract_dir = tmp.path().join("rsc_out");
+    let rsc = tmp.path().join("hello.rsc");
+
+    // Rehydrate the captured DreamMaker archive from its four tracked DMIs.
+    // Keep the original order, IDs and timestamps, independent of the parser.
+    let mut bytes = Vec::new();
+    for (file, crc) in [
+        ("floors.dmi", 0x639a797e_u32),
+        ("walls.dmi", 0x045d028a),
+        ("pets.dmi", 0x2744b2d7),
+        ("toy.dmi", 0x58e8e372),
+    ] {
+        let name = format!("icons/{file}\0");
+        let payload = fs::read(icons_dir.join(file)).unwrap();
+        let size = (17 + name.len() + payload.len()) as u32;
+        bytes.extend(size.to_le_bytes());
+        bytes.extend([1, 3]);
+        for word in [crc, 1_794_996_122, 1_793_611_960, payload.len() as u32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(name.as_bytes());
+        bytes.extend(payload);
+    }
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "bdc1195f35a11baeb6ca5ca2473efeac40f6ea4e51275819874feac15b43a765",
+        "test input must match the original stock hello.rsc byte for byte"
+    );
+    fs::write(&rsc, bytes).unwrap();
 
     let out = Command::new(dmrun_pack_bin())
         .args([

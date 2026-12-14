@@ -20,6 +20,9 @@ pub struct Outputs {
     pub maps: Vec<PathBuf>,
     pub skins: Vec<PathBuf>,
     pub scripts: Vec<PathBuf>,
+    /// Active includes that failed resolution. Keep this in the parser image
+    /// even when a caller allowed diagnostics for a best-effort parse.
+    pub missing_includes: Vec<PathBuf>,
 }
 
 /// A macro replacement list.
@@ -206,7 +209,7 @@ pub struct MacroHistory {
     ranges: HashMap<FileId, Vec<std::ops::Range<usize>>>,
     source_paths: HashMap<FileId,PathBuf>,
     includes: HashMap<FileId,Vec<FileId>>,
-    stamps: HashMap<FileId,(std::time::SystemTime,u64)>,
+    stamps: HashMap<FileId, crate::dependencies::FileStamp>,
 }
 
 impl MacroHistory {
@@ -218,7 +221,16 @@ impl MacroHistory {
     }
 
     pub fn stamp(&self, id: FileId) -> Option<(std::time::SystemTime,u64)> {
+        self.source_stamp(id).map(|s| (s.modified, s.len))
+    }
+    pub fn source_stamp(&self, id: FileId) -> Option<crate::dependencies::FileStamp> {
         self.stamps.get(&id).copied()
+    }
+    pub fn refresh_stamps(&mut self, changes: &HashMap<PathBuf, crate::dependencies::FileStamp>) {
+        if changes.is_empty() { return; }
+        for (id, path) in &self.source_paths {
+            if let Some(stamp) = changes.get(path) { self.stamps.insert(*id, *stamp); }
+        }
     }
 
     pub fn directives_changed(&self, id: FileId, fragment: &MacroHistory) -> bool {
@@ -314,6 +326,9 @@ impl<'ctx> Preprocessor<'ctx> {
                 DMError::new(location, format!("failed to open environment file {:?}", env_file)).with_cause(error)
             })?,
         };
+        if let Some(d) = &mut deps {
+            d.source(&env_file, &bytes, normalized_overlays.contains_key(&env_key));
+        }
         let mut pp = Self::from_source(context, env_file.clone(), env_file, id, bytes, deps);
         pp.overlays = normalized_overlays;
         Ok(pp)
@@ -352,7 +367,17 @@ impl<'ctx> Preprocessor<'ctx> {
         }
     }
 
-    pub fn record_history(&mut self) { self.history = Some(MacroHistory::default()); }
+    pub fn record_history(&mut self) {
+        let mut history = MacroHistory::default();
+        if let Some(deps) = self.dependencies.get_mut() {
+            let path = &self.env_file;
+            if let (Some(id), Some(stamp)) = (self.context.get_file(path), deps.file_stamp(path)) {
+                history.source_paths.insert(id, path.clone());
+                history.stamps.insert(id, stamp);
+            }
+        }
+        self.history = Some(history);
+    }
 
     pub fn take_history(&mut self) -> Option<MacroHistory> { self.history.take() }
 
@@ -999,6 +1024,7 @@ impl<'ctx> Preprocessor<'ctx> {
         let candidates = [source_dir.join(&relative), self.env_dir().join(&relative)];
         let Some(path) = candidates.into_iter().find(|candidate| self.is_file(candidate)) else {
             self.report(path_token.location, format!("failed to find #include {:?}", relative));
+            self.outputs.missing_includes.push(relative);
             return;
         };
         if let Some(d) = self.dependencies.get_mut() { d.include(&path); }
@@ -1052,6 +1078,9 @@ impl<'ctx> Preprocessor<'ctx> {
                 DMError::new(location, format!("failed to open file: #include {path:?}")).with_cause(error)
             })?,
         };
+        if let Some(d) = self.dependencies.get_mut() {
+            d.source(&path, &bytes, self.overlays.contains_key(&key));
+        }
         let registered = path.strip_prefix(self.env_dir()).unwrap_or(&path);
         let id = self.context.register_file(registered);
         let mut lexer = Lexer::new(self.context, id, bytes);
@@ -1061,7 +1090,7 @@ impl<'ctx> Preprocessor<'ctx> {
             h.source_paths.insert(id,path.clone());
             h.includes.entry(location.file).or_default().push(id);
             let stamp = self.dependencies.get_mut().as_ref().and_then(|d| d.file_stamp(&path))
-                .or_else(|| { let stat = path.metadata().ok()?; Some((stat.modified().ok()?, stat.len())) });
+                .or_else(|| crate::dependencies::FileStamp::from_metadata(&path.metadata().ok()?));
             if let Some(stamp) = stamp { h.stamps.insert(id, stamp); }
             h.ranges.entry(id).or_default().push(h.changes.len()..h.changes.len());
         }

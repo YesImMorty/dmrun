@@ -17,7 +17,7 @@ enum Kind {
     Environment,
 }
 
-type Stamp = (SystemTime, u64);
+type Stamp = dm::dependencies::FileStamp;
 
 pub(super) struct Watch {
     root: PathBuf,
@@ -221,7 +221,7 @@ impl Watch {
             let stamp = p
                 .metadata()
                 .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())));
+                .and_then(|m| Stamp::from_metadata(&m));
             // An explicit reload of generated media must not enroll it in future polls.
             let runtime_path = p.strip_prefix(&self.root).is_ok_and(|rel| rel.starts_with("data") || rel.starts_with("tmp"));
             let mut previous = if runtime_path && !self.fixed.contains_key(&p) {
@@ -229,10 +229,14 @@ impl Watch {
             } else {
                 self.entries.insert(p.clone(), stamp)
             };
-            if previous.is_none() && matches!(kind, Kind::Source) {
+            if previous.is_none() && matches!(kind, Kind::Source | Kind::Environment) {
                 match self
                     .sources
-                    .boot_stamp(p.strip_prefix(&self.root).unwrap_or(&p))
+                    .boot_stamp(if matches!(kind, Kind::Environment) {
+                        &p // The DME is registered under the original path.
+                    } else {
+                        p.strip_prefix(&self.root).unwrap_or(&p)
+                    })
                 {
                     Ok(Some(boot_stamp)) => previous = Some(Some(boot_stamp)),
                     Err(error) => {
@@ -256,7 +260,7 @@ impl Watch {
             }
             let changed = previous.map_or_else(
                 || {
-                    stamp.is_some_and(|(t, _)| t >= self.boot)
+                    stamp.is_some_and(|s| s.modified >= self.boot)
                         || (stamp.is_none() && self.fixed.contains_key(&p))
                 },
                 |last| last != stamp,
@@ -469,6 +473,46 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_boot_uses_validation_stamps_even_if_the_journal_is_loaded_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dme = root.join("game.dme");
+        let body = root.join("body.dm");
+        std::fs::write(&dme, "#include \"body.dm\"\n").unwrap();
+        std::fs::write(&body, "/world/name = \"test\"\n").unwrap();
+        let load_world = || {
+            let mut history = None;
+            let (ctx, tree, _) = crate::load_with_history(
+                &dme, &[], false, false, None, Some(&mut history),
+            ).unwrap();
+            let files = ctx.clone_file_list();
+            let sources = Sources::new(dm::Context::from_files(files.clone()), tree, dme.clone(),
+                history.unwrap());
+            let mut watch = Watch::new(&dme, &files, vec![], sources,
+                serde_json::Value::Null, SystemTime::UNIX_EPOCH);
+            watch.client = root.join("no-client");
+            watch
+        };
+        let retime = |path: &Path, seconds| {
+            let t = SystemTime::now() - std::time::Duration::from_secs(seconds);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+        };
+        drop(load_world());
+        retime(&body, 30);
+        retime(&dme, 30);
+        let mut warm = load_world();
+        assert!(warm.scan(None, true).changed_files.is_empty());
+        let delayed = load_world();
+        std::fs::write(&body, "/world/name = \"next\"\n").unwrap();
+        retime(&body, 60);
+        retime(&dme, 60);
+        for mut watch in [warm, delayed] {
+            let changed = watch.scan(None, true).changed_files;
+            assert!(changed.contains("body.dm") && changed.contains("game.dme"), "{changed:?}");
+        }
+    }
 
     #[test]
     fn runtime_media_only_reloads_when_named() {

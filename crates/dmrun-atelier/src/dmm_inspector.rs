@@ -11,17 +11,17 @@ use crate::base64;
 use crate::dmi_codec::encode_rgba_png;
 use crate::FileEntry;
 
-const MAX_DMM_BYTES: usize = 64 << 20;
+pub(crate) const MAX_DMM_BYTES: usize = 64 << 20;
 
 /// Single variable override on a DMM prefab (e.g. `dir = 4`, `name = "Airlock"`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct DmmVarDto {
     pub key: String,
     pub value: String,
 }
 
 /// Ordered prefab entry inside a DMM tile definition.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct DmmPrefabDto {
     pub path: String,
     pub kind: String,
@@ -63,6 +63,9 @@ pub struct DmmSummaryResponse {
     pub minimap_height: u32,
     pub scale: u32,
     pub minimap_png_base64: String,
+    /// Optional one-based world coordinate for opening the first editing window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_center: Option<[u32; 2]>,
     pub legend: Vec<MinimapLegendItem>,
 }
 
@@ -295,6 +298,12 @@ pub fn parse_dmm_str(src: &str) -> Result<ParsedDmm> {
                     .filter(|l| !l.is_empty())
                     .collect();
                 if coords.len() == 3 {
+                    // All of the legacy inspector views add row/column offsets.
+                    ensure!(
+                        coords[0].checked_add(rows.iter().map(String::len).max().unwrap_or(0) as i32).is_some()
+                            && coords[1].checked_add(rows.len() as i32).is_some(),
+                        "DMM block coordinates overflow the inspector range"
+                    );
                     blocks.push(((coords[0], coords[1], coords[2]), rows));
                 }
             }
@@ -477,6 +486,7 @@ pub fn summarize_parsed_dmm(
         minimap_height,
         scale,
         minimap_png_base64: base64::encode(&png),
+        suggested_center: editing_center(&grid, width as usize, height as usize),
         legend,
     })
 }
@@ -624,7 +634,7 @@ pub fn search_parsed_dmm(
     })
 }
 
-fn classify_prefab_kind(path: &str) -> &'static str {
+pub(crate) fn classify_prefab_kind(path: &str) -> &'static str {
     if path == "/area" || path.starts_with("/area/") {
         "area"
     } else if path == "/turf" || path.starts_with("/turf/") {
@@ -720,6 +730,48 @@ impl TileClass {
             Self::Mob => RGBA::new(0xA8, 0x55, 0xF7, 255),
         }
     }
+}
+
+// Many maps have a void between several stations. Find a populated 35 × 23
+// window with a rolling sum in O(tiles) time and O(width) extra space. This
+// hint is for framing the minimap, never a spawn or collision decision.
+fn editing_center(grid: &[TileClass], width: usize, height: usize) -> Option<[u32; 2]> {
+    let (cols, rows) = (width.min(35), height.min(23));
+    let weight = |tile: TileClass| match tile {
+        TileClass::Space => 0u32,
+        TileClass::Wall | TileClass::ReinforcedWall | TileClass::Window => 1,
+        TileClass::Floor | TileClass::Pipe => 2,
+        TileClass::Airlock | TileClass::Machinery | TileClass::Mob => 3,
+    };
+    let mut sums = vec![0u32; width];
+    let mut best = (0, usize::MAX);
+    let mut center = None;
+    for y in 0..height {
+        let mut sum = 0;
+        for x in 0..width {
+            sums[x] += weight(grid[y * width + x]);
+            if y >= rows {
+                sums[x] -= weight(grid[(y - rows) * width + x]);
+            }
+            sum += sums[x];
+            if x >= cols {
+                sum -= sums[x - cols];
+            }
+            if x + 1 < cols || y + 1 < rows || sum == 0 || sum < best.0 {
+                continue;
+            }
+            let left = x + 1 - cols;
+            let bottom = height - 1 - y;
+            let dx = (2 * left + cols).abs_diff(width);
+            let dy = (2 * bottom + rows).abs_diff(height);
+            let distance = dx * dx + dy * dy;
+            if sum > best.0 || distance < best.1 {
+                best = (sum, distance);
+                center = Some([(left + cols / 2 + 1) as u32, (bottom + rows / 2 + 1) as u32]);
+            }
+        }
+    }
+    center
 }
 
 fn classify_tile(prefabs: &[DmmPrefabDto]) -> TileClass {
@@ -886,6 +938,32 @@ b
 a
 "}
 "#;
+
+    #[test]
+    fn first_editing_window_follows_the_station_on_the_requested_level() {
+        use TileClass::{Floor, Space};
+        assert_eq!(editing_center(&[Space; 6], 3, 2), None);
+        assert_eq!(editing_center(&[Floor; 6], 3, 2), Some([2, 2]));
+        let mut grid = vec![Space; 101 * 81];
+        // Top left in the minimap is north-west in the DM world.
+        for y in 0..23 {
+            grid[y * 101..y * 101 + 35].fill(Floor);
+        }
+        assert_eq!(editing_center(&grid, 101, 81), Some([18, 70]));
+        grid.reverse();
+        assert_eq!(editing_center(&grid, 101, 81), Some([84, 12]));
+        grid.fill(Floor);
+        assert_eq!(editing_center(&grid, 101, 81), Some([51, 41]));
+        let dmm = parse_dmm_str(
+            "\"a\" = (/turf/open/floor,/area)\n\"b\" = (/turf/open/space,/area)\n\n(1,1,3) = {\"\na\n\"}\n(1,1,7) = {\"\nb\n\"}\n",
+        )
+        .unwrap();
+        let first = summarize_parsed_dmm(&dmm, "test.dmm", 0).unwrap();
+        assert_eq!(first.z_level, 3);
+        assert_eq!(first.suggested_center, Some([1, 1]));
+        let other = summarize_parsed_dmm(&dmm, "test.dmm", 7).unwrap();
+        assert_eq!(other.suggested_center, None);
+    }
 
     #[test]
     fn standard_dmm_summary_minimap_tile_and_search() {

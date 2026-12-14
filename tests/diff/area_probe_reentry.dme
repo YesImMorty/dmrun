@@ -1,0 +1,77 @@
+// Turf.Enter may move the caller or transfer the turf to another area.
+// Record both the intermediate locations and the final accepted tile.
+/world
+    maxx = 4
+    maxy = 1
+    maxz = 1
+
+var/area/target
+var/area/elsewhere
+var/obj/moving
+var/turf/destination
+var/list/events
+var/mode
+var/grant
+var/mob/actor
+
+/proc/where(atom/a)
+    if(isnull(a))
+        return "-"
+    if(a == target)
+        return "A"
+    if(a == elsewhere)
+        return "B"
+    if(isarea(a))
+        return "S"
+    return "[a.x]"
+
+/turf/Enter(atom/movable/item,atom/old)
+    if(events)
+        events += "E[x]:[item==moving]/[where(item.loc)]/[isnull(usr)]"
+        if(x==2)
+            if(mode=="relocate")
+                item.loc = destination
+            if(mode=="reassign")
+                elsewhere.contents += src
+            events += "R[where(item?.loc)]"
+            return grant
+    return ..()
+
+/atom/Entered(atom/movable/item, atom/old)
+    if(events)
+        events += "[where(src)]ed([where(item?.loc)])"
+    return ..()
+
+/atom/Exited(atom/movable/item, atom/next)
+    if(events)
+        events += "[where(src)]out([where(item?.loc)])"
+    return ..()
+
+/proc/test(which, permit, movecall)
+    mode = which
+    grant = permit
+    var/turf/start = locate(1,1,1)
+    destination = locate(4,1,1)
+    target.contents += locate(2,1,1)
+    moving = new(start)
+    usr = actor
+    events = list()
+    var/ok = "-"
+    if(movecall)
+        ok = moving.Move(target)
+    else
+        moving.loc = target
+    world.log << "[which] allow=[permit] Move=[movecall] usr=[usr==actor] ok=[ok] alive=[!!moving] at=[where(moving?.loc)] parent=[where(moving?.loc?.loc)] [jointext(events, ",")]"
+    events = null
+    if(moving)
+        del(moving)
+/world/New()
+    actor = new /mob
+    target = new
+    elsewhere = new
+    target.contents += locate(3,1,1)
+    for(var/method in 0 to 1)
+        for(var/which in list("relocate","reassign"))
+            for(var/permit in 0 to 1)
+                test(which, permit, method)
+    del(world)

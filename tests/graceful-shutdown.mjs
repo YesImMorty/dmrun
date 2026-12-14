@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -32,6 +32,9 @@ writeFileSync(source, `var/savefile/Player
         shutdown()
     text2file("block directory creation", "state")
 /world/Del()
+    // Positive sleeps last at least one tick. Use a short finalizer tick so
+    // the deadline measures waking the ten-second normal loop on SIGTERM.
+    world.tick_lag = 1
     sleep(1)
     Player["stopped"] << "world saved"
     world.log << "world closing"
@@ -58,8 +61,8 @@ async function freePort() {
   return port;
 }
 
-function launch(directory, args) {
-  const child = spawn(binary, ['run', join(directory, 'shutdown.dme'), ...args]);
+function launch(directory, args, env = process.env) {
+  const child = spawn(binary, ['run', join(directory, 'shutdown.dme'), ...args], { env });
   const state = { child, exited: once(child, 'close'), output: '' };
   processes.push(state);
   for (const stream of [child.stdout, child.stderr]) {
@@ -108,6 +111,7 @@ try {
   await until(original, () => stopped(original), 4000);
   assert.deepEqual(await original.exited, [0, null], original.output);
   assert.match(original.output, /\[world\.log\] client logout/);
+  assert.match(original.output, /\[world\.log\] world closing/);
 
   const backup = join(scratch, 'backup');
   cpSync(world, backup, { recursive: true });
@@ -123,7 +127,38 @@ try {
   await until(blocked, () => stopped(blocked), 4000);
   assert.deepEqual(await blocked.exited, [1, null], blocked.output);
   assert.match(blocked.output, /Error: write savefile/);
-  console.log('PASS graceful shutdown signals, logout, savefile retry and backup recovery');
+
+  // An optional idle update can wait for storage to recover. Stage the target
+  // after boot, as the server compares its canonical path every ten seconds.
+  const idle = join(scratch, 'idle');
+  mkdirSync(idle);
+  writeFileSync(join(idle, 'shutdown.dme'), `/world/New()
+    var/savefile/F = new("state/player.sav")
+    F["name"] << "Janitor"
+    text2file("block directory creation", "state")
+    try
+        F.Flush()
+    catch
+        world.log << "flush failed"
+`);
+  const staged = join(idle, 'next');
+  const update = launch(idle, ['--http', String(await freePort()), '--auto-reboot-idle', '1'], {
+    ...process.env,
+    DMRUN_REBOOT_EXE: staged,
+    TEST_SAVE: join(idle, 'state', 'player.sav'),
+  });
+  await until(update, () => stopped(update) || update.output.includes('[world.log] flush failed'));
+  assert.ok(!stopped(update), update.output);
+  writeFileSync(staged, '#!/bin/sh\ntest -s "$TEST_SAVE"\n', { mode: 0o700 });
+  await until(update, () => stopped(update) || update.output.includes('idle reboot deferred'), 20000);
+  assert.ok(!stopped(update), update.output);
+  assert.doesNotMatch(update.output, /world\.Reboot\(\): restarting/);
+  unlinkSync(join(idle, 'state'));
+  await until(update, () => stopped(update));
+  assert.deepEqual(await update.exited, [0, null], update.output);
+  assert.match(update.output, /world\.Reboot\(\): switching binary/);
+  assert.match(readFileSync(join(idle, 'state', 'player.sav'), 'utf8'), /"Janitor"/);
+  console.log('PASS graceful shutdown signals, logout, savefile retry, backup recovery and idle update deferral');
 } finally {
   for (const socket of sockets) socket.close();
   for (const state of processes) {

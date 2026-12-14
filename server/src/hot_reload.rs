@@ -460,7 +460,8 @@ impl Runtime {
         if batch.arm {
             self.admin.arm();
         }
-        if batch.reboot {
+        // Successful preparation permanently closes admission for this round.
+        if batch.reboot && report.errors.is_empty() {
             if let Err(error) = vm.prepare_reboot() {
                 report.errors.push(error.msg);
             }

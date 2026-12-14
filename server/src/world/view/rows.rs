@@ -9,6 +9,12 @@ use std::sync::OnceLock;
 pub(super) const CACHE_BYTES: usize = 96 << 20;
 pub(super) const CACHE_ROWS: usize = 262_144;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXAMPLE_REUSE: Cell<bool> = const { Cell::new(true) };
+    pub(super) static EXAMPLE_HITS: Cell<usize> = const { Cell::new(0) };
+}
+
 #[derive(Default)]
 pub(super) struct Budget {
     pub bytes: Cell<usize>,
@@ -976,6 +982,9 @@ pub(super) struct Builder {
     world: Vec<WorldRow>,
     pass: u64,
     surface_types: Option<(usize, [Option<dm::objtree::NodeIndex>; 3])>,
+    // Bound the search to one candidate per rank and bucket. Interleaved
+    // turf and object types need not evict each other on every tile.
+    world_examples: [[Option<Handle>; 32]; 2],
     pub inputs: Vec<proof::Input>,
     pub buf: String,
 }
@@ -990,6 +999,56 @@ struct WorldRow {
 }
 
 impl Builder {
+    #[inline]
+    fn example_bucket(obj: &Obj) -> usize {
+        let area = if obj.kind == Kind::Turf { obj.loc.map_or(0, |id| id.0 as usize) } else { 0 };
+        (obj.ty.index() ^ area) & 31
+    }
+
+    fn common_appearance<'a>(
+        examples: &'a [[Option<Handle>; 32]; 2],
+        vm: &Vm,
+        id: ObjId,
+        placement: Placement,
+    ) -> Option<(&'a str, proof::Stamp)> {
+        let Placement::World { rank, .. } = placement else { return None };
+        #[cfg(test)]
+        if !EXAMPLE_REUSE.get() { return None; }
+        let obj = vm.obj(id)?;
+        // A bucket hit is not evidence of equality. All checks below
+        // still apply; labels, poses and witnesses stay per-object.
+        let example = examples.get(usize::from(rank))?[Self::example_bucket(obj)].as_ref()?;
+        let old = vm.obj(example.id)?;
+        // A simple witness certifies a scalar root with no child, list,
+        // dynamic resource or animation dependencies. Require the very
+        // same immutable defaults and exact own fields, including the
+        // sign of zero. Dynamic inputs outside the store are per-ID.
+        if obj.ty != old.ty || obj.kind != old.kind || obj.dir_mode != old.dir_mode
+            || !Rc::ptr_eq(&obj.vars.defaults, &old.vars.defaults)
+            || (obj.kind == Kind::Turf && obj.loc != old.loc)
+            || vm.ext.animations.contains_key(&id) || vm.vis_contents_lists.contains_key(&id)
+            || !example.witness.as_ref()?.inputs.simple_stamp()?.current(vm, old)
+        {
+            return None;
+        }
+        let fields = obj.vars.own.iter();
+        let previous = old.vars.own.iter();
+        if fields.len() > 8 || fields.len() != previous.len() { return None; }
+        for ((key, value), (prior_key, prior)) in fields.zip(previous) {
+            if key != prior_key { return None; }
+            match (value, prior) {
+                (Value::Null, Value::Null) => {}
+                (Value::Num(a), Value::Num(b)) if a.to_bits() == b.to_bits() => {}
+                _ => return None,
+            }
+        }
+        #[cfg(test)]
+        EXAMPLE_HITS.set(EXAMPLE_HITS.get() + 1);
+        // Both roots are dependency-free by construction. Give the new
+        // witness its own birth ID, revision and area stamp.
+        Some((&example.json[example.appearance.clone()], proof::Stamp::of(vm, obj)))
+    }
+
     #[inline]
     fn surface_types(&mut self, vm: &Vm) -> [Option<dm::objtree::NodeIndex>; 3] {
         let vm_id = vm as *const Vm as usize;
@@ -1008,6 +1067,7 @@ impl Builder {
     }
 
     pub fn finish_pass(&mut self) {
+        self.world_examples = Default::default();
         let mut index = 0;
         self.world.retain(|entry| {
             let keep = entry.pass == self.pass;
@@ -1079,6 +1139,15 @@ impl Builder {
                 proof::Proof::Revision(stamp, None) => Some(*stamp),
                 _ => None,
             };
+            if let Placement::World { rank, .. } = placement {
+                if let Some(slots) = self.world_examples.get_mut(usize::from(rank)) {
+                    if simple.is_some() && row.appearance.len() <= 4096 {
+                        if let Some(obj) = vm.obj(id).filter(|o| matches!(o.kind, Kind::Turf | Kind::Obj)) {
+                            slots[Self::example_bucket(obj)] = Some(row.clone());
+                        }
+                    }
+                }
+            }
             let entry = WorldRow {
                 row: row.clone(),
                 placement,
@@ -1264,9 +1333,18 @@ impl Builder {
         push_json_str(buf, &name);
         buf.push(',');
         let app_start = buf.len();
+        let mut simple = None;
         let drawn = if let Some((old, _)) = valid {
             buf.push_str(&old.json[old.appearance.clone()]);
             true
+        } else if let Some((app, stamp)) = hidden_vis.is_none()
+            .then(|| Self::common_appearance(&self.world_examples, vm, id, placement)).flatten()
+        {
+            buf.push_str(app);
+            simple = Some(stamp);
+            // A scalar root without an icon or other drawable fields can
+            // legitimately serialize to nothing. Keep its own witness.
+            !app.is_empty()
         } else {
             let surface = surface_tys.is_some_and(|tys| {
                 tys.into_iter().flatten().any(|parent| vm.is_subtype(obj_ty, parent))
@@ -1345,8 +1423,14 @@ impl Builder {
         };
         let witness = (hidden_vis.is_none() && budget.rows.get() < CACHE_ROWS && budget.bytes.get() + buf.len() < CACHE_BYTES)
             .then(|| {
+                #[cfg(test)]
+                if let Some(stamp) = simple {
+                    let capture = proof::Proof::capture(vm, id, &mut self.inputs);
+                    assert!(capture.as_ref().and_then(proof::Proof::simple_stamp) == Some(stamp));
+                }
                 valid
                     .map(|(_, w)| w.inputs.clone())
+                    .or_else(|| simple.map(|stamp| Rc::new(proof::Proof::Revision(stamp, None))))
                     .or_else(|| proof::Proof::capture(vm, id, &mut self.inputs).map(Rc::new))
             })
             .flatten()

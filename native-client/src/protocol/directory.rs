@@ -196,22 +196,56 @@ pub fn normalize_directory_mirror_url(raw: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-/// Parse a directory JSON document (`{"servers":[...]}` or a bare `[...]` array).
+/// Parse a directory document, including legacy mirror-only discovery metadata.
 pub fn parse_directory_json(text: &str) -> Result<DirectoryResponse, String> {
+    parse_directory_document(text, false)
+}
+
+fn parse_directory_document(text: &str, require_servers: bool) -> Result<DirectoryResponse, String> {
     let raw: Value =
         serde_json::from_str(text).map_err(|e| format!("Invalid directory JSON: {e}"))?;
-    if raw.is_array() {
+    let mut directory = if raw.is_array() {
         let servers: Vec<DirectoryServerEntry> =
             serde_json::from_value(raw).map_err(|e| format!("Invalid server list JSON: {e}"))?;
-        Ok(DirectoryResponse {
+        DirectoryResponse {
             servers,
             ..Default::default()
-        })
-    } else if raw.is_object() {
-        serde_json::from_value(raw).map_err(|e| format!("Invalid directory response JSON: {e}"))
+        }
+    } else if raw.is_object() && (!require_servers || raw.get("servers").is_some_and(Value::is_array)) {
+        serde_json::from_value(raw).map_err(|e| format!("Invalid directory response JSON: {e}"))?
     } else {
-        Err("Directory JSON must be an object or server array".to_string())
+        return Err("Directory JSON must contain a server array".to_string());
+    };
+    if require_servers && !directory.servers.is_empty() {
+        directory.servers.retain(|s| usable_station_address(&s.address));
+        if directory.servers.is_empty() {
+            return Err("Directory has no usable addresses".to_string());
+        }
     }
+    Ok(directory)
+}
+
+// Accept legacy bare hosts as well as the launcher's supported schemes.
+// Parse only for validation. Keep the original scheme, port and mount path.
+fn usable_station_address(raw: &str) -> bool {
+    let address = raw.trim();
+    let endpoint = match address.split_once("://") {
+        Some((scheme, rest)) => {
+            if !matches!(scheme.to_ascii_lowercase().as_str(),
+                "http" | "https" | "ws" | "wss" | "byond" | "dmrun" | "dmruns") {
+                return false;
+            }
+            rest
+        }
+        None => address,
+    };
+    if endpoint.is_empty() || endpoint.starts_with('/') || endpoint.contains('\\')
+        || endpoint.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    url::Url::parse(&format!("https://{endpoint}")).is_ok_and(|url| {
+        url.has_host() && url.username().is_empty() && url.password().is_none() && url.port() != Some(0)
+    })
 }
 
 /// Aggregated result from querying multiple federated Hubs/mirrors in parallel.
@@ -620,7 +654,8 @@ fn fetch_directory_single(agent: &ureq::Agent, url: &str) -> Result<DirectoryRes
         bytes = decoded;
     }
     let text = String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
-    parse_directory_json(&text)
+    // A metadata-only document cannot satisfy a server list request. Try another mirror.
+    parse_directory_document(&text, true)
 }
 
 /// Fetch a community server's custom hero banner image safely.
@@ -679,6 +714,29 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn directory_distinguishes_empty_lists_from_malformed_mirrors() {
+        let cases: Value = serde_json::from_str(include_str!("../../tests/launcher-addresses.json")).unwrap();
+        for key in ["valid", "invalid"] {
+            for address in cases[key].as_array().unwrap() {
+                let body = serde_json::json!([{ "address": address }]).to_string();
+                assert_eq!(parse_directory_document(&body, true).is_ok(), key == "valid", "{address}");
+                if key == "valid" {
+                    assert!(crate::protocol::parse_address(address.as_str().unwrap()).is_ok(), "{address}");
+                }
+            }
+        }
+        for bad in [
+            r#"{}"#, r#"{"error":"maintenance"}"#, r#"{"servers":null}"#, r#"{"mirrors":[]}"#,
+            r#"{"servers":[{"name":"admin list","play_url":"https://example.test/"}]}"#,
+        ] {
+            assert!(parse_directory_document(bad, true).is_err());
+        }
+        for empty in ["[]", r#"{"servers":[]}"#] {
+            assert!(parse_directory_document(empty, true).unwrap().servers.is_empty());
+        }
+    }
 
     #[test]
     fn parses_optional_web_url_and_resolves_browser_play_url() {

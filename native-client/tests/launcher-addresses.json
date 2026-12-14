@@ -1,0 +1,24 @@
+{
+  "valid": [
+    "https://station.example/play/",
+    "测试站点.example:8380",
+    "wss://station.example:443/world",
+    "127.0.0.1:8380",
+    "byond://classic.example:80",
+    "byond://[::1]:8382",
+    "byond://[::1]",
+    "dmrun://localhost:8380"
+  ],
+  "invalid": [
+    "",
+    "https://",
+    "byond://",
+    "byond://:8382",
+    "byond://[::1]:0",
+    "not a host",
+    "/relative/path",
+    "https://station.example:99999",
+    "https://user@station.example/",
+    "ftp://station.example"
+  ]
+}

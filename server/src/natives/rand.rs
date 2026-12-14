@@ -21,6 +21,16 @@ pub fn seed(n: u64) {
     RNG.with(|r| r.set(n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1));
 }
 
+/// The xorshift cursor advances on each draw. Re-seeding would repeat the
+/// beginning of the round after every restore.
+pub(crate) fn rng_cursor() -> u64 {
+    RNG.with(Cell::get)
+}
+
+pub(crate) fn restore_rng_cursor(cursor: std::num::NonZeroU64) {
+    RNG.with(|r| r.set(cursor.get()));
+}
+
 pub fn rand_below(n: u32) -> u32 {
     if n == 0 {
         0
