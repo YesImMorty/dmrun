@@ -16,6 +16,10 @@ Instead:
 
 ## 2. NixOS Runtime Compatibility
 
+For x86-64 NixOS without `nix-ld`, use the [pinned portable client package](../../../nix/portable-client.md).
+It configures the ELF loader for the launcher, WebView host and game engine together.
+The launcher alone may start with a direct loader while Studio playtesting fails to start the engine.
+
 On **NixOS**, start the client with `dmrun-client-launcher.sh` or `run-dmrun-client.sh`.
 
 1. The launcher discovers installed 64-bit graphics libraries under `/run/opengl-driver/lib` and `/nix/store`. If dependencies are missing it also looks for ALSA and the GTK, GLib and Cairo libraries used by WebKitGTK 4.1. Existing `LD_LIBRARY_PATH` entries keep priority. Install the relevant Nix packages first. The launcher only locates libraries already present.
