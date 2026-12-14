@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "dmrun-client"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "brotli",
  "bytemuck",
