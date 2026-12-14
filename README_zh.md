@@ -22,7 +22,10 @@
 
 DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）代码库**（如 `/tg/station`、NovaSector、Goonstation 等大型 Space Station 13 项目），提供完整的现代服务端与客户端方案：
 
-- **高性能 64 位服务端（`server/`）** — 用 Rust 重写，告别 32 位内存上限和老旧解释器卡顿；脚本运行比原版 BYOND 516 快近 9 倍，单服可轻松支撑**几百人同时在线**，支持缓存秒启、不停服热重载以及内置 `rust-g`。
+- **高性能 64 位服务端（`server/`）** — 用 Rust 重写，告别 32 位内存上限和老旧解释器卡顿；脚本运行比原版 BYOND 516 快近 9 倍，内置 `rust-g` 与可选 Cranelift JIT，单服可轻松支撑**几百人同时在线**。
+- **DM 代码与资源不停服热更新** — 支持在回合运行中直接热更新修改后的 DM 过程（proc）、`.dmi` 精灵资源、`.dmf` 皮肤与翻译（`--hot-reload`、`POST /admin/reload` 或 `SIGUSR1`），无需重启或踢出玩家；修改在后台线程增量解析并于 tick 间隙平滑切换，已挂起协程安全跑完旧栈帧，新调用立即执行新代码。
+- **世界内存快照秒启与几秒换局** — 结合持久化 `.dmrunc` 编译缓存（热解析仅 **0.15 秒**）、默认开启的 `--fast-init` 空服初始化加速，以及结构化 `.dmsnap` 世界堆快照（`--save-snapshot` / `--load-snapshot`），可将初始化完成的世界直接恢复进内存、跳过 `world/New()` 与地图对象构造，实现**几秒完成启动与换局**。
+- **超低占用的确定性整局录像（`.dmreplay`）** — 通过记录确定性随机种子、压缩后的玩家输入/会话事件流以及周期性 SHA-256 状态校验点来保存整局游戏（`--record-replay` / `--replay`），而非录制庞大视频或逐帧状态转储，**一整局录像占用空间极小**，未开启时零开销，并支持精确回放、校验与 Bug 复现。
 - **免安装网页客户端（`client/`）** — 打开浏览器就能玩，支持显卡硬件渲染、可选柔和光影、完整 TGUI 窗口、暗色界面与音效。
 - **跨平台原生桌面客户端（`native-client/`）** — 支持 Windows 与 Linux，现代显卡加速（稳定 60–144+ FPS），自带服务器大厅与空间音效。
 - **联邦化 Hub 与全链路镜像站支持** — 不依赖单一中心节点：社区可以自建独立的联邦 Hub 互通服务器列表，服务器大厅、网页门户与客户端下载全部支持配置区域镜像站并自动故障切换，各地玩家都能高速直连。
@@ -115,8 +118,10 @@ cargo build --locked --release -p dmrun
 ```
 
 - 通过 `-D NAME[=VALUE]` 传入预处理器宏（如 `-D CBT`），也可写入游戏目录的 `dmrun.toml` 或 `dmrun.json`。
-- 首次编译会把对象树和 GAGS 图像缓存写入 `data/dmrun-cache/`（可用 `DMRUN_CACHE_DIR` 指定路径，或 `--no-cache` / `DMRUN_CACHE=0` 禁用）。
-- 启用 `--hot-reload`（或通过 `POST /admin/reload` / `SIGUSR1`）可在不中断当前回合的情况下热重载修改后的 DM 过程、媒体、皮肤与翻译。
+- 首次编译会把对象树和 GAGS 图像缓存写入 `data/dmrun-cache/`（可用 `DMRUN_CACHE_DIR` 指定路径、`dmrun prewarm` 预先预热，或 `--no-cache` / `DMRUN_CACHE=0` 禁用）。
+- 启用 `--hot-reload`（或通过 `POST /admin/reload` / `SIGUSR1`）可在不中断当前回合的情况下实时热更新修改后的 DM 过程、媒体、皮肤与翻译。
+- 使用 `--save-snapshot world.dmsnap` / `--load-snapshot world.dmsnap` 可将已初始化的世界堆保存并直接载入内存，配合默认启用的 `--fast-init` 初始化加速，大幅缩短开服与换局耗时至数秒。
+- 使用 `--record-replay round.dmreplay` 可极低空间占用录制整局录像，通过 `--replay round.dmreplay --replay-verify`（或 `--replay-inspect`）进行确定性回放与校验。
 - 仅运行无头服务端基准或验证：`dmrun run world.dme --headless --fast --ticks 1000`。
 
 ### Linux 生产构建（jemalloc + Cranelift JIT）

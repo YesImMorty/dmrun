@@ -22,7 +22,10 @@
 
 DMRun runs unmodified DreamMaker (`.dme`) worlds — including full-scale Space Station 13 codebases like `/tg/station`, NovaSector, and Goonstation — on a modern 64-bit Rust server, with:
 
-- **Fast 64-Bit Server (`server/`)** — Runs DM code ~9× faster than BYOND 516, with no 32-bit memory ceiling. Built to host **hundreds of players on one server**, with near-instant cached restarts, live hot reload, and built-in `rust-g`.
+- **Fast 64-Bit Server (`server/`)** — Runs DM code ~9× faster than BYOND 516, with no 32-bit memory ceiling. Built to host **hundreds of players on one server**, with built-in `rust-g` and optional Cranelift JIT.
+- **Live DM Code & Asset Hot Reload** — Patch DM procs, `.dmi` sprites/media, `.dmf` skins, and translations **while a round is live** (`--hot-reload`, `POST /admin/reload`, or `SIGUSR1`) without rebooting or kicking players. Changes compile off-thread and swap cleanly between ticks: in-flight coroutines finish on their existing frames while new calls immediately execute the updated DM code.
+- **In-Memory Snapshot Boot & Few-Second Round Restarts** — Combines persistent `.dmrunc` compile caches (**0.15 s** warm parse), automatic `--fast-init` subsystem boot acceleration, and structured `.dmsnap` world-heap snapshots (`--save-snapshot` / `--load-snapshot`) that restore the pre-initialized world straight into memory — skipping `world/New()` and turning round changes into **just a few seconds**.
+- **Ultra-Compact Deterministic Round Replays** — Records entire rounds into zlib-compressed `.dmreplay` binary archives (`--record-replay` / `--replay`) using the deterministic RNG seed, compact player input/session events, and periodic SHA-256 state checkpoints. A full round takes **very little disk space** compared to video or frame dumps, adds zero overhead when disabled, and enables exact playback and bug reproduction.
 - **Zero-Install Web Client (`client/`)** — Play straight in a modern browser with hardware-accelerated graphics, optional soft shadows and lighting effects, full TGUI windows, dark mode, and audio.
 - **Native Desktop Client (`native-client/`)** — Cross-platform Windows & Linux app with modern GPU acceleration (60–144+ FPS), a built-in server launcher, and spatial audio.
 - **Federated Hub & Full Mirror Support** — No single point of failure: communities can self-host independent federated hubs, and everything — server listings, web portal, and client downloads — works seamlessly through regional mirrors with automatic failover.
@@ -115,8 +118,10 @@ Open `http://127.0.0.1:8380/` in your browser. Join with two tabs using English 
 ```
 
 - Pass `-D NAME[=VALUE]` for preprocessor defines (e.g. `-D CBT`), or declare defaults in `dmrun.toml` / `dmrun.json`.
-- Compiled object trees and GAGS pixel caches are stored in `data/dmrun-cache/` (override with `DMRUN_CACHE_DIR`, disable with `--no-cache` or `DMRUN_CACHE=0`).
-- Use `--hot-reload` (or `POST /admin/reload` / `SIGUSR1`) to reload modified DM procs, media, skins, and translations without restarting the round.
+- Compiled object trees and GAGS pixel caches are stored in `data/dmrun-cache/` (override with `DMRUN_CACHE_DIR`, pre-build via `dmrun prewarm`, or disable with `--no-cache` / `DMRUN_CACHE=0`).
+- Use `--hot-reload` (or `POST /admin/reload` / `SIGUSR1`) to hot-patch modified DM procs, media, skins, and translations live without restarting the round.
+- Use `--save-snapshot world.dmsnap` and `--load-snapshot world.dmsnap` to capture and restore a pre-initialized world heap straight into memory for few-second startups and round restarts (paired with automatic `--fast-init` empty-world boot acceleration).
+- Use `--record-replay round.dmreplay` to record a full round in minimal storage, and `--replay round.dmreplay --replay-verify` (or `--replay-inspect`) for deterministic playback and checksum verification.
 - For headless benchmarking or CI checks: `dmrun run world.dme --headless --fast --ticks 1000`.
 
 ### Production Build (Linux with jemalloc + Cranelift JIT)
