@@ -33,7 +33,7 @@ import {
   normalizeLocale,
   resolveLocaleDict,
 } from './i18n-locales.js';
-import { renderMarkdownInto } from './markdown-lite.js';
+import { renderMarkdownInto, selectLocalizedReleaseNotes } from './markdown-lite.js';
 import { type CardContext, syncStationCards } from './launcher-cards.js';
 import { ICONS } from './launcher-icons.js';
 import { LAUNCHER_COPY, type CopyKey } from './launcher-copy.js';
@@ -2789,7 +2789,7 @@ export class LauncherApp {
         notesSum.textContent = this.t('historyNotesToggle');
         const notesBody = this.doc.createElement('div');
         notesBody.className = 'dm-history-notes-body dm-md-body';
-        renderMarkdownInto(this.doc, notesBody, entry.releaseNotes);
+        renderMarkdownInto(this.doc, notesBody, selectLocalizedReleaseNotes(entry.releaseNotes, this.locale));
         notesWrap.append(notesSum, notesBody);
         body.append(notesWrap);
       }
@@ -2836,7 +2836,7 @@ export class LauncherApp {
       const clBody = this.doc.createElement('div');
       clBody.id = 'dm-web-changelog-body';
       clBody.className = 'dm-changelog-body dm-md-body';
-      renderMarkdownInto(this.doc, clBody, this.releases.releaseNotes);
+      renderMarkdownInto(this.doc, clBody, selectLocalizedReleaseNotes(this.releases.releaseNotes, this.locale));
 
       clCard.append(clHead, clBody);
       wrap.append(clCard);
@@ -4341,7 +4341,7 @@ export class LauncherApp {
     mdWrap.id = 'dm-changelog-modal-body';
     mdWrap.className = 'dm-changelog-body dm-changelog-modal-scroll dm-md-body';
     if (notesMd) {
-      renderMarkdownInto(this.doc, mdWrap, notesMd);
+      renderMarkdownInto(this.doc, mdWrap, selectLocalizedReleaseNotes(notesMd, this.locale));
     } else {
       const empty = this.doc.createElement('p');
       empty.className = 'dm-md-p';

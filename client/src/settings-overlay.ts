@@ -25,7 +25,7 @@ import {
   resolveLocaleDict,
   type Locale,
 } from './i18n-locales.js';
-import { renderMarkdownInto } from './markdown-lite.js';
+import { renderMarkdownInto, selectLocalizedReleaseNotes } from './markdown-lite.js';
 
 export type SettingsSectionFilter = 'all' | 'general' | 'display' | 'audio' | 'telemetry' | 'network' | 'update';
 export type MapScalingMode = 'fit' | 'integer' | 'pixel';
@@ -2835,7 +2835,7 @@ export class SettingsOverlay {
     if (u?.releaseNotes) {
       const notesHead = this.el('div', 'dm-setting-meta', this.t('updaterNotesTitle'));
       const notes = this.el('div', 'dm-updater-notes dm-md-body');
-      renderMarkdownInto(this.doc, notes, u.releaseNotes);
+      renderMarkdownInto(this.doc, notes, selectLocalizedReleaseNotes(u.releaseNotes, this.state.locale));
       card.append(notesHead, notes);
     }
 

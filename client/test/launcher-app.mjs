@@ -29,7 +29,7 @@ import {
   usableStationAddress,
 } from '../dist/launcher-app.js';
 import { SUPPORTED_LOCALES } from '../dist/i18n-locales.js';
-import { renderMarkdownInto } from '../dist/markdown-lite.js';
+import { renderMarkdownInto, selectLocalizedReleaseNotes } from '../dist/markdown-lite.js';
 import { SettingsOverlay } from '../dist/settings-overlay.js';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -1428,6 +1428,198 @@ test('Markdown release notes render safely in Settings, Desktop Changelog modal,
   app.closeModals();
   app.dispose();
   overlay.dispose();
+});
+
+test('selectLocalizedReleaseNotes switches bilingual changelogs automatically between Chinese and English across UI surfaces', async (t) => {
+  const { document } = setupDom(t);
+
+  const headedNotes = [
+    '## DMRun v0.1.22',
+    '',
+    '### English',
+    '',
+    '#### World Builder',
+    '- Playtest rooms live in an isolated world process.',
+    '',
+    '---',
+    '',
+    '### 简体中文',
+    '',
+    '#### 世界建造',
+    '- 在独立世界进程中实时试玩房间。',
+  ].join('\n');
+
+  const hrNotes = [
+    '- Fixed SIDE_MAP character depth sorting in both desktop and web clients.',
+    '- Added federated Hub registry validation.',
+    '',
+    '---',
+    '',
+    '- 修复桌面端与网页端在 SIDE_MAP 模式下的角色图层遮挡问题。',
+    '- 新增联邦化 Hub 注册表校验。',
+  ].join('\n');
+
+  const monoNotes = '- Single-language hotfix for connection timeouts.';
+
+  // 1. Explicit English / 简体中文 headings
+  const zhHeaded = selectLocalizedReleaseNotes(headedNotes, 'zh-Hans');
+  assert.match(zhHeaded, /DMRun v0\.1\.22/);
+  assert.match(zhHeaded, /世界建造/);
+  assert.doesNotMatch(zhHeaded, /World Builder/);
+  assert.doesNotMatch(zhHeaded, /### 简体中文/);
+
+  const zhHantHeaded = selectLocalizedReleaseNotes(headedNotes, 'zh-Hant');
+  assert.match(zhHantHeaded, /世界建造/);
+  assert.doesNotMatch(zhHantHeaded, /World Builder/);
+
+  for (const loc of ['en', 'ja', 'ko', 'ru', 'es']) {
+    const enHeaded = selectLocalizedReleaseNotes(headedNotes, loc);
+    assert.match(enHeaded, /DMRun v0\.1\.22/);
+    assert.match(enHeaded, /World Builder/);
+    assert.doesNotMatch(enHeaded, /世界建造/);
+    assert.doesNotMatch(enHeaded, /### English/);
+  }
+
+  // 2. Horizontal-rule separated bilingual notes (v0.1.21 style)
+  const zhHr = selectLocalizedReleaseNotes(hrNotes, 'zh-Hans');
+  assert.match(zhHr, /图层遮挡问题/);
+  assert.doesNotMatch(zhHr, /depth sorting/);
+
+  const enHr = selectLocalizedReleaseNotes(hrNotes, 'en');
+  assert.match(enHr, /depth sorting/);
+  assert.doesNotMatch(enHr, /图层遮挡问题/);
+
+  const jaHr = selectLocalizedReleaseNotes(hrNotes, 'ja');
+  assert.match(jaHr, /depth sorting/);
+  assert.doesNotMatch(jaHr, /图层遮挡问题/);
+
+  // 3. Monolingual notes remain intact
+  assert.equal(selectLocalizedReleaseNotes(monoNotes, 'zh-Hans'), monoNotes);
+  assert.equal(selectLocalizedReleaseNotes(monoNotes, 'en'), monoNotes);
+
+  // 4. LauncherApp dynamically switches changelog, release history, modal, and SettingsOverlay on setLocale()
+  const adapter = new WebLauncherAdapter({
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/v1/releases')) {
+        return {
+          ok: true,
+          json: async () => ({
+            version: '0.1.22',
+            published_at: '2026-12-14T05:00:00Z',
+            release_notes: headedNotes,
+            artifacts: [
+              {
+                platform: 'windows',
+                label: 'Windows Installer (.exe)',
+                label_zh: 'Windows 安装包 (.exe)',
+                filename: 'DMRun-Client-Setup-x86_64.exe',
+                urls: {
+                  cn: 'https://mirror.example.org/releases/DMRun-Client-Setup-x86_64.exe',
+                  global: 'https://dmrun.org/releases/DMRun-Client-Setup-x86_64.exe',
+                },
+              },
+            ],
+            history: [
+              {
+                version: '0.1.22',
+                tag: 'v0.1.22',
+                published_at: '2026-12-14T05:00:00Z',
+                is_latest: true,
+                release_notes: headedNotes,
+                artifacts: [
+                  {
+                    platform: 'windows',
+                    label: 'Windows Installer (.exe)',
+                    label_zh: 'Windows 安装包 (.exe)',
+                    filename: 'DMRun-Client-Setup-x86_64.exe',
+                    urls: {
+                      cn: 'https://mirror.example.org/releases/v0.1.22/DMRun-Client-Setup-x86_64.exe',
+                      global: 'https://dmrun.org/releases/v0.1.22/DMRun-Client-Setup-x86_64.exe',
+                    },
+                  },
+                ],
+              },
+              {
+                version: '0.1.21',
+                tag: 'v0.1.21',
+                published_at: '2026-12-13T09:00:00Z',
+                is_latest: false,
+                release_notes: hrNotes,
+                artifacts: [
+                  {
+                    platform: 'windows',
+                    label: 'Windows Installer (.exe)',
+                    label_zh: 'Windows 安装包 (.exe)',
+                    filename: 'DMRun-Client-Setup-x86_64.exe',
+                    urls: {
+                      cn: 'https://mirror.example.org/releases/v0.1.21/DMRun-Client-Setup-x86_64.exe',
+                      global: 'https://dmrun.org/releases/v0.1.21/DMRun-Client-Setup-x86_64.exe',
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+    storage: null,
+  });
+
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  app.selectTab('download');
+
+  const v21HistoryNotes = () =>
+    document.querySelector('[data-history-tag="v0.1.21"] .dm-history-notes-body')?.textContent ?? '';
+  assert.match(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /世界建造/);
+  assert.doesNotMatch(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /World Builder/);
+  assert.match(v21HistoryNotes(), /图层遮挡问题/);
+  assert.doesNotMatch(v21HistoryNotes(), /depth sorting/);
+
+  app.setLocale('en');
+  assert.match(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /World Builder/);
+  assert.doesNotMatch(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /世界建造/);
+  assert.match(v21HistoryNotes(), /depth sorting/);
+  assert.doesNotMatch(v21HistoryNotes(), /图层遮挡问题/);
+
+  app.setLocale('ja');
+  assert.match(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /World Builder/);
+  assert.doesNotMatch(document.getElementById('dm-web-changelog-body')?.textContent ?? '', /世界建造/);
+
+  document.getElementById('dm-download-changelog-btn')?.click();
+  assert.match(document.getElementById('dm-changelog-modal-body')?.textContent ?? '', /World Builder/);
+  assert.doesNotMatch(document.getElementById('dm-changelog-modal-body')?.textContent ?? '', /世界建造/);
+  app.closeModals();
+
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('settings'),
+    isNative: true,
+    locale: 'en',
+    callbacks: { onUpdateSettings: () => {}, onSetTelemetryStream: () => {} },
+  });
+  overlay.open('update');
+  overlay.applyUpdaterState({
+    t: 'updater_state',
+    status: 'available',
+    currentVersion: '0.1.21',
+    latestVersion: '0.1.22',
+    releaseNotes: headedNotes,
+  });
+  assert.match(document.querySelector('#dm-settings-updater-card .dm-updater-notes')?.textContent ?? '', /World Builder/);
+  assert.doesNotMatch(document.querySelector('#dm-settings-updater-card .dm-updater-notes')?.textContent ?? '', /世界建造/);
+  overlay.setLocale('zh-Hans');
+  assert.match(document.querySelector('#dm-settings-updater-card .dm-updater-notes')?.textContent ?? '', /世界建造/);
+  assert.doesNotMatch(document.querySelector('#dm-settings-updater-card .dm-updater-notes')?.textContent ?? '', /World Builder/);
+  overlay.dispose();
+  app.dispose();
 });
 
 test('WebLauncherAdapter defaults to empty favorites and prunes legacy cached Local DMRun Server without removing custom favorites', async (t) => {
