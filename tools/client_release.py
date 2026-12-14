@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tarfile
+import time
 import tomllib
 import zipfile
 
@@ -274,6 +275,14 @@ def publish(root, tag, commit, files, repo, *, from_branch=False):
     target = version_key(tag[1:])
     preview = not target[3]
 
+    # GitHub's paginated list and gh's lookup by tag can lag independently.
+    # Only poll reads. A failed write may already have taken effect.
+    def attempts(delays=(1, 2, 4, 8, 8)):
+        yield
+        for delay in delays:
+            time.sleep(delay)
+            yield
+
     def api(resource, *options):
         return json.loads(gh("api", f"repos/{repo}/{resource}", *options))
 
@@ -315,7 +324,11 @@ def publish(root, tag, commit, files, repo, *, from_branch=False):
             found.add(name)
         return sorted(files.keys() - found)
 
-    existing = release(pages(repo, "releases"))
+    # Give a previous interrupted run's draft a chance to appear before creating one.
+    for _ in attempts((2, 4)):
+        existing = release(pages(repo, "releases"))
+        if existing:
+            break
     if existing:
         pending = missing(existing)
         if existing["draft"] is False:
@@ -329,24 +342,46 @@ def publish(root, tag, commit, files, repo, *, from_branch=False):
         body = ["--notes", notes] if notes else ["--generate-notes"]
         gh("release", "create", tag, "-R", repo, "--draft", "--verify-tag", "--target", commit,
            "--title", "DMRun " + tag, *(["--prerelease"] if preview else []), *body)
-        existing = release(pages(repo, "releases"))
+        for _ in attempts():
+            existing = release(pages(repo, "releases"))
+            if existing:
+                break
         require(existing and existing["draft"] is True, "could not confirm release draft")
         pending = missing(existing)
     if pending:
+        # upload resolves the tag itself. Confirm it sees the same draft first.
+        for _ in attempts():
+            try:
+                view = json.loads(gh("release", "view", tag, "-R", repo, "--json",
+                                     "databaseId,tagName,isDraft,isPrerelease"))
+            except subprocess.CalledProcessError:
+                continue
+            require(view["databaseId"] == existing["id"] and view["tagName"] == tag
+                    and view["isDraft"] is True and view["isPrerelease"] is preview, "draft changed")
+            break
+        else:
+            raise ValueError("could not confirm release draft for upload")
         verify_tag()
         gh("release", "upload", tag, "-R", repo, *(str(root / name) for name in pending))
-    draft = release(pages(repo, "releases"))
-    require(draft and draft["id"] == existing["id"] and draft["draft"] is True, "draft changed")
-    # Read all pages again *after* uploading. Older maintenance and preview builds can still be
-    # published by tag, but must not move the stable download channel used by Hub and the client.
-    records = list(pages(repo, "releases"))
-    require(release(records) == draft, "release changed before publication")
+    for _ in attempts():
+        draft = release(pages(repo, "releases"))
+        if draft is None:
+            continue
+        require(draft["id"] == existing["id"] and draft["draft"] is True
+                and draft["author"]["id"] == existing["author"]["id"], "draft changed")
+        # Recompute promotion from a complete scan after any visibility delay.
+        records = list(pages(repo, "releases"))
+        current = release(records)
+        if current is None:
+            continue
+        require(current == draft, "release changed before publication")
+        if not missing(draft):
+            break
+    else:
+        raise ValueError("could not confirm release draft or draft asset set incomplete")
     latest = not preview and all(target > key for key, _ in stable_releases(records))
-    # A paginated history scan can take time. Check the actual draft payloads
-    # and the protected tag after that scan, immediately before publishing.
-    require(not missing(draft), "draft asset set incomplete")
     verify_tag()
-    published = api(f"releases/{draft['id']}", "-X", "PATCH", "-F", "draft=false", "-f",
+    published = api(f"releases/{draft['id']}", "-X", "PATCH", "-F", "draft=false", "-f", "tag_name=" + tag, "-f",
                     "make_latest=" + ("true" if latest else "false"))
     require(published["draft"] is False and published["tag_name"] == tag and published["id"] == draft["id"]
             and published["prerelease"] is preview, "unexpected publication result")

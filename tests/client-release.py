@@ -291,6 +291,9 @@ class Publication(Assets):
         self.assets = {}
         self.log = []
         self.change = None
+        sleeper = patch.object(release.time, "sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
         fake = patch.object(release, "gh", side_effect=self.respond)
         fake.start()
         self.addCleanup(fake.stop)
@@ -302,6 +305,10 @@ class Publication(Assets):
         self.assertNotIn("--clobber", args)
         if args[0] == "release":
             self.assertEqual(args[2:5], (self.release_tag, "-R", "local/example"))
+            if args[1] == "view":
+                self.assertEqual(args[5:], ("--json", "databaseId,tagName,isDraft,isPrerelease"))
+                return json.dumps(dict(databaseId=self.record["id"], tagName=self.record["tag_name"],
+                                       isDraft=self.record["draft"], isPrerelease=self.record["prerelease"]))
             self.log.append(args[1])
             if args[1] == "create":
                 self.assertIsNone(self.record)
@@ -309,7 +316,7 @@ class Publication(Assets):
                 self.assertIn("--verify-tag", args)
                 if self.tag == TAG_OBJ:
                     self.assertEqual(args[args.index("--notes") + 1], "existing notes")
-                self.record = {"id": 37, "draft": True, "tag_name": self.release_tag,
+                self.record = {"id": 37, "author": {"id": 9}, "draft": True, "tag_name": self.release_tag,
                                "prerelease": "--prerelease" in args}
             else:
                 self.assertTrue(self.record["draft"])
@@ -340,7 +347,8 @@ class Publication(Assets):
             return json.dumps({"message": "existing notes\n-----BEGIN PGP SIGNATURE-----\nstub",
                                "object": {"type": "commit", "sha": SHA}})
         if endpoint == "releases/37":
-            self.assertEqual(args[2:-1], ("-X", "PATCH", "-F", "draft=false", "-f"))
+            self.assertEqual(args[2:-1], ("-X", "PATCH", "-F", "draft=false", "-f",
+                                          "tag_name=" + self.release_tag, "-f"))
             self.assertIn(args[-1], ("make_latest=true", "make_latest=false"))
             self.latest = args[-1] == "make_latest=true"
             self.assertTrue(self.record["draft"])
@@ -447,6 +455,81 @@ class Publication(Assets):
         with self.assertRaisesRegex(ValueError, "tested commit"):
             self.publish()
         self.assertEqual(self.log, [])
+
+    def test_delayed_reads_never_repeat_writes(self):
+        delays = ["create", "create", "view", "upload", "assets"]
+
+        def delayed(*args):
+            if delays and self.log and args[1].endswith("/releases?per_page=100") and self.log[-1] == delays[0]:
+                delays.pop(0)
+                return "[[]]"
+            if delays and args[:2] == ("release", "view") and delays[0] == "view":
+                delays.pop(0)
+                raise subprocess.CalledProcessError(1, args)
+            if delays and args[1].endswith("/assets?per_page=100") and delays[0] == "assets":
+                delays.pop(0)
+                return "[[]]"
+            return self.respond(*args)
+
+        release.gh.side_effect = delayed
+        self.publish()
+        self.assertEqual(delays, [])
+        self.assertEqual(self.log, ["create", "upload", "publish"])
+
+    def test_invisible_draft_times_out_without_recreating(self):
+        def invisible(*args):
+            if args[1].endswith("/releases?per_page=100"):
+                return "[[]]"
+            return self.respond(*args)
+
+        release.gh.side_effect = invisible
+        with self.assertRaisesRegex(ValueError, "could not confirm"):
+            self.publish()
+        self.assertLessEqual(self.sleep.call_count, 10)
+        self.assertEqual(self.log, ["create"])
+
+    def test_recent_draft_becomes_visible_before_create(self):
+        self.record = dict(id=37, author={"id": 9}, tag_name=TAG, draft=True, prerelease=False)
+
+        def stale(*args):
+            if args[1].endswith("/releases?per_page=100") and not self.sleep.called:
+                return "[[]]"
+            return self.respond(*args)
+
+        release.gh.side_effect = stale
+        self.publish()
+        self.assertEqual(self.log, ["upload", "publish"])
+
+    def test_lost_upload_response_does_not_retry_write(self):
+        def interrupted(*args):
+            response = self.respond(*args)
+            if args[:2] == ("release", "upload"):
+                raise subprocess.CalledProcessError(1, args)
+            return response
+
+        release.gh.side_effect = interrupted
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual(self.log, ["create", "upload"])
+        self.publish()
+        self.assertEqual(self.log, ["create", "upload", "publish"])
+
+    def test_wrong_draft_resolved_by_upload_lookup_is_rejected(self):
+        def redirected(*args):
+            if args[:2] == ("release", "view"):
+                return json.dumps(dict(databaseId=38, tagName=TAG, isDraft=True, isPrerelease=False))
+            return self.respond(*args)
+
+        release.gh.side_effect = redirected
+        with self.assertRaisesRegex(ValueError, "draft changed"):
+            self.publish()
+        self.assertEqual(self.log, ["create"])
+
+    def test_changed_author_during_upload_is_rejected(self):
+        self.change = lambda: self.record["author"].update(id=10)
+        with self.assertRaisesRegex(ValueError, "draft changed"):
+            self.publish()
+        self.assertEqual(self.log, ["create", "upload"])
 
     def test_changed_tag_during_upload_leaves_a_draft(self):
         self.change = lambda: setattr(self, "tag", "0" * 40)
