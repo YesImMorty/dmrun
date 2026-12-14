@@ -68,7 +68,7 @@ pub struct ExtState {
     pub(super) astar: super::rust_g::AstarGraph,
     pub(super) redis_rq: super::rust_g::RedisQueue,
     /// Pixel data of /icon objects.
-    pub cached_icon_files: std::cell::RefCell<HashMap<String, crate::icons::LoadedFile>>,
+    pub(crate) cached_icon_files: std::cell::RefCell<HashMap<String, crate::icons::LoadedFile>>,
     pub icons: HashMap<ObjId, crate::icons::IconObj>,
     /// Lazy icon objects indexed by their backing file, for preserving snapshots on writes.
     pub icon_file_refs: HashMap<String, Vec<ObjId>>,

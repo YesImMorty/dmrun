@@ -1495,7 +1495,6 @@ impl Vm {
 
     /// `in world`: every atom, in BYOND's order: mobs, objs, areas, turfs
     /// (tg relies on objects initializing before the turfs they are on).
-    #[expect(dead_code, reason = "public world enumeration API")]
     pub fn all_objects(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for kind in [Kind::Mob, Kind::Obj, Kind::Area, Kind::Turf] {

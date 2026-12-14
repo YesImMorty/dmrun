@@ -16,7 +16,7 @@
     </p>
   </description>
   <launchable type="desktop-id">dmrun-client.desktop</launchable>
-  <url type="homepage">https://github.com/dmrun/dmrun</url>
+  <url type="homepage">https://github.com/sernseek/dmrun</url>
   <provides>
     <binary>dmrun-client</binary>
     <mediatype>x-scheme-handler/dmrun</mediatype>

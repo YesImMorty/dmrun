@@ -1,1 +1,15 @@
-Icons copied from tgstation/NovaSector (CC BY-SA 3.0).
+Third-Party Icon License Notice
+
+The `.dmi` icon sheets `pets.dmi` and `walls.dmi` in this directory are copied
+unmodified from Space Station 13 (`/tg/station` and NovaSector) for BYOND
+differential testing.
+
+- Upstream sources:
+  - https://github.com/tgstation/tgstation
+  - https://github.com/NovaSector/NovaSector
+- License: Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)
+- License text: https://creativecommons.org/licenses/by-sa/3.0/
+- Modifications: None (copied unmodified).
+
+All other synthetic `.dmi` fixtures in this directory (`facings_*.dmi`) are
+original to DMRun under the repository's MIT License.

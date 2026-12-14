@@ -33,7 +33,7 @@ CURL_MAX_TIME="${CURL_MAX_TIME:-600}"
 PRUNE_OLD="${PRUNE_OLD:-0}"
 KEEP_HISTORY="${KEEP_HISTORY:-5}"
 DRY_RUN="${DRY_RUN:-0}"
-REQUIRE_CHECKSUM="${REQUIRE_CHECKSUM:-0}"
+REQUIRE_CHECKSUM="${REQUIRE_CHECKSUM:-1}"
 
 usage() {
   cat <<'EOF'
@@ -47,7 +47,8 @@ Options:
   --github-repo <o/r>     GitHub repo for --source github/auto fallback (default: sernseek/dmrun)
   --github-tag <tag>      GitHub release tag or 'latest' (default: latest)
   --jobs <N>              Parallel download workers, integer 1..16 (default: 4)
-  --require-checksum      Fail if an artifact has no upstream SHA-256 digest
+  --require-checksum      Fail if an artifact has no upstream SHA-256 digest (default)
+  --allow-missing-checksum Allow syncing artifacts without an upstream SHA-256 digest
   --prune                 Remove stale binaries in releases/ not in the latest manifest (and old v* history dirs)
   --keep-history <N>      Number of recent releases to mirror under releases/<tag>/ (default: 5, 0 to disable)
   --dry-run               Fetch manifest & print planned downloads without writing files
@@ -100,6 +101,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --require-checksum)
       REQUIRE_CHECKSUM=1
+      shift
+      ;;
+    --allow-missing-checksum)
+      REQUIRE_CHECKSUM=0
       shift
       ;;
     --prune)

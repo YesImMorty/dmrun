@@ -616,7 +616,7 @@ async function handleDiffSelectionVsByond(): Promise<void> {
       return;
     } catch (err) {
       const execErr = err as Error & { stdout?: string; stderr?: string };
-      // `./dm repro --vs-byond --json` exits non-zero on semantic diff while still writing valid JSON to stdout!
+      // Custom `dm repro --vs-byond --json` CLI helper exits non-zero on semantic diff while still writing valid JSON to stdout.
       if (execErr.stdout) {
         const report = tryParseJson<ReproReport>(execErr.stdout);
         if (report) {
@@ -663,7 +663,7 @@ async function handleDiffSelectionVsByond(): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
     diffChannel?.appendLine(`Error: ${msg}`);
     void vscode.window.showErrorMessage(
-      `DMRun Diff Lab: neither './dm' CLI nor DMRun Studio (${studioUrl}) is available.`
+      `DMRun Diff Lab: DMRun Studio (${studioUrl}) is not reachable. Start 'dmrun studio' and retry.`
     );
   }
 }

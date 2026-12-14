@@ -20,8 +20,6 @@ services:
     build:
       context: ..
       dockerfile: ops/Dockerfile
-    # Or use a prebuilt registry image instead of building locally:
-    # image: ghcr.io/sernseek/dmrun:latest
     container_name: dmrun-server
     restart: unless-stopped
     stop_grace_period: 45s

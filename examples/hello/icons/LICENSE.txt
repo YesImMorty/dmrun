@@ -1,1 +1,15 @@
-Icons copied from tgstation/NovaSector (CC BY-SA 3.0).
+Third-Party Icon License Notice
+
+The `.dmi` icon sheets in this directory (`floors.dmi`, `pets.dmi`, `toy.dmi`,
+`walls.dmi`) are copied unmodified from Space Station 13 (`/tg/station` and
+NovaSector) for example world demonstration purposes.
+
+- Upstream sources:
+  - https://github.com/tgstation/tgstation
+  - https://github.com/NovaSector/NovaSector
+- License: Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)
+- License text: https://creativecommons.org/licenses/by-sa/3.0/
+- Modifications: None (copied unmodified).
+
+Unlike DMRun's MIT-licensed source code, these `.dmi` files remain governed by
+CC BY-SA 3.0.

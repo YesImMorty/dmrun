@@ -25,7 +25,7 @@ impl Drop for ImportScope {
 impl Vm {
     /// Dispatch an inbound native BYOND Topic as its own DM task. The network
     /// thread waits on a byte-only reply, so DM values never cross threads.
-    pub fn world_topic(&mut self, topic: IncomingTopic, address: String, reply: TopicReply) {
+    pub(crate) fn world_topic(&mut self, topic: IncomingTopic, address: String, reply: TopicReply) {
         let world = Value::Ref(self.world);
         self.top_level(move |vm| {
             let _scope = topic.file.map(|_| {

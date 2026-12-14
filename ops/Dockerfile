@@ -59,7 +59,7 @@ COPY tools/dm-pack ./tools/dm-pack
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
     DMRUN_LINKER=lld
 
-RUN cargo build --release --features jemalloc,jit -p dmrun \
+RUN cargo build --locked --release --features jemalloc,jit -p dmrun \
     && install -Dm755 target/release/dmrun /opt/dmrun/dmrun
 
 # ------------------------------------------------------------------------------
@@ -95,7 +95,7 @@ ENV DMRUN_CLIENT_DIR=/opt/dmrun/client \
     DMRUN_SERVER_NAME="DMRun Community Server" \
     DMRUN_SERVER_TAGLINE="Powered by DMRun" \
     DMRUN_SERVER_CODEBASE="tg" \
-    DMRUN_SERVER_LANGUAGE="zh-Hans" \
+    DMRUN_SERVER_LANGUAGE="en" \
     DMRUN_SERVER_TAGS="DMRun" \
     # Offline Ed25519 Passport & Hub directory defaults (leave empty for standalone mode).
     DMRUN_AUTH_MODE="legacy" \

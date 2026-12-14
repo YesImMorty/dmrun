@@ -5,7 +5,7 @@ Thank you for your interest in contributing to DMRun!
 ## Development Prerequisites
 
 - **Rust** (stable toolchain; edition 2021 for server/workspace crates, edition 2024 for `native-client`)
-- **Node.js 22+** and **npm** (for `client/`, `studio/`, `services/cf-hub/`, and `tools/vscode-dmrun/`)
+- **Node.js 22.13+** (Node.js 24 LTS recommended) and **npm** (for `client/`, `studio/`, `services/cf-hub/`, and `tools/vscode-dmrun/`)
 - **Python 3.10+** (for integration and differential test helpers)
 - Optional:
   - **Nix** (`nix develop`) for a reproducible shell with `mold`, `lld`, `sccache`, `nodejs_22`, and `python3`
@@ -47,9 +47,10 @@ npm test
 ### 4. Studio, Serverless Hub, and VS Code Extension
 
 ```sh
-node studio/build.mjs && node --test studio/test/studio.test.mjs
+node studio/build.mjs && node --test studio/test/*.test.mjs
 node --test services/cf-hub/test/hub.test.mjs
 ./client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
+node --test hub/federation.test.mjs && node hub/validate-federation.mjs
 (cd tools/vscode-dmrun && node build.mjs && node test/extension.test.mjs)
 ```
 

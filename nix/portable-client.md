@@ -1,8 +1,8 @@
 # DMRun 0.1.22 portable client on x86_64 NixOS
 
-This optional package uses the release **Linux x86_64 portable .tar.gz** containing the desktop client, engine, WebView host and Studio assets. It works without enabling nix-ld. The existing source build and flake remain independent.
+This optional package uses the release **Linux x86_64 portable .tar.gz** containing the desktop client, engine, WebView host and Studio assets. It works without enabling `nix-ld`. The existing source build and flake remain independent.
 
-从仓库根目录执行下列命令。这个入口会校验发行包，并在 Nix store 中为客户端、引擎和 WebView 配好动态加载器。原包和系统配置保持不变。请从同一入口启动，再进「工坊 → 世界建造 → 进入试玩」。
+Run the commands below from the repository root to verify the release archive and configure the Nix store dynamic loader for the client, engine, and WebView host without modifying the original archive or system configuration.
 
 The expression pins the versioned archive URL and SHA-256. To build and run it from the repository root without changing the system configuration, use
 

@@ -509,7 +509,6 @@ impl VarStore {
         self.get_own_sym(k).is_some() || self.defaults.contains_key(k)
     }
 
-    #[expect(dead_code, reason = "name-based VarStore API")]
     #[inline]
     pub fn contains_key(&self, syms: &SymTable, k: &str) -> bool {
         syms.get(k).is_some_and(|s| self.contains_sym(s))
@@ -606,7 +605,6 @@ impl VarStore {
     }
 
     /// Write through a borrowed name, interning if needed.
-    #[expect(dead_code, reason = "name-based VarStore API")]
     #[inline]
     pub fn insert_name(&mut self, syms: &mut SymTable, name: &str, v: Value) -> Option<Value> {
         let k = syms.intern(name);

@@ -194,7 +194,7 @@ curl -fsS -X POST https://hub-origin.yourdomain.com/api/v1/mirrors/register \
 
 ## 本地离线测试与类型检查
 
-本服务测试使用 Node 22+ 内置 `node:test` 与 `node:sqlite` 内存 D1 模拟器，无需任何外部网络或第三方依赖即可运行：
+本服务测试使用 Node 22.13+（推荐 Node 24 LTS）内置 `node:test` 与 `node:sqlite` 内存 D1 模拟器，无需任何外部网络或第三方依赖即可运行：
 
 ```bash
 node --test services/cf-hub/test/hub.test.mjs

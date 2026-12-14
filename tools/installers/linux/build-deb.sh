@@ -143,7 +143,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: DMRun Project <maintainers@dmrun.org>
-Homepage: https://github.com/dmrun/dmrun
+Homepage: https://github.com/sernseek/dmrun
 Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0, libasound2 | libasound2t64, xdg-utils
 Recommends: mesa-vulkan-drivers | vulkan-icd, hicolor-icon-theme
 Description: Cross-platform desktop client for DMRun & Space Station 13

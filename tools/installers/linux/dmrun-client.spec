@@ -19,7 +19,7 @@ Version:        %{_dmrun_version}
 Release:        %{_dmrun_release}%{?dist}
 Summary:        Cross-platform desktop client for DMRun & Space Station 13
 License:        MIT
-URL:            https://github.com/dmrun/dmrun
+URL:            https://github.com/sernseek/dmrun
 
 # Disable automatic build-host dependency scraping so cross-host builds (e.g. NixOS)
 # never emit host-specific store paths; declare standard cross-RPM library SONAMEs instead.
