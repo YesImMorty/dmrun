@@ -1385,12 +1385,25 @@ pub fn compute_target_frame_interval(
     }
     effective_fps.map(|fps| {
         let base = Duration::from_secs_f64(1.0 / f64::from(fps));
-        if vsync && window_focused {
+        if vsync {
             base.saturating_sub(Duration::from_micros(600))
         } else {
             base
         }
     })
+}
+
+/// Resolve whether the top-level DMRun window is actively focused by the user.
+///
+/// On Windows with DirectComposition + WebView2, focusing an element inside the WebView sends
+/// `WM_KILLFOCUS` -> `winit::WindowEvent::Focused(false)` to the parent HWND even though the
+/// top-level DMRun window is still Windows' foreground window. When the platform host provides
+/// authoritative top-level foreground activation (`Some(fg)`), prefer it over raw child focus.
+pub fn resolve_effective_window_focus(
+    winit_focused: bool,
+    os_top_level_foreground: Option<bool>,
+) -> bool {
+    os_top_level_foreground.unwrap_or(winit_focused)
 }
 
 /// Phase-locked frame pacer for fixed FPS caps (`max_fps > 0`).
@@ -1467,10 +1480,18 @@ impl WindowsHighResTimer {
 }
 
 /// Choose `SurfaceConfiguration::desired_maximum_frame_latency` by GPU class:
-/// `1` on integrated/software GPUs prevents the CPU from queuing multiple heavy frames ahead of
-/// an iGPU and backing up DX12 shared upload-heap memory; `2` on discrete GPUs maximizes throughput.
-pub fn desired_frame_latency_for_gpu(is_constrained_gpu: bool) -> u32 {
-    if is_constrained_gpu { 1 } else { 2 }
+/// `1` on software renderers prevents CPU runaway queuing; `2` on hardware GPUs (including
+/// integrated GPUs such as AMD Radeon Vega/680M/780M and Intel Iris Xe) allows CPU/GPU pipelining
+/// so VSync frames do not serialize and drop to half-refresh (30/20 FPS).
+pub fn desired_frame_latency_for_gpu(is_software_gpu: bool) -> u32 {
+    if is_software_gpu { 1 } else { 2 }
+}
+
+/// Maximum in-flight GPU command buffers before applying main-thread backpressure.
+/// Hardware iGPUs/APUs and discrete GPUs pipeline 2 frames (matching the Web client);
+/// only software adapters serialize to 1.
+pub fn max_in_flight_frames_for_gpu(is_software_gpu: bool) -> u32 {
+    if is_software_gpu { 1 } else { 2 }
 }
 
 struct EguiFallbackState {
@@ -7284,6 +7305,14 @@ impl DmrunApp {
             self.sync_window_and_webview_bounds(state);
             state.window.set_visible(true);
             state.window.focus_window();
+            if let Some(fg) = state
+                .native_webview
+                .as_ref()
+                .and_then(|h| h.is_parent_window_foreground())
+            {
+                self.window_focused = fg;
+                self.audio.set_window_focused(fg, &self.config.audio);
+            }
             // Re-sync after ShowWindow in case DWM/DPI adjusts the client rect on first show.
             self.sync_window_and_webview_bounds(state);
             self.swapchain_dirty = true;
@@ -9377,18 +9406,47 @@ impl DmrunApp {
 
         let memory_tier = state.gpu.info.memory_tier();
         let is_low_vram = state.gpu.info.is_low_vram();
+        let is_software_gpu = state.gpu.info.is_software();
+        // Sync top-level OS foreground state on Windows DirectComposition + WebView2 so child
+        // WebView2 focus transfers (`MoveFocus` -> `WM_KILLFOCUS`) NEVER lock the game to the
+        // background 30 FPS throttle, while real OS Alt-Tab deactivation is still detected promptly.
+        if let Some(os_fg) = state
+            .native_webview
+            .as_ref()
+            .and_then(|h| h.is_parent_window_foreground())
+        {
+            if os_fg != self.window_focused {
+                self.window_focused = os_fg;
+                self.audio.set_window_focused(os_fg, &self.config.audio);
+                if os_fg {
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
+                    self.last_rendered_at = None;
+                } else {
+                    let mut acts = Vec::new();
+                    self.workspace.release_all_keys(&mut acts);
+                    for act in acts {
+                        if let WorkspaceAction::SendPacket(pkt) = act {
+                            if let Some(ws) = self.ws.as_ref() {
+                                ws.send(pkt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let effective_vsync =
             effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
         // Non-blocking GPU backpressure: drive completed work callbacks and skip encoding/present
-        // if the GPU already has `max_in_flight` frames queued (e.g. heavy background 3D game or
-        // low-VRAM GPU) so the Win32 main thread NEVER blocks inside `get_current_texture()`/`present()`.
+        // if the GPU already has `max_in_flight` frames queued so the Win32 main thread NEVER blocks
+        // inside `get_current_texture()`/`present()`.
         state.gpu.device.poll(wgpu::Maintain::Poll);
-        let max_in_flight: u32 = if is_low_vram { 1 } else { 2 };
+        let max_in_flight: u32 = max_in_flight_frames_for_gpu(is_software_gpu);
         if self.launch_opts.benchmark_frames.is_none()
             && state.pending_gpu_frames.load(Ordering::Acquire) >= max_in_flight
         {
             self.maybe_reveal_initial_window(state);
-            self.next_redraw_at = Some(Instant::now() + Duration::from_millis(2));
+            self.next_redraw_at = Some(Instant::now() + Duration::from_millis(1));
             return;
         }
 
@@ -9648,6 +9706,7 @@ impl DmrunApp {
                 self.maybe_reveal_initial_window(state);
                 drop(encoder);
                 state.gpu.device.poll(wgpu::Maintain::Poll);
+                self.last_rendered_at = Some(frame_start);
                 self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
                 return;
             }
@@ -10713,7 +10772,7 @@ impl ApplicationHandler for DmrunApp {
             desired_maximum_frame_latency: if is_launcher_only {
                 1
             } else {
-                desired_frame_latency_for_gpu(is_low_vram)
+                desired_frame_latency_for_gpu(gpu.info.is_software())
             },
         };
         surface.configure(&gpu.device, &surface_config);
@@ -10988,25 +11047,35 @@ impl ApplicationHandler for DmrunApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                self.window_focused = focused;
-                self.audio.set_window_focused(focused, &self.config.audio);
-                if focused {
+                let os_fg = self
+                    .gpu_state
+                    .as_ref()
+                    .and_then(|s| s.native_webview.as_ref())
+                    .and_then(|h| h.is_parent_window_foreground());
+                let effective_focused = resolve_effective_window_focus(focused, os_fg);
+                let focus_changed = effective_focused != self.window_focused;
+                self.window_focused = effective_focused;
+                self.audio
+                    .set_window_focused(effective_focused, &self.config.audio);
+                if effective_focused && focus_changed {
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
                     self.next_redraw_at = None;
                     self.last_rendered_at = None;
                 }
-                if let Some(host) = self
-                    .gpu_state
-                    .as_mut()
-                    .and_then(|s| s.native_webview.as_mut())
-                {
-                    if host.is_visible() {
-                        let _ = host.forward_focus(focused);
+                if focused {
+                    if let Some(host) = self
+                        .gpu_state
+                        .as_mut()
+                        .and_then(|s| s.native_webview.as_mut())
+                    {
+                        if host.is_visible() {
+                            let _ = host.forward_focus(true);
+                        }
                     }
                 }
                 self.push_window_state();
-                if !focused {
+                if !effective_focused {
                     let mut acts = Vec::new();
                     self.workspace.release_all_keys(&mut acts);
                     for act in acts {
@@ -13766,6 +13835,12 @@ mod tests {
     fn igpu_frame_latency_and_default_vsync_present_mode_prevent_spin() {
         assert_eq!(desired_frame_latency_for_gpu(true), 1);
         assert_eq!(desired_frame_latency_for_gpu(false), 2);
+        assert_eq!(max_in_flight_frames_for_gpu(true), 1);
+        assert_eq!(max_in_flight_frames_for_gpu(false), 2);
+        assert!(resolve_effective_window_focus(false, Some(true)));
+        assert!(!resolve_effective_window_focus(true, Some(false)));
+        assert!(!resolve_effective_window_focus(false, None));
+        assert!(resolve_effective_window_focus(true, None));
         let modes = [
             wgpu::PresentMode::Fifo,
             wgpu::PresentMode::Mailbox,
@@ -13791,9 +13866,9 @@ mod tests {
         // Unlimited (0) focused discrete GPU has no software cap.
         assert!(compute_target_frame_interval(0, true, false, true).is_none());
         assert!(compute_target_frame_interval(0, false, false, true).is_none());
-        // Unlimited unfocused caps background window gently at 30 FPS (~33.3 ms).
+        // Unlimited unfocused caps background window gently at 30 FPS (~32.7 ms with 0.6 ms VSync trim so 60 Hz VSync doesn't double-pace to 20 FPS).
         let bg = compute_target_frame_interval(0, true, false, false).unwrap();
-        assert!(bg >= Duration::from_millis(33) && bg <= Duration::from_millis(34));
+        assert!(bg >= Duration::from_millis(32) && bg <= Duration::from_millis(34));
         // Focused 144 FPS caps unfocused down to 30 FPS; focused 20 FPS keeps 20 FPS when unfocused.
         let bg144 = compute_target_frame_interval(144, false, false, false).unwrap();
         assert!(bg144 >= Duration::from_millis(33));

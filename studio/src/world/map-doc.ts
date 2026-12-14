@@ -806,7 +806,7 @@ export class MapDocument implements MapRenderSource {
   }
 
   get dirty(): boolean {
-    return this.totalChangedTiles > 0 || (this.path === null && this.revision !== this.savedRevision);
+    return this.totalChangedTiles > 0;
   }
 
   get canUndo(): boolean {
@@ -1391,6 +1391,90 @@ export class MapDocument implements MapRenderSource {
       ...(opts?.pruneUnusedKeys !== undefined && { prune_unused_keys: opts.pruneUnusedKeys }),
       ...(opts?.dme && { dme: opts.dme }),
     };
+  }
+
+  /**
+   * Serialize the active/loaded map document directly into a valid TGM-formatted `.dmm` string
+   * for offline/demo mode or newly created maps that have no workspace file yet.
+   */
+  exportToTgmString(): string {
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const base = alphabet.length;
+    const formatPrefab = (p: PrefabDto): string => {
+      if (!p.vars || p.vars.length === 0) return p.path;
+      const entries = p.vars.map((v) => `\t${v.key} = ${v.value}`).join(";\n");
+      return `${p.path}{\n${entries}\n\t}`;
+    };
+
+    const keyByCanonical = new Map<string, string>();
+    const defs: { key: string; stack: PrefabDto[] }[] = [];
+    const sortedZ = this.getLoadedZLevels();
+
+    // First pass: collect unique stacks so we pick a minimal key length.
+    const canonicalList: { canonical: string; stack: PrefabDto[] }[] = [];
+    const seen = new Set<string>();
+    for (const zl of sortedZ) {
+      const layer = this.layers.get(zl);
+      if (!layer) continue;
+      for (let i = 0; i < layer.length; i++) {
+        const stack = layer[i];
+        if (!stack) continue;
+        const c = canonicalStackKey(stack);
+        if (!seen.has(c)) {
+          seen.add(c);
+          canonicalList.push({ canonical: c, stack });
+        }
+      }
+    }
+
+    let keyLen = 1;
+    let capacity = base;
+    while (capacity < Math.max(1, canonicalList.length)) {
+      keyLen++;
+      capacity *= base;
+    }
+
+    const encodeKey = (idx: number): string => {
+      let n = idx;
+      let out = "";
+      for (let i = 0; i < keyLen; i++) {
+        out = alphabet[n % base] + out;
+        n = Math.floor(n / base);
+      }
+      return out;
+    };
+
+    canonicalList.forEach(({ canonical, stack }, idx) => {
+      const key = encodeKey(idx);
+      keyByCanonical.set(canonical, key);
+      defs.push({ key, stack });
+    });
+
+    const lines: string[] = ["//MAP CONVERTED BY dmm2tgm.py THIS HEADER COMMENT PREVENTS RECONVERSION, DO NOT REMOVE"];
+    for (const def of defs) {
+      lines.push(`"${def.key}" = (`);
+      def.stack.forEach((p, idx) => {
+        const comma = idx < def.stack.length - 1 ? "," : ")";
+        lines.push(`${formatPrefab(p)}${comma}`);
+      });
+    }
+    lines.push("");
+
+    const fallbackKey = defs[0]?.key ?? encodeKey(0);
+    for (const zl of sortedZ) {
+      const layer = this.layers.get(zl);
+      if (!layer) continue;
+      for (let x = 1; x <= this.width; x++) {
+        lines.push(`(${x},1,${zl}) = {"`);
+        for (let y = this.height; y >= 1; y--) {
+          const stack = layer[this.tileIndex(x, y)];
+          const key = stack ? (keyByCanonical.get(canonicalStackKey(stack)) ?? fallbackKey) : fallbackKey;
+          lines.push(key);
+        }
+        lines.push('"}');
+      }
+    }
+    return lines.join("\n") + "\n";
   }
 
   markSaved(newSha256?: string): void {

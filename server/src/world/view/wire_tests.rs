@@ -4657,15 +4657,22 @@ fn screen_image_on_vis_contents_inventory_item_repro_204a_204b() {
         let mut ws_bin = open("key=TankBin&view=bin");
         let mut ws_p3 = open("key=Peer3&view=delta");
         let mut ws_p4 = open("key=Peer4&view=delta");
-        let mut clients = Vec::new();
+        let mut c_json = None;
+        let mut c_bin = None;
         for _ in 0..4 {
             let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
                 panic!("expected connect");
             };
-            clients.push(vm.connect(&login, out));
+            let key = login.key.clone();
+            let client = vm.connect(&login, out);
+            match key.as_str() {
+                "TankJson" => c_json = Some(client),
+                "TankBin" => c_bin = Some(client),
+                _ => {}
+            }
         }
-        let c_json = clients[0];
-        let c_bin = clients[1];
+        let c_json = c_json.expect("TankJson connected");
+        let c_bin = c_bin.expect("TankBin connected");
         let m_json = vm.client_mob(c_json).unwrap();
 
         // Exact #204-A / #204-B setup:

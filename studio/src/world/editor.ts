@@ -312,7 +312,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let autosaveTimer = 0;
 
   // --- Core Engines ---
-  const canvas = el("canvas", "wb-canvas");
+  const canvas = el("canvas", "wb-canvas wb-map");
   canvas.tabIndex = 0;
   canvas.setAttribute("role", "application");
   const focusCanvas = () => canvas.focus({ preventScroll: true });
@@ -541,28 +541,34 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   const saveBtn = el("button", "wb2-cmd primary", svgIcon("save", 15), el("span", "", tr("saveMap")));
   saveBtn.type = "button";
+  saveBtn.dataset.action = "save";
   saveBtn.title = `${tr("saveMap")} (Ctrl+S)`;
   saveBtn.onclick = () => void saveCurrentMap();
 
   const openBtn = el("button", "wb2-cmd", svgIcon("open", 15), el("span", "", tr("openMap")));
   openBtn.type = "button";
+  openBtn.dataset.action = "openMap";
   openBtn.title = `${tr("openMap")} (Ctrl+O)`;
   openBtn.onclick = () => openMapDialog();
 
   const newBtn = el("button", "wb2-cmd", svgIcon("new", 15), el("span", "", tr("new")));
   newBtn.type = "button";
+  newBtn.dataset.action = "newMap";
   newBtn.onclick = () => openNewMapDialog();
 
   const exportBtn = el("button", "wb2-cmd", svgIcon("export", 15), el("span", "", tr("exportDmm")));
   exportBtn.type = "button";
+  exportBtn.dataset.action = "export";
   exportBtn.onclick = () => openExportDialog();
 
   const liveBtn = el("button", "wb2-cmd wb2-live-btn", svgIcon("play", 14), el("span", "", tr("liveMode")));
   liveBtn.type = "button";
+  liveBtn.dataset.action = "live";
   liveBtn.onclick = () => launchLiveMode();
 
   const focusBtn = el("button", "wb2-icon-btn", svgIcon("expand", 16));
   focusBtn.type = "button";
+  focusBtn.dataset.action = "expand";
   focusBtn.title = tr("expand");
   focusBtn.onclick = () => {
     frame.classList.toggle("wb-focus");
@@ -635,6 +641,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   const undoBtn = el("button", "wb2-tool-btn", svgIcon("undo", 15));
   undoBtn.type = "button";
+  undoBtn.dataset.action = "undo";
   undoBtn.title = `${tr("undo")} (Ctrl+Z)`;
   undoBtn.onclick = () => {
     if (doc.undo()) onDocMutated();
@@ -643,6 +650,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   const redoBtn = el("button", "wb2-tool-btn", svgIcon("redo", 15));
   redoBtn.type = "button";
+  redoBtn.dataset.action = "redo";
   redoBtn.title = `${tr("redo")} (Ctrl+Y)`;
   redoBtn.onclick = () => {
     if (doc.redo()) onDocMutated();
@@ -732,10 +740,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   const lintBtn = el("button", "wb2-chip-btn", svgIcon("lint", 14), el("span", "", tr("lintMap")));
   lintBtn.type = "button";
+  lintBtn.dataset.action = "lint";
   lintBtn.onclick = () => void runLintCheck();
 
   const fitBtn = el("button", "wb2-tool-btn", svgIcon("fit", 15));
   fitBtn.type = "button";
+  fitBtn.dataset.action = "fit";
   fitBtn.title = `${tr("fit")} (0)`;
   fitBtn.onclick = () => {
     fitCamera();
@@ -1580,6 +1590,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   async function downloadFullDmm(): Promise<void> {
+    if (api.demo || !doc.path || !doc.sha256) {
+      downloadBlob(`${mapBasename(doc)}.dmm`, doc.exportToTgmString());
+      return;
+    }
     const payload = doc.buildExportFullPayload({
       sanitize: sanitizeOnSave,
       pruneUnusedKeys: pruneKeysOnSave,
@@ -1831,7 +1845,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       el("label", "check", sanChk, tr("sanitizeOnSave")),
       el("label", "check", pruneChk, tr("pruneKeysOnSave")),
       row(
-        !api.demo && action(tr("exportDmm"), async () => {
+        action(tr("exportDmm"), async () => {
           await downloadFullDmm();
           d.close();
         }, "primary"),
@@ -2382,7 +2396,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     drag = null;
 
     if (canceled) {
-      if (cur.kind === "brush" || cur.kind === "erase_free") doc.commitBatch();
+      if (cur.kind === "brush" || cur.kind === "erase_free") {
+        doc.commitBatch();
+        updateUI();
+      }
       scheduleRender(false);
       return;
     }
@@ -2397,6 +2414,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     if (cur.kind === "brush" || cur.kind === "erase_free") {
       doc.commitBatch();
+      updateUI();
       scheduleRender(true);
       return;
     }

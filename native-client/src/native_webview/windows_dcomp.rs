@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
 #[cfg(target_pointer_width = "32")]
 use windows::Win32::UI::WindowsAndMessaging::SetClassLongW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GCLP_HBRBACKGROUND, GetClientRect, SW_HIDE, ShowWindow,
+    GCLP_HBRBACKGROUND, GetClientRect, GetForegroundWindow, SW_HIDE, ShowWindow,
 };
 use windows_core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
@@ -717,6 +717,17 @@ impl WindowsDCompHost {
 
     pub fn last_system_cursor_id(&self) -> Option<u32> {
         self.state.borrow().last_system_cursor_id
+    }
+
+    /// Whether the top-level DMRun application HWND is currently Windows' active foreground window.
+    ///
+    /// In `ICoreWebView2CompositionController` mode, WebView2 owns an internal Win32 child HWND
+    /// for keyboard/IME input. Calling `MoveFocus` or clicking inside the WebView sends
+    /// `WM_KILLFOCUS` to the parent `winit` HWND even while the user is actively playing in the
+    /// foreground DMRun window. Checking `GetForegroundWindow() == self.hwnd` prevents spurious
+    /// `Focused(false)` events from locking the renderer to the background 30 FPS cap.
+    pub fn is_parent_window_foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
     }
 }
 

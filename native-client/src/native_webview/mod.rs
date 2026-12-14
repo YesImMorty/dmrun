@@ -609,6 +609,17 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Return whether the host's top-level OS window is currently the active foreground window,
+    /// when the platform backend can observe top-level activation independently of child WebView
+    /// keyboard focus (Windows DirectComposition + WebView2).
+    pub fn is_parent_window_foreground(&self) -> Option<bool> {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => Some(w.is_parent_window_foreground()),
+            NativeWebViewInner::Stub(_) => None,
+        }
+    }
+
     /// Resize the WebView overlay to match the window physical pixel dimensions and DPI scale.
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, scale_factor: f64) -> Result<(), String> {
         match &mut self.inner {

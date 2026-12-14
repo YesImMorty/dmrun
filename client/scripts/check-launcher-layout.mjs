@@ -341,11 +341,10 @@ try {
       assert.match(file.suggestedFilename(), /\.dmm$/);
       assert.equal(await file.failure(), null);
       await file.delete();
-      if (studio) await frame.locator('.wb-dialog').getByRole('button', {name: /我已保存副本|I saved the copy/}).click();
       // A dirty embedded world must survive cancelled navigation. An iframe
       // removed from the DOM does not necessarily receive beforeunload.
       if (studio) {
-        await frame.locator('[data-action=wall]').click();
+        await frame.locator('[data-tool=brush]').click();
         await frame.locator('.wb-map').click();
         await frame.locator('.wb[data-dirty=true]').waitFor();
         await frame.getByRole('button', { name: /DMM 地图速览|DMM map inspector/ }).click();
@@ -380,7 +379,7 @@ try {
       if (studio) {
         await page.setViewportSize({ width: 1366, height: 900 });
         await frame.getByRole('button', {name: /世界建造|World Builder/}).click();
-        await frame.locator('[data-action=wall]').click();
+        await frame.locator('[data-tool=brush]').click();
         await frame.locator('.wb-map').click();
         await frame.locator('.wb[data-dirty=true]').waitFor();
         await page.waitForFunction(() => window.draftMessages.at(-1)?.dirty === true);
