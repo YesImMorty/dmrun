@@ -86,6 +86,8 @@ pub enum UiBridgeEvent {
         w: f64,
         h: f64,
         dpr: f64,
+        vw: f64,
+        vh: f64,
         phys_x: i32,
         phys_y: i32,
         phys_w: u32,
@@ -2900,6 +2902,16 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
             let w = f64_at("w");
             let h = f64_at("h");
             let dpr = val.get("dpr").and_then(Value::as_f64).unwrap_or(1.0).max(0.25);
+            let vw = val
+                .get("vw")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let vh = val
+                .get("vh")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
             let phys_x = val
                 .get("physX")
                 .and_then(Value::as_f64)
@@ -2926,6 +2938,8 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
                 w,
                 h,
                 dpr,
+                vw,
+                vh,
                 phys_x,
                 phys_y,
                 phys_w,

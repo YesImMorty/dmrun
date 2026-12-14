@@ -4344,6 +4344,37 @@ body[data-window-frameless="false"] #game {
 #input-mode[data-game-mode="macros"]:lang(zh) { flex-basis: 5.5em; }
 #input-mode[data-game-mode="macros"]:is(:lang(ko), :lang(ja)) { flex-basis: 7.5em; }
 
+#skin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#skin-actions:empty { display: none; }
+#skin-actions .skin-action-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.25;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color .12s ease, background .12s ease, color .12s ease;
+}
+#skin-actions .skin-action-btn:hover,
+#skin-actions .skin-action-btn:focus-visible {
+  border-color: var(--accent);
+  background: rgb(var(--accent-rgb) / .14);
+}
+#skin-actions .skin-action-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: rgb(var(--accent-rgb) / .22);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 #frameless-actions { flex-wrap: wrap; }
 #frameless-title {
   min-width: 0;
@@ -4662,6 +4693,8 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
 .win-hidden { opacity: 0; pointer-events: none; }
 .win-hidden iframe { pointer-events: none; }
 .win-utility { display: none; }
+.win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }
+.tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; }
 
 .win button[data-skin-control],
 .win input[data-skin-control] {

@@ -721,6 +721,250 @@ fn feedback_schema_upgrade_preserves_existing_sessions_and_tickets() {
 }
 
 #[test]
+fn sso_unlink_clears_orphan_account_revokes_sessions_and_allows_rebind() {
+    let (_dir, mut auth) = fixture(false);
+
+    // Without unlink_secret configured, POST /auth/sso/unlink returns 404.
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("old-subj", Some("RebindUser"), None, true, false),
+    );
+    let redirect = callback(&auth);
+    worker.join().unwrap();
+    let code = redirect.strip_prefix("/play/#sso-code=").unwrap();
+    let session = post(&auth, "sso/exchange", json!({"code": code})).unwrap();
+    let token = session["session_token"].as_str().unwrap().to_owned();
+    assert_eq!(auth.game_key(&token).unwrap(), "rebinduser");
+
+    assert_eq!(
+        auth.request("sso/unlink", "anything", &json!({"ckey": "rebinduser"}), "127.0.0.1"),
+        Err(Error(404, "not_found"))
+    );
+
+    // Also mint a pending (unexchanged) SSO code for the same user to verify revocation.
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("old-subj", Some("RebindUser"), None, true, false),
+    );
+    auth.feedback = Some(auth.feedback.take().unwrap().with_unlink_secret("unlink-secret-123"));
+    let pending_redirect = callback(&auth);
+    worker.join().unwrap();
+    let pending_code = pending_redirect.strip_prefix("/play/#sso-code=").unwrap().to_owned();
+
+    // Validation & auth failures.
+    assert_eq!(
+        auth.request("sso/unlink", "wrong-secret", &json!({"ckey": "rebinduser"}), "127.0.0.1"),
+        Err(DENIED)
+    );
+    assert_eq!(
+        auth.request("sso/unlink", "unlink-secret-123", &json!({}), "127.0.0.1"),
+        Err(INVALID)
+    );
+    assert_eq!(
+        auth.request(
+            "sso/unlink",
+            "unlink-secret-123",
+            &json!({"provider": "other-provider", "ckey": "rebinduser"}),
+            "127.0.0.1"
+        ),
+        Err(INVALID)
+    );
+
+    // Unlink via HTTP endpoint to cover Authorization Bearer header parsing too.
+    let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", http.server_addr());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..2 {
+                let req = http
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                super::handle_http_request(req, Some(&auth), |_| "127.0.0.1".into());
+            }
+        });
+        let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+        let res: Value = serde_json::from_reader(
+            agent
+                .post(&format!("{base}/auth/sso/unlink"))
+                .set("Authorization", "Bearer unlink-secret-123")
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({"subject": "old-subj", "ckey": "Rebind_User"}).to_string(),
+                )
+                .unwrap()
+                .into_reader(),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["unlinked"], 1);
+        assert_eq!(res["deleted_users"], 1);
+        assert_eq!(res["sessions_revoked"], 1);
+
+        // Second call is idempotent 200 OK.
+        let repeat: Value = serde_json::from_reader(
+            agent
+                .post(&format!("{base}/auth/sso/unlink"))
+                .set("Authorization", "Bearer unlink-secret-123")
+                .set("Content-Type", "application/json")
+                .send_string(&json!({"subject": "old-subj"}).to_string())
+                .unwrap()
+                .into_reader(),
+        )
+        .unwrap();
+        assert_eq!(repeat["ok"], true);
+        assert_eq!(repeat["unlinked"], 0);
+        assert_eq!(repeat["deleted_users"], 0);
+    });
+
+    // Previous session & pending ticket are revoked, and orphan user row is gone.
+    assert_eq!(auth.game_key(&token), Err(DENIED));
+    assert_eq!(post(&auth, "sso/exchange", json!({"code": pending_code})), Err(DENIED));
+    assert!(!auth.owns_ckey("rebinduser"));
+
+    // A new SSO subject with the same ckey can now log in cleanly without ckey_conflict!
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("new-subj", Some("RebindUser"), None, true, false),
+    );
+    let new_redirect = callback(&auth);
+    worker.join().unwrap();
+    let new_code = new_redirect.strip_prefix("/play/#sso-code=").unwrap();
+    let new_session = post(&auth, "sso/exchange", json!({"code": new_code})).unwrap();
+    assert_eq!(new_session["ckey"], "rebinduser");
+
+    // And the old subject with a brand-new ckey can also log in cleanly.
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("old-subj", Some("OtherCkey"), None, true, false),
+    );
+    let other_redirect = callback(&auth);
+    worker.join().unwrap();
+    let other_code = other_redirect.strip_prefix("/play/#sso-code=").unwrap();
+    let other_session = post(&auth, "sso/exchange", json!({"code": other_code})).unwrap();
+    assert_eq!(other_session["ckey"], "otherckey");
+}
+
+#[test]
+fn sso_unlink_on_merged_passport_account_allows_single_relink() {
+    let (_dir, mut auth) = fixture(false);
+    let (hub_pair, _, hub_pub) = gen_ed25519();
+    auth.passport = Some(ed25519::HubPassport::new(hub_pub, None));
+
+    // 1. User first logs in via Community SSO.
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("orig-subj", Some("MergedAce"), None, true, false),
+    );
+    let redirect = callback(&auth);
+    worker.join().unwrap();
+    let code = redirect.strip_prefix("/play/#sso-code=").unwrap();
+    let sso_session = post(&auth, "sso/exchange", json!({"code": code})).unwrap();
+    let sso_token = sso_session["session_token"].as_str().unwrap().to_owned();
+
+    // 2. Same player also logs in via BYOND-verified DMRun Passport, merging onto the user row
+    //    (sets byond_ckey = "mergedace" and inserts a dmrun-passport sso_links entry).
+    let t = now();
+    let passport = mint_passport(
+        &hub_pair,
+        &json!({
+            "iss": "https://hub.example",
+            "sub": "hub-42",
+            "key": "MergedAce",
+            "ckey": "mergedace",
+            "byond_verified": true,
+            "byond_ckey": "mergedace",
+            "byond_display_key": "MergedAce",
+            "email": null,
+            "email_verified": false,
+            "iat": t - 5,
+            "exp": t + 300,
+        }),
+    );
+    let pp_session = post(&auth, "passport/exchange", json!({"passport": passport})).unwrap();
+    assert_eq!(pp_session["ckey"], "mergedace");
+
+    // 3. Unlink the community-sso binding: user row must be preserved (has byond_ckey + passport),
+    //    sessions revoked, and one-time sso_relinks row recorded.
+    auth.feedback = Some(auth.feedback.take().unwrap().with_unlink_secret("merge-secret"));
+    let res = auth
+        .request(
+            "sso/unlink",
+            "merge-secret",
+            &json!({"subject": "orig-subj", "ckey": "mergedace"}),
+            "127.0.0.1",
+        )
+        .unwrap();
+    assert_eq!(res["unlinked"], 1);
+    assert_eq!(res["deleted_users"], 0);
+    assert!(auth.owns_ckey("mergedace"));
+    assert_eq!(auth.game_key(&sso_token), Err(DENIED));
+
+    // 4. New community-sso subject for the same ckey cleanly re-links and consumes sso_relinks.
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("new-subj", Some("MergedAce"), None, true, false),
+    );
+    let relink_redirect = callback(&auth);
+    worker.join().unwrap();
+    let relink_code = relink_redirect.strip_prefix("/play/#sso-code=").unwrap();
+    let relink_session = post(&auth, "sso/exchange", json!({"code": relink_code})).unwrap();
+    assert_eq!(relink_session["ckey"], "mergedace");
+
+    // 5. A third un-unlinked subject must still be blocked with ckey_conflict!
+    let worker = mock_feedback(
+        &mut auth,
+        200,
+        feedback_user("third-subj", Some("MergedAce"), None, true, false),
+    );
+    assert_eq!(callback(&auth), "/play/#sso-error=ckey_conflict");
+    worker.join().unwrap();
+}
+
+#[test]
+fn sso_custom_cookie_name_is_forwarded_to_upstream() {
+    let (_dir, mut auth) = fixture(false);
+    let (base, worker) = mock_http(
+        200,
+        feedback_user("custom-1", Some("CookiePlayer"), None, true, false),
+        |req| {
+            assert_eq!(
+                header(req, "Cookie"),
+                Some("community_session=custom_tok")
+            );
+        },
+    );
+    auth.feedback = Some(
+        sso::Feedback::new(
+            &format!("{base}/api/me"),
+            "/auth/sso/feedback".into(),
+            "/login/".into(),
+            "/play/".into(),
+            None,
+        )
+        .unwrap()
+        .with_cookie_name("community_session"),
+    );
+    // Old default cookie name must be ignored.
+    assert_eq!(
+        auth.feedback_redirect(["tg_feedback_session=wrong"].into_iter())
+            .unwrap(),
+        "/play/#sso-error=not_logged_in"
+    );
+    let ok = auth
+        .feedback_redirect(["other=1; community_session=custom_tok".into()].into_iter())
+        .unwrap();
+    worker.join().unwrap();
+    assert!(ok.starts_with("/play/#sso-code="));
+}
+
+#[test]
 fn byond_one_click_web_sessions_complete_bind_and_mint_hub_sso() {
     let (_dir, auth) = fixture(false);
     let ip = "198.51.100.12";

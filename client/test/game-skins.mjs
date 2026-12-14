@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { activeSkinMacros, controlBox, editSkinMacros, isDetachedParent, loadSkinMacros, mapOverlayControls, parseWinsetParams, skinMacroProperty, skinMacroWildcardProperties, skinWindowOptions } from '../dist/skin.js';
+import { activeSkinMacros, controlBox, editSkinMacros, isDetachedParent, loadSkinMacros, mapOverlayControls, parseWinsetParams, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions } from '../dist/skin.js';
 import { clampBounds, FloatingWindowManager, raiseWindow, resizeBounds, snapBounds } from '../dist/window-manager.js';
 
 const bounds = { x: 40, y: 50, width: 300, height: 200 };
@@ -333,4 +333,73 @@ test('pointer capture guards all iframes until cancel, release, hide, blur or re
   pointer(bar, 'pointerdown', 0, 0);
   manager.unregister('first');
   assert.equal(guarded.size, 0);
+});
+
+test('skinTopActionButtons projects embedded toolbar panes, filters input pushboxes, and honors live winset overrides', () => {
+  const skin = {
+    windows: {
+      mainwindow: {
+        elems: [
+          { id: 'mainwindow', type: 'MAIN', 'is-default': 'true' },
+          { id: 'mainvsplit', type: 'CHILD', left: 'mapwindow', right: 'info_and_buttons' },
+        ],
+      },
+      info_and_buttons: {
+        elems: [
+          { id: 'info_and_buttons', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'split', type: 'CHILD', left: 'infobuttons', right: 'inputbuttons' },
+        ],
+      },
+      infobuttons: {
+        elems: [
+          { id: 'infobuttons', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'options', type: 'BUTTON', text: 'Menu', command: '.winset "escape_menu.is-visible=true"', 'background-color': 'none' },
+          { id: 'emotes', type: 'BUTTON', text: 'Emotes', command: 'Emote-Panel' },
+          { id: 'reconnect', type: 'BUTTON', text: 'Reconnect', command: '.reconnect' },
+          { id: 'relay', type: 'BUTTON', text: 'Use Relay', command: 'connect-to-relay' },
+          { id: 'saytoggle', type: 'BUTTON', text: 'Say', 'button-type': 'pushbox', command: '.winset "input.command=Say"' },
+          { id: 'hidden_btn', type: 'BUTTON', text: 'Hidden', command: 'Hidden-Cmd', 'is-visible': 'false' },
+        ],
+      },
+      inputbuttons: {
+        elems: [
+          { id: 'inputbuttons', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'sayb', type: 'BUTTON', text: 'Say', command: 'Say' },
+        ],
+      },
+      detached_popup: {
+        elems: [
+          { id: 'detached_popup', type: 'MAIN' },
+          { id: 'popup_btn', type: 'BUTTON', text: 'PopupBtn', command: 'Popup-Cmd' },
+        ],
+      },
+    },
+  };
+
+  const initial = skinTopActionButtons(skin);
+  assert.deepEqual(
+    initial.map((b) => [b.id, b.label, b.command, b.backgroundColor]),
+    [
+      ['options', 'Menu', '.winset "escape_menu.is-visible=true"', undefined],
+      ['emotes', 'Emotes', 'Emote-Panel', undefined],
+      ['reconnect', 'Reconnect', '.reconnect', undefined],
+      ['relay', 'Use Relay', 'connect-to-relay', undefined],
+    ],
+  );
+
+  // Live winset overrides: hide relay, highlight emotes with background-color, check options.
+  const overrides = new Map([
+    ['infobuttons.relay', { 'is-visible': 'false' }],
+    ['infobuttons.emotes', { 'background-color': '#20a020', text: 'Emotes!' }],
+    ['infobuttons.options', { 'is-checked': 'true', tooltip: 'Open Menu' }],
+  ]);
+  const updated = skinTopActionButtons(skin, overrides);
+  assert.deepEqual(
+    updated.map((b) => ({ id: b.id, label: b.label, checked: b.isChecked, bg: b.backgroundColor, tip: b.tooltip })),
+    [
+      { id: 'options', label: 'Menu', checked: true, bg: undefined, tip: 'Open Menu' },
+      { id: 'emotes', label: 'Emotes!', checked: false, bg: '#20a020', tip: undefined },
+      { id: 'reconnect', label: 'Reconnect', checked: false, bg: undefined, tip: undefined },
+    ],
+  );
 });

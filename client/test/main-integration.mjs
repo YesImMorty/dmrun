@@ -948,27 +948,32 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(w.box.style.left, '100px');
     assert.equal(w.box.style.top, '90px');
 
-    // 2) Dragging >= 3px hands off to parent drag, retains iframe pointer capture, brings window
-    //    to front, suppresses iframe mousemove & stale winset, moves monotonically via iframe-forwarded
-    //    native screen deltas (the real browser path when mousedown originated in an iframe) AND via
-    //    parent shield pointermove, and dispatches synthetic mouseup so TGUI persists exact final geometry.
+    // 2) Dragging >= 3px inside the iframe hands off to stationary-iframe ghost drag:
+    //    brings window to front, keeps w.box stationary so iframe clientX/Y has zero
+    //    feedback loop on Wayland/X11/WebKitGTK, translates .dmrun-drag-ghost monotonically
+    //    via both iframe client deltas and parent shield pointermove, commits w.box ONCE
+    //    on pointerup, and dispatches synthetic mouseup so TGUI persists exact final geometry.
     frame.sent.length = 0;
     w.frame.messages.length = 0;
-    firePointer('pointerdown', handle, { pointerId: 2, clientX: 20, clientY: 10, screenX: 520, screenY: 390 });
+    firePointer('pointerdown', handle, { pointerId: 2, clientX: 20, clientY: 10, screenX: 20, screenY: 10 });
     handle.dispatchEvent(Object.assign(new f.MouseEvent('mousedown', { bubbles: true, clientX: 20, clientY: 10 }),
       { __dmrunUseCommittedScreen: true }));
-    firePointer('pointermove', handle, { pointerId: 2, clientX: 24, clientY: 11, screenX: 524, screenY: 391 });
+    firePointer('pointermove', handle, { pointerId: 2, clientX: 24, clientY: 11, screenX: 24, screenY: 11 });
     assert.equal(captured, 2, 'iframe must retain pointer capture so browser keeps delivering drag pointermove');
     assert.equal(frame.sent.some(m => m.dmrunDragStart), true);
 
     drain();
     assert.equal(game.floating.activeId, id, 'parent drag must bring dragged TGUI window to front');
     const shield = document.body.querySelector('.dmrun-drag-shield');
+    const ghost = document.body.querySelector('.dmrun-drag-ghost');
     assert.ok(shield !== null, 'parent drag shield must be mounted');
+    assert.ok(ghost !== null, 'translucent drag ghost must be mounted');
+    assert.equal(w.box.classList.contains('dmrun-drag-source'), true);
     assert.equal(shield.style.position, 'fixed');
     assert.equal(shield.style.zIndex, '2147483647');
-    assert.equal(w.box.style.left, '104px');
-    assert.equal(w.box.style.top, '91px');
+    assert.equal(w.box.style.left, '100px', 'source window stays stationary during ghost drag');
+    assert.equal(w.box.style.top, '90px');
+    assert.equal(ghost.style.transform, 'translate3d(104px, 91px, 0)');
 
     const activeMsg = w.frame.messages.find(m => m.dmrunDragActive === true);
     assert.ok(activeMsg !== undefined, 'parent must post dmrunDragActive back to iframe');
@@ -982,11 +987,16 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     f.document.dispatchEvent(new f.MouseEvent('mousemove', { bubbles: true, clientX: 80, clientY: 60 }));
     assert.equal(f.tguiMoves, 0, 'iframe mousemove must stay silent during parent drag');
     frameMessage(w, { dmrunCall: `byond://winset?id=${id}&pos=100,90`, geometrySequence: 99 });
-    assert.equal(w.box.style.left, '104px', 'stale iframe pos winset must be ignored while parent drag is active');
-    assert.equal(w.box.style.top, '91px');
+    assert.equal(w.box.style.left, '100px', 'stale iframe pos winset must be ignored while parent drag is active');
+    assert.equal(w.box.style.top, '90px');
 
-    // First 10 monotonic frames arrive on the iframe (Chromium/WebView2/WebKit implicit iframe capture),
-    // with noisy clientX/Y simulating async layout lag while native screenX/Y advances monotonically.
+    const parseGhost = () => {
+      const m = /translate3d\((-?\d+)px,\s*(-?\d+)px,\s*0(?:px)?\)/.exec(ghost.style.transform);
+      assert.ok(m, `unexpected ghost transform: ${ghost.style.transform}`);
+      return [Number(m[1]), Number(m[2])];
+    };
+
+    // First 10 monotonic frames arrive on the stationary iframe (with hostile Wayland screenX === clientX).
     w.frame.messages.length = 0;
     let prevLeft = 104, prevTop = 91;
     for (let i = 1; i <= 10; i++) {
@@ -994,18 +1004,18 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       const dy = i * 24;
       firePointer('pointermove', handle, {
         pointerId: 2, buttons: 1,
-        clientX: 20 + (i % 2 === 0 ? -9 : 11),
-        clientY: 10 + (i % 2 === 0 ? 7 : -6),
-        screenX: 520 + dx,
-        screenY: 390 + dy,
+        clientX: 20 + dx,
+        clientY: 10 + dy,
+        screenX: 20 + dx,
+        screenY: 10 + dy,
       });
       drain();
       const expectedX = Math.min(580, Math.max(0, 100 + dx));
       const expectedY = Math.min(490, Math.max(0, 90 + dy));
-      const actualLeft = parseInt(w.box.style.left, 10);
-      const actualTop = parseInt(w.box.style.top, 10);
+      const [actualLeft, actualTop] = parseGhost();
       assert.equal(actualLeft, expectedX);
       assert.equal(actualTop, expectedY);
+      assert.equal(w.box.style.left, '100px', 'source window stays stationary mid-drag');
       assert.ok(actualLeft >= prevLeft && actualTop >= prevTop, 'iframe-forwarded drag must never jump backward');
       prevLeft = actualLeft;
       prevTop = actualTop;
@@ -1018,22 +1028,25 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       event(shield, 'pointermove', { pointerId: 2, buttons: 1, clientX, clientY });
       const expectedX = Math.min(580, Math.max(0, clientX - 20));
       const expectedY = Math.min(490, Math.max(0, clientY - 10));
-      const actualLeft = parseInt(w.box.style.left, 10);
-      const actualTop = parseInt(w.box.style.top, 10);
+      const [actualLeft, actualTop] = parseGhost();
       assert.equal(actualLeft, expectedX);
       assert.equal(actualTop, expectedY);
-      assert.ok(actualLeft >= prevLeft && actualTop >= prevTop, 'window coordinates must never jump backward');
+      assert.ok(actualLeft >= prevLeft && actualTop >= prevTop, 'ghost coordinates must never jump backward');
       prevLeft = actualLeft;
       prevTop = actualTop;
     }
     assert.equal(w.frame.messages.length, 0, 'parent must not flood iframe with dmrunBox during active drag');
 
-    // Releasing pointer inside iframe suppresses stale compatibility mouseup and triggers authoritative dmrunDragEnd.
-    firePointer('pointerup', handle, { pointerId: 2, buttons: 0, clientX: 20, clientY: 10, screenX: 1120, screenY: 870 });
-    f.document.dispatchEvent(new f.MouseEvent('mouseup', { bubbles: true, clientX: 20, clientY: 10 }));
+    // Releasing pointer inside stationary iframe commits w.box ONCE to (580, 490) and sends dmrunDragEnd.
+    firePointer('pointerup', handle, { pointerId: 2, buttons: 0, clientX: 624, clientY: 491, screenX: 624, screenY: 491 });
+    f.document.dispatchEvent(new f.MouseEvent('mouseup', { bubbles: true, clientX: 624, clientY: 491 }));
     assert.equal(f.saved, null, 'pre-end compatibility mouseup must not save stale geometry');
     drain();
     assert.equal(document.body.querySelector('.dmrun-drag-shield'), null, 'drag shield must be removed on pointerup');
+    assert.equal(document.body.querySelector('.dmrun-drag-ghost'), null, 'drag ghost must be removed on pointerup');
+    assert.equal(w.box.classList.contains('dmrun-drag-source'), false);
+    assert.equal(w.box.style.left, '580px');
+    assert.equal(w.box.style.top, '490px');
     const endMsg = w.frame.messages.find(m => m.dmrunDragEnd);
     assert.ok(endMsg !== undefined, 'parent must send dmrunDragEnd on release');
     assert.deepEqual(endMsg.dmrunDragEnd, { x: 580, y: 490, offsetX: 20, offsetY: 10 });
@@ -1052,12 +1065,35 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     drain();
     await new Promise(resolve => f.setTimeout(resolve, 0));
 
-    // 3) Hiding or closing a window mid-drag removes the drag shield cleanly.
+    // 2b) Parent-owned titlebar drag strip: dmrunDragZone mounts .tgui-drag-strip on w.box,
+    //     dragging it moves w.box live in parent viewport CSS pixels, and releasing posts
+    //     dmrunDragEnd with fromParentStrip: true.
+    w.frame.messages.length = 0;
+    frameMessage(w, { dmrunDragZone: { x: 45, y: 0, width: 130, height: 32 } });
+    const strip = w.box.querySelector('.tgui-drag-strip');
+    assert.ok(strip !== null, 'dmrunDragZone must mount parent titlebar drag strip');
+    assert.equal(strip.style.width, '130px');
+    assert.equal(strip.style.height, '32px');
+    event(strip, 'pointerdown', { pointerId: 41, button: 0, pointerType: 'mouse', buttons: 1, clientX: 640, clientY: 506 });
+    event(strip, 'pointermove', { pointerId: 41, buttons: 1, clientX: 440, clientY: 306 });
+    assert.equal(w.box.style.left, '380px', 'parent drag strip must move window live');
+    assert.equal(w.box.style.top, '290px');
+    event(strip, 'pointerup', { pointerId: 41, buttons: 0, clientX: 440, clientY: 306 });
+    const stripEnd = w.frame.messages.find(m => m.dmrunDragEnd?.fromParentStrip === true);
+    assert.ok(stripEnd !== undefined, 'parent strip release must notify iframe with fromParentStrip');
+    assert.equal(stripEnd.dmrunDragEnd.x, 380);
+    assert.equal(stripEnd.dmrunDragEnd.y, 290);
+    frameMessage(w, { dmrunDragZone: null });
+    assert.equal(strip.style.display, 'none', 'dmrunDragZone: null must hide parent drag strip');
+
+    // 3) Hiding or closing a window mid-drag removes the drag shield & ghost cleanly.
     w.frame.messages.length = 0;
     frameMessage(w, { dmrunDragStart: { offsetX: 15, offsetY: 8, clientX: 20, clientY: 8 } });
     assert.ok(document.body.querySelector('.dmrun-drag-shield') !== null);
+    assert.ok(document.body.querySelector('.dmrun-drag-ghost') !== null);
     game.show(w, false);
     assert.equal(document.body.querySelector('.dmrun-drag-shield'), null, 'hiding window mid-drag must remove shield');
+    assert.equal(document.body.querySelector('.dmrun-drag-ghost'), null, 'hiding window mid-drag must remove ghost');
     assert.equal(w.frame.messages.some(m => m.dmrunDragEnd), true, 'hiding pooled TGUI window mid-drag notifies frame');
 
     game.show(w, true);
@@ -1065,6 +1101,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.ok(document.body.querySelector('.dmrun-drag-shield') !== null);
     game.closeWindow(id);
     assert.equal(document.body.querySelector('.dmrun-drag-shield'), null, 'closing window mid-drag must remove shield');
+    assert.equal(document.body.querySelector('.dmrun-drag-ghost'), null, 'closing window mid-drag must remove ghost');
 
     assert.deepEqual(frame.errors, []);
     game.closeWindow(topId);
@@ -3835,6 +3872,68 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const hit = game.hit({ clientX: 48, clientY: 48 });
     assert.equal(hit?.id, 101, 'clicking through Lavaland weather plane master must hit underlying turf');
     ws.receive({ t: 'skin', skin: { windows: {} } });
+  });
+
+  await t.test('DMF infobuttons render in #skin-actions on web client, honor live winset, and run .reconnect locally', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    assert.match(html, /id="skin-actions"/);
+    const bar = get('skin-actions');
+    ws.receive({
+      t: 'skin',
+      skin: {
+        windows: {
+          mainwindow: {
+            elems: [
+              { id: 'mainwindow', type: 'MAIN', 'is-default': 'true' },
+              { id: 'vsplit', type: 'CHILD', left: 'mapwindow', right: 'info_and_buttons' },
+            ],
+          },
+          info_and_buttons: {
+            elems: [
+              { id: 'info_and_buttons', type: 'MAIN', 'is-pane': 'true' },
+              { id: 'hsplit', type: 'CHILD', left: 'infobuttons', right: 'infowindow' },
+            ],
+          },
+          infobuttons: {
+            elems: [
+              { id: 'infobuttons', type: 'MAIN', 'is-pane': 'true' },
+              { id: 'options', type: 'BUTTON', text: 'Menu', command: 'Open-Menu' },
+              { id: 'emotes', type: 'BUTTON', text: 'Emotes', command: 'Emote-Panel' },
+              { id: 'reconnect', type: 'BUTTON', text: 'Reconnect', command: '.reconnect' },
+              { id: 'relay', type: 'BUTTON', text: 'Use Relay', command: 'connect-to-relay' },
+            ],
+          },
+        },
+      },
+    });
+    assert.deepEqual(bar.children.map(b => b.textContent), ['Menu', 'Emotes', 'Reconnect', 'Use Relay']);
+
+    // Clicking Emotes sends server command.
+    ws.sent.length = 0;
+    event(bar.children[1], 'click');
+    assert.deepEqual(ws.sent.filter(m => m.t === 'command').map(m => m.text), ['Emote-Panel']);
+
+    // Live winset hides Use Relay.
+    winset('infobuttons.relay', 'is-visible=false');
+    assert.deepEqual(bar.children.map(b => b.textContent), ['Menu', 'Emotes', 'Reconnect']);
+
+    // Clicking Reconnect triggers local page reload with dmrun-rejoin instead of sending `.reconnect` verb.
+    let reloaded = 0;
+    const prevReload = location.reload;
+    location.reload = () => { reloaded++; };
+    try {
+      ws.sent.length = 0;
+      event(bar.children[2], 'click');
+      assert.deepEqual(ws.sent.filter(m => m.t === 'command'), []);
+      assert.equal(reloaded, 1);
+      assert.match(storage.getItem('dmrun-rejoin') ?? '', /"name":"Test"/);
+    } finally {
+      location.reload = prevReload;
+      storage.removeItem('dmrun-rejoin');
+    }
+
+    ws.receive({ t: 'skin', skin: { windows: {} } });
+    assert.deepEqual(bar.children, []);
   });
 
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {

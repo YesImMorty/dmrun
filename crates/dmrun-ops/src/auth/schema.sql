@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS sso_links (
     provider TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL, PRIMARY KEY(provider, subject), UNIQUE(user_id, provider)
 );
+CREATE TABLE IF NOT EXISTS sso_relinks (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, provider)
+);
 CREATE TABLE IF NOT EXISTS attempts (bucket TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS attempts_by_key ON attempts(bucket, at);
 CREATE INDEX IF NOT EXISTS attempts_expiry ON attempts(at);

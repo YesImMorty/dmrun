@@ -452,6 +452,8 @@ export interface StageRectMsg {
   w: number;
   h: number;
   dpr: number;
+  vw?: number;
+  vh?: number;
   physX: number;
   physY: number;
   physW: number;

@@ -12,6 +12,7 @@ import {
   floatingPosition,
   hiddenBrowserGeometry,
   isDockedBrowserReadyMessage,
+  isDragZonePayload,
   isIframeDragMovePayload,
   isIframeDragStartPayload,
   isIframeHotkeyPayload,
@@ -20,7 +21,9 @@ import {
   isSubMapSyncPayload,
   prepareDocument,
   startIframeMoveDrag,
+  startParentWindowDrag,
   windowBox,
+  type DragZoneRect,
   type IframeDragStartPayload,
   type IframeMoveDragHandle,
   type SubMap,
@@ -108,6 +111,7 @@ import {
   editSkinMacros,
   isDetachedParent,
   isMacroMainControl,
+  isSkinActionPropertyUpdate,
   loadSkinMacros,
   mapOverlayControls,
   parseParams,
@@ -118,6 +122,7 @@ import {
   skinFlag,
   skinMacroProperty,
   skinMacroWildcardProperties,
+  skinTopActionButtons,
   skinWindowOptions,
   type MapControl,
   type Skin,
@@ -1352,6 +1357,8 @@ export class NativeShell {
     this.controlOverrides.clear();
     this.browserControlAliases.clear();
     this.mapControls.clear();
+    this.lastSkinActionsKey = '';
+    this.renderSkinActionButtons();
     this.skinStyle?.remove();
     this.skinStyle = undefined;
     for (const cls of this.skinClasses) this.doc.documentElement.classList.remove(cls);
@@ -2638,14 +2645,17 @@ export class NativeShell {
   }
 
   private setupResizeObservers(): void {
+    const onResize = () => {
+      this.reportStageRect();
+      this.layoutOverlays();
+      this.fitWindows();
+    };
     if (typeof ResizeObserver === 'function') {
-      this.resizeObserver = new ResizeObserver(() => {
-        this.reportStageRect();
-        this.layoutOverlays();
-        this.fitWindows();
-      });
+      this.resizeObserver = new ResizeObserver(onResize);
       this.resizeObserver.observe(this.stageEl);
     }
+    this.win.addEventListener('resize', onResize, { signal: this.listeners.signal });
+    this.win.visualViewport?.addEventListener('resize', onResize, { signal: this.listeners.signal });
     this.reportStageRect(true);
   }
 
@@ -2656,6 +2666,10 @@ export class NativeShell {
     const top = Number.isFinite(rect.top) ? rect.top : 0;
     const rawW = rect.width || this.stageEl.clientWidth || 0;
     const rawH = rect.height || this.stageEl.clientHeight || 0;
+    const rawVw = this.win.innerWidth || this.doc.documentElement?.clientWidth || 0;
+    const rawVh = this.win.innerHeight || this.doc.documentElement?.clientHeight || 0;
+    const vw = Number.isFinite(rawVw) && rawVw > 0 ? Math.round(rawVw * 100) / 100 : 0;
+    const vh = Number.isFinite(rawVh) && rawVh > 0 ? Math.round(rawVh * 100) / 100 : 0;
     this.stageOrigin = rect.width > 0 && rect.height > 0 ? [left, top] : null;
     const x = Math.round(left);
     const y = Math.round(top);
@@ -2668,6 +2682,8 @@ export class NativeShell {
       w,
       h,
       dpr,
+      vw,
+      vh,
       physX: Math.round(left * dpr),
       physY: Math.round(top * dpr),
       physW: Math.max(0, Math.round(rawW * dpr)),
@@ -2677,7 +2693,7 @@ export class NativeShell {
 
   reportStageRect(force = false): void {
     const msg = this.computeStageRect();
-    const key = `${msg.x},${msg.y},${msg.w},${msg.h},${msg.dpr},${msg.physX},${msg.physY},${msg.physW},${msg.physH}`;
+    const key = `${msg.x},${msg.y},${msg.w},${msg.h},${msg.dpr},${msg.vw ?? 0},${msg.vh ?? 0},${msg.physX},${msg.physY},${msg.physW},${msg.physH}`;
     if (!force && key === this.lastStageRectKey) return;
     this.lastStageRectKey = key;
     this.send(msg);
@@ -3247,6 +3263,11 @@ export class NativeShell {
         this.floating.focus(from.id);
       }
 
+      if ('dmrunDragZone' in e.data && isDragZonePayload(e.data.dmrunDragZone) && state && e.data.generation === state.gen &&
+          from.selfManaged && !from.docked && !from.overlay && !from.utility) {
+        this.updateWindowDragStrip(from, e.data.dmrunDragZone);
+      }
+
       if (isIframeDragStartPayload(e.data.dmrunDragStart) && state && e.data.generation === state.gen &&
           from.selfManaged && !from.docked && !from.overlay && !from.utility && !from.box.inert && this.shown(from)) {
         this.startIframeDrag(from, state, e.data.dmrunDragStart);
@@ -3255,15 +3276,20 @@ export class NativeShell {
       if (isIframeDragMovePayload(e.data.dmrunDragMove) && state && e.data.generation === state.gen &&
           this.activeIframeDrag?.windowId === from.id) {
         const move = e.data.dmrunDragMove;
-        if (typeof move.clientX === 'number' && typeof move.clientY === 'number') {
-          this.activeIframeDrag.moveByIframeClient(move.clientX, move.clientY, move.seq);
-        } else if (typeof move.dx === 'number' && typeof move.dy === 'number') {
+        if (typeof move.dx === 'number' && typeof move.dy === 'number') {
           this.activeIframeDrag.moveByDelta(move.dx, move.dy);
+        } else if (typeof move.clientX === 'number' && typeof move.clientY === 'number') {
+          this.activeIframeDrag.moveByIframeClient(move.clientX, move.clientY, move.seq);
         }
       }
 
       if (e.data.dmrunDragCancel && state && e.data.generation === state.gen && this.activeIframeDrag?.windowId === from.id) {
-        const notify = typeof e.data.dmrunDragCancel === 'object' ? !!e.data.dmrunDragCancel.notify : false;
+        const cancel = typeof e.data.dmrunDragCancel === 'object' ? e.data.dmrunDragCancel : null;
+        const notify = !!cancel?.notify;
+        if (notify && typeof cancel?.dx === 'number' && Number.isFinite(cancel.dx) &&
+            typeof cancel?.dy === 'number' && Number.isFinite(cancel.dy)) {
+          this.activeIframeDrag.moveByDelta(cancel.dx, cancel.dy);
+        }
         this.activeIframeDrag.stop(notify);
       }
 
@@ -3425,6 +3451,38 @@ export class NativeShell {
     this.layoutOverlays();
     this.macroState = loadSkinMacros(skin);
     this.refreshMacros();
+    this.renderSkinActionButtons();
+  }
+
+  private lastSkinActionsKey = '';
+
+  private renderSkinActionButtons(): void {
+    const bar = this.maybeEl('skin-actions');
+    if (!bar) return;
+    const buttons = skinTopActionButtons(this.skin, this.controlOverrides);
+    const key = JSON.stringify(buttons);
+    if (key === this.lastSkinActionsKey) return;
+    this.lastSkinActionsKey = key;
+    bar.replaceChildren(...buttons.map((btn) => {
+      const el = this.doc.createElement('button');
+      el.type = 'button';
+      el.className = 'skin-action-btn';
+      el.textContent = btn.label;
+      el.dataset.skinActionId = btn.qualifiedId;
+      el.dataset.skinCommand = btn.command;
+      el.setAttribute('aria-pressed', btn.isChecked ? 'true' : 'false');
+      if (btn.tooltip) el.title = btn.tooltip;
+      if (btn.backgroundColor) el.style.backgroundColor = btn.backgroundColor;
+      if (btn.textColor) el.style.color = btn.textColor;
+      el.addEventListener('click', () => {
+        this.runCommand(btn.command);
+        if (this.doc.activeElement === el) {
+          el.blur();
+          this.focusMap();
+        }
+      });
+      return el;
+    }));
   }
 
   private upgradeWindowToOverlay(w: NativeWindow, control: MapControl): void {
@@ -3703,6 +3761,7 @@ export class NativeShell {
       else labelControl(frame, 'windowContent');
       this.frameOutput.delete(oldFrame);
       w.frame = frame;
+      if (w.dragStrip) w.dragStrip.style.display = 'none';
       if (hadFocus) w.wantFocus = true;
       for (const [mapId, m] of this.subMaps) {
         if (m.parent === w.id) {
@@ -3911,17 +3970,23 @@ export class NativeShell {
     }
     this.floating.focus(w.id);
     const initialBox = this.browserBox(w);
+    const bounds = this.floating.getBounds(w.id);
     const gen = state.gen;
     const frame = w.frame;
     const drag = startIframeMoveDrag({
       doc: this.doc,
       win: this.win,
       windowId: w.id,
+      box: w.box,
       frame,
       generation: gen,
       chromeHeight: w.chrome?.height ?? 0,
       startX: initialBox.x,
       startY: initialBox.y,
+      width: bounds?.width || w.box.offsetWidth || initialBox.width,
+      height: bounds?.height || w.box.offsetHeight || initialBox.height,
+      viewportTop: this.floating.viewportTop,
+      clamp: (x, y) => this.floating.clampPosition(w.id, x, y),
       payload,
       onMove: (x, y) => {
         if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || w.frame !== frame ||
@@ -3951,13 +4016,81 @@ export class NativeShell {
       },
     });
     this.activeIframeDrag = drag;
-    const initialX = Math.round(initialBox.x + (payload.clientX - payload.offsetX));
-    const initialY = Math.round(initialBox.y + (payload.clientY - payload.offsetY));
-    if (initialX !== initialBox.x || initialY !== initialBox.y) {
-      w.placed = true;
-      this.setWindowBounds(w, { x: initialX, y: initialY });
-    }
     frame.contentWindow?.postMessage({ dmrunDragActive: true, generation: gen }, '*');
+  }
+
+  private updateWindowDragStrip(w: NativeWindow, zone: DragZoneRect | null): void {
+    if (!zone || !w.selfManaged || w.docked || w.overlay || w.utility) {
+      if (w.dragStrip) w.dragStrip.style.display = 'none';
+      return;
+    }
+    let strip = w.dragStrip;
+    if (!strip) {
+      strip = this.doc.createElement('div');
+      strip.className = 'tgui-drag-strip';
+      strip.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.pointerType !== 'mouse' || w.box.inert || !this.shown(w)) return;
+        const state = this.frameOutput.get(w.frame);
+        if (!state) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.activeIframeDrag?.stop(true);
+        if (state.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(state.commitRaf);
+          state.commitRaf = undefined;
+        }
+        this.floating.focus(w.id);
+        const initialBox = this.browserBox(w);
+        const gen = state.gen;
+        const frame = w.frame;
+        const drag = startParentWindowDrag({
+          doc: this.doc,
+          win: this.win,
+          windowId: w.id,
+          strip: strip!,
+          pointerEvent: e,
+          startX: initialBox.x,
+          startY: initialBox.y,
+          onMove: (x, y) => {
+            if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || w.frame !== frame ||
+                this.frameOutput.get(frame)?.gen !== gen) {
+              drag.stop(false);
+              return;
+            }
+            w.placed = true;
+            this.setWindowBounds(w, { x, y });
+          },
+          onEnd: (moved, offsetX, offsetY) => {
+            if (this.activeIframeDrag === drag) this.activeIframeDrag = undefined;
+            if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || w.frame !== frame) return;
+            if (!w.box.inert && this.shown(w)) {
+              try { frame.focus({ preventScroll: true }); } catch { /* ignore */ }
+            }
+            this.syncSubMaps(w);
+            if (!moved) return;
+            const cur = this.frameOutput.get(frame);
+            if (!cur || cur.gen !== gen) return;
+            const finalBox = this.browserBox(w);
+            frame.contentWindow?.postMessage({
+              dmrunBox: finalBox,
+              dmrunBoxCommitted: finalBox,
+              dmrunDragEnd: { x: finalBox.x, y: finalBox.y, offsetX, offsetY, fromParentStrip: true },
+              generation: cur.gen,
+              geometrySequence: cur.geometrySequence,
+              geometryRevision: ++cur.geometryRevision,
+            }, '*');
+          },
+        });
+        this.activeIframeDrag = drag;
+      });
+      w.box.append(strip);
+      w.dragStrip = strip;
+    }
+    strip.style.display = '';
+    strip.style.left = `${Math.round(w.frame.offsetLeft + zone.x)}px`;
+    strip.style.top = `${Math.round(w.frame.offsetTop + zone.y)}px`;
+    strip.style.width = `${Math.round(zone.width)}px`;
+    strip.style.height = `${Math.round(zone.height)}px`;
   }
 
   private setWindowBounds(w: NativeWindow, change: Partial<WindowBounds>): void {
@@ -4159,7 +4292,11 @@ export class NativeShell {
     }
     control = control.toLowerCase();
     const legacyInput = control === 'input' || control === 'inputwindow.input';
-    if (!legacyInput && this.skinWindows?.set(control, p)) return;
+    if (!legacyInput && this.skinWindows?.set(control, p)) {
+      this.controlOverrides.set(control, { ...this.controlOverrides.get(control), ...p });
+      if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
+      return;
+    }
     if (legacyInput || control.endsWith('.input')) {
       if (p.command !== undefined) {
         if (p.command.startsWith('!')) {
@@ -4207,6 +4344,7 @@ export class NativeShell {
         this.setSidebarWidth(gameW * (1 - pct / 100) - 6);
       }
       this.controlOverrides.set(control, { ...this.controlOverrides.get(control), ...p });
+      if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
       return;
     }
     const props = { ...this.controlProps(id), ...p };
@@ -4215,6 +4353,7 @@ export class NativeShell {
       this.controlOverrides.set(leaf, { ...this.controlOverrides.get(leaf), ...p });
     }
     if (p['is-visible'] !== undefined) this.controlVisible.set(id, skinFlag(p['is-visible'], true));
+    if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
 
     let w = this.windows.get(id);
     if (!w && p.type?.toLowerCase() === 'browser' && props.parent && !isDetachedParent(props.parent) &&
@@ -4292,6 +4431,8 @@ export class NativeShell {
         if (output) this.output(output[1], output[2] ?? '', true);
       } else if (/^\.winset(?:\s|$)/i.test(line)) {
         this.clientWinset(line.slice(7).trim().replace(/^"(.*)"$/, '$1').replace(/\\"/g, '"'));
+      } else if (/^\.reconnect(?:\s|$)/i.test(line)) {
+        this.send({ t: 'native_action', action: 'reconnect' });
       } else if (['.configure', '.quit'].includes(line)) {
         if (line === '.quit') this.send({ t: 'native_action', action: 'quit' });
       } else {

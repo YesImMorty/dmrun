@@ -617,33 +617,13 @@ if (window.__dmrunTgui) (function () {
   var sawButtons = false;
   var dragStartClientX = 0;
   var dragStartClientY = 0;
-  var dragStartScreenX = NaN;
-  var dragStartScreenY = NaN;
-  var dragStartParentX = NaN;
-  var dragStartParentY = NaN;
-  var dragScreenVerified = false;
-  var dragClientLocked = false;
-  var dragClientSeq = 0;
   var lastSentDx = NaN;
   var lastSentDy = NaN;
-  var lastSentClientX = NaN;
-  var lastSentClientY = NaN;
-  var lastSentClientSeq = -1;
   var hasDragStartClient = false;
   var dragRequested = false;
   function resetDragTracking() {
-    dragStartScreenX = NaN;
-    dragStartScreenY = NaN;
-    dragStartParentX = NaN;
-    dragStartParentY = NaN;
-    dragScreenVerified = false;
-    dragClientLocked = false;
-    dragClientSeq = 0;
     lastSentDx = NaN;
     lastSentDy = NaN;
-    lastSentClientX = NaN;
-    lastSentClientY = NaN;
-    lastSentClientSeq = -1;
   }
   function scheduleGestureClear() {
     if (dmrunGesture) setTimeout(function () {
@@ -653,101 +633,32 @@ if (window.__dmrunTgui) (function () {
     }, 0);
   }
   function forwardParentDragMove(e) {
+    if (!dmrunParentDragging || !hasDragStartClient) return;
     var cx = typeof e.clientX === 'number' && Number.isFinite(e.clientX) ? e.clientX : NaN;
     var cy = typeof e.clientY === 'number' && Number.isFinite(e.clientY) ? e.clientY : NaN;
-    var hasClient = Number.isFinite(cx) && Number.isFinite(cy);
-    // 1) Same-origin synchronous hook: pass raw iframe client coordinates directly
-    //    into the parent's rAF-coalesced drag handle (zero postMessage race, zero screenX).
-    if (hasClient) {
-      try {
-        if (parent && typeof parent.__dmrunIframeDragSample === 'function') {
-          parent.__dmrunIframeDragSample(window.__dmrunDocument, cx, cy);
-          return;
-        }
-      } catch (_) {}
-    }
-    // 2) Same-origin frameElement fallback (e.g. partial host mock without parent hook):
-    //    derive parent viewport delta from frameElement rect rather than Wayland screenX.
-    if (hasClient && Number.isFinite(dragStartParentX) && Number.isFinite(dragStartParentY)) {
-      try {
-        var fe = window.frameElement;
-        if (fe && typeof fe.getBoundingClientRect === 'function') {
-          var frect = fe.getBoundingClientRect();
-          if (Number.isFinite(frect.left) && Number.isFinite(frect.top)) {
-            var fdx = Math.round(frect.left + cx - dragStartParentX);
-            var fdy = Math.round(frect.top + cy - dragStartParentY);
-            if (fdx !== lastSentDx || fdy !== lastSentDy) {
-              lastSentDx = fdx;
-              lastSentDy = fdy;
-              parent.postMessage({
-                dmrunDragMove: { dx: fdx, dy: fdy },
-                generation: window.__dmrunDocument,
-              }, '*');
-            }
-            return;
-          }
-        }
-      } catch (_) {}
-    }
-    // 3) Opaque-origin sandboxed iframe path: only trust native screenX/Y when it
-    //    moves independently of iframe-local clientX/Y (ruling out Wayland/WebKitGTK/Brave
-    //    screenX === clientX feedback loops and frozen/zeroed screenX).
-    var ns = dmrunReadNativeScreen(e);
-    if (!dragClientLocked && !dragScreenVerified && ns && hasClient &&
-        Number.isFinite(dragStartScreenX) && Number.isFinite(dragStartScreenY)) {
-      var dsx0 = ns.x - dragStartScreenX;
-      var dsy0 = ns.y - dragStartScreenY;
-      var dcx0 = cx - dragStartClientX;
-      var dcy0 = cy - dragStartClientY;
-      if (Math.hypot(dsx0, dsy0) >= 2.5 && Math.hypot(dsx0 - dcx0, dsy0 - dcy0) >= 2.5) {
-        dragScreenVerified = true;
-      }
-    }
-    if (dragScreenVerified && ns && Number.isFinite(dragStartScreenX) && Number.isFinite(dragStartScreenY)) {
-      var rx = Math.round(ns.x - dragStartScreenX);
-      var ry = Math.round(ns.y - dragStartScreenY);
-      if (rx === lastSentDx && ry === lastSentDy) return;
-      lastSentDx = rx;
-      lastSentDy = ry;
-      parent.postMessage({
-        dmrunDragMove: { dx: rx, dy: ry },
-        generation: window.__dmrunDocument,
-      }, '*');
-      return;
-    }
-    // 4) Opaque-origin Wayland / broken-screenX path: forward raw iframe clientX/Y
-    //    tagged with the committed move epoch so parent computes rect.left + clientX - offsetX
-    //    inside its single rAF paint callback with zero screenX dependency or oscillation.
-    if (hasClient && dmrunParentDragging) {
-      if (cx === lastSentClientX && cy === lastSentClientY && dragClientSeq === lastSentClientSeq) return;
-      lastSentClientX = cx;
-      lastSentClientY = cy;
-      lastSentClientSeq = dragClientSeq;
-      parent.postMessage({
-        dmrunDragMove: { clientX: cx, clientY: cy, seq: dragClientSeq },
-        generation: window.__dmrunDocument,
-      }, '*');
-    }
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+    // The parent keeps the iframe stationary during iframe-originated drags
+    // (showing a GPU-accelerated ghost preview until pointerup), so iframe-local
+    // clientX/Y delta relative to dragStartClientX/Y is exact on every platform
+    // (Linux Wayland, X11, WebKitGTK, HiDPI, zoom) with zero feedback loop.
+    var dx = Math.round(cx - dragStartClientX);
+    var dy = Math.round(cy - dragStartClientY);
+    if (dx === lastSentDx && dy === lastSentDy) return;
+    lastSentDx = dx;
+    lastSentDy = dy;
+    parent.postMessage({
+      dmrunDragMove: { dx: dx, dy: dy },
+      generation: window.__dmrunDocument,
+    }, '*');
   }
   function requestParentDrag(e) {
     if (dragRequested || dmrunParentDragging || dmrunDragKind !== 'move' || pointer === null || !hasDragStartClient) return;
     var cx = typeof e.clientX === 'number' && Number.isFinite(e.clientX) ? e.clientX : dragStartClientX;
     var cy = typeof e.clientY === 'number' && Number.isFinite(e.clientY) ? e.clientY : dragStartClientY;
-    var dcx = cx - dragStartClientX;
-    var dcy = cy - dragStartClientY;
-    lastSentDx = Math.round(dcx);
-    lastSentDy = Math.round(dcy);
-    dragScreenVerified = false;
-    dragClientLocked = false;
-    dragClientSeq = 0;
-    lastSentClientX = NaN;
-    lastSentClientY = NaN;
-    lastSentClientSeq = -1;
+    lastSentDx = Math.round(cx - dragStartClientX);
+    lastSentDy = Math.round(cy - dragStartClientY);
     dragRequested = true;
     dmrunDragRequested = true;
-    // Keep pointer capture on the iframe handle: browsers keep implicit mouse-down
-    // capture on the originating iframe anyway. Drive the parent via rAF-coalesced
-    // iframe client coords instead of trusting Wayland iframe-local screenX/movementX.
     parent.postMessage({
       dmrunDragStart: {
         offsetX: dragStartClientX,
@@ -762,19 +673,7 @@ if (window.__dmrunTgui) (function () {
     if (e.source !== parent || !e.data || e.data.generation !== window.__dmrunDocument) return;
     if (e.data.dmrunDragActive === true && dragRequested && pointer !== null && dmrunDragKind === 'move') {
       dmrunParentDragging = true;
-      dragClientSeq = 0;
-      dragClientLocked = false;
-      lastSentClientX = NaN;
-      lastSentClientY = NaN;
-      lastSentClientSeq = -1;
       dmrunClearInFlight();
-    } else if (typeof e.data.dmrunDragSeq === 'number' && Number.isFinite(e.data.dmrunDragSeq) &&
-        dmrunParentDragging && e.data.dmrunDragSeq > dragClientSeq) {
-      dragClientSeq = e.data.dmrunDragSeq;
-      dragClientLocked = true;
-      lastSentClientX = NaN;
-      lastSentClientY = NaN;
-      lastSentClientSeq = -1;
     }
   });
   dmrunOnParentDragEnd = function (end) {
@@ -812,6 +711,42 @@ if (window.__dmrunTgui) (function () {
       ev.__dmrunUseCommittedScreen = true;
       document.dispatchEvent(ev);
       scheduleGestureClear();
+    } else if (end && end.fromParentStrip && typeof document.querySelector === 'function') {
+      var dz = document.querySelector('.TitleBar__dragZone');
+      if (dz && typeof dz.dispatchEvent === 'function') {
+        var pox = typeof end.offsetX === 'number' && Number.isFinite(end.offsetX) ? end.offsetX : 16;
+        var poy = typeof end.offsetY === 'number' && Number.isFinite(end.offsetY) ? end.offsetY : 16;
+        var psx = typeof end.x === 'number' && Number.isFinite(end.x)
+          ? Math.round(end.x + pox) : Math.round(dmrunCommittedBox.x + pox);
+        var psy = typeof end.y === 'number' && Number.isFinite(end.y)
+          ? Math.round(end.y + poy) : Math.round(dmrunCommittedBox.y + poy);
+        dmrunGesture = !!window.__dmrunBrowserIds;
+        var downEv = new MouseEvent('mousedown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          screenX: psx,
+          screenY: psy,
+          clientX: pox,
+          clientY: poy,
+        });
+        downEv.__dmrunUseCommittedScreen = true;
+        dz.dispatchEvent(downEv);
+        var upEv = new MouseEvent('mouseup', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 0,
+          screenX: psx,
+          screenY: psy,
+          clientX: pox,
+          clientY: poy,
+        });
+        upEv.__dmrunUseCommittedScreen = true;
+        document.dispatchEvent(upEv);
+        scheduleGestureClear();
+      }
     }
   };
   document.addEventListener('pointerdown', function (e) {
@@ -834,21 +769,6 @@ if (window.__dmrunTgui) (function () {
     dragStartClientX = hasDragStartClient ? e.clientX : 0;
     dragStartClientY = hasDragStartClient ? e.clientY : 0;
     resetDragTracking();
-    var startScreen = dmrunReadNativeScreen(e);
-    dragStartScreenX = startScreen ? startScreen.x : NaN;
-    dragStartScreenY = startScreen ? startScreen.y : NaN;
-    if (hasDragStartClient) {
-      try {
-        var fe = window.frameElement;
-        if (fe && typeof fe.getBoundingClientRect === 'function') {
-          var frect = fe.getBoundingClientRect();
-          if (Number.isFinite(frect.left) && Number.isFinite(frect.top)) {
-            dragStartParentX = frect.left + dragStartClientX;
-            dragStartParentY = frect.top + dragStartClientY;
-          }
-        }
-      } catch (_) {}
-    }
     dragRequested = false;
     dmrunDragRequested = false;
     dmrunParentDragging = false;
@@ -916,7 +836,13 @@ if (window.__dmrunTgui) (function () {
   function finished(e) {
     if (dmrunParentDragging) {
       if (e.type === 'pointerup' && (e.pointerId === undefined || e.pointerId === pointer)) {
-        parent.postMessage({ dmrunDragCancel: { notify: true }, generation: window.__dmrunDocument }, '*');
+        var cancelPayload = { notify: true };
+        if (hasDragStartClient && typeof e.clientX === 'number' && Number.isFinite(e.clientX) &&
+            typeof e.clientY === 'number' && Number.isFinite(e.clientY)) {
+          cancelPayload.dx = Math.round(e.clientX - dragStartClientX);
+          cancelPayload.dy = Math.round(e.clientY - dragStartClientY);
+        }
+        parent.postMessage({ dmrunDragCancel: cancelPayload, generation: window.__dmrunDocument }, '*');
       }
       return;
     }
@@ -951,6 +877,88 @@ if (window.__dmrunTgui) (function () {
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) finished({ type: 'blur' });
   });
+})();
+// Report the unobstructed TGUI titlebar text span to the parent host so it can
+// mount a parent-owned transparent drag strip for live, zero-feedback-loop dragging.
+var dmrunDragZoneTracker = (function () {
+  if (!window.__dmrunTgui || !window.__dmrunBrowserIds || typeof document.querySelector !== 'function') {
+    return { schedule: function () {}, sync: function () {} };
+  }
+  var lastKey = '__init__';
+  var pending = false;
+  var BLOCK_SELECTOR = 'button, input, a, select, textarea, [role="button"], .TitleBar__buttons, .TitleBar__close, .TitleBar__statusIcon, .Modal, .Dropdown__menu, [class*="Window__resizeHandle__"]';
+  function measure() {
+    var titleEl = document.querySelector('.TitleBar__title');
+    if (!titleEl || typeof titleEl.closest !== 'function' || typeof titleEl.getBoundingClientRect !== 'function') return null;
+    var titleBar = titleEl.closest('.TitleBar');
+    var dragZone = titleBar && typeof titleBar.querySelector === 'function' ? titleBar.querySelector('.TitleBar__dragZone') : null;
+    if (!dragZone || typeof dragZone.getBoundingClientRect !== 'function') return null;
+    if (typeof titleEl.querySelector === 'function' && titleEl.querySelector('button, input, a, select, textarea, [role="button"]')) return null;
+    var tRect = titleEl.getBoundingClientRect();
+    var dRect = dragZone.getBoundingClientRect();
+    var maxW = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || dRect.right;
+    var maxH = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || dRect.bottom;
+    var left = Math.max(0, Math.max(dRect.left, tRect.left));
+    var right = Math.min(maxW > 0 ? maxW : dRect.right, Math.min(dRect.right, tRect.right));
+    var top = Math.max(0, dRect.top);
+    var bottom = Math.min(maxH > 0 ? maxH : dRect.bottom, dRect.bottom);
+    var x = Math.ceil(left);
+    var y = Math.ceil(top);
+    var w = Math.floor(right) - x;
+    var h = Math.floor(bottom) - y;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 24 || h < 14) return null;
+    if (typeof document.elementFromPoint === 'function') {
+      var midX = x + w * 0.5;
+      var midY = y + h * 0.5;
+      var pts = [
+        [x + 4, midY],
+        [x + w * 0.25, midY],
+        [midX, midY],
+        [x + w * 0.75, midY],
+        [x + w - 4, midY],
+        [midX, y + 3],
+        [midX, y + h - 3],
+      ];
+      for (var i = 0; i < pts.length; i++) {
+        var hit = document.elementFromPoint(pts[i][0], pts[i][1]);
+        if (!hit) return null;
+        if (hit !== dragZone && !dragZone.contains(hit) && hit !== titleEl && !titleEl.contains(hit)) return null;
+        if (typeof hit.closest === 'function' && hit.closest(BLOCK_SELECTOR)) return null;
+      }
+    }
+    return { x: x, y: y, width: w, height: h };
+  }
+  function sync() {
+    pending = false;
+    var zone = null;
+    try { zone = measure(); } catch (_) { zone = null; }
+    var key = zone ? (zone.x + ',' + zone.y + ',' + zone.width + ',' + zone.height) : 'null';
+    if (key === lastKey) return;
+    lastKey = key;
+    parent.postMessage({ dmrunDragZone: zone, generation: window.__dmrunDocument }, '*');
+  }
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(sync);
+    } else if (typeof setTimeout === 'function') {
+      setTimeout(sync, 16);
+    } else {
+      sync();
+    }
+  }
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    try {
+      var mo = new MutationObserver(schedule);
+      mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+    } catch (_) {}
+  }
+  window.addEventListener('resize', schedule);
+  document.addEventListener('DOMContentLoaded', schedule);
+  window.addEventListener('load', schedule);
+  if (typeof setTimeout === 'function') setTimeout(schedule, 50);
+  return { schedule: schedule, sync: sync };
 })();
 // BYOND windows live on the screen; ours live in the page. tgui centers,
 // drags and clamps windows with screen coordinates, so the "screen" is the
@@ -1020,6 +1028,7 @@ var dmrunGeometryReply = function (data) { return data.dmrunCallback.value; };
     if (e.source !== parent || e.data?.generation !== window.__dmrunDocument) return;
     if (e.data.dmrunSyncSubmaps) {
       dmrunSubMapTracker.schedule();
+      dmrunDragZoneTracker.schedule();
       return;
     }
     if (e.data.dmrunDragEnd) {
@@ -1033,6 +1042,7 @@ var dmrunGeometryReply = function (data) { return data.dmrunCallback.value; };
       dmrunCommittedBox = e.data.dmrunBoxCommitted || box;
       if (typeof dmrunOnParentDragEnd === 'function') dmrunOnParentDragEnd(e.data.dmrunDragEnd);
       dmrunSubMapTracker.schedule();
+      dmrunDragZoneTracker.schedule();
       return;
     }
     if (e.data.dmrunBoxCommitted) {
@@ -1043,6 +1053,7 @@ var dmrunGeometryReply = function (data) { return data.dmrunCallback.value; };
         dmrunClearInFlight();
       }
       dmrunSubMapTracker.schedule();
+      dmrunDragZoneTracker.schedule();
       return;
     }
     if (!e.data.dmrunBox) return;
@@ -1052,6 +1063,7 @@ var dmrunGeometryReply = function (data) { return data.dmrunCallback.value; };
     box = e.data.dmrunBox;
     if (!dmrunGesture) dmrunCommittedBox = box;
     dmrunSubMapTracker.schedule();
+    dmrunDragZoneTracker.schedule();
   });
   function getter(target, name, read) {
     try { Object.defineProperty(target, name, { get: read, configurable: true }); } catch (_) {}
@@ -1790,6 +1802,23 @@ export function isIframeDragMovePayload(value: unknown): value is IframeDragMove
   return hasDelta || hasClient;
 }
 
+export interface DragZoneRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export function isDragZonePayload(value: unknown): value is DragZoneRect | null {
+  if (value === null) return true;
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<DragZoneRect>;
+  return typeof v.x === 'number' && Number.isFinite(v.x) &&
+    typeof v.y === 'number' && Number.isFinite(v.y) &&
+    typeof v.width === 'number' && Number.isFinite(v.width) && v.width >= 16 &&
+    typeof v.height === 'number' && Number.isFinite(v.height) && v.height >= 12;
+}
+
 export interface IframeMoveDragHandle {
   readonly windowId: string;
   moveByDelta: (dx: number, dy: number) => void;
@@ -1801,132 +1830,86 @@ export interface IframeMoveDragOptions {
   doc: Document;
   win: Window;
   windowId: string;
+  box?: HTMLElement;
   frame?: HTMLIFrameElement;
   generation?: number;
   chromeHeight: number;
   startX?: number;
   startY?: number;
+  width?: number;
+  height?: number;
+  viewportTop?: number;
+  clamp?: (x: number, y: number) => { x: number; y: number };
   payload: IframeDragStartPayload;
   onMove: (x: number, y: number) => void;
   onEnd: (notifyFrame: boolean, offsetX: number, offsetY: number) => void;
 }
 
-type DragSampleWindow = Window & {
-  __dmrunIframeDragSample?: (gen: number, clientX: number, clientY: number) => void;
-};
+export interface ParentWindowDragOptions {
+  doc: Document;
+  win: Window;
+  windowId: string;
+  strip: HTMLElement;
+  pointerEvent: PointerEvent;
+  startX: number;
+  startY: number;
+  onMove: (x: number, y: number) => void;
+  onEnd: (moved: boolean, offsetX: number, offsetY: number) => void;
+}
 
 /**
- * Mount a full-viewport transparent drag shield on the parent page and coalesce
- * iframe/parent pointer samples into a single parent `requestAnimationFrame`
- * update so floating TGUI windows move cleanly in parent viewport CSS pixels
- * with zero Wayland `screenX` dependency and zero layout-commit oscillation.
+ * Live parent-document drag for a TGUI window via its parent-owned transparent
+ * titlebar drag strip. Coordinates stay exclusively in parent viewport CSS
+ * pixels, giving 60/120/165Hz live movement with zero iframe feedback loop.
  */
-export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveDragHandle {
-  const { doc, win, windowId, frame, generation, chromeHeight, payload, onMove, onEnd } = options;
-  const startX = typeof options.startX === 'number' && Number.isFinite(options.startX) ? options.startX : 0;
-  const startY = typeof options.startY === 'number' && Number.isFinite(options.startY) ? options.startY : 0;
-  const { offsetX, offsetY } = payload;
-  const shield = doc.createElement('div');
-  shield.className = 'dmrun-drag-shield';
-  shield.dataset.dmrunDragShield = windowId;
-  Object.assign(shield.style, {
-    position: 'fixed',
-    inset: '0',
-    zIndex: '2147483647',
-    cursor: 'grabbing',
-    userSelect: 'none',
-    touchAction: 'none',
-    background: 'transparent',
-  });
-  (doc.body || doc.documentElement).append(shield);
+export function startParentWindowDrag(options: ParentWindowDragOptions): IframeMoveDragHandle {
+  const { doc, win, windowId, strip, pointerEvent, startX, startY, onMove, onEnd } = options;
+  const pointerId = pointerEvent.pointerId;
+  const startPointerX = pointerEvent.clientX;
+  const startPointerY = pointerEvent.clientY;
+  const offsetX = Math.round(startPointerX - startX);
+  const offsetY = Math.round(startPointerY - startY);
 
   let active = true;
-  let capturedPointerId: number | null = null;
-  let lastEvent: Event | null = null;
+  let moved = false;
   let rafId: number | null = null;
-  let pendingParentClient: { x: number; y: number } | null = null;
-  let pendingIframeClient: { x: number; y: number; seq?: number } | null = null;
-  let pendingDelta: { dx: number; dy: number } | null = null;
-  let expectedClientSeq = 0;
-  let ackTimer: ReturnType<typeof setTimeout> | null = null;
-  let ackChannel: MessageChannel | null = null;
+  let pendingTarget: { x: number; y: number } | null = null;
+  let shield: HTMLDivElement | null = null;
+  let captured = false;
 
-  const postSeqAck = (seq: number) => {
-    if (!active || !frame) return;
+  if (typeof strip.setPointerCapture === 'function') {
     try {
-      frame.contentWindow?.postMessage({ dmrunDragSeq: seq, generation }, '*');
+      strip.setPointerCapture(pointerId);
+      captured = true;
     } catch {
-      // Ignore detached frames.
+      // Synthetic pointer events in unit tests may not have an active pointerId.
     }
-  };
+  }
+  doc.body?.classList.add('floating-drag');
 
-  const scheduleSeqAck = (seq: number) => {
-    if (!active || !frame) return;
-    if (typeof win.requestAnimationFrame !== 'function') {
-      postSeqAck(seq);
-      return;
-    }
-    if (typeof MessageChannel === 'function') {
-      if (!ackChannel) {
-        ackChannel = new MessageChannel();
-        ackChannel.port2.onmessage = (ev) => {
-          if (typeof ev.data === 'number') postSeqAck(ev.data);
-        };
-      }
-      ackChannel.port1.postMessage(seq);
-      return;
-    }
-    if (ackTimer !== null) clearTimeout(ackTimer);
-    ackTimer = setTimeout(() => {
-      ackTimer = null;
-      postSeqAck(seq);
-    }, 0);
+  const mountShield = () => {
+    if (shield) return;
+    shield = doc.createElement('div');
+    shield.className = 'dmrun-drag-shield';
+    shield.dataset.dmrunDragShield = windowId;
+    Object.assign(shield.style, {
+      position: 'fixed',
+      inset: '0',
+      zIndex: '2147483647',
+      cursor: 'grabbing',
+      userSelect: 'none',
+      touchAction: 'none',
+      background: 'transparent',
+    });
+    (doc.body || doc.documentElement).append(shield);
   };
 
   const flushMove = () => {
     rafId = null;
-    if (!active) return;
-    const parentClient = pendingParentClient;
-    const iframeClient = pendingIframeClient;
-    const delta = pendingDelta;
-    pendingParentClient = null;
-    pendingIframeClient = null;
-    pendingDelta = null;
-
-    if (parentClient) {
-      const prevRect = iframeClient?.seq !== undefined && frame && typeof frame.getBoundingClientRect === 'function'
-        ? frame.getBoundingClientRect() : null;
-      const targetX = Math.round(parentClient.x - offsetX);
-      const targetY = Math.round(parentClient.y - offsetY - chromeHeight);
-      onMove(targetX, targetY);
-      if (prevRect && frame) {
-        const after = frame.getBoundingClientRect();
-        if (Math.round(after.left) !== Math.round(prevRect.left) ||
-            Math.round(after.top) !== Math.round(prevRect.top)) {
-          expectedClientSeq++;
-          scheduleSeqAck(expectedClientSeq);
-        }
-      }
-      return;
-    }
-    if (iframeClient && frame && typeof frame.getBoundingClientRect === 'function') {
-      const rect = frame.getBoundingClientRect();
-      const targetX = Math.round(rect.left + iframeClient.x - offsetX);
-      const targetY = Math.round(rect.top + iframeClient.y - offsetY - chromeHeight);
-      onMove(targetX, targetY);
-      if (iframeClient.seq !== undefined) {
-        const after = frame.getBoundingClientRect();
-        if (Math.round(after.left) !== Math.round(rect.left) ||
-            Math.round(after.top) !== Math.round(rect.top)) {
-          expectedClientSeq++;
-          scheduleSeqAck(expectedClientSeq);
-        }
-      }
-      return;
-    }
-    if (delta) {
-      onMove(Math.round(startX + delta.dx), Math.round(startY + delta.dy));
-    }
+    if (!active || !pendingTarget) return;
+    const next = pendingTarget;
+    pendingTarget = null;
+    onMove(next.x, next.y);
   };
 
   const scheduleFlush = () => {
@@ -1939,19 +1922,210 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
     }
   };
 
-  const sampleHook = (gen: number, clientX: number, clientY: number) => {
-    if (!active || !frame) return;
-    if (generation !== undefined && gen !== generation) return;
-    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
-    pendingIframeClient = { x: clientX, y: clientY };
-    pendingDelta = null;
+  const stop = (notify = true) => {
+    if (!active) return;
+    active = false;
+    if (rafId !== null && typeof win.cancelAnimationFrame === 'function') {
+      win.cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    const finalPending = pendingTarget;
+    pendingTarget = null;
+    if (notify && moved && finalPending) {
+      onMove(finalPending.x, finalPending.y);
+    }
+    strip.removeEventListener('pointermove', onPointerMove);
+    strip.removeEventListener('pointerup', onPointerUp);
+    strip.removeEventListener('pointercancel', onPointerUp);
+    win.removeEventListener('pointermove', onPointerMove);
+    win.removeEventListener('pointerup', onPointerUp);
+    win.removeEventListener('pointercancel', onPointerUp);
+    win.removeEventListener('blur', onBlur);
+    doc.removeEventListener('visibilitychange', onVisibilityChange);
+    if (captured && typeof strip.hasPointerCapture === 'function' && typeof strip.releasePointerCapture === 'function') {
+      try {
+        if (strip.hasPointerCapture(pointerId)) strip.releasePointerCapture(pointerId);
+      } catch { /* ignore */ }
+    }
+    captured = false;
+    shield?.remove();
+    shield = null;
+    doc.body?.classList.remove('floating-drag');
+    onEnd(notify && moved, offsetX, offsetY);
+  };
+
+  let lastEvent: Event | null = null;
+  const onPointerMove = (e: Event) => {
+    if (!active || e === lastEvent) return;
+    lastEvent = e;
+    const pe = e as PointerEvent;
+    if (typeof pe.pointerId === 'number' && pe.pointerId !== pointerId) return;
+    if (typeof pe.buttons === 'number' && (pe.buttons & 1) === 0) {
+      stop(true);
+      return;
+    }
+    if (typeof pe.clientX !== 'number' || !Number.isFinite(pe.clientX) ||
+        typeof pe.clientY !== 'number' || !Number.isFinite(pe.clientY)) return;
+    const dx = pe.clientX - startPointerX;
+    const dy = pe.clientY - startPointerY;
+    if (!moved) {
+      if (Math.hypot(dx, dy) < 2) return;
+      moved = true;
+      mountShield();
+    }
+    if (typeof pe.preventDefault === 'function') pe.preventDefault();
+    pendingTarget = { x: Math.round(startX + dx), y: Math.round(startY + dy) };
     scheduleFlush();
   };
 
-  const sampleWin = win as DragSampleWindow;
-  if (frame) {
-    sampleWin.__dmrunIframeDragSample = sampleHook;
-  }
+  const onPointerUp = (e: Event) => {
+    if (!active || e === lastEvent) return;
+    lastEvent = e;
+    const pe = e as PointerEvent;
+    if (typeof pe.pointerId === 'number' && pe.pointerId !== pointerId) return;
+    if (moved && typeof pe.clientX === 'number' && Number.isFinite(pe.clientX) &&
+        typeof pe.clientY === 'number' && Number.isFinite(pe.clientY)) {
+      pendingTarget = {
+        x: Math.round(startX + (pe.clientX - startPointerX)),
+        y: Math.round(startY + (pe.clientY - startPointerY)),
+      };
+    }
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    stop(true);
+  };
+
+  const onBlur = () => stop(true);
+  const onVisibilityChange = () => {
+    if (doc.hidden) stop(true);
+  };
+
+  strip.addEventListener('pointermove', onPointerMove);
+  strip.addEventListener('pointerup', onPointerUp);
+  strip.addEventListener('pointercancel', onPointerUp);
+  win.addEventListener('pointermove', onPointerMove);
+  win.addEventListener('pointerup', onPointerUp);
+  win.addEventListener('pointercancel', onPointerUp);
+  win.addEventListener('blur', onBlur);
+  doc.addEventListener('visibilitychange', onVisibilityChange);
+
+  return {
+    windowId,
+    moveByDelta() {},
+    moveByIframeClient() {},
+    stop,
+  };
+}
+
+/**
+ * Fallback drag controller for iframe-originated moves (`Alt+drag`, `tgui_say`,
+ * obscured titlebars, custom handles). Keeps the sandboxed iframe stationary
+ * during the gesture so iframe-local `clientX - offsetX` never enters a
+ * compositor-lag feedback loop on Linux Wayland/X11/WebKitGTK, renders a
+ * GPU-accelerated translucent ghost preview on the parent page, and commits
+ * the final window position once on release.
+ */
+export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveDragHandle {
+  const { doc, win, windowId, box, frame, chromeHeight, payload, onMove, onEnd } = options;
+  const startX = typeof options.startX === 'number' && Number.isFinite(options.startX) ? options.startX : 0;
+  const startY = typeof options.startY === 'number' && Number.isFinite(options.startY) ? options.startY : 0;
+  const { offsetX, offsetY } = payload;
+  const ghostW = typeof options.width === 'number' && Number.isFinite(options.width) && options.width > 0
+    ? options.width : (box?.offsetWidth || frame?.offsetWidth || 320);
+  const ghostH = typeof options.height === 'number' && Number.isFinite(options.height) && options.height > 0
+    ? options.height : (box?.offsetHeight || frame?.offsetHeight || 200);
+  const viewportTop = typeof options.viewportTop === 'number' && Number.isFinite(options.viewportTop)
+    ? options.viewportTop : 0;
+
+  const clampTarget = (x: number, y: number): { x: number; y: number } => {
+    if (options.clamp) return options.clamp(x, y);
+    if (typeof win.innerWidth === 'number' && win.innerWidth > 0 &&
+        typeof win.innerHeight === 'number' && win.innerHeight > 0 &&
+        ghostW > 0 && ghostH > 0) {
+      const fitted = fitWindowBounds(
+        { x, y, width: ghostW, height: ghostH },
+        { width: win.innerWidth, height: win.innerHeight, top: viewportTop },
+      );
+      return { x: Math.round(fitted.x), y: Math.round(fitted.y) };
+    }
+    return { x: Math.round(x), y: Math.round(y) };
+  };
+
+  const initial = clampTarget(
+    Math.round(startX + (payload.clientX - offsetX)),
+    Math.round(startY + (payload.clientY - offsetY)),
+  );
+  let currentX = initial.x;
+  let currentY = initial.y;
+  let hasMoved = currentX !== startX || currentY !== startY;
+
+  const shield = doc.createElement('div');
+  shield.className = 'dmrun-drag-shield';
+  shield.dataset.dmrunDragShield = windowId;
+  Object.assign(shield.style, {
+    position: 'fixed',
+    inset: '0',
+    zIndex: '2147483647',
+    cursor: 'grabbing',
+    userSelect: 'none',
+    touchAction: 'none',
+    background: 'transparent',
+  });
+
+  const ghost = doc.createElement('div');
+  ghost.className = 'dmrun-drag-ghost';
+  ghost.dataset.dmrunDragGhost = windowId;
+  Object.assign(ghost.style, {
+    position: 'fixed',
+    left: '0',
+    top: '0',
+    width: `${Math.round(ghostW)}px`,
+    height: `${Math.round(ghostH)}px`,
+    zIndex: '2147483646',
+    pointerEvents: 'none',
+    boxSizing: 'border-box',
+    border: '2px solid rgba(120, 190, 255, 0.85)',
+    background: 'rgba(30, 52, 82, 0.22)',
+    borderRadius: '6px',
+    boxShadow: '0 12px 32px rgba(0, 0, 0, 0.42)',
+    willChange: 'transform',
+    transform: `translate3d(${currentX}px, ${currentY}px, 0)`,
+  });
+
+  const host = doc.body || doc.documentElement;
+  host.append(ghost, shield);
+  box?.classList.add('dmrun-drag-source');
+
+  let active = true;
+  let capturedPointerId: number | null = null;
+  let lastEvent: Event | null = null;
+  let rafId: number | null = null;
+  let pendingTarget: { x: number; y: number } | null = null;
+
+  const applyGhost = (target: { x: number; y: number }) => {
+    const clamped = clampTarget(target.x, target.y);
+    currentX = clamped.x;
+    currentY = clamped.y;
+    hasMoved = true;
+    ghost.style.transform = `translate3d(${currentX}px, ${currentY}px, 0)`;
+  };
+
+  const flushMove = () => {
+    rafId = null;
+    if (!active || !pendingTarget) return;
+    const next = pendingTarget;
+    pendingTarget = null;
+    applyGhost(next);
+  };
+
+  const scheduleFlush = () => {
+    if (!active) return;
+    if (typeof win.requestAnimationFrame === 'function') {
+      if (rafId !== null) return;
+      rafId = win.requestAnimationFrame(flushMove);
+    } else {
+      flushMove();
+    }
+  };
 
   const stop = (notifyFrame = true) => {
     if (!active) return;
@@ -1960,22 +2134,10 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
       win.cancelAnimationFrame(rafId);
     }
     rafId = null;
-    pendingParentClient = null;
-    pendingIframeClient = null;
-    pendingDelta = null;
-    if (ackChannel) {
-      ackChannel.port2.onmessage = null;
-      ackChannel.port1.close();
-      ackChannel.port2.close();
-      ackChannel = null;
-    }
-    if (ackTimer !== null) {
-      clearTimeout(ackTimer);
-      ackTimer = null;
-    }
-    if (sampleWin.__dmrunIframeDragSample === sampleHook) {
-      sampleWin.__dmrunIframeDragSample = undefined;
-      try { delete sampleWin.__dmrunIframeDragSample; } catch { /* ignore */ }
+    const finalPending = pendingTarget;
+    pendingTarget = null;
+    if (notifyFrame && finalPending) {
+      applyGhost(finalPending);
     }
     shield.removeEventListener('pointermove', onPointerMove);
     shield.removeEventListener('pointerup', onPointerUp);
@@ -1994,7 +2156,12 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
       }
     }
     capturedPointerId = null;
+    box?.classList.remove('dmrun-drag-source');
+    ghost.remove();
     shield.remove();
+    if (notifyFrame && (hasMoved || currentX !== startX || currentY !== startY)) {
+      onMove(currentX, currentY);
+    }
     onEnd(notifyFrame, offsetX, offsetY);
   };
 
@@ -2019,7 +2186,10 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
     if (typeof pe.clientX !== 'number' || !Number.isFinite(pe.clientX) ||
         typeof pe.clientY !== 'number' || !Number.isFinite(pe.clientY)) return;
     if (typeof pe.preventDefault === 'function') pe.preventDefault();
-    pendingParentClient = { x: pe.clientX, y: pe.clientY };
+    pendingTarget = {
+      x: Math.round(pe.clientX - offsetX),
+      y: Math.round(pe.clientY - offsetY - chromeHeight),
+    };
     scheduleFlush();
   };
 
@@ -2048,20 +2218,13 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
 
   const moveByDelta = (dx: number, dy: number) => {
     if (!active || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
-    pendingDelta = { dx, dy };
-    pendingIframeClient = null;
+    pendingTarget = { x: Math.round(startX + dx), y: Math.round(startY + dy) };
     scheduleFlush();
   };
 
-  const moveByIframeClient = (clientX: number, clientY: number, seq?: number) => {
-    if (!active || !frame) return;
-    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
-    if (seq !== undefined) {
-      if (!Number.isFinite(seq) || seq !== expectedClientSeq) return;
-    }
-    pendingIframeClient = { x: clientX, y: clientY, ...(seq !== undefined ? { seq } : {}) };
-    pendingDelta = null;
-    scheduleFlush();
+  const moveByIframeClient = (clientX: number, clientY: number) => {
+    if (!active || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+    moveByDelta(clientX - offsetX, clientY - offsetY);
   };
 
   return { windowId, moveByDelta, moveByIframeClient, stop };
@@ -2070,6 +2233,7 @@ export function startIframeMoveDrag(options: IframeMoveDragOptions): IframeMoveD
 export interface Win {
   box: HTMLDivElement;
   frame: HTMLIFrameElement;
+  dragStrip?: HTMLDivElement;
   selfManaged?: boolean;
   /** Command to run when the player closes it (winset on-close). */
   onClose?: string;

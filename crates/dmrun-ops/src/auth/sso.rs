@@ -11,7 +11,7 @@ const DEFAULT_PROVIDER: &str = "community-sso";
 const DEFAULT_LABEL_ZH: &str = "社区账号";
 const DEFAULT_LABEL_EN: &str = "Community SSO";
 const HUB_PROVIDER: &str = "dmrun-hub";
-const COOKIE: &str = "tg_feedback_session";
+const DEFAULT_COOKIE: &str = "tg_feedback_session";
 const CODE_LIFETIME: Duration = Duration::from_secs(60);
 const HUB_CODE_TTL: i64 = 60;
 const MAX_PENDING_CODES: usize = 1024;
@@ -118,6 +118,8 @@ impl HubSso {
 
 pub(super) struct Feedback {
     provider_id: String,
+    cookie_name: String,
+    unlink_secret: Option<String>,
     me_url: url::Url,
     entry_url: String,
     login_url: String,
@@ -242,6 +244,29 @@ fn valid_provider_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn constant_time_secret_eq(a: &str, b: &str) -> bool {
+    let da: [u8; 32] = Sha256::digest(a.as_bytes()).into();
+    let db: [u8; 32] = Sha256::digest(b.as_bytes()).into();
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
+    }
+    diff == 0 && a.len() == b.len()
+}
+
+fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
 impl Feedback {
     pub(super) fn configured() -> anyhow::Result<Option<Self>> {
         let env = |key| {
@@ -250,17 +275,26 @@ impl Feedback {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
-        let Some(me_url) = env("DMRUN_SSO_FEEDBACK_ME_URL") else {
+        let Some(me_url) = env("DMRUN_SSO_ME_URL").or_else(|| env("DMRUN_SSO_FEEDBACK_ME_URL"))
+        else {
             return Ok(None);
         };
-        Self::new_with_options(
+        Self::new_with_config(
             &me_url,
-            env("DMRUN_SSO_FEEDBACK_ENTRY_URL").unwrap_or_else(|| "auth/sso/feedback".into()),
-            env("DMRUN_SSO_FEEDBACK_LOGIN_URL").unwrap_or_else(|| "/feedback/".into()),
-            env("DMRUN_SSO_FEEDBACK_RETURN_URL").unwrap_or_else(|| "/".into()),
-            env("DMRUN_SSO_FEEDBACK_LABEL"),
-            env("DMRUN_SSO_FEEDBACK_LABEL_EN"),
+            env("DMRUN_SSO_ENTRY_URL")
+                .or_else(|| env("DMRUN_SSO_FEEDBACK_ENTRY_URL"))
+                .unwrap_or_else(|| "auth/sso/feedback".into()),
+            env("DMRUN_SSO_LOGIN_URL")
+                .or_else(|| env("DMRUN_SSO_FEEDBACK_LOGIN_URL"))
+                .unwrap_or_else(|| "/feedback/".into()),
+            env("DMRUN_SSO_RETURN_URL")
+                .or_else(|| env("DMRUN_SSO_FEEDBACK_RETURN_URL"))
+                .unwrap_or_else(|| "/".into()),
+            env("DMRUN_SSO_FEEDBACK_LABEL").or_else(|| env("DMRUN_SSO_LABEL")),
+            env("DMRUN_SSO_FEEDBACK_LABEL_EN").or_else(|| env("DMRUN_SSO_LABEL_EN")),
             env("DMRUN_SSO_PROVIDER_ID"),
+            env("DMRUN_SSO_COOKIE_NAME"),
+            env("DMRUN_SSO_UNLINK_SECRET"),
         )
         .map(Some)
     }
@@ -273,9 +307,22 @@ impl Feedback {
         return_url: String,
         label: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_options(me_url, entry_url, login_url, return_url, label, None, None)
+        Self::new_with_config(me_url, entry_url, login_url, return_url, label, None, None, None, None)
     }
 
+    #[cfg(test)]
+    pub(super) fn with_unlink_secret(mut self, secret: impl Into<String>) -> Self {
+        self.unlink_secret = Some(secret.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_cookie_name(mut self, name: impl Into<String>) -> Self {
+        self.cookie_name = name.into();
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn new_with_options(
         me_url: &str,
         entry_url: String,
@@ -284,6 +331,31 @@ impl Feedback {
         label: Option<String>,
         label_en: Option<String>,
         provider_id: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_config(
+            me_url,
+            entry_url,
+            login_url,
+            return_url,
+            label,
+            label_en,
+            provider_id,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_config(
+        me_url: &str,
+        entry_url: String,
+        login_url: String,
+        return_url: String,
+        label: Option<String>,
+        label_en: Option<String>,
+        provider_id: Option<String>,
+        cookie_name: Option<String>,
+        unlink_secret: Option<String>,
     ) -> anyhow::Result<Self> {
         let me_url =
             http_url(me_url).ok_or_else(|| anyhow::anyhow!("invalid DMRUN_SSO_FEEDBACK_ME_URL"))?;
@@ -304,9 +376,16 @@ impl Feedback {
             valid_provider_id(&provider_id),
             "invalid DMRUN_SSO_PROVIDER_ID"
         );
+        let cookie_name = cookie_name.unwrap_or_else(|| DEFAULT_COOKIE.to_owned());
+        anyhow::ensure!(
+            valid_cookie_name(&cookie_name),
+            "invalid DMRUN_SSO_COOKIE_NAME"
+        );
         let timeout = Duration::from_secs(5);
         Ok(Self {
             provider_id,
+            cookie_name,
+            unlink_secret,
             me_url,
             entry_url,
             login_url,
@@ -345,7 +424,7 @@ impl Feedback {
         let response = self
             .http
             .get(self.me_url.as_str())
-            .set("Cookie", &format!("{COOKIE}={cookie}"))
+            .set("Cookie", &format!("{}={cookie}", self.cookie_name))
             .set("Accept", "application/json")
             .call()
             .map_err(|_| UPSTREAM)?;
@@ -398,13 +477,22 @@ impl Feedback {
             .filter(|ticket| ticket.expiry > Instant::now())
             .ok_or(DENIED)
     }
+    fn revoke_pending_user(&self, user_id: i64) {
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|_, ticket| ticket.id != user_id);
+    }
 }
 
-fn session_cookie<'a>(headers: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+fn session_cookie<'a>(
+    cookie_name: &str,
+    headers: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
     let mut cookies = headers
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .filter_map(|(name, value)| (name == COOKIE).then_some(value));
+        .filter_map(|(name, value)| (name == cookie_name).then_some(value));
     let value = cookies.next()?;
     // Reject ambiguous cookies and characters outside RFC 6265 cookie-octet.
     if cookies.next().is_some()
@@ -422,7 +510,7 @@ fn session_cookie<'a>(headers: impl Iterator<Item = &'a str>) -> Option<&'a str>
 impl Auth {
     pub fn feedback_redirect<'a>(&self, cookies: impl Iterator<Item = &'a str>) -> Result<String> {
         let feedback = self.feedback.as_ref().ok_or(Error(404, "not_found"))?;
-        let code = self.feedback_login(feedback, session_cookie(cookies));
+        let code = self.feedback_login(feedback, session_cookie(&feedback.cookie_name, cookies));
         let fragment = match code {
             Ok(code) => format!("sso-code={code}"),
             Err(error) => format!("sso-error={error}"),
@@ -492,14 +580,27 @@ impl Auth {
             )
             .optional()?;
         let id = if let Some((id, owned_ckey, verified_email)) = owner {
-            // Feedback's primary email is its login address. Its separate
-            // notification address is deliberately excluded from matching.
+            // The IdP's primary email is its login address; secondary notification
+            // addresses are excluded. A user previously unlinked by the same trusted
+            // SSO provider via `/auth/sso/unlink` may re-link once without email match.
             let upstream_email = user
                 .email
                 .as_deref()
                 .and_then(|address| email(address).ok());
-            if owned_ckey != ckey || verified_email.is_none() || verified_email != upstream_email {
+            let relink_allowed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sso_relinks WHERE user_id=?1 AND provider=?2)",
+                params![id, provider],
+                |r| r.get(0),
+            )?;
+            let email_matches = verified_email.is_some() && verified_email == upstream_email;
+            if owned_ckey != ckey || !(email_matches || relink_allowed) {
                 return Err(CONFLICT);
+            }
+            if relink_allowed {
+                tx.execute(
+                    "DELETE FROM sso_relinks WHERE user_id=?1 AND provider=?2",
+                    params![id, provider],
+                )?;
             }
             id
         } else {
@@ -510,13 +611,134 @@ impl Auth {
             tx.last_insert_rowid()
         };
         // The unique (user_id, provider) constraint rules out another
-        // Feedback subject even if the supplied email matches.
+        // subject from the same provider even if the supplied email matches.
         tx.execute(
             "INSERT INTO sso_links VALUES (?,?,?,?)",
             params![provider, user.id, id, now()],
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Server-to-server unlink hook for an external Community SSO provider.
+    ///
+    /// Removes the provider's `sso_links` mapping(s), revokes active sessions and
+    /// pending SSO tickets for the affected local user(s), deletes orphaned
+    /// SSO-only `users` rows, and records a one-time re-link allowance for shared
+    /// accounts (e.g. accounts also linked to BYOND / DMRun Passport) so a newly
+    /// verified subject from the same provider can cleanly take over without
+    /// hitting `ckey_conflict`.
+    pub(super) fn unlink_feedback(&self, bearer: &str, body: &Value, ip: &str) -> Result<Value> {
+        let feedback = self.feedback.as_ref().ok_or(Error(404, "not_found"))?;
+        let secret = feedback
+            .unlink_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error(404, "not_found"))?;
+        let mut db = self.connect()?;
+        if !constant_time_secret_eq(bearer, secret) {
+            limit(&mut db, "sso-unlink-fail", &[(ip, 20, 600)], 0)?;
+            return Err(DENIED);
+        }
+        if let Some(provider_val) = body.get("provider").filter(|v| !v.is_null()) {
+            let requested = provider_val.as_str().map(str::trim).ok_or(INVALID)?;
+            if requested != feedback.provider_id {
+                return Err(INVALID);
+            }
+        }
+        let subject = match body.get("subject").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let s = v.as_str().map(str::trim).ok_or(INVALID)?;
+                if s.is_empty() || s.len() > 256 {
+                    return Err(INVALID);
+                }
+                Some(s.to_owned())
+            }
+            None => None,
+        };
+        let ckey = match body.get("ckey").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let raw = v.as_str().ok_or(INVALID)?;
+                let norm = dmrun_core::keys::ckey(raw);
+                if norm.is_empty() || norm.len() > 64 {
+                    return Err(INVALID);
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        if subject.is_none() && ckey.is_none() {
+            return Err(INVALID);
+        }
+
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let time = now();
+        let targets: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT l.user_id, l.subject
+                 FROM sso_links l JOIN users u ON u.id = l.user_id
+                 WHERE l.provider = ?1
+                   AND ((?2 IS NOT NULL AND l.subject = ?2)
+                        OR (?3 IS NOT NULL AND (u.ckey = ?3 OR u.byond_ckey = ?3)))",
+            )?;
+            let rows = stmt.query_map(
+                params![&feedback.provider_id, subject.as_deref(), ckey.as_deref()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut unlinked = 0usize;
+        let mut sessions_revoked = 0usize;
+        let mut deleted_users = 0usize;
+        let mut seen_users = std::collections::HashSet::new();
+
+        for (user_id, linked_subject) in targets {
+            unlinked += tx.execute(
+                "DELETE FROM sso_links WHERE provider=?1 AND subject=?2",
+                params![&feedback.provider_id, &linked_subject],
+            )?;
+            if !seen_users.insert(user_id) {
+                continue;
+            }
+            sessions_revoked +=
+                tx.execute("DELETE FROM sessions WHERE user_id=?1", [user_id])?;
+            feedback.revoke_pending_user(user_id);
+
+            let is_orphan: bool = tx.query_row(
+                "SELECT email IS NULL AND password_hash IS NULL AND byond_ckey IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM sso_links WHERE user_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM tofu_keys WHERE user_id=?1)
+                 FROM users WHERE id=?1",
+                [user_id],
+                |r| r.get(0),
+            )?;
+            if is_orphan {
+                tx.execute("DELETE FROM byond_link_codes WHERE user_id=?1", [user_id])?;
+                tx.execute("DELETE FROM byond_web_sessions WHERE user_id=?1", [user_id])?;
+                tx.execute("DELETE FROM hub_sso_codes WHERE user_id=?1", [user_id])?;
+                tx.execute("DELETE FROM sso_relinks WHERE user_id=?1", [user_id])?;
+                deleted_users += tx.execute("DELETE FROM users WHERE id=?1", [user_id])?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO sso_relinks(user_id, provider, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![user_id, &feedback.provider_id, time],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(json!({
+            "ok": true,
+            "unlinked": unlinked,
+            "deleted_users": deleted_users,
+            "sessions_revoked": sessions_revoked,
+        }))
     }
 
     pub(super) fn exchange_feedback(&self, body: &Value, ip: &str) -> Result<Value> {

@@ -164,14 +164,16 @@ fn copy_bgra_rows_to_stride(
 }
 
 /// Convert a `StageViewportRect` into an integer GTK logical dirty rectangle `(x, y, w, h)`
-/// for `gtk::DrawingArea::queue_draw_area`, honoring exact fractional CSS coordinates when
-/// available (Wayland `dpr = 1.5`) and falling back to `fallback_scale` otherwise.
+/// for `gtk::DrawingArea::queue_draw_area`, honoring both exact fractional CSS coordinates
+/// and any WebKitGTK viewport-to-GTK-allocation scale factor (e.g. `text-scaling-factor`).
 #[inline]
-pub(crate) fn stage_rect_to_gtk_area(
+pub(crate) fn stage_rect_to_gtk_area_for_allocation(
     stage_rect: StageViewportRect,
     fallback_scale: f64,
+    alloc_w: f64,
+    alloc_h: f64,
 ) -> Option<(i32, i32, i32, i32)> {
-    let (lx, ly, lw, lh) = stage_rect.logical_rect(fallback_scale)?;
+    let (lx, ly, lw, lh) = stage_rect.logical_rect_for_allocation(fallback_scale, alloc_w, alloc_h)?;
     let x = lx.floor().max(0.0) as i32;
     let y = ly.floor().max(0.0) as i32;
     let x2 = (lx + lw).ceil().max((x as f64) + 1.0) as i32;
@@ -179,6 +181,15 @@ pub(crate) fn stage_rect_to_gtk_area(
     let w = (x2 - x).max(1);
     let h = (y2 - y).max(1);
     Some((x, y, w, h))
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn stage_rect_to_gtk_area(
+    stage_rect: StageViewportRect,
+    fallback_scale: f64,
+) -> Option<(i32, i32, i32, i32)> {
+    stage_rect_to_gtk_area_for_allocation(stage_rect, fallback_scale, 0.0, 0.0)
 }
 
 /// Compute the bounding union of two GTK integer dirty rectangles `(x, y, w, h)`.
@@ -197,7 +208,10 @@ pub(crate) fn union_gtk_areas(
 #[inline]
 fn queue_stage_redraw(canvas: &gtk::DrawingArea, stage_rect: Option<StageViewportRect>) {
     let scale = canvas.scale_factor().max(1) as f64;
-    if let Some((x, y, w, h)) = stage_rect.and_then(|r| stage_rect_to_gtk_area(r, scale)) {
+    let alloc = canvas.allocation();
+    if let Some((x, y, w, h)) = stage_rect.and_then(|r| {
+        stage_rect_to_gtk_area_for_allocation(r, scale, alloc.width() as f64, alloc.height() as f64)
+    }) {
         canvas.queue_draw_area(x, y, w, h);
     } else {
         canvas.queue_draw();
@@ -365,10 +379,13 @@ impl LinuxGtkHostHandle {
             (inner.canvas.clone(), prev)
         };
         let scale = canvas.scale_factor().max(1) as f64;
+        let alloc = canvas.allocation();
+        let alloc_w = alloc.width() as f64;
+        let alloc_h = alloc.height() as f64;
         if let (Some(old), Some(new)) = (prev_rect, rect) {
             if let (Some(a), Some(b)) = (
-                stage_rect_to_gtk_area(old, scale),
-                stage_rect_to_gtk_area(new, scale),
+                stage_rect_to_gtk_area_for_allocation(old, scale, alloc_w, alloc_h),
+                stage_rect_to_gtk_area_for_allocation(new, scale, alloc_w, alloc_h),
             ) {
                 let (x, y, w, h) = union_gtk_areas(a, b);
                 canvas.queue_draw_area(x, y, w, h);
@@ -669,7 +686,9 @@ impl LinuxGtkOverlayHost {
             let (dst_x, dst_y, dst_w, dst_h) = guard
                 .frame
                 .stage_rect
-                .and_then(|r| r.logical_rect(scale))
+                .and_then(|r| {
+                    r.logical_rect_for_allocation(scale, alloc.width() as f64, alloc.height() as f64)
+                })
                 .unwrap_or_else(|| {
                     (
                         0.0,
@@ -1357,5 +1376,35 @@ mod tests {
         let shifted = StageViewportRect::from_physical_and_dpr(120, 48, 930, 915, 1.5);
         let shifted_area = stage_rect_to_gtk_area(shifted, 2.0).unwrap(); // (80, 32, 620, 610)
         assert_eq!(union_gtk_areas(old_area, shifted_area), (80, 32, 620, 610));
+
+        // GNOME text-scaling-factor = 1.2 (gtk-xft-dpi = 117964) on Wayland 2560x1600 @ 1.25:
+        // GTK allocation is 2032x1230 while WebKit CSS viewport is 1693.33x1025 (1/1.2).
+        // `#stage` in WebKit CSS is (0, 30, 1395, 995) with dpr=2 -> scaled by 1.2 to exact
+        // GTK logical rect (0, 36, 1674, 1194), filling the full `#stage` hole with zero drift.
+        let scaled = StageViewportRect::from_physical_dpr_and_viewport(
+            0,
+            60,
+            2790,
+            1990,
+            2.0,
+            2032.0 / 1.2,
+            1230.0 / 1.2,
+        );
+        let (lx, ly, lw, lh) = scaled
+            .logical_rect_for_allocation(2.0, 2032.0, 1230.0)
+            .unwrap();
+        assert!((lx - 0.0).abs() < 1e-6);
+        assert!((ly - 36.0).abs() < 1e-6);
+        assert!((lw - 1674.0).abs() < 1e-6);
+        assert!((lh - 1194.0).abs() < 1e-6);
+        assert_eq!(
+            stage_rect_to_gtk_area_for_allocation(scaled, 2.0, 2032.0, 1230.0),
+            Some((0, 36, 1674, 1194))
+        );
+        // Unrealized 1x1 widget allocation must NOT shrink the CSS rect.
+        assert_eq!(
+            scaled.logical_rect_for_allocation(2.0, 1.0, 1.0),
+            Some((0.0, 30.0, 1395.0, 995.0))
+        );
     }
 }

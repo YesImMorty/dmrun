@@ -565,6 +565,9 @@ impl Auth {
         if path == "sso/exchange" {
             return self.exchange_feedback(body, ip);
         }
+        if path == "sso/unlink" {
+            return self.unlink_feedback(token, body, ip);
+        }
         if path == "hub/exchange" {
             return self.exchange_hub(body, ip);
         }

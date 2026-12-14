@@ -330,7 +330,7 @@ test('native_init, native_status, native_mode, stage_rect, header actions and si
   // Initial stage_rect emitted on startup.
   const firstRect = sent.find((m) => m.t === 'stage_rect');
   assert.deepEqual(firstRect, {
-    t: 'stage_rect', x: 0, y: 0, w: 800, h: 600, dpr: 2, physX: 0, physY: 0, physW: 1600, physH: 1200,
+    t: 'stage_rect', x: 0, y: 0, w: 800, h: 600, dpr: 2, vw: 1280, vh: 720, physX: 0, physY: 0, physW: 1600, physH: 1200,
   });
 
   sent.length = 0;
@@ -394,7 +394,7 @@ test('native_init, native_status, native_mode, stage_rect, header actions and si
   sent.length = 0;
   setStageSize(960, 700);
   assert.deepEqual(sent.find((m) => m.t === 'stage_rect'), {
-    t: 'stage_rect', x: 0, y: 0, w: 960, h: 700, dpr: 2, physX: 0, physY: 0, physW: 1920, physH: 1400,
+    t: 'stage_rect', x: 0, y: 0, w: 960, h: 700, dpr: 2, vw: 1280, vh: 720, physX: 0, physY: 0, physW: 1920, physH: 1400,
   });
 
   // Titlebar buttons -> native_action (Settings opens WebView drawer, NEVER legacy egui toggle_settings).
@@ -2223,4 +2223,60 @@ test('chat follow state survives docked TGUI and respects the game-owned command
   shell.show(chat, false);
   assert.equal(top, out.scrollHeight - out.clientHeight);
   assert.equal(jump.hidden, true);
+});
+
+test('DMF infobuttons render in #skin-actions, honor live winset updates, and route .reconnect locally', (t) => {
+  const { document, shell, sent } = createHarness(t);
+  const skin = {
+    windows: {
+      ...NOVA_SKIN.windows,
+      mainwindow: {
+        elems: [
+          { id: 'mainwindow', type: 'MAIN', 'is-default': 'true' },
+          { id: 'mainvsplit', type: 'CHILD', left: 'mapwindow', right: 'info_and_buttons' },
+        ],
+      },
+      info_and_buttons: {
+        elems: [
+          { id: 'info_and_buttons', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'split', type: 'CHILD', left: 'infobuttons', right: 'infowindow' },
+        ],
+      },
+      infobuttons: {
+        elems: [
+          { id: 'infobuttons', type: 'MAIN', 'is-pane': 'true' },
+          { id: 'options', type: 'BUTTON', text: 'Menu', command: '.winset "mapwindow.escape_menu.is-visible=true"' },
+          { id: 'emotes', type: 'BUTTON', text: 'Emotes', command: 'Emote-Panel' },
+          { id: 'reconnect', type: 'BUTTON', text: 'Reconnect', command: '.reconnect' },
+          { id: 'relay', type: 'BUTTON', text: 'Use Relay', command: 'connect-to-relay' },
+        ],
+      },
+    },
+  };
+  shell.handleHostMessage({ t: 'skin', skin });
+  const bar = document.getElementById('skin-actions');
+  assert.ok(bar);
+  const labels = () => [...bar.querySelectorAll('button')].map((b) => b.textContent);
+  assert.deepEqual(labels(), ['Menu', 'Emotes', 'Reconnect', 'Use Relay']);
+
+  // Clicking Emotes sends game verb command; clicking Reconnect dispatches native_action reconnect (NOT server command).
+  sent.length = 0;
+  bar.querySelector('[data-skin-action-id="infobuttons.emotes"]').click();
+  assert.deepEqual(sent.filter((m) => m.t === 'command').map((m) => m.text), ['Emote-Panel']);
+
+  sent.length = 0;
+  bar.querySelector('[data-skin-action-id="infobuttons.reconnect"]').click();
+  assert.deepEqual(sent.filter((m) => m.t === 'command'), [], '.reconnect must not be sent as a server verb');
+  assert.deepEqual(
+    sent.filter((m) => m.t === 'native_action').map((m) => m.action),
+    ['reconnect'],
+  );
+
+  // Live winset hides relay button even though SkinWindows tracks infobuttons.
+  shell.handleHostMessage({ t: 'winset', control: 'infobuttons.relay', params: 'is-visible=false' });
+  assert.deepEqual(labels(), ['Menu', 'Emotes', 'Reconnect']);
+
+  // Session reset clears #skin-actions.
+  shell.handleHostMessage({ t: 'native_session_reset' });
+  assert.deepEqual(labels(), []);
 });

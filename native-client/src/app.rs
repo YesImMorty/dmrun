@@ -861,6 +861,8 @@ struct StageRectInfo {
     w: f64,
     h: f64,
     dpr: f64,
+    vw: f64,
+    vh: f64,
     phys_x: i32,
     phys_y: i32,
     phys_w: u32,
@@ -7927,6 +7929,8 @@ impl DmrunApp {
                     w,
                     h,
                     dpr,
+                    vw,
+                    vh,
                     phys_x,
                     phys_y,
                     phys_w,
@@ -7938,6 +7942,8 @@ impl DmrunApp {
                         w,
                         h,
                         dpr,
+                        vw,
+                        vh,
                         phys_x,
                         phys_y,
                         phys_w,
@@ -8326,6 +8332,8 @@ impl DmrunApp {
             w: 960.0,
             h: 640.0,
             dpr: 1.0,
+            vw: 0.0,
+            vh: 0.0,
             phys_x: 0,
             phys_y: 0,
             phys_w: 960,
@@ -8915,12 +8923,14 @@ impl DmrunApp {
                         [logical.x.get().max(1.0), logical.y.get().max(1.0)],
                         &cfg,
                     );
-                    let rect = StageViewportRect::from_physical_and_dpr(
+                    let rect = StageViewportRect::from_physical_dpr_and_viewport(
                         px as i32,
                         py as i32,
                         pw,
                         ph,
                         sr.dpr,
+                        sr.vw,
+                        sr.vh,
                     );
                     if last_stage != Some(rect) {
                         last_stage = Some(rect);

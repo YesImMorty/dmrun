@@ -279,6 +279,11 @@
   #frameless-actions { flex-wrap: nowrap; gap: 4px; }
   #frameless-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
   #frameless-actions button { min-width: 26px; width: 26px; height: 26px; font-size: 15px; line-height: 1; }
+  #skin-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+  #skin-actions:empty { display: none; }
+  #skin-actions .skin-action-btn { min-height: 24px; padding: 2px 8px; font-size: 12px; line-height: 1.25; border-radius: var(--radius-sm); border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg); cursor: pointer; white-space: nowrap; transition: border-color .12s ease, background .12s ease, color .12s ease; }
+  #skin-actions .skin-action-btn:hover, #skin-actions .skin-action-btn:focus-visible { border-color: var(--accent); background: rgb(var(--accent-rgb) / .14); }
+  #skin-actions .skin-action-btn[aria-pressed="true"] { border-color: var(--accent); background: rgb(var(--accent-rgb) / .22); color: var(--accent); font-weight: 600; }
   #window-shelf { display: flex; flex-wrap: wrap; gap: 5px; overflow: auto; max-height: min(100px, 25dvh); }
   #window-shelf:empty { display: none; }
   #window-shelf button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -423,6 +428,8 @@
   .win[data-map-only="1"] iframe { background: #000; pointer-events: none; }
   .win-hidden { opacity: 0; pointer-events: none; }
   .win-utility { display: none; }
+  .win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }
+  .tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; }
   :is(.modal, .modal-closing) { position: fixed; inset: 0; background: rgb(5 7 11 / .6); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; z-index: 10000; padding: 16px; }
   .modal-closing { pointer-events: none; }
   .modal-box { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 20px; min-width: min(340px, 100%); max-width: 520px;
@@ -850,6 +857,7 @@
           </div>
         </details>
       </div>
+      <div id="skin-actions" class="skin-actions" role="toolbar"></div>
       <div id="frameless-actions" class="side-row" hidden>
         <span id="frameless-title"></span>
         <button id="frameless-center" type="button" class="icon-btn" data-i18n-title="windowRecenter" data-i18n-label="windowRecenter">

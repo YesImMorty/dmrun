@@ -872,6 +872,8 @@ pub struct SsoTomlSection {
     pub label_en: Option<String>,
     pub url: Option<String>,
     pub secret: Option<String>,
+    pub cookie_name: Option<String>,
+    pub unlink_secret: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1224,6 +1226,8 @@ fn apply_sso_env_defaults(sso: &SsoTomlSection) {
     set_if_absent("DMRUN_SSO_FEEDBACK_LABEL", sso.label.as_deref());
     set_if_absent("DMRUN_SSO_LABEL", sso.label.as_deref());
     set_if_absent("DMRUN_SSO_FEEDBACK_LABEL_EN", sso.label_en.as_deref());
+    set_if_absent("DMRUN_SSO_COOKIE_NAME", sso.cookie_name.as_deref());
+    set_if_absent("DMRUN_SSO_UNLINK_SECRET", sso.unlink_secret.as_deref());
     let has_secret = sso.secret.as_deref().is_some_and(|s| !s.trim().is_empty());
     if has_secret {
         set_if_absent("DMRUN_HUB_SECRET", sso.secret.as_deref());

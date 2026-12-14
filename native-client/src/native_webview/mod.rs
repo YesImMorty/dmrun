@@ -105,6 +105,13 @@ pub struct StageViewportRect {
     pub css_y: f64,
     pub css_w: f64,
     pub css_h: f64,
+    /// WebView CSS viewport dimensions (`window.innerWidth`, `window.innerHeight`) when
+    /// `css_*` was sampled. On Linux WebKitGTK, GTK `text-scaling-factor` / `gtk-xft-dpi`
+    /// or page zoom can decouple WebKit CSS pixels from GTK logical widget coordinates,
+    /// so mapping via `(alloc_w / viewport_css_w, alloc_h / viewport_css_h)` aligns the
+    /// bottom wgpu canvas 1:1 with the transparent `#stage` cutout.
+    pub viewport_css_w: f64,
+    pub viewport_css_h: f64,
 }
 
 impl StageViewportRect {
@@ -119,6 +126,29 @@ impl StageViewportRect {
         phys_h: u32,
         dpr: f64,
     ) -> Self {
+        Self::from_physical_dpr_and_viewport(phys_x, phys_y, phys_w, phys_h, dpr, 0.0, 0.0)
+    }
+
+    /// Construct a `StageViewportRect` with both exact `dpr` and WebView CSS viewport dimensions.
+    pub fn from_physical_dpr_and_viewport(
+        phys_x: i32,
+        phys_y: i32,
+        phys_w: u32,
+        phys_h: u32,
+        dpr: f64,
+        viewport_css_w: f64,
+        viewport_css_h: f64,
+    ) -> Self {
+        let viewport_css_w = if viewport_css_w.is_finite() && viewport_css_w > 0.0 {
+            viewport_css_w
+        } else {
+            0.0
+        };
+        let viewport_css_h = if viewport_css_h.is_finite() && viewport_css_h > 0.0 {
+            viewport_css_h
+        } else {
+            0.0
+        };
         if dpr.is_finite() && dpr > 0.0 {
             Self {
                 phys_x,
@@ -129,6 +159,8 @@ impl StageViewportRect {
                 css_y: (phys_y as f64) / dpr,
                 css_w: (phys_w as f64) / dpr,
                 css_h: (phys_h as f64) / dpr,
+                viewport_css_w,
+                viewport_css_h,
             }
         } else {
             Self {
@@ -140,6 +172,8 @@ impl StageViewportRect {
                 css_y: 0.0,
                 css_w: 0.0,
                 css_h: 0.0,
+                viewport_css_w,
+                viewport_css_h,
             }
         }
     }
@@ -171,6 +205,39 @@ impl StageViewportRect {
                 (self.phys_h as f64) / scale,
             ))
         }
+    }
+
+    /// Resolve `(x, y, w, h)` in GTK logical widget coordinates for an overlay child whose
+    /// live GTK allocation is `(alloc_w, alloc_h)`.
+    ///
+    /// When WebKitGTK applies an internal DPI/text scale (e.g. GNOME `text-scaling-factor = 1.2`
+    /// -> `gtk-xft-dpi = 117964`), `window.innerWidth/innerHeight` (`viewport_css_w/h`) shrink
+    /// by `1/1.2` relative to the GTK widget allocation. Scaling CSS coordinates by
+    /// `(alloc_w / viewport_css_w, alloc_h / viewport_css_h)` eliminates both the bottom-right
+    /// map gap and progressive map click drift.
+    pub fn logical_rect_for_allocation(
+        &self,
+        fallback_scale: f64,
+        alloc_w: f64,
+        alloc_h: f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (lx, ly, lw, lh) = self.logical_rect(fallback_scale)?;
+        if self.viewport_css_w.is_finite()
+            && self.viewport_css_h.is_finite()
+            && self.viewport_css_w > 0.0
+            && self.viewport_css_h > 0.0
+            && alloc_w.is_finite()
+            && alloc_h.is_finite()
+            && alloc_w >= 32.0
+            && alloc_h >= 32.0
+        {
+            let sx = alloc_w / self.viewport_css_w;
+            let sy = alloc_h / self.viewport_css_h;
+            if (0.25..=4.0).contains(&sx) && (0.25..=4.0).contains(&sy) {
+                return Some((lx * sx, ly * sy, lw * sx, lh * sy));
+            }
+        }
+        Some((lx, ly, lw, lh))
     }
 }
 

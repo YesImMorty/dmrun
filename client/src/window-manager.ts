@@ -222,6 +222,23 @@ export class FloatingWindowManager {
     return bounds && { ...bounds };
   }
 
+  clampPosition(id: string, x: number, y: number): { x: number; y: number } {
+    const entry = this.windows.get(id);
+    if (!entry) return { x: Math.round(x), y: Math.round(y) };
+    const candidate: WindowBounds = {
+      x,
+      y,
+      width: entry.options.titlebar ? Math.max(MIN_CHROME_WIDTH, entry.preferredBounds.width) : entry.preferredBounds.width,
+      height: entry.preferredBounds.height,
+    };
+    const fitted = entry.options.fitViewport
+      ? fitWindowBounds(candidate, this.viewport)
+      : entry.options.selfManaged
+        ? candidate
+        : clampBounds(candidate, this.viewport);
+    return { x: Math.round(fitted.x), y: Math.round(fitted.y) };
+  }
+
   setBounds(id: string, bounds: WindowBounds): void {
     const entry = this.windows.get(id);
     if (!entry) return;

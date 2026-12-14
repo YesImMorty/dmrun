@@ -378,3 +378,145 @@ export function parseWinsetParams(s: string): Record<string, string> {
   if (isDetachedParent(params.parent)) params.parent = '';
   return params;
 }
+
+export interface SkinActionButton {
+  id: string;
+  qualifiedId: string;
+  label: string;
+  command: string;
+  isChecked: boolean;
+  tooltip?: string;
+  backgroundColor?: string;
+  textColor?: string;
+}
+
+const SAFE_SKIN_COLOR = /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]{3,20})$/i;
+
+function validSkinColor(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim();
+  if (!v || /^(?:none|transparent|default)$/i.test(v)) return undefined;
+  return SAFE_SKIN_COLOR.test(v) ? v : undefined;
+}
+
+const ACTION_BUTTON_PROPS = new Set([
+  'is-visible', 'is-disabled', 'is-checked', 'text', 'command',
+  'tooltip', 'background-color', 'text-color', 'left', 'right', 'parent',
+]);
+
+export function isSkinActionPropertyUpdate(props: Record<string, string>): boolean {
+  for (const key of Object.keys(props)) {
+    if (ACTION_BUTTON_PROPS.has(key.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
+ * Project live DMF `BUTTON` controls from host-embedded toolbar/info panes
+ * (`infobuttons`, `toolbar`, `topbuttons`, `buttons`, `rpane`, etc.) into a
+ * host command strip, respecting live `winset` overrides (`is-visible`,
+ * `is-disabled`, `is-checked`, `text`, `command`, `tooltip`, colors, `CHILD` panes).
+ */
+export function skinTopActionButtons(
+  skin: Skin | null,
+  overrides?: ReadonlyMap<string, Record<string, string>>,
+): SkinActionButton[] {
+  if (!skin?.windows) return [];
+  const windowsByKey = new Map<string, { name: string; elems: SkinElem[] }>();
+  for (const [name, section] of Object.entries(skin.windows)) {
+    if (!section?.elems) continue;
+    windowsByKey.set(name.toLowerCase(), { name, elems: section.elems });
+  }
+  if (windowsByKey.size === 0) return [];
+
+  const mergedProps = (winKey: string, elem: SkinElem): Record<string, string> => {
+    const qual = qualifiedControl(winKey, elem.id);
+    const leaf = elem.id.toLowerCase();
+    const leafLive = overrides?.get(leaf);
+    const qualLive = qual !== leaf ? overrides?.get(qual) : undefined;
+    if (!leafLive && !qualLive) return elem;
+    return { ...elem, ...leafLive, ...qualLive };
+  };
+
+  const embedded = new Set<string>();
+  const queue: string[] = [];
+  const mainWin = loadSkinMacros(skin).main;
+  for (const seed of ['mainwindow', 'mapwindow', 'default', mainWin]) {
+    const k = seed.toLowerCase();
+    if (!embedded.has(k)) {
+      embedded.add(k);
+      queue.push(k);
+    }
+  }
+  while (queue.length > 0) {
+    const winKey = queue.shift()!;
+    const win = windowsByKey.get(winKey);
+    if (!win) continue;
+    const mainElem = win.elems.find((e) => e.type?.toUpperCase() === 'MAIN');
+    if (mainElem) {
+      const mp = mergedProps(winKey, mainElem);
+      if (!skinFlag(mp['is-visible'], true) || skinFlag(mp['is-disabled'], false)) continue;
+    }
+    for (const elem of win.elems) {
+      if (elem.type?.toUpperCase() !== 'CHILD') continue;
+      const cp = mergedProps(winKey, elem);
+      if (!skinFlag(cp['is-visible'], true)) continue;
+      for (const side of ['left', 'right'] as const) {
+        const target = cp[side]?.trim().toLowerCase();
+        if (target && !embedded.has(target)) {
+          embedded.add(target);
+          queue.push(target);
+        }
+      }
+    }
+  }
+
+  const panePriority = (key: string): number => {
+    if (key === 'infobuttons' || key === 'toolbar' || key === 'topbuttons' || key === 'buttons') return 0;
+    if (key === 'rpane') return 1;
+    return 2;
+  };
+  const panes = [...windowsByKey.keys()]
+    .filter((k) => embedded.has(k))
+    .sort((a, b) => panePriority(a) - panePriority(b));
+
+  const seen = new Set<string>();
+  const buttons: SkinActionButton[] = [];
+  for (const paneKey of panes) {
+    if (paneKey === 'inputbuttons' || paneKey.endsWith('.inputbuttons')) continue;
+    const win = windowsByKey.get(paneKey);
+    if (!win) continue;
+    const mainElem = win.elems.find((e) => e.type?.toUpperCase() === 'MAIN');
+    if (mainElem) {
+      const mp = mergedProps(paneKey, mainElem);
+      if (!skinFlag(mp['is-visible'], true) || skinFlag(mp['is-disabled'], false)) continue;
+    }
+    for (const elem of win.elems) {
+      if (elem.type?.toUpperCase() !== 'BUTTON') continue;
+      const props = mergedProps(paneKey, elem);
+      if (!skinFlag(props['is-visible'], true) || skinFlag(props['is-disabled'], false)) continue;
+      const label = (props.text ?? '').trim();
+      const command = (props.command ?? '').trim();
+      if (!label || !command) continue;
+      const commandLower = command.toLowerCase();
+      if ((props['button-type'] ?? '').trim().toLowerCase() === 'pushbox' &&
+          commandLower.includes('input.command')) {
+        continue;
+      }
+      const dedupeKey = `${label.toLowerCase()}\0${commandLower}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      buttons.push({
+        id: elem.id,
+        qualifiedId: qualifiedControl(paneKey, elem.id),
+        label,
+        command,
+        isChecked: skinFlag(props['is-checked'], false),
+        tooltip: props.tooltip?.trim() || undefined,
+        backgroundColor: validSkinColor(props['background-color']),
+        textColor: validSkinColor(props['text-color']),
+      });
+    }
+  }
+  return buttons;
+}

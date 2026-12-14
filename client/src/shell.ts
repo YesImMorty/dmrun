@@ -3215,6 +3215,18 @@ function rejoin(name: string, renderer?: RendererPreference) {
   reloadGamePage();
 }
 
+/** Client-side `.reconnect` command: preserve session/rejoin identity and reload cleanly. */
+export function reconnectGame(name?: string) {
+  const target = (name ?? player).trim();
+  cancelRecovery();
+  banner = { key: 'connecting_ws' };
+  updateConnection('connecting_ws');
+  if (target) {
+    try { sessionStorage.setItem('dmrun-rejoin', JSON.stringify({ name: target, locale })); } catch { /* storage unavailable */ }
+  }
+  reloadGamePage();
+}
+
 function backToLogin() {
   if (reloading) return;
   reloading = true;
