@@ -349,7 +349,7 @@ class Publication(Assets):
                 matches.append({"ref": "refs/tags/" + self.release_tag, "object": {"type": kind, "sha": self.tag}})
             return json.dumps(matches)
         if endpoint == "git/tags/" + TAG_OBJ:
-            return json.dumps({"message": "existing notes\n-----BEGIN PGP SIGNATURE-----\nstub",
+            return json.dumps({"message": "existing notes-----BEGIN PGP SIGNATURE-----\nstub\n-----END PGP SIGNATURE-----\n",
                                "object": {"type": "commit", "sha": SHA}})
         if endpoint == "releases/37":
             self.assertEqual(args[2:-1], ("-X", "PATCH", "-F", "draft=false", "-f",

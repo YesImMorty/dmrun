@@ -308,7 +308,11 @@ def publish(root, tag, commit, files, repo, *, from_branch=False):
             seen.add(obj["sha"])
             annotated = api("git/tags/" + obj["sha"])
             if len(seen) == 1:
-                notes = re.split(r"(?m)^-----BEGIN (?:PGP|SSH) SIGNATURE-----", annotated["message"])[0].strip()
+                notes = re.sub(
+                    r"\s*-----BEGIN (?:PGP|SSH) SIGNATURE-----[\s\S]*?(?:-----END (?:PGP|SSH) SIGNATURE-----|\Z)",
+                    "",
+                    annotated["message"],
+                ).strip()
             obj = annotated["object"]
         require(obj["type"] == "commit" and obj["sha"] == commit, f"{tag} is not the tested commit")
         return notes
