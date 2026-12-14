@@ -549,6 +549,7 @@ print(f"[package-client-linux] webview_host_check backend={caps.get('backend')!r
 PY
 fi
 
+install -m 0644 -- "$ROOT/tools/installers/linux/nix-runtime.sh" "$STAGE/bin/nix-runtime.sh"
 cat > "$STAGE/run-dmrun-client.sh" <<'EOF'
 #!/usr/bin/env bash
 # Portable launcher for DMRun Native Desktop Client (Linux).
@@ -633,58 +634,10 @@ if (( LEGACY_WINIT )) || [[ "${DMRUN_LEGACY_WEBVIEW_HOST:-0}" == "1" ]]; then
     fi
 fi
 
-# On NixOS, dynamically dlopen'd graphics libraries (libvulkan.so.1, libEGL.so.1,
-# libGL.so.1, Wayland/X11/xkbcommon) live under /run/opengl-driver/lib and /nix/store
-# rather than /usr/lib. Auto-append 64-bit directories so wgpu/winit launch cleanly
-# on both Vulkan and OpenGL/GLES fallback without manual LD_LIBRARY_PATH.
-if [[ -d /run/opengl-driver/lib ]]; then
-    _nix_extra=()
-    _add_nix_lib_dir() {
-        local d="$1"
-        [[ -d "$d" ]] || return 0
-        case ":${LD_LIBRARY_PATH:-}:" in
-            *":$d:"*) return 0 ;;
-        esac
-        for e in "${_nix_extra[@]+"${_nix_extra[@]}"}"; do
-            [[ "$e" == "$d" ]] && return 0
-        done
-        _nix_extra+=("$d")
-    }
-    _is_elf64() {
-        local f="$1"
-        [[ -r "$f" ]] || return 1
-        # ELF header byte 4 (0-indexed): 0x02 == ELFCLASS64
-        [[ "$(od -An -tx1 -j4 -N1 -- "$f" 2>/dev/null | tr -d ' \n')" == "02" ]]
-    }
-    _find_nix_elf64_dir() {
-        local pattern="$1" f best=""
-        for f in $pattern; do
-            if _is_elf64 "$f"; then
-                best=$(dirname -- "$f")
-            fi
-        done
-        if [[ -n "$best" ]]; then
-            _add_nix_lib_dir "$best"
-        fi
-    }
-    _find_nix_elf64_dir '/nix/store/*-vulkan-loader-*/lib/libvulkan.so.1'
-    _find_nix_elf64_dir '/nix/store/*-libglvnd-*/lib/libEGL.so.1'
-    _find_nix_elf64_dir '/nix/store/*-libglvnd-*/lib/libGL.so.1'
-    _add_nix_lib_dir "/run/opengl-driver/lib"
-    _find_nix_elf64_dir '/nix/store/*-wayland-*/lib/libwayland-client.so.0'
-    _find_nix_elf64_dir '/nix/store/*-libxkbcommon-*/lib/libxkbcommon.so.0'
-    _find_nix_elf64_dir '/nix/store/*-libx11-*/lib/libX11.so.6'
-    _find_nix_elf64_dir '/nix/store/*-libX11-*/lib/libX11.so.6'
-    _find_nix_elf64_dir '/nix/store/*-libxcursor-*/lib/libXcursor.so.1'
-    _find_nix_elf64_dir '/nix/store/*-libXcursor-*/lib/libXcursor.so.1'
-    _find_nix_elf64_dir '/nix/store/*-libxi-*/lib/libXi.so.6'
-    _find_nix_elf64_dir '/nix/store/*-libXi-*/lib/libXi.so.6'
-    _find_nix_elf64_dir '/nix/store/*-libxrandr-*/lib/libXrandr.so.2'
-    _find_nix_elf64_dir '/nix/store/*-libXrandr-*/lib/libXrandr.so.2'
-    if (( ${#_nix_extra[@]} > 0 )); then
-        _joined=$(IFS=:; echo "${_nix_extra[*]}")
-        export LD_LIBRARY_PATH="${_joined}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    fi
+loader=()
+if [[ -d /nix/store && ( -e /etc/NIXOS || -d /run/opengl-driver/lib ||
+      -n "${NIX_LD:-}" || ! -e /lib64/ld-linux-x86-64.so.2 ) ]]; then
+    source "$SCRIPT_DIR/bin/nix-runtime.sh"
 fi
 
 detect_nvidia_icd() {
@@ -796,7 +749,7 @@ elif [[ "$NVIDIA_MODE" == "auto" ]]; then
     fi
 fi
 
-exec "$BIN" "${CLIENT_ARGS[@]}"
+exec "${loader[@]}" "$BIN" "${CLIENT_ARGS[@]}"
 EOF
 chmod 0755 "$STAGE/run-dmrun-client.sh"
 

@@ -16,12 +16,10 @@ Instead:
 
 ## 2. NixOS Runtime Compatibility
 
-On **NixOS**, graphics drivers and shared libraries live in `/run/opengl-driver/lib` and `/nix/store/*` rather than `/usr/lib`:
+On **NixOS**, start the client with `dmrun-client-launcher.sh` or `run-dmrun-client.sh`.
 
-1. `run-dmrun-client.sh` automatically discovers 64-bit (`ELFCLASS64`) Vulkan, EGL/GL, Wayland, X11, and xkbcommon directories under `/run/opengl-driver/lib` and `/nix/store` and prepends them to `LD_LIBRARY_PATH`.
-2. When `dmrun-client` is normalized with standard FHS `PT_INTERP` (`/lib64/ld-linux-x86-64.so.2`):
-   - On NixOS with `programs.nix-ld.enable = true`: runs directly via `nix-ld`.
-   - On NixOS without `nix-ld`: the installed cross-distro wrapper detects that `/lib64/ld-linux-x86-64.so.2` is absent and invokes the host NixOS glibc `ld-linux-x86-64.so.2` directly so the client still launches cleanly.
+1. The launcher discovers installed 64-bit graphics libraries under `/run/opengl-driver/lib` and `/nix/store`. If dependencies are missing it also looks for ALSA and the GTK, GLib and Cairo libraries used by WebKitGTK 4.1. Existing `LD_LIBRARY_PATH` entries keep priority. Install the relevant Nix packages first. The launcher only locates libraries already present.
+2. On x86-64 the launcher can use `nix-ld` or call the host glibc loader directly if `/lib64/ld-linux-x86-64.so.2` is absent. Run `./dmrun-client-launcher.sh --version` to check the effective launch environment before upgrading.
 3. Never keep `/nix/store/*-glibc-*/lib` in `DT_RUNPATH` once `PT_INTERP` is set to `/lib64/ld-linux-x86-64.so.2` (`lib-elf.sh` strips `*-glibc-*` entries automatically).
 
 ## 3. Public Multi-Distro Release Builds (glibc Baseline)

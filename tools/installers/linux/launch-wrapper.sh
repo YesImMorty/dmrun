@@ -56,7 +56,10 @@ fi
 # NixOS without nix-ld fallback: if the ELF interpreter (/lib64/ld-linux-x86-64.so.2)
 # does not exist on the host, discover the host NixOS glibc dynamic loader and
 # also ensure /run/opengl-driver/lib + required ELF64 store dirs are in LD_LIBRARY_PATH.
-if [[ ! -e /lib64/ld-linux-x86-64.so.2 && -d /nix/store ]]; then
+# New portable launchers handle NixOS themselves. Retain this fallback for
+# older bundles and standalone clients that ship without the portable script.
+if [[ ! -e /lib64/ld-linux-x86-64.so.2 && -d /nix/store &&
+      ( ! -x "$RUN_SH" || ! -f "$SCRIPT_DIR/bin/nix-runtime.sh" ) ]]; then
     _find_nix_elf64() {
         local pat="$1" f best=""
         for f in $pat; do

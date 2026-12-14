@@ -41,6 +41,9 @@ bash tools/build-installer-linux.sh --formats "$formats" --source "$src" --out "
     --studio-dist "$work/studio" --presets-file "$work/presets.json"
 (cd "$out" && sha256sum -c --quiet SHA256SUMS-linux.txt)
 tar -xzf "$out"/*.tar.gz -C "$work/tar"
+test -r "$work/tar/bin/nix-runtime.sh"
+bash -n "$work/tar/bin/nix-runtime.sh"
+"$work/tar/dmrun-client-launcher.sh" --version | grep -Fx '{"binary":"dmrun-webview-host"}'
 bash "$out"/*.run --extract-only "$work/run"
 ar p "$out"/*.deb data.tar.gz | tar -xzf - -C "$work/deb"
 (
