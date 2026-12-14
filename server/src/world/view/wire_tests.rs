@@ -3952,13 +3952,17 @@ fn camera_eye_cursor_image_emits_despite_invisible_eye_and_gates_image_invisibil
     };
     let mut ws_json = open("key=CamJ&view=delta&appearances=cache&order=runs");
     let mut ws_bin = open("key=CamB&view=bin");
-    let mut clients = Vec::new();
     for _ in 0..2 {
         let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
             panic!("expected connect");
         };
-        clients.push(vm.connect(&login, out));
+        vm.connect(&login, out);
     }
+    // WebSocket workers can deliver Connect out of order. Keep image indices in JSON, DMRB order.
+    let clients = [
+        vm.client_by_key("CamJ").expect("JSON client"),
+        vm.client_by_key("CamB").expect("DMRB client"),
+    ];
 
     let read_json = |ws: &mut tungstenite::WebSocket<TcpStream>| loop {
         if let Message::Text(t) = ws.read().unwrap() {
