@@ -32,7 +32,10 @@ fn editor_body_limit(method: &Method, url: &str) -> Option<usize> {
     }
     match url.split_once('?').map_or(url, |(path, _)| path) {
         "/api/v1/atelier/dmm/export" => Some(4 << 20),
+        "/api/v1/atelier/dmm/save" | "/api/v1/atelier/dmm/export-full" => Some(16 << 20),
+        "/api/v1/atelier/prefabs/save" => Some(4 << 20),
         "/api/v1/atelier/world" => Some(crate::preview::MAX_BODY),
+        "/api/v1/atelier/live/patch" => Some(crate::live_mapping::MAX_PATCH_BODY),
         _ => None,
     }
 }
@@ -46,6 +49,7 @@ struct SharedState {
     dmrun_bin: Option<PathBuf>,
     atelier_handler: Option<AtelierHandler>,
     worlds: crate::preview::Worlds,
+    live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -55,6 +59,7 @@ pub(crate) struct RunningServer {
     data_dir: PathBuf,
     server: Arc<Server>,
     operator: Arc<OperatorManager>,
+    live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -79,7 +84,14 @@ impl RunningServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        self.live_mapping.stop();
         self.operator.shutdown_and_join();
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -110,6 +122,7 @@ pub(crate) fn start_server(
     );
 
     let token_copy = auth.token().map(str::to_string);
+    let live_mapping = Arc::new(crate::live_mapping::LiveMappingManager::new());
     let shared = Arc::new(SharedState {
         started_at: Instant::now(),
         auth,
@@ -119,6 +132,7 @@ pub(crate) fn start_server(
         dmrun_bin,
         atelier_handler: config.atelier_handler,
         worlds: crate::preview::Worlds::default(),
+        live_mapping: Arc::clone(&live_mapping),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -170,6 +184,7 @@ pub(crate) fn start_server(
         data_dir: config.data_dir,
         server,
         operator,
+        live_mapping,
         shutdown,
         accept_thread: Some(accept_thread),
     })
@@ -412,6 +427,36 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 Err(resp) => resp,
             }
         };
+        respond_studio(req, resp);
+        return;
+    }
+
+    // Live Mapping Mode session supervisor & authenticated admin proxy.
+    if path == "/api/v1/atelier/live" || path.starts_with("/api/v1/atelier/live/") {
+        let max_body = if path == "/api/v1/atelier/live/patch" {
+            crate::live_mapping::MAX_PATCH_BODY
+        } else {
+            MAX_JSON_BODY
+        };
+        let body = if matches!(method, Method::Get | Method::Head) {
+            Vec::new()
+        } else {
+            match read_body_limited(&mut req, max_body) {
+                Ok(b) => b,
+                Err(resp) => {
+                    respond_studio(req, resp);
+                    return;
+                }
+            }
+        };
+        let resp = state.live_mapping.dispatch_http(
+            method_str(&method),
+            &path,
+            &query,
+            &body,
+            &state.workspace_root,
+            state.dmrun_bin.as_deref(),
+        );
         respond_studio(req, resp);
         return;
     }

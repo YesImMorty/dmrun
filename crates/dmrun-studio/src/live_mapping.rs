@@ -1,0 +1,1973 @@
+//! Managed Live Mapping Mode session supervisor & authenticated admin proxy
+//! for DMRun World Studio 2.0.
+//!
+//! Supports two modes (at most one active live mapping session per Studio instance):
+//! - **Managed launch**: discovers or validates a sandboxed `.dme`, allocates a free
+//!   loopback port, generates a 48-hex-char `DMRUN_ADMIN_TOKEN`, spawns `dmrun run`
+//!   with `--lenient --bind 127.0.0.1 --http <port> --auth-mode legacy`, optional
+//!   `--start-paused`, and validated `-D` defines (including `dmrun.json` defines),
+//!   captures the last 80 stdout/stderr lines for live boot diagnostics, and cleanly
+//!   kills + waits the child on stop or `Drop`.
+//! - **Attach mode**: attaches to an already-running loopback `dmrun` server
+//!   (`http://127.0.0.1:<port>` or `http://localhost:<port>`) without spawning or
+//!   killing a child process.
+//!
+//! All `/api/v1/atelier/live/*` admin proxy endpoints inject `Authorization: Bearer <admin_token>`
+//! strictly server-side and never expose `admin_token` to the browser.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::generate_hex_token;
+use crate::{detect_dmrun_bin, StudioResponse};
+
+const MAX_BOOT_LOG_LINES: usize = 80;
+const MAX_BOOT_LOG_LINE_BYTES: usize = 4096;
+const MAX_DEFINES: usize = 64;
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(10);
+const PATCH_CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PROXY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PATCH_BODY: usize = 4 << 20;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct LiveStartRequest {
+    #[serde(default)]
+    pub dme: Option<String>,
+    #[serde(default)]
+    pub map_path: Option<String>,
+    #[serde(default)]
+    pub start_paused: Option<bool>,
+    #[serde(default)]
+    pub defines: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub admin_token: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMode {
+    Managed,
+    Attached,
+}
+
+impl LiveMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LiveMode::Managed => "managed",
+            LiveMode::Attached => "attached",
+        }
+    }
+}
+
+struct BootLogs {
+    lines: Mutex<VecDeque<String>>,
+}
+
+impl BootLogs {
+    fn new() -> Self {
+        Self {
+            lines: Mutex::new(VecDeque::with_capacity(MAX_BOOT_LOG_LINES)),
+        }
+    }
+
+    fn push(&self, line: String) {
+        let mut guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_BOOT_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        let guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+}
+
+struct ManagedChild {
+    child: Child,
+    #[cfg(unix)]
+    pid: u32,
+    exit_code: Option<i32>,
+    exited: bool,
+    stdout_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+}
+
+impl ManagedChild {
+    fn poll_exit(&mut self) -> Option<Option<i32>> {
+        if self.exited {
+            return Some(self.exit_code);
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.exited = true;
+                self.exit_code = status.code();
+                Some(self.exit_code)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.exited = true;
+                Some(self.exit_code)
+            }
+        }
+    }
+
+    fn kill_and_wait(&mut self) {
+        if self.poll_exit().is_none() {
+            #[cfg(unix)]
+            unsafe {
+                // Child was spawned with `setpgid(0, 0)` and has not been reaped yet,
+                // so its process group ID is guaranteed valid and unrecycled.
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            if let Ok(status) = self.child.wait() {
+                self.exit_code = status.code();
+            }
+            self.exited = true;
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+struct LiveSession {
+    session_id: String,
+    mode: LiveMode,
+    dme: Option<String>,
+    map_path: Option<String>,
+    /// Canonical base URL without trailing slash (e.g. `http://127.0.0.1:8380`).
+    base_url: String,
+    /// Display HTTP URL with trailing slash (e.g. `http://127.0.0.1:8380/`).
+    http_url: String,
+    /// Server-side admin token injected as `Authorization: Bearer <token>`, never exposed.
+    admin_token: Option<String>,
+    /// Managed child process (`None` in attach mode).
+    child: Option<ManagedChild>,
+    /// Last 80 lines of managed child stdout/stderr.
+    boot_logs: Arc<BootLogs>,
+}
+
+/// Manages at most one active Live Mapping Mode session per Studio instance.
+#[derive(Default)]
+pub struct LiveMappingManager(Mutex<Option<LiveSession>>);
+
+impl Drop for LiveMappingManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl LiveMappingManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cleanly stop any active session (kills+waits managed child, or detaches if attached).
+    /// Returns `true` if a session was active.
+    pub fn stop(&self) -> bool {
+        let old = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut session) = old {
+            if let Some(mut child) = session.child.take() {
+                child.kill_and_wait();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dispatch any `/api/v1/atelier/live/*` HTTP request.
+    pub fn dispatch_http(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &[u8],
+        workspace_root: &Path,
+        dmrun_bin: Option<&Path>,
+    ) -> StudioResponse {
+        let clean = path.trim_end_matches('/');
+        let Some(sub) = clean.strip_prefix("/api/v1/atelier/live/") else {
+            return StudioResponse::error(404, format!("unknown live mapping endpoint: {path}"));
+        };
+
+        match (method, sub) {
+            ("POST", "start") => {
+                let req: LiveStartRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+                    LiveStartRequest::default()
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return StudioResponse::error(400, format!("invalid JSON body: {e}"));
+                        }
+                    }
+                };
+                self.start(&req, workspace_root, dmrun_bin)
+            }
+            ("GET", "status") => self.status(),
+            ("POST", "stop") => {
+                self.stop();
+                StudioResponse::json(200, json!({ "ok": true, "stopped": true }))
+            }
+            ("POST", "pause") => {
+                self.proxy("POST", "/admin/map/pause", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "resume") => {
+                self.proxy("POST", "/admin/map/resume", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "step") => {
+                self.proxy("POST", "/admin/map/step", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "snapshot/save") => {
+                self.proxy("POST", "/admin/map/snapshot/save", query, body, SNAPSHOT_TIMEOUT)
+            }
+            ("POST", "snapshot/restore") => self.proxy(
+                "POST",
+                "/admin/map/snapshot/restore",
+                query,
+                body,
+                SNAPSHOT_TIMEOUT,
+            ),
+            ("POST", "patch") => {
+                self.proxy("POST", "/admin/map/patch", query, body, PATCH_CAPTURE_TIMEOUT)
+            }
+            ("POST", "capture") => {
+                self.proxy("POST", "/admin/map/capture", query, body, PATCH_CAPTURE_TIMEOUT)
+            }
+            ("GET", "vv/tile") => {
+                self.proxy("GET", "/admin/vv/tile", query, &[], DEFAULT_PROXY_TIMEOUT)
+            }
+            ("GET", "vv/obj") => {
+                self.proxy("GET", "/admin/vv/obj", query, &[], DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "vv/set") => {
+                self.proxy("POST", "/admin/vv/set", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "vv/spawn") => {
+                self.proxy("POST", "/admin/vv/spawn", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "vv/delete") => {
+                self.proxy("POST", "/admin/vv/delete", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
+            (
+                _,
+                "start"
+                | "stop"
+                | "pause"
+                | "resume"
+                | "step"
+                | "snapshot/save"
+                | "snapshot/restore"
+                | "patch"
+                | "capture"
+                | "vv/set"
+                | "vv/spawn"
+                | "vv/delete",
+            ) => StudioResponse::error(405, "POST required"),
+            (_, "status" | "vv/tile" | "vv/obj") => StudioResponse::error(405, "GET required"),
+            _ => StudioResponse::error(404, format!("unknown live mapping endpoint: {path}")),
+        }
+    }
+
+    /// Start a managed live mapping `dmrun` session or attach to a running loopback `dmrun` instance.
+    pub fn start(
+        &self,
+        req: &LiveStartRequest,
+        workspace_root: &Path,
+        dmrun_bin: Option<&Path>,
+    ) -> StudioResponse {
+        let map_path = req
+            .map_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Attach mode when `target_url` is provided.
+        if let Some(raw_target) = req
+            .target_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (base_url, http_url) = match validate_loopback_target_url(raw_target) {
+                Ok(urls) => urls,
+                Err(e) => return StudioResponse::error(400, e.to_string()),
+            };
+            let admin_token = match validate_optional_admin_token(req.admin_token.as_deref()) {
+                Ok(tok) => tok,
+                Err(e) => return StudioResponse::error(400, e.to_string()),
+            };
+
+            let initial_status = match probe_server_readiness(&base_url, admin_token.as_deref()) {
+                true => "ready",
+                false => "booting",
+            };
+
+            let session_id = generate_hex_token(16);
+            let dme_opt = req
+                .dme
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let new_session = LiveSession {
+                session_id: session_id.clone(),
+                mode: LiveMode::Attached,
+                dme: dme_opt.clone(),
+                map_path,
+                base_url,
+                http_url: http_url.clone(),
+                admin_token,
+                child: None,
+                boot_logs: Arc::new(BootLogs::new()),
+            };
+
+            // Swap session and cleanly stop any displaced previous managed session outside the lock.
+            let old = {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.replace(new_session)
+            };
+            drop(old);
+
+            let mut out = serde_json::Map::new();
+            out.insert("ok".into(), json!(true));
+            out.insert("session_id".into(), json!(session_id));
+            out.insert("mode".into(), json!(LiveMode::Attached.as_str()));
+            if let Some(d) = dme_opt {
+                out.insert("dme".into(), json!(d));
+            }
+            out.insert("http_url".into(), json!(http_url));
+            out.insert("status".into(), json!(initial_status));
+            return StudioResponse::json(200, Value::Object(out));
+        }
+
+        // Managed launch mode.
+        let (dme_rel, dme_abs) = match resolve_dme_file(workspace_root, req.dme.as_deref()) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let dme_parent = dme_abs.parent().unwrap_or(workspace_root);
+
+        let all_defines = match collect_validated_defines(dme_parent, req.defines.as_deref()) {
+            Ok(defs) => defs,
+            Err(e) => return StudioResponse::error(400, e.to_string()),
+        };
+
+        let Some(bin) = detect_dmrun_bin(dmrun_bin, workspace_root) else {
+            return StudioResponse::error(
+                503,
+                "dmrun binary not found; build dmrun or pass --dmrun-bin",
+            );
+        };
+
+        let port = match allocate_loopback_port() {
+            Ok(p) => p,
+            Err(e) => return StudioResponse::error(500, format!("{e:#}")),
+        };
+
+        let admin_token = generate_hex_token(24);
+        let start_paused = req.start_paused.unwrap_or(true);
+
+        // Stop any existing managed session before spawning the new one.
+        self.stop();
+
+        let boot_logs = Arc::new(BootLogs::new());
+        let managed_child = match spawn_managed_dmrun(
+            &bin,
+            &dme_abs,
+            dme_parent,
+            port,
+            start_paused,
+            &all_defines,
+            &admin_token,
+            Arc::clone(&boot_logs),
+        ) {
+            Ok(child) => child,
+            Err(e) => return StudioResponse::error(500, format!("failed to launch dmrun: {e:#}")),
+        };
+
+        let session_id = generate_hex_token(16);
+        let base_url = format!("http://127.0.0.1:{port}");
+        let http_url = format!("{base_url}/");
+
+        let new_session = LiveSession {
+            session_id: session_id.clone(),
+            mode: LiveMode::Managed,
+            dme: Some(dme_rel.clone()),
+            map_path,
+            base_url,
+            http_url: http_url.clone(),
+            admin_token: Some(admin_token),
+            child: Some(managed_child),
+            boot_logs,
+        };
+
+        // Store session; drop any concurrently installed session outside the lock.
+        let displaced = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.replace(new_session)
+        };
+        drop(displaced);
+
+        StudioResponse::json(
+            200,
+            json!({
+                "ok": true,
+                "session_id": session_id,
+                "mode": LiveMode::Managed.as_str(),
+                "dme": dme_rel,
+                "http_url": http_url,
+                "status": "booting",
+            }),
+        )
+    }
+
+    /// Return current Live Mapping session state, live probes (`/admin/map/status` + `/status`),
+    /// and captured boot logs.
+    pub fn status(&self) -> StudioResponse {
+        struct StatusSnapshot {
+            session_id: String,
+            mode: LiveMode,
+            dme: Option<String>,
+            map_path: Option<String>,
+            base_url: String,
+            http_url: String,
+            admin_token: Option<String>,
+            boot_logs: Arc<BootLogs>,
+            exited: Option<Option<i32>>,
+        }
+
+        let snap = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = guard.as_mut() else {
+                return StudioResponse::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "active": false,
+                        "status": "idle",
+                        "boot_logs": [],
+                    }),
+                );
+            };
+            let exited = session.child.as_mut().and_then(ManagedChild::poll_exit);
+            StatusSnapshot {
+                session_id: session.session_id.clone(),
+                mode: session.mode,
+                dme: session.dme.clone(),
+                map_path: session.map_path.clone(),
+                base_url: session.base_url.clone(),
+                http_url: session.http_url.clone(),
+                admin_token: session.admin_token.clone(),
+                boot_logs: Arc::clone(&session.boot_logs),
+                exited,
+            }
+        };
+
+        if let Some(exit_code) = snap.exited {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("active".into(), json!(false));
+            obj.insert("session_id".into(), json!(snap.session_id));
+            obj.insert("mode".into(), json!(snap.mode.as_str()));
+            if let Some(dme) = snap.dme {
+                obj.insert("dme".into(), json!(dme));
+            }
+            if let Some(mp) = snap.map_path {
+                obj.insert("map_path".into(), json!(mp));
+            }
+            obj.insert("http_url".into(), json!(snap.http_url));
+            obj.insert("status".into(), json!("exited"));
+            if let Some(code) = exit_code {
+                obj.insert("exit_code".into(), json!(code));
+            }
+            obj.insert("boot_logs".into(), json!(snap.boot_logs.snapshot()));
+            return StudioResponse::json(200, Value::Object(obj));
+        }
+
+        let map_probe = probe_json(
+            &format!("{}/admin/map/status", snap.base_url),
+            STATUS_PROBE_TIMEOUT,
+            snap.admin_token.as_deref(),
+        );
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".into(), json!(true));
+        obj.insert("session_id".into(), json!(snap.session_id));
+        obj.insert("mode".into(), json!(snap.mode.as_str()));
+        if let Some(dme) = snap.dme {
+            obj.insert("dme".into(), json!(dme));
+        }
+        if let Some(mp) = snap.map_path {
+            obj.insert("map_path".into(), json!(mp));
+        }
+        obj.insert("http_url".into(), json!(snap.http_url));
+
+        if let ProbeResult::TransportError = map_probe {
+            // Re-check whether a managed child exited while we were probing.
+            let late_exit = {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_mut()
+                    .filter(|s| s.session_id == snap.session_id)
+                    .and_then(|s| s.child.as_mut())
+                    .and_then(ManagedChild::poll_exit)
+            };
+            if let Some(exit_code) = late_exit {
+                obj.insert("active".into(), json!(false));
+                obj.insert("status".into(), json!("exited"));
+                if let Some(code) = exit_code {
+                    obj.insert("exit_code".into(), json!(code));
+                }
+            } else {
+                obj.insert("active".into(), json!(true));
+                obj.insert("status".into(), json!("booting"));
+            }
+            obj.insert("boot_logs".into(), json!(snap.boot_logs.snapshot()));
+            return StudioResponse::json(200, Value::Object(obj));
+        }
+
+        let public_probe = probe_json(
+            &format!("{}/status", snap.base_url),
+            STATUS_PROBE_TIMEOUT,
+            None,
+        );
+
+        let map_json = match &map_probe {
+            ProbeResult::Ok(v) => Some(v),
+            _ => None,
+        };
+        let pub_json = match &public_probe {
+            ProbeResult::Ok(v) => Some(v),
+            _ => None,
+        };
+
+        let status_str = match &map_probe {
+            ProbeResult::Ok(_) => "ready",
+            ProbeResult::HttpStatus(404) if pub_json.is_some() => "ready",
+            ProbeResult::HttpStatus(401 | 403) => {
+                obj.insert("auth_error".into(), json!(true));
+                "booting"
+            }
+            _ => "booting",
+        };
+
+        obj.insert("active".into(), json!(true));
+        obj.insert("status".into(), json!(status_str));
+
+        if let Some(v) = map_json.and_then(|m| m.get("paused")) {
+            obj.insert("paused".into(), v.clone());
+        }
+        if let Some(v) = first_field(map_json, pub_json, &["ticks", "tick"]) {
+            obj.insert("ticks".into(), v.clone());
+        }
+        if let Some(v) = first_field(map_json, pub_json, &["maxx"]) {
+            obj.insert("maxx".into(), v.clone());
+        }
+        if let Some(v) = first_field(map_json, pub_json, &["maxy"]) {
+            obj.insert("maxy".into(), v.clone());
+        }
+        if let Some(v) = first_field(map_json, pub_json, &["maxz"]) {
+            obj.insert("maxz".into(), v.clone());
+        }
+        if let Some(v) = map_json.and_then(|m| m.get("snapshots")) {
+            obj.insert("snapshots".into(), v.clone());
+        }
+        if let Some(v) = first_field(pub_json, map_json, &["players"]) {
+            obj.insert("players".into(), v.clone());
+        }
+
+        obj.insert("boot_logs".into(), json!(snap.boot_logs.snapshot()));
+        StudioResponse::json(200, Value::Object(obj))
+    }
+
+    /// Forward an authenticated admin request to the active live `dmrun` instance,
+    /// injecting `Authorization: Bearer <admin_token>` server-side and returning
+    /// the exact HTTP status and body from the target instance.
+    fn proxy(
+        &self,
+        method: &str,
+        admin_path: &str,
+        raw_query: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> StudioResponse {
+        let (base_url, admin_token) = {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = guard.as_mut() else {
+                return StudioResponse::error(409, "live_mapping_not_active");
+            };
+            if let Some(child) = session.child.as_mut() {
+                if child.poll_exit().is_some() {
+                    return StudioResponse::error(409, "live_mapping_not_active");
+                }
+            }
+            (session.base_url.clone(), session.admin_token.clone())
+        };
+
+        let fwd_query = sanitize_forward_query(raw_query);
+        let url = if fwd_query.is_empty() {
+            format!("{base_url}{admin_path}")
+        } else {
+            format!("{base_url}{admin_path}?{fwd_query}")
+        };
+
+        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        let mut req = agent.request(method, &url);
+        if let Some(tok) = admin_token.as_deref() {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+
+        let result = if !body.is_empty() {
+            req.set("Content-Type", "application/json").send_bytes(body)
+        } else {
+            req.call()
+        };
+
+        match result {
+            Ok(resp) | Err(ureq::Error::Status(_, resp)) => {
+                let status = resp.status();
+                let ctype = resp
+                    .header("Content-Type")
+                    .unwrap_or("application/json; charset=utf-8")
+                    .to_string();
+                let mut bytes = Vec::new();
+                let _ = resp
+                    .into_reader()
+                    .take(MAX_PROXY_RESPONSE_BYTES as u64)
+                    .read_to_end(&mut bytes);
+                StudioResponse::bytes(status, ctype, bytes)
+            }
+            Err(e) => StudioResponse::error(502, format!("failed to reach live server {url}: {e}")),
+        }
+    }
+}
+
+enum ProbeResult {
+    Ok(Value),
+    HttpStatus(u16),
+    TransportError,
+}
+
+fn probe_json(url: &str, timeout: Duration, bearer_token: Option<&str>) -> ProbeResult {
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let mut req = agent.get(url);
+    if let Some(tok) = bearer_token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    match req.call() {
+        Ok(resp) => {
+            let mut bytes = Vec::new();
+            let _ = resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut bytes);
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) => ProbeResult::Ok(v),
+                Err(_) => ProbeResult::Ok(json!({})),
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => ProbeResult::HttpStatus(code),
+        Err(_) => ProbeResult::TransportError,
+    }
+}
+
+fn probe_server_readiness(base_url: &str, admin_token: Option<&str>) -> bool {
+    match probe_json(
+        &format!("{base_url}/admin/map/status"),
+        STATUS_PROBE_TIMEOUT,
+        admin_token,
+    ) {
+        ProbeResult::Ok(_) => true,
+        ProbeResult::HttpStatus(404) => matches!(
+            probe_json(&format!("{base_url}/status"), STATUS_PROBE_TIMEOUT, None),
+            ProbeResult::Ok(_)
+        ),
+        _ => false,
+    }
+}
+
+fn first_field<'a>(
+    primary: Option<&'a Value>,
+    secondary: Option<&'a Value>,
+    keys: &[&str],
+) -> Option<&'a Value> {
+    for src in [primary, secondary].into_iter().flatten() {
+        for key in keys {
+            if let Some(v) = src.get(*key) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Strip Studio's own `?token=` query auth parameter before forwarding query parameters
+/// to the target `dmrun` instance.
+fn sanitize_forward_query(query: &str) -> String {
+    let trimmed = query.trim_start_matches('?');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in url::form_urlencoded::parse(trimmed.as_bytes()) {
+        if k.eq_ignore_ascii_case("token") {
+            continue;
+        }
+        ser.append_pair(&k, &v);
+    }
+    ser.finish()
+}
+
+/// Validate an attach target URL: strictly `http://127.0.0.1:<port>` or `http://localhost:<port>`.
+/// Returns `(base_url_without_slash, http_url_with_trailing_slash)`.
+pub fn validate_loopback_target_url(raw: &str) -> anyhow::Result<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("target_url must not be empty");
+    }
+    let parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("invalid target_url '{trimmed}'"))?;
+    if parsed.scheme() != "http" {
+        bail!("target_url must use http:// scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("target_url must not include credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("target_url must not include query parameters or fragments");
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        bail!("target_url must not include a path");
+    }
+
+    let host_str = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST => "127.0.0.1",
+        Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => "localhost",
+        _ => bail!("target_url must target loopback host 127.0.0.1 or localhost"),
+    };
+
+    let port = match parsed.port() {
+        Some(p) if p > 0 => p,
+        _ => {
+            // `url::Url::port()` omits default HTTP port 80 even if explicitly written as `:80`.
+            let authority_end = trimmed["http://".len()..]
+                .find('/')
+                .map(|i| "http://".len() + i)
+                .unwrap_or(trimmed.len());
+            let authority = &trimmed["http://".len()..authority_end];
+            if authority.ends_with(":80") && parsed.port_or_known_default() == Some(80) {
+                80
+            } else {
+                bail!("target_url must include an explicit loopback port (e.g. http://127.0.0.1:8380)");
+            }
+        }
+    };
+
+    let base_url = format!("http://{host_str}:{port}");
+    let http_url = format!("{base_url}/");
+    Ok((base_url, http_url))
+}
+
+fn validate_optional_admin_token(raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(tok) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if tok.len() > 1024 {
+        bail!("admin_token exceeds maximum length");
+    }
+    if tok.chars().any(|c| c.is_control()) {
+        bail!("admin_token must not contain control characters");
+    }
+    Ok(Some(tok.to_string()))
+}
+
+fn resolve_dme_file(
+    workspace_root: &Path,
+    requested_dme: Option<&str>,
+) -> Result<(String, PathBuf), StudioResponse> {
+    let rel = match requested_dme.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.replace('\\', "/"),
+        None => {
+            let mut files = dmrun_atelier::list_files_by_ext(workspace_root, "dme", None, 50);
+            if files.is_empty() {
+                return Err(StudioResponse::error(
+                    400,
+                    "no .dme project file found in workspace",
+                ));
+            }
+            files.sort_by(|a, b| {
+                let da = a.path.matches('/').count();
+                let db = b.path.matches('/').count();
+                da.cmp(&db).then_with(|| a.path.cmp(&b.path))
+            });
+            files.remove(0).path
+        }
+    };
+
+    let resolved = match dmrun_atelier::resolve_sandboxed_path(workspace_root, &rel) {
+        Ok(p) => p,
+        Err(e) => {
+            let status = if e.downcast_ref::<dmrun_atelier::SandboxViolation>().is_some() {
+                403
+            } else {
+                400
+            };
+            return Err(StudioResponse::error(status, e.to_string()));
+        }
+    };
+
+    let is_dme = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dme"));
+    if !is_dme {
+        return Err(StudioResponse::error(400, "dme path must end with .dme"));
+    }
+    if !resolved.is_file() {
+        return Err(StudioResponse::error(
+            404,
+            format!("dme file not found: '{rel}'"),
+        ));
+    }
+
+    Ok((rel, resolved))
+}
+
+/// Validate a `-D` preprocessor macro define (`NAME` or `NAME=value`),
+/// rejecting control characters, whitespace, flag prefixes, and shell metacharacters.
+pub fn validate_define(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() {
+        bail!("define flag must not be empty");
+    }
+    if raw.len() > 256 {
+        bail!("define flag exceeds 256 characters");
+    }
+    if raw.starts_with('-') {
+        bail!("define flag must not start with '-'");
+    }
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() || is_forbidden_shell_char(ch) {
+            bail!("invalid character {ch:?} in define flag");
+        }
+    }
+    let name = match raw.split_once('=') {
+        Some((n, _)) => n,
+        None => raw,
+    };
+    let mut name_chars = name.chars();
+    let Some(first) = name_chars.next() else {
+        bail!("define name must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        bail!("define name '{name}' must start with an ASCII letter or '_'");
+    }
+    if !name_chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!("define name '{name}' must contain only ASCII alphanumeric characters or '_'");
+    }
+    Ok(raw.to_string())
+}
+
+fn is_forbidden_shell_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ';' | '&'
+            | '|'
+            | '$'
+            | '`'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+            | '\\'
+            | '\''
+            | '"'
+            | '*'
+            | '?'
+            | '~'
+            | '!'
+            | '#'
+            | '^'
+    )
+}
+
+/// Auto-load `defines` from `dmrun.json` in `dme_dir` (supporting both array and object forms).
+fn load_dmrun_json_defines(dme_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let cfg_path = dme_dir.join("dmrun.json");
+    let raw = match fs::read_to_string(&cfg_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", cfg_path.display())),
+    };
+    let parsed: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse {}", cfg_path.display()))?;
+    let mut out = Vec::new();
+    match parsed.get("defines") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push(validate_define(trimmed).with_context(|| {
+                            format!("invalid define in {}", cfg_path.display())
+                        })?);
+                    }
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let combined = match v {
+                    Value::Null => key.to_string(),
+                    Value::Bool(b) => format!("{key}={}", if *b { "1" } else { "0" }),
+                    Value::Number(n) => format!("{key}={n}"),
+                    Value::String(s) if s.trim().is_empty() => key.to_string(),
+                    Value::String(s) => format!("{key}={}", s.trim()),
+                    _ => continue,
+                };
+                out.push(validate_define(&combined).with_context(|| {
+                    format!("invalid define in {}", cfg_path.display())
+                })?);
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn collect_validated_defines(
+    dme_dir: &Path,
+    extra: Option<&[String]>,
+) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut push_unique = |def: String| -> anyhow::Result<()> {
+        if !out.contains(&def) {
+            if out.len() >= MAX_DEFINES {
+                bail!("too many -D defines (maximum {MAX_DEFINES})");
+            }
+            out.push(def);
+        }
+        Ok(())
+    };
+
+    for def in load_dmrun_json_defines(dme_dir)? {
+        push_unique(def)?;
+    }
+    if let Some(list) = extra {
+        for raw in list {
+            let valid = validate_define(raw)?;
+            push_unique(valid)?;
+        }
+    }
+    Ok(out)
+}
+
+fn allocate_loopback_port() -> anyhow::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").context("allocate free loopback port")?;
+    let port = listener
+        .local_addr()
+        .context("read allocated loopback port")?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_managed_dmrun(
+    dmrun_bin: &Path,
+    dme_abs: &Path,
+    dme_parent: &Path,
+    port: u16,
+    start_paused: bool,
+    defines: &[String],
+    admin_token: &str,
+    boot_logs: Arc<BootLogs>,
+) -> anyhow::Result<ManagedChild> {
+    let mut cmd = Command::new(dmrun_bin);
+    cmd.arg("run")
+        .arg(dme_abs)
+        .arg("--lenient")
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--http")
+        .arg(port.to_string())
+        .arg("--auth-mode")
+        .arg("legacy");
+    if start_paused {
+        cmd.arg("--start-paused");
+    }
+    for def in defines {
+        cmd.arg("-D").arg(def);
+    }
+    cmd.current_dir(dme_parent)
+        .env("DMRUN_ADMIN_TOKEN", admin_token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates child into its own process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn {}", dmrun_bin.display()))?;
+    #[cfg(unix)]
+    let pid = child.id();
+
+    let stdout_thread = child
+        .stdout
+        .take()
+        .and_then(|out| spawn_log_reader("studio-live-stdout", out, Arc::clone(&boot_logs)));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .and_then(|err| spawn_log_reader("studio-live-stderr", err, boot_logs));
+
+    Ok(ManagedChild {
+        child,
+        #[cfg(unix)]
+        pid,
+        exit_code: None,
+        exited: false,
+        stdout_thread,
+        stderr_thread,
+    })
+}
+
+fn spawn_log_reader<R: Read + Send + 'static>(
+    name: &'static str,
+    reader: R,
+    logs: Arc<BootLogs>,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let mut br = BufReader::new(reader);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match br.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                            buf.pop();
+                        }
+                        if buf.len() > MAX_BOOT_LOG_LINE_BYTES {
+                            buf.truncate(MAX_BOOT_LOG_LINE_BYTES);
+                        }
+                        let text = String::from_utf8_lossy(&buf).into_owned();
+                        logs.push(text);
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tiny_http::{Header, Response, Server};
+
+    struct MockLiveServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        server: Arc<Server>,
+        hits: Arc<AtomicUsize>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockLiveServer {
+        fn start(expected_token: &'static str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock live listener");
+            let port = listener.local_addr().unwrap().port();
+            let server = Arc::new(
+                Server::from_listener_with_body_limit(listener, None, |_, _| Some(8 << 20))
+                    .expect("create mock live server"),
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits = Arc::new(AtomicUsize::new(0));
+
+            let srv = Arc::clone(&server);
+            let stop_flag = Arc::clone(&stop);
+            let hits_counter = Arc::clone(&hits);
+            let handle = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let Ok(Some(mut req)) = srv.recv_timeout(Duration::from_millis(50)) else {
+                        continue;
+                    };
+                    hits_counter.fetch_add(1, Ordering::Relaxed);
+                    let method = req.method().as_str().to_string();
+                    let raw_url = req.url().to_string();
+                    let (path, query) = match raw_url.split_once('?') {
+                        Some((p, q)) => (p.to_string(), q.to_string()),
+                        None => (raw_url, String::new()),
+                    };
+
+                    let auth_header = req
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Authorization"))
+                        .map(|h| h.value.as_str().to_string());
+
+                    let mut body_bytes = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut body_bytes);
+                    let body_json: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+
+                    let respond_json = |r: tiny_http::Request, status: u16, val: Value| {
+                        let resp = Response::from_string(val.to_string())
+                            .with_status_code(status)
+                            .with_header(
+                                Header::from_bytes(
+                                    b"Content-Type",
+                                    b"application/json; charset=utf-8",
+                                )
+                                .unwrap(),
+                            );
+                        let _ = r.respond(resp);
+                    };
+
+                    if path == "/status" && method == "GET" {
+                        respond_json(
+                            req,
+                            200,
+                            json!({
+                                "name": "Mock Live World",
+                                "players": 3,
+                            }),
+                        );
+                        continue;
+                    }
+
+                    if path.starts_with("/admin/") {
+                        let expected_hdr = format!("Bearer {expected_token}");
+                        if auth_header.as_deref() != Some(expected_hdr.as_str()) {
+                            respond_json(req, 401, json!({ "ok": false, "error": "unauthorized" }));
+                            continue;
+                        }
+                    }
+
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/admin/map/status") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "paused": true,
+                                "ticks": 42,
+                                "maxx": 128,
+                                "maxy": 96,
+                                "maxz": 3,
+                                "snapshots": ["baseline", "after-medbay"],
+                            }),
+                        ),
+                        ("POST", "/admin/map/pause") => {
+                            respond_json(req, 200, json!({ "ok": true, "paused": true }))
+                        }
+                        ("POST", "/admin/map/resume") => {
+                            respond_json(req, 200, json!({ "ok": true, "paused": false }))
+                        }
+                        ("POST", "/admin/map/step") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "ticks": body_json.get("ticks").cloned().unwrap_or(json!(1)),
+                            }),
+                        ),
+                        ("POST", "/admin/map/snapshot/save") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "saved": body_json.get("name").cloned().unwrap_or(json!("default")),
+                            }),
+                        ),
+                        ("POST", "/admin/map/snapshot/restore") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "restored": body_json.get("name").cloned().unwrap_or(json!("default")),
+                            }),
+                        ),
+                        ("POST", "/admin/map/patch") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "patch_bytes": body_bytes.len(),
+                                "edits": body_json.get("edits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                            }),
+                        ),
+                        ("POST", "/admin/map/capture") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "captured": true,
+                                "region": body_json.get("region").cloned().unwrap_or(json!(null)),
+                            }),
+                        ),
+                        ("GET", "/admin/vv/tile") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "query": query,
+                                "atoms": [{ "id": "0x01000001", "type": "/turf/open/floor" }],
+                            }),
+                        ),
+                        ("GET", "/admin/vv/obj") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "query": query,
+                                "vars": { "name": "floor", "density": 0 },
+                            }),
+                        ),
+                        ("POST", "/admin/vv/set") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "id": body_json.get("id").cloned().unwrap_or(json!(null)),
+                                "var": body_json.get("var").cloned().unwrap_or(json!(null)),
+                            }),
+                        ),
+                        ("POST", "/admin/vv/spawn") => respond_json(
+                            req,
+                            201,
+                            json!({
+                                "ok": true,
+                                "spawned": body_json.get("type").cloned().unwrap_or(json!("")),
+                            }),
+                        ),
+                        ("POST", "/admin/vv/delete") => respond_json(
+                            req,
+                            404,
+                            json!({
+                                "ok": false,
+                                "error": "atom_not_found",
+                            }),
+                        ),
+                        _ => respond_json(req, 404, json!({ "ok": false, "error": "not_found" })),
+                    }
+                }
+            });
+
+            Self {
+                port,
+                stop,
+                server,
+                hits,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+    }
+
+    impl Drop for MockLiveServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.server.unblock();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn resp_json(resp: &StudioResponse) -> Value {
+        serde_json::from_slice(&resp.body).expect("response body is valid JSON")
+    }
+
+    #[test]
+    fn idle_status_and_409_on_all_proxy_routes() {
+        let mgr = LiveMappingManager::new();
+        let ws = tempfile::tempdir().unwrap();
+
+        let status = mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+        assert_eq!(status.status, 200);
+        let sj = resp_json(&status);
+        assert_eq!(sj["ok"], true);
+        assert_eq!(sj["active"], false);
+        assert_eq!(sj["status"], "idle");
+        assert_eq!(sj["boot_logs"], json!([]));
+
+        let proxy_routes = [
+            ("POST", "/api/v1/atelier/live/pause", ""),
+            ("POST", "/api/v1/atelier/live/resume", ""),
+            ("POST", "/api/v1/atelier/live/step", ""),
+            ("POST", "/api/v1/atelier/live/snapshot/save", ""),
+            ("POST", "/api/v1/atelier/live/snapshot/restore", ""),
+            ("POST", "/api/v1/atelier/live/patch", ""),
+            ("POST", "/api/v1/atelier/live/capture", ""),
+            ("GET", "/api/v1/atelier/live/vv/tile", "x=1&y=2&z=1"),
+            ("GET", "/api/v1/atelier/live/vv/obj", "id=0x1"),
+            ("POST", "/api/v1/atelier/live/vv/set", ""),
+            ("POST", "/api/v1/atelier/live/vv/spawn", ""),
+            ("POST", "/api/v1/atelier/live/vv/delete", ""),
+        ];
+        for (method, path, query) in proxy_routes {
+            let r = mgr.dispatch_http(method, path, query, b"{}", ws.path(), None);
+            assert_eq!(r.status, 409, "expected 409 for {method} {path}");
+            let j = resp_json(&r);
+            assert_eq!(j["ok"], false);
+            assert_eq!(j["error"], "live_mapping_not_active");
+        }
+    }
+
+    #[test]
+    fn rejects_non_loopback_and_malformed_target_urls() {
+        for valid in [
+            "http://127.0.0.1:8380",
+            "http://127.0.0.1:8380/",
+            "http://localhost:8380",
+            "http://LOCALHOST:9100/",
+            "http://127.0.0.1:80",
+        ] {
+            assert!(
+                validate_loopback_target_url(valid).is_ok(),
+                "expected valid loopback url: {valid}"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "http://example.com:8380",
+            "http://192.168.1.50:8380",
+            "http://10.0.0.1:8380",
+            "http://0.0.0.0:8380",
+            "http://127.0.0.2:8380",
+            "http://127.0.0.1.evil.com:8380",
+            "https://127.0.0.1:8380",
+            "file:///etc/passwd",
+            "http://127.0.0.1",
+            "http://localhost",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8380/admin",
+            "http://127.0.0.1:8380?foo=bar",
+            "http://127.0.0.1:8380#frag",
+            "http://user:pass@127.0.0.1:8380",
+            "127.0.0.1:8380",
+        ] {
+            assert!(
+                validate_loopback_target_url(bad).is_err(),
+                "expected invalid target_url to be rejected: {bad}"
+            );
+        }
+
+        let mgr = LiveMappingManager::new();
+        let ws = tempfile::tempdir().unwrap();
+        let body = serde_json::to_vec(&json!({ "target_url": "http://192.168.1.10:8380" })).unwrap();
+        let r = mgr.dispatch_http("POST", "/api/v1/atelier/live/start", "", &body, ws.path(), None);
+        assert_eq!(r.status, 400);
+        assert_eq!(resp_json(&r)["ok"], false);
+    }
+
+    #[test]
+    fn validates_defines_and_auto_loads_dmrun_json() {
+        for ok in ["CBT", "TGS=1", "MAP_OVERRIDE=boxstation", "FOO_1=1.2.3", "_BAR=-5"] {
+            assert!(validate_define(ok).is_ok(), "expected valid define: {ok}");
+        }
+        for bad in [
+            "",
+            "--lenient",
+            "-DFOO",
+            "FOO;rm",
+            "FOO && bar",
+            "FOO|bar",
+            "FOO=$(id)",
+            "FOO=`id`",
+            "FOO\nBAR",
+            " FOO",
+            "FOO BAR",
+            "1BAD",
+            "=1",
+            "FOO\"bar\"",
+            "FOO'bar'",
+        ] {
+            assert!(validate_define(bad).is_err(), "expected invalid define: {bad}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("dmrun.json"),
+            r#"{"defines":["CBT","TESTING=1"]}"#,
+        )
+        .unwrap();
+        let defs = collect_validated_defines(
+            dir.path(),
+            Some(&["CBT".to_string(), "EXTRA=yes".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(defs, vec!["CBT", "TESTING=1", "EXTRA=yes"]);
+
+        // Object map form in dmrun.json.
+        let dir2 = tempfile::tempdir().unwrap();
+        fs::write(
+            dir2.path().join("dmrun.json"),
+            r#"{"defines":{"ALPHA":true,"BETA":42,"GAMMA":null}}"#,
+        )
+        .unwrap();
+        let defs2 = collect_validated_defines(dir2.path(), None).unwrap();
+        assert!(defs2.contains(&"ALPHA=1".to_string()));
+        assert!(defs2.contains(&"BETA=42".to_string()));
+        assert!(defs2.contains(&"GAMMA".to_string()));
+    }
+
+    #[test]
+    fn attach_mode_proxies_all_endpoints_with_bearer_injection_and_never_exposes_token() {
+        const SECRET: &str = "live-admin-secret-token-999";
+        let mock = MockLiveServer::start(SECRET);
+        let mgr = LiveMappingManager::new();
+        let ws = tempfile::tempdir().unwrap();
+
+        // 1. Attach to mock server.
+        let start_body = serde_json::to_vec(&json!({
+            "target_url": mock.url(),
+            "admin_token": SECRET,
+        }))
+        .unwrap();
+        let start_resp =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/start", "", &start_body, ws.path(), None);
+        assert_eq!(start_resp.status, 200);
+        assert!(
+            !String::from_utf8_lossy(&start_resp.body).contains(SECRET),
+            "admin_token must never leak in start response"
+        );
+        let sj = resp_json(&start_resp);
+        assert_eq!(sj["ok"], true);
+        assert_eq!(sj["mode"], "attached");
+        assert_eq!(sj["status"], "ready");
+        assert_eq!(sj["http_url"], format!("{}/", mock.url()));
+        assert!(sj["session_id"].as_str().is_some_and(|s| s.len() == 32));
+
+        // 2. Status probes both /admin/map/status (with Bearer) and /status.
+        let st_resp =
+            mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+        assert_eq!(st_resp.status, 200);
+        assert!(
+            !String::from_utf8_lossy(&st_resp.body).contains(SECRET),
+            "admin_token must never leak in status response"
+        );
+        let st = resp_json(&st_resp);
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["active"], true);
+        assert_eq!(st["mode"], "attached");
+        assert_eq!(st["status"], "ready");
+        assert_eq!(st["paused"], true);
+        assert_eq!(st["ticks"], 42);
+        assert_eq!(st["maxx"], 128);
+        assert_eq!(st["maxy"], 96);
+        assert_eq!(st["maxz"], 3);
+        assert_eq!(st["snapshots"], json!(["baseline", "after-medbay"]));
+        assert_eq!(st["players"], 3);
+        assert_eq!(st["boot_logs"], json!([]));
+
+        // 3. Pause / Resume / Step.
+        let pause = mgr.dispatch_http("POST", "/api/v1/atelier/live/pause", "", b"", ws.path(), None);
+        assert_eq!(pause.status, 200);
+        assert_eq!(resp_json(&pause)["paused"], true);
+
+        let resume =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/resume", "", b"", ws.path(), None);
+        assert_eq!(resume.status, 200);
+        assert_eq!(resp_json(&resume)["paused"], false);
+
+        let step_body = serde_json::to_vec(&json!({ "ticks": 5 })).unwrap();
+        let step =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/step", "", &step_body, ws.path(), None);
+        assert_eq!(step.status, 200);
+        assert_eq!(resp_json(&step)["ticks"], 5);
+
+        // 4. Snapshot save / restore.
+        let save_body = serde_json::to_vec(&json!({ "name": "checkpoint-1" })).unwrap();
+        let snap_save = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/snapshot/save",
+            "",
+            &save_body,
+            ws.path(),
+            None,
+        );
+        assert_eq!(snap_save.status, 200);
+        assert_eq!(resp_json(&snap_save)["saved"], "checkpoint-1");
+
+        let snap_restore = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/snapshot/restore",
+            "",
+            &save_body,
+            ws.path(),
+            None,
+        );
+        assert_eq!(snap_restore.status, 200);
+        assert_eq!(resp_json(&snap_restore)["restored"], "checkpoint-1");
+
+        // 5. Patch / Capture.
+        let patch_body = serde_json::to_vec(&json!({
+            "edits": [
+                { "x": 10, "y": 12, "z": 1, "turf": "/turf/open/floor/plating" },
+                { "x": 11, "y": 12, "z": 1, "turf": "/turf/closed/wall" }
+            ]
+        }))
+        .unwrap();
+        let patch =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/patch", "", &patch_body, ws.path(), None);
+        assert_eq!(patch.status, 200);
+        assert_eq!(resp_json(&patch)["edits"], 2);
+
+        let cap_body = serde_json::to_vec(&json!({ "region": [1, 1, 16, 16, 1] })).unwrap();
+        let cap =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/capture", "", &cap_body, ws.path(), None);
+        assert_eq!(cap.status, 200);
+        assert_eq!(resp_json(&cap)["captured"], true);
+
+        // 6. VV tile / obj (including verifying `?token=` stripping) + set / spawn / delete.
+        let vv_tile = mgr.dispatch_http(
+            "GET",
+            "/api/v1/atelier/live/vv/tile",
+            "x=10&y=20&z=1&token=studio-secret-must-not-forward",
+            b"",
+            ws.path(),
+            None,
+        );
+        assert_eq!(vv_tile.status, 200);
+        assert_eq!(resp_json(&vv_tile)["query"], "x=10&y=20&z=1");
+
+        let vv_obj = mgr.dispatch_http(
+            "GET",
+            "/api/v1/atelier/live/vv/obj",
+            "id=0x01000001",
+            b"",
+            ws.path(),
+            None,
+        );
+        assert_eq!(vv_obj.status, 200);
+        assert_eq!(resp_json(&vv_obj)["query"], "id=0x01000001");
+
+        let vv_set_body = serde_json::to_vec(&json!({ "id": "0x01000001", "var": "name", "value": "metal" })).unwrap();
+        let vv_set = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/vv/set",
+            "",
+            &vv_set_body,
+            ws.path(),
+            None,
+        );
+        assert_eq!(vv_set.status, 200);
+        assert_eq!(resp_json(&vv_set)["var"], "name");
+
+        let vv_spawn_body = serde_json::to_vec(&json!({ "type": "/obj/item/crowbar", "x": 10, "y": 20, "z": 1 })).unwrap();
+        let vv_spawn = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/vv/spawn",
+            "",
+            &vv_spawn_body,
+            ws.path(),
+            None,
+        );
+        assert_eq!(vv_spawn.status, 201);
+        assert_eq!(resp_json(&vv_spawn)["spawned"], "/obj/item/crowbar");
+
+        let vv_del_body = serde_json::to_vec(&json!({ "id": "0xdeadbeef" })).unwrap();
+        let vv_del = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/vv/delete",
+            "",
+            &vv_del_body,
+            ws.path(),
+            None,
+        );
+        assert_eq!(vv_del.status, 404);
+        assert_eq!(resp_json(&vv_del)["error"], "atom_not_found");
+
+        // 7. Wrong admin_token on attach gets exact 401 forwarded from live server.
+        let bad_attach = serde_json::to_vec(&json!({
+            "target_url": mock.url(),
+            "admin_token": "wrong-token",
+        }))
+        .unwrap();
+        let r = mgr.dispatch_http("POST", "/api/v1/atelier/live/start", "", &bad_attach, ws.path(), None);
+        assert_eq!(r.status, 200);
+        assert_eq!(resp_json(&r)["status"], "booting");
+        let p = mgr.dispatch_http("POST", "/api/v1/atelier/live/pause", "", b"", ws.path(), None);
+        assert_eq!(p.status, 401);
+        assert_eq!(resp_json(&p)["error"], "unauthorized");
+
+        // 8. Stop detaches without harming the external server, and returns to 409/idle.
+        let stop = mgr.dispatch_http("POST", "/api/v1/atelier/live/stop", "", b"", ws.path(), None);
+        assert_eq!(stop.status, 200);
+        assert_eq!(resp_json(&stop), json!({ "ok": true, "stopped": true }));
+
+        let after_stop =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/pause", "", b"", ws.path(), None);
+        assert_eq!(after_stop.status, 409);
+        assert_eq!(resp_json(&after_stop)["error"], "live_mapping_not_active");
+
+        // External mock server is still reachable directly.
+        let hits_before = mock.hits.load(Ordering::Relaxed);
+        let direct = ureq::get(&format!("{}/status", mock.url())).call().unwrap();
+        assert_eq!(direct.status(), 200);
+        assert!(mock.hits.load(Ordering::Relaxed) > hits_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_mode_auto_discovers_dme_captures_boot_logs_and_stops_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join("nested/sub")).unwrap();
+        fs::write(ws.path().join("nested/sub/deep.dme"), "// deep\n").unwrap();
+        fs::write(ws.path().join("station.dme"), "// root\n").unwrap();
+        fs::write(ws.path().join("dmrun.json"), r#"{"defines":["CBT"]}"#).unwrap();
+
+        // Fake executable that prints its arguments & admin token length and exits with code 42.
+        let fake_exit_bin = ws.path().join("fake-dmrun-exit.sh");
+        fs::write(
+            &fake_exit_bin,
+            "#!/bin/sh\necho \"ARGS:$*\"\necho \"TOK_LEN:${#DMRUN_ADMIN_TOKEN}\" >&2\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_exit_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = LiveMappingManager::new();
+
+        // Sandbox traversal in `dme` is rejected with 403.
+        let esc_body = serde_json::to_vec(&json!({ "dme": "../../etc/passwd" })).unwrap();
+        let esc = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            &esc_body,
+            ws.path(),
+            Some(&fake_exit_bin),
+        );
+        assert_eq!(esc.status, 403);
+
+        // Auto-discovers shallowest `station.dme`, loads `CBT` from `dmrun.json`, passes custom define.
+        let body = serde_json::to_vec(&json!({
+            "defines": ["LIVE_MAP=1"],
+            "start_paused": true,
+        }))
+        .unwrap();
+        let start = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            &body,
+            ws.path(),
+            Some(&fake_exit_bin),
+        );
+        assert_eq!(start.status, 200);
+        let sj = resp_json(&start);
+        assert_eq!(sj["ok"], true);
+        assert_eq!(sj["mode"], "managed");
+        assert_eq!(sj["dme"], "station.dme");
+        assert_eq!(sj["status"], "booting");
+
+        // Poll status until the short-lived script exits and logs are captured.
+        let mut final_st = Value::Null;
+        for _ in 0..40 {
+            let r = mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+            let j = resp_json(&r);
+            if j["status"] == "exited" && !j["boot_logs"].as_array().unwrap().is_empty() {
+                final_st = j;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(final_st["status"], "exited");
+        assert_eq!(final_st["active"], false);
+        assert_eq!(final_st["exit_code"], 42);
+        let logs: Vec<String> = final_st["boot_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        let joined = logs.join("\n");
+        assert!(joined.contains("--lenient"), "logs: {joined}");
+        assert!(joined.contains("--bind 127.0.0.1"), "logs: {joined}");
+        assert!(joined.contains("--auth-mode legacy"), "logs: {joined}");
+        assert!(joined.contains("--start-paused"), "logs: {joined}");
+        assert!(joined.contains("-D CBT"), "logs: {joined}");
+        assert!(joined.contains("-D LIVE_MAP=1"), "logs: {joined}");
+        assert!(joined.contains("TOK_LEN:48"), "logs: {joined}");
+
+        // Exited managed session rejects proxy calls with 409.
+        let p = mgr.dispatch_http("POST", "/api/v1/atelier/live/pause", "", b"", ws.path(), None);
+        assert_eq!(p.status, 409);
+
+        // BootLogs ring buffer retains only the last 80 lines.
+        let ring = BootLogs::new();
+        for i in 0..120 {
+            ring.push(format!("line-{i}"));
+        }
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), MAX_BOOT_LOG_LINES);
+        assert_eq!(snap.first().map(String::as_str), Some("line-40"));
+        assert_eq!(snap.last().map(String::as_str), Some("line-119"));
+
+        // `start_paused: false` omits `--start-paused`.
+        let unpaused_body = serde_json::to_vec(&json!({ "start_paused": false })).unwrap();
+        let start_unpaused = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            &unpaused_body,
+            ws.path(),
+            Some(&fake_exit_bin),
+        );
+        assert_eq!(start_unpaused.status, 200);
+        let mut unpaused_logs = String::new();
+        for _ in 0..40 {
+            let r = mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+            let j = resp_json(&r);
+            if j["status"] == "exited" && !j["boot_logs"].as_array().unwrap().is_empty() {
+                unpaused_logs = j["boot_logs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(unpaused_logs.contains("--lenient"), "logs: {unpaused_logs}");
+        assert!(
+            !unpaused_logs.contains("--start-paused"),
+            "start_paused=false must not pass --start-paused: {unpaused_logs}"
+        );
+
+        // Long-running child is cleanly stopped when superseded by another session AND on `stop()`.
+        let fake_sleep_bin = ws.path().join("fake-dmrun-sleep.sh");
+        fs::write(&fake_sleep_bin, "#!/bin/sh\necho booting\nsleep 30\n").unwrap();
+        fs::set_permissions(&fake_sleep_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start2 = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            b"{}",
+            ws.path(),
+            Some(&fake_sleep_bin),
+        );
+        assert_eq!(start2.status, 200);
+        let first_pid = mgr
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.child.as_ref())
+            .map(|c| c.pid)
+            .unwrap();
+
+        // Starting a second session cleanly kills and reaps the first child.
+        let start3 = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            b"{}",
+            ws.path(),
+            Some(&fake_sleep_bin),
+        );
+        assert_eq!(start3.status, 200);
+        let second_pid = mgr
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.child.as_ref())
+            .map(|c| c.pid)
+            .unwrap();
+        assert_ne!(first_pid, second_pid);
+        let first_alive = unsafe { libc::kill(first_pid as libc::pid_t, 0) } == 0;
+        assert!(!first_alive, "previous managed child {first_pid} must be killed on new start");
+
+        let stop2 = mgr.dispatch_http("POST", "/api/v1/atelier/live/stop", "", b"", ws.path(), None);
+        assert_eq!(stop2.status, 200);
+        assert_eq!(resp_json(&stop2), json!({ "ok": true, "stopped": true }));
+        let second_alive = unsafe { libc::kill(second_pid as libc::pid_t, 0) } == 0;
+        assert!(!second_alive, "managed child {second_pid} must be killed on stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_studio_handle_kills_managed_live_mapping_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("world.dme"), "// test\n").unwrap();
+        let pid_file = ws.path().join("child.pid");
+        let fake_bin = ws.path().join("fake-dmrun-hold.sh");
+        fs::write(
+            &fake_bin,
+            format!("#!/bin/sh\necho $$ > \"{}\"\nsleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let handle = crate::spawn_for_test(crate::StudioConfig {
+            http_port: 0,
+            data_dir: data.path().join("studio-drop"),
+            workspace_root: ws.path().to_path_buf(),
+            dmrun_bin: Some(fake_bin),
+            token: Some("drop-test-tok".into()),
+            no_auth: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let resp = agent
+            .post(&format!("{}/api/v1/atelier/live/start", handle.base_url()))
+            .set("Authorization", "Bearer drop-test-tok")
+            .set("Content-Type", "application/json")
+            .send_string("{}")
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let mut child_pid: Option<i32> = None;
+        for _ in 0..40 {
+            if let Ok(s) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = s.trim().parse::<i32>() {
+                    child_pid = Some(pid);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let pid = child_pid.expect("managed child should write its PID");
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child should be running before drop");
+
+        drop(handle);
+
+        let alive_after_drop = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive_after_drop, "managed child {pid} must be terminated when StudioHandle drops");
+    }
+
+    #[test]
+    fn studio_http_server_enforces_auth_and_allows_4mb_live_patch() {
+        const SECRET: &str = "studio-live-e2e-secret";
+        let mock = MockLiveServer::start(SECRET);
+        let data = tempfile::tempdir().unwrap();
+        let handle = crate::spawn_for_test(crate::StudioConfig {
+            http_port: 0,
+            data_dir: data.path().join("studio-data"),
+            workspace_root: data.path().to_path_buf(),
+            token: Some("studio-bearer-token-123".into()),
+            no_auth: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let base = handle.base_url();
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+
+        // Unauthenticated call rejected with 401.
+        let unauth = agent.get(&format!("{base}/api/v1/atelier/live/status")).call();
+        match unauth {
+            Err(ureq::Error::Status(401, _)) => {}
+            other => panic!("expected 401, got {other:?}"),
+        }
+
+        // Attach via Studio HTTP API.
+        let resp = agent
+            .post(&format!("{base}/api/v1/atelier/live/start"))
+            .set("Authorization", "Bearer studio-bearer-token-123")
+            .set("Content-Type", "application/json")
+            .send_string(&json!({ "target_url": mock.url(), "admin_token": SECRET }).to_string())
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let sj: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        assert_eq!(sj["mode"], "attached");
+        assert_eq!(sj["status"], "ready");
+
+        // Send a >2 MiB payload to `/api/v1/atelier/live/patch` to verify the 4 MiB body limit.
+        let big_pad = "x".repeat(2_500_000);
+        let big_payload = json!({ "edits": [{ "pad": big_pad }] }).to_string();
+        let patch_resp = agent
+            .post(&format!("{base}/api/v1/atelier/live/patch"))
+            .set("Authorization", "Bearer studio-bearer-token-123")
+            .set("Content-Type", "application/json")
+            .send_string(&big_payload)
+            .unwrap();
+        assert_eq!(patch_resp.status(), 200);
+        let pj: Value = serde_json::from_str(&patch_resp.into_string().unwrap()).unwrap();
+        assert_eq!(pj["ok"], true);
+        assert_eq!(pj["edits"], 1);
+        assert!(pj["patch_bytes"].as_u64().unwrap() > 2_500_000);
+
+        // Stop cleanly.
+        let stop_resp = agent
+            .post(&format!("{base}/api/v1/atelier/live/stop"))
+            .set("Authorization", "Bearer studio-bearer-token-123")
+            .call()
+            .unwrap();
+        assert_eq!(stop_resp.status(), 200);
+    }
+}

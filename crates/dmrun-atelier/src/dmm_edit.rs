@@ -1,27 +1,44 @@
-//! Read-only map editing endpoints. Every request operates on a single snapshot.
-//! Export splices validated definitions and tile keys into that snapshot and
-//! returns bytes to the caller. No workspace files are ever opened for writing.
-mod syntax;
+//! Lossless DMM/TGM map reading, editing, atomic saving, and creation endpoints.
+//! Every request operates on a strict, non-executing parsed snapshot of the `.dmm`
+//! source and splices only validated dictionary definitions and tile keys.
+pub(crate) mod syntax;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::dmm_inspector::MAX_DMM_BYTES;
+use crate::project_index::ProjectIndexSnapshot;
 use crate::{
     error_response, json_error, json_ok, resolve_sandboxed_path, AtelierHttpResponse, DmmPrefabDto,
-    DmmVarDto,
+    DmmVarDto, SandboxViolation,
 };
-use syntax::{path_kind, Map, MAX_COORD, MAX_KEYS, MAX_KEY_BYTES, MAX_STACK};
+use syntax::{
+    is_valid_identifier, path_kind, validate_var_value, Map, MAX_COORD, MAX_KEYS, MAX_KEY_BYTES,
+    MAX_STACK,
+};
 
 const SIDE: u32 = 128;
 const MAX_EDITS: usize = (SIDE * SIDE) as usize;
+const FULL_SIDE: u32 = 512;
+const FULL_MAX_EDITS: usize = (FULL_SIDE * FULL_SIDE) as usize;
+const MAX_CREATE_Z_LEVELS: u32 = 16;
+
+const REGION_BODY_LIMIT: usize = 1024 * 1024;
+const EXPORT_BODY_LIMIT: usize = 4 * 1024 * 1024;
+const FULL_EDIT_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+const REGION_DICT_COST_LIMIT: usize = 4 * 1024 * 1024;
+const FULL_MAP_DICT_COST_LIMIT: usize = 32 * 1024 * 1024;
+const LEGACY_PATCH_COST_LIMIT: usize = 128 * 1024 * 1024;
+const FULL_PATCH_COST_LIMIT: usize = 512 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +56,37 @@ struct Tiles<'a> {
     #[serde(flatten)]
     region: Region,
     sha256: String,
+    keys: Vec<Option<&'a str>>,
+    dictionary: BTreeMap<&'a str, &'a [DmmPrefabDto]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MapRequest {
+    path: String,
+    #[serde(default)]
+    z: Option<u32>,
+    #[serde(default)]
+    x: Option<u32>,
+    #[serde(default)]
+    y: Option<u32>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct FullMapResponse<'a> {
+    path: String,
+    sha256: String,
+    tgm: bool,
+    width: u32,
+    height: u32,
+    z: u32,
+    z_levels: Vec<u32>,
+    x: u32,
+    y: u32,
     keys: Vec<Option<&'a str>>,
     dictionary: BTreeMap<&'a str, &'a [DmmPrefabDto]>,
 }
@@ -63,6 +111,16 @@ struct Object {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StackPrefabInput {
+    path: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    vars: Vec<DmmVarDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Edit {
     // Optional additional destinations for one immutable definition. Applying a
     // room-sized brush must not serialize its whole object stack for every tile.
@@ -79,6 +137,8 @@ struct Edit {
     area: Option<String>,
     #[serde(default, deserialize_with = "present")]
     objects: Option<Vec<Object>>,
+    #[serde(default, deserialize_with = "present")]
+    stack: Option<Vec<StackPrefabInput>>,
 }
 
 #[derive(Deserialize)]
@@ -93,9 +153,93 @@ struct Export {
     #[serde(default, deserialize_with = "present")]
     height: Option<u32>,
     edits: Vec<Edit>,
+    #[serde(default)]
+    prune_unused_keys: Option<bool>,
+    #[serde(default)]
+    sanitize: Option<bool>,
+    #[serde(default)]
+    dme: Option<String>,
 }
 
-fn source(root: &Path, path: &str) -> Result<(String, String)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveRequest {
+    path: String,
+    sha256: String,
+    edits: Vec<Edit>,
+    #[serde(default)]
+    prune_unused_keys: Option<bool>,
+    #[serde(default)]
+    sanitize: Option<bool>,
+    #[serde(default)]
+    dme: Option<String>,
+    #[serde(default)]
+    create_backup: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct SaveMapResponse {
+    ok: bool,
+    path: String,
+    sha256: String,
+    bytes: usize,
+    edited_tiles: usize,
+    new_keys: usize,
+    pruned_keys: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateMapRequest {
+    path: String,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    z_levels: Option<u32>,
+    #[serde(default)]
+    turf: Option<String>,
+    #[serde(default)]
+    area: Option<String>,
+    #[serde(default)]
+    tgm: Option<bool>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct CreateMapResponse {
+    ok: bool,
+    path: String,
+    sha256: String,
+    width: u32,
+    height: u32,
+    z_levels: u32,
+}
+
+struct PatchOptions<'a> {
+    prune_unused_keys: bool,
+    sanitize_index: Option<&'a ProjectIndexSnapshot>,
+    max_cost: usize,
+}
+
+impl Default for PatchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            prune_unused_keys: false,
+            sanitize_index: None,
+            max_cost: LEGACY_PATCH_COST_LIMIT,
+        }
+    }
+}
+
+struct PatchOutput {
+    text: String,
+    edited_tiles: usize,
+    new_keys: usize,
+    pruned_keys: usize,
+}
+
+fn resolve_dmm_path(root: &Path, path: &str) -> Result<PathBuf> {
     ensure!(
         path.len() <= 2048 && path.trim() == path && !path.chars().any(char::is_control),
         "invalid DMM file name"
@@ -109,6 +253,11 @@ fn source(root: &Path, path: &str) -> Result<(String, String)> {
         is_map(Path::new(path)) && is_map(&file),
         "expected a .dmm file"
     );
+    Ok(file)
+}
+
+fn source(root: &Path, path: &str) -> Result<(String, String)> {
+    let file = resolve_dmm_path(root, path)?;
     let meta = std::fs::metadata(&file)?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_DMM_BYTES as u64,
@@ -123,16 +272,16 @@ fn source(root: &Path, path: &str) -> Result<(String, String)> {
     Ok((src, digest))
 }
 
-fn dimensions(width: u32, height: u32) -> Result<()> {
+fn dimensions(width: u32, height: u32, max_side: u32) -> Result<()> {
     ensure!(
-        (1..=SIDE).contains(&width) && (1..=SIDE).contains(&height),
-        "dimensions must be 1..128"
+        (1..=max_side).contains(&width) && (1..=max_side).contains(&height),
+        "dimensions must be 1..{max_side}"
     );
     Ok(())
 }
 
 fn region(r: Region, root: &Path) -> Result<AtelierHttpResponse> {
-    dimensions(r.width, r.height)?;
+    dimensions(r.width, r.height, SIDE)?;
     ensure!(
         (1..=MAX_COORD).contains(&r.z)
             && (1..=MAX_COORD + 1 - r.width).contains(&r.x)
@@ -152,7 +301,7 @@ fn region(r: Region, root: &Path) -> Result<AtelierHttpResponse> {
                     let def = &map.dict[k];
                     cost += def.cost;
                     ensure!(
-                        cost <= 4 * 1024 * 1024,
+                        cost <= REGION_DICT_COST_LIMIT,
                         "region contains too many variables, select a smaller region"
                     );
                     entry.insert(def.stack.as_slice());
@@ -169,6 +318,81 @@ fn region(r: Region, root: &Path) -> Result<AtelierHttpResponse> {
     }))
 }
 
+fn full_map(req: MapRequest, root: &Path) -> Result<AtelierHttpResponse> {
+    let (src, sha256) = source(root, &req.path)?;
+    let map = Map::parse(&src)?;
+    let z_levels = map.z_levels();
+    let z = match req.z {
+        Some(z) => {
+            ensure!((1..=MAX_COORD).contains(&z), "invalid z coordinate");
+            z
+        }
+        None => {
+            if z_levels.contains(&1) {
+                1
+            } else {
+                z_levels.first().copied().unwrap_or(1)
+            }
+        }
+    };
+    let x = req.x.unwrap_or(1);
+    let y = req.y.unwrap_or(1);
+    ensure!(
+        (1..=MAX_COORD).contains(&x) && (1..=MAX_COORD).contains(&y),
+        "invalid map origin coordinates"
+    );
+
+    let (default_w, default_h) = match map.bounds_for_z(z) {
+        Some((_min_x, max_x, _min_y, max_y)) => (
+            max_x.saturating_sub(x - 1).max(1),
+            max_y.saturating_sub(y - 1).max(1),
+        ),
+        None => (1, 1),
+    };
+    let width = req.width.unwrap_or(default_w);
+    let height = req.height.unwrap_or(default_h);
+    dimensions(width, height, FULL_SIDE)?;
+    ensure!(
+        (1..=MAX_COORD + 1 - width).contains(&x) && (1..=MAX_COORD + 1 - height).contains(&y),
+        "invalid map region coordinates"
+    );
+
+    let mut dictionary = BTreeMap::new();
+    let mut keys = Vec::with_capacity((width as usize) * (height as usize));
+    let mut cost = 0usize;
+    for ty in y..y + height {
+        for tx in x..x + width {
+            let key = map.offset(tx, ty, z).map(|at| map.key(at));
+            if let Some(k) = key {
+                if let std::collections::btree_map::Entry::Vacant(entry) = dictionary.entry(k) {
+                    let def = &map.dict[k];
+                    cost += def.cost;
+                    ensure!(
+                        cost <= FULL_MAP_DICT_COST_LIMIT,
+                        "map dictionary exceeds memory limit, select a smaller window"
+                    );
+                    entry.insert(def.stack.as_slice());
+                }
+            }
+            keys.push(key);
+        }
+    }
+
+    Ok(json_ok(&FullMapResponse {
+        path: req.path,
+        sha256,
+        tgm: map.tgm,
+        width,
+        height,
+        z,
+        z_levels,
+        x,
+        y,
+        keys,
+        dictionary,
+    }))
+}
+
 fn prefab(path: &str, kind: &str) -> Result<DmmPrefabDto> {
     ensure!(path_kind(path)? == kind, "expected a /{kind} type");
     Ok(DmmPrefabDto {
@@ -178,8 +402,108 @@ fn prefab(path: &str, kind: &str) -> Result<DmmPrefabDto> {
     })
 }
 
+fn validate_stack(raw_stack: &[StackPrefabInput]) -> Result<Vec<DmmPrefabDto>> {
+    ensure!(
+        !raw_stack.is_empty() && raw_stack.len() <= MAX_STACK,
+        "tile stack must contain 1..={MAX_STACK} prefabs"
+    );
+    let mut out = Vec::with_capacity(raw_stack.len());
+    let mut turf_count = 0usize;
+    let mut area_count = 0usize;
+
+    for item in raw_stack {
+        let kind = path_kind(&item.path)?;
+        if let Some(ref declared) = item.kind {
+            if !declared.is_empty() {
+                let matches = declared == kind || (kind == "other" && declared == "unknown");
+                ensure!(
+                    matches,
+                    "prefab kind '{}' does not match path '{}'",
+                    declared,
+                    item.path
+                );
+            }
+        }
+        match kind {
+            "turf" => {
+                turf_count += 1;
+                ensure!(turf_count <= 1, "multiple turfs in one tile stack");
+            }
+            "area" => {
+                area_count += 1;
+                ensure!(area_count <= 1, "multiple areas in one tile stack");
+            }
+            _ => {}
+        }
+
+        ensure!(item.vars.len() <= 128, "too many DMM variables");
+        let mut vars: Vec<DmmVarDto> = Vec::with_capacity(item.vars.len());
+        for v in &item.vars {
+            ensure!(is_valid_identifier(&v.key), "invalid DMM variable");
+            let val = v.value.trim();
+            validate_var_value(val)?;
+            if let Some(prior) = vars.iter().find(|existing| existing.key == v.key) {
+                ensure!(
+                    v.key != "dir"
+                        && prior.value == "null"
+                        && val.starts_with("list(")
+                        && vars.iter().filter(|existing| existing.key == v.key).count() == 1,
+                    "duplicate DMM variable"
+                );
+            }
+            vars.push(DmmVarDto {
+                key: v.key.clone(),
+                value: val.to_owned(),
+            });
+        }
+
+        out.push(DmmPrefabDto {
+            path: item.path.clone(),
+            kind: kind.to_owned(),
+            vars,
+        });
+    }
+
+    ensure!(turf_count == 1, "tile stack must contain exactly one /turf");
+    ensure!(area_count == 1, "tile stack must contain exactly one /area");
+    Ok(out)
+}
+
+pub(crate) fn sanitize_stack(stack: &mut [DmmPrefabDto], index: &ProjectIndexSnapshot) {
+    for prefab in stack.iter_mut() {
+        let Some(type_snap) = index.types.get(&prefab.path) else {
+            continue;
+        };
+        // Preserve the legacy `x = null; x = list(...)` reset entry when a list follows.
+        let list_reset_keys: HashSet<String> = prefab
+            .vars
+            .iter()
+            .filter(|v| v.value.trim().starts_with("list("))
+            .map(|v| v.key.clone())
+            .collect();
+        prefab.vars.retain(|v| {
+            let trimmed = v.value.trim();
+            if trimmed == "null" && list_reset_keys.contains(&v.key) {
+                return true;
+            }
+            match type_snap.defaults.get(&v.key) {
+                Some(default_val) => trimmed != default_val.trim(),
+                None => true,
+            }
+        });
+    }
+}
+
 impl Edit {
     fn apply(&self, base: &[DmmPrefabDto]) -> Result<Vec<DmmPrefabDto>> {
+        if let Some(raw_stack) = &self.stack {
+            ensure!(
+                self.turf.is_none() && self.area.is_none() && self.objects.is_none(),
+                "cannot combine stack with turf, area, or objects"
+            );
+            return validate_stack(raw_stack);
+        }
+
         let mut out = base.to_vec();
         for (kind, layer) in [("turf", &self.turf), ("area", &self.area)] {
             if let Some(path) = layer {
@@ -328,9 +652,28 @@ fn next_key(map: &Map<'_>, cursor: &mut usize) -> Option<String> {
     }
 }
 
+fn estimate_stack_cost(stack: &[DmmPrefabDto]) -> usize {
+    stack
+        .iter()
+        .map(|p| {
+            p.path.len()
+                + p.vars
+                    .iter()
+                    .map(|v| v.key.len() + v.value.len() + 6)
+                    .sum::<usize>()
+                + 4
+        })
+        .sum()
+}
+
 // Return None when the fixed-width alphabet was exhausted. In that case all
 // original keys are prefixed uniformly and the same plan is validated again.
-fn patch(map: &Map<'_>, edits: &[Edit], prefix: &str) -> Result<Option<String>> {
+fn patch(
+    map: &Map<'_>,
+    edits: &[Edit],
+    prefix: &str,
+    options: &PatchOptions<'_>,
+) -> Result<Option<PatchOutput>> {
     let nl = if map.src.contains("\r\n") {
         "\r\n"
     } else {
@@ -342,9 +685,10 @@ fn patch(map: &Map<'_>, edits: &[Edit], prefix: &str) -> Result<Option<String>> 
     }
     let mut generated: HashMap<Vec<DmmPrefabDto>, String> = HashMap::new();
     let mut cursor = 0;
-    let mut changes = BTreeMap::new();
+    let mut changes: BTreeMap<usize, String> = BTreeMap::new();
     let mut additions = String::new();
-    let mut cost = 0;
+    let mut cost = 0usize;
+
     for e in edits {
         let at = map
             .offset(e.x, e.y, e.z)
@@ -355,13 +699,27 @@ fn patch(map: &Map<'_>, edits: &[Edit], prefix: &str) -> Result<Option<String>> 
             None => map.key(at).to_owned(),
         };
         let def = map.dict.get(key.as_str()).context("unknown source key")?;
-        let target = if e.objects.is_none() && e.turf.is_none() && e.area.is_none() {
+        let target = if e.stack.is_none()
+            && e.objects.is_none()
+            && e.turf.is_none()
+            && e.area.is_none()
+        {
             ensure!(e.key.is_some(), "empty tile edit");
             key
         } else {
-            cost += def.cost;
-            ensure!(cost <= 128 * 1024 * 1024, "DMM edit batch too complex");
-            let stack = e.apply(&def.stack)?;
+            let mut stack = e.apply(&def.stack)?;
+            let step_cost = if e.stack.is_some() {
+                estimate_stack_cost(&stack)
+            } else {
+                def.cost
+            };
+            cost += step_cost;
+            ensure!(cost <= options.max_cost, "DMM edit batch too complex");
+
+            if let Some(index) = options.sanitize_index {
+                sanitize_stack(&mut stack, index);
+            }
+
             if stack == def.stack {
                 key
             } else if let Some(k) = existing.get(stack.as_slice()) {
@@ -400,10 +758,41 @@ fn patch(map: &Map<'_>, edits: &[Edit], prefix: &str) -> Result<Option<String>> 
         }
         changes.insert(at, target);
     }
+
+    let mut deletions: Vec<(usize, usize)> = Vec::new();
+    if options.prune_unused_keys {
+        let mut used_keys: HashSet<&str> = HashSet::with_capacity(map.dict.len());
+        map.visit_all_cells(|at, orig_key| {
+            if let Some(new_key) = changes.get(&at) {
+                used_keys.insert(new_key.as_str());
+            } else {
+                used_keys.insert(orig_key);
+            }
+        });
+        for (&k, def) in &map.dict {
+            if !used_keys.contains(k) {
+                deletions.push(map.removal_span(def));
+            }
+        }
+        deletions.sort_unstable();
+    }
+
+    let pruned_keys = deletions.len();
+    let new_keys = generated.len();
+    let edited_tiles = changes.len();
+
     let mut result = String::with_capacity(map.src.len() + additions.len());
-    result.push_str(&map.src[..map.insertion]);
+    let mut prefix_pos = 0usize;
+    for (del_start, del_end) in deletions {
+        debug_assert!(del_start >= prefix_pos && del_end <= map.insertion);
+        result.push_str(&map.src[prefix_pos..del_start]);
+        prefix_pos = del_end;
+    }
+    result.push_str(&map.src[prefix_pos..map.insertion]);
+
+    let bom_end = if map.src.starts_with('\u{feff}') { 3 } else { 0 };
     if !additions.is_empty() {
-        if !result.ends_with('\n') {
+        if result.len() > bom_end && !result.ends_with('\n') {
             result.push_str(nl);
         }
         result.push_str(&additions);
@@ -416,49 +805,82 @@ fn patch(map: &Map<'_>, edits: &[Edit], prefix: &str) -> Result<Option<String>> 
         previous = at + map.width;
     }
     result.push_str(&map.src[previous..]);
-    Ok(Some(result))
+
+    Ok(Some(PatchOutput {
+        text: result,
+        edited_tiles,
+        new_keys,
+        pruned_keys,
+    }))
 }
 
-fn edit_source(src: &str, edits: &[Edit]) -> Result<String> {
+fn edit_source_with_options(
+    src: &str,
+    edits: &[Edit],
+    options: &PatchOptions<'_>,
+) -> Result<PatchOutput> {
     let map = Map::parse(src)?;
-    if let Some(output) = patch(&map, edits, "")? {
+    if let Some(output) = patch(&map, edits, "", options)? {
         return Ok(output);
     }
     let mut width = map.width + 1;
-    while ALPHABET.len().pow(width as u32) < map.dict.len() + edits.len() {
+    let needed = (map.dict.len() + edits.len()) as u64;
+    while (ALPHABET.len() as u64).saturating_pow(width as u32) < needed {
         width += 1;
+        ensure!(width <= MAX_KEY_BYTES, "cannot widen DMM keys");
     }
     ensure!(width <= MAX_KEY_BYTES, "cannot widen DMM keys");
     let prefix = "a".repeat(width - map.width);
     let wider = map.widen(&prefix)?;
     drop(map);
-    patch(&Map::parse(&wider)?, edits, &prefix)?.context("no free DMM keys")
+    patch(&Map::parse(&wider)?, edits, &prefix, options)?.context("no free DMM keys")
 }
 
-fn export(r: Export, root: &Path) -> Result<AtelierHttpResponse> {
-    let mut count = r.edits.len();
-    ensure!(count <= MAX_EDITS, "too many tile edits");
-    for edit in &r.edits {
+#[cfg(test)]
+fn edit_source(src: &str, edits: &[Edit]) -> Result<String> {
+    edit_source_with_options(src, edits, &PatchOptions::default()).map(|out| out.text)
+}
+
+fn validate_edit_batch(edits: &[Edit], has_source_path: bool, max_edits: usize) -> Result<()> {
+    let mut count = edits.len();
+    ensure!(count <= max_edits, "too many tile edits");
+    for edit in edits {
         if let Some(repeat) = &edit.repeat {
-            // Without a key an imported tile inherits the definition already at
-            // its location. Reusing it elsewhere would silently replace vars.
+            // Without a key or full stack, an imported tile inherits the definition
+            // already at its location. Reusing it elsewhere would silently replace vars.
             ensure!(
-                r.path.is_none() || edit.key.is_some(),
+                !has_source_path || edit.key.is_some() || edit.stack.is_some(),
                 "repeated edits require a source key"
             );
             ensure!(
-                !repeat.is_empty() && repeat.len() <= MAX_EDITS - count,
+                !repeat.is_empty() && repeat.len() <= max_edits - count,
                 "invalid repeat count"
             );
             count += repeat.len();
         }
     }
+    Ok(())
+}
+
+fn validate_sha256_hex(expected: &str) -> Result<()> {
+    ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid SHA-256"
+    );
+    Ok(())
+}
+
+fn export(
+    r: Export,
+    root: &Path,
+    max_side: u32,
+    max_edits: usize,
+    max_cost: usize,
+) -> Result<AtelierHttpResponse> {
+    validate_edit_batch(&r.edits, r.path.is_some(), max_edits)?;
     let src = match (r.path, r.sha256, r.width, r.height) {
         (Some(path), Some(expected), None, None) => {
-            ensure!(
-                expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid SHA-256"
-            );
+            validate_sha256_hex(&expected)?;
             let (src, sha) = source(root, &path)?;
             if !sha.eq_ignore_ascii_case(&expected) {
                 return Ok(json_error(409, "source DMM changed, reload before editing"));
@@ -466,7 +888,7 @@ fn export(r: Export, root: &Path) -> Result<AtelierHttpResponse> {
             src
         }
         (None, None, Some(width), Some(height)) => {
-            dimensions(width, height)?;
+            dimensions(width, height, max_side)?;
             let row = "a".repeat(width as usize) + "\n";
             format!(
                 "\"a\" = (/turf,/area)\n\n(1,1,1) = {{\"\n{}\"}}\n",
@@ -475,28 +897,257 @@ fn export(r: Export, root: &Path) -> Result<AtelierHttpResponse> {
         }
         _ => bail!("provide path and sha256, or new map width and height"),
     };
-    let output = edit_source(&src, &r.edits)?;
+
+    let index_arc = if r.sanitize == Some(true) {
+        crate::project_index::lookup_type_defaults(root, r.dme.as_deref())
+    } else {
+        None
+    };
+    let options = PatchOptions {
+        prune_unused_keys: r.prune_unused_keys.unwrap_or(false),
+        sanitize_index: index_arc.as_deref(),
+        max_cost,
+    };
+
+    let patched = edit_source_with_options(&src, &r.edits, &options)?;
     // Apply the exact input limits to generated definitions too.
-    Map::parse(&output)?;
+    Map::parse(&patched.text)?;
     Ok(AtelierHttpResponse {
         status: 200,
         content_type: "application/octet-stream",
-        body: output.into_bytes(),
+        body: patched.text.into_bytes(),
     })
 }
 
-pub(super) fn dispatch(route: &str, body: &[u8], root: &Path) -> AtelierHttpResponse {
-    if body.len() > 4 * 1024 * 1024 {
-        return json_error(413, "DMM edit request exceeds 4 MiB");
-    }
-    let result = if route == "dmm/region" {
-        serde_json::from_slice::<Region>(body)
-            .map_err(anyhow::Error::from)
-            .and_then(|r| region(r, root))
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target
+        .parent()
+        .context("target path has no parent directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp file in '{}'", parent.display()))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all().ok();
+    tmp.persist(target).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to atomically persist '{}': {}",
+            target.display(),
+            e.error
+        )
+    })?;
+    Ok(())
+}
+
+fn sanitize_backup_stem(rel_path: &str) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    let stripped = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".dmm")
+    {
+        &trimmed[..trimmed.len() - 4]
     } else {
-        serde_json::from_slice::<Export>(body)
+        trimmed
+    };
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch == '/' {
+            out.push_str("__");
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let clean = out.trim_matches(['_', '.']);
+    let truncated: String = clean.chars().take(120).collect();
+    if truncated.is_empty() {
+        "map".to_owned()
+    } else {
+        truncated
+    }
+}
+
+fn write_map_backup(root: &Path, rel_path: &str, original_bytes: &[u8]) -> Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(root)
+        .with_context(|| format!("failed to canonicalize workspace root '{}'", root.display()))?;
+    let cache_dir = canon_root.join(".dmrun-cache");
+    let backup_dir = cache_dir.join("map-backups");
+    std::fs::create_dir_all(&backup_dir).with_context(|| {
+        format!(
+            "failed to create map backup directory '{}'",
+            backup_dir.display()
+        )
+    })?;
+    let canon_backup_dir = std::fs::canonicalize(&backup_dir)?;
+    if !canon_backup_dir.starts_with(&canon_root) {
+        return Err(SandboxViolation("map backup directory escapes workspace root".into()).into());
+    }
+
+    let stem = sanitize_backup_stem(rel_path);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix_ts = now.as_secs();
+    let mut backup_path = canon_backup_dir.join(format!("{stem}.{unix_ts}.dmm"));
+    if backup_path.exists() {
+        let millis = now.subsec_millis();
+        for seq in 0u32..1000 {
+            let candidate = if seq == 0 {
+                canon_backup_dir.join(format!("{stem}.{unix_ts}_{millis:03}.dmm"))
+            } else {
+                canon_backup_dir.join(format!("{stem}.{unix_ts}_{millis:03}_{seq}.dmm"))
+            };
+            if !candidate.exists() {
+                backup_path = candidate;
+                break;
+            }
+        }
+    }
+    atomic_write_file(&backup_path, original_bytes)?;
+    Ok(backup_path)
+}
+
+fn save(r: SaveRequest, root: &Path) -> Result<AtelierHttpResponse> {
+    validate_edit_batch(&r.edits, true, FULL_MAX_EDITS)?;
+    validate_sha256_hex(&r.sha256)?;
+    let (src, sha) = source(root, &r.path)?;
+    if !sha.eq_ignore_ascii_case(&r.sha256) {
+        return Ok(json_error(409, "source DMM changed, reload before editing"));
+    }
+
+    let index_arc = if r.sanitize == Some(true) {
+        crate::project_index::lookup_type_defaults(root, r.dme.as_deref())
+    } else {
+        None
+    };
+    let options = PatchOptions {
+        prune_unused_keys: r.prune_unused_keys.unwrap_or(false),
+        sanitize_index: index_arc.as_deref(),
+        max_cost: FULL_PATCH_COST_LIMIT,
+    };
+
+    let patched = edit_source_with_options(&src, &r.edits, &options)?;
+    // Guarantee 100% valid DMM/TGM syntax before touching disk.
+    Map::parse(&patched.text)?;
+
+    // Re-verify sandboxed target immediately before writing.
+    let target = resolve_dmm_path(root, &r.path)?;
+
+    if r.create_backup.unwrap_or(true) {
+        write_map_backup(root, &r.path, src.as_bytes())?;
+    }
+
+    atomic_write_file(&target, patched.text.as_bytes())?;
+
+    let new_sha256 = format!("{:x}", Sha256::digest(patched.text.as_bytes()));
+    Ok(json_ok(&SaveMapResponse {
+        ok: true,
+        path: r.path,
+        sha256: new_sha256,
+        bytes: patched.text.len(),
+        edited_tiles: patched.edited_tiles,
+        new_keys: patched.new_keys,
+        pruned_keys: patched.pruned_keys,
+    }))
+}
+
+fn create_map(req: CreateMapRequest, root: &Path) -> Result<AtelierHttpResponse> {
+    dimensions(req.width, req.height, FULL_SIDE)?;
+    let z_levels = req.z_levels.unwrap_or(1);
+    ensure!(
+        (1..=MAX_CREATE_Z_LEVELS).contains(&z_levels),
+        "z_levels must be 1..={MAX_CREATE_Z_LEVELS}"
+    );
+    let turf = req.turf.as_deref().unwrap_or("/turf/open/space");
+    let area = req.area.as_deref().unwrap_or("/area/space");
+    ensure!(path_kind(turf)? == "turf", "expected a /turf type");
+    ensure!(path_kind(area)? == "area", "expected an /area type");
+    let tgm = req.tgm.unwrap_or(true);
+    let overwrite = req.overwrite.unwrap_or(false);
+
+    let target = resolve_dmm_path(root, &req.path)?;
+    if target.exists() {
+        ensure!(!target.is_dir(), "target path is a directory");
+        if !overwrite {
+            return Ok(json_error(
+                409,
+                "target DMM already exists; pass overwrite: true to replace",
+            ));
+        }
+    }
+
+    let row = "a".repeat(req.width as usize);
+    let mut block_body = String::with_capacity((row.len() + 1) * req.height as usize);
+    for _ in 0..req.height {
+        block_body.push_str(&row);
+        block_body.push('\n');
+    }
+
+    let mut content = String::with_capacity(256 + block_body.len() * z_levels as usize);
+    if tgm {
+        content.push_str(
+            "//MAP CONVERTED BY dmm2tgm.py THIS HEADER COMMENT PREVENTS RECONVERSION, DO NOT REMOVE\n",
+        );
+        content.push_str(&format!("\"a\" = (\n{turf},\n{area})\n\n"));
+    } else {
+        content.push_str(&format!("\"a\" = ({turf},{area})\n\n"));
+    }
+    for z in 1..=z_levels {
+        content.push_str(&format!("(1,1,{z}) = {{\"\n{block_body}\"}}\n"));
+    }
+
+    // Verify generated map parses strictly.
+    Map::parse(&content)?;
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let verified_target = resolve_dmm_path(root, &req.path)?;
+    atomic_write_file(&verified_target, content.as_bytes())?;
+
+    let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+    Ok(json_ok(&CreateMapResponse {
+        ok: true,
+        path: req.path,
+        sha256,
+        width: req.width,
+        height: req.height,
+        z_levels,
+    }))
+}
+
+pub(super) fn dispatch(route: &str, body: &[u8], root: &Path) -> AtelierHttpResponse {
+    let limit = match route {
+        "dmm/region" | "dmm/map" | "dmm/create" => REGION_BODY_LIMIT,
+        "dmm/export" => EXPORT_BODY_LIMIT,
+        "dmm/save" | "dmm/export-full" => FULL_EDIT_BODY_LIMIT,
+        _ => REGION_BODY_LIMIT,
+    };
+    if body.len() > limit {
+        return json_error(
+            413,
+            &format!("DMM request exceeds {} MiB", limit >> 20),
+        );
+    }
+
+    let result = match route {
+        "dmm/region" => serde_json::from_slice::<Region>(body)
             .map_err(anyhow::Error::from)
-            .and_then(|r| export(r, root))
+            .and_then(|r| region(r, root)),
+        "dmm/map" => serde_json::from_slice::<MapRequest>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| full_map(r, root)),
+        "dmm/export" => serde_json::from_slice::<Export>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| export(r, root, SIDE, MAX_EDITS, LEGACY_PATCH_COST_LIMIT)),
+        "dmm/export-full" => serde_json::from_slice::<Export>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| export(r, root, FULL_SIDE, FULL_MAX_EDITS, FULL_PATCH_COST_LIMIT)),
+        "dmm/save" => serde_json::from_slice::<SaveRequest>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| save(r, root)),
+        "dmm/create" => serde_json::from_slice::<CreateMapRequest>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| create_map(r, root)),
+        _ => return json_error(404, &format!("unknown dmm edit route: {route}")),
     };
     result.unwrap_or_else(error_response)
 }

@@ -1,804 +1,3022 @@
-import { action, api, el, host, input, mono, muted, run, select, t, toast } from "../tools-host";
-import { display, type DisplayMode, modes, service } from "./display";
+import { action, api, el, field, form, grid, host, input, modal, mono, muted, numeric, row, run, select, toast } from "../tools-host";
 import type { WorldScript } from "../load-world";
-import { type Facing, grounds, type Kind, type Pos, props } from "./scene";
+import type { MapSummary } from "../types";
+import type { Crop } from "./model";
+import { AtlasManager } from "./atlas";
 import {
-  type Brush,
-  cardinal,
-  type Crop,
-  fixture,
-  ground,
-  index,
-  type Layer,
-  material,
-  Plan,
-  pos,
-  station,
-  type Tile,
-  turn,
-} from "./model";
-import { paintIcon } from "./renderer";
-import { currentTile, type Tool, toolHint, tools, Viewport } from "./viewport";
-import { type Action, Playtest } from "./play";
-import { button } from "./icons";
-import { type Block, blocksFor, capture, copyTile, paste, remember, rotateBlock, rotateObject } from "./blocks";
-import { baseline } from "./changes";
-import { compare } from "./comparison";
-import { checkPlan } from "./checks";
-import { dialog, downloadDraft, files } from "./files";
+  ALL_LAYER_CATEGORIES,
+  applyLayerPreset,
+  defaultLayerFilter,
+  type LayerPresetId,
+} from "./layers";
+import {
+  clonePrefab,
+  cloneStack,
+  floodFillPoints,
+  linePoints,
+  makePrefab,
+  MapDocument,
+  type MapDraftSnapshot,
+  mirrorBlockH,
+  mirrorBlockV,
+  mirrorPrefabH,
+  mirrorPrefabV,
+  parseNumericVar,
+  type PasteMergeMode,
+  rectPoints,
+  rotateBlockCW,
+  rotatePrefabCW,
+  type TileBlock,
+} from "./map-doc";
+import type {
+  FullMapResponse,
+  GhostPreview,
+  HoverHighlight,
+  LayerFilterState,
+  LintIssue,
+  LintResponse,
+  MapCamera,
+  PrefabDto,
+  ProjectIndexV2,
+  SavedPrefab,
+  SaveMapResponse,
+} from "./project-types";
+import { WebGLMapRenderer } from "./renderer-gl";
+import { TypeTreePanel } from "./tree";
+import { TileInspectorPanel } from "./inspector";
+import { type HotbarSlot, MappingHotbar } from "./hotbar";
+import { GlobalSearchModal } from "./search";
+import {
+  appendOrthogonalStep,
+  applySmartStroke,
+  detectSmartPresets,
+  manhattanPoints,
+  type PipingLayer,
+  previewSmartStroke,
+  type SmartConnectConfig,
+  type SmartNetworkKind,
+  type TilePoint,
+} from "./smart-connect";
+import { LiveMappingController } from "./live-mode";
 import { tr } from "./copy";
-import { ProjectIcons, showIconIndex } from "./project-icons";
-import { catalog } from "./catalog";
 import css from "./style.css";
 
 document.head.append(el("style", "", css));
-// Keep a draft within the current tab when switching Atelier tools or language.
-// No source data, authentication or VM state is persisted in browser storage.
-let workspace: Plan | undefined;
+
+type ToolId =
+  | "brush"
+  | "line"
+  | "connect"
+  | "rect"
+  | "rect_outline"
+  | "fill"
+  | "erase"
+  | "select"
+  | "paste"
+  | "inspect"
+  | "pan";
+
+type LeftTab = "types" | "prefabs" | "lint";
+type RightTab = "inspector" | "live_vv";
+
+interface SelectionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const AUTOSAVE_KEY = "dmrun.world2.autosave";
+const LOCAL_PREFABS_KEY = "dmrun.world2.prefabs.local";
+const DIR_GLYPH: Record<number, string> = {
+  1: "↑",
+  2: "↓",
+  4: "→",
+  8: "←",
+  5: "↗",
+  6: "↘",
+  9: "↖",
+  10: "↙",
+};
+
+const ICON_PATHS: Record<string, string> = {
+  brush: "M19 3c2-1 3 0 2 2L11 16l-4-4z M7 12c-4 0-3 6-5 8 3 0 8 1 9-4",
+  line: "M5 17 17 5 M3 17h4v4H3z M17 3h4v4h-4z",
+  connect: "M4 6h7v6h2v6h7 M4 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M20 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M11 12h4",
+  rect: "M3 5h18v14H3z",
+  rect_outline: "M4 5h16v14H4z M8 9h8v6H8z",
+  fill: "m3 12 9-9 9 9-9 9z M6 2l7 7 M6 14h12 M21 16v5",
+  erase: "m3 14 11-11 7 7-11 11H8z M8 9l7 7 M9 21h12",
+  select: "M3 6V3h3M10 3h4M18 3h3v3M3 10v4M21 10v4M3 18v3h3M10 21h4M18 21h3v-3",
+  paste: "M9 9h12v12H9z M15 6V3H3v12h3",
+  inspect: "M19 11a8 8 0 1 0-16 0 8 8 0 0 0 16 0ZM17 17l5 5M8 11h6M11 8v6",
+  pan: "M12 2v20M2 12h20M9 5l3-3 3 3M19 9l3 3-3 3M9 19l3 3 3-3M5 9l-3 3 3 3",
+  undo: "m8 4-6 6 6 6 M3 10h12a6 6 0 0 1 6 6v3",
+  redo: "m16 4 6 6-6 6 M21 10H9a6 6 0 0 0-6 6v3",
+  rotate: "M3 4v6h6 M3 10a9 9 0 1 1 3 9",
+  mirrorH: "M12 3v18 M4 8l5 4-5 4z M20 8l-5 4 5 4z",
+  mirrorV: "M3 12h18 M8 4l4 5 4-5z M8 20l4-5 4 5z",
+  grid: "M3 3h18v18H3z M9 3v18M15 3v18M3 9h18M3 15h18",
+  layers: "M12 3 2 8l10 5 10-5-10-5z M2 13l10 5 10-5 M2 18l10 5 10-5",
+  search: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.3-4.3",
+  lint: "M12 2 2 20h20L12 2z M12 9v5 M12 17h.01",
+  fit: "M9 3H3v6 M15 3h6v6 M9 21H3v-6 M15 21h6v-6",
+  expand: "M3 9V3h6M15 3h6v6M3 15v6h6M15 21h6v-6",
+  open: "M3 19V5h7l3 3h7v3M3 19l3-8h16l-3 8z",
+  new: "M4 12h16M12 4v16",
+  save: "M5 3h11l5 5v13H3V3h2z M7 3v6h9V3 M7 21v-7h10v7",
+  export: "M12 3v12 M7 10l5 5 5-5 M4 17v4h16v-4",
+  play: "M6 4v16l14-8z",
+  panelLeft: "M3 4h18v16H3z M9 4v16",
+  panelRight: "M3 4h18v16H3z M15 4v16",
+  smart: "M13 2 3 14h7l-1 8 10-12h-7l1-8z",
+  areaTint: "M12 3a9 9 0 1 0 9 9c0-1.5-1-2.5-2.5-2.5H16a2 2 0 0 1 0-4h2",
+};
+
+function svgIcon(name: string, size = 16): SVGElement {
+  const s = host.services.svg;
+  return s(
+    "svg",
+    {
+      viewBox: "0 0 24 24",
+      width: String(size),
+      height: String(size),
+      stroke: "currentColor",
+      "stroke-width": "1.75",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      fill: name === "play" ? "currentColor" : "none",
+      "aria-hidden": "true",
+    },
+    s("path", { d: ICON_PATHS[name] ?? ICON_PATHS.new }),
+  );
+}
+
+function downloadBlob(filename: string, data: Blob | string): void {
+  const blob = typeof data === "string"
+    ? new Blob([data], { type: "application/octet-stream" })
+    : data;
+  const url = URL.createObjectURL(blob);
+  const a = el("a");
+  a.download = filename;
+  a.href = url;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+function mapBasename(doc: MapDocument): string {
+  if (!doc.path) return "untitled";
+  return doc.path.split(/[\\/]/).at(-1)?.replace(/\.dmm$/i, "") ?? "map";
+}
+
+function downloadDraftDoc(doc: MapDocument): void {
+  const snap = doc.toDraftSnapshot();
+  downloadBlob(`${mapBasename(doc)}.draft.json`, JSON.stringify(snap, null, 2));
+}
+
+function runLocalLint(doc: MapDocument, index?: ProjectIndexV2): LintIssue[] {
+  const issues: LintIssue[] = [];
+  const cap = 500;
+  for (let y = 1; y <= doc.height && issues.length < cap; y++) {
+    for (let x = 1; x <= doc.width && issues.length < cap; x++) {
+      const stack = doc.getStack(x, y);
+      if (!stack || stack.length === 0) continue;
+      let turfs = 0;
+      let areas = 0;
+      for (const p of stack) {
+        if (p.kind === "turf") turfs++;
+        if (p.kind === "area") areas++;
+        if (index && !index.types[p.path] && p.path !== "/turf" && p.path !== "/area") {
+          issues.push({
+            code: "unknown_type",
+            severity: "warning",
+            message: `Type not found in .dme index: ${p.path}`,
+            x,
+            y,
+            z: doc.z,
+            path: p.path,
+          });
+        }
+      }
+      if (turfs === 0) {
+        issues.push({ code: "missing_turf", severity: "error", message: "Tile is missing a /turf", x, y, z: doc.z });
+      } else if (turfs > 1) {
+        issues.push({ code: "duplicate_turf", severity: "warning", message: `Tile has ${turfs} /turf atoms`, x, y, z: doc.z });
+      }
+      if (areas === 0) {
+        issues.push({ code: "missing_area", severity: "error", message: "Tile is missing an /area", x, y, z: doc.z });
+      } else if (areas > 1) {
+        issues.push({ code: "duplicate_area", severity: "warning", message: `Tile has ${areas} /area atoms`, x, y, z: doc.z });
+      }
+    }
+  }
+  return issues;
+}
+
+// Persist in-memory document across Atelier tab switches (World <-> DMI <-> GAGS)
+let sessionDoc: MapDocument | undefined;
+let sessionIndex: ProjectIndexV2 | undefined;
+let noDmeBannerDismissed = false;
+
 api.worldDraft = {
-  confirmSwitch: () => !workspace?.dirty || confirm(tr("discard")),
+  confirmSwitch: () => !sessionDoc?.dirty || confirm(tr("discard")),
   forget: () => {
-    workspace = undefined;
+    sessionDoc = undefined;
     delete document.documentElement.dataset.worldDirty;
+    try {
+      sessionStorage.removeItem(AUTOSAVE_KEY);
+    } catch {
+      // ignore
+    }
   },
   recovery: () =>
-    workspace?.dirty
-      ? action(tr("draft") + " · JSON", () => {
-        if (workspace) downloadDraft(workspace);
+    sessionDoc?.dirty
+      ? action(tr("exportDraft"), () => {
+        if (sessionDoc) downloadDraftDoc(sessionDoc);
       })
       : undefined,
 };
-// The plan outlives an individual Atelier tab. Closing that tab must not
-// disarm the browser warning while another view is visible.
+
 window.addEventListener("beforeunload", (e) => {
-  if (workspace?.dirty) {
+  if (sessionDoc?.dirty) {
     e.preventDefault();
     e.returnValue = true;
   }
 });
-const group = (...children: HTMLElement[]) => el("div", "wb-group", ...children);
-const pressed = (b: HTMLButtonElement, on: boolean) => b.setAttribute("aria-pressed", String(on));
-const glyph: Record<number, string> = { 1: "↑", 2: "↓", 4: "→", 8: "←", 5: "↗", 6: "↘", 9: "↖", 10: "↙" };
 
-function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop) {
-  let plan = workspace ?? station();
-  let original = baseline(plan);
-  let play: Playtest | undefined,
-    selected: Pos | undefined,
-    tool: Tool = "brush",
-    kind: Kind = "wall",
-    dir: Facing = 2;
-  let layer: Layer = "turf", stamp: Tile | undefined;
-  let block: Block | undefined = blocksFor(plan)[0];
-  const live = () => !!play?.player;
-  const frame = el("section", "wb"), canvas = el("canvas", "wb-map");
+function isInputFocused(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
+  let doc: MapDocument = sessionDoc ?? MapDocument.createStarterStation();
+  sessionDoc = doc;
+
+  let projectIndex: ProjectIndexV2 | undefined = sessionIndex;
+  let filter: LayerFilterState = defaultLayerFilter();
+  let tool: ToolId = "brush";
+  let smartReplace = true;
+  let showGrid = false;
+  let sanitizeOnSave = true;
+  let pruneKeysOnSave = false;
+  let pasteMergeMode: PasteMergeMode = "replace";
+
+  let activeBrush: PrefabDto = makePrefab("/turf/closed/wall");
+  let activeStamp: PrefabDto[] | null = null;
+  let clipboard: TileBlock | null = null;
+  let selection: SelectionRect | null = null;
+  let selectedTile: { x: number; y: number } | null = null;
+  let hoverTile: { x: number; y: number } | null = null;
+
+  let altHeld = false;
+  let xHeld = false;
+  let spaceHeld = false;
+
+  let leftCollapsed = false;
+  let rightCollapsed = false;
+  let leftTab: LeftTab = "types";
+  let rightTab: RightTab = "inspector";
+  let minimapCollapsed = false;
+  let savedPrefabs: SavedPrefab[] = [];
+  let lintIssues: LintIssue[] = [];
+  let lintLoading = false;
+  let saving = false;
+
+  // Smart Pipe / Cable / Disposal Auto-Connect state
+  let smartPresets: Record<SmartNetworkKind, SmartConnectConfig[]> = detectSmartPresets(projectIndex);
+  let smartKind: SmartNetworkKind = "cable";
+  const smartPresetIdx: Record<SmartNetworkKind, number> = { cable: 0, pipe: 0, disposal: 0 };
+  let smartPipingLayer: PipingLayer = smartPresets.pipe[0]?.pipingLayer ?? 2;
+
+  function getActiveSmartConfig(): SmartConnectConfig {
+    const list = smartPresets[smartKind];
+    const idx = Math.max(0, Math.min(list.length - 1, smartPresetIdx[smartKind] ?? 0));
+    const base = list[idx] ?? list[0];
+    return {
+      ...base,
+      pipingLayer: smartKind === "pipe" ? smartPipingLayer : base.pipingLayer,
+    };
+  }
+
+  const camera: MapCamera = {
+    x: doc.width / 2 + 0.5,
+    y: doc.height / 2 + 0.5,
+    zoom: 32,
+  };
+
+  let renderRaf = 0;
+  let autosaveTimer = 0;
+
+  // --- Core Engines ---
+  const canvas = el("canvas", "wb-canvas");
   canvas.tabIndex = 0;
   canvas.setAttribute("role", "application");
-  const focus = () => canvas.focus({ preventScroll: true });
-  const title = el("strong", "wb-title");
-  const guide = el(
-    "div",
-    "wb-guide",
-    [tr("firstBrush"), tr("play"), tr("export")].join(" → "),
-    el("span", "wb-touch", tr("touchHint")),
-  );
-  const detail = mono(""), coord = mono(""), zoom = mono("");
-  const status = el("span", "wb-status"), notice = el("span", "wb-event");
-  notice.setAttribute("role", "status");
-  const hint = el("span", "wb-hint"), controls = muted("");
-  const layers = el("div", "wb-layers"), dirTag = mono(glyph[dir]);
-  const path = input(), materials = new Map<string, HTMLButtonElement>();
-  path.spellcheck = false;
-  path.autocomplete = "off";
-  path.setAttribute("aria-label", tr("pathHint"));
-  // Limit DOM size even for a large imported dictionary. Keep the complete
-  // set searchable. Appending a new path is always an explicit paint action.
-  const choices = el("datalist");
-  choices.id = "wb-imported-paths";
-  path.setAttribute("list", choices.id);
-  let paths: string[] = [];
-  const local = new Set<string>(), recent: string[] = [];
-  const library = button("catalog", () => {
-    catalog(signal, paths, local, recent, icons, applyPath);
-  }, true);
-  let icons: ProjectIcons | undefined;
-  const mode = select(modes.map((name) => [name, tr(name)] as const));
-  mode.className = "wb-display";
-  mode.setAttribute("aria-label", tr("displayMode"));
-  let visible = display(plan, modes[0]);
-  function setDisplay(next: DisplayMode) {
-    mode.value = next;
-    mode.title = tr("displayHelp");
-    visible = display(plan, next);
-    icons?.resetTiles();
-    frame.dataset.display = next;
-  }
-  mode.onchange = () => {
-    // A fixture eraser always removes the topmost object in the source.
-    // Restore inspection when switching away from the full layer stack.
-    setDisplay(mode.value as DisplayMode);
-    if (tool === "erase" && layer === "obj" && mode.value !== "allView") chooseTool("inspect");
-    else {
-      view.cancel();
-      update();
-      focus();
-    }
+  const focusCanvas = () => canvas.focus({ preventScroll: true });
+
+  const scheduleRender = (_touchMinimap = false) => {
+    if (renderRaf || signal.aborted) return;
+    renderRaf = requestAnimationFrame(() => {
+      renderRaf = 0;
+      if (signal.aborted) return;
+      drawFrame();
+    });
   };
-  const iconStatus = el("small", "wb-icon-status");
-  const project = button("projectIcons", () =>
-    showIconIndex(signal, icons, (types) => {
-      icons?.dispose();
-      icons = types ? new ProjectIcons(types, () => view.draw()) : undefined;
-      pressed(project, !!icons);
-      reloadPaths();
-      update();
-      // Rebuild controls that captured the previous inherited direction.
-      inspector();
-    }), true);
-  pressed(project, false);
-  const filterPaths = (q = "") => {
-    const need = q.toLowerCase();
-    const matches = [];
-    for (const value of paths) {
-      if (!value.toLowerCase().includes(need)) continue;
-      matches.push(new Option(value, value));
-      if (matches.length >= 80) break;
-    }
-    choices.replaceChildren(...matches);
-  };
-  const reloadPaths = () => {
-    local.clear();
-    if (plan.source) {
-      for (const parts of Object.values(plan.source.dictionary)) {
-        for (const part of parts) {
-          if (["area", "obj", "turf"].includes(part.kind)) local.add(part.path);
+
+  const atlas = new AtlasManager(() => scheduleRender());
+  if (projectIndex) atlas.setIndex(projectIndex);
+  const renderer = new WebGLMapRenderer(canvas, atlas);
+
+  // --- Autosave helper ---
+  const queueAutosave = () => {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = window.setTimeout(() => {
+      if (!doc.dirty) {
+        try {
+          sessionStorage.removeItem(AUTOSAVE_KEY);
+        } catch {
+          // ignore
         }
+        return;
+      }
+      try {
+        const json = JSON.stringify(doc.toDraftSnapshot());
+        if (json.length <= 262144) {
+          sessionStorage.setItem(AUTOSAVE_KEY, json);
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 1200);
+  };
+
+  // --- Sub-panels ---
+  const treePanel = new TypeTreePanel(
+    atlas,
+    {
+      onSelect: (path) => {
+        activeStamp = null;
+        activeBrush = makePrefab(path);
+        if (tool === "inspect" || tool === "pan" || tool === "paste" || tool === "select" || tool === "connect") {
+          setTool("brush");
+        } else {
+          updateUI();
+        }
+        focusCanvas();
+      },
+      onPinToHotbar: (path) => {
+        hotbar.pinPath(path);
+      },
+    },
+    signal,
+  );
+
+  const inspectorPanel = new TileInspectorPanel(
+    atlas,
+    {
+      getDoc: () => doc,
+      getFilter: () => filter,
+      getIndex: () => projectIndex,
+      getActiveBrush: () => clonePrefab(activeBrush),
+      onMutated: () => {
+        onDocMutated();
+      },
+      onPickPrefab: (prefab) => {
+        activeStamp = null;
+        activeBrush = clonePrefab(prefab);
+        treePanel.revealPath(prefab.path);
+        setTool("brush");
+        updateUI();
+        focusCanvas();
+      },
+      onCopyTileStamp: (x, y) => {
+        const st = cloneStack(doc.getStack(x, y));
+        if (!st) return;
+        activeStamp = st;
+        setTool("brush");
+        toast(`${tr("stamp")} (${x}, ${y})`);
+        updateUI();
+        focusCanvas();
+      },
+    },
+    signal,
+  );
+
+  const hotbar = new MappingHotbar(
+    atlas,
+    {
+      getIndex: () => projectIndex,
+      captureCurrent: (): HotbarSlot => {
+        if (activeStamp) {
+          return {
+            kind: "stamp",
+            stack: cloneStack(activeStamp) ?? [],
+            label: `${tr("stamp")}(${activeStamp.length})`,
+          };
+        }
+        const seg = activeBrush.path.slice(activeBrush.path.lastIndexOf("/") + 1) || activeBrush.path;
+        return {
+          kind: "prefab",
+          prefab: clonePrefab(activeBrush),
+          label: seg.length > 10 ? seg.slice(0, 9) + "…" : seg,
+        };
+      },
+      onActivateSlot: (slot) => {
+        if (slot.kind === "prefab") {
+          activeStamp = null;
+          activeBrush = clonePrefab(slot.prefab);
+          treePanel.setActivePath(activeBrush.path, true);
+        } else {
+          activeStamp = cloneStack(slot.stack);
+        }
+        if (tool === "inspect" || tool === "pan" || tool === "erase" || tool === "paste" || tool === "connect") {
+          setTool("brush");
+        } else {
+          updateUI();
+        }
+        focusCanvas();
+      },
+    },
+    signal,
+  );
+
+  const searchModal = new GlobalSearchModal(
+    {
+      getDoc: () => doc,
+      onJumpTo: (x, y, z) => {
+        void jumpToCoord(x, y, z);
+      },
+      onHighlightsChanged: () => scheduleRender(true),
+      onMutated: () => onDocMutated(),
+    },
+    signal,
+  );
+
+  function computeViewportCaptureBounds(): { x: number; y: number; z: number; width: number; height: number } {
+    if (selection) {
+      return {
+        x: Math.max(1, Math.min(doc.width, selection.x)),
+        y: Math.max(1, Math.min(doc.height, selection.y)),
+        z: doc.z,
+        width: Math.max(1, Math.min(64, selection.width)),
+        height: Math.max(1, Math.min(64, selection.height)),
+      };
+    }
+    const rect = canvas.getBoundingClientRect();
+    const wPx = rect.width || 640;
+    const hPx = rect.height || 480;
+    const halfW = (wPx / Math.max(4, camera.zoom)) * 0.5;
+    const halfH = (hPx / Math.max(4, camera.zoom)) * 0.5;
+    let minX = Math.max(1, Math.floor(camera.x - halfW));
+    let maxX = Math.min(doc.width, Math.ceil(camera.x + halfW));
+    let minY = Math.max(1, Math.floor(camera.y - halfH));
+    let maxY = Math.min(doc.height, Math.ceil(camera.y + halfH));
+
+    if (maxX - minX + 1 > 64) {
+      const cx = Math.max(1, Math.min(doc.width, Math.round(camera.x)));
+      minX = Math.max(1, Math.min(doc.width - 63, cx - 32));
+      maxX = Math.min(doc.width, minX + 63);
+    }
+    if (maxY - minY + 1 > 64) {
+      const cy = Math.max(1, Math.min(doc.height, Math.round(camera.y)));
+      minY = Math.max(1, Math.min(doc.height - 63, cy - 32));
+      maxY = Math.min(doc.height, minY + 63);
+    }
+
+    return {
+      x: minX,
+      y: minY,
+      z: doc.z,
+      width: Math.max(1, Math.min(64, maxX - minX + 1)),
+      height: Math.max(1, Math.min(64, maxY - minY + 1)),
+    };
+  }
+
+  const liveMode = new LiveMappingController(
+    {
+      getDoc: () => doc,
+      getIndex: () => projectIndex,
+      getActiveBrush: () => clonePrefab(activeBrush),
+      getSelectedTile: () => (selectedTile ? { ...selectedTile } : null),
+      getSelectionRect: () => (selection ? { ...selection } : null),
+      getViewportCaptureBounds: () => computeViewportCaptureBounds(),
+      onDocMutated: () => onDocMutated(),
+      onStateChanged: () => {
+        updateUI();
+        scheduleRender(true);
+      },
+      onRequestVvFocus: () => {
+        if (rightCollapsed) {
+          rightCollapsed = false;
+          frame.classList.remove("wb2-right-collapsed");
+          toggleRightBtn.setAttribute("aria-pressed", "true");
+        }
+        switchRightTab("live_vv");
+      },
+    },
+    signal,
+  );
+
+  // --- Layout Elements ---
+  const frame = el("section", "wb wb2");
+
+  // Top Bar elements
+  const titleEl = el("strong", "wb-title");
+  const dimsBadge = el("span", "wb2-chip mono");
+  const zSelect = select([["1", "Z1"]], "1");
+  zSelect.className = "wb2-z-select mono";
+  zSelect.setAttribute("aria-label", "Z-Level");
+  zSelect.onchange = () => {
+    const nextZ = Number(zSelect.value);
+    if (Number.isFinite(nextZ)) void switchOrLoadZ(nextZ);
+  };
+
+  const dmeBadge = el("button", "wb2-dme-badge mono", tr("dmeIndexing"));
+  dmeBadge.type = "button";
+  dmeBadge.title = tr("reindexDme");
+  dmeBadge.onclick = () => void fetchProjectIndex(true);
+
+  const saveBtn = el("button", "wb2-cmd primary", svgIcon("save", 15), el("span", "", tr("saveMap")));
+  saveBtn.type = "button";
+  saveBtn.title = `${tr("saveMap")} (Ctrl+S)`;
+  saveBtn.onclick = () => void saveCurrentMap();
+
+  const openBtn = el("button", "wb2-cmd", svgIcon("open", 15), el("span", "", tr("openMap")));
+  openBtn.type = "button";
+  openBtn.title = `${tr("openMap")} (Ctrl+O)`;
+  openBtn.onclick = () => openMapDialog();
+
+  const newBtn = el("button", "wb2-cmd", svgIcon("new", 15), el("span", "", tr("new")));
+  newBtn.type = "button";
+  newBtn.onclick = () => openNewMapDialog();
+
+  const exportBtn = el("button", "wb2-cmd", svgIcon("export", 15), el("span", "", tr("exportDmm")));
+  exportBtn.type = "button";
+  exportBtn.onclick = () => openExportDialog();
+
+  const liveBtn = el("button", "wb2-cmd wb2-live-btn", svgIcon("play", 14), el("span", "", tr("liveMode")));
+  liveBtn.type = "button";
+  liveBtn.onclick = () => launchLiveMode();
+
+  const focusBtn = el("button", "wb2-icon-btn", svgIcon("expand", 16));
+  focusBtn.type = "button";
+  focusBtn.title = tr("expand");
+  focusBtn.onclick = () => {
+    frame.classList.toggle("wb-focus");
+    focusBtn.setAttribute("aria-pressed", String(frame.classList.contains("wb-focus")));
+    scheduleRender(false);
+    focusCanvas();
+  };
+
+  const toggleLeftBtn = el("button", "wb2-icon-btn", svgIcon("panelLeft", 16));
+  toggleLeftBtn.type = "button";
+  toggleLeftBtn.title = tr("toggleLeft");
+  toggleLeftBtn.onclick = () => {
+    leftCollapsed = !leftCollapsed;
+    frame.classList.toggle("wb2-left-collapsed", leftCollapsed);
+    toggleLeftBtn.setAttribute("aria-pressed", String(!leftCollapsed));
+    scheduleRender(false);
+  };
+
+  const toggleRightBtn = el("button", "wb2-icon-btn", svgIcon("panelRight", 16));
+  toggleRightBtn.type = "button";
+  toggleRightBtn.title = tr("toggleRight");
+  toggleRightBtn.onclick = () => {
+    rightCollapsed = !rightCollapsed;
+    frame.classList.toggle("wb2-right-collapsed", rightCollapsed);
+    toggleRightBtn.setAttribute("aria-pressed", String(!rightCollapsed));
+    scheduleRender(false);
+  };
+
+  const topbar = el(
+    "header",
+    "wb2-topbar",
+    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, dmeBadge),
+    el("div", "wb2-top-right", openBtn, newBtn, saveBtn, exportBtn, liveBtn, focusBtn, toggleRightBtn),
+  );
+
+  // Tool & View Ribbon
+  const toolSpecs: { id: ToolId; icon: string; labelKey: string; key: string }[] = [
+    { id: "brush", icon: "brush", labelKey: "brush", key: "B" },
+    { id: "line", icon: "line", labelKey: "line", key: "L" },
+    { id: "connect", icon: "connect", labelKey: "connectTool", key: "C" },
+    { id: "rect", icon: "rect", labelKey: "rect", key: "R" },
+    { id: "rect_outline", icon: "rect_outline", labelKey: "rectOutline", key: "" },
+    { id: "fill", icon: "fill", labelKey: "fill", key: "F" },
+    { id: "erase", icon: "erase", labelKey: "erase", key: "E" },
+    { id: "select", icon: "select", labelKey: "selectBox", key: "S" },
+    { id: "paste", icon: "paste", labelKey: "pasteSlot", key: "V" },
+    { id: "inspect", icon: "inspect", labelKey: "inspect", key: "I" },
+    { id: "pan", icon: "pan", labelKey: "pan", key: "Space" },
+  ];
+
+  const toolButtons = new Map<ToolId, HTMLButtonElement>();
+  const toolGroup = el("div", "wb2-tgroup");
+  for (const spec of toolSpecs) {
+    const b = el("button", "wb2-tool-btn", svgIcon(spec.icon, 15));
+    b.type = "button";
+    b.dataset.tool = spec.id;
+    b.title = `${tr(spec.labelKey)}${spec.key ? ` (${spec.key})` : ""}`;
+    b.setAttribute("aria-label", tr(spec.labelKey));
+    b.onclick = () => {
+      if (spec.id === "paste" && !clipboard) {
+        toast(tr("blockHint"));
+        return;
+      }
+      setTool(spec.id);
+      focusCanvas();
+    };
+    toolButtons.set(spec.id, b);
+    toolGroup.append(b);
+  }
+
+  const undoBtn = el("button", "wb2-tool-btn", svgIcon("undo", 15));
+  undoBtn.type = "button";
+  undoBtn.title = `${tr("undo")} (Ctrl+Z)`;
+  undoBtn.onclick = () => {
+    if (doc.undo()) onDocMutated();
+    focusCanvas();
+  };
+
+  const redoBtn = el("button", "wb2-tool-btn", svgIcon("redo", 15));
+  redoBtn.type = "button";
+  redoBtn.title = `${tr("redo")} (Ctrl+Y)`;
+  redoBtn.onclick = () => {
+    if (doc.redo()) onDocMutated();
+    focusCanvas();
+  };
+
+  const rotateBtn = el("button", "wb2-tool-btn", svgIcon("rotate", 15));
+  rotateBtn.type = "button";
+  rotateBtn.title = `${tr("rotate")} (Q / R)`;
+  rotateBtn.onclick = () => {
+    rotateActive();
+    focusCanvas();
+  };
+
+  const mirrorHBtn = el("button", "wb2-tool-btn", svgIcon("mirrorH", 15));
+  mirrorHBtn.type = "button";
+  mirrorHBtn.title = `${tr("mirrorH")} (H)`;
+  mirrorHBtn.onclick = () => {
+    mirrorActive("h");
+    focusCanvas();
+  };
+
+  const mirrorVBtn = el("button", "wb2-tool-btn", svgIcon("mirrorV", 15));
+  mirrorVBtn.type = "button";
+  mirrorVBtn.title = `${tr("mirrorV")} (J)`;
+  mirrorVBtn.onclick = () => {
+    mirrorActive("v");
+    focusCanvas();
+  };
+
+  const pasteModeBtn = el("button", "wb2-chip-btn", tr("pasteModeReplace"));
+  pasteModeBtn.type = "button";
+  pasteModeBtn.hidden = true;
+  pasteModeBtn.onclick = () => {
+    pasteMergeMode = pasteMergeMode === "replace" ? "overlay" : "replace";
+    updateUI();
+  };
+
+  const smartBtn = el("button", "wb2-chip-btn", svgIcon("smart", 14), el("span", "", tr("smartReplace")));
+  smartBtn.type = "button";
+  smartBtn.title = tr("smartReplaceTip");
+  smartBtn.onclick = () => {
+    smartReplace = !smartReplace;
+    updateUI();
+    focusCanvas();
+  };
+
+  const gridBtn = el("button", "wb2-chip-btn", svgIcon("grid", 14), el("span", "", tr("grid")));
+  gridBtn.type = "button";
+  gridBtn.title = `${tr("grid")} (G)`;
+  gridBtn.onclick = () => {
+    showGrid = !showGrid;
+    updateUI();
+    scheduleRender(false);
+    focusCanvas();
+  };
+
+  const areaTintBtn = el("button", "wb2-chip-btn", svgIcon("areaTint", 14), el("span", "", tr("areaTint")));
+  areaTintBtn.type = "button";
+  areaTintBtn.onclick = () => {
+    filter.areaTint = !filter.areaTint;
+    filter.areaLabels = filter.areaTint;
+    updateUI();
+    renderLayerPopover();
+    scheduleRender(false);
+    focusCanvas();
+  };
+
+  const layerPopover = el("div", "wb2-layer-popover");
+  layerPopover.hidden = true;
+
+  const layersBtn = el("button", "wb2-chip-btn", svgIcon("layers", 14), el("span", "", tr("layerFilter")));
+  layersBtn.type = "button";
+  layersBtn.onclick = (e) => {
+    e.stopPropagation();
+    layerPopover.hidden = !layerPopover.hidden;
+    layersBtn.setAttribute("aria-pressed", String(!layerPopover.hidden));
+    if (!layerPopover.hidden) renderLayerPopover();
+  };
+
+  const searchBtn = el("button", "wb2-chip-btn", svgIcon("search", 14), el("span", "", tr("globalSearch")));
+  searchBtn.type = "button";
+  searchBtn.title = `${tr("globalSearch")} (Ctrl+F)`;
+  searchBtn.onclick = () => {
+    searchModal.toggle(activeBrush.path);
+  };
+
+  const lintBtn = el("button", "wb2-chip-btn", svgIcon("lint", 14), el("span", "", tr("lintMap")));
+  lintBtn.type = "button";
+  lintBtn.onclick = () => void runLintCheck();
+
+  const fitBtn = el("button", "wb2-tool-btn", svgIcon("fit", 15));
+  fitBtn.type = "button";
+  fitBtn.title = `${tr("fit")} (0)`;
+  fitBtn.onclick = () => {
+    fitCamera();
+    focusCanvas();
+  };
+
+  const toolbar = el(
+    "div",
+    "wb2-toolbar",
+    toolGroup,
+    el("span", "wb2-sep"),
+    el("div", "wb2-tgroup", undoBtn, redoBtn),
+    el("span", "wb2-sep"),
+    el("div", "wb2-tgroup", rotateBtn, mirrorHBtn, mirrorVBtn, pasteModeBtn),
+    el("span", "wb2-sep"),
+    el("div", "wb2-tgroup", smartBtn, gridBtn, areaTintBtn, layersBtn, searchBtn, lintBtn, fitBtn),
+  );
+
+  // Smart Pipe / Cable / Disposal Auto-Connect Sub-Bar
+  const connectBar = el("div", "wb2-connect-bar");
+  connectBar.hidden = true;
+
+  function renderConnectBar(): void {
+    const kindSpecs: { id: SmartNetworkKind; labelKey: string }[] = [
+      { id: "cable", labelKey: "connectKindCable" },
+      { id: "pipe", labelKey: "connectKindPipe" },
+      { id: "disposal", labelKey: "connectKindDisposal" },
+    ];
+    const kindGroup = el("div", "wb2-connect-kinds");
+    for (const ks of kindSpecs) {
+      const b = el("button", "wb2-connect-kind", tr(ks.labelKey));
+      b.type = "button";
+      b.setAttribute("aria-pressed", String(smartKind === ks.id));
+      b.onclick = () => {
+        smartKind = ks.id;
+        renderConnectBar();
+        updateStatusBar();
+        scheduleRender(false);
+        focusCanvas();
+      };
+      kindGroup.append(b);
+    }
+
+    const presets = smartPresets[smartKind];
+    const curIdx = Math.max(0, Math.min(presets.length - 1, smartPresetIdx[smartKind] ?? 0));
+    smartPresetIdx[smartKind] = curIdx;
+
+    const presetSel = el("select", "wb2-connect-preset mono");
+    presetSel.setAttribute("aria-label", tr("connectPreset"));
+    presets.forEach((p, idx) => {
+      const text = p.label ? `${p.label} (${p.basePath.split("/").slice(-2).join("/")})` : p.basePath;
+      presetSel.add(new Option(text, String(idx)));
+    });
+    presetSel.value = String(curIdx);
+    presetSel.onchange = () => {
+      const nextIdx = Number(presetSel.value) || 0;
+      smartPresetIdx[smartKind] = nextIdx;
+      const chosen = presets[nextIdx];
+      if (smartKind === "pipe" && chosen?.pipingLayer) {
+        smartPipingLayer = chosen.pipingLayer;
+      }
+      renderConnectBar();
+      updateStatusBar();
+      scheduleRender(false);
+      focusCanvas();
+    };
+
+    let layerGroup: HTMLElement | null = null;
+    if (smartKind === "pipe") {
+      layerGroup = el("div", "wb2-connect-layers", el("span", "wb2-connect-lbl", tr("connectLayer")));
+      for (const pl of [1, 2, 3, 4, 5] as const) {
+        const b = el("button", "wb-pipe-pill" + (smartPipingLayer === pl ? " is-active" : ""), `L${pl}`);
+        b.type = "button";
+        b.onclick = () => {
+          smartPipingLayer = pl;
+          renderConnectBar();
+          updateStatusBar();
+          scheduleRender(false);
+          focusCanvas();
+        };
+        layerGroup.append(b);
       }
     }
-    const seen = new Set(local);
-    if (icons) { for (const key of icons.types.keys()) seen.add(key); }
-    paths = [...local].sort().concat([...seen].filter((k) => !local.has(k)).sort());
-    library.hidden = !paths.length;
-    for (let i = recent.length - 1; i >= 0; i--) if (!seen.has(recent[i])) recent.splice(i, 1);
-    filterPaths();
+
+    const barChildren: (Node | string)[] = [
+      el("span", "wb2-connect-lbl", tr("connectTool")),
+      kindGroup,
+      presetSel,
+    ];
+    if (layerGroup) barChildren.push(layerGroup);
+    barChildren.push(el("span", "wb2-connect-hint", tr("connectHint")));
+    connectBar.replaceChildren(...barChildren);
+  }
+  renderConnectBar();
+
+  // Left Sidebar (Tabs: Types | Prefabs | Lint)
+  const lintBadgeEl = el("span", "wb2-tab-badge mono", "");
+  lintBadgeEl.hidden = true;
+
+  const tabTypesBtn = el("button", "wb2-tab is-active", tr("tabTypes"));
+  const tabPrefabsBtn = el("button", "wb2-tab", tr("tabPrefabs"));
+  const tabLintBtn = el("button", "wb2-tab", tr("tabLint"), lintBadgeEl);
+  tabTypesBtn.type = tabPrefabsBtn.type = tabLintBtn.type = "button";
+
+  const prefabsPane = el("div", "wb2-side-pane wb2-prefabs-pane");
+  const lintPane = el("div", "wb2-side-pane wb2-lint-pane");
+  prefabsPane.hidden = true;
+  lintPane.hidden = true;
+
+  const switchLeftTab = (next: LeftTab) => {
+    leftTab = next;
+    tabTypesBtn.classList.toggle("is-active", next === "types");
+    tabPrefabsBtn.classList.toggle("is-active", next === "prefabs");
+    tabLintBtn.classList.toggle("is-active", next === "lint");
+    treePanel.root.hidden = next !== "types";
+    prefabsPane.hidden = next !== "prefabs";
+    lintPane.hidden = next !== "lint";
+    if (next === "prefabs") renderPrefabsPane();
+    if (next === "lint") renderLintPane();
   };
-  path.addEventListener("input", () => filterPaths(path.value.trim()));
-  path.addEventListener("focus", () => {
-    filterPaths();
-    path.select();
-  });
-  const focusBtn = button("expand", () => {
-    frame.classList.toggle("wb-focus");
-    pressed(focusBtn, frame.classList.contains("wb-focus"));
-    focus();
-  });
-  const undo = button("undo", () => history(false), false, "Ctrl+Z"),
-    redo = button("redo", () => history(true), false, "Ctrl+Y");
-  const chooseTool = (next: Tool) => {
-    tool = next;
-    if (tool === "erase" && layer === "obj" && mode.value !== "allView") setDisplay("allView");
-    if ((tool === "pilot" || tool === "place") && ["terrainView", "serviceView"].includes(mode.value)) {
-      setDisplay("structureView");
-    }
-    if (next === "pilot" || next === "place") {
-      selected = undefined;
-      view.select();
-    }
-    view.cancel();
-    update();
-    inspector();
-    focus();
+  tabTypesBtn.onclick = () => switchLeftTab("types");
+  tabPrefabsBtn.onclick = () => {
+    switchLeftTab("prefabs");
+    void loadPrefabs();
   };
-  const pilot = button("pilot", () => chooseTool("pilot"), true),
-    place = button("place", () => chooseTool("place"), true),
-    center = button("follow", () => {
-      if (play?.player) view.center(play.player);
-      focus();
-    }),
-    grid = button(
-      "grid",
-      () => {
-        view.grid = !view.grid;
-        view.draw();
-        focus();
-      },
-      false,
-      "G",
-    );
-  const playBtn = button("play", () => run(start), true), stopBtn = button("stop", () => stop(), true);
-  playBtn.classList.add("primary");
-  stopBtn.classList.add("wb-stop");
-  const groupTools = tools.map((key, i) =>
-    button(key, () => chooseTool(key), false, key === "capture" ? "B" : String(i + 1))
+  tabLintBtn.onclick = () => switchLeftTab("lint");
+
+  const leftSidebar = el(
+    "aside",
+    "wb2-left",
+    el("div", "wb2-side-tabs", tabTypesBtn, tabPrefabsBtn, tabLintBtn),
+    treePanel.root,
+    prefabsPane,
+    lintPane,
   );
-  const playTools = group(pilot, place, center);
-  const rotate = () => {
-    if (tool === "paste") {
-      if (!block) return;
-      block = rotateBlock(block);
-      view.cancel();
-      update();
-      focus();
+
+  // Resizable sash handles
+  const leftResizer = el("div", "wb2-resizer");
+  const rightResizer = el("div", "wb2-resizer wb2-right-resizer");
+  wireSidebarResizer(leftResizer, "--wb-left-w", 210, 460, 1, signal);
+  wireSidebarResizer(rightResizer, "--wb-right-w", 240, 480, -1, signal);
+
+  // Minimap widget
+  const minimapCanvas = el("canvas", "wb2-minimap-canvas");
+  minimapCanvas.width = 164;
+  minimapCanvas.height = 164;
+  const minimapToggle = el("button", "wb2-minimap-toggle", "−");
+  minimapToggle.type = "button";
+  minimapToggle.title = "Minimap";
+  const minimapBox = el(
+    "div",
+    "wb2-minimap",
+    el("div", "wb2-minimap-bar", el("span", "mono", "MAP"), minimapToggle),
+    minimapCanvas,
+  );
+  minimapToggle.onclick = () => {
+    minimapCollapsed = !minimapCollapsed;
+    minimapCanvas.hidden = minimapCollapsed;
+    minimapToggle.textContent = minimapCollapsed ? "+" : "−";
+    if (!minimapCollapsed) scheduleRender(true);
+  };
+
+  // Interactive Minimap pan
+  let minimapDragging = false;
+  const panFromMinimap = (e: PointerEvent) => {
+    const r = minimapCanvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const scale = Math.min(r.width / doc.width, r.height / doc.height);
+    const mapW = doc.width * scale;
+    const mapH = doc.height * scale;
+    const ox = (r.width - mapW) * 0.5;
+    const oy = (r.height - mapH) * 0.5;
+    const u = Math.max(0, Math.min(1, (e.clientX - r.left - ox) / Math.max(1, mapW)));
+    const v = Math.max(0, Math.min(1, (e.clientY - r.top - oy) / Math.max(1, mapH)));
+    camera.x = 1 + u * Math.max(0, doc.width - 1);
+    camera.y = 1 + (1 - v) * Math.max(0, doc.height - 1);
+    scheduleRender(false);
+  };
+  minimapCanvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    minimapDragging = true;
+    minimapCanvas.setPointerCapture(e.pointerId);
+    panFromMinimap(e);
+  }, { signal });
+  minimapCanvas.addEventListener("pointermove", (e) => {
+    if (minimapDragging) panFromMinimap(e);
+  }, { signal });
+  minimapCanvas.addEventListener("pointerup", () => {
+    minimapDragging = false;
+  }, { signal });
+  minimapCanvas.addEventListener("pointercancel", () => {
+    minimapDragging = false;
+  }, { signal });
+
+  // Center Viewport
+  const viewportEl = el(
+    "div",
+    "wb2-viewport",
+    canvas,
+    layerPopover,
+    searchModal.root,
+    minimapBox,
+    hotbar.root,
+  );
+
+  // Right Sidebar (Tabs: Inspector | Live VV)
+  const tabInspBtn = el("button", "wb2-tab is-active", tr("tabInspector"));
+  const vvTabDot = el("span", "wb2-tab-badge mono", "LIVE");
+  vvTabDot.hidden = true;
+  const tabLiveVvBtn = el("button", "wb2-tab", tr("tabLiveVv"), vvTabDot);
+  tabInspBtn.type = tabLiveVvBtn.type = "button";
+  liveMode.vvPanelEl.hidden = true;
+
+  function switchRightTab(next: RightTab): void {
+    rightTab = next;
+    tabInspBtn.classList.toggle("is-active", next === "inspector");
+    tabLiveVvBtn.classList.toggle("is-active", next === "live_vv");
+    inspectorPanel.root.hidden = next !== "inspector";
+    liveMode.vvPanelEl.hidden = next !== "live_vv";
+    if (next === "live_vv" && selectedTile && liveMode.isReady) {
+      void liveMode.inspectLiveTile(selectedTile.x, selectedTile.y, doc.z);
+    }
+  }
+  tabInspBtn.onclick = () => switchRightTab("inspector");
+  tabLiveVvBtn.onclick = () => switchRightTab("live_vv");
+
+  const rightSidebar = el(
+    "aside",
+    "wb2-right",
+    el("div", "wb2-side-tabs", tabInspBtn, tabLiveVvBtn),
+    inspectorPanel.root,
+    liveMode.vvPanelEl,
+  );
+
+  const workspaceEl = el(
+    "div",
+    "wb2-workspace",
+    leftSidebar,
+    leftResizer,
+    viewportEl,
+    liveMode.splitResizerEl,
+    liveMode.splitPaneEl,
+    rightResizer,
+    rightSidebar,
+  );
+
+  // Status Bar
+  const coordStatus = el("span", "wb2-stat mono", "X 1 Y 1 Z 1");
+  const zoomOutBtn = el("button", "wb2-stat-btn", "−");
+  const zoomLabel = el("button", "wb2-stat-btn mono", "100%");
+  const zoomInBtn = el("button", "wb2-stat-btn", "+");
+  zoomOutBtn.type = zoomLabel.type = zoomInBtn.type = "button";
+  zoomOutBtn.onclick = () => zoomBy(1 / 1.25);
+  zoomInBtn.onclick = () => zoomBy(1.25);
+  zoomLabel.onclick = () => {
+    camera.zoom = 32;
+    updateStatusBar();
+    scheduleRender(false);
+  };
+
+  const backendStatus = el("span", "wb2-stat wb2-backend mono", renderer.backend.toUpperCase());
+  const brushStatus = el("span", "wb2-stat wb2-brush-stat mono", "");
+  const modStatus = el("span", "wb2-mod-pill", "");
+  modStatus.hidden = true;
+  const editsStatus = el("span", "wb2-stat mono", "");
+  const atlasStatus = el("span", "wb2-stat mono", "");
+
+  const statusbar = el(
+    "footer",
+    "wb2-statusbar",
+    el("div", "wb2-stat-group", coordStatus, el("div", "wb2-zoom-ctrl", zoomOutBtn, zoomLabel, zoomInBtn), backendStatus),
+    el("div", "wb2-stat-group", modStatus, brushStatus),
+    el("div", "wb2-stat-group", editsStatus, atlasStatus),
+  );
+
+  // Dismissible notice shown when workspace has no .dme codebase
+  const noDmeBanner = el("div", "wb-nodme-banner");
+  noDmeBanner.setAttribute("role", "status");
+  noDmeBanner.hidden = true;
+  const noDmeDismissBtn = el("button", "wb-nodme-dismiss", "×");
+  noDmeDismissBtn.type = "button";
+  noDmeDismissBtn.title = tr("noDmeBannerDismiss");
+  noDmeDismissBtn.setAttribute("aria-label", tr("noDmeBannerDismiss"));
+  noDmeDismissBtn.onclick = () => {
+    noDmeBannerDismissed = true;
+    noDmeBanner.hidden = true;
+    scheduleRender(false);
+  };
+  noDmeBanner.append(
+    el("span", "wb-nodme-pill mono", tr("noDmeBannerTitle")),
+    el("span", "wb-nodme-msg", tr("noDmeBannerBody")),
+    noDmeDismissBtn,
+  );
+
+  frame.append(topbar, toolbar, connectBar, liveMode.barEl, noDmeBanner, workspaceEl, statusbar);
+  root.replaceChildren(frame);
+
+  // --- Layer Filter Popover Renderer ---
+  function renderLayerPopover(): void {
+    const presetRow = el("div", "wb2-lp-presets");
+    const presetIds: LayerPresetId[] = ["all", "structure", "atmos", "power", "areas", "playview"];
+    for (const pid of presetIds) {
+      const b = el("button", "wb-mini-btn", tr(`preset_${pid}`));
+      b.type = "button";
+      b.onclick = () => {
+        filter = applyLayerPreset(pid, filter);
+        renderLayerPopover();
+        updateUI();
+        scheduleRender(true);
+      };
+      presetRow.append(b);
+    }
+
+    const table = el("div", "wb2-lp-table");
+    table.append(
+      el("div", "wb2-lp-head", el("span", "", tr("layerFilter")), el("span", "", tr("visibleCol")), el("span", "", tr("lockedCol"))),
+    );
+    for (const cat of ALL_LAYER_CATEGORIES) {
+      const visChk = input("", "checkbox");
+      visChk.checked = filter.visible[cat];
+      visChk.onchange = () => {
+        filter.visible[cat] = visChk.checked;
+        scheduleRender(true);
+        inspectorPanel.refresh();
+      };
+      const lockChk = input("", "checkbox");
+      lockChk.checked = filter.locked[cat];
+      lockChk.onchange = () => {
+        filter.locked[cat] = lockChk.checked;
+        inspectorPanel.refresh();
+      };
+      table.append(el("div", "wb2-lp-row", el("span", "", tr(`cat_${cat}`)), visChk, lockChk));
+    }
+
+    const pipeRow = el("div", "wb2-lp-pipes");
+    for (const pl of [1, 2, 3, 4, 5] as const) {
+      const b = el("button", "wb-pipe-pill" + (filter.pipeLayers[pl] ? " is-active" : ""), `L${pl}`);
+      b.type = "button";
+      b.onclick = () => {
+        filter.pipeLayers[pl] = !filter.pipeLayers[pl];
+        renderLayerPopover();
+        scheduleRender(false);
+      };
+      pipeRow.append(b);
+    }
+
+    const closeBtn = el("button", "wb-icon-mini", "×");
+    closeBtn.type = "button";
+    closeBtn.onclick = () => {
+      layerPopover.hidden = true;
+      layersBtn.setAttribute("aria-pressed", "false");
+    };
+
+    layerPopover.replaceChildren(
+      el("div", "wb2-lp-top", el("strong", "", tr("layerFilter")), closeBtn),
+      el("div", "wb2-lp-sec-label", tr("layerPreset")),
+      presetRow,
+      table,
+      el("div", "wb2-lp-sec-label", tr("pipeLayersLabel")),
+      pipeRow,
+    );
+  }
+
+  // Close layer popover on outside click
+  document.addEventListener("pointerdown", (e) => {
+    if (!layerPopover.hidden && !layerPopover.contains(e.target as Node) && !layersBtn.contains(e.target as Node)) {
+      layerPopover.hidden = true;
+      layersBtn.setAttribute("aria-pressed", "false");
+    }
+  }, { signal });
+
+  // --- Prefabs Pane ---
+  async function loadPrefabs(): Promise<void> {
+    if (!api.demo) {
+      try {
+        const resp = await api.request<SavedPrefab[] | { prefabs: SavedPrefab[] }>("atelier/prefabs/list", {
+          signal,
+        });
+        const list = Array.isArray(resp) ? resp : resp?.prefabs;
+        if (Array.isArray(list)) {
+          savedPrefabs = list;
+          renderPrefabsPane();
+          return;
+        }
+      } catch {
+        // Fallback to local prefabs when backend route isn't active
+      }
+    }
+    try {
+      const raw = localStorage.getItem(LOCAL_PREFABS_KEY);
+      savedPrefabs = raw ? JSON.parse(raw) : [];
+    } catch {
+      savedPrefabs = [];
+    }
+    renderPrefabsPane();
+  }
+
+  async function saveClipboardAsPrefab(): Promise<void> {
+    if (!clipboard) {
+      toast(tr("blockHint"), true);
       return;
     }
-    if (layer !== "obj" || stamp || tool === "capture") return;
-    dir = turn(dir);
-    dirTag.textContent = glyph[dir];
-    const tile = materials.get(kind)?.querySelector("canvas");
-    if (tile) paintIcon(tile, kind, dir);
-    view.draw();
-    focus();
-  };
-  const rotateBtn = button("rotate", rotate, false, "R");
-  rotateBtn.append(dirTag);
-  const pick = (p: Pos) => {
-    const tile = plan.tiles[index(p, plan.width)];
-    if (!tile) return;
-    stamp = copyTile(tile);
-    const cell = plan.view(tile);
-    const item = cell.props.at(-1);
-    kind = item?.kind ?? cell.ground;
-    layer = item ? "obj" : "turf";
-    dir = item?.dir ?? 2;
-    path.value = tr("stamp") + " · " + format(p);
-    chooseTool("brush");
-  };
-  const view = new Viewport(canvas, {
-    plan: () => plan,
-    display: () => visible,
-    sprites: () => icons ? (i) => icons?.cell(plan, i, visible.at(i)) : undefined,
-    brushIcon: () =>
-      stamp || layer === "area" ? undefined : icons?.brush(path.value, layer === "obj" ? dir : undefined),
-    play: () => play,
-    tool: () => tool,
-    preview: () => ({ kind, layer: stamp ? "tile" : layer, dir }),
-    inspect: (p) => {
-      selected = p;
-      view.select(p);
-      inspector();
-    },
-    position: (p, size) => {
-      const label = p ? positionLabel(p) : plan.width + " × " + plan.height;
-      if (coord.textContent !== label) coord.textContent = label;
-      zoom.textContent = Math.round(size / 32 * 100) + "%";
-      pressed(grid, view.grid);
-      const info = icons?.info() ?? "";
-      if (iconStatus.textContent !== info) iconStatus.textContent = info;
-    },
-    setTool: chooseTool,
-    rotate,
-    history,
-    pick,
-    block: () => block,
-    capture: (a, b) => {
+    const name = prompt(tr("prefabNamePrompt"), clipboard.label || `Prefab ${clipboard.width}x${clipboard.height}`);
+    if (!name || !name.trim()) return;
+    const item: SavedPrefab = {
+      id: `pf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: name.trim(),
+      width: clipboard.width,
+      height: clipboard.height,
+      created_at: Date.now(),
+      tiles: clipboard.tiles.map((t) => cloneStack(t)),
+    };
+
+    let savedRemotely = false;
+    if (!api.demo) {
       try {
-        block = capture(plan, a, b);
-        remember(block);
-        renderShelf();
-        selected = block.from;
-        view.select(selected);
-        notice.textContent = "";
-        chooseTool("paste");
-      } catch (e) {
-        toast(tr((e as Error).message), true);
-      }
-    },
-    paste: (p) => {
-      if (!block) return;
-      try {
-        changed(paste(plan, block, p));
-        selected = p;
-        view.select(p);
-        inspector();
-      } catch (e) {
-        toast(tr((e as Error).message), true);
-      }
-    },
-    move: (direction) => command({ op: "move", dir: direction }),
-    place: (p) => {
-      void command({ op: "place", ...p });
-    },
-    use,
-    escape: () => {
-      if (tool === "capture" || tool === "paste") chooseTool(live() ? "pilot" : "inspect");
-      else if (frame.classList.contains("wb-focus")) focusBtn.click();
-      else if (live()) stop();
-      else chooseTool("inspect");
-    },
-    edit: (indices) => {
-      const brush: Brush = {
-        tool: tool === "erase" ? "erase" : stamp ? "stamp" : "paint",
-        layer,
-        dir,
-        path: path.value.trim(),
-        stamp,
-      };
-      try {
-        changed(plan.paint(indices, brush));
-      } catch (e) {
-        toast(tr((e as Error).message), true);
-      }
-    },
-  }, signal);
-  function format(p: Pos) {
-    const { x, y, z } = plan.absolute(p);
-    return "X " + x + "   Y " + y + "   Z " + z;
-  }
-  function positionLabel(p: Pos) {
-    const { x, y, z } = plan.absolute(p);
-    return "X" + x + " Y" + y + " Z" + z;
-  }
-  function choose(k: Kind | "area", value?: string, d: Facing = 2) {
-    dir = d;
-    stamp = undefined;
-    layer = k === "area" ? "area" : ground(k) ? "turf" : "obj";
-    kind = k === "area" ? "floor" : k;
-    path.value = value ?? (k === "area" ? "/area" : plan.suggest(k));
-    if (layer === "area") setDisplay("areaView");
-    if (layer === "obj") {
-      if (service(path.value) && mode.value !== "allView") setDisplay("serviceView");
-      else if (["serviceView", "terrainView"].includes(mode.value)) setDisplay("structureView");
-      const icon = materials.get(k)?.querySelector("canvas");
-      if (icon) paintIcon(icon, kind, dir);
-    }
-    chooseTool(["line", "rect", "fill"].includes(tool) ? tool : "brush");
-  }
-  function swatches(label: string, kinds: readonly Kind[]) {
-    const list = el("div", "wb-swatches");
-    for (const k of kinds) {
-      const b = button(k, () => choose(k), true);
-      b.title = tr(k);
-      const sprite = el("canvas");
-      b.prepend(sprite);
-      materials.set(k, b);
-      list.append(b);
-    }
-    return el("div", "wb-section", el("h3", "", tr(label)), list);
-  }
-  const shelf = el("div", "wb-group"),
-    copies = el("div", "wb-section wb-copies", el("h3", "", tr("recentBlocks")), shelf);
-  function renderShelf() {
-    copies.hidden = !blocksFor(plan).length;
-    shelf.replaceChildren(
-      ...blocksFor(plan).map((piece, i) => {
-        const title = tr("paste") + " · " + piece.width + " × " + piece.height + " · " + format(piece.from);
-        const b = el("button", "wb-piece", mono(piece.width + "×" + piece.height));
-        b.type = "button";
-        b.title = title;
-        b.setAttribute("aria-label", title);
-        b.onclick = () => {
-          block = piece;
-          chooseTool("paste");
-        };
-        b.dataset.piece = String(i);
-        const sample = el("canvas");
-        b.prepend(sample);
-        // A compact thumbnail uses the same colours as the placement preview.
-        sample.width = 96;
-        sample.height = 64;
-        const ctx = sample.getContext("2d")!;
-        const size = Math.min(96 / piece.width, 64 / piece.height, 32);
-        const dx = (96 - piece.width * size) / 2, dy = (64 - piece.height * size) / 2;
-        ctx.imageSmoothingEnabled = false;
-        const sprites = new Map<string, HTMLCanvasElement>();
-        for (const { x, y, cell } of piece.entries) {
-          const prop = cell.props.at(-1), label = prop?.kind ?? cell.ground, d = prop?.dir ?? 2;
-          let sprite = sprites.get(label + d);
-          if (!sprite) {
-            sprite = el("canvas");
-            paintIcon(sprite, label, d);
-            sprites.set(label + d, sprite);
-          }
-          ctx.drawImage(sprite, dx + size * x, dy + size * y, size, size);
+        const res = await api.request<SavedPrefab | { prefab?: SavedPrefab }>("atelier/prefabs/save", {
+          method: "POST",
+          body: {
+            id: item.id,
+            name: item.name,
+            width: item.width,
+            height: item.height,
+            tiles: item.tiles,
+          },
+          signal,
+        });
+        const stored = res && "prefab" in res && res.prefab ? res.prefab : (res as SavedPrefab);
+        if (stored?.id) {
+          item.id = stored.id;
+          item.created_at = stored.created_at ?? item.created_at;
         }
-        return b;
+        savedRemotely = true;
+      } catch {
+        // fallback to localStorage
+      }
+    }
+    savedPrefabs.unshift(item);
+    if (!savedRemotely) {
+      try {
+        localStorage.setItem(LOCAL_PREFABS_KEY, JSON.stringify(savedPrefabs.slice(0, 50)));
+      } catch {
+        // ignore
+      }
+    }
+    toast(tr("prefabSaved"));
+    renderPrefabsPane();
+  }
+
+  async function deleteSavedPrefab(id: string): Promise<void> {
+    if (!api.demo) {
+      try {
+        await api.request("atelier/prefabs/delete", {
+          method: "POST",
+          body: { id },
+          signal,
+        });
+      } catch {
+        // continue removing locally
+      }
+    }
+    savedPrefabs = savedPrefabs.filter((p) => p.id !== id);
+    try {
+      localStorage.setItem(LOCAL_PREFABS_KEY, JSON.stringify(savedPrefabs.slice(0, 50)));
+    } catch {
+      // ignore
+    }
+    toast(tr("prefabDeleted"));
+    renderPrefabsPane();
+  }
+
+  function renderPrefabsPane(): void {
+    const saveClipBtn = el("button", "primary wb-mini-btn", "+ " + tr("savePrefabBtn"));
+    saveClipBtn.type = "button";
+    saveClipBtn.disabled = !clipboard;
+    saveClipBtn.onclick = () => void saveClipboardAsPrefab();
+
+    const list = el("div", "wb2-prefab-list");
+    if (!savedPrefabs.length) {
+      list.append(muted(tr("prefabsEmpty")));
+    } else {
+      for (const pf of savedPrefabs) {
+        const del = el("button", "wb-icon-mini danger", "×");
+        del.type = "button";
+        del.title = tr("remove");
+        del.onclick = (e) => {
+          e.stopPropagation();
+          void deleteSavedPrefab(pf.id);
+        };
+        const card = el(
+          "div",
+          "wb2-prefab-card",
+          el(
+            "div",
+            "wb2-prefab-info",
+            el("strong", "", pf.name),
+            mono(`${pf.width}×${pf.height}`),
+          ),
+          del,
+        );
+        card.onclick = () => {
+          clipboard = {
+            width: pf.width,
+            height: pf.height,
+            tiles: pf.tiles.map((t) => cloneStack(t)),
+            label: pf.name,
+          };
+          setTool("paste");
+          focusCanvas();
+        };
+        list.append(card);
+      }
+    }
+    prefabsPane.replaceChildren(el("div", "wb2-pane-head", saveClipBtn), list);
+  }
+
+  // --- Lint Pane ---
+  async function runLintCheck(): Promise<void> {
+    if (lintLoading) return;
+    lintLoading = true;
+    switchLeftTab("lint");
+    if (leftCollapsed) {
+      leftCollapsed = false;
+      frame.classList.remove("wb2-left-collapsed");
+    }
+    renderLintPane();
+
+    try {
+      if (!api.demo && doc.path) {
+        try {
+          const resp = await api.request<LintResponse>("atelier/dmm/lint", {
+            method: "POST",
+            body: {
+              path: doc.path,
+              z: doc.z,
+              ...(projectIndex?.dme ? { dme: projectIndex.dme } : {}),
+              max_issues: 500,
+            },
+            signal,
+          });
+          lintIssues = resp.issues ?? [];
+        } catch {
+          lintIssues = runLocalLint(doc, projectIndex);
+        }
+      } else {
+        lintIssues = runLocalLint(doc, projectIndex);
+      }
+      applyLintHighlights();
+    } finally {
+      lintLoading = false;
+      renderLintPane();
+    }
+  }
+
+  function applyLintHighlights(): void {
+    doc.lintHighlights.clear();
+    const rank = { info: 1, warning: 2, error: 3 };
+    for (const iss of lintIssues) {
+      if (iss.z !== doc.z || !doc.contains(iss.x, iss.y)) continue;
+      const idx = doc.tileIndex(iss.x, iss.y);
+      const prev = doc.lintHighlights.get(idx);
+      const sev = (iss.severity === "error" || iss.severity === "warning" ? iss.severity : "info") as "error" | "warning" | "info";
+      if (!prev || rank[sev] > rank[prev]) {
+        doc.lintHighlights.set(idx, sev);
+      }
+    }
+    if (lintIssues.length > 0) {
+      lintBadgeEl.textContent = String(lintIssues.length);
+      lintBadgeEl.hidden = false;
+    } else {
+      lintBadgeEl.hidden = true;
+    }
+    scheduleRender(true);
+  }
+
+  function renderLintPane(): void {
+    const runBtn = el("button", "primary wb-mini-btn", lintLoading ? tr("lintRunning") : tr("lintMap"));
+    runBtn.type = "button";
+    runBtn.disabled = lintLoading;
+    runBtn.onclick = () => void runLintCheck();
+
+    const clearBtn = el("button", "wb-mini-btn", tr("clearHighlight"));
+    clearBtn.type = "button";
+    clearBtn.disabled = lintIssues.length === 0;
+    clearBtn.onclick = () => {
+      lintIssues = [];
+      applyLintHighlights();
+      renderLintPane();
+    };
+
+    let errors = 0;
+    let warnings = 0;
+    let infos = 0;
+    for (const i of lintIssues) {
+      if (i.severity === "error") errors++;
+      else if (i.severity === "warning") warnings++;
+      else infos++;
+    }
+
+    const summaryText = lintIssues.length === 0
+      ? tr("lintClean")
+      : tr("lintSummary")
+        .replace("{e}", String(errors))
+        .replace("{w}", String(warnings))
+        .replace("{i}", String(infos));
+
+    const list = el("div", "wb2-lint-list");
+    for (const iss of lintIssues.slice(0, 300)) {
+      const card = el(
+        "button",
+        `wb2-lint-item sev-${iss.severity}`,
+        el("div", "wb2-lint-top", mono(`(${iss.x},${iss.y},Z${iss.z})`), el("span", "mono", iss.code)),
+        el("div", "wb2-lint-msg", iss.message),
+      );
+      card.type = "button";
+      card.onclick = () => void jumpToCoord(iss.x, iss.y, iss.z);
+      list.append(card);
+    }
+
+    lintPane.replaceChildren(
+      el("div", "wb2-pane-head", runBtn, clearBtn),
+      el("div", "wb2-lint-summary mono", summaryText),
+      list,
+    );
+  }
+
+  // --- Project Index (.dme) Loading ---
+  async function fetchProjectIndex(forceRefresh = false): Promise<void> {
+    if (api.demo) {
+      noDmeBanner.hidden = true;
+      dmeBadge.textContent = tr("dmeFallback");
+      syncTreeAndHotbar();
+      return;
+    }
+    if (forceRefresh) {
+      noDmeBannerDismissed = false;
+    }
+    dmeBadge.textContent = tr("dmeIndexing");
+    try {
+      const dmeList = await api.request<{ dmes?: string[]; default?: string | null }>("atelier/project/dmes", {
+        signal,
+      });
+      if (signal.aborted) return;
+      if (Array.isArray(dmeList?.dmes) && dmeList.dmes.length === 0) {
+        projectIndex = undefined;
+        sessionIndex = undefined;
+        dmeBadge.textContent = tr("dmeFallback");
+        dmeBadge.title = tr("reindexDme");
+        dmeBadge.classList.remove("is-ready");
+        noDmeBanner.hidden = noDmeBannerDismissed;
+        syncTreeAndHotbar();
+        scheduleRender(false);
+        return;
+      }
+      noDmeBanner.hidden = true;
+    } catch {
+      // Fall through to project/index if project/dmes probe is unavailable
+    }
+    try {
+      const idx = await api.request<ProjectIndexV2>("atelier/project/index", {
+        query: forceRefresh ? { refresh: 1 } : undefined,
+        signal,
+      });
+      if (signal.aborted) return;
+      if (idx && idx.types && typeof idx.types === "object") {
+        projectIndex = idx;
+        sessionIndex = idx;
+        noDmeBanner.hidden = true;
+        atlas.setIndex(idx);
+        inspectorPanel.clearTypeVarsCache();
+        dmeBadge.textContent = tr("dmeReady")
+          .replace("{n}", String(idx.type_count ?? Object.keys(idx.types).length))
+          .replace("{ms}", String(idx.parse_ms ?? 0));
+        dmeBadge.title = `${idx.dme || ".dme"} · ${tr("reindexDme")}`;
+        dmeBadge.classList.add("is-ready");
+        smartPresets = detectSmartPresets(idx);
+        smartPresetIdx.cable = Math.min(smartPresetIdx.cable, Math.max(0, smartPresets.cable.length - 1));
+        smartPresetIdx.pipe = Math.min(smartPresetIdx.pipe, Math.max(0, smartPresets.pipe.length - 1));
+        smartPresetIdx.disposal = Math.min(smartPresetIdx.disposal, Math.max(0, smartPresets.disposal.length - 1));
+        smartPipingLayer = smartPresets.pipe[smartPresetIdx.pipe]?.pipingLayer ?? smartPipingLayer;
+        renderConnectBar();
+        syncTreeAndHotbar();
+        renderer.invalidateAll();
+        scheduleRender(true);
+        return;
+      }
+    } catch {
+      // Graceful fallback when workspace has no .dme
+    }
+    if (!signal.aborted) {
+      dmeBadge.textContent = tr("dmeFallback");
+      dmeBadge.classList.remove("is-ready");
+      syncTreeAndHotbar();
+    }
+  }
+
+  function syncTreeAndHotbar(): void {
+    const mapPaths = doc.collectAllPaths();
+    treePanel.setData(projectIndex, mapPaths);
+    treePanel.setActivePath(activeBrush.path);
+    const available = new Set<string>(mapPaths);
+    if (projectIndex?.types) {
+      for (const k of Object.keys(projectIndex.types)) available.add(k);
+    }
+    hotbar.syncAvailablePaths(available);
+  }
+
+  // --- Map Loading, Switching Z, New Map, Save, Export ---
+  async function openWorkspaceMap(
+    path: string,
+    z = 1,
+    focusCoord?: { centerX: number; centerY: number; zoom?: number },
+  ): Promise<void> {
+    const resp = await api.request<FullMapResponse>("atelier/dmm/map", {
+      method: "POST",
+      body: { path, z },
+      signal,
+    });
+    if (signal.aborted) return;
+    adoptDocument(MapDocument.fromFullMap(resp));
+    if (focusCoord) {
+      camera.x = Math.max(1, Math.min(doc.width, focusCoord.centerX));
+      camera.y = Math.max(1, Math.min(doc.height, focusCoord.centerY));
+      camera.zoom = focusCoord.zoom ?? 32;
+      scheduleRender(true);
+    } else {
+      fitCamera();
+    }
+    toast(`${path} (${doc.width}×${doc.height} · Z${doc.z})`);
+  }
+
+  async function switchOrLoadZ(targetZ: number): Promise<void> {
+    if (doc.hasZLoaded(targetZ)) {
+      doc.switchZ(targetZ);
+    } else if (doc.path && !api.demo) {
+      try {
+        const resp = await api.request<FullMapResponse>("atelier/dmm/map", {
+          method: "POST",
+          body: { path: doc.path, z: targetZ },
+          signal,
+        });
+        if (signal.aborted) return;
+        doc.loadZLevel(resp);
+      } catch (e) {
+        toast((e as Error).message || tr("error"), true);
+        zSelect.value = String(doc.z);
+        return;
+      }
+    } else {
+      return;
+    }
+    searchModal.syncHighlightsForActiveZ();
+    applyLintHighlights();
+    syncTreeAndHotbar();
+    inspectorPanel.refresh();
+    liveMode.onTileSelected(selectedTile);
+    updateUI();
+    scheduleRender(true);
+  }
+
+  function adoptDocument(next: MapDocument): void {
+    doc = next;
+    sessionDoc = next;
+    selection = null;
+    selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
+    lintIssues = [];
+    lintBadgeEl.hidden = true;
+    searchModal.clearHighlights();
+    renderer.invalidateAll();
+    syncTreeAndHotbar();
+    inspectorPanel.setTile(selectedTile);
+    liveMode.onTileSelected(selectedTile);
+    updateUI();
+    scheduleRender(true);
+  }
+
+  async function jumpToCoord(x: number, y: number, z: number): Promise<void> {
+    if (z !== doc.z) {
+      await switchOrLoadZ(z);
+    }
+    camera.x = x;
+    camera.y = y;
+    camera.zoom = Math.max(camera.zoom, 32);
+    selectedTile = { x, y };
+    inspectorPanel.setTile(selectedTile);
+    liveMode.onTileSelected(selectedTile);
+    updateStatusBar();
+    scheduleRender(true);
+  }
+
+  async function saveCurrentMap(): Promise<void> {
+    if (saving) return;
+    if (!doc.path || !doc.sha256 || api.demo) {
+      openExportDialog();
+      return;
+    }
+    if (!doc.dirty) {
+      toast(tr("saveNoChanges"));
+      return;
+    }
+
+    saving = true;
+    saveBtn.disabled = true;
+    try {
+      const payload = doc.buildSavePayload({
+        sanitize: sanitizeOnSave,
+        pruneUnusedKeys: pruneKeysOnSave,
+        dme: projectIndex?.dme,
+      });
+      const resp = await api.request<SaveMapResponse>("atelier/dmm/save", {
+        method: "POST",
+        body: payload,
+        signal,
+      });
+      if (signal.aborted) return;
+      doc.markSaved(resp.sha256);
+      try {
+        sessionStorage.removeItem(AUTOSAVE_KEY);
+      } catch {
+        // ignore
+      }
+      updateUI();
+      inspectorPanel.refresh();
+      scheduleRender(true);
+      toast(
+        tr("saveSuccess")
+          .replace("{path}", resp.path)
+          .replace("{n}", String(resp.edited_tiles)),
+      );
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 409) {
+        toast(tr("saveConflict"), true);
+        openExportDialog(tr("saveConflict"));
+      } else {
+        toast((err as Error).message || tr("error"), true);
+      }
+    } finally {
+      saving = false;
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function downloadFullDmm(): Promise<void> {
+    const payload = doc.buildExportFullPayload({
+      sanitize: sanitizeOnSave,
+      pruneUnusedKeys: pruneKeysOnSave,
+      dme: projectIndex?.dme,
+    });
+    const response = await fetch("/api/v1/atelier/dmm/export-full", {
+      method: "POST",
+      cache: "no-store",
+      credentials: "same-origin",
+      signal,
+      body: JSON.stringify(payload),
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/octet-stream",
+        ...(api.token && { Authorization: "Bearer " + api.token }),
+        ...(api.bridgeToken && { "X-DMRun-Token": api.bridgeToken }),
+      },
+    });
+    if (response.status === 401) api.onUnauthorized();
+    if (response.status === 409) throw new Error(tr("saveConflict"));
+    if (!response.ok) {
+      const errBody = await response.json().catch(() => ({}));
+      throw new Error(errBody.error ?? `HTTP ${response.status}`);
+    }
+    const blob = await response.blob();
+    downloadBlob(`${mapBasename(doc)}.dmm`, blob);
+  }
+
+  function openMapDialog(): void {
+    const filterInp = input("", "search");
+    filterInp.placeholder = tr("openMapFilter");
+    const listBox = el("div", "wb2-modal-list");
+    const previewBox = el("div", "wb2-modal-preview muted", tr("loading"));
+    const zSel = select([["1", "Z1"]], "1");
+    const openFullBtn = el("button", "primary", tr("openFullMap"));
+    openFullBtn.type = "button";
+    openFullBtn.disabled = true;
+
+    let selectedPath = "";
+    let listTimer = 0;
+
+    // Draft JSON import
+    const draftFile = input("", "file");
+    draftFile.accept = ".json";
+
+    const d = modal(
+      tr("openMap"),
+      el("div", "wb2-open-grid",
+        el("div", "stack",
+          filterInp,
+          listBox,
+        ),
+        el("div", "stack",
+          previewBox,
+          field("Z-Level", zSel),
+          openFullBtn,
+          el("hr", "wb2-hr"),
+          field(tr("importDraftJson"), draftFile),
+        ),
+      ),
+    );
+    d.classList.add("wb-dialog", "wb2-open-dialog");
+
+    const loadSummary = async (p: string) => {
+      selectedPath = p;
+      openFullBtn.disabled = true;
+      previewBox.textContent = tr("loading");
+      try {
+        const s = await api.request<MapSummary>("atelier/dmm/summary", {
+          query: { path: p, z: 1 },
+          wrap: "summary",
+          signal,
+        });
+        if (!d.open || selectedPath !== p) return;
+        zSel.replaceChildren(...s.z_levels.map((z) => new Option(`Z${z}`, String(z))));
+        const img = el("img", "wb2-open-minimap");
+        img.src = `data:image/png;base64,${s.minimap_png_base64}`;
+        previewBox.replaceChildren(
+          img,
+          el("div", "mono", `${s.width} × ${s.height} · ${s.z_levels.length} Z`),
+        );
+        openFullBtn.disabled = false;
+      } catch (e) {
+        previewBox.textContent = (e as Error).message || tr("error");
+      }
+    };
+
+    const loadList = async () => {
+      if (api.demo) {
+        listBox.replaceChildren(muted(tr("noAssets")));
+        return;
+      }
+      try {
+        const files = await api.request<{ path: string; name?: string }[]>("atelier/dmm/list", {
+          query: { q: filterInp.value.trim(), limit: 500 },
+          wrap: "files",
+          signal,
+        });
+        if (!d.open) return;
+        if (!files.length) {
+          listBox.replaceChildren(muted(tr("noMatchingTypes")));
+          return;
+        }
+        listBox.replaceChildren(
+          ...files.map((f) => {
+            const b = el("button", "file-choice" + (f.path === selectedPath ? " current" : ""), f.path);
+            b.type = "button";
+            b.onclick = () => {
+              for (const child of listBox.querySelectorAll("button")) {
+                child.classList.toggle("current", child === b);
+              }
+              void loadSummary(f.path);
+            };
+            b.ondblclick = () => {
+              if (!selectedPath) selectedPath = f.path;
+              openFullBtn.click();
+            };
+            return b;
+          }),
+        );
+        if (!selectedPath && files[0]) {
+          listBox.querySelector("button")?.classList.add("current");
+          void loadSummary(files[0].path);
+        }
+      } catch (e) {
+        listBox.replaceChildren(muted((e as Error).message || tr("error")));
+      }
+    };
+
+    filterInp.oninput = () => {
+      clearTimeout(listTimer);
+      listTimer = window.setTimeout(() => void loadList(), 150);
+    };
+
+    openFullBtn.onclick = async () => {
+      if (!selectedPath) return;
+      if (doc.dirty && !confirm(tr("discard"))) return;
+      openFullBtn.disabled = true;
+      try {
+        await openWorkspaceMap(selectedPath, Number(zSel.value) || 1);
+        d.close();
+      } catch (e) {
+        toast((e as Error).message || tr("error"), true);
+        openFullBtn.disabled = false;
+      }
+    };
+
+    draftFile.onchange = async () => {
+      const f = draftFile.files?.[0];
+      if (!f) return;
+      try {
+        const snap = JSON.parse(await f.text()) as MapDraftSnapshot;
+        if (snap.format !== "dmrun-world-doc-v2") throw new Error(tr("invalid_draft"));
+        if (doc.dirty && !confirm(tr("discard"))) return;
+        if (snap.path && !api.demo) {
+          await openWorkspaceMap(snap.path, snap.z || 1);
+        } else {
+          adoptDocument(MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1));
+        }
+        const n = doc.applyDraftSnapshot(snap);
+        onDocMutated();
+        toast(`${tr("resume")} (${n})`);
+        d.close();
+      } catch (e) {
+        toast((e as Error).message || tr("invalid_draft"), true);
+      }
+    };
+
+    d.addEventListener("close", () => clearTimeout(listTimer), { once: true });
+    void loadList();
+  }
+
+  function openNewMapDialog(): void {
+    const wInp = numeric(64, 1, 512);
+    const hInp = numeric(64, 1, 512);
+    const zInp = numeric(1, 1, 16);
+    const turfInp = input("/turf/open/space");
+    const areaInp = input("/area/space");
+    const pathInp = input("");
+    pathInp.placeholder = "maps/custom_station.dmm";
+    turfInp.className = areaInp.className = pathInp.className = "mono";
+
+    const d = modal(
+      tr("newMapTitle"),
+      form(
+        tr("createAndOpen"),
+        [
+          grid(field(tr("width"), wInp), field(tr("height"), hInp)),
+          field(tr("zLevelsCount"), zInp),
+          grid(field(tr("turfDefault"), turfInp), field(tr("areaDefault"), areaInp)),
+          !api.demo && field(tr("saveToWorkspace"), pathInp),
+        ],
+        async () => {
+          if (doc.dirty && !confirm(tr("discard"))) return;
+          const w = Math.max(1, Math.min(512, Math.floor(wInp.valueAsNumber || 32)));
+          const h = Math.max(1, Math.min(512, Math.floor(hInp.valueAsNumber || 32)));
+          const zl = Math.max(1, Math.min(16, Math.floor(zInp.valueAsNumber || 1)));
+          const turf = turfInp.value.trim() || "/turf/open/space";
+          const areaPath = areaInp.value.trim() || "/area/space";
+          const savePath = pathInp.value.trim();
+
+          if (savePath && !api.demo) {
+            await api.request("atelier/dmm/create", {
+              method: "POST",
+              body: {
+                path: savePath,
+                width: w,
+                height: h,
+                z_levels: zl,
+                turf,
+                area: areaPath,
+                tgm: true,
+              },
+              signal,
+            });
+            await openWorkspaceMap(savePath, 1);
+          } else {
+            adoptDocument(MapDocument.createBlank(w, h, zl, turf, areaPath));
+            fitCamera();
+          }
+          d.close();
+        },
+      ),
+      action(tr("demoStation"), () => {
+        if (doc.dirty && !confirm(tr("discard"))) return;
+        adoptDocument(MapDocument.createStarterStation());
+        fitCamera();
+        d.close();
       }),
     );
+    d.classList.add("wb-dialog");
   }
-  function palette() {
-    for (const [name, b] of materials) {
-      pressed(
-        b,
-        !stamp && (layer === "area" ? name === "area" : name === kind) &&
-          !["pilot", "place", "capture", "paste"].includes(tool),
-      );
-    }
-    Array.from(shelf.children).forEach((b, i) =>
-      pressed(b as HTMLButtonElement, tool === "paste" && (block?.source ?? block) === blocksFor(plan)[i])
+
+  function openExportDialog(warningMsg?: string): void {
+    const sanChk = input("", "checkbox");
+    sanChk.checked = sanitizeOnSave;
+    sanChk.onchange = () => {
+      sanitizeOnSave = sanChk.checked;
+    };
+    const pruneChk = input("", "checkbox");
+    pruneChk.checked = pruneKeysOnSave;
+    pruneChk.onchange = () => {
+      pruneKeysOnSave = pruneChk.checked;
+    };
+
+    const d = modal(
+      tr("export"),
+      warningMsg ? el("div", "wb-feedback", warningMsg) : null,
+      el("label", "check", sanChk, tr("sanitizeOnSave")),
+      el("label", "check", pruneChk, tr("pruneKeysOnSave")),
+      row(
+        !api.demo && action(tr("exportDmm"), async () => {
+          await downloadFullDmm();
+          d.close();
+        }, "primary"),
+        action(tr("exportDraft"), () => {
+          downloadDraftDoc(doc);
+          d.close();
+        }),
+      ),
     );
-    path.disabled = !!stamp;
-    path.title = path.value;
-    const placing = tool === "paste" ? block : undefined;
-    dirTag.textContent = placing ? placing.width + "×" + placing.height : glyph[dir];
-    rotateBtn.disabled = !placing && (layer !== "obj" || !!stamp || tool === "capture");
+    d.classList.add("wb-dialog");
   }
-  function update() {
-    frame.dataset.mode = live() ? "play" : play ? "loading" : "build";
-    frame.dataset.tool = tool;
-    document.documentElement.dataset.worldDirty = frame.dataset.dirty = String(plan.dirty);
-    title.textContent = plan.source?.path.split(/[\\/]/).at(-1) ??
-      (plan.sample ? tr("station") : tr("untitled"));
-    title.title = plan.source?.path ?? title.textContent;
-    guide.hidden = !plan.sample || !!play;
-    const z = plan.source?.z ?? 1;
-    detail.textContent = plan.width + " × " + plan.height + "  ·  Z " + z;
-    // The first pointer changes dimensions to coordinates. Reserve their
-    // longest label so wrapping the footer cannot move the map mid-stroke.
-    const positionWidth = positionLabel({ x: plan.width, y: plan.height }).length;
-    coord.style.inlineSize = positionWidth + "ch";
-    status.textContent = tr(live() ? api.demo ? "offline" : "live" : play ? "loading" : "build");
-    status.title = tr("safe");
-    hint.textContent = tr(toolHint(tool, live()));
-    controls.textContent = tr(live() ? "walkHint" : "mouseHint");
-    canvas.setAttribute("aria-label", [status.textContent, hint.textContent, controls.textContent].join(" · "));
-    playBtn.hidden = !!play;
-    stopBtn.hidden = !play;
-    playTools.hidden = !live();
-    undo.disabled = !plan.canUndo;
-    redo.disabled = !plan.canRedo;
-    groupTools.forEach((b, i) => pressed(b, tools[i] === tool));
-    pressed(pilot, tool === "pilot");
-    pressed(place, tool === "place");
-    palette();
-    view.draw();
-  }
-  function inspector() {
-    const p = currentTile(plan, selected, play?.player);
-    const i = index(p, plan.width), tile = plan.tiles[i];
-    layers.replaceChildren(el("h3", "", tr("select")), mono(format(p)));
-    if (!tile) {
-      layers.append(muted(tr("hole")));
+
+  function launchLiveMode(): void {
+    const hook = (window as unknown as {
+      __dmrunLiveMapping?: { open?: (ctx: { doc: MapDocument; camera: MapCamera }) => void };
+    }).__dmrunLiveMapping;
+    if (hook?.open) {
+      hook.open({ doc, camera });
       return;
     }
-    const record = (
-      name: string,
-      value: string,
-      description: string,
-      select: () => void,
-      ...actions: HTMLElement[]
-    ) => {
-      const b = el("button", "wb-value", el("span", "", name), mono(value));
-      b.type = "button";
-      b.onclick = select;
-      b.title = value;
-      const part = el("div", "wb-part", b);
-      if (actions.length) part.append(group(...actions));
-      if (description) part.append(el("small", "mono", description));
-      layers.append(part);
-    };
-    const stack = plan.original(tile);
-    for (const key of ["turf", "area"] as const) {
-      const value = plan.path(tile, key);
-      const k = key === "area" ? "area" : material(value);
-      const vars = stack.find((p) => p.kind === key && p.path === value)?.vars ?? [];
-      record(tr(k), value, vars.map((v) => v.key + " = " + v.value).join(" · "), () => choose(k, value));
+    liveMode.toggleBar();
+  }
+
+  // --- Camera & Tools Helpers ---
+  function fitCamera(): void {
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width || 640;
+    const h = rect.height || 480;
+    camera.x = doc.width / 2 + 0.5;
+    camera.y = doc.height / 2 + 0.5;
+    const fitZoom = Math.min((w * 0.92) / doc.width, (h * 0.92) / doc.height);
+    camera.zoom = Math.max(4, Math.min(64, fitZoom));
+    updateStatusBar();
+    scheduleRender(true);
+  }
+
+  function zoomBy(factor: number, clientX?: number, clientY?: number): void {
+    const rect = canvas.getBoundingClientRect();
+    const nextZoom = Math.max(4, Math.min(192, camera.zoom * factor));
+    if (nextZoom === camera.zoom) return;
+    if (clientX !== undefined && clientY !== undefined && rect.width > 0 && rect.height > 0) {
+      const dxPx = clientX - (rect.left + rect.width / 2);
+      const dyPx = clientY - (rect.top + rect.height / 2);
+      const wx = camera.x + dxPx / camera.zoom;
+      const wy = camera.y - dyPx / camera.zoom;
+      camera.zoom = nextZoom;
+      camera.x = wx - dxPx / nextZoom;
+      camera.y = wy + dyPx / nextZoom;
+    } else {
+      camera.zoom = nextZoom;
     }
-    const objects = plan.objects(tile);
-    objects.forEach((o, j) => {
-      const obj = plan.object(tile, o);
-      const k = fixture(obj.path);
-      const indexedDir = icons?.types.get(obj.path)?.dir;
-      const rotated = rotateObject(plan, tile, o, indexedDir);
-      const facing = o.dir ?? (obj.vars.some((v) => v.key === "dir") ? obj.dir : indexedDir);
-      const mutate = (rotate: boolean) => {
-        const changedObjects = [...objects];
-        if (rotate) {
-          if (!rotated) return;
-          changedObjects[j] = rotated;
-        } else changedObjects.splice(j, 1);
-        try {
-          changed(plan.edit([i], (t) => plan.withObjects(t, changedObjects)));
-        } catch (e) {
-          toast(tr((e as Error).message), true);
-        }
-        focus();
-      };
-      const rotate = button("rotate", () => mutate(true));
-      rotate.disabled = !rotated;
-      if (!rotated) rotate.title = tr("unknownDirection");
-      record(
-        tr(k) + (facing !== undefined && glyph[facing] ? " " + glyph[facing] : ""),
-        obj.path,
-        obj.vars.filter((v) => !rotated || v.key !== "dir").map((v) => v.key + " = " + v.value).join(" · "),
-        () => choose(k, obj.path, cardinal(facing ?? 2)),
-        rotate,
-        button("remove", () => mutate(false)),
+    updateStatusBar();
+    scheduleRender(false);
+  }
+
+  function setTool(next: ToolId): void {
+    tool = next;
+    frame.dataset.tool = next;
+    connectBar.hidden = next !== "connect";
+    if (next === "connect") renderConnectBar();
+    updateUI();
+    scheduleRender(false);
+  }
+
+  function rotateActive(): void {
+    if (tool === "paste" && clipboard) {
+      clipboard = rotateBlockCW(clipboard, projectIndex);
+      scheduleRender(false);
+      updateUI();
+      return;
+    }
+    if (activeStamp) {
+      activeStamp = activeStamp.map((p) => rotatePrefabCW(p, projectIndex));
+      updateUI();
+      scheduleRender(false);
+      return;
+    }
+    // Rotate explicit dir (or start from meta/default 2)
+    const curDir = parseNumericVar(activeBrush, "dir") ?? projectIndex?.types[activeBrush.path]?.dir ?? 2;
+    const nextDir = ({ 1: 4, 4: 2, 2: 8, 8: 1, 5: 6, 6: 10, 10: 9, 9: 5 } as Record<number, number>)[curDir] ?? 2;
+    activeBrush = {
+      ...clonePrefab(activeBrush),
+      vars: [
+        ...activeBrush.vars.filter((v) => v.key !== "dir"),
+        { key: "dir", value: String(nextDir) },
+      ],
+    };
+    updateUI();
+    scheduleRender(false);
+  }
+
+  function mirrorActive(axis: "h" | "v"): void {
+    if (tool === "paste" && clipboard) {
+      clipboard = axis === "h"
+        ? mirrorBlockH(clipboard, projectIndex)
+        : mirrorBlockV(clipboard, projectIndex);
+      scheduleRender(false);
+      updateUI();
+      return;
+    }
+    if (activeStamp) {
+      activeStamp = activeStamp.map((p) =>
+        axis === "h" ? mirrorPrefabH(p, projectIndex) : mirrorPrefabV(p, projectIndex)
       );
-    });
-    for (const part of stack) {
-      if (!["area", "obj", "turf"].includes(part.kind)) layers.append(mono(part.path));
+      updateUI();
+      scheduleRender(false);
+      return;
     }
-    layers.append(button("stamp", () => pick(p), true, "P"));
+    activeBrush = axis === "h"
+      ? mirrorPrefabH(activeBrush, projectIndex)
+      : mirrorPrefabV(activeBrush, projectIndex);
+    updateUI();
+    scheduleRender(false);
   }
-  function locateTile(p: Pos) {
-    selected = p;
-    view.select(p);
-    view.center(p);
-    chooseTool("inspect");
-    canvas.scrollIntoView({ block: "nearest" });
+
+  function paintSingleTile(x: number, y: number): boolean {
+    if (!doc.contains(x, y)) return false;
+    if (activeStamp) {
+      return doc.setTileStack(x, y, activeStamp);
+    }
+    return doc.paintPrefab(x, y, activeBrush, smartReplace ? "replace_same" : "add", projectIndex, filter);
   }
-  function review() {
-    view.cancel();
-    compare(signal, plan, original, locateTile);
+
+  function pickAt(x: number, y: number, wholeStamp: boolean): void {
+    if (!doc.contains(x, y)) return;
+    if (wholeStamp) {
+      const st = cloneStack(doc.getStack(x, y));
+      if (!st) return;
+      activeStamp = st;
+      toast(`${tr("stamp")} (${x}, ${y})`);
+    } else {
+      const picked = doc.pickTopVisible(x, y, filter, projectIndex);
+      if (!picked) return;
+      activeStamp = null;
+      activeBrush = picked;
+      treePanel.revealPath(picked.path);
+    }
+    if (tool === "erase" || tool === "inspect" || tool === "pan" || tool === "paste" || tool === "connect") {
+      setTool("brush");
+    } else {
+      updateUI();
+    }
+    scheduleRender(false);
   }
-  function check() {
-    view.cancel();
-    const { reachable, passable, findings, start } = checkPlan(plan);
-    const rows = el("div", "wb-checks");
-    const stats = el(
-      "div",
-      "wb-summary",
-      el("strong", "", tr("reachable")),
-      mono(reachable + " / " + passable),
-    );
-    const d = dialog("checkMap", signal, stats, muted(tr("checkNote")), rows, muted(tr("safe")));
-    const locate = (i: number) => {
-      const p = pos(i, plan.width);
-      const b = action(tr("locate") + " · " + format(p), () => {
-        d.close();
-        locateTile(p);
-      });
-      b.dataset.tile = String(i);
-      return b;
-    };
-    if (start !== undefined) stats.append(locate(start));
-    if (!findings.length) rows.append(el("p", "", tr("noIssues")));
-    for (const f of findings) {
-      const item = el("div", "wb-finding", el("span", "", tr(f.key)));
-      item.dataset.check = f.key;
-      item.dataset.level = f.level;
-      if (f.indices.length) {
-        const here = selected ? f.indices.indexOf(index(selected, plan.width)) : -1;
-        const next = (here + 1) % f.indices.length;
-        item.append(group(mono((next + 1) + " / " + f.indices.length), locate(f.indices[next])));
+
+  function onDocMutated(): void {
+    updateUI();
+    inspectorPanel.refresh();
+    liveMode.notifyDocDirtyChanged();
+    queueAutosave();
+    scheduleRender(true);
+  }
+
+  // --- Pointer / Gesture State Machine ---
+  interface ActiveDrag {
+    pointerId: number;
+    kind: "pan" | "brush" | "line" | "connect" | "rect" | "rect_outline" | "erase_free" | "erase_rect" | "select";
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    startClientX: number;
+    startClientY: number;
+    startCamX: number;
+    startCamY: number;
+    moved: boolean;
+    connectPoints?: TilePoint[];
+    connectHorizFirst?: boolean;
+  }
+
+  let drag: ActiveDrag | null = null;
+  const activePointers = new Map<number, PointerEvent>();
+  let pinchState: { dist: number; zoom: number; midX: number; midY: number } | null = null;
+
+  function clientToTile(clientX: number, clientY: number): { x: number; y: number } {
+    const tPos = renderer.screenToTile(clientX, clientY, camera);
+    // Fallback calculation if renderer stub is active before Agent 3 connects
+    const rect = canvas.getBoundingClientRect();
+    if (
+      tPos.x === 1 && tPos.y === 1 &&
+      rect.width > 0 && rect.height > 0 &&
+      Math.hypot(camera.x - 1, camera.y - 1) > 1.5
+    ) {
+      const dx = (clientX - (rect.left + rect.width / 2)) / camera.zoom;
+      const dy = (rect.top + rect.height / 2 - clientY) / camera.zoom;
+      return { x: Math.floor(camera.x + dx + 0.5), y: Math.floor(camera.y + dy + 0.5) };
+    }
+    return tPos;
+  }
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault(), { signal });
+
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = Math.pow(1.0018, -e.deltaY);
+    zoomBy(factor, e.clientX, e.clientY);
+  }, { passive: false, signal });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    focusCanvas();
+    activePointers.set(e.pointerId, e);
+
+    // Two-finger pinch zoom
+    if (activePointers.size === 2) {
+      if (drag) {
+        if (drag.kind === "brush" || drag.kind === "erase_free") doc.commitBatch();
+        drag = null;
       }
-      rows.append(item);
+      const [a, b] = Array.from(activePointers.values());
+      pinchState = {
+        dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+        zoom: camera.zoom,
+        midX: (a.clientX + b.clientX) / 2,
+        midY: (a.clientY + b.clientY) / 2,
+      };
+      return;
     }
-  }
-  function changed(indices: number[]) {
-    if (!indices.length) return;
-    if (play && !live()) stop(false);
-    if (live()) {
-      void command({
-        op: "patch",
-        edits: indices.map((i) => ({ ...pos(i, plan.width), cell: plan.cells[i] })),
+
+    canvas.setPointerCapture(e.pointerId);
+    const tile = clientToTile(e.clientX, e.clientY);
+    hoverTile = doc.contains(tile.x, tile.y) ? tile : null;
+
+    // Middle button, Right button, Space+Left, or Pan tool -> Pan
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && (spaceHeld || tool === "pan"))) {
+      drag = {
+        pointerId: e.pointerId,
+        kind: "pan",
+        startX: tile.x,
+        startY: tile.y,
+        lastX: tile.x,
+        lastY: tile.y,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startCamX: camera.x,
+        startCamY: camera.y,
+        moved: false,
+      };
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    // Hold Alt -> Eyedropper (Shift+Alt picks full tile stamp!)
+    if (altHeld || e.altKey) {
+      pickAt(tile.x, tile.y, e.shiftKey);
+      return;
+    }
+
+    // Hold X -> Quick Eraser
+    if (xHeld) {
+      if (e.ctrlKey || e.metaKey) {
+        drag = {
+          pointerId: e.pointerId,
+          kind: "erase_rect",
+          startX: tile.x,
+          startY: tile.y,
+          lastX: tile.x,
+          lastY: tile.y,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startCamX: camera.x,
+          startCamY: camera.y,
+          moved: false,
+        };
+      } else {
+        doc.beginBatch("quick_erase");
+        if (doc.eraseTopVisible(tile.x, tile.y, filter, projectIndex)) {
+          onDocMutated();
+        }
+        drag = {
+          pointerId: e.pointerId,
+          kind: "erase_free",
+          startX: tile.x,
+          startY: tile.y,
+          lastX: tile.x,
+          lastY: tile.y,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startCamX: camera.x,
+          startCamY: camera.y,
+          moved: false,
+        };
+      }
+      scheduleRender(false);
+      return;
+    }
+
+    // Inspect tool
+    if (tool === "inspect") {
+      if (doc.contains(tile.x, tile.y)) {
+        selectedTile = { x: tile.x, y: tile.y };
+        inspectorPanel.setTile(selectedTile);
+        liveMode.onTileSelected(selectedTile);
+        scheduleRender(false);
+      }
+      return;
+    }
+
+    // Smart Pipe / Cable / Disposal Auto-Connect tool
+    if (tool === "connect") {
+      drag = {
+        pointerId: e.pointerId,
+        kind: "connect",
+        startX: tile.x,
+        startY: tile.y,
+        lastX: tile.x,
+        lastY: tile.y,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startCamX: camera.x,
+        startCamY: camera.y,
+        moved: false,
+        connectPoints: doc.contains(tile.x, tile.y) ? [{ x: tile.x, y: tile.y }] : [],
+      };
+      scheduleRender(false);
+      return;
+    }
+
+    // Paste tool
+    if (tool === "paste") {
+      if (clipboard && doc.contains(tile.x, tile.y)) {
+        const changed = doc.pasteBlock(tile.x, tile.y, clipboard, pasteMergeMode, projectIndex);
+        if (changed > 0) onDocMutated();
+      }
+      return;
+    }
+
+    // Fill tool
+    if (tool === "fill") {
+      if (!doc.contains(tile.x, tile.y)) return;
+      const originStack = doc.getStack(tile.x, tile.y);
+      if (!originStack) return;
+      const targetKind = activeStamp ? "turf" : activeBrush.kind;
+      const targetMatch = targetKind === "area"
+        ? originStack.find((p) => p.kind === "area")?.path
+        : originStack.find((p) => p.kind === "turf")?.path;
+      const pts = floodFillPoints(doc, tile.x, tile.y, (st) => {
+        if (!st) return false;
+        const p = targetKind === "area"
+          ? st.find((a) => a.kind === "area")?.path
+          : st.find((a) => a.kind === "turf")?.path;
+        return p === targetMatch;
       });
+      if (pts.length > 0) {
+        doc.beginBatch("fill");
+        let changed = 0;
+        for (const pt of pts) {
+          if (paintSingleTile(pt.x, pt.y)) changed++;
+        }
+        doc.commitBatch();
+        if (changed > 0) onDocMutated();
+      }
+      return;
     }
-    notice.textContent = "";
-    update();
-    inspector();
-  }
-  function history(redo: boolean) {
-    view.cancel();
-    changed(plan.history(redo));
-    focus();
-  }
-  function use(at?: Pos) {
-    void command(at ? { op: "use", x: at.x, y: at.y } : { op: "useAhead" });
-  }
-  function fail(error: unknown) {
-    stop(false);
-    const message = (error as Error).message;
-    const reason = message === "no_walkable_cell"
-      ? "no_walkable_tile"
-      : message === "too_many_props"
-      ? "too_many_objects"
-      : message;
-    notice.textContent = ["no_walkable_tile", "too_many_objects"].includes(reason) ? tr(reason) : tr("lost");
-    toast(tr("lost") + " " + tr(reason), true);
-  }
-  async function command(action: Action) {
-    const active = play;
-    if (!active?.player) return;
-    try {
-      const event = await active.send(action);
-      if (!event || play !== active || signal.aborted) return;
-      if (event === "look") return;
-      notice.textContent = event === "moved" ? "" : tr(event);
-      const { x, y, dir } = active.player;
-      frame.dataset.player = [x, y, dir].join(",");
-      if (["move", "place"].includes(action.op) || event === "relocated") view.center(active.player, false);
-      if (!selected) inspector();
-      view.draw();
-    } catch (e) {
-      if (play === active && !signal.aborted) fail(e);
+
+    // Select tool
+    if (tool === "select") {
+      drag = {
+        pointerId: e.pointerId,
+        kind: "select",
+        startX: tile.x,
+        startY: tile.y,
+        lastX: tile.x,
+        lastY: tile.y,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startCamX: camera.x,
+        startCamY: camera.y,
+        moved: false,
+      };
+      selection = { x: tile.x, y: tile.y, width: 1, height: 1 };
+      scheduleRender(false);
+      return;
     }
-  }
-  async function start() {
-    if (play) return;
-    // Delayed session cleanup belongs to the credentials that opened it.
-    const owner = { ...api };
-    const active = play = new Playtest(
-      plan,
-      owner.demo ? undefined : (payload) =>
-        owner.request("atelier/world", {
-          method: "POST",
-          body: payload,
-          signal: AbortSignal.timeout(12000),
-        }),
-    );
-    view.cancel();
-    notice.textContent = "";
-    update();
-    try {
-      await active.start();
-      if (active !== play || signal.aborted || !active.player) return;
-      const { x, y, dir } = active.player;
-      frame.dataset.player = [x, y, dir].join(",");
-      chooseTool("pilot");
-      view.center(active.player, false);
-      notice.textContent = tr("loaded");
-      // The launch button may be a full screen above the movement controls.
-      dpad.parentElement?.scrollIntoView({ block: "nearest" });
-    } catch (e) {
-      if (play === active && !signal.aborted) fail(e);
+
+    // Erase tool (drag = rect erase, click = single erase!)
+    if (tool === "erase") {
+      drag = {
+        pointerId: e.pointerId,
+        kind: "erase_rect",
+        startX: tile.x,
+        startY: tile.y,
+        lastX: tile.x,
+        lastY: tile.y,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startCamX: camera.x,
+        startCamY: camera.y,
+        moved: false,
+      };
+      scheduleRender(false);
+      return;
     }
-  }
-  function stop(refocus = true) {
-    play?.stop();
-    play = undefined;
-    delete frame.dataset.player;
-    if (tool === "pilot" || tool === "place") tool = "brush";
-    view.cancel();
-    notice.textContent = "";
-    update();
-    inspector();
-    if (refocus) focus();
-  }
-  const file = files(signal, () => plan, (next) => {
-    stop(false);
-    plan = next;
-    original = baseline(plan);
-    if (icons) {
-      const types = icons.types;
-      icons.dispose();
-      icons = new ProjectIcons(types, () => view.draw());
+
+    // Shape modifiers in brush tool: Shift-drag = Line, Ctrl-drag = Box
+    const effectiveShape: ActiveDrag["kind"] =
+      tool === "line" || (tool === "brush" && e.shiftKey)
+        ? "line"
+        : tool === "rect" || (tool === "brush" && (e.ctrlKey || e.metaKey))
+        ? "rect"
+        : tool === "rect_outline"
+        ? "rect_outline"
+        : "brush";
+
+    if (effectiveShape === "brush") {
+      doc.beginBatch("paint");
+      if (paintSingleTile(tile.x, tile.y)) {
+        selectedTile = { x: tile.x, y: tile.y };
+        liveMode.onTileSelected(selectedTile);
+        onDocMutated();
+      }
     }
-    setDisplay(modes[0]);
-    workspace = plan;
-    block = undefined;
-    renderShelf();
-    selected = stamp = undefined;
-    reloadPaths();
-    view.reset();
-    choose("wall");
-  }, update);
-  const area = button("area", () => choose("area"), true);
-  materials.set("area", area);
-  function applyPath(p: string) {
-    if (p.startsWith("/obj/") || p === "/obj") choose(fixture(p), p, dir);
-    else if (p.startsWith("/area/") || p === "/area") choose("area", p);
-    else if (p.startsWith("/turf/") || p === "/turf") choose(material(p), p);
-  }
-  path.onchange = () => applyPath(path.value.trim());
-  path.onkeydown = (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      path.blur();
-      focus();
+
+    drag = {
+      pointerId: e.pointerId,
+      kind: effectiveShape,
+      startX: tile.x,
+      startY: tile.y,
+      lastX: tile.x,
+      lastY: tile.y,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startCamX: camera.x,
+      startCamY: camera.y,
+      moved: false,
+    };
+    scheduleRender(false);
+  }, { signal });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, e);
+    }
+
+    if (pinchState && activePointers.size === 2) {
+      const [a, b] = Array.from(activePointers.values());
+      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+      const midX = (a.clientX + b.clientX) / 2;
+      const midY = (a.clientY + b.clientY) / 2;
+      const nextZoom = Math.max(4, Math.min(192, pinchState.zoom * (dist / pinchState.dist)));
+      const dx = midX - pinchState.midX;
+      const dy = midY - pinchState.midY;
+      camera.zoom = nextZoom;
+      camera.x -= dx / camera.zoom;
+      camera.y += dy / camera.zoom;
+      pinchState.midX = midX;
+      pinchState.midY = midY;
+      updateStatusBar();
+      scheduleRender(false);
+      return;
+    }
+
+    const tile = clientToTile(e.clientX, e.clientY);
+    const nextHover = doc.contains(tile.x, tile.y) ? tile : null;
+    const hoverChanged =
+      hoverTile?.x !== nextHover?.x || hoverTile?.y !== nextHover?.y;
+    hoverTile = nextHover;
+
+    if (!drag || drag.pointerId !== e.pointerId) {
+      if (hoverChanged) {
+        updateStatusBar();
+        scheduleRender(false);
+      }
+      return;
+    }
+
+    if (Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) > 4) {
+      drag.moved = true;
+    }
+
+    if (drag.kind === "pan") {
+      camera.x = drag.startCamX - (e.clientX - drag.startClientX) / camera.zoom;
+      camera.y = drag.startCamY + (e.clientY - drag.startClientY) / camera.zoom;
+      scheduleRender(false);
+      return;
+    }
+
+    if (tile.x === drag.lastX && tile.y === drag.lastY) return;
+
+    if (drag.kind === "brush") {
+      const pts = linePoints(drag.lastX, drag.lastY, tile.x, tile.y);
+      let changed = false;
+      for (const pt of pts) {
+        if (paintSingleTile(pt.x, pt.y)) changed = true;
+      }
+      drag.lastX = tile.x;
+      drag.lastY = tile.y;
+      if (changed) onDocMutated();
+      else scheduleRender(false);
+      return;
+    }
+
+    if (drag.kind === "erase_free") {
+      const pts = linePoints(drag.lastX, drag.lastY, tile.x, tile.y);
+      let changed = false;
+      for (const pt of pts) {
+        if (doc.eraseTopVisible(pt.x, pt.y, filter, projectIndex)) changed = true;
+      }
+      drag.lastX = tile.x;
+      drag.lastY = tile.y;
+      if (changed) onDocMutated();
+      else scheduleRender(false);
+      return;
+    }
+
+    drag.lastX = tile.x;
+    drag.lastY = tile.y;
+
+    if (drag.kind === "connect") {
+      if (drag.connectHorizFirst === undefined && (tile.x !== drag.startX || tile.y !== drag.startY)) {
+        drag.connectHorizFirst = Math.abs(tile.x - drag.startX) >= Math.abs(tile.y - drag.startY);
+      }
+      if (e.shiftKey) {
+        drag.connectPoints = manhattanPoints(
+          drag.startX,
+          drag.startY,
+          tile.x,
+          tile.y,
+          drag.connectHorizFirst,
+        ).filter((p) => doc.contains(p.x, p.y));
+      } else {
+        const base = drag.connectPoints?.length ? drag.connectPoints : [{ x: drag.startX, y: drag.startY }];
+        drag.connectPoints = appendOrthogonalStep(base, tile.x, tile.y).filter((p) => doc.contains(p.x, p.y));
+      }
+      updateStatusBar();
+      scheduleRender(false);
+      return;
+    }
+
+    if (drag.kind === "select") {
+      const minX = Math.max(1, Math.min(drag.startX, drag.lastX));
+      const maxX = Math.min(doc.width, Math.max(drag.startX, drag.lastX));
+      const minY = Math.max(1, Math.min(drag.startY, drag.lastY));
+      const maxY = Math.min(doc.height, Math.max(drag.startY, drag.lastY));
+      selection = { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 };
+    }
+
+    updateStatusBar();
+    scheduleRender(false);
+  }, { signal });
+
+  const finishPointer = (e: PointerEvent, canceled: boolean) => {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) pinchState = null;
+
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const cur = drag;
+    drag = null;
+
+    if (canceled) {
+      if (cur.kind === "brush" || cur.kind === "erase_free") doc.commitBatch();
+      scheduleRender(false);
+      return;
+    }
+
+    if (cur.kind === "pan") {
+      // Quick right-click cancels paste mode cleanly
+      if (e.button === 2 && !cur.moved && tool === "paste") {
+        setTool("brush");
+      }
+      return;
+    }
+
+    if (cur.kind === "brush" || cur.kind === "erase_free") {
+      doc.commitBatch();
+      scheduleRender(true);
+      return;
+    }
+
+    if (cur.kind === "line") {
+      const pts = linePoints(cur.startX, cur.startY, cur.lastX, cur.lastY);
+      doc.beginBatch("line");
+      let changed = 0;
+      for (const pt of pts) {
+        if (paintSingleTile(pt.x, pt.y)) changed++;
+      }
+      doc.commitBatch();
+      if (changed > 0) onDocMutated();
+      else scheduleRender(false);
+      return;
+    }
+
+    if (cur.kind === "connect") {
+      const pts = cur.connectPoints?.length ? cur.connectPoints : [{ x: cur.startX, y: cur.startY }];
+      const cfg = getActiveSmartConfig();
+      const count = applySmartStroke(doc, pts, cfg, projectIndex);
+      if (count > 0) {
+        selectedTile = { x: pts[pts.length - 1].x, y: pts[pts.length - 1].y };
+        inspectorPanel.setTile(selectedTile);
+        liveMode.onTileSelected(selectedTile);
+        onDocMutated();
+      } else {
+        scheduleRender(false);
+      }
+      return;
+    }
+
+    if (cur.kind === "rect" || cur.kind === "rect_outline") {
+      const pts = rectPoints(cur.startX, cur.startY, cur.lastX, cur.lastY, cur.kind === "rect");
+      doc.beginBatch(cur.kind);
+      let changed = 0;
+      for (const pt of pts) {
+        if (paintSingleTile(pt.x, pt.y)) changed++;
+      }
+      doc.commitBatch();
+      if (changed > 0) onDocMutated();
+      else scheduleRender(false);
+      return;
+    }
+
+    if (cur.kind === "erase_rect") {
+      const count = doc.eraseRect(cur.startX, cur.startY, cur.lastX, cur.lastY, filter, projectIndex);
+      if (count > 0) onDocMutated();
+      else scheduleRender(false);
+      return;
+    }
+
+    if (cur.kind === "select" && selection) {
+      const x1 = selection.x;
+      const y1 = selection.y;
+      const x2 = selection.x + selection.width - 1;
+      const y2 = selection.y + selection.height - 1;
+      clipboard = doc.copyRegion(x1, y1, x2, y2);
+      selectedTile = { x: x1, y: y1 };
+      inspectorPanel.setTile(selectedTile);
+      liveMode.onTileSelected(selectedTile);
+      updateUI();
+      if (leftTab === "prefabs") renderPrefabsPane();
+      toast(
+        tr("clipboardReady")
+          .replace("{w}", String(clipboard.width))
+          .replace("{h}", String(clipboard.height)),
+      );
+      scheduleRender(false);
     }
   };
-  const palettePanel = el(
-    "aside",
-    "wb-palette",
-    swatches("terrain", grounds),
-    swatches("fixtures", props.filter((k) => k !== "unknown")),
-    group(area, rotateBtn),
-    el("label", "field", el("span", "", tr("pathHint")), path, choices),
-    !api.demo && el("div", "wb-icons", library, project, iconStatus),
-    copies,
-  );
-  const dpad = el("div", "wb-pad");
-  for (
-    const [direction, label] of [[8, "moveLeft"], [1, "moveUp"], [2, "moveDown"], [4, "moveRight"]] as const
-  ) {
-    const b = el("button", "", glyph[direction]);
-    b.setAttribute("aria-label", tr(label));
-    b.type = "button";
-    b.onclick = () => {
-      void command({ op: "move", dir: direction });
-      focus();
+
+  canvas.addEventListener("pointerup", (e) => finishPointer(e, false), { signal });
+  canvas.addEventListener("pointercancel", (e) => finishPointer(e, true), { signal });
+  canvas.addEventListener("pointerleave", () => {
+    if (!drag) {
+      hoverTile = null;
+      updateStatusBar();
+      scheduleRender(false);
+    }
+  }, { signal });
+
+  // --- Keyboard Shortcuts & Modifier States (Alt Eyedropper, X Quick Eraser, Space Pan) ---
+  window.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+
+    // Global Ctrl shortcuts even if focus is in sidebars
+    if (mod && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      void saveCurrentMap();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchModal.open(activeBrush.path);
+      return;
+    }
+    if (mod && e.key.toLowerCase() === "o") {
+      e.preventDefault();
+      openMapDialog();
+      return;
+    }
+
+    if (isInputFocused(e.target)) return;
+
+    if (e.key === "Alt") {
+      if (!altHeld) {
+        altHeld = true;
+        updateModifierBadge();
+        scheduleRender(false);
+      }
+      return;
+    }
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (!spaceHeld) {
+        spaceHeld = true;
+        frame.classList.add("wb2-panning");
+      }
+      return;
+    }
+    if (!mod && e.key.toLowerCase() === "x" && !e.repeat) {
+      xHeld = true;
+      updateModifierBadge();
+      scheduleRender(false);
+      return;
+    }
+
+    if (mod) {
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        if (doc.undo()) onDocMutated();
+      } else if (k === "y" || (k === "z" && e.shiftKey)) {
+        e.preventDefault();
+        if (doc.redo()) onDocMutated();
+      } else if (k === "c") {
+        e.preventDefault();
+        if (selection) {
+          clipboard = doc.copyRegion(
+            selection.x,
+            selection.y,
+            selection.x + selection.width - 1,
+            selection.y + selection.height - 1,
+          );
+          toast(
+            tr("clipboardReady")
+              .replace("{w}", String(clipboard.width))
+              .replace("{h}", String(clipboard.height)),
+          );
+          updateUI();
+        } else if (selectedTile) {
+          clipboard = doc.copyRegion(selectedTile.x, selectedTile.y, selectedTile.x, selectedTile.y);
+          updateUI();
+        }
+      } else if (k === "x") {
+        e.preventDefault();
+        if (selection) {
+          const x1 = selection.x;
+          const y1 = selection.y;
+          const x2 = x1 + selection.width - 1;
+          const y2 = y1 + selection.height - 1;
+          clipboard = doc.copyRegion(x1, y1, x2, y2);
+          doc.eraseRect(x1, y1, x2, y2, filter, projectIndex);
+          onDocMutated();
+        }
+      } else if (k === "v") {
+        if (clipboard) {
+          e.preventDefault();
+          setTool("paste");
+        }
+      }
+      return;
+    }
+
+    // Number keys 1..9 -> Hotbar slots
+    if (e.key >= "1" && e.key <= "9") {
+      e.preventDefault();
+      hotbar.selectSlot(Number(e.key) - 1);
+      return;
+    }
+    if (e.key === "[") {
+      e.preventDefault();
+      hotbar.stepPage(-1);
+      return;
+    }
+    if (e.key === "]") {
+      e.preventDefault();
+      hotbar.stepPage(1);
+      return;
+    }
+
+    switch (e.key.toLowerCase()) {
+      case "b": setTool("brush"); break;
+      case "l": setTool("line"); break;
+      case "c": setTool("connect"); break;
+      case "r":
+        if (tool === "paste" || e.shiftKey) rotateActive();
+        else setTool("rect");
+        break;
+      case "f": setTool("fill"); break;
+      case "e": setTool("erase"); break;
+      case "s": setTool("select"); break;
+      case "v":
+        if (clipboard) setTool("paste");
+        break;
+      case "i": setTool("inspect"); break;
+      case "p": {
+        const target = hoverTile ?? selectedTile;
+        if (target) pickAt(target.x, target.y, e.shiftKey);
+        break;
+      }
+      case "q": rotateActive(); break;
+      case "h": mirrorActive("h"); break;
+      case "j": mirrorActive("v"); break;
+      case "g":
+        showGrid = !showGrid;
+        updateUI();
+        scheduleRender(false);
+        break;
+      case "0": fitCamera(); break;
+      case "delete":
+      case "backspace":
+        if (selection) {
+          e.preventDefault();
+          const c = doc.eraseRect(
+            selection.x,
+            selection.y,
+            selection.x + selection.width - 1,
+            selection.y + selection.height - 1,
+            filter,
+            projectIndex,
+          );
+          if (c > 0) onDocMutated();
+        }
+        break;
+      case "escape":
+        if (drag) {
+          if (drag.kind === "brush" || drag.kind === "erase_free") doc.commitBatch();
+          drag = null;
+        } else if (searchModal.isOpen) {
+          searchModal.close();
+        } else if (!layerPopover.hidden) {
+          layerPopover.hidden = true;
+          layersBtn.setAttribute("aria-pressed", "false");
+        } else if (tool === "paste") {
+          setTool("brush");
+        } else if (selection) {
+          selection = null;
+        } else if (frame.classList.contains("wb-focus")) {
+          focusBtn.click();
+        }
+        scheduleRender(false);
+        break;
+    }
+  }, { signal });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.key === "Alt") {
+      altHeld = false;
+      updateModifierBadge();
+      scheduleRender(false);
+    } else if (e.code === "Space") {
+      spaceHeld = false;
+      frame.classList.remove("wb2-panning");
+    } else if (e.key.toLowerCase() === "x") {
+      xHeld = false;
+      updateModifierBadge();
+      scheduleRender(false);
+    }
+  }, { signal });
+
+  window.addEventListener("blur", () => {
+    altHeld = false;
+    xHeld = false;
+    spaceHeld = false;
+    frame.classList.remove("wb2-panning");
+    updateModifierBadge();
+    scheduleRender(false);
+  }, { signal });
+
+  // --- Ghost & Frame Rendering ---
+  function buildHoverAndGhost(): { hover: HoverHighlight | null; ghost: GhostPreview | null } {
+    if (!hoverTile && !drag) return { hover: null, ghost: null };
+
+    if (altHeld && hoverTile) {
+      return {
+        hover: { x: hoverTile.x, y: hoverTile.y, color: "pick" },
+        ghost: { points: [hoverTile], valid: true, mode: "pick" },
+      };
+    }
+
+    if (drag) {
+      if (drag.kind === "line") {
+        const pts = linePoints(drag.startX, drag.startY, drag.lastX, drag.lastY);
+        return {
+          hover: hoverTile ? { x: hoverTile.x, y: hoverTile.y, color: "hover" } : null,
+          ghost: {
+            points: pts,
+            valid: true,
+            mode: "line",
+            prefabs: activeStamp ?? [activeBrush],
+          },
+        };
+      }
+      if (drag.kind === "connect") {
+        const pts = drag.connectPoints?.length ? drag.connectPoints : [{ x: drag.startX, y: drag.startY }];
+        const cfg = getActiveSmartConfig();
+        const previews = previewSmartStroke(pts, cfg, projectIndex);
+        const rep = previews.length ? [previews[Math.floor(previews.length / 2)]] : undefined;
+        return {
+          hover: hoverTile ? { x: hoverTile.x, y: hoverTile.y, color: "hover" } : null,
+          ghost: {
+            points: pts,
+            valid: true,
+            mode: "line",
+            prefabs: rep,
+          },
+        };
+      }
+      if (drag.kind === "rect" || drag.kind === "rect_outline") {
+        const pts = rectPoints(drag.startX, drag.startY, drag.lastX, drag.lastY, drag.kind === "rect");
+        return {
+          hover: hoverTile ? { x: hoverTile.x, y: hoverTile.y, color: "hover" } : null,
+          ghost: {
+            points: pts,
+            valid: true,
+            mode: "rect",
+            prefabs: activeStamp ?? [activeBrush],
+          },
+        };
+      }
+      if (drag.kind === "erase_rect") {
+        const pts = rectPoints(drag.startX, drag.startY, drag.lastX, drag.lastY, true);
+        return {
+          hover: hoverTile ? { x: hoverTile.x, y: hoverTile.y, color: "delete" } : null,
+          ghost: { points: pts, valid: true, mode: "erase" },
+        };
+      }
+      if (drag.kind === "select") {
+        return {
+          hover: hoverTile ? { x: hoverTile.x, y: hoverTile.y, color: "select" } : null,
+          ghost: null,
+        };
+      }
+    }
+
+    if (!hoverTile) return { hover: null, ghost: null };
+
+    if (xHeld || tool === "erase") {
+      return {
+        hover: { x: hoverTile.x, y: hoverTile.y, color: "delete" },
+        ghost: { points: [hoverTile], valid: true, mode: "erase" },
+      };
+    }
+
+    if (tool === "paste" && clipboard) {
+      return {
+        hover: { x: hoverTile.x, y: hoverTile.y, color: "hover" },
+        ghost: {
+          points: [hoverTile],
+          valid: true,
+          mode: "paste",
+          block: {
+            width: clipboard.width,
+            height: clipboard.height,
+            tiles: clipboard.tiles,
+          },
+        },
+      };
+    }
+
+    if (tool === "connect") {
+      const cfg = getActiveSmartConfig();
+      const previews = previewSmartStroke([hoverTile], cfg, projectIndex);
+      return {
+        hover: { x: hoverTile.x, y: hoverTile.y, color: "hover" },
+        ghost: {
+          points: [hoverTile],
+          valid: true,
+          mode: "place",
+          prefabs: previews.length ? [previews[0]] : undefined,
+        },
+      };
+    }
+
+    if (tool === "brush" || tool === "line" || tool === "rect" || tool === "rect_outline") {
+      return {
+        hover: { x: hoverTile.x, y: hoverTile.y, color: "hover" },
+        ghost: {
+          points: [hoverTile],
+          valid: true,
+          mode: "place",
+          prefabs: activeStamp ?? [activeBrush],
+        },
+      };
+    }
+
+    return {
+      hover: { x: hoverTile.x, y: hoverTile.y, color: tool === "inspect" ? "select" : "hover" },
+      ghost: null,
     };
-    dpad.append(b);
   }
-  dpad.append(button(
-    "use",
-    () => {
-      use();
-      focus();
-    },
-    true,
-    "E",
-  ));
-  frame.append(
-    el(
-      "div",
-      "wb-header",
-      group(title, detail, button("checkMap", check, true), button("compare", review, true)),
-      guide,
-      group(
-        button("new", file.create, true),
-        button("openMap", file.open, true),
-        button("export", file.send, true),
-        playBtn,
-        stopBtn,
-      ),
-    ),
-    el(
-      "div",
-      "wb-work",
-      palettePanel,
-      el(
-        "div",
-        "wb-center",
-        el(
-          "div",
-          "wb-bar",
-          group(...groupTools),
-          group(undo, redo),
-          playTools,
-          group(
-            grid,
-            button(
-              "fit",
-              () => {
-                view.fit();
-                focus();
-              },
-              false,
-              "0",
-            ),
-            focusBtn,
-          ),
-        ),
-        el("div", "wb-screen", canvas),
-        el(
-          "div",
-          "wb-bar wb-bottom",
-          group(status, coord, mode),
-          notice,
-          group(
-            button("zoomOut", () => {
-              view.zoom(1 / 1.25);
-              focus();
-            }),
-            zoom,
-            button("zoomIn", () => {
-              view.zoom(1.25);
-              focus();
-            }),
-          ),
-        ),
-        dpad,
-      ),
-      el("aside", "wb-inspector", layers, muted(tr("noChange"))),
-    ),
-    el("div", "wb-footer", hint, controls),
-    muted(tr("safe")),
-  );
-  root.replaceChildren(frame);
-  workspace = plan;
-  reloadPaths();
-  renderShelf();
-  setDisplay(modes[0]);
-  path.value = plan.suggest(kind);
-  for (const [name, b] of materials) {
-    const c = b.querySelector("canvas");
-    if (c) paintIcon(c, name as Kind);
+
+  function drawFrame(): void {
+    const lightTheme = document.documentElement.dataset.theme === "light";
+    const { hover, ghost } = buildHoverAndGhost();
+    const activeSel = selection ?? (selectedTile ? { x: selectedTile.x, y: selectedTile.y, width: 1, height: 1 } : null);
+
+    renderer.render(doc, {
+      camera,
+      filter,
+      grid: showGrid,
+      lightTheme,
+      selection: activeSel,
+      hover,
+      ghost,
+    });
+
+    if (!minimapCollapsed) {
+      const rect = canvas.getBoundingClientRect();
+      renderer.renderMinimap(minimapCanvas, doc, camera, rect.width || 640, rect.height || 480);
+    }
+
+    updateStatusBar();
   }
-  update();
-  inspector();
-  if (crop) run(() => file.openCrop(crop));
-  const heartbeat = setInterval(() => {
-    if (!document.hidden && live() && !play!.busy) void command({ op: "look" });
-  }, 35000);
-  window.addEventListener("pagehide", () => stop(false), { signal });
+
+  // --- UI Sync ---
+  function updateModifierBadge(): void {
+    if (altHeld) {
+      modStatus.hidden = false;
+      modStatus.className = "wb2-mod-pill is-pick";
+      modStatus.textContent = `ALT · ${tr("eyedropper")}`;
+      frame.dataset.mod = "pick";
+    } else if (xHeld) {
+      modStatus.hidden = false;
+      modStatus.className = "wb2-mod-pill is-erase";
+      modStatus.textContent = `X · ${tr("quickErase")}`;
+      frame.dataset.mod = "erase";
+    } else {
+      modStatus.hidden = true;
+      delete frame.dataset.mod;
+    }
+  }
+
+  function updateStatusBar(): void {
+    const p = hoverTile ?? selectedTile;
+    coordStatus.textContent = p ? `X ${p.x}  Y ${p.y}  Z ${doc.z}` : `${doc.width}×${doc.height} Z${doc.z}`;
+    zoomLabel.textContent = `${Math.round((camera.zoom / 32) * 100)}%`;
+    backendStatus.textContent = renderer.backend.toUpperCase();
+
+    if (tool === "connect") {
+      const cfg = getActiveSmartConfig();
+      const layerTag = cfg.kind === "pipe" ? ` · L${cfg.pipingLayer}` : "";
+      brushStatus.textContent = `CONNECT(${cfg.kind.toUpperCase()}) · ${cfg.basePath}${layerTag}`;
+    } else if (activeStamp) {
+      brushStatus.textContent = `${tr("stamp")} (${activeStamp.length} atoms)`;
+    } else {
+      const d = parseNumericVar(activeBrush, "dir") ?? projectIndex?.types[activeBrush.path]?.dir ?? 2;
+      const g = DIR_GLYPH[d] ?? "";
+      brushStatus.textContent = `${activeBrush.path}${g ? ` ${g}` : ""} · ${smartReplace ? "SMART" : "ADD"}`;
+    }
+
+    const changedCount = doc.totalChangedTiles;
+    editsStatus.textContent = changedCount > 0 ? `${changedCount} Δ` : tr("editedBadge") + ": 0";
+    editsStatus.classList.toggle("has-edits", changedCount > 0);
+
+    const st = atlas.getStats();
+    atlasStatus.textContent = `${st.sheetsLoaded} DMI · ${st.spritesCached} spr${st.pending ? ` · ${st.pending}…` : ""}`;
+  }
+
+  function updateUI(): void {
+    const dirty = doc.dirty;
+    document.documentElement.dataset.worldDirty = frame.dataset.dirty = String(dirty);
+    titleEl.textContent = doc.path ? doc.path.split(/[\\/]/).at(-1)! : tr("untitled");
+    titleEl.title = doc.path ?? tr("untitled");
+    dimsBadge.textContent = `${doc.width}×${doc.height}`;
+
+    // Sync Z selector options
+    const wantedOptions = doc.zLevels.map((z) => String(z));
+    const currentOptions = Array.from(zSelect.options).map((o) => o.value);
+    if (wantedOptions.join(",") !== currentOptions.join(",")) {
+      zSelect.replaceChildren(...doc.zLevels.map((z) => new Option(`Z${z}`, String(z))));
+    }
+    zSelect.value = String(doc.z);
+
+    undoBtn.disabled = !doc.canUndo;
+    redoBtn.disabled = !doc.canRedo;
+
+    for (const [id, b] of toolButtons) {
+      b.setAttribute("aria-pressed", String(id === tool));
+      if (id === "paste") b.disabled = !clipboard;
+    }
+
+    smartBtn.setAttribute("aria-pressed", String(smartReplace));
+    gridBtn.setAttribute("aria-pressed", String(showGrid));
+    areaTintBtn.setAttribute("aria-pressed", String(filter.areaTint));
+    pasteModeBtn.hidden = !clipboard;
+    pasteModeBtn.textContent = pasteMergeMode === "replace" ? tr("pasteModeReplace") : tr("pasteModeOverlay");
+
+    saveBtn.classList.toggle("is-dirty", dirty);
+    liveBtn.setAttribute("aria-pressed", String(liveMode.isOpen || liveMode.isActive));
+    liveBtn.classList.toggle("is-live-ready", liveMode.isReady);
+    liveBtn.classList.toggle("is-live-booting", liveMode.currentPhase === "booting");
+    vvTabDot.hidden = !liveMode.isReady;
+    updateModifierBadge();
+    updateStatusBar();
+  }
+
+  // --- Observers & Lifecycle ---
+  const resizeObserver = new ResizeObserver(() => scheduleRender(true));
+  resizeObserver.observe(canvas);
+
+  const themeObserver = new MutationObserver(() => scheduleRender(false));
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+
   signal.addEventListener("abort", () => {
-    clearInterval(heartbeat);
-    icons?.dispose();
-    play?.stop();
-    play = undefined;
+    clearTimeout(autosaveTimer);
+    cancelAnimationFrame(renderRaf);
+    resizeObserver.disconnect();
+    themeObserver.disconnect();
+    renderer.dispose();
+    atlas.dispose();
   }, { once: true });
+
+  // Initial sync & boot
+  syncTreeAndHotbar();
+  selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
+  inspectorPanel.setTile(selectedTile);
+  liveMode.onTileSelected(selectedTile);
+  updateUI();
+
+  // Check crash-safe autosave recovery on fresh boot
+  if (!crop && !doc.dirty) {
+    try {
+      const savedDraft = sessionStorage.getItem(AUTOSAVE_KEY);
+      if (savedDraft) {
+        const snap = JSON.parse(savedDraft) as MapDraftSnapshot;
+        if (snap.format === "dmrun-world-doc-v2" && snap.edits?.length > 0 && confirm(tr("draftRecovered"))) {
+          if (snap.path && !api.demo) {
+            run(async () => {
+              await openWorkspaceMap(snap.path!, snap.z || 1);
+              doc.applyDraftSnapshot(snap);
+              onDocMutated();
+            });
+          } else {
+            adoptDocument(MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1));
+            doc.applyDraftSnapshot(snap);
+            onDocMutated();
+          }
+        } else {
+          sessionStorage.removeItem(AUTOSAVE_KEY);
+        }
+      }
+    } catch {
+      // ignore corrupted autosave
+    }
+  }
+
+  // Kick off automatic .dme indexing in background
+  void fetchProjectIndex(false);
+
+  // If opened from Atelier DMM inspector with a Crop, load the full Z-level and center camera on crop!
+  if (crop && !api.demo) {
+    run(() =>
+      openWorkspaceMap(crop.path, crop.z, {
+        centerX: crop.x + crop.width / 2,
+        centerY: crop.y + crop.height / 2,
+        zoom: 32,
+      })
+    );
+  } else {
+    requestAnimationFrame(() => fitCamera());
+  }
 }
+
+function wireSidebarResizer(
+  handle: HTMLElement,
+  cssVar: string,
+  minPx: number,
+  maxPx: number,
+  direction: 1 | -1,
+  signal: AbortSignal,
+): void {
+  let startX = 0;
+  let startW = 0;
+  let hostEl: HTMLElement | null = null;
+  let dragging = false;
+
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    hostEl = handle.closest(".wb2");
+    if (!hostEl) return;
+    dragging = true;
+    startX = e.clientX;
+    const sibling = direction === 1 ? handle.previousElementSibling : handle.nextElementSibling;
+    startW = sibling ? sibling.getBoundingClientRect().width : 260;
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("is-dragging");
+  }, { signal });
+
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging || !hostEl) return;
+    const delta = (e.clientX - startX) * direction;
+    const next = Math.max(minPx, Math.min(maxPx, Math.round(startW + delta)));
+    hostEl.style.setProperty(cssVar, `${next}px`);
+  }, { signal });
+
+  const stop = () => {
+    dragging = false;
+    handle.classList.remove("is-dragging");
+  };
+  handle.addEventListener("pointerup", stop, { signal });
+  handle.addEventListener("pointercancel", stop, { signal });
+}
+
 (host as WorldScript).mount = mount;
+if (typeof window !== "undefined") {
+  (window as unknown as Record<string, unknown>).__dmrunWorld = { mount };
+}

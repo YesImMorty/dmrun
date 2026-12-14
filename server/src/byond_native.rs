@@ -526,8 +526,9 @@ fn begin_native_entry(
                     Ok((guest, policy)) => {
                         let mut hub_verified = false;
                         let peer = crate::net::admission::address(Some(stream.peer_addr()?.ip()), None);
+                        let bypass_hub = crate::auth::get().is_some_and(|a| a.bypass_hub(peer));
                         let require_hub = crate::auth::get().is_some_and(|a| a.require_hub(peer));
-                        if (policy.authenticate || require_hub) && !auth.is_guest {
+                        if !bypass_hub && (policy.authenticate || require_hub) && !auth.is_guest {
                             stream.set_read_timeout(Some(Duration::from_secs(60)))?;
                             write_frame(stream, CERT_REQUEST, &[0u8], *key)?;
                             let cert = read_frame(stream, true, Some(*key)).map_err(|err| {

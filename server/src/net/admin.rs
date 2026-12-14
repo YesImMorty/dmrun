@@ -1,12 +1,24 @@
 //! Administrative HTTP requests use the socket peer, never the player address.
-use super::{admission, auth_response, http_asset, query_param};
+use super::{admission, auth_response, http_asset, query_param, NetEvent};
 use crate::hot_reload::{Action, Admin};
 use crate::profiler::{self, ExportFormat, ProfileConfig};
+use crate::world::mapping_mode::{LiveTilePatch, LiveVar, MappingCmd};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{io::Read, sync::Arc};
+use std::{
+    io::Read,
+    sync::{
+        mpsc::{channel, RecvTimeoutError, Sender},
+        Arc,
+    },
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use tiny_http::{Method, Request, Response};
+
+const MAPPING_TIMEOUT: Duration = Duration::from_secs(15);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PATCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 fn authorize_parts(
     configured_token: Option<&str>,
@@ -92,7 +104,71 @@ fn read_limited_body(req: &mut Request, limit: usize) -> Result<Vec<u8>, ()> {
     Ok(body)
 }
 
-pub(super) fn serve(mut req: Request, admin: Option<Arc<Admin>>) {
+fn dispatch_mapping(
+    req: Request,
+    mapping_tx: Option<Sender<NetEvent>>,
+    cmd: MappingCmd,
+    timeout: Duration,
+) {
+    let Some(mapping_tx) = mapping_tx else {
+        auth_response(
+            req,
+            503,
+            json!({"ok": false, "error": "mapping bridge unavailable"}),
+        );
+        return;
+    };
+    let (reply, rx) = channel();
+    if mapping_tx.send(NetEvent::Mapping { cmd, reply }).is_err() {
+        auth_response(req, 503, json!({"ok": false, "error": "world stopped"}));
+        return;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok((status, body)) => auth_response(req, status, body),
+        Err(RecvTimeoutError::Timeout) => auth_response(
+            req,
+            503,
+            json!({"ok": false, "error": "mapping command timed out"}),
+        ),
+        Err(RecvTimeoutError::Disconnected) => {
+            auth_response(req, 503, json!({"ok": false, "error": "world stopped"}))
+        }
+    }
+}
+
+fn default_one_i32() -> i32 {
+    1
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SpawnVarsInput {
+    List(Vec<LiveVar>),
+    Pairs(Vec<(String, String)>),
+    Map(std::collections::BTreeMap<String, String>),
+}
+
+impl Default for SpawnVarsInput {
+    fn default() -> Self {
+        Self::Pairs(Vec::new())
+    }
+}
+
+impl SpawnVarsInput {
+    fn into_pairs(self) -> Vec<(String, String)> {
+        match self {
+            Self::List(items) => items.into_iter().map(|v| (v.key, v.value)).collect(),
+            Self::Pairs(pairs) => pairs,
+            Self::Map(map) => map.into_iter().collect(),
+        }
+    }
+}
+
+pub(super) fn serve(
+    mut req: Request,
+    admin: Option<Arc<Admin>>,
+    mapping_tx: Option<Sender<NetEvent>>,
+) {
     if !authorized(&req) {
         auth_response(req, 403, json!({"ok":false,"error":"forbidden"}));
         return;
@@ -228,6 +304,349 @@ pub(super) fn serve(mut req: Request, admin: Option<Arc<Admin>>) {
             }
             return;
         }
+        "/admin/map/status" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            dispatch_mapping(req, mapping_tx, MappingCmd::Status, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/map/pause" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            dispatch_mapping(req, mapping_tx, MappingCmd::Pause, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/map/resume" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            dispatch_mapping(req, mapping_tx, MappingCmd::Resume, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/map/step" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct StepBody {
+                ticks: Option<u32>,
+            }
+            let Ok(body) = read_limited_body(&mut req, 65536) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: StepBody = if body.is_empty() {
+                StepBody::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                        return;
+                    }
+                }
+            };
+            let raw_ticks = query_param(&query, "ticks");
+            let ticks = if !raw_ticks.is_empty() {
+                match raw_ticks.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        auth_response(req, 400, json!({"ok":false,"error":"invalid ticks"}));
+                        return;
+                    }
+                }
+            } else {
+                parsed.ticks.unwrap_or(1)
+            };
+            dispatch_mapping(req, mapping_tx, MappingCmd::Step { ticks }, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/map/snapshot/save" | "/admin/map/snapshot/restore" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct SnapBody {
+                name: Option<String>,
+            }
+            let Ok(body) = read_limited_body(&mut req, 65536) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: SnapBody = if body.is_empty() {
+                SnapBody::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                        return;
+                    }
+                }
+            };
+            let raw_name = query_param(&query, "name");
+            let name = if !raw_name.is_empty() {
+                raw_name
+            } else {
+                parsed.name.unwrap_or_default()
+            };
+            let cmd = if path == "/admin/map/snapshot/save" {
+                MappingCmd::SnapshotSave { name }
+            } else {
+                MappingCmd::SnapshotRestore { name }
+            };
+            dispatch_mapping(req, mapping_tx, cmd, SNAPSHOT_TIMEOUT);
+            return;
+        }
+        "/admin/map/patch" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PatchBody {
+                edits: Vec<LiveTilePatch>,
+            }
+            let Ok(body) = read_limited_body(&mut req, MAX_PATCH_BODY_BYTES) else {
+                auth_response(
+                    req,
+                    413,
+                    json!({"ok":false,"error":"patch body exceeds 4 MiB limit"}),
+                );
+                return;
+            };
+            let parsed: PatchBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                    return;
+                }
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::PatchTiles {
+                    edits: parsed.edits,
+                },
+                MAPPING_TIMEOUT,
+            );
+            return;
+        }
+        "/admin/map/capture" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CaptureBody {
+                x: i32,
+                y: i32,
+                #[serde(default = "default_one_i32")]
+                z: i32,
+                #[serde(default = "default_one_i32")]
+                width: i32,
+                #[serde(default = "default_one_i32")]
+                height: i32,
+            }
+            let Ok(body) = read_limited_body(&mut req, 65536) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: CaptureBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                    return;
+                }
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::CaptureTiles {
+                    x: parsed.x,
+                    y: parsed.y,
+                    z: parsed.z,
+                    width: parsed.width,
+                    height: parsed.height,
+                },
+                MAPPING_TIMEOUT,
+            );
+            return;
+        }
+        "/admin/vv/tile" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            let Ok(x) = query_param(&query, "x").parse::<i32>() else {
+                auth_response(req, 400, json!({"ok":false,"error":"valid x query param required"}));
+                return;
+            };
+            let Ok(y) = query_param(&query, "y").parse::<i32>() else {
+                auth_response(req, 400, json!({"ok":false,"error":"valid y query param required"}));
+                return;
+            };
+            let raw_z = query_param(&query, "z");
+            let z = if raw_z.is_empty() {
+                1
+            } else {
+                match raw_z.parse::<i32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        auth_response(req, 400, json!({"ok":false,"error":"invalid z query param"}));
+                        return;
+                    }
+                }
+            };
+            dispatch_mapping(req, mapping_tx, MappingCmd::VvTile { x, y, z }, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/vv/obj" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            let Ok(id) = query_param(&query, "id").parse::<u32>() else {
+                auth_response(req, 400, json!({"ok":false,"error":"valid id query param required"}));
+                return;
+            };
+            dispatch_mapping(req, mapping_tx, MappingCmd::VvObj { id }, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/vv/set" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SetBody {
+                id: u32,
+                #[serde(alias = "name", alias = "var")]
+                key: String,
+                value: String,
+            }
+            let Ok(body) = read_limited_body(&mut req, 262_144) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: SetBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                    return;
+                }
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::VvSet {
+                    id: parsed.id,
+                    key: parsed.key,
+                    value: parsed.value,
+                },
+                MAPPING_TIMEOUT,
+            );
+            return;
+        }
+        "/admin/vv/spawn" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SpawnBody {
+                path: String,
+                x: i32,
+                y: i32,
+                #[serde(default = "default_one_i32")]
+                z: i32,
+                #[serde(default)]
+                vars: SpawnVarsInput,
+                #[serde(default)]
+                skip_new: bool,
+            }
+            let Ok(body) = read_limited_body(&mut req, 262_144) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: SpawnBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                    return;
+                }
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::VvSpawn {
+                    path: parsed.path,
+                    x: parsed.x,
+                    y: parsed.y,
+                    z: parsed.z,
+                    vars: parsed.vars.into_pairs(),
+                    skip_new: parsed.skip_new,
+                },
+                MAPPING_TIMEOUT,
+            );
+            return;
+        }
+        "/admin/vv/delete" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct DeleteBody {
+                id: Option<u32>,
+            }
+            let Ok(body) = read_limited_body(&mut req, 65536) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: DeleteBody = if body.is_empty() {
+                DeleteBody::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                        return;
+                    }
+                }
+            };
+            let raw_id = query_param(&query, "id");
+            let id = if !raw_id.is_empty() {
+                match raw_id.parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        auth_response(req, 400, json!({"ok":false,"error":"invalid id"}));
+                        return;
+                    }
+                }
+            } else if let Some(id) = parsed.id {
+                id
+            } else {
+                auth_response(req, 400, json!({"ok":false,"error":"id required"}));
+                return;
+            };
+            dispatch_mapping(req, mapping_tx, MappingCmd::VvDelete { id }, MAPPING_TIMEOUT);
+            return;
+        }
         _ => {}
     }
 
@@ -331,7 +750,7 @@ mod tests {
         let addr = listener.server_addr().to_ip().unwrap();
         let worker = thread::spawn(move || {
             for req in listener.incoming_requests().take(8) {
-                serve(req, None);
+                serve(req, None, None);
             }
         });
         let bearer = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
@@ -422,5 +841,165 @@ mod tests {
         assert_eq!(st, 405);
 
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn admin_mapping_and_vv_routes_enforce_auth_methods_limits_and_forward_commands() {
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let (tx, rx) = channel::<NetEvent>();
+        let tx_clone = tx.clone();
+
+        // Spawn a mock VM handler verifying each MappingCmd received over NetEvent.
+        let vm_mock = thread::spawn(move || {
+            for ev in rx {
+                let NetEvent::Mapping { cmd, reply } = ev else {
+                    continue;
+                };
+                let resp = match cmd {
+                    MappingCmd::Status => (200, json!({"ok": true, "cmd": "status"})),
+                    MappingCmd::Pause => (200, json!({"ok": true, "cmd": "pause"})),
+                    MappingCmd::Resume => (200, json!({"ok": true, "cmd": "resume"})),
+                    MappingCmd::Step { ticks } => (200, json!({"ok": true, "cmd": "step", "ticks": ticks})),
+                    MappingCmd::SnapshotSave { name } => (200, json!({"ok": true, "cmd": "snap_save", "name": name})),
+                    MappingCmd::SnapshotRestore { name } => (200, json!({"ok": true, "cmd": "snap_restore", "name": name})),
+                    MappingCmd::PatchTiles { edits } => (200, json!({"ok": true, "cmd": "patch", "count": edits.len()})),
+                    MappingCmd::CaptureTiles { x, y, z, width, height } => {
+                        (200, json!({"ok": true, "cmd": "capture", "rect": [x, y, z, width, height]}))
+                    }
+                    MappingCmd::VvTile { x, y, z } => (200, json!({"ok": true, "cmd": "vv_tile", "xyz": [x, y, z]})),
+                    MappingCmd::VvObj { id } => (200, json!({"ok": true, "cmd": "vv_obj", "id": id})),
+                    MappingCmd::VvSet { id, key, value } => {
+                        (200, json!({"ok": true, "cmd": "vv_set", "id": id, "key": key, "value": value}))
+                    }
+                    MappingCmd::VvSpawn { path, x, y, z, vars, skip_new } => {
+                        (200, json!({"ok": true, "cmd": "vv_spawn", "path": path, "xyz": [x, y, z], "vars": vars.len(), "skip_new": skip_new}))
+                    }
+                    MappingCmd::VvDelete { id } => (200, json!({"ok": true, "cmd": "vv_delete", "id": id})),
+                };
+                let _ = reply.send(resp);
+            }
+        });
+
+        // Serve 17 requests: first 16 with mapping_tx=Some, last 1 with mapping_tx=None (503).
+        let worker = thread::spawn(move || {
+            for (idx, req) in listener.incoming_requests().take(17).enumerate() {
+                let m = if idx < 16 { Some(tx_clone.clone()) } else { None };
+                serve(req, None, m);
+            }
+        });
+
+        let bearer = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|t| format!("Bearer {t}"));
+        let call_json = |method: &str, path: &str, body: Option<&str>, extra: Option<(&str, &str)>, use_auth: bool| {
+            let mut req = ureq::request(method, &format!("http://{addr}{path}"));
+            if use_auth {
+                if let Some(auth) = bearer.as_deref() {
+                    req = req.set("Authorization", auth);
+                }
+            }
+            if let Some((k, v)) = extra {
+                req = req.set(k, v);
+            }
+            let res = if let Some(b) = body {
+                req.set("Content-Type", "application/json").send_string(b)
+            } else {
+                req.call()
+            };
+            let resp = match res {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => panic!("{e}"),
+            };
+            let status = resp.status();
+            let text = resp.into_string().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            (status, parsed)
+        };
+
+        // 1. Auth guard blocks cross-origin mapping requests with 403.
+        let (st, _) = call_json("GET", "/admin/map/status", None, Some(("Origin", "https://evil.example")), false);
+        assert_eq!(st, 403);
+
+        // 2. Method guard rejects GET on POST route with 405.
+        let (st, _) = call_json("GET", "/admin/map/pause", None, None, true);
+        assert_eq!(st, 405);
+
+        // 3..15. Exercise all 13 mapping & VV endpoints.
+        let (st, v) = call_json("GET", "/admin/map/status", None, None, true);
+        assert_eq!((st, v["cmd"].as_str()), (200, Some("status")));
+
+        let (st, v) = call_json("POST", "/admin/map/pause", None, None, true);
+        assert_eq!((st, v["cmd"].as_str()), (200, Some("pause")));
+
+        let (st, v) = call_json("POST", "/admin/map/resume", None, None, true);
+        assert_eq!((st, v["cmd"].as_str()), (200, Some("resume")));
+
+        let (st, v) = call_json("POST", "/admin/map/step", Some(r#"{"ticks":5}"#), None, true);
+        assert_eq!((st, v["ticks"].as_u64()), (200, Some(5)));
+
+        let (st, v) = call_json("POST", "/admin/map/snapshot/save", Some(r#"{"name":"cp_1"}"#), None, true);
+        assert_eq!((st, v["name"].as_str()), (200, Some("cp_1")));
+
+        let (st, v) = call_json("POST", "/admin/map/snapshot/restore", Some(r#"{"name":"cp_1"}"#), None, true);
+        assert_eq!((st, v["name"].as_str()), (200, Some("cp_1")));
+
+        let (st, v) = call_json(
+            "POST",
+            "/admin/map/patch",
+            Some(r#"{"edits":[{"x":1,"y":2,"z":1,"stack":[{"kind":"turf","path":"/turf/floor","vars":[]}]}]}"#),
+            None,
+            true,
+        );
+        assert_eq!((st, v["count"].as_u64()), (200, Some(1)));
+
+        let (st, v) = call_json(
+            "POST",
+            "/admin/map/capture",
+            Some(r#"{"x":1,"y":2,"z":1,"width":4,"height":3}"#),
+            None,
+            true,
+        );
+        assert_eq!((st, v["rect"].clone()), (200, json!([1, 2, 1, 4, 3])));
+
+        let (st, v) = call_json("GET", "/admin/vv/tile?x=3&y=4&z=2", None, None, true);
+        assert_eq!((st, v["xyz"].clone()), (200, json!([3, 4, 2])));
+
+        let (st, v) = call_json("GET", "/admin/vv/obj?id=77", None, None, true);
+        assert_eq!((st, v["id"].as_u64()), (200, Some(77)));
+
+        let (st, v) = call_json(
+            "POST",
+            "/admin/vv/set",
+            Some(r#"{"id":77,"var":"name","value":"\"Box\""}"#),
+            None,
+            true,
+        );
+        assert_eq!((st, v["key"].as_str()), (200, Some("name")));
+
+        let (st, v) = call_json(
+            "POST",
+            "/admin/vv/spawn",
+            Some(r#"{"path":"/obj/crate","x":2,"y":3,"z":1,"vars":[{"key":"dir","value":"4"}],"skip_new":true}"#),
+            None,
+            true,
+        );
+        assert_eq!((st, v["vars"].as_u64(), v["skip_new"].as_bool()), (200, Some(1), Some(true)));
+
+        let (st, v) = call_json("POST", "/admin/vv/delete", Some(r#"{"id":77}"#), None, true);
+        assert_eq!((st, v["id"].as_u64()), (200, Some(77)));
+
+        // 16. Missing query params -> 400.
+        let (st, _) = call_json("GET", "/admin/vv/tile?x=1", None, None, true);
+        assert_eq!(st, 400);
+
+        // 17. Unavailable mapping bridge (`mapping_tx = None`) -> 503.
+        let (st, _) = call_json("GET", "/admin/map/status", None, None, true);
+        assert_eq!(st, 503);
+
+        worker.join().unwrap();
+        drop(tx);
+        vm_mock.join().unwrap();
     }
 }

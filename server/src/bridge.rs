@@ -227,6 +227,9 @@ pub fn run(config: BridgeConfig) -> anyhow::Result<()> {
                 }
             }
             NetEvent::Admission { .. } | NetEvent::CheckNativeLogin { .. } | NetEvent::NativeReady { .. } => {}
+            NetEvent::Mapping { reply, .. } => {
+                let _ = reply.send((503, json!({"ok": false, "error": "mapping bridge unavailable"})));
+            }
             NetEvent::Topic { reply, .. } => {
                 // The bridge does not expose a Topic listener; answer honestly
                 // rather than leaving a caller parked.

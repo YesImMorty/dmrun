@@ -1,0 +1,1648 @@
+import { api, el, input, mono, muted, toast } from "../tools-host";
+import {
+  clonePrefab,
+  inferAtomKind,
+  type MapDocument,
+  type SaveTileEdit,
+} from "./map-doc";
+import type { PrefabDto, ProjectIndexV2, VarEntry } from "./project-types";
+import { tr } from "./copy";
+
+const POLL_INTERVAL_MS = 1500;
+const MAX_CAPTURE_DIM = 64;
+
+export type LiveSessionPhase = "idle" | "booting" | "ready" | "error";
+
+export interface LiveStatusResponse {
+  active?: boolean;
+  state?: string;
+  status?: string;
+  paused?: boolean;
+  running?: boolean;
+  tick?: number;
+  http_url?: string | null;
+  target_url?: string | null;
+  url?: string | null;
+  dme?: string | null;
+  map_path?: string | null;
+  mode?: string | null;
+  boot_logs?: string[];
+  logs?: string[];
+  snapshots?: string[];
+  checkpoints?: string[];
+  error?: string | null;
+  world_maxx?: number;
+  world_maxy?: number;
+  world_maxz?: number;
+}
+
+export interface LiveVvAtomSummary {
+  id: number | string;
+  path?: string;
+  type?: string;
+  type_path?: string;
+  name?: string;
+  icon_state?: string;
+  dir?: number;
+  kind?: string;
+}
+
+export interface LiveVvVarEntry {
+  name: string;
+  value: string;
+  defaultValue?: string;
+  isOwn: boolean;
+}
+
+export interface LiveMappingCallbacks {
+  getDoc: () => MapDocument;
+  getIndex: () => ProjectIndexV2 | undefined;
+  getActiveBrush: () => PrefabDto;
+  getSelectedTile: () => { x: number; y: number } | null;
+  getSelectionRect: () => { x: number; y: number; width: number; height: number } | null;
+  getViewportCaptureBounds: () => { x: number; y: number; z: number; width: number; height: number };
+  onDocMutated: () => void;
+  onStateChanged: () => void;
+  onRequestVvFocus: () => void;
+}
+
+function safeHttpUrl(raw: string | null | undefined): string {
+  if (!raw || !raw.trim()) return "";
+  try {
+    const parsed = new URL(raw.trim(), window.location.origin);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    // ignore invalid url
+  }
+  return "";
+}
+
+function formatLiveValue(val: unknown): string {
+  if (val === null || val === undefined) return "null";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function normalizePrefab(raw: unknown): PrefabDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const path = typeof obj.path === "string"
+    ? obj.path
+    : typeof obj.type === "string"
+    ? obj.type
+    : typeof obj.type_path === "string"
+    ? obj.type_path
+    : "";
+  if (!path) return null;
+
+  const vars: VarEntry[] = [];
+  if (Array.isArray(obj.vars)) {
+    for (const v of obj.vars) {
+      if (v && typeof v === "object") {
+        const vo = v as Record<string, unknown>;
+        const k = typeof vo.key === "string" ? vo.key : typeof vo.name === "string" ? vo.name : "";
+        if (k) vars.push({ key: k, value: formatLiveValue(vo.value) });
+      }
+    }
+  } else if (obj.vars && typeof obj.vars === "object") {
+    for (const [k, v] of Object.entries(obj.vars as Record<string, unknown>)) {
+      vars.push({ key: k, value: formatLiveValue(v) });
+    }
+  }
+
+  return {
+    kind: typeof obj.kind === "string" && obj.kind ? obj.kind : inferAtomKind(path),
+    path,
+    vars,
+  };
+}
+
+function parseLiveVvTileResponse(resp: unknown): LiveVvAtomSummary[] {
+  let list: unknown[] = [];
+  if (Array.isArray(resp)) {
+    list = resp;
+  } else if (resp && typeof resp === "object") {
+    const r = resp as Record<string, unknown>;
+    const direct = r.atoms ?? r.objects ?? r.items ?? r.contents;
+    if (Array.isArray(direct)) {
+      list = direct;
+    } else {
+      const combined: unknown[] = [];
+      if (Array.isArray(r.movables)) combined.push(...r.movables);
+      if (r.turf && typeof r.turf === "object") combined.push(r.turf);
+      if (r.area && typeof r.area === "object") combined.push(r.area);
+      list = combined;
+    }
+  }
+  if (!Array.isArray(list)) return [];
+
+  const out: LiveVvAtomSummary[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const id = o.id ?? o.obj_id ?? o.ref;
+    if (id === undefined || id === null) continue;
+    const path = String(o.path ?? o.type ?? o.type_path ?? "/datum");
+    out.push({
+      id: typeof id === "number" || typeof id === "string" ? id : String(id),
+      path,
+      name: typeof o.name === "string" ? o.name : undefined,
+      icon_state: typeof o.icon_state === "string" ? o.icon_state : undefined,
+      dir: typeof o.dir === "number" ? o.dir : undefined,
+      kind: typeof o.kind === "string" ? o.kind : inferAtomKind(path),
+    });
+  }
+  return out;
+}
+
+function parseLiveVvObjResponse(resp: unknown): {
+  id: string;
+  path: string;
+  name: string;
+  vars: LiveVvVarEntry[];
+} {
+  const obj = (resp && typeof resp === "object" ? resp : {}) as Record<string, unknown>;
+  const id = String(obj.id ?? obj.obj_id ?? "");
+  const path = String(obj.path ?? obj.type ?? obj.type_path ?? "");
+  const name = typeof obj.name === "string" ? obj.name : "";
+
+  const byName = new Map<string, LiveVvVarEntry>();
+
+  const ingestMap = (raw: unknown, isOwn: boolean) => {
+    if (!raw || typeof raw !== "object") return;
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (!entry || typeof entry !== "object") continue;
+        const e = entry as Record<string, unknown>;
+        const k = typeof e.name === "string" ? e.name : typeof e.key === "string" ? e.key : "";
+        if (!k) continue;
+        const valStr = formatLiveValue(e.value);
+        const defStr = e.default !== undefined ? formatLiveValue(e.default) : undefined;
+        const ownFlag = typeof e.is_own === "boolean"
+          ? e.is_own
+          : typeof e.modified === "boolean"
+          ? e.modified
+          : typeof e.overridden === "boolean"
+          ? e.overridden
+          : isOwn;
+        const prev = byName.get(k);
+        byName.set(k, {
+          name: k,
+          value: valStr,
+          defaultValue: defStr ?? prev?.defaultValue ?? (!ownFlag ? valStr : undefined),
+          isOwn: ownFlag || Boolean(prev?.isOwn),
+        });
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const valStr = formatLiveValue(v);
+      const prev = byName.get(k);
+      if (isOwn) {
+        byName.set(k, {
+          name: k,
+          value: valStr,
+          defaultValue: prev?.defaultValue,
+          isOwn: true,
+        });
+      } else if (prev) {
+        prev.defaultValue = valStr;
+      } else {
+        byName.set(k, {
+          name: k,
+          value: valStr,
+          defaultValue: valStr,
+          isOwn: false,
+        });
+      }
+    }
+  };
+
+  ingestMap(obj.default_vars ?? obj.defaults, false);
+  ingestMap(obj.vars, false);
+  ingestMap(obj.own_vars ?? obj.overrides ?? obj.modified_vars, true);
+
+  const vars = Array.from(byName.values()).sort((a, b) => {
+    if (a.isOwn !== b.isOwn) return a.isOwn ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  return { id, path, name, vars };
+}
+
+export class LiveMappingController {
+  readonly barEl: HTMLElement;
+  readonly splitPaneEl: HTMLElement;
+  readonly splitResizerEl: HTMLElement;
+  readonly vvPanelEl: HTMLElement;
+
+  private barOpen = false;
+  private splitOpen = false;
+  private logsExpanded = false;
+  private phase: LiveSessionPhase = "idle";
+  private paused = true;
+  private tick = 0;
+  private httpUrl = "";
+  private errorMsg = "";
+  private bootLogs: string[] = [];
+  private snapshots: string[] = [];
+  private selectedSnapshot = "";
+  private checkpointSeq = 1;
+  private busyAction = false;
+  private checkedInitialStatus = false;
+
+  // Attach form persisted inputs
+  private attachUrlValue = "http://127.0.0.1:8380";
+  private attachTokenValue = "";
+  private checkpointInputValue = "";
+
+  // Polling state
+  private pollTimer = 0;
+  private pollInFlight = false;
+
+  // Split-pane iframe element (kept alive across bar re-renders!)
+  private iframeEl: HTMLIFrameElement;
+  private iframeLoadedUrl = "";
+  private splitUrlBadge: HTMLElement;
+  private splitOpenTabLink: HTMLAnchorElement;
+
+  // Live VV state
+  private vvTile: { x: number; y: number; z: number } | null = null;
+  private vvAtoms: LiveVvAtomSummary[] = [];
+  private vvSelectedId: string | null = null;
+  private vvSelectedObj: { id: string; path: string; name: string; vars: LiveVvVarEntry[] } | null = null;
+  private vvTileLoading = false;
+  private vvObjLoading = false;
+  private vvVarFilter = "";
+  private vvError = "";
+
+  // Live Bar persistent refs for flicker-free poll updates
+  private renderedPhase: LiveSessionPhase | null = null;
+  private statusPillEl: HTMLElement | null = null;
+  private pushBtnEl: HTMLButtonElement | null = null;
+  private bootTailEl: HTMLElement | null = null;
+  private bootLogsEl: HTMLElement | null = null;
+  // Live VV persistent DOM sections
+  private vvHeadEl: HTMLElement;
+  private vvAtomsEl: HTMLElement;
+  private vvVarsEl: HTMLElement;
+
+  constructor(
+    private cb: LiveMappingCallbacks,
+    private signal: AbortSignal,
+  ) {
+    this.barEl = el("div", "wb-live-bar");
+    this.barEl.hidden = true;
+
+    // Split-Pane WebGPU Preview (persisted iframe so status polls don't reload it!)
+    this.splitUrlBadge = el("span", "wb-live-split-url mono", "");
+    this.splitOpenTabLink = el("a", "wb-icon-mini", "↗");
+    this.splitOpenTabLink.target = "_blank";
+    this.splitOpenTabLink.rel = "noopener noreferrer";
+    this.splitOpenTabLink.title = tr("liveOpenTab");
+
+    const reloadBtn = el("button", "wb-icon-mini", "↻");
+    reloadBtn.type = "button";
+    reloadBtn.title = tr("liveReloadView");
+    reloadBtn.onclick = () => {
+      if (this.iframeLoadedUrl) {
+        const cur = this.iframeLoadedUrl;
+        this.iframeEl.src = "about:blank";
+        requestAnimationFrame(() => {
+          if (!this.signal.aborted && this.splitOpen) this.iframeEl.src = cur;
+        });
+      }
+    };
+
+    const closeSplitBtn = el("button", "wb-icon-mini", "×");
+    closeSplitBtn.type = "button";
+    closeSplitBtn.title = tr("liveSplitClose");
+    closeSplitBtn.onclick = () => {
+      this.setSplitOpen(false);
+    };
+
+    this.iframeEl = el("iframe", "wb-live-iframe");
+    this.iframeEl.setAttribute("title", tr("liveWebGpuView"));
+    this.iframeEl.setAttribute("allow", "fullscreen; pointer-lock");
+
+    const splitHead = el(
+      "div",
+      "wb-live-split-head",
+      el("span", "wb-live-split-title", tr("liveWebGpuView")),
+      this.splitUrlBadge,
+      el("div", "wb-live-split-acts", reloadBtn, this.splitOpenTabLink, closeSplitBtn),
+    );
+
+    this.splitPaneEl = el("section", "wb-live-split", splitHead, this.iframeEl);
+    this.splitPaneEl.hidden = true;
+
+    this.splitResizerEl = el("div", "wb2-resizer wb-live-split-resizer");
+    this.splitResizerEl.hidden = true;
+    this.wireSplitResizer();
+
+    // Live VV Inspector Panel
+    this.vvHeadEl = el("div", "wb-insp-head wb-vv-head");
+    this.vvAtomsEl = el("div", "wb-vv-atoms-sec");
+    this.vvVarsEl = el("div", "wb-vv-vars-sec");
+    this.vvPanelEl = el("div", "wb-vv-panel", this.vvHeadEl, this.vvAtomsEl, this.vvVarsEl);
+
+    signal.addEventListener("abort", () => {
+      this.stopPolling();
+    }, { once: true });
+
+    this.renderBar();
+    this.renderVvPanel();
+  }
+
+  get isOpen(): boolean {
+    return this.barOpen;
+  }
+
+  get isActive(): boolean {
+    return this.phase === "booting" || this.phase === "ready";
+  }
+
+  get isReady(): boolean {
+    return this.phase === "ready";
+  }
+
+  get isSplitOpen(): boolean {
+    return this.splitOpen && this.phase === "ready" && Boolean(this.httpUrl);
+  }
+
+  get currentPhase(): LiveSessionPhase {
+    return this.phase;
+  }
+
+  toggleBar(): void {
+    this.barOpen = !this.barOpen;
+    this.barEl.hidden = !this.barOpen;
+    if (this.barOpen && !this.checkedInitialStatus && !api.demo) {
+      this.checkedInitialStatus = true;
+      void this.fetchStatus(true);
+    }
+    this.renderBar();
+    this.cb.onStateChanged();
+  }
+
+  openBar(): void {
+    if (!this.barOpen) {
+      this.barOpen = true;
+      this.barEl.hidden = false;
+      if (!this.checkedInitialStatus && !api.demo) {
+        this.checkedInitialStatus = true;
+        void this.fetchStatus(true);
+      }
+      this.renderBar();
+      this.cb.onStateChanged();
+    }
+  }
+
+  setSplitOpen(open: boolean): void {
+    const canOpen = open && this.phase === "ready" && Boolean(this.httpUrl);
+    this.splitOpen = canOpen;
+    this.splitPaneEl.hidden = !canOpen;
+    this.splitResizerEl.hidden = !canOpen;
+
+    if (canOpen) {
+      this.syncIframeUrl();
+    }
+    this.renderBar();
+    this.cb.onStateChanged();
+  }
+
+  notifyDocDirtyChanged(): void {
+    if (this.barOpen && this.phase === "ready") {
+      this.renderBar();
+    }
+  }
+
+  onTileSelected(tile: { x: number; y: number } | null): void {
+    if (!tile) return;
+    const z = this.cb.getDoc().z;
+    const changed = !this.vvTile || this.vvTile.x !== tile.x || this.vvTile.y !== tile.y || this.vvTile.z !== z;
+    this.vvTile = { x: tile.x, y: tile.y, z };
+    if (this.phase === "ready" && changed) {
+      void this.inspectLiveTile(tile.x, tile.y, z);
+    } else if (changed) {
+      this.renderVvPanel();
+    }
+  }
+
+  async inspectLiveTile(x: number, y: number, z = this.cb.getDoc().z): Promise<void> {
+    this.vvTile = { x, y, z };
+    if (this.phase !== "ready") {
+      this.renderVvPanel();
+      return;
+    }
+    this.vvTileLoading = true;
+    this.vvError = "";
+    this.renderVvPanel();
+    try {
+      const resp = await api.request<unknown>("atelier/live/vv/tile", {
+        query: { x, y, z },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      if (!this.vvTile || this.vvTile.x !== x || this.vvTile.y !== y || this.vvTile.z !== z) return;
+      this.vvAtoms = parseLiveVvTileResponse(resp);
+      // Keep selection if still present, else select first atom
+      if (this.vvSelectedId && this.vvAtoms.some((a) => String(a.id) === this.vvSelectedId)) {
+        void this.inspectLiveObj(this.vvSelectedId);
+      } else if (this.vvAtoms.length > 0) {
+        const firstId = String(this.vvAtoms[0].id);
+        this.vvSelectedId = firstId;
+        void this.inspectLiveObj(firstId);
+      } else {
+        this.vvSelectedId = null;
+        this.vvSelectedObj = null;
+      }
+    } catch (err) {
+      if (this.signal.aborted) return;
+      this.vvError = (err as Error).message || tr("error");
+      this.vvAtoms = [];
+      this.vvSelectedId = null;
+      this.vvSelectedObj = null;
+    } finally {
+      this.vvTileLoading = false;
+      this.renderVvPanel();
+    }
+  }
+
+  async inspectLiveObj(id: string | number): Promise<void> {
+    const idStr = String(id);
+    this.vvSelectedId = idStr;
+    if (this.phase !== "ready") return;
+    this.vvObjLoading = true;
+    this.renderVvPanel();
+    try {
+      const resp = await api.request<unknown>("atelier/live/vv/obj", {
+        query: { id: idStr },
+        signal: this.signal,
+      });
+      if (this.signal.aborted || this.vvSelectedId !== idStr) return;
+      this.vvSelectedObj = parseLiveVvObjResponse(resp);
+    } catch (err) {
+      if (this.signal.aborted) return;
+      toast((err as Error).message || tr("error"), true);
+    } finally {
+      this.vvObjLoading = false;
+      this.renderVvPanel();
+    }
+  }
+
+  // --- Polling & API Lifecycle ---
+
+  private startPolling(): void {
+    if (this.pollTimer || this.signal.aborted) return;
+    this.pollTimer = window.setInterval(() => {
+      if (this.signal.aborted) {
+        this.stopPolling();
+        return;
+      }
+      if (this.phase === "booting" || this.phase === "ready") {
+        void this.fetchStatus(false);
+      } else {
+        this.stopPolling();
+      }
+    }, POLL_INTERVAL_MS);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = 0;
+    }
+  }
+
+  private applyStatus(resp: LiveStatusResponse): void {
+    const rawState = (resp.state ?? resp.status ?? "").toLowerCase();
+    const prevPhase = this.phase;
+
+    if (rawState === "error" || rawState === "failed" || resp.error) {
+      this.phase = "error";
+      this.errorMsg = resp.error || tr("liveStartError");
+      this.stopPolling();
+    } else if (rawState === "starting" || rawState === "booting" || rawState === "compiling") {
+      this.phase = "booting";
+      this.errorMsg = "";
+      this.startPolling();
+    } else if (
+      rawState === "ready" ||
+      rawState === "paused" ||
+      rawState === "running" ||
+      resp.active === true
+    ) {
+      this.phase = "ready";
+      this.errorMsg = "";
+      this.startPolling();
+    } else {
+      this.phase = "idle";
+      this.errorMsg = "";
+      this.stopPolling();
+      if (this.splitOpen) {
+        this.splitOpen = false;
+        this.splitPaneEl.hidden = true;
+        this.splitResizerEl.hidden = true;
+      }
+    }
+
+    if (typeof resp.paused === "boolean") {
+      this.paused = resp.paused;
+    } else if (rawState === "paused") {
+      this.paused = true;
+    } else if (rawState === "running" || resp.running === true) {
+      this.paused = false;
+    }
+
+    if (typeof resp.tick === "number" && Number.isFinite(resp.tick)) {
+      this.tick = resp.tick;
+    }
+
+    const nextUrl = safeHttpUrl(resp.http_url ?? resp.target_url ?? resp.url);
+    if (nextUrl) {
+      this.httpUrl = nextUrl;
+    } else if (this.phase === "idle") {
+      this.httpUrl = "";
+      this.iframeLoadedUrl = "";
+      this.iframeEl.src = "about:blank";
+    }
+
+    const logs = resp.boot_logs ?? resp.logs;
+    if (Array.isArray(logs)) {
+      this.bootLogs = logs.slice(-200);
+    }
+
+    const snaps = resp.snapshots ?? resp.checkpoints;
+    if (Array.isArray(snaps)) {
+      this.snapshots = snaps;
+      if (snaps.length > 0 && !snaps.includes(this.selectedSnapshot)) {
+        this.selectedSnapshot = snaps[snaps.length - 1];
+      }
+    }
+
+    if (this.splitOpen && this.phase === "ready" && this.httpUrl) {
+      this.syncIframeUrl();
+    }
+
+    if (prevPhase !== "ready" && this.phase === "ready") {
+      const sel = this.cb.getSelectedTile();
+      if (sel) void this.inspectLiveTile(sel.x, sel.y, this.cb.getDoc().z);
+    }
+
+    this.renderBar(prevPhase !== this.phase);
+    if (prevPhase !== this.phase) {
+      this.renderVvPanel();
+      this.cb.onStateChanged();
+    }
+  }
+
+  private syncIframeUrl(): void {
+    if (!this.httpUrl) return;
+    this.splitUrlBadge.textContent = this.httpUrl;
+    this.splitOpenTabLink.href = this.httpUrl;
+    if (this.iframeLoadedUrl !== this.httpUrl) {
+      this.iframeLoadedUrl = this.httpUrl;
+      this.iframeEl.src = this.httpUrl;
+    }
+  }
+
+  async fetchStatus(silent = false): Promise<void> {
+    if (this.pollInFlight || this.signal.aborted || api.demo) return;
+    this.pollInFlight = true;
+    try {
+      const resp = await api.request<LiveStatusResponse>("atelier/live/status", {
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      this.applyStatus(resp ?? {});
+    } catch (err) {
+      if (this.signal.aborted) return;
+      if (!silent) {
+        const status = (err as { status?: number }).status;
+        if (status === 404 || status === 501) {
+          this.stopPolling();
+        }
+      }
+    } finally {
+      this.pollInFlight = false;
+    }
+  }
+
+  async startManaged(): Promise<void> {
+    if (this.busyAction) return;
+    if (api.demo) {
+      toast(tr("liveDemoUnavailable"), true);
+      return;
+    }
+    this.busyAction = true;
+    this.errorMsg = "";
+    this.phase = "booting";
+    this.logsExpanded = true;
+    this.renderBar();
+    this.cb.onStateChanged();
+    try {
+      const doc = this.cb.getDoc();
+      const idx = this.cb.getIndex();
+      const resp = await api.request<LiveStatusResponse>("atelier/live/start", {
+        method: "POST",
+        body: {
+          ...(idx?.dme ? { dme: idx.dme } : {}),
+          ...(doc.path ? { map_path: doc.path } : {}),
+          start_paused: true,
+        },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      this.applyStatus(resp ?? { state: "booting" });
+      if (this.phase === "booting" || this.phase === "ready") {
+        this.startPolling();
+      }
+      toast(tr("liveStartedToast"));
+    } catch (err) {
+      if (this.signal.aborted) return;
+      this.phase = "error";
+      this.errorMsg = (err as Error).message || tr("liveStartError");
+      this.stopPolling();
+      toast(this.errorMsg, true);
+    } finally {
+      this.busyAction = false;
+      this.renderBar();
+      this.renderVvPanel();
+      this.cb.onStateChanged();
+    }
+  }
+
+  async attachExisting(): Promise<void> {
+    if (this.busyAction) return;
+    if (api.demo) {
+      toast(tr("liveDemoUnavailable"), true);
+      return;
+    }
+    const targetUrl = this.attachUrlValue.trim();
+    if (!targetUrl) {
+      toast(tr("liveAttachUrlHint"), true);
+      return;
+    }
+    this.busyAction = true;
+    this.errorMsg = "";
+    this.phase = "booting";
+    this.renderBar();
+    this.cb.onStateChanged();
+    try {
+      const resp = await api.request<LiveStatusResponse>("atelier/live/start", {
+        method: "POST",
+        body: {
+          target_url: targetUrl,
+          ...(this.attachTokenValue.trim() ? { admin_token: this.attachTokenValue.trim() } : {}),
+        },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      this.applyStatus(resp ?? { state: "ready", http_url: targetUrl });
+      if (this.phase === "booting" || this.phase === "ready") {
+        this.startPolling();
+      }
+      toast(tr("liveAttachedToast"));
+    } catch (err) {
+      if (this.signal.aborted) return;
+      this.phase = "error";
+      this.errorMsg = (err as Error).message || tr("liveStartError");
+      this.stopPolling();
+      toast(this.errorMsg, true);
+    } finally {
+      this.busyAction = false;
+      this.renderBar();
+      this.renderVvPanel();
+      this.cb.onStateChanged();
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopPolling();
+    this.busyAction = true;
+    this.renderBar();
+    try {
+      if (!api.demo) {
+        await api.request("atelier/live/stop", {
+          method: "POST",
+          body: {},
+          signal: this.signal,
+        });
+      }
+    } catch (err) {
+      if (!this.signal.aborted) {
+        toast((err as Error).message || tr("error"), true);
+      }
+    } finally {
+      this.busyAction = false;
+      this.phase = "idle";
+      this.paused = true;
+      this.tick = 0;
+      this.httpUrl = "";
+      this.iframeLoadedUrl = "";
+      this.iframeEl.src = "about:blank";
+      this.bootLogs = [];
+      this.errorMsg = "";
+      this.splitOpen = false;
+      this.splitPaneEl.hidden = true;
+      this.splitResizerEl.hidden = true;
+      this.vvAtoms = [];
+      this.vvSelectedId = null;
+      this.vvSelectedObj = null;
+      this.renderBar();
+      this.renderVvPanel();
+      this.cb.onStateChanged();
+      toast(tr("liveStoppedToast"));
+    }
+  }
+
+  private async runLivePost(
+    endpoint: string,
+    body: Record<string, unknown> = {},
+    successMsg?: string,
+  ): Promise<unknown> {
+    if (this.busyAction || this.signal.aborted) return undefined;
+    this.busyAction = true;
+    this.renderBar();
+    try {
+      const resp = await api.request<LiveStatusResponse & Record<string, unknown>>(endpoint, {
+        method: "POST",
+        body,
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return undefined;
+      if (resp && typeof resp === "object") {
+        if (typeof resp.paused === "boolean") this.paused = resp.paused;
+        if (typeof resp.tick === "number") this.tick = resp.tick;
+        if (Array.isArray(resp.snapshots)) this.snapshots = resp.snapshots;
+      }
+      if (successMsg) toast(successMsg);
+      return resp;
+    } catch (err) {
+      if (!this.signal.aborted) {
+        toast((err as Error).message || tr("error"), true);
+      }
+      return undefined;
+    } finally {
+      this.busyAction = false;
+      this.renderBar();
+    }
+  }
+
+  async togglePauseResume(): Promise<void> {
+    if (this.paused) {
+      const r = await this.runLivePost("atelier/live/resume", {});
+      if (r !== undefined) {
+        this.paused = false;
+        this.renderBar();
+      }
+    } else {
+      const r = await this.runLivePost("atelier/live/pause", {});
+      if (r !== undefined) {
+        this.paused = true;
+        this.renderBar();
+      }
+    }
+  }
+
+  async stepTicks(ticks: number): Promise<void> {
+    const r = await this.runLivePost("atelier/live/step", { ticks });
+    if (r !== undefined) {
+      this.paused = true;
+      await this.fetchStatus(true);
+      if (this.vvTile) void this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
+    }
+  }
+
+  async saveCheckpoint(): Promise<void> {
+    const rawName = this.checkpointInputValue.trim();
+    const name = rawName || `pre-test-${this.checkpointSeq++}`;
+    const r = await this.runLivePost(
+      "atelier/live/snapshot/save",
+      { name },
+      tr("liveCheckpointSaved").replace("{name}", name),
+    );
+    if (r !== undefined) {
+      if (!this.snapshots.includes(name)) {
+        this.snapshots = [...this.snapshots, name];
+      }
+      this.selectedSnapshot = name;
+      this.checkpointInputValue = "";
+      this.renderBar();
+    }
+  }
+
+  async rewindCheckpoint(): Promise<void> {
+    const name = this.selectedSnapshot || this.snapshots[this.snapshots.length - 1];
+    if (!name) {
+      toast(tr("liveNoCheckpoint"), true);
+      return;
+    }
+    const r = await this.runLivePost(
+      "atelier/live/snapshot/restore",
+      { name },
+      tr("liveRewound").replace("{name}", name),
+    );
+    if (r !== undefined) {
+      this.paused = true;
+      await this.fetchStatus(true);
+      if (this.vvTile) void this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
+    }
+  }
+
+  async pushEditsToLive(): Promise<void> {
+    const doc = this.cb.getDoc();
+    let edits: SaveTileEdit[] = doc.buildDiffEdits(false);
+
+    // If no dirty diff tiles, fall back to pushing the active selection rectangle or selected tile
+    if (edits.length === 0) {
+      const sel = this.cb.getSelectionRect();
+      if (sel) {
+        const w = Math.min(MAX_CAPTURE_DIM, sel.width);
+        const h = Math.min(MAX_CAPTURE_DIM, sel.height);
+        for (let dy = 0; dy < h; dy++) {
+          for (let dx = 0; dx < w; dx++) {
+            const x = sel.x + dx;
+            const y = sel.y + dy;
+            const stack = doc.getStack(x, y);
+            if (stack) edits.push({ x, y, z: doc.z, stack: stack.map(clonePrefab) });
+          }
+        }
+      } else {
+        const tPos = this.cb.getSelectedTile();
+        if (tPos) {
+          const stack = doc.getStack(tPos.x, tPos.y);
+          if (stack) edits.push({ x: tPos.x, y: tPos.y, z: doc.z, stack: stack.map(clonePrefab) });
+        }
+      }
+    }
+
+    if (edits.length === 0) {
+      toast(tr("liveNothingToPush"));
+      return;
+    }
+
+    const r = await this.runLivePost(
+      "atelier/live/patch",
+      { edits },
+      tr("livePushedToast").replace("{n}", String(edits.length)),
+    );
+    if (r !== undefined && this.vvTile) {
+      void this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
+    }
+  }
+
+  async captureFromLive(): Promise<void> {
+    if (this.busyAction || this.signal.aborted) return;
+    const doc = this.cb.getDoc();
+    const bounds = this.cb.getViewportCaptureBounds();
+    const x = Math.max(1, Math.min(doc.width, Math.round(bounds.x)));
+    const y = Math.max(1, Math.min(doc.height, Math.round(bounds.y)));
+    const z = bounds.z || doc.z;
+    const width = Math.max(1, Math.min(MAX_CAPTURE_DIM, doc.width - x + 1, Math.round(bounds.width)));
+    const height = Math.max(1, Math.min(MAX_CAPTURE_DIM, doc.height - y + 1, Math.round(bounds.height)));
+
+    this.busyAction = true;
+    this.renderBar();
+    try {
+      const resp = await api.request<Record<string, unknown>>("atelier/live/capture", {
+        method: "POST",
+        body: { x, y, z, width, height },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+
+      const applied = this.applyCaptureResponse(doc, resp, x, y, z, width, height);
+      if (applied > 0) {
+        this.cb.onDocMutated();
+      }
+      toast(
+        tr("liveCapturedToast")
+          .replace("{n}", String(applied))
+          .replace("{w}", String(width))
+          .replace("{h}", String(height)),
+      );
+    } catch (err) {
+      if (!this.signal.aborted) {
+        toast((err as Error).message || tr("error"), true);
+      }
+    } finally {
+      this.busyAction = false;
+      this.renderBar();
+    }
+  }
+
+  private applyCaptureResponse(
+    doc: MapDocument,
+    resp: Record<string, unknown> | null | undefined,
+    originX: number,
+    originY: number,
+    originZ: number,
+    width: number,
+    height: number,
+  ): number {
+    if (!resp || typeof resp !== "object") return 0;
+
+    let applied = 0;
+    doc.beginBatch("live_capture");
+    try {
+      const tileList = Array.isArray(resp.tiles)
+        ? resp.tiles
+        : Array.isArray(resp.edits)
+        ? resp.edits
+        : null;
+
+      if (tileList) {
+        for (let i = 0; i < tileList.length; i++) {
+          const item = tileList[i];
+          if (!item) continue;
+
+          // Format A: { x, y, z?, stack: PrefabDto[] }
+          if (!Array.isArray(item) && typeof item === "object" && "stack" in item) {
+            const rec = item as Record<string, unknown>;
+            const tx = Number(rec.x);
+            const ty = Number(rec.y);
+            const tz = rec.z !== undefined ? Number(rec.z) : originZ;
+            const rawStack = Array.isArray(rec.stack) ? rec.stack : [];
+            const stack = rawStack.map(normalizePrefab).filter((p): p is PrefabDto => p !== null);
+            if (Number.isFinite(tx) && Number.isFinite(ty) && stack.length > 0 && doc.hasZLoaded(tz)) {
+              if (doc.setTileStack(tx, ty, stack, tz)) applied++;
+            }
+            continue;
+          }
+
+          // Format B: row-major grid of PrefabDto[] stacks matching (width * height)
+          if (Array.isArray(item) && i < width * height) {
+            const dx = i % width;
+            const dy = Math.floor(i / width);
+            const tx = originX + dx;
+            const ty = originY + dy;
+            const stack = item.map(normalizePrefab).filter((p): p is PrefabDto => p !== null);
+            if (stack.length > 0 && doc.hasZLoaded(originZ)) {
+              if (doc.setTileStack(tx, ty, stack, originZ)) applied++;
+            }
+          }
+        }
+      }
+    } finally {
+      doc.commitBatch();
+    }
+    return applied;
+  }
+
+  // --- Live VV Mutations ---
+
+  private async setLiveVar(id: string, varName: string, rawValue: string): Promise<void> {
+    if (!varName.trim()) return;
+    try {
+      await api.request("atelier/live/vv/set", {
+        method: "POST",
+        body: { id: /^\d+$/.test(id) ? Number(id) : id, var: varName.trim(), value: rawValue },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      toast(`VV ${varName.trim()} = ${rawValue}`);
+      await this.inspectLiveObj(id);
+    } catch (err) {
+      if (!this.signal.aborted) toast((err as Error).message || tr("error"), true);
+    }
+  }
+
+  private async spawnActiveBrushLive(): Promise<void> {
+    if (!this.vvTile) return;
+    const brush = this.cb.getActiveBrush();
+    try {
+      await api.request("atelier/live/vv/spawn", {
+        method: "POST",
+        body: {
+          path: brush.path,
+          x: this.vvTile.x,
+          y: this.vvTile.y,
+          z: this.vvTile.z,
+          ...(brush.vars.length ? { vars: brush.vars } : {}),
+        },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      toast(tr("liveVvSpawned").replace("{path}", brush.path));
+      await this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
+    } catch (err) {
+      if (!this.signal.aborted) toast((err as Error).message || tr("error"), true);
+    }
+  }
+
+  private async deleteLiveAtom(id: string | number): Promise<void> {
+    try {
+      await api.request("atelier/live/vv/delete", {
+        method: "POST",
+        body: { id: typeof id === "string" && /^\d+$/.test(id) ? Number(id) : id },
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      if (this.vvSelectedId === String(id)) {
+        this.vvSelectedId = null;
+        this.vvSelectedObj = null;
+      }
+      toast(tr("liveVvDeleted").replace("{id}", String(id)));
+      if (this.vvTile) {
+        await this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
+      }
+    } catch (err) {
+      if (!this.signal.aborted) toast((err as Error).message || tr("error"), true);
+    }
+  }
+
+  // --- UI Renderers ---
+
+  private renderBar(forceRebuild = true): void {
+    // Preserve input/select focus during background 1.5s status polls when phase hasn't changed
+    if (!forceRebuild && this.renderedPhase === this.phase) {
+      const activeEl = document.activeElement;
+      const focusedInside = activeEl !== null && this.barEl.contains(activeEl) &&
+        (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLSelectElement);
+      if (this.phase === "ready" && focusedInside && this.statusPillEl) {
+        const statusText = (this.paused ? tr("livePausedStatus") : tr("liveRunningStatus"))
+          .replace("{tick}", String(this.tick));
+        this.statusPillEl.textContent = statusText;
+        this.statusPillEl.className = `wb-live-pill ${this.paused ? "is-paused" : "is-running"} mono`;
+        if (this.pushBtnEl) {
+          const dirtyCount = this.cb.getDoc().totalChangedTiles;
+          const pushLabel = dirtyCount > 0 ? `${tr("livePushMap")} (${dirtyCount})` : tr("livePushMap");
+          this.pushBtnEl.textContent = "↑ " + pushLabel;
+        }
+        return;
+      }
+      if (this.phase === "booting" && this.bootTailEl) {
+        this.bootTailEl.textContent = this.bootLogs[this.bootLogs.length - 1] ?? "";
+        if (this.bootLogsEl) {
+          this.bootLogsEl.textContent = this.bootLogs.length ? this.bootLogs.join("\n") : tr("liveBootingWait");
+          this.bootLogsEl.scrollTop = this.bootLogsEl.scrollHeight;
+        }
+        return;
+      }
+    }
+
+    this.renderedPhase = this.phase;
+    this.statusPillEl = null;
+    this.pushBtnEl = null;
+    this.bootTailEl = null;
+    this.bootLogsEl = null;
+    this.barEl.dataset.phase = this.phase;
+
+    if (this.phase === "idle") {
+      const startBtn = el("button", "wb-live-btn primary", "▶ " + tr("liveLaunchManaged"));
+      startBtn.type = "button";
+      startBtn.disabled = this.busyAction;
+      startBtn.onclick = () => void this.startManaged();
+
+      const urlInp = input(this.attachUrlValue, "text");
+      urlInp.className = "wb-live-url-inp mono";
+      urlInp.placeholder = "http://127.0.0.1:8380";
+      urlInp.oninput = () => {
+        this.attachUrlValue = urlInp.value;
+      };
+
+      const tokInp = input(this.attachTokenValue, "password");
+      tokInp.className = "wb-live-tok-inp mono";
+      tokInp.placeholder = tr("liveAdminTokenOpt");
+      tokInp.oninput = () => {
+        this.attachTokenValue = tokInp.value;
+      };
+
+      const attachBtn = el("button", "wb-live-btn", tr("liveAttachBtn"));
+      attachBtn.type = "button";
+      attachBtn.disabled = this.busyAction;
+      attachBtn.onclick = () => void this.attachExisting();
+
+      urlInp.onkeydown = tokInp.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void this.attachExisting();
+        }
+      };
+
+      const closeBtn = el("button", "wb-icon-mini", "×");
+      closeBtn.type = "button";
+      closeBtn.title = tr("close");
+      closeBtn.onclick = () => {
+        this.barOpen = false;
+        this.barEl.hidden = true;
+        this.cb.onStateChanged();
+      };
+
+      const dmeHint = this.cb.getIndex()?.dme;
+      const hintChip = dmeHint
+        ? el("span", "wb-live-dme-hint mono", dmeHint.split(/[\\/]/).at(-1) || dmeHint)
+        : null;
+
+      this.barEl.replaceChildren(
+        el(
+          "div",
+          "wb-live-bar-row",
+          el("span", "wb-live-pill is-idle", tr("liveMode")),
+          startBtn,
+          hintChip,
+          el("span", "wb2-sep"),
+          el("span", "wb-live-lbl", tr("liveAttachLabel")),
+          urlInp,
+          tokInp,
+          attachBtn,
+          el("span", "wb-live-spacer"),
+          closeBtn,
+        ),
+      );
+      return;
+    }
+
+    if (this.phase === "booting") {
+      const logToggleBtn = el(
+        "button",
+        "wb-live-btn",
+        this.logsExpanded ? tr("liveHideLogs") : tr("liveShowLogs"),
+      );
+      logToggleBtn.type = "button";
+      logToggleBtn.onclick = () => {
+        this.logsExpanded = !this.logsExpanded;
+        this.renderBar();
+      };
+
+      const stopBtn = el("button", "wb-live-btn danger", tr("liveStop"));
+      stopBtn.type = "button";
+      stopBtn.disabled = this.busyAction;
+      stopBtn.onclick = () => void this.stop();
+
+      const logText = this.bootLogs.length ? this.bootLogs.join("\n") : tr("liveBootingWait");
+      const tailEl = el("span", "wb-live-boot-tail mono", this.bootLogs[this.bootLogs.length - 1] ?? "");
+      const logsDrawer = this.logsExpanded
+        ? el("pre", "wb-live-logs mono", logText)
+        : null;
+      this.bootTailEl = tailEl;
+      this.bootLogsEl = logsDrawer;
+
+      const rowNode = el(
+        "div",
+        "wb-live-bar-row",
+        el("span", "wb-live-spinner"),
+        el("span", "wb-live-pill is-booting", tr("liveBooting")),
+        tailEl,
+        el("span", "wb-live-spacer"),
+        logToggleBtn,
+        stopBtn,
+      );
+      if (logsDrawer) {
+        this.barEl.replaceChildren(rowNode, logsDrawer);
+      } else {
+        this.barEl.replaceChildren(rowNode);
+      }
+      if (logsDrawer) logsDrawer.scrollTop = logsDrawer.scrollHeight;
+      return;
+    }
+
+    if (this.phase === "error") {
+      const retryBtn = el("button", "wb-live-btn primary", tr("liveRetry"));
+      retryBtn.type = "button";
+      retryBtn.onclick = () => void this.startManaged();
+
+      const resetBtn = el("button", "wb-live-btn", tr("liveBackIdle"));
+      resetBtn.type = "button";
+      resetBtn.onclick = () => {
+        this.phase = "idle";
+        this.errorMsg = "";
+        this.renderBar();
+        this.cb.onStateChanged();
+      };
+
+      const logsDrawer = this.bootLogs.length
+        ? el("pre", "wb-live-logs mono", this.bootLogs.slice(-30).join("\n"))
+        : null;
+
+      const errRow = el(
+        "div",
+        "wb-live-bar-row",
+        el("span", "wb-live-pill is-error", tr("liveError")),
+        el("span", "wb-live-err-msg", this.errorMsg),
+        el("span", "wb-live-spacer"),
+        retryBtn,
+        resetBtn,
+      );
+      if (logsDrawer) {
+        this.barEl.replaceChildren(errRow, logsDrawer);
+      } else {
+        this.barEl.replaceChildren(errRow);
+      }
+      return;
+    }
+
+    // phase === "ready"
+    const statusText = (this.paused ? tr("livePausedStatus") : tr("liveRunningStatus"))
+      .replace("{tick}", String(this.tick));
+    const statusPill = el(
+      "span",
+      `wb-live-pill ${this.paused ? "is-paused" : "is-running"} mono`,
+      statusText,
+    );
+    this.statusPillEl = statusPill;
+
+    const playPauseBtn = el(
+      "button",
+      `wb-live-btn ${this.paused ? "primary" : ""}`,
+      this.paused ? "▶ " + tr("liveResume") : "⏸ " + tr("livePause"),
+    );
+    playPauseBtn.type = "button";
+    playPauseBtn.disabled = this.busyAction;
+    playPauseBtn.onclick = () => void this.togglePauseResume();
+
+    const step1Btn = el("button", "wb-live-btn mono", "+1");
+    step1Btn.type = "button";
+    step1Btn.title = tr("liveStep1Tip");
+    step1Btn.disabled = this.busyAction;
+    step1Btn.onclick = () => void this.stepTicks(1);
+
+    const step10Btn = el("button", "wb-live-btn mono", "+10");
+    step10Btn.type = "button";
+    step10Btn.title = tr("liveStep10Tip");
+    step10Btn.disabled = this.busyAction;
+    step10Btn.onclick = () => void this.stepTicks(10);
+
+    // Snapshot / Time-Rewind controls
+    const ckInp = input(this.checkpointInputValue, "text");
+    ckInp.className = "wb-live-ck-inp mono";
+    ckInp.placeholder = `pre-test-${this.checkpointSeq}`;
+    ckInp.oninput = () => {
+      this.checkpointInputValue = ckInp.value;
+    };
+
+    const saveCkBtn = el("button", "wb-live-btn", tr("liveSaveCheckpoint"));
+    saveCkBtn.type = "button";
+    saveCkBtn.disabled = this.busyAction;
+    saveCkBtn.onclick = () => void this.saveCheckpoint();
+
+    const snapSel = el("select", "wb-live-snap-sel mono");
+    if (this.snapshots.length === 0) {
+      snapSel.add(new Option(tr("liveNoSnapshotsOpt"), ""));
+      snapSel.disabled = true;
+    } else {
+      for (const s of this.snapshots) {
+        snapSel.add(new Option(s, s));
+      }
+      if (!this.selectedSnapshot || !this.snapshots.includes(this.selectedSnapshot)) {
+        this.selectedSnapshot = this.snapshots[this.snapshots.length - 1];
+      }
+      snapSel.value = this.selectedSnapshot;
+      snapSel.onchange = () => {
+        this.selectedSnapshot = snapSel.value;
+      };
+    }
+
+    const rewindBtn = el("button", "wb-live-btn wb-live-rewind", "⏪ " + tr("liveRewind"));
+    rewindBtn.type = "button";
+    rewindBtn.disabled = this.busyAction || this.snapshots.length === 0;
+    rewindBtn.onclick = () => void this.rewindCheckpoint();
+
+    // Two-Way Map Sync controls
+    const dirtyCount = this.cb.getDoc().totalChangedTiles;
+    const pushLabel = dirtyCount > 0 ? `${tr("livePushMap")} (${dirtyCount})` : tr("livePushMap");
+    const pushBtn = el("button", "wb-live-btn", "↑ " + pushLabel);
+    pushBtn.type = "button";
+    pushBtn.title = tr("livePushTip");
+    pushBtn.disabled = this.busyAction;
+    pushBtn.onclick = () => void this.pushEditsToLive();
+    this.pushBtnEl = pushBtn;
+
+    const captureBtn = el("button", "wb-live-btn", "↓ " + tr("liveCaptureMap"));
+    captureBtn.type = "button";
+    captureBtn.title = tr("liveCaptureTip");
+    captureBtn.disabled = this.busyAction;
+    captureBtn.onclick = () => void this.captureFromLive();
+
+    // Split-Pane WebGPU & Session controls
+    const splitBtn = el("button", "wb-live-btn", tr("liveSplitToggle"));
+    splitBtn.type = "button";
+    splitBtn.setAttribute("aria-pressed", String(this.splitOpen));
+    splitBtn.disabled = !this.httpUrl;
+    splitBtn.onclick = () => this.setSplitOpen(!this.splitOpen);
+
+    const openTabBtn = el("a", "wb-live-btn wb-live-link", "↗ " + tr("liveOpenTab"));
+    if (this.httpUrl) {
+      openTabBtn.href = this.httpUrl;
+      openTabBtn.target = "_blank";
+      openTabBtn.rel = "noopener noreferrer";
+    } else {
+      openTabBtn.setAttribute("aria-disabled", "true");
+    }
+
+    const vvFocusBtn = el("button", "wb-live-btn", tr("liveVvBtn"));
+    vvFocusBtn.type = "button";
+    vvFocusBtn.onclick = () => {
+      this.cb.onRequestVvFocus();
+      const sel = this.cb.getSelectedTile();
+      if (sel) void this.inspectLiveTile(sel.x, sel.y, this.cb.getDoc().z);
+    };
+
+    const stopBtn = el("button", "wb-live-btn danger", tr("liveStop"));
+    stopBtn.type = "button";
+    stopBtn.disabled = this.busyAction;
+    stopBtn.onclick = () => void this.stop();
+
+    this.barEl.replaceChildren(
+      el(
+        "div",
+        "wb-live-bar-row",
+        statusPill,
+        el("div", "wb-live-grp", playPauseBtn, step1Btn, step10Btn),
+        el("span", "wb2-sep"),
+        el("div", "wb-live-grp", ckInp, saveCkBtn, snapSel, rewindBtn),
+        el("span", "wb2-sep"),
+        el("div", "wb-live-grp", pushBtn, captureBtn),
+        el("span", "wb2-sep"),
+        el("div", "wb-live-grp", splitBtn, openTabBtn, vvFocusBtn, stopBtn),
+      ),
+    );
+  }
+
+  private renderVvPanel(): void {
+    if (this.phase !== "ready") {
+      const openBtn = el("button", "wb-mini-btn primary", tr("liveOpenControls"));
+      openBtn.type = "button";
+      openBtn.onclick = () => this.openBar();
+
+      this.vvHeadEl.replaceChildren(
+        el("div", "wb-insp-head-top", el("strong", "", tr("liveVvTitle"))),
+        muted(tr("liveVvInactiveHint")),
+      );
+      this.vvAtomsEl.replaceChildren(openBtn);
+      this.vvVarsEl.replaceChildren();
+      return;
+    }
+
+    const tile = this.vvTile ?? (this.cb.getSelectedTile() ? { ...this.cb.getSelectedTile()!, z: this.cb.getDoc().z } : null);
+    const refreshBtn = el("button", "wb-mini-btn", "↻");
+    refreshBtn.type = "button";
+    refreshBtn.title = tr("liveVvRefresh");
+    refreshBtn.disabled = !tile || this.vvTileLoading;
+    refreshBtn.onclick = () => {
+      if (tile) void this.inspectLiveTile(tile.x, tile.y, tile.z);
+    };
+
+    const spawnBtn = el("button", "wb-mini-btn primary-ghost", "+ " + tr("liveVvSpawnBrush"));
+    spawnBtn.type = "button";
+    spawnBtn.title = this.cb.getActiveBrush().path;
+    spawnBtn.disabled = !tile;
+    spawnBtn.onclick = () => void this.spawnActiveBrushLive();
+
+    this.vvHeadEl.replaceChildren(
+      el(
+        "div",
+        "wb-insp-head-top",
+        el("strong", "", tr("liveVvTitle")),
+        tile ? mono(`(${tile.x}, ${tile.y}, Z${tile.z})`) : muted(tr("selectTileHint")),
+      ),
+      el("div", "wb-insp-head-meta", refreshBtn, spawnBtn),
+    );
+
+    // Live Tile Atoms Section
+    const atomsList = el("div", "wb-stack-list wb-vv-atom-list");
+    if (this.vvTileLoading) {
+      atomsList.append(muted(tr("loading")));
+    } else if (this.vvError) {
+      atomsList.append(el("div", "wb-vv-err", this.vvError));
+    } else if (!tile) {
+      atomsList.append(muted(tr("liveVvClickTileHint")));
+    } else if (this.vvAtoms.length === 0) {
+      atomsList.append(muted(tr("liveVvEmptyTile")));
+    } else {
+      for (const atom of this.vvAtoms) {
+        const idStr = String(atom.id);
+        const path = atom.path || atom.type || "/datum";
+        const kind = atom.kind || inferAtomKind(path);
+        const selected = idStr === this.vvSelectedId;
+        const canDelete = kind !== "turf" && kind !== "area";
+
+        const delBtn = canDelete ? el("button", "wb-icon-mini danger", "×") : null;
+        if (delBtn) {
+          delBtn.type = "button";
+          delBtn.title = tr("liveVvDeleteTip");
+          delBtn.onclick = (e) => {
+            e.stopPropagation();
+            void this.deleteLiveAtom(atom.id);
+          };
+        }
+
+        const item = el(
+          "div",
+          "wb-stack-item wb-vv-atom" + (selected ? " is-selected" : ""),
+          el("span", "wb-vv-id mono", `#${idStr}`),
+          el(
+            "div",
+            "wb-stack-info",
+            el("div", "wb-stack-name", atom.name || path.split("/").at(-1) || path),
+            el("div", "wb-stack-path mono", path),
+          ),
+          delBtn,
+        );
+        item.onclick = () => void this.inspectLiveObj(idStr);
+        atomsList.append(item);
+      }
+    }
+
+    this.vvAtomsEl.replaceChildren(
+      el("div", "wb-section-bar", el("h3", "", `${tr("liveVvAtoms")} (${this.vvAtoms.length})`)),
+      atomsList,
+    );
+
+    // Live Object Vars Section
+    if (!this.vvSelectedId) {
+      this.vvVarsEl.replaceChildren(muted(tr("liveVvPickAtomHint")));
+      return;
+    }
+
+    const obj = this.vvSelectedObj;
+    const filterInp = input(this.vvVarFilter, "search");
+    filterInp.className = "wb-var-filter";
+    filterInp.placeholder = tr("filterVars");
+    filterInp.oninput = () => {
+      this.vvVarFilter = filterInp.value;
+      this.renderVvVarRows(rowsWrap);
+    };
+
+    const objRefreshBtn = el("button", "wb-icon-mini", "↻");
+    objRefreshBtn.type = "button";
+    objRefreshBtn.title = tr("liveVvRefresh");
+    objRefreshBtn.onclick = () => {
+      if (this.vvSelectedId) void this.inspectLiveObj(this.vvSelectedId);
+    };
+
+    const rowsWrap = el("div", "wb-var-rows");
+    if (this.vvObjLoading && !obj) {
+      rowsWrap.append(muted(tr("loading")));
+    } else {
+      this.renderVvVarRows(rowsWrap);
+    }
+
+    // Inline set-any-var form
+    const newVarKey = input("", "text");
+    newVarKey.className = "mono";
+    newVarKey.placeholder = tr("varKey");
+    const newVarVal = input("", "text");
+    newVarVal.className = "mono";
+    newVarVal.placeholder = tr("varValue");
+    const applyNewBtn = el("button", "wb-mini-btn primary", "✓");
+    applyNewBtn.type = "button";
+    applyNewBtn.title = tr("liveVvSetVar");
+    const submitNewVar = () => {
+      if (!this.vvSelectedId) return;
+      const k = newVarKey.value.trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+        toast(tr("invalidVarName"), true);
+        return;
+      }
+      void this.setLiveVar(this.vvSelectedId, k, newVarVal.value.trim() || "null");
+      newVarKey.value = "";
+      newVarVal.value = "";
+    };
+    applyNewBtn.onclick = submitNewVar;
+    newVarVal.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitNewVar();
+      }
+    };
+
+    const vvVarChildren: Node[] = [
+      el(
+        "div",
+        "wb-section-bar",
+        el("h3", "", `${tr("liveVvVars")} #${this.vvSelectedId}`),
+        objRefreshBtn,
+      ),
+    ];
+    if (obj?.path) vvVarChildren.push(el("div", "wb-var-target mono", obj.path));
+    vvVarChildren.push(
+      filterInp,
+      rowsWrap,
+      el("div", "wb-var-add-row", newVarKey, newVarVal, applyNewBtn),
+    );
+    this.vvVarsEl.replaceChildren(...vvVarChildren);
+  }
+
+  private renderVvVarRows(container: HTMLElement): void {
+    const obj = this.vvSelectedObj;
+    if (!obj) {
+      container.replaceChildren(muted(tr("loading")));
+      return;
+    }
+
+    const q = this.vvVarFilter.trim().toLowerCase();
+    const filtered = q
+      ? obj.vars.filter(
+        (v) => v.name.toLowerCase().includes(q) || v.value.toLowerCase().includes(q),
+      )
+      : obj.vars;
+
+    const ownVars = filtered.filter((v) => v.isOwn);
+    const defVars = filtered.filter((v) => !v.isOwn);
+    const frag = document.createDocumentFragment();
+
+    const appendVarRow = (entry: LiveVvVarEntry) => {
+      const valInp = input(entry.value, "text");
+      valInp.className = "mono wb-vv-val-inp";
+
+      const setBtn = el("button", "wb-icon-mini", "✓");
+      setBtn.type = "button";
+      setBtn.title = tr("liveVvSetVar");
+      const commit = () => {
+        if (!this.vvSelectedId) return;
+        const nextVal = valInp.value.trim();
+        if (nextVal !== entry.value) {
+          void this.setLiveVar(this.vvSelectedId, entry.name, nextVal || "null");
+        }
+      };
+      setBtn.onclick = commit;
+      valInp.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit();
+        }
+      };
+
+      const rowEl = el(
+        "div",
+        "wb-var-row" + (entry.isOwn ? " is-edited" : ""),
+        el(
+          "div",
+          "wb-var-head",
+          el("span", "wb-var-name mono", entry.name),
+          entry.defaultValue !== undefined && entry.isOwn
+            ? el("span", "wb-var-def mono", `= ${entry.defaultValue}`)
+            : null,
+        ),
+        el("div", "wb-var-ctrl wb-vv-var-ctrl", valInp, setBtn),
+      );
+      frag.append(rowEl);
+    };
+
+    if (ownVars.length > 0) {
+      frag.append(el("div", "wb-var-group-title", `${tr("liveVvOwnVars")} (${ownVars.length})`));
+      for (const v of ownVars) appendVarRow(v);
+    }
+
+    if (defVars.length > 0) {
+      frag.append(el("div", "wb-var-group-title", `${tr("liveVvDefaultVars")} (${defVars.length})`));
+      const cap = q ? 120 : 60;
+      for (const v of defVars.slice(0, cap)) appendVarRow(v);
+      if (defVars.length > cap) {
+        frag.append(muted(tr("moreVarsHint").replace("{n}", String(defVars.length - cap))));
+      }
+    }
+
+    if (filtered.length === 0) {
+      frag.append(muted(tr("noMatchingVars")));
+    }
+
+    container.replaceChildren(frag);
+  }
+
+  private wireSplitResizer(): void {
+    let dragging = false;
+    let startX = 0;
+    let startW = 0;
+
+    this.splitResizerEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      startX = e.clientX;
+      startW = this.splitPaneEl.getBoundingClientRect().width || 420;
+      this.splitResizerEl.setPointerCapture(e.pointerId);
+      this.splitResizerEl.classList.add("is-dragging");
+      // Prevent iframe from stealing mouse events while dragging resizer
+      this.iframeEl.style.pointerEvents = "none";
+    }, { signal: this.signal });
+
+    this.splitResizerEl.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const hostEl = this.splitPaneEl.closest(".wb2") as HTMLElement | null;
+      if (!hostEl) return;
+      const delta = startX - e.clientX;
+      const maxW = Math.max(320, Math.round(hostEl.getBoundingClientRect().width * 0.65));
+      const next = Math.max(260, Math.min(maxW, Math.round(startW + delta)));
+      hostEl.style.setProperty("--wb-live-w", `${next}px`);
+    }, { signal: this.signal });
+
+    const finish = () => {
+      if (!dragging) return;
+      dragging = false;
+      this.splitResizerEl.classList.remove("is-dragging");
+      this.iframeEl.style.pointerEvents = "";
+    };
+    this.splitResizerEl.addEventListener("pointerup", finish, { signal: this.signal });
+    this.splitResizerEl.addEventListener("pointercancel", finish, { signal: this.signal });
+  }
+}

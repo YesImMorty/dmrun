@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod developer;
+pub mod live_mapping;
 pub mod operator;
 mod preview;
 pub mod server;

@@ -1,0 +1,1543 @@
+//MAP CONVERTED BY dmm2tgm.py THIS HEADER COMMENT PREVENTS RECONVERSION, DO NOT REMOVE
+"aa" = (
+/turf/open/space,
+/area/space)
+"ab" = (
+/turf/closed/wall/reinforced,
+/area/station/engineering)
+"ac" = (
+/obj/structure/grille,
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/engineering)
+"ad" = (
+/turf/closed/wall/reinforced,
+/area/station/atmos)
+"ae" = (
+/obj/structure/cable{
+	icon_state = "0-4"
+	},
+/obj/machinery/power/apc{
+	dir = 1
+	},
+/turf/open/floor/plating,
+/area/station/engineering)
+"af" = (
+/turf/open/floor/plating,
+/area/station/engineering)
+"ag" = (
+/obj/structure/closet,
+/turf/open/floor/plating,
+/area/station/engineering)
+"ah" = (
+/obj/machinery/light,
+/turf/open/floor/plating,
+/area/station/engineering)
+"ai" = (
+/turf/closed/wall/iron,
+/area/station/engineering)
+"aj" = (
+/obj/structure/cable,
+/obj/machinery/power/apc{
+	dir = 1
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"ak" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"al" = (
+/obj/structure/cable{
+	icon_state = "1-4"
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"am" = (
+/turf/open/floor/plating,
+/area/station/atmos)
+"an" = (
+/obj/structure/closet,
+/turf/open/floor/plating,
+/area/station/atmos)
+"ao" = (
+/obj/structure/cable{
+	icon_state = "2-8"
+	},
+/turf/open/floor/plating,
+/area/station/engineering)
+"ap" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/computer,
+/turf/open/floor/plating,
+/area/station/engineering)
+"aq" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/structure/chair{
+	dir = 1
+	},
+/turf/open/floor/plating,
+/area/station/engineering)
+"ar" = (
+/obj/structure/cable{
+	icon_state = "1-4"
+	},
+/turf/open/floor/plating,
+/area/station/engineering)
+"as" = (
+/obj/machinery/computer,
+/turf/open/floor/plating,
+/area/station/atmos)
+"at" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/structure/chair{
+	dir = 1
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"au" = (
+/obj/machinery/light{
+	dir = 1
+	},
+/turf/open/floor/iron,
+/area/station/engineering)
+"av" = (
+/obj/machinery/computer,
+/turf/open/floor/iron,
+/area/station/engineering)
+"aw" = (
+/turf/open/floor/iron,
+/area/station/engineering)
+"ax" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/engineering)
+"ay" = (
+/obj/machinery/door/airlock/engineering,
+/turf/open/floor/plating,
+/area/station/engineering)
+"az" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"aA" = (
+/obj/structure/table,
+/turf/open/floor/iron,
+/area/station/engineering)
+"aB" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"aC" = (
+/obj/structure/grille,
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/atmos)
+"aD" = (
+/obj/structure/closet,
+/turf/open/floor/iron,
+/area/station/engineering)
+"aE" = (
+/obj/machinery/light{
+	dir = 1
+	},
+/turf/open/floor/plating,
+/area/station/atmos)
+"aF" = (
+/turf/closed/wall/reinforced,
+/area/station/bridge)
+"aG" = (
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/engineering)
+"aH" = (
+/obj/machinery/door/airlock/engineering{
+	dir = 4
+	},
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/engineering)
+"aI" = (
+/turf/open/floor/iron,
+/area/station/atmos)
+"aJ" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/atmos)
+"aK" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/turf/open/floor/iron,
+/area/station/atmos)
+"aL" = (
+/obj/structure/cable,
+/obj/machinery/power/apc{
+	dir = 1
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"aM" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"aN" = (
+/obj/structure/cable{
+	icon_state = "1-4"
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"aO" = (
+/turf/open/floor/blue,
+/area/station/bridge)
+"aP" = (
+/turf/closed/wall/iron,
+/area/station/bridge)
+"aQ" = (
+/obj/structure/cable,
+/obj/machinery/power/apc{
+	dir = 1
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"aR" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"aS" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/structure/cable{
+	icon_state = "1-4"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"aT" = (
+/turf/open/floor/iron,
+/area/station/hallway)
+"aU" = (
+/obj/structure/disposalpipe/segment{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"aV" = (
+/turf/closed/wall/iron,
+/area/station/atmos)
+"aW" = (
+/obj/structure/chair,
+/turf/open/floor/blue,
+/area/station/bridge)
+"aX" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/structure/table,
+/turf/open/floor/blue,
+/area/station/bridge)
+"aY" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 6
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 6
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"aZ" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/structure/cable{
+	icon_state = "2-4"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"ba" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bb" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/obj/structure/disposalpipe/segment{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bc" = (
+/obj/machinery/door/airlock/engineering,
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/iron,
+/area/station/atmos)
+"bd" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/iron,
+/area/station/atmos)
+"be" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 9
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 9
+	},
+/turf/open/floor/iron,
+/area/station/atmos)
+"bf" = (
+/obj/structure/cable{
+	icon_state = "1-8"
+	},
+/turf/open/floor/iron,
+/area/station/atmos)
+"bg" = (
+/obj/structure/table,
+/turf/open/floor/plating,
+/area/station/atmos)
+"bh" = (
+/obj/machinery/light{
+	dir = 1
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"bi" = (
+/obj/machinery/light{
+	dir = 1
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bj" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bk" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bl" = (
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/atmos)
+"bm" = (
+/obj/machinery/light{
+	dir = 1
+	},
+/turf/open/floor/iron,
+/area/station/atmos)
+"bn" = (
+/obj/structure/grille,
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/bridge)
+"bo" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"bp" = (
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/bridge)
+"bq" = (
+/turf/closed/wall/iron,
+/area/station/hallway)
+"br" = (
+/turf/closed/wall/reinforced,
+/area/station/hallway)
+"bs" = (
+/obj/machinery/computer,
+/turf/open/floor/blue,
+/area/station/bridge)
+"bt" = (
+/obj/structure/chair{
+	dir = 1
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"bu" = (
+/obj/machinery/light{
+	dir = 8
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bv" = (
+/obj/structure/closet,
+/turf/open/floor/plating,
+/area/station/hallway)
+"bw" = (
+/obj/structure/cable{
+	icon_state = "2-8"
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"bx" = (
+/obj/machinery/door/airlock/command,
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/turf/open/floor/blue,
+/area/station/bridge)
+"by" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bz" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/structure/cable{
+	icon_state = "1-4"
+	},
+/obj/effect/landmark/start,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bA" = (
+/obj/structure/disposalpipe/junction{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bB" = (
+/obj/structure/disposalpipe/segment,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bC" = (
+/turf/open/floor/plating,
+/area/station/hallway)
+"bD" = (
+/obj/machinery/door/airlock/external,
+/turf/open/floor/plating,
+/area/station/hallway)
+"bE" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/blue,
+/area/station/bridge)
+"bF" = (
+/obj/machinery/door/airlock/command,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/blue,
+/area/station/bridge)
+"bG" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bH" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bI" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply,
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers,
+/obj/structure/disposalpipe/segment{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bJ" = (
+/obj/machinery/light{
+	dir = 4
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bK" = (
+/obj/structure/disposalpipe/segment{
+	dir = 4
+	},
+/obj/structure/chair{
+	dir = 1
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bL" = (
+/obj/structure/grille,
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/hallway)
+"bM" = (
+/obj/structure/table,
+/turf/open/floor/blue,
+/area/station/bridge)
+"bN" = (
+/obj/structure/disposalpipe/segment{
+	dir = 4
+	},
+/obj/structure/table,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bO" = (
+/obj/structure/closet,
+/turf/open/floor/blue,
+/area/station/bridge)
+"bP" = (
+/obj/machinery/computer,
+/turf/open/floor/iron,
+/area/station/hallway)
+"bQ" = (
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 10
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 10
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bR" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 5
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 5
+	},
+/turf/open/floor/iron,
+/area/station/hallway)
+"bS" = (
+/turf/closed/wall/iron,
+/area/station/medbay)
+"bT" = (
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/medbay)
+"bU" = (
+/obj/machinery/door/airlock/medical{
+	dir = 4
+	},
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"bV" = (
+/turf/closed/wall/reinforced,
+/area/station/medbay)
+"bW" = (
+/obj/structure/closet,
+/turf/open/floor/white,
+/area/station/medbay)
+"bX" = (
+/turf/open/floor/white,
+/area/station/medbay)
+"bY" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"bZ" = (
+/obj/machinery/computer,
+/turf/open/floor/white,
+/area/station/medbay)
+"ca" = (
+/obj/structure/chair{
+	dir = 1
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"cb" = (
+/obj/structure/grille,
+/obj/structure/window/reinforced,
+/turf/open/floor/plating,
+/area/station/medbay)
+"cc" = (
+/obj/structure/cable{
+	icon_state = "2-4"
+	},
+/obj/machinery/light{
+	dir = 1
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"cd" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/obj/machinery/computer,
+/turf/open/floor/white,
+/area/station/medbay)
+"ce" = (
+/obj/structure/cable{
+	icon_state = "1-2"
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"cf" = (
+/obj/structure/cable{
+	icon_state = "1-8"
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/supply{
+	dir = 4
+	},
+/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers{
+	dir = 4
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"cg" = (
+/obj/structure/chair{
+	dir = 4
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"ch" = (
+/obj/machinery/light,
+/turf/open/floor/white,
+/area/station/medbay)
+"ci" = (
+/obj/structure/cable{
+	icon_state = "4-8"
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+"cj" = (
+/obj/structure/table,
+/turf/open/floor/white,
+/area/station/medbay)
+"ck" = (
+/obj/structure/cable{
+	icon_state = "0-8"
+	},
+/obj/machinery/power/apc{
+	dir = 1
+	},
+/turf/open/floor/white,
+/area/station/medbay)
+
+(1,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(2,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(3,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(4,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+ab
+ab
+ab
+ac
+ac
+ab
+ab
+ab
+ad
+ad
+ad
+ad
+ad
+ad
+aa
+aa
+aa
+"}
+(5,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+ab
+ae
+af
+af
+af
+ag
+ah
+ai
+aj
+ak
+al
+am
+an
+ad
+aa
+aa
+aa
+"}
+(6,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+ab
+ao
+ap
+aq
+ar
+af
+af
+ai
+am
+as
+at
+am
+an
+ad
+aa
+aa
+aa
+"}
+(7,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+ab
+au
+av
+aw
+ax
+aw
+af
+ay
+am
+as
+az
+am
+am
+ad
+aa
+aa
+aa
+"}
+(8,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+ab
+aw
+aA
+aw
+ax
+aw
+af
+ai
+am
+aB
+az
+am
+am
+aC
+aa
+aa
+aa
+"}
+(9,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+ab
+aD
+aA
+aw
+ax
+aw
+af
+ai
+aE
+aB
+az
+am
+am
+aC
+aa
+aa
+aa
+"}
+(10,1,1) = {"
+aa
+aa
+aF
+aF
+aF
+aF
+aF
+aF
+aF
+ai
+aG
+aH
+aG
+ai
+ai
+aI
+aJ
+aK
+am
+am
+aC
+aa
+aa
+aa
+"}
+(11,1,1) = {"
+aa
+aa
+aF
+aL
+aM
+aM
+aN
+aO
+aP
+aQ
+aR
+aS
+aT
+aU
+aV
+aI
+aJ
+aK
+am
+am
+ad
+aa
+aa
+aa
+"}
+(12,1,1) = {"
+aa
+aa
+aF
+aO
+aO
+aW
+aX
+aO
+aP
+aT
+aY
+aZ
+ba
+bb
+bc
+bd
+be
+bf
+bg
+am
+ad
+aa
+aa
+aa
+"}
+(13,1,1) = {"
+aa
+aa
+aF
+bh
+aO
+aW
+aX
+aO
+aP
+bi
+bj
+bk
+aT
+aU
+bl
+bm
+aI
+aI
+bg
+am
+ad
+aa
+aa
+aa
+"}
+(14,1,1) = {"
+aa
+aa
+bn
+aO
+aO
+aO
+bo
+aO
+bp
+aT
+bj
+bk
+aT
+aU
+bq
+bq
+bq
+bq
+bq
+bq
+br
+aa
+aa
+aa
+"}
+(15,1,1) = {"
+aa
+aa
+bn
+aO
+bs
+bt
+bo
+aO
+bp
+aT
+bj
+bk
+aT
+aU
+aT
+aT
+aT
+bu
+aT
+bv
+br
+aa
+aa
+aa
+"}
+(16,1,1) = {"
+aa
+aa
+bn
+aO
+bs
+bt
+bw
+aM
+bx
+aR
+by
+bz
+aT
+bA
+bB
+bB
+bB
+bB
+aT
+bC
+bD
+aa
+aa
+aa
+"}
+(17,1,1) = {"
+aa
+aa
+bn
+aO
+bs
+bt
+bE
+bE
+bF
+bG
+bG
+bH
+bG
+bI
+bG
+bG
+bG
+bG
+aT
+bC
+bD
+aa
+aa
+aa
+"}
+(18,1,1) = {"
+aa
+aa
+bn
+aO
+bs
+bt
+aO
+aO
+bp
+aT
+bj
+bk
+aT
+aU
+aT
+aT
+aT
+bJ
+aT
+bv
+br
+aa
+aa
+aa
+"}
+(19,1,1) = {"
+aa
+aa
+bn
+aO
+aO
+aO
+aO
+aO
+bp
+aT
+bj
+bk
+aT
+bK
+br
+br
+bL
+bL
+bL
+br
+br
+aa
+aa
+aa
+"}
+(20,1,1) = {"
+aa
+aa
+aF
+bh
+aO
+aW
+bM
+aO
+aP
+bi
+bj
+bk
+aT
+bK
+br
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(21,1,1) = {"
+aa
+aa
+aF
+aO
+aO
+aW
+bM
+aO
+aP
+aT
+bj
+bk
+aT
+bN
+bL
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(22,1,1) = {"
+aa
+aa
+aF
+bO
+aO
+aO
+aO
+aO
+aP
+bP
+bQ
+bR
+aT
+aT
+br
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(23,1,1) = {"
+aa
+aa
+aF
+aF
+aF
+aF
+aF
+aF
+aF
+bS
+bT
+bU
+bT
+bS
+bV
+bV
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(24,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+bV
+bW
+bX
+bX
+bY
+bX
+bX
+bX
+bV
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(25,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+bV
+bX
+bZ
+ca
+bY
+bX
+bX
+bX
+cb
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(26,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+bV
+cc
+cd
+ce
+cf
+cg
+bX
+ch
+cb
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(27,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+bV
+ci
+bX
+bX
+bX
+cj
+cj
+bX
+cb
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(28,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+bV
+ck
+bX
+bX
+bX
+cj
+cj
+bW
+bV
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(29,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+bV
+bV
+bV
+cb
+cb
+cb
+bV
+bV
+bV
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(30,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(31,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}
+(32,1,1) = {"
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+aa
+"}

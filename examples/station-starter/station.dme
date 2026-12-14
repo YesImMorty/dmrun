@@ -1,0 +1,6 @@
+// DMRun Starter Station — Self-contained MIT/CC0 SS13-style station workspace
+// World Studio 2.0: dmrun studio --workspace examples/station-starter
+// Live DM server:   dmrun run examples/station-starter/station.dme
+
+#include "code/station.dm"
+#include "maps/starter_station.dmm"

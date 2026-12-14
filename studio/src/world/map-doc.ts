@@ -1,0 +1,1470 @@
+import { classifyPrefabCategory, extractPipingLayer, isPrefabLocked, isPrefabVisible } from "./layers";
+import type {
+  AtomKind,
+  FullMapResponse,
+  LayerCategory,
+  LayerFilterState,
+  MapRenderSource,
+  PrefabDto,
+  ProjectIndexV2,
+  TypeMeta,
+  VarEntry,
+} from "./project-types";
+
+export type PaintMode = "add" | "replace_same" | "replace_layer";
+export type PasteMergeMode = "replace" | "overlay";
+
+export interface TileBlock {
+  width: number;
+  height: number;
+  /** Row-major (bottom-to-top, left-to-right): index = dy * width + dx */
+  tiles: (PrefabDto[] | null)[];
+  label?: string;
+}
+
+export interface SaveTileEdit {
+  x: number;
+  y: number;
+  z: number;
+  stack: PrefabDto[];
+  repeat?: [number, number, number][];
+}
+
+export interface SaveMapPayload {
+  path: string;
+  sha256: string;
+  edits: SaveTileEdit[];
+  sanitize?: boolean;
+  prune_unused_keys?: boolean;
+  dme?: string;
+}
+
+export interface ExportFullPayload {
+  path?: string;
+  sha256?: string;
+  width?: number;
+  height?: number;
+  edits: SaveTileEdit[];
+  sanitize?: boolean;
+  prune_unused_keys?: boolean;
+  dme?: string;
+}
+
+export interface MapDraftSnapshot {
+  format: "dmrun-world-doc-v2";
+  path: string | null;
+  sha256: string | null;
+  width: number;
+  height: number;
+  z: number;
+  z_levels: number[];
+  edits: SaveTileEdit[];
+  updated_at: number;
+}
+
+interface UndoEntry {
+  z: number;
+  idx: number;
+  before: PrefabDto[] | null;
+  after: PrefabDto[] | null;
+}
+
+interface UndoBatch {
+  label?: string;
+  entries: UndoEntry[];
+}
+
+const MAX_UNDO_BATCHES = 200;
+
+const CW_DIR: Record<number, number> = {
+  1: 4,
+  4: 2,
+  2: 8,
+  8: 1,
+  5: 6,
+  6: 10,
+  10: 9,
+  9: 5,
+};
+
+const CCW_DIR: Record<number, number> = {
+  1: 8,
+  8: 2,
+  2: 4,
+  4: 1,
+  5: 9,
+  9: 10,
+  10: 6,
+  6: 5,
+};
+
+const MIRROR_H_DIR: Record<number, number> = {
+  1: 1,
+  2: 2,
+  4: 8,
+  8: 4,
+  5: 9,
+  9: 5,
+  6: 10,
+  10: 6,
+};
+
+const MIRROR_V_DIR: Record<number, number> = {
+  1: 2,
+  2: 1,
+  4: 4,
+  8: 8,
+  5: 6,
+  6: 5,
+  9: 10,
+  10: 9,
+};
+
+export function inferAtomKind(path: string): AtomKind {
+  if (path === "/area" || path.startsWith("/area/")) return "area";
+  if (path === "/turf" || path.startsWith("/turf/")) return "turf";
+  if (path === "/obj" || path.startsWith("/obj/")) return "obj";
+  if (path === "/mob" || path.startsWith("/mob/")) return "mob";
+  return "unknown";
+}
+
+export function makePrefab(path: string, vars: VarEntry[] = []): PrefabDto {
+  return {
+    kind: inferAtomKind(path),
+    path,
+    vars: vars.map((v) => ({ key: v.key, value: v.value })),
+  };
+}
+
+export function clonePrefab(p: PrefabDto): PrefabDto {
+  return {
+    kind: p.kind || inferAtomKind(p.path),
+    path: p.path,
+    vars: p.vars.length ? p.vars.map((v) => ({ key: v.key, value: v.value })) : [],
+  };
+}
+
+export function cloneStack(stack: readonly PrefabDto[] | null): PrefabDto[] | null {
+  if (stack === null) return null;
+  return stack.map(clonePrefab);
+}
+
+export function getPrefabVar(p: PrefabDto, key: string): string | undefined {
+  for (let i = 0; i < p.vars.length; i++) {
+    if (p.vars[i].key === key) return p.vars[i].value;
+  }
+  return undefined;
+}
+
+export function setPrefabVar(p: PrefabDto, key: string, value: string | null): PrefabDto {
+  const next = clonePrefab(p);
+  const idx = next.vars.findIndex((v) => v.key === key);
+  if (value === null) {
+    if (idx >= 0) next.vars.splice(idx, 1);
+  } else if (idx >= 0) {
+    next.vars[idx].value = value;
+  } else {
+    next.vars.push({ key, value });
+  }
+  return next;
+}
+
+export function parseNumericVar(p: PrefabDto, key: string): number | undefined {
+  const raw = getPrefabVar(p, key);
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) return undefined;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function formatNumber(n: number): string {
+  const normalized = Object.is(n, -0) ? 0 : n;
+  return Number.isInteger(normalized) ? String(normalized) : String(normalized);
+}
+
+export function rotateDirCW(dir: number): number {
+  return CW_DIR[dir] ?? dir;
+}
+
+export function rotateDirCCW(dir: number): number {
+  return CCW_DIR[dir] ?? dir;
+}
+
+export function mirrorDirH(dir: number): number {
+  return MIRROR_H_DIR[dir] ?? dir;
+}
+
+export function mirrorDirV(dir: number): number {
+  return MIRROR_V_DIR[dir] ?? dir;
+}
+
+function lookupMeta(index: ProjectIndexV2 | undefined, path: string): TypeMeta | undefined {
+  return index?.types[path];
+}
+
+function transformPrefab(
+  p: PrefabDto,
+  dirMap: Record<number, number>,
+  transformPxPy: (px: number, py: number) => [number, number],
+  index?: ProjectIndexV2,
+): PrefabDto {
+  let next = clonePrefab(p);
+  const explicitDir = parseNumericVar(next, "dir");
+  if (explicitDir !== undefined && dirMap[explicitDir] !== undefined) {
+    next = setPrefabVar(next, "dir", String(dirMap[explicitDir]));
+  } else if (explicitDir === undefined && index && (next.kind === "obj" || next.kind === "mob")) {
+    const metaDir = lookupMeta(index, next.path)?.dir;
+    if (metaDir !== undefined && dirMap[metaDir] !== undefined) {
+      const rotated = dirMap[metaDir];
+      if (rotated !== metaDir) {
+        next = setPrefabVar(next, "dir", String(rotated));
+      }
+    }
+  }
+
+  const px = parseNumericVar(next, "pixel_x");
+  const py = parseNumericVar(next, "pixel_y");
+  if (px !== undefined || py !== undefined) {
+    const [npx, npy] = transformPxPy(px ?? 0, py ?? 0);
+    next = setPrefabVar(next, "pixel_x", npx === 0 ? null : formatNumber(npx));
+    next = setPrefabVar(next, "pixel_y", npy === 0 ? null : formatNumber(npy));
+  }
+
+  const pw = parseNumericVar(next, "pixel_w");
+  const pz = parseNumericVar(next, "pixel_z");
+  if (pw !== undefined || pz !== undefined) {
+    const [npw, npz] = transformPxPy(pw ?? 0, pz ?? 0);
+    next = setPrefabVar(next, "pixel_w", npw === 0 ? null : formatNumber(npw));
+    next = setPrefabVar(next, "pixel_z", npz === 0 ? null : formatNumber(npz));
+  }
+
+  return next;
+}
+
+export function rotatePrefabCW(p: PrefabDto, index?: ProjectIndexV2): PrefabDto {
+  return transformPrefab(p, CW_DIR, (px, py) => [py, -px], index);
+}
+
+export function rotatePrefabCCW(p: PrefabDto, index?: ProjectIndexV2): PrefabDto {
+  return transformPrefab(p, CCW_DIR, (px, py) => [-py, px], index);
+}
+
+export function mirrorPrefabH(p: PrefabDto, index?: ProjectIndexV2): PrefabDto {
+  return transformPrefab(p, MIRROR_H_DIR, (px, py) => [-px, py], index);
+}
+
+export function mirrorPrefabV(p: PrefabDto, index?: ProjectIndexV2): PrefabDto {
+  return transformPrefab(p, MIRROR_V_DIR, (px, py) => [px, -py], index);
+}
+
+/**
+ * Rotate a row-major bottom-to-top TileBlock 90° clockwise.
+ * Y-up coordinate rotation: (dx, dy) in (W, H) -> (dy, W - 1 - dx) in (H, W).
+ * Also rotates prefab `dir` and `pixel_x`/`pixel_y` (`(px, py) -> (py, -px)`).
+ */
+export function rotateBlockCW(block: TileBlock, index?: ProjectIndexV2): TileBlock {
+  const newWidth = block.height;
+  const newHeight = block.width;
+  const tiles: (PrefabDto[] | null)[] = new Array(newWidth * newHeight).fill(null);
+  for (let dy = 0; dy < block.height; dy++) {
+    for (let dx = 0; dx < block.width; dx++) {
+      const src = block.tiles[dy * block.width + dx];
+      const nx = dy;
+      const ny = block.width - 1 - dx;
+      tiles[ny * newWidth + nx] = src ? src.map((p) => rotatePrefabCW(p, index)) : null;
+    }
+  }
+  return { width: newWidth, height: newHeight, tiles, label: block.label };
+}
+
+/** Mirror a TileBlock horizontally (left <-> right, East <-> West). */
+export function mirrorBlockH(block: TileBlock, index?: ProjectIndexV2): TileBlock {
+  const tiles: (PrefabDto[] | null)[] = new Array(block.width * block.height).fill(null);
+  for (let dy = 0; dy < block.height; dy++) {
+    for (let dx = 0; dx < block.width; dx++) {
+      const src = block.tiles[dy * block.width + dx];
+      const nx = block.width - 1 - dx;
+      tiles[dy * block.width + nx] = src ? src.map((p) => mirrorPrefabH(p, index)) : null;
+    }
+  }
+  return { width: block.width, height: block.height, tiles, label: block.label };
+}
+
+/** Mirror a TileBlock vertically (bottom <-> top, South <-> North). */
+export function mirrorBlockV(block: TileBlock, index?: ProjectIndexV2): TileBlock {
+  const tiles: (PrefabDto[] | null)[] = new Array(block.width * block.height).fill(null);
+  for (let dy = 0; dy < block.height; dy++) {
+    for (let dx = 0; dx < block.width; dx++) {
+      const src = block.tiles[dy * block.width + dx];
+      const ny = block.height - 1 - dy;
+      tiles[ny * block.width + dx] = src ? src.map((p) => mirrorPrefabV(p, index)) : null;
+    }
+  }
+  return { width: block.width, height: block.height, tiles, label: block.label };
+}
+
+export function canonicalStackKey(stack: readonly PrefabDto[] | null): string {
+  if (stack === null) return "NULL";
+  let out = "";
+  for (let i = 0; i < stack.length; i++) {
+    const p = stack[i];
+    if (i > 0) out += "\x1e";
+    out += p.kind + "\x1f" + p.path;
+    if (p.vars.length) {
+      for (let j = 0; j < p.vars.length; j++) {
+        out += "\x1d" + p.vars[j].key + "=" + p.vars[j].value;
+      }
+    }
+  }
+  return out;
+}
+
+export function stacksEqual(
+  a: readonly PrefabDto[] | null,
+  b: readonly PrefabDto[] | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const pa = a[i];
+    const pb = b[i];
+    if (pa.path !== pb.path || pa.kind !== pb.kind || pa.vars.length !== pb.vars.length) {
+      return false;
+    }
+    for (let j = 0; j < pa.vars.length; j++) {
+      if (pa.vars[j].key !== pb.vars[j].key || pa.vars[j].value !== pb.vars[j].value) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * SS14-style Smart Replace grouping key for `/obj` and `/mob` atoms.
+ * Two atoms with the same key will replace each other in `"replace_same"` paint mode.
+ */
+export function smartReplaceKey(p: PrefabDto, index?: ProjectIndexV2): string {
+  const path = p.path;
+  const meta = lookupMeta(index, path);
+  const dir = parseNumericVar(p, "dir") ?? meta?.dir ?? 2;
+
+  if (p.kind === "turf") return "turf";
+  if (p.kind === "area") return "area";
+
+  if (/^\/obj\/structure\/cable(?:\/|$)/.test(path)) return "cable";
+  if (/^\/obj\/machinery\/atmospherics\/(?:pipe|components|unary|binary|trinary)(?:\/|$)/.test(path)) {
+    const layer = extractPipingLayer(p, meta) ?? parseNumericVar(p, "piping_layer") ?? meta?.piping_layer ?? 2;
+    return `pipe:${layer}`;
+  }
+  if (/^\/obj\/structure\/disposalpipe(?:\/|$)/.test(path)) return "disposalpipe";
+  if (/^\/obj\/machinery\/door\/firedoor(?:\/|$)/.test(path)) return "firedoor";
+  if (/^\/obj\/machinery\/door(?:\/|$)/.test(path)) return "door";
+  if (/^\/obj\/(?:structure\/window|effect\/spawner\/structure\/window)(?:\/|$)/.test(path)) {
+    const isFull = /fulltile|reinforced\/full|spawner\/structure\/window/.test(path);
+    return isFull ? "window:full" : `window:${dir}`;
+  }
+  if (/^\/obj\/structure\/grille(?:\/|$)/.test(path)) return "grille";
+  if (/^\/obj\/structure\/lattice(?:\/|$)/.test(path)) return "lattice";
+  if (/^\/obj\/machinery\/light(?:\/|$)/.test(path)) return `light:${dir}`;
+  if (/^\/obj\/machinery\/power\/apc(?:\/|$)/.test(path)) return "apc";
+  if (/^\/obj\/structure\/table(?:\/|$)/.test(path)) return "table";
+  if (/^\/obj\/structure\/chair(?:\/|$)/.test(path)) return "chair";
+  if (/^\/obj\/machinery\/computer(?:\/|$)/.test(path)) return "computer";
+  if (/^\/obj\/structure\/closet(?:\/|$)/.test(path)) return "closet";
+  if (/^\/obj\/effect\/turf_decal(?:\/|$)/.test(path)) return `decal:${path}:${dir}`;
+
+  return `exact:${path}:${dir}`;
+}
+
+/** Bresenham integer line points (inclusive of endpoints). */
+export function linePoints(x0: number, y0: number, x1: number, y1: number): { x: number; y: number }[] {
+  const pts: { x: number; y: number }[] = [];
+  let cx = x0;
+  let cy = y0;
+  const dx = Math.abs(x1 - x0);
+  const dy = Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1;
+  const sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy;
+  while (true) {
+    pts.push({ x: cx, y: cy });
+    if (cx === x1 && cy === y1) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      cx += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      cy += sy;
+    }
+  }
+  return pts;
+}
+
+/** Rectangle tile points (filled or 1-tile outline). */
+export function rectPoints(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  filled: boolean,
+): { x: number; y: number }[] {
+  const minX = Math.min(x0, x1);
+  const maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1);
+  const maxY = Math.max(y0, y1);
+  const pts: { x: number; y: number }[] = [];
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      if (filled || x === minX || x === maxX || y === minY || y === maxY) {
+        pts.push({ x, y });
+      }
+    }
+  }
+  return pts;
+}
+
+/** Iterative 4-neighbor flood fill points starting at (startX, startY). */
+export function floodFillPoints(
+  doc: MapDocument,
+  startX: number,
+  startY: number,
+  matchFn: (stack: readonly PrefabDto[] | null) => boolean,
+  maxTiles = 65536,
+): { x: number; y: number }[] {
+  if (!doc.contains(startX, startY)) return [];
+  if (!matchFn(doc.getStack(startX, startY))) return [];
+  const total = doc.width * doc.height;
+  const visited = new Uint8Array(total);
+  const queueX = new Int32Array(Math.min(total, maxTiles + 1));
+  const queueY = new Int32Array(Math.min(total, maxTiles + 1));
+  const out: { x: number; y: number }[] = [];
+
+  let head = 0;
+  let tail = 0;
+  const startIdx = doc.tileIndex(startX, startY);
+  visited[startIdx] = 1;
+  queueX[tail] = startX;
+  queueY[tail] = startY;
+  tail++;
+
+  while (head < tail && out.length < maxTiles) {
+    const cx = queueX[head];
+    const cy = queueY[head];
+    head++;
+    out.push({ x: cx, y: cy });
+
+    const neighbors: [number, number][] = [
+      [cx + 1, cy],
+      [cx - 1, cy],
+      [cx, cy + 1],
+      [cx, cy - 1],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const nx = neighbors[i][0];
+      const ny = neighbors[i][1];
+      if (!doc.contains(nx, ny)) continue;
+      const nIdx = doc.tileIndex(nx, ny);
+      if (visited[nIdx]) continue;
+      if (!matchFn(doc.getStack(nx, ny))) continue;
+      visited[nIdx] = 1;
+      if (tail < queueX.length) {
+        queueX[tail] = nx;
+        queueY[tail] = ny;
+        tail++;
+      }
+    }
+  }
+  return out;
+}
+
+export class MapDocument implements MapRenderSource {
+  path: string | null = null;
+  sha256: string | null = null;
+  tgm = true;
+  width: number;
+  height: number;
+  z: number;
+  zLevels: number[];
+  revision = 1;
+  savedRevision = 1;
+
+  diffTiles: Set<number>;
+  lintHighlights = new Map<number, "error" | "warning" | "info">();
+  searchHighlights = new Set<number>();
+  player?: { x: number; y: number; dir: number };
+
+  private layers = new Map<number, (PrefabDto[] | null)[]>();
+  private originals = new Map<number, (PrefabDto[] | null)[]>();
+  private diffByZ = new Map<number, Set<number>>();
+
+  private dirtyIndices = new Set<number>();
+  private dirtyAll = true;
+
+  private undoStack: UndoBatch[] = [];
+  private redoStack: UndoBatch[] = [];
+  private activeBatch: {
+    label?: string;
+    depth: number;
+    byKey: Map<string, UndoEntry>;
+  } | null = null;
+
+  constructor(width: number, height: number, z = 1, zLevels: number[] = [z]) {
+    this.width = Math.max(1, Math.floor(width));
+    this.height = Math.max(1, Math.floor(height));
+    this.z = z;
+    this.zLevels = zLevels.length ? [...zLevels] : [z];
+    this.diffTiles = new Set<number>();
+    this.diffByZ.set(z, this.diffTiles);
+  }
+
+  static createBlank(
+    width = 32,
+    height = 32,
+    zCount = 1,
+    turfPath = "/turf/open/floor/iron",
+    areaPath = "/area/space",
+  ): MapDocument {
+    const zLevels = Array.from({ length: Math.max(1, Math.min(32, zCount)) }, (_, i) => i + 1);
+    const doc = new MapDocument(width, height, 1, zLevels);
+    const baseStack: PrefabDto[] = [makePrefab(turfPath), makePrefab(areaPath)];
+    const size = doc.width * doc.height;
+    for (const zl of zLevels) {
+      const tiles: (PrefabDto[] | null)[] = new Array(size);
+      const orig: (PrefabDto[] | null)[] = new Array(size);
+      for (let i = 0; i < size; i++) {
+        tiles[i] = baseStack;
+        orig[i] = baseStack;
+      }
+      doc.layers.set(zl, tiles);
+      doc.originals.set(zl, orig);
+      doc.diffByZ.set(zl, new Set<number>());
+    }
+    doc.diffTiles = doc.diffByZ.get(1)!;
+    doc.dirtyAll = true;
+    return doc;
+  }
+
+  static createStarterStation(): MapDocument {
+    const w = 32;
+    const h = 24;
+    const doc = new MapDocument(w, h, 1, [1]);
+    const size = w * h;
+    const spaceTile: PrefabDto[] = [
+      makePrefab("/turf/open/space"),
+      makePrefab("/area/space"),
+    ];
+    const floorTile: PrefabDto[] = [
+      makePrefab("/turf/open/floor/iron"),
+      makePrefab("/area/station/hallway/primary"),
+    ];
+    const wallTile: PrefabDto[] = [
+      makePrefab("/turf/closed/wall"),
+      makePrefab("/area/station/hallway/primary"),
+    ];
+    const rwallTile: PrefabDto[] = [
+      makePrefab("/turf/closed/wall/r_wall"),
+      makePrefab("/area/station/command/bridge"),
+    ];
+    const bridgeFloor: PrefabDto[] = [
+      makePrefab("/turf/open/floor/iron/dark"),
+      makePrefab("/area/station/command/bridge"),
+    ];
+    const windowTile: PrefabDto[] = [
+      makePrefab("/obj/structure/grille"),
+      makePrefab("/obj/structure/window/reinforced/fulltile"),
+      makePrefab("/turf/open/floor/plating"),
+      makePrefab("/area/station/hallway/primary"),
+    ];
+
+    const tiles: (PrefabDto[] | null)[] = new Array(size).fill(spaceTile);
+    const set = (x: number, y: number, s: PrefabDto[]) => {
+      tiles[(y - 1) * w + (x - 1)] = s;
+    };
+
+    for (let y = 5; y <= 19; y++) {
+      for (let x = 5; x <= 27; x++) {
+        const border = x === 5 || x === 27 || y === 5 || y === 19;
+        const isBridge = x >= 19;
+        if (border) {
+          if ((y === 5 || y === 19) && x >= 10 && x <= 14) set(x, y, windowTile);
+          else set(x, y, isBridge ? rwallTile : wallTile);
+        } else {
+          set(x, y, isBridge ? bridgeFloor : floorTile);
+        }
+      }
+    }
+    // Divider wall with airlock between hallway & bridge
+    for (let y = 6; y <= 18; y++) {
+      if (y === 12) {
+        set(19, y, [
+          makePrefab("/obj/machinery/door/airlock/command", [{ key: "dir", value: "4" }]),
+          makePrefab("/turf/open/floor/iron/dark"),
+          makePrefab("/area/station/command/bridge"),
+        ]);
+      } else {
+        set(19, y, rwallTile);
+      }
+    }
+    // Outer west airlock
+    set(5, 12, [
+      makePrefab("/obj/machinery/door/airlock/external", [{ key: "dir", value: "4" }]),
+      makePrefab("/turf/open/floor/plating"),
+      makePrefab("/area/station/hallway/primary"),
+    ]);
+    // Bridge consoles, chairs, tables, lights
+    set(23, 15, [
+      makePrefab("/obj/machinery/computer/communications", [{ key: "dir", value: "2" }]),
+      ...bridgeFloor,
+    ]);
+    set(24, 15, [
+      makePrefab("/obj/machinery/computer/crew", [{ key: "dir", value: "2" }]),
+      ...bridgeFloor,
+    ]);
+    set(23, 14, [
+      makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]),
+      ...bridgeFloor,
+    ]);
+    set(24, 14, [
+      makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]),
+      ...bridgeFloor,
+    ]);
+    set(11, 12, [
+      makePrefab("/obj/structure/table"),
+      ...floorTile,
+    ]);
+    set(12, 12, [
+      makePrefab("/obj/structure/table"),
+      ...floorTile,
+    ]);
+    set(11, 11, [
+      makePrefab("/obj/structure/chair", [{ key: "dir", value: "1" }]),
+      ...floorTile,
+    ]);
+    set(8, 18, [
+      makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]),
+      ...floorTile,
+    ]);
+    set(15, 18, [
+      makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]),
+      ...floorTile,
+    ]);
+    set(23, 18, [
+      makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]),
+      ...bridgeFloor,
+    ]);
+    // Power cables & atmos pipe spine along y = 8
+    for (let x = 7; x <= 25; x++) {
+      if (x === 19) continue;
+      const base = x >= 19 ? bridgeFloor : floorTile;
+      set(x, 8, [
+        makePrefab("/obj/structure/cable", [{ key: "icon_state", value: "4-8" }]),
+        makePrefab("/obj/machinery/atmospherics/pipe/smart/manifold4w/supply/hidden/layer4", [
+          { key: "piping_layer", value: "4" },
+          { key: "dir", value: "4" },
+        ]),
+        ...base,
+      ]);
+    }
+
+    doc.layers.set(1, tiles);
+    doc.originals.set(1, tiles.slice());
+    doc.diffByZ.set(1, new Set<number>());
+    doc.diffTiles = doc.diffByZ.get(1)!;
+    doc.dirtyAll = true;
+    return doc;
+  }
+
+  static fromFullMap(resp: FullMapResponse): MapDocument {
+    const zLevels = resp.z_levels?.length ? [...resp.z_levels] : [resp.z || 1];
+    const doc = new MapDocument(resp.width, resp.height, resp.z || zLevels[0], zLevels);
+    doc.path = resp.path;
+    doc.sha256 = resp.sha256;
+    doc.tgm = resp.tgm;
+    doc.loadZLevel(resp);
+    doc.savedRevision = doc.revision;
+    return doc;
+  }
+
+  /**
+   * Load or refresh a Z-level from a `FullMapResponse`.
+   * Dictionary entries are normalized once and shared by reference until mutated,
+   * making 512×512 map loads fast and memory-light.
+   */
+  loadZLevel(resp: FullMapResponse): void {
+    this.path = resp.path;
+    this.sha256 = resp.sha256;
+    this.tgm = resp.tgm;
+    this.width = resp.width;
+    this.height = resp.height;
+    if (resp.z_levels?.length) this.zLevels = [...resp.z_levels];
+
+    const dictStacks = new Map<string, PrefabDto[]>();
+    for (const [k, rawStack] of Object.entries(resp.dictionary)) {
+      const normalized = rawStack.map((p) => ({
+        kind: p.kind || inferAtomKind(p.path),
+        path: p.path,
+        vars: p.vars ? p.vars.map((v) => ({ key: v.key, value: v.value })) : [],
+      }));
+      dictStacks.set(k, normalized);
+    }
+
+    const size = this.width * this.height;
+    const tiles: (PrefabDto[] | null)[] = new Array(size);
+    const orig: (PrefabDto[] | null)[] = new Array(size);
+    const keys = resp.keys;
+    for (let i = 0; i < size; i++) {
+      const k = keys[i];
+      const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? null) : null;
+      tiles[i] = stack;
+      orig[i] = stack;
+    }
+
+    const zl = resp.z || 1;
+    this.layers.set(zl, tiles);
+    this.originals.set(zl, orig);
+    const diffSet = new Set<number>();
+    this.diffByZ.set(zl, diffSet);
+    this.z = zl;
+    this.diffTiles = diffSet;
+    this.dirtyAll = true;
+    this.dirtyIndices.clear();
+    this.revision++;
+  }
+
+  hasZLoaded(z: number): boolean {
+    return this.layers.has(z);
+  }
+
+  switchZ(z: number): boolean {
+    if (!this.layers.has(z)) return false;
+    if (this.z === z) return true;
+    this.z = z;
+    let diff = this.diffByZ.get(z);
+    if (!diff) {
+      diff = new Set<number>();
+      this.diffByZ.set(z, diff);
+    }
+    this.diffTiles = diff;
+    this.dirtyAll = true;
+    this.dirtyIndices.clear();
+    this.revision++;
+    return true;
+  }
+
+  contains(x: number, y: number): boolean {
+    return x >= 1 && x <= this.width && y >= 1 && y <= this.height;
+  }
+
+  tileIndex(x: number, y: number): number {
+    return (y - 1) * this.width + (x - 1);
+  }
+
+  tileCoords(idx: number): { x: number; y: number } {
+    return { x: (idx % this.width) + 1, y: Math.floor(idx / this.width) + 1 };
+  }
+
+  getStack(x: number, y: number, z = this.z): readonly PrefabDto[] | null {
+    if (!this.contains(x, y)) return null;
+    const layer = this.layers.get(z);
+    if (!layer) return null;
+    return layer[(y - 1) * this.width + (x - 1)] ?? null;
+  }
+
+  getOriginalStack(x: number, y: number, z = this.z): readonly PrefabDto[] | null {
+    if (!this.contains(x, y)) return null;
+    const layer = this.originals.get(z);
+    if (!layer) return null;
+    return layer[(y - 1) * this.width + (x - 1)] ?? null;
+  }
+
+  consumeDirty(): ReadonlySet<number> | "all" {
+    if (this.dirtyAll) {
+      this.dirtyAll = false;
+      this.dirtyIndices.clear();
+      return "all";
+    }
+    if (this.dirtyIndices.size === 0) return this.dirtyIndices;
+    const snap = new Set(this.dirtyIndices);
+    this.dirtyIndices.clear();
+    return snap;
+  }
+
+  markAllDirty(): void {
+    this.dirtyAll = true;
+    this.dirtyIndices.clear();
+  }
+
+  get totalChangedTiles(): number {
+    let sum = 0;
+    for (const s of this.diffByZ.values()) sum += s.size;
+    return sum;
+  }
+
+  get dirty(): boolean {
+    return this.totalChangedTiles > 0 || (this.path === null && this.revision !== this.savedRevision);
+  }
+
+  get canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  beginBatch(label?: string): void {
+    if (this.activeBatch) {
+      this.activeBatch.depth++;
+      return;
+    }
+    this.activeBatch = {
+      label,
+      depth: 1,
+      byKey: new Map<string, UndoEntry>(),
+    };
+  }
+
+  commitBatch(): void {
+    if (!this.activeBatch) return;
+    this.activeBatch.depth--;
+    if (this.activeBatch.depth > 0) return;
+
+    const batch = this.activeBatch;
+    this.activeBatch = null;
+
+    const entries: UndoEntry[] = [];
+    for (const entry of batch.byKey.values()) {
+      if (!stacksEqual(entry.before, entry.after)) {
+        entries.push(entry);
+      }
+    }
+    if (!entries.length) return;
+    this.undoStack.push({ label: batch.label, entries });
+    if (this.undoStack.length > MAX_UNDO_BATCHES) {
+      this.undoStack.shift();
+    }
+    this.redoStack.length = 0;
+  }
+
+  abortBatch(): void {
+    if (!this.activeBatch) return;
+    const batch = this.activeBatch;
+    this.activeBatch = null;
+    // Revert all tentative edits from the aborted batch
+    for (const entry of batch.byKey.values()) {
+      this.applyDirect(entry.z, entry.idx, entry.before);
+    }
+  }
+
+  private applyDirect(z: number, idx: number, stack: PrefabDto[] | null): void {
+    const layer = this.layers.get(z);
+    if (!layer) return;
+    layer[idx] = stack;
+    const orig = this.originals.get(z)?.[idx] ?? null;
+    let diff = this.diffByZ.get(z);
+    if (!diff) {
+      diff = new Set<number>();
+      this.diffByZ.set(z, diff);
+    }
+    if (stacksEqual(stack, orig)) {
+      diff.delete(idx);
+    } else {
+      diff.add(idx);
+    }
+    if (z === this.z) {
+      this.diffTiles = diff;
+      if (!this.dirtyAll) this.dirtyIndices.add(idx);
+    }
+    this.revision++;
+  }
+
+  setTileStack(x: number, y: number, nextStack: readonly PrefabDto[] | null, z = this.z): boolean {
+    if (!this.contains(x, y)) return false;
+    const layer = this.layers.get(z);
+    if (!layer) return false;
+    const idx = this.tileIndex(x, y);
+    const current = layer[idx] ?? null;
+    const cloned = cloneStack(nextStack);
+    if (stacksEqual(current, cloned)) return false;
+
+    const autoBatch = !this.activeBatch;
+    if (autoBatch) this.beginBatch("edit");
+    const key = `${z}:${idx}`;
+    const existing = this.activeBatch!.byKey.get(key);
+    if (existing) {
+      existing.after = cloned;
+    } else {
+      this.activeBatch!.byKey.set(key, {
+        z,
+        idx,
+        before: cloneStack(current),
+        after: cloned,
+      });
+    }
+    this.applyDirect(z, idx, cloned);
+    if (autoBatch) this.commitBatch();
+    return true;
+  }
+
+  paintPrefab(
+    x: number,
+    y: number,
+    prefab: PrefabDto,
+    mode: PaintMode = "replace_same",
+    index?: ProjectIndexV2,
+    filter?: LayerFilterState,
+  ): boolean {
+    if (!this.contains(x, y)) return false;
+    const current = this.getStack(x, y);
+    if (current === null) return false;
+
+    const item = clonePrefab(prefab);
+    item.kind = item.kind || inferAtomKind(item.path);
+    const meta = lookupMeta(index, item.path);
+    if (filter && isPrefabLocked(item, filter, meta)) return false;
+
+    const next = current.map(clonePrefab);
+
+    if (item.kind === "area") {
+      const existingIdx = next.findIndex((p) => p.kind === "area");
+      if (existingIdx >= 0) next[existingIdx] = item;
+      else next.push(item);
+      return this.setTileStack(x, y, next);
+    }
+
+    if (item.kind === "turf") {
+      const existingIdx = next.findIndex((p) => p.kind === "turf");
+      if (existingIdx >= 0) next[existingIdx] = item;
+      else {
+        const areaIdx = next.findIndex((p) => p.kind === "area");
+        if (areaIdx >= 0) next.splice(areaIdx, 0, item);
+        else next.push(item);
+      }
+      return this.setTileStack(x, y, next);
+    }
+
+    // obj / mob / unknown
+    if (mode === "replace_layer") {
+      const targetCat = classifyPrefabCategory(item, meta);
+      for (let i = next.length - 1; i >= 0; i--) {
+        if (next[i].kind === "turf" || next[i].kind === "area") continue;
+        const pMeta = lookupMeta(index, next[i].path);
+        if (classifyPrefabCategory(next[i], pMeta) === targetCat) {
+          if (!filter || !isPrefabLocked(next[i], filter, pMeta)) {
+            next.splice(i, 1);
+          }
+        }
+      }
+    } else if (mode === "replace_same") {
+      const key = smartReplaceKey(item, index);
+      let replaced = false;
+      for (let i = next.length - 1; i >= 0; i--) {
+        if (next[i].kind === "turf" || next[i].kind === "area") continue;
+        const pMeta = lookupMeta(index, next[i].path);
+        if (filter && isPrefabLocked(next[i], filter, pMeta)) continue;
+        if (smartReplaceKey(next[i], index) === key) {
+          next[i] = item;
+          replaced = true;
+          break;
+        }
+      }
+      if (replaced) {
+        return this.setTileStack(x, y, next);
+      }
+    }
+
+    // Insert right before turf/area to maintain canonical DMM stack order
+    const insertAt = next.findIndex((p) => p.kind === "turf" || p.kind === "area");
+    if (insertAt >= 0) next.splice(insertAt, 0, item);
+    else next.push(item);
+
+    return this.setTileStack(x, y, next);
+  }
+
+  eraseTopVisible(
+    x: number,
+    y: number,
+    filter: LayerFilterState,
+    index?: ProjectIndexV2,
+    spaceTurf = "/turf/open/space",
+  ): boolean {
+    const current = this.getStack(x, y);
+    if (!current || current.length === 0) return false;
+    const next = current.map(clonePrefab);
+
+    // First look for topmost visible & unlocked obj/mob/unknown
+    for (let i = next.length - 1; i >= 0; i--) {
+      const p = next[i];
+      if (p.kind === "turf" || p.kind === "area") continue;
+      const meta = lookupMeta(index, p.path);
+      if (!isPrefabVisible(p, filter, meta)) continue;
+      if (isPrefabLocked(p, filter, meta)) continue;
+      next.splice(i, 1);
+      return this.setTileStack(x, y, next);
+    }
+
+    // If no objects/mobs left to erase, reset turf to space if turf is visible & unlocked
+    const turfIdx = next.findIndex((p) => p.kind === "turf");
+    if (turfIdx >= 0) {
+      const turf = next[turfIdx];
+      const meta = lookupMeta(index, turf.path);
+      if (
+        isPrefabVisible(turf, filter, meta) &&
+        !isPrefabLocked(turf, filter, meta) &&
+        turf.path !== spaceTurf
+      ) {
+        next[turfIdx] = makePrefab(spaceTurf);
+        return this.setTileStack(x, y, next);
+      }
+    }
+    return false;
+  }
+
+  eraseCategory(
+    x: number,
+    y: number,
+    category: LayerCategory,
+    index?: ProjectIndexV2,
+    spaceTurf = "/turf/open/space",
+  ): boolean {
+    const current = this.getStack(x, y);
+    if (!current) return false;
+    const next = current.map(clonePrefab);
+    let changed = false;
+
+    if (category === "turf") {
+      const ti = next.findIndex((p) => p.kind === "turf");
+      if (ti >= 0 && next[ti].path !== spaceTurf) {
+        next[ti] = makePrefab(spaceTurf);
+        changed = true;
+      }
+    } else if (category === "area") {
+      const ai = next.findIndex((p) => p.kind === "area");
+      if (ai >= 0 && next[ai].path !== "/area/space") {
+        next[ai] = makePrefab("/area/space");
+        changed = true;
+      }
+    } else {
+      for (let i = next.length - 1; i >= 0; i--) {
+        const p = next[i];
+        if (p.kind === "turf" || p.kind === "area") continue;
+        if (classifyPrefabCategory(p, lookupMeta(index, p.path)) === category) {
+          next.splice(i, 1);
+          changed = true;
+        }
+      }
+    }
+    return changed ? this.setTileStack(x, y, next) : false;
+  }
+
+  eraseRect(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    filter: LayerFilterState,
+    index?: ProjectIndexV2,
+  ): number {
+    const minX = Math.max(1, Math.min(x1, x2));
+    const maxX = Math.min(this.width, Math.max(x1, x2));
+    const minY = Math.max(1, Math.min(y1, y2));
+    const maxY = Math.min(this.height, Math.max(y1, y2));
+    let count = 0;
+    this.beginBatch("erase_rect");
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        if (this.eraseTopVisible(x, y, filter, index)) count++;
+      }
+    }
+    this.commitBatch();
+    return count;
+  }
+
+  mutateVar(x: number, y: number, stackIdx: number, key: string, value: string | null): boolean {
+    const current = this.getStack(x, y);
+    if (!current || stackIdx < 0 || stackIdx >= current.length) return false;
+    const next = current.map(clonePrefab);
+    next[stackIdx] = setPrefabVar(next[stackIdx], key, value);
+    return this.setTileStack(x, y, next);
+  }
+
+  replaceStackItemPath(x: number, y: number, stackIdx: number, newPath: string): boolean {
+    const current = this.getStack(x, y);
+    if (!current || stackIdx < 0 || stackIdx >= current.length) return false;
+    const next = current.map(clonePrefab);
+    next[stackIdx] = {
+      ...next[stackIdx],
+      kind: inferAtomKind(newPath),
+      path: newPath,
+    };
+    return this.setTileStack(x, y, next);
+  }
+
+  reorderStack(x: number, y: number, fromIdx: number, toIdx: number): boolean {
+    const current = this.getStack(x, y);
+    if (!current) return false;
+    if (
+      fromIdx < 0 ||
+      fromIdx >= current.length ||
+      toIdx < 0 ||
+      toIdx >= current.length ||
+      fromIdx === toIdx
+    ) {
+      return false;
+    }
+    const next = current.map(clonePrefab);
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    return this.setTileStack(x, y, next);
+  }
+
+  deleteStackItem(x: number, y: number, idx: number): boolean {
+    const current = this.getStack(x, y);
+    if (!current || idx < 0 || idx >= current.length) return false;
+    // Prevent deleting the sole turf or area so DMM stays valid
+    const item = current[idx];
+    if (item.kind === "turf" && current.filter((p) => p.kind === "turf").length <= 1) {
+      return false;
+    }
+    if (item.kind === "area" && current.filter((p) => p.kind === "area").length <= 1) {
+      return false;
+    }
+    const next = current.map(clonePrefab);
+    next.splice(idx, 1);
+    return this.setTileStack(x, y, next);
+  }
+
+  duplicateStackItem(x: number, y: number, idx: number): boolean {
+    const current = this.getStack(x, y);
+    if (!current || idx < 0 || idx >= current.length) return false;
+    const item = current[idx];
+    if (item.kind === "turf" || item.kind === "area") return false;
+    const next = current.map(clonePrefab);
+    next.splice(idx + 1, 0, clonePrefab(item));
+    return this.setTileStack(x, y, next);
+  }
+
+  addStackItem(x: number, y: number, prefab: PrefabDto): boolean {
+    return this.paintPrefab(x, y, prefab, "add");
+  }
+
+  sanitizePrefab(x: number, y: number, stackIdx: number, defaults: Record<string, string>): number {
+    const current = this.getStack(x, y);
+    if (!current || stackIdx < 0 || stackIdx >= current.length) return 0;
+    const item = current[stackIdx];
+    const kept = item.vars.filter((v) => {
+      const def = defaults[v.key];
+      if (def === undefined) return true;
+      return v.value.trim() !== def.trim();
+    });
+    const removed = item.vars.length - kept.length;
+    if (removed <= 0) return 0;
+    const next = current.map(clonePrefab);
+    next[stackIdx].vars = kept.map((v) => ({ key: v.key, value: v.value }));
+    this.setTileStack(x, y, next);
+    return removed;
+  }
+
+  sanitizeTile(
+    x: number,
+    y: number,
+    lookupDefaults: (path: string) => Record<string, string> | undefined,
+  ): number {
+    const current = this.getStack(x, y);
+    if (!current) return 0;
+    let totalRemoved = 0;
+    const next = current.map((p) => {
+      const defs = lookupDefaults(p.path);
+      if (!defs || !p.vars.length) return clonePrefab(p);
+      const kept = p.vars.filter((v) => {
+        const def = defs[v.key];
+        return def === undefined || v.value.trim() !== def.trim();
+      });
+      totalRemoved += p.vars.length - kept.length;
+      return {
+        kind: p.kind,
+        path: p.path,
+        vars: kept.map((v) => ({ key: v.key, value: v.value })),
+      };
+    });
+    if (totalRemoved > 0) this.setTileStack(x, y, next);
+    return totalRemoved;
+  }
+
+  undo(): boolean {
+    if (this.activeBatch) this.commitBatch();
+    const batch = this.undoStack.pop();
+    if (!batch) return false;
+    for (let i = batch.entries.length - 1; i >= 0; i--) {
+      const e = batch.entries[i];
+      this.applyDirect(e.z, e.idx, cloneStack(e.before));
+    }
+    this.redoStack.push(batch);
+    return true;
+  }
+
+  redo(): boolean {
+    if (this.activeBatch) this.commitBatch();
+    const batch = this.redoStack.pop();
+    if (!batch) return false;
+    for (let i = 0; i < batch.entries.length; i++) {
+      const e = batch.entries[i];
+      this.applyDirect(e.z, e.idx, cloneStack(e.after));
+    }
+    this.undoStack.push(batch);
+    return true;
+  }
+
+  copyRegion(x1: number, y1: number, x2: number, y2: number): TileBlock {
+    const minX = Math.max(1, Math.min(x1, x2));
+    const maxX = Math.min(this.width, Math.max(x1, x2));
+    const minY = Math.max(1, Math.min(y1, y2));
+    const maxY = Math.min(this.height, Math.max(y1, y2));
+    const width = Math.max(1, maxX - minX + 1);
+    const height = Math.max(1, maxY - minY + 1);
+    const tiles: (PrefabDto[] | null)[] = new Array(width * height).fill(null);
+    for (let dy = 0; dy < height; dy++) {
+      for (let dx = 0; dx < width; dx++) {
+        tiles[dy * width + dx] = cloneStack(this.getStack(minX + dx, minY + dy));
+      }
+    }
+    return {
+      width,
+      height,
+      tiles,
+      label: `${width}×${height} (${minX},${minY})`,
+    };
+  }
+
+  pasteBlock(
+    originX: number,
+    originY: number,
+    block: TileBlock,
+    mergeMode: PasteMergeMode = "replace",
+    index?: ProjectIndexV2,
+  ): number {
+    let changed = 0;
+    this.beginBatch("paste");
+    for (let dy = 0; dy < block.height; dy++) {
+      for (let dx = 0; dx < block.width; dx++) {
+        const tx = originX + dx;
+        const ty = originY + dy;
+        if (!this.contains(tx, ty)) continue;
+        const src = block.tiles[dy * block.width + dx];
+        if (!src) continue;
+
+        if (mergeMode === "replace") {
+          if (this.setTileStack(tx, ty, src)) changed++;
+        } else {
+          // Overlay: keep target turf/area unless source overrides non-space turf, append non-duplicate objs/mobs
+          let tileChanged = false;
+          for (const prefab of src) {
+            if (prefab.kind === "area") continue;
+            if (prefab.kind === "turf" && prefab.path.includes("/space")) continue;
+            if (this.paintPrefab(tx, ty, prefab, "replace_same", index)) {
+              tileChanged = true;
+            }
+          }
+          if (tileChanged) changed++;
+        }
+      }
+    }
+    this.commitBatch();
+    return changed;
+  }
+
+  /**
+   * Pick top visible non-area atom at (x, y) for Eyedropper (Alt+Click).
+   */
+  pickTopVisible(
+    x: number,
+    y: number,
+    filter: LayerFilterState,
+    index?: ProjectIndexV2,
+  ): PrefabDto | null {
+    const stack = this.getStack(x, y);
+    if (!stack) return null;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const p = stack[i];
+      if (p.kind === "area") continue;
+      if (isPrefabVisible(p, filter, lookupMeta(index, p.path))) {
+        return clonePrefab(p);
+      }
+    }
+    const turf = stack.find((p) => p.kind === "turf");
+    return turf ? clonePrefab(turf) : stack[0] ? clonePrefab(stack[0]) : null;
+  }
+
+  /**
+   * Build compact edits containing ONLY tiles modified vs original snapshots.
+   * When `groupRepeats` is true, identical stacks are deduplicated with `repeat`.
+   */
+  buildDiffEdits(groupRepeats = true): SaveTileEdit[] {
+    const grouped = new Map<string, SaveTileEdit>();
+    const flat: SaveTileEdit[] = [];
+    for (const [zl, diffSet] of this.diffByZ.entries()) {
+      const layer = this.layers.get(zl);
+      if (!layer || diffSet.size === 0) continue;
+      for (const idx of diffSet) {
+        const stack = layer[idx];
+        if (!stack) continue;
+        const { x, y } = this.tileCoords(idx);
+        if (!groupRepeats) {
+          flat.push({ x, y, z: zl, stack: stack.map(clonePrefab) });
+          continue;
+        }
+        const key = canonicalStackKey(stack);
+        const existing = grouped.get(key);
+        if (existing) {
+          existing.repeat ??= [];
+          existing.repeat.push([x, y, zl]);
+        } else {
+          grouped.set(key, { x, y, z: zl, stack: stack.map(clonePrefab) });
+        }
+      }
+    }
+    return groupRepeats ? Array.from(grouped.values()) : flat;
+  }
+
+  /**
+   * Build grouped edits representing ALL tiles across all loaded Z-levels
+   * (for exporting a newly created unsaved map).
+   */
+  buildAllEdits(): SaveTileEdit[] {
+    const grouped = new Map<string, SaveTileEdit>();
+    for (const [zl, layer] of this.layers.entries()) {
+      for (let idx = 0; idx < layer.length; idx++) {
+        const stack = layer[idx];
+        if (!stack) continue;
+        const { x, y } = this.tileCoords(idx);
+        const key = canonicalStackKey(stack);
+        const existing = grouped.get(key);
+        if (existing) {
+          existing.repeat ??= [];
+          existing.repeat.push([x, y, zl]);
+        } else {
+          grouped.set(key, { x, y, z: zl, stack: stack.map(clonePrefab) });
+        }
+      }
+    }
+    return Array.from(grouped.values());
+  }
+
+  buildSavePayload(opts?: {
+    sanitize?: boolean;
+    pruneUnusedKeys?: boolean;
+    dme?: string;
+    groupRepeats?: boolean;
+  }): SaveMapPayload {
+    if (!this.path || !this.sha256) {
+      throw new Error("Cannot save in-place: map has no workspace path or sha256");
+    }
+    return {
+      path: this.path,
+      sha256: this.sha256,
+      edits: this.buildDiffEdits(opts?.groupRepeats ?? true),
+      ...(opts?.sanitize !== undefined && { sanitize: opts.sanitize }),
+      ...(opts?.pruneUnusedKeys !== undefined && { prune_unused_keys: opts.pruneUnusedKeys }),
+      ...(opts?.dme && { dme: opts.dme }),
+    };
+  }
+
+  buildExportFullPayload(opts?: {
+    sanitize?: boolean;
+    pruneUnusedKeys?: boolean;
+    dme?: string;
+    groupRepeats?: boolean;
+  }): ExportFullPayload {
+    if (this.path && this.sha256) {
+      return this.buildSavePayload(opts);
+    }
+    return {
+      width: this.width,
+      height: this.height,
+      edits: this.buildAllEdits(),
+      ...(opts?.sanitize !== undefined && { sanitize: opts.sanitize }),
+      ...(opts?.pruneUnusedKeys !== undefined && { prune_unused_keys: opts.pruneUnusedKeys }),
+      ...(opts?.dme && { dme: opts.dme }),
+    };
+  }
+
+  markSaved(newSha256?: string): void {
+    if (newSha256) this.sha256 = newSha256;
+    for (const [zl, diffSet] of this.diffByZ.entries()) {
+      const layer = this.layers.get(zl);
+      const orig = this.originals.get(zl);
+      if (layer && orig) {
+        for (const idx of diffSet) {
+          orig[idx] = cloneStack(layer[idx]);
+        }
+      }
+      diffSet.clear();
+    }
+    this.savedRevision = this.revision;
+    this.dirtyAll = true;
+  }
+
+  collectAllPaths(): Set<string> {
+    const seenStacks = new Set<readonly PrefabDto[]>();
+    const paths = new Set<string>();
+    for (const layer of this.layers.values()) {
+      for (let i = 0; i < layer.length; i++) {
+        const stack = layer[i];
+        if (!stack || seenStacks.has(stack)) continue;
+        seenStacks.add(stack);
+        for (let j = 0; j < stack.length; j++) {
+          paths.add(stack[j].path);
+        }
+      }
+    }
+    return paths;
+  }
+
+  /**
+   * Collect all loaded Z-levels for global search / replace.
+   */
+  getLoadedZLevels(): number[] {
+    return Array.from(this.layers.keys()).sort((a, b) => a - b);
+  }
+
+  toDraftSnapshot(): MapDraftSnapshot {
+    return {
+      format: "dmrun-world-doc-v2",
+      path: this.path,
+      sha256: this.sha256,
+      width: this.width,
+      height: this.height,
+      z: this.z,
+      z_levels: [...this.zLevels],
+      edits: this.path ? this.buildDiffEdits(true) : this.buildAllEdits(),
+      updated_at: Date.now(),
+    };
+  }
+
+  applyDraftSnapshot(snap: MapDraftSnapshot): number {
+    if (snap.format !== "dmrun-world-doc-v2") {
+      throw new Error("Unsupported draft format");
+    }
+    let applied = 0;
+    this.beginBatch("restore_draft");
+    for (const edit of snap.edits) {
+      if (this.hasZLoaded(edit.z) && this.setTileStack(edit.x, edit.y, edit.stack, edit.z)) {
+        applied++;
+      }
+      if (edit.repeat) {
+        for (const [rx, ry, rz] of edit.repeat) {
+          if (this.hasZLoaded(rz) && this.setTileStack(rx, ry, edit.stack, rz)) {
+            applied++;
+          }
+        }
+      }
+    }
+    this.commitBatch();
+    return applied;
+  }
+}

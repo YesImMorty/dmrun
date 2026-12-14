@@ -7,6 +7,289 @@ use std::{
 const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const WEBHOOK_UNREACHABLE_MSG: &str =
     "BYOND verification verified locally, but could not reach DMRun Hub webhook. Please retry in a moment.";
+const GUARD_UNAVAILABLE_MSG: &str =
+    "BYOND verification guard unavailable. Please try again or use BYOND Hub.";
+const GUARD_DENIED_DEFAULT_MSG: &str = "BYOND verification denied by server policy.";
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CidrList {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl CidrList {
+    fn parse(raw: &str) -> anyhow::Result<Self> {
+        let mut list = Self::default();
+        for (idx, raw_line) in raw.lines().enumerate() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((addr_str, prefix_str)) = line.split_once('/') else {
+                anyhow::bail!("invalid CIDR at line {}: {line:?}", idx + 1);
+            };
+            let ip: std::net::IpAddr = addr_str
+                .parse()
+                .map_err(|err| anyhow::anyhow!("invalid CIDR address at line {}: {err}", idx + 1))?;
+            let prefix: u8 = prefix_str
+                .parse()
+                .map_err(|err| anyhow::anyhow!("invalid CIDR prefix at line {}: {err}", idx + 1))?;
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        anyhow::bail!(
+                            "invalid IPv4 CIDR prefix /{prefix} at line {}",
+                            idx + 1
+                        );
+                    }
+                    let mask = if prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    list.v4.push((u32::from(v4) & mask, mask));
+                }
+                std::net::IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        anyhow::bail!(
+                            "invalid IPv6 CIDR prefix /{prefix} at line {}",
+                            idx + 1
+                        );
+                    }
+                    if let Some(mapped) = v6.to_ipv4_mapped().filter(|_| prefix >= 96) {
+                        let v4_prefix = prefix - 96;
+                        let mask = if v4_prefix == 0 {
+                            0u32
+                        } else {
+                            u32::MAX << (32 - v4_prefix)
+                        };
+                        list.v4.push((u32::from(mapped) & mask, mask));
+                    } else {
+                        let mask = if prefix == 0 {
+                            0u128
+                        } else {
+                            u128::MAX << (128 - prefix)
+                        };
+                        list.v6.push((u128::from(v6) & mask, mask));
+                    }
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    fn from_file(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read DMRUN_BYOND_NO_HUB_CIDRS_FILE ({}): {err}",
+                path.display()
+            )
+        })?;
+        Self::parse(&raw)
+    }
+
+    pub(super) fn contains(&self, ip: std::net::IpAddr) -> bool {
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                self.v4.iter().any(|&(net, mask)| (bits & mask) == net)
+            }
+            std::net::IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                self.v6.iter().any(|&(net, mask)| (bits & mask) == net)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ByondGuard {
+    url: String,
+    secret: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GuardReply {
+    allow: bool,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.")
+        }
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        None => false,
+    }
+}
+
+impl ByondGuard {
+    fn configured_from_lookup(
+        mut env: impl FnMut(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(raw_url) = env("DMRUN_BYOND_GUARD_URL").filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let url = http_url(&raw_url)
+            .ok_or_else(|| anyhow::anyhow!("invalid DMRUN_BYOND_GUARD_URL"))?;
+        let secret = match env("DMRUN_BYOND_GUARD_SECRET").filter(|v| !v.is_empty()) {
+            Some(secret) => secret,
+            None => match env("DMRUN_BYOND_GUARD_SECRET_FILE").filter(|v| !v.trim().is_empty()) {
+                Some(path) => std::fs::read_to_string(path.trim())
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "failed to read DMRUN_BYOND_GUARD_SECRET_FILE ({}): {err}",
+                            path.trim()
+                        )
+                    })?
+                    .trim()
+                    .to_owned(),
+                None => anyhow::bail!(
+                    "DMRUN_BYOND_GUARD_URL requires DMRUN_BYOND_GUARD_SECRET or DMRUN_BYOND_GUARD_SECRET_FILE"
+                ),
+            },
+        };
+        if secret.is_empty()
+            || secret
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            anyhow::bail!("invalid DMRUN_BYOND_GUARD_SECRET");
+        }
+        Ok(Some(Self {
+            url: url.into(),
+            secret,
+        }))
+    }
+
+    fn post(
+        &self,
+        identity: &dmrun_protocol::byond_auth::ParsedAuth,
+        peer: std::net::IpAddr,
+    ) -> anyhow::Result<GuardReply> {
+        let payload = json!({
+            "byond_key": identity.key,
+            "byond_ckey": identity.ckey,
+            "computer_id": identity.computer_id,
+            "peer_ip": norm_ip(&peer.to_string()),
+            "hub_verified": false,
+        });
+        let config = curl_option("header", &format!("Authorization: Bearer {}", self.secret))
+            + &curl_option("data-raw", &payload.to_string());
+        let mut cmd = Command::new("curl");
+        if is_loopback_url(&self.url) {
+            cmd.args(["--noproxy", "*"]);
+            for var in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                cmd.env_remove(var);
+            }
+        } else if dmrun_core::settings::env_var_os("http_proxy").is_none() {
+            if let Some(proxy) = dmrun_core::settings::env_var_os("HTTP_PROXY") {
+                cmd.env("http_proxy", proxy);
+            }
+        }
+        let mut child = cmd
+            .args([
+                "-q",
+                "--silent",
+                "--show-error",
+                "--fail-with-body",
+                "--max-time",
+                "10",
+                "--globoff",
+                "--request",
+                "POST",
+                "--url",
+                &self.url,
+                "--header",
+                "Content-Type: application/json",
+                "--header",
+                "Accept: application/json",
+                "-K",
+                "-",
+                "--write-out",
+                "\n%{http_code}",
+            ])
+            .env_remove("DMRUN_BYOND_GUARD_SECRET")
+            .env_remove("DMRUN_AUTH_WEBHOOK_SECRET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let write = child
+            .stdin
+            .take()
+            .expect("stdin piped")
+            .write_all(config.as_bytes());
+        let output = child.wait_with_output()?;
+        write?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let (body, code) = stdout
+            .rsplit_once('\n')
+            .ok_or_else(|| anyhow::anyhow!("malformed curl response"))?;
+        anyhow::ensure!(
+            output.status.success() && code == "200",
+            "guard returned HTTP {code}"
+        );
+        let reply: GuardReply = serde_json::from_str(body)?;
+        Ok(reply)
+    }
+
+    fn check(
+        &self,
+        identity: &dmrun_protocol::byond_auth::ParsedAuth,
+        peer: std::net::IpAddr,
+    ) -> std::result::Result<(), String> {
+        match self.post(identity, peer) {
+            Ok(reply) if reply.allow => Ok(()),
+            Ok(reply) => Err(reply
+                .message
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| GUARD_DENIED_DEFAULT_MSG.into())),
+            Err(err) => {
+                eprintln!("[auth] BYOND guard request failed: {err}");
+                Err(GUARD_UNAVAILABLE_MSG.into())
+            }
+        }
+    }
+}
+
+pub(super) fn configure_hub_bypass() -> anyhow::Result<(CidrList, Option<ByondGuard>)> {
+    configure_hub_bypass_from_lookup(|key| dmrun_core::settings::env_var(key).ok())
+}
+
+fn configure_hub_bypass_from_lookup(
+    mut env: impl FnMut(&str) -> Option<String>,
+) -> anyhow::Result<(CidrList, Option<ByondGuard>)> {
+    let guard = ByondGuard::configured_from_lookup(&mut env)?;
+    let cidrs_file = env("DMRUN_BYOND_NO_HUB_CIDRS_FILE")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let cidrs = match cidrs_file {
+        Some(path) => {
+            if guard.is_none() {
+                anyhow::bail!(
+                    "DMRUN_BYOND_NO_HUB_CIDRS_FILE requires DMRUN_BYOND_GUARD_URL"
+                );
+            }
+            CidrList::from_file(Path::new(&path))?
+        }
+        None => CidrList::default(),
+    };
+    Ok((cidrs, guard))
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct ByondWebhook {
@@ -283,6 +566,27 @@ impl Auth {
         Ok(!collision)
     }
 
+    fn verify_native_trust(
+        &self,
+        identity: &dmrun_protocol::byond_auth::ParsedAuth,
+        hub_verified: bool,
+        peer: std::net::IpAddr,
+        hub_required_msg: &'static str,
+    ) -> std::result::Result<(), String> {
+        if identity.is_guest {
+            return Err(hub_required_msg.into());
+        }
+        if hub_verified || (self.offline_link && peer.is_loopback()) {
+            return Ok(());
+        }
+        if self.bypass_hub(peer) {
+            if let Some(guard) = &self.byond_guard {
+                return guard.check(identity, peer);
+            }
+        }
+        Err(hub_required_msg.into())
+    }
+
     // Only the native packet reader calls this. Browser command/Topic input
     // never has access to the socket's Hub decision.
     pub fn native_command(
@@ -297,8 +601,13 @@ impl Auth {
         if !matches!(command.as_str(), ".byondlink" | ".weblogin") {
             return None;
         }
-        if identity.is_guest || !(hub_verified || self.offline_link && peer.is_loopback()) {
-            return Some("A named BYOND account verified by the Hub is required.".into());
+        if let Err(msg) = self.verify_native_trust(
+            identity,
+            hub_verified,
+            peer,
+            "A named BYOND account verified by the Hub is required.",
+        ) {
+            return Some(msg);
         }
         let result = match (command.as_str(), words.next(), words.next()) {
             (".byondlink", Some(code), None) => self.native_ticket(identity, Some(code)),
@@ -318,8 +627,11 @@ impl Auth {
             Err(_) => "Account service unavailable.".into(),
         })
     }
+    pub fn bypass_hub(&self, peer: std::net::IpAddr) -> bool {
+        self.byond_guard.is_some() && self.no_hub_cidrs.contains(peer.to_canonical())
+    }
     pub fn require_hub(&self, peer: std::net::IpAddr) -> bool {
-        !(self.offline_link && peer.is_loopback())
+        !((self.offline_link && peer.is_loopback()) || self.bypass_hub(peer))
     }
     fn native_ticket(
         &self,
@@ -409,8 +721,13 @@ impl Auth {
         hub_verified: bool,
         peer: std::net::IpAddr,
     ) -> Option<String> {
-        if identity.is_guest || !(hub_verified || (self.offline_link && peer.is_loopback())) {
-            return Some("BYOND Hub verification is required.".into());
+        if let Err(msg) = self.verify_native_trust(
+            identity,
+            hub_verified,
+            peer,
+            "BYOND Hub verification is required.",
+        ) {
+            return Some(msg);
         }
         if let Some(webhook) = &self.byond_webhook {
             return Some(webhook.notify_and_format(identity, peer));
@@ -807,5 +1124,283 @@ mod tests {
         assert_eq!(err_msg, WEBHOOK_UNREACHABLE_MSG);
         assert!(!err_msg.contains("whsec_never_leak_me"));
         let _ = handle3.join().unwrap();
+    }
+
+    #[test]
+    fn cidr_list_parses_matches_and_rejects_invalid() {
+        let list = CidrList::parse(
+            r#"
+            # Leading comment
+            198.51.100.0/24  # inline comment
+
+            192.0.2.42/32
+            2001:db8:abcd::/48
+            ::ffff:203.0.113.0/120
+            "#,
+        )
+        .unwrap();
+
+        assert!(list.contains("198.51.100.0".parse().unwrap()));
+        assert!(list.contains("198.51.100.255".parse().unwrap()));
+        assert!(!list.contains("198.51.101.0".parse().unwrap()));
+
+        // IPv4-mapped IPv6 peer matches IPv4 CIDR, and vice versa.
+        assert!(list.contains("::ffff:198.51.100.77".parse().unwrap()));
+        assert!(list.contains("203.0.113.99".parse().unwrap()));
+        assert!(list.contains("::ffff:203.0.113.99".parse().unwrap()));
+        assert!(!list.contains("::ffff:203.0.114.1".parse().unwrap()));
+
+        // /32 exact match
+        assert!(list.contains("192.0.2.42".parse().unwrap()));
+        assert!(!list.contains("192.0.2.43".parse().unwrap()));
+
+        // IPv6 match
+        assert!(list.contains("2001:db8:abcd:0:1::5".parse().unwrap()));
+        assert!(!list.contains("2001:db8:abce::1".parse().unwrap()));
+
+        // /0 prefix matches all addresses of that family without shift overflow.
+        let all_v4 = CidrList::parse("0.0.0.0/0\n").unwrap();
+        assert!(all_v4.contains("1.2.3.4".parse().unwrap()));
+        assert!(!all_v4.contains("2001:db8::1".parse().unwrap()));
+        let all_v6 = CidrList::parse("::/0\n").unwrap();
+        assert!(all_v6.contains("2001:db8::1".parse().unwrap()));
+
+        // Invalid entries rejected.
+        for bad in [
+            "198.51.100.1",
+            "198.51.100.0/33",
+            "2001:db8::/129",
+            "not-an-ip/24",
+            "198.51.100.0/abc",
+            "198.51.100.0/",
+            "198.51.100.0/24 extra",
+        ] {
+            assert!(
+                CidrList::parse(bad).is_err(),
+                "expected invalid CIDR {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn byond_guard_and_cidr_config_enforces_safety_invariant() {
+        let dir = tempfile::tempdir().unwrap();
+        let cidr_file = dir.path().join("no-hub.cidrs");
+        std::fs::write(&cidr_file, "# allowlist\n198.51.100.0/24\n").unwrap();
+        let secret_file = dir.path().join("guard.secret");
+        std::fs::write(&secret_file, "  guard_secret_42 \n").unwrap();
+
+        // Neither set -> empty CIDR list, no guard.
+        let (cidrs, guard) = configure_hub_bypass_from_lookup(|_| None).unwrap();
+        assert!(guard.is_none());
+        assert!(!cidrs.contains("198.51.100.1".parse().unwrap()));
+
+        // Safety invariant: CIDR file without guard URL MUST fail at startup.
+        let err = configure_hub_bypass_from_lookup(|k| match k {
+            "DMRUN_BYOND_NO_HUB_CIDRS_FILE" => Some(cidr_file.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("DMRUN_BYOND_GUARD_URL"));
+
+        // Guard URL without secret fails.
+        assert!(configure_hub_bypass_from_lookup(|k| match k {
+            "DMRUN_BYOND_GUARD_URL" => Some("http://127.0.0.1:8791/guard".into()),
+            _ => None,
+        })
+        .is_err());
+
+        // Invalid guard URL or whitespace secret fails.
+        assert!(configure_hub_bypass_from_lookup(|k| match k {
+            "DMRUN_BYOND_GUARD_URL" => Some("ftp://127.0.0.1/guard".into()),
+            "DMRUN_BYOND_GUARD_SECRET" => Some("ok_secret".into()),
+            _ => None,
+        })
+        .is_err());
+        assert!(configure_hub_bypass_from_lookup(|k| match k {
+            "DMRUN_BYOND_GUARD_URL" => Some("http://127.0.0.1:8791/guard".into()),
+            "DMRUN_BYOND_GUARD_SECRET" => Some("bad secret".into()),
+            _ => None,
+        })
+        .is_err());
+
+        // Valid guard secret from file + valid CIDR file succeeds.
+        let (cidrs, guard) = configure_hub_bypass_from_lookup(|k| match k {
+            "DMRUN_BYOND_GUARD_URL" => Some("http://127.0.0.1:8791/guard".into()),
+            "DMRUN_BYOND_GUARD_SECRET_FILE" => Some(secret_file.to_string_lossy().into_owned()),
+            "DMRUN_BYOND_NO_HUB_CIDRS_FILE" => Some(cidr_file.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let guard = guard.unwrap();
+        assert_eq!(guard.url, "http://127.0.0.1:8791/guard");
+        assert_eq!(guard.secret, "guard_secret_42");
+        assert!(cidrs.contains("198.51.100.5".parse().unwrap()));
+
+        // Loopback host detection for proxy bypass.
+        assert!(is_loopback_url("http://127.0.0.1:8791/api/internal/guard"));
+        assert!(is_loopback_url("http://localhost:8791/api/internal/guard"));
+        assert!(is_loopback_url("http://[::1]:8791/api/internal/guard"));
+        assert!(!is_loopback_url("https://guard.example.com/api/guard"));
+    }
+
+    #[test]
+    fn byond_guard_enforces_cidr_bypass_allow_deny_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut auth = Auth::open(dir.path(), false, Some(8382)).unwrap();
+        auth.offline_link = false;
+        auth.no_hub_cidrs = CidrList::parse("198.51.100.0/24\n2001:db8::/32\n").unwrap();
+
+        let cidr_peer: std::net::IpAddr = "198.51.100.17".parse().unwrap();
+        let mapped_peer: std::net::IpAddr = "::ffff:198.51.100.17".parse().unwrap();
+        let other_peer: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+
+        // Without guard configured, bypass_hub is always false even if CIDRs are loaded.
+        assert!(!auth.bypass_hub(cidr_peer));
+        assert!(auth.require_hub(cidr_peer));
+
+        let mut identity = dmrun_protocol::byond_auth::ParsedAuth::anonymous_guest();
+        identity.is_guest = false;
+        identity.key = "Space Captain".into();
+        identity.ckey = "spacecaptain".into();
+        identity.computer_id = "1234567890".into();
+
+        // 1. Guard approves CIDR IP -> proceeds to webhook (byond_web_complete_native).
+        let (guard_url, guard_handle) = spawn_mock_webhook("200 OK", r#"{"allow":true}"#);
+        let (wh_url, wh_handle) = spawn_mock_webhook(
+            "200 OK",
+            r#"{"matched":true,"message":"Guard allowed -> webhook ok"}"#,
+        );
+        auth.byond_guard = Some(ByondGuard {
+            url: guard_url,
+            secret: "guard_tok_secret".into(),
+        });
+        auth.byond_webhook = Some(ByondWebhook {
+            url: wh_url,
+            secret: "wh_tok_secret".into(),
+        });
+
+        assert!(auth.bypass_hub(cidr_peer));
+        assert!(auth.bypass_hub(mapped_peer));
+        assert!(!auth.require_hub(cidr_peer));
+        assert!(!auth.bypass_hub(other_peer));
+        assert!(auth.require_hub(other_peer));
+
+        let reply = auth
+            .byond_web_complete_native(&identity, false, mapped_peer)
+            .unwrap();
+        assert_eq!(reply, "Guard allowed -> webhook ok");
+
+        let guard_req = guard_handle.join().unwrap();
+        assert!(guard_req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer guard_tok_secret"));
+        let guard_body: Value = serde_json::from_str(&guard_req.body).unwrap();
+        assert_eq!(
+            guard_body,
+            json!({
+                "byond_key": "Space Captain",
+                "byond_ckey": "spacecaptain",
+                "computer_id": "1234567890",
+                "peer_ip": "198.51.100.17",
+                "hub_verified": false,
+            })
+        );
+        let wh_req = wh_handle.join().unwrap();
+        let wh_body: Value = serde_json::from_str(&wh_req.body).unwrap();
+        assert_eq!(wh_body["hub_verified"], true);
+
+        // 2. Guard denies with custom message (on both byond_web_complete_native and .weblogin).
+        let (deny_url, deny_handle) = spawn_mock_webhook(
+            "200 OK",
+            r#"{"allow":false,"message":"Account requires Hub verification."}"#,
+        );
+        auth.byond_guard = Some(ByondGuard {
+            url: deny_url,
+            secret: "guard_tok_secret".into(),
+        });
+        // Point webhook to closed port so test proves webhook is NEVER called on denial.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        auth.byond_webhook = Some(ByondWebhook {
+            url: format!("http://{closed_addr}/never"),
+            secret: "wh_tok_secret".into(),
+        });
+
+        let denied = auth
+            .byond_web_complete_native(&identity, false, cidr_peer)
+            .unwrap();
+        assert_eq!(denied, "Account requires Hub verification.");
+        let _ = deny_handle.join().unwrap();
+
+        let (deny_url2, deny_handle2) = spawn_mock_webhook("200 OK", r#"{"allow":false}"#);
+        auth.byond_guard = Some(ByondGuard {
+            url: deny_url2,
+            secret: "guard_tok_secret".into(),
+        });
+        let denied_cmd = auth
+            .native_command(".weblogin", &identity, false, cidr_peer)
+            .unwrap();
+        assert_eq!(denied_cmd, GUARD_DENIED_DEFAULT_MSG);
+        let _ = deny_handle2.join().unwrap();
+
+        // 3. Guard approves on .weblogin -> completes local ticket when webhook is unset.
+        auth.byond_webhook = None;
+        let (ok_url, ok_handle) = spawn_mock_webhook("200 OK", r#"{"allow":true}"#);
+        auth.byond_guard = Some(ByondGuard {
+            url: ok_url,
+            secret: "guard_tok_secret".into(),
+        });
+        let ticket_msg = auth
+            .native_command(".weblogin", &identity, false, cidr_peer)
+            .unwrap();
+        assert!(ticket_msg.starts_with("Browser login code: "));
+        let _ = ok_handle.join().unwrap();
+
+        // 4. Fail-closed on HTTP 500 (even with allow:true body) and connection refused.
+        let (err500_url, err500_handle) =
+            spawn_mock_webhook("500 Internal Server Error", r#"{"allow":true}"#);
+        auth.byond_guard = Some(ByondGuard {
+            url: err500_url,
+            secret: "never_leak_guard_secret".into(),
+        });
+        let failed_500 = auth
+            .byond_web_complete_native(&identity, false, cidr_peer)
+            .unwrap();
+        assert_eq!(failed_500, GUARD_UNAVAILABLE_MSG);
+        assert!(!failed_500.contains("never_leak_guard_secret"));
+        let _ = err500_handle.join().unwrap();
+
+        auth.byond_guard = Some(ByondGuard {
+            url: format!("http://{closed_addr}/guard"),
+            secret: "never_leak_guard_secret".into(),
+        });
+        let failed_conn = auth
+            .byond_web_complete_native(&identity, false, cidr_peer)
+            .unwrap();
+        assert_eq!(failed_conn, GUARD_UNAVAILABLE_MSG);
+        assert!(!failed_conn.contains("never_leak_guard_secret"));
+
+        // 5. Non-CIDR IP and guests are rejected immediately without calling the guard.
+        let rejected_non_cidr = auth
+            .byond_web_complete_native(&identity, false, other_peer)
+            .unwrap();
+        assert_eq!(rejected_non_cidr, "BYOND Hub verification is required.");
+        let rejected_non_cidr_cmd = auth
+            .native_command(".weblogin", &identity, false, other_peer)
+            .unwrap();
+        assert_eq!(
+            rejected_non_cidr_cmd,
+            "A named BYOND account verified by the Hub is required."
+        );
+
+        let guest = dmrun_protocol::byond_auth::ParsedAuth::anonymous_guest();
+        assert_eq!(
+            auth.byond_web_complete_native(&guest, false, cidr_peer)
+                .as_deref(),
+            Some("BYOND Hub verification is required.")
+        );
     }
 }

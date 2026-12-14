@@ -3,7 +3,7 @@
 import { invalidateOpKey } from './render-cache.js';
 import { appearanceEnd, animatesOnly, sample } from './animate.js';
 import type { App, Atom } from './protocol.js';
-import { flatten, flattenState, type DrawOp, type MaptextOp } from './sprites.js';
+import { FLOAT_PLANE, flatten, flattenState, type DrawOp, type MaptextOp } from './sprites.js';
 
 export interface AnimationBinding {
   end: number;
@@ -12,9 +12,20 @@ export interface AnimationBinding {
 
 const offsets = ['x', 'w', 'y', 'z'];
 const numericKeys = [...offsets, 'a', 'tr', 'c'];
-function supported(app: App): boolean {
-  return !app.particles && animatesOnly(app.an, numericKeys)
-    && (app.o ?? []).every(supported) && (app.u ?? []).every(supported);
+const sideMapKeys = ['x', 'w', 'z', 'a', 'tr', 'c'];
+function supported(app: App, plane: number, sideMap: boolean, lockedSideY = false): boolean {
+  const keys = sideMap && !lockedSideY ? sideMapKeys : numericKeys;
+  if (app.particles || !animatesOnly(app.an, keys)) return false;
+  const pl = app.p === undefined || app.p <= FLOAT_PLANE ? plane : app.p;
+  const keepTogether = ((app.f ?? 0) & 32) !== 0;
+  const childOk = (child: App) => {
+    const planeChange = child.p !== undefined && child.p > FLOAT_PLANE && child.p !== pl;
+    const keepApart = ((child.f ?? 0) & 64) !== 0;
+    const detached = keepApart || planeChange;
+    const childLockedSideY = !detached && (lockedSideY || keepTogether);
+    return supported(child, pl, sideMap, childLockedSideY);
+  };
+  return (app.o ?? []).every(childOk) && (app.u ?? []).every(childOk);
 }
 
 // Colors can contain matrices; compare their small numeric arrays without
@@ -43,7 +54,9 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
   pos: [number, number] | undefined, sprites: DrawOp[], hits: DrawOp[] | undefined,
   texts: MaptextOp[], sideMap = false): AnimationBinding | undefined {
   const app = row[5];
-  if (!supported(app)) return;
+  // Under SIDE_MAP, animating pixel_y (`y`) changes physical sideY / sideRow depth
+  // sorting for map atoms; fall back to structural re-layout so plane order stays accurate.
+  if (!supported(app, row[11] ?? 0, sideMap && !pos)) return;
   const onlyRootOffsets = app.an && animatesOnly(app.an, offsets)
     && !(app.o ?? []).some(child => appearanceEnd(child) > -Infinity)
     && !(app.u ?? []).some(child => appearanceEnd(child) > -Infinity);

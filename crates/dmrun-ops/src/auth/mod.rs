@@ -64,6 +64,8 @@ pub struct Auth {
     tofu_challenges: ed25519::TofuChallenges,
     passport: Option<ed25519::HubPassport>,
     byond_webhook: Option<byond::ByondWebhook>,
+    no_hub_cidrs: byond::CidrList,
+    byond_guard: Option<byond::ByondGuard>,
 }
 
 #[derive(serde::Serialize)]
@@ -372,6 +374,7 @@ impl Auth {
         } else {
             Mailer::Disabled
         };
+        let (no_hub_cidrs, byond_guard) = byond::configure_hub_bypass()?;
         let service = Self {
             db,
             mode,
@@ -389,6 +392,8 @@ impl Auth {
             tofu_challenges: ed25519::TofuChallenges::default(),
             passport: ed25519::HubPassport::configured()?,
             byond_webhook: byond::ByondWebhook::configured()?,
+            no_hub_cidrs,
+            byond_guard,
         };
         if verify_email && !service.mail.available() {
             anyhow::bail!("email-verify requires mail delivery or DMRUN_AUTH_DEV_CODES=1");
@@ -432,6 +437,7 @@ impl Auth {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
+        let (no_hub_cidrs, byond_guard) = byond::configure_hub_bypass()?;
         let service = Self {
             db: db_path.to_path_buf(),
             mode: AuthMode::Email,
@@ -449,6 +455,8 @@ impl Auth {
             tofu_challenges: ed25519::TofuChallenges::default(),
             passport: None,
             byond_webhook: byond::ByondWebhook::configured()?,
+            no_hub_cidrs,
+            byond_guard,
         };
         #[cfg(unix)]
         {

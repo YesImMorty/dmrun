@@ -50,7 +50,7 @@ fn request(root: &Path, endpoint: &str, body: Value, status: u16) -> Vec<u8> {
     );
     assert_eq!(
         response.content_type,
-        if status == 200 && endpoint == "export" {
+        if status == 200 && matches!(endpoint, "export" | "export-full") {
             "application/octet-stream"
         } else {
             "application/json; charset=utf-8"
@@ -552,4 +552,633 @@ fn legacy_paths_named_list_entries_and_ordered_list_resets_survive_new_definitio
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn validate_var_value_accepts_dm_literals_and_rejects_injections() {
+    for good in [
+        "0",
+        "4",
+        "-42",
+        "+3.5",
+        "0.25",
+        "1e4",
+        "null",
+        "(4)",
+        r#""hello \"world\"""#,
+        r#""东门""#,
+        "'icons/turf/floors.dmi'",
+        r"'icons\obj\doors.dmi'",
+        "/obj/item/crowbar",
+        "/mob/living/simple_animal/corgi",
+        "list()",
+        "list(1, 2, 3)",
+        r#"list("a" = list(1, 2), /obj/item = null, key_name = "val")"#,
+        "  42  ",
+    ] {
+        assert!(
+            syntax::validate_var_value(good).is_ok(),
+            "expected valid DM literal: {good:?}"
+        );
+    }
+
+    for bad in [
+        "",
+        "   ",
+        "spawn()",
+        "world.Del()",
+        "1; density = 0",
+        r#""foo" }"#,
+        r#""[call()]""#,
+        "\"line1\nline2\"",
+        "\"unterminated",
+        "'../escape.dmi'",
+        r"'icons\..\escape.dmi'",
+        "/obj/item; world.Del()",
+        "/obj/危险",
+        "nullify",
+        "1e900",
+        "NaN",
+        "inf",
+        "list(1, 2",
+        "list(x)",
+        "list(a = spawn())",
+        "1 + 2",
+        "0\0",
+    ] {
+        assert!(
+            syntax::validate_var_value(bad).is_err(),
+            "expected invalid DM literal to be rejected: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn full_map_loads_255x255_multi_z_and_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = "station255.dmm";
+
+    // Build a real 255x255 multi-Z (Z=1 and Z=3) TGM map
+    let mut src = String::from(
+        "//MAP CONVERTED BY dmm2tgm.py\n\"aa\" = (\n/turf/open/space,\n/area/space)\n\"bb\" = (\n/turf/open/floor/plasteel,\n/area/station/hallway)\n\"cc\" = (\n/mob/living/simple_animal/corgi{\n\tname = \"Ian\"\n\t},\n/turf/open/floor/plasteel,\n/area/station/bridge)\n\n",
+    );
+    let space_row = "aa".repeat(255) + "\n";
+    let mut z1_body = String::with_capacity(255 * (510 + 1));
+    for r in 0..255 {
+        if r == 0 {
+            // Top row (y=255): put "cc" at x=255
+            z1_body.push_str(&"aa".repeat(254));
+            z1_body.push_str("cc\n");
+        } else if r == 254 {
+            // Bottom row (y=1): put "bb" at x=1
+            z1_body.push_str("bb");
+            z1_body.push_str(&"aa".repeat(254));
+            z1_body.push('\n');
+        } else {
+            z1_body.push_str(&space_row);
+        }
+    }
+    src.push_str(&format!("(1,1,1) = {{\"\n{z1_body}\"}}\n"));
+    src.push_str("(1,1,3) = {\"\nbbcc\naabb\n\"}\n");
+    fs::write(root.join(path), &src).unwrap();
+
+    // Default Z=1 loads full 255x255 grid
+    let raw = request(root, "map", json!({"path": path}), 200);
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["path"], path);
+    assert_eq!(resp["tgm"], true);
+    assert_eq!(resp["width"], 255);
+    assert_eq!(resp["height"], 255);
+    assert_eq!(resp["z"], 1);
+    assert_eq!(resp["z_levels"], json!([1, 3]));
+    assert_eq!(resp["x"], 1);
+    assert_eq!(resp["y"], 1);
+    let keys = resp["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 255 * 255);
+    // (1,1,1) is index 0 -> "bb"
+    assert_eq!(keys[0], "bb");
+    // (255,255,1) is last index -> "cc"
+    assert_eq!(keys[255 * 255 - 1], "cc");
+    assert_eq!(resp["dictionary"]["cc"][0]["kind"], "mob");
+    assert_eq!(resp["dictionary"]["cc"][0]["vars"][0]["value"], "\"Ian\"");
+
+    // Request Z=3 returns its own 2x2 bounding box
+    let raw_z3 = request(root, "map", json!({"path": path, "z": 3}), 200);
+    let resp_z3: Value = serde_json::from_slice(&raw_z3).unwrap();
+    assert_eq!(resp_z3["z"], 3);
+    assert_eq!(resp_z3["width"], 2);
+    assert_eq!(resp_z3["height"], 2);
+    assert_eq!(resp_z3["keys"], json!(["aa", "bb", "bb", "cc"]));
+
+    // Explicit sub-window works cleanly
+    let raw_win = request(
+        root,
+        "map",
+        json!({"path": path, "z": 1, "x": 254, "y": 254, "width": 2, "height": 2}),
+        200,
+    );
+    let resp_win: Value = serde_json::from_slice(&raw_win).unwrap();
+    assert_eq!(resp_win["keys"], json!(["aa", "aa", "aa", "cc"]));
+
+    // Dimensions > 512 rejected with 400
+    request(
+        root,
+        "map",
+        json!({"path": path, "z": 1, "width": 513, "height": 1}),
+        400,
+    );
+}
+
+#[test]
+fn stack_edits_support_mobs_arbitrary_vars_and_reject_invalid_stacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = "stack.dmm";
+    fs::write(root.join(path), MAP).unwrap();
+    let sha = format!("{:x}", Sha256::digest(MAP.as_bytes()));
+
+    let bytes = request(
+        root,
+        "export-full",
+        json!({
+            "path": path,
+            "sha256": sha,
+            "edits": [{
+                "x": 1,
+                "y": 1,
+                "z": 1,
+                "stack": [
+                    {
+                        "path": "/mob/living/simple_animal/corgi",
+                        "kind": "mob",
+                        "vars": [
+                            {"key": "name", "value": "\"Ian\""},
+                            {"key": "dir", "value": "8"},
+                            {"key": "color", "value": "\"#ffaa00\""},
+                            {"key": "icon", "value": "'icons/mob/pets.dmi'"},
+                            {"key": "extra", "value": "list(\"tag\" = /obj/item/bone, count = 2)"}
+                        ]
+                    },
+                    {
+                        "path": "/obj/structure/bed/dogbed",
+                        "vars": [{"key": "anchored", "value": "1"}]
+                    },
+                    {
+                        "path": "/turf/open/floor/carpet",
+                        "kind": "turf",
+                        "vars": []
+                    },
+                    {
+                        "path": "/area/station/command/heads_quarters/hop",
+                        "kind": "area",
+                        "vars": [{"key": "name", "value": "\"HoP Office\""}]
+                    }
+                ],
+                "repeat": [[3, 1, 1]]
+            }]
+        }),
+        200,
+    );
+    let out = String::from_utf8(bytes).unwrap();
+    let parsed = parse_dmm_str(&out).unwrap();
+    let t1 = inspect_parsed_tile(&parsed, path, 1, 1, 1).unwrap();
+    let t2 = inspect_parsed_tile(&parsed, path, 3, 1, 1).unwrap();
+    assert_eq!(t1.key, t2.key);
+    assert_eq!(t1.prefabs.len(), 4);
+    assert_eq!(t1.prefabs[0].kind, "mob");
+    assert_eq!(t1.prefabs[0].path, "/mob/living/simple_animal/corgi");
+    assert_eq!(t1.prefabs[0].vars.len(), 5);
+    assert_eq!(t1.prefabs[0].vars[4].value, r#"list("tag" = /obj/item/bone, count = 2)"#);
+    // Original file on disk must be untouched by export-full
+    assert_eq!(fs::read_to_string(root.join(path)).unwrap(), MAP);
+
+    // Invalid stacks must be rejected (400)
+    for bad_edit in [
+        // Missing turf
+        json!({"x":1,"y":1,"z":1,"stack":[{"path":"/area/space"}]}),
+        // Missing area
+        json!({"x":1,"y":1,"z":1,"stack":[{"path":"/turf/space"}]}),
+        // Multiple turfs
+        json!({"x":1,"y":1,"z":1,"stack":[{"path":"/turf/a"},{"path":"/turf/b"},{"path":"/area/space"}]}),
+        // Multiple areas
+        json!({"x":1,"y":1,"z":1,"stack":[{"path":"/turf/a"},{"path":"/area/a"},{"path":"/area/b"}]}),
+        // Empty stack
+        json!({"x":1,"y":1,"z":1,"stack":[]}),
+        // Injection in var value
+        json!({"x":1,"y":1,"z":1,"stack":[
+            {"path":"/obj/chair","vars":[{"key":"name","value":"\"ok\"; world.Del()"}]},
+            {"path":"/turf/space"},
+            {"path":"/area/space"}
+        ]}),
+        // Invalid var identifier
+        json!({"x":1,"y":1,"z":1,"stack":[
+            {"path":"/obj/chair","vars":[{"key":"1bad","value":"1"}]},
+            {"path":"/turf/space"},
+            {"path":"/area/space"}
+        ]}),
+        // Duplicate var
+        json!({"x":1,"y":1,"z":1,"stack":[
+            {"path":"/obj/chair","vars":[{"key":"dir","value":"2"},{"key":"dir","value":"4"}]},
+            {"path":"/turf/space"},
+            {"path":"/area/space"}
+        ]}),
+        // Combining stack with turf
+        json!({"x":1,"y":1,"z":1,"turf":"/turf/space","stack":[{"path":"/turf/space"},{"path":"/area/space"}]}),
+        // Conflicting kind
+        json!({"x":1,"y":1,"z":1,"stack":[{"path":"/turf/space","kind":"obj"},{"path":"/area/space"}]}),
+    ] {
+        request(
+            root,
+            "export-full",
+            json!({"path": path, "sha256": sha, "edits": [bad_edit]}),
+            400,
+        );
+    }
+}
+
+#[test]
+fn save_enforces_sha_lock_writes_atomically_creates_backup_and_prunes_unused_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = "_maps/station/deck1.dmm";
+    let full = root.join(path);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+
+    // Key "cc" is completely unused; "aa" is used on Z=1 and Z=2; "bb" is only used on Z=1 (1,2,1).
+    let src = "\u{feff}// Header comment\r\n\
+\"aa\" = (\r\n/turf/open/floor/plasteel,\r\n/area/station/bridge)\r\n\
+\"bb\" = (\r\n/turf/open/space,\r\n/area/space)\r\n\
+// Comment before cc\r\n\
+\"cc\" = (\r\n/turf/closed/wall,\r\n/area/station/bridge)\r\n\
+\r\n\
+(1,1,1) = {\"\r\n\
+bb\r\n\
+aa\r\n\
+\"}\r\n\
+(1,1,2) = {\"\r\n\
+aa\r\n\
+\"}\r\n";
+    fs::write(&full, src).unwrap();
+    let orig_sha = format!("{:x}", Sha256::digest(src.as_bytes()));
+
+    // Wrong SHA -> 409 Conflict, disk untouched, no backup created
+    let bad_sha = "0".repeat(64);
+    request(
+        root,
+        "save",
+        json!({
+            "path": path,
+            "sha256": bad_sha,
+            "edits": [{"x": 1, "y": 2, "z": 1, "turf": "/turf/closed/wall/r_wall"}]
+        }),
+        409,
+    );
+    assert_eq!(fs::read_to_string(&full).unwrap(), src);
+    assert!(!root.join(".dmrun-cache/map-backups").exists());
+
+    // Valid save replacing "bb" on (1,2,1) and pruning unused keys ("bb" and "cc"), keeping "aa" (used on Z=1 & Z=2)
+    let resp_raw = request(
+        root,
+        "save",
+        json!({
+            "path": path,
+            "sha256": orig_sha,
+            "prune_unused_keys": true,
+            "edits": [{
+                "x": 1,
+                "y": 2,
+                "z": 1,
+                "stack": [
+                    {"path": "/turf/closed/wall/r_wall"},
+                    {"path": "/area/station/bridge"}
+                ]
+            }]
+        }),
+        200,
+    );
+    let saved: Value = serde_json::from_slice(&resp_raw).unwrap();
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["path"], path);
+    assert_eq!(saved["edited_tiles"], 1);
+    assert_eq!(saved["new_keys"], 1);
+    assert_eq!(saved["pruned_keys"], 2);
+
+    let on_disk = fs::read_to_string(&full).unwrap();
+    assert_eq!(
+        saved["sha256"].as_str().unwrap(),
+        format!("{:x}", Sha256::digest(on_disk.as_bytes()))
+    );
+    assert_eq!(saved["bytes"].as_u64().unwrap() as usize, on_disk.len());
+    // BOM, header comment, inline comment, and CRLF preserved
+    assert!(on_disk.starts_with("\u{feff}// Header comment\r\n"));
+    assert!(on_disk.contains("// Comment before cc\r\n"));
+    assert!(!on_disk.replace("\r\n", "").contains('\n'));
+    // Pruned keys removed, surviving "aa" preserved
+    let strict = Map::parse(&on_disk).unwrap();
+    assert!(strict.dict.contains_key("aa"));
+    assert!(!strict.dict.contains_key("bb"));
+    assert!(!strict.dict.contains_key("cc"));
+    assert_eq!(strict.dict.len(), 2);
+
+    // Backup exists under .dmrun-cache/map-backups and matches original bytes exactly
+    let backups: Vec<_> = fs::read_dir(root.join(".dmrun-cache/map-backups"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read_to_string(&backups[0]).unwrap(), src);
+
+    // Old SHA now gets 409; new SHA succeeds with create_backup: false (no extra backup)
+    request(
+        root,
+        "save",
+        json!({"path": path, "sha256": orig_sha, "edits": []}),
+        409,
+    );
+    let second_sha = saved["sha256"].as_str().unwrap();
+    request(
+        root,
+        "save",
+        json!({"path": path, "sha256": second_sha, "create_backup": false, "edits": []}),
+        200,
+    );
+    let backups_after: Vec<_> = fs::read_dir(root.join(".dmrun-cache/map-backups"))
+        .unwrap()
+        .collect();
+    assert_eq!(backups_after.len(), 1);
+}
+
+#[test]
+fn sanitize_strips_default_vars_while_keeping_overrides_and_list_resets() {
+    use crate::project_index::{ProjectIndexSnapshot, TypeVarSnapshot};
+
+    let mut types = HashMap::new();
+    types.insert(
+        "/obj/door".to_owned(),
+        TypeVarSnapshot {
+            kind: "obj".to_owned(),
+            parent: Some("/obj".to_owned()),
+            defaults: HashMap::from([
+                ("dir".to_owned(), "2".to_owned()),
+                ("name".to_owned(), "\"door\"".to_owned()),
+                ("access".to_owned(), "null".to_owned()),
+            ]),
+        },
+    );
+    let idx = ProjectIndexSnapshot {
+        dme: "test.dme".to_owned(),
+        types,
+    };
+
+    let src = "\"a\" = (/turf/floor,/area/test)\n\n(1,1,1) = {\"\na\n\"}\n";
+    let edit: Edit = serde_json::from_value(json!({
+        "x": 1,
+        "y": 1,
+        "z": 1,
+        "stack": [
+            {
+                "path": "/obj/door",
+                "vars": [
+                    {"key": "dir", "value": "2"},
+                    {"key": "name", "value": "\"Bridge Door\""},
+                    {"key": "access", "value": "null"},
+                    {"key": "access", "value": "list(1, 2)"}
+                ]
+            },
+            {"path": "/turf/floor"},
+            {"path": "/area/test"}
+        ]
+    }))
+    .unwrap();
+
+    let opts = PatchOptions {
+        prune_unused_keys: true,
+        sanitize_index: Some(&idx),
+        max_cost: FULL_PATCH_COST_LIMIT,
+    };
+    let out = edit_source_with_options(src, &[edit], &opts).unwrap();
+    assert_eq!(out.pruned_keys, 1);
+    assert_eq!(out.new_keys, 1);
+    let parsed = Map::parse(&out.text).unwrap();
+    let tile_key = parsed.key(parsed.offset(1, 1, 1).unwrap());
+    let door = &parsed.dict[tile_key].stack[0];
+    // `dir = 2` was stripped because it matched the default; `name` and `access` reset+list survived!
+    assert_eq!(door.vars.len(), 3);
+    assert!(!door.vars.iter().any(|v| v.key == "dir"));
+    assert_eq!(door.vars[0].key, "name");
+    assert_eq!(door.vars[1], DmmVarDto { key: "access".into(), value: "null".into() });
+    assert_eq!(door.vars[2], DmmVarDto { key: "access".into(), value: "list(1, 2)".into() });
+}
+
+#[test]
+fn create_map_generates_tgm_and_standard_and_guards_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Create a multi-Z TGM map in a nested directory that doesn't exist yet
+    let raw = request(
+        root,
+        "create",
+        json!({
+            "path": "_maps/custom/new_station.dmm",
+            "width": 16,
+            "height": 12,
+            "z_levels": 3,
+            "turf": "/turf/open/floor/plating",
+            "area": "/area/station/construction"
+        }),
+        200,
+    );
+    let created: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["width"], 16);
+    assert_eq!(created["height"], 12);
+    assert_eq!(created["z_levels"], 3);
+
+    // Load back via dmm/map
+    let map_raw = request(
+        root,
+        "map",
+        json!({"path": "_maps/custom/new_station.dmm", "z": 2}),
+        200,
+    );
+    let loaded: Value = serde_json::from_slice(&map_raw).unwrap();
+    assert_eq!(loaded["tgm"], true);
+    assert_eq!(loaded["z_levels"], json!([1, 2, 3]));
+    assert_eq!(loaded["width"], 16);
+    assert_eq!(loaded["height"], 12);
+    assert_eq!(loaded["sha256"], created["sha256"]);
+
+    // Existing file rejected with 409 unless overwrite == true
+    request(
+        root,
+        "create",
+        json!({"path": "_maps/custom/new_station.dmm", "width": 4, "height": 4}),
+        409,
+    );
+
+    // Overwrite as standard (non-TGM) format succeeds
+    let raw2 = request(
+        root,
+        "create",
+        json!({
+            "path": "_maps/custom/new_station.dmm",
+            "width": 4,
+            "height": 4,
+            "tgm": false,
+            "overwrite": true
+        }),
+        200,
+    );
+    let overwritten: Value = serde_json::from_slice(&raw2).unwrap();
+    assert_eq!(overwritten["width"], 4);
+    let loaded2: Value = serde_json::from_slice(&request(
+        root,
+        "map",
+        json!({"path": "_maps/custom/new_station.dmm"}),
+        200,
+    ))
+    .unwrap();
+    assert_eq!(loaded2["tgm"], false);
+
+    // Validation & sandbox rejections
+    request(
+        root,
+        "create",
+        json!({"path": "../outside.dmm", "width": 4, "height": 4}),
+        403,
+    );
+    for bad in [
+        json!({"path": "bad.txt", "width": 4, "height": 4}),
+        json!({"path": "big.dmm", "width": 513, "height": 4}),
+        json!({"path": "deep.dmm", "width": 4, "height": 4, "z_levels": 17}),
+        json!({"path": "bad_turf.dmm", "width": 4, "height": 4, "turf": "/obj/chair"}),
+        json!({"path": "bad_area.dmm", "width": 4, "height": 4, "area": "/turf/space"}),
+    ] {
+        request(root, "create", bad, 400);
+    }
+}
+
+#[test]
+fn route_body_limits_match_v2_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1 MiB limit on map & create
+    for route in ["dmm/map", "dmm/create"] {
+        assert_eq!(
+            dispatch_http(
+                "POST",
+                &format!("/api/v1/atelier/{route}"),
+                "",
+                &vec![b' '; (1 << 20) + 1],
+                root,
+            )
+            .unwrap()
+            .status,
+            413
+        );
+    }
+    // 4 MiB limit preserved on legacy export
+    assert_eq!(
+        dispatch_http(
+            "POST",
+            "/api/v1/atelier/dmm/export",
+            "",
+            &vec![b' '; (4 << 20) + 1],
+            root,
+        )
+        .unwrap()
+        .status,
+        413
+    );
+    // 16 MiB limit on save & export-full (accepts >4 MiB, rejects >16 MiB)
+    for route in ["dmm/save", "dmm/export-full"] {
+        let over_4m = dispatch_http(
+            "POST",
+            &format!("/api/v1/atelier/{route}"),
+            "",
+            &vec![b' '; (4 << 20) + 1],
+            root,
+        )
+        .unwrap();
+        assert_eq!(over_4m.status, 400, "{route} must not 413 on 4 MiB + 1");
+
+        let over_16m = dispatch_http(
+            "POST",
+            &format!("/api/v1/atelier/{route}"),
+            "",
+            &vec![b' '; (16 << 20) + 1],
+            root,
+        )
+        .unwrap();
+        assert_eq!(over_16m.status, 413, "{route} must 413 above 16 MiB");
+    }
+}
+
+#[test]
+fn save_with_live_dme_sanitize_strips_redundant_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    fs::write(
+        root.join("mini.dme"),
+        r#"#include "world.dm"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("world.dm"),
+        r#"/turf/floor
+	name = "steel floor"
+	dir = 2
+/area/room
+	name = "Room"
+/obj/lamp
+	name = "lamp"
+	dir = 2
+"#,
+    )
+    .unwrap();
+
+    let map_src = "\"a\" = (\n/turf/floor,\n/area/room)\n\n(1,1,1) = {\"\na\n\"}\n";
+    fs::write(root.join("room.dmm"), map_src).unwrap();
+    let sha = format!("{:x}", Sha256::digest(map_src.as_bytes()));
+
+    let raw = request(
+        root,
+        "save",
+        json!({
+            "path": "room.dmm",
+            "sha256": sha,
+            "sanitize": true,
+            "dme": "mini.dme",
+            "prune_unused_keys": true,
+            "create_backup": false,
+            "edits": [{
+                "x": 1,
+                "y": 1,
+                "z": 1,
+                "stack": [
+                    {
+                        "path": "/obj/lamp",
+                        "vars": [
+                            {"key": "dir", "value": "2"},
+                            {"key": "name", "value": "\"Bridge Lamp\""}
+                        ]
+                    },
+                    {"path": "/turf/floor", "vars": [{"key": "dir", "value": "2"}]},
+                    {"path": "/area/room"}
+                ]
+            }]
+        }),
+        200,
+    );
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["pruned_keys"], 1);
+    let saved_src = fs::read_to_string(root.join("room.dmm")).unwrap();
+    assert!(!saved_src.contains("dir = 2"), "redundant dir=2 should be sanitized: {saved_src}");
+    assert!(saved_src.contains(r#"name = "Bridge Lamp""#));
 }

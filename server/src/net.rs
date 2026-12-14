@@ -22,7 +22,7 @@ pub(crate) fn admin_serve_for_test(
     req: tiny_http::Request,
     admin: Option<Arc<crate::hot_reload::Admin>>,
 ) {
-    admin::serve(req, admin);
+    admin::serve(req, admin, None);
 }
 mod deflate;
 mod http_asset;
@@ -365,6 +365,10 @@ pub enum NetEvent {
     Input { conn: u64, text: String },
     Disconnect { conn: u64 },
     Topic { query: crate::byond::IncomingTopic, address: String, reply: TopicReply },
+    Mapping {
+        cmd: crate::world::mapping_mode::MappingCmd,
+        reply: Sender<crate::world::mapping_mode::MappingReply>,
+    },
 }
 
 /// What a connecting browser says about itself.
@@ -3171,7 +3175,8 @@ pub fn spawn_http(bind: std::net::SocketAddr, client_dir: PathBuf, rsc_root: Pat
             if req.url().starts_with("/admin/") {
                 let workers = admin_workers.get_or_init(http_asset::Workers::new);
                 let admin = admin.clone();
-                workers.submit(req, move |req| admin::serve(req, admin));
+                let mapping_tx = matches!(&cache, CacheFiles::World(..)).then(|| events.clone());
+                workers.submit(req, move |req| admin::serve(req, admin, mapping_tx));
                 continue;
             }
             if req.url().starts_with("/auth/") {

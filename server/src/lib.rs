@@ -900,6 +900,7 @@ fn is_run_value_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--config"
+            | "--bind"
             | "--http"
             | "--ws"
             | "--byond-topic"
@@ -1662,7 +1663,12 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     anyhow::ensure!(!held_at_start || skins.is_empty() || skin_json.is_some(), "invalid startup interface");
     let skin_source = skin_source.filter(|_| skin_json.is_some());
     let mut vm = interp::Vm::new(ctx, tree, dme_dir.clone(), catalogs);
-    let bind = if headless { None } else { crate::settings::env_var("DMRUN_BIND").ok() };
+    let bind = if headless {
+        None
+    } else {
+        parse_cli_flag_str(&args, "--bind")?
+            .or_else(|| crate::settings::env_var("DMRUN_BIND").ok())
+    };
     let bind_ip = game_bind_ip(bind.as_deref())?;
     let game_ready = if headless { None } else { readiness::Signal::configured(&vm)? };
     let mut awaiting_startup = game_ready.is_some() || held_at_start;
@@ -1671,28 +1677,28 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         // legacy WebSocket port and native BYOND connections.
         net::admission::set_initializing(true);
     }
+    let start_paused = args.iter().any(|a| a == "--start-paused");
     let need_fingerprint = record_replay_path.is_some()
         || replay_file.is_some()
         || save_snapshot_path.is_some()
-        || load_snapshot_path.is_some();
-    let world_fingerprint = if need_fingerprint {
-        replay::compute_world_fingerprint(&dme, ctx, tree, &defines, &maps)
-    } else {
-        [0u8; 32]
-    };
+        || load_snapshot_path.is_some()
+        || start_paused;
+    let mut world_fingerprint: Option<[u8; 32]> = need_fingerprint
+        .then(|| replay::compute_world_fingerprint(&dme, ctx, tree, &defines, &maps));
     // Verification must fail before running world/New or any recorded input.
     if let Some(rf) = replay_file.as_ref() {
-        if rf.header.dme_fingerprint != world_fingerprint {
+        let fp = world_fingerprint.unwrap();
+        if rf.header.dme_fingerprint != fp {
             anyhow::ensure!(!replay_verify, "replay world fingerprint differs from recording");
             eprintln!(
                 "[replay] warning: world fingerprint differs from recording (recorded={}.., current={}..)",
                 &replay::hex32(&rf.header.dme_fingerprint)[..16],
-                &replay::hex32(&world_fingerprint)[..16],
+                &replay::hex32(&fp)[..16],
             );
         }
         if replay_verify { rf.require_checkpoints(max_ticks)?; }
     }
-    if save_snapshot_path.is_some() || load_snapshot_path.is_some() {
+    if save_snapshot_path.is_some() || load_snapshot_path.is_some() || start_paused || !headless {
         // Capture proc-static AST addresses before `vm.boot` prunes compiled proc bodies.
         snapshot::capture_proc_static_index(tree);
     }
@@ -1783,7 +1789,8 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         // A matching snapshot may have been made by an unmanaged world
         // that tolerated a malformed DMM. Restore bypasses Vm::boot.
         if held_at_start { world::check_startup_maps(&maps)?; }
-        match snapshot::load_and_restore(&mut vm, snap_path, &world_fingerprint, &maps) {
+        let fp = world_fingerprint.unwrap();
+        match snapshot::load_and_restore(&mut vm, snap_path, &fp, &maps) {
             Ok(summary) => {
                 loaded_from_snapshot = true;
                 eprintln!(
@@ -1838,7 +1845,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         let mut recorder = replay::ReplayRecorder::new(
             rec_path.clone(),
             dme.to_string_lossy().into_owned(),
-            world_fingerprint,
+            world_fingerprint.unwrap(),
             seed,
             vm.tick_lag(),
             defines.clone(),
@@ -1882,7 +1889,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     &mut vm,
                     snap_path,
                     &dme.to_string_lossy(),
-                    world_fingerprint,
+                    world_fingerprint.unwrap(),
                     defines.clone(),
                 )?;
                 eprintln!(
@@ -1912,7 +1919,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let fast = std::env::args().any(|a| a == "--fast");
     let fast_init_env = crate::settings::env_var("DMRUN_FAST_INIT").ok();
     let fast_init_max_env = crate::settings::env_var("DMRUN_FAST_INIT_MAX_SECS").ok();
-    let fast_init_enabled = !headless && !fast && parse_fast_init_enabled(&args, fast_init_env.as_deref());
+    let fast_init_enabled = !headless && !fast && !start_paused && parse_fast_init_enabled(&args, fast_init_env.as_deref());
     let fast_init_max_duration = parse_fast_init_max_duration(fast_init_max_env.as_deref());
     let mut accounts = if headless || auth::get().is_some() { None } else {
         Some(accounts::Accounts::open(&dme_dir.join("data")).context("load account database")?)
@@ -1984,6 +1991,17 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         eprintln!("[net] open http://{host}:{http_port}/");
     }
     let mut ticks = 0u64;
+    let mut loop_iters = 0u64;
+    let mut mapping = world::mapping_mode::MappingState::default();
+    let mut pause_after_startup_maps = false;
+    if start_paused {
+        if vm.startup_maps.pending()? {
+            pause_after_startup_maps = true;
+        } else {
+            mapping.paused = true;
+            eprintln!("[mapping] started paused (--start-paused)");
+        }
+    }
 
     let mut pending = HashMap::default();
     let mut conns: HashMap<u64, value::ObjId> = HashMap::default();
@@ -2014,6 +2032,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let trace_phases = crate::settings::env_var_os("DMRUN_TRACE_PHASES").is_some();
     let heap_stats = crate::settings::env_var_os("DMRUN_HEAP_STATS").is_some();
     while !shutdown::requested() {
+        loop_iters += 1;
         let start = Instant::now();
         vm.tick_start = start;
         let prof_active = profiler::is_active();
@@ -2142,6 +2161,30 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     if replay::is_recording() { replay::record_world_topic(&vm, &query.query, &address); }
                     vm.world_topic(query, address, reply);
                 }
+                net::NetEvent::Mapping { cmd, reply } => {
+                    let fp = if cmd.needs_fingerprint() {
+                        *world_fingerprint.get_or_insert_with(|| {
+                            replay::compute_world_fingerprint(&dme, ctx, tree, &defines, &maps)
+                        })
+                    } else {
+                        world_fingerprint.unwrap_or([0u8; 32])
+                    };
+                    let mctx = world::mapping_mode::MappingContext {
+                        dme_path: &dme,
+                        dme_dir: &dme_dir,
+                        maps: &maps,
+                        defines: &defines,
+                        world_fingerprint: fp,
+                    };
+                    let resp = world::mapping_mode::handle_mapping_cmd(
+                        &mut vm,
+                        &mut mapping,
+                        &mut conns,
+                        &mctx,
+                        cmd,
+                    );
+                    let _ = reply.send(resp);
+                }
             }
         }
         if shutdown::requested() {
@@ -2158,17 +2201,33 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             let input_dur = input_start.map_or(Duration::ZERO, |t| t.elapsed());
             profiler::set_pending_host_phases(reload_dur, input_dur);
         }
-        let views = vm.tick();
+        let paused_idle = mapping.is_paused();
+        let views = if paused_idle {
+            vm.flush_views()
+        } else {
+            if mapping.step_budget > 0 {
+                mapping.step_budget -= 1;
+            }
+            vm.tick()
+        };
         let loading_maps = held_at_start && awaiting_startup && vm.startup_maps.pending()?;
+        if pause_after_startup_maps && !vm.startup_maps.pending()? {
+            pause_after_startup_maps = false;
+            mapping.paused = true;
+            mapping.step_budget = 0;
+            eprintln!("[mapping] startup maps finished; entering paused mode (--start-paused)");
+        }
         let tick_done = (!headless || trace_phases).then(Instant::now);
         vm.flush_extension_audit();
-        ticks += 1;
+        if !paused_idle {
+            ticks += 1;
+        }
         let dm_needs_reboot = reload.as_ref().is_some_and(|r| r.needs_reboot_pending());
         if !headless && last_staged_bin_check.elapsed() >= STAGED_BIN_CHECK_INTERVAL {
             staged_bin_pending = staged_binary_pending();
             last_staged_bin_check = Instant::now();
         }
-        if !headless && ticks % 10 == 1 {
+        if !headless && (if paused_idle { loop_iters % 20 == 1 } else { ticks % 10 == 1 }) {
             let mut status_val = vm.server_status();
             apply_pending_reboot_status(&mut status_val, staged_bin_pending, dm_needs_reboot);
             *status.lock().unwrap() = status_val.to_string();
@@ -2218,7 +2277,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     &mut vm,
                     snap_path,
                     &dme.to_string_lossy(),
-                    world_fingerprint,
+                    world_fingerprint.unwrap(),
                     defines.clone(),
                 )?;
                 eprintln!(
@@ -2252,34 +2311,39 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 round.mark(Startup::FirstView, now - t0);
             }
             let vm_work = tick_done.unwrap() - input_done.unwrap();
-            round.record(phase, RoundTick {
-                work: tick_work,
-                budget: tick_budget,
-                input: input_done.unwrap() - input_start.unwrap(),
-                vm: vm_work.saturating_sub(views),
-                views: views.min(vm_work),
-                max_input_wait: slice.max_input_wait,
-            });
+            if !paused_idle {
+                round.record(phase, RoundTick {
+                    work: tick_work,
+                    budget: tick_budget,
+                    input: input_done.unwrap() - input_start.unwrap(),
+                    vm: vm_work.saturating_sub(views),
+                    views: views.min(vm_work),
+                    max_input_wait: slice.max_input_wait,
+                });
+            }
             let continuing = vm.continuing_pass();
             let has_async_jobs = !vm.ext.jobs.is_empty();
-            if let Some(summary) = fast_init.on_tick(
-                now,
-                tick_work,
-                continuing,
-                !conns.is_empty(),
-                !vm.tasks.is_empty() || !vm.spawns.is_empty(),
-                has_async_jobs,
-            ) {
-                vm.set_fast_init_tick_budget_scale(1.0);
-                log_fast_init_complete(summary);
-                normal_since = Some(now);
-                round.mark(Startup::Normal, now - t0);
+            if !paused_idle {
+                if let Some(summary) = fast_init.on_tick(
+                    now,
+                    tick_work,
+                    continuing,
+                    !conns.is_empty(),
+                    !vm.tasks.is_empty() || !vm.spawns.is_empty(),
+                    has_async_jobs,
+                ) {
+                    vm.set_fast_init_tick_budget_scale(1.0);
+                    log_fast_init_complete(summary);
+                    normal_since = Some(now);
+                    round.mark(Startup::Normal, now - t0);
+                }
             }
-            fast_init_async_yield = fast_init.is_active()
+            fast_init_async_yield = !paused_idle
+                && fast_init.is_active()
                 && has_async_jobs
                 && !continuing
                 && tick_work < FAST_INIT_IDLE_WORK_THRESHOLD;
-            let busy = loading_maps || !conns.is_empty() || !pending.is_empty() || !vm.clients.is_empty()
+            let busy = loading_maps || mapping.paused || !conns.is_empty() || !pending.is_empty() || !vm.clients.is_empty()
                 || fast_init.is_active() || continuing || has_async_jobs;
             // Latch once at a tick boundary. A later controller restart or
             // stage change must never eject players or close an active round.
@@ -2336,12 +2400,14 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 }
             }
             let native_sessions = vm.clients.values().filter(|c| c.out.is_native()).count() as u64;
-            metrics::global().record_tick(tick_work, tick_budget);
+            if !paused_idle {
+                metrics::global().record_tick(tick_work, tick_budget);
+                tick_times.push(tick_work.as_secs_f64() * 1000.0);
+                overruns += u64::from(tick_work > tick_budget);
+            }
             metrics::global().set_sessions(vm.clients.len() as u64, native_sessions);
             net::probe().update_tick(vm.clients.len() as u64, ticks, f64::from(vm.tick_lag()) * 100.0);
-            tick_times.push(tick_work.as_secs_f64() * 1000.0);
-            overruns += u64::from(tick_work > tick_budget);
-            if stats_start.elapsed() >= Duration::from_secs(60) {
+            if !tick_times.is_empty() && stats_start.elapsed() >= Duration::from_secs(60) {
                 tick_times.sort_unstable_by(|a, b| a.total_cmp(b));
                 let n = tick_times.len();
                 let mean = tick_times.iter().sum::<f64>() / n as f64;
@@ -2355,14 +2421,19 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 stats_start = Instant::now();
             }
         }
-        if (fast || fast_init.is_active()) && conns.is_empty() {
+        if (fast || fast_init.is_active()) && conns.is_empty() && !paused_idle {
             if !fast && fast_init_async_yield {
                 shutdown::sleep_until(start + FAST_INIT_ASYNC_POLL_SLEEP);
             }
             continue;
         }
         // One tick every world.tick_lag (tg runs at 20 fps: 50 ms).
-        let tick = Duration::from_secs_f32(vm.tick_lag() / 10.0);
+        // When paused in mapping mode, poll faster for low-latency live edits and VV.
+        let tick = if paused_idle {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_secs_f32(vm.tick_lag() / 10.0)
+        };
         shutdown::sleep_until(start + tick);
     }
 
@@ -2749,7 +2820,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }

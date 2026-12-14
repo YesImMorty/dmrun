@@ -4,7 +4,11 @@ pub mod base64;
 pub mod dmi_codec;
 mod dmm_edit;
 pub mod dmm_inspector;
+pub mod dmm_lint;
 pub mod gags_preview;
+pub mod prefabs;
+pub mod project_index;
+pub mod sprite_batch;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -372,7 +376,19 @@ pub fn dispatch_http(
             },
             Err(err) => json_error(400, &format!("invalid gags/render JSON: {err}")),
         },
-        ("POST", "dmm/region" | "dmm/export") => dmm_edit::dispatch(sub, body, workspace_root),
+        ("POST", "dmm/region" | "dmm/export" | "dmm/map" | "dmm/save" | "dmm/export-full" | "dmm/create") => {
+            dmm_edit::dispatch(sub, body, workspace_root)
+        }
+        ("POST", "dmm/lint") => dmm_lint::dispatch(body, workspace_root),
+        ("GET" | "POST", sub) if sub.starts_with("project/") => {
+            project_index::dispatch(method, sub, &params, body, workspace_root)
+        }
+        ("GET" | "POST", "dmi/bundle") | ("POST", "sprite/resolve") => {
+            sprite_batch::dispatch(method, sub, &params, body, workspace_root)
+        }
+        ("GET" | "POST", sub) if sub.starts_with("prefabs/") => {
+            prefabs::dispatch(method, sub, body, workspace_root)
+        }
         ("GET", "dmm/list") => {
             let q = params.get("q").map(String::as_str);
             let limit = parse_limit(&params, 500, 5000);
@@ -446,9 +462,23 @@ pub fn dispatch_http(
                     | "dmm/list"
                     | "dmm/region"
                     | "dmm/export"
+                    | "dmm/map"
+                    | "dmm/save"
+                    | "dmm/export-full"
+                    | "dmm/create"
+                    | "dmm/lint"
                     | "dmm/summary"
                     | "dmm/tile"
                     | "dmm/search"
+                    | "dmi/bundle"
+                    | "sprite/resolve"
+                    | "project/dmes"
+                    | "project/index"
+                    | "project/type"
+                    | "project/types-vars"
+                    | "prefabs/list"
+                    | "prefabs/save"
+                    | "prefabs/delete"
             ) =>
         {
             json_error(405, &format!("method {method} not allowed for /api/v1/atelier/{known}"))

@@ -7,6 +7,7 @@ mod eval;
 mod input;
 pub(crate) mod grid;
 mod map;
+pub(crate) mod mapping_mode;
 pub(crate) use map::{check_startup_maps, StartupMaps};
 mod movement;
 pub(crate) mod move_trace;

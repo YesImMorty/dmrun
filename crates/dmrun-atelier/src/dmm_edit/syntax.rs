@@ -4,14 +4,16 @@ use super::*;
 use crate::DmmVarDto;
 use crate::dmm_inspector::classify_prefab_kind;
 
-pub(super) const MAX_KEYS: usize = 65536;
-pub(super) const MAX_STACK: usize = 256;
+pub(super) const MAX_KEYS: usize = 131_072;
+pub(crate) const MAX_STACK: usize = 256;
 pub(super) const MAX_KEY_BYTES: usize = 8;
-pub(super) const MAX_COORD: u32 = 4096;
+pub(crate) const MAX_COORD: u32 = 4096;
 
 pub(super) struct Definition {
     pub stack: Vec<DmmPrefabDto>,
     pub cost: usize,
+    pub def_start: usize,
+    pub def_end: usize,
 }
 
 struct Row {
@@ -46,6 +48,88 @@ impl<'a> Map<'a> {
 
     pub fn key(&self, offset: usize) -> &'a str {
         &self.src[offset..offset + self.width]
+    }
+
+    /// Sorted unique Z-levels present in this map.
+    pub fn z_levels(&self) -> Vec<u32> {
+        let mut zs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for &(z, _) in self.rows.keys() {
+            zs.insert(z);
+        }
+        zs.into_iter().collect()
+    }
+
+    /// Bounding box `(min_x, max_x, min_y, max_y)` for all populated cells on `z`.
+    pub fn bounds_for_z(&self, z: u32) -> Option<(u32, u32, u32, u32)> {
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        let mut found = false;
+        for (&(rz, y), spans) in &self.rows {
+            if rz != z {
+                continue;
+            }
+            for row in spans {
+                found = true;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                min_x = min_x.min(u32::from(row.x));
+                max_x = max_x.max(u32::from(row.end - 1));
+            }
+        }
+        found.then_some((min_x, max_x, min_y, max_y))
+    }
+
+    /// Visit every populated cell across all Z-levels with its byte offset and key slice.
+    pub fn visit_all_cells(&self, mut f: impl FnMut(usize, &'a str)) {
+        for spans in self.rows.values() {
+            for row in spans {
+                let count = usize::from(row.end - row.x);
+                for dx in 0..count {
+                    let at = row.offset as usize + dx * self.width;
+                    f(at, self.key(at));
+                }
+            }
+        }
+    }
+
+    /// Compute a safe, non-overlapping byte deletion range within `0..self.insertion`
+    /// to prune an unused dictionary definition while preserving comments, BOM, and formatting.
+    pub fn removal_span(&self, def: &Definition) -> (usize, usize) {
+        let bytes = self.src.as_bytes();
+        let bom_end = if self.src.starts_with('\u{feff}') { 3 } else { 0 };
+
+        let mut scan_left = def.def_start;
+        while scan_left > bom_end && matches!(bytes[scan_left - 1], b' ' | b'\t') {
+            scan_left -= 1;
+        }
+        let alone_left = scan_left == bom_end || bytes[scan_left - 1] == b'\n';
+
+        let mut scan_right = def.def_end;
+        while scan_right < self.insertion && matches!(bytes[scan_right], b' ' | b'\t') {
+            scan_right += 1;
+        }
+        let eol_end = if scan_right + 1 < self.insertion
+            && bytes[scan_right] == b'\r'
+            && bytes[scan_right + 1] == b'\n'
+        {
+            Some(scan_right + 2)
+        } else if scan_right < self.insertion && bytes[scan_right] == b'\n' {
+            Some(scan_right + 1)
+        } else {
+            None
+        };
+
+        if alone_left {
+            if let Some(end) = eol_end {
+                (scan_left, end)
+            } else {
+                (scan_left, scan_right)
+            }
+        } else {
+            (def.def_start, scan_right)
+        }
     }
 
     // Only needed when the dictionary runs out of fixed-width keys.
@@ -133,6 +217,7 @@ impl<'a> Map<'a> {
                     "dictionary entry after coordinate block"
                 );
                 ensure!(map.dict.len() < MAX_KEYS, "too many DMM dictionary entries");
+                let def_start = c.pos;
                 map.key_offsets.push(c.pos + 1);
                 c.expect(b'"')?;
                 let key = c.take_while(|b| b.is_ascii_alphanumeric());
@@ -148,11 +233,22 @@ impl<'a> Map<'a> {
                 c.expect(b'=')?;
                 let start = c.pos;
                 let stack = c.stack()?;
-                let cost = c.pos - start;
+                let def_end = c.pos;
+                let cost = def_end - start;
                 ensure!(cost <= 128 * 1024, "DMM definition too large");
-                map.tgm |= src[start..c.pos].contains('\n');
+                map.tgm |= src[start..def_end].contains('\n');
                 ensure!(
-                    map.dict.insert(key, Definition { stack, cost }).is_none(),
+                    map.dict
+                        .insert(
+                            key,
+                            Definition {
+                                stack,
+                                cost,
+                                def_start,
+                                def_end,
+                            }
+                        )
+                        .is_none(),
                     "duplicate DMM key {key}"
                 );
                 continue;
@@ -251,7 +347,11 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(super) fn path_kind(path: &str) -> Result<&'static str> {
+pub(crate) fn is_valid_identifier(value: &str) -> bool {
+    identifier(value)
+}
+
+pub(crate) fn path_kind(path: &str) -> Result<&'static str> {
     ensure!(
         path.len() <= 512
             && path
@@ -260,6 +360,29 @@ pub(super) fn path_kind(path: &str) -> Result<&'static str> {
         "invalid DM type path"
     );
     Ok(classify_prefab_kind(path))
+}
+
+/// Strictly validate an arbitrary DM variable literal (number, quoted string,
+/// resource `'...'`, type path `/...`, `null`, parenthesized literal, or nested
+/// `list(...)` with optional associations) using the exact same grammar as `Map::parse`.
+pub(crate) fn validate_var_value(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 65536 && !trimmed.contains('\0'),
+        "invalid DMM variable value"
+    );
+    let mut c = Cursor {
+        src: trimmed,
+        pos: 0,
+        nodes: 0,
+    };
+    c.literal(0)?;
+    c.ws();
+    ensure!(
+        c.pos == trimmed.len(),
+        "unexpected trailing tokens in DMM literal"
+    );
+    Ok(())
 }
 
 struct Cursor<'a> {
@@ -369,7 +492,7 @@ impl<'a> Cursor<'a> {
                 }
             }
             self.nodes += 1 + vars.len();
-            ensure!(self.nodes <= 524288, "too many DMM prefabs and variables");
+            ensure!(self.nodes <= 4_194_304, "too many DMM prefabs and variables");
             stack.push(DmmPrefabDto {
                 path: path.to_owned(),
                 kind: kind.to_owned(),
@@ -450,7 +573,15 @@ impl<'a> Cursor<'a> {
                     }
                 }
             }
-            b'n' if self.rest().starts_with("null") => self.pos += 4,
+            b'n' if self.rest().starts_with("null")
+                && !self
+                    .src
+                    .as_bytes()
+                    .get(self.pos + 4)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+            {
+                self.pos += 4
+            }
             _ => {
                 let raw = self.take_while(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
                 ensure!(

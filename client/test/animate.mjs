@@ -149,3 +149,88 @@ for (const time of [1, 4, 9, 10, 15]) {
   }
   console.log('PASS KEEP_TOGETHER filterless composite rotation');
 }
+
+// Under SIDE_MAP, animating pixel_y (`y`) changes physical sideY / sideRow depth
+// sorting, so bindAnimation must fall back to structural re-layout (undefined)
+// while keeping the fast binding for visual-only offsets (`x`, `w`, `z`) and for
+// TOPDOWN_MAP (`sideMap = false`).
+{
+  const flattenRow = (row, time, sideMap, pos) => {
+    const ops = [], hits = [], texts = [];
+    flattenState.maptext = texts;
+    flattenState.animTime = time;
+    try { flatten(row, ops, { n: 1 }, pos, hits, false, sideMap); }
+    finally { flattenState.maptext = flattenState.animTime = null; }
+    return { ops, hits, texts };
+  };
+
+  const yRow = [70, 5, 5, 2, 'mob', {
+    i: 'mob.dmi', s: 'stand', y: 0,
+    an: [{ s: 0, l: 1, st: [step(10, 'y', -24, 0)] }],
+  }];
+  const sideYSnap = flattenRow(yRow, 0, true);
+  assert.equal(
+    bindAnimation(yRow, appearanceEnd(yRow[5]), 0, 1, undefined,
+      sideYSnap.ops, sideYSnap.hits, sideYSnap.texts, true),
+    undefined,
+    'SIDE_MAP root pixel_y animation must trigger structural re-layout',
+  );
+
+  // TOPDOWN_MAP (sideMap = false) still uses the fast binding for pixel_y.
+  const topDownYSnap = flattenRow(yRow, 0, false);
+  const topDownYBind = bindAnimation(yRow, appearanceEnd(yRow[5]), 0, 1, undefined,
+    topDownYSnap.ops, topDownYSnap.hits, topDownYSnap.texts, false);
+  assert.ok(topDownYBind, 'TOPDOWN_MAP root pixel_y animation must keep fast binding');
+  topDownYBind.update(5, new Set());
+  assert.equal(topDownYSnap.ops[0].py, -12);
+  topDownYBind.update(10, new Set());
+  assert.equal(topDownYSnap.ops[0].py, 0);
+
+  // SIDE_MAP visual-only offsets (`x`, `w`, `z`) keep the fast binding.
+  for (const key of ['z', 'w', 'x']) {
+    const row = [71, 5, 5, 2, 'mob', {
+      i: 'mob.dmi', s: 'stand',
+      an: [{ s: 0, l: 1, st: [step(10, key, -16, 16)] }],
+    }];
+    const snap = flattenRow(row, 0, true);
+    const baseSideRow = snap.ops[0].sideRow;
+    const bind = bindAnimation(row, appearanceEnd(row[5]), 0, 1, undefined,
+      snap.ops, snap.hits, snap.texts, true);
+    assert.ok(bind, `SIDE_MAP ${key} animation must keep fast binding`);
+    const dirty = new Set();
+    bind.update(5, dirty);
+    assert.equal(snap.ops[0].sideRow, baseSideRow);
+    assert.equal(key === 'z' ? snap.ops[0].py : snap.ops[0].px, 0);
+    assert.ok(dirty.has(0));
+  }
+
+  // Non-KEEP_TOGETHER child animating `y` on SIDE_MAP also affects child sideRow;
+  // KEEP_TOGETHER locks child sideY so it stays on the fast path.
+  const childYTrack = [{ s: 0, l: 1, st: [step(10, 'y', -24, 0)] }];
+  const unlockedChildRow = [72, 5, 5, 2, 'mob', {
+    i: 'mob.dmi', s: 'stand', o: [{ i: 'mob.dmi', s: 'hat', an: childYTrack }],
+  }];
+  const unlockedSnap = flattenRow(unlockedChildRow, 0, true);
+  assert.equal(
+    bindAnimation(unlockedChildRow, appearanceEnd(unlockedChildRow[5]), 0, 1, undefined,
+      unlockedSnap.ops, unlockedSnap.hits, unlockedSnap.texts, true),
+    undefined,
+  );
+  const lockedChildRow = [73, 5, 5, 2, 'mob', {
+    i: 'mob.dmi', s: 'stand', f: 32, o: [{ i: 'mob.dmi', s: 'hat', an: childYTrack }],
+  }];
+  const lockedSnap = flattenRow(lockedChildRow, 0, true);
+  assert.ok(
+    bindAnimation(lockedChildRow, appearanceEnd(lockedChildRow[5]), 0, 1, undefined,
+      lockedSnap.ops, lockedSnap.hits, lockedSnap.texts, true),
+  );
+
+  // Screen/HUD atoms (`pos` set) have no sideRow even when `sideMap` is true.
+  const hudSnap = flattenRow(yRow, 0, true, [10, 20]);
+  assert.ok(
+    bindAnimation(yRow, appearanceEnd(yRow[5]), 0, 1, [10, 20],
+      hudSnap.ops, hudSnap.hits, hudSnap.texts, true),
+  );
+
+  console.log('PASS SIDE_MAP pixel_y structural fallback vs visual-only fast bindings');
+}
