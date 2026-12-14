@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "dmrun"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "aho-corasick",
  "anyhow",
