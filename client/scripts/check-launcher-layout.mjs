@@ -194,7 +194,7 @@ try {
         await page.locator('#dm-lbar-locale').click();
         const errors = await page.evaluate(() => {
           const problems = [];
-          const selectors = '.dm-lbar button, .dm-lbar-popover, .dm-hero-actions button, .dm-hero-carousel, .dm-direct-row > *, .dm-sites-toolbar > *, .dm-station-foot button';
+          const selectors = '.dm-lbar button, .dm-lbar a.icon-btn, .dm-lbar-popover, .dm-hero-actions button, .dm-hero-carousel, .dm-direct-row > *, .dm-sites-toolbar > *, .dm-station-foot button';
           for (const el of document.querySelectorAll(selectors)) {
             const rect = el.getBoundingClientRect();
             if (!rect.width || rect.left < -0.5 || rect.right > innerWidth + 0.5) {

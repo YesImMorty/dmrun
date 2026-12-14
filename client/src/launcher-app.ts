@@ -77,6 +77,8 @@ export * from './launcher-core.js';
 export * from './launcher-adapters.js';
 export { LAUNCHER_COPY } from './launcher-copy.js';
 
+export const DMRUN_GITHUB_REPO_URL = 'https://github.com/sernseek/dmrun';
+
 function artifactOsIconSvg(kind: DownloadArtifactKind): { icon: string; name: string } {
   switch (kind) {
     case 'win-exe': return { icon: ICONS.osWin, name: 'windows' };
@@ -1947,6 +1949,24 @@ export class LauncherApp {
       themeWrap.append(menu);
     }
 
+    const githubLink = this.doc.createElement('a');
+    githubLink.id = 'dm-lbar-github';
+    githubLink.className = 'icon-btn dm-lbar-github';
+    githubLink.href = DMRUN_GITHUB_REPO_URL;
+    githubLink.target = '_blank';
+    githubLink.rel = 'noopener noreferrer';
+    const githubTip = this.t('githubTip');
+    githubLink.title = githubTip;
+    githubLink.setAttribute('aria-label', githubTip);
+    this.setIcon(githubLink, ICONS.github);
+    githubLink.addEventListener('click', (e) => {
+      this.openMenu = null;
+      if (this.adapter.mode === 'native') {
+        e.preventDefault();
+        this.adapter.openExternal(DMRUN_GITHUB_REPO_URL);
+      }
+    });
+
     const settingsBtn = mkIconBtn('dm-lbar-settings', this.t('settingsTip'), ICONS.settings, () => {
       this.openMenu = null;
       if (this.options.onOpenSettings) this.options.onOpenSettings('all');
@@ -1972,7 +1992,7 @@ export class LauncherApp {
       });
       actions.append(logoutBtn);
     }
-    actions.append(localeWrap, themeWrap, settingsBtn);
+    actions.append(localeWrap, themeWrap, githubLink, settingsBtn);
 
     if (this.adapter.mode === 'native') {
       const sep = this.doc.createElement('span');

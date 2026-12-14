@@ -317,6 +317,15 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
   width: 16px;
   height: 16px;
 }
+.dm-lbar-github,
+.dm-lbar-github:visited {
+  color: var(--muted);
+  text-decoration: none;
+}
+.dm-lbar-github:hover,
+.dm-lbar-github:focus-visible {
+  color: var(--fg);
+}
 
 .dm-lbar-menu-wrap {
   position: relative;
@@ -2949,7 +2958,20 @@ button.dm-lbar-ver:hover {
   .dm-hero-endpoint { font-size: 11px; }
   .dm-launcher-root { --home-gutter: 16px; }
   .dm-lbar-actions { gap: 2px; }
-  .dm-lbar-brand > span:nth-child(2) { max-width: calc(100vw - 258px); }
+  .dm-launcher-root[data-launcher-host="web"] .dm-lbar .icon-btn,
+  .dm-launcher-root[data-launcher-host="web"] .dm-lbar .dm-lbar-account-pill {
+    width: 32px;
+    height: 32px;
+  }
+  .dm-launcher-root[data-launcher-host="web"] .dm-lbar-brand {
+    gap: 6px;
+    font-size: 14.5px;
+  }
+  .dm-launcher-root[data-launcher-host="web"] .dm-lbar-brand svg {
+    width: 20px;
+    height: 20px;
+  }
+  .dm-lbar-brand > span:nth-child(2) { max-width: calc(100vw - 260px); }
   .dm-lbar-ver { display: none; }
   .dm-launcher-root[data-launcher-host="native"] .dm-lbar {
     grid-template-columns: auto minmax(0, 1fr) 96px;

@@ -3386,3 +3386,56 @@ test('Web adapter only pauses for literal false and rechecks the exact mount bef
   el('[data-station-action="play-web"]').click();
   assert.deepEqual(opened, [web]);
 });
+
+test('Topbar GitHub repository link opens sernseek/dmrun in Web and Native modes with localized labels', (t) => {
+  const { document } = setupDom(t);
+  const webAdapter = new WebLauncherAdapter({
+    fetchImpl: async () => new Response('not found', { status: 404 }),
+    storage: document.defaultView.localStorage,
+    openUrl: () => {},
+  });
+  const webApp = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter: webAdapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => webApp.dispose());
+
+  const webLink = document.getElementById('dm-lbar-github');
+  assert.ok(webLink, 'Web launcher topbar must render #dm-lbar-github');
+  assert.equal(webLink.tagName, 'A');
+  assert.equal(webLink.getAttribute('href'), 'https://github.com/sernseek/dmrun');
+  assert.equal(webLink.getAttribute('target'), '_blank');
+  assert.equal(webLink.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(webLink.getAttribute('title'), 'GitHub 开源仓库');
+  assert.equal(webLink.getAttribute('aria-label'), 'GitHub 开源仓库');
+  assert.ok(webLink.querySelector('svg'), '#dm-lbar-github must contain the GitHub SVG mark');
+
+  webApp.setLocale('en');
+  const enLink = document.getElementById('dm-lbar-github');
+  assert.equal(enLink.getAttribute('title'), 'GitHub Repository');
+  assert.equal(enLink.getAttribute('aria-label'), 'GitHub Repository');
+
+  // Native mode intercepts click and opens the repo via host openExternal.
+  webApp.dispose();
+  const sent = [];
+  const nativeAdapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  const nativeApp = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter: nativeAdapter,
+    locale: 'en',
+  });
+  t.after(() => nativeApp.dispose());
+
+  const nativeLink = document.getElementById('dm-lbar-github');
+  assert.ok(nativeLink, 'Native launcher topbar must render #dm-lbar-github');
+  assert.equal(nativeLink.getAttribute('href'), 'https://github.com/sernseek/dmrun');
+  sent.length = 0;
+  nativeLink.click();
+  assert.deepEqual(
+    sent.find((m) => m.t === 'open_external'),
+    { t: 'open_external', url: 'https://github.com/sernseek/dmrun' },
+  );
+});
