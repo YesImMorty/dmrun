@@ -29,13 +29,13 @@ pub use dmi::{
 pub use flatten::{
     DrawOp, FLOAT_PLANE, FlattenAnimCtx, MaptextOp, PLANE_MASTER, SubmapBatch, SubmapDrawOp,
     extract_submap_batches, extract_submap_batches_from_view, flatten_atom, flatten_atom_animated,
-    flatten_atom_with_side_map, is_secondary_map_screen_loc, parse_screen_loc,
-    parse_screen_positions, split_secondary_map_screen_loc,
+    flatten_atom_with_side_map, flatten_atom_with_side_map_glide, is_secondary_map_screen_loc,
+    parse_screen_loc, parse_screen_positions, split_secondary_map_screen_loc,
 };
 pub use layer::{
     BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, TOPDOWN_LAYER, compare_depth, compare_draw_ops,
-    compare_layers, infer_side_map, order_grouped_ops, side_map_offset_row, side_map_row,
-    side_map_step_row, sort_draw_ops,
+    compare_layers, infer_side_map, order_grouped_ops, side_map_glide_row_delta,
+    side_map_offset_row, side_map_row, side_map_step_row, sort_draw_ops,
 };
 pub use overscan::{
     PlateMasterInfo, PlateRelayOp, compute_overscan_planes, is_game_color_plate,

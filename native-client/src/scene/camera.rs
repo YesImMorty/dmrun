@@ -659,6 +659,18 @@ impl CameraFollow {
             .map_or([0.0, 0.0], |g| g.sample(now_ms))
     }
 
+    /// Returns `true` if `atom_glides` holds a vertical glide for `id`, meaning its
+    /// BYOND `SIDE_MAP` row can shift away from its destination tile while gliding.
+    #[inline]
+    pub fn has_vertical_glide(&self, id: u64) -> bool {
+        if !self.smooth_camera {
+            return false;
+        }
+        self.atom_glides
+            .get(&id)
+            .is_some_and(|g| g.oy != 0.0 || g.dy != 0.0 || g.my != 0.0)
+    }
+
     /// Returns `true` if either the camera eye or any visible atom is actively gliding at `now_ms`.
     #[inline]
     pub fn has_active_glides(&self, now_ms: f64) -> bool {

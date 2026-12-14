@@ -4,7 +4,7 @@ import { resourceKey, serverPath } from './server-path.js';
 import { applyColorMatrix, colorMatrix, type Color } from './color.js';
 import { compose, type Transform } from './transform.js';
 import { sample } from './animate.js';
-import { sideMapOffsetRow, sideMapStepRow } from './layer.js';
+import { sideMapGlideRowDelta, sideMapOffsetRow, sideMapStepRow } from './layer.js';
 import type { ParticleSpec } from './particles.js';
 import type { App, AppearanceFilter, Atom, ViewMsg } from './protocol.js';
 
@@ -125,7 +125,7 @@ function isFloorLight(state: string, dx: number, dy: number): boolean {
  * still ordered among themselves (tg stacks a human from -BODY_LAYER up to
  * -HAIR_LAYER): `sub` encodes that ordering, overlays above the parent and
  * underlays below it, each nesting level in a finer band. */
-export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [number, number], hitBoxes?: DrawOp[], secondaryMap = false, sideMap = false) {
+export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [number, number], hitBoxes?: DrawOp[], secondaryMap = false, sideMap = false, glideY = 0) {
   // An image in client.images draws, glides and is clicked as its loc (BYOND).
   const [, tx, ty, rank] = atom;
   const id = atom[7] ?? atom[0];
@@ -177,7 +177,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       if (top) {
         const stepY = app.step?.[1] ?? 0;
         const pixelY = effY - stepY;
-        nextBaseStepRow = sideMapStepRow(ty, stepY);
+        nextBaseStepRow = sideMapStepRow(ty, stepY) + glideRowDelta;
         nextPixelAccum = pixelAccum + pixelY;
         sy = sideY + effY;
         sr = sideMapOffsetRow(nextBaseStepRow, nextPixelAccum);
@@ -293,8 +293,10 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     for (const o of app.o ?? []) child(o, false);
   };
   const anchorY = atom[9] ?? 0;
-  const rootSideY = !abs && sideMap ? ty * TILE + anchorY : undefined;
-  walk(atom[5], 2, { layer: baseLayer, sub: 0, scale: 1 }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty, anchorY, undefined, false, 1, [], 0, undefined, true, false, []);
+  const rgy = !abs && sideMap ? Math.round(glideY) : 0;
+  const glideRowDelta = rgy === 0 ? 0 : sideMapGlideRowDelta(rgy);
+  const rootSideY = !abs && sideMap ? ty * TILE + anchorY + rgy : undefined;
+  walk(atom[5], 2, { layer: baseLayer, sub: 0, scale: 1 }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, anchorY, undefined, false, 1, [], 0, undefined, true, false, []);
 }
 
 export function blendMode(blend: number): GlobalCompositeOperation {

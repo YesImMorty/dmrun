@@ -6,6 +6,7 @@ import {
   compareDrawOps,
   compareLayers,
   orderGroupedDrawOps,
+  sideMapGlideRowDelta,
   sideMapOffsetRow,
   sideMapRow,
   sideMapStepRow,
@@ -205,6 +206,69 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
   const sorted = sortDrawOps(mixed.slice().reverse());
   assert.deepEqual(sorted.map(o => o.id), [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(compareDepth(sorted[1], sorted[2]), -1);
+}
+
+{
+  // 5) Live vertical glide under SIDE_MAP follows BYOND's nearer-turf rule:
+  //    gliding north from an open firelock (ty=10, layer=2.6) to ty=11 (layer=4.0)
+  //    keeps the mob on row 10 while gy < 0 (legs still crossing the firelock),
+  //    and transitions cleanly to row 11 once gy reaches 0.
+  for (const [gy, expected] of [
+    [-64, -2], [-33, -2], [-32, -1], [-16, -1], [-1, -1],
+    [-0.4, 0], [0, 0], [0.4, 0], [1, 0], [16, 0], [31, 0], [32, 1],
+  ]) {
+    assert.equal(sideMapGlideRowDelta(gy), expected, `sideMapGlideRowDelta(${gy})`);
+  }
+
+  const firelock = [801, 10, 10, 1, 'Firelock', { i: 'd.dmi', s: 'door_open', p: -4, l: 2.6 }];
+  const closedDoor = [802, 10, 10, 1, 'ClosedDoor', { i: 'd.dmi', s: 'door_closed', p: -4, l: 3.1 }];
+  const southMob = [803, 10, 10, 2, 'SouthMob', { i: 'h.dmi', s: 'south_mob', p: -4, l: 4.0, f: 32 }];
+  const northMob = [804, 10, 11, 2, 'NorthMob', { i: 'h.dmi', s: 'north_mob', p: -4, l: 4.0, f: 32 }];
+
+  // Gliding north out of the open firelock (ty=11, gy=-31..-1): mob stays ABOVE firelock,
+  // while a stationary mob on row 10 still sorts in front of the northward-gliding mob.
+  for (const gy of [-31, -16, -1]) {
+    const ops = [];
+    const seq = { n: 1 };
+    flatten(firelock, ops, seq, undefined, undefined, false, true, 0);
+    flatten(southMob, ops, seq, undefined, undefined, false, true, 0);
+    flatten(northMob, ops, seq, undefined, undefined, false, true, gy);
+    const states = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+    assert.deepEqual(states, ['door_open', 'north_mob', 'south_mob'],
+      `north glide gy=${gy} must draw north_mob above door_open and behind south_mob`);
+  }
+  // At gy=-32 (exact start of glide, still at y=320), north_mob also draws above door_open.
+  {
+    const ops = [];
+    const seq = { n: 1 };
+    flatten(firelock, ops, seq, undefined, undefined, false, true, 0);
+    flatten(northMob, ops, seq, undefined, undefined, false, true, -32);
+    const states = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+    assert.deepEqual(states, ['door_open', 'north_mob'],
+      'north glide gy=-32 must draw north_mob above door_open');
+  }
+
+  // Once glide settles at gy=0 on ty=11, mob moves cleanly behind a closed door at ty=10.
+  {
+    const ops = [];
+    const seq = { n: 1 };
+    flatten(closedDoor, ops, seq, undefined, undefined, false, true, 0);
+    flatten(northMob, ops, seq, undefined, undefined, false, true, 0);
+    const states = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+    assert.deepEqual(states, ['north_mob', 'door_closed'],
+      'settled mob on ty=11 must draw behind closed door on ty=10');
+  }
+
+  // Gliding south onto the open firelock (ty=10, gy=+31..+1): nearer turf is row 10 -> mob above firelock.
+  for (const gy of [31, 16, 1, 0]) {
+    const ops = [];
+    const seq = { n: 1 };
+    flatten(firelock, ops, seq, undefined, undefined, false, true, 0);
+    flatten(southMob, ops, seq, undefined, undefined, false, true, gy);
+    const states = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+    assert.deepEqual(states, ['door_open', 'south_mob'],
+      `south glide gy=${gy} must draw south_mob above door_open on nearer turf`);
+  }
 }
 
 console.log('PASS background layer & SIDE_MAP ordering');

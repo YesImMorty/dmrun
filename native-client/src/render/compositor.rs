@@ -38,7 +38,8 @@ use crate::scene::{
     FlattenAnimCtx, FogGrid, MaptextOp, PLANE_MASTER, PhysicalVec2, PlateMasterInfo,
     PlateRelayOp, SIDE_MAP, SubmapBatch, ViewportConfig, ZoomMode, app_has_any_tracks,
     build_fog_grid, compare_depth, compose_color_matrices, compute_stage_present_rect,
-    extract_submap_batches_from_view, flatten_atom_with_side_map, infer_side_map,
+    extract_submap_batches_from_view, flatten_atom_with_side_map, flatten_atom_with_side_map_glide,
+    infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
     parse_screen_positions, sample_app_at, sampled_color_to_wire, select_active_game_color_plate,
     side_map_offset_row, side_map_step_row,
@@ -615,6 +616,8 @@ struct DynamicAtomEntry {
     atom: AtomRow,
     abs: Option<[f32; 2]>,
     base_seq: u64,
+    /// `true` when this atom is in `dynamic_atoms` solely for live `SIDE_MAP` vertical glide sorting.
+    glide_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2255,7 +2258,7 @@ impl WgpuCompositor {
     pub fn sync_clock_at(&mut self, wt: f64, tl: f64, now_ms: f64) {
         self.anim.sync_clock_at(wt, tl, now_ms);
         if Self::should_invalidate_frame_sig_on_clock_sync(
-            !self.cached_dynamic_atoms.is_empty(),
+            self.cached_dynamic_atoms.iter().any(|e| !e.glide_only),
             !self.cached_anim_plane_masters.is_empty(),
             self.anim.has_any_flicks(),
         ) {
@@ -2454,7 +2457,7 @@ impl WgpuCompositor {
             || self.cached_fog_setting != settings.fog_of_war;
 
         if need_rebuild_ops {
-            self.rebuild_view_partition(view, settings.fog_of_war, cur_flick_rev);
+            self.rebuild_view_partition(view, camera, settings.fog_of_war, cur_flick_rev);
         }
 
         // 3. Rebuild pre-resolved static sprite table ONLY when view/assets/atlas evictions changed!
@@ -2477,7 +2480,7 @@ impl WgpuCompositor {
                 || !ex.extra_occluders.is_empty()
                 || !ex.extra_overlay_ops.is_empty()
         });
-        let has_dynamic_work = !self.cached_dynamic_atoms.is_empty()
+        let has_dynamic_work = self.cached_dynamic_atoms.iter().any(|e| !e.glide_only)
             || !self.cached_anim_plane_masters.is_empty()
             || self.anim.has_any_flicks();
         let dmi_frame_hash = self.compute_dmi_frame_hash(camera, now_ms, time_ds);
@@ -2572,7 +2575,12 @@ impl WgpuCompositor {
             let side_map = self.cached_side_map;
             for entry in &self.cached_dynamic_atoms {
                 let mut seq = entry.base_seq;
-                flatten_atom_with_side_map(
+                let glide_y = if side_map && entry.abs.is_none() {
+                    camera.atom_offset(entry.atom.id, now_ms)[1]
+                } else {
+                    0.0
+                };
+                flatten_atom_with_side_map_glide(
                     &entry.atom,
                     &mut tmp_ops,
                     &mut self.scratch_dynamic_maptext,
@@ -2580,12 +2588,18 @@ impl WgpuCompositor {
                     entry.abs,
                     Some(anim_ctx),
                     side_map,
+                    glide_y,
                 );
             }
             if !departing_atoms.is_empty() {
                 let mut dep_seq = u64::MAX / 2;
                 for dep_atom in departing_atoms {
-                    flatten_atom_with_side_map(
+                    let glide_y = if side_map {
+                        camera.atom_offset(dep_atom.id, now_ms)[1]
+                    } else {
+                        0.0
+                    };
+                    flatten_atom_with_side_map_glide(
                         dep_atom,
                         &mut tmp_ops,
                         &mut self.scratch_dynamic_maptext,
@@ -2593,6 +2607,7 @@ impl WgpuCompositor {
                         None,
                         Some(anim_ctx),
                         side_map,
+                        glide_y,
                     );
                 }
             }
@@ -3058,6 +3073,7 @@ impl WgpuCompositor {
             && !self.cached_has_view_particles
             && !self.sprite_particles.has_live_particles()
             && !extras_has_work
+            && !camera.has_active_glides(now_ms)
         {
             let mut updated_sig = cur_frame_sig;
             updated_sig.atlas_rev = self.mega_atlas.revision();
@@ -3102,6 +3118,7 @@ impl WgpuCompositor {
     fn rebuild_view_partition(
         &mut self,
         view: Option<&DecodedView>,
+        camera: &CameraFollow,
         fog_of_war: bool,
         cur_flick_rev: u64,
     ) {
@@ -3146,16 +3163,18 @@ impl WgpuCompositor {
                         has_view_particles = true;
                     }
                 }
-                let is_dynamic = app_has_any_tracks(&atom.app)
+                let is_anim_dynamic = app_has_any_tracks(&atom.app)
                     || self.anim.has_flick_for(atom.id)
                     || self.anim.has_standalone_for(atom.id);
-                if is_dynamic {
+                let is_glide_dynamic = side_map && camera.has_vertical_glide(atom.id);
+                if is_anim_dynamic || is_glide_dynamic {
                     let base_seq = seq;
                     seq += 1024;
                     dynamic_atoms.push(DynamicAtomEntry {
                         atom: atom.clone(),
                         abs: None,
                         base_seq,
+                        glide_only: !is_anim_dynamic,
                     });
                 } else {
                     flatten_atom_with_side_map(
@@ -3278,6 +3297,7 @@ impl WgpuCompositor {
                                     atom: fake_atom,
                                     abs: Some(abs),
                                     base_seq,
+                                    glide_only: false,
                                 });
                             } else {
                                 flatten_atom_with_side_map(
@@ -3348,6 +3368,7 @@ impl WgpuCompositor {
                             atom: fake_atom,
                             abs: Some(abs),
                             base_seq,
+                            glide_only: false,
                         });
                     } else {
                         flatten_atom_with_side_map(

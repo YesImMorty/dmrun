@@ -40,6 +40,22 @@ pub fn side_map_offset_row(base_row: i32, pixel_y: f32) -> i32 {
     }
 }
 
+/// Row shift for a live vertical glide (`glide_y` in pixels) under BYOND `SIDE_MAP`.
+///
+/// Per BYOND's `SIDE_MAP` rules, when gliding places an atom across multiple turfs,
+/// it sorts on the nearer (southernmost) occupied turf: `glide_y < 0` (gliding north
+/// from `ty - 1` into `ty`) stays on row `ty - 1` until `glide_y.round() == 0.0`,
+/// while `0.0 <= glide_y.round() < 32.0` (gliding south into `ty`) sorts on row `ty`.
+#[inline]
+pub fn side_map_glide_row_delta(glide_y: f32) -> i32 {
+    let rgy = glide_y.round();
+    if rgy == 0.0 {
+        0
+    } else {
+        (rgy / 32.0).floor() as i32
+    }
+}
+
 /// Fallback physical tile row from combined `side_y` when an explicit `side_row`
 /// is not provided. Rounds half-up so `-16px` stays on its tile row.
 #[inline]
@@ -326,7 +342,9 @@ pub fn order_grouped_ops(mut ops: Vec<DrawOp>) -> Vec<DrawOp> {
 mod tests {
     use super::*;
     use crate::protocol::{App, AtomRow, DecodedView, ServerPacket};
-    use crate::scene::flatten::{MaptextOp, flatten_atom_with_side_map};
+    use crate::scene::flatten::{
+        MaptextOp, flatten_atom_with_side_map, flatten_atom_with_side_map_glide,
+    };
     use std::sync::Arc;
 
     fn mk_atom(id: u64, x: i32, y: i32, rank: u8, app: App) -> AtomRow {
@@ -751,5 +769,140 @@ mod tests {
             },
         ));
         assert!(infer_side_map(&view));
+    }
+
+    #[test]
+    fn side_map_glide_keeps_moving_mob_on_nearer_turf_above_open_firelock() {
+        for (gy, expected) in [
+            (-64.0f32, -2),
+            (-33.0, -2),
+            (-32.0, -1),
+            (-16.0, -1),
+            (-1.0, -1),
+            (-0.4, 0),
+            (0.0, 0),
+            (0.4, 0),
+            (1.0, 0),
+            (16.0, 0),
+            (31.0, 0),
+            (32.0, 1),
+        ] {
+            assert_eq!(
+                side_map_glide_row_delta(gy),
+                expected,
+                "side_map_glide_row_delta({gy})"
+            );
+        }
+
+        let firelock = mk_atom(
+            801,
+            10,
+            10,
+            1,
+            App {
+                i: Some("d.dmi".into()),
+                s: Some("door_open".into()),
+                p: Some(-4),
+                l: Some(2.6),
+                ..Default::default()
+            },
+        );
+        let closed_door = mk_atom(
+            802,
+            10,
+            10,
+            1,
+            App {
+                i: Some("d.dmi".into()),
+                s: Some("door_closed".into()),
+                p: Some(-4),
+                l: Some(3.1),
+                ..Default::default()
+            },
+        );
+        let south_mob = mk_atom(
+            803,
+            10,
+            10,
+            2,
+            App {
+                i: Some("h.dmi".into()),
+                s: Some("south_mob".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                f: Some(32),
+                ..Default::default()
+            },
+        );
+        let north_mob = mk_atom(
+            804,
+            10,
+            11,
+            2,
+            App {
+                i: Some("h.dmi".into()),
+                s: Some("north_mob".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                f: Some(32),
+                ..Default::default()
+            },
+        );
+
+        for gy in [-31.0f32, -16.0, -1.0] {
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut seq = 1u64;
+            flatten_atom_with_side_map_glide(&firelock, &mut ops, &mut mt, &mut seq, None, None, true, 0.0);
+            flatten_atom_with_side_map_glide(&south_mob, &mut ops, &mut mt, &mut seq, None, None, true, 0.0);
+            flatten_atom_with_side_map_glide(&north_mob, &mut ops, &mut mt, &mut seq, None, None, true, gy);
+            let ordered = order_grouped_ops(ops);
+            let states: Vec<&str> = ordered
+                .iter()
+                .filter(|o| !o.group_anchor)
+                .map(|o| o.state.as_str())
+                .collect();
+            assert_eq!(
+                states,
+                vec!["door_open", "north_mob", "south_mob"],
+                "north glide gy={gy} must sort north_mob above door_open and behind south_mob"
+            );
+        }
+
+        // Settled at gy = 0 on ty = 11: mob sorts behind closed door at ty = 10.
+        {
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut seq = 1u64;
+            flatten_atom_with_side_map_glide(&closed_door, &mut ops, &mut mt, &mut seq, None, None, true, 0.0);
+            flatten_atom_with_side_map_glide(&north_mob, &mut ops, &mut mt, &mut seq, None, None, true, 0.0);
+            let ordered = order_grouped_ops(ops);
+            let states: Vec<&str> = ordered
+                .iter()
+                .filter(|o| !o.group_anchor)
+                .map(|o| o.state.as_str())
+                .collect();
+            assert_eq!(states, vec!["north_mob", "door_closed"]);
+        }
+
+        // Gliding south onto open firelock (ty = 10, gy = +31..0): nearer turf is row 10 -> mob above firelock.
+        for gy in [31.0f32, 16.0, 1.0, 0.0] {
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut seq = 1u64;
+            flatten_atom_with_side_map_glide(&firelock, &mut ops, &mut mt, &mut seq, None, None, true, 0.0);
+            flatten_atom_with_side_map_glide(&south_mob, &mut ops, &mut mt, &mut seq, None, None, true, gy);
+            let ordered = order_grouped_ops(ops);
+            let states: Vec<&str> = ordered
+                .iter()
+                .filter(|o| !o.group_anchor)
+                .map(|o| o.state.as_str())
+                .collect();
+            assert_eq!(
+                states,
+                vec!["door_open", "south_mob"],
+                "south glide gy={gy} must sort south_mob above door_open"
+            );
+        }
     }
 }

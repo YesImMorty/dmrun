@@ -15,7 +15,7 @@ import { applyColorMatrices, applyColorMatrix, colorMatrix, type Color, type Mat
 import { compose, inversePoint, withTransform, type Transform } from './transform.js';
 import { RenderRevisions, RenderSurfaceCache, cacheKey, computeOverscanPlanes, drawOpKey, invalidateOpKey, sameItems, selectActiveGameColorPlate, filterSources, isGameColorPlate, planeContents, spriteBatchKey, type RenderNode } from './render-cache.js';
 import { drawMultiply } from './blend.js';
-import { BACKGROUND_LAYER, compareDepth, compareDrawOps, orderGroupedDrawOps, SIDE_MAP, sortDrawOps, TOPDOWN_LAYER } from './layer.js';
+import { BACKGROUND_LAYER, compareDepth, compareDrawOps, orderGroupedDrawOps, SIDE_MAP, sideMapGlideRowDelta, sortDrawOps, TOPDOWN_LAYER } from './layer.js';
 import { drawTileGrid, tileGrid } from './tile-grid.js';
 import { alphaMaskOffset } from './mask.js';
 import { buildFogGrid, freezeSurface, isFullXray, ordinaryEye, SEE_MOBS, SEE_OBJS, SEE_TURFS, sightShadeAtlas, sightShadeBlocks, sightShadeCells, sightShadeFades, sightShadeLights, SurfaceMemory, SURFACE_PAGE_TILES, xrayRevealsOp, type RememberedSurface } from './sight-shade.js';
@@ -242,6 +242,8 @@ class Game {
   maptextLayer = new MaptextLayer($<HTMLDivElement>('maptext'), (html) => this.sanitizeOutput(html));
   /** Atoms sliding to their new tile, by atom id, and the eye's own slide. */
   glides = new Map<number, StepGlide>();
+  /** Non-zero SIDE_MAP glide row deltas baked into the current `this.ops` layout. */
+  private glideSideRows = new Map<number, number>();
   // Resolved views are immutable. Reuse the previous step's position index
   // rather than rebuilding both sides of every adjacent movement.
   private readonly glideRows = new WeakMap<ViewMsg, { synthesizeEye: boolean; rows: ReadonlyMap<number, Atom> }>();
@@ -2942,6 +2944,22 @@ class Game {
       this.glides.clear();
       this.glideIdsVersion++;
     }
+    this.glideSideRows.clear();
+  }
+
+  private glideSideDepthChanged(v: ViewMsg, now: number): boolean {
+    if (!this.isSideMap(v)) return this.glideSideRows.size > 0;
+    if (this.glides.size === 0 && this.glideSideRows.size === 0) return false;
+    for (const [id, prevDelta] of this.glideSideRows) {
+      const g = this.glides.get(id);
+      const curDelta = g ? sideMapGlideRowDelta(glideAt(g, now)[1]) : 0;
+      if (curDelta !== prevDelta) return true;
+    }
+    for (const [id, g] of this.glides) {
+      if (this.glideSideRows.has(id)) continue;
+      if (sideMapGlideRowDelta(glideAt(g, now)[1]) !== 0) return true;
+    }
+    return false;
   }
 
   /** World-anchored coordinates in an overscanned world plane (without cameraOffset),
@@ -3406,10 +3424,14 @@ class Game {
       return clip;
     };
     const sideMap = this.isSideMap(m);
+    this.glideSideRows.clear();
     const add: typeof flatten = (row, target, order, pos, hits, particleSurface) => {
       const end = appearanceEnd(row[5]);
       const start = target.length, hit = hits?.length ?? 0, text = maptexts.length, sequence = order.n;
-      flatten(row, target, order, pos, hits, particleSurface, sideMap);
+      const glideY = sideMap && !pos ? glideAt(this.glides.get(row[0]), now)[1] : 0;
+      const glideRowDelta = glideY ? sideMapGlideRowDelta(glideY) : 0;
+      if (glideRowDelta !== 0) this.glideSideRows.set(row[0], glideRowDelta);
+      flatten(row, target, order, pos, hits, particleSurface, sideMap, glideY);
       if (end === -Infinity || end <= (this.lastAnimationSample ?? -Infinity)) return;
       this.animEnd = Math.max(this.animEnd, end);
       const binding = bindAnimation(row, end, this.lastAnimationSample, sequence, pos,
@@ -3423,7 +3445,8 @@ class Game {
     const revision = assetRevision();
     const addStatic = (row: Atom, pos?: [number, number], hits?: DrawOp[]) => {
       const sequence = seq.n;
-      const eligible = !this.flicks.has(row[0]);
+      const glideY = sideMap && !pos ? glideAt(this.glides.get(row[0]), now)[1] : 0;
+      const eligible = !this.flicks.has(row[0]) && Math.round(glideY) === 0;
       const cached = eligible ? this.staticRows.get(row) : undefined;
       // An unrelated decode or upload retry does not change this tree's playback.
       if (cached && cached.revision !== revision && this.spriteRevision(cached.ops) <= cached.revision) cached.revision = revision;
@@ -4422,7 +4445,7 @@ class Game {
     if (particleRevision !== undefined) this.lastPipelineOps = null;
     const edgeExpired = this.departingAtoms.length > 0 && !this.followCameraOffset[0] && !this.followCameraOffset[1];
     if (edgeExpired) this.departingAtoms = [];
-    if (flicksChanged || particleLayout || edgeExpired ||
+    if (flicksChanged || particleLayout || edgeExpired || this.glideSideDepthChanged(v, now) ||
         animationChanged && (this.lastAnimationSample ?? -Infinity) < this.structuralAnimationEnd) this.layout(v, now);
     else if (animationChanged) this.updateAnimations(wt);
     if (this.subMaps.size) this.drawSubMaps(now, animationChanged);

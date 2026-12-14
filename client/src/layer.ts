@@ -26,6 +26,16 @@ export function sideMapOffsetRow(baseRow: number, pixelY: number): number {
   return baseRow + Math.sign(pixelY) * Math.ceil((abs - 16) / 32);
 }
 
+/** Row shift for a live vertical glide (`glideY` in pixels) under BYOND SIDE_MAP.
+ * Per BYOND's SIDE_MAP rules, when gliding places an atom across multiple turfs,
+ * it sorts on the nearer (southernmost) occupied turf: `glideY < 0` (gliding north
+ * from `ty - 1` into `ty`) stays on row `ty - 1` until `Math.round(glideY) === 0`,
+ * while `0 <= Math.round(glideY) < 32` (gliding south into `ty`) sorts on row `ty`. */
+export function sideMapGlideRowDelta(glideY: number): number {
+  const rgy = Math.round(glideY);
+  return rgy === 0 ? 0 : Math.floor(rgy / 32);
+}
+
 /** Fallback physical tile row from combined `sideY` when an explicit `sideRow`
  * is not provided. Rounds half-up so `-16px` stays on its tile row. */
 export function sideMapRow(sideY: number): number {

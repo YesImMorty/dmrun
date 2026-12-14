@@ -2,7 +2,9 @@ use crate::protocol::{App, AppearanceFilter, AtomRow, DecodedView, ScreenObjRow,
 use crate::scene::animate_state::{
     AnimationState, sample_app_at, sample_core_tracks_for_app, sampled_color_to_wire,
 };
-use crate::scene::layer::{order_grouped_ops, side_map_offset_row, side_map_step_row};
+use crate::scene::layer::{
+    order_grouped_ops, side_map_glide_row_delta, side_map_offset_row, side_map_step_row,
+};
 use crate::scene::transform::{Affine2D, compose_transform};
 use dmrun_client_core::animate::SampledAnim;
 use serde::Serialize;
@@ -369,6 +371,22 @@ pub fn flatten_atom_with_side_map(
     anim_ctx: Option<FlattenAnimCtx<'_>>,
     side_map: bool,
 ) {
+    flatten_atom_with_side_map_glide(atom, ops, maptext, seq, abs, anim_ctx, side_map, 0.0);
+}
+
+/// Flatten an `AtomRow` with BYOND `SIDE_MAP` physical-Y tracking and a live vertical
+/// glide pixel offset (`glide_y`), keeping gliding atoms on their nearer occupied turf row.
+#[allow(clippy::too_many_arguments)]
+pub fn flatten_atom_with_side_map_glide(
+    atom: &AtomRow,
+    ops: &mut Vec<DrawOp>,
+    maptext: &mut Vec<MaptextOp>,
+    seq: &mut u64,
+    abs: Option<[f32; 2]>,
+    anim_ctx: Option<FlattenAnimCtx<'_>>,
+    side_map: bool,
+    glide_y: f32,
+) {
     let tx = atom.x;
     let ty = atom.y;
     let atom_id = atom.id;
@@ -522,7 +540,7 @@ pub fn flatten_atom_with_side_map(
             if top {
                 let step_y = app.step.map_or(0.0, |s| s[1]);
                 let pixel_y = eff_y - step_y;
-                let bsr = side_map_step_row(ty, step_y);
+                let bsr = side_map_step_row(ty, step_y) + (base_step_row - ty);
                 let acc = pixel_accum + pixel_y;
                 (Some(base + eff_y), Some(side_map_offset_row(bsr, acc)), bsr, acc)
             } else if locked_side_y {
@@ -872,8 +890,18 @@ pub fn flatten_atom_with_side_map(
         }
     }
 
+    let rgy = if abs.is_none() && side_map {
+        glide_y.round()
+    } else {
+        0.0
+    };
+    let glide_row_delta = if rgy == 0.0 {
+        0
+    } else {
+        side_map_glide_row_delta(rgy)
+    };
     let root_side_y = if abs.is_none() && side_map {
-        Some((ty as f32) * 32.0 + anchor_y)
+        Some((ty as f32) * 32.0 + anchor_y + rgy)
     } else {
         None
     };
@@ -896,7 +924,7 @@ pub fn flatten_atom_with_side_map(
         anchor_x,
         anchor_y,
         root_side_y,
-        ty,
+        ty + glide_row_delta,
         anchor_y,
         None,
         false,
