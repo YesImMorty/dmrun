@@ -153,9 +153,11 @@ rebuild the game, alter live data, or perform a full browser decode.
    environment, and restrict its allowed refs. Keep untrusted pull requests
    off this host. Register the `dmrun-release-516` label alongside
    `self-hosted`, `linux` and `x64`. Set the repository variable
-   `DMRUN_RELEASE_RUNNER_READY=1` only after provisioning. Clear it when the
-   runner becomes unavailable. The flag enables scheduling. Each release
-   still executes the checks.
+   `DMRUN_RELEASE_RUNNER_READY=1` only after provisioning, and clear it when
+   the runner becomes unavailable. When `DMRUN_RELEASE_RUNNER_READY=1` is set,
+   release publication runs and requires the self-hosted `trusted` job; when
+   unset, the `trusted` job is skipped and publication runs on GitHub-hosted
+   runners after the full CI workflow passes.
 
 ## Linux update rehearsal
 

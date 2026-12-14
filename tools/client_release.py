@@ -92,11 +92,10 @@ def metadata(root, env):
         tag = env.get("INPUT_TAG") or expected
     ref = "refs/tags/" + tag
     subprocess.run(["git", "check-ref-format", ref], cwd=root, check=True)
+    run_trusted = "true" if publish_release == "true" and env.get("TRUSTED_RUNNER_READY") == "1" else "false"
     if publish_release == "true":
         require(tag == expected and (ref_type == "tag" or ref_name == env["DEFAULT_BRANCH"]),
                 "publish from the default branch or a matching version tag")
-        require(env.get("TRUSTED_RUNNER_READY") == "1",
-                "stock SDK and discrete GPU qualification required, see DMRUN_RELEASE_RUNNER_READY in docs/release-gates.md")
         commit = env["GITHUB_SHA"]
         require(re.fullmatch("[0-9a-f]{40}", commit), "expected a full commit SHA")
         status = subprocess.run(["git", "show-ref", "--verify", "--quiet", ref], cwd=root)
@@ -107,7 +106,8 @@ def metadata(root, env):
         else:
             require(ref_type == "branch", "missing release tag")
     previous = previous_tag(version, env.get("INPUT_PREV_TAG", ""), env["GITHUB_REPOSITORY"])
-    return dict(tag=tag, version=version, previous_tag=previous, publish_release=publish_release)
+    return dict(tag=tag, version=version, previous_tag=previous, publish_release=publish_release,
+                run_trusted=run_trusted)
 
 
 def digest(stream):

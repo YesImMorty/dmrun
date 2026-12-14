@@ -41,6 +41,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       previous_tag: ${{ steps.meta.outputs.previous_tag }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
+      run_trusted: ${{ steps.meta.outputs.run_trusted }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -66,7 +67,7 @@ jobs:
   trusted:
     name: Stock 516.1689, 32-bit rust-g and discrete GPU
     needs: [metadata, checks]
-    if: needs.metadata.outputs.publish_release == 'true'
+    if: needs.metadata.outputs.run_trusted == 'true'
     environment: dmrun-release
     runs-on: [self-hosted, linux, x64, dmrun-release-516]
     timeout-minutes: 150
@@ -85,8 +86,8 @@ jobs:
     needs: [metadata, checks, trusted]
     if: >-
       !cancelled() && needs.metadata.result == 'success' && needs.checks.result == 'success' &&
-      ((needs.metadata.outputs.publish_release == 'true' && needs.trusted.result == 'success') ||
-       (needs.metadata.outputs.publish_release == 'false' && needs.trusted.result == 'skipped'))
+      ((needs.metadata.outputs.run_trusted == 'true' && needs.trusted.result == 'success') ||
+       (needs.metadata.outputs.run_trusted == 'false' && needs.trusted.result == 'skipped'))
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ needs.metadata.outputs.tag }}

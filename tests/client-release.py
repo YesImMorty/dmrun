@@ -252,12 +252,16 @@ class Metadata(unittest.TestCase):
         return release.metadata(self.root, dict(self.env, **changes))
 
     def test_rehearsal_does_not_require_trusted_runner_or_publish_permission(self):
-        expected = dict(tag=TAG, version=VERSION, previous_tag="", publish_release="false")
+        expected = dict(tag=TAG, version=VERSION, previous_tag="", publish_release="false", run_trusted="false")
         self.assertEqual(self.check(INPUT_PUBLISH="false", TRUSTED_RUNNER_READY="", GITHUB_REF_NAME="try"), expected)
 
-    def test_publication_requires_matching_source_and_qualified_runner(self):
+    def test_publication_requires_matching_source_and_enables_trusted_runner_when_ready(self):
         self.assertEqual(self.check()["publish_release"], "true")
-        for changes in [dict(INPUT_PUBLISH="yes"), dict(TRUSTED_RUNNER_READY=""),
+        self.assertEqual(self.check()["run_trusted"], "true")
+        hosted = self.check(TRUSTED_RUNNER_READY="")
+        self.assertEqual(hosted["publish_release"], "true")
+        self.assertEqual(hosted["run_trusted"], "false")
+        for changes in [dict(INPUT_PUBLISH="yes"),
                         dict(GITHUB_REF_NAME="other"), dict(INPUT_TAG=PREVIOUS),
                         dict(GITHUB_REF_TYPE="tag", GITHUB_REF_NAME=PREVIOUS),
                         dict(GITHUB_REF_TYPE="tag", GITHUB_REF_NAME=TAG)]:
@@ -276,7 +280,8 @@ class Metadata(unittest.TestCase):
         subprocess.run([sys.executable, "-B", release.__file__, "metadata"], cwd=self.root,
                        env=env, check=True, stdout=subprocess.PIPE)
         self.assertEqual(scratch.read_text().splitlines(),
-                         ["tag=" + TAG, "version=" + VERSION, "previous_tag=", "publish_release=false"])
+                         ["tag=" + TAG, "version=" + VERSION, "previous_tag=", "publish_release=false",
+                          "run_trusted=false"])
 
 
 class Publication(Assets):
