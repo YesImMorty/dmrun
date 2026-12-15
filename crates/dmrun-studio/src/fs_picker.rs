@@ -561,7 +561,31 @@ fn pick_linux(req: &PickRequest) -> PickResult {
             || lower.contains("no protocol specified")
     };
 
-    let mut last_err: Option<String> = None;
+    let mut last_err: Option<String>;
+
+    // 0. XDG Desktop Portal (native Wayland / X11 / GNOME / KDE / niri / Hyprland file chooser;
+    // zero external CLI dependencies like zenity/kdialog/yad required).
+    {
+        use crate::xdg_portal::{PortalPickKind, PortalPickOutcome, pick_via_xdg_portal};
+        let portal_kind = match req.kind {
+            PickKind::File => PortalPickKind::OpenFile,
+            PickKind::SaveFile => PortalPickKind::SaveFile,
+            PickKind::Folder => PortalPickKind::OpenFolder,
+        };
+        match pick_via_xdg_portal(
+            portal_kind,
+            &title,
+            initial_dir.as_deref(),
+            default_name.as_deref(),
+            &req.filters,
+        ) {
+            PortalPickOutcome::Selected(p) => return PickResult::Selected(p),
+            PortalPickOutcome::Cancelled => return PickResult::Cancelled,
+            PortalPickOutcome::Unavailable(err) => {
+                last_err = Some(format!("xdg-desktop-portal unavailable: {err}"));
+            }
+        }
+    }
 
     // 1. zenity
     {
@@ -693,7 +717,7 @@ fn pick_linux(req: &PickRequest) -> PickResult {
     }
 
     PickResult::Unavailable(last_err.unwrap_or_else(|| {
-        "no native file picker installed (install zenity, kdialog, or yad)".to_string()
+        "no native file picker available on Linux (enable xdg-desktop-portal or install zenity, kdialog, or yad)".to_string()
     }))
 }
 

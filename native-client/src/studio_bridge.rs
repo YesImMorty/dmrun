@@ -8,10 +8,15 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static STUDIO_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SCAN_DURATION: Duration = Duration::from_millis(400);
 const MAX_SCAN_ENTRIES: usize = 8_000;
@@ -145,6 +150,7 @@ pub struct StudioBridge {
     endpoint: Option<StudioEndpoint>,
     active_workspace: Option<PathBuf>,
     data_dir: PathBuf,
+    ephemeral_data_dir: Option<PathBuf>,
 }
 
 impl Default for StudioBridge {
@@ -166,6 +172,7 @@ impl StudioBridge {
             endpoint: None,
             active_workspace: None,
             data_dir: Self::default_data_dir(),
+            ephemeral_data_dir: None,
         }
     }
 
@@ -175,6 +182,7 @@ impl StudioBridge {
             endpoint: None,
             active_workspace: None,
             data_dir,
+            ephemeral_data_dir: None,
         }
     }
 
@@ -212,9 +220,16 @@ impl StudioBridge {
 
     /// Terminate and reap any managed local `dmrun studio` child process (zero orphans).
     pub fn stop(&mut self) {
+        let managed_pid = self.child.as_ref().map(|c| c.id());
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(pid) = managed_pid {
+            clear_launcher_studio_meta_if_owned(&self.data_dir, pid);
+        }
+        if let Some(ephemeral) = self.ephemeral_data_dir.take() {
+            let _ = std::fs::remove_dir_all(ephemeral);
         }
         self.endpoint = None;
         self.active_workspace = None;
@@ -269,87 +284,421 @@ impl StudioBridge {
             }
         };
 
-        let port = pick_free_loopback_port()?;
-        let token = generate_hex_token_32()?;
-        let base_url = format!("http://127.0.0.1:{port}");
+        let mut attempt_data_dir = self.data_dir.clone();
+        let mut using_ephemeral = false;
+        let mut reclaimed_orphan = false;
 
-        if let Err(err) = std::fs::create_dir_all(&self.data_dir) {
-            tracing::warn!(
-                "Could not pre-create studio data dir {}: {err}",
-                self.data_dir.display()
-            );
-        }
-
-        let mut cmd = Command::new(&dmrun_bin);
-        cmd.arg("studio")
-            .arg("--bind")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--workspace")
-            .arg(&ws_path)
-            .arg("--data")
-            .arg(&self.data_dir)
-            .arg("--web")
-            .arg(&web_dir)
-            .arg("--token")
-            .arg(&token)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn {}: {e}", dmrun_bin.display()))?;
-
-        let health_url = format!("{base_url}/api/v1/health");
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(250))
-            .timeout(Duration::from_millis(350))
-            .build();
-
-        let deadline = Instant::now() + LOCAL_BOOT_TIMEOUT;
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!(
-                    "Local dmrun studio exited prematurely with status {status}"
-                ));
+        for attempt in 0..3u8 {
+            if let Err(err) = std::fs::create_dir_all(&attempt_data_dir) {
+                tracing::warn!(
+                    "Could not pre-create studio data dir {}: {err}",
+                    attempt_data_dir.display()
+                );
             }
-            if let Ok(resp) = agent.get(&health_url).call() {
-                if resp.status() == 200 {
-                    ready = true;
-                    break;
+
+            match spawn_and_wait_local_studio(&dmrun_bin, &ws_path, &attempt_data_dir, &web_dir) {
+                Ok((child, ep)) => {
+                    if !using_ephemeral {
+                        write_launcher_studio_meta(&self.data_dir, child.id(), &ep.base_url);
+                    }
+                    self.child = Some(child);
+                    self.endpoint = Some(ep.clone());
+                    self.active_workspace = Some(ws_path);
+                    self.ephemeral_data_dir = if using_ephemeral {
+                        Some(attempt_data_dir)
+                    } else {
+                        None
+                    };
+                    return Ok(ep);
+                }
+                Err(StudioBootError::LockHeld(detail)) if attempt < 2 => {
+                    if !using_ephemeral && !reclaimed_orphan {
+                        reclaimed_orphan = true;
+                        let killed = reclaim_orphaned_local_studio(&self.data_dir);
+                        if killed > 0 {
+                            tracing::info!(
+                                "Reclaimed {killed} orphaned dmrun studio process(es) holding {}; retrying launch",
+                                self.data_dir.display()
+                            );
+                            continue;
+                        }
+                    }
+                    if !using_ephemeral {
+                        let seq = STUDIO_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let fallback_dir = self
+                            .data_dir
+                            .join("sessions")
+                            .join(format!("pid-{}-{seq}", std::process::id()));
+                        tracing::info!(
+                            "Primary studio data dir {} is locked by another live instance ({detail}); starting isolated session in {}",
+                            self.data_dir.display(),
+                            fallback_dir.display()
+                        );
+                        attempt_data_dir = fallback_dir;
+                        using_ephemeral = true;
+                        continue;
+                    }
+                    return Err(format_studio_boot_error(
+                        StudioBootError::LockHeld(detail),
+                        is_zh,
+                    ));
+                }
+                Err(err) => {
+                    if using_ephemeral {
+                        let _ = std::fs::remove_dir_all(&attempt_data_dir);
+                    }
+                    return Err(format_studio_boot_error(err, is_zh));
                 }
             }
-            std::thread::sleep(LOCAL_POLL_INTERVAL);
         }
 
-        if !ready {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "Timed out waiting for local dmrun studio health check at {health_url}"
-            ));
-        }
-
-        let ep = StudioEndpoint {
-            base_url,
-            token,
-            is_local: true,
-        };
-        self.child = Some(child);
-        self.endpoint = Some(ep.clone());
-        self.active_workspace = Some(ws_path);
-        Ok(ep)
+        Err(if is_zh {
+            "本地 DMRun Studio 多次尝试后仍无法启动。".to_string()
+        } else {
+            "Local dmrun studio failed to start after retries.".to_string()
+        })
     }
+}
+
+enum StudioBootError {
+    LockHeld(String),
+    ExitedEarly { status: String, stderr: String },
+    Timeout { health_url: String, stderr: String },
+    Spawn(String),
+}
+
+fn is_studio_lock_conflict(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("still holds this lock")
+        || lower.contains("lock acquisition failed")
+        || lower.contains(".studio.lock")
+}
+
+fn format_studio_boot_error(err: StudioBootError, is_zh: bool) -> String {
+    match err {
+        StudioBootError::LockHeld(detail) => {
+            if is_zh {
+                format!("另一个 DMRun Studio 实例正在占用数据目录锁：{detail}")
+            } else {
+                format!("Another DMRun Studio instance holds the data lock: {detail}")
+            }
+        }
+        StudioBootError::ExitedEarly { status, stderr } => {
+            let trimmed = stderr.trim();
+            if trimmed.is_empty() {
+                format!("Local dmrun studio exited prematurely with status {status}")
+            } else {
+                format!("Local dmrun studio exited prematurely with status {status}: {trimmed}")
+            }
+        }
+        StudioBootError::Timeout { health_url, stderr } => {
+            let trimmed = stderr.trim();
+            if trimmed.is_empty() {
+                format!("Timed out waiting for local dmrun studio health check at {health_url}")
+            } else {
+                format!(
+                    "Timed out waiting for local dmrun studio health check at {health_url}: {trimmed}"
+                )
+            }
+        }
+        StudioBootError::Spawn(msg) => msg,
+    }
+}
+
+fn spawn_and_wait_local_studio(
+    dmrun_bin: &Path,
+    ws_path: &Path,
+    data_dir: &Path,
+    web_dir: &Path,
+) -> Result<(Child, StudioEndpoint), StudioBootError> {
+    let port = pick_free_loopback_port().map_err(StudioBootError::Spawn)?;
+    let token = generate_hex_token_32().map_err(StudioBootError::Spawn)?;
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut cmd = Command::new(dmrun_bin);
+    cmd.arg("studio")
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--workspace")
+        .arg(ws_path)
+        .arg("--data")
+        .arg(data_dir)
+        .arg("--web")
+        .arg(web_dir)
+        .arg("--token")
+        .arg(&token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| StudioBootError::Spawn(format!("Failed to spawn {}: {e}", dmrun_bin.display())))?;
+
+    // Drain stderr continuously in the background so the pipe never blocks while still
+    // preserving the latest diagnostic lines if `dmrun studio` exits during startup.
+    let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        let buf_ref = Arc::clone(&stderr_tail);
+        std::thread::spawn(move || {
+            const MAX_CAPTURE_BYTES: usize = 4096;
+            let mut chunk = [0u8; 512];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]);
+                        if let Ok(mut guard) = buf_ref.lock() {
+                            guard.push_str(&text);
+                            if guard.len() > MAX_CAPTURE_BYTES {
+                                let drain_to = guard.len() - MAX_CAPTURE_BYTES;
+                                let mut cut = drain_to;
+                                while cut < guard.len() && !guard.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                guard.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let read_stderr_now = |wait_thread: Option<std::thread::JoinHandle<()>>| -> String {
+        if let Some(h) = wait_thread {
+            let _ = h.join();
+        }
+        stderr_tail
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let health_url = format!("{base_url}/api/v1/health");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(250))
+        .timeout(Duration::from_millis(350))
+        .build();
+
+    let deadline = Instant::now() + LOCAL_BOOT_TIMEOUT;
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr = read_stderr_now(stderr_handle);
+            if is_studio_lock_conflict(&stderr) {
+                return Err(StudioBootError::LockHeld(stderr));
+            }
+            return Err(StudioBootError::ExitedEarly {
+                status: status.to_string(),
+                stderr,
+            });
+        }
+        if let Ok(resp) = agent.get(&health_url).call() {
+            if resp.status() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(LOCAL_POLL_INTERVAL);
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let stderr = read_stderr_now(stderr_handle);
+        if is_studio_lock_conflict(&stderr) {
+            return Err(StudioBootError::LockHeld(stderr));
+        }
+        return Err(StudioBootError::Timeout { health_url, stderr });
+    }
+
+    let ep = StudioEndpoint {
+        base_url,
+        token,
+        is_local: true,
+    };
+    Ok((child, ep))
+}
+
+const LAUNCHER_STUDIO_META_FILE: &str = ".launcher-studio.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LauncherStudioMeta {
+    pid: u32,
+    parent_pid: u32,
+    base_url: String,
+}
+
+fn write_launcher_studio_meta(data_dir: &Path, pid: u32, base_url: &str) {
+    let meta = LauncherStudioMeta {
+        pid,
+        parent_pid: std::process::id(),
+        base_url: base_url.to_string(),
+    };
+    if let Ok(json) = serde_json::to_vec(&meta) {
+        let _ = std::fs::write(data_dir.join(LAUNCHER_STUDIO_META_FILE), json);
+    }
+}
+
+fn clear_launcher_studio_meta_if_owned(data_dir: &Path, pid: u32) {
+    let path = data_dir.join(LAUNCHER_STUDIO_META_FILE);
+    let owned = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<LauncherStudioMeta>(&b).ok())
+        .is_some_and(|m| m.pid == pid);
+    if owned {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reclaim_orphaned_local_studio(data_dir: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    let Ok(my_uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let canonical_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let data_dir_str = data_dir.to_string_lossy().into_owned();
+    let canonical_str = canonical_data.to_string_lossy().into_owned();
+
+    let recorded_meta = std::fs::read(data_dir.join(LAUNCHER_STUDIO_META_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<LauncherStudioMeta>(&b).ok());
+
+    let mut targets = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid || pid <= 1 {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(meta) = std::fs::metadata(&proc_dir) else {
+            continue;
+        };
+        if meta.uid() != my_uid {
+            continue;
+        }
+        let Ok(raw_cmd) = std::fs::read(proc_dir.join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = raw_cmd
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if !cmdline_matches_managed_studio(&args, &data_dir_str, &canonical_str) {
+            continue;
+        }
+
+        let ppid = read_linux_ppid(&proc_dir);
+        let reparented_orphan = is_linux_orphan_ppid(ppid);
+        let dead_recorded_parent = recorded_meta.as_ref().is_some_and(|m| {
+            m.pid == pid && m.parent_pid != my_pid && !Path::new(&format!("/proc/{}", m.parent_pid)).exists()
+        });
+        if reparented_orphan || dead_recorded_parent {
+            targets.push(pid);
+        }
+    }
+
+    let mut reclaimed = 0usize;
+    for pid in targets {
+        // SAFETY: verified same-UID orphaned `dmrun studio` holding our own `data_dir`.
+        if unsafe { kill(pid as i32, SIGTERM) } == 0 {
+            let wait_until = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < wait_until {
+                if !Path::new(&format!("/proc/{pid}")).exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = unsafe { kill(pid as i32, SIGKILL) };
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            reclaimed += 1;
+        }
+    }
+    if reclaimed > 0 {
+        let _ = std::fs::remove_file(data_dir.join(LAUNCHER_STUDIO_META_FILE));
+    }
+    reclaimed
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reclaim_orphaned_local_studio(_data_dir: &Path) -> usize {
+    0
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cmdline_matches_managed_studio(args: &[String], data_dir: &str, canonical_data_dir: &str) -> bool {
+    let Some(exe) = args.first() else {
+        return false;
+    };
+    let exe_name = Path::new(exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !exe_name.eq_ignore_ascii_case("dmrun") {
+        return false;
+    }
+    let has_studio_subcmd = args.get(1).is_some_and(|s| s == "studio");
+    if !has_studio_subcmd {
+        return false;
+    }
+    args.windows(2).any(|w| {
+        w[0] == "--data" && (w[1] == data_dir || w[1] == canonical_data_dir)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_ppid(proc_dir: &Path) -> Option<u32> {
+    let status = std::fs::read_to_string(proc_dir.join("status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_orphan_ppid(ppid: Option<u32>) -> bool {
+    let Some(parent) = ppid else {
+        return false;
+    };
+    if parent <= 1 {
+        return true;
+    }
+    // Modern systemd user sessions reparent orphaned processes to `systemd --user` (subreaper).
+    let comm = std::fs::read_to_string(format!("/proc/{parent}/comm"))
+        .unwrap_or_default();
+    comm.trim() == "systemd"
 }
 
 /// Build the direct Studio SPA URL for a target persona, matching `studio/src/main.ts`
@@ -1352,6 +1701,29 @@ fn pick_native_path_linux(
             _ => "Select File",
         });
 
+    // 0. XDG Desktop Portal (native Wayland/X11/GNOME/KDE/niri/Hyprland chooser;
+    // works directly over session D-Bus without zenity, kdialog, or yad).
+    {
+        use crate::xdg_portal::{PortalPickKind, PortalPickOutcome, pick_via_xdg_portal};
+        let portal_kind = if kind == "folder" {
+            PortalPickKind::OpenFolder
+        } else {
+            PortalPickKind::OpenFile
+        };
+        let filters: Vec<(String, Vec<String>)> = match kind {
+            "dme" => vec![("DM Project (*.dme)".to_string(), vec!["dme".to_string()])],
+            "dmm" => vec![("DM Map (*.dmm)".to_string(), vec!["dmm".to_string()])],
+            _ => Vec::new(),
+        };
+        match pick_via_xdg_portal(portal_kind, title_str, initial_dir, None, &filters) {
+            PortalPickOutcome::Selected(p) => return Ok(Some(p)),
+            PortalPickOutcome::Cancelled => return Ok(None),
+            PortalPickOutcome::Unavailable(reason) => {
+                tracing::debug!("xdg-desktop-portal file chooser unavailable ({reason}); falling back to CLI dialogs");
+            }
+        }
+    }
+
     // 1. zenity (GTK / GNOME / XFCE / universal Linux)
     {
         let mut cmd = Command::new("zenity");
@@ -1450,7 +1822,10 @@ fn pick_native_path_linux(
         }
     }
 
-    Err("No native file dialog available on Linux (install zenity, kdialog, or yad).".to_string())
+    Err(
+        "No native file dialog available on Linux (enable xdg-desktop-portal or install zenity, kdialog, or yad)."
+            .to_string(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2429,5 +2804,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_studio_lock_conflicts_and_managed_cmdline() {
+        assert!(is_studio_lock_conflict(
+            "Error: another Studio or managed world still holds this lock\nCaused by:\n  lock acquisition failed"
+        ));
+        assert!(!is_studio_lock_conflict("Error: port already in use"));
+
+        let args = vec![
+            "/nix/store/abc-dmrun-client/libexec/dmrun-client/dmrun".to_string(),
+            "studio".to_string(),
+            "--bind".to_string(),
+            "127.0.0.1".to_string(),
+            "--data".to_string(),
+            "/home/u/.local/share/dmrun-client/studio-data".to_string(),
+        ];
+        assert!(cmdline_matches_managed_studio(
+            &args,
+            "/home/u/.local/share/dmrun-client/studio-data",
+            "/home/u/.local/share/dmrun-client/studio-data"
+        ));
+        assert!(!cmdline_matches_managed_studio(
+            &args,
+            "/tmp/other-studio-data",
+            "/tmp/other-studio-data"
+        ));
+        let non_studio = vec!["dmrun".to_string(), "run".to_string(), "game.dme".to_string()];
+        assert!(!cmdline_matches_managed_studio(
+            &non_studio,
+            "/home/u/.local/share/dmrun-client/studio-data",
+            "/home/u/.local/share/dmrun-client/studio-data"
+        ));
     }
 }

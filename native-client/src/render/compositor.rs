@@ -390,6 +390,10 @@ struct ParticleAnchorEntry {
     tx: i32,
     ty: i32,
     abs: Option<[f32; 2]>,
+    /// True for `PLANE_MASTER`-hosted carriers (e.g. weather plates anchored at `CENTER,CENTER`)
+    /// whose particles should counter-shift opposite world camera movement instead of following
+    /// the player's viewport.
+    world_camera_locked: bool,
     px: f32,
     py: f32,
     plane: i32,
@@ -3288,6 +3292,9 @@ impl WgpuCompositor {
                                 &mut particle_anchors,
                             );
                             if particle_anchors.len() > before_pa {
+                                for pa in &mut particle_anchors[before_pa..] {
+                                    pa.world_camera_locked = true;
+                                }
                                 has_view_particles = true;
                             }
                             if carrier_dynamic {
@@ -3758,6 +3765,10 @@ impl WgpuCompositor {
         // every `((tx - origin) * 32.0) - cam` is exact in IEEE-754 float32, guaranteeing
         // adjacent 32×32 floor tiles share bit-identical edges with zero 1-ULP cracks.
         let [cam_x, cam_y] = quantize_cam_off(cam_off);
+        let world_cam = [
+            (camera.cx as f32) * tile + cam_x,
+            (camera.cy as f32) * tile + cam_y,
+        ];
         let origin_x = camera.cx - camera.rx;
         let origin_y = camera.cy - camera.ry;
         let has_glides = camera.has_active_glides(now_ms);
@@ -3769,6 +3780,7 @@ impl WgpuCompositor {
                 tx,
                 ty,
                 abs,
+                world_camera_locked,
                 px,
                 py,
                 plane,
@@ -3789,6 +3801,7 @@ impl WgpuCompositor {
                     pa.tx,
                     pa.ty,
                     pa.abs,
+                    pa.world_camera_locked,
                     pa.px,
                     pa.py,
                     pa.plane,
@@ -3807,10 +3820,18 @@ impl WgpuCompositor {
             if alpha <= 0.0 {
                 continue;
             }
-            let Some((dims, quads)) =
-                self.sprite_particles
-                    .step_and_emit(atom_id, &spec, now_ms, owner_tr)
-            else {
+            let anchor_world_cam = if world_camera_locked {
+                Some((world_cam, camera.cz))
+            } else {
+                None
+            };
+            let Some((dims, quads)) = self.sprite_particles.step_and_emit_with_camera(
+                atom_id,
+                &spec,
+                now_ms,
+                owner_tr,
+                anchor_world_cam,
+            ) else {
                 continue;
             };
             if quads.is_empty() {
@@ -8956,6 +8977,7 @@ fn collect_particle_anchors(
         tx: atom.x,
         ty: atom.y,
         abs,
+        world_camera_locked: false,
         px,
         py,
         plane,
@@ -9050,6 +9072,7 @@ fn collect_nested_particle_anchors(
                         tx: atom.x,
                         ty: atom.y,
                         abs,
+                        world_camera_locked: false,
                         px: cpx,
                         py: cpy,
                         plane: cpl,

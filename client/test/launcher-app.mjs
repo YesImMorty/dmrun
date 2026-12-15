@@ -2443,21 +2443,25 @@ test('LauncherApp hides Local Key auth when pubkey_auth is false, auto-switches 
   assert.match(mount.querySelector('.dm-feedback-box.err').textContent, /does not have local key fingerprint sign-in enabled/);
   app.setLocale('zh-Hans');
 
-  // 2. Selecting/opening server with pubkey_auth=false while on keypair tab hides Local Key and auto-switches to email.
+  // 2. Selecting/opening server with pubkey_auth=false while on keypair tab hides Local Key and returns to Quick.
   app.openAuthModal('https://email.station.example/play/');
   assert.equal(mount.querySelector('[data-auth-tab="keypair"]'), null, 'Local Key tab must be hidden when pubkey_auth=false');
   assert.equal(mount.querySelector('#dm-auth-pubkey-btn'), null, 'Local Key button must be hidden when pubkey_auth=false');
-  assert.equal(mount.querySelector('[data-auth-tab="email"]')?.getAttribute('aria-pressed'), 'true');
+  assert.equal(mount.querySelector('[data-auth-tab="quick"]')?.getAttribute('aria-pressed'), 'true');
 
-  // 3. Switching from keypair on pubkey station to token-only station auto-switches to token tab.
+  // 3. Switching from keypair on pubkey station to token-only station still offers Quick and manual token entry.
   app.openAuthModal('https://pubkey.station.example');
   mount.querySelector('[data-auth-tab="keypair"]').click();
   assert.equal(mount.querySelector('[data-auth-tab="keypair"]').getAttribute('aria-pressed'), 'true');
   app.openAuthModal('https://token.station.example');
   assert.equal(mount.querySelector('[data-auth-tab="keypair"]'), null);
-  assert.equal(mount.querySelector('[data-auth-tab="token"]')?.getAttribute('aria-pressed'), 'true');
+  assert.equal(mount.querySelector('[data-auth-tab="quick"]')?.getAttribute('aria-pressed'), 'true');
+  mount.querySelector('[data-auth-tab="token"]').click();
+  assert.ok(mount.querySelector('#dm-auth-token'));
+  mount.querySelector('[data-auth-tab="email"]').click();
+  assert.equal(mount.querySelector('#dm-auth-email-scope'), null, 'token-only station has no station email scope');
 
-  // 4. Live probe update disabling pubkey_auth while modal is open on Local Key auto-switches to email immediately.
+  // 4. Live probe update disabling pubkey_auth while modal is open on Local Key returns to Quick immediately.
   app.openAuthModal('https://pubkey.station.example');
   mount.querySelector('[data-auth-tab="keypair"]').click();
   assert.ok(mount.querySelector('#dm-auth-pubkey-btn'));
@@ -2470,7 +2474,7 @@ test('LauncherApp hides Local Key auth when pubkey_auth is false, auto-switches 
   }));
   assert.equal(mount.querySelector('[data-auth-tab="keypair"]'), null);
   assert.equal(mount.querySelector('#dm-auth-pubkey-btn'), null);
-  assert.equal(mount.querySelector('[data-auth-tab="email"]')?.getAttribute('aria-pressed'), 'true');
+  assert.equal(mount.querySelector('[data-auth-tab="quick"]')?.getAttribute('aria-pressed'), 'true');
 });
 
 test('web Download tab renders recent 5 historical versions and switches mirror URLs cleanly', (t) => {
@@ -3441,6 +3445,97 @@ test('Topbar GitHub repository link opens sernseek/dmrun in Web and Native modes
   );
 });
 
+test('auth modal isolates quick, email and token actions and probes the chosen station', (t) => {
+  const { document, window } = setupDom(t);
+  const sent = [];
+  const app = new LauncherApp({ doc: document, mount: document.getElementById('mount'),
+    adapter: new NativeLauncherAdapter(msg => sent.push(msg)), locale: 'en' });
+  t.after(() => app.dispose());
+  const find = selector => document.querySelector('#dm-auth-modal ' + selector);
+  const click = selector => find(selector).click();
+  const primary = () => {
+    assert.equal(document.querySelectorAll('#dm-auth-modal .dm-btn-primary').length, 1);
+    return find('.dm-btn-primary');
+  };
+  const address = 'https://station.example/play';
+  const state = { t: 'launcher_state', probes: { [address]: { online: true,
+    authConfig: { mode: 'email', passportHub: { enabled: true } } } } };
+  app.applyLauncherState(state);
+  app.openAuthModal('');
+  assert.ok(find('#dm-auth-target'));
+  click('[data-auth-tab=email]');
+  assert.equal(find('#dm-auth-email-scope'), null);
+  find('#dm-auth-target').value = address + '/';
+  click('.dm-auth-target-row button[type=submit]');
+  assert.equal(sent.at(-1).action, 'launcher_probe_server');
+  assert.deepEqual(sent.at(-1).payload, { address });
+  assert.equal(find('.dm-auth-station').textContent, 'station.example');
+  assert.equal(find('#dm-auth-target'), null);
+  click('#dm-auth-switch');
+  assert.equal(find('#dm-auth-target').value, address);
+  click('#dm-auth-switch');
+  assert.equal(find('#dm-auth-target'), null);
+  assert.equal(primary().id, 'dm-btn-byond-oneclick');
+  click('[data-auth-tab=email]');
+  assert.equal(find('#dm-btn-byond-oneclick'), null);
+  assert.equal(find('.dm-seg'), null);
+  assert.equal(find('[data-email-scope=hub]').checked, true);
+  const email = 'pilot@example.test';
+  for (const scope of ['hub', 'server']) {
+    const prefix = scope === 'hub' ? 'hub_' : '';
+    click('[data-email-scope=' + scope + ']');
+    for (const mode of ['login', 'register', 'reset']) {
+      if (mode !== 'login') click('[data-auth-mode=' + mode + ']');
+      const input = find('input[type=email]');
+      input.value = email;
+      input.dispatchEvent(new window.Event('input'));
+      find('input[type=password]').value = 'test-password';
+      if (mode !== 'login') {
+        click('.dm-auth-code button');
+        assert.deepEqual(sent.at(-1).payload, { kind: prefix + 'send_code', email, purpose: mode,
+          ...(scope === 'server' ? { address } : {}) });
+        find('.dm-auth-code input').value = '123456';
+      }
+      if (mode === 'register') find('input[maxlength="24"]').value = 'Pilot';
+      primary().click();
+      assert.deepEqual(sent.at(-1).payload, {
+        kind: prefix + (mode === 'reset' ? 'reset_password' : 'email_' + mode), address, email,
+        password: 'test-password', ...(mode === 'register' ? { key: 'Pilot' } : {}),
+        ...(mode !== 'login' ? { code: '123456' } : {}),
+      });
+      if (mode !== 'login') click('[data-auth-mode=login]');
+    }
+  }
+  click('[data-auth-tab=token]');
+  assert.equal(find('input[type=password]'), null);
+  assert.equal(find('#dm-btn-byond-oneclick'), null);
+  for (const [value, kind] of [['dmrp1.example', 'paste_passport'], ['test', 'paste_token']]) {
+    find('textarea').value = value;
+    primary().click();
+    assert.deepEqual(sent.at(-1).payload, { kind, value, address });
+  }
+
+  // No remaining one-click method after BYOND verification.
+  const verified = { ...state, hubAccount: { key: 'Pilot', byondVerified: true } };
+  app.applyLauncherState(verified);
+  app.openAuthModal(address);
+  assert.equal(find('[data-auth-tab=quick]'), null);
+  assert.equal(find('[data-auth-tab=email]').getAttribute('aria-pressed'), 'true');
+  primary();
+  const withProvider = { ...verified, hubExternalProviders: [{ id: 'portal', label: 'Portal' }] };
+  app.applyLauncherState(withProvider);
+  click('[data-hub-external-link]');
+  assert.deepEqual(sent.at(-1).payload, { kind: 'hub_external_start', mode: 'link', providerId: 'portal', address });
+  app.applyLauncherState({ ...withProvider, hubExternalPending: {
+    mode: 'link', providerId: 'portal', sessionId: 'pending', authorizeUrl: 'https://portal.example/login',
+  } });
+  assert.ok(find('#dm-btn-hub-external-reopen'));
+  assert.equal(find('[data-hub-external-link]'), null);
+  click('#dm-btn-hub-external-cancel');
+  assert.deepEqual(sent.at(-1).payload, { kind: 'hub_external_cancel' });
+  assert.ok(find('[data-hub-external-link]'));
+});
+
 test('Plan A+B unified auth modal renders Hub external SSO providers, Plan B SSO domains, and dispatches domain logout', (t) => {
   const { document } = setupDom(t);
   const sent = [];
@@ -3482,7 +3577,7 @@ test('Plan A+B unified auth modal renders Hub external SSO providers, Plan B SSO
           mode: 'email',
           sso: {
             enabled: true,
-            providerId: 'community-portal',
+            providerId: 'Community-PORTAL',
             domain: 'https://sso.community.example',
             entryUrl: 'auth/sso/feedback',
             loginUrl: 'https://sso.community.example/login',
@@ -3524,7 +3619,15 @@ test('Plan A+B unified auth modal renders Hub external SSO providers, Plan B SSO
 
   app.openAuthModal('https://play.community.example/s2');
 
-  // Tier 1 renders Hub External SSO login CTA dynamically (zero hardcoded brands)
+  // Different ID casing still yields a single community row and a local-only link.
+  assert.equal(document.querySelectorAll('#dm-auth-modal .dm-auth-provider').length, 1);
+  assert.equal(document.querySelectorAll('#dm-auth-modal .dm-btn-primary').length, 1);
+  assert.equal(document.querySelector('#dm-auth-modal input[type=password]'), null);
+  const fallback = document.querySelector('.dm-auth-fallback [data-sso-provider=server]');
+  assert.equal(fallback.textContent, '仅登录当前站点');
+  fallback.click();
+  assert.deepEqual(sent.at(-1).payload, { address: 'https://play.community.example/s2', action: 'entry' });
+
   const extBtn = document.querySelector('#dm-hub-external-providers [data-hub-external-provider="community-portal"]');
   assert.ok(extBtn, 'Hub external provider button must render in Tier 1 card');
   sent.length = 0;
@@ -3539,7 +3642,9 @@ test('Plan A+B unified auth modal renders Hub external SSO providers, Plan B SSO
     },
   );
 
-  // Tier 2 renders active Plan B SSO domain badge & 1-click domain sign-out
+  // The status strip and domain logout remain accessible outside Quick.
+  document.querySelector('[data-auth-tab=token]').click();
+  assert.equal(document.querySelector('[data-hub-external-provider]'), null);
   const domainLogout = document.querySelector('#dm-auth-sso-domains [data-sso-domain-logout="domain:https://sso.community.example|community-portal"]');
   assert.ok(domainLogout, 'Plan B active SSO domain badge and sign-out button must render');
   sent.length = 0;

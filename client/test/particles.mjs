@@ -165,3 +165,42 @@ assert.ok(ashZ.particles[0].position[2] > 100, `expected pz > 100, got ${ashZ.pa
 const ashOps = ashZ.ops(8050);
 assert.equal(ashOps.length, 1, 'non-perspective particle with pz > 100 must NOT be culled');
 assert.ok(ashOps[0].position[2] > 100);
+
+// World-camera-locked PLANE_MASTER weather emitters counter-shift opposite camera motion,
+// wrap seamlessly across the emitter box without interpolation streaks, and ignore teleports/z-jumps.
+const weather = new ParticleEmitter({
+  id: 20, width: 800, height: 800, spawning: 0, count: 10, lifespan: 300,
+  position: { gen: 'box', a: [-510, -256, 0], b: [400, 512, 0], rand: 0 },
+  bound1: [-1000, -1000, -1000], bound2: [1000, 1000, 1000],
+  icon: 'icons/effects/smoke.dmi', icon_state: 'chill_1',
+}, 0, rng);
+weather.worldCameraLocked = true;
+weather.burst(2, 0);
+weather.particles[0].position = [100, 50, 0];
+weather.particles[0].prevPosition = [104, 52, 0];
+weather.particles[0].justSpawned = false;
+weather.particles[1].position = [-500, 0, 0];
+weather.particles[1].prevPosition = [-496, 0, 0];
+weather.particles[1].justSpawned = false;
+
+// First sync only establishes baseline camera without shifting.
+assert.equal(weather.syncWorldCamera(320, 640, 2), false);
+assert.deepEqual(weather.particles[0].position, [100, 50, 0]);
+
+// Camera moves (+32, +16) -> particles counter-shift (-32, -16); trailing particle wraps by +910
+// from -532 to +378 and prevPosition shifts identically to +382 so frac=0.5 lands at +380 (no streak).
+assert.equal(weather.syncWorldCamera(352, 656, 2), true);
+assert.deepEqual(weather.particles[0].position, [68, 34, 0]);
+assert.deepEqual(weather.particles[0].prevPosition, [72, 36, 0]);
+assert.deepEqual(weather.particles[1].position, [378, -16, 0]);
+assert.deepEqual(weather.particles[1].prevPosition, [382, -16, 0]);
+const wrappedOps = weather.ops(50);
+assert.equal(wrappedOps.length, 2);
+assert.ok(Math.abs(wrappedOps[1].position[0] - 380) < 1e-6);
+
+// Teleport (> 512px) and Z-level change do not shift live particles.
+const frozenPos = weather.particles[0].position.slice();
+assert.equal(weather.syncWorldCamera(1200, 656, 2), false);
+assert.deepEqual(weather.particles[0].position, frozenPos);
+assert.equal(weather.syncWorldCamera(1232, 656, 3), false);
+assert.deepEqual(weather.particles[0].position, frozenPos);

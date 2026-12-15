@@ -102,6 +102,98 @@ function choice(value: string | ParticleChoices | undefined, random: () => numbe
   return choices[choices.length - 1]?.[0] ?? '';
 }
 
+/** Maximum per-frame world camera delta (in logical pixels) before treating the move as a teleport / z-jump. */
+const MAX_WORLD_CAMERA_SHIFT_PX = 512;
+/** Minimum wrap span on an axis before seamless toroidal recycling activates. */
+const MIN_WORLD_WRAP_SPAN_PX = 64;
+
+function extractValueBounds2D(value: ParticleValue | null | undefined): [number, number, number, number] | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? [value, value, value, value] : null;
+  }
+  if (Array.isArray(value)) {
+    const x = value[0] ?? 0;
+    const y = value[1] ?? 0;
+    return Number.isFinite(x) && Number.isFinite(y) ? [x, y, x, y] : null;
+  }
+  if (value && typeof value === 'object' && 'gen' in value) {
+    const kind = value.gen.toLowerCase();
+    if (kind === 'box' || kind === 'vector' || kind === 'num') {
+      const a = extractValueBounds2D(value.a);
+      const b = extractValueBounds2D(value.b);
+      if (!a || !b) return null;
+      return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+    }
+    if (kind === 'circle' || kind === 'sphere' || kind === 'square' || kind === 'cube') {
+      const maxAbs = (v: ParticleValue | undefined): number => {
+        if (typeof v === 'number' && Number.isFinite(v)) return Math.abs(v);
+        if (Array.isArray(v)) return v.reduce((m, n) => (Number.isFinite(n) ? Math.max(m, Math.abs(n)) : m), 0);
+        return 0;
+      };
+      const r = Math.max(maxAbs(value.a), maxAbs(value.b));
+      return Number.isFinite(r) && r > 0 ? [-r, -r, r, r] : null;
+    }
+  }
+  return null;
+}
+
+function wrapBox2D(spec: ParticleSpec): [number, number, number, number] {
+  const halfW = Math.max(1, spec.width ?? 100) * 0.5;
+  const halfH = Math.max(1, spec.height ?? 100) * 0.5;
+  let minX = -halfW, maxX = halfW, minY = -halfH, maxY = halfH;
+  const posBounds = extractValueBounds2D(spec.position);
+  if (posBounds) {
+    minX = Math.min(minX, posBounds[0]);
+    minY = Math.min(minY, posBounds[1]);
+    maxX = Math.max(maxX, posBounds[2]);
+    maxY = Math.max(maxY, posBounds[3]);
+  }
+  const b1 = extractValueBounds2D(spec.bound1);
+  if (b1) {
+    minX = Math.max(minX, b1[0]);
+    minY = Math.max(minY, b1[1]);
+  }
+  const b2 = extractValueBounds2D(spec.bound2);
+  if (b2) {
+    maxX = Math.min(maxX, b2[2]);
+    maxY = Math.min(maxY, b2[3]);
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+function invert2x2Delta(dx: number, dy: number, a: number, b: number, d: number, e: number): [number, number] {
+  const det = a * e - b * d;
+  if (Number.isFinite(det) && Math.abs(det) > 1e-5) {
+    return [(e * dx - b * dy) / det, (-d * dx + a * dy) / det];
+  }
+  return [dx, dy];
+}
+
+function worldDeltaToEmitterLocal(
+  dx: number,
+  dy: number,
+  specTransform?: readonly number[],
+  ownerTransform?: readonly [number, number, number, number, number, number],
+): [number, number] {
+  let lx = dx, ly = dy;
+  if (ownerTransform) {
+    [lx, ly] = invert2x2Delta(lx, ly, ownerTransform[0], ownerTransform[1], ownerTransform[3], ownerTransform[4]);
+  }
+  if (specTransform) {
+    if (specTransform.length === 6) {
+      [lx, ly] = invert2x2Delta(lx, ly, specTransform[0], specTransform[1], specTransform[3], specTransform[4]);
+    } else if ((specTransform.length === 16 || specTransform.length === 20) && !isPerspectiveMatrix(specTransform)) {
+      [lx, ly] = invert2x2Delta(lx, ly, specTransform[0], specTransform[1], specTransform[4], specTransform[5]);
+    }
+  }
+  return [lx, ly];
+}
+
+function wrapCoordinate(value: number, min: number, span: number): number {
+  const offset = value - min;
+  return min + ((offset % span) + span) % span;
+}
+
 /** A particle set is independent for every atom, even when its datum is shared. */
 export class ParticleEmitter {
   particles: Particle[] = [];
@@ -111,10 +203,77 @@ export class ParticleEmitter {
   private absorb = 0;
   private lastTick: number;
   private _frac = 0;
+  private lastWorldCam: { x: number; y: number; z: number | undefined } | null = null;
+  /** True for `PLANE_MASTER`-hosted emitters (e.g. weather plates anchored at `CENTER,CENTER`). */
+  public worldCameraLocked = false;
   /** Optional per-emitter live particle cap for massive weather sets (keeps density, bounds CPU/GPU). */
   public maxLive = Infinity;
   constructor(public spec: ParticleSpec, now: number, private random: () => number = Math.random) {
     this.lastTick = now;
+  }
+
+  /** Reset world-camera tracking when an emitter is no longer plane-master anchored. */
+  clearWorldCamera(): void {
+    this.lastWorldCam = null;
+  }
+
+  /**
+   * Counter-shift live particles in a `PLANE_MASTER`-anchored emitter opposite to world camera
+   * movement so screen-anchored weather (e.g. ash storms) stays grounded in world space instead
+   * of moving glued to the player's viewport. Trailing-edge particles wrap seamlessly to the
+   * leading edge with matching `prevPosition` offsets so sub-decisecond interpolation never streaks.
+   * Returns true when any live particle moved.
+   */
+  syncWorldCamera(
+    worldCamX: number,
+    worldCamY: number,
+    worldCamZ?: number,
+    ownerTransform?: readonly [number, number, number, number, number, number],
+  ): boolean {
+    if (!Number.isFinite(worldCamX) || !Number.isFinite(worldCamY)) {
+      this.lastWorldCam = null;
+      return false;
+    }
+    const prev = this.lastWorldCam;
+    let shifted = false;
+    if (prev && prev.z === worldCamZ) {
+      const dx = worldCamX - prev.x;
+      const dy = worldCamY - prev.y;
+      if ((dx !== 0 || dy !== 0)
+        && Math.abs(dx) <= MAX_WORLD_CAMERA_SHIFT_PX
+        && Math.abs(dy) <= MAX_WORLD_CAMERA_SHIFT_PX
+        && this.particles.length > 0) {
+        const [ldx, ldy] = worldDeltaToEmitterLocal(dx, dy, this.spec.transform, ownerTransform);
+        const [minX, minY, maxX, maxY] = wrapBox2D(this.spec);
+        const spanX = maxX - minX;
+        const spanY = maxY - minY;
+        const wrapX = spanX >= MIN_WORLD_WRAP_SPAN_PX;
+        const wrapY = spanY >= MIN_WORLD_WRAP_SPAN_PX;
+        for (const p of this.particles) {
+          p.position[0] -= ldx;
+          p.position[1] -= ldy;
+          if (p.prevPosition) {
+            p.prevPosition[0] -= ldx;
+            p.prevPosition[1] -= ldy;
+          }
+          if (wrapX && ((ldx > 0 && p.position[0] < minX) || (ldx < 0 && p.position[0] > maxX))) {
+            const wrapped = wrapCoordinate(p.position[0], minX, spanX);
+            const wrapDelta = wrapped - p.position[0];
+            p.position[0] = wrapped;
+            if (p.prevPosition) p.prevPosition[0] += wrapDelta;
+          }
+          if (wrapY && ((ldy > 0 && p.position[1] < minY) || (ldy < 0 && p.position[1] > maxY))) {
+            const wrapped = wrapCoordinate(p.position[1], minY, spanY);
+            const wrapDelta = wrapped - p.position[1];
+            p.position[1] = wrapped;
+            if (p.prevPosition) p.prevPosition[1] += wrapDelta;
+          }
+        }
+        shifted = true;
+      }
+    }
+    this.lastWorldCam = { x: worldCamX, y: worldCamY, z: worldCamZ };
+    return shifted;
   }
 
   /** Last computed sub-decisecond interpolation factor in [0, 1]. */

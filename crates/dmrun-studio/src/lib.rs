@@ -16,6 +16,8 @@ pub mod live_mapping;
 pub mod operator;
 mod preview;
 pub mod server;
+#[cfg(target_os = "linux")]
+pub mod xdg_portal;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -103,6 +103,95 @@ async function checkGameChrome(page) {
   assert.equal(await page.locator('#cmd').inputValue(), '');
 }
 
+async function checkAuthModal(page, host) {
+  const address = 'https://station.example/play';
+  const state = {
+    t: 'launcher_state',
+    probes: { [address]: { online: true, authConfig: {
+      mode: 'email', pubkeyAuth: true, passportHub: { enabled: true },
+      sso: { enabled: true, providerId: 'Portal', label: '社区账号', labelEn: 'Community', loginUrl: address },
+    } } },
+    sessions: { [address]: true },
+    hubExternalProviders: [{ id: 'portal', label: '社区账号', labelEn: 'Community' }],
+    ssoDomains: [{ domainKey: 'site:station.example|portal', providerId: 'portal',
+      label: '社区账号', labelEn: 'Community', key: 'Navigator', stations: [address] }],
+  };
+  const modal = page.locator('#dm-auth-modal');
+  for (const [width, height] of [[320, 420], [390, 844], [640, 360], [1440, 900]]) {
+    await page.setViewportSize({ width, height });
+    for (const theme of ['light', 'dark']) {
+      for (const locale of ['zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'ru', 'es']) {
+        const problems = await page.evaluate(({ theme, locale, address, state }) => {
+          const app = window.dmrunWebLauncher ?? window.dmrunNativeShell.launcher;
+          app.setLocale(locale);
+          app.setThemeMode(theme);
+          app.applyLauncherState(state);
+          app.openAuthModal(address);
+          const errors = [];
+          const check = (view, primaries = 1) => {
+            const card = document.getElementById('dm-auth-modal');
+            const body = card.querySelector('.dm-modal-body');
+            const head = card.querySelector('.dm-modal-head');
+            const bounds = card.getBoundingClientRect();
+            const top = head.getBoundingClientRect();
+            const bottom = body.getBoundingClientRect().bottom;
+            if (bounds.left < 0 || bounds.right > innerWidth || bounds.top < 0 || bounds.bottom > innerHeight ||
+                body.scrollWidth > body.clientWidth + 1 || head.scrollWidth > head.clientWidth + 1) errors.push(view + ' overflow');
+            if (body.scrollTop || body.firstElementChild.getBoundingClientRect().top < top.bottom + 5)
+              errors.push(view + ' clipped start');
+            if (card.querySelectorAll('.dm-btn-primary').length !== primaries) errors.push(view + ' primary count');
+            body.scrollTop = body.scrollHeight;
+            if (head.getBoundingClientRect().top !== top.top || body.lastElementChild.getBoundingClientRect().bottom > bottom - 5)
+              errors.push(view + ' clipped end');
+            body.scrollTop = 0;
+          };
+          for (const view of ['email', 'token', 'quick']) {
+            document.querySelector('[data-auth-tab="' + view + '"]').click();
+            check(view);
+            if (view === 'email') {
+              document.querySelector('[data-auth-mode=register]').click();
+              check('register');
+              document.querySelector('[data-auth-mode=login]').click();
+            }
+          }
+          if (document.querySelectorAll('#dm-auth-modal .dm-auth-provider').length !== 1 ||
+              !document.querySelector('#dm-auth-sso-domains') || !document.querySelector('.dm-auth-fallback'))
+            errors.push('missing or duplicated SSO');
+          if (innerWidth === 320) {
+            app.applyLauncherState({ ...state, hubByondPending: {
+              sessionId: 'test', byondUrl: 'byond://station.example', mode: 'login',
+            } });
+            check('BYOND');
+            app.applyLauncherState({ ...state, hubExternalPending: {
+              sessionId: 'test', providerId: 'portal', authorizeUrl: address, mode: 'login',
+            } });
+            check('external', 0);
+            app.applyLauncherState({ ...state, ssoPending: { address } });
+            check('SSO', 0);
+            app.applyLauncherState({ ...state, hubAccount: { key: 'Navigator', byondVerified: true } });
+            document.getElementById('dm-btn-open-bind-dmrun').click();
+            check('bind');
+          }
+          return errors;
+        }, { theme, locale, address, state });
+        if (problems.length) issues.push({ host, width, theme, locale, problems });
+        if (locale === 'zh-Hans' && [390, 1440].includes(width)) {
+          await capture(page, host + '-auth-' + theme + '-' + width);
+          if (output) {
+            await page.locator('[data-auth-tab=email]').click();
+            await capture(page, host + '-email-' + theme + '-' + width);
+          }
+        }
+      }
+    }
+  }
+  await page.keyboard.press('Escape');
+  assert.equal(await modal.count(), 0);
+  await page.evaluate(address => (window.dmrunWebLauncher ?? window.dmrunNativeShell.launcher).openAuthModal(address), address);
+  await page.mouse.click(40, 200);
+  assert.equal(await modal.count(), 0);
+}
+
 const browser = await chromium.launch({ executablePath: process.env.DMRUN_CHROMIUM || undefined });
 const issues = [];
 let layouts = 0;
@@ -401,12 +490,13 @@ try {
       await back.click();
       await page.locator('#dm-studio-embed').waitFor({ state: 'hidden' });
       await page.locator('.dm-lbody').waitFor();
-      await checkGameChrome(page);
     }
+    await checkAuthModal(page, host);
+    if (native) await checkGameChrome(page);
     await page.close();
   }
 } finally {
   await browser.close();
 }
 assert.deepEqual(issues, []);
-console.log('Verified ' + layouts + ' offline launcher layouts, mirror failure, retry, native game controls and transparent viewport.');
+console.log('Verified ' + layouts + ' offline launcher layouts, authentication in both themes, mirror failure, retry, native game controls and transparent viewport.');

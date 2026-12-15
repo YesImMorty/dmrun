@@ -13,3 +13,5 @@ pub mod ui_bridge;
 pub mod updater;
 pub mod webview;
 pub mod webview_ipc;
+#[cfg(target_os = "linux")]
+pub mod xdg_portal;

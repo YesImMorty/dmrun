@@ -333,12 +333,124 @@ pub struct EmittedParticleQuad {
     pub z_depth: f32,
 }
 
+/// Maximum per-frame world camera delta (in logical pixels) that counter-shifts
+/// `PLANE_MASTER`-anchored weather particles before treating the move as a teleport / z-jump.
+const MAX_WORLD_CAMERA_SHIFT_PX: f32 = 512.0;
+
+/// Minimum wrap span on an axis before seamless toroidal recycling activates.
+const MIN_WORLD_WRAP_SPAN_PX: f32 = 64.0;
+
+fn extract_val_bounds_2d(val: &ParticleVal) -> Option<([f32; 2], [f32; 2])> {
+    match val {
+        ParticleVal::Num(n) if n.is_finite() => Some(([*n, *n], [*n, *n])),
+        ParticleVal::Vec(v) => {
+            let x = v.first().copied().unwrap_or(0.0);
+            let y = v.get(1).copied().unwrap_or(0.0);
+            if x.is_finite() && y.is_finite() {
+                Some(([x, y], [x, y]))
+            } else {
+                None
+            }
+        }
+        ParticleVal::Generator { kind, a, b, .. } => match kind.as_str() {
+            "box" | "vector" | "num" => {
+                let (a_min, a_max) = extract_val_bounds_2d(a)?;
+                let (b_min, b_max) = extract_val_bounds_2d(b)?;
+                Some((
+                    [a_min[0].min(b_min[0]), a_min[1].min(b_min[1])],
+                    [a_max[0].max(b_max[0]), a_max[1].max(b_max[1])],
+                ))
+            }
+            "circle" | "sphere" | "square" | "cube" => {
+                let r_a = match a.as_ref() {
+                    ParticleVal::Num(n) if n.is_finite() => n.abs(),
+                    ParticleVal::Vec(v) => v.iter().copied().map(f32::abs).fold(0.0f32, f32::max),
+                    _ => 0.0,
+                };
+                let r_b = match b.as_ref() {
+                    ParticleVal::Num(n) if n.is_finite() => n.abs(),
+                    ParticleVal::Vec(v) => v.iter().copied().map(f32::abs).fold(0.0f32, f32::max),
+                    _ => 0.0,
+                };
+                let r = r_a.max(r_b);
+                if r.is_finite() && r > 0.0 {
+                    Some(([-r, -r], [r, r]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn wrap_box_2d(spec: &ParticleSpecParsed) -> ([f32; 2], [f32; 2]) {
+    let half_w = spec.width.max(1.0) * 0.5;
+    let half_h = spec.height.max(1.0) * 0.5;
+    let mut min_x = -half_w;
+    let mut max_x = half_w;
+    let mut min_y = -half_h;
+    let mut max_y = half_h;
+
+    if let Some(([sx0, sy0], [sx1, sy1])) = extract_val_bounds_2d(&spec.position) {
+        min_x = min_x.min(sx0);
+        max_x = max_x.max(sx1);
+        min_y = min_y.min(sy0);
+        max_y = max_y.max(sy1);
+    }
+    if let Some(([bx0, by0], _)) = extract_val_bounds_2d(&spec.bound1) {
+        min_x = min_x.max(bx0);
+        min_y = min_y.max(by0);
+    }
+    if let Some((_, [bx1, by1])) = extract_val_bounds_2d(&spec.bound2) {
+        max_x = max_x.min(bx1);
+        max_y = max_y.min(by1);
+    }
+    ([min_x, min_y], [max_x, max_y])
+}
+
+#[inline]
+fn invert_2x2_delta(dx: f32, dy: f32, a: f32, b: f32, d: f32, e: f32) -> [f32; 2] {
+    let det = a * e - b * d;
+    if det.is_finite() && det.abs() > 1e-5 {
+        [(e * dx - b * dy) / det, (-d * dx + a * dy) / det]
+    } else {
+        [dx, dy]
+    }
+}
+
+fn world_delta_to_emitter_local(
+    dx: f32,
+    dy: f32,
+    spec_tr: Option<&[f32]>,
+    owner_tr: Option<Affine2D>,
+) -> [f32; 2] {
+    let [mut lx, mut ly] = [dx, dy];
+    if let Some([a, b, _c, d, e, _f]) = owner_tr {
+        [lx, ly] = invert_2x2_delta(lx, ly, a, b, d, e);
+    }
+    if let Some(m) = spec_tr {
+        if m.len() == 6 {
+            [lx, ly] = invert_2x2_delta(lx, ly, m[0], m[1], m[3], m[4]);
+        } else if (m.len() == 16 || m.len() == 20)
+            && m[3] == 0.0
+            && m[7] == 0.0
+            && m[11] == 0.0
+        {
+            [lx, ly] = invert_2x2_delta(lx, ly, m[0], m[1], m[4], m[5]);
+        }
+    }
+    [lx, ly]
+}
+
 pub struct SpriteParticleEmitter {
     pub spec: ParticleSpecParsed,
     pub particles: Vec<LiveParticle>,
     pub max_live: usize,
     remainder: f64,
     last_tick_ms: f64,
+    last_world_cam: Option<([f32; 2], Option<i32>)>,
     rng: XorShift64,
 }
 
@@ -350,8 +462,80 @@ impl SpriteParticleEmitter {
             max_live: DEFAULT_MAX_LIVE_PARTICLES,
             remainder: 0.0,
             last_tick_ms: now_ms,
+            last_world_cam: None,
             rng: XorShift64::new(seed.max(1)),
         }
+    }
+
+    /// Counter-shift live particles in a `PLANE_MASTER`-anchored emitter (e.g. weather plates
+    /// anchored at `CENTER,CENTER`) by the opposite of the world camera displacement so the
+    /// storm stays grounded in world space instead of gliding with the player's viewport.
+    /// Particles pushed across the trailing edge wrap seamlessly to the leading edge, shifting
+    /// `prev_position` identically so sub-decisecond interpolation never streaks across screen.
+    pub fn sync_world_camera(
+        &mut self,
+        world_cam: Option<([f32; 2], Option<i32>)>,
+        owner_transform: Option<Affine2D>,
+    ) -> bool {
+        let Some((cur_pos, cur_cz)) = world_cam else {
+            self.last_world_cam = None;
+            return false;
+        };
+        if !cur_pos[0].is_finite() || !cur_pos[1].is_finite() {
+            self.last_world_cam = None;
+            return false;
+        }
+        let mut shifted = false;
+        if let Some((prev_pos, prev_cz)) = self.last_world_cam {
+            if cur_cz == prev_cz {
+                let dx = cur_pos[0] - prev_pos[0];
+                let dy = cur_pos[1] - prev_pos[1];
+                if (dx != 0.0 || dy != 0.0)
+                    && dx.abs() <= MAX_WORLD_CAMERA_SHIFT_PX
+                    && dy.abs() <= MAX_WORLD_CAMERA_SHIFT_PX
+                    && !self.particles.is_empty()
+                {
+                    let [ldx, ldy] = world_delta_to_emitter_local(
+                        dx,
+                        dy,
+                        self.spec.transform.as_deref(),
+                        owner_transform,
+                    );
+                    let ([min_x, min_y], [max_x, max_y]) = wrap_box_2d(&self.spec);
+                    let span_x = max_x - min_x;
+                    let span_y = max_y - min_y;
+                    let wrap_x = span_x >= MIN_WORLD_WRAP_SPAN_PX;
+                    let wrap_y = span_y >= MIN_WORLD_WRAP_SPAN_PX;
+                    for p in &mut self.particles {
+                        p.position[0] -= ldx;
+                        p.position[1] -= ldy;
+                        p.prev_position[0] -= ldx;
+                        p.prev_position[1] -= ldy;
+                        if wrap_x
+                            && ((ldx > 0.0 && p.position[0] < min_x)
+                                || (ldx < 0.0 && p.position[0] > max_x))
+                        {
+                            let wrapped = min_x + (p.position[0] - min_x).rem_euclid(span_x);
+                            let wrap_delta = wrapped - p.position[0];
+                            p.position[0] = wrapped;
+                            p.prev_position[0] += wrap_delta;
+                        }
+                        if wrap_y
+                            && ((ldy > 0.0 && p.position[1] < min_y)
+                                || (ldy < 0.0 && p.position[1] > max_y))
+                        {
+                            let wrapped = min_y + (p.position[1] - min_y).rem_euclid(span_y);
+                            let wrap_delta = wrapped - p.position[1];
+                            p.position[1] = wrapped;
+                            p.prev_position[1] += wrap_delta;
+                        }
+                    }
+                    shifted = true;
+                }
+            }
+        }
+        self.last_world_cam = Some((cur_pos, cur_cz));
+        shifted
     }
 
     #[inline]
@@ -625,6 +809,19 @@ impl SpriteParticleManager {
         now_ms: f64,
         owner_transform: Option<Affine2D>,
     ) -> Option<([f32; 2], Vec<EmittedParticleQuad>)> {
+        self.step_and_emit_with_camera(atom_id, spec_json, now_ms, owner_transform, None)
+    }
+
+    /// Touch & advance the emitter for `(atom_id, spec.id)`, optionally counter-shifting
+    /// `PLANE_MASTER`-anchored particles by world camera motion (`Some((world_cam, cz))`).
+    pub fn step_and_emit_with_camera(
+        &mut self,
+        atom_id: u64,
+        spec_json: &Value,
+        now_ms: f64,
+        owner_transform: Option<Affine2D>,
+        world_cam: Option<([f32; 2], Option<i32>)>,
+    ) -> Option<([f32; 2], Vec<EmittedParticleQuad>)> {
         let parsed = ParticleSpecParsed::from_json(spec_json)?;
         let key = (atom_id, parsed.id);
         self.seen_this_frame.insert(key);
@@ -637,6 +834,7 @@ impl SpriteParticleManager {
             SpriteParticleEmitter::new(parsed.clone(), now_ms - 100.0, seed)
         });
         emitter.update_spec(parsed);
+        emitter.sync_world_camera(world_cam, owner_transform);
         emitter.advance(now_ms);
         let quads = emitter.emit_quads(now_ms, owner_transform);
         Some((dims, quads))
@@ -1322,5 +1520,70 @@ mod tests {
             0.0, 0.0, 0.0, 1.0,
         ];
         assert!(project_particle([0.0, 0.0, -9.99], Some(&persp_near), None).is_none());
+    }
+
+    #[test]
+    fn world_camera_lock_counter_shifts_wraps_smoothly_and_ignores_teleports() {
+        let spec = ParticleSpecParsed::from_json(&json!({
+            "id": 201,
+            "width": 800,
+            "height": 800,
+            "count": 10,
+            "spawning": 0,
+            "lifespan": 300,
+            "position": { "gen": "box", "a": [-510, -256, 0], "b": [400, 512, 0] },
+            "bound1": [-1000, -1000, -1000],
+            "bound2": [1000, 1000, 1000],
+            "icon": "icons/effects/smoke.dmi",
+            "icon_state": "chill_1"
+        }))
+        .expect("valid weather spec");
+
+        let mut emitter = SpriteParticleEmitter::new(spec, 0.0, 7);
+        // Seed two deterministic live particles: one mid-screen, one near left trailing edge.
+        let mut p_mid = emitter.spawn_one();
+        p_mid.position = [100.0, 50.0, 0.0];
+        p_mid.prev_position = [104.0, 52.0, 0.0];
+        p_mid.just_spawned = false;
+
+        let mut p_edge = emitter.spawn_one();
+        p_edge.position = [-500.0, 0.0, 0.0];
+        p_edge.prev_position = [-496.0, 0.0, 0.0];
+        p_edge.just_spawned = false;
+        emitter.particles.push(p_mid);
+        emitter.particles.push(p_edge);
+
+        // First call establishes baseline camera without shifting.
+        assert!(!emitter.sync_world_camera(Some(([320.0, 640.0], Some(2))), None));
+        assert_eq!(emitter.particles[0].position[0], 100.0);
+
+        // Camera moves +32px east and +16px north -> particles counter-shift (-32, -16).
+        // Wrap box for ash_storm is [-510, 400] x [-400, 512] (span 910 x 912).
+        // p_edge shifts from -500 to -532 (< -510) -> wraps by +910 to +378, and prev_position
+        // shifts identically (-496 - 32 + 910 = +382) so midpoint interpolation has zero streak!
+        assert!(emitter.sync_world_camera(Some(([352.0, 656.0], Some(2))), None));
+        assert!((emitter.particles[0].position[0] - 68.0).abs() < 1e-4);
+        assert!((emitter.particles[0].position[1] - 34.0).abs() < 1e-4);
+        assert!((emitter.particles[0].prev_position[0] - 72.0).abs() < 1e-4);
+        assert!((emitter.particles[1].position[0] - 378.0).abs() < 1e-4);
+        assert!((emitter.particles[1].prev_position[0] - 382.0).abs() < 1e-4);
+        let quads = emitter.emit_quads(50.0, None);
+        assert_eq!(quads.len(), 2);
+        let wrapped_quad = quads
+            .iter()
+            .find(|q| q.rel_x > 300.0)
+            .expect("wrapped particle stays near right leading edge at frac=0.5");
+        assert!((wrapped_quad.rel_x - 380.0).abs() < 1e-4);
+
+        // Teleport (> 512px) or Z-level change must NOT counter-shift particles.
+        let before_pos = emitter.particles[0].position;
+        assert!(!emitter.sync_world_camera(Some(([1200.0, 656.0], Some(2))), None));
+        assert_eq!(emitter.particles[0].position, before_pos);
+        assert!(!emitter.sync_world_camera(Some(([1232.0, 656.0], Some(3))), None));
+        assert_eq!(emitter.particles[0].position, before_pos);
+
+        // Non-world-locked emitters (world_cam = None) are unaffected.
+        assert!(!emitter.sync_world_camera(None, None));
+        assert_eq!(emitter.particles[0].position, before_pos);
     }
 }

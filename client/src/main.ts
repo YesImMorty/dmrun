@@ -3394,6 +3394,7 @@ class Game {
     this.particleSlots.clear();
     this.subMapEmitters.clear();
     const maxLive = this.particleMaxLive(m);
+    let inPlaneMasterCarrier = false;
     flattenState.maptext = maptexts;
     flattenState.particles = (owner, spec, base, sequence, target) => {
       const key = `${owner}:${spec.id}`;
@@ -3402,6 +3403,7 @@ class Game {
       if (!emitter) { emitter = new ParticleEmitter(spec, now); this.emitters.set(key, emitter); }
       else emitter.spec = spec;
       emitter.maxLive = maxLive;
+      emitter.worldCameraLocked = inPlaneMasterCarrier;
       const width = Math.max(0, spec.width ?? 100), height = Math.max(0, spec.height ?? 100);
       const originX = base.px + TILE / 2, originY = base.py + TILE / 2;
       const clip = particleSurfaceClip(base, originX, originY, width, height);
@@ -3528,7 +3530,12 @@ class Game {
               rows: positions.map(() => [id, 0, 0, 3, name, carrier]) };
             this.screenRows.set(screen, placement);
           }
-          for (let i = 0; i < placement.rows.length; i++) addStatic(placement.rows[i], placement.positions[i], undefined);
+          inPlaneMasterCarrier = true;
+          try {
+            for (let i = 0; i < placement.rows.length; i++) addStatic(placement.rows[i], placement.positions[i], undefined);
+          } finally {
+            inPlaneMasterCarrier = false;
+          }
         }
         continue;
       }
@@ -4424,16 +4431,21 @@ class Game {
     let particleRevision: number | undefined;
     const particleAssetsChanged = this.emitters.size > 0 && this.particleAssetRevision !== assetRevision();
     if (particleAssetsChanged) this.particleAssetRevision = assetRevision();
+    const worldCamX = v.cx * TILE - this.cameraOffset[0];
+    const worldCamY = v.cy * TILE - this.cameraOffset[1];
     for (const emitter of this.emitters.values()) {
       emitter.maxLive = maxLive;
+      const bindings = this.particleSlots.get(emitter);
+      const cameraShifted = emitter.worldCameraLocked
+        ? emitter.syncWorldCamera(worldCamX, worldCamY, v.cz, bindings?.[0]?.baseLinear)
+        : (emitter.clearWorldCamera(), false);
       const stepped = emitter.advance(now);
       const live = emitter.hasLiveParticles();
       const burstDirty = this.dirtyParticleEmitters.delete(emitter);
-      if (!stepped && !live && !burstDirty && !particleAssetsChanged) continue;
+      if (!stepped && !live && !burstDirty && !cameraShifted && !particleAssetsChanged) continue;
       if (this.subMapEmitters.has(emitter)) particleLayout = true;
-      const bindings = this.particleSlots.get(emitter);
       if (!bindings?.length) {
-        if (!this.subMapEmitters.has(emitter) && (stepped || burstDirty)) particleLayout = true;
+        if (!this.subMapEmitters.has(emitter) && (stepped || burstDirty || cameraShifted)) particleLayout = true;
         continue;
       }
       const revision = particleRevision ?? (this.animationRevision + 1);
