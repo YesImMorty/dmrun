@@ -411,6 +411,7 @@ impl LiveMappingManager {
 
         let admin_token = generate_hex_token(24);
         let start_paused = req.start_paused.unwrap_or(true);
+        let map_override = resolve_launch_map_override(workspace_root, map_path.as_deref());
 
         // Stop any existing managed session before spawning the new one.
         self.stop();
@@ -424,6 +425,7 @@ impl LiveMappingManager {
             port,
             start_paused,
             &all_defines,
+            &map_override,
             &admin_token,
             Arc::clone(&boot_logs),
         ) {
@@ -601,7 +603,13 @@ impl LiveMappingManager {
             _ => None,
         };
 
+        let is_initializing = map_json
+            .and_then(|m| m.get("initializing"))
+            .and_then(Value::as_bool)
+            == Some(true);
+
         let status_str = match &map_probe {
+            ProbeResult::Ok(_) if is_initializing => "booting",
             ProbeResult::Ok(_) => "ready",
             ProbeResult::HttpStatus(404) if pub_json.is_some() => "ready",
             ProbeResult::HttpStatus(code @ (401 | 403)) => {
@@ -620,6 +628,12 @@ impl LiveMappingManager {
 
         if let Some(v) = map_json.and_then(|m| m.get("paused")) {
             obj.insert("paused".into(), v.clone());
+        }
+        if let Some(v) = map_json.and_then(|m| m.get("initializing")) {
+            obj.insert("initializing".into(), v.clone());
+        }
+        if let Some(v) = map_json.and_then(|m| m.get("station_z_levels")) {
+            obj.insert("station_z_levels".into(), v.clone());
         }
         if let Some(v) = first_field(map_json, pub_json, &["ticks", "tick", "tick_count"]) {
             obj.insert("ticks".into(), v.clone());
@@ -739,7 +753,7 @@ fn probe_server_readiness(base_url: &str, admin_token: Option<&str>) -> bool {
         STATUS_PROBE_TIMEOUT,
         admin_token,
     ) {
-        ProbeResult::Ok(_) => true,
+        ProbeResult::Ok(v) => v.get("initializing").and_then(Value::as_bool) != Some(true),
         ProbeResult::HttpStatus(404) => matches!(
             probe_json(&format!("{base_url}/status"), STATUS_PROBE_TIMEOUT, None),
             ProbeResult::Ok(_)
@@ -1133,6 +1147,96 @@ fn detect_live_web_client_dir(dmrun_bin: &Path, workspace_root: &Path) -> Option
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LaunchMapOverride {
+    None,
+    /// Trusted internal `-D FORCE_MAP="<stem>"` generated from a validated `_maps/<stem>.json` preset.
+    ForceMapDefine(String),
+    /// Explicit `--map <resolved_dmm>` flag for classic workspaces without `_maps/*.json` presets.
+    MapFile(PathBuf),
+}
+
+fn is_safe_preset_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem.len() <= 128
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn resolve_launch_map_override(
+    workspace_root: &Path,
+    map_path: Option<&str>,
+) -> LaunchMapOverride {
+    let Some(raw) = map_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return LaunchMapOverride::None;
+    };
+    let Ok(resolved_abs) = dmrun_atelier::resolve_sandboxed_path(workspace_root, raw) else {
+        return LaunchMapOverride::None;
+    };
+
+    let rel_norm = fs::canonicalize(workspace_root)
+        .ok()
+        .and_then(|canon_root| {
+            resolved_abs
+                .strip_prefix(&canon_root)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .map(|p| {
+            p.components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_else(|| {
+            raw.replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        });
+
+    let stations = dmrun_atelier::list_dmm_stations(workspace_root).stations;
+    let underscore_presets: Vec<&dmrun_atelier::DmmStationPreset> = stations
+        .iter()
+        .filter(|preset| preset.json_path.starts_with("_maps/"))
+        .collect();
+
+    if !underscore_presets.is_empty() {
+        for preset in &underscore_presets {
+            let matches_file = preset.files.iter().any(|f| {
+                let norm = f.replace('\\', "/");
+                let norm = norm.trim_start_matches("./");
+                norm == rel_norm
+                    || dmrun_atelier::resolve_sandboxed_path(workspace_root, f)
+                        .ok()
+                        .as_deref()
+                        == Some(resolved_abs.as_path())
+            });
+            if matches_file {
+                if let Some(stem) = Path::new(&preset.json_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                {
+                    if is_safe_preset_stem(stem) {
+                        return LaunchMapOverride::ForceMapDefine(format!("FORCE_MAP=\"{stem}\""));
+                    }
+                }
+            }
+        }
+        return LaunchMapOverride::None;
+    }
+
+    let is_dmm = resolved_abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dmm"));
+    if is_dmm && resolved_abs.is_file() {
+        LaunchMapOverride::MapFile(resolved_abs)
+    } else {
+        LaunchMapOverride::None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_managed_dmrun(
     dmrun_bin: &Path,
@@ -1142,6 +1246,7 @@ fn spawn_managed_dmrun(
     port: u16,
     start_paused: bool,
     defines: &[String],
+    map_override: &LaunchMapOverride,
     admin_token: &str,
     boot_logs: Arc<BootLogs>,
 ) -> anyhow::Result<ManagedChild> {
@@ -1164,6 +1269,16 @@ fn spawn_managed_dmrun(
     }
     for def in defines {
         cmd.arg("-D").arg(def);
+    }
+    match map_override {
+        LaunchMapOverride::None => {}
+        LaunchMapOverride::ForceMapDefine(def) => {
+            cmd.arg("-D").arg(def);
+        }
+        LaunchMapOverride::MapFile(path) => {
+            let clean_map = crate::strip_windows_verbatim_prefix(path.clone());
+            cmd.arg("--map").arg(clean_map);
+        }
     }
     cmd.current_dir(&clean_parent)
         .env("DMRUN_ADMIN_TOKEN", admin_token)
@@ -2269,5 +2384,248 @@ mod tests {
                 Some(crate::canonicalize_clean(&client_dir))
             );
         }
+    }
+
+    #[test]
+    fn status_forwards_station_z_levels_and_keeps_booting_while_initializing() {
+        const SECRET: &str = "init-probe-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Arc::new(
+            Server::from_listener_with_body_limit(listener, None, |_, _| Some(1 << 20)).unwrap(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let initializing = Arc::new(AtomicBool::new(true));
+
+        let srv = Arc::clone(&server);
+        let stop_flag = Arc::clone(&stop);
+        let init_flag = Arc::clone(&initializing);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                let url = req.url().to_string();
+                let is_init = init_flag.load(Ordering::SeqCst);
+                let body = if url == "/admin/map/status" {
+                    json!({
+                        "ok": true,
+                        "paused": !is_init,
+                        "initializing": is_init,
+                        "station_z_levels": if is_init { json!([]) } else { json!([2, 3]) },
+                        "ticks": if is_init { 5 } else { 40 },
+                        "maxx": 255,
+                        "maxy": 255,
+                        "maxz": 4,
+                        "snapshots": [],
+                    })
+                } else {
+                    json!({ "name": "Station", "players": 0 })
+                };
+                let resp = Response::from_string(body.to_string())
+                    .with_status_code(200)
+                    .with_header(
+                        Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8")
+                            .unwrap(),
+                    );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let mgr = LiveMappingManager::new();
+        let ws = tempfile::tempdir().unwrap();
+
+        // While initializing == true: start reports "booting", status reports "booting" + initializing=true.
+        let start_body = serde_json::to_vec(&json!({
+            "target_url": base_url,
+            "admin_token": SECRET,
+        }))
+        .unwrap();
+        let start_resp =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/start", "", &start_body, ws.path(), None);
+        assert_eq!(start_resp.status, 200);
+        assert_eq!(resp_json(&start_resp)["status"], "booting");
+
+        let st_boot =
+            mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+        assert_eq!(st_boot.status, 200);
+        let bj = resp_json(&st_boot);
+        assert_eq!(bj["status"], "booting");
+        assert_eq!(bj["initializing"], true);
+        assert_eq!(bj["paused"], false);
+        assert_eq!(bj["station_z_levels"], json!([]));
+
+        // Once initializing flips to false: status reports "ready" and forwards station_z_levels!
+        initializing.store(false, Ordering::SeqCst);
+        let st_ready =
+            mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+        assert_eq!(st_ready.status, 200);
+        let rj = resp_json(&st_ready);
+        assert_eq!(rj["status"], "ready");
+        assert_eq!(rj["initializing"], false);
+        assert_eq!(rj["paused"], true);
+        assert_eq!(rj["station_z_levels"], json!([2, 3]));
+
+        stop.store(true, Ordering::SeqCst);
+        server.unblock();
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn resolve_launch_map_override_selects_force_map_for_presets_and_map_flag_for_classic() {
+        // 1. TGStation-style workspace with `_maps/*.json` presets.
+        let tg_ws = tempfile::tempdir().unwrap();
+        let map_dir = tg_ws.path().join("_maps/map_files/MetaStation");
+        let ruin_dir = tg_ws.path().join("_maps/RandomRuins");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::create_dir_all(&ruin_dir).unwrap();
+        fs::write(map_dir.join("MetaStation.dmm"), "// dmm\n").unwrap();
+        fs::write(ruin_dir.join("ruin.dmm"), "// ruin\n").unwrap();
+        fs::write(
+            tg_ws.path().join("_maps/metastation.json"),
+            r#"{"map_name":"MetaStation","map_path":"map_files/MetaStation","map_file":"MetaStation.dmm"}"#,
+        )
+        .unwrap();
+        fs::write(
+            tg_ws.path().join("_maps/bad name.json"),
+            r#"{"map_name":"Bad","map_path":"RandomRuins","map_file":"ruin.dmm"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_launch_map_override(
+                tg_ws.path(),
+                Some("_maps/map_files/MetaStation/MetaStation.dmm")
+            ),
+            LaunchMapOverride::ForceMapDefine("FORCE_MAP=\"metastation\"".to_string())
+        );
+        // Backslash / ./ normalized forms also match.
+        assert_eq!(
+            resolve_launch_map_override(
+                tg_ws.path(),
+                Some("./_maps\\map_files\\MetaStation\\MetaStation.dmm")
+            ),
+            LaunchMapOverride::ForceMapDefine("FORCE_MAP=\"metastation\"".to_string())
+        );
+        // Unsafe preset stem (`bad name`) is rejected and does NOT fall back to `--map`.
+        assert_eq!(
+            resolve_launch_map_override(tg_ws.path(), Some("_maps/RandomRuins/ruin.dmm")),
+            LaunchMapOverride::None
+        );
+        // Sandbox escape is rejected.
+        assert_eq!(
+            resolve_launch_map_override(tg_ws.path(), Some("../../etc/passwd")),
+            LaunchMapOverride::None
+        );
+
+        // 2. Classic / starter-station workspace with NO `_maps/*.json` presets -> uses `--map <resolved_dmm>`.
+        let classic_ws = tempfile::tempdir().unwrap();
+        let classic_map = classic_ws.path().join("maps/deck1.dmm");
+        fs::create_dir_all(classic_map.parent().unwrap()).unwrap();
+        fs::write(&classic_map, "// classic dmm\n").unwrap();
+        let expected_abs = fs::canonicalize(&classic_map).unwrap();
+        assert_eq!(
+            resolve_launch_map_override(classic_ws.path(), Some("maps/deck1.dmm")),
+            LaunchMapOverride::MapFile(expected_abs)
+        );
+        // Non-existent or non-.dmm path returns None.
+        assert_eq!(
+            resolve_launch_map_override(classic_ws.path(), Some("maps/missing.dmm")),
+            LaunchMapOverride::None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_launch_passes_force_map_or_map_flag_for_edited_map() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let poll_logs = |mgr: &LiveMappingManager, ws: &Path| -> String {
+            for _ in 0..40 {
+                let r = mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws, None);
+                let j = resp_json(&r);
+                if j["status"] == "exited" && !j["boot_logs"].as_array().unwrap().is_empty() {
+                    return j["boot_logs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            String::new()
+        };
+
+        // 1. Preset workspace passes `-D FORCE_MAP="boxstation"`.
+        let tg_ws = tempfile::tempdir().unwrap();
+        fs::write(tg_ws.path().join("tgstation.dme"), "// dme\n").unwrap();
+        fs::create_dir_all(tg_ws.path().join("_maps/map_files/BoxStation")).unwrap();
+        fs::write(
+            tg_ws.path().join("_maps/map_files/BoxStation/BoxStation.dmm"),
+            "// box\n",
+        )
+        .unwrap();
+        fs::write(
+            tg_ws.path().join("_maps/boxstation.json"),
+            r#"{"map_name":"BoxStation","map_path":"map_files/BoxStation","map_file":"BoxStation.dmm"}"#,
+        )
+        .unwrap();
+        let fake_bin = tg_ws.path().join("fake-dmrun.sh");
+        fs::write(&fake_bin, "#!/bin/sh\necho \"ARGS:$*\"\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = LiveMappingManager::new();
+        let body = serde_json::to_vec(&json!({
+            "map_path": "_maps/map_files/BoxStation/BoxStation.dmm",
+        }))
+        .unwrap();
+        let resp = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            &body,
+            tg_ws.path(),
+            Some(&fake_bin),
+        );
+        assert_eq!(resp.status, 200);
+        let logs = poll_logs(&mgr, tg_ws.path());
+        assert!(
+            logs.contains("-D FORCE_MAP=\"boxstation\""),
+            "expected internal FORCE_MAP define in launch args, got: {logs}"
+        );
+        assert!(!logs.contains("--map "), "preset workspace must not pass --map: {logs}");
+
+        // 2. Classic workspace passes `--map <resolved_dmm>`.
+        let classic_ws = tempfile::tempdir().unwrap();
+        fs::write(classic_ws.path().join("station.dme"), "// classic\n").unwrap();
+        let dmm = classic_ws.path().join("arena.dmm");
+        fs::write(&dmm, "// arena\n").unwrap();
+        let fake_bin2 = classic_ws.path().join("fake-dmrun.sh");
+        fs::write(&fake_bin2, "#!/bin/sh\necho \"ARGS:$*\"\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_bin2, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let body2 = serde_json::to_vec(&json!({
+            "map_path": "arena.dmm",
+        }))
+        .unwrap();
+        let resp2 = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            &body2,
+            classic_ws.path(),
+            Some(&fake_bin2),
+        );
+        assert_eq!(resp2.status, 200);
+        let logs2 = poll_logs(&mgr, classic_ws.path());
+        let expected_dmm = fs::canonicalize(&dmm).unwrap();
+        assert!(
+            logs2.contains(&format!("--map {}", expected_dmm.display())),
+            "expected --map <dmm> in classic launch args, got: {logs2}"
+        );
+        assert!(!logs2.contains("FORCE_MAP"), "classic workspace must not pass FORCE_MAP: {logs2}");
     }
 }

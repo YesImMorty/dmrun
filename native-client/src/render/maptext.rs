@@ -43,7 +43,11 @@ const MAPTEXT_CROP_PIXEL_THRESHOLD: usize = 128 * 128;
 /// Fits comfortably inside a 2048x2048 Mega-Atlas page with 1px gutters so 480x480 / 608x480
 /// screentips can rasterize up to 3x-4x without clipping or aspect distortion.
 const MAX_MAPTEXT_DIM: u32 = 2040;
-const MAX_FONT_FILE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_FONT_FILE_BYTES: u64 = 36 * 1024 * 1024;
+/// Upper bound for local OS Super-OTC CJK collections (e.g. `SourceHanSans.ttc` ~112 MiB) when
+/// no smaller local CJK font is available. Network-supplied BYOND fonts still enforce
+/// `MAX_FONT_FILE_BYTES`.
+const MAX_SYSTEM_CJK_FONT_BYTES: u64 = 160 * 1024 * 1024;
 const MAX_WOFF_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,8 +241,11 @@ impl MaptextEngine {
     /// Construct a `MaptextEngine` with explicit glyph atlas side length (e.g. `2048` on
     /// `GpuMemoryTier::Low`) and raster RGBA cache byte cap (e.g. `16 MiB` on Low VRAM).
     pub fn with_memory_budget(glyph_atlas_size: usize, max_cache_bytes: usize) -> Self {
-        let cjk_fallback =
-            probe_system_cjk_ttf().map(|(n, b)| (n, Arc::new(FontData::from_owned(b))));
+        let cjk_fallback = probe_system_cjk_ttf().map(|(n, b, idx)| {
+            let mut fd = FontData::from_owned(b);
+            fd.index = idx;
+            (n, Arc::new(fd))
+        });
         Self {
             base_style: MaptextStyle::default(),
             skin_classes: HashMap::new(),
@@ -505,7 +512,7 @@ impl MaptextEngine {
 
             let mut cjk_key: Option<String> = None;
             if let Some((name, font_data)) = &self.cjk_fallback {
-                if is_parseable_sfnt(&font_data.font) {
+                if is_parseable_sfnt_face(&font_data.font, font_data.index) {
                     let key = format!("__cjk_{name}");
                     defs.font_data.insert(key.clone(), Arc::clone(font_data));
                     if let Some(prop) = defs.families.get_mut(&FontFamily::Proportional) {
@@ -2456,6 +2463,10 @@ fn parse_name_table(table: &[u8]) -> Vec<String> {
 }
 
 fn resolve_sfnt_offset(bytes: &[u8]) -> Option<usize> {
+    resolve_sfnt_offset_at(bytes, 0)
+}
+
+fn resolve_sfnt_offset_at(bytes: &[u8], face_index: u32) -> Option<usize> {
     if bytes.len() < 12 {
         return None;
     }
@@ -2464,13 +2475,22 @@ fn resolve_sfnt_offset(bytes: &[u8]) -> Option<usize> {
             return None;
         }
         let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if num_fonts == 0 {
+        if num_fonts == 0 || face_index >= num_fonts {
             return None;
         }
-        let off = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let off_pos = 12usize.checked_add((face_index as usize).checked_mul(4)?)?;
+        if off_pos + 4 > bytes.len() {
+            return None;
+        }
+        let off = u32::from_be_bytes([
+            bytes[off_pos],
+            bytes[off_pos + 1],
+            bytes[off_pos + 2],
+            bytes[off_pos + 3],
+        ]) as usize;
         (off + 12 <= bytes.len()).then_some(off)
     } else if matches!(&bytes[..4], [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true") {
-        Some(0)
+        (face_index == 0).then_some(0)
     } else {
         None
     }
@@ -2479,7 +2499,11 @@ fn resolve_sfnt_offset(bytes: &[u8]) -> Option<usize> {
 /// Validate that SFNT bytes contain the mandatory tables (`head`, `hhea`, `maxp`, `cmap` + outlines)
 /// so `epaint::Fonts::new` can NEVER panic on corrupt or stub font payloads.
 fn is_parseable_sfnt(bytes: &[u8]) -> bool {
-    let Some(off) = resolve_sfnt_offset(bytes) else {
+    is_parseable_sfnt_face(bytes, 0)
+}
+
+fn is_parseable_sfnt_face(bytes: &[u8], face_index: u32) -> bool {
+    let Some(off) = resolve_sfnt_offset_at(bytes, face_index) else {
         return false;
     };
     if off + 12 > bytes.len() {
@@ -2540,50 +2564,84 @@ fn is_parseable_sfnt(bytes: &[u8]) -> bool {
     has_head && has_hhea && has_maxp && has_cmap && has_hmtx && has_outlines
 }
 
-fn probe_system_cjk_ttf() -> Option<(String, Vec<u8>)> {
+fn load_valid_cjk_font(
+    path: &std::path::Path,
+    face_index: u32,
+    max_bytes: u64,
+) -> Option<(String, Vec<u8>, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let resolved_idx = if is_parseable_sfnt_face(&bytes, face_index) {
+        face_index
+    } else if face_index != 0 && is_parseable_sfnt_face(&bytes, 0) {
+        0
+    } else {
+        return None;
+    };
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cjk")
+        .to_string();
+    Some((name, bytes, resolved_idx))
+}
+
+fn probe_system_cjk_ttf() -> Option<(String, Vec<u8>, u32)> {
+    // Prefer dynamic OS discovery (`fc-match` on Linux/NixOS, plus Windows/macOS system CJK faces
+    // with exact `.ttc` face indices). Pass 1 prefers compact fonts (`<= MAX_FONT_FILE_BYTES`) so
+    // we don't map a 112 MiB Super-OTC when a 17 MiB CJK font is installed; Pass 2 accepts local
+    // Super-OTCs up to `MAX_SYSTEM_CJK_FONT_BYTES` so Chinese maptext never degrades to tofu boxes.
+    let discovered = crate::ui::theme::discover_system_cjk_fonts();
+    for (path, index) in &discovered {
+        if let Some(loaded) = load_valid_cjk_font(path, *index, MAX_FONT_FILE_BYTES) {
+            return Some(loaded);
+        }
+    }
+
     #[cfg(target_os = "windows")]
-    const CANDIDATES: &[&str] = &[
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\simsun.ttc",
-        "C:\\Windows\\Fonts\\simkai.ttf",
-        "C:\\Windows\\Fonts\\simfang.ttf",
-        "C:\\Windows\\Fonts\\arialuni.ttf",
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+        ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+        ("C:\\Windows\\Fonts\\simhei.ttf", 0),
+        ("C:\\Windows\\Fonts\\simsun.ttc", 0),
+        ("C:\\Windows\\Fonts\\simkai.ttf", 0),
+        ("C:\\Windows\\Fonts\\simfang.ttf", 0),
+        ("C:\\Windows\\Fonts\\arialuni.ttf", 0),
     ];
     #[cfg(target_os = "macos")]
-    const CANDIDATES: &[&str] = &[
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("/System/Library/Fonts/PingFang.ttc", 2),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+        ("/Library/Fonts/Arial Unicode.ttf", 0),
     ];
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    const CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.otf",
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/truetype/arphic/uming.ttc",
-        "/run/current-system/sw/share/X11/fonts/NotoSansCJKsc-Regular.otf",
-        "/run/current-system/sw/share/X11/fonts/DroidSansFallbackFull.ttf",
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf", 0),
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.otf", 0),
+        ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+        ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
+        ("/run/current-system/sw/share/X11/fonts/NotoSansCJKsc-Regular.otf", 0),
+        ("/run/current-system/sw/share/X11/fonts/DroidSansFallbackFull.ttf", 0),
     ];
 
-    for path in CANDIDATES {
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
-            continue;
+    for &(path, index) in CANDIDATES {
+        if let Some(loaded) =
+            load_valid_cjk_font(std::path::Path::new(path), index, MAX_FONT_FILE_BYTES)
+        {
+            return Some(loaded);
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        if is_parseable_sfnt(&bytes) {
-            let name = std::path::Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("cjk")
-                .to_string();
-            return Some((name, bytes));
+    }
+
+    for (path, index) in &discovered {
+        if let Some(loaded) = load_valid_cjk_font(path, *index, MAX_SYSTEM_CJK_FONT_BYTES) {
+            return Some(loaded);
         }
     }
     None
@@ -3044,5 +3102,29 @@ mod tests {
         assert!(engine.revision() > r0);
         // Stub non-parseable font must NOT panic when rasterize() builds FontDefinitions!
         assert!(engine.rasterize("<span>Safe</span>", 48.0, 16.0, 1.0).is_some());
+    }
+
+    #[test]
+    fn system_cjk_fallback_renders_distinct_chinese_glyphs_without_tofu() {
+        let mut engine = MaptextEngine::new();
+        if crate::ui::theme::discover_system_cjk_font().is_none() {
+            // Headless minimal CI containers without CJK fonts installed.
+            return;
+        }
+        assert!(
+            engine.cjk_fallback.is_some(),
+            "MaptextEngine must load the system CJK font discovered by theme::discover_system_cjk_font"
+        );
+        let a = engine
+            .rasterize(r#"<span style="color:#ffffff;font-size:14px">分</span>"#, 32.0, 24.0, 1.0)
+            .expect("CJK glyph 分 should rasterize");
+        let b = engine
+            .rasterize(r#"<span style="color:#ffffff;font-size:14px">秒</span>"#, 32.0, 24.0, 1.0)
+            .expect("CJK glyph 秒 should rasterize");
+        // Missing glyphs all render the exact same tofu `.notdef` box; real CJK glyphs must differ!
+        assert_ne!(
+            a.rgba, b.rgba,
+            "Distinct CJK characters (分 vs 秒) must rasterize to distinct bitmaps, not identical tofu boxes"
+        );
     }
 }

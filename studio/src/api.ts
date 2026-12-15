@@ -57,7 +57,7 @@ export const api = {
   onUnauthorized: () => {},
   // Registered only while the optional world editor is in memory.
   worldDraft: undefined as {
-    confirmSwitch(): boolean;
+    confirmSwitch(): boolean | Promise<boolean>;
     forget(): void;
     recovery(): HTMLElement | undefined;
   } | undefined,

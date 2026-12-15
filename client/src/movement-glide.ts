@@ -50,7 +50,10 @@ export function stepGlide(previous: StepGlide | undefined, dx: number, dy: numbe
   const remaining = previous ? Math.max(0, 1 - elapsed / previous.ms) : 0;
   // A burst after a suspended tab must not accumulate tiles of visual lag.
   const offset = (delta: number, prior: number) => Math.max(-1.5 * TILE, Math.min(1.5 * TILE, delta * TILE + prior * remaining));
-  const turned = authorityTime !== undefined && previous && previous.dx * dy !== previous.dy * dx;
+  // Integer pixel steps can alternate 8/9 on one diagonal axis without a
+  // turn. Only a change of heading should discard the old residual.
+  const sameHeading = !!previous && Math.sign(previous.dx) === Math.sign(dx) && Math.sign(previous.dy) === Math.sign(dy);
+  const turned = authorityTime !== undefined && previous && !sameHeading && previous.dx * dy !== previous.dy * dx;
   // Do not interpolate a diagonal shortcut across two confirmed legs of a turn.
   // The previous authoritative position is the starting point of the new leg.
   const ox = offset(dx, turned ? 0 : previous?.ox ?? 0);
@@ -58,60 +61,64 @@ export function stepGlide(previous: StepGlide | undefined, dx: number, dy: numbe
   const priorDist = turned ? 0 : Math.max(Math.abs(previous?.ox ?? 0), Math.abs(previous?.oy ?? 0)) * remaining;
   const totalDist = Math.max(Math.abs(ox), Math.abs(oy));
   const nominalSpeed = TILE / Math.max(1, tileMs);
-  const sameAxisDir = (a: number, b: number) => (a === 0 && b === 0) || (a !== 0 && b !== 0 && Math.sign(a) === Math.sign(b));
   const prevDist = previous ? Math.max(Math.abs(previous.dx), Math.abs(previous.dy)) * TILE : 0;
-  const sameDirection = !!previous && sameAxisDir(dx, previous.dx) && sameAxisDir(dy, previous.dy)
+  const sameDirection = sameHeading
     && prevDist > 0 && Math.abs(distance - prevDist) <= Math.max(2.5, prevDist * 0.35);
   const avgStepPx = sameDirection && previous?.avgStepPx !== undefined ? previous.avgStepPx * 0.8 + distance * 0.2 : distance;
   const continuous = sameDirection && Math.abs(elapsed - base) <= Math.min(base * .65, tickMs * 1.5);
-  const interval = base;
+  // Keep only the immediately preceding leg. The callback can be several
+  // milliseconds newer than the display timestamp, especially after decoding.
+  const before = previous && !previous.curved && sameDirection && previous.ms > 0 && elapsed < previous.ms + tickMs
+    ? { t0: previous.t0, ms: previous.ms, ox: previous.ox, oy: previous.oy,
+      dx: ox - previous.ox * remaining, dy: oy - previous.oy * remaining }
+    : undefined;
   // Server steps land on ticks. Cover the next tick boundary even on the
   // first fractional-tick step, then hold a constant linear velocity so
   // arrival jitter never causes speed-up / slow-down micro-jitter.
   const cushion = Math.min(tickMs, base / 3);
-  const tickBoundary = Math.ceil(base / tickMs) * tickMs;
+  const tickBoundary = Math.ceil(base / tickMs - 1e-6) * tickMs;
   // For multi-tick full-tile walking steps, keep the second-step jitter reserve
   // aligned with the steady-state 0.25-tick reserve so step 2 does not slow down
   // by 33% and cause a speed surge on step 3.
   const firstReserve = distance >= TILE && base >= tickMs * 2 ? Math.min(cushion, tickMs * 0.25) : cushion;
-  const paced = priorDist < 0.5
-    ? Math.min(base + firstReserve, Math.max(tickBoundary, base + firstReserve))
-    : Math.min(base + cushion, totalDist / nominalSpeed);
-  const authorityInterval = authorityTime !== undefined && previous?.authorityTime !== undefined &&
-    sameDirection
+  const paced = priorDist < 0.5 ? base + firstReserve : Math.min(base + cushion, totalDist / nominalSpeed);
+  const delta = authorityTime !== undefined && previous?.authorityTime !== undefined && sameDirection
     ? authorityTime - previous.authorityTime : undefined;
-  if (authorityTime !== undefined) {
-    // Read cadence from successful world positions. Browser dispatch jitter
-    // (including multiple messages drained on one turn) is not movement speed.
-    // A single long gap can be a pause at a wall, so only trust a repeated
-    // interval. Hold constant linear velocity once running so frame motion
-    // stays at a fixed speed even when packets arrive early or late.
-    const prior = previous?.authorityInterval;
-    if (authorityInterval !== undefined && prior !== undefined &&
-        authorityInterval >= tickMs - 1 && authorityInterval <= MAX_STEP_INTERVAL_MS &&
-        Math.abs(authorityInterval - prior) <= Math.max(1, Math.min(tickMs, Math.max(authorityInterval, prior) * 0.35))) {
-      const duration = Math.min(authorityInterval, prior) * 0.4 + Math.max(authorityInterval, prior) * 0.6;
-      const confirmedSpeed = Math.max(1, avgStepPx) / duration;
-      const pxPerMs = Math.abs(confirmedSpeed - nominalSpeed) <= nominalSpeed * 0.15 ? nominalSpeed : confirmedSpeed;
-      const reserve = tickMs * (duration <= tickMs + 1 ? 0.35 : duration > base + cushion ? 0.125 : 0.25);
-      const maxSpan = duration <= tickMs + 1 ? duration + tickMs * 0.65 : duration + reserve;
-      const linearMs = totalDist / pxPerMs;
-      const ms = priorDist < 0.5 ? Math.min(maxSpan, linearMs + reserve) : Math.min(maxSpan, linearMs);
-      let phaseMin: number | undefined;
-      let phaseMax: number | undefined;
-      if (duration <= tickMs + 1 && previous?.authorityTime !== undefined) {
-        const phase = now - authorityTime;
-        const last = previous.t0 - previous.authorityTime;
-        const shift = Math.abs(phase - last) > 2 * tickMs;
-        const decay = tickMs / 32;
-        phaseMin = Math.min(phase, (shift ? phase : previous.phaseMin ?? last) + decay);
-        phaseMax = Math.max(phase, (shift ? phase : previous.phaseMax ?? last) - decay);
-      }
-      return { ox, oy, ms: Math.max(1, ms), t0: now, dx, dy, interval: duration, avgStepPx, authorityTime, authorityInterval: duration, phaseMin, phaseMax };
-    }
+  const authorityInterval = delta !== undefined && delta >= tickMs - 1 && delta <= MAX_STEP_INTERVAL_MS
+    ? delta : undefined;
+  let phaseMin: number | undefined, phaseMax: number | undefined;
+  let early = 0;
+  if (authorityInterval !== undefined && authorityTime !== undefined && previous?.authorityTime !== undefined) {
+    const phase = now - authorityTime;
+    const last = previous.t0 - previous.authorityTime;
+    const shift = Math.abs(phase - last) > 2 * tickMs;
+    const decay = tickMs / 32;
+    phaseMin = Math.min(phase, (shift ? phase : previous.phaseMin ?? last) + decay);
+    phaseMax = Math.max(phase, (shift ? phase : previous.phaseMax ?? last) - decay);
+    early = phaseMax - phase;
   }
-  const ms = continuous ? paced : Math.min(base + cushion, Math.max(tickBoundary, base) * totalDist / Math.max(1, distance));
-  return { ox, oy, ms: Math.max(1, Math.min(base + cushion, ms)), t0: now, dx, dy, interval, avgStepPx, authorityTime, authorityInterval };
+  // Trust two compatible server intervals. Arrival jitter only changes the
+  // room allowed for carrying residual distance, never the learned velocity.
+  const prior = previous?.authorityInterval;
+  let interval = base;
+  let ms = continuous ? paced : Math.min(base + cushion, tickBoundary * totalDist / Math.max(1, distance));
+  let learned = authorityInterval;
+  if (authorityInterval !== undefined && prior !== undefined &&
+      Math.abs(authorityInterval - prior) <= Math.max(1, Math.min(tickMs, Math.max(authorityInterval, prior) * 0.35))) {
+    interval = learned = prior + (authorityInterval - prior) * 0.5;
+    const confirmedSpeed = avgStepPx / interval;
+    // Whole tiles have no pixel-stride rounding. Even a small persistent
+    // speed mismatch drains the reserve and causes a stop every few steps.
+    const stableTiles = distance === TILE && prevDist === TILE && Math.abs(authorityInterval - prior) <= 1;
+    const pxPerMs = stableTiles || Math.abs(confirmedSpeed - nominalSpeed) > nominalSpeed * 0.15 ? confirmedSpeed : nominalSpeed;
+    const everyTick = interval <= tickMs + 1;
+    const reserve = tickMs * (everyTick ? 0.35 : interval > base + cushion ? 0.125 : 0.25);
+    const extra = everyTick ? tickMs * 0.65
+      : Math.abs(interval - base) > cushion ? reserve : Math.min(tickMs, interval * 0.5, reserve + early);
+    ms = Math.min(interval + extra, priorDist < 0.5 ? interval + reserve : totalDist / pxPerMs);
+  }
+  return { ox, oy, ms: Math.max(1, Math.min(MAX_STEP_INTERVAL_MS, ms)), t0: now,
+    dx, dy, interval, avgStepPx, authorityTime, authorityInterval: learned, phaseMin, phaseMax, before };
 }
 
 /** Instantaneous visual velocity `[vx, vy]` in pixels per millisecond at `now`. */

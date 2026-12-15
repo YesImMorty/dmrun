@@ -1,5 +1,6 @@
 import { el, toast } from "../tools-host";
 import type { AtlasManager } from "./atlas";
+import { createDragGrip } from "./floating-panel";
 import { clonePrefab, cloneStack, makePrefab, parseNumericVar } from "./map-doc";
 import type { PrefabDto, ProjectIndexV2 } from "./project-types";
 import { drawThumbCanvas } from "./tree";
@@ -135,12 +136,14 @@ export interface HotbarCallbacks {
 
 export class MappingHotbar {
   readonly root: HTMLElement;
+  readonly headEl: HTMLElement;
   private pageTabsEl: HTMLElement;
   private slotsEl: HTMLElement;
 
   private pages: HotbarPage[] = [];
   private activePageIdx = 0;
   private activeSlotIdx = -1;
+  private draggingSlotIdx: number | null = null;
   private unwatchAtlas: () => void;
   private thumbRaf = 0;
   private userCustomized = false;
@@ -173,7 +176,11 @@ export class MappingHotbar {
     addPageBtn.title = tr("newHotbarPage");
     addPageBtn.onclick = () => this.addCustomPage();
 
-    const topBar = el("div", "wb-hb-head", prevBtn, this.pageTabsEl, nextBtn, addPageBtn, storeBtn);
+    const dragGrip = createDragGrip();
+    dragGrip.title = tr("dragPanelTip");
+    const topBar = el("div", "wb-hb-head", dragGrip, prevBtn, this.pageTabsEl, nextBtn, addPageBtn, storeBtn);
+    topBar.title = tr("dragPanelTip");
+    this.headEl = topBar;
     this.root = el("div", "wb-hotbar", topBar, this.slotsEl);
 
     this.loadPages();
@@ -366,6 +373,7 @@ export class MappingHotbar {
       );
       btn.type = "button";
       btn.dataset.slot = String(i);
+      btn.draggable = !!slot;
 
       const keyCap = el("span", "wb-hb-key mono", String(i + 1));
 
@@ -407,17 +415,67 @@ export class MappingHotbar {
         }
       };
 
-      // Drag-and-drop from TypeTreePanel
+      if (slot) {
+        btn.ondragstart = (e) => {
+          this.draggingSlotIdx = i;
+          btn.classList.add("is-dragging");
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "copyMove";
+            e.dataTransfer.setData("application/x-dmrun-hotbar-slot", String(i));
+            if (slot.kind === "prefab") {
+              e.dataTransfer.setData("application/x-dmrun-prefab", JSON.stringify({ path: slot.prefab.path }));
+              e.dataTransfer.setData("text/plain", slot.prefab.path);
+            }
+          }
+        };
+        btn.ondragend = () => {
+          this.draggingSlotIdx = null;
+          btn.classList.remove("is-dragging");
+          for (const node of this.slotsEl.querySelectorAll(".is-drop")) {
+            node.classList.remove("is-drop");
+          }
+        };
+      }
+
+      // Drag-and-drop: reorder hotbar slots or drop prefab from TypeTreePanel
       btn.ondragover = (e) => {
         e.preventDefault();
-        btn.classList.add("is-drop");
+        if (e.dataTransfer) {
+          const isReorder =
+            this.draggingSlotIdx !== null ||
+            Array.from(e.dataTransfer.types ?? []).includes("application/x-dmrun-hotbar-slot");
+          e.dataTransfer.dropEffect = isReorder ? "move" : "copy";
+        }
+        if (this.draggingSlotIdx !== i) {
+          btn.classList.add("is-drop");
+        }
       };
       btn.ondragleave = () => btn.classList.remove("is-drop");
       btn.ondrop = (e) => {
         e.preventDefault();
         btn.classList.remove("is-drop");
+        if (!page) return;
+        const rawSlot = e.dataTransfer?.getData("application/x-dmrun-hotbar-slot");
+        const hasSlotReorder = (rawSlot !== undefined && rawSlot !== "") || this.draggingSlotIdx !== null;
+        if (hasSlotReorder) {
+          const srcIdx = rawSlot !== undefined && rawSlot !== "" ? Number(rawSlot) : this.draggingSlotIdx!;
+          this.draggingSlotIdx = null;
+          if (Number.isInteger(srcIdx) && srcIdx >= 0 && srcIdx < SLOTS_PER_PAGE && srcIdx !== i) {
+            const tmp = page.slots[srcIdx];
+            page.slots[srcIdx] = page.slots[i];
+            page.slots[i] = tmp;
+            if (this.activeSlotIdx === srcIdx) {
+              this.activeSlotIdx = i;
+            } else if (this.activeSlotIdx === i) {
+              this.activeSlotIdx = srcIdx;
+            }
+            this.savePages();
+            this.render();
+          }
+          return;
+        }
         const raw = e.dataTransfer?.getData("application/x-dmrun-prefab");
-        if (!raw || !page) return;
+        if (!raw) return;
         try {
           const data = JSON.parse(raw) as { path?: string };
           if (data.path && data.path.startsWith("/")) {

@@ -100,10 +100,10 @@ function artifactOsIconSvg(kind: DownloadArtifactKind): { icon: string; name: st
 type AuthTab = 'quick' | 'keypair' | 'email' | 'token';
 
 /**
- * Strictly validate that a URL from embedded Studio `dmrun:open-native-game` points to a
- * loopback HTTP server (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or
- * `http://[::1]:<port>`). Rejects non-loopback hosts, non-HTTP schemes, credentials, and
- * portless origins.
+ * Strictly validate that a URL from embedded Studio (`dmrun:open-native-game` or
+ * `dmrun:open-external-url`) points to a loopback HTTP server (`http://127.0.0.1:<port>`,
+ * `http://localhost:<port>`, or `http://[::1]:<port>`). Rejects non-loopback hosts, non-HTTP
+ * schemes, credentials, and portless origins.
  */
 export function parseLoopbackLiveGameUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -247,6 +247,7 @@ export class LauncherApp {
   private studioModalToken = '';
   private studioModalBusy = false;
   private studioModalError: string | null = null;
+  private confirmDiscardModal: { message: string; onConfirm: () => void } | null = null;
 
   // Containers
   private readonly barEl: HTMLElement;
@@ -481,6 +482,12 @@ export class LauncherApp {
           playerName: sanitizeLiveMappingPlayerName(data.playerName),
           title: sanitizeLiveMappingTitle(data.title),
         });
+      } else if (data.type === 'dmrun:open-external-url') {
+        if (this.adapter.mode !== 'native') return;
+        if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;
+        const loopbackUrl = parseLoopbackLiveGameUrl(data.url);
+        if (!loopbackUrl) return;
+        this.adapter.openExternal(loopbackUrl);
       }
     }, { signal: this.listeners.signal });
 
@@ -591,17 +598,23 @@ export class LauncherApp {
 
   openStudioSubView(subView: 'hub' | 'local' | 'host'): void {
     const targetTab: LauncherTab = this.adapter.mode === 'web' ? 'features' : 'studio';
-    if (this.embeddedStudio && !this.closeEmbeddedStudio()) return;
-    this.tab = targetTab;
-    this.studioSubView = subView;
-    if (this.adapter.mode === 'native') {
-      if (subView === 'local' && this.state.local.entries.length === 0) {
-        this.adapter.scanLocal({});
-      } else if (subView === 'host' && !this.hostFleetRemote && this.state.studio.fleet.instances.length === 0 && !this.state.studio.fleet.loading) {
-        this.adapter.refreshStudio({ workspace: this.workspaceInput || this.state.studio.workspace, remote: false });
+    const apply = () => {
+      this.tab = targetTab;
+      this.studioSubView = subView;
+      if (this.adapter.mode === 'native') {
+        if (subView === 'local' && this.state.local.entries.length === 0) {
+          this.adapter.scanLocal({});
+        } else if (subView === 'host' && !this.hostFleetRemote && this.state.studio.fleet.instances.length === 0 && !this.state.studio.fleet.loading) {
+          this.adapter.refreshStudio({ workspace: this.workspaceInput || this.state.studio.workspace, remote: false });
+        }
       }
+      this.render();
+    };
+    if (this.embeddedStudio) {
+      this.requestConfirmCloseEmbeddedStudio(apply);
+      return;
     }
-    this.render();
+    apply();
   }
 
   selectTab(tab: LauncherTab): void {
@@ -615,22 +628,28 @@ export class LauncherApp {
         ? 'hub'
         : this.studioSubView;
     const hadEmbed = this.embeddedStudio !== null;
-    if (hadEmbed && !this.closeEmbeddedStudio()) return;
-    const tabChanged = this.tab !== resolved;
-    const subChanged = this.studioSubView !== nextSubView;
-    if (!tabChanged && !subChanged) {
-      if (hadEmbed) this.render();
+    const apply = () => {
+      const tabChanged = this.tab !== resolved;
+      const subChanged = this.studioSubView !== nextSubView;
+      if (!tabChanged && !subChanged) {
+        if (hadEmbed) this.render();
+        return;
+      }
+      this.tab = resolved;
+      this.studioSubView = nextSubView;
+      if (isHostAlias && this.adapter.mode === 'native') {
+        if (this.state.local.entries.length === 0) this.adapter.scanLocal({});
+        if (!this.hostFleetRemote && this.state.studio.fleet.instances.length === 0 && !this.state.studio.fleet.loading) {
+          this.adapter.refreshStudio({ workspace: this.workspaceInput || this.state.studio.workspace, remote: false });
+        }
+      }
+      this.render();
+    };
+    if (hadEmbed) {
+      this.requestConfirmCloseEmbeddedStudio(apply);
       return;
     }
-    this.tab = resolved;
-    this.studioSubView = nextSubView;
-    if (isHostAlias && this.adapter.mode === 'native') {
-      if (this.state.local.entries.length === 0) this.adapter.scanLocal({});
-      if (!this.hostFleetRemote && this.state.studio.fleet.instances.length === 0 && !this.state.studio.fleet.loading) {
-        this.adapter.refreshStudio({ workspace: this.workspaceInput || this.state.studio.workspace, remote: false });
-      }
-    }
-    this.render();
+    apply();
   }
 
   getDetectedOs(): DetectedOs {
@@ -655,22 +674,28 @@ export class LauncherApp {
     const returnSubView: 'hub' | 'host' = persona === 'operator' ? 'host' : 'hub';
     const title = msg.title?.trim() || this.studioPersonaTitle(persona);
     const prevUrl = this.embeddedStudio?.url;
-    if (prevUrl && prevUrl !== decoratedUrl && !this.closeEmbeddedStudio()) return;
-    this.closeModals();
-    this.stopHeroRotation();
-    this.tab = returnTab;
-    this.studioSubView = returnSubView;
-    this.embeddedStudio = {
-      url: decoratedUrl,
-      persona,
-      title,
-      rawUrl: msg.rawUrl?.trim() || undefined,
-      loading: prevUrl !== decoratedUrl,
-      returnTab,
-      returnSubView,
+    const apply = () => {
+      this.closeModals();
+      this.stopHeroRotation();
+      this.tab = returnTab;
+      this.studioSubView = returnSubView;
+      this.embeddedStudio = {
+        url: decoratedUrl,
+        persona,
+        title,
+        rawUrl: msg.rawUrl?.trim() || undefined,
+        loading: prevUrl !== decoratedUrl,
+        returnTab,
+        returnSubView,
+      };
+      this.renderTitlebar();
+      this.renderEmbeddedStudio(prevUrl !== decoratedUrl);
     };
-    this.renderTitlebar();
-    this.renderEmbeddedStudio(prevUrl !== decoratedUrl);
+    if (prevUrl && prevUrl !== decoratedUrl) {
+      this.requestConfirmCloseEmbeddedStudio(apply);
+      return;
+    }
+    apply();
   }
 
   // A map may also have been edited after entering through DMI, GAGS or
@@ -699,12 +724,46 @@ export class LauncherApp {
     sync();
   }
 
-  closeEmbeddedStudio(): boolean {
+  private openConfirmDiscardModal(message: string, onConfirm: () => void): void {
+    this.openMenu = null;
+    this.authModalAddress = null;
+    this.quickOpen = false;
+    this.studioModalPersona = null;
+    this.dossierAddress = null;
+    this.addStationModalOpen = false;
+    this.changelogModalOpen = false;
+    this.confirmDiscardModal = { message, onConfirm };
+    this.renderModal();
+  }
+
+  private requestConfirmCloseEmbeddedStudio(onClosed: () => void): boolean {
+    if (!this.embeddedStudio) {
+      onClosed();
+      return true;
+    }
+    const warning = this.studioDiscardPrompt();
+    if (!warning) {
+      this.closeEmbeddedStudio({ force: true });
+      onClosed();
+      return true;
+    }
+    this.openConfirmDiscardModal(warning, onClosed);
+    return false;
+  }
+
+  closeEmbeddedStudio(options?: { force?: boolean }): boolean {
     if (!this.embeddedStudio) return true;
     const frame = this.studioEmbedEl.querySelector<HTMLIFrameElement>('#dm-studio-embed-frame');
     // Removing an iframe does not reliably fire beforeunload.
-    const warning = this.studioDiscardPrompt();
-    if (warning && !this.win.confirm(warning)) return false;
+    if (!options?.force) {
+      const warning = this.studioDiscardPrompt();
+      if (warning) {
+        this.openConfirmDiscardModal(warning, () => {
+          this.renderTitlebar();
+        });
+        return false;
+      }
+    }
     this.trackStudioDraft();
     if (frame) {
       try { frame.src = 'about:blank'; } catch { /* ignore */ }
@@ -753,11 +812,13 @@ export class LauncherApp {
     backBtn.addEventListener('click', () => {
       const targetTab = cur.returnTab;
       const targetSub = cur.returnSubView;
-      if (!this.closeEmbeddedStudio()) return;
-      this.tab = targetTab;
-      this.studioSubView = targetSub;
-      this.render();
-      this.bodyEl.querySelector<HTMLButtonElement>(`button[data-studio-persona="${cur.persona}"]`)?.focus();
+      const targetPersona = cur.persona;
+      this.requestConfirmCloseEmbeddedStudio(() => {
+        this.tab = targetTab;
+        this.studioSubView = targetSub;
+        this.render();
+        this.bodyEl.querySelector<HTMLButtonElement>(`button[data-studio-persona="${targetPersona}"]`)?.focus();
+      });
     });
 
     const sep = this.doc.createElement('span');
@@ -1288,6 +1349,7 @@ export class LauncherApp {
     this.dossierAddress = null;
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
     this.setAuthTarget(target);
     if (target && !this.getProbeFor(target)) {
       this.adapter.probeServer(target);
@@ -1304,6 +1366,7 @@ export class LauncherApp {
     this.studioModalPersona = null;
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
     this.dossierAddress = target;
     this.renderModal();
   }
@@ -1315,6 +1378,7 @@ export class LauncherApp {
     this.studioModalPersona = null;
     this.dossierAddress = null;
     this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
     this.addStationModalOpen = true;
     this.renderModal();
     const input = this.modalBackEl.querySelector<HTMLInputElement>('#dm-add-station-name');
@@ -1328,6 +1392,7 @@ export class LauncherApp {
     this.studioModalPersona = null;
     this.dossierAddress = null;
     this.addStationModalOpen = false;
+    this.confirmDiscardModal = null;
     this.changelogModalOpen = true;
     this.renderModal();
   }
@@ -1339,6 +1404,7 @@ export class LauncherApp {
     this.dossierAddress = null;
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
     this.quickOpen = true;
     this.quickQuery = '';
     this.renderModal();
@@ -1356,6 +1422,7 @@ export class LauncherApp {
     this.dossierAddress = null;
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
     this.studioModalPersona = persona;
     this.studioModalUrl = (opts?.initialUrl || this.remoteStudioUrl || 'http://127.0.0.1:8394').trim();
     this.studioModalToken = opts?.initialToken ?? this.remoteStudioToken;
@@ -1380,6 +1447,7 @@ export class LauncherApp {
     this.dossierAddress = null;
     this.addStationModalOpen = false;
     this.changelogModalOpen = false;
+    this.confirmDiscardModal = null;
     this.studioModalBusy = false;
     this.studioModalError = null;
     this.hubBindFormOpen = false;
@@ -1492,7 +1560,8 @@ export class LauncherApp {
       this.studioModalPersona !== null ||
       this.dossierAddress !== null ||
       this.addStationModalOpen ||
-      this.changelogModalOpen
+      this.changelogModalOpen ||
+      this.confirmDiscardModal !== null
     );
   }
 
@@ -1597,7 +1666,7 @@ export class LauncherApp {
     this.renderBody();
     if (this.hasOpenModal()) {
       // Probe broadcasts must not replace an unrelated form or a composing input.
-      if (hostUpdate && (this.addStationModalOpen || this.studioModalPersona || this.changelogModalOpen)) return;
+      if (hostUpdate && (this.addStationModalOpen || this.studioModalPersona || this.changelogModalOpen || this.confirmDiscardModal)) return;
       if (hostUpdate && this.quickOpen) {
         if (!this.modalBackEl.querySelector('.dm-palette-list :focus')) this.refreshQuickList?.();
         return;
@@ -4442,7 +4511,8 @@ export class LauncherApp {
     const focused = active && this.modalBackEl.contains(active) ? active.id : '';
     this.modalBackEl.replaceChildren();
     this.refreshQuickList = undefined;
-    if (this.quickOpen) this.renderQuickConnectModal();
+    if (this.confirmDiscardModal) this.renderConfirmDiscardModal(this.confirmDiscardModal);
+    else if (this.quickOpen) this.renderQuickConnectModal();
     else if (this.dossierAddress !== null) this.renderDossierModal(this.dossierAddress);
     else if (this.addStationModalOpen) this.renderAddStationModal();
     else if (this.changelogModalOpen) this.renderChangelogModal();
@@ -4457,10 +4527,68 @@ export class LauncherApp {
       this.modalBackEl.querySelector('[role=dialog]')?.setAttribute('aria-labelledby', title.id);
     }
     const focus = (focused ? this.doc.getElementById(focused) : null)
-      ?? this.modalBackEl.querySelector<HTMLElement>('#dm-auth-target, #dm-auth-modal [data-auth-tab][aria-pressed=true]')
+      ?? this.modalBackEl.querySelector<HTMLElement>('#dm-confirm-discard-cancel, #dm-auth-target, #dm-auth-modal [data-auth-tab][aria-pressed=true]')
       ?? this.modalBackEl.querySelector<HTMLElement>('input:not([type=hidden]):enabled')
       ?? this.modalBackEl.querySelector<HTMLElement>('button:enabled');
     focus?.focus({ preventScroll: true });
+  }
+
+  private renderConfirmDiscardModal(modal: { message: string; onConfirm: () => void }): void {
+    const card = this.doc.createElement('div');
+    card.className = 'dm-modal-card dm-confirm-modal';
+    card.id = 'dm-confirm-discard-modal';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-describedby', 'dm-confirm-discard-message');
+
+    const head = this.doc.createElement('div');
+    head.className = 'dm-modal-head';
+    const h = this.doc.createElement('h3');
+    h.id = 'dm-confirm-discard-title';
+    h.textContent = this.t('toolWorldDiscardTitle');
+    const closeB = this.doc.createElement('button');
+    closeB.type = 'button';
+    closeB.className = 'icon-btn';
+    closeB.setAttribute('aria-label', this.t('winClose'));
+    this.setIcon(closeB, ICONS.close);
+    closeB.addEventListener('click', () => this.closeModals());
+    head.append(h, closeB);
+
+    const body = this.doc.createElement('div');
+    body.className = 'dm-modal-body';
+
+    const desc = this.doc.createElement('p');
+    desc.id = 'dm-confirm-discard-message';
+    desc.className = 'dm-confirm-modal-desc';
+    desc.textContent = this.studioDiscardPrompt() || modal.message;
+
+    const actions = this.doc.createElement('div');
+    actions.className = 'dm-modal-actions';
+
+    const cancelB = this.doc.createElement('button');
+    cancelB.id = 'dm-confirm-discard-cancel';
+    cancelB.type = 'button';
+    cancelB.className = 'dm-btn';
+    cancelB.textContent = this.t('toolWorldDiscardKeep');
+    cancelB.addEventListener('click', () => this.closeModals());
+
+    const confirmB = this.doc.createElement('button');
+    confirmB.id = 'dm-confirm-discard-confirm';
+    confirmB.type = 'button';
+    confirmB.className = 'dm-btn dm-btn-danger';
+    confirmB.textContent = this.t('toolWorldDiscardLeave');
+    confirmB.addEventListener('click', () => {
+      const action = modal.onConfirm;
+      this.modalReturnFocus = null;
+      this.closeModals(false);
+      this.closeEmbeddedStudio({ force: true });
+      action();
+    });
+
+    actions.append(cancelB, confirmB);
+    body.append(desc, actions);
+    card.append(head, body);
+    this.modalBackEl.append(card);
   }
 
   private renderChangelogModal(): void {

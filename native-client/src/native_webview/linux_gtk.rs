@@ -21,8 +21,9 @@ use gtk::prelude::*;
 use webkit2gtk::{
     ContextMenuAction, ContextMenuExt, ContextMenuItemExt, HardwareAccelerationPolicy,
     HitTestResultExt, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
-    PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequestExt, WebContext, WebView,
-    WebViewExt, WebsiteDataManager,
+    PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt,
+    SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebView, WebViewExt,
+    WebsiteDataManager,
 };
 
 use super::{
@@ -35,10 +36,37 @@ use super::{
 pub struct LinuxTickControl {
     /// Keep the GTK main loop running (`false` triggers graceful quit).
     pub keep_running: bool,
-    /// When `true`, allow the lightweight 4 ms fallback timer to wake between
-    /// compositor VSync ticks (used to drain in-flight async GPU readbacks with
-    /// minimal latency and to pace uncapped / high-FPS non-VSync modes).
+    /// Explicit opt-in for hosts that need timer callbacks between display
+    /// ticks. The game presenter always leaves this off.
     pub wants_high_rate_poll: bool,
+}
+
+/// GDK animation time in the application's monotonic clock domain.
+#[derive(Clone, Copy)]
+pub(crate) struct LinuxFrameTiming {
+    pub edge: Instant,
+    pub refresh: Duration,
+}
+
+impl LinuxFrameTiming {
+    fn new(now: Instant, clock_us: i64, frame_us: i64, refresh_us: i64) -> Self {
+        let refresh = if (2_000..=50_000).contains(&refresh_us) {
+            Duration::from_micros(refresh_us as u64)
+        } else {
+            Duration::from_secs_f64(1.0 / 60.0)
+        };
+        // Translate the difference only. Neither clock's epoch is portable.
+        let delta = frame_us.saturating_sub(clock_us);
+        let offset = Duration::from_micros(delta.unsigned_abs()).min(refresh);
+        let edge = if delta >= 0 { now + offset } else { now - offset };
+        Self { edge, refresh }
+    }
+}
+
+// A 16 ms timer can fire just before a healthy 60 Hz tick. Wait for a
+// missing clock, then service the window until the first returning tick.
+fn fallback_due(last_vsync: Option<Instant>, now: Instant) -> bool {
+    last_vsync.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(50))
 }
 
 struct FrameSlot {
@@ -763,7 +791,9 @@ impl LinuxGtkOverlayHost {
             gtk::glib::Propagation::Proceed
         });
 
-        // Block new-window popups and any non-loopback top-level navigation.
+        // Block new-window popups, any non-loopback navigation (main frame or subframe), and any
+        // cross-port main-frame navigation while allowing cross-port loopback subframes such as
+        // World Studio's split-pane Live Mapping preview (`http://127.0.0.1:<live_port>`).
         let inner_policy = Rc::clone(&inner);
         webview.connect_decide_policy(move |_wv, decision, decision_type| match decision_type {
             PolicyDecisionType::NewWindowAction => {
@@ -772,15 +802,63 @@ impl LinuxGtkOverlayHost {
             }
             PolicyDecisionType::NavigationAction => {
                 if let Some(nav) = decision.dynamic_cast_ref::<NavigationPolicyDecision>() {
-                    let uri = nav
-                        .navigation_action()
-                        .and_then(|action| action.request())
+                    if let Some(mut action) = nav.navigation_action() {
+                        let uri = action
+                            .request()
+                            .and_then(|req| req.uri())
+                            .map(|u| u.to_string());
+                        let frame_name = action.frame_name().map(|f| f.to_string());
+                        if let Some(uri) = uri {
+                            let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                            // If WebKit reports an explicit target frame name, apply the
+                            // frame-aware check directly. When `frame_name` is `None`, WebKitGTK
+                            // 4.1 cannot distinguish `<iframe src=...>` loads from main-frame
+                            // navigations at `NavigationAction` time (both have `frame_name ==
+                            // None`), so block all non-loopback URIs immediately here and enforce
+                            // exact main-frame origin matching in `PolicyDecisionType::Response`
+                            // via `is_main_frame_main_resource()`.
+                            let allowed = if frame_name.is_some() {
+                                is_allowed_navigation_uri_for_frame(
+                                    &uri,
+                                    allowed_origin.as_deref(),
+                                    frame_name.as_deref(),
+                                )
+                            } else {
+                                is_allowed_subframe_navigation_uri(&uri)
+                            };
+                            if !allowed {
+                                tracing::warn!("Blocked non-loopback WebKitGTK navigation: {uri}");
+                                decision.ignore();
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            PolicyDecisionType::Response => {
+                if let Some(resp) = decision.dynamic_cast_ref::<ResponsePolicyDecision>() {
+                    let is_main_frame = resp.is_main_frame_main_resource();
+                    let allowed_origin = inner_policy.borrow().allowed_origin.clone();
+                    let req_uri = resp
+                        .request()
                         .and_then(|req| req.uri())
                         .map(|u| u.to_string());
-                    if let Some(uri) = uri {
-                        let allowed_origin = inner_policy.borrow().allowed_origin.clone();
-                        if !is_allowed_navigation_uri(&uri, allowed_origin.as_deref()) {
-                            tracing::warn!("Blocked non-loopback WebKitGTK navigation: {uri}");
+                    let resp_uri = resp
+                        .response()
+                        .and_then(|r| r.uri())
+                        .map(|u| u.to_string());
+                    for uri in req_uri.into_iter().chain(resp_uri) {
+                        if !is_allowed_response_uri(&uri, allowed_origin.as_deref(), is_main_frame)
+                        {
+                            tracing::warn!(
+                                "Blocked disallowed WebKitGTK {} response: {uri}",
+                                if is_main_frame {
+                                    "main-frame"
+                                } else {
+                                    "subframe"
+                                }
+                            );
                             decision.ignore();
                             return true;
                         }
@@ -789,6 +867,18 @@ impl LinuxGtkOverlayHost {
                 false
             }
             _ => false,
+        });
+
+        let inner_fail = Rc::clone(&inner);
+        webview.connect_load_failed(move |_wv, _ev, failing_uri, _err| {
+            let allowed_origin = inner_fail.borrow().allowed_origin.clone();
+            if !is_allowed_navigation_uri(failing_uri, allowed_origin.as_deref()) {
+                tracing::warn!(
+                    "Suppressed WebKitGTK error page for disallowed main-frame URI: {failing_uri}"
+                );
+                return true;
+            }
+            false
         });
 
         let inner_btn = Rc::clone(&inner);
@@ -874,10 +964,6 @@ impl LinuxGtkOverlayHost {
         self.handle.clone()
     }
 
-    /// Run the native GTK3 event loop synchronized to the Wayland/X11 compositor VSync
-    /// frame clock (`add_tick_callback`), with a low-priority fallback timer that activates only
-    /// when high-rate async GPU readback polling is requested or the window is hidden/unmapped.
-    #[allow(dead_code)]
     pub fn run_with_frame_clock<F>(self, on_tick: F)
     where
         F: FnMut(&LinuxGtkHostHandle, bool) -> LinuxTickControl + 'static,
@@ -885,28 +971,38 @@ impl LinuxGtkOverlayHost {
         self.run_with_frame_clock_mode(true, on_tick);
     }
 
-    /// Run the native GTK3 event loop with optional VSync `GdkFrameClock` pacing:
-    /// - `enable_frame_clock = true` (Game Window): attaches `canvas.add_tick_callback` for
-    ///   VSync-aligned `wgpu` rendering plus a `Priority::LOW` (300, strictly below
-    ///   `GDK_PRIORITY_REDRAW` = 120 and Wayland input = 0) fallback timer so async readback
-    ///   polling never starves GTK input dispatch or WebKitGTK hover repaints.
-    /// - `enable_frame_clock = false` (Launcher): skips `add_tick_callback` completely so the
-    ///   Wayland compositor never spins continuous `wl_surface.frame` commits at idle, using
-    ///   only a gentle 16 ms `Priority::LOW` poll for `UiBridge` / background launcher tasks.
-    pub fn run_with_frame_clock_mode<F>(self, enable_frame_clock: bool, on_tick: F)
+    pub fn run_with_frame_clock_mode<F>(self, enable_frame_clock: bool, mut on_tick: F)
     where
         F: FnMut(&LinuxGtkHostHandle, bool) -> LinuxTickControl + 'static,
     {
+        let poll_ms = if enable_frame_clock { 4 } else { 16 };
+        self.run_with_frame_timing(
+            enable_frame_clock,
+            Duration::from_millis(poll_ms),
+            move |handle, timing| on_tick(handle, timing.is_some()),
+        );
+    }
+
+    /// Game windows render and publish once per GDK tick. The launcher
+    /// and windows whose clock stops still service IPC on a low priority timer.
+    pub(crate) fn run_with_frame_timing<F>(
+        self,
+        enable_frame_clock: bool,
+        poll_interval: Duration,
+        on_tick: F,
+    ) where
+        F: FnMut(&LinuxGtkHostHandle, Option<LinuxFrameTiming>) -> LinuxTickControl + 'static,
+    {
         struct TickDriver<F> {
             on_tick: F,
-            last_tick: Instant,
+            last_vsync: Option<Instant>,
             wants_high_rate_poll: bool,
             stopped: bool,
         }
 
         let driver = Rc::new(RefCell::new(TickDriver {
             on_tick,
-            last_tick: Instant::now() - Duration::from_millis(20),
+            last_vsync: enable_frame_clock.then(Instant::now),
             wants_high_rate_poll: false,
             stopped: false,
         }));
@@ -915,7 +1011,7 @@ impl LinuxGtkOverlayHost {
             let canvas = self.handle.inner.borrow().canvas.clone();
             let handle_vsync = self.handle.clone();
             let driver_vsync = Rc::clone(&driver);
-            canvas.add_tick_callback(move |_widget, _clock| {
+            canvas.add_tick_callback(move |_widget, clock| {
                 if handle_vsync.is_quit_requested() {
                     if let Ok(mut d) = driver_vsync.try_borrow_mut() {
                         d.stopped = true;
@@ -928,8 +1024,14 @@ impl LinuxGtkOverlayHost {
                 if d.stopped {
                     return gtk::glib::ControlFlow::Break;
                 }
-                d.last_tick = Instant::now();
-                let ctrl = (d.on_tick)(&handle_vsync, true);
+                let frame_us = clock.frame_time();
+                let (refresh_us, _) = clock.refresh_info(frame_us);
+                let now = Instant::now();
+                let timing = LinuxFrameTiming::new(
+                    now, gtk::glib::monotonic_time(), frame_us, refresh_us,
+                );
+                d.last_vsync = Some(now);
+                let ctrl = (d.on_tick)(&handle_vsync, Some(timing));
                 d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
                 if !ctrl.keep_running {
                     d.stopped = true;
@@ -943,16 +1045,8 @@ impl LinuxGtkOverlayHost {
 
         let handle_timer = self.handle.clone();
         let driver_timer = Rc::clone(&driver);
-        let timer_interval = if enable_frame_clock {
-            Duration::from_millis(4)
-        } else {
-            Duration::from_millis(16)
-        };
-        // CRITICAL: `Priority::LOW` (300) sits strictly below `G_PRIORITY_DEFAULT` (0, Wayland
-        // pointer input & WebKit IPC) and `GDK_PRIORITY_REDRAW` (120, GTK/WebKit hover repaints)
-        // so background polling / async GPU readback draining can NEVER starve UI responsiveness.
         gtk::glib::timeout_add_local_full(
-            timer_interval,
+            poll_interval,
             gtk::glib::Priority::LOW,
             move || {
                 if handle_timer.is_quit_requested() {
@@ -967,13 +1061,10 @@ impl LinuxGtkOverlayHost {
                 if d.stopped {
                     return gtk::glib::ControlFlow::Break;
                 }
-                let elapsed = d.last_tick.elapsed();
-                if enable_frame_clock && !d.wants_high_rate_poll && elapsed < Duration::from_millis(16)
-                {
+                if !d.wants_high_rate_poll && !fallback_due(d.last_vsync, Instant::now()) {
                     return gtk::glib::ControlFlow::Continue;
                 }
-                d.last_tick = Instant::now();
-                let ctrl = (d.on_tick)(&handle_timer, false);
+                let ctrl = (d.on_tick)(&handle_timer, None);
                 d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
                 if !ctrl.keep_running {
                     d.stopped = true;
@@ -1160,15 +1251,31 @@ fn extract_loopback_origin(url: &str) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}"))
 }
 
-fn is_allowed_navigation_uri(uri: &str, allowed_origin: Option<&str>) -> bool {
-    let trimmed = uri.trim();
+fn extract_subframe_loopback_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return None;
+    }
+    let port = parsed.port()?;
+    Some(format!("http://{host}:{port}"))
+}
+
+fn is_allowed_non_network_uri(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
-    if lower == "about:blank"
+    lower == "about:blank"
         || lower.starts_with("about:blank?")
         || lower.starts_with("about:blank#")
         || lower == "about:srcdoc"
         || lower.starts_with("data:")
-    {
+}
+
+fn is_allowed_navigation_uri(uri: &str, allowed_origin: Option<&str>) -> bool {
+    let trimmed = uri.trim();
+    if is_allowed_non_network_uri(trimmed) {
         return true;
     }
     let Some(origin) = extract_loopback_origin(trimmed) else {
@@ -1180,9 +1287,71 @@ fn is_allowed_navigation_uri(uri: &str, allowed_origin: Option<&str>) -> bool {
     }
 }
 
+fn is_allowed_subframe_navigation_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if is_allowed_non_network_uri(trimmed) {
+        return true;
+    }
+    extract_subframe_loopback_origin(trimmed).is_some()
+}
+
+fn is_allowed_navigation_uri_for_frame(
+    uri: &str,
+    allowed_origin: Option<&str>,
+    frame_name: Option<&str>,
+) -> bool {
+    let is_named_subframe = frame_name
+        .map(str::trim)
+        .is_some_and(|n| !n.is_empty() && !n.starts_with('_'));
+    if is_named_subframe {
+        return is_allowed_subframe_navigation_uri(uri);
+    }
+    is_allowed_navigation_uri(uri, allowed_origin)
+}
+
+fn is_allowed_response_uri(uri: &str, allowed_origin: Option<&str>, is_main_frame: bool) -> bool {
+    if is_main_frame {
+        return is_allowed_navigation_uri(uri, allowed_origin);
+    }
+    let trimmed = uri.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("blob:")
+        .or_else(|| trimmed.strip_prefix("BLOB:"))
+    {
+        return extract_subframe_loopback_origin(inner).is_some();
+    }
+    is_allowed_subframe_navigation_uri(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_waits_for_a_stalled_clock_and_yields_on_resume() {
+        let t = Instant::now();
+        assert!(fallback_due(None, t));
+        for ms in [4, 16, 17, 33, 49] {
+            assert!(!fallback_due(Some(t), t + Duration::from_millis(ms)));
+        }
+        let resumed = t + Duration::from_millis(64);
+        assert!(fallback_due(Some(t), resumed));
+        assert!(!fallback_due(Some(resumed), resumed + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn callback_delay_does_not_move_the_next_readback_sample() {
+        let origin = Instant::now();
+        for period in [6_944, 8_333, 16_667] {
+            for late in [0, 300, 4_000] {
+                let tick = LinuxFrameTiming::new(
+                    origin + Duration::from_micros(late), 900_000 + late as i64, 900_000, period,
+                );
+                assert_eq!(tick.edge + tick.refresh, origin + Duration::from_micros(period as u64));
+            }
+        }
+        assert_eq!(LinuxFrameTiming::new(origin, 0, 0, 0).refresh, Duration::from_secs_f64(1.0 / 60.0));
+    }
 
     #[test]
     fn webkit_context_menu_allowlist_and_separator_pruning() {
@@ -1271,6 +1440,106 @@ mod tests {
             "https://example.com/",
             Some(&origin)
         ));
+
+        // Main-frame cross-port loopback must remain strictly blocked.
+        assert!(!is_allowed_navigation_uri_for_frame(
+            "http://127.0.0.1:9999/?autoconnect=1",
+            Some(&origin),
+            None
+        ));
+        assert!(!is_allowed_navigation_uri_for_frame(
+            "http://127.0.0.1:9999/?autoconnect=1",
+            Some(&origin),
+            Some("")
+        ));
+        assert!(!is_allowed_navigation_uri_for_frame(
+            "http://127.0.0.1:9999/?autoconnect=1",
+            Some(&origin),
+            Some("_top")
+        ));
+        assert!(!is_allowed_response_uri(
+            "http://127.0.0.1:9999/?autoconnect=1",
+            Some(&origin),
+            true
+        ));
+        assert!(is_allowed_response_uri(
+            "http://127.0.0.1:41234/native-shell.html",
+            Some(&origin),
+            true
+        ));
+
+        // Subframe cross-port loopback (e.g. World Studio Live Mapping split-pane preview) is allowed.
+        assert!(is_allowed_navigation_uri_for_frame(
+            "http://127.0.0.1:45678/?autoconnect=1",
+            Some(&origin),
+            Some("dmrun-live-preview")
+        ));
+        assert!(is_allowed_navigation_uri_for_frame(
+            "http://localhost:45678/?autoconnect=1",
+            Some(&origin),
+            Some("dmrun-live-preview")
+        ));
+        assert!(is_allowed_navigation_uri_for_frame(
+            "http://[::1]:45678/?autoconnect=1",
+            Some(&origin),
+            Some("dmrun-live-preview")
+        ));
+        assert!(is_allowed_navigation_uri_for_frame(
+            "about:blank",
+            Some(&origin),
+            Some("dmrun-live-preview")
+        ));
+        assert!(is_allowed_navigation_uri_for_frame(
+            "about:srcdoc",
+            Some(&origin),
+            Some("dmrun-live-preview")
+        ));
+        assert!(is_allowed_navigation_uri_for_frame(
+            "data:text/html,ok",
+            Some(&origin),
+            Some("dmrun-live-preview")
+        ));
+        assert!(is_allowed_response_uri(
+            "http://127.0.0.1:45678/?autoconnect=1",
+            Some(&origin),
+            false
+        ));
+        assert!(is_allowed_response_uri(
+            "http://localhost:45678/?autoconnect=1",
+            Some(&origin),
+            false
+        ));
+        assert!(is_allowed_response_uri(
+            "blob:http://127.0.0.1:41234/draft-map-id",
+            Some(&origin),
+            false
+        ));
+
+        // Subframe non-loopback / credentialed / portless URLs must remain strictly blocked.
+        for blocked in [
+            "https://evil.example",
+            "https://evil.example/?autoconnect=1",
+            "file:///etc/passwd",
+            "http://192.168.1.1:8080",
+            "http://user:pass@127.0.0.1:45678/",
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "https://127.0.0.1:45678/",
+            "blob:https://evil.example/id",
+        ] {
+            assert!(
+                !is_allowed_navigation_uri_for_frame(
+                    blocked,
+                    Some(&origin),
+                    Some("dmrun-live-preview")
+                ),
+                "expected subframe navigation to block {blocked}"
+            );
+            assert!(
+                !is_allowed_response_uri(blocked, Some(&origin), false),
+                "expected subframe response to block {blocked}"
+            );
+        }
     }
 
     #[test]

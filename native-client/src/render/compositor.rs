@@ -2558,8 +2558,8 @@ impl WgpuCompositor {
 
         // 5. Upload viewport uniform (including analytical Pixel-Art AA switch for `fs_sprite_atlas`).
         let use_pixel_aa = settings.anti_aliasing;
-        let q_cam = quantize_cam_off(cam_off);
         self.last_logical_size = logical.raw();
+        let q_cam = self.raster_motion(cam_off).camera;
         queue.write_buffer(
             &self.viewport_buf,
             0,
@@ -3791,13 +3791,9 @@ impl WgpuCompositor {
         }
         let tile = crate::scene::TILE_LOGICAL.get();
         let cam_off = camera.camera_offset_at(now_ms, self.anim.world_time());
-        // Quantize camera glide to exact dyadic 1/16 logical pixels (`k / 16.0`):
-        // every `((tx - origin) * 32.0) - cam` is exact in IEEE-754 float32, guaranteeing
-        // adjacent 32×32 floor tiles share bit-identical edges with zero 1-ULP cracks.
-        let [cam_x, cam_y] = quantize_cam_off(cam_off);
+        let motion = self.raster_motion(cam_off);
         let origin_x = camera.cx - camera.rx;
         let origin_y = camera.cy - camera.ry;
-        let has_glides = camera.has_active_glides(now_ms);
         let texel_sx = (self.output_target.width as f32) / self.last_logical_size[0].max(1.0);
         let texel_sy = (self.output_target.height as f32) / self.last_logical_size[1].max(1.0);
 
@@ -3831,14 +3827,10 @@ impl WgpuCompositor {
             let [sx, sy] = if let Some([ax, ay]) = mt.abs {
                 [ax + mt.px + mt.mx, ay + mt.py + mt.my]
             } else {
-                let [gx, gy] = if has_glides {
-                    camera.atom_offset(mt.id, now_ms)
-                } else {
-                    [0.0, 0.0]
-                };
+                let [gx, gy] = motion.offset(camera, mt.id, now_ms);
                 [
-                    ((mt.tx - origin_x) as f32) * tile + mt.px + mt.mx + gx - cam_x,
-                    ((mt.ty - origin_y) as f32) * tile + mt.py + mt.my + gy - cam_y,
+                    ((mt.tx - origin_x) as f32) * tile + mt.px + mt.mx + gx,
+                    ((mt.ty - origin_y) as f32) * tile + mt.py + mt.my + gy,
                 ]
             };
             let [a, b, c, d, e, f] = mt.transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
@@ -3908,17 +3900,14 @@ impl WgpuCompositor {
         }
         let tile = crate::scene::TILE_LOGICAL.get();
         let cam_off = camera.camera_offset_at(now_ms, self.anim.world_time());
-        // Quantize camera glide to exact dyadic 1/16 logical pixels (`k / 16.0`):
-        // every `((tx - origin) * 32.0) - cam` is exact in IEEE-754 float32, guaranteeing
-        // adjacent 32×32 floor tiles share bit-identical edges with zero 1-ULP cracks.
-        let [cam_x, cam_y] = quantize_cam_off(cam_off);
+        let motion = self.raster_motion(cam_off);
+        let [cam_x, cam_y] = motion.camera;
         let world_cam = [
             (camera.cx as f32) * tile + cam_x,
             (camera.cy as f32) * tile + cam_y,
         ];
         let origin_x = camera.cx - camera.rx;
         let origin_y = camera.cy - camera.ry;
-        let has_glides = camera.has_active_glides(now_ms);
 
         let anchor_count = self.cached_particle_anchors.len();
         for idx in 0..anchor_count {
@@ -3987,14 +3976,10 @@ impl WgpuCompositor {
             let [base_x, base_y] = if let Some([ax, ay]) = abs {
                 [ax + px, ay + py]
             } else {
-                let [gx, gy] = if has_glides {
-                    camera.atom_offset(atom_id, now_ms)
-                } else {
-                    [0.0, 0.0]
-                };
+                let [gx, gy] = motion.offset(camera, atom_id, now_ms);
                 [
-                    ((tx - origin_x) as f32) * tile + px + gx - cam_x,
-                    ((ty - origin_y) as f32) * tile + py + gy - cam_y,
+                    ((tx - origin_x) as f32) * tile + px + gx,
+                    ((ty - origin_y) as f32) * tile + py + gy,
                 ]
             };
             let cx = base_x + 16.0;
@@ -4680,13 +4665,9 @@ impl WgpuCompositor {
 
         let tile = crate::scene::TILE_LOGICAL.get();
         let cam_off = camera.camera_offset_at(now_ms, self.anim.world_time());
-        // Quantize camera glide to exact dyadic 1/16 logical pixels (`k / 16.0`):
-        // every `((tx - origin) * 32.0) - cam` is exact in IEEE-754 float32, guaranteeing
-        // adjacent 32×32 floor tiles share bit-identical edges with zero 1-ULP cracks.
-        let [cam_x, cam_y] = quantize_cam_off(cam_off);
+        let motion = self.raster_motion(cam_off);
         let origin_x = camera.cx - camera.rx;
         let origin_y = camera.cy - camera.ry;
-        let has_atom_glides = camera.has_active_glides(now_ms);
         let fallback_region = self.mega_atlas.fallback_region();
 
         // Partition prepared maptext & sprite particle quads into grouped (attached to group ID)
@@ -4973,14 +4954,10 @@ impl WgpuCompositor {
             if let Some([ax, ay]) = abs {
                 [ax + px, ay + py]
             } else {
-                let [gx, gy] = if has_atom_glides {
-                    camera.atom_offset(id, now_ms)
-                } else {
-                    [0.0, 0.0]
-                };
+                let [gx, gy] = motion.offset(camera, id, now_ms);
                 [
-                    ((tx - origin_x) as f32) * tile + px + gx - cam_x,
-                    ((ty - origin_y) as f32) * tile + py + gy - cam_y,
+                    ((tx - origin_x) as f32) * tile + px + gx,
+                    ((ty - origin_y) as f32) * tile + py + gy,
                 ]
             }
         };
@@ -6271,6 +6248,11 @@ impl WgpuCompositor {
             }
             let ok = !slot.failed.load(AtomicOrdering::Acquire);
             if ok {
+                // A mapping that became ready after the selection pass belongs
+                // to the next poll. Never recycle an undelivered newer frame.
+                if slot.seq > newest_seq {
+                    continue;
+                }
                 if newest_idx == Some(i) {
                     let mapped = slot.buffer.slice(..).get_mapped_range();
                     on_frame(slot.width, slot.height, slot.padded_bpr, &mapped);
@@ -6899,7 +6881,9 @@ impl WgpuCompositor {
             }
             if has_fog && self.cached_fog_grid.is_some() {
                 let eye_tile = camera.eye_grid_pos(now_ms);
-                let q_cam = quantize_cam_off(camera.camera_offset_at(now_ms, self.anim.world_time()));
+                let q_cam = self
+                    .raster_motion(camera.camera_offset_at(now_ms, self.anim.world_time()))
+                    .camera;
                 if self.encode_two_pass_fog(
                     device,
                     queue,
@@ -7313,7 +7297,9 @@ impl WgpuCompositor {
                 }
                 if has_fog && self.cached_fog_grid.is_some() {
                     let eye_tile = camera.eye_grid_pos(now_ms);
-                    let q_cam = quantize_cam_off(camera.camera_offset_at(now_ms, self.anim.world_time()));
+                    let q_cam = self
+                        .raster_motion(camera.camera_offset_at(now_ms, self.anim.world_time()))
+                        .camera;
                     let alt_slot = if plane_cur == depth_base {
                         depth_base + 1
                     } else {
@@ -9655,12 +9641,53 @@ fn try_inline_trivial_group(
     }
 }
 
-#[inline]
-fn quantize_cam_off(cam_off: crate::scene::LogicalVec2) -> [f32; 2] {
-    [
-        (cam_off.x.get() * 16.0).round() * 0.0625,
-        (cam_off.y.get() * 16.0).round() * 0.0625,
-    ]
+/// A single translation grid for the world, actors, text, particles and fog.
+/// Snap in output texels (including supersampled targets), never logical tiles.
+/// Dyadic logical offsets keep adjacent tile edges bit-identical in f32.
+struct RasterMotion {
+    raw: [f32; 2],
+    camera: [f32; 2],
+    scale: [f32; 2],
+}
+
+impl WgpuCompositor {
+    fn raster_motion(&self, cam: crate::scene::LogicalVec2) -> RasterMotion {
+        RasterMotion::new(
+            cam.raw(),
+            [
+                self.output_target.width.max(1) as f32 / self.last_logical_size[0].max(1.0),
+                self.output_target.height.max(1) as f32 / self.last_logical_size[1].max(1.0),
+            ],
+        )
+    }
+}
+
+impl RasterMotion {
+    fn new(raw: [f32; 2], scale: [f32; 2]) -> Self {
+        let camera = [Self::snap(raw[0], scale[0]), Self::snap(raw[1], scale[1])];
+        Self { raw, camera, scale }
+    }
+
+    #[inline]
+    fn snap(value: f32, scale: f32) -> f32 {
+        ((value * scale).round() / scale * 1024.0).round() / 1024.0
+    }
+
+    #[inline]
+    fn relative(&self, glide: [f32; 2], step: [f32; 2]) -> [f32; 2] {
+        if glide == [0.0; 2] && step == [0.0; 2] {
+            return [-self.camera[0], -self.camera[1]];
+        }
+        // Cancel the eye and mount against the UNROUNDED camera first.
+        std::array::from_fn(|i| {
+            Self::snap(glide[i] + step[i] - self.raw[i], self.scale[i]) - step[i]
+        })
+    }
+
+    #[inline]
+    fn offset(&self, camera: &CameraFollow, id: u64, now_ms: f64) -> [f32; 2] {
+        self.relative(camera.atom_offset(id, now_ms), camera.atom_step(id))
+    }
 }
 
 fn collect_sprite_targets_in_items(
@@ -10637,6 +10664,23 @@ fn hash_prepared_dmi_frames(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn raster_motion_locks_eye_and_translates_the_whole_world_by_output_texels() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for n in -500..=500 {
+                let x = n as f32 * 0.067;
+                let motion = RasterMotion::new([x + 9.0, -x], [scale; 2]);
+                assert_eq!(motion.relative([x, -x], [9.0, 0.0]), [-9.0, 0.0]);
+                let [dx, dy] = motion.relative([0.0; 2], [0.0; 2]);
+                assert_eq!([dx, dy], motion.camera.map(|c| -c));
+                for shift in [dx, dy] {
+                    assert!((shift * scale - (shift * scale).round()).abs() < 0.001);
+                    assert_eq!((512.0 + shift) + 32.0, 544.0 + shift);
+                }
+            }
+        }
+    }
 
     #[test]
     fn wgsl_shaders_parse_and_validate_with_naga() {

@@ -387,7 +387,8 @@ function unlock() {
         }
       }
       if (next !== api.token) {
-        if (api.worldDraft?.confirmSwitch() === false) return;
+        if ((await api.worldDraft?.confirmSwitch()) === false) return;
+        if (!dialog.open || dialog !== authDialog || api.session !== session) return;
         api.worldDraft?.forget();
         api.token = next;
       } else if (status === "online" && view === "atelier") {
@@ -400,7 +401,9 @@ function unlock() {
       await boot();
     }),
     btn("signout", async () => {
-      if (api.worldDraft?.confirmSwitch() === false) return;
+      const session = api.session;
+      if ((await api.worldDraft?.confirmSwitch()) === false) return;
+      if (!dialog.open || dialog !== authDialog || api.session !== session) return;
       api.worldDraft?.forget();
       api.token = "";
       preference("token", "");
@@ -419,7 +422,9 @@ api.onUnauthorized = () => {
 };
 async function boot(demo = location.protocol === "file:") {
   if (!!api.demo !== demo) {
-    if (api.worldDraft?.confirmSwitch() === false) return;
+    const session = api.session;
+    if ((await api.worldDraft?.confirmSwitch()) === false) return;
+    if (api.session !== session) return;
     api.worldDraft?.forget();
   }
   const session = ++api.session;

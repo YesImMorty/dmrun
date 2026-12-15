@@ -2,6 +2,7 @@ import {
   action,
   api,
   area,
+  confirmModal,
   copy,
   el,
   field,
@@ -99,13 +100,14 @@ export function files(
   update: () => void,
 ) {
   let loadVersion = 0;
-  const allowed = () => !get().dirty || confirm(tr("discard"));
+  const allowed = async () => !get().dirty || confirmModal(tr("discard"), { danger: true, signal });
   async function region(crop: Crop) {
     if (api.demo) throw Error(tr("openMap"));
     return api.request<Source>("atelier/dmm/region", { method: "POST", body: crop, signal });
   }
-  function adopt(plan: Plan, d?: HTMLDialogElement) {
-    if (signal.aborted || d && !d.open || !allowed()) return;
+  async function adopt(plan: Plan, d?: HTMLDialogElement) {
+    if (signal.aborted || (d && !d.open) || !(await allowed())) return;
+    if (signal.aborted || (d && !d.open)) return;
     loadVersion++;
     d?.close();
     replace(plan);
@@ -181,7 +183,7 @@ export function files(
       if (!stale()) throw e;
     });
     if (!source || stale()) return;
-    adopt(new Plan(crop.width, crop.height, source), d);
+    await adopt(new Plan(crop.width, crop.height, source), d);
   }
   function open() {
     const { note, show } = feedback();
@@ -199,7 +201,7 @@ export function files(
         show(async () => {
           const ticket = ++loadVersion;
           const plan = await restore(paste.value, region);
-          if (ticket === loadVersion) adopt(plan, d);
+          if (ticket === loadVersion) await adopt(plan, d);
         })),
     );
     const d = dialog(
@@ -219,7 +221,7 @@ export function files(
         if (f.size > MAX_DRAFT) throw Error("invalid_draft");
         const ticket = ++loadVersion;
         const plan = await restore(await f.text(), region);
-        if (ticket === loadVersion) adopt(plan, d);
+        if (ticket === loadVersion) await adopt(plan, d);
       });
     if (api.demo) return;
     const path = input(), q = input("", "search"), options = select([]);

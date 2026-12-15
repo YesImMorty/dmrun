@@ -1479,8 +1479,26 @@ pub enum CacheFiles {
     Gateway(Box<dyn Fn(&str) -> io::Result<Option<CacheEntry>> + Send>),
 }
 
+/// Refine image MIME types by magic bytes when a game publishes e.g. a PNG/JPEG/WebP under
+/// an extension like `loading_screen.gif` alongside `X-Content-Type-Options: nosniff`.
+fn sniff_image_content_type(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if head.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
 enum OpenedEntry {
-    Body(tiny_http::ResponseBox, String),
+    Body(tiny_http::ResponseBox, String, Option<&'static str>),
     Icon(PathBuf),
 }
 
@@ -1519,9 +1537,25 @@ fn published(file: CachedFile, alias: &str) -> io::Result<CacheLookup> {
         };
         if actual.eq_ignore_ascii_case(hash) { version = format!("{actual}.{version}"); }
     }
+    let sniffed_mime = if content_type(alias).starts_with("image/") {
+        file.reader().ok().and_then(|(mut r, _)| {
+            let mut head = [0u8; 12];
+            let mut n = 0;
+            while n < head.len() {
+                match r.read(&mut head[n..]) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(_) => return None,
+                }
+            }
+            sniff_image_content_type(&head[..n])
+        })
+    } else {
+        None
+    };
     let (reader, len) = file.reader()?;
     let body = tiny_http::Response::new(200.into(), vec![], reader, usize::try_from(len).ok(), None);
-    Ok(CacheLookup::Ready(OpenedEntry::Body(body, version)))
+    Ok(CacheLookup::Ready(OpenedEntry::Body(body, version, sniffed_mime)))
 }
 
 impl CacheFiles {
@@ -1581,13 +1615,13 @@ fn respond_cache(
     assets: &http_asset::Workers, trace: bool,
 ) {
     let status = match result {
-        Ok(CacheLookup::Ready(OpenedEntry::Body(body, version))) => {
+        Ok(CacheLookup::Ready(OpenedEntry::Body(body, version, sniffed_mime))) => {
             // Published browse assets may include HTML and script. Direct
             // navigation to them must use an opaque origin.
             let response = body
                 .with_header(tiny_http::Header::from_bytes("Content-Security-Policy", "sandbox allow-scripts").unwrap())
                 .with_header(tiny_http::Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
-            let mime = content_type(&path_decode(path));
+            let mime = sniffed_mime.unwrap_or_else(|| content_type(&path_decode(path)));
             assets.submit(req, move |req| http_asset::respond(req, response, mime, &version));
             return;
         }
@@ -3591,7 +3625,7 @@ state = \"walking\"
         }
         for (alias, expected) in [("a+b.css", "plus"), ("a%2Bb.css", "plus"),
                                   ("a%20b.css", "space"), ("c+d.css", "legacy")] {
-            let CacheLookup::Ready(OpenedEntry::Body(body, _)) = cache.open(dir.path(), &format!("session/{alias}")).unwrap() else { panic!("missing alias") };
+            let CacheLookup::Ready(OpenedEntry::Body(body, _, _)) = cache.open(dir.path(), &format!("session/{alias}")).unwrap() else { panic!("missing alias") };
             assert_eq!(std::io::read_to_string(body.into_reader()).unwrap(), expected);
         }
         assert!(matches!(cache.open(dir.path(), "other/a+b.css"), Ok(CacheLookup::Missing)));
@@ -3674,7 +3708,7 @@ mod cached_file_tests {
                 let slice = CachedFile::archive(file.clone(), offset, len).unwrap();
                 assert!(slice.read_limited(len as usize - 1).is_err());
                 files.lock().unwrap().entry(scope.into()).or_default().insert("asset".into(), slice);
-                let CacheLookup::Ready(OpenedEntry::Body(body, _)) = cache.open(Path::new("."), &format!("{scope}/asset")).unwrap() else {
+                let CacheLookup::Ready(OpenedEntry::Body(body, _, _)) = cache.open(Path::new("."), &format!("{scope}/asset")).unwrap() else {
                     panic!("missing scoped resource");
                 };
                 assert_eq!(body.data_length(), Some(len as usize));

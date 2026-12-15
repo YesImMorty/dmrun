@@ -45,6 +45,7 @@ pub(crate) type MappingReply = (u16, JsonValue);
 pub(crate) struct MappingState {
     pub paused: bool,
     pub step_budget: u32,
+    pub initializing: bool,
     pub snapshots: HashMap<String, PathBuf>,
 }
 
@@ -164,6 +165,7 @@ pub(crate) enum MappingCmd {
         x: Option<i32>,
         y: Option<i32>,
         z: Option<i32>,
+        relative_z: bool,
         type_path: Option<String>,
         mob_id: Option<u32>,
         resume: bool,
@@ -282,11 +284,12 @@ pub(crate) fn handle_mapping_cmd(
             x,
             y,
             z,
+            relative_z,
             type_path,
             mob_id,
             resume,
         } => handle_map_control(
-            vm, mapping, action, ckey, x, y, z, type_path, mob_id, resume,
+            vm, mapping, action, ckey, x, y, z, relative_z, type_path, mob_id, resume,
         ),
     }
 }
@@ -328,13 +331,114 @@ fn list_snapshot_names(mapping: &MappingState, dme_dir: &Path) -> Vec<String> {
     names.into_iter().collect()
 }
 
+fn read_obj_var_readonly<'a>(vm: &'a Vm, id: ObjId, field: &str) -> Option<&'a Value> {
+    let sym = vm.sym_opt(field)?;
+    let obj = vm.obj(id)?;
+    match vm.static_owner_sym(obj.ty, sym) {
+        Some(owner) => vm.statics.get(&(owner, sym)),
+        None => obj.vars.get_sym(sym),
+    }
+}
+
+/// Returns `true` when TGStation-style core subsystems (`SSatoms` or `SSmapping`)
+/// exist as live global objects whose `initialized` var is still `0` or `null`.
+/// Purely inspects existing VM vars with no DM proc calls or side effects.
+pub(crate) fn world_subsystems_initializing(vm: &Vm) -> bool {
+    let Some(init_sym) = vm.sym_opt("initialized") else {
+        return false;
+    };
+    for global_name in ["SSatoms", "SSmapping"] {
+        let Some(gsym) = vm.sym_opt(global_name) else {
+            continue;
+        };
+        let Some(id) = vm.globals.get(&gsym).and_then(Value::as_ref) else {
+            continue;
+        };
+        let Some(obj) = vm.obj(id) else {
+            continue;
+        };
+        let val = match vm.static_owner_sym(obj.ty, init_sym) {
+            Some(owner) => vm.statics.get(&(owner, init_sym)),
+            None => obj.vars.get_sym(init_sym),
+        };
+        if matches!(val, Some(Value::Null))
+            || matches!(val, Some(Value::Num(n)) if *n == 0.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns sorted, deduplicated 1-based Z-levels marked with the `"Station"` trait
+/// in `SSmapping.z_trait_levels["Station"]` (clamped to `1..=vm.maxz`).
+/// Purely reads existing VM state with no DM proc calls or side effects; returns an
+/// empty `Vec` on worlds without `SSmapping`.
+pub(crate) fn station_z_levels(vm: &Vm) -> Vec<i32> {
+    if vm.maxz < 1 {
+        return Vec::new();
+    }
+    let Some(ss_sym) = vm.sym_opt("SSmapping") else {
+        return Vec::new();
+    };
+    let Some(ss_id) = vm.globals.get(&ss_sym).and_then(Value::as_ref) else {
+        return Vec::new();
+    };
+    let Some(Value::List(ztl_list_ref)) = read_obj_var_readonly(vm, ss_id, "z_trait_levels") else {
+        return Vec::new();
+    };
+    let Ok(ztl_list) = ztl_list_ref.try_borrow() else {
+        return Vec::new();
+    };
+    let station_key = Value::str("Station").key();
+    let Some(Value::List(station_list_ref)) = ztl_list.assoc.get(&station_key) else {
+        return Vec::new();
+    };
+    let Ok(station_list) = station_list_ref.try_borrow() else {
+        return Vec::new();
+    };
+    let mut levels = Vec::new();
+    for item in &station_list.items {
+        if let Value::Num(n) = item {
+            if n.is_finite() && n.fract() == 0.0 {
+                let z = *n as i32;
+                if z >= 1 && z <= vm.maxz {
+                    levels.push(z);
+                }
+            }
+        }
+    }
+    levels.sort_unstable();
+    levels.dedup();
+    levels
+}
+
+fn resolve_control_z(vm: &Vm, z: Option<i32>, relative_z: bool) -> Option<i32> {
+    if !relative_z {
+        return z;
+    }
+    let ez = z?;
+    if ez < 1 {
+        return Some(ez);
+    }
+    let station_zs = station_z_levels(vm);
+    if station_zs.is_empty() {
+        return Some(ez);
+    }
+    let idx = ((ez - 1) as usize).min(station_zs.len() - 1);
+    Some(station_zs[idx])
+}
+
 fn handle_status(vm: &Vm, mapping: &MappingState, ctx: &MappingContext<'_>) -> MappingReply {
     let snapshots = list_snapshot_names(mapping, ctx.dme_dir);
+    let initializing = mapping.initializing || world_subsystems_initializing(vm);
+    let station_zs = station_z_levels(vm);
     (
         200,
         json!({
             "ok": true,
             "paused": mapping.paused,
+            "initializing": initializing,
             "step_budget": mapping.step_budget,
             "ticks": vm.tick_count,
             "tick_count": vm.tick_count,
@@ -343,6 +447,7 @@ fn handle_status(vm: &Vm, mapping: &MappingState, ctx: &MappingContext<'_>) -> M
             "maxx": vm.maxx,
             "maxy": vm.maxy,
             "maxz": vm.maxz,
+            "station_z_levels": station_zs,
             "live_objs": live_obj_count(vm),
             "players": vm.clients.len(),
             "clients": vm.clients.len(),
@@ -2173,6 +2278,73 @@ fn apply_ghost_properties(vm: &mut Vm, mob_id: ObjId, is_plain_mob: bool, warnin
     }
 }
 
+/// TGStation-style atom `flags_1` bit marking that `Initialize()` has completed (`INITIALIZED_1`).
+const INITIALIZED_1_FLAG: i32 = 1 << 1;
+
+fn human_needs_initialize(vm: &Vm, mob_id: ObjId) -> bool {
+    let Some(mob) = vm.obj(mob_id) else {
+        return false;
+    };
+    if vm.find_proc(mob.ty, "Initialize").is_none() {
+        return false;
+    }
+    let ssatoms_missing = vm
+        .sym_opt("SSatoms")
+        .and_then(|s| vm.globals.get(&s))
+        .and_then(Value::as_ref)
+        .and_then(|id| vm.obj(id))
+        .is_none();
+    match read_obj_var_readonly(vm, mob_id, "flags_1") {
+        Some(Value::Num(n)) => ((*n as i32) & INITIALIZED_1_FLAG) == 0,
+        Some(Value::Null) => true,
+        _ => ssatoms_missing,
+    }
+}
+
+fn ensure_human_hud(vm: &mut Vm, mob_id: ObjId, warnings: &mut Vec<String>) {
+    let should_create_hud = vm.obj(mob_id).is_some_and(|mob| {
+        matches!(read_obj_var_readonly(vm, mob_id, "hud_used"), Some(Value::Null))
+            && vm.find_proc(mob.ty, "create_mob_hud").is_some()
+    });
+    if !should_create_hud {
+        return;
+    }
+    if let Some(Err(err)) = vm.run_task(move |vm| {
+        vm.try_depth += 1;
+        let res = vm.call_proc(
+            Value::Ref(mob_id),
+            "create_mob_hud",
+            Vec::new(),
+            Value::Ref(mob_id),
+        );
+        vm.try_depth -= 1;
+        res
+    }) {
+        warnings.push(format!("create_mob_hud() runtime error: {}", err.msg));
+    }
+    let hud_ref = read_obj_var_readonly(vm, mob_id, "hud_used")
+        .and_then(Value::as_ref)
+        .filter(|&hid| {
+            vm.obj(hid)
+                .is_some_and(|hobj| vm.find_proc(hobj.ty, "show_hud").is_some())
+        });
+    if let Some(hud_id) = hud_ref {
+        if let Some(Err(err)) = vm.run_task(move |vm| {
+            vm.try_depth += 1;
+            let res = vm.call_proc(
+                Value::Ref(hud_id),
+                "show_hud",
+                vec![(None, Value::Num(1.0))],
+                Value::Ref(mob_id),
+            );
+            vm.try_depth -= 1;
+            res
+        }) {
+            warnings.push(format!("show_hud() runtime error: {}", err.msg));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_map_control(
     vm: &mut Vm,
@@ -2182,6 +2354,7 @@ fn handle_map_control(
     x: Option<i32>,
     y: Option<i32>,
     z: Option<i32>,
+    relative_z: bool,
     type_path: Option<String>,
     mob_id: Option<u32>,
     resume: bool,
@@ -2204,6 +2377,7 @@ fn handle_map_control(
     };
     let (_, client_ckey) = client_key_and_ckey(vm, client_id);
     let mut warnings: Vec<String> = Vec::new();
+    let resolved_z = resolve_control_z(vm, z, relative_z);
 
     match action_norm.as_str() {
         "human" | "ghost" => {
@@ -2235,10 +2409,11 @@ fn handle_map_control(
             };
 
             let fallback_mob = vm.client_mob(client_id);
-            let (turf_id, (tx, ty_y, tz)) = match resolve_control_turf(vm, fallback_mob, x, y, z) {
-                Ok(v) => v,
-                Err(reply) => return reply,
-            };
+            let (turf_id, (tx, ty_y, tz)) =
+                match resolve_control_turf(vm, fallback_mob, x, y, resolved_z) {
+                    Ok(v) => v,
+                    Err(reply) => return reply,
+                };
 
             let new_mob = match vm.instantiate(ty) {
                 Ok(id) => id,
@@ -2281,6 +2456,36 @@ fn handle_map_control(
                 );
             }
 
+            if !is_ghost && human_needs_initialize(vm, new_mob) {
+                if let Some(Err(err)) = vm.run_task(move |vm| {
+                    vm.try_depth += 1;
+                    let res = vm.call_proc(
+                        Value::Ref(new_mob),
+                        "Initialize",
+                        vec![(None, Value::Num(0.0))],
+                        Value::Null,
+                    );
+                    vm.try_depth -= 1;
+                    res
+                }) {
+                    warnings.push(format!("Initialize() runtime error: {}", err.msg));
+                }
+                if vm.obj(new_mob).is_none() {
+                    return (
+                        500,
+                        json!({
+                            "ok": false,
+                            "error": "mob_deleted_in_initialize",
+                            "message": format!(
+                                "Spawned mob {} was deleted during Initialize()",
+                                vm.type_path(ty)
+                            ),
+                            "warnings": warnings,
+                        }),
+                    );
+                }
+            }
+
             let is_plain_mob = vm.type_path(ty) == "/mob";
             if is_ghost {
                 apply_ghost_properties(vm, new_mob, is_plain_mob, &mut warnings);
@@ -2288,6 +2493,10 @@ fn handle_map_control(
 
             if let Err(reply) = attach_client_to_mob(vm, client_id, new_mob, Some(turf_id), &mut warnings) {
                 return reply;
+            }
+
+            if !is_ghost {
+                ensure_human_hud(vm, new_mob, &mut warnings);
             }
 
             // Re-apply ghost properties after Login() so observer noclip/sight always stick.
@@ -2358,8 +2567,8 @@ fn handle_map_control(
                 );
             }
 
-            let desired_turf = if x.is_some() || y.is_some() || z.is_some() {
-                match resolve_control_turf(vm, Some(target_id), x, y, z) {
+            let desired_turf = if x.is_some() || y.is_some() || resolved_z.is_some() {
+                match resolve_control_turf(vm, Some(target_id), x, y, resolved_z) {
                     Ok((tid, _)) => Some(tid),
                     Err(reply) => return reply,
                 }
@@ -2414,10 +2623,11 @@ fn handle_map_control(
                 );
             };
             let before_xyz = vm.coords(mob_id);
-            let (turf_id, (tx, ty_y, tz)) = match resolve_control_turf(vm, Some(mob_id), x, y, z) {
-                Ok(v) => v,
-                Err(reply) => return reply,
-            };
+            let (turf_id, (tx, ty_y, tz)) =
+                match resolve_control_turf(vm, Some(mob_id), x, y, resolved_z) {
+                    Ok(v) => v,
+                    Err(reply) => return reply,
+                };
 
             vm.clear_player_step(mob_id);
             vm.gc_assign_own_sym(mob_id, sym::GLIDE_SIZE, Value::Num(0.0));
@@ -3114,6 +3324,7 @@ mod tests {
                 x: Some(3),
                 y: Some(3),
                 z: Some(1),
+                relative_z: false,
                 type_path: None,
                 mob_id: None,
                 resume: false,
@@ -3131,6 +3342,7 @@ mod tests {
             x: None,
             y: None,
             z: None,
+            relative_z: false,
             type_path: None,
             mob_id: None,
             resume: false,
@@ -3172,6 +3384,7 @@ mod tests {
             x: Some(5),
             y: Some(4),
             z: Some(99), // clamped to maxz=1
+            relative_z: false,
             type_path: None,
             mob_id: None,
             resume: false,
@@ -3207,6 +3420,7 @@ mod tests {
             x: Some(3),
             y: Some(5),
             z: Some(1),
+            relative_z: false,
             type_path: None,
             mob_id: None,
             resume: false,
@@ -3234,6 +3448,7 @@ mod tests {
             x: Some(4),
             y: Some(2),
             z: Some(1),
+            relative_z: false,
             type_path: Some("/mob".into()),
             mob_id: None,
             resume: false,
@@ -3258,6 +3473,7 @@ mod tests {
                 x: None,
                 y: None,
                 z: None,
+                relative_z: false,
                 type_path: None,
                 mob_id: None,
                 resume: false,
@@ -3272,6 +3488,7 @@ mod tests {
                 x: None,
                 y: None,
                 z: None,
+                relative_z: false,
                 type_path: None,
                 mob_id: Some(999_999),
                 resume: false,
@@ -3296,6 +3513,7 @@ mod tests {
                 x: None,
                 y: None,
                 z: None,
+                relative_z: false,
                 type_path: None,
                 mob_id: Some(crate_id),
                 resume: false,
@@ -3320,6 +3538,7 @@ mod tests {
             x: None,
             y: None,
             z: None,
+            relative_z: false,
             type_path: None,
             mob_id: Some(npc_id),
             resume: false,
@@ -3349,6 +3568,7 @@ mod tests {
             x: Some(6),
             y: Some(6),
             z: Some(1),
+            relative_z: false,
             type_path: None,
             mob_id: None,
             resume: true,
@@ -3388,6 +3608,7 @@ mod tests {
                 x: Some(1),
                 y: Some(1),
                 z: Some(1),
+                relative_z: false,
                 type_path: None,
                 mob_id: None,
                 resume: false,
@@ -3402,6 +3623,7 @@ mod tests {
                 x: Some(1),
                 y: Some(1),
                 z: Some(1),
+                relative_z: false,
                 type_path: Some("/obj/crate".into()),
                 mob_id: None,
                 resume: false,
@@ -3416,6 +3638,7 @@ mod tests {
                 x: Some(1),
                 y: Some(1),
                 z: Some(1),
+                relative_z: false,
                 type_path: Some("/mob/does_not_exist".into()),
                 mob_id: None,
                 resume: false,
@@ -3504,6 +3727,7 @@ mod tests {
                 x: Some(4),
                 y: Some(3),
                 z: Some(1),
+                relative_z: false,
                 type_path: None,
                 mob_id: None,
                 resume: true,
@@ -3519,5 +3743,338 @@ mod tests {
         assert_eq!(vm.get_var(&Value::Ref(mid), "initialized").unwrap().as_num(), Some(1.0));
         assert_eq!(vm.get_var(&Value::Ref(mid), "logged_in").unwrap().as_num(), Some(1.0));
         assert_eq!(vm.coords(mid), Some((4, 3, 1)));
+    }
+
+    #[test]
+    fn world_subsystems_initializing_and_station_z_levels_and_relative_z() {
+        const TG_STYLE_DM: &str = r##"
+/world
+    maxx = 6
+    maxy = 6
+    maxz = 5
+    mob = /mob/new_player
+
+/datum/ss_atoms
+    var/initialized = 0
+
+/datum/ss_mapping
+    var/initialized = null
+    var/list/z_trait_levels = list()
+
+var/global/datum/ss_atoms/SSatoms
+var/global/datum/ss_mapping/SSmapping
+
+/mob/new_player
+    name = "lobby"
+
+/mob/living/carbon/human
+    name = "Crew"
+
+/mob/dead/observer
+    name = "Ghost"
+
+/world/New()
+    ..()
+    SSatoms = new /datum/ss_atoms()
+    SSmapping = new /datum/ss_mapping()
+    SSmapping.z_trait_levels["CentCom"] = list(1)
+    SSmapping.z_trait_levels["Station"] = list(4, 2, 2, 99, 0)
+"##;
+        // 1. Classic world without SSmapping/SSatoms: not initializing, empty station_z_levels.
+        let mut classic = Fixture::new();
+        assert!(!world_subsystems_initializing(&classic.vm));
+        assert!(station_z_levels(&classic.vm).is_empty());
+        let (st, classic_status) = classic.call(MappingCmd::Status);
+        assert_eq!(st, 200);
+        assert_eq!(classic_status["initializing"], false);
+        assert_eq!(classic_status["station_z_levels"], json!([]));
+
+        // 2. TG-style world: SSatoms.initialized == 0 and SSmapping.initialized == null -> initializing == true.
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("tg_style.dme");
+        std::fs::write(&dme, TG_STYLE_DM).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let fp = crate::replay::compute_world_fingerprint(&dme, ctx, tree, &[], &[]);
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        assert!(world_subsystems_initializing(&vm));
+        assert_eq!(station_z_levels(&vm), vec![2, 4]);
+
+        let mut mapping = MappingState {
+            paused: true,
+            ..Default::default()
+        };
+        let mut conns = HashMap::default();
+        let mctx = MappingContext {
+            dme_path: &dme,
+            dme_dir: dir.path(),
+            maps: &[],
+            defines: &[],
+            world_fingerprint: fp,
+        };
+
+        let (st, status_init) =
+            handle_mapping_cmd(&mut vm, &mut mapping, &mut conns, &mctx, MappingCmd::Status);
+        assert_eq!(st, 200);
+        assert_eq!(status_init["initializing"], true);
+        assert_eq!(status_init["station_z_levels"], json!([2, 4]));
+
+        // Mark SSatoms initialized=2, SSmapping still null -> still initializing!
+        let ssatoms = vm.get_var(&Value::Global, "SSatoms").unwrap();
+        vm.set_var(&ssatoms, "initialized", Value::Num(2.0)).unwrap();
+        assert!(world_subsystems_initializing(&vm));
+
+        // Mark SSmapping initialized=1 -> no longer initializing!
+        let ssmapping = vm.get_var(&Value::Global, "SSmapping").unwrap();
+        vm.set_var(&ssmapping, "initialized", Value::Num(1.0)).unwrap();
+        assert!(!world_subsystems_initializing(&vm));
+        let (_, status_ready) =
+            handle_mapping_cmd(&mut vm, &mut mapping, &mut conns, &mctx, MappingCmd::Status);
+        assert_eq!(status_ready["initializing"], false);
+        assert_eq!(status_ready["station_z_levels"], json!([2, 4]));
+
+        // Connect client and test relative_z mapping on human/teleport/ghost!
+        let (tx, _rx) = mpsc::channel();
+        let login = Login {
+            key: "StationMapper".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1".into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let cid = vm.connect(&login, WsOut::from_channel(tx));
+        conns.insert(1, cid);
+
+        // Editor Z=1 with relative_z=true -> station_z_levels[0] = 2 (NOT CentCom Z=1!).
+        let (st, resp_z1) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "human".into(),
+                ckey: None,
+                x: Some(3),
+                y: Some(3),
+                z: Some(1),
+                relative_z: true,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 200, "{resp_z1}");
+        assert_eq!(resp_z1["z"], 2);
+
+        // Editor Z=2 with relative_z=true -> station_z_levels[1] = 4.
+        let (st, resp_z2) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "teleport".into(),
+                ckey: None,
+                x: Some(4),
+                y: Some(4),
+                z: Some(2),
+                relative_z: true,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 200, "{resp_z2}");
+        assert_eq!(resp_z2["z"], 4);
+
+        // Editor Z=9 with relative_z=true clamps to last station Z level (4).
+        let (st, resp_clamped) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "ghost".into(),
+                ckey: None,
+                x: Some(2),
+                y: Some(2),
+                z: Some(9),
+                relative_z: true,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 200, "{resp_clamped}");
+        assert_eq!(resp_clamped["z"], 4);
+
+        // relative_z=false keeps absolute Z=1 (CentCom).
+        let (st, resp_abs) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "teleport".into(),
+                ckey: None,
+                x: Some(2),
+                y: Some(2),
+                z: Some(1),
+                relative_z: false,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 200, "{resp_abs}");
+        assert_eq!(resp_abs["z"], 1);
+    }
+
+    #[test]
+    fn map_control_human_runs_initialize_and_hud_safety_guards() {
+        const GUARD_DM: &str = r##"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    mob = /mob/new_player
+
+/datum/ss_atoms
+    var/initialized = 0
+
+var/global/datum/ss_atoms/SSatoms
+
+/datum/hud
+    var/shown_version = 0
+    proc/show_hud(version = 0)
+        shown_version = version
+
+/mob/new_player
+    name = "lobby"
+
+/mob/living/carbon/human
+    name = "Crew"
+    var/flags_1 = 0
+    var/init_calls = 0
+    var/last_mapload = -1
+    var/datum/hud/hud_used = null
+    var/hud_created = 0
+
+/mob/living/carbon/human/New(loc)
+    ..()
+    if(SSatoms && SSatoms.initialized)
+        Initialize(0)
+
+/mob/living/carbon/human/proc/Initialize(mapload)
+    init_calls += 1
+    last_mapload = mapload
+    flags_1 |= 2
+
+/mob/living/carbon/human/proc/create_mob_hud()
+    hud_created += 1
+    hud_used = new /datum/hud()
+
+/mob/living/carbon/human/Login()
+    ..()
+    // Intentionally leave hud_used null to exercise the fallback HUD guard.
+
+/world/New()
+    ..()
+    SSatoms = new /datum/ss_atoms()
+"##;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("guard_test.dme");
+        std::fs::write(&dme, GUARD_DM).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let fp = crate::replay::compute_world_fingerprint(&dme, ctx, tree, &[], &[]);
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let mut mapping = MappingState {
+            paused: true,
+            ..Default::default()
+        };
+        let mut conns = HashMap::default();
+        let (tx, _rx) = mpsc::channel();
+        let login = Login {
+            key: "HudTester".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1".into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let cid = vm.connect(&login, WsOut::from_channel(tx));
+        conns.insert(1, cid);
+
+        let mctx = MappingContext {
+            dme_path: &dme,
+            dme_dir: dir.path(),
+            maps: &[],
+            defines: &[],
+            world_fingerprint: fp,
+        };
+
+        // Case 1: SSatoms.initialized == 0 -> New() skipped Initialize, so safety guard runs Initialize(0) + create_mob_hud() + show_hud(1)!
+        let (st, resp1) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "human".into(),
+                ckey: None,
+                x: Some(3),
+                y: Some(3),
+                z: Some(1),
+                relative_z: false,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 200, "{resp1}");
+        let mid1 = ObjId(resp1["mob_id"].as_u64().unwrap() as u32);
+        assert_eq!(vm.get_var(&Value::Ref(mid1), "init_calls").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(mid1), "last_mapload").unwrap().as_num(), Some(0.0));
+        assert_eq!(vm.get_var(&Value::Ref(mid1), "hud_created").unwrap().as_num(), Some(1.0));
+        let hud1 = vm.get_var(&Value::Ref(mid1), "hud_used").unwrap();
+        assert!(hud1.as_ref().is_some(), "expected hud_used to be created");
+        assert_eq!(vm.get_var(&hud1, "shown_version").unwrap().as_num(), Some(1.0));
+
+        // Case 2: SSatoms.initialized == 2 -> New() already ran Initialize(0) and set flags_1 |= 2 -> guard must NOT double-call Initialize!
+        let ssatoms = vm.get_var(&Value::Global, "SSatoms").unwrap();
+        vm.set_var(&ssatoms, "initialized", Value::Num(2.0)).unwrap();
+        let (st, resp2) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "human".into(),
+                ckey: None,
+                x: Some(4),
+                y: Some(4),
+                z: Some(1),
+                relative_z: false,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 200, "{resp2}");
+        let mid2 = ObjId(resp2["mob_id"].as_u64().unwrap() as u32);
+        assert_eq!(
+            vm.get_var(&Value::Ref(mid2), "init_calls").unwrap().as_num(),
+            Some(1.0),
+            "Initialize() must not be double-invoked when flags_1 & 2 is already set"
+        );
+        assert_eq!(vm.get_var(&Value::Ref(mid2), "hud_created").unwrap().as_num(), Some(1.0));
+        let hud2 = vm.get_var(&Value::Ref(mid2), "hud_used").unwrap();
+        assert_eq!(vm.get_var(&hud2, "shown_version").unwrap().as_num(), Some(1.0));
     }
 }

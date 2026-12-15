@@ -536,7 +536,11 @@ impl Vm {
                 let opts = browse_options(&self.flat(&arg(a, 1)));
                 let named = browse_option(&opts, "file").is_some_and(|name| !name.is_empty());
                 let hidden = browse_option(&opts, "display") == Some("0");
-                let body = arg(a, 0);
+                let body = if named || hidden {
+                    self.icon_var_value(arg(a, 0))
+                } else {
+                    arg(a, 0)
+                };
                 if !opts.contains('\0') {
                     match &body {
                         Value::Resource(r) if !r.contains('\0') && (named || hidden) => {
@@ -744,6 +748,67 @@ mod browser_resource_tests {
         assert_eq!(&*vm.ext.rsc_cache.lock().unwrap()[&scope]["page.htm"].read_limited(html.len()).unwrap(), html.as_bytes());
         let message: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(message, serde_json::json!({"t": "browse", "options": "file=page.htm;window=preview", "html": html}));
+    }
+
+    #[test]
+    fn browse_display_zero_publishes_icon_datum_wallpaper() {
+        let root = tempfile::tempdir().unwrap();
+        let wallpaper = root.path().join("wallpaper.png");
+        // Valid 1x1 RGBA PNG bytes so `/icon` creation and resource rendering succeed.
+        let wallpaper_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+            0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&wallpaper, wallpaper_bytes).unwrap();
+
+        let dme = root.path().join("test.dme");
+        std::fs::write(&dme, "/world\n    maxx = 1\n    maxy = 1\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let login = Login { key: "LobbyTester".into(), locale: "en".into(), token: "".into(), cid: "".into(), address: "127.0.0.1".into(), view_delta: false };
+        let (tx, rx) = channel();
+        let client = vm.connect(&login, WsOut::from_channel(tx));
+        let target = Value::Ref(client);
+        let scope = vm.clients[&client].cache_scope.clone();
+        rx.try_iter().for_each(drop);
+
+        // Simulate `SStitle`: `new /icon(fcopy_rsc(file_path))` passed to
+        // `src << browse(icon_datum, "file=loading_screen.gif;display=0")`.
+        let digest = crate::natives::hash("md5", wallpaper_bytes).unwrap();
+        let copy = format!("data/dmrun-rsc/{digest}-wallpaper.png");
+        let copy_path = root.path().join(&copy);
+        std::fs::create_dir_all(copy_path.parent().unwrap()).unwrap();
+        std::fs::write(&copy_path, wallpaper_bytes).unwrap();
+        let icon_ty = vm.find_type("/icon").unwrap();
+        let icon_id = vm.instantiate(icon_ty).unwrap();
+        vm.icon_init(icon_id, &[Value::cached_resource(copy)]).unwrap();
+        let icon_datum = Value::Ref(icon_id);
+
+        let marker = vm
+            .global_ui("browse", &[icon_datum, Value::str("file=loading_screen.gif;display=0")])
+            .unwrap()
+            .unwrap();
+        vm.output(&target, &marker);
+
+        // Must publish the real image bytes under `loading_screen.gif` and NOT send `"html": "/icon"`.
+        assert!(rx.try_recv().is_err(), "display=0 icon browse must not emit a popup browse packet");
+        let cached = vm.ext.rsc_cache.lock().unwrap()[&scope]["loading_screen.gif"].clone();
+        assert_eq!(&*cached.read_limited(wallpaper_bytes.len() + 64).unwrap(), wallpaper_bytes);
+
+        // Serving the PNG wallpaper under `loading_screen.gif` with `nosniff` must report `image/png`.
+        let (addr, http) = cache_http(&vm, root.path());
+        let resp = http.get(&format!("http://{addr}/cache/{scope}/loading_screen.gif")).call().unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.header("Content-Type"), Some("image/png"));
     }
 
     #[test]

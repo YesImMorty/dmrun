@@ -167,6 +167,56 @@ pub fn discover_system_cjk_font() -> Option<(std::path::PathBuf, u32)> {
     system_face(false)
 }
 
+/// Return all candidate local system CJK font files `(path, ttc_face_index)` in preference order
+/// for maptext fallback (including compact Linux fonts like WenQuanYi / Noto / system `:lang=zh`
+/// before giant 100+ MiB Super-OTCs).
+pub fn discover_system_cjk_fonts() -> Vec<(std::path::PathBuf, u32)> {
+    let mut out: Vec<(std::path::PathBuf, u32)> = Vec::new();
+    let mut push_unique = |path: std::path::PathBuf, idx: u32| {
+        if path.is_file() && !out.iter().any(|(p, i)| p == &path && *i == idx) {
+            out.push((path, idx));
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        for pattern in [
+            ":lang=zh-cn",
+            "WenQuanYi Zen Hei:lang=zh-cn",
+            "WenQuanYi Micro Hei:lang=zh-cn",
+            "Noto Sans CJK SC:style=Regular:lang=zh-cn",
+            "Source Han Sans SC:style=Regular:lang=zh-cn",
+            "sans-serif:style=Regular:lang=zh-cn",
+        ] {
+            let Ok(output) = std::process::Command::new("fc-match")
+                .args(["-f", "%{file}\t%{index}\n", pattern])
+                .output()
+            else {
+                continue;
+            };
+            let line = String::from_utf8_lossy(&output.stdout);
+            if let Some((path, index)) = line.trim().rsplit_once('\t') {
+                if let Ok(raw_index) = index.parse::<u32>() {
+                    // Fontconfig encodes VF named instances in the upper 16 bits; mask to SFNT face index.
+                    let face_idx = raw_index & 0xFFFF;
+                    let file = Path::new(path);
+                    if file
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("SourceHanSans.ttc"))
+                        && face_idx != 17
+                    {
+                        continue;
+                    }
+                    push_unique(file.to_path_buf(), face_idx);
+                }
+            }
+        }
+    }
+    if let Some((path, idx)) = system_face(false) {
+        push_unique(path, idx);
+    }
+    out
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     // egui bundles Hack Regular even on systems without installed outline fonts.

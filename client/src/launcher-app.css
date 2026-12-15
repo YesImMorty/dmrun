@@ -523,6 +523,12 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
   background: rgb(255 146 160 / .12);
   color: var(--bad);
 }
+:root[data-theme="light"] .dm-btn-danger {
+  border-color: rgb(183 40 73 / .35);
+}
+:root[data-theme="light"] .dm-btn-danger:hover {
+  background: rgb(183 40 73 / .10);
+}
 
 .dm-btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
 .dm-btn-lg { height: 38px; padding: 0 18px; font-size: 13.5px; border-radius: 9px; }
@@ -2584,6 +2590,15 @@ button.dm-lbar-ver:hover {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.dm-confirm-modal {
+  width: min(420px, 100%);
+}
+.dm-confirm-modal-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
 }
 
 .dm-md-body > :first-child { margin-top: 0; }

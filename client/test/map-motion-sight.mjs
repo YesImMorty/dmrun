@@ -361,3 +361,54 @@ test('full-tile walking steps avoid step-2 slowdown brake and step-3 velocity su
   assert(maxV / minV <= 1.12, `expected smooth velocity across steps 1..6, got ratio ${(maxV / minV).toFixed(3)} (${velocities.map(v => v.toFixed(4)).join(', ')})`);
   assert(Math.abs(glide.ox) <= 40, `expected bounded offset, got ${glide.ox}`);
 });
+
+test('a rAF timestamp preceding a retarget samples the preceding leg exactly once', () => {
+  let g = stepGlide(undefined, -1, 0, 150, 50, 10, 1000);
+  for (let i = 1; i < 100; i++) {
+    const t = 10 + i * 150;
+    const next = stepGlide(g, -1, 0, 150, 50, t, 1000 + i * 150);
+    for (const age of [0, 0.2, 4, 9, 16]) {
+      assert(Math.abs(glideAt(next, t - age)[0] + 32 - glideAt(g, t - age)[0]) < 1e-8);
+    }
+    assert(!next.before.before);
+    g = next;
+  }
+  assert.deepEqual(glideAt(g, g.t0 + g.ms + 1), [0, 0]);
+});
+
+test('early packets retain linear speed and a long pause resets phase', () => {
+  let glide;
+  const jitter = [0, 8, -5, 10, -8];
+  for (let i = 0; i < 90; ++i) {
+    const now = i * 150 + jitter[i % jitter.length];
+    const next = stepGlide(glide, -1, 0, 150, 50, now, 10000 + i * 150);
+    if (i >= 4) {
+      assert(glide.t0 + glide.ms >= now);
+      assert(Math.abs(-next.ox / next.ms - 32 / 150) < 0.003);
+      assert(next.ms <= 200);
+    }
+    glide = next;
+  }
+  const fresh = stepGlide(glide, -1, 0, 150, 50, 30000, 40000);
+  assert.equal(fresh.phaseMax, undefined);
+  assert.equal(fresh.authorityInterval, undefined);
+  assert.equal(fresh.before, undefined);
+});
+
+test('diagonal stride rounding preserves both components at the retarget', () => {
+  const a = stepGlide(undefined, -9 / 32, -8 / 32, 180, 50, 0, 0);
+  const b = stepGlide(a, -8 / 32, -9 / 32, 180, 50, 45, 50);
+  const [x, y] = glideAt(a, 45);
+  assert(Math.abs(b.ox + 8 - x) < 1e-8 && Math.abs(b.oy + 9 - y) < 1e-8);
+});
+
+test('repeated whole tiles correct even a small metadata speed mismatch', () => {
+  let g;
+  for (let i = 0; i < 40; i++) {
+    const now = 150 * i;
+    g = stepGlide(g, -1, 0, 140, 50, now, now);
+    if (i < 3) continue;
+    assert(g.ms >= 150);
+    assert(Math.abs(-g.ox / g.ms - 32 / 150) < 1e-6);
+  }
+});

@@ -1980,12 +1980,17 @@ test('native_session_reset clears stale statbrowser/TGUI windows, mounts replace
   assert.equal(document.querySelector('[data-control-id="statbrowser"]'), null);
   assert.equal(document.querySelector('[data-control-id="tgui-window-1"]'), null);
 
-  // Fresh statbrowser after reset starts hidden until its own new document reports ready (gen = 1, dockReady = false).
+  // Fresh statbrowser after reset starts hidden (via `.win-hidden`, never `display: none` so
+  // WebKitGTK preserves DPI page-zoom on docked iframes) until its own new document reports ready.
   shell.handleHostMessage({ t: 'browse', options: 'window=statbrowser;file=statbrowser.html', html: '<div>fresh stat</div>' });
   const freshStat = shell.windows.get('statbrowser');
   assert.ok(freshStat);
-  assert.equal(freshStat.box.style.display, 'none', 'fresh statbrowser after reset must not inherit stale dockReady');
+  assert.equal(shell.shown(freshStat), false, 'fresh statbrowser after reset must not inherit stale dockReady');
+  assert.equal(freshStat.box.classList.contains('win-hidden'), true);
+  assert.notEqual(freshStat.box.style.display, 'none', 'docked iframe must stay laid out while hidden');
   postFromFrame(freshStat.frame, { dmrunDocumentLoaded: 1 });
+  assert.equal(shell.shown(freshStat), true);
+  assert.equal(freshStat.box.classList.contains('win-hidden'), false);
   assert.equal(freshStat.box.style.display, '');
 
   // winset input.focus=false blurs #cmd and restores map focus.

@@ -510,6 +510,8 @@ pub(super) fn serve(
                 #[serde(default)]
                 z: Option<i32>,
                 #[serde(default)]
+                relative_z: bool,
+                #[serde(default)]
                 type_path: Option<String>,
                 #[serde(default)]
                 mob_id: Option<u32>,
@@ -536,6 +538,7 @@ pub(super) fn serve(
                     x: parsed.x,
                     y: parsed.y,
                     z: parsed.z,
+                    relative_z: parsed.relative_z,
                     type_path: parsed.type_path,
                     mob_id: parsed.mob_id,
                     resume: parsed.resume,
@@ -943,6 +946,7 @@ mod tests {
                         x,
                         y,
                         z,
+                        relative_z,
                         type_path,
                         mob_id,
                         resume,
@@ -954,6 +958,7 @@ mod tests {
                             "action": action,
                             "ckey": ckey,
                             "xyz": [x, y, z],
+                            "relative_z": relative_z,
                             "type_path": type_path,
                             "mob_id": mob_id,
                             "resume": resume,
@@ -964,10 +969,10 @@ mod tests {
             }
         });
 
-        // Serve 21 requests: first 20 with mapping_tx=Some, last 1 with mapping_tx=None (503).
+        // Serve 22 requests: first 21 with mapping_tx=Some, last 1 with mapping_tx=None (503).
         let worker = thread::spawn(move || {
-            for (idx, req) in listener.incoming_requests().take(21).enumerate() {
-                let m = if idx < 20 { Some(tx_clone.clone()) } else { None };
+            for (idx, req) in listener.incoming_requests().take(22).enumerate() {
+                let m = if idx < 21 { Some(tx_clone.clone()) } else { None };
                 serve(req, None, m);
             }
         });
@@ -1089,6 +1094,17 @@ mod tests {
         );
         assert_eq!((st, v["cmd"].as_str(), v["action"].as_str(), v["resume"].as_bool()), (200, Some("map_control"), Some("human"), Some(true)));
         assert_eq!(v["xyz"], json!([10, 12, 1]));
+        assert_eq!(v["relative_z"], json!(false));
+
+        let (st, v) = call_json(
+            "POST",
+            "/admin/map/control",
+            Some(r#"{"action":"teleport","x":20,"y":25,"z":1,"relative_z":true}"#),
+            None,
+            true,
+        );
+        assert_eq!((st, v["cmd"].as_str(), v["action"].as_str(), v["relative_z"].as_bool()), (200, Some("map_control"), Some("teleport"), Some(true)));
+        assert_eq!(v["xyz"], json!([20, 25, 1]));
 
         let (st, _) = call_json("GET", "/admin/map/control", None, None, true);
         assert_eq!(st, 405);

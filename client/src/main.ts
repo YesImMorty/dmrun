@@ -29,7 +29,7 @@ import type { GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPU
 import { compileGPUFilters, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
 import { GLTextures } from './gl-textures.js';
 import { SoundPlayer } from './sound.js';
-import { CameraFollow, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
+import { CameraFollow, FrameClock, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
 import { loadFonts, maptextDomPosition, maptextRasterPosition, maptextRevision, maptextStyle, maptextSurfaceNodes, MaptextLayer, setMaptextCss, skinFontFaces, tooltipFontFaces, decodeInlineImages, type MaptextItem } from './maptext.js';
 import { appearanceEnd, sample } from './animate.js';
 import { bindAnimation, type AnimationBinding } from './scene-animation.js';
@@ -157,6 +157,8 @@ function spliceRange<T>(list: T[], start: number, deleteCount: number, items: re
   for (let i = 0; i < tail.length; i++) list.push(tail[i]);
 }
 
+const ZERO_OFFSET = [0, 0] as const;
+
 class Game {
   private flicks = new Map<number, { icon: string; state: string; playback: SpritePlayback; queued: number }>();
   private spriteTimelines = new SpriteTimelines();
@@ -252,6 +254,7 @@ class Game {
   private followCameraOffset: [number, number] = [0, 0];
   private cameraOffset: [number, number] = [0, 0];
   private feedback = new MapFeedback($('view-feedback'));
+  private frameClock = new FrameClock();
   private framePacer = new FramePacer();
   private performanceMeter = new PerformanceMeter();
   private departingAtoms: Atom[] = [];
@@ -451,9 +454,10 @@ class Game {
     const handshakeTimeout = setTimeout(() => {
       if (this.ws.readyState === WebSocket.CONNECTING) this.ws.close();
     }, 30_000);
-    const deliver = (m: ServerMsg, bytes: number, receipt?: SocketReceipt, textReadyAt = 0, rescued = false) => {
+    type Arrival = { at: number; trace?: SocketReceipt };
+    const deliver = (m: ServerMsg, bytes: number, receipt?: Arrival, textReadyAt = 0, rescued = false) => {
       if (m.t === 'view' || m.t === 'view_delta') {
-        if (receipt) this.devtools.movement?.viewTextReady(m, receipt, textReadyAt);
+        if (receipt?.trace) this.devtools.movement?.viewTextReady(m, receipt.trace, textReadyAt);
         if (rescued) this.devtools.movement?.viewRescued(m);
         appearances.decode(m);
       }
@@ -486,18 +490,18 @@ class Game {
       if (m.t === 'replaced') { replacedElsewhere(key); return; }
       this.devtools.recordPacket(bytes, m);
       try {
-        if (m.t === 'pong') this.onMessage(m);
+        if (m.t === 'pong') this.onMessage(m, undefined, receipt?.at);
         else if (m.t === 'skin' && this.pending) {
           this.installSkin(m.skin);
           this.flushPending();
         } else if (this.pending) this.pending.push(m);
-        else this.onMessage(m);
+        else this.onMessage(m, undefined, receipt?.at);
       } catch (err) {
         if (err instanceof ProtocolError) throw err;
         console.error(`[dmrun] error handling "${m.t}" message:`, err);
       }
     };
-    let decoder: SocketDecoder<SocketReceipt> | undefined;
+    let decoder: SocketDecoder<Arrival> | undefined;
     let pendingQueue: Promise<void> | null = null;
     let socketClosed = false;
     const failed = (err?: unknown) => {
@@ -527,8 +531,8 @@ class Game {
       );
       pendingQueue = p;
     };
-    const receive = (text: string, bytes: number, receipt?: SocketReceipt) => {
-      const textReadyAt = receipt?.compressed ? performance.now() : 0;
+    const receive = (text: string, bytes: number, receipt?: Arrival) => {
+      const textReadyAt = receipt?.trace?.compressed ? performance.now() : 0;
       const packet = JSON.parse(text) as RescueWire;
       if (packet.t === 'rescue_capable') {
         if (supportsQuic && !quicDisabled && packet.quic && typeof packet.quic.url === 'string') {
@@ -552,10 +556,10 @@ class Game {
       }
       deliver(packet, bytes, receipt, textReadyAt);
     };
-    const receiveBinary = (data: Uint8Array, bytes: number, receipt?: SocketReceipt) => {
+    const receiveBinary = (data: Uint8Array, bytes: number, receipt?: Arrival) => {
       if (!dmrbNeedsInflate(data) && !pendingQueue) {
         try {
-          const readyAt = receipt?.compressed ? performance.now() : 0;
+          const readyAt = receipt?.trace?.compressed ? performance.now() : 0;
           deliver(dmrb.decode(data), bytes, receipt, readyAt);
         } catch (err) { failed(err); }
         return;
@@ -564,13 +568,17 @@ class Game {
       runOrdered(async () => {
         const view = await dmrb.decodeAsync(owned, inflateRawBytes);
         if (socketClosed) return;
-        const readyAt = receipt?.compressed ? performance.now() : 0;
+        const readyAt = receipt?.trace?.compressed ? performance.now() : 0;
         deliver(view, bytes, receipt, readyAt);
       });
     };
     this.ws.onmessage = e => {
       const movement = this.devtools.movement;
-      const receipt = movement && !document.hidden ? movement.socketCallback(performance.now(), typeof e.data !== 'string') : undefined;
+      // Capture the callback boundary even when tracing is off. Ordered
+      // decompression and preceding view layout are not part of ping RTT.
+      const at = performance.now();
+      const receipt: Arrival = { at, trace: movement && !document.hidden
+        ? movement.socketCallback(at, typeof e.data !== 'string') : undefined };
       const bytes = wireBytes(e.data);
       if (this.settings.display.performanceHud && !document.hidden) this.performanceMeter.receive(bytes);
       if (typeof e.data === 'string') {
@@ -936,7 +944,7 @@ class Game {
     return JSON.stringify(a) === JSON.stringify(b);
   }
 
-  onMessage(m: ServerMsg, delta?: ViewDelta) {
+  onMessage(m: ServerMsg, delta?: ViewDelta, receivedAt?: number) {
     switch (m.t) {
       case 'movement_transport':
         this.devtools.movement?.transportFlushed(performance.now(), m.capture, m.samples);
@@ -957,7 +965,7 @@ class Game {
           edgeGuard: m.edgeGuard, edgeForget: m.edgeForget, sightShade: m.sightShade,
           sightOpaque: m.sightOpaque, sightTurfOpaque: m.sightTurfOpaque, sightFlags: m.sightFlags, cz: m.cz,
           cx: m.cx, cy: m.cy, rx: m.rx, ry: m.ry, tl: m.tl, pipeline: m.pipeline, mf: m.mf,
-          atoms, screen }, m);
+          atoms, screen }, m, receivedAt);
         break;
       }
       case 'view': {
@@ -996,7 +1004,10 @@ class Game {
           this.priorPick = { ops: this.mouseOps, masters: this.masters, planeHitModes: this.planeHitModes, groups: this.pickGroups,
             view: this.view, glides: new Map(this.glides), camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow };
         }
-        this.startGlides(this.view, m);
+        // Discount ordered decoding time without retargeting behind the last
+        // displayed pose or replaying a suspended tab's entire backlog.
+        const at = Math.min(now, Math.max(receivedAt ?? now, this.frameNow, now - 50));
+        this.startGlides(this.view, m, at);
         this.view = m;
         this.noteAppliedMovement(previous, m, delta);
         if (this.flicks.size) {
@@ -1029,8 +1040,8 @@ class Game {
         break;
       case 'pong':
         if (typeof m.ts === 'number' && this.pendingPings.get(m.id) === m.ts) {
-          this.lastPongAt = performance.now();
-          this.devtools.setNetworkRtt(this.lastPongAt - m.ts);
+          this.lastPongAt = receivedAt ?? performance.now();
+          this.devtools.setNetworkRtt(Math.max(0, this.lastPongAt - m.ts));
           for (const id of this.pendingPings.keys()) if (id <= m.id) this.pendingPings.delete(id);
         }
         break;
@@ -2926,8 +2937,9 @@ class Game {
   spriteBox(op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, scene?: Game['priorPick']): [number, number] {
     const v = scene?.view ?? this.view!;
     if (op.abs) return [op.abs[0] + op.px, op.abs[1] + op.py];
-    const [gx, gy] = glideAt((scene?.glides ?? this.glides).get(op.id), scene?.now ?? this.frameNow);
+    const glide = (scene?.glides ?? this.glides).get(op.id);
     const [cx, cy] = scene?.camera ?? this.cameraOffset;
+    const [gx, gy] = glide ? glideAt(glide, scene?.now ?? this.frameNow) : ZERO_OFFSET;
     return [(op.tx - v.cx + v.rx) * TILE + op.px + Math.round(gx + cx), (op.ty - v.cy + v.ry) * TILE + op.py + Math.round(gy + cy)];
   }
 
@@ -2968,7 +2980,8 @@ class Game {
   worldBox(op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, pad: number): [number, number] {
     const v = this.view!;
     if (op.abs) return [op.abs[0] + op.px + pad, op.abs[1] + op.py + pad];
-    const [gx, gy] = glideAt(this.glides.get(op.id), this.frameNow);
+    const glide = this.glides.get(op.id);
+    const [gx, gy] = glide ? glideAt(glide, this.frameNow) : ZERO_OFFSET;
     const [cx, cy] = this.cameraOffset;
     const dx = Math.round(gx + cx) - Math.round(cx);
     const dy = Math.round(gy + cy) - Math.round(cy);
@@ -3049,7 +3062,7 @@ class Game {
   }
 
   private sampleCamera(now: number) {
-    const eyeId = this.view?.eyeId;
+    const eyeId = this.view?.eyeId ?? this.view?.mobId;
     const eye = eyeId === undefined ? undefined : this.glides.get(eyeId);
     const [x, y] = glideAt(eye, now);
     const [sx, sy] = this.view?.eyeStep ?? [0, 0];
@@ -3061,7 +3074,7 @@ class Game {
 
   private glidePositions(view: ViewMsg, pixelEye: boolean): ReadonlyMap<number, Atom> {
     const cached = this.glideRows.get(view);
-    const eyeId = view.eyeId;
+    const eyeId = view.eyeId ?? view.mobId;
     const synthesizeEye = eyeId !== undefined && (pixelEye || view.eyeGlide !== undefined);
     if (cached?.synthesizeEye === synthesizeEye) return cached.rows;
     const rows = new Map<number, Atom>();
@@ -3081,8 +3094,7 @@ class Game {
   }
 
   /** Move adjacent atoms at their DM glide speed, and keep the eye on the same glide. */
-  startGlides(old: ViewMsg | null, next: ViewMsg) {
-    const now = performance.now();
+  startGlides(old: ViewMsg | null, next: ViewMsg, now = performance.now()) {
     const tickMs = Math.max(1, (next.tl ?? 1) * 100);
     let snap = this.camera.setCenter(next.cx * TILE, next.cy * TILE,
       !old || old.rx !== next.rx || old.ry !== next.ry || old.eyeId !== next.eyeId || old.mobId !== next.mobId || old.cz !== next.cz ||
@@ -3101,8 +3113,9 @@ class Game {
       const targetEyeId = next.eyeId ?? next.mobId;
       for (const [id, a] of after) {
         if (id === mount) continue;
-        // NO_STEPS atoms (including SPLURT projectiles) animate their own pixel offsets.
-        if (a[6] === -1) { this.deleteGlide(id); continue; }
+        // NO_STEPS atoms animate their own pixel offsets.
+        const speed = a[6] ?? (id === targetEyeId ? next.eyeGlide : undefined) ?? 0;
+        if (speed < 0) { this.deleteGlide(id); continue; }
         const p = before?.get(id);
         if (!p || p === a) continue;
         const [px, py] = (p[7] === undefined ? p[5]?.step : undefined) ?? [0, 0];
@@ -3131,8 +3144,7 @@ class Game {
           this.deleteGlide(id);
         }
         if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) continue;
-        const speed = a[6] ?? 0;
-        const stamp = this.motionCadence && next.wt !== undefined ? Math.round(next.wt * 100) : undefined;
+        const stamp = this.motionCadence && next.wt !== undefined ? next.wt * 100 : undefined;
         if (useTrajectory) {
           const g = trajectoryGlide(this.glides.get(id), dx, dy, speed, tickMs, now, stamp, !worldMoved);
           if (g) this.setGlide(id, g);
@@ -3162,7 +3174,8 @@ class Game {
     }
     if (!snap && old) {
       const dx = next.cx - old.cx, dy = next.cy - old.cy;
-      const [eyeX, eyeY] = glideAt(next.eyeId === undefined ? undefined : this.glides.get(next.eyeId), now);
+      const eyeId = next.eyeId ?? next.mobId;
+      const [eyeX, eyeY] = glideAt(eyeId === undefined ? undefined : this.glides.get(eyeId), now);
       const gx = -sx - eyeX, gy = -sy - eyeY;
       const x = this.followCameraOffset[0] + dx * TILE, y = this.followCameraOffset[1] + dy * TILE;
       if (x || y || gx || gy || this.departingAtoms.length) {
@@ -3368,7 +3381,7 @@ class Game {
 
   /** Build the ordered scene and bind numeric timelines to their flattened slots. */
   layout(m: ViewMsg, now = performance.now()) {
-    flattenState.animTime = this.lastAnimationSample = this.serverTime();
+    flattenState.animTime = this.lastAnimationSample = this.serverTime(now);
     let staticAppearance = false;
     flattenState.sprite = (id, app, top) => {
       const flick = top ? this.flicks.get(id) : undefined;
@@ -3570,7 +3583,8 @@ class Game {
     this.particleAssetRevision = assetRevision();
     this.maptexts = maptexts;
     this.ops = this.orderOps(ops, this.ops, previousOrder);
-    this.drawsEye = m.eyeId !== undefined && this.ops.some(op => !op.screen && op.id === m.eyeId && !!op.icon && op.alpha > 0);
+    const eyeId = m.eyeId ?? m.mobId;
+    this.drawsEye = eyeId !== undefined && this.ops.some(op => !op.screen && op.id === eyeId && !!op.icon && op.alpha > 0);
     this.mouseOps = hitBoxes.length ? this.orderOps([...ops, ...hitBoxes], this.mouseOps, previousOrder) : this.ops;
     this.pickGroups = new Map();
     for (const op of ops) if (op.groupAnchor) this.pickGroups.set(op.group!, op);
@@ -3673,7 +3687,7 @@ class Game {
   /** world.time now, from the last 'clock' message (null before one came). */
   serverTime(now = performance.now()): number | null {
     if (!this.clock) return null;
-    return this.clock.wt + (now - this.clock.at) / 100;
+    return this.clock.wt + Math.max(0, now - this.clock.at) / 100;
   }
 
   /** BYOND's legacy info panels (Stat(), stat(), statpanel()): one tab per
@@ -3751,9 +3765,9 @@ class Game {
 
   /** The topmost sprite under the mouse, using its displayed frame and
    * bounds. Mouse-opaque sprites also hit on transparent pixels. */
-  hit(ev: Pick<MouseEvent, 'clientX' | 'clientY'>) {
+  hit(ev: Pick<MouseEvent, 'clientX' | 'clientY'>, point?: [number, number]) {
     if (!this.view) return null;
-    const [mx, my] = this.canvasPoint(ev);
+    const [mx, my] = point ?? this.canvasPoint(ev);
     const scene = this.priorPick;
     const ops = scene?.ops ?? this.mouseOps;
     const groups = scene?.groups ?? this.pickGroups;
@@ -3864,10 +3878,11 @@ class Game {
   private updateHover() {
     const point = this.hoverPoint;
     if (!point) return;
-    const [mx, my] = this.canvasPoint(point);
+    const canvasPoint = this.canvasPoint(point);
+    const [mx, my] = canvasPoint;
     this.mouse = [Math.floor(mx), Math.floor(this.canvas.height - my)];
     const inside = mx >= 0 && my >= 0 && mx < this.canvas.width && my < this.canvas.height;
-    const h = inside ? this.hit(point) : null;
+    const h = inside ? this.hit(point, canvasPoint) : null;
     const id = h?.id ?? 0;
     if (id === this.hovered) return;
     const base = { ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1,
@@ -4386,15 +4401,16 @@ class Game {
     setPlayerMetrics({ gpuInfo, backend: gpuInfo?.backend });
   }
 
-  draw = (now: number) => {
+  draw = (stamp: number) => {
     requestAnimationFrame(this.draw);
+    const now = this.frameClock.at(stamp);
     if (this.view && this.viewRescue?.capable) this.viewRescue.poll(performance.now());
     const allowed = this.framePacer.allows(now, this.settings.quality.fpsLimit);
     const movement = this.devtools.movement;
     if (movement && !document.hidden) {
       const at = performance.now();
       movement.hold(at, this.input?.movementDirection ?? 0, this.view);
-      movement.callback(at, !allowed, now);
+      movement.callback(at, !allowed, stamp);
     }
     if (!allowed) {
       this.frameDecision = 'paced';
@@ -4408,7 +4424,7 @@ class Game {
     if (v.pipeline && this.webgpuGrace !== undefined && !this.gpu) return;
     if (this.presentationDpr !== (window.devicePixelRatio || 1)) this.fitCanvas();
     const activeBackend = this.canvas.dataset.renderer || this.gpu?.kind || 'canvas';
-    const wt = this.serverTime();
+    const wt = this.serverTime(now);
     const animationChanged = wt !== null && (wt < this.animEnd || (this.lastAnimationSample ?? -Infinity) < this.animEnd);
     this.feedback.update(now);
     if (v.pipeline && this.gpuMode !== 'canvas' && this.gpu && !this.gpu.deviceLost &&
@@ -4524,7 +4540,6 @@ class Game {
     this.lastPipelineOps = this.ops;
     this.lastPipelineAssets = assets;
     this.lastMaptextRevision = maptextRevision();
-    if (this.canvasPresentation) this.canvasPresentation.style.display = 'none';
     if (v.pipeline) {
       if (timing) stageAt = performance.now();
       const inGpu = this.gpuMode === 'canvas' ? this.setFallback() : this.drawGPUPipeline(now, timing);
@@ -4532,14 +4547,14 @@ class Game {
       if (!inGpu) {
         if (timing) stageAt = performance.now();
         this.cameraPhase = [0, 0];
-        if (this.gpu) this.gpu.canvas.style.display = 'none';
-        this.canvas.dataset.renderer = 'canvas';
+        if (this.gpu && this.gpu.canvas.style.display !== 'none') this.gpu.canvas.style.display = 'none';
+        if (this.canvas.dataset.renderer !== 'canvas') this.canvas.dataset.renderer = 'canvas';
         const { ctx } = this;
         ctx.fillStyle = '#000';
         ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
         this.drawPipeline(now);
         if (timing) timing.canvasMs = performance.now() - stageAt;
-      }
+      } else this.hideCanvasPresentation();
       if (timing) stageAt = performance.now();
       this.drawMaptext();
       if (timing) timing.maptextMs = performance.now() - stageAt;
@@ -4556,9 +4571,10 @@ class Game {
       return;
     }
     if (timing) stageAt = performance.now();
+    this.hideCanvasPresentation();
     this.setFallback(this.gpuMode === 'canvas' ? undefined : 'legacy_view');
-    if (this.gpu) this.gpu.canvas.style.display = 'none';
-    this.canvas.dataset.renderer = 'canvas';
+    if (this.gpu && this.gpu.canvas.style.display !== 'none') this.gpu.canvas.style.display = 'none';
+    if (this.canvas.dataset.renderer !== 'canvas') this.canvas.dataset.renderer = 'canvas';
     const { ctx } = this;
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
@@ -5438,7 +5454,8 @@ class Game {
     const fogMode = (sightFlags & SEE_TURFS) ? 1 : 0;
     const xrayRootOps: DrawOp[] = [];
     if (curView && fogEnabled && (gpuFogActive || (curView.sightShade && !isFullXray(sightFlags) && (sightFlags & (SEE_MOBS | SEE_OBJS | SEE_TURFS))))) {
-      const eyeGlide = curView.eyeId === undefined ? undefined : this.glides.get(curView.eyeId);
+      const eyeId = curView.eyeId ?? curView.mobId;
+      const eyeGlide = eyeId === undefined ? undefined : this.glides.get(eyeId);
       const [egx, egy] = glideAt(eyeGlide, now);
       const [esx, esy] = curView.eyeStep ?? [0, 0];
       fogEyeX = curView.rx + 0.5 + (esx + egx) / TILE;
@@ -6336,8 +6353,8 @@ class Game {
         this.gpuGraph!.present(frame.value, this.presentationSize);
         if (timing) timing.gpuPresentMs += performance.now() - presentAt;
         this.setFallback();
-        gpu.canvas.style.display = 'block';
-        this.canvas.dataset.renderer = gpu.kind;
+        if (gpu.canvas.style.display !== 'block') gpu.canvas.style.display = 'block';
+        if (this.canvas.dataset.renderer !== gpu.kind) this.canvas.dataset.renderer = gpu.kind;
         if (gpu.kind === 'webgpu' && !this.webgpuPresented) {
           this.webgpuPresented = true;
           this.reportWebGPU('ready');
@@ -6509,6 +6526,11 @@ class Game {
     return output;
   }
 
+  private hideCanvasPresentation() {
+    const layer = this.canvasPresentation;
+    if (layer && layer.style.display !== 'none') layer.style.display = 'none';
+  }
+
   private maptextPresentation(): CanvasRenderingContext2D {
     let canvas = this.canvasPresentation;
     if (!canvas) {
@@ -6522,7 +6544,7 @@ class Game {
     }
     const { width, height } = this.presentationSize;
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-    canvas.style.display = 'block';
+    if (canvas.style.display !== 'block') canvas.style.display = 'block';
     const ctx = canvas.getContext('2d')!;
     ctx.imageSmoothingEnabled = false;
     return ctx;
@@ -7048,19 +7070,23 @@ class Game {
       active.add(plane);
       const planeOps = planes.get(plane) ?? [];
       const batchable = (op: DrawOp) => (!op.blend || op.blend === 1) && !op.source && !op.target && !op.transform && !op.grid && !op.clip && !op.filters?.length && op.group === undefined;
+      const panX = Math.round(this.cameraOffset[0]), panY = Math.round(this.cameraOffset[1]);
       const drawBatch = (ops: DrawOp[]): void => {
-        const key = spriteBatchKey([w, h, ...this.positionKey(ops)], this.spriteRevision(ops), ops, ops.map(spriteFrame));
+        // A camera pixel should translate a cached world batch, not allocate
+        // and repaint a canvas. Keep offscreen edges for the full pan range.
+        const pad = !ops[0].abs && Math.max(Math.abs(panX), Math.abs(panY)) <= OVERSCAN ? OVERSCAN : 0;
+        const key = spriteBatchKey([w, h, pad, ...this.positionKey(ops, [], !!pad)], this.spriteRevision(ops), ops, ops.map(spriteFrame));
         let batch = this.pipelineSprites.get(key);
         if (!batch) {
           const sprites: { op: DrawOp; ic: LoadedIcon; frame: number; x: number; y: number }[] = [];
-          let left = w, top = h, right = 0, bottom = 0;
+          let left = w + pad, top = h + pad, right = -pad, bottom = -pad;
           for (const op of ops) {
             const ic = icon(op.icon);
             const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
             if (!ic || !state) continue;
-            const [x, base] = this.spriteBox(op);
+            const [x, base] = pad ? this.worldBox(op, 0) : this.spriteBox(op);
             const y = h - base - ic.meta.h;
-            if (x >= w || y >= h || x + ic.meta.w <= 0 || y + ic.meta.h <= 0) continue;
+            if (x >= w + pad || y >= h + pad || x + ic.meta.w <= -pad || y + ic.meta.h <= -pad) continue;
             left = Math.min(left, Math.floor(x));
             top = Math.min(top, Math.floor(y));
             right = Math.max(right, Math.ceil(x + ic.meta.w));
@@ -7068,8 +7094,8 @@ class Game {
             sprites.push({ op, ic, frame: opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now)), x, y });
           }
           if (!sprites.length) return;
-          left = Math.max(0, left); top = Math.max(0, top);
-          right = Math.min(w, right); bottom = Math.min(h, bottom);
+          left = Math.max(-pad, left); top = Math.max(-pad, top);
+          right = Math.min(w + pad, right); bottom = Math.min(h + pad, bottom);
           const image = document.createElement('canvas');
           image.width = right - left; image.height = bottom - top;
           const target = image.getContext('2d')!;
@@ -7082,7 +7108,7 @@ class Game {
           batch = { canvas: image, x: left, y: top };
           this.pipelineSprites.set(key, batch, image.width * image.height * 4);
         }
-        ctx.drawImage(batch.canvas, batch.x, batch.y);
+        ctx.drawImage(batch.canvas, batch.x + (pad ? panX : 0), batch.y - (pad ? panY : 0));
       };
       const { before, after, tail } = this.maptextSlots(planeOps, scene.planeTexts.get(plane));
       const emitMaptexts = (list: readonly MaptextOp[] | undefined) => {
@@ -7103,9 +7129,10 @@ class Game {
           opIndex = run.end;
           continue;
         }
-        if (batchable(op) && !after.has(op)) {
+        if (batchable(op) && !after.has(op) && !this.glides.has(op.id)) {
           let end = opIndex + 1;
           while (end < planeOps.length && end - opIndex < 64 && batchable(planeOps[end])
+            && !!planeOps[end].abs === !!op.abs && !this.glides.has(planeOps[end].id)
             && !before.has(planeOps[end]) && !after.has(planeOps[end])) end++;
           if (end - opIndex > 1) {
             drawBatch(planeOps.slice(opIndex, end));
@@ -7249,6 +7276,7 @@ class Game {
       output.drawImage(canvas, 0, 0, output.canvas.width, output.canvas.height);
       output.globalCompositeOperation = 'source-over';
     }
+    if (output === this.ctx) this.hideCanvasPresentation();
   }
 }
 

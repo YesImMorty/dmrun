@@ -61,6 +61,9 @@ pub struct StepGlide {
     /// Exponentially smoothed step length in pixels along a continuous run (mirrors Web `avgStepPx`).
     #[serde(default)]
     pub avg_step_px: Option<f64>,
+    /// Decaying upper envelope of local minus server time, in milliseconds.
+    #[serde(default)]
+    pub phase_max_ms: Option<f64>,
 }
 
 impl StepGlide {
@@ -219,6 +222,7 @@ pub fn compute_step_glide_with_authority(
             authority_time_ms: auth_ms,
             authority_interval_ms: None,
             avg_step_px: None,
+            phase_max_ms: None,
         });
     }
 
@@ -268,7 +272,6 @@ pub fn compute_step_glide_with_authority(
     let base = (tile_ms * f64::from(dist_tiles)).clamp(tick_ms, MAX_STEP_INTERVAL_MS);
     let cushion = tick_ms.min(base / 3.0);
     let nominal_speed = f64::from(tile) / tile_ms.max(1.0);
-    let linear_ms = total_dist / nominal_speed;
 
     let authority_interval = match (auth_ms, previous.and_then(|p| p.authority_time_ms)) {
         (Some(cur), Some(prev_auth)) if same_direction => {
@@ -282,103 +285,88 @@ pub fn compute_step_glide_with_authority(
         _ => None,
     };
 
-    if let (Some(auth_dt), Some(prior)) = (
-        authority_interval,
-        previous.and_then(|p| p.authority_interval_ms),
-    ) {
-        // Read cadence from repeated authoritative server timestamps (`view.wt * 100.0`).
-        // A single long gap can be a pause at a wall, so only trust a repeated interval.
-        let tolerance = 1.0_f64.max(tick_ms.min(auth_dt.max(prior) * 0.35));
-        if (auth_dt - prior).abs() <= tolerance {
-            let duration = auth_dt.min(prior) * 0.4 + auth_dt.max(prior) * 0.6;
-            let confirmed_speed = avg_step_px.max(1.0) / duration;
-            let px_per_ms = if (confirmed_speed - nominal_speed).abs() <= nominal_speed * 0.15 {
-                nominal_speed
-            } else {
-                confirmed_speed
-            };
-            let is_every_tick = duration <= tick_ms + 1.0;
-            let auth_linear_ms = total_dist / px_per_ms;
-            let ms = if sub_tile {
-                // Continuous sub-tile pixel movement: keep a bounded jitter cushion (~60% of a
-                // tick, max +75%) so 20-35 ms WAN jitter absorbs smoothly without freezing or
-                // bloating latency, while allowing immediate snappy reversals.
-                let reserve = tick_ms * if is_every_tick { 0.6 } else { 0.5 };
-                let max_span = (duration + tick_ms * 0.75).min(MAX_STEP_INTERVAL_MS);
-                let floor_ms = (duration + reserve).min(max_span);
-                if total_dist >= distance - 0.5 {
-                    auth_linear_ms.clamp(floor_ms, max_span)
-                } else {
-                    auth_linear_ms.clamp(tick_ms * 0.85, max_span)
-                }
-            } else {
-                let reserve = tick_ms
-                    * if is_every_tick {
-                        0.35
-                    } else if duration > base + cushion {
-                        0.125
-                    } else {
-                        0.25
-                    };
-                let max_span = (if is_every_tick {
-                    duration + tick_ms * 0.65
-                } else {
-                    duration + reserve
-                })
-                .min(MAX_STEP_INTERVAL_MS);
-                if prior_dist < 0.5 {
-                    (auth_linear_ms + reserve).min(max_span)
-                } else {
-                    auth_linear_ms.clamp(tick_ms * 0.85, max_span)
-                }
-            }
-            .clamp(1.0, MAX_STEP_INTERVAL_MS);
-
-            return Some(StepGlide {
-                ox,
-                oy,
-                duration_ms: ms,
-                t0_ms: now_ms,
-                dx: dx_tiles,
-                dy: dy_tiles,
-                mx: 0.0,
-                my: 0.0,
-                curved: false,
-                cadence_ms: duration,
-                pixel_only: false,
-                authority_time_ms: auth_ms,
-                authority_interval_ms: Some(duration),
-                avg_step_px: Some(avg_step_px),
-            });
-        }
-    }
-
-    let ms = if sub_tile {
-        // Sub-tile pixel movement ("不走格子", e.g. 20 Hz step_x/step_y = 8 px/tick):
-        // provide a smooth jitter cushion (`tick_ms * 0.6`, capped at `base + tick_ms * 0.75`)
-        // so 20-35 ms WAN packet jitter never causes hard start-stop freezes while still
-        // catching up smoothly on early packet bursts.
-        let reserve = tick_ms * 0.6;
-        let max_span = (base + tick_ms * 0.75).min(MAX_STEP_INTERVAL_MS);
-        let floor_ms = (base + reserve).min(max_span);
-        if total_dist >= distance - 0.5 {
-            linear_ms.clamp(floor_ms, max_span)
-        } else {
-            linear_ms.clamp(tick_ms * 0.85, max_span)
-        }
-    } else if fast_step {
-        let reserve = tick_ms * 0.35;
-        let max_span = base + tick_ms * 0.65;
-        if prior_dist < 0.5 {
-            (linear_ms + reserve).min(max_span)
-        } else {
-            linear_ms.clamp(tick_ms * 0.85, max_span)
-        }
-    } else if prior_dist < 0.5 {
-        (base + cushion * 0.5).min(base + cushion)
+    // Learn the interval only after two compatible server deltas. A symmetric
+    // filter doesn't bias alternating short/long ticks towards the longer one.
+    let cadence = authority_interval
+        .zip(previous.and_then(|p| p.authority_interval_ms))
+        .filter(|(dt, prior)| (dt - prior).abs() <= 1.0_f64.max(tick_ms.min(dt.max(*prior) * 0.35)))
+        .map(|(dt, prior)| prior + (dt - prior) * 0.5);
+    let duration = cadence.unwrap_or(base);
+    let confirmed_speed = avg_step_px / duration;
+    // Whole tiles have no stride rounding. Even a small persistent speed
+    // mismatch would drain the reserve and cause a periodic stop.
+    let stable_tiles = dist_tiles == 1.0
+        && prev_dist == f64::from(tile)
+        && cadence
+            .zip(authority_interval)
+            .is_some_and(|(avg, dt)| (avg - dt).abs() <= 0.5);
+    let speed = if stable_tiles
+        || (cadence.is_some() && (confirmed_speed - nominal_speed).abs() > nominal_speed * 0.15)
+    {
+        confirmed_speed
     } else {
-        linear_ms.clamp(tick_ms * 0.85, base + cushion)
+        nominal_speed
+    };
+
+    // When a packet arrives early the existing residual is larger. Give it
+    // room to drain at the same speed instead of forcing every segment under
+    // a fixed duration cap. Only differences in phase matter (arbitrary epochs).
+    let phase = auth_ms.map(|t| now_ms - t);
+    let phase_max_ms = phase.map(|cur| {
+        let Some((prev, dt)) = previous.zip(authority_interval) else {
+            return cur;
+        };
+        let last = cur + dt - (now_ms - prev.t0_ms);
+        if (cur - last).abs() > tick_ms * 2.0 {
+            cur
+        } else {
+            cur.max(prev.phase_max_ms.unwrap_or(last) - tick_ms / 32.0)
+        }
+    });
+    let early = phase_max_ms
+        .zip(phase)
+        .map_or(0.0, |(peak, cur)| peak - cur);
+    let every_tick = duration <= tick_ms + 1.0;
+    let reserve = if sub_tile && every_tick {
+        tick_ms * 0.6
+    } else if every_tick {
+        tick_ms * 0.35
+    } else if duration > base + cushion {
+        tick_ms * 0.125
+    } else {
+        tick_ms * 0.25
+    };
+    let max_extra = if sub_tile && every_tick {
+        tick_ms * 0.75
+    } else if every_tick {
+        tick_ms * 0.65
+    } else if cadence.is_none() {
+        cushion
+    } else if (duration - base).abs() > cushion {
+        // Drop queued lag promptly when authoritative speed replaces stale metadata.
+        reserve
+    } else {
+        (reserve + early).min(tick_ms).min(duration * 0.5)
+    };
+
+    // Reserve only when starting or nearly drained. Reapplying a 1.6-tick
+    // minimum to every 8px step brakes late packets and accelerates early ones.
+    let linear_ms = total_dist / speed;
+    // Refill on sustained lateness when the remaining buffer cannot cover
+    // another arrival delayed by the same amount.
+    let late = previous.map_or(0.0, |p| (now_ms - p.t0_ms - duration).max(0.0));
+    let refill = prior_dist < 0.5 || (sub_tile && every_tick && prior_dist < late * speed);
+    let ms = if refill && total_dist >= distance - 0.5 {
+        let tick_boundary = (base / tick_ms - 1e-6).ceil() * tick_ms;
+        if cadence.is_none() && !every_tick {
+            (base + reserve).max(tick_boundary)
+        } else {
+            duration + reserve
+        }
+    } else {
+        linear_ms.max(tick_ms * 0.85)
     }
+    .min(duration + max_extra)
     .clamp(1.0, MAX_STEP_INTERVAL_MS);
 
     Some(StepGlide {
@@ -391,11 +379,12 @@ pub fn compute_step_glide_with_authority(
         mx: 0.0,
         my: 0.0,
         curved: false,
-        cadence_ms: 0.0,
+        cadence_ms: cadence.unwrap_or(0.0),
         pixel_only: false,
         authority_time_ms: auth_ms,
-        authority_interval_ms: authority_interval,
+        authority_interval_ms: cadence.or(authority_interval),
         avg_step_px: Some(avg_step_px),
+        phase_max_ms,
     })
 }
 
@@ -572,6 +561,7 @@ pub fn compute_trajectory_glide(
         authority_time_ms: None,
         authority_interval_ms: None,
         avg_step_px: None,
+        phase_max_ms: None,
     })
 }
 
@@ -761,6 +751,7 @@ mod tests {
             authority_time_ms: None,
             authority_interval_ms: None,
             avg_step_px: None,
+            phase_max_ms: None,
         };
         let fresh = compute_trajectory_glide(Some(fast_prev), -1.0, 0.0, 0.0, 50.0, 5000.0)
             .expect("fresh move");
@@ -836,6 +827,72 @@ mod tests {
             "steady authority-paced glide should stay near 200ms + reserve, got {}",
             g4.duration_ms
         );
+    }
+
+    #[test]
+    fn steady_runs_carry_residual_distance_at_constant_speed_under_dispatch_jitter() {
+        for (strides, duration, size) in [
+            ([32.0; 4], 150.0, 32.0 / 3.0),
+            ([8.0, 9.0, 9.0, 9.0], 50.0, 8.75),
+        ] {
+            let mut previous: Option<StepGlide> = None;
+            for i in 0..120 {
+                let authority = i as f64 * duration;
+                let now = authority + [0.0, 5.0, -4.0, 2.0, -5.0][i % 5];
+                let stride = strides[i % 4];
+                let g = compute_step_glide_with_authority(
+                    previous,
+                    -stride / 32.0,
+                    0.0,
+                    size,
+                    50.0,
+                    now,
+                    Some(authority + 5000.0),
+                )
+                .unwrap();
+                if let Some(prev) = previous {
+                    assert!(prev.is_active(now), "stalled at {i}: {prev:?}");
+                    assert!((g.ox + stride - prev.sample(now)[0]).abs() < 1e-4);
+                    let velocity = g.velocity_px_per_ms(now)[0];
+                    assert!((velocity / (size / 50.0) - 1.0).abs() < 0.02, "{i}: {g:?}");
+                }
+                assert!(g.duration_ms <= duration + 50.0);
+                assert_eq!(g.sample(now + g.duration_ms + 1.0), [0.0; 2]);
+                previous = Some(g);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_full_tiles_correct_small_metadata_speed_error() {
+        let mut prev = None;
+        for i in 0..40 {
+            let t = i as f64 * 150.0;
+            let g =
+                compute_step_glide_with_authority(prev, -1.0, 0.0, 32.0 / 2.8, 50.0, t, Some(t))
+                    .unwrap();
+            if i >= 3 {
+                assert!(g.is_active(t + 149.99));
+                assert!((g.velocity_px_per_ms(t)[0] - 32.0 / 150.0).abs() < 1e-5);
+            }
+            prev = Some(g);
+        }
+    }
+
+    #[test]
+    fn phase_history_resets_after_a_pause_or_clock_discontinuity() {
+        let step = |prev, t, server| {
+            compute_step_glide_with_authority(prev, -1.0, 0.0, 8.0, 50.0, t, Some(server)).unwrap()
+        };
+        let a = step(None, 100.0, 0.0);
+        let b = step(Some(a), 290.0, 200.0);
+        assert!(b.phase_max_ms.unwrap() > 90.0);
+        let paused = step(Some(b), 3000.0, 4000.0);
+        assert_eq!(paused.authority_interval_ms, None);
+        assert_eq!(paused.phase_max_ms, Some(-1000.0));
+        let reset = step(Some(paused), 3200.0, 50.0);
+        assert_eq!(reset.phase_max_ms, Some(3150.0));
+        assert_eq!(reset.authority_interval_ms, None);
     }
 
     #[test]

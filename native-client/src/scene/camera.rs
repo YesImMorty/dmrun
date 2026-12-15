@@ -202,6 +202,7 @@ pub struct CameraFollow {
     anchor_now_ms: f64,
     /// Tracked per-atom position `(x, y, step, vis_px, vis_py, has_anim)`.
     atom_positions: HashMap<u64, (i32, i32, [f32; 2], f32, f32, bool)>,
+    has_steps: bool,
     atom_glides: HashMap<u64, StepGlide>,
     atom_moved_until_ms: HashMap<u64, f64>,
     prev_atoms: Vec<AtomRow>,
@@ -234,6 +235,7 @@ impl CameraFollow {
             anchor_wt: None,
             anchor_now_ms: 0.0,
             atom_positions: HashMap::new(),
+            has_steps: false,
             atom_glides: HashMap::new(),
             atom_moved_until_ms: HashMap::new(),
             prev_atoms: Vec::new(),
@@ -324,6 +326,7 @@ impl CameraFollow {
 
         let mut next_positions = HashMap::with_capacity(view.atoms.len());
         let mut eye_atom_present = false;
+        self.has_steps = false;
         for atom in &view.atoms {
             // Skip image-attached rows (their position follows their `loc` target).
             if atom.loc.is_some() {
@@ -333,15 +336,34 @@ impl CameraFollow {
                 eye_atom_present = true;
             }
             let step = atom.app.step.unwrap_or([0.0, 0.0]);
+            self.has_steps |= step != [0.0; 2];
             // `app.x` / `app.y` already include `step`; subtract `step` to isolate pure visual pixel offset.
             let vis_px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0) - step[0];
             let vis_py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0) - step[1];
             let has_anim = atom.app.an.as_ref().is_some_and(|tracks| !tracks.is_empty());
             let is_eye = target_eye_id == Some(atom.id);
             if !snap && mount_id != Some(atom.id) {
-                if atom.glide.is_some_and(|g| g < 0.0) {
+                let glide_size = atom.glide
+                    .or(if is_eye { view.eye_glide } else { None })
+                    .unwrap_or(0.0);
+                if glide_size < 0.0 {
                     // BYOND NO_STEPS (-1): snap immediately (ghosts, projectiles, etc.).
                     self.atom_glides.remove(&atom.id);
+                } else if is_eye && !self.atom_positions.contains_key(&atom.id) {
+                    // A private/omitted eye becoming visible again is the same
+                    // camera. Transfer its in-flight glide even on a stationary tick.
+                    let dx = (prev_cx - atom.x) as f32 + (prev_eye_step[0] - step[0]) / tile;
+                    let dy = (prev_cy - atom.y) as f32 + (prev_eye_step[1] - step[1]) / tile;
+                    let glide = if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                        compute_step_glide_with_authority(
+                            self.eye_glide, dx, dy, glide_size, tick_ms, now_ms, authority_time_ms,
+                        )
+                    } else {
+                        self.eye_glide
+                    };
+                    if let Some(g) = glide {
+                        self.atom_glides.insert(atom.id, g);
+                    }
                 } else if let Some(&(old_x, old_y, old_step, old_vpx, old_vpy, old_anim)) =
                     self.atom_positions.get(&atom.id)
                 {
@@ -375,9 +397,8 @@ impl CameraFollow {
                     }
                     if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                         let prev = self.atom_glides.get(&atom.id).copied();
-                        let gsize = atom.glide.unwrap_or(0.0);
                         let next_glide = if use_trajectory {
-                            compute_trajectory_glide(prev, dx, dy, gsize, tick_ms, now_ms).map(
+                            compute_trajectory_glide(prev, dx, dy, glide_size, tick_ms, now_ms).map(
                                 |mut g| {
                                     g.pixel_only = !world_moved;
                                     g
@@ -388,7 +409,7 @@ impl CameraFollow {
                                 prev,
                                 dx,
                                 dy,
-                                gsize,
+                                glide_size,
                                 tick_ms,
                                 now_ms,
                                 authority_time_ms,
@@ -406,19 +427,6 @@ impl CameraFollow {
         }
 
         if !snap {
-            // Bind ridden vehicle (`eye_mount`) to the exact same active glide as the eye.
-            if let (Some(mid), Some(eid)) = (mount_id, target_eye_id) {
-                if next_positions.contains_key(&mid) {
-                    if let Some(&rider_glide) =
-                        self.atom_glides.get(&eid).filter(|g| g.is_active(now_ms))
-                    {
-                        self.atom_glides.insert(mid, rider_glide);
-                    } else {
-                        self.atom_glides.remove(&mid);
-                    }
-                }
-            }
-
             if let Some(eid) = target_eye_id.filter(|_| eye_atom_present) {
                 // Lock camera glide directly to the eye atom's active glide (never copy expired state).
                 self.eye_glide = self
@@ -446,6 +454,16 @@ impl CameraFollow {
                         > g.duration_ms + dmrun_client_core::glide::MAX_STEP_INTERVAL_MS
                 }) {
                     self.eye_glide = None;
+                }
+            }
+
+            // Bind after resolving the camera so a visible vehicle keeps
+            // moving with its rider even while the eye row is omitted.
+            if let Some(mid) = mount_id.filter(|id| next_positions.contains_key(id)) {
+                if let Some(g) = self.eye_glide.filter(|g| g.is_active(now_ms)) {
+                    self.atom_glides.insert(mid, g);
+                } else {
+                    self.atom_glides.remove(&mid);
                 }
             }
 
@@ -646,6 +664,16 @@ impl CameraFollow {
     /// Current camera sub-pixel glide + peering offset in logical pixels at `now_ms`.
     pub fn camera_offset(&self, now_ms: f64) -> LogicalVec2 {
         self.camera_offset_at(now_ms, self.estimated_world_time(now_ms))
+    }
+
+    /// Step pixels are already in the draw op. Include them in the relative
+    /// motion before raster rounding, then remove them to avoid counting twice.
+    #[inline]
+    pub(crate) fn atom_step(&self, id: u64) -> [f32; 2] {
+        if !self.has_steps {
+            return [0.0; 2];
+        }
+        self.atom_positions.get(&id).map_or([0.0; 2], |pos| pos.2)
     }
 
     /// Current glide pixel offset for a given atom ID.
@@ -3042,6 +3070,45 @@ mod tests {
         no_steps_cam.on_view(&mk_view(52, 1, 10.5, Some(-1.0)), 50.0);
         assert!(!no_steps_cam.has_active_glides(50.0));
         assert_eq!(no_steps_cam.camera_offset(50.0).x.get(), 0.0);
+    }
+
+    #[test]
+    fn eye_reappearing_mid_stride_inherits_camera_and_mount_motion() {
+        let mut v = empty_view(10, 10, 4, 4);
+        v.eye_id = Some(1);
+        v.mob_id = Some(1);
+        v.eye_mount = Some(2);
+        v.eye_glide = Some(8.0);
+        let row = |id| AtomRow {
+            id,
+            x: 11,
+            y: 10,
+            rank: 2,
+            name: String::new(),
+            app: Arc::new(App::default()),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        v.atoms.push(row(2));
+        let mut camera = CameraFollow::new(true);
+        camera.on_view(&v, 0.0);
+        v.cx += 1;
+        camera.on_view(&v, 50.0);
+        let prior = camera.camera_offset(100.0).raw();
+        assert!(prior[0] < -16.0);
+        assert_eq!(camera.atom_offset(2, 100.0), prior);
+        v.atoms.push(row(1));
+        camera.on_view(&v, 100.0);
+        assert_eq!(camera.camera_offset(100.0).raw(), prior);
+        for t in [100.0, 116.67, 150.0, 200.0, 300.0] {
+            let cam = camera.camera_offset(t).raw();
+            assert_eq!(camera.atom_offset(1, t), cam);
+            assert_eq!(camera.atom_offset(2, t), cam);
+        }
     }
 
     #[test]

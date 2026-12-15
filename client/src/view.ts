@@ -12,10 +12,19 @@ export interface Glide {
   mx?: number;
   my?: number;
   curved?: boolean;
+  /** One previous linear segment, expressed relative to this target. No linked history. */
+  before?: { t0: number; ms: number; ox: number; oy: number; dx: number; dy: number };
 }
 
 export function glideAt(g: Glide | undefined, now: number): [number, number] {
-  if (!g) return [0, 0];
+  if (!g || g.ms <= 0) return [0, 0];
+  // A WS callback may precede the rAF callback but follow its timestamp.
+  // Sample the old leg at that timestamp instead of showing the retarget early.
+  if (now < g.t0 && g.before) {
+    const b = g.before;
+    const remaining = Math.max(0, Math.min(1, 1 - (now - b.t0) / b.ms));
+    return [b.dx + b.ox * remaining, b.dy + b.oy * remaining];
+  }
   const f = (now - g.t0) / g.ms;
   if (f <= 0) return [g.ox, g.oy];
   if (f >= 1) return [0, 0];

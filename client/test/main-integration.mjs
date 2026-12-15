@@ -1838,6 +1838,43 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     game.gpu = null;
   });
 
+  await t.test('Canvas pans a cached world batch including entering edge tiles', st => {
+    const path = 'pan-fixture.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } });
+    st.after(() => icons.delete(path));
+    const draws = [];
+    st.mock.method(Element.prototype, 'getContext', function () {
+      return { canvas: this, scale() {}, resetTransform() {}, clearRect() {},
+        drawImage: (...args) => draws.push([this, ...args]) };
+    });
+    st.mock.property(game, 'masters', new Map());
+    st.mock.property(game, 'maptexts', []);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'pipelineCanvases', new Map());
+    st.mock.property(game, 'pipelineRendered', new Map());
+    st.mock.property(game, 'view', { cx: 5, cy: 5, rx: 1, ry: 1, atoms: [] });
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'ops', [3, 4, 5].map((tx, seq) => ({
+      id: tx, tx, ty: 5, px: 0, py: 0, plane: 1, layer: 1, sub: 0,
+      icon: path, state: '', dir: 2, alpha: 1, blend: 0, colors: [], seq,
+    })));
+    const insert = st.mock.method(game.pipelineSprites, 'set');
+    game.drawPipeline(0);
+    const plane = game.pipelineCanvases.get(1);
+    const first = draws.find(([target]) => target === plane);
+    assert.equal(first[2], -32);
+    assert.equal(first[1].width, 96);
+    game.cameraOffset = [12.3, -7.1];
+    game.drawPipeline(16);
+    const second = draws.filter(([target]) => target === plane).at(-1);
+    assert.equal(insert.mock.callCount(), 1);
+    assert.equal(second[1], first[1]);
+    assert.deepEqual(second.slice(2), [first[2] + 12, first[3] + 7]);
+    game.cameraOffset = [100, 0];
+    game.drawPipeline(32);
+    assert.equal(insert.mock.callCount(), 2, 'a pan outside the cached bounds must reclip');
+  });
+
   await t.test('Canvas keeps relayed HiDPI maptext aligned with clicks during camera tracking and zoom', st => {
     const canvases = new Map(), raster = { canvas: { width: 44, height: 24 }, x: -1, y: -1, width: 22, height: 12 };
     st.mock.method(Element.prototype, 'getContext', function (kind) {
@@ -3934,6 +3971,21 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
 
     ws.receive({ t: 'skin', skin: { windows: {} } });
     assert.deepEqual(bar.children, []);
+  });
+
+  await t.test('pong RTT stops at socket callback before local packet work', st => {
+    let clock = 4000;
+    st.mock.method(performance, 'now', () => clock);
+    const rtt = st.mock.method(game.devtools, 'setNetworkRtt');
+    st.mock.method(game.devtools, 'recordPacket', () => { clock += 120; });
+    const timer = [...intervals.values()].find(v => v.ms === 3000);
+    timer.fn();
+    const ping = ws.sent.at(-1);
+    clock += 18;
+    ws.receive({ ...ping, t: 'pong' });
+    assert.equal(rtt.mock.calls.at(-1).arguments[0], 18);
+    assert.equal(game.lastPongAt, 4018);
+    assert.equal(game.pendingPings.has(ping.id), false);
   });
 
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {

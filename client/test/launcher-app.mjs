@@ -3743,3 +3743,243 @@ test('WebLauncherAdapter fetches Hub external providers, starts web_redirect flo
     `expected automatic location.replace back to station with #dmrun_passport, got ${JSON.stringify(replaced)}`,
   );
 });
+
+test('embedded Studio dmrun:open-external-url opens loopback URLs via adapter.openExternal and rejects unsafe or wrong-source messages', (t) => {
+  globalThis.__DMRUN_LAUNCHER_NO_AUTO_BOOT__ = true;
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans" data-theme="dark"><body data-native-mode="launcher"><div id="mount"></div></body></html>', {
+    url: 'http://127.0.0.1:41234/native-shell.html',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  const { document } = window;
+  t.after(() => dom.window.close());
+
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=world#atelier',
+    persona: 'world',
+    title: 'World Builder',
+  });
+  const frame = document.getElementById('dm-studio-embed-frame');
+  assert.ok(frame?.contentWindow, 'embedded Studio iframe contentWindow must exist');
+
+  const dispatchMsg = (data, { origin = 'http://127.0.0.1:41234', source = frame.contentWindow } = {}) => {
+    window.dispatchEvent(new window.MessageEvent('message', { data, origin, source }));
+  };
+
+  // Valid loopback URLs (127.0.0.1, localhost, [::1]) are normalized to canonical loopback origins and opened externally.
+  sent.length = 0;
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/?autoconnect=1&player=Mapper' });
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://127.0.0.1:45678' }]);
+
+  sent.length = 0;
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://localhost:45678/?autoconnect=1' });
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://localhost:45678' }]);
+
+  sent.length = 0;
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://[::1]:45678/' });
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://[::1]:45678' }]);
+
+  // Reject non-loopback, credentialed, non-HTTP, and portless URLs.
+  sent.length = 0;
+  for (const badUrl of [
+    'https://evil.example/',
+    'http://192.168.1.1:8080/',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'http://user:pass@127.0.0.1:45678/',
+    'http://127.0.0.1/',
+    'https://127.0.0.1:45678/',
+    '',
+    null,
+  ]) {
+    dispatchMsg({ type: 'dmrun:open-external-url', url: badUrl });
+  }
+  assert.deepEqual(sent, [], 'non-loopback / invalid URLs must never trigger openExternal');
+
+  // Reject wrong source and wrong origin even for valid loopback URLs.
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/' }, { source: window });
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/' }, { source: null });
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/' }, { origin: 'https://evil.example' });
+  assert.deepEqual(sent, [], 'wrong-source / wrong-origin messages must be rejected');
+
+  // Web mode must ignore dmrun:open-external-url even from the iframe.
+  const webOpened = [];
+  const webMount = document.createElement('div');
+  document.body.append(webMount);
+  const webAdapter = new WebLauncherAdapter({
+    openUrl: (u) => webOpened.push(u),
+    storage: window.localStorage,
+    fetchImpl: async () => new Response('', { status: 404 }),
+  });
+  const webApp = new LauncherApp({
+    doc: document,
+    mount: webMount,
+    adapter: webAdapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+  });
+  t.after(() => webApp.dispose());
+  webApp.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=world#atelier',
+    persona: 'world',
+  });
+  const webFrame = webMount.querySelector('#dm-studio-embed-frame');
+  window.dispatchEvent(new window.MessageEvent('message', {
+    data: { type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/' },
+    origin: 'http://127.0.0.1:41234',
+    source: webFrame.contentWindow,
+  }));
+  assert.deepEqual(webOpened, [], 'web mode must not handle dmrun:open-external-url');
+});
+
+test('unsaved World Studio draft uses styled Launcher confirmation modal instead of window.confirm', (t) => {
+  for (const { code: loc } of SUPPORTED_LOCALES) {
+    assert.ok(LAUNCHER_COPY[loc].toolWorldDiscardTitle?.trim(), `${loc} missing toolWorldDiscardTitle`);
+    assert.ok(LAUNCHER_COPY[loc].toolWorldDiscardKeep?.trim(), `${loc} missing toolWorldDiscardKeep`);
+    assert.ok(LAUNCHER_COPY[loc].toolWorldDiscardLeave?.trim(), `${loc} missing toolWorldDiscardLeave`);
+  }
+
+  globalThis.__DMRUN_LAUNCHER_NO_AUTO_BOOT__ = true;
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans" data-theme="dark"><body data-native-mode="launcher"><div id="mount"></div></body></html>', {
+    url: 'http://127.0.0.1:41234/native-shell.html',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  const { document } = window;
+  t.after(() => dom.window.close());
+
+  window.confirm = () => {
+    assert.fail('window.confirm must never be called for unsaved World Studio draft');
+  };
+
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+
+  const openDirtyWorld = () => {
+    app.openEmbeddedStudio({
+      url: 'http://127.0.0.1:41234/studio-proxy/?persona=world#atelier',
+      persona: 'world',
+      title: 'World Builder',
+    });
+    const frame = document.getElementById('dm-studio-embed-frame');
+    const doc = frame.contentDocument;
+    doc.open();
+    doc.write('<!doctype html><html data-world-dirty="true"><body><section class="wb" data-dirty="true"></section></body></html>');
+    doc.close();
+    frame.dispatchEvent(new window.Event('load'));
+    return frame;
+  };
+
+  openDirtyWorld();
+
+  // 1. Switching tabs with a dirty draft opens the styled Launcher modal (not window.confirm).
+  app.selectTab('home');
+  const modal = document.getElementById('dm-confirm-discard-modal');
+  assert.ok(modal, 'styled discard confirmation modal must open');
+  assert.equal(document.querySelector('.dm-modal-back').classList.contains('open'), true);
+  assert.equal(document.getElementById('dm-confirm-discard-title').textContent, '未保存的地图草稿');
+  assert.equal(document.getElementById('dm-confirm-discard-message').textContent, LAUNCHER_COPY['zh-Hans'].toolWorldDiscard);
+  const cancelBtn = document.getElementById('dm-confirm-discard-cancel');
+  const confirmBtn = document.getElementById('dm-confirm-discard-confirm');
+  assert.equal(cancelBtn.textContent, '继续编辑');
+  assert.equal(confirmBtn.textContent, '放弃并离开');
+  assert.equal(confirmBtn.classList.contains('dm-btn-danger'), true);
+  assert.equal(document.activeElement, cancelBtn, 'safe cancel button must receive initial focus');
+  assert.ok(app.getEmbeddedStudio(), 'embedded Studio must stay open while modal is awaiting decision');
+  assert.equal(document.getElementById('dm-studio-embed').hidden, false);
+
+  // 2. Clicking "继续编辑" cancels and stays in Studio.
+  cancelBtn.click();
+  assert.equal(document.getElementById('dm-confirm-discard-modal'), null);
+  assert.equal(document.querySelector('.dm-modal-back').classList.contains('open'), false);
+  assert.ok(app.getEmbeddedStudio());
+  assert.equal(app.getTab(), 'studio');
+
+  // 3. Pressing Escape cancels and stays in Studio.
+  document.getElementById('dm-studio-embed-back').click();
+  assert.ok(document.getElementById('dm-confirm-discard-modal'));
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(document.getElementById('dm-confirm-discard-modal'), null);
+  assert.ok(app.getEmbeddedStudio());
+
+  // 4. Clicking backdrop cancels and stays in Studio.
+  app.selectTab('sites');
+  assert.ok(document.getElementById('dm-confirm-discard-modal'));
+  const modalBack = document.querySelector('.dm-modal-back');
+  modalBack.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+  assert.equal(document.getElementById('dm-confirm-discard-modal'), null);
+  assert.ok(app.getEmbeddedStudio());
+  assert.equal(app.getTab(), 'studio');
+
+  // 5. English locale renders English modal copy and clicking "Discard & Leave" closes Studio, clears dirty state & completes tab switch.
+  app.setLocale('en');
+  app.selectTab('home');
+  assert.equal(document.getElementById('dm-confirm-discard-title').textContent, 'Unsaved Map Draft');
+  assert.equal(document.getElementById('dm-confirm-discard-cancel').textContent, 'Keep Editing');
+  assert.equal(document.getElementById('dm-confirm-discard-confirm').textContent, 'Discard & Leave');
+  assert.equal(sent.filter((m) => m.action === 'studio_draft_dirty').at(-1)?.payload?.dirty, true);
+  document.getElementById('dm-confirm-discard-confirm').click();
+  assert.equal(document.getElementById('dm-confirm-discard-modal'), null);
+  assert.equal(app.getEmbeddedStudio(), null);
+  assert.equal(document.getElementById('dm-studio-embed').hidden, true);
+  assert.equal(app.getTab(), 'home');
+  assert.equal(sent.filter((m) => m.action === 'studio_draft_dirty').at(-1)?.payload?.dirty, false);
+
+  // 6. Back button confirm flow returns to Studio hub and focuses World Builder card button.
+  openDirtyWorld();
+  document.getElementById('dm-studio-embed-back').click();
+  assert.ok(document.getElementById('dm-confirm-discard-modal'));
+  document.getElementById('dm-confirm-discard-confirm').click();
+  assert.equal(app.getEmbeddedStudio(), null);
+  assert.equal(app.getTab(), 'studio');
+  assert.equal(app.getStudioSubView(), 'hub');
+  assert.equal(document.activeElement?.dataset?.studioPersona, 'world');
+
+  // 7. Switching to another embedded Studio tool or studio subview with dirty draft also gates via modal.
+  openDirtyWorld();
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=dmi#atelier',
+    persona: 'dmi',
+    title: 'DMI Atelier',
+  });
+  assert.ok(document.getElementById('dm-confirm-discard-modal'));
+  assert.equal(app.getEmbeddedStudio()?.persona, 'world');
+  document.getElementById('dm-confirm-discard-confirm').click();
+  assert.equal(app.getEmbeddedStudio()?.persona, 'dmi');
+
+  // 8. Direct closeEmbeddedStudio() with dirty draft opens modal and returns false until confirmed.
+  openDirtyWorld();
+  assert.equal(app.closeEmbeddedStudio(), false);
+  assert.ok(document.getElementById('dm-confirm-discard-modal'));
+  document.getElementById('dm-confirm-discard-confirm').click();
+  assert.equal(app.getEmbeddedStudio(), null);
+
+  // 9. Clean (non-dirty) Studio closes synchronously without opening the modal.
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=world#atelier',
+    persona: 'world',
+  });
+  app.selectTab('home');
+  assert.equal(document.getElementById('dm-confirm-discard-modal'), null);
+  assert.equal(app.getEmbeddedStudio(), null);
+  assert.equal(app.getTab(), 'home');
+});

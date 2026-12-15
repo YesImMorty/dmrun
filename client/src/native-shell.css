@@ -396,8 +396,8 @@ body[data-window-frameless="false"] #game {
   z-index: 8;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 7px 9px;
+  gap: 3px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--line);
   background: linear-gradient(105deg, rgb(var(--accent-rgb) / .07), transparent 74%), var(--panel);
   box-shadow: inset 0 1px var(--glass-rim);
@@ -408,7 +408,7 @@ body[data-window-frameless="false"] #game {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 #side-primary {
   flex-wrap: wrap;
@@ -438,8 +438,8 @@ body[data-window-frameless="false"] #game {
   text-overflow: ellipsis;
   min-width: 0;
 }
-#who { font-weight: 650; font-size: 13px; }
-#conn-text { font-size: 12px; color: var(--muted); flex-shrink: .5; }
+#who { font-weight: 650; font-size: 12px; }
+#conn-text { font-size: 11px; color: var(--muted); flex-shrink: .5; }
 #conn.bad ~ #conn-text { color: var(--bad); }
 
 .shell-btn {
@@ -460,8 +460,8 @@ body[data-window-frameless="false"] #game {
 .shell-btn:is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: default; }
 
 .compact-icon {
-  width: 26px;
-  height: 26px;
+  width: 22px;
+  height: 22px;
   border: 1px solid var(--line-2);
   background: var(--bg-2);
 }
@@ -505,7 +505,7 @@ body[data-window-frameless="false"] #game {
 .metrics-pill:hover { color: var(--fg); background: rgb(255 255 255 / .05); }
 
 #player-rtt, #input-mode {
-  font-size: 12px;
+  font-size: 11px;
   white-space: nowrap;
   min-width: 0;
   max-width: 100%;
@@ -514,7 +514,7 @@ body[data-window-frameless="false"] #game {
 }
 #player-rtt {
   font-variant-numeric: tabular-nums;
-  padding: 1px 6px;
+  padding: 0 5px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
   color: var(--muted);
@@ -529,8 +529,8 @@ body[data-window-frameless="false"] #game {
   flex: 0 0 6em;
   text-align: center;
   background: rgb(var(--accent-rgb) / .08);
-  padding: 2px 7px;
-  line-height: 1.3;
+  padding: 1px 6px;
+  line-height: 1.25;
   border: 1px solid var(--line-2);
   border-radius: 999px;
   color: var(--accent);
@@ -544,15 +544,15 @@ body[data-window-frameless="false"] #game {
 #skin-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
 }
 #skin-actions:empty { display: none; }
 #skin-actions .skin-action-btn {
-  min-height: 24px;
-  padding: 2px 8px;
-  font-size: 12px;
-  line-height: 1.25;
-  border-radius: var(--radius-sm);
+  min-height: 20px;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.2;
+  border-radius: 4px;
   border: 1px solid var(--line-2);
   background: var(--bg-2);
   color: var(--fg);
@@ -607,6 +607,7 @@ body[data-window-frameless="false"] #game {
   overflow: hidden;
 }
 #stat-pane {
+  position: relative;
   flex: 0 0 38%;
   min-width: 0;
   min-height: 0;
@@ -780,6 +781,17 @@ body[data-window-frameless="false"] #game {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+/* Keep docked iframes laid out while hidden instead of `display: none`.
+ * On Linux WebKitGTK with non-1.0 GTK text-scaling-factor (`gtk-xft-dpi`),
+ * an `<iframe>` initialized under `display: none` fails to inherit the parent
+ * page DPI zoom when revealed, shrinking statbrowser/chat content to 1/scale. */
+.docked.win-hidden {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
 }
 .docked iframe {
   width: 100%;

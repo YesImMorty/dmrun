@@ -152,14 +152,19 @@ test('declining to discard a draft after validation leaves credentials and undo 
   await page.locator('.wb [data-tool="brush"]').click();
   await canvas.click();
   await page.locator('.wb[data-dirty=true]').waitFor();
-  const prompts = [];
-  page.once('dialog', async (d) => {
-    prompts.push(d.type());
+  let nativeDialogs = 0;
+  page.on('dialog', async (d) => {
+    nativeDialogs++;
     await d.dismiss();
   });
   await unlock('second');
+  const confirmDialog = page.locator('dialog[data-confirm-modal="true"]');
+  await confirmDialog.waitFor();
+  assert.ok(await confirmDialog.isVisible());
+  await confirmDialog.locator('button[data-confirm-cancel="true"]').click();
+  await confirmDialog.waitFor({ state: 'hidden' });
   await page.locator('dialog button[type=submit]:enabled').waitFor();
-  assert.deepEqual(prompts, ['confirm']);
+  assert.equal(nativeDialogs, 0);
   await page.keyboard.press('Escape');
   assert.equal(await page.evaluate(() => localStorage.getItem('dmrun_studio_token')), 'first');
   await click('undo');

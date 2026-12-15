@@ -3592,9 +3592,10 @@ export class NativeShell {
 
   createDocked(id: string, docked: 'stat' | 'chat'): NativeWindow {
     const box = this.doc.createElement('div');
-    box.className = `docked docked-${docked}`;
+    // Keep docked iframes laid out under `.win-hidden` (never `display: none`) so
+    // WebKitGTK inherits the parent DPI page-zoom factor when revealed.
+    box.className = `docked docked-${docked} win-hidden`;
     box.dataset.controlId = id;
-    box.style.display = 'none';
     const frame = this.doc.createElement('iframe');
     frame.setAttribute('sandbox', 'allow-scripts allow-modals');
     if (docked === 'chat') frame.allow = 'focus-without-user-activation *';
@@ -4140,7 +4141,7 @@ export class NativeShell {
       }
     }
     w.box.classList.toggle('win-hidden', !visible);
-    w.box.style.display = w.keep ? '' : (visible ? '' : 'none');
+    w.box.style.display = (w.keep || w.docked) ? '' : (visible ? '' : 'none');
     if (w.overlay) this.layoutOverlays();
     if (w.docked === 'chat') this.updateCommandBar();
     this.syncSubMaps(w);

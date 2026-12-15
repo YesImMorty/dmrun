@@ -1,4 +1,22 @@
-import { action, api, el, field, form, grid, host, input, modal, mono, muted, numeric, row, run, select, toast } from "../tools-host";
+import {
+  action,
+  api,
+  confirmModal,
+  el,
+  field,
+  form,
+  grid,
+  host,
+  input,
+  modal,
+  mono,
+  muted,
+  numeric,
+  row,
+  run,
+  select,
+  toast,
+} from "../tools-host";
 import type { WorldScript } from "../load-world";
 import type { MapSummary } from "../types";
 import type { Crop } from "./model";
@@ -61,6 +79,7 @@ import {
   type TilePoint,
 } from "./smart-connect";
 import { LiveMappingController } from "./live-mode";
+import { createDragGrip, makeFloatingPanelDraggable } from "./floating-panel";
 import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { tr } from "./copy";
 import css from "./style.css";
@@ -92,6 +111,8 @@ interface SelectionRect {
 
 const AUTOSAVE_KEY = "dmrun.world2.autosave";
 const LOCAL_PREFABS_KEY = "dmrun.world2.prefabs.local";
+const MINIMAP_POS_KEY = "dmrun.world2.minimap.pos.v1";
+const HOTBAR_POS_KEY = "dmrun.world2.hotbar.pos.v1";
 const DIR_GLYPH: Record<number, string> = {
   1: "↑",
   2: "↓",
@@ -234,7 +255,7 @@ let sessionIndex: ProjectIndexV2 | undefined;
 let noDmeBannerDismissed = false;
 
 api.worldDraft = {
-  confirmSwitch: () => !sessionDoc?.dirty || confirm(tr("discard")),
+  confirmSwitch: () => !sessionDoc?.dirty || confirmModal(tr("discard"), { danger: true }),
   forget: () => {
     sessionDoc = undefined;
     delete document.documentElement.dataset.worldDirty;
@@ -337,6 +358,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let clipboard: TileBlock | null = null;
   let selection: SelectionRect | null = null;
   let selectedTile: { x: number; y: number } | null = null;
+  let selectedTileExplicit = false;
   let hoverTile: { x: number; y: number } | null = null;
 
   let altHeld = false;
@@ -522,6 +544,43 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     signal,
   );
 
+  function computeVisibleTileBounds(): { minX: number; maxX: number; minY: number; maxY: number } {
+    const rect = canvas.getBoundingClientRect();
+    const wPx = rect.width || 640;
+    const hPx = rect.height || 480;
+    const halfW = (wPx / Math.max(4, camera.zoom)) * 0.5;
+    const halfH = (hPx / Math.max(4, camera.zoom)) * 0.5;
+    return {
+      minX: Math.max(1, Math.floor(camera.x - halfW)),
+      maxX: Math.min(doc.width, Math.ceil(camera.x + halfW)),
+      minY: Math.max(1, Math.floor(camera.y - halfH)),
+      maxY: Math.min(doc.height, Math.ceil(camera.y + halfH)),
+    };
+  }
+
+  function getControlTargetTile(): { x: number; y: number; z: number } {
+    if (selectedTileExplicit && selectedTile) {
+      const vis = computeVisibleTileBounds();
+      if (
+        selectedTile.x >= vis.minX &&
+        selectedTile.x <= vis.maxX &&
+        selectedTile.y >= vis.minY &&
+        selectedTile.y <= vis.maxY
+      ) {
+        return {
+          x: Math.max(1, Math.min(doc.width, Math.round(selectedTile.x))),
+          y: Math.max(1, Math.min(doc.height, Math.round(selectedTile.y))),
+          z: doc.z,
+        };
+      }
+    }
+    return {
+      x: Math.max(1, Math.min(doc.width, Math.round(camera.x))),
+      y: Math.max(1, Math.min(doc.height, Math.round(camera.y))),
+      z: doc.z,
+    };
+  }
+
   function computeViewportCaptureBounds(): { x: number; y: number; z: number; width: number; height: number } {
     if (selection) {
       return {
@@ -532,15 +591,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         height: Math.max(1, Math.min(64, selection.height)),
       };
     }
-    const rect = canvas.getBoundingClientRect();
-    const wPx = rect.width || 640;
-    const hPx = rect.height || 480;
-    const halfW = (wPx / Math.max(4, camera.zoom)) * 0.5;
-    const halfH = (hPx / Math.max(4, camera.zoom)) * 0.5;
-    let minX = Math.max(1, Math.floor(camera.x - halfW));
-    let maxX = Math.min(doc.width, Math.ceil(camera.x + halfW));
-    let minY = Math.max(1, Math.floor(camera.y - halfH));
-    let maxY = Math.min(doc.height, Math.ceil(camera.y + halfH));
+    let { minX, maxX, minY, maxY } = computeVisibleTileBounds();
 
     if (maxX - minX + 1 > 64) {
       const cx = Math.max(1, Math.min(doc.width, Math.round(camera.x)));
@@ -568,6 +619,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       getIndex: () => projectIndex,
       getActiveBrush: () => clonePrefab(activeBrush),
       getSelectedTile: () => (selectedTile ? { ...selectedTile } : null),
+      isSelectedTileExplicit: () => selectedTileExplicit,
+      getControlTargetTile: () => getControlTargetTile(),
       getSelectionRect: () => (selection ? { ...selection } : null),
       getViewportCaptureBounds: () => computeViewportCaptureBounds(),
       onDocMutated: () => onDocMutated(),
@@ -983,10 +1036,17 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   const minimapToggle = el("button", "wb2-minimap-toggle", "−");
   minimapToggle.type = "button";
   minimapToggle.title = "Minimap";
+  const minimapBar = el(
+    "div",
+    "wb2-minimap-bar",
+    el("span", "wb2-minimap-label", createDragGrip(), el("span", "mono", "MAP")),
+    minimapToggle,
+  );
+  minimapBar.title = tr("dragPanelTip");
   const minimapBox = el(
     "div",
     "wb2-minimap",
-    el("div", "wb2-minimap-bar", el("span", "mono", "MAP"), minimapToggle),
+    minimapBar,
     minimapCanvas,
   );
   minimapToggle.onclick = () => {
@@ -1038,6 +1098,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     minimapBox,
     hotbar.root,
   );
+
+  makeFloatingPanelDraggable(minimapBox, minimapBar, viewportEl, MINIMAP_POS_KEY, signal);
+  makeFloatingPanelDraggable(hotbar.root, hotbar.headEl, viewportEl, HOTBAR_POS_KEY, signal);
 
   // Right Sidebar (Tabs: Inspector | Live VV)
   const tabInspBtn = el("button", "wb2-tab is-active", tr("tabInspector"));
@@ -1608,7 +1671,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       fileInp.remove();
       if (pickedFiles.length === 0) return;
       try {
-        if (doc.dirty && !confirm(tr("discard"))) return;
+        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
         if (pickedFiles.length === 1) {
           const f = pickedFiles[0];
           const text = await f.text();
@@ -1810,6 +1873,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     multiZPreview = next.zLevels.length > 1;
     selection = null;
     selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
+    selectedTileExplicit = false;
     lintIssues = [];
     lintBadgeEl.hidden = true;
     searchModal.clearHighlights();
@@ -1830,6 +1894,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     camera.y = y;
     camera.zoom = Math.max(camera.zoom, 32);
     selectedTile = { x, y };
+    selectedTileExplicit = true;
     inspectorPanel.setTile(selectedTile);
     liveMode.onTileSelected(selectedTile);
     updateStatusBar();
@@ -1976,7 +2041,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           );
           if (picked !== null) {
             if (picked.cancelled || !picked.path) return;
-            if (doc.dirty && !confirm(tr("discard"))) return;
+            if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+            if (!d.open || signal.aborted) return;
             if (picked.in_workspace && picked.relative_path) {
               await openWorkspaceMap(picked.relative_path, 1);
               d.close();
@@ -2085,7 +2151,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       mergeOpenBtn.type = "button";
       mergeOpenBtn.onclick = async () => {
         if (mergeQueue.length === 0) return;
-        if (doc.dirty && !confirm(tr("discard"))) return;
+        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!d.open || signal.aborted) return;
         mergeOpenBtn.disabled = true;
         try {
           await openMergedWorkspaceMaps([...mergeQueue]);
@@ -2270,7 +2337,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           btnEl.style.alignItems = "center";
           btnEl.style.gap = "6px";
           btnEl.onclick = async () => {
-            if (doc.dirty && !confirm(tr("discard"))) return;
+            if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+            if (!d.open || signal.aborted) return;
             btnEl.disabled = true;
             try {
               await openMergedWorkspaceMaps(st.files, st.name, st.z_names);
@@ -2326,7 +2394,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     openFullBtn.onclick = async () => {
       if (!selectedPath) return;
-      if (doc.dirty && !confirm(tr("discard"))) return;
+      if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+      if (!d.open || signal.aborted) return;
       openFullBtn.disabled = true;
       try {
         await openWorkspaceMap(selectedPath, Number(zSel.value) || 1);
@@ -2343,7 +2412,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       try {
         const snap = JSON.parse(await f.text()) as MapDraftSnapshot;
         if (snap.format !== "dmrun-world-doc-v2") throw new Error(tr("invalid_draft"));
-        if (doc.dirty && !confirm(tr("discard"))) return;
+        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!d.open || signal.aborted) return;
         if (snap.path && !api.demo) {
           await openWorkspaceMap(snap.path, snap.z || 1);
         } else {
@@ -2392,7 +2462,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       if (picked.cancelled || !picked.path) return;
       if (picked.in_workspace && picked.relative_path) {
         pathInp.value = ensureDmm(picked.relative_path);
-      } else if (confirm(tr("switchWorkspaceForSave").replace("{path}", picked.path))) {
+      } else if (await confirmModal(tr("switchWorkspaceForSave").replace("{path}", picked.path), { signal })) {
+        if (signal.aborted) return;
         const ws = await switchWorkspacePath(ensureDmm(picked.path));
         await fetchProjectIndex(true);
         if (ws.relative_path) {
@@ -2413,7 +2484,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           !api.demo && field(tr("saveToWorkspace"), row(pathInp, browseSaveBtn)),
         ],
         async () => {
-          if (doc.dirty && !confirm(tr("discard"))) return;
+          if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+          if (!d.open || signal.aborted) return;
           const w = Math.max(1, Math.min(512, Math.floor(wInp.valueAsNumber || 32)));
           const h = Math.max(1, Math.min(512, Math.floor(hInp.valueAsNumber || 32)));
           const zl = Math.max(1, Math.min(16, Math.floor(zInp.valueAsNumber || 1)));
@@ -2443,8 +2515,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           d.close();
         },
       ),
-      action(tr("demoStation"), () => {
-        if (doc.dirty && !confirm(tr("discard"))) return;
+      action(tr("demoStation"), async () => {
+        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (!d.open || signal.aborted) return;
         adoptDocument(MapDocument.createStarterStation());
         fitCamera();
         d.close();
@@ -2491,7 +2564,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         if (picked.cancelled || !picked.path) return;
         if (picked.in_workspace && picked.relative_path) {
           savePathInp.value = ensureDmm(picked.relative_path);
-        } else if (confirm(tr("switchWorkspaceForSave").replace("{path}", picked.path))) {
+        } else if (await confirmModal(tr("switchWorkspaceForSave").replace("{path}", picked.path), { signal })) {
+          if (signal.aborted) return;
           const ws = await switchWorkspacePath(ensureDmm(picked.path));
           await fetchProjectIndex(true);
           if (ws.relative_path) {
@@ -2857,6 +2931,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (tool === "inspect") {
       if (doc.contains(tile.x, tile.y)) {
         selectedTile = { x: tile.x, y: tile.y };
+        selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
         liveMode.onTileSelected(selectedTile);
         scheduleRender(false);
@@ -2887,6 +2962,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     // Paste tool
     if (tool === "paste") {
       if (clipboard && doc.contains(tile.x, tile.y)) {
+        selectedTile = { x: tile.x, y: tile.y };
+        selectedTileExplicit = true;
+        inspectorPanel.setTile(selectedTile);
+        liveMode.onTileSelected(selectedTile);
         const changed = doc.pasteBlock(tile.x, tile.y, clipboard, pasteMergeMode, projectIndex);
         if (changed > 0) onDocMutated();
       }
@@ -2896,6 +2975,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     // Fill tool
     if (tool === "fill") {
       if (!doc.contains(tile.x, tile.y)) return;
+      selectedTile = { x: tile.x, y: tile.y };
+      selectedTileExplicit = true;
+      inspectorPanel.setTile(selectedTile);
+      liveMode.onTileSelected(selectedTile);
       const originStack = doc.getStack(tile.x, tile.y);
       if (!originStack) return;
       const targetKind = activeStamp ? "turf" : activeBrush.kind;
@@ -2972,9 +3055,13 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     if (effectiveShape === "brush") {
       doc.beginBatch("paint");
-      if (paintSingleTile(tile.x, tile.y)) {
+      if (doc.contains(tile.x, tile.y)) {
         selectedTile = { x: tile.x, y: tile.y };
+        selectedTileExplicit = true;
+        inspectorPanel.setTile(selectedTile);
         liveMode.onTileSelected(selectedTile);
+      }
+      if (paintSingleTile(tile.x, tile.y)) {
         onDocMutated();
       }
     }
@@ -3147,6 +3234,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         if (paintSingleTile(pt.x, pt.y)) changed++;
       }
       doc.commitBatch();
+      if (doc.contains(cur.lastX, cur.lastY)) {
+        selectedTile = { x: cur.lastX, y: cur.lastY };
+        selectedTileExplicit = true;
+        inspectorPanel.setTile(selectedTile);
+        liveMode.onTileSelected(selectedTile);
+      }
       if (changed > 0) onDocMutated();
       else scheduleRender(false);
       return;
@@ -3158,6 +3251,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       const count = applySmartStroke(doc, pts, cfg, projectIndex);
       if (count > 0) {
         selectedTile = { x: pts[pts.length - 1].x, y: pts[pts.length - 1].y };
+        selectedTileExplicit = true;
         inspectorPanel.setTile(selectedTile);
         liveMode.onTileSelected(selectedTile);
         onDocMutated();
@@ -3175,6 +3269,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         if (paintSingleTile(pt.x, pt.y)) changed++;
       }
       doc.commitBatch();
+      if (doc.contains(cur.lastX, cur.lastY)) {
+        selectedTile = { x: cur.lastX, y: cur.lastY };
+        selectedTileExplicit = true;
+        inspectorPanel.setTile(selectedTile);
+        liveMode.onTileSelected(selectedTile);
+      }
       if (changed > 0) onDocMutated();
       else scheduleRender(false);
       return;
@@ -3182,6 +3282,12 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     if (cur.kind === "erase_rect") {
       const count = doc.eraseRect(cur.startX, cur.startY, cur.lastX, cur.lastY, filter, projectIndex);
+      if (doc.contains(cur.lastX, cur.lastY)) {
+        selectedTile = { x: cur.lastX, y: cur.lastY };
+        selectedTileExplicit = true;
+        inspectorPanel.setTile(selectedTile);
+        liveMode.onTileSelected(selectedTile);
+      }
       if (count > 0) onDocMutated();
       else scheduleRender(false);
       return;
@@ -3194,6 +3300,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       const y2 = selection.y + selection.height - 1;
       clipboard = doc.copyRegion(x1, y1, x2, y2);
       selectedTile = { x: x1, y: y1 };
+      selectedTileExplicit = true;
       inspectorPanel.setTile(selectedTile);
       liveMode.onTileSelected(selectedTile);
       updateUI();
@@ -3685,6 +3792,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   // Initial sync & boot
   syncTreeAndHotbar();
   selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
+  selectedTileExplicit = false;
   inspectorPanel.setTile(selectedTile);
   liveMode.onTileSelected(selectedTile);
   updateUI();
@@ -3695,18 +3803,24 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       const savedDraft = sessionStorage.getItem(AUTOSAVE_KEY);
       if (savedDraft) {
         const snap = JSON.parse(savedDraft) as MapDraftSnapshot;
-        if (snap.format === "dmrun-world-doc-v2" && snap.edits?.length > 0 && confirm(tr("draftRecovered"))) {
-          if (snap.path && !api.demo) {
-            run(async () => {
-              await openWorkspaceMap(snap.path!, snap.z || 1);
-              doc.applyDraftSnapshot(snap);
-              onDocMutated();
-            });
-          } else {
-            adoptDocument(MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1));
-            doc.applyDraftSnapshot(snap);
-            onDocMutated();
-          }
+        if (snap.format === "dmrun-world-doc-v2" && snap.edits?.length > 0) {
+          run(async () => {
+            if (await confirmModal(tr("draftRecovered"), { signal })) {
+              if (signal.aborted) return;
+              if (snap.path && !api.demo) {
+                await openWorkspaceMap(snap.path, snap.z || 1);
+                if (signal.aborted) return;
+                doc.applyDraftSnapshot(snap);
+                onDocMutated();
+              } else {
+                adoptDocument(MapDocument.createBlank(snap.width, snap.height, snap.z_levels?.length || 1));
+                doc.applyDraftSnapshot(snap);
+                onDocMutated();
+              }
+            } else if (!signal.aborted) {
+              sessionStorage.removeItem(AUTOSAVE_KEY);
+            }
+          });
         } else {
           sessionStorage.removeItem(AUTOSAVE_KEY);
         }

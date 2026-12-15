@@ -927,7 +927,72 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--replay-inspect"
             | "--snapshot-inspect"
             | "--ticks"
+            | "--map"
     )
+}
+
+fn parse_cli_flag_list(args: &[String], flag: &str) -> anyhow::Result<Vec<String>> {
+    let prefix = format!("{flag}=");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == flag {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
+                .with_context(|| format!("{flag} requires a value"))?;
+            out.push(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            anyhow::ensure!(!val.trim().is_empty(), "{flag} requires a non-empty value");
+            out.push(val.to_owned());
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn resolve_cli_map_overrides(
+    raw_maps: &[String],
+    cwd: &Path,
+    dme_dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut out = Vec::with_capacity(raw_maps.len());
+    for raw in raw_maps {
+        let trimmed = raw.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "--map requires a .dmm file path");
+        let p = Path::new(trimmed);
+        let is_dmm = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmm"));
+        anyhow::ensure!(is_dmm, "--map file must have a .dmm extension: {trimmed}");
+        let resolved = if p.is_absolute() {
+            std::path::absolute(p)?
+        } else {
+            let from_cwd = std::path::absolute(cwd.join(p))?;
+            if from_cwd.is_file() {
+                from_cwd
+            } else {
+                let from_dme = std::path::absolute(dme_dir.join(p))?;
+                if from_dme.is_file() {
+                    from_dme
+                } else {
+                    from_cwd
+                }
+            }
+        };
+        anyhow::ensure!(
+            resolved.is_file(),
+            "--map file not found: {}",
+            resolved.display()
+        );
+        out.push(resolved);
+    }
+    Ok(out)
 }
 
 fn parse_cli_flag_str(args: &[String], flag: &str) -> anyhow::Result<Option<String>> {
@@ -1621,6 +1686,9 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     // Resolving the file would send game writes to the target's directory.
     let parent = dme.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dme_dir = parent.canonicalize()?;
+    let cwd = std::env::current_dir()?;
+    let cli_map_args = parse_cli_flag_list(&args, "--map")?;
+    let cli_maps = resolve_cli_map_overrides(&cli_map_args, &cwd, &dme_dir)?;
     let config = compat::load_config(&dme_dir)?;
     let defines = build_predefines(&config.defines, &settings.extra_defines);
     let lenient = settings.lenient;
@@ -1642,7 +1710,15 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let held_at_start = !headless && net::admission::verifying();
     if held_at_start { require_includes(&outputs)?; }
     let skins = outputs.skins.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
-    let maps = outputs.maps;
+    let maps = if !cli_maps.is_empty() {
+        eprintln!(
+            "[boot] overriding startup maps with {} --map argument(s)",
+            cli_maps.len()
+        );
+        cli_maps
+    } else {
+        outputs.maps
+    };
     let skin_source = if skins.is_empty() { None } else {
         skin::read_interfaces(&skins).map_err(|e| eprintln!("[skin] {e:#}")).ok()
     };
@@ -1922,9 +1998,12 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let fast_init_env = crate::settings::env_var("DMRUN_FAST_INIT").ok();
     let fast_init_max_env = crate::settings::env_var("DMRUN_FAST_INIT_MAX_SECS").ok();
     let has_pending_startup_maps = start_paused && vm.startup_maps.pending()?;
+    let subsystems_initializing = world::mapping_mode::world_subsystems_initializing(&vm);
+    let wait_for_start_paused_init = start_paused
+        && (has_pending_startup_maps || awaiting_startup || subsystems_initializing);
     let fast_init_enabled = !headless
         && !fast
-        && (has_pending_startup_maps || !start_paused)
+        && (wait_for_start_paused_init || !start_paused)
         && parse_fast_init_enabled(&args, fast_init_env.as_deref());
     let fast_init_max_duration = parse_fast_init_max_duration(fast_init_max_env.as_deref());
     let mut accounts = if headless || auth::get().is_some() { None } else {
@@ -1998,15 +2077,23 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     }
     let mut ticks = 0u64;
     let mut loop_iters = 0u64;
+    const START_PAUSED_INIT_MAX_DURATION: Duration = Duration::from_secs(90);
     let mut mapping = world::mapping_mode::MappingState::default();
-    let mut pause_after_startup_maps = false;
+    let mut pause_after_init = false;
+    let mut pause_init_started_at: Option<Instant> = None;
     if start_paused {
-        if has_pending_startup_maps {
-            pause_after_startup_maps = true;
+        if wait_for_start_paused_init {
+            pause_after_init = true;
+            pause_init_started_at = Some(Instant::now());
+            mapping.initializing = true;
+            eprintln!("[mapping] waiting for world initialization before pausing (--start-paused)");
         } else {
             mapping.paused = true;
             eprintln!("[mapping] started paused (--start-paused)");
         }
+    } else {
+        mapping.initializing =
+            vm.startup_maps.pending()? || awaiting_startup || subsystems_initializing;
     }
 
     let mut pending = HashMap::default();
@@ -2217,20 +2304,6 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             vm.tick()
         };
         let loading_maps = held_at_start && awaiting_startup && vm.startup_maps.pending()?;
-        if pause_after_startup_maps && !vm.startup_maps.pending()? {
-            pause_after_startup_maps = false;
-            mapping.paused = true;
-            mapping.step_budget = 0;
-            if fast_init.is_active() {
-                let now = Instant::now();
-                let summary = fast_init.finish(now, FastInitExitReason::Idle);
-                vm.set_fast_init_tick_budget_scale(1.0);
-                log_fast_init_complete(summary);
-                normal_since = Some(now);
-                round.mark(Startup::Normal, t0.elapsed());
-            }
-            eprintln!("[mapping] startup maps finished; entering paused mode (--start-paused)");
-        }
         let tick_done = (!headless || trace_phases).then(Instant::now);
         vm.flush_extension_audit();
         if !paused_idle {
@@ -2337,11 +2410,14 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             }
             let continuing = vm.continuing_pass();
             let has_async_jobs = !vm.ext.jobs.is_empty();
+            let keep_fast_init_for_subsystems = !held_at_start
+                && pause_after_init
+                && world::mapping_mode::world_subsystems_initializing(&vm);
             if !paused_idle {
                 if let Some(summary) = fast_init.on_tick(
                     now,
                     tick_work,
-                    continuing,
+                    continuing || keep_fast_init_for_subsystems,
                     !conns.is_empty(),
                     !vm.tasks.is_empty() || !vm.spawns.is_empty(),
                     has_async_jobs,
@@ -2435,7 +2511,46 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 stats_start = Instant::now();
             }
         }
-        if (fast || fast_init.is_active()) && conns.is_empty() && !paused_idle {
+        let startup_maps_pending = vm.startup_maps.pending()?;
+        let subsystems_still_init = world::mapping_mode::world_subsystems_initializing(&vm);
+        let still_initializing = startup_maps_pending || awaiting_startup || subsystems_still_init;
+        if pause_after_init {
+            let timed_out = pause_init_started_at
+                .is_some_and(|started| started.elapsed() >= START_PAUSED_INIT_MAX_DURATION);
+            if !still_initializing || timed_out {
+                pause_after_init = false;
+                mapping.initializing = false;
+                mapping.paused = true;
+                mapping.step_budget = 0;
+                if fast_init.is_active() {
+                    let now = Instant::now();
+                    let reason = if timed_out {
+                        FastInitExitReason::Timeout
+                    } else {
+                        FastInitExitReason::Idle
+                    };
+                    let summary = fast_init.finish(now, reason);
+                    vm.set_fast_init_tick_budget_scale(1.0);
+                    log_fast_init_complete(summary);
+                    normal_since = Some(now);
+                    round.mark(Startup::Normal, t0.elapsed());
+                }
+                if timed_out {
+                    eprintln!(
+                        "[mapping] world initialization safety cap ({}s) reached; entering paused mode (--start-paused)",
+                        START_PAUSED_INIT_MAX_DURATION.as_secs()
+                    );
+                } else {
+                    eprintln!("[mapping] world initialization finished; entering paused mode (--start-paused)");
+                }
+            } else {
+                mapping.initializing = true;
+            }
+        } else {
+            mapping.initializing = still_initializing;
+        }
+        let now_paused_idle = paused_idle || mapping.is_paused();
+        if (fast || fast_init.is_active()) && conns.is_empty() && !now_paused_idle {
             if !fast && fast_init_async_yield {
                 shutdown::sleep_until(start + FAST_INIT_ASYNC_POLL_SLEEP);
             }
@@ -2443,7 +2558,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         }
         // One tick every world.tick_lag (tg runs at 20 fps: 50 ms).
         // When paused in mapping mode, poll faster for low-latency live edits and VV.
-        let tick = if paused_idle {
+        let tick = if now_paused_idle {
             Duration::from_millis(16)
         } else {
             Duration::from_secs_f32(vm.tick_lag() / 10.0)
@@ -2834,7 +2949,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }
@@ -3465,5 +3580,63 @@ secret = "sso-secret"
         apply_pending_reboot_status(&mut both, true, true);
         assert_eq!(both["stagedBinaryPending"], true);
         assert_eq!(both["hotReloadNeedsReboot"], true);
+    }
+
+    #[test]
+    fn cli_map_override_flag_supports_repeats_and_validates_files() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let dir = tempfile::tempdir().unwrap();
+        let dme_dir = dir.path().join("project");
+        std::fs::create_dir_all(&dme_dir).unwrap();
+        let m1 = dme_dir.join("station_a.dmm");
+        let m2 = dme_dir.join("station_b.dmm");
+        let not_dmm = dme_dir.join("readme.txt");
+        std::fs::write(&m1, "// map a\n").unwrap();
+        std::fs::write(&m2, "// map b\n").unwrap();
+        std::fs::write(&not_dmm, "text").unwrap();
+
+        // Positional DME skips `--map <path>` value.
+        assert_eq!(
+            find_run_positional_dme(&args(&[
+                "dmrun",
+                "run",
+                "--map",
+                "station_a.dmm",
+                "world.dme",
+            ])),
+            Some(PathBuf::from("world.dme"))
+        );
+
+        let parsed = parse_cli_flag_list(
+            &args(&[
+                "dmrun",
+                "run",
+                "world.dme",
+                "--map",
+                m1.to_str().unwrap(),
+                &format!("--map={}", m2.to_str().unwrap()),
+            ]),
+            "--map",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        let resolved = resolve_cli_map_overrides(&parsed, dir.path(), &dme_dir).unwrap();
+        assert_eq!(
+            resolved,
+            vec![std::path::absolute(&m1).unwrap(), std::path::absolute(&m2).unwrap()]
+        );
+
+        // Relative path falls back to dme_dir when not in cwd.
+        let rel_resolved =
+            resolve_cli_map_overrides(&["station_a.dmm".into()], dir.path(), &dme_dir).unwrap();
+        assert_eq!(rel_resolved, vec![std::path::absolute(&m1).unwrap()]);
+
+        // Missing file and non-.dmm extension are rejected.
+        assert!(resolve_cli_map_overrides(&["missing.dmm".into()], dir.path(), &dme_dir).is_err());
+        assert!(
+            resolve_cli_map_overrides(&[not_dmm.to_str().unwrap().into()], dir.path(), &dme_dir)
+                .is_err()
+        );
+        assert!(parse_cli_flag_list(&args(&["dmrun", "run", "--map"]), "--map").is_err());
     }
 }

@@ -835,6 +835,28 @@ canvas {
 .dialog > :not(:last-child) {
   margin-bottom: 14px;
 }
+.confirm-modal {
+  max-width: min(440px, 92vw);
+}
+.confirm-modal-msg {
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.confirm-modal-actions {
+  justify-content: flex-end;
+  gap: 8px;
+}
+.confirm-modal button.danger {
+  background: var(--red);
+  color: var(--bg);
+  border-color: transparent;
+  font-weight: 720;
+}
+.confirm-modal button.danger:hover {
+  filter: brightness(1.08);
+}
 .toasts {
   position: fixed;
   right: 18px;

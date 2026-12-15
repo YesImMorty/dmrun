@@ -103,6 +103,36 @@ export function wireBytes(data: string | ArrayBuffer): number {
   return typeof data === 'string' ? utf8.encode(data).byteLength : data.byteLength;
 }
 
+/** Follow the rAF timeline with a bounded phase/period filter. A real
+ * missed refresh or a monitor change must still advance by elapsed time.
+ * Never substitute callback execution time (it includes main-thread work). */
+export class FrameClock {
+  private previous = NaN;
+  private sample = 0;
+  private intervals = 0;
+  private period = 0;
+
+  at(stamp: number): number {
+    const elapsed = stamp - this.previous;
+    if (elapsed === 0) return this.sample;
+    this.previous = stamp;
+    const error = stamp - (this.sample + this.period);
+    if (!(elapsed > 0 && elapsed <= 40) || !this.period ||
+        Math.abs(error) > Math.min(5, this.period * 0.65)) {
+      this.period = !this.period && elapsed > 0 && elapsed <= 40 ? elapsed : 0;
+      this.intervals = 1;
+      return this.sample = stamp;
+    }
+    // The mean of adjacent intervals cancels quantization at all interior
+    // endpoints. Limit its memory and steer phase separately to avoid drift.
+    this.intervals = Math.min(24, this.intervals + 1);
+    this.period += (elapsed - this.period) / this.intervals;
+    this.sample += this.period;
+    this.sample += (stamp - this.sample) * 0.16;
+    return this.sample;
+  }
+}
+
 /** Advance on the original deadline grid. Late callbacks drop missed slots
  * instead of shifting the next deadline or doing catch-up renders. */
 export class FramePacer {
@@ -114,7 +144,8 @@ export class FramePacer {
     if (this.period !== period || now - this.deadline > 250) this.deadline = now;
     this.period = period;
     if (!period) return true;
-    const ahead = now + 0.25 - this.deadline;
+    // A rounded 16 ms callback on a 16.667 ms grid still owns this slot.
+    const ahead = now + Math.min(3.5, period * 0.45) - this.deadline;
     if (ahead < 0) return false;
     this.deadline += (1 + Math.floor(ahead / period)) * period;
     return true;

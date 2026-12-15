@@ -100,6 +100,7 @@ export interface LiveStatusResponse {
   world_maxx?: number;
   world_maxy?: number;
   world_maxz?: number;
+  station_z_levels?: number[];
 }
 
 export interface LiveVvAtomSummary {
@@ -125,6 +126,8 @@ export interface LiveMappingCallbacks {
   getIndex: () => ProjectIndexV2 | undefined;
   getActiveBrush: () => PrefabDto;
   getSelectedTile: () => { x: number; y: number } | null;
+  isSelectedTileExplicit?: () => boolean;
+  getControlTargetTile?: () => { x: number; y: number; z: number };
   getSelectionRect: () => { x: number; y: number; width: number; height: number } | null;
   getViewportCaptureBounds: () => { x: number; y: number; z: number; width: number; height: number };
   onDocMutated: () => void;
@@ -321,6 +324,7 @@ export class LiveMappingController {
   private errorMsg = "";
   private bootLogs: string[] = [];
   private snapshots: string[] = [];
+  private stationZLevels: number[] = [];
   private selectedSnapshot = "";
   private checkpointSeq = 1;
   private busyAction = false;
@@ -382,6 +386,15 @@ export class LiveMappingController {
     this.splitOpenTabLink.target = "_blank";
     this.splitOpenTabLink.rel = "noopener noreferrer";
     this.splitOpenTabLink.title = tr("liveOpenTab");
+    this.splitOpenTabLink.onclick = (e) => {
+      if (isEmbeddedInNativeApp()) {
+        e.preventDefault();
+        const href = this.splitOpenTabLink.href;
+        if (href) {
+          window.parent.postMessage({ type: "dmrun:open-external-url", url: href }, "*");
+        }
+      }
+    };
 
     const reloadBtn = el("button", "wb-icon-mini", "↻");
     reloadBtn.type = "button";
@@ -404,6 +417,7 @@ export class LiveMappingController {
     };
 
     this.iframeEl = el("iframe", "wb-live-iframe");
+    this.iframeEl.name = "dmrun-live-preview";
     this.iframeEl.setAttribute("title", tr("liveWebGpuView"));
     this.iframeEl.setAttribute("allow", "fullscreen; pointer-lock");
 
@@ -525,7 +539,7 @@ export class LiveMappingController {
     this.renderVvPanel();
     try {
       const resp = await api.request<unknown>("atelier/live/vv/tile", {
-        query: { x, y, z },
+        query: { x, y, z: this.resolveLiveZ(z) },
         signal: this.signal,
       });
       if (this.signal.aborted) return;
@@ -758,6 +772,14 @@ export class LiveMappingController {
       }
     }
 
+    if (Array.isArray(resp.station_z_levels)) {
+      this.stationZLevels = resp.station_z_levels
+        .map((v) => Number(v))
+        .filter((v) => Number.isFinite(v) && v >= 1);
+    } else if (this.phase === "idle") {
+      this.stationZLevels = [];
+    }
+
     if (this.splitOpen && this.phase === "ready" && this.httpUrl) {
       this.syncIframeUrl();
     }
@@ -967,6 +989,7 @@ export class LiveMappingController {
       this.iframeLoadedUrl = "";
       this.iframeEl.src = "about:blank";
       this.bootLogs = [];
+      this.stationZLevels = [];
       this.errorMsg = "";
       this.splitOpen = false;
       this.splitPaneEl.hidden = true;
@@ -1033,10 +1056,38 @@ export class LiveMappingController {
 
   // --- SS14-Style Character & Camera Control ---
 
+  private resolveLiveZ(editorZ: number): number {
+    if (this.stationZLevels.length > 0) {
+      const idx = Math.max(0, Math.min(this.stationZLevels.length - 1, Math.round(editorZ) - 1));
+      return this.stationZLevels[idx];
+    }
+    return editorZ;
+  }
+
+  private resolveEditorZ(liveZ: number, fallbackEditorZ: number): number {
+    if (this.stationZLevels.length > 0) {
+      const idx = this.stationZLevels.indexOf(liveZ);
+      if (idx >= 0) return idx + 1;
+    }
+    if (liveZ === this.resolveLiveZ(fallbackEditorZ)) {
+      return fallbackEditorZ;
+    }
+    return liveZ;
+  }
+
   private resolveControlTargetCoords(): { x: number; y: number; z: number } {
     const doc = this.cb.getDoc();
+    if (this.cb.getControlTargetTile) {
+      const target = this.cb.getControlTargetTile();
+      return {
+        x: Math.max(1, Math.min(doc.width, Math.round(target.x))),
+        y: Math.max(1, Math.min(doc.height, Math.round(target.y))),
+        z: target.z || doc.z,
+      };
+    }
     const sel = this.cb.getSelectedTile();
-    if (sel) {
+    const explicit = this.cb.isSelectedTileExplicit ? this.cb.isSelectedTileExplicit() : Boolean(sel);
+    if (explicit && sel) {
       return {
         x: Math.max(1, Math.min(doc.width, Math.round(sel.x))),
         y: Math.max(1, Math.min(doc.height, Math.round(sel.y))),
@@ -1109,6 +1160,7 @@ export class LiveMappingController {
       x?: number;
       y?: number;
       z?: number;
+      relative_z?: boolean;
       mob_id?: number;
       resume?: boolean;
     },
@@ -1204,15 +1256,17 @@ export class LiveMappingController {
 
   async controlHumanAtTarget(): Promise<void> {
     const pos = this.resolveControlTargetCoords();
+    const liveZ = this.resolveLiveZ(pos.z);
+    const relativeZ = this.stationZLevels.length === 0;
     await this.invokeLiveControl(
-      { action: "human", x: pos.x, y: pos.y, z: pos.z, resume: true },
+      { action: "human", x: pos.x, y: pos.y, z: liveZ, ...(relativeZ ? { relative_z: true } : {}), resume: true },
       {
         retryLabel: liveText("操控角色", "Control Character"),
         ensureSplitVisibleIfLoaded: true,
         formatSuccess: (r) =>
           liveText(
-            `已切换操控角色 ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z}) — 可直接使用 WASD 移动`,
-            `Controlling ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z}) — use WASD to move`,
+            `已切换操控角色 ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ}) — 可直接使用 WASD 移动`,
+            `Controlling ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ}) — use WASD to move`,
           ),
       },
     );
@@ -1220,15 +1274,17 @@ export class LiveMappingController {
 
   async controlGhostAtTarget(): Promise<void> {
     const pos = this.resolveControlTargetCoords();
+    const liveZ = this.resolveLiveZ(pos.z);
+    const relativeZ = this.stationZLevels.length === 0;
     await this.invokeLiveControl(
-      { action: "ghost", x: pos.x, y: pos.y, z: pos.z, resume: true },
+      { action: "ghost", x: pos.x, y: pos.y, z: liveZ, ...(relativeZ ? { relative_z: true } : {}), resume: true },
       {
         retryLabel: liveText("自由视角", "Free Ghost"),
         ensureSplitVisibleIfLoaded: true,
         formatSuccess: (r) =>
           liveText(
-            `已切换自由观察视角 @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
-            `Free Ghost camera active @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
+            `已切换自由观察视角 @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
+            `Free Ghost camera active @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
           ),
       },
     );
@@ -1236,15 +1292,17 @@ export class LiveMappingController {
 
   async teleportToSelectedTile(): Promise<void> {
     const pos = this.resolveControlTargetCoords();
+    const liveZ = this.resolveLiveZ(pos.z);
+    const relativeZ = this.stationZLevels.length === 0;
     await this.invokeLiveControl(
-      { action: "teleport", x: pos.x, y: pos.y, z: pos.z, resume: false },
+      { action: "teleport", x: pos.x, y: pos.y, z: liveZ, ...(relativeZ ? { relative_z: true } : {}), resume: false },
       {
         retryLabel: liveText("传送到此格", "Teleport Here"),
         ensureSplitVisibleIfLoaded: true,
         formatSuccess: (r) =>
           liveText(
-            `已传送到 (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
-            `Teleported to (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
+            `已传送到 (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
+            `Teleported to (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
           ),
       },
     );
@@ -1363,10 +1421,22 @@ export class LiveMappingController {
       return;
     }
 
+    const liveEdits = edits.map((edit) => ({
+      ...edit,
+      z: this.resolveLiveZ(edit.z),
+      ...(edit.repeat
+        ? {
+          repeat: edit.repeat.map(
+            ([rx, ry, rz]): [number, number, number] => [rx, ry, this.resolveLiveZ(rz)],
+          ),
+        }
+        : {}),
+    }));
+
     const r = await this.runLivePost(
       "atelier/live/patch",
-      { edits },
-      tr("livePushedToast").replace("{n}", String(edits.length)),
+      { edits: liveEdits },
+      tr("livePushedToast").replace("{n}", String(liveEdits.length)),
     );
     if (r !== undefined && this.vvTile) {
       void this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
@@ -1380,6 +1450,7 @@ export class LiveMappingController {
     const x = Math.max(1, Math.min(doc.width, Math.round(bounds.x)));
     const y = Math.max(1, Math.min(doc.height, Math.round(bounds.y)));
     const z = bounds.z || doc.z;
+    const liveZ = this.resolveLiveZ(z);
     const width = Math.max(1, Math.min(MAX_CAPTURE_DIM, doc.width - x + 1, Math.round(bounds.width)));
     const height = Math.max(1, Math.min(MAX_CAPTURE_DIM, doc.height - y + 1, Math.round(bounds.height)));
 
@@ -1388,7 +1459,7 @@ export class LiveMappingController {
     try {
       const resp = await api.request<Record<string, unknown>>("atelier/live/capture", {
         method: "POST",
-        body: { x, y, z, width, height },
+        body: { x, y, z: liveZ, width, height },
         signal: this.signal,
       });
       if (this.signal.aborted) return;
@@ -1443,7 +1514,7 @@ export class LiveMappingController {
             const rec = item as Record<string, unknown>;
             const tx = Number(rec.x);
             const ty = Number(rec.y);
-            const tz = rec.z !== undefined ? Number(rec.z) : originZ;
+            const tz = rec.z !== undefined ? this.resolveEditorZ(Number(rec.z), originZ) : originZ;
             const rawStack = Array.isArray(rec.stack) ? rec.stack : [];
             const stack = rawStack.map(normalizePrefab).filter((p): p is PrefabDto => p !== null);
             if (Number.isFinite(tx) && Number.isFinite(ty) && stack.length > 0 && doc.hasZLoaded(tz)) {
@@ -1499,7 +1570,7 @@ export class LiveMappingController {
           path: brush.path,
           x: this.vvTile.x,
           y: this.vvTile.y,
-          z: this.vvTile.z,
+          z: this.resolveLiveZ(this.vvTile.z),
           ...(brush.vars.length ? { vars: brush.vars } : {}),
         },
         signal: this.signal,
@@ -1803,17 +1874,12 @@ export class LiveMappingController {
     captureBtn.onclick = () => void this.captureFromLive();
 
     // SS14-Style Character & Camera Control group
-    const targetCoords = this.resolveControlTargetCoords();
     const controlHumanBtn = el(
       "button",
       "wb-live-btn wb-live-ctrl-human",
       "👤 " + liveText("操控角色", "Control Character"),
     );
     controlHumanBtn.type = "button";
-    controlHumanBtn.title = liveText(
-      `在 (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z}) 生成/切换可操控角色并启用 WASD 移动`,
-      `Control Character (WASD) at (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
-    );
     controlHumanBtn.disabled = this.busyAction || !this.httpUrl;
     controlHumanBtn.onclick = () => void this.controlHumanAtTarget();
 
@@ -1823,10 +1889,6 @@ export class LiveMappingController {
       "👻 " + liveText("自由视角", "Free Ghost"),
     );
     controlGhostBtn.type = "button";
-    controlGhostBtn.title = liveText(
-      `切换到穿墙自由观察者视角 @ (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
-      `Free Ghost noclip camera @ (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
-    );
     controlGhostBtn.disabled = this.busyAction || !this.httpUrl;
     controlGhostBtn.onclick = () => void this.controlGhostAtTarget();
 
@@ -1836,12 +1898,27 @@ export class LiveMappingController {
       "📍 " + liveText("传送到此格", "Teleport Here"),
     );
     teleportBtn.type = "button";
-    teleportBtn.title = liveText(
-      `将当前实时角色传送到 (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
-      `Teleport active live character to (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
-    );
     teleportBtn.disabled = this.busyAction || !this.httpUrl;
     teleportBtn.onclick = () => void this.teleportToSelectedTile();
+
+    const updateCtrlTitles = () => {
+      const tc = this.resolveControlTargetCoords();
+      const lz = this.resolveLiveZ(tc.z);
+      controlHumanBtn.title = liveText(
+        `在 (${tc.x}, ${tc.y}, Z${lz}) 生成/切换可操控角色并启用 WASD 移动`,
+        `Control Character (WASD) at (${tc.x}, ${tc.y}, Z${lz})`,
+      );
+      controlGhostBtn.title = liveText(
+        `切换到穿墙自由观察者视角 @ (${tc.x}, ${tc.y}, Z${lz})`,
+        `Free Ghost noclip camera @ (${tc.x}, ${tc.y}, Z${lz})`,
+      );
+      teleportBtn.title = liveText(
+        `将当前实时角色传送到 (${tc.x}, ${tc.y}, Z${lz})`,
+        `Teleport active live character to (${tc.x}, ${tc.y}, Z${lz})`,
+      );
+    };
+    updateCtrlTitles();
+    controlHumanBtn.onmouseenter = controlGhostBtn.onmouseenter = teleportBtn.onmouseenter = updateCtrlTitles;
 
     const nativeBtn = isEmbeddedInNativeApp()
       ? el(
@@ -1872,6 +1949,15 @@ export class LiveMappingController {
       openTabBtn.href = buildLiveClientUrl(this.httpUrl);
       openTabBtn.target = "_blank";
       openTabBtn.rel = "noopener noreferrer";
+      openTabBtn.onclick = (e) => {
+        if (isEmbeddedInNativeApp()) {
+          e.preventDefault();
+          const href = openTabBtn.href;
+          if (href) {
+            window.parent.postMessage({ type: "dmrun:open-external-url", url: href }, "*");
+          }
+        }
+      };
     } else {
       openTabBtn.setAttribute("aria-disabled", "true");
     }
@@ -1944,12 +2030,19 @@ export class LiveMappingController {
     spawnBtn.disabled = !tile;
     spawnBtn.onclick = () => void this.spawnActiveBrushLive();
 
+    const liveTileZ = tile ? this.resolveLiveZ(tile.z) : null;
     this.vvHeadEl.replaceChildren(
       el(
         "div",
         "wb-insp-head-top",
         el("strong", "", tr("liveVvTitle")),
-        tile ? mono(`(${tile.x}, ${tile.y}, Z${tile.z})`) : muted(tr("selectTileHint")),
+        tile
+          ? mono(
+            liveTileZ !== null && liveTileZ !== tile.z
+              ? `(${tile.x}, ${tile.y}, Z${tile.z}→${liveTileZ})`
+              : `(${tile.x}, ${tile.y}, Z${tile.z})`,
+          )
+          : muted(tr("selectTileHint")),
       ),
       el("div", "wb-insp-head-meta", refreshBtn, spawnBtn),
     );

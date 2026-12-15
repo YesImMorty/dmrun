@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { deflateRawSync } from 'node:zlib';
-import { CameraFollow, clickPulseFrame, MapFeedback, FramePacer, PerformanceMeter, wireBytes } from '../dist/game-feel.js';
+import { CameraFollow, clickPulseFrame, MapFeedback, FrameClock, FramePacer, PerformanceMeter, wireBytes } from '../dist/game-feel.js';
 import { TILE } from '../dist/sprites.js';
 
 test('a discrete camera step converges without overshoot at a variable frame rate', () => {
@@ -147,5 +147,34 @@ test('capped rAF pacing holds its phase under jitter and drops missed slots', ()
     assert.equal(pacer.allows(30000, String(cap)), true);
     assert.equal(pacer.allows(30001, String(cap)), false);
     for (const mode of ['vsync','uncapped']) assert.equal(pacer.allows(30002,mode), true);
+  }
+});
+
+test('rounded display timestamps preserve frame slots and reduce velocity ripple', () => {
+  for (const hz of [60, 120, 144]) for (const quantum of [1, 2, 4]) {
+    const clock = new FrameClock(), pacer = new FramePacer();
+    const period = 1000 / hz;
+    let rawError = 0, filteredError = 0, last = 0, previous = 0, accepted = 0;
+    for (let i = 0; i < 600; ++i) {
+      const stamp = quantum * Math.floor(i * period / quantum);
+      const now = clock.at(stamp);
+      if (i > 40) {
+        rawError += Math.abs(stamp - previous - period);
+        filteredError += Math.abs(now - last - period);
+      }
+      assert(now >= last && Math.abs(now - stamp) <= quantum);
+      if (pacer.allows(now, String(hz))) accepted++;
+      previous = stamp;
+      last = now;
+    }
+    assert(filteredError < rawError * 0.6, `${hz} Hz, ${quantum} ms clock`);
+    assert(accepted >= 598, `${hz} Hz, ${quantum} ms clock lost ${600 - accepted} slots`);
+  }
+});
+
+test('display clock neither advances twice nor replays missed frames after a stall', () => {
+  const clock = new FrameClock();
+  for (const stamp of [0, 16, 32, 32, 64, 80, 96, 4000, 4008, 4016]) {
+    assert.equal(clock.at(stamp), stamp);
   }
 });

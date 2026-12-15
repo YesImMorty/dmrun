@@ -1494,10 +1494,12 @@ pub(crate) fn should_render_linux_gtk_frame(
                 Duration::ZERO
             };
             if now + vsync_snap >= deadline {
-                // Re-anchor phase to the hardware VSync edge when snapped slightly early so a
-                // 60.1–61 Hz monitor with `max_fps = 60` never accumulates drift and drops a
-                // frame every ~8 ticks, while preserving phase-locked pulldown on 120/144 Hz.
-                let next = if now < deadline || now >= deadline + interval {
+                // Re-anchor early only at a near-matching cadence (e.g. 61 vs 60 Hz).
+                // On 144 Hz every edge is within 2 ms of the preceding edge + 1/120 s.
+                // Re-anchoring all of those edges defeats a 120 FPS cap completely.
+                let matching = now.saturating_duration_since(last_render).abs_diff(interval)
+                    <= interval / 50;
+                let next = if (now < deadline && matching) || now >= deadline + interval {
                     now + interval
                 } else {
                     deadline + interval
@@ -10389,7 +10391,8 @@ impl DmrunApp {
         let mut last_fps_sample = Instant::now();
         let mut next_present_at: Option<Instant> = None;
 
-        host.run_with_frame_clock_mode(is_game_window, move |gtk_handle, from_vsync| {
+        host.run_with_frame_timing(is_game_window, Duration::from_millis(16), move |gtk_handle, timing| {
+            let from_vsync = timing.is_some();
             let now = Instant::now();
             let dt = (now - app.last_frame).as_secs_f32().clamp(0.0005, 0.1);
             app.last_frame = now;
@@ -10499,7 +10502,6 @@ impl DmrunApp {
                 };
             }
 
-            let mut wants_high_rate_poll = false;
             if let Some((gpu, compositor)) = gpu_and_comp.as_mut() {
                 if let Some(sr) = app.stage_rect {
                     let logical = app.camera.logical_view_size();
@@ -10543,10 +10545,13 @@ impl DmrunApp {
                     is_low_vram,
                     app.window_focused,
                 );
+                // GDK owns the cadence even with an explicit cap. Timer callbacks
+                // only reach here when the frame clock has stopped.
+                let edge = timing.map_or(now, |tick| tick.edge);
                 let should_draw = app.current_view.is_some()
                     && compositor.has_idle_readback_slot()
                     && should_render_linux_gtk_frame(
-                        now,
+                        edge,
                         from_vsync,
                         effective_vsync,
                         target_interval,
@@ -10555,7 +10560,14 @@ impl DmrunApp {
                     );
 
                 if should_draw {
-                    last_render = now;
+                    // This submission is eligible for Cairo at the NEXT tick. Sample
+                    // the confirmed trajectory there, including the final settled pose.
+                    let sample = timing.map_or(now, |tick| tick.edge + tick.refresh);
+                    let sample_s = sample.saturating_duration_since(app.start_instant).as_secs_f64();
+                    let sample_ms = sample_s * 1000.0;
+                    let sample_ds = app.current_time_ds(sample_ms, sample_s);
+                    let dt = edge.saturating_duration_since(last_render).as_secs_f32().min(0.1);
+                    last_render = edge;
                     let logical = app.camera.logical_view_size();
                     let stage_bounds = app.stage_rect.map(|sr| {
                         [
@@ -10613,8 +10625,8 @@ impl DmrunApp {
                         &app.assets,
                         &app.config.render,
                         DpiScale::new(1.0),
-                        now_ms,
-                        time_ds,
+                        sample_ms,
+                        sample_ds,
                         Some(&live_extras),
                     );
 
@@ -10631,21 +10643,8 @@ impl DmrunApp {
                             compositor.begin_async_readback_map(slot_idx);
                             presented_size = Some((target_w, target_h));
                             stage_changed_since_present = false;
-                            // Non-blocking opportunistic drain: fast dGPUs finish immediately
-                            // while iGPUs complete asynchronously on the next poll with 0 stall.
-                            if compositor.poll_async_readback_with(
-                                &gpu.device,
-                                |w, h, padded_bpr, rgba| {
-                                    gtk_handle.present_rgba_mapped(w, h, padded_bpr, rgba);
-                                },
-                            ) {
-                                let now2 = Instant::now();
-                                let sample_ms = (now2 - last_fps_sample).as_secs_f32() * 1000.0;
-                                last_fps_sample = now2;
-                                if sample_ms > 0.25 {
-                                    app.record_frame_sample(sample_ms);
-                                }
-                            }
+                            // Never overwrite the surface queued at tick entry with a
+                            // faster same-tick map. Poll once before the next submission.
                         }
                     } else if from_vsync && !presented_async {
                         // Static frame reused cleanly on VSync; keep FPS readout steady.
@@ -10656,16 +10655,10 @@ impl DmrunApp {
                         }
                     }
                 }
-
-                let high_fps_non_vsync = !effective_vsync
-                    && app.window_focused
-                    && target_interval.map_or(true, |d| d < Duration::from_millis(14));
-                wants_high_rate_poll =
-                    compositor.has_pending_readback() || high_fps_non_vsync;
             }
             LinuxTickControl {
                 keep_running: true,
-                wants_high_rate_poll,
+                wants_high_rate_poll: false,
             }
         });
         Ok(())
@@ -16063,6 +16056,27 @@ mod tests {
         assert_eq!(app.config.render.preset, GraphicsPreset::Balanced);
         assert!(!app.config.render.radiance_cascades);
         assert!(!app.config.render.reduce_plane_filters);
+    }
+
+    #[test]
+    fn linux_gtk_early_ticks_do_not_defeat_non_divisor_caps() {
+        let origin = Instant::now();
+        for (refresh, cap) in [(100, 90), (144, 60), (144, 120), (165, 144), (240, 144)] {
+            let interval = Duration::from_secs_f64(1.0 / cap as f64);
+            let mut deadline = None;
+            let mut last = origin;
+            let mut count = 0_i32;
+            for i in 0..refresh * 10 {
+                let now = origin + Duration::from_secs_f64(i as f64 / refresh as f64);
+                if should_render_linux_gtk_frame(
+                    now, true, false, Some(interval), last, &mut deadline,
+                ) {
+                    last = now;
+                    count += 1;
+                }
+            }
+            assert!((count - cap * 10).abs() <= 1, "{refresh} Hz, cap {cap}: {count}");
+        }
     }
 
     #[test]

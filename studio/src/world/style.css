@@ -737,6 +737,40 @@ body:has(.wb-focus) {
   gap: 4px;
 }
 
+/* --- Floating Draggable Handle & Grip --- */
+.wb-drag-handle {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.wb-drag-handle.is-dragging,
+.wb-drag-handle:active {
+  cursor: grabbing;
+}
+
+.wb-drag-handle button {
+  cursor: pointer;
+}
+
+.wb-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--td);
+  opacity: 0.72;
+  padding: 1px 2px;
+  border-radius: 3px;
+  flex: none;
+  transition: opacity 0.12s, color 0.12s;
+}
+
+.wb-drag-handle:hover .wb-drag-grip,
+.wb-drag-handle.is-dragging .wb-drag-grip {
+  opacity: 1;
+  color: var(--tl);
+}
+
 /* --- Floating Minimap --- */
 .wb2-minimap {
   position: absolute;
@@ -751,15 +785,29 @@ body:has(.wb-focus) {
   backdrop-filter: blur(6px);
 }
 
+.wb2-minimap.is-dragging,
+.wb-hotbar.is-dragging {
+  border-color: var(--tl);
+  box-shadow: 0 14px 36px rgba(0, 6, 18, 0.56);
+  z-index: 15;
+}
+
 .wb2-minimap-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 2px 6px;
   background: var(--s2);
   border-bottom: 1px solid var(--bd);
   font-size: 10px;
   color: var(--tm);
+}
+
+.wb2-minimap-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .wb2-minimap-toggle {
@@ -810,6 +858,7 @@ body:has(.wb-focus) {
   display: flex;
   align-items: center;
   gap: 2px;
+  min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -891,6 +940,17 @@ body:has(.wb-focus) {
 .wb-hb-slot.is-drop {
   border-color: var(--ac);
   background: var(--as);
+}
+
+.wb-hb-slot[draggable="true"] {
+  cursor: grab;
+}
+
+.wb-hb-slot.is-dragging {
+  opacity: 0.45;
+  border-style: dashed;
+  border-color: var(--tl);
+  cursor: grabbing;
 }
 
 .wb-hb-key {

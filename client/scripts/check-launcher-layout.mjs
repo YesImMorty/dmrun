@@ -444,11 +444,15 @@ try {
         editor.dataset.dirty = 'true';
         body.ownerDocument.documentElement.dataset.worldDirty = 'true';
       });
-      page.once('dialog', dialog => dialog.dismiss());
       await page.locator('#dm-tab-home').click();
+      await page.locator('#dm-confirm-discard-modal').waitFor({ state: 'visible' });
+      await page.locator('#dm-confirm-discard-cancel').click();
+      await page.locator('#dm-confirm-discard-modal').waitFor({ state: 'hidden' });
       await frame.locator('html[data-world-dirty=true]').waitFor({ state: 'attached' });
-      page.once('dialog', dialog => dialog.accept());
       await page.locator('#dm-studio-embed-back').click();
+      await page.locator('#dm-confirm-discard-modal').waitFor({ state: 'visible' });
+      await page.locator('#dm-confirm-discard-confirm').click();
+      await page.locator('#dm-confirm-discard-modal').waitFor({ state: 'hidden' });
       assert.equal(await page.evaluate(() => document.activeElement.dataset.studioPersona), 'world');
       await page.evaluate(() => window.dmrunNativeShell.handleHostMessage({
         t: 'studio_embed_open', url: '/studio-proxy/?persona=dmi#atelier', persona: 'dmi', title: 'DMI',
@@ -472,8 +476,10 @@ try {
         await frame.locator('.wb-map').click();
         await frame.locator('.wb[data-dirty=true]').waitFor();
         await page.waitForFunction(() => window.draftMessages.at(-1)?.dirty === true);
-        page.once('dialog', dialog => dialog.dismiss());
         await back.click();
+        await page.locator('#dm-confirm-discard-modal').waitFor({ state: 'visible' });
+        await page.locator('#dm-confirm-discard-cancel').click();
+        await page.locator('#dm-confirm-discard-modal').waitFor({ state: 'hidden' });
         await frame.locator('.wb[data-dirty=true]').waitFor();
         await page.evaluate(() => window.dmrunNativeShell.handleHostMessage({ t: 'confirm_exit' }));
         await page.locator('#confirm-exit-modal').waitFor();
