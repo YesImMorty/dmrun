@@ -58,6 +58,38 @@ function tags(values: string[], change: (values: string[]) => void) {
   display();
   return stack(chips, row(entry, btn("add", add)));
 }
+export function withBrowse(
+  ctx: Context,
+  n: HTMLInputElement,
+  kind: "file" | "folder",
+  extensions?: string[],
+) {
+  if (api.demo || (ctx.info as { local_picker?: boolean }).local_picker === false) return n;
+  const b = btn("browse", async () => {
+    try {
+      const r = await api.request<{
+        cancelled?: boolean;
+        path?: string;
+        relative_path?: string | null;
+        in_workspace?: boolean;
+      }>("system/pick-path", { method: "POST", body: { kind, extensions } });
+      if (!r.cancelled && r.path) {
+        n.value = kind === "file" && r.in_workspace && r.relative_path ? r.relative_path : r.path;
+      }
+    } catch (e) {
+      const s = (e as { status?: number }).status;
+      if (s === 403 || s === 501) {
+        b.hidden = true;
+        toast(t("pickerUnavailable"), true);
+      } else throw e;
+    }
+  });
+  const r = row();
+  n.before(r);
+  r.append(n, b);
+  return r;
+}
+
 export function configuration(
   ctx: Context,
   i: Instance,
@@ -71,7 +103,14 @@ export function configuration(
     const n = port ? numeric(value, 1, 65535) : input(value, type);
     n.required = ["name", "http_port", "dme_path", "bind_addr"].includes(key);
     getters[key] = () => port ? (n.value ? n.valueAsNumber : null) : n.value;
-    return field(key, n);
+    return field(
+      key,
+      key === "dme_path"
+        ? withBrowse(ctx, n, "file", ["dme"])
+        : key === "worktree_dir"
+        ? withBrowse(ctx, n, "folder")
+        : n,
+    );
   }
   function flag(key: keyof Instance) {
     const check = toggle(

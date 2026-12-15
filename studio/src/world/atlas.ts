@@ -1,6 +1,13 @@
 import { BYOND_DIRS_4, BYOND_DIRS_8, dmiSlotIndex, dmiSlotRect } from "../pixel-core";
 import type { WorkbenchScript } from "../load-tools";
 import type { Sheet, State } from "../types";
+import {
+  getBuiltinSheetStates,
+  getBuiltinSprite,
+  hasBuiltinState,
+  isBuiltinIcon,
+  resolveBuiltinVisual,
+} from "./builtin-sprites";
 import type { PrefabDto, ProjectIndexV2, TypeMeta } from "./project-types";
 
 export interface SpriteEntry {
@@ -550,7 +557,10 @@ export class AtlasManager {
     const cleanGagsConfig = gagsConfig && gagsConfig.trim() && gagsConfig.trim() !== "null" ? gagsConfig.trim() : null;
     const cleanGagsColors = gagsColors && gagsColors.trim() && gagsColors.trim() !== "null" ? gagsColors.trim() : null;
 
-    if (!icon && !cleanGagsConfig) return undefined;
+    const sheetFailed = Boolean(icon && !isBuiltinIcon(icon) && this.failedSheets.has(icon));
+    if ((!icon || sheetFailed) && !cleanGagsConfig) {
+      return resolveBuiltinVisual(prefab);
+    }
 
     return {
       icon,
@@ -569,6 +579,11 @@ export class AtlasManager {
 
   getSprite(visual: ResolvedVisual): SpriteEntry | undefined {
     if (this.controller.signal.aborted) return undefined;
+
+    // 0. Built-in procedural 32x32 pixel-art sprites (synchronous)
+    if (isBuiltinIcon(visual.icon)) {
+      return getBuiltinSprite(visual);
+    }
 
     // 1. GAGS live sprite path when greyscale_config is configured
     if (visual.gagsConfig) {
@@ -614,6 +629,9 @@ export class AtlasManager {
    * false if loaded and missing `stateName`, or undefined if sheet is not loaded yet.
    */
   hasSheetState(iconPath: string, stateName: string): boolean | undefined {
+    if (isBuiltinIcon(iconPath)) {
+      return hasBuiltinState(iconPath, stateName);
+    }
     const clean = normalizeIconPath(iconPath);
     if (!clean) return false;
     const sheet = this.sheets.get(clean);
@@ -646,6 +664,9 @@ export class AtlasManager {
   }
 
   getSheetStates(iconPath: string): string[] | undefined {
+    if (isBuiltinIcon(iconPath)) {
+      return getBuiltinSheetStates(iconPath);
+    }
     const clean = normalizeIconPath(iconPath);
     if (!clean) return undefined;
     const sheet = this.sheets.get(clean);
@@ -827,6 +848,7 @@ export class AtlasManager {
       signal.throwIfAborted();
       if (!loaded) {
         this.failedSheets.add(iconPath);
+        this.scheduleNotify();
         return;
       }
       this.insertSheetLru(loaded);
@@ -834,6 +856,7 @@ export class AtlasManager {
     } catch {
       if (!signal.aborted) {
         this.failedSheets.add(iconPath);
+        this.scheduleNotify();
       }
     } finally {
       this.queuedSheets.delete(iconPath);

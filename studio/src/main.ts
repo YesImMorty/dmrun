@@ -13,6 +13,7 @@ import {
   grid,
   iconButton,
   input,
+  installCustomSelectObserver,
   modal,
   muted,
   numeric,
@@ -105,6 +106,7 @@ const header = el("header", "topbar"),
 toasts.id = "toasts";
 toasts.setAttribute("aria-live", "polite");
 document.querySelector("#studio")!.append(header, banner, main, toasts);
+installCustomSelectObserver(document);
 function shell() {
   rootEl.lang = language;
   header.hidden = embedded;

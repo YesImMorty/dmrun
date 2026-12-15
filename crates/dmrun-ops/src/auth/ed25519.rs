@@ -272,6 +272,7 @@ impl TofuChallenges {
 pub(super) struct HubPassport {
     public_key: [u8; 32],
     issuer: Option<String>,
+    url: Option<String>,
     ckey_policy: PassportCkeyPolicy,
 }
 
@@ -342,11 +343,15 @@ impl HubPassport {
             )
         })?;
         let issuer = env("DMRUN_HUB_ISSUER");
+        let url = env("DMRUN_HUB_URL")
+            .and_then(|u| http_url(&u).map(|parsed| parsed.as_str().trim_end_matches('/').to_owned()));
         let ckey_policy = match env("DMRUN_PASSPORT_CKEY_POLICY") {
             Some(raw) => PassportCkeyPolicy::parse(&raw)?,
             None => PassportCkeyPolicy::Namespace,
         };
-        Ok(Some(Self::new_with_policy(public_key, issuer, ckey_policy)))
+        let mut passport = Self::new_with_policy(public_key, issuer, ckey_policy);
+        passport.url = url;
+        Ok(Some(passport))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -362,12 +367,13 @@ impl HubPassport {
         Self {
             public_key,
             issuer,
+            url: None,
             ckey_policy,
         }
     }
 
     pub(super) fn config(&self) -> Value {
-        json!({
+        let mut cfg = json!({
             "enabled": true,
             "issuer": self.issuer,
             "ckey_policy": match self.ckey_policy {
@@ -378,7 +384,11 @@ impl HubPassport {
                 PassportCkeyPolicy::Namespace => Some(PASSPORT_NAMESPACE_SUFFIX),
                 PassportCkeyPolicy::Plain => None,
             },
-        })
+        });
+        if let Some(url) = self.url.as_deref() {
+            cfg["url"] = json!(url);
+        }
+        cfg
     }
 
     fn verify(&self, raw: &str, current_time: i64) -> Result<VerifiedPassport> {
@@ -2011,5 +2021,113 @@ mod tests {
             ),
             Err(Error(403, "pubkey_disabled"))
         );
+    }
+
+    #[test]
+    fn passport_byond_user_can_also_sign_in_via_trusted_community_sso_without_conflict() {
+        let (_dir, mut auth) = test_auth(false);
+        let (hub_pair, hub_pubkey) = gen_keypair();
+        let pub_hex = hex(&hub_pubkey);
+        let passport_cfg = HubPassport::configured_from_lookup(|k| match k {
+            "DMRUN_HUB_PUBLIC_KEY" => Some(pub_hex.clone()),
+            "DMRUN_HUB_ISSUER" => Some("https://dmrun.org".into()),
+            "DMRUN_HUB_URL" => Some("https://mirror.example.org/".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(passport_cfg.config()["url"], "https://mirror.example.org");
+        auth.passport = Some(passport_cfg);
+
+        // Start a mock Community SSO `/me` endpoint serving two subjects for testing.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let subject = if req.contains("sso_cookie=second-sub") {
+                    "sso-user-2"
+                } else {
+                    "sso-user-1"
+                };
+                let body = json!({
+                    "user": {
+                        "id": subject,
+                        "email": null,
+                        "ss13_ckey": "BridgePilot",
+                        "ss13_ckey_verified": true,
+                        "is_banned": false
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let fb = sso::Feedback::new_with_config(
+            &format!("http://{addr}/api/auth/me"),
+            "auth/sso/feedback".into(),
+            "https://sso.community.example/login".into(),
+            "/".into(),
+            Some("社区通行证".into()),
+            Some("Community SSO".into()),
+            Some("community-portal".into()),
+            Some("sso_cookie".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fb.config()["domain"], "https://sso.community.example");
+        auth.feedback = Some(fb);
+
+        // 1. Player signs in FIRST via BYOND-verified DMRun Passport (no email).
+        let t = now();
+        let p = sign_passport(
+            &hub_pair,
+            &json!({
+                "iss": "https://dmrun.org",
+                "sub": "hub-u-900",
+                "key": "BridgePilot",
+                "ckey": "bridgepilot",
+                "byond_verified": true,
+                "byond_ckey": "bridgepilot",
+                "byond_display_key": "BridgePilot",
+                "iat": t - 5,
+                "exp": t + 300,
+            }),
+        );
+        let p_session = auth
+            .request("passport/exchange", "", &json!({"passport": p}), "127.0.0.1")
+            .unwrap();
+        assert_eq!(p_session["ckey"], "bridgepilot");
+
+        // 2. Same player later signs in via Community SSO verifying the same ckey -> succeeds and shares local user!
+        let redirect1 = auth
+            .feedback_redirect(["sso_cookie=first-sub"].into_iter())
+            .unwrap();
+        let code1 = redirect1
+            .strip_prefix("/#sso-code=")
+            .expect("expected first community SSO login to link onto existing verified byond user");
+        let sso_session = auth
+            .request("sso/exchange", "", &json!({"code": code1}), "127.0.0.1")
+            .unwrap();
+        assert_eq!(sso_session["ckey"], "bridgepilot");
+
+        // 3. A SECOND distinct Community SSO subject claiming the same ckey is still blocked with ckey_conflict!
+        let redirect2 = auth
+            .feedback_redirect(["sso_cookie=second-sub"].into_iter())
+            .unwrap();
+        assert_eq!(redirect2, "/#sso-error=ckey_conflict");
+
+        let _ = srv.join();
     }
 }

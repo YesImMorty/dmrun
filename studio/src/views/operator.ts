@@ -27,17 +27,25 @@ import {
   toggle,
 } from "../ui";
 import { fleetCard, imports } from "./overview";
-import { configuration } from "./settings";
+import { configuration, withBrowse } from "./settings";
 import { consoleView } from "./console";
 import { drawRelease, live, needsReview } from "./release";
 
 const recent = new Map<string, Sync>();
 let active = "git";
+function createWithBrowse(ctx: Context, preset?: string) {
+  ctx.create(preset);
+  const ins = document.querySelector("dialog.dialog[open]:last-of-type")?.querySelectorAll("input");
+  if (!ins || ins.length !== 5 || ins[2].type !== "url") return;
+  ins[2].type = "text";
+  withBrowse(ctx, ins[2], "folder");
+  withBrowse(ctx, ins[4], "file", ["dme"]);
+}
 export function operator(ctx: Context) {
   const rail = el(
     "aside",
     "rail stack",
-    row(el("h2", "", t("fleet")), btn("newInstance", () => ctx.create(), "text-btn")),
+    row(el("h2", "", t("fleet")), btn("newInstance", () => createWithBrowse(ctx), "text-btn")),
   );
   const fleet = stack();
   rail.append(fleet);
@@ -55,7 +63,7 @@ export function operator(ctx: Context) {
   ctx.root.append(el("div", "work-layout", rail, content));
   const i = ctx.instances.find((i) => i.id === ctx.selected);
   if (!i) {
-    content.append(panel("newInstance", muted(t("emptyFleet")), imports(ctx)));
+    content.append(panel("newInstance", muted(t("emptyFleet")), imports({ ...ctx, create: (p) => createWithBrowse(ctx, p) })));
     return;
   }
   const path = "instances/" + encodeURIComponent(i.id);
@@ -189,7 +197,7 @@ function git(
   root: HTMLElement,
   command: (suffix: string, body?: object) => Promise<void>,
 ) {
-  const repo = input(i.repo_url, "url"),
+  const repo = input(i.repo_url),
     branch = input(i.branch),
     interval = select(
       [0, 5, 15, 30, 60, 360].map(
@@ -213,7 +221,7 @@ function git(
       "policy",
       form("savePolicy", [
         grid(
-          field("repo_url", repo),
+          field("repo_url", withBrowse(ctx, repo, "folder")),
           field("branch", branch),
           field("interval", interval),
           field("deployMode", mode),

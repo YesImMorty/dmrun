@@ -68,7 +68,8 @@ try {
         await page.locator('#key').waitFor();
         await page.locator('#login-lang-btn').click();
         await page.locator('#login-lang-menu [data-locale="' + locale + '"]').click();
-        await page.locator('#login-theme').selectOption(theme);
+        await page.locator('[data-select-id="login-theme"]').click();
+        await page.locator('.dm-cselect-menu [role="option"][data-value="' + theme + '"]').click();
         await page.waitForFunction(
           ([l, t]) => document.documentElement.lang === l && document.documentElement.dataset.theme === t,
           [locale, theme],
@@ -78,7 +79,7 @@ try {
         assert.equal(await page.locator('#login').evaluate((node) => node.scrollWidth - node.clientWidth), 0);
         await page.locator('#login').evaluate((node) => node.scrollTop = 0);
         await capture(page, 'login-' + label);
-        for (const selector of ['#login-theme', '#login-lang-btn', '#key', '#connect']) {
+        for (const selector of ['[data-select-id="login-theme"]', '#login-lang-btn', '#key', '#connect']) {
           await reachable(page, selector);
         }
         await page.locator('#key').fill('Player' + width);

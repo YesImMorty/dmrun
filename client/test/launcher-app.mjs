@@ -13,6 +13,7 @@ import {
   buildDmrunStudioProtocolUrl,
   buildReleaseManifestUrls,
   buildStudioRemoteUrl,
+  canonicalSsoDomainKey,
   classifyReleaseArtifact,
   decodeHubPassportSummary,
   defaultHeroStationArtUrl,
@@ -3437,5 +3438,203 @@ test('Topbar GitHub repository link opens sernseek/dmrun in Web and Native modes
   assert.deepEqual(
     sent.find((m) => m.t === 'open_external'),
     { t: 'open_external', url: 'https://github.com/sernseek/dmrun' },
+  );
+});
+
+test('Plan A+B unified auth modal renders Hub external SSO providers, Plan B SSO domains, and dispatches domain logout', (t) => {
+  const { document } = setupDom(t);
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+  });
+  t.after(() => app.dispose());
+
+  // canonicalSsoDomainKey parity checks
+  assert.equal(
+    canonicalSsoDomainKey('https://play.community.example/s1/', { enabled: true, providerId: 'community-sso', loginUrl: '/feedback/', label: 'SSO' }),
+    canonicalSsoDomainKey('https://play.community.example/s2/', { enabled: true, providerId: 'community-sso', loginUrl: '/feedback/', label: 'SSO' }),
+  );
+  assert.equal(
+    canonicalSsoDomainKey('https://s1.community.example/', { enabled: true, providerId: 'station-portal', loginUrl: '/portal/', label: 'Portal' }),
+    'site:community.example|station-portal',
+  );
+
+  // Topbar account pill is visible in Native mode even before login
+  const pillBefore = document.getElementById('dm-lbar-account');
+  assert.ok(pillBefore);
+  assert.equal(pillBefore.dataset.signedIn, 'false');
+  assert.match(pillBefore.textContent, /登录 \/ 账号/);
+
+  // Apply Hub external providers + active Plan B SSO domain session
+  app.applyLauncherState({
+    t: 'launcher_state',
+    favorites: [],
+    recentAddresses: [],
+    directory: { loading: false, servers: [], discoveredMirrors: [] },
+    probes: {
+      'https://play.community.example/s2': {
+        online: true,
+        authConfig: {
+          mode: 'email',
+          sso: {
+            enabled: true,
+            providerId: 'community-portal',
+            domain: 'https://sso.community.example',
+            entryUrl: 'auth/sso/feedback',
+            loginUrl: 'https://sso.community.example/login',
+            label: '社区通行证',
+            labelEn: 'Community Portal',
+          },
+          passportHub: { enabled: true, issuer: 'https://dmrun.org' },
+        },
+      },
+    },
+    sessions: {},
+    ssoDomains: [
+      {
+        domainKey: 'domain:https://sso.community.example|community-portal',
+        providerId: 'community-portal',
+        label: '社区通行证',
+        labelEn: 'Community Portal',
+        key: 'CaptPilot',
+        ckey: 'captpilot',
+        stations: ['https://play.community.example/s1'],
+      },
+    ],
+    hubExternalProviders: [
+      {
+        id: 'community-portal',
+        label: '社区通行证',
+        labelEn: 'Community Portal',
+        protocol: 'signed_handoff',
+      },
+    ],
+    local: { dir: '', entries: [] },
+    studio: { workspace: '', remoteUrl: '', remoteTokenSet: false, detectedWorkspaces: [], engineAvailable: false, studioDistAvailable: false, fleet: { remote: false, loading: false, instances: [] } },
+  });
+
+  // Topbar reflects Plan B SSO domain identity
+  const pillSigned = document.getElementById('dm-lbar-account');
+  assert.equal(pillSigned.dataset.signedIn, 'true');
+  assert.match(pillSigned.textContent, /CaptPilot/);
+
+  app.openAuthModal('https://play.community.example/s2');
+
+  // Tier 1 renders Hub External SSO login CTA dynamically (zero hardcoded brands)
+  const extBtn = document.querySelector('#dm-hub-external-providers [data-hub-external-provider="community-portal"]');
+  assert.ok(extBtn, 'Hub external provider button must render in Tier 1 card');
+  sent.length = 0;
+  extBtn.click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_auth_submit')?.payload,
+    {
+      kind: 'hub_external_start',
+      mode: 'login',
+      providerId: 'community-portal',
+      address: 'https://play.community.example/s2',
+    },
+  );
+
+  // Tier 2 renders active Plan B SSO domain badge & 1-click domain sign-out
+  const domainLogout = document.querySelector('#dm-auth-sso-domains [data-sso-domain-logout="domain:https://sso.community.example|community-portal"]');
+  assert.ok(domainLogout, 'Plan B active SSO domain badge and sign-out button must render');
+  sent.length = 0;
+  domainLogout.click();
+  assert.deepEqual(
+    sent.find((m) => m.action === 'launcher_logout_sso')?.payload,
+    {
+      address: 'https://play.community.example/s2',
+      domainKey: 'domain:https://sso.community.example|community-portal',
+    },
+  );
+});
+
+test('WebLauncherAdapter fetches Hub external providers, starts web_redirect flow, and consumes #dmrun_passport callback', async (t) => {
+  const { document, window } = setupDom(t);
+  window.history.replaceState(null, '', '/?passport_return=https%3A%2F%2Fstation.example%2Fplay%2F');
+  const opened = [];
+  const replaced = [];
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const fakePayload = Buffer.from(JSON.stringify({
+    iss: 'https://dmrun.org',
+    sub: 'u-ext-1',
+    key: 'SpaceNav',
+    ckey: 'spacenav',
+    byond_ckey: 'spacenav',
+    byond_display_key: 'SpaceNav',
+    byond_verified: true,
+    has_dmrun_account: false,
+    exp,
+  })).toString('base64url');
+  const fakePassport = `dmrp1.${fakePayload}.sig123456`;
+
+  let startBody = null;
+  const adapter = new WebLauncherAdapter({
+    hubOrigin: 'https://dmrun.org',
+    defaultMirrors: ['https://dmrun.org/api/v1/servers'],
+    storage: window.localStorage,
+    openUrl: (url) => opened.push(url),
+    replaceUrl: (url) => replaced.push(url),
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/auth/config')) {
+        return Response.json({
+          issuer: 'https://dmrun.org',
+          external_providers: [{ id: 'station-oidc', label: '站点 OIDC', label_en: 'Station OIDC', protocol: 'oauth2' }],
+        });
+      }
+      if (u.endsWith('/api/v1/auth/external/station-oidc/start')) {
+        startBody = JSON.parse(String(init?.body ?? '{}'));
+        return Response.json({ ok: true, session_id: 'abc', authorize_url: 'https://oidc.example/auth?state=abc' });
+      }
+      if (u.startsWith('https://station.example/play/auth/config')) {
+        return Response.json({ mode: 'email', passport_hub: { enabled: true, issuer: 'https://dmrun.org' } });
+      }
+      if (u.endsWith('/api/v1/servers')) return Response.json({ servers: [] });
+      return new Response('', { status: 404 });
+    },
+  });
+  const app = new LauncherApp({ doc: document, mount: document.getElementById('mount'), adapter, locale: 'zh-Hans' });
+  t.after(() => app.dispose());
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Verify external provider button was discovered from Hub /api/v1/auth/config
+  const extBtn = document.querySelector('[data-hub-external-provider="station-oidc"]');
+  assert.ok(extBtn, 'WebLauncherAdapter must discover Hub external_providers');
+  extBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(startBody?.return_mode, 'web_redirect');
+  assert.equal(opened.at(-1), 'https://oidc.example/auth?state=abc');
+
+  // Simulate returning from Hub callback with `#dmrun_passport=...` while passport_return is preserved in sessionStorage
+  window.history.replaceState(null, '', `/#dmrun_passport=${encodeURIComponent(fakePassport)}&dmrun_hub=https%3A%2F%2Fdmrun.org`);
+  const adapter2 = new WebLauncherAdapter({
+    hubOrigin: 'https://dmrun.org',
+    defaultMirrors: ['https://dmrun.org/api/v1/servers'],
+    storage: window.localStorage,
+    openUrl: (url) => opened.push(url),
+    replaceUrl: (url) => replaced.push(url),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://station.example/play/auth/config')) {
+        return Response.json({ mode: 'email', passport_hub: { enabled: true, issuer: 'https://dmrun.org' } });
+      }
+      if (u.endsWith('/api/v1/auth/config')) return Response.json({ issuer: 'https://dmrun.org', external_providers: [] });
+      if (u.endsWith('/api/v1/servers')) return Response.json({ servers: [] });
+      return new Response('', { status: 404 });
+    },
+  });
+  const app2 = new LauncherApp({ doc: document, mount: document.getElementById('mount'), adapter: adapter2, locale: 'zh-Hans' });
+  t.after(() => app2.dispose());
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(adapter2.getHubPassport(), fakePassport);
+  assert.ok(
+    replaced.some((u) => u.startsWith('https://station.example/play/#dmrun_passport=')),
+    `expected automatic location.replace back to station with #dmrun_passport, got ${JSON.stringify(replaced)}`,
   );
 });

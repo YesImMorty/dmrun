@@ -32,6 +32,7 @@ import {
 } from "./crypto.ts";
 export { normalizeClientIp };
 import type { HubEnv, PassportClaims } from "./crypto.ts";
+import { listPublicExternalProviders } from "./external-sso.ts";
 
 type EmailCodePurpose = "register" | "reset" | "bind";
 type ByondAuthMode = "login" | "link";
@@ -46,7 +47,7 @@ interface EmailCodeRow {
   used: number;
 }
 
-interface UserRow {
+export interface UserRow {
   id: string;
   email: string | null;
   ckey: string | null;
@@ -100,7 +101,7 @@ export interface AuthUserSummary {
   byond_display_key?: string;
 }
 
-const USER_SELECT_COLS =
+export const USER_SELECT_COLS =
   "id, email, ckey, display_key, password_hash, email_verified, byond_ckey, byond_display_key, byond_verified_at_ms, created_at_ms, last_login_at_ms";
 
 const CODE_COOLDOWN_MS = 60_000;
@@ -130,7 +131,7 @@ const ASCII_PRINTABLE_RE = /^[\x20-\x7e]+$/;
 const BYOND_TICKET_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const BYOND_TICKET_RAW_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
 
-function authJson(
+export function authJson(
   body: unknown,
   status: number,
   extraHeaders?: Record<string, string>,
@@ -146,7 +147,7 @@ function authJson(
   });
 }
 
-function extractBearerToken(request: Request): string | null {
+export function extractBearerToken(request: Request): string | null {
   const header = request.headers.get("Authorization");
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
@@ -193,7 +194,7 @@ async function readBoundedAuthBytes(request: Request): Promise<Uint8Array | null
   return merged;
 }
 
-async function readBoundedAuthJson(request: Request): Promise<Record<string, unknown> | null> {
+export async function readBoundedAuthJson(request: Request): Promise<Record<string, unknown> | null> {
   const merged = await readBoundedAuthBytes(request);
   if (!merged || merged.byteLength === 0) return null;
   try {
@@ -207,7 +208,7 @@ async function readBoundedAuthJson(request: Request): Promise<Record<string, unk
   }
 }
 
-async function readOptionalBoundedAuthJson(
+export async function readOptionalBoundedAuthJson(
   request: Request,
 ): Promise<Record<string, unknown> | null> {
   const merged = await readBoundedAuthBytes(request);
@@ -279,7 +280,7 @@ async function hashByondIp(normIp: string): Promise<string> {
   return sha256Hex(`byond-ip:${normIp}`);
 }
 
-function validateByondIdentity(
+export function validateByondIdentity(
   rawKey: unknown,
   rawCkey: unknown,
 ): { byondKey: string; byondCkey: string } | null {
@@ -325,7 +326,7 @@ function normalizeByondTicketCode(raw: unknown): string | null {
   return BYOND_TICKET_RAW_RE.test(cleaned) ? cleaned : null;
 }
 
-function getIssuer(env: HubEnv): string {
+export function getIssuer(env: HubEnv): string {
   return env.HUB_ISSUER?.trim() || "https://dmrun.org";
 }
 
@@ -333,7 +334,7 @@ function getKeyId(env: HubEnv): string {
   return env.HUB_KEY_ID?.trim() || "dmrun-hub-1";
 }
 
-function buildAuthUser(row: UserRow): AuthUserSummary {
+export function buildAuthUser(row: UserRow): AuthUserSummary {
   const hasDmrunAccount = Boolean(row.email && row.password_hash);
   const byondCkey = row.byond_ckey?.trim() || undefined;
   const byondDisplayKey = row.byond_display_key?.trim() || undefined;
@@ -357,7 +358,7 @@ function buildAuthUser(row: UserRow): AuthUserSummary {
   };
 }
 
-async function issueUserPassport(
+export async function issueUserPassport(
   env: HubEnv,
   user: AuthUserSummary,
   nowMs: number,
@@ -387,7 +388,7 @@ async function issueUserPassport(
   return { passport, claims };
 }
 
-async function authenticatePassportBearer(
+export async function authenticatePassportBearer(
   request: Request,
   env: HubEnv,
   nowMs: number,
@@ -410,7 +411,7 @@ async function authenticatePassportBearer(
   return { ok: true, claims: result.claims };
 }
 
-async function consumeAuthRateLimit(
+export async function consumeAuthRateLimit(
   env: HubEnv,
   bucket: string,
   ipHash: string,
@@ -724,6 +725,7 @@ export function handleAuthConfig(env: HubEnv, request?: Request): Response {
   const byondUrlCn = env.BYOND_AUTH_URL_CN?.trim() || "";
   const byondOneClickEnabled = Boolean(byondUrl && env.BYOND_VERIFIER_SECRET?.trim());
   const mailEnabled = Boolean(env.RESEND_API_KEY?.trim() || env.ALLOW_DEV_CODES === "1");
+  const externalProviders = listPublicExternalProviders(env);
   return authJson(
     {
       issuer: getIssuer(env),
@@ -732,6 +734,7 @@ export function handleAuthConfig(env: HubEnv, request?: Request): Response {
       byond_url: byondUrl || null,
       ...(byondUrlCn ? { byond_url_cn: byondUrlCn } : {}),
       mail_enabled: mailEnabled,
+      external_providers: externalProviders,
     },
     200,
   );

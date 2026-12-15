@@ -1100,3 +1100,332 @@ canvas {
   .utilities { flex-wrap: wrap; }
   .round-windows { grid-template-columns: minmax(0,1fr); }
 }
+
+/* ---------- Custom Themed Select Dropdown ---------- */
+select.dm-cselect-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+}
+
+button.dm-cselect-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 9px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--bs);
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 460;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, box-shadow .14s ease, color .14s ease;
+}
+
+button.dm-cselect-trigger:hover:not(:disabled) {
+  background: var(--s2);
+  border-color: var(--td);
+}
+
+button.dm-cselect-trigger[aria-expanded="true"] {
+  background: var(--s2);
+  border-color: var(--tl);
+  box-shadow: 0 0 0 2px var(--ts);
+}
+
+button.dm-cselect-trigger:focus-visible {
+  outline: none;
+  border-color: var(--tl);
+  box-shadow: 0 0 0 2px var(--ts);
+}
+
+button.dm-cselect-trigger:disabled {
+  opacity: .52;
+  cursor: default;
+  pointer-events: none;
+}
+
+.panel > button.dm-cselect-trigger,
+.stack > button.dm-cselect-trigger {
+  align-self: stretch;
+}
+
+.field > button.dm-cselect-trigger {
+  color: var(--text);
+}
+
+button.dm-cselect-trigger.utility {
+  width: auto;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tm);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+button.dm-cselect-trigger.utility:hover:not(:disabled),
+button.dm-cselect-trigger.utility[aria-expanded="true"] {
+  background: var(--sh);
+  border-color: var(--bd);
+  color: var(--text);
+}
+
+button.dm-cselect-trigger.wb2-z-select {
+  width: auto !important;
+  min-width: 60px;
+  min-height: 26px;
+  padding: 3px 7px !important;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--sf) !important;
+  border-color: var(--bs) !important;
+  color: var(--tl) !important;
+}
+
+button.dm-cselect-trigger.wb2-connect-preset {
+  width: auto !important;
+  min-width: 170px;
+  max-width: 300px;
+  min-height: 24px;
+  padding: 2px 7px !important;
+  font-size: 11px !important;
+  background: var(--sf) !important;
+  border-color: var(--bs) !important;
+}
+
+button.dm-cselect-trigger.wb-live-snap-sel {
+  width: auto !important;
+  min-width: 104px;
+  max-width: 150px;
+  min-height: 25px;
+  padding: 2px 6px !important;
+  font-size: 11px !important;
+  background: var(--sf) !important;
+}
+
+.wb-srch-row > button.dm-cselect-trigger {
+  width: 96px !important;
+  flex: none;
+  min-height: 26px;
+  padding: 3px 6px !important;
+  font-size: 11px;
+}
+
+.wb-srch-replace-body button.dm-cselect-trigger {
+  min-height: 26px;
+  padding: 3px 7px !important;
+  font-size: 11.5px;
+}
+
+.dm-cselect-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dm-cselect-label:empty::before {
+  content: "\00a0";
+}
+
+.dm-cselect-caret {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--td);
+  transition: transform .16s ease, color .14s ease;
+}
+
+button.dm-cselect-trigger:hover .dm-cselect-caret,
+button.dm-cselect-trigger[aria-expanded="true"] .dm-cselect-caret {
+  color: var(--tl);
+}
+
+button.dm-cselect-trigger[aria-expanded="true"] .dm-cselect-caret {
+  transform: rotate(180deg);
+}
+
+.dm-cselect-menu {
+  position: fixed;
+  z-index: 10050;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  margin: 0;
+  background: var(--sf);
+  color: var(--text);
+  border: 1px solid var(--bs);
+  border-radius: 8px;
+  box-shadow: 0 14px 36px rgb(0 0 0 / .48), 0 2px 8px rgb(0 0 0 / .3);
+  max-height: 260px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--bs) transparent;
+  font: 12.5px/1.35 var(--sans);
+  animation: dm-cselect-pop .11s ease-out;
+}
+
+:root[data-theme="light"] .dm-cselect-menu {
+  box-shadow: 0 12px 32px rgb(17 38 55 / .16), 0 2px 6px rgb(17 38 55 / .09);
+}
+
+.dm-cselect-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+.dm-cselect-menu::-webkit-scrollbar-thumb {
+  background: var(--bs);
+  border-radius: 999px;
+}
+
+.dm-cselect-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dm-cselect-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dm-cselect-group + .dm-cselect-group,
+.dm-cselect-option + .dm-cselect-group,
+.dm-cselect-group + .dm-cselect-option {
+  margin-top: 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--bd);
+}
+
+.dm-cselect-group-label {
+  padding: 4px 8px 2px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--td);
+  user-select: none;
+}
+
+button.dm-cselect-option {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-weight: 460;
+  text-align: left;
+  cursor: pointer;
+  transition: background .1s ease, color .1s ease, border-color .1s ease;
+}
+
+button.dm-cselect-option:hover:not(:disabled),
+button.dm-cselect-option.is-active:not(:disabled) {
+  background: var(--sh);
+  border-color: transparent;
+}
+
+button.dm-cselect-option[aria-selected="true"] {
+  background: var(--ts);
+  border-color: color-mix(in srgb, var(--tl) 32%, transparent);
+  color: var(--tl);
+  font-weight: 600;
+}
+
+button.dm-cselect-option[aria-selected="true"].is-active:not(:disabled),
+button.dm-cselect-option[aria-selected="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tl) 20%, var(--sh));
+  border-color: color-mix(in srgb, var(--tl) 45%, transparent);
+}
+
+button.dm-cselect-option:disabled {
+  opacity: .44;
+  cursor: default;
+  pointer-events: none;
+}
+
+.dm-cselect-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dm-cselect-check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--tl);
+  opacity: 0;
+}
+
+button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
+  opacity: 1;
+}
+
+@keyframes dm-cselect-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dm-cselect-menu[data-placement="top"] {
+  animation-name: dm-cselect-pop-up;
+}
+
+@keyframes dm-cselect-pop-up {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dm-cselect-menu,
+  .dm-cselect-menu[data-placement="top"] {
+    animation: none !important;
+  }
+}

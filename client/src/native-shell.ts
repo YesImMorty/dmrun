@@ -33,6 +33,7 @@ import {
 import { applyColorMatrix, colorMatrix } from './color.js';
 import { bindChatHistory, bindCommandBar, showCommands } from './command-panel.js';
 import { ContextMenu } from './context-menu.js';
+import { installCustomSelectObserver } from './custom-select.js';
 import { bindDiagnosticSummary } from './diagnostic-summary.js';
 import { guardShellInput } from './dom.js';
 import {
@@ -708,7 +709,7 @@ const PREVENT_DEFAULT_MAP_CODES = new Set([
 
 const CONTROL_FOCUS_SELECTOR = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
 const CHAT_FOCUS_SELECTOR = '#cmd, #cmd-send, #out, #jump-latest, #chat-pane iframe';
-const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open, .dm-modal-back.open, #gtb-locale-menu:not([hidden])';
+const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
 
 export interface NativeShellOptions {
   doc?: Document;
@@ -838,6 +839,7 @@ export class NativeShell {
   constructor(options: NativeShellOptions = {}) {
     this.doc = options.doc ?? document;
     this.win = this.doc.defaultView ?? window;
+    installCustomSelectObserver(this.doc);
     const urlMode = (() => {
       try {
         return new URLSearchParams(this.win.location?.search ?? '').get('mode');

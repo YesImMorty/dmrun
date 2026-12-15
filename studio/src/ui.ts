@@ -1,4 +1,6 @@
 import { t } from "./i18n.ts";
+import { enhanceSelect, installCustomSelectObserver } from "./custom-select.ts";
+export { enhanceSelect, installCustomSelectObserver };
 export type Child = Node | string | number | null | undefined | false;
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", ...children: Child[]) {
   const node = document.createElement(tag);
@@ -81,6 +83,7 @@ export function select(items: readonly (string | readonly [string, string])[], v
     n.add(new Option(label, v));
   }
   if (value !== undefined) n.value = value;
+  enhanceSelect(n);
   return n;
 }
 export function field(key: string, control: HTMLElement) {

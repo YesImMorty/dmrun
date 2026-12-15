@@ -1,6 +1,10 @@
 import {
   type FavoriteServerItem,
+  type HubExternalPendingState,
+  type HubExternalProviderItem,
   type LauncherStateMsg,
+  type ServerAuthSsoInfo,
+  type SsoDomainSessionItem,
   type SsoProviderConfig,
   type ThemeMode,
 } from './native-bridge.js';
@@ -102,9 +106,22 @@ export interface HubByondPendingState {
   expiresAt?: number | null;
 }
 
+export type { HubExternalProviderItem, HubExternalPendingState, SsoDomainSessionItem };
+
 export interface LauncherStateSnapshot extends LauncherStateMsg {
   hubAccount?: HubAccountSummary | null;
   hubByondPending?: HubByondPendingState | null;
+  hubExternalProviders?: HubExternalProviderItem[];
+  hubExternalPending?: HubExternalPendingState | null;
+  ssoDomains?: SsoDomainSessionItem[];
+}
+
+export interface LauncherPickPathOpts {
+  target: 'studio_workspace' | 'local_dir' | 'local_dme';
+  kind: 'folder' | 'dme' | 'dmm' | 'file';
+  initialDir?: string;
+  port?: number;
+  lenient?: boolean;
 }
 
 export interface LauncherHostAdapter {
@@ -119,8 +136,10 @@ export interface LauncherHostAdapter {
   removeFavorite(address: string): void;
   startSso(opts: { address: string; providerId?: string; action?: 'entry' | 'login' }): void;
   cancelSso(): void;
-  logoutSso(address: string): void;
+  closeAuthModal?(): void;
+  logoutSso(address: string, domainKey?: string): void;
   submitAuth(payload: Record<string, unknown>): void;
+  pickPath?(opts: LauncherPickPathOpts): void;
   scanLocal(opts: { dir?: string; parent?: boolean }): void;
   runLocalDme(opts: { dmePath: string; port?: number; lenient?: boolean }): void;
   stopLocalDme(): void;
@@ -357,6 +376,113 @@ export function normalizeHubAccount(raw: unknown): HubAccountSummary | null {
     expiresAt: Number.isFinite(expNum) && expNum > 0 ? expNum : null,
     passport: typeof obj.passport === 'string' && obj.passport.trim() ? obj.passport.trim() : null,
   };
+}
+
+export function normalizeHubExternalProviders(raw: unknown): HubExternalProviderItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HubExternalProviderItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = String(obj.id ?? '').trim().toLowerCase();
+    const label = String(obj.label ?? '').trim();
+    if (!id || !label || seen.has(id)) continue;
+    seen.add(id);
+    const labelEnRaw = obj.labelEn ?? obj.label_en;
+    const labelEn = typeof labelEnRaw === 'string' && labelEnRaw.trim() ? labelEnRaw.trim() : null;
+    const protocol = typeof obj.protocol === 'string' && obj.protocol.trim() ? obj.protocol.trim() : null;
+    const iconRaw = obj.iconUrl ?? obj.icon_url;
+    const iconUrl = typeof iconRaw === 'string' && iconRaw.trim() ? iconRaw.trim() : null;
+    out.push({ id, label, labelEn, protocol, iconUrl });
+  }
+  return out;
+}
+
+export function normalizeHubExternalPending(raw: unknown): HubExternalPendingState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const sessionId = String(obj.sessionId ?? obj.session_id ?? '').trim();
+  const providerId = String(obj.providerId ?? obj.provider_id ?? '').trim().toLowerCase();
+  const authorizeUrl = String(obj.authorizeUrl ?? obj.authorize_url ?? '').trim();
+  if (!sessionId && !authorizeUrl) return null;
+  const expNum = Number(obj.expiresAt ?? obj.expires_at);
+  return {
+    sessionId,
+    providerId,
+    mode: obj.mode === 'link' ? 'link' : 'login',
+    authorizeUrl,
+    hubOrigin: typeof (obj.hubOrigin ?? obj.hub_origin) === 'string' ? String(obj.hubOrigin ?? obj.hub_origin) : null,
+    address: typeof obj.address === 'string' ? obj.address : null,
+    expiresAt: Number.isFinite(expNum) && expNum > 0 ? expNum : null,
+  };
+}
+
+export function normalizeSsoDomainSessions(raw: unknown): SsoDomainSessionItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SsoDomainSessionItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const domainKey = String(obj.domainKey ?? obj.domain_key ?? '').trim();
+    if (!domainKey || seen.has(domainKey)) continue;
+    seen.add(domainKey);
+    const label = String(obj.label ?? 'SSO').trim() || 'SSO';
+    const labelEnRaw = obj.labelEn ?? obj.label_en;
+    const labelEn = typeof labelEnRaw === 'string' && labelEnRaw.trim() ? labelEnRaw.trim() : null;
+    const lastVerifiedNum = Number(obj.lastVerifiedAt ?? obj.last_verified_at);
+    out.push({
+      domainKey,
+      providerId: String(obj.providerId ?? obj.provider_id ?? 'community-sso').trim() || 'community-sso',
+      label,
+      labelEn,
+      key: String(obj.key ?? '').trim(),
+      ckey: String(obj.ckey ?? '').trim(),
+      lastVerifiedAt: Number.isFinite(lastVerifiedNum) && lastVerifiedNum > 0 ? lastVerifiedNum : null,
+      stations: Array.isArray(obj.stations) ? obj.stations.map(String).filter(Boolean) : [],
+    });
+  }
+  return out;
+}
+
+/** Mirror of Rust `canonical_sso_domain_key`: derive a stable SSO domain key for Plan B sibling-station grouping. */
+export function canonicalSsoDomainKey(
+  serverHttpBase: string,
+  serverSso?: ServerAuthSsoInfo | null,
+  matchedProvider?: SsoProviderConfig | null,
+): string | null {
+  if (matchedProvider?.id?.trim()) {
+    return `provider:${matchedProvider.id.trim().toLowerCase()}`;
+  }
+  const pid = (serverSso?.providerId ?? serverSso?.provider_id ?? '').trim().toLowerCase() || 'community-sso';
+  const explicitDomain = (serverSso?.domain ?? '').trim().toLowerCase();
+  if (explicitDomain) {
+    return `domain:${explicitDomain}|${pid}`;
+  }
+  const loginUrl = (serverSso?.loginUrl ?? serverSso?.login_url ?? '').trim();
+  if (/^https?:\/\//i.test(loginUrl)) {
+    try {
+      return `domain:${new URL(loginUrl).origin.toLowerCase()}|${pid}`;
+    } catch { /* ignore */ }
+  }
+  const base = normalizeHttpBase(serverHttpBase);
+  if (!base) return null;
+  try {
+    const u = new URL(base);
+    const host = u.hostname.toLowerCase();
+    const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':');
+    if (pid !== 'community-sso' && !isIp) {
+      const labels = host.split('.').filter(Boolean);
+      if (labels.length >= 2) {
+        return `site:${labels[labels.length - 2]}.${labels[labels.length - 1]}|${pid}`;
+      }
+    }
+    const loginPrefix = loginUrl.split('?')[0].replace(/\/+$/, '').toLowerCase();
+    return `origin:${u.origin.toLowerCase()}|${loginPrefix}|${pid}`;
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeHubByondPending(raw: unknown): HubByondPendingState | null {

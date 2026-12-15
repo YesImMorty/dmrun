@@ -1,7 +1,7 @@
 use crate::audio::{AudioEngine, AudioHost, BackgroundAudio};
 use crate::config::{
-    AppConfig, FavoriteServer, SsoProviderConfig, decode_hub_passport_summary,
-    default_directory_mirrors,
+    AppConfig, FavoriteServer, SsoDomainSession, SsoProviderConfig, canonical_sso_domain_key,
+    decode_hub_passport_summary, default_directory_mirrors,
 };
 use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
@@ -11,7 +11,8 @@ use crate::native_webview::{
 };
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
-    HubByondPollResult, HubByondStartResult, HubPassportResult, derive_hub_api_origins,
+    HubAuthConfig, HubByondPollResult, HubByondStartResult, HubExternalPollResult,
+    HubExternalProvider, HubExternalStartResult, HubPassportResult, derive_hub_api_origins,
 };
 use crate::protocol::{
     App, AtomRow, AuthConfig, ByondStatusProbe, ClientPacket, DecodedView, DirectoryMirrorEntry,
@@ -35,9 +36,10 @@ use crate::scene::{
 };
 use crate::studio_bridge::{
     DetectedWorkspace, StudioBridge, StudioInstanceSummary, WorkspaceAssetCounts,
-    build_studio_view_url, detect_local_workspaces, discover_dmrun_binary,
-    discover_vscode_extension_path, probe_studio_availability, probe_studio_instances,
-    scan_workspace_assets, studio_window_title,
+    build_studio_view_url, default_studio_workspace_dir, detect_local_workspaces,
+    discover_dmrun_binary, discover_starter_workspace, discover_vscode_extension_path,
+    pick_native_path, probe_studio_availability, probe_studio_instances, scan_workspace_assets,
+    studio_window_title,
 };
 use crate::ui::launcher::NavSection;
 use crate::ui::{
@@ -147,6 +149,78 @@ impl Drop for HubByondPendingState {
     }
 }
 
+struct HubExternalPendingState {
+    hub_origin: String,
+    session_id: String,
+    provider_id: String,
+    mode: String,
+    authorize_url: String,
+    target_address: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for HubExternalPendingState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+struct PendingLaunch {
+    address: String,
+    http_base: String,
+    player_name: Option<String>,
+    title: Option<String>,
+    /// True when inside a `--game-window` that bounced to login on `session_expired`:
+    /// reconnect IN-PLACE via `self.connect(...)` instead of spawning another window or staying on Launcher!
+    in_place: bool,
+}
+
+fn normalize_http_base_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match parse_address(trimmed) {
+        Ok(ParsedAddress::Dmrun(ep)) => ep.http_base.trim_end_matches('/').to_ascii_lowercase(),
+        _ => trimmed.trim_end_matches('/').to_ascii_lowercase(),
+    }
+}
+
+fn fetch_auth_config_fast(ep: &ServerEndpoint, timeout: Duration) -> (Option<AuthConfig>, bool) {
+    let url = ep.api_url("/auth/config");
+    let is_loopback = url::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| {
+            h == "localhost"
+                || h == "127.0.0.1"
+                || h == "::1"
+                || h == "[::1]"
+                || h.starts_with("127.")
+        });
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(timeout.min(Duration::from_secs(2)))
+        .timeout(timeout)
+        .user_agent("DMRun-NativeClient/0.1");
+    if is_loopback {
+        builder = builder.try_proxy_from_env(false);
+    }
+    let agent = builder.build();
+    match agent.get(&url).set("Cache-Control", "no-store").call() {
+        Ok(resp) => (resp.into_json::<AuthConfig>().ok(), true),
+        Err(ureq::Error::Status(_, _)) => (None, true),
+        Err(ureq::Error::Transport(_)) => (None, false),
+    }
+}
+
 enum WebLauncherBgMsg {
     Directory {
         request: u64,
@@ -156,6 +230,20 @@ enum WebLauncherBgMsg {
         request: u64,
         address: String,
         probe: WebServerProbe,
+    },
+    LaunchPreflight {
+        address: String,
+        http_base: String,
+        player_name: Option<String>,
+        title: Option<String>,
+        auth_config: Option<AuthConfig>,
+        reachable: bool,
+    },
+    PathPicked {
+        target: String,
+        port: Option<u16>,
+        lenient: bool,
+        result: Result<Option<PathBuf>, String>,
     },
     AuthDone {
         address: String,
@@ -173,6 +261,23 @@ enum WebLauncherBgMsg {
         target_address: String,
         cancel: Arc<AtomicBool>,
         result: Result<HubByondStartResult, String>,
+    },
+    HubAuthConfigLoaded {
+        result: Result<HubAuthConfig, String>,
+    },
+    HubExternalStarted {
+        target_address: String,
+        provider_id: String,
+        cancel: Arc<AtomicBool>,
+        result: Result<HubExternalStartResult, String>,
+    },
+    PassportSilentReauth {
+        ep: ServerEndpoint,
+        address: String,
+        player_name: Option<String>,
+        title: Option<String>,
+        friendly_err: String,
+        result: Result<(String, String), String>,
     },
     HubPassportDone {
         action: String,
@@ -230,6 +335,9 @@ struct WebLauncherState {
     sso: Option<(String, String, DesktopSsoListener)>,
     hub_byond_pending: Option<HubByondPendingState>,
     hub_byond_starting_cancel: Option<Arc<AtomicBool>>,
+    hub_external_providers: Vec<HubExternalProvider>,
+    hub_external_pending: Option<HubExternalPendingState>,
+    hub_external_starting_cancel: Option<Arc<AtomicBool>>,
     local_identity: Option<Arc<LocalIdentity>>,
     local_dir: PathBuf,
     local_entries: Vec<(String, String, bool)>,
@@ -241,6 +349,8 @@ struct WebLauncherState {
     studio_fleet_loading: bool,
     studio_fleet_error: Option<String>,
     studio_instances: Vec<StudioInstanceSummary>,
+    last_picked_path: Option<(String, String, u64)>,
+    picked_path_seq: u64,
     bg_tx: std::sync::mpsc::Sender<WebLauncherBgMsg>,
     bg_rx: std::sync::mpsc::Receiver<WebLauncherBgMsg>,
     dirty: bool,
@@ -250,6 +360,9 @@ struct WebLauncherState {
 impl Drop for WebLauncherState {
     fn drop(&mut self) {
         if let Some(starting) = self.hub_byond_starting_cancel.take() {
+            starting.store(true, Ordering::SeqCst);
+        }
+        if let Some(starting) = self.hub_external_starting_cancel.take() {
             starting.store(true, Ordering::SeqCst);
         }
     }
@@ -380,6 +493,9 @@ impl WebLauncherState {
             sso: None,
             hub_byond_pending: None,
             hub_byond_starting_cancel: None,
+            hub_external_providers: Vec::new(),
+            hub_external_pending: None,
+            hub_external_starting_cancel: None,
             local_identity: None,
             local_dir,
             local_entries: Vec::new(),
@@ -391,6 +507,8 @@ impl WebLauncherState {
             studio_fleet_loading: false,
             studio_fleet_error: None,
             studio_instances: Vec::new(),
+            last_picked_path: None,
+            picked_path_seq: 0,
             bg_tx,
             bg_rx,
             dirty: true,
@@ -403,6 +521,19 @@ impl WebLauncherState {
             starting.store(true, Ordering::SeqCst);
         }
         if let Some(prev) = self.hub_byond_pending.take() {
+            prev.cancel.store(true, Ordering::SeqCst);
+            self.dirty = true;
+            Some(prev)
+        } else {
+            None
+        }
+    }
+
+    fn cancel_hub_external_pending(&mut self) -> Option<HubExternalPendingState> {
+        if let Some(starting) = self.hub_external_starting_cancel.take() {
+            starting.store(true, Ordering::SeqCst);
+        }
+        if let Some(prev) = self.hub_external_pending.take() {
             prev.cancel.store(true, Ordering::SeqCst);
             self.dirty = true;
             Some(prev)
@@ -824,6 +955,7 @@ pub struct BenchmarkReport {
     pub screenshot_size: Option<[u32; 2]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppScreen {
     Launcher,
     Workspace,
@@ -1746,6 +1878,9 @@ pub struct DmrunApp {
     last_telemetry_push: Instant,
     frame_history_ms: VecDeque<f32>,
     web_launcher: WebLauncherState,
+    pending_launch: Option<PendingLaunch>,
+    launch_preflight_in_flight: Option<(String, Instant)>,
+    passport_reauth_attempted_for: Option<String>,
     cached_gpu_info: GpuBackendInfo,
     cached_webview_backend: String,
     last_os_theme: Option<winit::window::Theme>,
@@ -1978,6 +2113,9 @@ impl DmrunApp {
             last_telemetry_push: Instant::now(),
             frame_history_ms: VecDeque::with_capacity(MAX_FRAME_HISTORY_SAMPLES),
             web_launcher: WebLauncherState::new(),
+            pending_launch: None,
+            launch_preflight_in_flight: None,
+            passport_reauth_attempted_for: None,
             cached_gpu_info: GpuBackendInfo::default(),
             cached_webview_backend: webview_caps.backend.as_str().to_string(),
             last_os_theme: None,
@@ -3379,6 +3517,33 @@ impl DmrunApp {
         self.toasts.push(msg_str, severity, effective_ttl);
     }
 
+    /// Resolve the local Studio workspace directory without EVER falling back to `dirs::home_dir()`.
+    /// Priority: explicit arg -> saved `config.studio_workspace` -> detected `.dme` workspace
+    /// (which prioritizes `examples/station-starter`) -> bundled `examples/station-starter`
+    /// -> lightweight empty `StudioBridge::default_data_dir()/default-workspace`.
+    fn resolve_studio_workspace(&self, explicit: &str) -> String {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        let cfg_ws = self.config.studio_workspace.trim();
+        if !cfg_ws.is_empty() {
+            return cfg_ws.to_string();
+        }
+        if let Some(dme_ws) = self
+            .web_launcher
+            .detected_workspaces
+            .iter()
+            .find(|w| w.has_dme)
+        {
+            return dme_ws.path.clone();
+        }
+        if let Some(starter) = discover_starter_workspace() {
+            return starter.display().to_string();
+        }
+        default_studio_workspace_dir().display().to_string()
+    }
+
     fn handle_open_studio(
         &mut self,
         persona: String,
@@ -3397,17 +3562,7 @@ impl DmrunApp {
             3.5,
         );
 
-        let resolved_ws = if !workspace.trim().is_empty() {
-            workspace
-        } else if !self.config.studio_workspace.trim().is_empty() {
-            self.config.studio_workspace.clone()
-        } else if let Some(first) = self.web_launcher.detected_workspaces.first() {
-            first.path.clone()
-        } else if let Some(home) = dirs::home_dir() {
-            home.display().to_string()
-        } else {
-            ".".to_string()
-        };
+        let resolved_ws = self.resolve_studio_workspace(&workspace);
 
         let bridge_arc = Arc::clone(&self.studio_bridge);
         let tx = self.web_launcher.bg_tx.clone();
@@ -4001,12 +4156,22 @@ impl DmrunApp {
         }
         if !self.is_automated_run() {
             self.refresh_directory_async(None);
+            self.refresh_hub_auth_config_async();
             self.refresh_studio_async(false);
             if !self.updater_auto_checked && !self.launch_opts.is_game_window_mode() {
                 self.trigger_update_check(true);
             }
         }
         self.web_launcher.dirty = true;
+    }
+
+    fn refresh_hub_auth_config_async(&mut self) {
+        let origins = derive_hub_api_origins(&self.config.directory_mirrors);
+        let tx = self.web_launcher.bg_tx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = HttpClient::new().hub_auth_config(&origins);
+            let _ = tx.send(WebLauncherBgMsg::HubAuthConfigLoaded { result });
+        });
     }
 
     fn refresh_directory_async(&mut self, preferred: Option<&str>) {
@@ -4116,11 +4281,7 @@ impl DmrunApp {
 
     fn refresh_studio_async(&mut self, remote: bool) {
         self.web_launcher.detected_workspaces = detect_local_workspaces();
-        let ws = if self.config.studio_workspace.trim().is_empty() {
-            ".".to_string()
-        } else {
-            self.config.studio_workspace.clone()
-        };
+        let ws = self.resolve_studio_workspace("");
         let tx = self.web_launcher.bg_tx.clone();
         self.rt.spawn_blocking(move || {
             let counts = scan_workspace_assets(&ws);
@@ -4184,6 +4345,8 @@ impl DmrunApp {
                 let sso = a.sso.as_ref().map(|s| {
                     serde_json::json!({
                         "enabled": s.enabled,
+                        "providerId": s.provider_id,
+                        "domain": s.domain,
                         "entryUrl": s.entry_url,
                         "loginUrl": s.login_url,
                         "label": s.label,
@@ -4284,6 +4447,50 @@ impl DmrunApp {
             })
         });
 
+        let hub_external_providers: Vec<serde_json::Value> = self
+            .web_launcher
+            .hub_external_providers
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "label": p.label,
+                    "labelEn": p.label_en,
+                    "protocol": p.protocol,
+                    "iconUrl": p.icon_url,
+                })
+            })
+            .collect();
+
+        let hub_external_pending = self.web_launcher.hub_external_pending.as_ref().map(|p| {
+            serde_json::json!({
+                "sessionId": p.session_id,
+                "providerId": p.provider_id,
+                "mode": p.mode,
+                "authorizeUrl": p.authorize_url,
+                "hubOrigin": p.hub_origin,
+                "address": p.target_address,
+            })
+        });
+
+        let sso_domains: Vec<serde_json::Value> = self
+            .config
+            .sso_domain_sessions
+            .values()
+            .map(|d| {
+                serde_json::json!({
+                    "domainKey": d.domain_key,
+                    "providerId": d.provider_id,
+                    "label": d.label,
+                    "labelEn": d.label_en,
+                    "key": d.key,
+                    "ckey": d.ckey,
+                    "lastVerifiedAt": d.last_verified_at,
+                    "stations": d.stations,
+                })
+            })
+            .collect();
+
         let local_entries: Vec<serde_json::Value> = self
             .web_launcher
             .local_entries
@@ -4358,8 +4565,11 @@ impl DmrunApp {
             "probes": probes_map,
             "sessions": sessions_map,
             "ssoPending": sso_pending,
+            "ssoDomains": sso_domains,
             "hubAccount": hub_account,
             "hubByondPending": hub_byond_pending,
+            "hubExternalProviders": hub_external_providers,
+            "hubExternalPending": hub_external_pending,
             "localIdentityFingerprint": self.web_launcher.local_identity.as_ref().map(|id| id.fingerprint()),
             "local": {
                 "dir": self.web_launcher.local_dir.display().to_string(),
@@ -4394,6 +4604,18 @@ impl DmrunApp {
                 },
             },
         });
+        if let Some((target, path, seq)) = self.web_launcher.last_picked_path.as_ref() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "pickedPath".to_string(),
+                    serde_json::json!({
+                        "target": target,
+                        "path": path,
+                        "seq": seq,
+                    }),
+                );
+            }
+        }
         if let Some(tab) = self.initial_launcher_tab.clone() {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("initialTab".to_string(), serde_json::Value::String(tab));
@@ -4436,25 +4658,153 @@ impl DmrunApp {
             None
         };
         if let Some(res) = sso_callback {
-            let (addr, _provider_id, _) = self.web_launcher.sso.take().expect("sso checked");
+            let (addr, provider_id, _) = self.web_launcher.sso.take().expect("sso checked");
             let locale = UiLocale::from_code(&self.config.locale);
             match res {
                 Ok(cb) => {
-                    let base = if !cb.server_address.trim().is_empty() {
-                        cb.server_address.trim().to_string()
-                    } else if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&addr) {
-                        ep.http_base
+                    // Plan A: Hub External Community SSO callback delivering a global `dmrp1.*` Passport!
+                    let passport_candidate = cb
+                        .passport
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("dmrp1."))
+                        .or_else(|| {
+                            (cb.kind.as_deref() == Some("hub_passport"))
+                                .then_some(cb.token.trim())
+                                .filter(|s| s.starts_with("dmrp1."))
+                        })
+                        .map(str::to_string);
+                    if let Some(passport_trimmed) = passport_candidate {
+                        self.web_launcher.cancel_hub_external_pending();
+                        let decoded = decode_hub_passport_summary(&passport_trimmed);
+                        let key_trimmed = decoded
+                            .as_ref()
+                            .map(|d| d.key.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| cb.key.trim().to_string());
+                        let _ = self.mutate_config_persisted(|cfg| {
+                            cfg.hub_passport = Some(passport_trimmed.clone());
+                            if !key_trimmed.is_empty()
+                                && (cfg.player_name.trim().is_empty()
+                                    || cfg.player_name.trim().eq_ignore_ascii_case("Spaceman"))
+                            {
+                                cfg.player_name = key_trimmed.clone();
+                            }
+                        });
+                        let ok_msg = format!(
+                            "{} {}",
+                            locale.tr("DMRun 全局通行证登录成功：", "Signed in to DMRun Passport as:"),
+                            if !key_trimmed.is_empty() {
+                                key_trimmed.as_str()
+                            } else {
+                                self.config.player_name.as_str()
+                            }
+                        );
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback(&addr, &ok_msg, false, None);
+                        }
+                        self.emit_toast(ok_msg, ToastSeverity::Success, 4.0);
+                        self.push_settings_state();
+                        self.web_launcher.dirty = true;
+                        self.push_launcher_state();
+
+                        let exchange_target = if !addr.trim().is_empty() {
+                            addr.trim().to_string()
+                        } else if let Some(pending) = self.pending_launch.as_ref() {
+                            pending.http_base.clone()
+                        } else {
+                            String::new()
+                        };
+                        if !exchange_target.is_empty() {
+                            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&exchange_target) {
+                                let explicitly_disabled = self
+                                    .lookup_server_probe(&exchange_target, &ep.http_base)
+                                    .and_then(|p| p.auth_config.as_ref())
+                                    .is_some_and(|a| {
+                                        !a.passport_hub.as_ref().is_some_and(|ph| ph.enabled)
+                                    });
+                                if !explicitly_disabled {
+                                    let tx = self.web_launcher.bg_tx.clone();
+                                    let addr_clone = exchange_target;
+                                    let passport_clone = passport_trimmed.clone();
+                                    self.rt.spawn_blocking(move || {
+                                        let http = HttpClient::new();
+                                        let res = http
+                                            .auth_passport_exchange(&ep, &passport_clone)
+                                            .map(|s| (s.key, s.session_token));
+                                        let _ = tx.send(WebLauncherBgMsg::HubPassportExchanged {
+                                            address: addr_clone,
+                                            result: res,
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                        self.web_launcher.dirty = true;
                     } else {
-                        addr.clone()
+                        let raw_base = if !cb.server_address.trim().is_empty() {
+                        cb.server_address.trim()
+                    } else {
+                        addr.trim()
+                    };
+                    let base = match parse_address(raw_base) {
+                        Ok(ParsedAddress::Dmrun(ep)) => ep.http_base,
+                        _ => raw_base.to_string(),
                     };
                     let token = cb.token.trim().to_string();
                     let key = cb.key.trim().to_string();
+                    let ckey = cb.ckey.trim().to_string();
+                    // Plan B: Record verified Community SSO domain session so sibling servers
+                    // under the same SSO provider/origin can auto-reuse without popping up login.
+                    let domain_meta =
+                        self.resolve_sso_domain_for_server(&addr, &base, &provider_id);
+                    let norm_station = normalize_http_base_key(&base);
+                    let verified_now = now_unix_secs();
                     let _ = self.mutate_config_persisted(|cfg| {
                         if !token.is_empty() {
-                            cfg.session_tokens.insert(base, token);
+                            cfg.session_tokens.insert(base.clone(), token.clone());
                         }
                         if !key.is_empty() {
-                            cfg.player_name = key;
+                            cfg.player_name = key.clone();
+                        }
+                        if !token.is_empty() {
+                            if let Some((domain_key, pid, label, label_en)) = domain_meta {
+                                let entry = cfg
+                                    .sso_domain_sessions
+                                    .entry(domain_key.clone())
+                                    .or_insert_with(|| SsoDomainSession {
+                                        domain_key: domain_key.clone(),
+                                        provider_id: pid.clone(),
+                                        label: label.clone(),
+                                        label_en: label_en.clone(),
+                                        key: String::new(),
+                                        ckey: String::new(),
+                                        last_verified_at: verified_now,
+                                        stations: Vec::new(),
+                                    });
+                                entry.provider_id = pid;
+                                if !label.is_empty() {
+                                    entry.label = label;
+                                }
+                                if label_en.is_some() {
+                                    entry.label_en = label_en;
+                                }
+                                if !key.is_empty() {
+                                    entry.key = key.clone();
+                                }
+                                if !ckey.is_empty() {
+                                    entry.ckey = ckey.clone();
+                                }
+                                entry.last_verified_at = verified_now;
+                                if !norm_station.is_empty()
+                                    && !entry
+                                        .stations
+                                        .iter()
+                                        .any(|s| s.eq_ignore_ascii_case(&norm_station))
+                                {
+                                    entry.stations.push(norm_station.clone());
+                                }
+                            }
                         }
                     });
                     let msg = format!(
@@ -4462,11 +4812,32 @@ impl DmrunApp {
                         locale.tr("登录成功：", "Signed in as:"),
                         self.config.player_name
                     );
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(&addr, &msg, false, None);
-                    }
-                    self.emit_toast(msg, ToastSeverity::Success, 4.0);
                     self.push_settings_state();
+                    self.web_launcher.dirty = true;
+                    self.push_launcher_state();
+                    let effective_player = if !key.is_empty() {
+                        key.clone()
+                    } else {
+                        self.config.player_name.clone()
+                    };
+                    let resumed = !token.is_empty()
+                        && self.complete_pending_launch_if_matching(
+                            &base,
+                            &effective_player,
+                            &token,
+                            &msg,
+                        );
+                    if !resumed {
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            if !token.is_empty() {
+                                bridge.send_launcher_auth_success_close(&addr, &msg);
+                            } else {
+                                bridge.send_launcher_auth_feedback(&addr, &msg, false, None);
+                            }
+                        }
+                        self.toasts.push(msg, ToastSeverity::Success, 4.0);
+                    }
+                    }
                 }
                 Err(()) => {
                     let msg = locale
@@ -4494,6 +4865,97 @@ impl DmrunApp {
                     address,
                     probe,
                 } => self.web_launcher.finish_probe(address, request, probe),
+                WebLauncherBgMsg::LaunchPreflight {
+                    address,
+                    http_base,
+                    player_name,
+                    title,
+                    auth_config,
+                    reachable,
+                } => {
+                    let norm_key = normalize_http_base_key(&http_base);
+                    if self
+                        .launch_preflight_in_flight
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == &norm_key)
+                    {
+                        self.launch_preflight_in_flight = None;
+                    }
+                    if let Some(existing) = self.web_launcher.probes.get_mut(&http_base) {
+                        if existing.auth_config.is_none() && auth_config.is_some() {
+                            existing.auth_config = auth_config;
+                            self.web_launcher.dirty = true;
+                        }
+                    } else {
+                        self.web_launcher.probes.insert(
+                            http_base.clone(),
+                            WebServerProbe {
+                                online: reachable,
+                                rtt_ms: None,
+                                error: None,
+                                status: None,
+                                auth_config,
+                                byond: None,
+                            },
+                        );
+                        self.web_launcher.dirty = true;
+                    }
+                    if self.web_launcher.dirty {
+                        self.push_launcher_state();
+                    }
+                    self.launch_game_with_hub_passport_inner(
+                        &address,
+                        player_name.as_deref(),
+                        None,
+                        title.as_deref(),
+                        false,
+                    );
+                }
+                WebLauncherBgMsg::PathPicked {
+                    target,
+                    port,
+                    lenient,
+                    result,
+                } => match result {
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.emit_toast(err, ToastSeverity::Warning, 5.0);
+                    }
+                    Ok(Some(picked_path)) => {
+                        let picked_str = picked_path.display().to_string();
+                        self.web_launcher.picked_path_seq =
+                            self.web_launcher.picked_path_seq.wrapping_add(1).max(1);
+                        let seq = self.web_launcher.picked_path_seq;
+                        match target.as_str() {
+                            "studio_workspace" => {
+                                let ws_clone = picked_str.clone();
+                                let _ = self.mutate_config_persisted(|cfg| {
+                                    cfg.studio_workspace = ws_clone;
+                                });
+                                self.web_launcher.last_picked_path =
+                                    Some((target, picked_str, seq));
+                                self.refresh_studio_async(false);
+                                self.push_launcher_state();
+                            }
+                            "local_dir" => {
+                                self.web_launcher.scan_dir(picked_path);
+                                self.web_launcher.last_picked_path =
+                                    Some((target, picked_str, seq));
+                                self.push_launcher_state();
+                            }
+                            "local_dme" => {
+                                if let Some(parent) = picked_path.parent() {
+                                    self.web_launcher.scan_dir(parent.to_path_buf());
+                                }
+                                self.web_launcher.last_picked_path =
+                                    Some((target, picked_str.clone(), seq));
+                                self.start_local_dme(&picked_str, port, lenient, &[]);
+                                self.push_launcher_state();
+                            }
+                            _ => {}
+                        }
+                    }
+                },
                 WebLauncherBgMsg::AuthDone { address, result } => match result {
                     Ok((key, token)) => {
                         let ep_base = parse_address(&address).ok().and_then(|p| match p {
@@ -4503,13 +4965,14 @@ impl DmrunApp {
                         let token_trimmed = token.trim().to_string();
                         let key_trimmed = key.trim().to_string();
                         let _ = self.mutate_config_persisted(|cfg| {
-                            if let Some(base) = ep_base {
+                            if let Some(base) = ep_base.as_ref() {
                                 if !token_trimmed.is_empty() {
-                                    cfg.session_tokens.insert(base, token_trimmed);
+                                    cfg.session_tokens
+                                        .insert(base.clone(), token_trimmed.clone());
                                 }
                             }
                             if !key_trimmed.is_empty() {
-                                cfg.player_name = key_trimmed;
+                                cfg.player_name = key_trimmed.clone();
                             }
                         });
                         let ok_msg = format!(
@@ -4517,12 +4980,34 @@ impl DmrunApp {
                             locale.tr("认证成功：", "Authenticated as:"),
                             self.config.player_name
                         );
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &ok_msg, false, None);
-                        }
-                        self.emit_toast(ok_msg, ToastSeverity::Success, 4.0);
                         self.push_settings_state();
                         self.web_launcher.dirty = true;
+                        self.push_launcher_state();
+                        let auth_base = ep_base.as_deref().unwrap_or(&address);
+                        let effective_player = if !key_trimmed.is_empty() {
+                            key_trimmed.clone()
+                        } else {
+                            self.config.player_name.clone()
+                        };
+                        let resumed = !token_trimmed.is_empty()
+                            && self.complete_pending_launch_if_matching(
+                                auth_base,
+                                &effective_player,
+                                &token_trimmed,
+                                &ok_msg,
+                            );
+                        if !resumed {
+                            if let Some(bridge) = self.ui_bridge.as_ref() {
+                                if !token_trimmed.is_empty() {
+                                    bridge.send_launcher_auth_success_close(&address, &ok_msg);
+                                } else {
+                                    bridge.send_launcher_auth_feedback(
+                                        &address, &ok_msg, false, None,
+                                    );
+                                }
+                            }
+                            self.toasts.push(ok_msg, ToastSeverity::Success, 4.0);
+                        }
                     }
                     Err(err) => {
                         let nice = crate::ui::launcher::localize_launcher_auth_error(locale, &err);
@@ -4636,6 +5121,145 @@ impl DmrunApp {
                         }
                     }
                 }
+                WebLauncherBgMsg::HubAuthConfigLoaded { result } => {
+                    if let Ok(cfg) = result {
+                        if self.web_launcher.hub_external_providers != cfg.external_providers {
+                            self.web_launcher.hub_external_providers = cfg.external_providers;
+                            self.web_launcher.dirty = true;
+                        }
+                    }
+                }
+                WebLauncherBgMsg::HubExternalStarted {
+                    target_address,
+                    provider_id,
+                    cancel,
+                    result,
+                } => {
+                    if cancel.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if self
+                        .web_launcher
+                        .hub_external_starting_cancel
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                    {
+                        self.web_launcher.hub_external_starting_cancel = None;
+                    }
+                    match result {
+                        Ok(started) => {
+                            if !self.is_automated_run() {
+                                Self::open_url_in_os_browser(&started.authorize_url);
+                            }
+                            self.web_launcher.hub_external_pending = Some(HubExternalPendingState {
+                                hub_origin: started.hub_origin,
+                                session_id: started.session_id,
+                                provider_id: started.provider_id,
+                                mode: started.mode,
+                                authorize_url: started.authorize_url,
+                                target_address: target_address.clone(),
+                                cancel,
+                            });
+                            let msg = locale
+                                .tr(
+                                    "已在浏览器打开社区通行证认证页，完成后将自动签发 DMRun 全局通行证…",
+                                    "Opened community sign-in page in browser; waiting for DMRun Passport...",
+                                )
+                                .to_string();
+                            if let Some(bridge) = self.ui_bridge.as_ref() {
+                                bridge.send_launcher_auth_feedback(
+                                    &target_address,
+                                    &msg,
+                                    false,
+                                    None,
+                                );
+                            }
+                            self.emit_toast(msg, ToastSeverity::Info, 5.0);
+                            self.web_launcher.dirty = true;
+                            self.push_launcher_state();
+                        }
+                        Err(err) => {
+                            if let Some((_, pid, mut listener)) = self.web_launcher.sso.take() {
+                                if pid == format!("hub_ext:{provider_id}") {
+                                    listener.cancel();
+                                } else {
+                                    self.web_launcher.sso = Some((target_address.clone(), pid, listener));
+                                }
+                            }
+                            let nice = localize_auth_error(locale, &err);
+                            if let Some(bridge) = self.ui_bridge.as_ref() {
+                                bridge.send_launcher_auth_feedback(
+                                    &target_address,
+                                    &nice,
+                                    true,
+                                    None,
+                                );
+                            }
+                            self.emit_toast(nice, ToastSeverity::Error, 5.0);
+                            self.web_launcher.dirty = true;
+                            self.push_launcher_state();
+                        }
+                    }
+                }
+                WebLauncherBgMsg::PassportSilentReauth {
+                    ep,
+                    address,
+                    player_name,
+                    title,
+                    friendly_err,
+                    result,
+                } => match result {
+                    Ok((key, token)) if !token.trim().is_empty() => {
+                        let tok = token.trim().to_string();
+                        let k = key.trim().to_string();
+                        let base_key = ep.http_base.clone();
+                        let _ = self.mutate_config_persisted(|cfg| {
+                            cfg.session_tokens.insert(base_key.clone(), tok.clone());
+                            if !k.is_empty() {
+                                cfg.player_name = k.clone();
+                            }
+                        });
+                        let effective_player = if !k.is_empty() {
+                            k
+                        } else {
+                            player_name
+                                .filter(|p| !p.trim().is_empty())
+                                .unwrap_or_else(|| self.config.player_name.clone())
+                        };
+                        let resolved_title = title
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| ep.display_host.clone());
+                        let msg = locale.tr(
+                            "已使用 DMRun 全局通行证自动续期会话，正在重连…",
+                            "Session renewed automatically via DMRun Passport — reconnecting...",
+                        );
+                        self.toasts.push(msg.to_string(), ToastSeverity::Success, 3.5);
+                        self.connect(ep, effective_player, Some(tok), resolved_title);
+                    }
+                    _ => {
+                        let station_label = title
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| ep.display_host.clone());
+                        self.pending_launch = Some(PendingLaunch {
+                            address,
+                            http_base: ep.http_base.clone(),
+                            player_name,
+                            title: Some(station_label.clone()),
+                            in_place: true,
+                        });
+                        self.disconnect();
+                        if self.lookup_server_probe(&ep.http_base, &ep.http_base).is_none() {
+                            self.probe_server_async(ep.http_base.clone());
+                        }
+                        self.prompt_launcher_login(
+                            &ep.http_base,
+                            &station_label,
+                            &friendly_err,
+                            true,
+                        );
+                    }
+                },
                 WebLauncherBgMsg::HubPassportDone {
                     action,
                     target_address,
@@ -4643,17 +5267,35 @@ impl DmrunApp {
                     result,
                 } => {
                     if let Some(sid) = session_id.as_deref() {
-                        let matches_active = self
+                        let matches_byond = self
                             .web_launcher
                             .hub_byond_pending
                             .as_ref()
                             .is_some_and(|p| p.session_id == sid);
-                        if !matches_active {
+                        let matches_external = self
+                            .web_launcher
+                            .hub_external_pending
+                            .as_ref()
+                            .is_some_and(|p| p.session_id == sid);
+                        if !matches_byond && !matches_external {
                             continue;
                         }
-                        self.web_launcher.hub_byond_pending = None;
+                        if matches_byond {
+                            self.web_launcher.hub_byond_pending = None;
+                        }
+                        if matches_external {
+                            self.web_launcher.hub_external_pending = None;
+                            if let Some((_, pid, mut listener)) = self.web_launcher.sso.take() {
+                                if pid.starts_with("hub_ext:") {
+                                    listener.cancel();
+                                } else {
+                                    self.web_launcher.sso = Some((target_address.clone(), pid, listener));
+                                }
+                            }
+                        }
                     } else if result.is_ok() {
                         self.web_launcher.cancel_hub_byond_pending();
+                        self.web_launcher.cancel_hub_external_pending();
                     }
                     match result {
                         Ok(res) => {
@@ -4715,19 +5357,27 @@ impl DmrunApp {
                             self.web_launcher.dirty = true;
                             self.push_launcher_state();
 
-                            // Best-effort automatic exchange against `target_address` when provided.
-                            if !target_address.trim().is_empty() && !passport_trimmed.is_empty() {
-                                if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&target_address)
+                            // Best-effort automatic exchange against `target_address` (or active `pending_launch`)
+                            // so BYOND One-Click / Hub Email sign-in flows straight into the pending game launch!
+                            let exchange_target = if !target_address.trim().is_empty() {
+                                target_address.trim().to_string()
+                            } else if let Some(pending) = self.pending_launch.as_ref() {
+                                pending.http_base.clone()
+                            } else {
+                                String::new()
+                            };
+                            if !exchange_target.is_empty() && !passport_trimmed.is_empty() {
+                                if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&exchange_target)
                                 {
                                     let explicitly_disabled = self
-                                        .lookup_server_probe(&target_address, &ep.http_base)
+                                        .lookup_server_probe(&exchange_target, &ep.http_base)
                                         .and_then(|p| p.auth_config.as_ref())
                                         .is_some_and(|a| {
                                             !a.passport_hub.as_ref().is_some_and(|ph| ph.enabled)
                                         });
                                     if !explicitly_disabled {
                                         let tx = self.web_launcher.bg_tx.clone();
-                                        let addr_clone = target_address.clone();
+                                        let addr_clone = exchange_target;
                                         let passport_clone = passport_trimmed.clone();
                                         self.rt.spawn_blocking(move || {
                                             let http = HttpClient::new();
@@ -4811,25 +5461,55 @@ impl DmrunApp {
                         let key_trimmed = key.trim().to_string();
                         if !token_trimmed.is_empty() {
                             let _ = self.mutate_config_persisted(|cfg| {
-                                if let Some(base) = ep_base {
-                                    cfg.session_tokens.insert(base, token_trimmed);
+                                if let Some(base) = ep_base.as_ref() {
+                                    cfg.session_tokens
+                                        .insert(base.clone(), token_trimmed.clone());
                                 }
                                 if !key_trimmed.is_empty()
                                     && (cfg.player_name.trim().is_empty()
                                         || cfg.player_name.trim().eq_ignore_ascii_case("Spaceman"))
                                 {
-                                    cfg.player_name = key_trimmed;
+                                    cfg.player_name = key_trimmed.clone();
                                 }
                             });
                             self.push_settings_state();
                             self.web_launcher.dirty = true;
                             self.push_launcher_state();
+                            let auth_base = ep_base.as_deref().unwrap_or(&address);
+                            let effective_player = if !key_trimmed.is_empty() {
+                                key_trimmed.clone()
+                            } else {
+                                self.config.player_name.clone()
+                            };
+                            let ok_msg = format!(
+                                "{} {}",
+                                locale.tr("登录成功：", "Signed in as:"),
+                                effective_player
+                            );
+                            self.complete_pending_launch_if_matching(
+                                auth_base,
+                                &effective_player,
+                                &token_trimmed,
+                                &ok_msg,
+                            );
                         }
                     }
                     Err(err) => {
-                        tracing::debug!(
-                            "Best-effort Hub Passport exchange for {address} skipped/failed: {err}"
-                        );
+                        let matches_pending = self.pending_launch.as_ref().is_some_and(|p| {
+                            let a = normalize_http_base_key(&address);
+                            let b = normalize_http_base_key(&p.http_base);
+                            !a.is_empty() && a == b
+                        });
+                        if matches_pending {
+                            let nice = localize_auth_error(locale, &err);
+                            if let Some(bridge) = self.ui_bridge.as_ref() {
+                                bridge.send_launcher_auth_feedback(&address, &nice, true, None);
+                            }
+                        } else {
+                            tracing::debug!(
+                                "Best-effort Hub Passport exchange for {address} skipped/failed: {err}"
+                            );
+                        }
                     }
                 },
                 WebLauncherBgMsg::HubLaunchReady {
@@ -4841,8 +5521,12 @@ impl DmrunApp {
                     Ok((key, token)) => {
                         let token_trimmed = token.trim();
                         let key_trimmed = key.trim();
+                        let parsed_ep = parse_address(address.trim()).ok().and_then(|p| match p {
+                            ParsedAddress::Dmrun(ep) => Some(ep),
+                            _ => None,
+                        });
                         if !token_trimmed.is_empty() {
-                            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
+                            if let Some(ep) = parsed_ep.as_ref() {
                                 let base_key = ep.http_base.clone();
                                 let tok_owned = token_trimmed.to_string();
                                 let key_owned = key_trimmed.to_string();
@@ -4855,12 +5539,33 @@ impl DmrunApp {
                                 self.web_launcher.dirty = true;
                             }
                         }
+                        if self.pending_launch.as_ref().is_some_and(|p| {
+                            let a = normalize_http_base_key(&address);
+                            let b = normalize_http_base_key(&p.http_base);
+                            !a.is_empty() && a == b
+                        }) {
+                            self.pending_launch = None;
+                        }
                         let effective_player = player_name
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Spaceman"))
                             .or_else(|| (!key_trimmed.is_empty()).then_some(key_trimmed))
                             .or(player_name.as_deref());
+                        if self.launch_opts.is_game_window_mode()
+                            && self.screen == AppScreen::Launcher
+                        {
+                            if let Some(ep) = parsed_ep {
+                                self.connect_in_place_from_launcher(
+                                    ep,
+                                    &address,
+                                    effective_player,
+                                    (!token_trimmed.is_empty()).then_some(token_trimmed),
+                                    title.as_deref(),
+                                );
+                                continue;
+                            }
+                        }
                         self.spawn_game_window(
                             &address,
                             effective_player,
@@ -4874,6 +5579,13 @@ impl DmrunApp {
                                 tracing::warn!(
                                     "Auto Hub Passport exchange before launching {address} failed: {err}; opening in-launcher login modal"
                                 );
+                                self.pending_launch = Some(PendingLaunch {
+                                    address: address.clone(),
+                                    http_base: ep.http_base.clone(),
+                                    player_name: player_name.clone(),
+                                    title: title.clone(),
+                                    in_place: self.launch_opts.is_game_window_mode(),
+                                });
                                 let msg = format!(
                                     "{} ({err})",
                                     locale.tr(
@@ -5063,6 +5775,191 @@ impl DmrunApp {
             })
     }
 
+    fn resolve_sso_domain_for_server(
+        &self,
+        address: &str,
+        http_base: &str,
+        explicit_provider_id: &str,
+    ) -> Option<(String, String, String, Option<String>)> {
+        let probed_sso = self
+            .lookup_server_probe(address, http_base)
+            .and_then(|p| p.auth_config.as_ref())
+            .and_then(|a| a.sso.as_ref())
+            .filter(|s| s.enabled);
+        let matched_provider = if !explicit_provider_id.trim().is_empty() {
+            self.config
+                .sso_providers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(explicit_provider_id.trim()))
+        } else {
+            self.config
+                .sso_providers
+                .iter()
+                .find(|p| p.matches_server(address) || p.matches_server(http_base))
+        };
+        if probed_sso.is_none() && matched_provider.is_none() {
+            return None;
+        }
+        let sso_pid = probed_sso
+            .and_then(|s| s.provider_id.as_deref())
+            .or_else(|| {
+                let p = explicit_provider_id.trim();
+                (!p.is_empty()).then_some(p)
+            });
+        let sso_domain = probed_sso.and_then(|s| s.domain.as_deref());
+        let sso_login_url = probed_sso.map(|s| s.login_url.as_str());
+        let domain_key = canonical_sso_domain_key(
+            http_base,
+            sso_pid,
+            sso_domain,
+            sso_login_url,
+            matched_provider,
+        )?;
+        let provider_id = matched_provider
+            .map(|p| p.id.clone())
+            .or_else(|| sso_pid.map(str::to_string))
+            .unwrap_or_else(|| "community-sso".to_string());
+        let label = probed_sso
+            .map(|s| s.label.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                matched_provider
+                    .map(|p| p.label.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("SSO")
+            .to_string();
+        let label_en = probed_sso
+            .and_then(|s| s.label_en.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                matched_provider
+                    .and_then(|p| p.label_en.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string);
+        Some((domain_key, provider_id, label, label_en))
+    }
+
+    /// Plan B: Look up a fresh (< 30 days) Community SSO domain session matching this server's
+    /// advertised SSO provider/origin so sibling servers auto-reuse login state without popping up
+    /// the manual login modal again.
+    fn find_reusable_sso_domain_session(
+        &self,
+        address: &str,
+        http_base: &str,
+    ) -> Option<SsoDomainSession> {
+        const MAX_AGE_SECS: i64 = 30 * 86_400;
+        let (domain_key, _, _, _) = self.resolve_sso_domain_for_server(address, http_base, "")?;
+        let session = self.config.sso_domain_sessions.get(&domain_key)?;
+        if session.key.trim().is_empty() && session.ckey.trim().is_empty() {
+            return None;
+        }
+        let age = now_unix_secs().saturating_sub(session.last_verified_at);
+        if session.last_verified_at > 0 && age > MAX_AGE_SECS {
+            return None;
+        }
+        Some(session.clone())
+    }
+
+    fn start_desktop_sso_handoff(
+        &mut self,
+        ep: &ServerEndpoint,
+        addr: &str,
+        provider_id: &str,
+        sso_action: &str,
+        auto_reused_label: Option<&str>,
+    ) -> bool {
+        let locale = UiLocale::from_code(&self.config.locale);
+        let provider = if !provider_id.trim().is_empty() {
+            self.config
+                .sso_providers
+                .iter()
+                .find(|p| p.id == provider_id.trim())
+                .cloned()
+        } else {
+            self.config
+                .sso_providers
+                .iter()
+                .find(|p| p.matches_server(addr) || p.matches_server(&ep.http_base))
+                .cloned()
+        };
+        let mut origins = vec![ep.http_base.clone()];
+        if let Some(p) = &provider {
+            origins.extend(p.allowed_origins.clone());
+            if !p.entry_url.trim().is_empty() {
+                origins.push(p.entry_url.clone());
+            }
+            if let Some(login) = p.login_url.as_ref().filter(|s| !s.trim().is_empty()) {
+                origins.push(login.clone());
+            }
+        }
+        if let Some(probed_sso) = self
+            .lookup_server_probe(addr, &ep.http_base)
+            .and_then(|p| p.auth_config.as_ref())
+            .and_then(|a| a.sso.as_ref())
+        {
+            if !probed_sso.entry_url.trim().is_empty() {
+                origins.push(probed_sso.entry_url.clone());
+            }
+            if !probed_sso.login_url.trim().is_empty() {
+                origins.push(probed_sso.login_url.clone());
+            }
+        }
+        match DesktopSsoListener::start_with_origins(self.rt.handle(), &ep.http_base, &origins) {
+            Ok(listener) => {
+                let url = if let Some(p) = &provider {
+                    listener.build_provider_url(p, &ep.http_base, sso_action)
+                } else {
+                    listener.build_browser_url(&ep.http_base, sso_action)
+                };
+                let active_provider_id = provider
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| provider_id.trim().to_string());
+                if let Some((_, _, mut prev_listener)) = self.web_launcher.sso.take() {
+                    prev_listener.cancel();
+                }
+                if !self.is_automated_run() {
+                    Self::open_url_in_os_browser(&url);
+                }
+                self.web_launcher.sso =
+                    Some((addr.to_string(), active_provider_id, listener));
+                let toast_msg = if let Some(reused) = auto_reused_label {
+                    if locale.is_zh() {
+                        format!("正在复用「{reused}」登录态自动认证，完成后将直接进入空间站…")
+                    } else {
+                        format!("Reusing '{reused}' SSO session — launching automatically once verified...")
+                    }
+                } else {
+                    locale
+                        .tr(
+                            "已在浏览器打开登录页面，完成后将自动返回。",
+                            "Opened sign-in page in browser; waiting for callback...",
+                        )
+                        .to_string()
+                };
+                self.emit_toast(toast_msg, ToastSeverity::Info, 5.0);
+                self.web_launcher.dirty = true;
+                self.push_launcher_state();
+                true
+            }
+            Err(err) => {
+                self.emit_toast(
+                    format!(
+                        "{} {err}",
+                        locale.tr("无法启动本地回调监听：", "Failed to start SSO listener:")
+                    ),
+                    ToastSeverity::Error,
+                    5.0,
+                );
+                false
+            }
+        }
+    }
+
     fn server_requires_login(&self, address: &str, http_base: &str) -> bool {
         if let Some(auth_cfg) = self
             .lookup_server_probe(address, http_base)
@@ -5103,12 +6000,140 @@ impl DmrunApp {
         }
     }
 
+    fn connect_in_place_from_launcher(
+        &mut self,
+        ep: ServerEndpoint,
+        address: &str,
+        player_name: Option<&str>,
+        session_token: Option<&str>,
+        title: Option<&str>,
+    ) {
+        let trimmed = address.trim();
+        let name_override = player_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let token_override = session_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut resolved_token: Option<String> = None;
+        let _ = self.mutate_config_persisted(|cfg| {
+            if let Some(name) = name_override.as_ref() {
+                cfg.player_name = name.clone();
+            }
+            if !trimmed.is_empty() {
+                cfg.recent_addresses
+                    .retain(|a| !a.eq_ignore_ascii_case(trimmed));
+                cfg.recent_addresses.insert(0, trimmed.to_string());
+                cfg.recent_addresses.truncate(12);
+            }
+            if let Some(tok) = token_override.as_ref() {
+                cfg.session_tokens.insert(ep.http_base.clone(), tok.clone());
+                resolved_token = Some(tok.clone());
+            } else {
+                resolved_token = cfg
+                    .session_tokens
+                    .get(&ep.http_base)
+                    .or_else(|| cfg.session_tokens.get(ep.http_base.trim_end_matches('/')))
+                    .cloned();
+            }
+        });
+        self.push_settings_state();
+        let effective_player = name_override.unwrap_or_else(|| self.config.player_name.clone());
+        let resolved_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| ep.display_host.clone());
+        self.connect(ep, effective_player, resolved_token, resolved_title);
+    }
+
+    /// If a server launch was paused waiting for authentication against `auth_http_base`,
+    /// auto-close the Auth modal and immediately resume entering the game (reconnecting IN-PLACE
+    /// when bounced from `--game-window`, or spawning a game window from the Launcher).
+    fn complete_pending_launch_if_matching(
+        &mut self,
+        auth_http_base: &str,
+        player_name: &str,
+        session_token: &str,
+        close_toast_msg: &str,
+    ) -> bool {
+        let Some(pending) = self.pending_launch.as_ref() else {
+            return false;
+        };
+        let auth_norm = normalize_http_base_key(auth_http_base);
+        let pending_norm = normalize_http_base_key(&pending.http_base);
+        if auth_norm.is_empty() || pending_norm.is_empty() || auth_norm != pending_norm {
+            return false;
+        }
+        let pending = self.pending_launch.take().expect("pending_launch checked");
+        if let Some(bridge) = self.ui_bridge.as_ref() {
+            bridge.send_launcher_auth_success_close(&pending.http_base, close_toast_msg);
+        }
+        self.toasts
+            .push(close_toast_msg.to_string(), ToastSeverity::Success, 4.0);
+
+        let effective_player = {
+            let trimmed = player_name.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else if let Some(p) = pending
+                .player_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                p.to_string()
+            } else {
+                self.config.player_name.trim().to_string()
+            }
+        };
+        let token_opt = {
+            let t = session_token.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+
+        if pending.in_place {
+            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(pending.address.trim())
+                .or_else(|_| parse_address(pending.http_base.trim()))
+            {
+                self.connect_in_place_from_launcher(
+                    ep,
+                    &pending.address,
+                    (!effective_player.is_empty()).then_some(effective_player.as_str()),
+                    token_opt.as_deref(),
+                    pending.title.as_deref(),
+                );
+                return true;
+            }
+        }
+        self.spawn_game_window(
+            &pending.address,
+            (!effective_player.is_empty()).then_some(effective_player.as_str()),
+            token_opt.as_deref(),
+            pending.title.as_deref(),
+        );
+        true
+    }
+
     fn launch_game_with_hub_passport(
         &mut self,
         address: &str,
         player_name: Option<&str>,
         session_token: Option<&str>,
         title: Option<&str>,
+    ) {
+        self.launch_game_with_hub_passport_inner(address, player_name, session_token, title, true);
+    }
+
+    fn launch_game_with_hub_passport_inner(
+        &mut self,
+        address: &str,
+        player_name: Option<&str>,
+        session_token: Option<&str>,
+        title: Option<&str>,
+        allow_preflight: bool,
     ) {
         if !self.is_automated_run() {
             self.config.refresh_all_from_default();
@@ -5119,13 +6144,51 @@ impl DmrunApp {
                 let has_cached_session = self
                     .cached_session_token_for(address, &ep.http_base)
                     .is_some();
-                let auth_required = self.server_requires_login(address, &ep.http_base);
-                let passport_hub_enabled = self
-                    .lookup_server_probe(address, &ep.http_base)
-                    .and_then(|p| p.auth_config.as_ref())
-                    .and_then(|a| a.passport_hub.as_ref())
-                    .is_some_and(|ph| ph.enabled);
                 if !has_cached_session {
+                    // Preflight unprobed servers via fast GET /auth/config (3s timeout) BEFORE
+                    // spawning `--game-window` so we never bounce into a duplicate Launcher window!
+                    if allow_preflight
+                        && !self.is_automated_run()
+                        && self.lookup_server_probe(address, &ep.http_base).is_none()
+                    {
+                        let norm_key = normalize_http_base_key(&ep.http_base);
+                        let duplicate = self
+                            .launch_preflight_in_flight
+                            .as_ref()
+                            .is_some_and(|(k, at)| {
+                                k == &norm_key && at.elapsed() < Duration::from_secs(4)
+                            });
+                        if duplicate {
+                            return;
+                        }
+                        self.launch_preflight_in_flight = Some((norm_key, Instant::now()));
+                        let tx = self.web_launcher.bg_tx.clone();
+                        let addr_owned = address.to_string();
+                        let http_base_owned = ep.http_base.clone();
+                        let player_owned = player_name.map(str::to_string);
+                        let title_owned = title.map(str::to_string);
+                        let ep_clone = ep.clone();
+                        self.rt.spawn_blocking(move || {
+                            let (auth_config, reachable) =
+                                fetch_auth_config_fast(&ep_clone, Duration::from_secs(3));
+                            let _ = tx.send(WebLauncherBgMsg::LaunchPreflight {
+                                address: addr_owned,
+                                http_base: http_base_owned,
+                                player_name: player_owned,
+                                title: title_owned,
+                                auth_config,
+                                reachable,
+                            });
+                        });
+                        return;
+                    }
+
+                    let auth_required = self.server_requires_login(address, &ep.http_base);
+                    let passport_hub_enabled = self
+                        .lookup_server_probe(address, &ep.http_base)
+                        .and_then(|p| p.auth_config.as_ref())
+                        .and_then(|a| a.passport_hub.as_ref())
+                        .is_some_and(|ph| ph.enabled);
                     if passport_hub_enabled {
                         if let Some(passport) = self
                             .config
@@ -5155,13 +6218,54 @@ impl DmrunApp {
                         }
                     }
                     if auth_required {
+                        // Plan B: If the user already authenticated on a sibling station sharing
+                        // the exact same Community SSO domain/provider, auto-initiate silent SSO
+                        // handoff (`action=entry`) directly without popping up the login modal!
+                        if let Some(domain_session) =
+                            self.find_reusable_sso_domain_session(address, &ep.http_base)
+                        {
+                            self.pending_launch = Some(PendingLaunch {
+                                address: address.to_string(),
+                                http_base: ep.http_base.clone(),
+                                player_name: player_name.map(str::to_string),
+                                title: title.map(str::to_string),
+                                in_place: self.launch_opts.is_game_window_mode(),
+                            });
+                            let locale = UiLocale::from_code(&self.config.locale);
+                            let reused_label = if locale.is_zh() {
+                                domain_session.label.as_str()
+                            } else {
+                                domain_session
+                                    .label_en
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(domain_session.label.as_str())
+                            };
+                            if self.start_desktop_sso_handoff(
+                                &ep,
+                                address,
+                                &domain_session.provider_id,
+                                "entry",
+                                Some(reused_label),
+                            ) {
+                                return;
+                            }
+                        }
+
                         // Do NOT spawn a second `--game-window` process that will only bounce
-                        // back to a duplicate Launcher on `session_expired`: open the Sign-In
-                        // modal directly inside the existing Launcher window!
+                        // back to a duplicate Launcher on `session_expired`: remember PendingLaunch
+                        // and open the Sign-In modal directly inside the existing window!
+                        self.pending_launch = Some(PendingLaunch {
+                            address: address.to_string(),
+                            http_base: ep.http_base.clone(),
+                            player_name: player_name.map(str::to_string),
+                            title: title.map(str::to_string),
+                            in_place: self.launch_opts.is_game_window_mode(),
+                        });
                         let locale = UiLocale::from_code(&self.config.locale);
                         let notice = locale.tr(
-                            "请先登录账号（支持 BYOND 一键登录、社区 SSO 或邮箱）后再进入该空间站。",
-                            "Please sign in first (BYOND One-Click, Community SSO, or Email) before entering this station.",
+                            "请先登录账号（支持 DMRun 通行证、社区 SSO 或邮箱）后再进入该空间站。",
+                            "Please sign in first (DMRun Passport, Community SSO, or Email) before entering this station.",
                         );
                         self.prompt_launcher_login(
                             &ep.http_base,
@@ -5172,6 +6276,12 @@ impl DmrunApp {
                         return;
                     }
                 }
+            }
+        }
+        if self.launch_opts.is_game_window_mode() && self.screen == AppScreen::Launcher {
+            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
+                self.connect_in_place_from_launcher(ep, address, player_name, session_token, title);
+                return;
             }
         }
         self.spawn_game_window(address, player_name, session_token, title);
@@ -5225,7 +6335,11 @@ impl DmrunApp {
                         cfg.session_tokens.insert(ep.http_base.clone(), tok.clone());
                         resolved_token = Some(tok.clone());
                     } else {
-                        resolved_token = cfg.session_tokens.get(&ep.http_base).cloned();
+                        resolved_token = cfg
+                            .session_tokens
+                            .get(&ep.http_base)
+                            .or_else(|| cfg.session_tokens.get(ep.http_base.trim_end_matches('/')))
+                            .cloned();
                     }
                 });
                 if let Err(err) = save_res {
@@ -6204,8 +7318,221 @@ impl DmrunApp {
                 });
                 return;
             }
+            "hub_external_start" => {
+                let provider_id = payload
+                    .get("providerId")
+                    .or_else(|| payload.get("provider_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if provider_id.is_empty() {
+                    let msg = locale
+                        .tr("未指定社区通行证认证源。", "Missing external SSO provider.")
+                        .to_string();
+                    if let Some(bridge) = self.ui_bridge.as_ref() {
+                        bridge.send_launcher_auth_feedback(&address, &msg, true, None);
+                    }
+                    return;
+                }
+                let mode = payload
+                    .get("mode")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.eq_ignore_ascii_case("link"))
+                    .map(|_| "link".to_string())
+                    .unwrap_or_else(|| "login".to_string());
+                let bearer = if mode == "link" {
+                    let valid_passport = self
+                        .config
+                        .hub_passport
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
+                        .map(str::to_string);
+                    if valid_passport.is_none() {
+                        let msg = locale
+                            .tr(
+                                "请先登录 DMRun 全局通行证后再绑定社区账号。",
+                                "Please sign in to DMRun Passport before linking a community account.",
+                            )
+                            .to_string();
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback(&address, &msg, true, None);
+                        }
+                        self.emit_toast(msg, ToastSeverity::Error, 4.0);
+                        return;
+                    }
+                    valid_passport
+                } else {
+                    None
+                };
+
+                self.web_launcher.cancel_hub_external_pending();
+                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
+                let mut cb_origins = origins.clone();
+                cb_origins.push("http://127.0.0.1".to_string());
+                let listener = match DesktopSsoListener::start_with_origins(
+                    self.rt.handle(),
+                    &address,
+                    &cb_origins,
+                ) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        let msg = format!(
+                            "{} {err}",
+                            locale.tr("无法启动本地回调监听：", "Failed to start SSO listener:")
+                        );
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback(&address, &msg, true, None);
+                        }
+                        self.emit_toast(msg, ToastSeverity::Error, 5.0);
+                        return;
+                    }
+                };
+                let desktop_port = listener.port;
+                let desktop_state = listener.state.clone();
+                if let Some((_, _, mut prev)) = self.web_launcher.sso.take() {
+                    prev.cancel();
+                }
+                self.web_launcher.sso = Some((
+                    address.clone(),
+                    format!("hub_ext:{provider_id}"),
+                    listener,
+                ));
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.web_launcher.hub_external_starting_cancel = Some(Arc::clone(&cancel));
+                let pid_clone = provider_id.clone();
+                self.rt.spawn_blocking(move || {
+                    let http = HttpClient::new();
+                    let start_res = http.hub_external_start(
+                        &origins,
+                        &pid_clone,
+                        &mode,
+                        bearer.as_deref(),
+                        desktop_port,
+                        &desktop_state,
+                    );
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match start_res {
+                        Err(err) => {
+                            let _ = tx.send(WebLauncherBgMsg::HubExternalStarted {
+                                target_address: address,
+                                provider_id: pid_clone,
+                                cancel,
+                                result: Err(err),
+                            });
+                        }
+                        Ok(started) => {
+                            let hub_origin = started.hub_origin.clone();
+                            let session_id = started.session_id.clone();
+                            let action = if started.mode == "link" {
+                                "hub_external_link".to_string()
+                            } else {
+                                "hub_external_login".to_string()
+                            };
+                            let max_secs = started.expires_in.clamp(30, 600);
+                            let _ = tx.send(WebLauncherBgMsg::HubExternalStarted {
+                                target_address: address.clone(),
+                                provider_id: pid_clone,
+                                cancel: Arc::clone(&cancel),
+                                result: Ok(started),
+                            });
+
+                            // Resilient fallback poll in case the OS browser blocks localhost redirect.
+                            let deadline = Instant::now() + Duration::from_secs(max_secs);
+                            let mut consecutive_errors = 0u32;
+                            while Instant::now() < deadline {
+                                for _ in 0..10 {
+                                    if cancel.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
+                                if cancel.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                match http.hub_external_poll(&hub_origin, &session_id) {
+                                    Ok(HubExternalPollResult::Pending) => {
+                                        consecutive_errors = 0;
+                                    }
+                                    Ok(HubExternalPollResult::Verified(passport_res)) => {
+                                        if !cancel.load(Ordering::SeqCst) {
+                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
+                                                action,
+                                                target_address: address,
+                                                session_id: Some(session_id),
+                                                result: Ok(passport_res),
+                                            });
+                                        }
+                                        return;
+                                    }
+                                    Ok(HubExternalPollResult::Expired) => {
+                                        return;
+                                    }
+                                    Ok(HubExternalPollResult::Error(err)) => {
+                                        if !cancel.load(Ordering::SeqCst) {
+                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
+                                                action,
+                                                target_address: address,
+                                                session_id: Some(session_id),
+                                                result: Err(err),
+                                            });
+                                        }
+                                        return;
+                                    }
+                                    Err(err) => {
+                                        consecutive_errors += 1;
+                                        if consecutive_errors >= 10 {
+                                            if !cancel.load(Ordering::SeqCst) {
+                                                let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
+                                                    action,
+                                                    target_address: address,
+                                                    session_id: Some(session_id),
+                                                    result: Err(err),
+                                                });
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+            "hub_external_cancel" => {
+                let prev = self.web_launcher.cancel_hub_external_pending();
+                if let Some((addr, pid, mut listener)) = self.web_launcher.sso.take() {
+                    if pid.starts_with("hub_ext:") {
+                        listener.cancel();
+                    } else {
+                        self.web_launcher.sso = Some((addr, pid, listener));
+                    }
+                }
+                let feedback_addr = prev
+                    .as_ref()
+                    .map(|p| p.target_address.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(address);
+                let msg = locale
+                    .tr("已取消社区通行证登录。", "External SSO sign-in cancelled.")
+                    .to_string();
+                if let Some(bridge) = self.ui_bridge.as_ref() {
+                    bridge.send_launcher_auth_feedback(&feedback_addr, &msg, false, None);
+                }
+                self.emit_toast(msg, ToastSeverity::Info, 3.0);
+                self.web_launcher.dirty = true;
+                self.push_launcher_state();
+                return;
+            }
             "hub_logout" => {
                 self.web_launcher.cancel_hub_byond_pending();
+                self.web_launcher.cancel_hub_external_pending();
                 let _ = self.mutate_config_persisted(|cfg| {
                     cfg.hub_passport = None;
                 });
@@ -6446,6 +7773,91 @@ impl DmrunApp {
         }
     }
 
+    fn start_local_dme(
+        &mut self,
+        dme_path: &str,
+        port_override: Option<u16>,
+        lenient: bool,
+        defines: &[String],
+    ) {
+        let locale = UiLocale::from_code(&self.config.locale);
+        let trimmed = dme_path.trim();
+        if trimmed.is_empty() {
+            self.emit_toast(
+                locale.tr("请先选择 .dme 工程文件。", "Select a .dme project file first."),
+                ToastSeverity::Warning,
+                4.0,
+            );
+            return;
+        }
+        let Some(dmrun_bin) = discover_dmrun_binary() else {
+            let avail = probe_studio_availability();
+            let is_zh = locale.is_zh();
+            self.emit_toast(avail.friendly_error(is_zh), ToastSeverity::Error, 6.0);
+            return;
+        };
+        let port = port_override.filter(|&p| p > 0).unwrap_or_else(|| {
+            std::net::TcpListener::bind(("127.0.0.1", 0))
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap_or(8380)
+        });
+        self.web_launcher.running_dme = None;
+        let mut cmd = std::process::Command::new(&dmrun_bin);
+        cmd.arg("run")
+            .arg(trimmed)
+            .arg("--http")
+            .arg(port.to_string());
+        if lenient {
+            cmd.arg("--lenient");
+        }
+        for d in defines {
+            let s = d.trim();
+            if !s.is_empty() {
+                cmd.arg("-D").arg(s);
+            }
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                let http_url = format!("http://127.0.0.1:{port}");
+                self.web_launcher.running_dme = Some(RunningLocalDme {
+                    path: trimmed.to_string(),
+                    http_url: http_url.clone(),
+                    pid,
+                    child,
+                });
+                self.emit_toast(
+                    format!(
+                        "{} {http_url}",
+                        locale.tr("本地世界已启动：", "Local world started at:")
+                    ),
+                    ToastSeverity::Success,
+                    4.0,
+                );
+                self.web_launcher.dirty = true;
+            }
+            Err(err) => {
+                self.emit_toast(
+                    format!(
+                        "{} {err}",
+                        locale.tr("无法启动本地世界：", "Failed to start local world:")
+                    ),
+                    ToastSeverity::Error,
+                    5.0,
+                );
+            }
+        }
+    }
+
     fn handle_launcher_native_action(&mut self, action: &str, payload: &serde_json::Value) -> bool {
         let locale = UiLocale::from_code(&self.config.locale);
         match action {
@@ -6579,84 +7991,11 @@ impl DmrunApp {
                     );
                     return true;
                 };
-                let provider = if !provider_id.is_empty() {
-                    self.config
-                        .sso_providers
-                        .iter()
-                        .find(|p| p.id == provider_id)
-                        .cloned()
-                } else {
-                    self.config
-                        .sso_providers
-                        .iter()
-                        .find(|p| p.matches_server(&addr))
-                        .cloned()
-                };
-                let mut origins = vec![ep.http_base.clone()];
-                if let Some(p) = &provider {
-                    origins.extend(p.allowed_origins.clone());
-                    if !p.entry_url.trim().is_empty() {
-                        origins.push(p.entry_url.clone());
-                    }
-                    if let Some(login) = p.login_url.as_ref().filter(|s| !s.trim().is_empty()) {
-                        origins.push(login.clone());
-                    }
-                }
-                if let Some(probed_sso) = self
-                    .web_launcher
-                    .probes
-                    .get(&addr)
-                    .and_then(|p| p.auth_config.as_ref())
-                    .and_then(|a| a.sso.as_ref())
-                {
-                    if !probed_sso.entry_url.trim().is_empty() {
-                        origins.push(probed_sso.entry_url.clone());
-                    }
-                    if !probed_sso.login_url.trim().is_empty() {
-                        origins.push(probed_sso.login_url.clone());
-                    }
-                }
-                match DesktopSsoListener::start_with_origins(self.rt.handle(), &ep.http_base, &origins) {
-                    Ok(listener) => {
-                        let url = if let Some(p) = &provider {
-                            listener.build_provider_url(p, &ep.http_base, sso_action)
-                        } else {
-                            listener.build_browser_url(&ep.http_base, sso_action)
-                        };
-                        let active_provider_id = provider
-                            .as_ref()
-                            .map(|p| p.id.clone())
-                            .unwrap_or(provider_id);
-                        if let Some((_, _, mut prev_listener)) = self.web_launcher.sso.take() {
-                            prev_listener.cancel();
-                        }
-                        Self::open_url_in_os_browser(&url);
-                        self.web_launcher.sso = Some((addr, active_provider_id, listener));
-                        self.emit_toast(
-                            locale.tr(
-                                "已在浏览器打开登录页面，完成后将自动返回。",
-                                "Opened sign-in page in browser; waiting for callback...",
-                            ),
-                            ToastSeverity::Info,
-                            5.0,
-                        );
-                        self.web_launcher.dirty = true;
-                        self.push_launcher_state();
-                    }
-                    Err(err) => {
-                        self.emit_toast(
-                            format!(
-                                "{} {err}",
-                                locale.tr("无法启动本地回调监听：", "Failed to start SSO listener:")
-                            ),
-                            ToastSeverity::Error,
-                            5.0,
-                        );
-                    }
-                }
+                let _ = self.start_desktop_sso_handoff(&ep, &addr, &provider_id, sso_action, None);
                 true
             }
             "launcher_cancel_sso" => {
+                self.pending_launch = None;
                 let payload_addr = payload
                     .get("address")
                     .and_then(serde_json::Value::as_str)
@@ -6681,9 +8020,85 @@ impl DmrunApp {
                 self.push_launcher_state();
                 true
             }
+            "launcher_close_auth_modal" => {
+                self.pending_launch = None;
+                true
+            }
+            "launcher_pick_path" => {
+                if self.is_automated_run() {
+                    return true;
+                }
+                let target = payload
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("studio_workspace")
+                    .to_string();
+                let kind = payload
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if target == "local_dme" { "dme" } else { "folder" })
+                    .to_string();
+                let initial_dir = payload
+                    .get("initialDir")
+                    .or_else(|| payload.get("initial_dir"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| match target.as_str() {
+                        "studio_workspace" => {
+                            let ws = self.config.studio_workspace.trim();
+                            (!ws.is_empty()).then(|| PathBuf::from(ws))
+                        }
+                        "local_dir" | "local_dme" => Some(self.web_launcher.local_dir.clone()),
+                        _ => None,
+                    });
+                let port = payload
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|p| p as u16)
+                    .filter(|&p| p > 0);
+                let lenient = payload
+                    .get("lenient")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let title = match target.as_str() {
+                    "studio_workspace" => locale
+                        .tr("选择工坊工作区文件夹", "Select Studio Workspace Folder")
+                        .to_string(),
+                    "local_dir" => locale
+                        .tr("选择本地世界文件夹", "Select Local Worlds Folder")
+                        .to_string(),
+                    "local_dme" => locale
+                        .tr("选择 .dme 项目文件", "Select .dme Project File")
+                        .to_string(),
+                    _ => locale.tr("选择路径", "Select Path").to_string(),
+                };
+                let tx = self.web_launcher.bg_tx.clone();
+                self.rt.spawn_blocking(move || {
+                    let result =
+                        pick_native_path(&kind, initial_dir.as_deref(), Some(&title));
+                    let _ = tx.send(WebLauncherBgMsg::PathPicked {
+                        target,
+                        port,
+                        lenient,
+                        result,
+                    });
+                });
+                true
+            }
             "launcher_logout_sso" => {
                 let raw_addr = payload
                     .get("address")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let domain_key = payload
+                    .get("domainKey")
+                    .or_else(|| payload.get("domain_key"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
@@ -6691,13 +8106,51 @@ impl DmrunApp {
                     .get("all")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false)
-                    || raw_addr.is_empty()
-                    || raw_addr.eq_ignore_ascii_case("all")
-                    || raw_addr == "*";
-                if logout_all {
+                    || (domain_key.is_empty()
+                        && (raw_addr.is_empty()
+                            || raw_addr.eq_ignore_ascii_case("all")
+                            || raw_addr == "*"));
+                if !domain_key.is_empty() {
+                    let mut revoked_tokens: Vec<(String, String)> = Vec::new();
+                    let _ = self.mutate_config_persisted(|cfg| {
+                        if let Some(removed) = cfg.sso_domain_sessions.remove(domain_key) {
+                            for st in &removed.stations {
+                                let norm = normalize_http_base_key(st);
+                                let keys_to_drop: Vec<String> = cfg
+                                    .session_tokens
+                                    .keys()
+                                    .filter(|k| normalize_http_base_key(k) == norm)
+                                    .cloned()
+                                    .collect();
+                                for k in keys_to_drop {
+                                    if let Some(tok) = cfg.session_tokens.remove(&k) {
+                                        if !tok.trim().is_empty() {
+                                            revoked_tokens.push((k, tok));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    for (addr_key, token) in revoked_tokens {
+                        if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&addr_key) {
+                            self.rt.spawn_blocking(move || {
+                                let _ = HttpClient::new().auth_logout(&ep, &token);
+                            });
+                        }
+                    }
+                    let msg = locale.tr("已退出该社区 SSO 登录态。", "Signed out of community SSO domain.");
+                    if let Some(bridge) = self.ui_bridge.as_ref() {
+                        bridge.send_launcher_auth_feedback(raw_addr, msg, false, None);
+                    }
+                    self.emit_toast(msg, ToastSeverity::Info, 3.0);
+                    self.web_launcher.dirty = true;
+                    self.push_launcher_state();
+                } else if logout_all {
                     let mut drained = std::collections::HashMap::new();
                     let _ = self.mutate_config_persisted(|cfg| {
                         drained = std::mem::take(&mut cfg.session_tokens);
+                        cfg.sso_domain_sessions.clear();
                     });
                     let mut revoked_any = false;
                     for (addr_key, token) in drained {
@@ -6733,6 +8186,7 @@ impl DmrunApp {
                     } else {
                         format!("{stripped}/")
                     };
+                    let norm_station = normalize_http_base_key(&base);
                     let keys = [raw_addr.to_string(), base, stripped, with_slash];
                     let mut tokens_to_revoke: Vec<String> = Vec::new();
                     let _ = self.mutate_config_persisted(|cfg| {
@@ -6743,6 +8197,11 @@ impl DmrunApp {
                                 }
                             }
                         }
+                        cfg.sso_domain_sessions.retain(|_, dom| {
+                            dom.stations
+                                .retain(|s| !s.eq_ignore_ascii_case(&norm_station));
+                            !dom.stations.is_empty()
+                        });
                     });
                     if let Some(ep) = ep_opt {
                         for token in tokens_to_revoke {
@@ -6803,16 +8262,22 @@ impl DmrunApp {
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                let target = if req.is_empty() {
+                let go_parent = payload
+                    .get("parent")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let base_dir = if req.is_empty() {
                     self.web_launcher.local_dir.clone()
-                } else if req == ".." {
-                    self.web_launcher
-                        .local_dir
-                        .parent()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| self.web_launcher.local_dir.clone())
                 } else {
                     PathBuf::from(req)
+                };
+                let target = if go_parent || req == ".." {
+                    base_dir
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or(base_dir)
+                } else {
+                    base_dir
                 };
                 self.web_launcher.scan_dir(target);
                 true
@@ -6824,90 +8289,27 @@ impl DmrunApp {
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                if dme_path.is_empty() {
-                    self.emit_toast(
-                        locale.tr("请先选择 .dme 工程文件。", "Select a .dme project file first."),
-                        ToastSeverity::Warning,
-                        4.0,
-                    );
-                    return true;
-                }
-                let Some(dmrun_bin) = discover_dmrun_binary() else {
-                    let avail = probe_studio_availability();
-                    let is_zh = locale.is_zh();
-                    self.emit_toast(avail.friendly_error(is_zh), ToastSeverity::Error, 6.0);
-                    return true;
-                };
                 let port = payload
                     .get("port")
                     .and_then(serde_json::Value::as_u64)
                     .map(|p| p as u16)
-                    .filter(|&p| p > 0)
-                    .unwrap_or_else(|| {
-                        std::net::TcpListener::bind(("127.0.0.1", 0))
-                            .and_then(|l| l.local_addr())
-                            .map(|a| a.port())
-                            .unwrap_or(8380)
-                    });
+                    .filter(|&p| p > 0);
                 let lenient = payload
                     .get("lenient")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
-                self.web_launcher.running_dme = None;
-                let mut cmd = std::process::Command::new(&dmrun_bin);
-                cmd.arg("run")
-                    .arg(dme_path)
-                    .arg("--http")
-                    .arg(port.to_string());
-                if lenient {
-                    cmd.arg("--lenient");
-                }
-                if let Some(defs) = payload.get("defines").and_then(serde_json::Value::as_array) {
-                    for d in defs {
-                        if let Some(s) = d.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            cmd.arg("-D").arg(s);
-                        }
-                    }
-                }
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x0800_0000);
-                }
-                match cmd.spawn() {
-                    Ok(child) => {
-                        let pid = child.id();
-                        let http_url = format!("http://127.0.0.1:{port}");
-                        self.web_launcher.running_dme = Some(RunningLocalDme {
-                            path: dme_path.to_string(),
-                            http_url: http_url.clone(),
-                            pid,
-                            child,
-                        });
-                        self.emit_toast(
-                            format!(
-                                "{} {http_url}",
-                                locale.tr("本地世界已启动：", "Local world started at:")
-                            ),
-                            ToastSeverity::Success,
-                            4.0,
-                        );
-                        self.web_launcher.dirty = true;
-                    }
-                    Err(err) => {
-                        self.emit_toast(
-                            format!(
-                                "{} {err}",
-                                locale.tr("无法启动本地世界：", "Failed to start local world:")
-                            ),
-                            ToastSeverity::Error,
-                            5.0,
-                        );
-                    }
-                }
+                let defines: Vec<String> = payload
+                    .get("defines")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|d| d.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.start_local_dme(dme_path, port, lenient, &defines);
                 true
             }
             "launcher_stop_local_dme" => {
@@ -7421,6 +8823,7 @@ impl DmrunApp {
                     let locale = UiLocale::from_code(&self.config.locale);
                     self.workspace.connected = true;
                     self.workspace.compressed = compressed;
+                    self.passport_reauth_attempted_for = None;
                     self.last_disconnect_intentional = false;
                     self.last_disconnect_suppressed = false;
                     self.exit_confirm_pending = false;
@@ -7663,15 +9066,82 @@ impl DmrunApp {
                         if let Some(ep) = self.active_endpoint.clone() {
                             let title = self.workspace.server_title.clone();
                             let base_key = ep.http_base.clone();
-                            let _ = self.mutate_config_persisted(|cfg| {
-                                cfg.session_tokens.remove(&base_key);
-                            });
-                            self.disconnect();
                             let station_label = if title.is_empty() {
                                 ep.display_host.clone()
                             } else {
                                 title.clone()
                             };
+                            let player_opt = self
+                                .last_connect_params
+                                .as_ref()
+                                .map(|(_, p, _, _)| p.clone())
+                                .filter(|p| !p.trim().is_empty())
+                                .or_else(|| {
+                                    let cfg_p = self.config.player_name.trim();
+                                    (!cfg_p.is_empty()).then(|| cfg_p.to_string())
+                                });
+                            let _ = self.mutate_config_persisted(|cfg| {
+                                cfg.session_tokens.remove(&base_key);
+                                cfg.session_tokens
+                                    .remove(base_key.trim_end_matches('/'));
+                            });
+                            // Plan A: If the player holds a valid DMRun Hub Passport and we have
+                            // not yet tried silent Passport renewal for this server, silently
+                            // exchange the Passport and reconnect in-place with ZERO login modal!
+                            let valid_passport = self
+                                .config
+                                .hub_passport
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
+                                .map(str::to_string);
+                            if let Some(passport) = valid_passport {
+                                if self.passport_reauth_attempted_for.as_deref()
+                                    != Some(base_key.as_str())
+                                {
+                                    self.passport_reauth_attempted_for = Some(base_key.clone());
+                                    let renew_msg = locale.tr(
+                                        "本地会话已过期，正在使用 DMRun 全局通行证静默续期…",
+                                        "Local session expired; renewing silently via DMRun Passport...",
+                                    );
+                                    self.toasts.push(
+                                        renew_msg.to_string(),
+                                        ToastSeverity::Info,
+                                        4.0,
+                                    );
+                                    let tx = self.web_launcher.bg_tx.clone();
+                                    let ep_clone = ep.clone();
+                                    let addr_clone = base_key;
+                                    let player_clone = player_opt;
+                                    let title_clone = Some(station_label);
+                                    let friendly_clone = friendly;
+                                    self.rt.spawn_blocking(move || {
+                                        let res = HttpClient::new()
+                                            .auth_passport_exchange(&ep_clone, &passport)
+                                            .map(|s| (s.key, s.session_token));
+                                        let _ = tx.send(WebLauncherBgMsg::PassportSilentReauth {
+                                            ep: ep_clone,
+                                            address: addr_clone,
+                                            player_name: player_clone,
+                                            title: title_clone,
+                                            friendly_err: friendly_clone,
+                                            result: res,
+                                        });
+                                    });
+                                    break;
+                                }
+                            }
+                            self.pending_launch = Some(PendingLaunch {
+                                address: base_key.clone(),
+                                http_base: ep.http_base.clone(),
+                                player_name: player_opt,
+                                title: Some(station_label.clone()),
+                                in_place: true,
+                            });
+                            self.disconnect();
+                            if self.lookup_server_probe(&ep.http_base, &ep.http_base).is_none() {
+                                self.probe_server_async(ep.http_base.clone());
+                            }
                             self.prompt_launcher_login(
                                 &ep.http_base,
                                 &station_label,
@@ -14802,5 +16272,297 @@ mod tests {
         };
         assert!(!StagePointerState::exceeds_drag_threshold(&active, 108.0, 100.0, [54.0, 50.0]));
         assert!(StagePointerState::exceeds_drag_threshold(&active, 112.0, 100.0, [56.0, 50.0]));
+    }
+
+    #[test]
+    fn pending_launch_auth_completion_reconnects_in_place_and_cancels_cleanly() {
+        let opts = LaunchOptions {
+            headless_gpu: true,
+            game_window: true,
+            ..Default::default()
+        };
+        let mut app = DmrunApp::new(opts).expect("init app");
+        app.config = AppConfig::default();
+        app.screen = AppScreen::Launcher;
+
+        // 1. Setting PendingLaunch with in_place=true and completing AuthDone connects IN-PLACE.
+        app.pending_launch = Some(PendingLaunch {
+            address: "http://127.0.0.1:19876/".into(),
+            http_base: "http://127.0.0.1:19876".into(),
+            player_name: Some("Tester".into()),
+            title: Some("Local Test Station".into()),
+            in_place: true,
+        });
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::AuthDone {
+                address: "http://127.0.0.1:19876".into(),
+                result: Ok(("Alice".into(), "tok-123".into())),
+            })
+            .expect("send AuthDone");
+        app.poll_web_launcher_bg();
+
+        assert!(
+            app.pending_launch.is_none(),
+            "matching AuthDone must consume pending_launch"
+        );
+        assert_eq!(app.screen, AppScreen::Workspace, "in_place pending launch must enter Workspace directly");
+        assert_eq!(
+            app.active_endpoint.as_ref().map(|e| e.http_base.as_str()),
+            Some("http://127.0.0.1:19876/")
+        );
+        assert_eq!(app.config.player_name, "Alice");
+        assert_eq!(
+            app.config
+                .session_tokens
+                .get("http://127.0.0.1:19876/")
+                .map(String::as_str),
+            Some("tok-123")
+        );
+        app.disconnect();
+
+        // 2. HubPassportExchanged also resumes a matching in_place PendingLaunch.
+        app.pending_launch = Some(PendingLaunch {
+            address: "http://127.0.0.1:19877".into(),
+            http_base: "http://127.0.0.1:19877/".into(),
+            player_name: None,
+            title: Some("Passport Station".into()),
+            in_place: true,
+        });
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::HubPassportExchanged {
+                address: "http://127.0.0.1:19877".into(),
+                result: Ok(("Bob".into(), "passport-sess-456".into())),
+            })
+            .expect("send HubPassportExchanged");
+        app.poll_web_launcher_bg();
+
+        assert!(app.pending_launch.is_none());
+        assert_eq!(app.screen, AppScreen::Workspace);
+        assert_eq!(
+            app.active_endpoint.as_ref().map(|e| e.http_base.as_str()),
+            Some("http://127.0.0.1:19877/")
+        );
+        app.disconnect();
+
+        // 3. Closing auth modal or cancelling SSO clears pending_launch.
+        app.pending_launch = Some(PendingLaunch {
+            address: "https://station.example.org".into(),
+            http_base: "https://station.example.org".into(),
+            player_name: None,
+            title: None,
+            in_place: false,
+        });
+        assert!(app.handle_launcher_native_action("launcher_close_auth_modal", &serde_json::json!({})));
+        assert!(app.pending_launch.is_none());
+
+        app.pending_launch = Some(PendingLaunch {
+            address: "https://station.example.org".into(),
+            http_base: "https://station.example.org".into(),
+            player_name: None,
+            title: None,
+            in_place: false,
+        });
+        assert!(app.handle_launcher_native_action("launcher_cancel_sso", &serde_json::json!({})));
+        assert!(app.pending_launch.is_none());
+    }
+
+    #[test]
+    fn launch_preflight_caches_auth_config_and_prompts_login_with_pending_launch() {
+        let opts = LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        };
+        let mut app = DmrunApp::new(opts).expect("init app");
+        app.config = AppConfig::default();
+
+        // Simulate LaunchPreflight returning email auth config for an unprobed server.
+        let mut auth_cfg = AuthConfig::default();
+        auth_cfg.mode = "email".into();
+        auth_cfg.allow_guest = false;
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::LaunchPreflight {
+                address: "https://auth.station.example".into(),
+                http_base: "https://auth.station.example/".into(),
+                player_name: None,
+                title: Some("Auth Station".into()),
+                auth_config: Some(auth_cfg),
+                reachable: true,
+            })
+            .expect("send LaunchPreflight");
+        app.poll_web_launcher_bg();
+
+        assert!(
+            app.lookup_server_probe("https://auth.station.example", "https://auth.station.example/")
+                .and_then(|p| p.auth_config.as_ref())
+                .is_some_and(|a| a.mode == "email"),
+            "LaunchPreflight must cache auth_config in web_launcher.probes"
+        );
+        let pending = app
+            .pending_launch
+            .as_ref()
+            .expect("auth-required server must set pending_launch instead of spawning duplicate window");
+        assert_eq!(pending.http_base, "https://auth.station.example/");
+        assert!(!pending.in_place);
+    }
+
+    #[test]
+    fn resolve_studio_workspace_never_falls_back_to_home_dir() {
+        let opts = LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        };
+        let mut app = DmrunApp::new(opts).expect("init app");
+        app.config = AppConfig::default();
+        app.config.studio_workspace.clear();
+        app.web_launcher.detected_workspaces.clear();
+
+        let resolved = app.resolve_studio_workspace("");
+        assert!(!resolved.is_empty());
+        if let Some(home) = dirs::home_dir() {
+            assert_ne!(
+                PathBuf::from(&resolved),
+                home,
+                "Studio workspace fallback must never resolve to dirs::home_dir()"
+            );
+        }
+
+        // Explicit PathPicked updates studio_workspace and records pickedPath seq.
+        let tmp_ws = std::env::temp_dir().join(format!("dmrun-picked-ws-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_ws);
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::PathPicked {
+                target: "studio_workspace".into(),
+                port: None,
+                lenient: true,
+                result: Ok(Some(tmp_ws.clone())),
+            })
+            .expect("send PathPicked");
+        app.poll_web_launcher_bg();
+
+        assert_eq!(app.config.studio_workspace, tmp_ws.display().to_string());
+        assert_eq!(
+            app.web_launcher.last_picked_path.as_ref().map(|(t, p, _)| (t.as_str(), p.as_str())),
+            Some(("studio_workspace", tmp_ws.to_str().unwrap()))
+        );
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[test]
+    fn plan_b_sibling_station_auto_reuses_sso_domain_and_domain_logout_clears_stations() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..LaunchOptions::default()
+        })
+        .expect("DmrunApp::new");
+        app.config = AppConfig::default();
+
+        let s1 = "https://play.community.example/s1/";
+        let s2 = "https://play.community.example/s2/";
+        let shared_sso = crate::protocol::http::AuthSsoConfig {
+            enabled: true,
+            provider_id: Some("community-portal".into()),
+            domain: Some("https://sso.community.example".into()),
+            entry_url: "auth/sso/feedback".into(),
+            login_url: "https://sso.community.example/login".into(),
+            label: "社区通行证".into(),
+            label_en: Some("Community Portal".into()),
+        };
+        let make_probe = |sso: crate::protocol::http::AuthSsoConfig| WebServerProbe {
+            online: true,
+            rtt_ms: Some(15.0),
+            error: None,
+            status: None,
+            auth_config: Some(AuthConfig {
+                mode: "email".into(),
+                allow_guest: false,
+                sso: Some(sso),
+                ..AuthConfig::default()
+            }),
+            byond: None,
+        };
+        app.web_launcher.probes.insert(s1.into(), make_probe(shared_sso.clone()));
+        app.web_launcher.probes.insert(s2.into(), make_probe(shared_sso));
+
+        // Seed Plan B SSO domain session recorded after signing into s1.
+        let (domain_key, _, _, _) = app
+            .resolve_sso_domain_for_server(s1, s1, "")
+            .expect("resolve s1 domain");
+        app.config
+            .session_tokens
+            .insert(s1.into(), "tok-s1-valid".into());
+        app.config.sso_domain_sessions.insert(
+            domain_key.clone(),
+            SsoDomainSession {
+                domain_key: domain_key.clone(),
+                provider_id: "community-portal".into(),
+                label: "社区通行证".into(),
+                label_en: Some("Community Portal".into()),
+                key: "CaptPilot".into(),
+                ckey: "captpilot".into(),
+                last_verified_at: now_unix_secs(),
+                stations: vec![normalize_http_base_key(s1)],
+            },
+        );
+
+        // Clicking sibling station s2 (no cached session yet) must auto-reuse the SSO domain
+        // and immediately launch DesktopSsoListener + set PendingLaunch!
+        app.launch_game_with_hub_passport_inner(s2, None, None, Some("Station 2"), false);
+        assert!(
+            app.pending_launch
+                .as_ref()
+                .is_some_and(|p| p.http_base == s2),
+            "Plan B auto-reuse must set PendingLaunch for sibling station s2"
+        );
+        assert!(
+            app.web_launcher
+                .sso
+                .as_ref()
+                .is_some_and(|(addr, _, _)| addr == s2),
+            "Plan B auto-reuse must immediately start DesktopSsoListener for s2"
+        );
+
+        // Domain logout must clear both the domain entry and all station tokens in that domain.
+        app.handle_launcher_native_action(
+            "launcher_logout_sso",
+            &serde_json::json!({ "domainKey": domain_key }),
+        );
+        assert!(app.config.sso_domain_sessions.is_empty());
+        assert!(!app.config.session_tokens.contains_key(s1));
+    }
+
+    #[test]
+    fn plan_a_silent_passport_reauth_recovers_or_falls_back_to_in_place_login() {
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            game_window: true,
+            ..LaunchOptions::default()
+        })
+        .expect("DmrunApp::new");
+        app.config = AppConfig::default();
+
+        let ep = match parse_address("https://station.example.org/").unwrap() {
+            ParsedAddress::Dmrun(ep) => ep,
+            _ => unreachable!(),
+        };
+        // Failed silent reauth must fall back cleanly to PendingLaunch { in_place: true }.
+        let _ = app.web_launcher.bg_tx.send(WebLauncherBgMsg::PassportSilentReauth {
+            ep: ep.clone(),
+            address: ep.http_base.clone(),
+            player_name: Some("Pilot".into()),
+            title: Some("Test Station".into()),
+            friendly_err: "Session expired".into(),
+            result: Err("invalid_passport".into()),
+        });
+        app.poll_web_launcher_bg();
+        let pending = app
+            .pending_launch
+            .as_ref()
+            .expect("failed silent reauth must set PendingLaunch");
+        assert!(pending.in_place);
+        assert_eq!(pending.http_base, ep.http_base);
     }
 }

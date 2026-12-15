@@ -90,12 +90,15 @@ try {
   await page.locator('.wb-title').getByText('test.dmm').waitFor();
   assert.equal(await frame.getAttribute('data-dirty'), 'false');
 
-  // Switch Z1 -> Z2 -> Z1 via Z-level selector
-  const zSelect = page.locator('.wb2-z-select');
-  await zSelect.selectOption('2');
+  // Switch Z1 -> Z2 -> Z1 via themed custom Z-level dropdown
+  const zSelect = page.locator('select.wb2-z-select');
+  const zTrigger = page.locator('button.wb2-z-select.dm-cselect-trigger');
+  await zTrigger.click();
+  await page.locator('.dm-cselect-menu [role="option"][data-value="2"]').click();
   await delay(100);
   assert.equal(await zSelect.inputValue(), '2');
-  await zSelect.selectOption('1');
+  await zTrigger.click();
+  await page.locator('.dm-cselect-menu [role="option"][data-value="1"]').click();
   await delay(100);
   assert.equal(await zSelect.inputValue(), '1');
 

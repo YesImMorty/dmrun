@@ -328,19 +328,48 @@ pub(crate) fn resolve_gags_config_typepath(
     Some((json_rel, icon_rel))
 }
 
-/// Discover all `.dme` files under `workspace_root`, ordered shallowest-first then alphabetically.
+/// Discover `.dme` files under `workspace_root`, ordered with real game/station
+/// projects before benchmark/test `.dme`s, shallowest first, preferring canonical
+/// station project names over `hello.dme`, then alphabetically.
 pub fn discover_dmes(workspace_root: &Path) -> DmeListResponse {
     let mut dmes: Vec<String> = list_files_by_ext(workspace_root, "dme", None, 200)
         .into_iter()
         .map(|f| f.path)
         .collect();
-    dmes.sort_by(|a, b| {
-        let da = a.matches('/').count();
-        let db = b.matches('/').count();
-        da.cmp(&db).then_with(|| a.cmp(b))
-    });
+    dmes.sort_by(|a, b| dme_sort_key(a).cmp(&dme_sort_key(b)));
     let default = dmes.first().cloned();
     DmeListResponse { dmes, default }
+}
+
+fn dme_sort_key(path: &str) -> (u8, usize, u8, &str) {
+    let depth = path.matches('/').count();
+    let (parent, file_name) = match path.rsplit_once('/') {
+        Some((p, f)) => (Some(p), f),
+        None => (None, path),
+    };
+    let mut is_bench_or_test = file_name.eq_ignore_ascii_case("bench.dme")
+        || file_name.eq_ignore_ascii_case("test.dme");
+    if !is_bench_or_test {
+        if let Some(p) = parent {
+            is_bench_or_test = p.split('/').any(|seg| {
+                seg.eq_ignore_ascii_case("bench")
+                    || seg.eq_ignore_ascii_case("sync")
+                    || seg.eq_ignore_ascii_case("tests")
+                    || seg.eq_ignore_ascii_case("test")
+            });
+        }
+    }
+    let name_tier = if file_name.eq_ignore_ascii_case("station.dme")
+        || file_name.eq_ignore_ascii_case("tgstation.dme")
+        || file_name.eq_ignore_ascii_case("baystation12.dme")
+    {
+        0
+    } else if file_name.eq_ignore_ascii_case("hello.dme") {
+        2
+    } else {
+        1
+    };
+    (u8::from(is_bench_or_test), depth, name_tier, path)
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -1805,20 +1834,67 @@ mod tests {
 
     #[test]
     fn discovers_dmes_preferring_shallowest_then_alphabetical() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(ws.path().join("deep/nested")).unwrap();
-        std::fs::write(ws.path().join("deep/nested/aaa.dme"), "").unwrap();
-        std::fs::write(ws.path().join("zeta.dme"), "").unwrap();
-        std::fs::write(ws.path().join("alpha.dme"), "").unwrap();
+        // When root `.dme` files exist, discovery short-circuits at depth 0.
+        let ws_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_root.path().join("deep/nested")).unwrap();
+        std::fs::write(ws_root.path().join("deep/nested/aaa.dme"), "").unwrap();
+        std::fs::write(ws_root.path().join("zeta.dme"), "").unwrap();
+        std::fs::write(ws_root.path().join("alpha.dme"), "").unwrap();
 
-        let resp = dispatch_http("GET", "/api/v1/atelier/project/dmes", "", b"", ws.path()).unwrap();
+        let resp = dispatch_http("GET", "/api/v1/atelier/project/dmes", "", b"", ws_root.path()).unwrap();
         assert_eq!(resp.status, 200);
         let parsed: DmeListResponse = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(
-            parsed.dmes,
-            vec!["alpha.dme", "zeta.dme", "deep/nested/aaa.dme"]
-        );
+        assert_eq!(parsed.dmes, vec!["alpha.dme", "zeta.dme"]);
         assert_eq!(parsed.default.as_deref(), Some("alpha.dme"));
+
+        // Without root `.dme` files, discovery orders shallowest-first then alphabetically.
+        let ws_nested = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_nested.path().join("deep/nested")).unwrap();
+        std::fs::create_dir_all(ws_nested.path().join("sub")).unwrap();
+        std::fs::write(ws_nested.path().join("deep/nested/aaa.dme"), "").unwrap();
+        std::fs::write(ws_nested.path().join("sub/zeta.dme"), "").unwrap();
+        std::fs::write(ws_nested.path().join("sub/alpha.dme"), "").unwrap();
+
+        let resp2 = dispatch_http("GET", "/api/v1/atelier/project/dmes", "", b"", ws_nested.path()).unwrap();
+        assert_eq!(resp2.status, 200);
+        let parsed2: DmeListResponse = serde_json::from_slice(&resp2.body).unwrap();
+        assert_eq!(
+            parsed2.dmes,
+            vec!["sub/alpha.dme", "sub/zeta.dme", "deep/nested/aaa.dme"]
+        );
+        assert_eq!(parsed2.default.as_deref(), Some("sub/alpha.dme"));
+    }
+
+    #[test]
+    fn discover_dmes_prefers_station_over_hello_bench_and_test() {
+        let ws = tempfile::tempdir().unwrap();
+        for rel in [
+            "examples/bench/bench.dme",
+            "examples/sync/test.dme",
+            "examples/hello/hello.dme",
+            "examples/station-starter/station.dme",
+            "tests/native/qa_world.dme",
+        ] {
+            let full = ws.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "// dme\n").unwrap();
+        }
+
+        let discovered = discover_dmes(ws.path());
+        assert_eq!(
+            discovered.default.as_deref(),
+            Some("examples/station-starter/station.dme")
+        );
+        assert_eq!(
+            discovered.dmes,
+            vec![
+                "examples/station-starter/station.dme",
+                "examples/hello/hello.dme",
+                "examples/bench/bench.dme",
+                "examples/sync/test.dme",
+                "tests/native/qa_world.dme",
+            ]
+        );
     }
 
     #[test]

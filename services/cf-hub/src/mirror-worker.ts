@@ -367,21 +367,29 @@ async function proxyUncachedWriteEndpoint(
       request.headers.get("CF-Connecting-IP")?.trim() ||
       request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
       request.headers.get("X-Real-IP")?.trim();
+    fwdHeaders.set("X-DMRun-Mirror-Secret", mirrorForwardSecret);
     if (clientIp) {
-      fwdHeaders.set("X-DMRun-Mirror-Secret", mirrorForwardSecret);
       fwdHeaders.set("X-DMRun-Client-IP", clientIp);
+    }
+    try {
+      const reqUrl = new URL(request.url);
+      fwdHeaders.set("X-Forwarded-Host", reqUrl.host);
+      fwdHeaders.set("X-Forwarded-Proto", reqUrl.protocol.replace(/:$/, ""));
+    } catch {
+      /* ignore invalid request URL */
     }
   }
   fwdHeaders.set("User-Agent", "DMRun-CN-Mirror/1.0");
   fwdHeaders.set("X-DMRun-Mirror", (env.MIRROR_REGION || "cn").trim().toLowerCase());
 
+  const allowRedirect = normalizedPath.startsWith("/api/v1/auth/external/");
   const fetchFn = env.fetchUpstream ?? fetch;
   let upstreamResp: Response;
   try {
     const init: RequestInit & { duplex?: "half" } = {
       method: request.method,
       headers: fwdHeaders,
-      redirect: "error",
+      redirect: allowRedirect ? "manual" : "error",
     };
     if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
       init.body = request.body;
@@ -401,15 +409,21 @@ async function proxyUncachedWriteEndpoint(
   }
 
   const outHeaders = new Headers();
-  outHeaders.set(
-    "Content-Type",
-    upstreamResp.headers.get("Content-Type") || "application/json; charset=utf-8",
-  );
+  const upstreamCt = upstreamResp.headers.get("Content-Type");
+  if (upstreamCt || !allowRedirect || upstreamResp.status < 300 || upstreamResp.status >= 400) {
+    outHeaders.set("Content-Type", upstreamCt || "application/json; charset=utf-8");
+  }
   outHeaders.set("Cache-Control", "no-store");
   outHeaders.set("Access-Control-Allow-Origin", "*");
   outHeaders.set("X-DMRun-Mirror", "cn");
   const retryAfter = upstreamResp.headers.get("Retry-After");
   if (retryAfter) outHeaders.set("Retry-After", retryAfter);
+  if (allowRedirect) {
+    const location = upstreamResp.headers.get("Location");
+    if (location) outHeaders.set("Location", location);
+    const referrerPolicy = upstreamResp.headers.get("Referrer-Policy");
+    if (referrerPolicy) outHeaders.set("Referrer-Policy", referrerPolicy);
+  }
 
   return new Response(upstreamResp.body, {
     status: upstreamResp.status,

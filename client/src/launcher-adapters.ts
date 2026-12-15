@@ -14,8 +14,10 @@ import { type LauncherApp } from './launcher-app.js';
 import { LAUNCHER_COPY, type CopyKey } from './launcher-copy.js';
 import {
   type StudioPersona,
+  type LauncherPickPathOpts,
   type LauncherPresetManifest,
   type HubAccountSummary,
+  type HubExternalProviderItem,
   type LauncherStateSnapshot,
   type LauncherHostAdapter,
   DEFAULT_MIRRORS,
@@ -24,6 +26,7 @@ import {
   deriveHubApiOrigins,
   decodeHubPassportSummary,
   normalizeHubAccount,
+  normalizeHubExternalProviders,
   isValidReleasesManifest,
   usableStationAddress,
   normalizeHttpBase,
@@ -75,12 +78,26 @@ export class NativeLauncherAdapter implements LauncherHostAdapter {
     this.act('launcher_cancel_sso', {});
   }
 
-  logoutSso(address: string): void {
-    this.act('launcher_logout_sso', { address });
+  closeAuthModal(): void {
+    this.act('launcher_close_auth_modal', {});
+  }
+
+  logoutSso(address: string, domainKey?: string): void {
+    this.act('launcher_logout_sso', { address, ...(domainKey ? { domainKey } : {}) });
   }
 
   submitAuth(payload: Record<string, unknown>): void {
     this.act('launcher_auth_submit', payload);
+  }
+
+  pickPath(opts: LauncherPickPathOpts): void {
+    this.act('launcher_pick_path', {
+      target: opts.target,
+      kind: opts.kind,
+      ...(opts.initialDir ? { initialDir: opts.initialDir } : {}),
+      ...(typeof opts.port === 'number' ? { port: opts.port } : {}),
+      ...(typeof opts.lenient === 'boolean' ? { lenient: opts.lenient } : {}),
+    });
   }
 
   scanLocal(opts: { dir?: string; parent?: boolean }): void {
@@ -152,6 +169,7 @@ export interface WebLauncherAdapterOptions {
   fetchImpl?: typeof fetch;
   storage?: Storage;
   openUrl?: (url: string, newTab?: boolean) => void;
+  replaceUrl?: (url: string) => void;
   presetsUrl?: string;
   releasesUrl?: string;
   defaultMirrors?: string[];
@@ -163,6 +181,7 @@ export interface WebLauncherAdapterOptions {
 
 const WEB_STORE_PREFIX = 'dmrun-web-launcher:';
 const HUB_PASSPORT_STORAGE_KEY = 'hubPassport';
+const PASSPORT_RETURN_SESSION_KEY = 'dmrun-web-launcher:passportReturn';
 const DEFAULT_HUB_POLL_INTERVAL_MS = 1500;
 
 /** Standalone Web Launcher adapter for Cloudflare Workers (`dmrun.org`). */
@@ -209,6 +228,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly storage: Storage | null;
   private readonly openUrl: (url: string, newTab?: boolean) => void;
+  private readonly replaceUrl: (url: string) => void;
   private readonly presetsUrl: string;
   private readonly releasesUrl: string;
   private readonly defaultMirrors: string[];
@@ -244,6 +264,16 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
         window.location.href = url;
       }
     });
+    this.replaceUrl = options.replaceUrl ?? (options.openUrl
+      ? (url: string) => options.openUrl!(url, false)
+      : (url: string) => {
+          if (typeof window === 'undefined') return;
+          if (typeof window.location?.replace === 'function') {
+            window.location.replace(url);
+          } else {
+            window.location.href = url;
+          }
+        });
     this.presetsUrl = options.presetsUrl ?? '/launcher-presets.json';
     this.releasesUrl = options.releasesUrl ?? '/api/v1/releases';
     this.defaultMirrors = options.defaultMirrors ? [...options.defaultMirrors] : [...DEFAULT_MIRRORS];
@@ -341,10 +371,45 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       const nextSearch = params.toString();
       const nextUrl = window.location.pathname + (nextSearch ? `?${nextSearch}` : '') + window.location.hash;
       window.history?.replaceState?.(window.history.state, '', nextUrl);
+      if (clean) {
+        try { window.sessionStorage?.setItem(PASSPORT_RETURN_SESSION_KEY, clean); } catch { /* ignore */ }
+      }
       return clean;
     } catch {
       return null;
     }
+  }
+
+  private takeExternalPassportHashFromLocation(): { passport?: string; error?: string } | null {
+    try {
+      if (typeof window === 'undefined' || !window.location?.hash) return null;
+      const rawHash = window.location.hash.replace(/^#/, '');
+      if (!rawHash.includes('dmrun_passport=') && !rawHash.includes('dmrun_auth_error=')) return null;
+      const frag = new URLSearchParams(rawHash);
+      const passport = frag.get('dmrun_passport')?.trim() || '';
+      const error = frag.get('dmrun_auth_error')?.trim() || '';
+      frag.delete('dmrun_passport');
+      frag.delete('dmrun_hub');
+      frag.delete('dmrun_ext_provider');
+      frag.delete('dmrun_auth_error');
+      const nextHash = frag.toString();
+      const nextUrl = window.location.pathname + window.location.search + (nextHash ? `#${nextHash}` : '');
+      window.history?.replaceState?.(window.history.state, '', nextUrl);
+      if (passport.startsWith('dmrp1.')) return { passport };
+      if (error) return { error };
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchHubAuthConfig(): Promise<void> {
+    if (this.disposed) return;
+    const res = await this.hubFetchJson('/api/v1/auth/config', { method: 'GET' });
+    if (this.disposed || !res.ok) return;
+    const providers: HubExternalProviderItem[] = normalizeHubExternalProviders(res.data.external_providers);
+    this.state.hubExternalProviders = providers;
+    this.pushState();
   }
 
   private lookupProbeFor(address: string, webUrl?: string | null): LauncherStateSnapshot['probes'][string] | undefined {
@@ -389,12 +454,13 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       const authCfg = (await res.json()) as Record<string, unknown>;
       if (!this.passportIssuerMatches(authCfg, passport)) return;
       this.passportReturnTarget = null;
+      try { if (typeof window !== 'undefined') window.sessionStorage?.removeItem(PASSPORT_RETURN_SESSION_KEY); } catch { /* ignore */ }
       const handoffUrl = appendPassportHandoffFragment(
         target,
         passport,
         this.resolvePageOrigin() ?? 'https://dmrun.org',
       );
-      this.openUrl(handoffUrl, false);
+      this.replaceUrl(handoffUrl);
     } catch {
       /* target server unreachable or CORS unavailable; keep user on Hub */
     }
@@ -636,11 +702,32 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     });
     this.pushState();
     void this.fetchReleases();
+    void this.fetchHubAuthConfig();
     this.refreshDirectory(this.mirrors[0]);
 
-    const returnTarget = this.takePassportReturnFromLocation();
+    const returnTarget = this.takePassportReturnFromLocation() ?? (() => {
+      try {
+        const saved = typeof window !== 'undefined' ? window.sessionStorage?.getItem(PASSPORT_RETURN_SESSION_KEY) : null;
+        return saved ? normalizePassportReturnUrl(saved) : null;
+      } catch {
+        return null;
+      }
+    })();
     if (returnTarget) {
       this.passportReturnTarget = returnTarget;
+    }
+
+    // Consume `#dmrun_passport=...` / `#dmrun_auth_error=...` returned from Hub External SSO `web_redirect`.
+    const externalCallback = this.takeExternalPassportHashFromLocation();
+    if (externalCallback?.passport) {
+      this.persistHubPassport(externalCallback.passport);
+      this.notifyAuth(this.tHub('hubAuthSuccess'), false);
+    } else if (externalCallback?.error) {
+      this.notifyAuth(externalCallback.error, true);
+      app.openAuthModal('');
+    }
+
+    if (this.passportReturnTarget) {
       const existing = this.getHubPassport();
       if (existing) {
         void this.tryCompletePassportReturn(existing);
@@ -690,7 +777,10 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       const passport = this.getHubPassport();
       const probe = this.lookupProbeFor(trimmed, browserTarget);
       const authCfg = probe?.authConfig as Record<string, unknown> | null | undefined;
-      const finalUrl = passport && this.passportIssuerMatches(authCfg, passport)
+      const shouldAttachPassport = Boolean(
+        passport && (authCfg ? this.passportIssuerMatches(authCfg, passport) : !probe || probe.online),
+      );
+      const finalUrl = shouldAttachPassport && passport
         ? appendPassportHandoffFragment(
             browserTarget,
             passport,
@@ -920,9 +1010,15 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     this.pushState();
   }
 
-  logoutSso(address: string): void {
+  logoutSso(address: string, domainKey?: string): void {
+    if (domainKey) {
+      this.state.ssoDomains = (this.state.ssoDomains ?? []).filter((d) => d.domainKey !== domainKey);
+      this.pushState();
+      return;
+    }
     if (!address) {
       this.state.sessions = {};
+      this.state.ssoDomains = [];
       this.pushState();
       return;
     }
@@ -937,6 +1033,50 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
 
   submitAuth(payload: Record<string, unknown>): void {
     const kind = String(payload.kind ?? '');
+    if (kind === 'hub_external_cancel') {
+      this.state.hubExternalPending = null;
+      this.pushState();
+      return;
+    }
+    if (kind === 'hub_external_start') {
+      const providerId = String(payload.providerId ?? payload.provider_id ?? '').trim().toLowerCase();
+      if (!providerId) {
+        this.notifyAuth(this.tHub('hubAuthFailed'), true);
+        return;
+      }
+      const mode: 'login' | 'link' = payload.mode === 'link' ? 'link' : 'login';
+      const bearer = mode === 'link' ? this.getHubPassport() : null;
+      if (mode === 'link' && !bearer) {
+        this.notifyAuth(this.tHub('hubAuthFailed'), true);
+        return;
+      }
+      if (this.passportReturnTarget) {
+        try { if (typeof window !== 'undefined') window.sessionStorage?.setItem(PASSPORT_RETURN_SESSION_KEY, this.passportReturnTarget); } catch { /* ignore */ }
+      }
+      const pageOrigin = this.resolvePageOrigin();
+      const returnUrl = pageOrigin
+        ? `${pageOrigin}${typeof window !== 'undefined' && window.location?.pathname ? window.location.pathname : '/'}`
+        : undefined;
+      void (async () => {
+        const res = await this.hubFetchJson(`/api/v1/auth/external/${encodeURIComponent(providerId)}/start`, {
+          method: 'POST',
+          body: {
+            mode,
+            return_mode: 'web_redirect',
+            ...(returnUrl ? { return_url: returnUrl } : {}),
+          },
+          bearer,
+        });
+        if (this.disposed) return;
+        const authorizeUrl = res.ok ? String(res.data.authorize_url ?? '').trim() : '';
+        if (!res.ok || !/^https?:\/\//i.test(authorizeUrl)) {
+          this.notifyAuth(!res.ok ? res.error : this.tHub('hubAuthFailed'), true);
+          return;
+        }
+        this.openUrl(authorizeUrl, false);
+      })();
+      return;
+    }
     if (kind === 'hub_byond_cancel') {
       this.stopHubByondPoll();
       this.state.hubByondPending = null;

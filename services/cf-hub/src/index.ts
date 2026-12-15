@@ -14,6 +14,13 @@ import {
   handleSendCode,
   handleVerify,
 } from "./auth.ts";
+import {
+  handleExternalCallback,
+  handleExternalLinks,
+  handleExternalPoll,
+  handleExternalStart,
+  handleExternalUnlink,
+} from "./external-sso.ts";
 import { loadSigningKeyMaterial } from "./crypto.ts";
 import type { HubEnv, WorkerExecutionContextLike } from "./crypto.ts";
 import { handleClaimServer, handleHeartbeat, handleListServers } from "./directory.ts";
@@ -371,6 +378,52 @@ async function routeRequest(
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
     return handleByondBindDmrun(request, env);
+  }
+
+  if (path === "/api/v1/auth/external/poll") {
+    if (method !== "GET") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleExternalPoll(request, env);
+  }
+
+  if (path === "/api/v1/auth/external/links") {
+    if (method !== "GET") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleExternalLinks(request, env);
+  }
+
+  if (path.startsWith("/api/v1/auth/external/")) {
+    const rel = path.slice("/api/v1/auth/external/".length);
+    const segments = rel.split("/");
+    if (segments.length === 2 && segments[0]!.length > 0 && segments[1]!.length > 0) {
+      let providerId: string;
+      try {
+        providerId = decodeURIComponent(segments[0]!);
+      } catch {
+        return jsonResponse({ error: "external_provider_not_found" }, 400, "no-store");
+      }
+      const action = segments[1]!;
+      if (action === "start") {
+        if (method !== "POST") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+        }
+        return handleExternalStart(request, env, providerId);
+      }
+      if (action === "callback") {
+        if (method !== "GET") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+        }
+        return handleExternalCallback(request, env, providerId);
+      }
+      if (action === "unlink") {
+        if (method !== "POST") {
+          return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+        }
+        return handleExternalUnlink(request, env, providerId);
+      }
+    }
   }
 
   if (path === "/api/v1/releases" || path === "/releases/latest.json") {

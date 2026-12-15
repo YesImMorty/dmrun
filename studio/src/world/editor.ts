@@ -58,6 +58,7 @@ import {
   type TilePoint,
 } from "./smart-connect";
 import { LiveMappingController } from "./live-mode";
+import { parseDmmText } from "./dmm-client-parse";
 import { tr } from "./copy";
 import css from "./style.css";
 
@@ -123,6 +124,7 @@ const ICON_PATHS: Record<string, string> = {
   fit: "M9 3H3v6 M15 3h6v6 M9 21H3v-6 M15 21h6v-6",
   expand: "M3 9V3h6M15 3h6v6M3 15v6h6M15 21h6v-6",
   open: "M3 19V5h7l3 3h7v3M3 19l3-8h16l-3 8z",
+  folder: "M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   new: "M4 12h16M12 4v16",
   save: "M5 3h11l5 5v13H3V3h2z M7 3v6h9V3 M7 21v-7h10v7",
   export: "M12 3v12 M7 10l5 5 5-5 M4 17v4h16v-4",
@@ -250,6 +252,59 @@ function isInputFocused(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+interface OsPickRequest {
+  kind: "file" | "save_file" | "folder";
+  title?: string;
+  initial_dir?: string;
+  default_name?: string;
+  extensions?: string[];
+  relative_to_workspace?: boolean;
+}
+
+interface OsPickResult {
+  path?: string;
+  relative_path?: string | null;
+  in_workspace?: boolean;
+  cancelled: boolean;
+}
+
+interface SetWorkspaceResponse {
+  ok: boolean;
+  workspace_root: string;
+  relative_path?: string | null;
+  has_dme?: boolean;
+}
+
+let osPickerBusy = false;
+
+async function pickOsPath(opts: OsPickRequest, signal?: AbortSignal): Promise<OsPickResult | null> {
+  if (api.demo) return null;
+  if (osPickerBusy) return { cancelled: true };
+  osPickerBusy = true;
+  try {
+    const resp = await api.request<OsPickResult>("system/pick-path", {
+      method: "POST",
+      body: opts,
+      signal,
+    });
+    if (!resp || typeof resp !== "object") return null;
+    return {
+      path: resp.path,
+      relative_path: resp.relative_path ?? null,
+      in_workspace: Boolean(resp.in_workspace),
+      cancelled: Boolean(resp.cancelled),
+    };
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 403 || status === 404 || status === 501) {
+      return null;
+    }
+    throw err;
+  } finally {
+    osPickerBusy = false;
+  }
 }
 
 function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
@@ -539,6 +594,14 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   dmeBadge.title = tr("reindexDme");
   dmeBadge.onclick = () => void fetchProjectIndex(true);
 
+  const workspaceBtn = el("button", "wb2-icon-btn", svgIcon("folder", 15));
+  workspaceBtn.type = "button";
+  workspaceBtn.dataset.action = "switchWorkspace";
+  workspaceBtn.title = tr("switchWorkspace");
+  workspaceBtn.setAttribute("aria-label", tr("switchWorkspace"));
+  workspaceBtn.hidden = Boolean(api.demo);
+  workspaceBtn.onclick = () => void pickAndSwitchWorkspace();
+
   const saveBtn = el("button", "wb2-cmd primary", svgIcon("save", 15), el("span", "", tr("saveMap")));
   saveBtn.type = "button";
   saveBtn.dataset.action = "save";
@@ -600,7 +663,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   const topbar = el(
     "header",
     "wb2-topbar",
-    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, dmeBadge),
+    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, dmeBadge, workspaceBtn),
     el("div", "wb2-top-right", openBtn, newBtn, saveBtn, exportBtn, liveBtn, focusBtn, toggleRightBtn),
   );
 
@@ -1034,9 +1097,19 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     noDmeBanner.hidden = true;
     scheduleRender(false);
   };
+  const noDmeSwitchBtn = el(
+    "button",
+    "wb-mini-btn primary",
+    svgIcon("folder", 13),
+    el("span", "", tr("switchWorkspace")),
+  );
+  noDmeSwitchBtn.type = "button";
+  noDmeSwitchBtn.hidden = Boolean(api.demo);
+  noDmeSwitchBtn.onclick = () => void pickAndSwitchWorkspace();
   noDmeBanner.append(
     el("span", "wb-nodme-pill mono", tr("noDmeBannerTitle")),
     el("span", "wb-nodme-msg", tr("noDmeBannerBody")),
+    noDmeSwitchBtn,
     noDmeDismissBtn,
   );
 
@@ -1453,6 +1526,84 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     hotbar.syncAvailablePaths(available);
   }
 
+  // --- Dynamic Workspace Switching & Local File Picker ---
+  async function switchWorkspacePath(targetPath: string): Promise<SetWorkspaceResponse> {
+    const resp = await api.request<SetWorkspaceResponse>("system/workspace", {
+      method: "POST",
+      body: { path: targetPath },
+      signal,
+    });
+    projectIndex = undefined;
+    sessionIndex = undefined;
+    noDmeBannerDismissed = false;
+    atlas.setIndex(undefined);
+    inspectorPanel.clearTypeVarsCache();
+    renderer.invalidateAll();
+    return resp;
+  }
+
+  async function pickAndSwitchWorkspace(onSwitched?: () => void): Promise<boolean> {
+    try {
+      const picked = await pickOsPath(
+        {
+          kind: "folder",
+          title: tr("switchWorkspace"),
+        },
+        signal,
+      );
+      if (picked === null) {
+        toast(tr("pickerUnavailable"), true);
+        return false;
+      }
+      if (picked.cancelled || !picked.path) return false;
+      const ws = await switchWorkspacePath(picked.path);
+      await fetchProjectIndex(true);
+      toast(tr("workspaceSwitched").replace("{path}", ws.workspace_root));
+      onSwitched?.();
+      return true;
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        toast((err as Error).message || tr("error"), true);
+      }
+      return false;
+    }
+  }
+
+  function openLocalDmmFilePicker(onOpened?: () => void): void {
+    const fileInp = input("", "file");
+    fileInp.accept = ".dmm";
+    fileInp.hidden = true;
+    fileInp.addEventListener("cancel", () => fileInp.remove(), { once: true });
+    fileInp.onchange = async () => {
+      const f = fileInp.files?.[0];
+      fileInp.remove();
+      if (!f) return;
+      try {
+        if (doc.dirty && !confirm(tr("discard"))) return;
+        const text = await f.text();
+        const parsed = parseDmmText(text, f.name);
+        const nextDoc = MapDocument.fromFullMap(parsed);
+        if (parsed.z_levels.length > 1) {
+          for (const zl of parsed.z_levels) {
+            if (zl !== parsed.z) {
+              nextDoc.loadZLevel(parseDmmText(text, f.name, zl));
+            }
+          }
+          nextDoc.switchZ(parsed.z);
+          nextDoc.savedRevision = nextDoc.revision;
+        }
+        adoptDocument(nextDoc);
+        fitCamera();
+        toast(`${f.name} (${doc.width}×${doc.height} · Z${doc.z})`);
+        onOpened?.();
+      } catch (e) {
+        toast((e as Error).message || tr("error"), true);
+      }
+    };
+    document.body.append(fileInp);
+    fileInp.click();
+  }
+
   // --- Map Loading, Switching Z, New Map, Save, Export ---
   async function openWorkspaceMap(
     path: string,
@@ -1639,8 +1790,55 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     const draftFile = input("", "file");
     draftFile.accept = ".json";
 
+    const browseLocalBtn = action(
+      tr("browseLocalDmm"),
+      async () => {
+        if (!api.demo) {
+          const picked = await pickOsPath(
+            {
+              kind: "file",
+              extensions: ["dmm"],
+              title: tr("browseLocalDmm"),
+            },
+            signal,
+          );
+          if (picked !== null) {
+            if (picked.cancelled || !picked.path) return;
+            if (doc.dirty && !confirm(tr("discard"))) return;
+            if (picked.in_workspace && picked.relative_path) {
+              await openWorkspaceMap(picked.relative_path, 1);
+              d.close();
+              return;
+            }
+            const ws = await switchWorkspacePath(picked.path);
+            await fetchProjectIndex(true);
+            if (ws.relative_path) {
+              await openWorkspaceMap(ws.relative_path, 1);
+              toast(tr("workspaceSwitched").replace("{path}", ws.workspace_root));
+              d.close();
+              return;
+            }
+          }
+        }
+        openLocalDmmFilePicker(() => d.close());
+      },
+      "wb2-open-browse-btn",
+    );
+    browseLocalBtn.prepend(svgIcon("open", 15));
+
+    const switchWsBtn = !api.demo
+      ? action(tr("switchWorkspace"), async () => {
+        await pickAndSwitchWorkspace(() => {
+          selectedPath = "";
+          void loadList();
+        });
+      })
+      : null;
+    switchWsBtn?.prepend(svgIcon("folder", 15));
+
     const d = modal(
       tr("openMap"),
+      row(browseLocalBtn, switchWsBtn),
       el("div", "wb2-open-grid",
         el("div", "stack",
           filterInp,
@@ -1776,6 +1974,35 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     pathInp.placeholder = "maps/custom_station.dmm";
     turfInp.className = areaInp.className = pathInp.className = "mono";
 
+    const browseSaveBtn = action(tr("browse"), async () => {
+      const curBase = pathInp.value.trim().split(/[\\/]/).at(-1) || "custom_station.dmm";
+      const ensureDmm = (p: string) => (/\.dmm$/i.test(p) ? p : `${p}.dmm`);
+      const picked = await pickOsPath(
+        {
+          kind: "save_file",
+          extensions: ["dmm"],
+          default_name: ensureDmm(curBase),
+          title: tr("newMapTitle"),
+        },
+        signal,
+      );
+      if (picked === null) {
+        toast(tr("pickerUnavailable"), true);
+        return;
+      }
+      if (picked.cancelled || !picked.path) return;
+      if (picked.in_workspace && picked.relative_path) {
+        pathInp.value = ensureDmm(picked.relative_path);
+      } else if (confirm(tr("switchWorkspaceForSave").replace("{path}", picked.path))) {
+        const ws = await switchWorkspacePath(ensureDmm(picked.path));
+        await fetchProjectIndex(true);
+        if (ws.relative_path) {
+          pathInp.value = ensureDmm(ws.relative_path);
+        }
+        toast(tr("workspaceSwitched").replace("{path}", ws.workspace_root));
+      }
+    });
+
     const d = modal(
       tr("newMapTitle"),
       form(
@@ -1784,7 +2011,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           grid(field(tr("width"), wInp), field(tr("height"), hInp)),
           field(tr("zLevelsCount"), zInp),
           grid(field(tr("turfDefault"), turfInp), field(tr("areaDefault"), areaInp)),
-          !api.demo && field(tr("saveToWorkspace"), pathInp),
+          !api.demo && field(tr("saveToWorkspace"), row(pathInp, browseSaveBtn)),
         ],
         async () => {
           if (doc.dirty && !confirm(tr("discard"))) return;

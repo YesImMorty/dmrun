@@ -23,6 +23,9 @@ pub struct DesktopSsoCallback {
     pub token: String,
     pub key: String,
     pub ckey: String,
+    pub passport: Option<String>,
+    pub kind: Option<String>,
+    pub provider: Option<String>,
 }
 
 pub struct DesktopSsoListener {
@@ -137,13 +140,28 @@ impl DesktopSsoListener {
                             body.len()
                         );
                         let _ = stream.write_all(reply.as_bytes()).await;
-                        if let Some(Fields { token, key, ckey, .. }) = callback {
+                        if let Some(Fields {
+                            token,
+                            key,
+                            ckey,
+                            passport,
+                            kind,
+                            provider,
+                            ..
+                        }) = callback
+                        {
                             if !task_cancelled.load(Ordering::SeqCst) {
+                                let passport_opt = (!passport.trim().is_empty()).then_some(passport);
+                                let kind_opt = (!kind.trim().is_empty()).then_some(kind);
+                                let provider_opt = (!provider.trim().is_empty()).then_some(provider);
                                 let _ = sender.send(DesktopSsoCallback {
                                     server_address: address.clone(),
                                     token,
                                     key,
                                     ckey,
+                                    passport: passport_opt,
+                                    kind: kind_opt,
+                                    provider: provider_opt,
                                 });
                             }
                             return true;
@@ -246,11 +264,18 @@ impl DesktopSsoListener {
 #[derive(Deserialize)]
 struct Fields {
     state: String,
+    #[serde(default)]
     token: String,
     #[serde(default)]
     key: String,
     #[serde(default)]
     ckey: String,
+    #[serde(default)]
+    passport: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    provider: String,
 }
 
 async fn read_request(
@@ -300,9 +325,12 @@ async fn read_request(
             url::form_urlencoded::parse(bytes).into_owned().collect();
         Ok(Fields {
             state: m.remove("state").ok_or("403 Forbidden")?,
-            token: m.remove("token").ok_or(BAD)?,
+            token: m.remove("token").unwrap_or_default(),
             key: m.remove("key").unwrap_or_default(),
             ckey: m.remove("ckey").unwrap_or_default(),
+            passport: m.remove("passport").unwrap_or_default(),
+            kind: m.remove("kind").unwrap_or_default(),
+            provider: m.remove("provider").unwrap_or_default(),
         })
     };
     let f = match method {
@@ -327,7 +355,7 @@ async fn read_request(
     #[allow(deprecated)]
     ring::constant_time::verify_slices_are_equal(expected.as_bytes(), f.state.as_bytes())
         .map_err(|_| "403 Forbidden")?;
-    if f.token.trim().is_empty() {
+    if f.token.trim().is_empty() && f.passport.trim().is_empty() {
         return Err(BAD);
     }
     Ok(f)

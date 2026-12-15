@@ -1,4 +1,5 @@
 import { type AtlasManager, type ResolvedVisual, type SpriteEntry, resolveTypeMeta } from "./atlas";
+import { isBuiltinIcon } from "./builtin-sprites";
 import {
   areaHueRgba,
   categoryPlaceholderRgba,
@@ -737,7 +738,7 @@ export class WebGLMapRenderer {
     prefab: PrefabDto,
     visual: ResolvedVisual,
   ): Array<{ sprite: SpriteEntry | undefined; dx: number; dy: number }> {
-    const index = this._atlas.getIndex();
+    const index = isBuiltinIcon(visual.icon) ? undefined : this._atlas.getIndex();
     if (!visual.gagsConfig && visual.icon) {
       const overlays = resolveSmoothing(source, x, y, prefab, index);
       if (overlays && overlays.length > 0) {

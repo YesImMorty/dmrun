@@ -2179,6 +2179,46 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
   height: 36px;
   font-size: 13px;
 }
+.dm-hub-ext-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dm-hub-ext-btn {
+  width: 100%;
+  min-height: 34px;
+  font-size: 12.5px;
+  justify-content: center;
+}
+.dm-auth-tier-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: .02em;
+}
+.dm-auth-tier-divider::before,
+.dm-auth-tier-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.dm-sso-domains {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dm-sso-domain-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 
 .dm-hub-account-card {
   display: flex;

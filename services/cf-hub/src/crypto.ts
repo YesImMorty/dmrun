@@ -93,10 +93,16 @@ export interface HubEnv {
   BYOND_VERIFIER_SECRET?: string;
   MIRROR_FORWARD_SECRET?: string;
   MIRROR_REGISTER_SECRET?: string;
+  // Optional generic External Community SSO / OAuth2-OIDC IdP configuration (zero hardcoded brands):
+  //   - EXTERNAL_SSO_PROVIDERS_JSON: non-secret JSON array of ExternalSsoProviderConfig
+  //   - EXTERNAL_SSO_SECRETS_JSON: Wrangler secret JSON object mapping provider id -> secret
+  EXTERNAL_SSO_PROVIDERS_JSON?: string;
+  EXTERNAL_SSO_SECRETS_JSON?: string;
   // Optional test-only hooks (never set in production Workers)
   now?: () => number;
   fetchReleaseUpstream?: typeof fetch;
   fetchClaimProbe?: typeof fetch;
+  fetchExternalSso?: typeof fetch;
 }
 
 export interface PassportClaims {

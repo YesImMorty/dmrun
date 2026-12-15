@@ -9,6 +9,8 @@ import type { PrefabDto, ProjectIndexV2, VarEntry } from "./project-types";
 import { tr } from "./copy";
 
 const POLL_INTERVAL_MS = 1500;
+const START_REQUEST_TIMEOUT_MS = 25_000;
+const STOP_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_CAPTURE_DIM = 64;
 
 export type LiveSessionPhase = "idle" | "booting" | "ready" | "error";
@@ -20,6 +22,10 @@ export interface LiveStatusResponse {
   paused?: boolean;
   running?: boolean;
   tick?: number;
+  ticks?: number;
+  tick_count?: number;
+  exit_code?: number | null;
+  elapsed_ms?: number;
   http_url?: string | null;
   target_url?: string | null;
   url?: string | null;
@@ -256,6 +262,7 @@ export class LiveMappingController {
   private selectedSnapshot = "";
   private checkpointSeq = 1;
   private busyAction = false;
+  private stopping = false;
   private checkedInitialStatus = false;
 
   // Attach form persisted inputs
@@ -263,9 +270,14 @@ export class LiveMappingController {
   private attachTokenValue = "";
   private checkpointInputValue = "";
 
-  // Polling state
+  // Polling & boot timing state
   private pollTimer = 0;
   private pollInFlight = false;
+  private bootElapsedTimer = 0;
+  private bootStartedAtMs = 0;
+  private elapsedMs = 0;
+  private startAbortCtrl: AbortController | null = null;
+  private sessionOpSeq = 0;
 
   // Split-pane iframe element (kept alive across bar re-renders!)
   private iframeEl: HTMLIFrameElement;
@@ -287,6 +299,7 @@ export class LiveMappingController {
   private renderedPhase: LiveSessionPhase | null = null;
   private statusPillEl: HTMLElement | null = null;
   private pushBtnEl: HTMLButtonElement | null = null;
+  private bootPillEl: HTMLElement | null = null;
   private bootTailEl: HTMLElement | null = null;
   private bootLogsEl: HTMLElement | null = null;
   // Live VV persistent DOM sections
@@ -355,6 +368,9 @@ export class LiveMappingController {
 
     signal.addEventListener("abort", () => {
       this.stopPolling();
+      this.stopBootTimer();
+      this.startAbortCtrl?.abort();
+      this.startAbortCtrl = null;
     }, { once: true });
 
     this.renderBar();
@@ -522,18 +538,108 @@ export class LiveMappingController {
     }
   }
 
+  private startBootTimer(): void {
+    if (this.bootElapsedTimer || this.signal.aborted) return;
+    this.bootElapsedTimer = window.setInterval(() => {
+      if (this.signal.aborted || this.phase !== "booting") {
+        this.stopBootTimer();
+        return;
+      }
+      if (this.bootPillEl) {
+        this.bootPillEl.textContent = this.formatBootPillText();
+      }
+    }, 1000);
+  }
+
+  private stopBootTimer(): void {
+    if (this.bootElapsedTimer) {
+      clearInterval(this.bootElapsedTimer);
+      this.bootElapsedTimer = 0;
+    }
+  }
+
+  private formatBootPillText(): string {
+    const ms = this.bootStartedAtMs > 0
+      ? Math.max(this.elapsedMs, Date.now() - this.bootStartedAtMs)
+      : this.elapsedMs;
+    const secs = Math.max(0, Math.floor(ms / 1000));
+    return `${tr("liveBooting")} (${secs}s)`;
+  }
+
+  private createTimedSignal(timeoutMs: number): {
+    controller: AbortController;
+    isTimedOut: () => boolean;
+    cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort();
+    if (this.signal.aborted) {
+      controller.abort();
+    } else {
+      this.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    return {
+      controller,
+      isTimedOut: () => timedOut,
+      cleanup: () => {
+        clearTimeout(timer);
+        this.signal.removeEventListener("abort", onParentAbort);
+      },
+    };
+  }
+
   private applyStatus(resp: LiveStatusResponse): void {
     const rawState = (resp.state ?? resp.status ?? "").toLowerCase();
     const prevPhase = this.phase;
 
-    if (rawState === "error" || rawState === "failed" || resp.error) {
+    const logs = resp.boot_logs ?? resp.logs;
+    if (Array.isArray(logs)) {
+      this.bootLogs = logs.slice(-200);
+    }
+
+    if (rawState === "exited") {
+      this.phase = "error";
+      this.errorMsg = resp.error
+        || (resp.exit_code !== undefined && resp.exit_code !== null
+          ? `Live VM exited (code ${resp.exit_code})`
+          : tr("liveStartError"));
+      this.stopPolling();
+      this.stopBootTimer();
+      this.bootStartedAtMs = 0;
+      this.elapsedMs = 0;
+      if (this.splitOpen) {
+        this.splitOpen = false;
+        this.splitPaneEl.hidden = true;
+        this.splitResizerEl.hidden = true;
+      }
+    } else if (rawState === "error" || rawState === "failed" || resp.error) {
       this.phase = "error";
       this.errorMsg = resp.error || tr("liveStartError");
       this.stopPolling();
+      this.stopBootTimer();
+      this.bootStartedAtMs = 0;
+      this.elapsedMs = 0;
+      if (this.splitOpen) {
+        this.splitOpen = false;
+        this.splitPaneEl.hidden = true;
+        this.splitResizerEl.hidden = true;
+      }
     } else if (rawState === "starting" || rawState === "booting" || rawState === "compiling") {
       this.phase = "booting";
       this.errorMsg = "";
+      if (typeof resp.elapsed_ms === "number" && Number.isFinite(resp.elapsed_ms) && resp.elapsed_ms >= 0) {
+        this.elapsedMs = resp.elapsed_ms;
+        this.bootStartedAtMs = Date.now() - resp.elapsed_ms;
+      } else if (!this.bootStartedAtMs) {
+        this.bootStartedAtMs = Date.now();
+      }
       this.startPolling();
+      this.startBootTimer();
     } else if (
       rawState === "ready" ||
       rawState === "paused" ||
@@ -542,11 +648,17 @@ export class LiveMappingController {
     ) {
       this.phase = "ready";
       this.errorMsg = "";
+      this.stopBootTimer();
+      this.bootStartedAtMs = 0;
+      this.elapsedMs = 0;
       this.startPolling();
     } else {
       this.phase = "idle";
       this.errorMsg = "";
       this.stopPolling();
+      this.stopBootTimer();
+      this.bootStartedAtMs = 0;
+      this.elapsedMs = 0;
       if (this.splitOpen) {
         this.splitOpen = false;
         this.splitPaneEl.hidden = true;
@@ -562,8 +674,9 @@ export class LiveMappingController {
       this.paused = false;
     }
 
-    if (typeof resp.tick === "number" && Number.isFinite(resp.tick)) {
-      this.tick = resp.tick;
+    const nextTick = resp.tick ?? resp.ticks ?? resp.tick_count;
+    if (typeof nextTick === "number" && Number.isFinite(nextTick)) {
+      this.tick = nextTick;
     }
 
     const nextUrl = safeHttpUrl(resp.http_url ?? resp.target_url ?? resp.url);
@@ -573,11 +686,6 @@ export class LiveMappingController {
       this.httpUrl = "";
       this.iframeLoadedUrl = "";
       this.iframeEl.src = "about:blank";
-    }
-
-    const logs = resp.boot_logs ?? resp.logs;
-    if (Array.isArray(logs)) {
-      this.bootLogs = logs.slice(-200);
     }
 
     const snaps = resp.snapshots ?? resp.checkpoints;
@@ -616,15 +724,16 @@ export class LiveMappingController {
 
   async fetchStatus(silent = false): Promise<void> {
     if (this.pollInFlight || this.signal.aborted || api.demo) return;
+    const opSeq = this.sessionOpSeq;
     this.pollInFlight = true;
     try {
       const resp = await api.request<LiveStatusResponse>("atelier/live/status", {
         signal: this.signal,
       });
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
       this.applyStatus(resp ?? {});
     } catch (err) {
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
       if (!silent) {
         const status = (err as { status?: number }).status;
         if (status === 404 || status === 501) {
@@ -637,15 +746,23 @@ export class LiveMappingController {
   }
 
   async startManaged(): Promise<void> {
-    if (this.busyAction) return;
+    if (this.busyAction || this.stopping) return;
     if (api.demo) {
       toast(tr("liveDemoUnavailable"), true);
       return;
     }
+    const opSeq = ++this.sessionOpSeq;
+    const timed = this.createTimedSignal(START_REQUEST_TIMEOUT_MS);
+    this.startAbortCtrl = timed.controller;
+
     this.busyAction = true;
     this.errorMsg = "";
+    this.bootLogs = [];
+    this.bootStartedAtMs = Date.now();
+    this.elapsedMs = 0;
     this.phase = "booting";
     this.logsExpanded = true;
+    this.startBootTimer();
     this.renderBar();
     this.cb.onStateChanged();
     try {
@@ -658,30 +775,39 @@ export class LiveMappingController {
           ...(doc.path ? { map_path: doc.path } : {}),
           start_paused: true,
         },
-        signal: this.signal,
+        signal: timed.controller.signal,
       });
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
       this.applyStatus(resp ?? { state: "booting" });
       if (this.phase === "booting" || this.phase === "ready") {
         this.startPolling();
+        toast(tr("liveStartedToast"));
       }
-      toast(tr("liveStartedToast"));
     } catch (err) {
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
       this.phase = "error";
-      this.errorMsg = (err as Error).message || tr("liveStartError");
+      this.errorMsg = timed.isTimedOut()
+        ? `Live start request timed out after ${Math.round(START_REQUEST_TIMEOUT_MS / 1000)}s — check Studio logs or workspace .dme and retry.`
+        : (err as Error).message || tr("liveStartError");
       this.stopPolling();
+      this.stopBootTimer();
       toast(this.errorMsg, true);
     } finally {
-      this.busyAction = false;
-      this.renderBar();
-      this.renderVvPanel();
-      this.cb.onStateChanged();
+      timed.cleanup();
+      if (this.startAbortCtrl === timed.controller) {
+        this.startAbortCtrl = null;
+      }
+      if (opSeq === this.sessionOpSeq) {
+        this.busyAction = false;
+        this.renderBar();
+        this.renderVvPanel();
+        this.cb.onStateChanged();
+      }
     }
   }
 
   async attachExisting(): Promise<void> {
-    if (this.busyAction) return;
+    if (this.busyAction || this.stopping) return;
     if (api.demo) {
       toast(tr("liveDemoUnavailable"), true);
       return;
@@ -691,9 +817,17 @@ export class LiveMappingController {
       toast(tr("liveAttachUrlHint"), true);
       return;
     }
+    const opSeq = ++this.sessionOpSeq;
+    const timed = this.createTimedSignal(START_REQUEST_TIMEOUT_MS);
+    this.startAbortCtrl = timed.controller;
+
     this.busyAction = true;
     this.errorMsg = "";
+    this.bootLogs = [];
+    this.bootStartedAtMs = Date.now();
+    this.elapsedMs = 0;
     this.phase = "booting";
+    this.startBootTimer();
     this.renderBar();
     this.cb.onStateChanged();
     try {
@@ -703,49 +837,69 @@ export class LiveMappingController {
           target_url: targetUrl,
           ...(this.attachTokenValue.trim() ? { admin_token: this.attachTokenValue.trim() } : {}),
         },
-        signal: this.signal,
+        signal: timed.controller.signal,
       });
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
       this.applyStatus(resp ?? { state: "ready", http_url: targetUrl });
       if (this.phase === "booting" || this.phase === "ready") {
         this.startPolling();
+        toast(tr("liveAttachedToast"));
       }
-      toast(tr("liveAttachedToast"));
     } catch (err) {
-      if (this.signal.aborted) return;
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
       this.phase = "error";
-      this.errorMsg = (err as Error).message || tr("liveStartError");
+      this.errorMsg = timed.isTimedOut()
+        ? `Live attach request timed out after ${Math.round(START_REQUEST_TIMEOUT_MS / 1000)}s.`
+        : (err as Error).message || tr("liveStartError");
       this.stopPolling();
+      this.stopBootTimer();
       toast(this.errorMsg, true);
     } finally {
-      this.busyAction = false;
-      this.renderBar();
-      this.renderVvPanel();
-      this.cb.onStateChanged();
+      timed.cleanup();
+      if (this.startAbortCtrl === timed.controller) {
+        this.startAbortCtrl = null;
+      }
+      if (opSeq === this.sessionOpSeq) {
+        this.busyAction = false;
+        this.renderBar();
+        this.renderVvPanel();
+        this.cb.onStateChanged();
+      }
     }
   }
 
   async stop(): Promise<void> {
+    if (this.stopping) return;
+    this.sessionOpSeq++;
+    this.stopping = true;
     this.stopPolling();
+    this.stopBootTimer();
+    this.startAbortCtrl?.abort();
+    this.startAbortCtrl = null;
     this.busyAction = true;
     this.renderBar();
+    const timed = this.createTimedSignal(STOP_REQUEST_TIMEOUT_MS);
     try {
       if (!api.demo) {
         await api.request("atelier/live/stop", {
           method: "POST",
           body: {},
-          signal: this.signal,
+          signal: timed.controller.signal,
         });
       }
     } catch (err) {
-      if (!this.signal.aborted) {
+      if (!this.signal.aborted && !timed.isTimedOut()) {
         toast((err as Error).message || tr("error"), true);
       }
     } finally {
+      timed.cleanup();
+      this.stopping = false;
       this.busyAction = false;
       this.phase = "idle";
       this.paused = true;
       this.tick = 0;
+      this.bootStartedAtMs = 0;
+      this.elapsedMs = 0;
       this.httpUrl = "";
       this.iframeLoadedUrl = "";
       this.iframeEl.src = "about:blank";
@@ -781,7 +935,8 @@ export class LiveMappingController {
       if (this.signal.aborted) return undefined;
       if (resp && typeof resp === "object") {
         if (typeof resp.paused === "boolean") this.paused = resp.paused;
-        if (typeof resp.tick === "number") this.tick = resp.tick;
+        const nextTick = resp.tick ?? resp.ticks ?? resp.tick_count;
+        if (typeof nextTick === "number" && Number.isFinite(nextTick)) this.tick = nextTick;
         if (Array.isArray(resp.snapshots)) this.snapshots = resp.snapshots;
       }
       if (successMsg) toast(successMsg);
@@ -1081,6 +1236,9 @@ export class LiveMappingController {
         return;
       }
       if (this.phase === "booting" && this.bootTailEl) {
+        if (this.bootPillEl) {
+          this.bootPillEl.textContent = this.formatBootPillText();
+        }
         this.bootTailEl.textContent = this.bootLogs[this.bootLogs.length - 1] ?? "";
         if (this.bootLogsEl) {
           this.bootLogsEl.textContent = this.bootLogs.length ? this.bootLogs.join("\n") : tr("liveBootingWait");
@@ -1093,6 +1251,7 @@ export class LiveMappingController {
     this.renderedPhase = this.phase;
     this.statusPillEl = null;
     this.pushBtnEl = null;
+    this.bootPillEl = null;
     this.bootTailEl = null;
     this.bootLogsEl = null;
     this.barEl.dataset.phase = this.phase;
@@ -1176,14 +1335,16 @@ export class LiveMappingController {
 
       const stopBtn = el("button", "wb-live-btn danger", tr("liveStop"));
       stopBtn.type = "button";
-      stopBtn.disabled = this.busyAction;
+      stopBtn.disabled = this.stopping;
       stopBtn.onclick = () => void this.stop();
 
+      const bootPill = el("span", "wb-live-pill is-booting", this.formatBootPillText());
       const logText = this.bootLogs.length ? this.bootLogs.join("\n") : tr("liveBootingWait");
       const tailEl = el("span", "wb-live-boot-tail mono", this.bootLogs[this.bootLogs.length - 1] ?? "");
       const logsDrawer = this.logsExpanded
         ? el("pre", "wb-live-logs mono", logText)
         : null;
+      this.bootPillEl = bootPill;
       this.bootTailEl = tailEl;
       this.bootLogsEl = logsDrawer;
 
@@ -1191,7 +1352,7 @@ export class LiveMappingController {
         "div",
         "wb-live-bar-row",
         el("span", "wb-live-spinner"),
-        el("span", "wb-live-pill is-booting", tr("liveBooting")),
+        bootPill,
         tailEl,
         el("span", "wb-live-spacer"),
         logToggleBtn,

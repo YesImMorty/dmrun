@@ -1695,6 +1695,22 @@ export async function startAuth(
           try {
             const session = await api<Session>('sso/exchange', { code: feedbackReturn.code }, '', AbortSignal.timeout(4000));
             save(session);
+            try {
+              const hist = document.defaultView?.history ?? globalThis.history;
+              const params = new URLSearchParams(location.search);
+              const hadSsoQuery = params.has('sso-code') || params.has('sso-error')
+                || params.has('sso_code') || params.has('sso_error');
+              if (hadSsoQuery) {
+                params.delete('sso-code');
+                params.delete('sso-error');
+                params.delete('sso_code');
+                params.delete('sso_error');
+              }
+              if ((hadSsoQuery || location.hash) && hist?.replaceState) {
+                const nextSearch = params.toString();
+                hist.replaceState(hist.state, '', location.pathname + (nextSearch ? `?${nextSearch}` : ''));
+              }
+            } catch { /* ignore history restrictions */ }
             onAuthenticated(session);
             return;
           } catch (err) {

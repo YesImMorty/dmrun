@@ -48,6 +48,7 @@ import {
   type ReleaseHistoryItem,
   type ReleasesState,
   type HubByondPendingState,
+  type HubExternalPendingState,
   type LauncherStateSnapshot,
   type LauncherHostAdapter,
   type LauncherAppOptions,
@@ -57,6 +58,10 @@ import {
   resolveHeroArtUrl,
   normalizeHubAccount,
   normalizeHubByondPending,
+  normalizeHubExternalProviders,
+  normalizeHubExternalPending,
+  normalizeSsoDomainSessions,
+  canonicalSsoDomainKey,
   displayHostWithPort,
   normalizeHttpBase,
   buildDmrunStudioProtocolUrl,
@@ -154,6 +159,8 @@ export class LauncherApp {
   private remoteStudioUrl = '';
   private remoteStudioToken = '';
   private workspaceInput = '';
+  private playerName = '';
+  private lastPickedSeq = 0;
 
   // Home Hero carousel auto-rotation state
   private readonly heroRotateIntervalMs: number;
@@ -818,6 +825,9 @@ export class LauncherApp {
     if (Array.isArray(msg.directoryMirrors) && msg.directoryMirrors.length > 0) {
       this.directoryMirrors = msg.directoryMirrors;
     }
+    if (typeof msg.playerName === 'string') {
+      this.playerName = msg.playerName.trim();
+    }
     this.settingsOverlay?.applySettingsState(msg);
     this.render();
     this.syncEmbeddedStudioContext();
@@ -825,6 +835,7 @@ export class LauncherApp {
 
   applyLauncherState(next: LauncherStateSnapshot): void {
     const previous = this.state.directory;
+    const prevWorkspace = this.state.studio.workspace;
     const loaded = next.directory && !next.directory.loading && !next.directory.error;
     if (loaded && (previous.loading || (!this.directorySyncedAt && next.directory.servers?.length))) {
       this.directorySyncedAt = new Date();
@@ -832,15 +843,28 @@ export class LauncherApp {
     const rawNext = next as LauncherStateSnapshot & {
       hub_account?: unknown;
       hub_byond_pending?: unknown;
+      hub_external_providers?: unknown;
+      hub_external_pending?: unknown;
+      sso_domains?: unknown;
     };
     const nextHubAccount = normalizeHubAccount(rawNext.hubAccount ?? rawNext.hub_account);
     const nextHubPending = normalizeHubByondPending(rawNext.hubByondPending ?? rawNext.hub_byond_pending);
+    const nextHubExtProviders = normalizeHubExternalProviders(
+      rawNext.hubExternalProviders ?? rawNext.hub_external_providers,
+    );
+    const nextHubExtPending = normalizeHubExternalPending(
+      rawNext.hubExternalPending ?? rawNext.hub_external_pending,
+    );
+    const nextSsoDomains = normalizeSsoDomainSessions(rawNext.ssoDomains ?? rawNext.sso_domains);
     this.stationCache = undefined;
     this.state = {
       ...defaultLauncherState(),
       ...next,
       hubAccount: nextHubAccount,
       hubByondPending: nextHubPending,
+      hubExternalProviders: nextHubExtProviders,
+      hubExternalPending: nextHubExtPending,
+      ssoDomains: nextSsoDomains,
       directory: { ...defaultLauncherState().directory, ...(next.directory ?? {}) },
       local: { ...defaultLauncherState().local, ...(next.local ?? {}) },
       studio: {
@@ -870,7 +894,13 @@ export class LauncherApp {
         this.tab = this.adapter.mode === 'web' ? 'home' : initTab;
       }
     }
-    if (!this.workspaceInput && this.state.studio.workspace) {
+    if (next.pickedPath && typeof next.pickedPath.seq === 'number' && next.pickedPath.seq > this.lastPickedSeq) {
+      this.lastPickedSeq = next.pickedPath.seq;
+      if (next.pickedPath.target === 'studio_workspace' && next.pickedPath.path) {
+        this.workspaceInput = next.pickedPath.path;
+      }
+    }
+    if (this.state.studio.workspace && (!this.workspaceInput || this.state.studio.workspace !== prevWorkspace)) {
       this.workspaceInput = this.state.studio.workspace;
     }
     if (!this.remoteStudioUrl && this.state.studio.remoteUrl) {
@@ -1163,8 +1193,31 @@ export class LauncherApp {
     return raw;
   }
 
+  applyPickedPath(msg: { target: string; path: string }): void {
+    const picked = (msg.path ?? '').trim();
+    if (!picked) return;
+    if (msg.target === 'studio_workspace') {
+      this.workspaceInput = picked;
+      this.state.studio.workspace = picked;
+      this.renderBody();
+    } else if (msg.target === 'local_dir') {
+      this.state.local.dir = picked;
+      this.renderBody();
+    }
+  }
+
   applyAuthFeedback(msg: LauncherAuthFeedbackMsg): void {
     const formatted = this.formatAuthFeedbackMessage(msg);
+    if (msg.closeModal) {
+      if (this.authModalAddress !== null) {
+        this.closeModals(false);
+      }
+      this.authFeedback = null;
+      if (formatted) {
+        this.showToast(formatted, msg.isError ? 'error' : 'success');
+      }
+      return;
+    }
     if (msg.openModal) {
       const target = normalizeHttpBase(msg.address ?? '') || (msg.address ?? '').trim();
       if (this.authModalAddress === null || (target && this.authModalAddress !== target)) {
@@ -1282,7 +1335,8 @@ export class LauncherApp {
     this.showToast(this.t('studioOpened'), 'success');
   }
 
-  closeModals(): void {
+  closeModals(notifyHost = true): void {
+    const wasAuthModal = this.authModalAddress !== null;
     this.authModalAddress = null;
     this.quickOpen = false;
     this.studioModalPersona = null;
@@ -1300,6 +1354,9 @@ export class LauncherApp {
     this.modalBackEl.replaceChildren();
     this.refreshQuickList = undefined;
     this.authViewSnapshot = '';
+    if (wasAuthModal && notifyHost) {
+      this.adapter.closeAuthModal?.();
+    }
     const target = this.modalReturnFocus;
     this.modalReturnFocus = null;
     if (target?.isConnected) target.focus({ preventScroll: true });
@@ -1683,7 +1740,7 @@ export class LauncherApp {
   private renderTitlebar(): void {
     const snapshot = JSON.stringify([this.state.presetBrand?.name, this.state.version, this.releases.version,
       this.locale, this.themeMode, resolveEffectiveTheme(this.themeMode, this.win), this.tab, this.openMenu,
-      this.windowMaximized, this.hasAnySession(), this.state.hubAccount]);
+      this.windowMaximized, this.hasAnySession(), this.state.hubAccount, this.state.ssoDomains, this.playerName]);
     if (snapshot === this.titlebarSnapshot) return;
     this.titlebarSnapshot = snapshot;
     const priorFocus = this.barEl.contains(this.doc.activeElement) ? this.doc.activeElement?.id : null;
@@ -1780,7 +1837,14 @@ export class LauncherApp {
     const searchBtn = mkIconBtn('dm-lbar-search', this.t('searchTip'), ICONS.search, () => this.openQuickConnect());
     const anySession = this.hasAnySession();
     const hubAccount = this.state.hubAccount ?? null;
-    const anySignedIn = anySession || Boolean(hubAccount);
+    const ssoDomains = this.state.ssoDomains ?? [];
+    const anySignedIn = anySession || Boolean(hubAccount) || ssoDomains.length > 0;
+    const ssoDomainName = !hubAccount && ssoDomains.length > 0
+      ? (ssoDomains[0].key || ssoDomains[0].ckey || '')
+      : '';
+    const sessionPlayerName = anySignedIn && !hubAccount
+      ? (ssoDomainName || (this.playerName && !/^spaceman$/i.test(this.playerName) ? this.playerName : this.t('signedIn')))
+      : '';
     const openAccount = () => {
       const target = this.selectedAddress || this.directAddress || this.buildUnifiedStations()[0]?.httpBase || '';
       this.openAuthModal(target);
@@ -1789,28 +1853,21 @@ export class LauncherApp {
       ? (hubAccount.byondVerified
           ? (hubAccount.byondDisplayKey || hubAccount.key)
           : (hubAccount.key.endsWith('@dmrun') ? hubAccount.key : `${hubAccount.key}@dmrun`))
-      : this.t('accountPillLabel');
-    let accountBtn: HTMLButtonElement;
-    if (this.adapter.mode === 'web') {
-      accountBtn = this.doc.createElement('button');
-      accountBtn.id = 'dm-lbar-account';
-      accountBtn.type = 'button';
-      accountBtn.className = 'dm-btn dm-btn-sm dm-lbar-account dm-lbar-account-pill';
-      accountBtn.title = hubAccount ? `${this.t('accountTip')} · ${accountLabel}` : this.t('accountTip');
-      accountBtn.setAttribute('aria-label', accountBtn.title);
-      const ico = this.doc.createElement('span');
-      ico.style.display = 'inline-flex';
-      this.setIcon(ico, ICONS.account);
-      const txt = this.doc.createElement('span');
-      txt.className = 'dm-lbar-account-label';
-      txt.textContent = accountLabel;
-      accountBtn.append(ico, txt);
-      accountBtn.addEventListener('click', openAccount);
-    } else {
-      const tip = hubAccount ? `${this.t('accountTip')} · ${accountLabel}` : this.t('accountTip');
-      accountBtn = mkIconBtn('dm-lbar-account', tip, ICONS.account, openAccount);
-      accountBtn.classList.add('dm-lbar-account');
-    }
+      : (sessionPlayerName || this.t('accountPillLabel'));
+    const accountBtn = this.doc.createElement('button');
+    accountBtn.id = 'dm-lbar-account';
+    accountBtn.type = 'button';
+    accountBtn.className = 'dm-btn dm-btn-sm dm-lbar-account dm-lbar-account-pill';
+    accountBtn.title = anySignedIn ? `${this.t('accountTip')} · ${accountLabel}` : this.t('accountTip');
+    accountBtn.setAttribute('aria-label', accountBtn.title);
+    const ico = this.doc.createElement('span');
+    ico.style.display = 'inline-flex';
+    this.setIcon(ico, ICONS.account);
+    const txt = this.doc.createElement('span');
+    txt.className = 'dm-lbar-account-label';
+    txt.textContent = accountLabel;
+    accountBtn.append(ico, txt);
+    accountBtn.addEventListener('click', openAccount);
     accountBtn.dataset.signedIn = String(anySignedIn);
 
     // 7-language picker button with canonical 文/A icon + dropdown popover
@@ -3757,10 +3814,50 @@ export class LauncherApp {
       dirRow.style.gap = '6px';
       dirRow.style.flexWrap = 'wrap';
       const dirInput = this.doc.createElement('input');
+      dirInput.id = 'dm-local-dir-input';
       dirInput.className = 'dm-input';
       dirInput.style.flex = '1 1 200px';
       dirInput.placeholder = this.t('folderPh');
       dirInput.value = this.state.local.dir || '';
+      dirInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') this.adapter.scanLocal({ dir: dirInput.value });
+      });
+      const browseDirBtn = this.doc.createElement('button');
+      browseDirBtn.id = 'dm-local-dir-browse';
+      browseDirBtn.type = 'button';
+      browseDirBtn.className = 'dm-btn dm-btn-sm';
+      const browseDirIco = this.doc.createElement('span');
+      browseDirIco.style.display = 'inline-flex';
+      this.setIcon(browseDirIco, ICONS.folder);
+      const browseDirTxt = this.doc.createElement('span');
+      browseDirTxt.textContent = this.t('browseFolder');
+      browseDirBtn.append(browseDirIco, browseDirTxt);
+      browseDirBtn.addEventListener('click', () => {
+        this.adapter.pickPath?.({
+          target: 'local_dir',
+          kind: 'folder',
+          initialDir: dirInput.value.trim() || this.state.local.dir || undefined,
+        });
+      });
+      const pickDmeBtn = this.doc.createElement('button');
+      pickDmeBtn.id = 'dm-local-dme-pick';
+      pickDmeBtn.type = 'button';
+      pickDmeBtn.className = 'dm-btn dm-btn-primary dm-btn-sm';
+      const pickDmeIco = this.doc.createElement('span');
+      pickDmeIco.style.display = 'inline-flex';
+      this.setIcon(pickDmeIco, ICONS.file);
+      const pickDmeTxt = this.doc.createElement('span');
+      pickDmeTxt.textContent = this.t('pickDmeFile');
+      pickDmeBtn.append(pickDmeIco, pickDmeTxt);
+      pickDmeBtn.addEventListener('click', () => {
+        this.adapter.pickPath?.({
+          target: 'local_dme',
+          kind: 'dme',
+          initialDir: dirInput.value.trim() || this.state.local.dir || undefined,
+          port: this.localPort,
+          lenient: this.localLenient,
+        });
+      });
       const upBtn = this.doc.createElement('button');
       upBtn.type = 'button';
       upBtn.className = 'dm-btn dm-btn-sm';
@@ -3772,7 +3869,7 @@ export class LauncherApp {
       scanBtn.className = 'dm-btn dm-btn-sm';
       scanBtn.textContent = this.t('scanDir');
       scanBtn.addEventListener('click', () => this.adapter.scanLocal({ dir: dirInput.value }));
-      dirRow.append(dirInput, upBtn, scanBtn);
+      dirRow.append(dirInput, browseDirBtn, pickDmeBtn, upBtn, scanBtn);
 
       const optRow = this.doc.createElement('div');
       optRow.style.display = 'flex';
@@ -4101,12 +4198,29 @@ export class LauncherApp {
       wsIn.placeholder = this.t('workspacePh');
       wsIn.value = this.workspaceInput || st.workspace || '';
       wsIn.addEventListener('input', () => { this.workspaceInput = wsIn.value; });
+      const browseWsBtn = this.doc.createElement('button');
+      browseWsBtn.id = 'dm-studio-workspace-browse';
+      browseWsBtn.type = 'button';
+      browseWsBtn.className = 'dm-btn';
+      const browseWsIco = this.doc.createElement('span');
+      browseWsIco.style.display = 'inline-flex';
+      this.setIcon(browseWsIco, ICONS.folder);
+      const browseWsTxt = this.doc.createElement('span');
+      browseWsTxt.textContent = this.t('browseFolder');
+      browseWsBtn.append(browseWsIco, browseWsTxt);
+      browseWsBtn.addEventListener('click', () => {
+        this.adapter.pickPath?.({
+          target: 'studio_workspace',
+          kind: 'folder',
+          initialDir: wsIn.value.trim() || st.workspace || undefined,
+        });
+      });
       const scanB = this.doc.createElement('button');
       scanB.type = 'button';
       scanB.className = 'dm-btn';
       scanB.textContent = this.t('scanDir');
       scanB.addEventListener('click', () => this.adapter.refreshStudio({ workspace: wsIn.value }));
-      wsRow.append(wsIn, scanB);
+      wsRow.append(wsIn, browseWsBtn, scanB);
       topCard.append(wsRow);
 
       if ((st.detectedWorkspaces ?? []).length > 0) {
@@ -5043,7 +5157,8 @@ export class LauncherApp {
     const probe = this.getProbeFor(address);
     return JSON.stringify([address, this.authTab, this.serverSupportsPubkeyAuth(address, probe),
       probe?.authConfig, this.hasSessionFor(address), this.hasAnySession(), this.state.ssoPending?.address,
-      this.state.hubAccount, this.state.hubByondPending?.sessionId, this.state.localIdentityFingerprint]);
+      this.state.ssoDomains, this.state.hubAccount, this.state.hubByondPending?.sessionId,
+      this.state.hubExternalProviders, this.state.hubExternalPending?.sessionId, this.state.localIdentityFingerprint]);
   }
 
   private renderAuthModal(address: string): void {
@@ -5073,6 +5188,15 @@ export class LauncherApp {
 
     const body = this.doc.createElement('div');
     body.className = 'dm-modal-body';
+
+    // Tier 1 (Primary Unified Identity): DMRun Global Passport (BYOND One-Click + Hub External Community SSO + DMRun Account)
+    body.append(this.buildHubByondCard(base, probe, signedIn));
+
+    // Tier 2 Divider: Station & Community SSO (Plan B shared across sibling stations)
+    const stationDivider = this.doc.createElement('div');
+    stationDivider.className = 'dm-auth-tier-divider';
+    stationDivider.textContent = this.t('authStationSectionTitle');
+    body.append(stationDivider);
 
     // Target station input
     const targetRow = this.doc.createElement('div');
@@ -5145,9 +5269,6 @@ export class LauncherApp {
       body.append(box);
     }
 
-    // Prominent BYOND One-Click & DMRun Global Account Card
-    body.append(this.buildHubByondCard(base, probe, signedIn));
-
     // Dynamic Community SSO Section (server advertised + configured ssoProviders; ZERO hardcoded brands!)
     const ssoSection = this.doc.createElement('div');
     ssoSection.id = 'dm-auth-sso-section';
@@ -5161,8 +5282,47 @@ export class LauncherApp {
 
     const serverSso: ServerAuthSsoInfo | null | undefined = probe?.authConfig?.sso?.enabled ? probe.authConfig.sso : null;
     const matchedProviders = matchSsoProviders(base, this.ssoProviders);
-
     const isZh = this.locale === 'zh-Hans' || this.locale === 'zh-Hant';
+
+    // Plan B: Surface active shared Community SSO domain sessions (auto-reused across sibling stations!)
+    const activeDomains = this.state.ssoDomains ?? [];
+    if (activeDomains.length > 0) {
+      const targetDomainKey = canonicalSsoDomainKey(base, serverSso, matchedProviders[0]);
+      const sortedDomains = [...activeDomains].sort((a, b) => {
+        const aMatch = targetDomainKey && a.domainKey === targetDomainKey ? 0 : 1;
+        const bMatch = targetDomainKey && b.domainKey === targetDomainKey ? 0 : 1;
+        return aMatch - bMatch;
+      });
+      const domWrap = this.doc.createElement('div');
+      domWrap.id = 'dm-auth-sso-domains';
+      domWrap.className = 'dm-sso-domains';
+      for (const dom of sortedDomains) {
+        const domRow = this.doc.createElement('div');
+        domRow.className = 'dm-feedback-box ok dm-sso-domain-row';
+        const domLabel = (!isZh ? (dom.labelEn || dom.label) : dom.label) || 'SSO';
+        const domTxt = this.doc.createElement('span');
+        domTxt.textContent = this.t('ssoDomainActiveBadge')
+          .replace('{label}', domLabel)
+          .replace('{key}', dom.key || dom.ckey || 'SSO');
+        const domOut = this.doc.createElement('button');
+        domOut.type = 'button';
+        domOut.className = 'dm-btn dm-btn-danger dm-btn-sm';
+        domOut.dataset.ssoDomainLogout = dom.domainKey;
+        domOut.textContent = this.t('ssoDomainSignOut');
+        domOut.addEventListener('click', () => {
+          this.state.ssoDomains = (this.state.ssoDomains ?? []).filter((d) => d.domainKey !== dom.domainKey);
+          for (const st of dom.stations) this.clearLocalSession(st);
+          this.adapter.logoutSso(base, dom.domainKey);
+          this.renderTitlebar();
+          this.renderBody();
+          this.renderModal();
+        });
+        domRow.append(domTxt, domOut);
+        domWrap.append(domRow);
+      }
+      ssoSection.append(domWrap);
+    }
+
     const renderedIds = new Set<string>();
     if (serverSso) {
       const label = (!isZh ? (serverSso.labelEn || serverSso.label_en || serverSso.label) : serverSso.label) || 'SSO';
@@ -5411,6 +5571,65 @@ export class LauncherApp {
 
     const hubAccount = this.state.hubAccount ?? null;
     const hubPending = this.state.hubByondPending ?? null;
+    const hubExtProviders = this.state.hubExternalProviders ?? [];
+    const hubExtPending = this.state.hubExternalPending ?? null;
+    const isZh = this.locale === 'zh-Hans' || this.locale === 'zh-Hant';
+
+    const labelForExt = (pid: string): string => {
+      const found = hubExtProviders.find((p) => p.id === pid);
+      if (!found) return pid || 'SSO';
+      return (!isZh ? (found.labelEn || found.label_en || found.label) : found.label) || found.id;
+    };
+
+    const buildExtWaitBox = (pending: HubExternalPendingState): HTMLElement => {
+      const box = this.doc.createElement('div');
+      box.id = 'dm-hub-external-wait';
+      box.className = 'dm-byond-wait';
+      const topRow = this.doc.createElement('div');
+      topRow.className = 'dm-byond-wait-head';
+      const statusWrap = this.doc.createElement('div');
+      statusWrap.className = 'dm-byond-wait-status';
+      const pulse = this.doc.createElement('span');
+      pulse.className = 'dm-byond-pulse';
+      const statusText = this.doc.createElement('span');
+      statusText.textContent = this.t('hubExternalWaiting').replace('{label}', labelForExt(pending.providerId));
+      statusWrap.append(pulse, statusText);
+      const btns = this.doc.createElement('div');
+      btns.className = 'dm-byond-wait-btns';
+      if (/^https?:\/\//i.test(pending.authorizeUrl)) {
+        const reopen = this.doc.createElement('a');
+        reopen.id = 'dm-btn-hub-external-reopen';
+        reopen.className = 'dm-btn dm-btn-sm';
+        reopen.href = pending.authorizeUrl;
+        reopen.target = '_blank';
+        reopen.rel = 'noopener noreferrer';
+        reopen.textContent = this.t('hubExternalReopen');
+        reopen.addEventListener('click', (e) => {
+          if (this.adapter.mode === 'native') {
+            e.preventDefault();
+            this.adapter.openExternal(pending.authorizeUrl);
+          }
+        });
+        btns.append(reopen);
+      }
+      const cancelBtn = this.doc.createElement('button');
+      cancelBtn.id = 'dm-btn-hub-external-cancel';
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'dm-btn dm-btn-sm';
+      cancelBtn.textContent = this.t('cancel');
+      cancelBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.state.hubExternalPending = null;
+        this.authFeedback = null;
+        this.dispatchAuthSubmit({ kind: 'hub_external_cancel' });
+        this.renderModal();
+      });
+      btns.append(cancelBtn);
+      topRow.append(statusWrap, btns);
+      box.append(topRow);
+      return box;
+    };
 
     if (!hubAccount) {
       const head = this.doc.createElement('div');
@@ -5421,18 +5640,20 @@ export class LauncherApp {
       ico.className = 'dm-byond-ico';
       this.setIcon(ico, ICONS.bolt);
       const title = this.doc.createElement('strong');
-      title.textContent = this.t('byondOneClickTitle');
+      title.textContent = this.t('authPrimaryTitle');
       titleWrap.append(ico, title);
       head.append(titleWrap, this.makePill('dmrun.org', 'accent mono'));
 
       const desc = this.doc.createElement('p');
       desc.className = 'dm-byond-card-desc';
-      desc.textContent = this.t('byondOneClickDesc');
+      desc.textContent = this.t('authPrimaryDesc');
 
       card.append(head, desc);
 
       if (hubPending) {
         card.append(this.buildByondWaitBox(hubPending, base));
+      } else if (hubExtPending) {
+        card.append(buildExtWaitBox(hubExtPending));
       } else {
         const cta = this.doc.createElement('button');
         cta.id = 'dm-btn-byond-oneclick';
@@ -5453,11 +5674,36 @@ export class LauncherApp {
           });
         });
         card.append(cta);
+
+        if (hubExtProviders.length > 0) {
+          const extList = this.doc.createElement('div');
+          extList.id = 'dm-hub-external-providers';
+          extList.className = 'dm-hub-ext-list';
+          for (const p of hubExtProviders) {
+            const pLabel = (!isZh ? (p.labelEn || p.label_en || p.label) : p.label) || p.id;
+            const extBtn = this.doc.createElement('button');
+            extBtn.type = 'button';
+            extBtn.className = 'dm-btn dm-hub-ext-btn';
+            extBtn.dataset.hubExternalProvider = p.id;
+            extBtn.textContent = this.t('hubExternalBtn').replace('{label}', pLabel);
+            extBtn.addEventListener('click', () => {
+              this.authFeedback = null;
+              this.dispatchAuthSubmit({
+                kind: 'hub_external_start',
+                mode: 'login',
+                providerId: p.id,
+                ...(base ? { address: base } : {}),
+              });
+            });
+            extList.append(extBtn);
+          }
+          card.append(extList);
+        }
       }
       return card;
     }
 
-    // Signed in to Hub (BYOND One-Click verified and/or DMRun global account)
+    // Signed in to Hub (BYOND One-Click verified, Hub External SSO, and/or DMRun global account)
     const acctCard = this.doc.createElement('div');
     acctCard.id = 'dm-hub-account-card';
     acctCard.className = 'dm-hub-account-card';
@@ -5513,6 +5759,27 @@ export class LauncherApp {
       actions.append(bindToggle);
     }
 
+    if (hubExtProviders.length > 0 && !(hubExtPending && hubExtPending.mode === 'link')) {
+      for (const p of hubExtProviders) {
+        const pLabel = (!isZh ? (p.labelEn || p.label_en || p.label) : p.label) || p.id;
+        const linkBtn = this.doc.createElement('button');
+        linkBtn.type = 'button';
+        linkBtn.className = 'dm-btn dm-btn-sm';
+        linkBtn.dataset.hubExternalLink = p.id;
+        linkBtn.textContent = this.t('hubExternalLinkBtn').replace('{label}', pLabel);
+        linkBtn.addEventListener('click', () => {
+          this.authFeedback = null;
+          this.dispatchAuthSubmit({
+            kind: 'hub_external_start',
+            mode: 'link',
+            providerId: p.id,
+            ...(base ? { address: base } : {}),
+          });
+        });
+        actions.append(linkBtn);
+      }
+    }
+
     const stationSupportsPassport = Boolean(
       probe?.authConfig?.passportHub?.enabled ?? probe?.authConfig?.passport_hub?.enabled,
     );
@@ -5541,6 +5808,7 @@ export class LauncherApp {
     logoutBtn.addEventListener('click', () => {
       this.state.hubAccount = null;
       this.state.hubByondPending = null;
+      this.state.hubExternalPending = null;
       this.hubBindFormOpen = false;
       this.hubBindCode = '';
       this.hubBindPassword = '';
@@ -5554,6 +5822,9 @@ export class LauncherApp {
 
     if (!hubAccount.byondVerified && hubPending && hubPending.mode === 'link') {
       acctCard.append(this.buildByondWaitBox(hubPending, base));
+    }
+    if (hubExtPending && hubExtPending.mode === 'link') {
+      acctCard.append(buildExtWaitBox(hubExtPending));
     }
 
     if (hubAccount.byondVerified && !hubAccount.hasDmrunAccount && this.hubBindFormOpen) {

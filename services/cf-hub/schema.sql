@@ -125,3 +125,38 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 
 CREATE INDEX IF NOT EXISTS idx_rate_limits_window
     ON rate_limits (window_start_ms);
+
+CREATE TABLE IF NOT EXISTS external_identities (
+    provider_id TEXT NOT NULL,
+    external_sub TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    external_ckey TEXT,
+    external_email TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, external_sub),
+    UNIQUE (user_id, provider_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_identities_user
+    ON external_identities (user_id);
+
+CREATE TABLE IF NOT EXISTS external_auth_sessions (
+    session_id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('login', 'link')),
+    user_id TEXT,
+    code_verifier TEXT,
+    return_mode TEXT NOT NULL CHECK (return_mode IN ('poll', 'web_redirect', 'desktop_callback')),
+    return_url TEXT,
+    desktop_port INTEGER,
+    desktop_state TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'consumed', 'error')),
+    verified_user_id TEXT,
+    error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_auth_sessions_expiry
+    ON external_auth_sessions (expires_at_ms);

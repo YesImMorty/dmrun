@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::auth::{query_param, verify_github_webhook_signature, AuthGuard};
 use crate::developer::{self, ReproRequest};
+use crate::fs_picker::{self, PickKind, PickPathResponse, PickRequest, PickResult};
 use crate::operator::config_files::{self, ConfigEntry};
 use crate::operator::store::{CreateInstanceRequest, UpdateInstanceRequest};
 use crate::operator::OperatorManager;
@@ -42,15 +43,25 @@ fn editor_body_limit(method: &Method, url: &str) -> Option<usize> {
 
 struct SharedState {
     started_at: Instant,
+    bind: IpAddr,
     auth: AuthGuard,
     operator: Arc<OperatorManager>,
-    workspace_root: PathBuf,
+    workspace_root: RwLock<PathBuf>,
     web_dir: PathBuf,
     dmrun_bin: Option<PathBuf>,
     atelier_handler: Option<AtelierHandler>,
     worlds: crate::preview::Worlds,
     live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
     shutdown: Arc<AtomicBool>,
+}
+
+impl SharedState {
+    fn workspace_root(&self) -> PathBuf {
+        self.workspace_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 pub(crate) struct RunningServer {
@@ -125,9 +136,10 @@ pub(crate) fn start_server(
     let live_mapping = Arc::new(crate::live_mapping::LiveMappingManager::new());
     let shared = Arc::new(SharedState {
         started_at: Instant::now(),
+        bind: config.bind,
         auth,
         operator: Arc::clone(&operator),
-        workspace_root,
+        workspace_root: RwLock::new(workspace_root),
         web_dir,
         dmrun_bin,
         atelier_handler: config.atelier_handler,
@@ -199,6 +211,28 @@ fn find_header<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
         .iter()
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(key))
         .map(|h| h.value.as_str())
+}
+
+/// Strictly verify that the Studio server is bound to loopback AND the request arrived
+/// directly from a loopback peer without reverse-proxy forwarding headers.
+fn is_loopback_request(req: &Request, bind: IpAddr) -> bool {
+    if !bind.to_canonical().is_loopback() {
+        return false;
+    }
+    let Some(peer) = req.remote_addr() else {
+        return false;
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return false;
+    }
+    if find_header(req, "X-Forwarded-For").is_some()
+        || find_header(req, "CF-Connecting-IP").is_some()
+        || find_header(req, "Forwarded").is_some()
+        || find_header(req, "X-Real-IP").is_some()
+    {
+        return false;
+    }
+    true
 }
 
 fn respond_studio(req: Request, resp: StudioResponse) {
@@ -285,6 +319,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             return;
         }
         let uptime_secs = (state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let local_picker = is_loopback_request(&req, state.bind);
         respond_studio(
             req,
             StudioResponse::json(
@@ -295,6 +330,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                     "version": env!("CARGO_PKG_VERSION"),
                     "auth_required": state.auth.auth_required(),
                     "no_auth": state.auth.is_no_auth(),
+                    "local_picker": local_picker,
                     "uptime_secs": uptime_secs,
                 }),
             ),
@@ -449,12 +485,13 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 }
             }
         };
+        let ws = state.workspace_root();
         let resp = state.live_mapping.dispatch_http(
             method_str(&method),
             &path,
             &query,
             &body,
-            &state.workspace_root,
+            &ws,
             state.dmrun_bin.as_deref(),
         );
         respond_studio(req, resp);
@@ -471,13 +508,14 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 return;
             }
         };
+        let ws = state.workspace_root();
         let mut resp = if let Some(ref handler) = state.atelier_handler {
             handler(
                 method_str(&method),
                 &path,
                 &query,
                 &body,
-                &state.workspace_root,
+                &ws,
             )
             .unwrap_or_else(|| StudioResponse::error(404, "atelier endpoint not found"))
         } else {
@@ -486,7 +524,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 &path,
                 &query,
                 &body,
-                &state.workspace_root,
+                &ws,
             )
             .map(|r| StudioResponse {
                 status: r.status,
@@ -586,6 +624,11 @@ fn dispatch_api(
     query: &str,
     state: &SharedState,
 ) -> StudioResponse {
+    // --- Local Loopback System routes (native OS picker & dynamic workspace switching) ---
+    if path.starts_with("/api/v1/system/") {
+        return dispatch_system_api(req, method, path, state);
+    }
+
     // --- Developer Studio routes ---
     if path.starts_with("/api/v1/dev/") {
         return dispatch_dev_api(req, method, path, query, state);
@@ -988,6 +1031,257 @@ fn dispatch_instance_api(
     }
 }
 
+fn dir_has_dme(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dme"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the closest ancestor directory (up to `max_depth` parent steps above `start_dir`)
+/// containing a `.dme` file; falls back to `start_dir`.
+fn find_project_root_upwards(start_dir: &Path, max_depth: usize) -> PathBuf {
+    let mut cur = start_dir;
+    for _ in 0..=max_depth {
+        if dir_has_dme(cur) {
+            return cur.to_path_buf();
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    start_dir.to_path_buf()
+}
+
+/// Resolve a workspace target (existing directory, existing `.dme`/`.dmm` file, or
+/// a not-yet-created `.dmm` file inside an existing directory) into `(workspace_dir, relative_file)`.
+fn resolve_workspace_target(raw: &str) -> Result<(PathBuf, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("workspace path must not be empty".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.is_dir() {
+            let canon = fs::canonicalize(&path)
+                .map_err(|e| format!("failed to canonicalize workspace directory: {e}"))?;
+            return Ok((canon, None));
+        }
+        if meta.is_file() {
+            let canon_file = fs::canonicalize(&path)
+                .map_err(|e| format!("failed to canonicalize file path: {e}"))?;
+            let Some(parent) = canon_file.parent() else {
+                return Err("file has no parent directory".to_string());
+            };
+            let is_dme = canon_file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dme"));
+            let root = if is_dme {
+                parent.to_path_buf()
+            } else {
+                find_project_root_upwards(parent, 5)
+            };
+            let rel = canon_file
+                .strip_prefix(&root)
+                .ok()
+                .map(fs_picker::path_to_forward_slashes)
+                .filter(|s| !s.is_empty());
+            return Ok((root, rel));
+        }
+        return Err("workspace target must be a directory or regular file".to_string());
+    }
+
+    // Allow a not-yet-created `.dmm` path (e.g. from SaveFile dialog) when its parent directory exists.
+    let is_future_dmm = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dmm"));
+    if is_future_dmm {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if parent.is_dir() {
+                let canon_parent = fs::canonicalize(parent)
+                    .map_err(|e| format!("failed to canonicalize parent directory: {e}"))?;
+                let root = find_project_root_upwards(&canon_parent, 5);
+                let target_file = canon_parent.join(name);
+                let rel = target_file
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(fs_picker::path_to_forward_slashes)
+                    .filter(|s| !s.is_empty());
+                return Ok((root, rel));
+            }
+        }
+    }
+
+    Err("workspace directory does not exist".to_string())
+}
+
+fn dispatch_system_api(
+    req: &mut Request,
+    method: &Method,
+    path: &str,
+    state: &SharedState,
+) -> StudioResponse {
+    if !is_loopback_request(req, state.bind) {
+        return StudioResponse::error(
+            403,
+            "system file picker and workspace switching are restricted to direct loopback connections",
+        );
+    }
+
+    match (method, path) {
+        (Method::Post, "/api/v1/system/pick-path") => {
+            #[derive(Default, Deserialize)]
+            struct PickPathBody {
+                #[serde(default)]
+                kind: PickKind,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                initial_dir: Option<String>,
+                #[serde(default)]
+                default_name: Option<String>,
+                #[serde(default)]
+                extensions: Option<Vec<String>>,
+                #[serde(default)]
+                relative_to_workspace: Option<bool>,
+            }
+
+            let body: PickPathBody = match parse_optional_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+
+            let ws = state.workspace_root();
+            let initial_dir = match body
+                .initial_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() {
+                        Some(raw.to_string())
+                    } else {
+                        Some(ws.join(p).to_string_lossy().into_owned())
+                    }
+                }
+                None => Some(fs_picker::display_clean_path(&ws)),
+            };
+            let filters = body
+                .extensions
+                .as_deref()
+                .map(fs_picker::filters_from_extensions)
+                .unwrap_or_default();
+
+            let pick_req = PickRequest {
+                kind: body.kind,
+                title: body.title,
+                initial_dir,
+                default_name: body.default_name,
+                filters,
+            };
+
+            match fs_picker::pick_path(&pick_req) {
+                PickResult::Cancelled => {
+                    StudioResponse::json(200, PickPathResponse::cancelled().to_json_value())
+                }
+                PickResult::Unavailable(reason) => StudioResponse::json(
+                    501,
+                    json!({
+                        "ok": false,
+                        "error": "picker_unavailable",
+                        "message": reason,
+                    }),
+                ),
+                PickResult::Selected(selected) => {
+                    let ws_canon = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+                    let sel_canon = fs_picker::canonicalize_existing_or_parent(&selected);
+                    let in_workspace = sel_canon.starts_with(&ws_canon);
+                    let rel_raw = sel_canon.strip_prefix(&ws_canon).ok().map(|rel| {
+                        let s = fs_picker::path_to_forward_slashes(rel);
+                        if s.is_empty() {
+                            ".".to_string()
+                        } else {
+                            s
+                        }
+                    });
+                    let relative_path = if body.relative_to_workspace == Some(false) {
+                        None
+                    } else {
+                        rel_raw
+                    };
+                    let abs_display = fs_picker::display_clean_path(&sel_canon);
+                    StudioResponse::json(
+                        200,
+                        PickPathResponse::selected(abs_display, relative_path, in_workspace)
+                            .to_json_value(),
+                    )
+                }
+            }
+        }
+        (Method::Get, "/api/v1/system/workspace") => {
+            let ws = state.workspace_root();
+            StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "workspace_root": fs_picker::display_clean_path(&ws),
+                    "has_dme": dir_has_dme(&ws),
+                }),
+            )
+        }
+        (Method::Post, "/api/v1/system/workspace") => {
+            #[derive(Deserialize)]
+            struct SetWorkspaceBody {
+                path: String,
+            }
+
+            let body: SetWorkspaceBody = match parse_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+
+            let (target_dir, relative_path) = match resolve_workspace_target(&body.path) {
+                Ok(res) => res,
+                Err(msg) => return StudioResponse::error(400, msg),
+            };
+
+            state.live_mapping.stop();
+            *state
+                .workspace_root
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = target_dir.clone();
+
+            StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "workspace_root": fs_picker::display_clean_path(&target_dir),
+                    "relative_path": relative_path,
+                    "has_dme": dir_has_dme(&target_dir),
+                }),
+            )
+        }
+        (_, "/api/v1/system/pick-path") => StudioResponse::error(405, "POST required"),
+        (_, "/api/v1/system/workspace") => StudioResponse::error(405, "GET or POST required"),
+        _ => StudioResponse::error(404, format!("unknown system API endpoint: {path}")),
+    }
+}
+
 fn dispatch_dev_api(
     req: &mut Request,
     method: &Method,
@@ -997,8 +1291,9 @@ fn dispatch_dev_api(
 ) -> StudioResponse {
     match (method, path) {
         (Method::Get, "/api/v1/dev/toolchain") => {
+            let ws = state.workspace_root();
             let report = developer::detect_toolchain(
-                &state.workspace_root,
+                &ws,
                 state.dmrun_bin.as_deref(),
             );
             StudioResponse::json(200, serde_json::to_value(report).unwrap_or(json!({})))
@@ -1148,7 +1443,8 @@ fn dispatch_dev_api(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match developer::run_repro(&body, state.dmrun_bin.as_deref(), &state.workspace_root) {
+            let ws = state.workspace_root();
+            match developer::run_repro(&body, state.dmrun_bin.as_deref(), &ws) {
                 Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
             }
@@ -1398,5 +1694,58 @@ fn static_content_type(path: &Path) -> &'static str {
         Some("woff") => "font/woff",
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_workspace_target_handles_dirs_dme_and_nested_dmm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("station_proj");
+        let maps = proj.join("maps").join("sub");
+        fs::create_dir_all(&maps).unwrap();
+        let dme = proj.join("station.dme");
+        let dmm = maps.join("deck1.dmm");
+        fs::write(&dme, "// test dme\n").unwrap();
+        fs::write(&dmm, "\"a\" = (/turf,/area)\n(1,1,1) = {\"\na\n\"}\n").unwrap();
+
+        let canon_proj = fs::canonicalize(&proj).unwrap();
+
+        // Direct directory
+        let (dir, rel) = resolve_workspace_target(proj.to_str().unwrap()).unwrap();
+        assert_eq!(dir, canon_proj);
+        assert_eq!(rel, None);
+
+        // Direct .dme file
+        let (dir, rel) = resolve_workspace_target(dme.to_str().unwrap()).unwrap();
+        assert_eq!(dir, canon_proj);
+        assert_eq!(rel.as_deref(), Some("station.dme"));
+
+        // Nested .dmm file walks up to .dme project root
+        let (dir, rel) = resolve_workspace_target(dmm.to_str().unwrap()).unwrap();
+        assert_eq!(dir, canon_proj);
+        assert_eq!(rel.as_deref(), Some("maps/sub/deck1.dmm"));
+
+        // Future (non-existent) .dmm in existing dir also walks up to .dme root
+        let future_dmm = maps.join("brand_new.dmm");
+        let (dir, rel) = resolve_workspace_target(future_dmm.to_str().unwrap()).unwrap();
+        assert_eq!(dir, canon_proj);
+        assert_eq!(rel.as_deref(), Some("maps/sub/brand_new.dmm"));
+
+        // Standalone .dmm without any ancestor .dme falls back to parent dir
+        let solo_dir = tmp.path().join("standalone");
+        fs::create_dir_all(&solo_dir).unwrap();
+        let solo_dmm = solo_dir.join("solo.dmm");
+        fs::write(&solo_dmm, "\"a\" = (/turf,/area)\n").unwrap();
+        let (dir, rel) = resolve_workspace_target(solo_dmm.to_str().unwrap()).unwrap();
+        assert_eq!(dir, fs::canonicalize(&solo_dir).unwrap());
+        assert_eq!(rel.as_deref(), Some("solo.dmm"));
+
+        // Non-existent directory is rejected
+        let missing = tmp.path().join("does_not_exist");
+        assert!(resolve_workspace_target(missing.to_str().unwrap()).is_err());
     }
 }

@@ -105,6 +105,10 @@ pub struct AuthSsoConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
     pub entry_url: String,
     #[serde(default)]
     pub login_url: String,
@@ -215,6 +219,52 @@ pub struct HubPassportResult {
     pub byond_verified: bool,
     pub has_dmrun_account: bool,
     pub email: Option<String>,
+}
+
+/// Public metadata for a Hub-configured external Community SSO / OAuth2 IdP.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubExternalProvider {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub label_en: Option<String>,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+/// Public configuration returned by `GET /api/v1/auth/config` on DMRun Hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubAuthConfig {
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub byond_one_click_enabled: bool,
+    #[serde(default)]
+    pub mail_enabled: bool,
+    #[serde(default)]
+    pub external_providers: Vec<HubExternalProvider>,
+}
+
+/// Active Hub External SSO session returned by `POST /api/v1/auth/external/:provider/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubExternalStartResult {
+    pub hub_origin: String,
+    pub session_id: String,
+    pub provider_id: String,
+    pub mode: String,
+    pub authorize_url: String,
+    pub expires_in: u64,
+}
+
+/// Poll outcome from `GET /api/v1/auth/external/poll?session_id=<id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubExternalPollResult {
+    Pending,
+    Expired,
+    Error(String),
+    Verified(HubPassportResult),
 }
 
 /// Active BYOND One-Click verification session returned by `POST /api/v1/auth/byond/start`.
@@ -908,6 +958,140 @@ impl HttpClient {
         });
         let (_, v) = self.hub_post_json_failover(origins, "/api/v1/auth/register", None, &body)?;
         parse_hub_passport_result(&v)
+    }
+
+    /// Fetch public DMRun Hub auth configuration (`GET /api/v1/auth/config`), including any
+    /// generic Hub-configured external Community SSO / OAuth2 identity providers.
+    pub fn hub_auth_config(&self, origins: &[String]) -> Result<HubAuthConfig, String> {
+        let mut last_err = "No Hub API origins configured".to_string();
+        for origin in origins {
+            let trimmed = origin.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let url = format!("{trimmed}/api/v1/auth/config");
+            match self.agent.get(&url).call() {
+                Ok(resp) => {
+                    let parsed: HubAuthConfig = resp
+                        .into_json()
+                        .map_err(|e| format!("Invalid /api/v1/auth/config response: {e}"))?;
+                    return Ok(parsed);
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    last_err = format_ureq_error(ureq::Error::Status(code, resp));
+                    if code == 404 || code >= 500 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(err) => {
+                    last_err = format_ureq_error(err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Start an External Community SSO -> DMRun Hub Passport sign-in or account-link flow.
+    pub fn hub_external_start(
+        &self,
+        origins: &[String],
+        provider_id: &str,
+        mode: &str,
+        bearer_passport: Option<&str>,
+        desktop_port: u16,
+        desktop_state: &str,
+    ) -> Result<HubExternalStartResult, String> {
+        let pid = provider_id.trim().to_ascii_lowercase();
+        if pid.is_empty() {
+            return Err("Missing external provider ID".to_string());
+        }
+        let norm_mode = if mode.trim().eq_ignore_ascii_case("link") {
+            "link"
+        } else {
+            "login"
+        };
+        let path = format!("/api/v1/auth/external/{pid}/start");
+        let body = serde_json::json!({
+            "mode": norm_mode,
+            "return_mode": "desktop_callback",
+            "desktop_port": desktop_port,
+            "desktop_state": desktop_state,
+        });
+        let (hub_origin, v) =
+            self.hub_post_json_failover(origins, &path, bearer_passport, &body)?;
+        let session_id = v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Hub external start missing session_id".to_string())?
+            .to_string();
+        let authorize_url = v
+            .get("authorize_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .ok_or_else(|| "Hub external start missing valid authorize_url".to_string())?
+            .to_string();
+        let expires_in = v
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .unwrap_or(600);
+        Ok(HubExternalStartResult {
+            hub_origin,
+            session_id,
+            provider_id: pid,
+            mode: norm_mode.to_string(),
+            authorize_url,
+            expires_in,
+        })
+    }
+
+    /// Poll a pending Hub External SSO session (`GET /api/v1/auth/external/poll?session_id=...`).
+    pub fn hub_external_poll(
+        &self,
+        hub_origin: &str,
+        session_id: &str,
+    ) -> Result<HubExternalPollResult, String> {
+        let base = hub_origin.trim().trim_end_matches('/');
+        if base.is_empty() || session_id.trim().is_empty() {
+            return Err("Invalid external SSO poll arguments".to_string());
+        }
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("session_id", session_id.trim());
+        let url = format!("{base}/api/v1/auth/external/poll?{}", ser.finish());
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(format_ureq_error)?;
+        let v: Value = resp
+            .into_json()
+            .map_err(|e| format!("Invalid /api/v1/auth/external/poll response: {e}"))?;
+        let status = v
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match status.as_str() {
+            "pending" => Ok(HubExternalPollResult::Pending),
+            "expired" => Ok(HubExternalPollResult::Expired),
+            "verified" | "ok" => Ok(HubExternalPollResult::Verified(parse_hub_passport_result(&v)?)),
+            "error" | "failed" => {
+                let err = v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("external_auth_failed")
+                    .to_string();
+                Ok(HubExternalPollResult::Error(err))
+            }
+            other => Err(format!("Unexpected external SSO poll status: '{other}'")),
+        }
     }
 
     /// Reset password on a global DMRun Hub account using an email verification code.
@@ -1749,5 +1933,99 @@ mod tests {
         let audio_bytes = client.fetch_audio(&ep2, "sound/music/title3.ogg").expect("audio fetch");
         assert_eq!(audio_bytes, b"OggS");
         srv2.join().unwrap();
+    }
+
+    #[test]
+    fn hub_auth_config_and_external_sso_start_poll_loopback_flow() {
+        let now = now_secs();
+        let issued = make_test_passport(&serde_json::json!({
+            "iss": "https://dmrun.org",
+            "sub": "usr-ext-7",
+            "key": "ExtPilot",
+            "ckey": "extpilot",
+            "byond_ckey": "extpilot",
+            "byond_display_key": "ExtPilot",
+            "byond_verified": true,
+            "has_dmrun_account": false,
+            "iat": now - 5,
+            "exp": now + 3600
+        }));
+        let issued_srv = issued.clone();
+        let (origin, handle) = spawn_mock_hub_server(
+            move |method, target, _headers, body| match (method.as_str(), target.as_str()) {
+                ("GET", "/api/v1/auth/config") => (
+                    200,
+                    serde_json::json!({
+                        "issuer": "https://dmrun.org",
+                        "byond_one_click_enabled": true,
+                        "mail_enabled": true,
+                        "external_providers": [{
+                            "id": "community-portal",
+                            "label": "社区通行证",
+                            "label_en": "Community Portal",
+                            "protocol": "signed_handoff"
+                        }]
+                    }),
+                ),
+                ("POST", "/api/v1/auth/external/community-portal/start") => {
+                    let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    assert_eq!(req["return_mode"], "desktop_callback");
+                    assert_eq!(req["desktop_port"], 41234);
+                    (
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "session_id": "0123456789abcdef0123456789abcdef",
+                            "provider_id": "community-portal",
+                            "mode": "login",
+                            "authorize_url": "https://sso.community.example/handoff?state=0123",
+                            "expires_in": 600
+                        }),
+                    )
+                }
+                ("GET", "/api/v1/auth/external/poll?session_id=0123456789abcdef0123456789abcdef") => (
+                    200,
+                    serde_json::json!({
+                        "status": "verified",
+                        "ok": true,
+                        "passport": issued_srv,
+                    }),
+                ),
+                other => panic!("unexpected mock hub request: {other:?}"),
+            },
+            3,
+        );
+
+        let http = HttpClient::new();
+        let origins = vec![origin.clone()];
+        let cfg = http.hub_auth_config(&origins).expect("fetch hub auth config");
+        assert_eq!(cfg.external_providers.len(), 1);
+        assert_eq!(cfg.external_providers[0].id, "community-portal");
+
+        let started = http
+            .hub_external_start(
+                &origins,
+                "community-portal",
+                "login",
+                None,
+                41234,
+                "abcdef0123456789abcdef0123456789",
+            )
+            .expect("start external sso");
+        assert_eq!(started.provider_id, "community-portal");
+        assert!(started.authorize_url.starts_with("https://sso.community.example/"));
+
+        match http
+            .hub_external_poll(&started.hub_origin, &started.session_id)
+            .expect("poll external sso")
+        {
+            HubExternalPollResult::Verified(res) => {
+                assert_eq!(res.passport, issued);
+                assert_eq!(res.ckey, "extpilot");
+                assert!(res.byond_verified);
+            }
+            other => panic!("expected Verified, got {other:?}"),
+        }
+        handle.join().unwrap();
     }
 }

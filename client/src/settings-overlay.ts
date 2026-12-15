@@ -26,6 +26,7 @@ import {
   type Locale,
 } from './i18n-locales.js';
 import { renderMarkdownInto, selectLocalizedReleaseNotes } from './markdown-lite.js';
+import { installCustomSelectObserver } from './custom-select.js';
 
 export type SettingsSectionFilter = 'all' | 'general' | 'display' | 'audio' | 'telemetry' | 'network' | 'update';
 export type MapScalingMode = 'fit' | 'integer' | 'pixel';
@@ -1388,6 +1389,7 @@ export class SettingsOverlay {
   constructor(options: SettingsOverlayOptions) {
     this.doc = options.doc ?? document;
     this.win = this.doc.defaultView ?? window;
+    installCustomSelectObserver(this.doc);
     this.isNative = options.isNative;
     this.callbacks = options.callbacks;
     const AbortCtor = (this.win as unknown as { AbortController?: typeof AbortController }).AbortController ?? AbortController;
@@ -1485,6 +1487,7 @@ export class SettingsOverlay {
           (e.shiftKey ? last : first).focus();
         }
       } else if (e.key === 'Escape') {
+        if (this.doc.querySelector('.dm-cselect-menu')) return;
         e.preventDefault();
         e.stopImmediatePropagation();
         if (!e.repeat) this.close();

@@ -171,6 +171,9 @@ export interface DiscoveredMirrorItem {
 
 export interface ServerAuthSsoInfo {
   enabled: boolean;
+  providerId?: string | null;
+  provider_id?: string | null;
+  domain?: string | null;
   entryUrl?: string;
   entry_url?: string;
   loginUrl?: string;
@@ -178,6 +181,37 @@ export interface ServerAuthSsoInfo {
   label: string;
   labelEn?: string | null;
   label_en?: string | null;
+}
+
+export interface HubExternalProviderItem {
+  id: string;
+  label: string;
+  labelEn?: string | null;
+  label_en?: string | null;
+  protocol?: string | null;
+  iconUrl?: string | null;
+  icon_url?: string | null;
+}
+
+export interface HubExternalPendingState {
+  sessionId: string;
+  providerId: string;
+  mode: 'login' | 'link';
+  authorizeUrl: string;
+  hubOrigin?: string | null;
+  address?: string | null;
+  expiresAt?: number | null;
+}
+
+export interface SsoDomainSessionItem {
+  domainKey: string;
+  providerId: string;
+  label: string;
+  labelEn?: string | null;
+  key: string;
+  ckey: string;
+  lastVerifiedAt?: number | null;
+  stations: string[];
 }
 
 export interface ServerPassportHubInfo {
@@ -284,7 +318,11 @@ export interface LauncherStateMsg {
   probes: Record<string, ServerProbeItem>;
   sessions: Record<string, boolean>;
   ssoPending?: { address: string; providerId?: string | null } | null;
+  ssoDomains?: SsoDomainSessionItem[];
+  hubExternalProviders?: HubExternalProviderItem[];
+  hubExternalPending?: HubExternalPendingState | null;
   localIdentityFingerprint?: string | null;
+  pickedPath?: { target: string; path: string; seq: number } | null;
   local: {
     dir: string;
     entries: LocalDirEntryItem[];
@@ -328,6 +366,7 @@ export interface LauncherAuthFeedbackMsg {
   isError?: boolean;
   cooldownSecs?: number;
   openModal?: boolean;
+  closeModal?: boolean;
 }
 
 export type UpdaterStatus =
@@ -514,8 +553,10 @@ export type NativeActionKind =
   | 'launcher_remove_favorite'
   | 'launcher_start_sso'
   | 'launcher_cancel_sso'
+  | 'launcher_close_auth_modal'
   | 'launcher_logout_sso'
   | 'launcher_auth_submit'
+  | 'launcher_pick_path'
   | 'launcher_scan_local'
   | 'launcher_run_local_dme'
   | 'launcher_stop_local_dme'

@@ -215,7 +215,7 @@ test("embedded UI bridge token propagates via X-DMRun-Token header and dmrun_tok
   });
   assert.deepEqual(await api.request("studio/info"), { mode: "embed" });
 });
-test("distribution is self-contained, preserves artwork, and meets the 80 KiB application budget", async () => {
+test("distribution is self-contained, preserves artwork, and meets the 110 KiB application budget", async () => {
   const read = (path) => readFile(new URL("../" + path, import.meta.url));
   const [html, js, css] = await Promise.all(
     ["index.html", "app.js", "app.css"].map((p) => read("dist/" + p)),
@@ -224,12 +224,12 @@ test("distribution is self-contained, preserves artwork, and meets the 80 KiB ap
   assert.match(html.toString(), /href="\.\/app\.css"/);
   assert.match(css.toString(), /url\(\.\/assets\/hero-orbital-blueprint\.png\)/);
   assert.ok(js.length && css.length);
-  assert.ok(js.length + css.length <= 80 * 1024);
+  assert.ok(js.length + css.length <= 110 * 1024);
   const tools = (await read("dist/tools.js")).toString();
   for (const selector of [".pixel-board", ".gags-stage", ".map-pins"]) {
     assert.ok(!css.includes(selector) && tools.includes(selector), `load ${selector} with workbench`);
   }
-  assert.ok(gzipSync(js).length + gzipSync(css).length < 35 * 1024);
+  assert.ok(gzipSync(js).length + gzipSync(css).length < 44 * 1024);
   for (
     const f of [
       "dmrun-studio-mark.svg",

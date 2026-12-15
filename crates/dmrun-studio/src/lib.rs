@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod developer;
+pub mod fs_picker;
 pub mod live_mapping;
 pub mod operator;
 mod preview;

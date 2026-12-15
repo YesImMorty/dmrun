@@ -120,6 +120,7 @@ pub(super) struct Feedback {
     provider_id: String,
     cookie_name: String,
     unlink_secret: Option<String>,
+    domain: Option<String>,
     me_url: url::Url,
     entry_url: String,
     login_url: String,
@@ -295,6 +296,7 @@ impl Feedback {
             env("DMRUN_SSO_PROVIDER_ID"),
             env("DMRUN_SSO_COOKIE_NAME"),
             env("DMRUN_SSO_UNLINK_SECRET"),
+            env("DMRUN_SSO_DOMAIN"),
         )
         .map(Some)
     }
@@ -307,7 +309,18 @@ impl Feedback {
         return_url: String,
         label: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_config(me_url, entry_url, login_url, return_url, label, None, None, None, None)
+        Self::new_with_config(
+            me_url,
+            entry_url,
+            login_url,
+            return_url,
+            label,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -342,6 +355,7 @@ impl Feedback {
             provider_id,
             None,
             None,
+            None,
         )
     }
 
@@ -356,6 +370,7 @@ impl Feedback {
         provider_id: Option<String>,
         cookie_name: Option<String>,
         unlink_secret: Option<String>,
+        domain: Option<String>,
     ) -> anyhow::Result<Self> {
         let me_url =
             http_url(me_url).ok_or_else(|| anyhow::anyhow!("invalid DMRUN_SSO_FEEDBACK_ME_URL"))?;
@@ -381,11 +396,19 @@ impl Feedback {
             valid_cookie_name(&cookie_name),
             "invalid DMRUN_SSO_COOKIE_NAME"
         );
+        let resolved_domain = domain
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty() && d.len() <= 253 && !d.chars().any(char::is_control))
+            .or_else(|| {
+                http_url(&login_url)
+                    .map(|u| u.origin().ascii_serialization().to_ascii_lowercase())
+            });
         let timeout = Duration::from_secs(5);
         Ok(Self {
             provider_id,
             cookie_name,
             unlink_secret,
+            domain: resolved_domain,
             me_url,
             entry_url,
             login_url,
@@ -403,7 +426,7 @@ impl Feedback {
     }
 
     pub(super) fn config(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "enabled": true,
             "provider_id": self.provider_id,
             "entry_url": self.entry_url,
@@ -414,7 +437,11 @@ impl Feedback {
                 .as_deref()
                 .or(self.label.as_deref())
                 .unwrap_or(DEFAULT_LABEL_EN),
-        })
+        });
+        if let Some(domain) = self.domain.as_deref() {
+            obj["domain"] = json!(domain);
+        }
+        obj
     }
 
     fn current_user(
@@ -567,22 +594,30 @@ impl Auth {
 
         let owner = tx
             .query_row(
-                "SELECT id,coalesce(byond_ckey,ckey),CASE WHEN email_verified THEN email END
-             FROM users WHERE ckey=? OR byond_ckey=?",
-                params![ckey, ckey],
+                "SELECT id,coalesce(byond_ckey,ckey),CASE WHEN email_verified THEN email END,
+                        (password_hash IS NULL AND email IS NULL AND byond_ckey=?1
+                         AND EXISTS(SELECT 1 FROM sso_links WHERE user_id=users.id AND provider='dmrun-passport'))
+             FROM users WHERE ckey=?1 OR byond_ckey=?1",
+                params![ckey],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let id = if let Some((id, owned_ckey, verified_email)) = owner {
+        let id = if let Some((id, owned_ckey, verified_email, is_passport_byond_user)) = owner {
             // The IdP's primary email is its login address; secondary notification
             // addresses are excluded. A user previously unlinked by the same trusted
             // SSO provider via `/auth/sso/unlink` may re-link once without email match.
+            // Likewise, when the local account was provisioned via a BYOND-verified
+            // DMRun Passport (no local password/email), allow this server's trusted
+            // Community SSO provider to link onto the same local user while still
+            // protecting native `.weblogin` / local email accounts and enforcing
+            // `UNIQUE(user_id, provider)`.
             let upstream_email = user
                 .email
                 .as_deref()
@@ -593,7 +628,7 @@ impl Auth {
                 |r| r.get(0),
             )?;
             let email_matches = verified_email.is_some() && verified_email == upstream_email;
-            if owned_ckey != ckey || !(email_matches || relink_allowed) {
+            if owned_ckey != ckey || !(email_matches || relink_allowed || is_passport_byond_user) {
                 return Err(CONFLICT);
             }
             if relink_allowed {

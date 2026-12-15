@@ -842,14 +842,168 @@ pub fn scan_workspace_assets(workspace: &str) -> WorkspaceAssetCounts {
     counts
 }
 
+/// Persistent lightweight empty fallback workspace used when no explicit or starter workspace exists.
+/// Avoids ever falling back to `dirs::home_dir()`, which would stall scanning the user's home tree.
+pub fn default_studio_workspace_dir() -> PathBuf {
+    let dir = StudioBridge::default_data_dir().join("default-workspace");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Auto-discover the bundled `examples/station-starter` starter workspace across `cwd`,
+/// `cwd.parent()`, `current_exe` dir/ancestors, `DMRUN_CLIENT_HOME`, standard install dirs,
+/// and the Cargo workspace root.
+pub fn discover_starter_workspace() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    discover_starter_workspace_with(
+        |k| std::env::var(k).ok(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+        dirs::data_local_dir().as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn collect_workspace_search_roots(
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    data_local_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = cwd {
+        roots.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Some(dir) = exe_dir {
+        for ancestor in dir.ancestors().take(5) {
+            roots.push(ancestor.to_path_buf());
+        }
+    }
+    if let Some(client_home) = env_lookup("DMRUN_CLIENT_HOME").filter(|s| !s.trim().is_empty()) {
+        roots.push(PathBuf::from(client_home.trim()));
+    }
+    if let Some(local_app_data) = env_lookup("LOCALAPPDATA")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| data_local_dir.map(Path::to_path_buf))
+    {
+        roots.push(local_app_data.join("DMRunClient"));
+        roots.push(local_app_data.join("dmrun-client"));
+    }
+    if let Some(xdg_data) = env_lookup("XDG_DATA_HOME").filter(|s| !s.trim().is_empty()) {
+        roots.push(PathBuf::from(xdg_data).join("dmrun-client"));
+    }
+    if let Some(home) = home_dir {
+        roots.push(home.join(".local").join("share").join("dmrun-client"));
+    }
+    #[cfg(unix)]
+    {
+        roots.push(PathBuf::from("/opt/dmrun-client"));
+    }
+    if let Some(manifest_parent) = manifest_dir.and_then(Path::parent) {
+        roots.push(manifest_parent.to_path_buf());
+    }
+    roots
+}
+
+fn discover_starter_workspace_with(
+    env_lookup: impl FnMut(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    data_local_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let roots = collect_workspace_search_roots(
+        env_lookup,
+        exe_dir,
+        cwd,
+        manifest_dir,
+        data_local_dir,
+        home_dir,
+    );
+    for root in roots {
+        for rel in [
+            Path::new("examples").join("station-starter"),
+            PathBuf::from("station-starter"),
+        ] {
+            let candidate = root.join(&rel);
+            if candidate.is_dir() {
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+    None
+}
+
 /// Auto-detect nearby local DM / SS13 project directories for quick selection in Atelier.
+/// Always checks `examples/station-starter` across cwd, cwd.parent(), executable ancestors,
+/// and `DMRUN_CLIENT_HOME` BEFORE `examples/hello`.
 pub fn detect_local_workspaces() -> Vec<DetectedWorkspace> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    detect_local_workspaces_with(
+        |k| std::env::var(k).ok(),
+        exe_dir.as_deref(),
+        &cwd,
+        Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+        dirs::data_local_dir().as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn detect_local_workspaces_with(
+    env_lookup: impl FnMut(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
+    cwd: &Path,
+    manifest_dir: Option<&Path>,
+    data_local_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<DetectedWorkspace> {
     let mut out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let home_canon = home_dir.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let search_roots = collect_workspace_search_roots(
+        env_lookup,
+        exe_dir,
+        Some(cwd),
+        manifest_dir,
+        data_local_dir,
+        home_dir,
+    );
+
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
 
+    // If launched directly inside a DM project folder, keep it first.
+    if dir_has_top_level_dme(cwd) {
+        candidates.push((".".to_string(), cwd.to_path_buf()));
+    }
+
+    // Prioritize bundled `examples/station-starter` BEFORE `examples/hello` and generic parent dirs.
+    for root in &search_roots {
+        candidates.push((
+            "examples/station-starter".to_string(),
+            root.join("examples").join("station-starter"),
+        ));
+        candidates.push((
+            "examples/station-starter".to_string(),
+            root.join("station-starter"),
+        ));
+    }
+
+    candidates.push((".".to_string(), cwd.to_path_buf()));
     if let Some(parent) = cwd.parent() {
         candidates.push((
             parent
@@ -859,12 +1013,11 @@ pub fn detect_local_workspaces() -> Vec<DetectedWorkspace> {
             parent.to_path_buf(),
         ));
     }
-    candidates.push((".".to_string(), cwd.clone()));
-    candidates.push(("examples/hello".to_string(), cwd.join("examples/hello")));
-    if let Some(parent) = cwd.parent() {
+
+    for root in &search_roots {
         candidates.push((
             "examples/hello".to_string(),
-            parent.join("examples/hello"),
+            root.join("examples").join("hello"),
         ));
     }
 
@@ -873,10 +1026,14 @@ pub fn detect_local_workspaces() -> Vec<DetectedWorkspace> {
             continue;
         }
         let canon = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        // Never suggest the user's entire home directory as a Studio workspace chip unless it actually contains a .dme.
+        let has_dme = dir_has_top_level_dme(&canon);
+        if !has_dme && home_canon.as_ref().is_some_and(|h| h == &canon) {
+            continue;
+        }
         if !seen.insert(canon.clone()) {
             continue;
         }
-        let has_dme = dir_has_top_level_dme(&canon);
         let label = if hint_label == "." {
             canon
                 .file_name()
@@ -892,10 +1049,494 @@ pub fn detect_local_workspaces() -> Vec<DetectedWorkspace> {
         });
     }
 
-    // Prioritize real DM projects containing `.dme` files (e.g., `tgstation.dme`).
+    // Prioritize real DM projects containing `.dme` files (stable sort keeps `station-starter` before `hello`).
     out.sort_by(|a, b| b.has_dme.cmp(&a.has_dme));
     out.truncate(5);
     out
+}
+
+/// Open a native OS folder or file picker dialog without blocking the UI thread (call from `spawn_blocking`).
+///
+/// Supported `kind` values: `"folder"`, `"dme"`, `"dmm"`, `"file"`.
+/// Returns `Ok(None)` when the user cancels the dialog, `Ok(Some(path))` on selection,
+/// or `Err(reason)` if no native dialog backend is available.
+pub fn pick_native_path(
+    kind: &str,
+    initial_dir: Option<&Path>,
+    title: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let norm_kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "folder" | "dir" | "directory" => "folder",
+        "dme" => "dme",
+        "dmm" => "dmm",
+        _ => "file",
+    };
+    let resolved_dir: Option<PathBuf> = initial_dir.and_then(|p| {
+        if p.is_dir() {
+            Some(p.to_path_buf())
+        } else if p.is_file() {
+            p.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }
+    });
+
+    #[cfg(all(windows, feature = "webview"))]
+    {
+        let kind_owned = norm_kind.to_string();
+        let dir_owned = resolved_dir;
+        let title_owned = title.map(str::to_string);
+        // Run COM IFileOpenDialog on a fresh STA thread so we never collide with MTA worker threads.
+        return std::thread::spawn(move || {
+            pick_native_path_windows_com(
+                &kind_owned,
+                dir_owned.as_deref(),
+                title_owned.as_deref(),
+            )
+        })
+        .join()
+        .map_err(|_| "Native file dialog worker thread panicked".to_string())?;
+    }
+
+    #[cfg(all(windows, not(feature = "webview")))]
+    {
+        return pick_native_path_windows_powershell(norm_kind, resolved_dir.as_deref(), title);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        return pick_native_path_linux(norm_kind, resolved_dir.as_deref(), title);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        return pick_native_path_macos(norm_kind, resolved_dir.as_deref(), title);
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (norm_kind, resolved_dir, title);
+        Err("Native file picker is not supported on this platform.".to_string())
+    }
+}
+
+#[cfg(all(windows, feature = "webview"))]
+fn pick_native_path_windows_com(
+    kind: &str,
+    initial_dir: Option<&Path>,
+    title: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize, IBindCtx,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        SIGDN_FILESYSPATH,
+    };
+    use windows_core::{HRESULT, HSTRING, IUnknown, Interface, PCWSTR};
+
+    #[repr(C)]
+    struct ComDlgFilterSpec {
+        psz_name: PCWSTR,
+        psz_spec: PCWSTR,
+    }
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() {
+        return Err(format!(
+            "Failed to initialize Windows COM apartment (0x{:08x})",
+            hr.0 as u32
+        ));
+    }
+    let _com = ComStaGuard(true);
+
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("Failed to create Windows file dialog: {e}"))?;
+
+    unsafe {
+        let mut opts = dialog
+            .GetOptions()
+            .map_err(|e| format!("Failed to query dialog options: {e}"))?;
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if kind == "folder" {
+            opts |= FOS_PICKFOLDERS;
+        } else {
+            opts |= FOS_FILEMUSTEXIST;
+        }
+        dialog
+            .SetOptions(opts)
+            .map_err(|e| format!("Failed to configure dialog options: {e}"))?;
+
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            let title_h = HSTRING::from(t);
+            let _ = dialog.SetTitle(&title_h);
+        }
+
+        if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+            let dir_h = HSTRING::from(dir.as_os_str());
+            if let Ok(folder_item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(&dir_h, None::<&IBindCtx>)
+            {
+                let _ = dialog.SetFolder(&folder_item);
+            }
+        }
+
+        if kind != "folder" {
+            let (n1, s1, ext) = match kind {
+                "dme" => (
+                    HSTRING::from("DM Project (*.dme)"),
+                    HSTRING::from("*.dme"),
+                    Some(HSTRING::from("dme")),
+                ),
+                "dmm" => (
+                    HSTRING::from("DM Map (*.dmm)"),
+                    HSTRING::from("*.dmm"),
+                    Some(HSTRING::from("dmm")),
+                ),
+                _ => (
+                    HSTRING::from("All Files (*.*)"),
+                    HSTRING::from("*.*"),
+                    None,
+                ),
+            };
+            let n_all = HSTRING::from("All Files (*.*)");
+            let s_all = HSTRING::from("*.*");
+            let filters: Vec<ComDlgFilterSpec> = if ext.is_some() {
+                vec![
+                    ComDlgFilterSpec {
+                        psz_name: PCWSTR(n1.as_ptr()),
+                        psz_spec: PCWSTR(s1.as_ptr()),
+                    },
+                    ComDlgFilterSpec {
+                        psz_name: PCWSTR(n_all.as_ptr()),
+                        psz_spec: PCWSTR(s_all.as_ptr()),
+                    },
+                ]
+            } else {
+                vec![ComDlgFilterSpec {
+                    psz_name: PCWSTR(n1.as_ptr()),
+                    psz_spec: PCWSTR(s1.as_ptr()),
+                }]
+            };
+            // IFileDialog::SetFileTypes is COM vtable slot 4 (IUnknown[0..3] + IModalWindow::Show[3]).
+            let raw = dialog.as_raw();
+            let vtbl = *(raw as *const *const usize);
+            let set_file_types: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const ComDlgFilterSpec,
+            ) -> HRESULT = core::mem::transmute(*vtbl.add(4));
+            let _ = set_file_types(raw, filters.len() as u32, filters.as_ptr());
+            let _ = dialog.SetFileTypeIndex(1);
+            if let Some(def_ext) = ext.as_ref() {
+                let _ = dialog.SetDefaultExtension(def_ext);
+            }
+        }
+
+        if let Err(err) = dialog.Show(None) {
+            if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(format!("Native file dialog failed: {err}"));
+        }
+
+        let item = dialog
+            .GetResult()
+            .map_err(|e| format!("Failed to read dialog selection: {e}"))?;
+        let raw_path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("Failed to read selected filesystem path: {e}"))?;
+        let path_res = raw_path
+            .to_string()
+            .map_err(|e| format!("Selected path is not valid UTF-8: {e}"));
+        CoTaskMemFree(Some(raw_path.0 as *const c_void));
+        let path = path_res?;
+        if path.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(path)))
+        }
+    }
+}
+
+#[cfg(all(windows, not(feature = "webview")))]
+fn pick_native_path_windows_powershell(
+    kind: &str,
+    initial_dir: Option<&Path>,
+    title: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script = if kind == "folder" {
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         if ($env:DMRUN_PICK_TITLE) { $d.Description = $env:DMRUN_PICK_TITLE }; \
+         if ($env:DMRUN_PICK_INIT -and (Test-Path $env:DMRUN_PICK_INIT)) { $d.SelectedPath = $env:DMRUN_PICK_INIT }; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
+    } else {
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         if ($env:DMRUN_PICK_TITLE) { $d.Title = $env:DMRUN_PICK_TITLE }; \
+         if ($env:DMRUN_PICK_INIT -and (Test-Path $env:DMRUN_PICK_INIT)) { $d.InitialDirectory = $env:DMRUN_PICK_INIT }; \
+         if ($env:DMRUN_PICK_FILTER) { $d.Filter = $env:DMRUN_PICK_FILTER }; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }"
+    };
+    let filter = match kind {
+        "dme" => "DM Project (*.dme)|*.dme|All Files (*.*)|*.*",
+        "dmm" => "DM Map (*.dmm)|*.dmm|All Files (*.*)|*.*",
+        _ => "All Files (*.*)|*.*",
+    };
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("DMRUN_PICK_FILTER", filter)
+        .env("DMRUN_PICK_TITLE", title.unwrap_or(""))
+        .env(
+            "DMRUN_PICK_INIT",
+            initial_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        )
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to launch Windows file picker: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if picked.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(picked)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_native_path_linux(
+    kind: &str,
+    initial_dir: Option<&Path>,
+    title: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let dir_with_slash = initial_dir.map(|d| {
+        let mut s = d.display().to_string();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    });
+    let title_str = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(match kind {
+            "folder" => "Select Folder",
+            "dme" => "Select DM Project (.dme)",
+            "dmm" => "Select DM Map (.dmm)",
+            _ => "Select File",
+        });
+
+    // 1. zenity (GTK / GNOME / XFCE / universal Linux)
+    {
+        let mut cmd = Command::new("zenity");
+        cmd.arg("--file-selection").arg(format!("--title={title_str}"));
+        if kind == "folder" {
+            cmd.arg("--directory");
+        } else if kind == "dme" {
+            cmd.arg("--file-filter=DM Project (*.dme) | *.dme *.DME")
+                .arg("--file-filter=All files | *");
+        } else if kind == "dmm" {
+            cmd.arg("--file-filter=DM Map (*.dmm) | *.dmm *.DMM")
+                .arg("--file-filter=All files | *");
+        }
+        if let Some(ref f) = dir_with_slash {
+            cmd.arg(format!("--filename={f}"));
+        }
+        cmd.stdin(Stdio::null());
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!s.is_empty()).then(|| PathBuf::from(s)));
+                }
+                // Exit codes 1 or 5 mean user cancelled / closed dialog.
+                if matches!(out.status.code(), Some(1) | Some(5)) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+
+    // 2. kdialog (KDE Plasma)
+    {
+        let start = initial_dir
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let mut cmd = Command::new("kdialog");
+        cmd.arg("--title").arg(title_str);
+        if kind == "folder" {
+            cmd.arg("--getexistingdirectory").arg(&start);
+        } else {
+            cmd.arg("--getopenfilename").arg(&start);
+            if kind == "dme" {
+                cmd.arg("*.dme *.DME|DM Project (*.dme)\n*|All Files");
+            } else if kind == "dmm" {
+                cmd.arg("*.dmm *.DMM|DM Map (*.dmm)\n*|All Files");
+            }
+        }
+        cmd.stdin(Stdio::null());
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!s.is_empty()).then(|| PathBuf::from(s)));
+                }
+                if out.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+
+    // 3. yad (lightweight GTK fallback)
+    {
+        let mut cmd = Command::new("yad");
+        cmd.arg("--file").arg(format!("--title={title_str}"));
+        if kind == "folder" {
+            cmd.arg("--directory");
+        } else if kind == "dme" {
+            cmd.arg("--file-filter=DM Project (*.dme) | *.dme *.DME")
+                .arg("--file-filter=All files | *");
+        } else if kind == "dmm" {
+            cmd.arg("--file-filter=DM Map (*.dmm) | *.dmm *.DMM")
+                .arg("--file-filter=All files | *");
+        }
+        if let Some(ref f) = dir_with_slash {
+            cmd.arg(format!("--filename={f}"));
+        }
+        cmd.stdin(Stdio::null());
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!s.is_empty()).then(|| PathBuf::from(s)));
+                }
+                if matches!(out.status.code(), Some(1) | Some(252)) {
+                    return Ok(None);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+
+    Err("No native file dialog available on Linux (install zenity, kdialog, or yad).".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn pick_native_path_macos(
+    kind: &str,
+    initial_dir: Option<&Path>,
+    title: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let prompt = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(match kind {
+            "folder" => "Select Folder",
+            "dme" => "Select DM Project (.dme)",
+            "dmm" => "Select DM Map (.dmm)",
+            _ => "Select File",
+        });
+    let init_str = initial_dir
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+
+    let script = match kind {
+        "folder" => {
+            "on run argv\n\
+             set p to item 1 of argv\n\
+             set d to item 2 of argv\n\
+             if d is not \"\" then\n\
+               return POSIX path of (choose folder with prompt p default location (POSIX file d))\n\
+             else\n\
+               return POSIX path of (choose folder with prompt p)\n\
+             end if\n\
+             end run"
+        }
+        "dme" => {
+            "on run argv\n\
+             set p to item 1 of argv\n\
+             set d to item 2 of argv\n\
+             if d is not \"\" then\n\
+               return POSIX path of (choose file with prompt p of type {\"dme\"} default location (POSIX file d))\n\
+             else\n\
+               return POSIX path of (choose file with prompt p of type {\"dme\"})\n\
+             end if\n\
+             end run"
+        }
+        "dmm" => {
+            "on run argv\n\
+             set p to item 1 of argv\n\
+             set d to item 2 of argv\n\
+             if d is not \"\" then\n\
+               return POSIX path of (choose file with prompt p of type {\"dmm\"} default location (POSIX file d))\n\
+             else\n\
+               return POSIX path of (choose file with prompt p of type {\"dmm\"})\n\
+             end if\n\
+             end run"
+        }
+        _ => {
+            "on run argv\n\
+             set p to item 1 of argv\n\
+             set d to item 2 of argv\n\
+             if d is not \"\" then\n\
+               return POSIX path of (choose file with prompt p default location (POSIX file d))\n\
+             else\n\
+               return POSIX path of (choose file with prompt p)\n\
+             end if\n\
+             end run"
+        }
+    };
+
+    let out = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .arg(prompt)
+        .arg(&init_str)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to invoke osascript file picker: {e}"))?;
+
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok((!s.is_empty()).then(|| PathBuf::from(s)));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+        return Ok(None);
+    }
+    Err(format!("macOS file picker failed: {}", stderr.trim()))
 }
 
 fn dmrun_bin_name() -> &'static str {
@@ -1715,5 +2356,78 @@ mod tests {
         assert_eq!(studio_window_title("dmi", true), "DMI 像素工坊");
         assert_eq!(studio_window_title("gags", false), "GAGS Palette Atelier");
         assert_eq!(studio_window_title("dev", true), "开发者工作台");
+    }
+
+    #[test]
+    fn detect_local_workspaces_prioritizes_station_starter_before_hello_and_skips_home() {
+        let unique = format!(
+            "dmrun-starter-detect-test-{}-{}",
+            std::process::id(),
+            generate_hex_token_32().unwrap()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let home_dir = root.join("home");
+        let work_dir = home_dir.join("launcher");
+        let starter_dir = root.join("client-home/examples/station-starter");
+        let hello_dir = work_dir.join("examples/hello");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&starter_dir).unwrap();
+        std::fs::create_dir_all(&hello_dir).unwrap();
+        std::fs::write(starter_dir.join("station.dme"), "// starter\n").unwrap();
+        std::fs::write(hello_dir.join("hello.dme"), "// hello\n").unwrap();
+
+        let client_home = root.join("client-home");
+        let detected = detect_local_workspaces_with(
+            |k| match k {
+                "DMRUN_CLIENT_HOME" => Some(client_home.to_string_lossy().into_owned()),
+                _ => None,
+            },
+            None,
+            &work_dir,
+            None,
+            None,
+            Some(&home_dir),
+        );
+        let starter_found = discover_starter_workspace_with(
+            |k| match k {
+                "DMRUN_CLIENT_HOME" => Some(client_home.to_string_lossy().into_owned()),
+                _ => None,
+            },
+            None,
+            Some(work_dir.as_path()),
+            None,
+            None,
+            Some(&home_dir),
+        );
+
+        let canon_starter = std::fs::canonicalize(&starter_dir).unwrap();
+        let canon_hello = std::fs::canonicalize(&hello_dir).unwrap();
+        let canon_home = std::fs::canonicalize(&home_dir).unwrap();
+
+        assert_eq!(starter_found.as_deref(), Some(canon_starter.as_path()));
+        assert!(
+            detected.len() >= 2,
+            "expected at least starter and hello workspaces, got {:?}",
+            detected
+        );
+        assert_eq!(detected[0].label, "examples/station-starter");
+        assert_eq!(PathBuf::from(&detected[0].path), canon_starter);
+        assert!(detected[0].has_dme);
+        let hello_pos = detected
+            .iter()
+            .position(|w| PathBuf::from(&w.path) == canon_hello)
+            .expect("hello workspace should still be detected");
+        assert!(
+            0 < hello_pos,
+            "examples/station-starter must rank ahead of examples/hello: {:?}",
+            detected
+        );
+        assert!(
+            !detected.iter().any(|w| PathBuf::from(&w.path) == canon_home),
+            "non-dme home directory must never be suggested as a workspace: {:?}",
+            detected
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use serde::Deserialize;
@@ -171,6 +171,8 @@ struct LiveSession {
     child: Option<ManagedChild>,
     /// Last 80 lines of managed child stdout/stderr.
     boot_logs: Arc<BootLogs>,
+    /// Timestamp when this session started.
+    started_at: Instant,
 }
 
 /// Manages at most one active Live Mapping Mode session per Studio instance.
@@ -352,6 +354,7 @@ impl LiveMappingManager {
                 admin_token,
                 child: None,
                 boot_logs: Arc::new(BootLogs::new()),
+                started_at: Instant::now(),
             };
 
             // Swap session and cleanly stop any displaced previous managed session outside the lock.
@@ -374,7 +377,7 @@ impl LiveMappingManager {
         }
 
         // Managed launch mode.
-        let (dme_rel, dme_abs) = match resolve_dme_file(workspace_root, req.dme.as_deref()) {
+        let (dme_rel, dme_abs) = match resolve_dme_file(workspace_root, req.dme.as_deref(), dmrun_bin) {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -432,6 +435,7 @@ impl LiveMappingManager {
             admin_token: Some(admin_token),
             child: Some(managed_child),
             boot_logs,
+            started_at: Instant::now(),
         };
 
         // Store session; drop any concurrently installed session outside the lock.
@@ -466,6 +470,7 @@ impl LiveMappingManager {
             http_url: String,
             admin_token: Option<String>,
             boot_logs: Arc<BootLogs>,
+            started_at: Instant,
             exited: Option<Option<i32>>,
         }
 
@@ -492,11 +497,15 @@ impl LiveMappingManager {
                 http_url: session.http_url.clone(),
                 admin_token: session.admin_token.clone(),
                 boot_logs: Arc::clone(&session.boot_logs),
+                started_at: session.started_at,
                 exited,
             }
         };
 
+        let elapsed_ms = snap.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
         if let Some(exit_code) = snap.exited {
+            let logs = snap.boot_logs.snapshot();
             let mut obj = serde_json::Map::new();
             obj.insert("ok".into(), json!(true));
             obj.insert("active".into(), json!(false));
@@ -510,10 +519,12 @@ impl LiveMappingManager {
             }
             obj.insert("http_url".into(), json!(snap.http_url));
             obj.insert("status".into(), json!("exited"));
+            obj.insert("elapsed_ms".into(), json!(elapsed_ms));
             if let Some(code) = exit_code {
                 obj.insert("exit_code".into(), json!(code));
             }
-            obj.insert("boot_logs".into(), json!(snap.boot_logs.snapshot()));
+            obj.insert("error".into(), json!(format_exit_error(exit_code, &logs)));
+            obj.insert("boot_logs".into(), json!(logs));
             return StudioResponse::json(200, Value::Object(obj));
         }
 
@@ -534,6 +545,10 @@ impl LiveMappingManager {
             obj.insert("map_path".into(), json!(mp));
         }
         obj.insert("http_url".into(), json!(snap.http_url));
+        obj.insert(
+            "elapsed_ms".into(),
+            json!(snap.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+        );
 
         if let ProbeResult::TransportError = map_probe {
             // Re-check whether a managed child exited while we were probing.
@@ -545,17 +560,19 @@ impl LiveMappingManager {
                     .and_then(|s| s.child.as_mut())
                     .and_then(ManagedChild::poll_exit)
             };
+            let logs = snap.boot_logs.snapshot();
             if let Some(exit_code) = late_exit {
                 obj.insert("active".into(), json!(false));
                 obj.insert("status".into(), json!("exited"));
                 if let Some(code) = exit_code {
                     obj.insert("exit_code".into(), json!(code));
                 }
+                obj.insert("error".into(), json!(format_exit_error(exit_code, &logs)));
             } else {
                 obj.insert("active".into(), json!(true));
                 obj.insert("status".into(), json!("booting"));
             }
-            obj.insert("boot_logs".into(), json!(snap.boot_logs.snapshot()));
+            obj.insert("boot_logs".into(), json!(logs));
             return StudioResponse::json(200, Value::Object(obj));
         }
 
@@ -577,9 +594,13 @@ impl LiveMappingManager {
         let status_str = match &map_probe {
             ProbeResult::Ok(_) => "ready",
             ProbeResult::HttpStatus(404) if pub_json.is_some() => "ready",
-            ProbeResult::HttpStatus(401 | 403) => {
+            ProbeResult::HttpStatus(code @ (401 | 403)) => {
                 obj.insert("auth_error".into(), json!(true));
-                "booting"
+                obj.insert(
+                    "error".into(),
+                    json!(format!("live admin authentication failed (HTTP {code})")),
+                );
+                "error"
             }
             _ => "booting",
         };
@@ -590,8 +611,9 @@ impl LiveMappingManager {
         if let Some(v) = map_json.and_then(|m| m.get("paused")) {
             obj.insert("paused".into(), v.clone());
         }
-        if let Some(v) = first_field(map_json, pub_json, &["ticks", "tick"]) {
+        if let Some(v) = first_field(map_json, pub_json, &["ticks", "tick", "tick_count"]) {
             obj.insert("ticks".into(), v.clone());
+            obj.insert("tick".into(), v.clone());
         }
         if let Some(v) = first_field(map_json, pub_json, &["maxx"]) {
             obj.insert("maxx".into(), v.clone());
@@ -811,26 +833,89 @@ fn validate_optional_admin_token(raw: Option<&str>) -> anyhow::Result<Option<Str
     Ok(Some(tok.to_string()))
 }
 
+fn format_exit_error(exit_code: Option<i32>, logs: &[String]) -> String {
+    let last_log = logs
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    let code_label = match exit_code {
+        Some(c) => format!("code {c}"),
+        None => "terminated by signal".to_string(),
+    };
+    match last_log {
+        Some(tail) => format!("live dmrun exited ({code_label}): {tail}"),
+        None => format!("live dmrun exited ({code_label})"),
+    }
+}
+
+fn find_bundled_starter_dme(
+    workspace_root: &Path,
+    dmrun_bin: Option<&Path>,
+    allow_env_and_exe_probe: bool,
+) -> Option<(String, PathBuf)> {
+    const STARTER_REL: &str = "examples/station-starter/station.dme";
+    let mut candidate_roots: Vec<PathBuf> = vec![workspace_root.to_path_buf()];
+
+    if let Some(bin) = dmrun_bin {
+        let resolved_bin = fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+        for ancestor in resolved_bin.ancestors().skip(1).take(4) {
+            candidate_roots.push(ancestor.to_path_buf());
+        }
+    }
+
+    if allow_env_and_exe_probe {
+        if let Ok(client_home) = std::env::var("DMRUN_CLIENT_HOME") {
+            let trimmed = client_home.trim();
+            if !trimmed.is_empty() {
+                let home_path = PathBuf::from(trimmed);
+                candidate_roots.push(home_path.clone());
+                if let Some(parent) = home_path.parent() {
+                    candidate_roots.push(parent.to_path_buf());
+                }
+            }
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+            for ancestor in resolved_exe.ancestors().skip(1).take(4) {
+                candidate_roots.push(ancestor.to_path_buf());
+            }
+        }
+    }
+
+    for root in candidate_roots {
+        let cand = root.join(STARTER_REL);
+        if cand.is_file() {
+            let canon = fs::canonicalize(&cand).unwrap_or(cand);
+            return Some((STARTER_REL.to_string(), canon));
+        }
+    }
+    None
+}
+
 fn resolve_dme_file(
     workspace_root: &Path,
     requested_dme: Option<&str>,
+    dmrun_bin: Option<&Path>,
 ) -> Result<(String, PathBuf), StudioResponse> {
     let rel = match requested_dme.map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => explicit.replace('\\', "/"),
         None => {
-            let mut files = dmrun_atelier::list_files_by_ext(workspace_root, "dme", None, 50);
-            if files.is_empty() {
+            let discovered = dmrun_atelier::project_index::discover_dmes(workspace_root);
+            if let Some(default_rel) = discovered.default {
+                default_rel
+            } else if let Some(fallback) =
+                find_bundled_starter_dme(workspace_root, dmrun_bin, !cfg!(test))
+            {
+                return Ok(fallback);
+            } else {
                 return Err(StudioResponse::error(
                     400,
                     "no .dme project file found in workspace",
                 ));
             }
-            files.sort_by(|a, b| {
-                let da = a.path.matches('/').count();
-                let db = b.path.matches('/').count();
-                da.cmp(&db).then_with(|| a.path.cmp(&b.path))
-            });
-            files.remove(0).path
         }
     };
 
@@ -1517,6 +1602,8 @@ mod tests {
         assert_eq!(st["status"], "ready");
         assert_eq!(st["paused"], true);
         assert_eq!(st["ticks"], 42);
+        assert_eq!(st["tick"], 42);
+        assert!(st["elapsed_ms"].as_u64().is_some());
         assert_eq!(st["maxx"], 128);
         assert_eq!(st["maxy"], 96);
         assert_eq!(st["maxz"], 3);
@@ -1651,6 +1738,18 @@ mod tests {
         let r = mgr.dispatch_http("POST", "/api/v1/atelier/live/start", "", &bad_attach, ws.path(), None);
         assert_eq!(r.status, 200);
         assert_eq!(resp_json(&r)["status"], "booting");
+        let bad_st =
+            mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
+        assert_eq!(bad_st.status, 200);
+        let bad_st_j = resp_json(&bad_st);
+        assert_eq!(bad_st_j["status"], "error");
+        assert_eq!(bad_st_j["auth_error"], true);
+        assert!(
+            bad_st_j["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("401")),
+            "expected auth error message, got: {bad_st_j}"
+        );
         let p = mgr.dispatch_http("POST", "/api/v1/atelier/live/pause", "", b"", ws.path(), None);
         assert_eq!(p.status, 401);
         assert_eq!(resp_json(&p)["error"], "unauthorized");
@@ -1741,6 +1840,13 @@ mod tests {
         assert_eq!(final_st["status"], "exited");
         assert_eq!(final_st["active"], false);
         assert_eq!(final_st["exit_code"], 42);
+        assert!(final_st["elapsed_ms"].as_u64().is_some());
+        assert!(
+            final_st["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("code 42")),
+            "expected helpful exit error, got: {final_st}"
+        );
         let logs: Vec<String> = final_st["boot_logs"]
             .as_array()
             .unwrap()
@@ -1969,5 +2075,43 @@ mod tests {
             .call()
             .unwrap();
         assert_eq!(stop_resp.status(), 200);
+    }
+
+    #[test]
+    fn resolve_dme_prefers_station_and_handles_missing_and_starter_fallback() {
+        // 1. Smart ranking prefers station-starter over bench/test/hello.
+        let ws = tempfile::tempdir().unwrap();
+        for rel in [
+            "examples/bench/bench.dme",
+            "examples/sync/test.dme",
+            "examples/hello/hello.dme",
+            "examples/station-starter/station.dme",
+        ] {
+            let full = ws.path().join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, "// dme\n").unwrap();
+        }
+        let (rel, abs) = resolve_dme_file(ws.path(), None, None).unwrap();
+        assert_eq!(rel, "examples/station-starter/station.dme");
+        assert!(abs.is_file());
+
+        // 2. Empty workspace with no bundled starter returns 400.
+        let empty = tempfile::tempdir().unwrap();
+        let err = resolve_dme_file(empty.path(), None, None).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(resp_json(&err)["error"], "no .dme project file found in workspace");
+
+        // 3. Empty workspace falls back to bundled starter station near `dmrun_bin`.
+        let bundle = tempfile::tempdir().unwrap();
+        let fake_bin = bundle.path().join("bin/dmrun");
+        let starter = bundle.path().join("examples/station-starter/station.dme");
+        fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(starter.parent().unwrap()).unwrap();
+        fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+        fs::write(&starter, b"// starter\n").unwrap();
+
+        let (fb_rel, fb_abs) = resolve_dme_file(empty.path(), None, Some(&fake_bin)).unwrap();
+        assert_eq!(fb_rel, "examples/station-starter/station.dme");
+        assert_eq!(fb_abs, fs::canonicalize(&starter).unwrap());
     }
 }

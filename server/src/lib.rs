@@ -1627,6 +1627,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
 
     let mut history = None;
     let mut declared_resources = Vec::new();
+    eprintln!("[boot] compiling {} ...", dme.display());
     let (ctx, tree, outputs) = load_with_history(
         dme,
         &defines,
@@ -1681,8 +1682,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let need_fingerprint = record_replay_path.is_some()
         || replay_file.is_some()
         || save_snapshot_path.is_some()
-        || load_snapshot_path.is_some()
-        || start_paused;
+        || load_snapshot_path.is_some();
     let mut world_fingerprint: Option<[u8; 32]> = need_fingerprint
         .then(|| replay::compute_world_fingerprint(&dme, ctx, tree, &defines, &maps));
     // Verification must fail before running world/New or any recorded input.
@@ -1812,10 +1812,12 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 let fresh_catalogs = i18n::load_dir(&dme_dir.join("i18n"));
                 vm = interp::Vm::new(ctx, tree, dme_dir.clone(), fresh_catalogs);
                 init_vm_shell(&mut vm, &declared_resources_copy, false)?;
+                eprintln!("[boot] initializing world ({} maps) ...", maps.len());
                 vm.boot(&maps)?;
             }
         }
     } else {
+        eprintln!("[boot] initializing world ({} maps) ...", maps.len());
         vm.boot(&maps)?;
     }
 
@@ -1919,7 +1921,11 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let fast = std::env::args().any(|a| a == "--fast");
     let fast_init_env = crate::settings::env_var("DMRUN_FAST_INIT").ok();
     let fast_init_max_env = crate::settings::env_var("DMRUN_FAST_INIT_MAX_SECS").ok();
-    let fast_init_enabled = !headless && !fast && !start_paused && parse_fast_init_enabled(&args, fast_init_env.as_deref());
+    let has_pending_startup_maps = start_paused && vm.startup_maps.pending()?;
+    let fast_init_enabled = !headless
+        && !fast
+        && (has_pending_startup_maps || !start_paused)
+        && parse_fast_init_enabled(&args, fast_init_env.as_deref());
     let fast_init_max_duration = parse_fast_init_max_duration(fast_init_max_env.as_deref());
     let mut accounts = if headless || auth::get().is_some() { None } else {
         Some(accounts::Accounts::open(&dme_dir.join("data")).context("load account database")?)
@@ -1995,7 +2001,7 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let mut mapping = world::mapping_mode::MappingState::default();
     let mut pause_after_startup_maps = false;
     if start_paused {
-        if vm.startup_maps.pending()? {
+        if has_pending_startup_maps {
             pause_after_startup_maps = true;
         } else {
             mapping.paused = true;
@@ -2215,6 +2221,14 @@ fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             pause_after_startup_maps = false;
             mapping.paused = true;
             mapping.step_budget = 0;
+            if fast_init.is_active() {
+                let now = Instant::now();
+                let summary = fast_init.finish(now, FastInitExitReason::Idle);
+                vm.set_fast_init_tick_budget_scale(1.0);
+                log_fast_init_complete(summary);
+                normal_since = Some(now);
+                round.mark(Startup::Normal, t0.elapsed());
+            }
             eprintln!("[mapping] startup maps finished; entering paused mode (--start-paused)");
         }
         let tick_done = (!headless || trace_phases).then(Instant::now);

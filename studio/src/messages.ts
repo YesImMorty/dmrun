@@ -302,4 +302,9 @@ restart_limit|重启过于频繁，已暂停|Restart limit reached|重啟過於�
 candidate_changed|版本校验失败|Candidate identity check failed|版本驗證失敗
 sync_failed|同步失败|Sync failed|同步失敗
 unconfirmed_exit|未确认安全退出|Exit unconfirmed|未確認安全結束
-drain_deferred|等待下一次排空检查|Waiting for the next drain check|等待下一次清空檢查`;
+drain_deferred|等待下一次排空检查|Waiting for the next drain check|等待下一次清空檢查
+browse|浏览…|Browse…|瀏覽…|参照…|찾아보기…|Обзор…|Examinar…
+pickerUnavailable|本地选择器不可用|Local picker unavailable|本機選取器不可用|選択不可|선택 불가|Недоступно|No disponible
+browseLocalDmm|浏览本地 .dmm…|Browse local .dmm…|瀏覽本機 .dmm…
+switchWorkspace|选择项目文件夹…|Switch project folder…|選擇專案資料夾…
+workspaceSwitched|已切换工作区：{path}|Workspace switched: {path}|已切換工作區：{path}`;

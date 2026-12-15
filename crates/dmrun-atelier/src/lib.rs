@@ -10,9 +10,10 @@ pub mod prefabs;
 pub mod project_index;
 pub mod sprite_batch;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -163,11 +164,19 @@ pub fn resolve_sandboxed_path(workspace_root: &Path, rel_path: &str) -> Result<P
     Ok(current)
 }
 
-/// Recursively list workspace files with extension `ext` (case-insensitive, without leading dot).
+const MAX_SCAN_ENTRIES: usize = 60_000;
+const MAX_SCAN_DURATION: Duration = Duration::from_millis(1500);
+const MAX_SCAN_DEPTH: usize = 14;
+const MAX_DME_SCAN_DEPTH: usize = 6;
+
+/// Breadth-first workspace file discovery for files with extension `ext`
+/// (case-insensitive, without leading dot).
 ///
-/// Skips `.git`, `target`, `node_modules`, `.dmrun-cache`, and `data/dmrun-cache`, never follows
-/// directory symlinks, sorts results lexicographically by relative path, and applies `limit`
-/// when `limit > 0`.
+/// Uses shallow-first BFS with strict entry, time, and depth budgets so scanning
+/// a broad directory never hangs or burns 100% CPU. Skips version control, build,
+/// cache, and OS/home system directories, never follows symlinks, stops after depth 0
+/// when searching for `.dme` files if at least one root `.dme` is found, sorts results
+/// lexicographically by relative path, and applies `limit` when `limit > 0`.
 pub fn list_files_by_ext(
     workspace_root: &Path,
     ext: &str,
@@ -182,18 +191,54 @@ pub fn list_files_by_ext(
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(str::to_ascii_lowercase);
+    let max_depth = if want_ext == "dme" {
+        MAX_DME_SCAN_DEPTH
+    } else {
+        MAX_SCAN_DEPTH
+    };
 
-    let mut stack: Vec<(PathBuf, String)> = vec![(canon_root, String::new())];
+    let started = Instant::now();
+    let mut scanned_entries: usize = 0;
+    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+    queue.push_back((canon_root, String::new(), 0));
+    let mut current_depth: usize = 0;
     let mut out = Vec::new();
 
-    while let Some((dir, rel_dir)) = stack.pop() {
+    'scan: while let Some((dir, rel_dir, depth)) = queue.pop_front() {
+        if depth > current_depth {
+            if want_ext == "dme" && current_depth == 0 && !out.is_empty() {
+                break 'scan;
+            }
+            if limit > 0 && out.len() >= limit {
+                break 'scan;
+            }
+            current_depth = depth;
+        }
+        if depth > max_depth || scanned_entries >= MAX_SCAN_ENTRIES {
+            break 'scan;
+        }
+        if started.elapsed() >= MAX_SCAN_DURATION {
+            break 'scan;
+        }
+
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.flatten() {
+            scanned_entries += 1;
+            if scanned_entries > MAX_SCAN_ENTRIES {
+                break 'scan;
+            }
+            if scanned_entries % 512 == 0 && started.elapsed() >= MAX_SCAN_DURATION {
+                break 'scan;
+            }
+
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            if ft.is_symlink() {
+                continue;
+            }
             let file_name = entry.file_name();
             let Some(name_str) = file_name.to_str() else {
                 continue;
@@ -204,14 +249,10 @@ pub fn list_files_by_ext(
                 format!("{rel_dir}/{name_str}")
             };
 
-            if ft.is_symlink() {
-                continue;
-            }
             if ft.is_dir() {
-                if should_skip_dir(name_str, &rel) {
-                    continue;
+                if depth < max_depth && !should_skip_dir(name_str, &rel) {
+                    queue.push_back((entry.path(), rel, depth + 1));
                 }
-                stack.push((entry.path(), rel));
                 continue;
             }
             if !ft.is_file() {
@@ -237,6 +278,10 @@ pub fn list_files_by_ext(
                 size,
             });
         }
+
+        if want_ext == "dme" && depth == 0 && !out.is_empty() {
+            break 'scan;
+        }
     }
 
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -247,10 +292,53 @@ pub fn list_files_by_ext(
 }
 
 fn should_skip_dir(name: &str, rel_path: &str) -> bool {
-    matches!(
+    if matches!(
         name,
-        ".git" | ".hg" | ".svn" | "target" | "node_modules" | ".dmrun-cache"
-    ) || rel_path == "data/dmrun-cache"
+        ".git"
+            | ".hg"
+            | ".svn"
+            | "target"
+            | "node_modules"
+            | ".dmrun-cache"
+            | ".cache"
+            | ".local"
+            | ".cargo"
+            | ".rustup"
+            | ".npm"
+            | ".nvm"
+            | ".venv"
+            | "__pycache__"
+            | ".idea"
+            | ".vscode"
+    ) {
+        return true;
+    }
+    if rel_path.eq_ignore_ascii_case("data/dmrun-cache")
+        || rel_path
+            .rsplit_once("/data/dmrun-cache")
+            .is_some_and(|(_, tail)| tail.is_empty())
+    {
+        return true;
+    }
+    // Case-insensitive skip for common heavy Windows/macOS OS & home directories.
+    if name.eq_ignore_ascii_case("AppData")
+        || name.eq_ignore_ascii_case("Program Files")
+        || name.eq_ignore_ascii_case("Program Files (x86)")
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
+    {
+        return true;
+    }
+    // Skip macOS `Library` and Windows `Windows` dirs at top level (case-insensitive)
+    // or exact-cased anywhere, without skipping lowercase nested project dirs like `code/modules/library`.
+    if name == "Library"
+        || name == "Windows"
+        || (!rel_path.contains('/')
+            && (name.eq_ignore_ascii_case("Library") || name.eq_ignore_ascii_case("Windows")))
+    {
+        return true;
+    }
+    false
 }
 
 /// Alias for [`dispatch_http`] for callers expecting `handle_api`.
@@ -679,6 +767,62 @@ mod tests {
         let files = list_files_by_ext(ws.path(), "dmi", None, 100);
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["icons/a.dmi", "icons/sub/b.dmi"]);
+    }
+
+    #[test]
+    fn list_files_bfs_short_circuits_root_dme_skips_heavy_dirs_and_respects_depth_and_limit() {
+        // 1. Root `.dme` short-circuits immediately without descending into subdirs or skipped dirs.
+        let ws = tempfile::tempdir().unwrap();
+        for rel in [
+            "root.dme",
+            "sub/nested.dme",
+            ".cargo/ignored.dme",
+            "AppData/Local/ignored.dme",
+            "Library/Caches/ignored.dme",
+            "Windows/System32/ignored.dme",
+        ] {
+            let full = ws.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"// dme\n").unwrap();
+        }
+        let root_dmes = list_files_by_ext(ws.path(), "dme", None, 50);
+        let root_paths: Vec<&str> = root_dmes.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(root_paths, vec!["root.dme"]);
+
+        // 2. Without root `.dme`, BFS skips heavy OS/tool dirs and respects MAX_DME_SCAN_DEPTH (6).
+        let ws2 = tempfile::tempdir().unwrap();
+        for rel in [
+            "examples/station/station.dme",
+            ".cache/bad.dme",
+            ".local/bad.dme",
+            ".rustup/bad.dme",
+            "__pycache__/bad.dme",
+            "Program Files/bad.dme",
+            "a/b/c/d/e/f/g/too_deep.dme", // depth 7 > MAX_DME_SCAN_DEPTH (6)
+        ] {
+            let full = ws2.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"// dme\n").unwrap();
+        }
+        let sub_dmes = list_files_by_ext(ws2.path(), "dme", None, 50);
+        let sub_paths: Vec<&str> = sub_dmes.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(sub_paths, vec!["examples/station/station.dme"]);
+
+        // 3. BFS respects `limit` at shallow depth before recursing deeper.
+        let ws3 = tempfile::tempdir().unwrap();
+        for rel in [
+            "a.dmi",
+            "b.dmi",
+            "c.dmi",
+            "sub/d.dmi",
+        ] {
+            let full = ws3.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b"x").unwrap();
+        }
+        let limited = list_files_by_ext(ws3.path(), "dmi", None, 2);
+        let limited_paths: Vec<&str> = limited.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(limited_paths, vec!["a.dmi", "b.dmi"]);
     }
 
     #[test]

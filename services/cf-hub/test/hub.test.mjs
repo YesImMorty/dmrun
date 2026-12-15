@@ -22,6 +22,7 @@ import { validateClaimAddress } from "../src/directory.ts";
 import { validateMirrorUrl } from "../src/mirrors.ts";
 import { stripPgpSignature } from "../src/releases.ts";
 import worker from "../src/index.ts";
+import { signExternalHandoffToken } from "../src/external-sso.ts";
 import mirrorWorker, { normalizeMirrorPath } from "../src/mirror-worker.ts";
 
 const SCHEMA_SQL = fs.readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -2730,6 +2731,7 @@ describe("10. BYOND One-Click Login, Fallback Code Redeem, Account Claim/Link & 
       byond_one_click_enabled: false,
       byond_url: null,
       mail_enabled: false,
+      external_providers: [],
     });
 
     const startUnavailable = await hDisabled.req("POST", "/api/v1/auth/byond/start", {});
@@ -2758,6 +2760,7 @@ describe("10. BYOND One-Click Login, Fallback Code Redeem, Account Claim/Link & 
       byond_one_click_enabled: true,
       byond_url: BYOND_AUTH_URL,
       mail_enabled: true,
+      external_providers: [],
     });
 
     const wrongSecret = await hEnabled.req(
@@ -3973,5 +3976,281 @@ describe("12. Security Hardening Regressions (Claim Hijack, Shared-IP BYOND, Mir
     );
     assert.equal(blockedSend.status, 429);
     assert.equal(blockedSend.json.error, "rate_limited");
+  });
+});
+
+describe("13. Generic External Community SSO IdP (OAuth2 PKCE + Signed Handoff -> DMRun Passport)", () => {
+  it("exposes public external_providers in /api/v1/auth/config and completes signed_handoff desktop + poll + unlink flows", async () => {
+    const handoffSecret = "community-handoff-shared-secret-2026";
+    const providers = [
+      {
+        id: "community-portal",
+        label: "社区通行证",
+        label_en: "Community Portal",
+        protocol: "signed_handoff",
+        authorize_url: "https://sso.community.example/handoff",
+        trust_verified_ckey: true,
+      },
+    ];
+    const h = await createTestHarness({
+      EXTERNAL_SSO_PROVIDERS_JSON: JSON.stringify(providers),
+      EXTERNAL_SSO_SECRETS_JSON: JSON.stringify({ "community-portal": handoffSecret }),
+    });
+
+    const cfg = await h.req("GET", "/api/v1/auth/config");
+    assert.equal(cfg.status, 200);
+    assert.equal(cfg.json.external_providers.length, 1);
+    assert.deepEqual(cfg.json.external_providers[0], {
+      id: "community-portal",
+      label: "社区通行证",
+      label_en: "Community Portal",
+      protocol: "signed_handoff",
+    });
+
+    // 1. Desktop callback start
+    const desktopState = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const start = await h.req("POST", "/api/v1/auth/external/community-portal/start", {
+      mode: "login",
+      return_mode: "desktop_callback",
+      desktop_port: 43210,
+      desktop_state: desktopState,
+    });
+    assert.equal(start.status, 200);
+    assert.equal(start.json.ok, true);
+    assert.equal(start.json.provider_id, "community-portal");
+    const authUrl = new URL(start.json.authorize_url);
+    assert.equal(authUrl.origin, "https://sso.community.example");
+    assert.equal(authUrl.searchParams.get("state"), start.json.session_id);
+    assert.equal(
+      authUrl.searchParams.get("redirect_uri"),
+      "https://hub.dmrun.org/api/v1/auth/external/community-portal/callback",
+    );
+
+    // 2. Callback with signed handoff token -> 302 redirect to localhost desktop callback with valid Ed25519 passport
+    const nowSecs = Math.floor(h.getNow() / 1000);
+    const handoffToken = await signExternalHandoffToken(
+      {
+        sub: "comm-user-77",
+        ss13_ckey: "SpacePilot",
+        ss13_ckey_verified: true,
+        display_key: "SpacePilot",
+        email: "pilot@community.example",
+        email_verified: true,
+        is_banned: false,
+        state: start.json.session_id,
+        iat: nowSecs,
+        exp: nowSecs + 120,
+      },
+      handoffSecret,
+    );
+
+    const cbReq = new Request(
+      `https://hub.dmrun.org/api/v1/auth/external/community-portal/callback?state=${encodeURIComponent(start.json.session_id)}&token=${encodeURIComponent(handoffToken)}`,
+      { method: "GET" },
+    );
+    const cbResp = await worker.fetch(cbReq, h.env, h.ctx);
+    assert.equal(cbResp.status, 302);
+    const loc = new URL(cbResp.headers.get("Location"));
+    assert.equal(loc.origin, "http://127.0.0.1:43210");
+    assert.equal(loc.pathname, "/sso-callback");
+    assert.equal(loc.searchParams.get("state"), desktopState);
+    assert.equal(loc.searchParams.get("kind"), "hub_passport");
+    assert.equal(loc.searchParams.get("provider"), "community-portal");
+    const passport = loc.searchParams.get("passport");
+    assert.ok(passport && passport.startsWith("dmrp1."));
+
+    const verified = await verifyPassport(passport, h.keypair.publicKey, {
+      nowSecs,
+      expectedIssuer: "https://hub.dmrun.org",
+    });
+    assert.equal(verified.valid, true);
+    assert.equal(verified.claims.byond_verified, true);
+    assert.equal(verified.claims.byond_ckey, "spacepilot");
+    assert.equal(verified.claims.byond_display_key, "SpacePilot");
+
+    // 3. Fallback poll returns a fresh passport once, then expires on replay
+    const poll1 = await h.req(
+      "GET",
+      `/api/v1/auth/external/poll?session_id=${encodeURIComponent(start.json.session_id)}`,
+    );
+    assert.equal(poll1.status, 200);
+    assert.equal(poll1.json.status, "verified");
+    assert.ok(poll1.json.passport.startsWith("dmrp1."));
+
+    const poll2 = await h.req(
+      "GET",
+      `/api/v1/auth/external/poll?session_id=${encodeURIComponent(start.json.session_id)}`,
+    );
+    assert.equal(poll2.status, 200);
+    assert.equal(poll2.json.status, "expired");
+
+    // 4. Authenticated /links endpoint lists linked provider
+    const links = await h.req("GET", "/api/v1/auth/external/links", undefined, {
+      Authorization: `Bearer ${passport}`,
+    });
+    assert.equal(links.status, 200);
+    assert.equal(links.json.links.length, 1);
+    assert.equal(links.json.links[0].provider_id, "community-portal");
+    assert.equal(links.json.links[0].external_sub, "comm-user-77");
+
+    // 5. Server-to-server unlink removes identity & orphan user cleanly
+    const badUnlink = await h.req(
+      "POST",
+      "/api/v1/auth/external/community-portal/unlink",
+      { subject: "comm-user-77" },
+      { Authorization: "Bearer wrong-secret" },
+    );
+    assert.equal(badUnlink.status, 401);
+
+    const unlink = await h.req(
+      "POST",
+      "/api/v1/auth/external/community-portal/unlink",
+      { subject: "comm-user-77" },
+      { Authorization: `Bearer ${handoffSecret}` },
+    );
+    assert.equal(unlink.status, 200);
+    assert.equal(unlink.json.unlinked, 1);
+    assert.equal(unlink.json.cleared_orphan_users, 1);
+  });
+
+  it("supports OAuth2 PKCE S256 web_redirect, blocks open redirects, supports mode=link, and proxies 302 through mirror-worker", async () => {
+    const clientSecret = "oauth2-client-secret-xyz";
+    let capturedTokenParams = null;
+    const providers = [
+      {
+        id: "station-oidc",
+        label: "站点 OIDC",
+        label_en: "Station OIDC",
+        protocol: "oauth2",
+        authorize_url: "https://oidc.example.org/authorize",
+        token_url: "https://oidc.example.org/token",
+        userinfo_url: "https://oidc.example.org/userinfo",
+        client_id: "dmrun-hub-client",
+      },
+    ];
+    const h = await createTestHarness({
+      EXTERNAL_SSO_PROVIDERS_JSON: JSON.stringify(providers),
+      EXTERNAL_SSO_SECRETS_JSON: JSON.stringify({ "station-oidc": clientSecret }),
+      MIRROR_FORWARD_SECRET: "mirror-secret-42",
+      CN_DL_ORIGIN: "https://mirror.example.org",
+      fetchExternalSso: async (url, init) => {
+        const u = String(url);
+        if (u === "https://oidc.example.org/token") {
+          capturedTokenParams = new URLSearchParams(String(init?.body ?? ""));
+          return new Response(JSON.stringify({ access_token: "oidc-access-123" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (u === "https://oidc.example.org/userinfo") {
+          assert.equal(init?.headers?.Authorization ?? init?.headers?.["Authorization"], "Bearer oidc-access-123");
+          return new Response(
+            JSON.stringify({
+              sub: "oidc-sub-9",
+              name: "ChiefEngineer",
+              email: "ce@example.org",
+              email_verified: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    // Reject open-redirect return_url outside allowed Hub/mirror origins
+    const evilStart = await h.req("POST", "/api/v1/auth/external/station-oidc/start", {
+      mode: "login",
+      return_mode: "web_redirect",
+      return_url: "https://evil.attacker.example/steal",
+    });
+    assert.equal(evilStart.status, 400);
+    assert.equal(evilStart.json.error, "invalid_return_url");
+
+    // Valid web_redirect to mirror origin
+    const start = await h.req("POST", "/api/v1/auth/external/station-oidc/start", {
+      mode: "login",
+      return_mode: "web_redirect",
+      return_url: "https://mirror.example.org/",
+    });
+    assert.equal(start.status, 200);
+    const authUrl = new URL(start.json.authorize_url);
+    assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
+    assert.ok(authUrl.searchParams.get("code_challenge"));
+
+    // Proxy callback through mirror-worker.ts and verify 302 Location is preserved uncached
+    const mirrorResp = await mirrorWorker.fetch(
+      new Request(
+        `https://mirror.example.org/api/v1/auth/external/station-oidc/callback?state=${encodeURIComponent(start.json.session_id)}&code=auth-code-999`,
+        { method: "GET" },
+      ),
+      {
+        UPSTREAM_HUB_ORIGIN: "https://hub.dmrun.org",
+        MIRROR_FORWARD_SECRET: "mirror-secret-42",
+        fetchUpstream: async (reqUrl, init) => {
+          return worker.fetch(new Request(reqUrl, init), h.env, h.ctx);
+        },
+      },
+      h.ctx,
+    );
+    assert.equal(mirrorResp.status, 302);
+    assert.equal(capturedTokenParams.get("grant_type"), "authorization_code");
+    assert.equal(capturedTokenParams.get("code"), "auth-code-999");
+    assert.equal(capturedTokenParams.get("client_secret"), clientSecret);
+    assert.ok(capturedTokenParams.get("code_verifier"));
+
+    const loc = new URL(mirrorResp.headers.get("Location"));
+    assert.equal(loc.origin, "https://mirror.example.org");
+    const frag = new URLSearchParams(loc.hash.replace(/^#/, ""));
+    const passport = frag.get("dmrun_passport");
+    assert.ok(passport && passport.startsWith("dmrp1."));
+    assert.equal(frag.get("dmrun_ext_provider"), "station-oidc");
+
+    const verified = await verifyPassport(passport, h.keypair.publicKey, {
+      nowSecs: Math.floor(h.getNow() / 1000),
+      expectedIssuer: "https://hub.dmrun.org",
+    });
+    assert.equal(verified.valid, true);
+    assert.equal(verified.claims.ckey, "chiefengineer");
+    assert.equal(verified.claims.byond_verified, false);
+
+    // Link mode: existing email user binds a distinct external account via Bearer passport
+    const send = await h.req("POST", "/api/v1/auth/send-code", {
+      email: "linker@example.org",
+      purpose: "register",
+    });
+    assert.equal(send.status, 200);
+    const reg = await h.req("POST", "/api/v1/auth/register", {
+      email: "linker@example.org",
+      key: "LinkerUser",
+      password: "strong-password-123",
+      code: send.json.dev_code,
+    });
+    assert.equal(reg.status, 201);
+
+    const linkStart = await h.req(
+      "POST",
+      "/api/v1/auth/external/station-oidc/start",
+      { mode: "link", return_mode: "poll" },
+      { Authorization: `Bearer ${reg.json.passport}` },
+    );
+    assert.equal(linkStart.status, 200);
+    // Re-running callback with same oidc-sub-9 already owned by ChiefEngineer must fail with external_account_taken
+    const dupCb = await worker.fetch(
+      new Request(
+        `https://hub.dmrun.org/api/v1/auth/external/station-oidc/callback?state=${encodeURIComponent(linkStart.json.session_id)}&code=auth-code-dup`,
+        { method: "GET" },
+      ),
+      h.env,
+      h.ctx,
+    );
+    assert.equal(dupCb.status, 400);
+    const dupPoll = await h.req(
+      "GET",
+      `/api/v1/auth/external/poll?session_id=${encodeURIComponent(linkStart.json.session_id)}`,
+    );
+    assert.equal(dupPoll.status, 200);
+    assert.equal(dupPoll.json.status, "error");
+    assert.equal(dupPoll.json.error, "external_account_taken");
   });
 });

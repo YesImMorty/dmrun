@@ -1,4 +1,5 @@
 import { resolveTypeMeta } from "./atlas";
+import { getBuiltinSmoothingMeta } from "./builtin-sprites";
 import type { MapRenderSource, PrefabDto, ProjectIndexV2, TypeMeta } from "./project-types";
 
 export const SMOOTH_BITMASK = 1;
@@ -29,6 +30,18 @@ const RE_BITMASK_SUFFIX = /^(.+)-(\d+)$/;
 const RE_WALL_PATH = /^\/turf\/closed\/wall(\/|$)/i;
 const RE_WALL_NEIGHBOR_OBJ =
   /^\/obj\/(machinery\/door\/airlock|structure\/window\/(reinforced\/)?fulltile|effect\/spawner\/structure\/window)(\/|$)/i;
+
+function resolveSmoothMeta(
+  index: ProjectIndexV2 | undefined,
+  path: string,
+): TypeMeta | undefined {
+  const meta = resolveTypeMeta(index, path);
+  if (meta) return meta;
+  if (!index || index.type_count === 0) {
+    return getBuiltinSmoothingMeta(path) as TypeMeta | undefined;
+  }
+  return undefined;
+}
 
 function readStringVar(prefab: PrefabDto, key: string): string | undefined {
   if (!prefab.vars?.length) return undefined;
@@ -196,7 +209,7 @@ export function computeNeighborBitmask(
     for (let i = 0; i < stack.length; i++) {
       const nb = stack[i];
       if (nb.kind === "area") continue;
-      const nbMeta = resolveTypeMeta(index, nb.path);
+      const nbMeta = resolveSmoothMeta(index, nb.path);
       if (canSmoothWith(prefab, meta, selfPrefix, selfIsWall, flags, nb, nbMeta)) {
         return true;
       }
@@ -253,7 +266,7 @@ export function resolveSmoothing(
 ): SmoothOverlay[] | undefined {
   if (prefab.kind === "area" || prefab.kind === "mob") return undefined;
 
-  const meta = resolveTypeMeta(index, prefab.path);
+  const meta = resolveSmoothMeta(index, prefab.path);
   const flags = effectiveSmoothingFlags(prefab, meta);
   if (flags === 0) return undefined;
 

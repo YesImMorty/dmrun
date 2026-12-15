@@ -1,6 +1,7 @@
 import type { MovementFrameDecision } from './movement-telemetry.js';
 import { reloadGamePage } from './exit-confirmation.js';
 import { ContextMenu } from './context-menu.js';
+import { installCustomSelectObserver } from './custom-select.js';
 import { buildPromptList } from './prompt-list.js';
 import { startAuth } from './auth.js';
 import { backingSize, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, type MapSize } from './graphics-quality.js';
@@ -7245,6 +7246,8 @@ const autoTopic = qs.get('autotopic');
 const autoYes = qs.get('autoyes') === '1';
 const autoCmd = qs.get('autocmd');
 let autoCmdSent = false;
+
+installCustomSelectObserver(document);
 
 await startAuth(() => {
   const rejoin = pendingRejoin();

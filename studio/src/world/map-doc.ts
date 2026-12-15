@@ -566,6 +566,26 @@ export class MapDocument implements MapRenderSource {
       makePrefab("/turf/closed/wall"),
       makePrefab("/area/station/hallway/primary"),
     ];
+    const medFloor: PrefabDto[] = [
+      makePrefab("/turf/open/floor/iron/white"),
+      makePrefab("/area/station/medical/medbay"),
+    ];
+    const medWall: PrefabDto[] = [
+      makePrefab("/turf/closed/wall"),
+      makePrefab("/area/station/medical/medbay"),
+    ];
+    const engFloor: PrefabDto[] = [
+      makePrefab("/turf/open/floor/plating"),
+      makePrefab("/area/station/engineering"),
+    ];
+    const engHazard: PrefabDto[] = [
+      makePrefab("/turf/open/floor/hazard"),
+      makePrefab("/area/station/engineering"),
+    ];
+    const engWall: PrefabDto[] = [
+      makePrefab("/turf/closed/wall"),
+      makePrefab("/area/station/engineering"),
+    ];
     const rwallTile: PrefabDto[] = [
       makePrefab("/turf/closed/wall/r_wall"),
       makePrefab("/area/station/command/bridge"),
@@ -574,107 +594,202 @@ export class MapDocument implements MapRenderSource {
       makePrefab("/turf/open/floor/iron/dark"),
       makePrefab("/area/station/command/bridge"),
     ];
-    const windowTile: PrefabDto[] = [
+    const makeWindowTile = (areaPath: string): PrefabDto[] => [
       makePrefab("/obj/structure/grille"),
       makePrefab("/obj/structure/window/reinforced/fulltile"),
       makePrefab("/turf/open/floor/plating"),
-      makePrefab("/area/station/hallway/primary"),
+      makePrefab(areaPath),
     ];
+    const hallWindow = makeWindowTile("/area/station/hallway/primary");
+    const medWindow = makeWindowTile("/area/station/medical/medbay");
+    const bridgeWindow = makeWindowTile("/area/station/command/bridge");
 
     const tiles: (PrefabDto[] | null)[] = new Array(size).fill(spaceTile);
     const set = (x: number, y: number, s: PrefabDto[]) => {
       tiles[(y - 1) * w + (x - 1)] = s;
     };
+    const prepend = (x: number, y: number, ...items: PrefabDto[]) => {
+      const idx = (y - 1) * w + (x - 1);
+      const cur = tiles[idx] ?? spaceTile;
+      tiles[idx] = [...items, ...cur];
+    };
 
-    for (let y = 5; y <= 19; y++) {
-      for (let x = 5; x <= 27; x++) {
-        const border = x === 5 || x === 27 || y === 5 || y === 19;
-        const isBridge = x >= 19;
-        if (border) {
-          if ((y === 5 || y === 19) && x >= 10 && x <= 14) set(x, y, windowTile);
-          else set(x, y, isBridge ? rwallTile : wallTile);
+    // 1. Central Hallway & East Command Bridge shell (x = 4..29, y = 4..21)
+    for (let y = 4; y <= 21; y++) {
+      for (let x = 4; x <= 29; x++) {
+        // East Command Bridge (x = 21..29, y = 4..21)
+        if (x >= 21) {
+          const onBorder = x === 21 || x === 29 || y === 4 || y === 21;
+          if (onBorder) {
+            if ((y === 4 || y === 21) && x >= 24 && x <= 26) {
+              set(x, y, bridgeWindow);
+            } else if (x === 29 && y >= 10 && y <= 14) {
+              set(x, y, bridgeWindow);
+            } else {
+              set(x, y, rwallTile);
+            }
+          } else {
+            set(x, y, bridgeFloor);
+          }
+          continue;
+        }
+
+        // North-West Medbay alcove (x = 4..11, y = 15..21)
+        if (x <= 11 && y >= 15) {
+          const onBorder = x === 4 || x === 11 || y === 15 || y === 21;
+          if (onBorder) {
+            if (y === 21 && (x === 6 || x === 7)) set(x, y, medWindow);
+            else set(x, y, medWall);
+          } else {
+            set(x, y, medFloor);
+          }
+          continue;
+        }
+
+        // South-West Engineering alcove (x = 4..11, y = 4..10)
+        if (x <= 11 && y <= 10) {
+          const onBorder = x === 4 || x === 11 || y === 4 || y === 10;
+          set(x, y, onBorder ? engWall : engFloor);
+          continue;
+        }
+
+        // Central Hallway (x = 4..11, y = 11..14) + (x = 12..20, y = 4..21)
+        const onHallBorder = x === 4 || y === 4 || y === 21;
+        if (onHallBorder) {
+          if ((y === 4 || y === 21) && x >= 14 && x <= 17) set(x, y, hallWindow);
+          else set(x, y, wallTile);
         } else {
-          set(x, y, isBridge ? bridgeFloor : floorTile);
+          set(x, y, floorTile);
         }
       }
     }
-    // Divider wall with airlock between hallway & bridge
-    for (let y = 6; y <= 18; y++) {
-      if (y === 12) {
-        set(19, y, [
-          makePrefab("/obj/machinery/door/airlock/command", [{ key: "dir", value: "4" }]),
-          makePrefab("/turf/open/floor/iron/dark"),
-          makePrefab("/area/station/command/bridge"),
-        ]);
-      } else {
-        set(19, y, rwallTile);
-      }
-    }
-    // Outer west airlock
-    set(5, 12, [
+
+    // Engineering industrial hazard threshold tiles
+    set(8, 9, engHazard);
+    set(6, 7, engHazard);
+
+    // 2. Department Airlocks (External, Medical, Engineering, Command)
+    set(4, 12, [
       makePrefab("/obj/machinery/door/airlock/external", [{ key: "dir", value: "4" }]),
       makePrefab("/turf/open/floor/plating"),
       makePrefab("/area/station/hallway/primary"),
     ]);
-    // Bridge consoles, chairs, tables, lights
-    set(23, 15, [
-      makePrefab("/obj/machinery/computer/communications", [{ key: "dir", value: "2" }]),
+    set(8, 15, [
+      makePrefab("/obj/machinery/door/airlock/medical", [{ key: "dir", value: "2" }]),
+      ...medFloor,
+    ]);
+    set(8, 10, [
+      makePrefab("/obj/machinery/door/airlock/engineering", [{ key: "dir", value: "2" }]),
+      ...engFloor,
+    ]);
+    set(21, 12, [
+      makePrefab("/obj/machinery/door/airlock/command", [{ key: "dir", value: "4" }]),
       ...bridgeFloor,
     ]);
-    set(24, 15, [
-      makePrefab("/obj/machinery/computer/crew", [{ key: "dir", value: "2" }]),
-      ...bridgeFloor,
-    ]);
-    set(23, 14, [
-      makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]),
-      ...bridgeFloor,
-    ]);
-    set(24, 14, [
-      makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]),
-      ...bridgeFloor,
-    ]);
-    set(11, 12, [
-      makePrefab("/obj/structure/table"),
-      ...floorTile,
-    ]);
-    set(12, 12, [
-      makePrefab("/obj/structure/table"),
-      ...floorTile,
-    ]);
-    set(11, 11, [
-      makePrefab("/obj/structure/chair", [{ key: "dir", value: "1" }]),
-      ...floorTile,
-    ]);
-    set(8, 18, [
-      makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]),
-      ...floorTile,
-    ]);
-    set(15, 18, [
-      makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]),
-      ...floorTile,
-    ]);
-    set(23, 18, [
-      makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]),
-      ...bridgeFloor,
-    ]);
-    // Power cables & atmos pipe spine along y = 8
-    for (let x = 7; x <= 25; x++) {
-      if (x === 19) continue;
-      const base = x >= 19 ? bridgeFloor : floorTile;
-      set(x, 8, [
-        makePrefab("/obj/structure/cable", [{ key: "icon_state", value: "4-8" }]),
+
+    // 3. Connected Infrastructure Spine: Power Cable + Supply (L4) + Scrubbers (L2) + Disposals
+    const addSpine = (x: number, y: number, cableState: string, pipeDir: number, disposalKind = "segment") => {
+      prepend(
+        x,
+        y,
+        makePrefab("/obj/structure/cable", [{ key: "icon_state", value: cableState }]),
         makePrefab("/obj/machinery/atmospherics/pipe/smart/manifold4w/supply/hidden/layer4", [
           { key: "piping_layer", value: "4" },
-          { key: "dir", value: "4" },
+          { key: "dir", value: String(pipeDir) },
         ]),
-        ...base,
-      ]);
+        makePrefab("/obj/machinery/atmospherics/pipe/smart/manifold4w/scrubbers/hidden/layer2", [
+          { key: "piping_layer", value: "2" },
+          { key: "dir", value: String(pipeDir) },
+        ]),
+        makePrefab(`/obj/structure/disposalpipe/${disposalKind}`, [{ key: "dir", value: String(pipeDir) }]),
+      );
+    };
+
+    // Engineering power terminal & spine head -> elbow north -> hallway -> Bridge
+    prepend(
+      6,
+      6,
+      makePrefab("/obj/machinery/power/terminal", [{ key: "dir", value: "8" }]),
+      makePrefab("/obj/structure/cable", [{ key: "icon_state", value: "0-4" }]),
+    );
+    addSpine(7, 6, "4-8", 4);
+    addSpine(8, 6, "1-8", 9);
+    for (let y = 7; y <= 11; y++) {
+      addSpine(8, y, "1-2", 2);
     }
+    addSpine(8, 12, "2-4", 6);
+    for (let x = 9; x <= 25; x++) {
+      addSpine(x, 12, "4-8", 4);
+    }
+    addSpine(26, 12, "0-8", 4, "trunk");
+
+    // 4. North-West Medbay furnishings
+    prepend(5, 19, makePrefab("/obj/structure/bed"));
+    prepend(5, 17, makePrefab("/obj/structure/bed"));
+    prepend(9, 20, makePrefab("/obj/machinery/computer/med_data", [{ key: "dir", value: "2" }]));
+    prepend(9, 19, makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]));
+    prepend(10, 20, makePrefab("/obj/structure/closet/medical"));
+    prepend(7, 20, makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]));
+    prepend(6, 16, makePrefab("/obj/machinery/atmospherics/components/unary/vent_pump/on/layer4", [{ key: "dir", value: "2" }]));
+
+    // 5. South-West Engineering furnishings
+    prepend(5, 9, makePrefab("/obj/machinery/power/apc", [{ key: "dir", value: "1" }]));
+    prepend(6, 9, makePrefab("/obj/structure/closet/engineering"));
+    prepend(9, 9, makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]));
+    prepend(5, 8, makePrefab("/obj/machinery/computer/power", [{ key: "dir", value: "4" }]));
+    prepend(6, 8, makePrefab("/obj/structure/chair", [{ key: "dir", value: "8" }]));
+    prepend(5, 6, makePrefab("/obj/machinery/power/smes/engineering"));
+    prepend(10, 6, makePrefab("/obj/structure/closet/crate"));
+
+    // 6. Central Hallway furnishings, decals, vending & lights
+    prepend(5, 12, makePrefab("/obj/effect/turf_decal", [{ key: "dir", value: "8" }]));
+    prepend(20, 12, makePrefab("/obj/effect/turf_decal/tile/blue", [{ key: "dir", value: "4" }]));
+    prepend(15, 12, makePrefab("/obj/effect/landmark/start"));
+    prepend(6, 14, makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]));
+    prepend(12, 20, makePrefab("/obj/machinery/vending"));
+    prepend(13, 20, makePrefab("/obj/machinery/disposal/bin"));
+    prepend(15, 20, makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]));
+    prepend(18, 20, makePrefab("/obj/machinery/power/apc", [{ key: "dir", value: "1" }]));
+    prepend(19, 20, makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]));
+    prepend(14, 16, makePrefab("/obj/structure/table"));
+    prepend(15, 16, makePrefab("/obj/structure/table"));
+    prepend(16, 16, makePrefab("/obj/structure/table"));
+    prepend(14, 15, makePrefab("/obj/structure/chair", [{ key: "dir", value: "1" }]));
+    prepend(16, 15, makePrefab("/obj/structure/chair", [{ key: "dir", value: "1" }]));
+    prepend(15, 17, makePrefab("/obj/structure/chair", [{ key: "dir", value: "2" }]));
+    prepend(15, 7, makePrefab("/obj/structure/table"));
+    prepend(16, 7, makePrefab("/obj/structure/table"));
+    prepend(15, 6, makePrefab("/obj/structure/chair", [{ key: "dir", value: "1" }]));
+    prepend(12, 5, makePrefab("/obj/structure/closet"));
+    prepend(13, 5, makePrefab("/obj/structure/closet"));
+    prepend(15, 5, makePrefab("/obj/machinery/light", [{ key: "dir", value: "2" }]));
+    prepend(19, 5, makePrefab("/obj/machinery/light", [{ key: "dir", value: "2" }]));
+
+    // 7. East Command Bridge consoles, crewman, lockers, APC & tactical desk
+    prepend(24, 16, makePrefab("/obj/machinery/computer/communications", [{ key: "dir", value: "2" }]));
+    prepend(25, 16, makePrefab("/obj/machinery/computer/crew", [{ key: "dir", value: "2" }]));
+    prepend(26, 16, makePrefab("/obj/machinery/computer/security", [{ key: "dir", value: "2" }]));
+    prepend(24, 15, makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]));
+    prepend(25, 15, makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]));
+    prepend(26, 15, makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "1" }]));
+    prepend(25, 13, makePrefab("/mob/living/carbon/human", [{ key: "dir", value: "2" }]));
+    prepend(24, 8, makePrefab("/obj/structure/table"));
+    prepend(25, 8, makePrefab("/obj/structure/table"));
+    prepend(26, 8, makePrefab("/obj/structure/table"));
+    prepend(25, 9, makePrefab("/obj/structure/chair/office", [{ key: "dir", value: "2" }]));
+    prepend(22, 19, makePrefab("/obj/structure/closet/command"));
+    prepend(22, 18, makePrefab("/obj/structure/closet"));
+    prepend(22, 6, makePrefab("/obj/structure/closet/security"));
+    prepend(23, 20, makePrefab("/obj/machinery/power/apc", [{ key: "dir", value: "1" }]));
+    prepend(25, 20, makePrefab("/obj/machinery/light", [{ key: "dir", value: "1" }]));
+    prepend(25, 5, makePrefab("/obj/machinery/light", [{ key: "dir", value: "2" }]));
+    prepend(26, 10, makePrefab("/obj/machinery/atmospherics/components/unary/vent_scrubber/on/layer2", [{ key: "dir", value: "1" }]));
 
     doc.layers.set(1, tiles);
     doc.originals.set(1, tiles.slice());
     doc.diffByZ.set(1, new Set<number>());
     doc.diffTiles = doc.diffByZ.get(1)!;
+    doc.savedRevision = doc.revision;
     doc.dirtyAll = true;
     return doc;
   }

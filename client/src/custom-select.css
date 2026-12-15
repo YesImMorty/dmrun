@@ -1,0 +1,371 @@
+/* Custom Themed Select Dropdown for DMRun Client
+ * Shared across Native Launcher, Native In-Game Shell, Standalone Web Launcher,
+ * Settings Overlay, and Web Game Client (`client/index.html`). */
+
+:root {
+  --dm-cselect-css: 1;
+}
+
+select.dm-cselect-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+}
+
+button.dm-cselect-trigger {
+  position: relative;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 9px 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  background-image: none;
+  transition: border-color .12s ease, background .12s ease, box-shadow .12s ease, color .12s ease;
+}
+
+button.dm-cselect-trigger:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--panel);
+}
+
+button.dm-cselect-trigger[aria-expanded="true"],
+button.dm-cselect-trigger:focus-visible,
+.dm-launcher-root button.dm-cselect-trigger:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / .18);
+}
+
+button.dm-cselect-trigger:disabled {
+  opacity: .48;
+  cursor: default;
+  pointer-events: none;
+}
+
+/* Launcher toolbar & generic .dm-select */
+button.dm-cselect-trigger.dm-select {
+  height: 32px;
+  padding: 0 9px 0 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.dm-sites-toolbar button.dm-cselect-trigger.dm-select {
+  height: 36px;
+  max-width: 24ch;
+}
+
+/* Settings Overlay .dm-setting-select */
+button.dm-cselect-trigger.dm-setting-select {
+  height: 30px;
+  min-width: 128px;
+  max-width: 100%;
+  padding: 0 8px 0 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.dm-setting-row button.dm-cselect-trigger.dm-setting-select {
+  flex: 0 1 auto;
+  max-width: 60%;
+}
+
+.dm-form-grid button.dm-cselect-trigger.dm-setting-select {
+  width: 100%;
+  max-width: none;
+}
+
+/* Web Game Client & Modal variants */
+button.dm-cselect-trigger.select {
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border-radius: 7px;
+  background-image: none;
+  font-size: 12.5px;
+}
+
+.account-row button.dm-cselect-trigger {
+  min-width: 0;
+  flex: 1;
+  height: 34px;
+}
+
+#settings-panel button.dm-cselect-trigger {
+  margin-inline-start: auto;
+  max-width: 100%;
+  min-width: 0;
+  height: 30px;
+}
+
+.modal-box button.dm-cselect-trigger {
+  height: 36px;
+  width: 100%;
+  border-radius: 7px;
+}
+
+/* Login brand-panel theme selector (always over dark artwork) */
+button.dm-cselect-trigger[data-select-id="login-theme"] {
+  min-height: 36px;
+  height: auto;
+  max-width: 45%;
+  padding: 4px 9px 4px 11px;
+  border-radius: 8px;
+  color: #e8f9ff;
+  background: #081929cd;
+  border: 1px solid #95b9d263;
+  font-size: 13px;
+}
+
+button.dm-cselect-trigger[data-select-id="login-theme"]:hover:not(:disabled),
+button.dm-cselect-trigger[data-select-id="login-theme"][aria-expanded="true"],
+button.dm-cselect-trigger[data-select-id="login-theme"]:focus-visible {
+  background: #0d253be6;
+  border-color: #66e6dc;
+  color: #ffffff;
+  box-shadow: 0 0 0 2px rgb(102 230 220 / .24);
+}
+
+button.dm-cselect-trigger[data-select-id="login-theme"] .dm-cselect-caret {
+  color: #acc2d2;
+}
+
+button.dm-cselect-trigger[data-select-id="login-theme"]:hover .dm-cselect-caret,
+button.dm-cselect-trigger[data-select-id="login-theme"][aria-expanded="true"] .dm-cselect-caret {
+  color: #66e6dc;
+}
+
+.dm-cselect-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dm-cselect-label:empty::before {
+  content: "\00a0";
+}
+
+.dm-cselect-caret {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  transition: transform .16s ease, color .12s ease;
+}
+
+button.dm-cselect-trigger:hover .dm-cselect-caret,
+button.dm-cselect-trigger[aria-expanded="true"] .dm-cselect-caret {
+  color: var(--accent);
+}
+
+button.dm-cselect-trigger[aria-expanded="true"] .dm-cselect-caret {
+  transform: rotate(180deg);
+}
+
+/* Popover listbox menu (above settings drawer 9500, toast 9610, side-head 9999, context menu 10000) */
+.dm-cselect-menu {
+  position: fixed;
+  z-index: 10050;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px;
+  margin: 0;
+  border-radius: var(--radius, 10px);
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+  max-height: 260px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-2) transparent;
+  font: 12.5px/1.35 var(--font);
+  animation: dm-cselect-pop .11s ease-out;
+}
+
+.dm-cselect-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+.dm-cselect-menu::-webkit-scrollbar-thumb {
+  background: var(--line-2);
+  border-radius: 999px;
+}
+
+.dm-cselect-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dm-cselect-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dm-cselect-group + .dm-cselect-group,
+.dm-cselect-option + .dm-cselect-group,
+.dm-cselect-group + .dm-cselect-option {
+  margin-top: 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.dm-cselect-group-label {
+  padding: 4px 9px 2px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--faint);
+  user-select: none;
+}
+
+button.dm-cselect-option {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 520;
+  text-align: left;
+  cursor: pointer;
+  transition: background .1s ease, color .1s ease, border-color .1s ease;
+}
+
+button.dm-cselect-option:hover:not(:disabled),
+button.dm-cselect-option.is-active:not(:disabled) {
+  background: var(--hover);
+  border-color: transparent;
+}
+
+button.dm-cselect-option[aria-selected="true"] {
+  background: rgb(var(--accent-rgb) / .14);
+  border-color: rgb(var(--accent-rgb) / .32);
+  color: var(--accent);
+  font-weight: 640;
+}
+
+button.dm-cselect-option[aria-selected="true"].is-active:not(:disabled),
+button.dm-cselect-option[aria-selected="true"]:hover:not(:disabled) {
+  background: rgb(var(--accent-rgb) / .22);
+  border-color: rgb(var(--accent-rgb) / .45);
+}
+
+button.dm-cselect-option:disabled {
+  opacity: .42;
+  cursor: default;
+  pointer-events: none;
+}
+
+.dm-cselect-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dm-cselect-check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+  opacity: 0;
+}
+
+button.dm-cselect-option[aria-selected="true"] .dm-cselect-check {
+  opacity: 1;
+}
+
+@keyframes dm-cselect-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dm-cselect-menu[data-placement="top"] {
+  animation-name: dm-cselect-pop-up;
+}
+
+@keyframes dm-cselect-pop-up {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (max-width: 940px) {
+  .dm-sites-toolbar button.dm-cselect-trigger.dm-select {
+    max-width: none;
+    width: 100%;
+  }
+}
+
+@media (max-width: 580px) {
+  .dm-sites-toolbar button.dm-cselect-trigger.dm-select {
+    min-height: 42px;
+    height: auto;
+  }
+}
+
+@media (max-height: 610px) {
+  button.dm-cselect-trigger[data-select-id="login-theme"] {
+    min-height: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dm-cselect-menu,
+  .dm-cselect-menu[data-placement="top"],
+  .dm-cselect-caret,
+  button.dm-cselect-trigger,
+  button.dm-cselect-option {
+    animation: none !important;
+    transition: none !important;
+  }
+}

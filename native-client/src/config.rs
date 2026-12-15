@@ -148,6 +148,88 @@ impl SsoProviderConfig {
     }
 }
 
+/// Shared Community SSO domain session tracked across sibling servers that share the same
+/// Community SSO provider/domain (Plan B). Never stores raw third-party cookies — only records
+/// that the user's browser session on this SSO domain was verified so sibling servers can run
+/// one-step automatic SSO handoff without prompting the manual login modal again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoDomainSession {
+    pub domain_key: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub label_en: Option<String>,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub ckey: String,
+    #[serde(default)]
+    pub last_verified_at: i64,
+    #[serde(default)]
+    pub stations: Vec<String>,
+}
+
+/// Derive a stable, generic canonical SSO domain key for a server so sibling stations sharing
+/// the same Community SSO provider/origin automatically reuse the authenticated SSO state.
+pub fn canonical_sso_domain_key(
+    server_http_base: &str,
+    sso_provider_id: Option<&str>,
+    sso_domain: Option<&str>,
+    sso_login_url: Option<&str>,
+    matched_provider: Option<&SsoProviderConfig>,
+) -> Option<String> {
+    if let Some(p) = matched_provider {
+        let pid = p.id.trim().to_ascii_lowercase();
+        if !pid.is_empty() {
+            return Some(format!("provider:{pid}"));
+        }
+    }
+    let norm_pid = sso_provider_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "community-sso".to_string());
+
+    if let Some(explicit_domain) = sso_domain
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("domain:{explicit_domain}|{norm_pid}"));
+    }
+
+    let trimmed_login = sso_login_url.map(str::trim).unwrap_or("");
+    if trimmed_login.starts_with("http://") || trimmed_login.starts_with("https://") {
+        if let Ok(u) = url::Url::parse(trimmed_login) {
+            let origin = u.origin().ascii_serialization().to_ascii_lowercase();
+            return Some(format!("domain:{origin}|{norm_pid}"));
+        }
+    }
+
+    let base_url = url::Url::parse(server_http_base.trim()).ok()?;
+    let host = base_url.host_str()?.to_ascii_lowercase();
+    // If the server declared a non-default custom `provider_id` across sibling subdomains
+    // (e.g. `s1.example.org` and `s2.example.org` sharing a `.example.org` SSO cookie),
+    // group by parent site + custom provider_id.
+    if norm_pid != "community-sso" && host.parse::<std::net::IpAddr>().is_err() {
+        let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+        if labels.len() >= 2 {
+            let parent = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+            return Some(format!("site:{parent}|{norm_pid}"));
+        }
+    }
+
+    let origin = base_url.origin().ascii_serialization().to_ascii_lowercase();
+    let login_prefix = trimmed_login
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    Some(format!("origin:{origin}|{login_prefix}|{norm_pid}"))
+}
+
 /// Optional packager-supplied launcher branding metadata (from `launcher-presets.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +374,9 @@ pub struct AppConfig {
     /// Per-server saved email/SSO session tokens (`server_base` -> bearer token).
     #[serde(default)]
     pub session_tokens: HashMap<String, String>,
+    /// Shared Community SSO domain sessions keyed by canonical SSO domain key (Plan B).
+    #[serde(default)]
+    pub sso_domain_sessions: HashMap<String, SsoDomainSession>,
     /// Global DMRun Hub Ed25519 passport (`dmrp1.<payload>.<sig>`) for cross-server SSO.
     #[serde(default)]
     pub hub_passport: Option<String>,
@@ -420,6 +505,7 @@ impl Default for AppConfig {
             recent_addresses: Vec::new(),
             name_tokens: HashMap::new(),
             session_tokens: HashMap::new(),
+            sso_domain_sessions: HashMap::new(),
             hub_passport: None,
             render: RenderSettings::default(),
             audio: AudioMixerConfig::default(),
@@ -710,6 +796,7 @@ impl AppConfig {
             self.federated_directory = disk.federated_directory;
             self.sso_providers = disk.sso_providers;
             self.session_tokens = disk.session_tokens;
+            self.sso_domain_sessions = disk.sso_domain_sessions;
             self.hub_passport = disk.hub_passport;
             self.name_tokens = disk.name_tokens;
             self.favorites = disk.favorites;
@@ -1607,5 +1694,79 @@ mod tests {
         assert!(manual.vsync_fps_parity_v6_migrated);
         assert!(!manual.render.vsync);
         assert_eq!(manual.render.max_fps, 120);
+    }
+
+    #[test]
+    fn canonical_sso_domain_key_groups_sibling_stations_cleanly() {
+        // 1. Sibling mount paths on the same origin share one SSO domain key.
+        let s1 = canonical_sso_domain_key(
+            "https://play.community.example/s1/",
+            Some("community-sso"),
+            None,
+            Some("/feedback/"),
+            None,
+        );
+        let s2 = canonical_sso_domain_key(
+            "https://play.community.example/s2/",
+            Some("community-sso"),
+            None,
+            Some("/feedback/"),
+            None,
+        );
+        assert_eq!(s1, s2);
+
+        // 2. Sibling subdomains advertising a shared absolute login_url origin share one key.
+        let sub_a = canonical_sso_domain_key(
+            "https://s1.community.example/",
+            Some("community-sso"),
+            None,
+            Some("https://sso.community.example/login"),
+            None,
+        );
+        let sub_b = canonical_sso_domain_key(
+            "https://s2.community.example/",
+            Some("community-sso"),
+            None,
+            Some("https://sso.community.example/login?next=1"),
+            None,
+        );
+        assert_eq!(sub_a, sub_b);
+        assert_ne!(sub_a, s1);
+
+        // 3. Sibling subdomains advertising a custom non-default provider_id share one site key.
+        let cust_a = canonical_sso_domain_key(
+            "https://alpha.station.example/",
+            Some("station-portal"),
+            None,
+            Some("/portal/"),
+            None,
+        );
+        let cust_b = canonical_sso_domain_key(
+            "https://beta.station.example/",
+            Some("station-portal"),
+            None,
+            Some("/portal/"),
+            None,
+        );
+        assert_eq!(cust_a, cust_b);
+        assert_eq!(cust_a.as_deref(), Some("site:station.example|station-portal"));
+
+        // 4. Matched SsoProviderConfig always takes deterministic priority.
+        let provider = SsoProviderConfig {
+            id: "my-community".into(),
+            label: "Community".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            canonical_sso_domain_key(
+                "https://any.example/",
+                None,
+                None,
+                None,
+                Some(&provider),
+            )
+            .as_deref(),
+            Some("provider:my-community")
+        );
     }
 }

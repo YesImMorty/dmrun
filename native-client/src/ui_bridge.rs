@@ -1238,12 +1238,17 @@ impl UiBridgeHandle {
         is_error: bool,
         cooldown_secs: Option<u64>,
     ) {
-        self.send_launcher_auth_feedback_ex(address, message, is_error, cooldown_secs, false);
+        self.send_launcher_auth_feedback_ex(address, message, is_error, cooldown_secs, false, false);
     }
 
     /// Open the in-Launcher Auth modal for `address` with an immediate status notice.
     pub fn send_launcher_auth_open(&self, address: &str, message: &str, is_error: bool) {
-        self.send_launcher_auth_feedback_ex(address, message, is_error, None, true);
+        self.send_launcher_auth_feedback_ex(address, message, is_error, None, true, false);
+    }
+
+    /// Close the in-Launcher Auth modal after authentication succeeds and show a success toast.
+    pub fn send_launcher_auth_success_close(&self, address: &str, message: &str) {
+        self.send_launcher_auth_feedback_ex(address, message, false, None, false, true);
     }
 
     fn send_launcher_auth_feedback_ex(
@@ -1253,6 +1258,7 @@ impl UiBridgeHandle {
         is_error: bool,
         cooldown_secs: Option<u64>,
         open_modal: bool,
+        close_modal: bool,
     ) {
         let mut msg = serde_json::json!({
             "t": "launcher_auth_feedback",
@@ -1263,6 +1269,11 @@ impl UiBridgeHandle {
         if open_modal {
             if let Some(obj) = msg.as_object_mut() {
                 obj.insert("openModal".to_string(), Value::Bool(true));
+            }
+        }
+        if close_modal {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("closeModal".to_string(), Value::Bool(true));
             }
         }
         if let Some(secs) = cooldown_secs {
@@ -3078,6 +3089,10 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
             action: str_at("action"),
             payload: val.get("payload").cloned().unwrap_or(Value::Null),
         }),
+        "launcher_pick_path" | "launcher_close_auth_modal" => Some(UiBridgeEvent::NativeAction {
+            action: tag.to_string(),
+            payload: val.clone(),
+        }),
         _ => None,
     }
 }
@@ -4285,6 +4300,76 @@ mod tests {
             e,
             UiBridgeEvent::NativeAction { action, payload }
                 if action == "set_telemetry_stream" && payload["enabled"] == true
+        )));
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launcher_auth_success_close_and_pick_path_events_round_trip() {
+        let root = temp_test_dir("auth-close-pick");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: None,
+            },
+        )
+        .unwrap();
+
+        bridge.send_launcher_auth_success_close("https://play.example.org/", "Signed in as Alice");
+        let ws_url = bridge.ws_url();
+        let received = rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"launcher_pick_path","target":"studio_workspace","kind":"folder","initialDir":"/tmp"}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(r#"{"t":"launcher_close_auth_modal"}"#.into()))
+                .await
+                .unwrap();
+
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(txt) = msg else {
+                panic!("expected text message");
+            };
+            serde_json::from_str::<Value>(&txt).unwrap()
+        });
+
+        assert_eq!(received["t"], "launcher_auth_feedback");
+        assert_eq!(received["closeModal"], true);
+        assert_eq!(received["isError"], false);
+        assert_eq!(received["message"], "Signed in as Alice");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.len() < 3 && std::time::Instant::now() < deadline {
+            events.extend(bridge.poll_events());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiBridgeEvent::NativeAction { action, payload }
+                if action == "launcher_pick_path"
+                    && payload["target"] == "studio_workspace"
+                    && payload["kind"] == "folder"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiBridgeEvent::NativeAction { action, .. } if action == "launcher_close_auth_modal"
         )));
 
         bridge.shutdown();

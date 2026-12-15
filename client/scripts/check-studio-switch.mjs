@@ -96,7 +96,7 @@ async function editor(t) {
   await canvas.evaluate((c) => { window.qa.firstCanvas = c; });
   const click = (name) => page.locator('.wb [data-action="' + name + '"]').first().click();
   const unlock = async (value) => {
-    await page.locator('.utilities button.utility').click();
+    await page.locator('.utilities button.utility:not(.dm-cselect-trigger)').click();
     await page.locator('dialog input[type=password]').fill(value);
     await page.locator('dialog button[type=submit]').click();
   };
@@ -177,7 +177,8 @@ test('open map dialog filters maps, selects Z-level, and loads full map into Wor
   await dialog.locator('.file-choice', { hasText: 'b.dmm' }).waitFor();
   await dialog.locator('.file-choice', { hasText: 'b.dmm' }).click();
   await dialog.locator('.wb2-open-minimap').waitFor();
-  await dialog.locator('select').selectOption('2');
+  await dialog.locator('.dm-cselect-trigger').click();
+  await dialog.locator('.dm-cselect-menu [role="option"][data-value="2"]').click();
   await dialog.locator('button.primary').click();
   await page.locator('.wb-title').getByText('b.dmm').waitFor();
   assert.deepEqual(await page.evaluate(() => window.qa.lastMap), { path: 'b.dmm', z: 2 });
