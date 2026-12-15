@@ -1050,6 +1050,27 @@ export class MapDocument implements MapRenderSource {
     return this.layers.has(z);
   }
 
+  hasOpenspaceTurf(z = this.z): boolean {
+    const tiles = this.layers.get(z);
+    if (!tiles) return false;
+    const seen = new Set<readonly PrefabDto[]>();
+    for (let i = 0; i < tiles.length; i++) {
+      const stack = tiles[i];
+      if (!stack || seen.has(stack)) continue;
+      seen.add(stack);
+      for (let j = 0; j < stack.length; j++) {
+        const p = stack[j];
+        if (
+          (p.kind === "turf" || p.path.startsWith("/turf")) &&
+          (p.path === "/turf/open/openspace" || p.path.startsWith("/turf/open/openspace/"))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   switchZ(z: number): boolean {
     if (!this.layers.has(z)) return false;
     if (this.z === z) return true;

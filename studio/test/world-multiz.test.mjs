@@ -287,5 +287,9 @@ oo
   assert.notEqual(tileFillsOn[1].fillStyle, tileFillsOff[1].fillStyle);
   assert.notEqual(tileFillsOn[0].fillStyle, tileFillsOn[1].fillStyle);
 
+  assert.equal(doc.hasOpenspaceTurf(1), false, 'Z1 has no openspace');
+  assert.equal(doc.hasOpenspaceTurf(2), true, 'Z2 has openspace at (1,1)');
+  assert.equal(doc.hasOpenspaceTurf(3), true, 'Z3 has openspace');
+
   renderer.dispose();
 });

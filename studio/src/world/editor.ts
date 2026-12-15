@@ -1695,13 +1695,24 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (!multiZPreview || doc.z <= 1 || api.demo) return;
     const z1 = doc.z - 1;
     const z2 = doc.z - 2;
-    if (doc.zLevels.includes(z1) && !doc.hasZLoaded(z1)) {
+    const needsZ1 = doc.zLevels.includes(z1) && !doc.hasZLoaded(z1);
+    const needsZ2 = z2 >= 1 && doc.zLevels.includes(z2) && !doc.hasZLoaded(z2);
+    if (!needsZ1 && !needsZ2) return;
+    if (!doc.hasOpenspaceTurf(doc.z)) return;
+    if (needsZ1) {
       void ensureZLoaded(z1).then((ok) => {
-        if (ok && multiZPreview && doc.z > 2 && doc.zLevels.includes(z2) && !doc.hasZLoaded(z2)) {
+        if (
+          ok &&
+          multiZPreview &&
+          doc.z > 2 &&
+          doc.zLevels.includes(z2) &&
+          !doc.hasZLoaded(z2) &&
+          doc.hasOpenspaceTurf(z1)
+        ) {
           void ensureZLoaded(z2);
         }
       });
-    } else if (z2 >= 1 && doc.zLevels.includes(z2) && !doc.hasZLoaded(z2)) {
+    } else if (needsZ2 && doc.hasOpenspaceTurf(z1)) {
       void ensureZLoaded(z2);
     }
   }
@@ -2700,6 +2711,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   function onDocMutated(): void {
+    ensureLowerZForPreview();
     updateUI();
     inspectorPanel.refresh();
     liveMode.notifyDocDirtyChanged();
