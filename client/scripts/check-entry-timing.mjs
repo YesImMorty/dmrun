@@ -443,6 +443,10 @@ async function inspect(browser) {
             await page.locator('#dm-direct-auth').press('Enter');
             await visibleControls(page, label + '-auth', {
               '#dm-auth-modal': 'dialog',
+              '#dm-auth-modal .dm-auth-target-row button': 'button',
+            });
+            await page.locator('#dm-auth-modal .dm-auth-target-row button').press('Enter');
+            await visibleControls(page, label + '-auth-target', {
               '#dm-auth-target': 'textbox',
             });
             await page.keyboard.press('Escape');
