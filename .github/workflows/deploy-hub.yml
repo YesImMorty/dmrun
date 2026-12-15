@@ -1,0 +1,271 @@
+name: Deploy Hub & Web Launcher
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'client/src/**'
+      - 'client/dist/launcher-web/**'
+      - 'client/build-launcher-web.mjs'
+      - 'services/cf-hub/**'
+      - '.github/workflows/deploy-hub.yml'
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      cache_only:
+        description: 'Skip Worker upload and only refresh release manifest & CDN caches'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-hub-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-hub:
+    name: Deploy Primary Hub Worker & Refresh Release Cache
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' &&
+      vars.CF_HUB_WORKER_NAME != ''
+    steps:
+      - name: Check credentials
+        id: creds
+        env:
+          CF_TOKEN: ${{ secrets.CF_HUB_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_HUB_ACCOUNT_ID }}
+          CF_D1: ${{ secrets.CF_HUB_D1_DATABASE_ID }}
+        run: |
+          if [[ -n "$CF_TOKEN" && -n "$CF_ACCOUNT" && -n "$CF_D1" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Hub deployment (CF_HUB_* secrets not configured in this repository)."
+          fi
+
+      - name: Checkout repository
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Test CF Hub & build Web Launcher bundle
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        run: |
+          set -euo pipefail
+          npm ci --prefix client
+          npm --prefix client run build:launcher-web
+          client/node_modules/.bin/tsc -p services/cf-hub/tsconfig.json --noEmit
+          node --test services/cf-hub/test/hub.test.mjs
+
+      - name: Upload & deploy primary Hub Worker (preserving dashboard vars & secrets)
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_HUB_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_HUB_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_HUB_D1_DATABASE_ID }}
+          WORKER_NAME: ${{ vars.CF_HUB_WORKER_NAME }}
+          WRANGLER_HIDE_BANNER: 'true'
+        run: |
+          set -euo pipefail
+          CFG="$RUNNER_TEMP/wrangler-hub.jsonc"
+          cat > "$CFG" <<EOF
+          {
+            "name": "${WORKER_NAME}",
+            "account_id": "${CLOUDFLARE_ACCOUNT_ID}",
+            "main": "${GITHUB_WORKSPACE}/services/cf-hub/src/index.ts",
+            "compatibility_date": "2026-12-08",
+            "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+            "observability": {
+              "enabled": true,
+              "logs": { "enabled": true, "head_sampling_rate": 1 },
+              "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+            },
+            "assets": {
+              "directory": "${GITHUB_WORKSPACE}/client/dist/launcher-web",
+              "binding": "ASSETS",
+              "run_worker_first": [
+                "/api/*",
+                "/releases/*",
+                "/dl/*",
+                "/servers.json",
+                "/healthz",
+                "/.well-known/*",
+                "/launcher-presets.json"
+              ]
+            },
+            "d1_databases": [
+              {
+                "binding": "DB",
+                "database_name": "dmrun-hub",
+                "database_id": "${CF_D1_DATABASE_ID}"
+              }
+            ]
+          }
+          EOF
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OUT=$(npx --yes wrangler@4 versions upload \
+            -c "$CFG" \
+            --tsconfig "${GITHUB_WORKSPACE}/services/cf-hub/tsconfig.json" \
+            --keep-vars \
+            --tag "ci-${SHORT_SHA}" \
+            --message "Auto-deploy ${WORKER_NAME} from ${GITHUB_REF_NAME} (${SHORT_SHA})" 2>&1)
+          echo "$OUT"
+          VER_ID=$(printf '%s\n' "$OUT" | awk '/Worker Version ID:/ {print $4}' | tail -n 1)
+          test -n "$VER_ID"
+          npx --yes wrangler@4 versions deploy \
+            "${VER_ID}@100%" \
+            --name "$WORKER_NAME" \
+            --message "Auto-deploy ${WORKER_NAME} (${SHORT_SHA})" -y
+
+      - name: Refresh Hub release manifest cache (?fresh=1) & purge Cloudflare CDN
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          CF_TOKEN: ${{ secrets.CF_HUB_API_TOKEN }}
+          CF_ZONE_ID: ${{ secrets.CF_HUB_ZONE_ID }}
+          FRESH_SECRET: ${{ secrets.CF_HUB_FRESH_SECRET }}
+          HUB_ORIGIN: ${{ vars.CF_HUB_ORIGIN }}
+        run: |
+          set -euo pipefail
+          ORIGIN="${HUB_ORIGIN%/}"
+          if [[ -n "$ORIGIN" && -n "$FRESH_SECRET" ]]; then
+            curl -fsS -H "X-DMRun-Mirror-Secret: ${FRESH_SECRET}" "${ORIGIN}/api/v1/releases?fresh=1" > /dev/null
+            curl -fsS -H "X-DMRun-Mirror-Secret: ${FRESH_SECRET}" "${ORIGIN}/api/v1/releases/history?fresh=1" > /dev/null
+            echo "Refreshed release manifest cache on ${ORIGIN}"
+          fi
+          if [[ -n "$ORIGIN" && -n "$CF_ZONE_ID" ]]; then
+            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/api/v1/releases","%s/api/v1/releases?prefer=global","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/api/v1/releases/history?prefer=global","%s/api/v1/releases/history?prefer=cn","%s/releases/latest.json"]}' \
+              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
+            curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+              -H "Authorization: Bearer ${CF_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data "$PAYLOAD" > /dev/null
+            echo "Purged Cloudflare CDN cache for ${ORIGIN}"
+          fi
+
+  deploy-mirror:
+    name: Deploy Regional Edge Mirror Worker & Purge Cache
+    needs: deploy-hub
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' &&
+      vars.CF_MIRROR_WORKER_NAME != ''
+    steps:
+      - name: Check credentials
+        id: creds
+        env:
+          CF_TOKEN: ${{ secrets.CF_MIRROR_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_MIRROR_ACCOUNT_ID }}
+        run: |
+          if [[ -n "$CF_TOKEN" && -n "$CF_ACCOUNT" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping mirror deployment (CF_MIRROR_* secrets not configured)."
+          fi
+
+      - name: Checkout repository
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Build Web Launcher bundle
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        run: |
+          set -euo pipefail
+          npm ci --prefix client
+          npm --prefix client run build:launcher-web
+
+      - name: Upload & deploy Mirror Worker (preserving dashboard vars & secrets)
+        if: steps.creds.outputs.ready == 'true' && github.event.action != 'edited' && inputs.cache_only != true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_MIRROR_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_MIRROR_ACCOUNT_ID }}
+          WORKER_NAME: ${{ vars.CF_MIRROR_WORKER_NAME }}
+          WRANGLER_HIDE_BANNER: 'true'
+        run: |
+          set -euo pipefail
+          CFG="$RUNNER_TEMP/wrangler-mirror.jsonc"
+          cat > "$CFG" <<EOF
+          {
+            "name": "${WORKER_NAME}",
+            "account_id": "${CLOUDFLARE_ACCOUNT_ID}",
+            "main": "${GITHUB_WORKSPACE}/services/cf-hub/src/mirror-worker.ts",
+            "compatibility_date": "2026-12-08",
+            "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+            "observability": {
+              "enabled": true,
+              "logs": { "enabled": true, "head_sampling_rate": 1 },
+              "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+            },
+            "assets": {
+              "directory": "${GITHUB_WORKSPACE}/client/dist/launcher-web",
+              "binding": "ASSETS",
+              "run_worker_first": [
+                "/api/*",
+                "/hub/*",
+                "/releases/*",
+                "/dl/*",
+                "/servers.json",
+                "/healthz",
+                "/.well-known/*",
+                "/launcher-presets.json"
+              ]
+            }
+          }
+          EOF
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OUT=$(npx --yes wrangler@4 versions upload \
+            -c "$CFG" \
+            --tsconfig "${GITHUB_WORKSPACE}/services/cf-hub/tsconfig.json" \
+            --keep-vars \
+            --tag "ci-${SHORT_SHA}" \
+            --message "Auto-deploy ${WORKER_NAME} from ${GITHUB_REF_NAME} (${SHORT_SHA})" 2>&1)
+          echo "$OUT"
+          VER_ID=$(printf '%s\n' "$OUT" | awk '/Worker Version ID:/ {print $4}' | tail -n 1)
+          test -n "$VER_ID"
+          npx --yes wrangler@4 versions deploy \
+            "${VER_ID}@100%" \
+            --name "$WORKER_NAME" \
+            --message "Auto-deploy ${WORKER_NAME} (${SHORT_SHA})" -y
+
+      - name: Purge Mirror Cloudflare CDN cache
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          CF_TOKEN: ${{ secrets.CF_MIRROR_API_TOKEN }}
+          CF_ZONE_ID: ${{ secrets.CF_MIRROR_ZONE_ID }}
+          MIRROR_ORIGIN: ${{ vars.CF_MIRROR_ORIGIN }}
+        run: |
+          set -euo pipefail
+          ORIGIN="${MIRROR_ORIGIN%/}"
+          if [[ -n "$ORIGIN" && -n "$CF_ZONE_ID" ]]; then
+            PAYLOAD=$(printf '{"files":["%s/","%s/app.js","%s/style.css","%s/api/v1/releases","%s/api/v1/releases?prefer=cn","%s/api/v1/releases/history","%s/releases/latest.json"]}' \
+              "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN" "$ORIGIN")
+            curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+              -H "Authorization: Bearer ${CF_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data "$PAYLOAD" > /dev/null
+            echo "Purged Cloudflare CDN cache for ${ORIGIN}"
+          fi
