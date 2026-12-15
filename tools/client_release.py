@@ -269,6 +269,77 @@ def pages(repo, resource):
         yield from page
 
 
+def resolve_tag_commit(repo, tag):
+    """Return (commit_sha, unsigned_notes) for an existing remote tag."""
+    ref = "refs/tags/" + tag
+    refs = [r for r in json.loads(gh("api", f"repos/{repo}/git/matching-refs/tags/{tag}")) if r["ref"] == ref]
+    require(len(refs) == 1, f"missing or ambiguous tag: {tag}")
+    obj, notes, seen = refs[0]["object"], "", set()
+    while obj["type"] == "tag":
+        require(obj["sha"] not in seen, "circular tag")
+        seen.add(obj["sha"])
+        annotated = json.loads(gh("api", f"repos/{repo}/git/tags/{obj['sha']}"))
+        if len(seen) == 1:
+            notes = re.sub(
+                r"\s*-----BEGIN (?:PGP|SSH) SIGNATURE-----[\s\S]*?(?:-----END (?:PGP|SSH) SIGNATURE-----|\Z)",
+                "",
+                annotated["message"],
+            ).strip()
+        obj = annotated["object"]
+    require(obj["type"] == "commit" and re.fullmatch("[0-9a-f]{40}", obj["sha"]), f"invalid tag target: {tag}")
+    return obj["sha"], notes
+
+
+def verify_run(run_id, repo, env):
+    """Verify a prior release-client run passed all checks & builds before republishing its artifacts."""
+    require(re.fullmatch("[1-9][0-9]*", str(run_id)), f"invalid run id: {run_id}")
+    run = json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}"))
+    require(run.get("path") == ".github/workflows/release-client.yml",
+            f"run {run_id} is not release-client.yml ({run.get('path')})")
+    commit = run.get("head_sha", "")
+    require(re.fullmatch("[0-9a-f]{40}", commit), f"invalid head_sha on run {run_id}")
+    tag = env.get("INPUT_TAG") or run.get("head_branch", "")
+    require(tag.startswith("v"), f"expected a version tag, got {tag!r}")
+    version = tag_version(tag)
+    version_key(version)
+    tag_commit, _ = resolve_tag_commit(repo, tag)
+    require(tag_commit == commit, f"tag {tag} points to {tag_commit}, not run {run_id} commit {commit}")
+
+    raw_jobs = json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "--paginate", "--slurp"))
+    require(isinstance(raw_jobs, list) and raw_jobs, f"could not list jobs for run {run_id}")
+    jobs = {}
+    for page in raw_jobs:
+        items = page.get("jobs") if isinstance(page, dict) else page
+        require(isinstance(items, list), f"invalid jobs page for run {run_id}")
+        for job in items:
+            jobs[job["name"]] = job.get("conclusion")
+
+    required_jobs = [
+        "Resolve version and required release checks",
+        "Prepare verified frontend bundles",
+        "Build & package Windows x86_64",
+        "Build & package Linux x86_64",
+    ]
+    for name in required_jobs:
+        require(jobs.get(name) == "success", f"required job did not succeed in run {run_id}: {name} ({jobs.get(name)})")
+
+    check_jobs = {name: conclusion for name, conclusion in jobs.items() if name.startswith("checks / ")}
+    require(len(check_jobs) >= 4, f"expected at least 4 check jobs in run {run_id}, found {len(check_jobs)}")
+    for name, conclusion in sorted(check_jobs.items()):
+        require(conclusion == "success", f"check job did not succeed in run {run_id}: {name} ({conclusion})")
+
+    trusted_name = "Stock 516.1689, 32-bit rust-g and discrete GPU"
+    trusted_conclusion = jobs.get(trusted_name)
+    if env.get("TRUSTED_RUNNER_READY") == "1":
+        require(trusted_conclusion == "success", f"trusted job did not succeed in run {run_id}: {trusted_conclusion}")
+    else:
+        require(trusted_conclusion in ("success", "skipped", None),
+                f"trusted job failed in run {run_id}: {trusted_conclusion}")
+
+    previous = previous_tag(version, env.get("INPUT_PREV_TAG", ""), repo)
+    return dict(tag=tag, version=version, previous_tag=previous, commit_sha=commit)
+
+
 def publish(root, tag, commit, files, repo, *, from_branch=False):
     require(re.fullmatch("[0-9a-f]{40}", commit), "expected a full commit SHA")
     require(tag.startswith("v"), "expected a version tag")
@@ -395,6 +466,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("metadata")
+    verify_cmd = operations.add_parser("verify-run")
+    verify_cmd.add_argument("run_id")
     for operation in ("assemble", "publish"):
         command = operations.add_parser(operation)
         command.add_argument("directory", type=Path)
@@ -408,12 +481,20 @@ def main():
                 print(f"{key}={value}", file=output)
         print(f"Resolved release {resolved}")
         return
+    if args.operation == "verify-run":
+        resolved = verify_run(args.run_id, os.environ["GH_REPO"], os.environ)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            for key, value in resolved.items():
+                print(f"{key}={value}", file=output)
+        print(f"Verified run {args.run_id}: {resolved}")
+        return
     assemble = args.operation == "assemble"
     files = bundle(args.directory, args.version, args.previous, build=assemble)
     if not assemble:
         require(os.environ["TAG"] == "v" + args.version, "tag/version mismatch")
-        publish(args.directory, os.environ["TAG"], os.environ["GITHUB_SHA"], files, os.environ["GH_REPO"],
-                from_branch=os.environ.get("GITHUB_REF_TYPE") == "branch")
+        commit = os.environ.get("COMMIT_SHA") or os.environ["GITHUB_SHA"]
+        publish(args.directory, os.environ["TAG"], commit, files, os.environ["GH_REPO"],
+                from_branch=os.environ.get("GITHUB_REF_TYPE") == "branch" and not os.environ.get("COMMIT_SHA"))
 
 
 if __name__ == "__main__":

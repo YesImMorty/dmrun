@@ -120,7 +120,7 @@ jobs:
       - name: Verify release checks reject absent SDK, incompatible libraries and stale assets
         run: |
           bash tests/release-gates.sh
-          python3 -B tests/client-release.py Manifest Metadata Publication
+          python3 -B tests/client-release.py Manifest Metadata Publication VerifyRun
       - name: Reproduce committed assets and test services and browser layouts
         run: |
           bash tools/release-check.sh web

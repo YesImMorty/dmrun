@@ -21,6 +21,11 @@ on:
         required: false
         default: true
         type: boolean
+      publish_run_id:
+        description: 'Optional verified release-client run ID to republish without rebuilding'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -35,6 +40,7 @@ env:
 jobs:
   metadata:
     name: Resolve version and required release checks
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -483,7 +489,8 @@ jobs:
       - name: Publish assets to GitHub Release
         if: needs.prepare.outputs.publish_release == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_DEBUG: api
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           CUR_VER: ${{ needs.prepare.outputs.version }}
@@ -491,3 +498,85 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/client_release.py publish release-out "$CUR_VER" --previous="$PREV_TAG"
+
+  republish-verified-run:
+    name: Verify prior release run & publish GitHub Release
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-latest
+    concurrency:
+      group: client-assets-publish
+      queue: max
+    steps:
+      - name: Check out manifest tools
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+
+      - name: Verify prior release-client run checks, builds and tag target
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PREV_TAG: ${{ inputs.previous_tag }}
+          TRUSTED_RUNNER_READY: ${{ vars.DMRUN_RELEASE_RUNNER_READY }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/client_release.py verify-run "$PUBLISH_RUN_ID"
+
+      - name: Download verified Windows release assets from prior run
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          run-id: ${{ inputs.publish_run_id }}
+          github-token: ${{ github.token }}
+          path: release-out
+
+      - name: Download verified Linux release assets from prior run
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          run-id: ${{ inputs.publish_run_id }}
+          github-token: ${{ github.token }}
+          path: release-out
+
+      - name: Assemble and verify deltas.json and SHA256SUMS.txt
+        env:
+          CUR_VER: ${{ steps.verified.outputs.version }}
+          PREV_TAG: ${{ steps.verified.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/client_release.py assemble release-out "$CUR_VER" --previous="$PREV_TAG"
+          (cd release-out && sha256sum -c SHA256SUMS.txt)
+          ls -lh release-out/
+
+      - name: Publish verified assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_DEBUG: api
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.verified.outputs.tag }}
+          CUR_VER: ${{ steps.verified.outputs.version }}
+          PREV_TAG: ${{ steps.verified.outputs.previous_tag }}
+          COMMIT_SHA: ${{ steps.verified.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/client_release.py publish release-out "$CUR_VER" --previous="$PREV_TAG"
+
+  refresh-hub-cache:
+    name: Refresh Hub & Mirror Release Caches
+    needs: [prepare, publish-release, republish-verified-run]
+    if: >-
+      always() && !cancelled() && (
+        (needs.prepare.outputs.publish_release == 'true' && needs.publish-release.result == 'success') ||
+        needs.republish-verified-run.result == 'success'
+      )
+    uses: ./.github/workflows/deploy-hub.yml
+    with:
+      cache_only: true
+    secrets: inherit

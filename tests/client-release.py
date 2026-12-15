@@ -599,5 +599,68 @@ class Publication(Assets):
         self.assertEqual(self.log, [])
 
 
+class VerifyRun(unittest.TestCase):
+    def setUp(self):
+        self.run_record = {
+            "path": ".github/workflows/release-client.yml",
+            "head_branch": TAG,
+            "head_sha": SHA,
+        }
+        self.jobs = [
+            {"name": "Resolve version and required release checks", "conclusion": "success"},
+            {"name": "checks / Full runtime, workspace and deployment checks", "conclusion": "success"},
+            {"name": "checks / Native library, protocol, live view and shader checks", "conclusion": "success"},
+            {"name": "checks / Interpreter, bytecode and Cranelift parity", "conclusion": "success"},
+            {"name": "checks / Web, shell, Studio, CF Hub, extension and registry", "conclusion": "success"},
+            {"name": "Prepare verified frontend bundles", "conclusion": "success"},
+            {"name": "Stock 516.1689, 32-bit rust-g and discrete GPU", "conclusion": "skipped"},
+            {"name": "Build & package Windows x86_64", "conclusion": "success"},
+            {"name": "Build & package Linux x86_64", "conclusion": "success"},
+            {"name": "Assemble checksums, deltas.json & publish GitHub Release", "conclusion": "failure"},
+        ]
+        self.tag_target = SHA
+        fake = patch.object(release, "gh", side_effect=self.respond)
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def respond(self, *args):
+        self.assertEqual(args[0], "api")
+        endpoint = args[1].removeprefix("repos/local/example/")
+        if endpoint == "actions/runs/42":
+            return json.dumps(self.run_record)
+        if endpoint == "actions/runs/42/jobs?per_page=100":
+            return json.dumps([{"jobs": self.jobs}])
+        if endpoint == "git/matching-refs/tags/" + TAG:
+            return json.dumps([{"ref": "refs/tags/" + TAG, "object": {"type": "tag", "sha": TAG_OBJ}}])
+        if endpoint == "git/tags/" + TAG_OBJ:
+            return json.dumps({"message": "notes", "object": {"type": "commit", "sha": self.tag_target}})
+        if endpoint == "releases?per_page=100":
+            return json.dumps([[dict(tag_name=PREVIOUS, draft=False, prerelease=False)]])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    def test_accepts_verified_run_where_only_publish_failed(self):
+        resolved = release.verify_run("42", "local/example", {})
+        self.assertEqual(resolved, dict(tag=TAG, version=VERSION, previous_tag=PREVIOUS, commit_sha=SHA))
+
+    def test_rejects_wrong_workflow_failed_job_or_mismatched_tag(self):
+        self.run_record["path"] = ".github/workflows/ci.yml"
+        with self.assertRaisesRegex(ValueError, "release-client.yml"):
+            release.verify_run("42", "local/example", {})
+        self.run_record["path"] = ".github/workflows/release-client.yml"
+
+        self.tag_target = "0" * 40
+        with self.assertRaisesRegex(ValueError, "not run 42 commit"):
+            release.verify_run("42", "local/example", {})
+        self.tag_target = SHA
+
+        self.jobs[1]["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "check job did not succeed"):
+            release.verify_run("42", "local/example", {})
+        self.jobs[1]["conclusion"] = "success"
+
+        with self.assertRaisesRegex(ValueError, "trusted job did not succeed"):
+            release.verify_run("42", "local/example", {"TRUSTED_RUNNER_READY": "1"})
+
+
 if __name__ == "__main__":
     unittest.main()
