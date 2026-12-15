@@ -2564,6 +2564,167 @@ fn is_parseable_sfnt_face(bytes: &[u8], face_index: u32) -> bool {
     has_head && has_hhea && has_maxp && has_cmap && has_hmtx && has_outlines
 }
 
+fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Check whether an SFNT face's `cmap` table maps `ch` to a non-zero glyph ID (supporting
+/// Format 4 BMP and Format 12 UCS-4 Unicode subtables). Prevents selecting Latin-only fallback
+/// fonts (e.g. `DejaVuSans.ttf` returned by `fc-match :lang=zh-cn` on minimal Linux hosts)
+/// as a CJK fallback font.
+fn sfnt_face_has_glyph(bytes: &[u8], face_index: u32, ch: char) -> bool {
+    let Some(off) = resolve_sfnt_offset_at(bytes, face_index) else {
+        return false;
+    };
+    let Some(num_tables) = read_be_u16(bytes, off + 4).map(usize::from) else {
+        return false;
+    };
+    if num_tables < 4 || num_tables > 512 {
+        return false;
+    }
+    let mut cmap_slice: Option<&[u8]> = None;
+    for i in 0..num_tables {
+        let rec = off + 12 + i * 16;
+        let Some(tag) = bytes.get(rec..rec + 4) else {
+            return false;
+        };
+        if tag == b"cmap" {
+            let Some(tbl_off) = read_be_u32(bytes, rec + 8).map(|v| v as usize) else {
+                return false;
+            };
+            let Some(tbl_len) = read_be_u32(bytes, rec + 12).map(|v| v as usize) else {
+                return false;
+            };
+            cmap_slice = tbl_off
+                .checked_add(tbl_len)
+                .and_then(|end| bytes.get(tbl_off..end));
+            break;
+        }
+    }
+    let Some(cmap) = cmap_slice else {
+        return false;
+    };
+    let Some(num_subtables) = read_be_u16(cmap, 2).map(usize::from) else {
+        return false;
+    };
+    let cp = ch as u32;
+    for i in 0..num_subtables.min(64) {
+        let rec = 4 + i * 8;
+        let (Some(platform), Some(encoding), Some(sub_off)) = (
+            read_be_u16(cmap, rec),
+            read_be_u16(cmap, rec + 2),
+            read_be_u32(cmap, rec + 4).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        let is_unicode = platform == 0 || (platform == 3 && matches!(encoding, 1 | 10));
+        if !is_unicode {
+            continue;
+        }
+        let Some(sub) = cmap.get(sub_off..) else {
+            continue;
+        };
+        let Some(format) = read_be_u16(sub, 0) else {
+            continue;
+        };
+        if format == 4 && cp <= 0xFFFF {
+            let Some(seg_count_x2) = read_be_u16(sub, 6).map(usize::from) else {
+                continue;
+            };
+            let seg_count = seg_count_x2 / 2;
+            let end_base = 14usize;
+            let start_base = end_base + seg_count_x2 + 2;
+            let delta_base = start_base + seg_count_x2;
+            let range_base = delta_base + seg_count_x2;
+            if range_base + seg_count_x2 > sub.len() {
+                continue;
+            }
+            let cp16 = cp as u16;
+            for seg in 0..seg_count {
+                let Some(end_c) = read_be_u16(sub, end_base + seg * 2) else {
+                    break;
+                };
+                if cp16 > end_c {
+                    continue;
+                }
+                let Some(start_c) = read_be_u16(sub, start_base + seg * 2) else {
+                    break;
+                };
+                if cp16 < start_c {
+                    break;
+                }
+                let Some(id_delta) = read_be_u16(sub, delta_base + seg * 2) else {
+                    break;
+                };
+                let range_pos = range_base + seg * 2;
+                let Some(id_range_off) = read_be_u16(sub, range_pos).map(usize::from) else {
+                    break;
+                };
+                let gid = if id_range_off == 0 {
+                    cp16.wrapping_add(id_delta)
+                } else {
+                    let glyph_pos = range_pos + id_range_off + usize::from(cp16 - start_c) * 2;
+                    let raw = read_be_u16(sub, glyph_pos).unwrap_or(0);
+                    if raw == 0 {
+                        0
+                    } else {
+                        raw.wrapping_add(id_delta)
+                    }
+                };
+                if gid != 0 {
+                    return true;
+                }
+                break;
+            }
+        } else if format == 12 {
+            let Some(num_groups) = read_be_u32(sub, 12).map(|v| v as usize) else {
+                continue;
+            };
+            if 16usize
+                .checked_add(num_groups.checked_mul(12).unwrap_or(usize::MAX))
+                .is_none_or(|end| end > sub.len())
+            {
+                continue;
+            }
+            let mut lo = 0usize;
+            let mut hi = num_groups;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let g = 16 + mid * 12;
+                let (Some(start_c), Some(end_c), Some(start_gid)) = (
+                    read_be_u32(sub, g),
+                    read_be_u32(sub, g + 4),
+                    read_be_u32(sub, g + 8),
+                ) else {
+                    break;
+                };
+                if cp < start_c {
+                    hi = mid;
+                } else if cp > end_c {
+                    lo = mid + 1;
+                } else {
+                    let gid = start_gid.saturating_add(cp - start_c);
+                    if gid != 0 {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn sfnt_face_has_cjk_glyphs(bytes: &[u8], face_index: u32) -> bool {
+    sfnt_face_has_glyph(bytes, face_index, '中') && sfnt_face_has_glyph(bytes, face_index, '分')
+}
+
 fn load_valid_cjk_font(
     path: &std::path::Path,
     face_index: u32,
@@ -2574,13 +2735,18 @@ fn load_valid_cjk_font(
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let resolved_idx = if is_parseable_sfnt_face(&bytes, face_index) {
-        face_index
-    } else if face_index != 0 && is_parseable_sfnt_face(&bytes, 0) {
-        0
-    } else {
-        return None;
-    };
+    let resolved_idx =
+        if is_parseable_sfnt_face(&bytes, face_index) && sfnt_face_has_cjk_glyphs(&bytes, face_index)
+        {
+            face_index
+        } else if face_index != 0
+            && is_parseable_sfnt_face(&bytes, 0)
+            && sfnt_face_has_cjk_glyphs(&bytes, 0)
+        {
+            0
+        } else {
+            return None;
+        };
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -3106,14 +3272,27 @@ mod tests {
 
     #[test]
     fn system_cjk_fallback_renders_distinct_chinese_glyphs_without_tofu() {
+        // Verify that egui's bundled Latin-only Hack font is rejected by `sfnt_face_has_cjk_glyphs`
+        // (matching `DejaVuSans.ttf` on minimal Linux CI containers without CJK fonts).
+        let defs = FontDefinitions::default();
+        if let Some(hack) = defs.font_data.get("Hack") {
+            assert!(
+                !sfnt_face_has_cjk_glyphs(&hack.font, hack.index),
+                "Latin-only font must not pass CJK glyph coverage check"
+            );
+        }
+
+        let has_real_cjk = crate::ui::theme::discover_system_cjk_fonts()
+            .into_iter()
+            .any(|(path, idx)| load_valid_cjk_font(&path, idx, MAX_SYSTEM_CJK_FONT_BYTES).is_some());
         let mut engine = MaptextEngine::new();
-        if crate::ui::theme::discover_system_cjk_font().is_none() {
+        if !has_real_cjk {
             // Headless minimal CI containers without CJK fonts installed.
             return;
         }
         assert!(
             engine.cjk_fallback.is_some(),
-            "MaptextEngine must load the system CJK font discovered by theme::discover_system_cjk_font"
+            "MaptextEngine must load a real CJK font when one is installed on the host"
         );
         let a = engine
             .rasterize(r#"<span style="color:#ffffff;font-size:14px">分</span>"#, 32.0, 24.0, 1.0)
