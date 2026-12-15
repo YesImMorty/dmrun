@@ -490,7 +490,6 @@ jobs:
         if: needs.prepare.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
-          GH_DEBUG: api
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           CUR_VER: ${{ needs.prepare.outputs.version }}
@@ -558,7 +557,6 @@ jobs:
       - name: Publish verified assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
-          GH_DEBUG: api
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.verified.outputs.tag }}
           CUR_VER: ${{ steps.verified.outputs.version }}
