@@ -136,7 +136,7 @@ try {
   assert.equal(await page.locator('.window').count(), 4);
   assert.equal(await page.locator('.revision').count(), 3);
   assert.ok(await page.getByText('等待玩家离开').isVisible());
-  const draft = page.locator('input[type=url]').first();
+  const draft = page.locator('form input').first();
   const save = async (name) => {
     if (output) await page.screenshot({ path: resolve(output, name + '.png') });
   };
@@ -194,7 +194,7 @@ try {
   await page.locator('.release-guidance').getByText(/仍可能有玩家在线/).waitFor();
   assert.equal(await page.locator('.release .window').count(), 0);
   assert.deepEqual(await page.locator('.instance-actions button:visible').allTextContents(), ['核查后启动']);
-  assert.equal(await page.locator('input[type=url]').first().evaluate((el) => !!el.closest('[inert]')), true);
+  assert.equal(await page.locator('form input').first().evaluate((el) => !!el.closest('[inert]')), true);
   await save('studio-review');
   await page.getByRole('button', { name: '核查后启动' }).click();
   await page.locator('dialog').getByText(/所选版本与存档/).waitFor();
