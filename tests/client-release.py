@@ -319,6 +319,7 @@ class Publication(Assets):
                 self.assertIsNone(self.record)
                 self.assertIn("--draft", args)
                 self.assertIn("--verify-tag", args)
+                self.assertNotIn("--target", args)
                 if self.tag == TAG_OBJ:
                     self.assertEqual(args[args.index("--notes") + 1], "existing notes")
                 self.record = {"id": 37, "author": {"id": 9}, "draft": True, "tag_name": self.release_tag,

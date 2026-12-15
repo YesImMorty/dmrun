@@ -415,7 +415,11 @@ def publish(root, tag, commit, files, repo, *, from_branch=False):
     notes = verify_tag(allow_create=from_branch)
     if not existing:
         body = ["--notes", notes] if notes else ["--generate-notes"]
-        gh("release", "create", tag, "-R", repo, "--draft", "--verify-tag", "--target", commit,
+        # Omit --target because verify_tag() already pinned and verified the remote tag;
+        # sending target_commitish on a draft release triggers GitHub's workflows=write
+        # guard (HTTP 403 for GITHUB_TOKEN) whenever .github/workflows/ changed on main
+        # after the tagged commit.
+        gh("release", "create", tag, "-R", repo, "--draft", "--verify-tag",
            "--title", "DMRun " + tag, *(["--prerelease"] if preview else []), *body)
         for _ in attempts():
             existing = release(pages(repo, "releases"))
