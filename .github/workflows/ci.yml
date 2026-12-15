@@ -32,6 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-workspace
+          shared-key: ci-workspace-dev-fast
       - run: npm ci --prefix client
       - name: Run full local gate including cargo test --workspace --locked
         env:
@@ -47,12 +48,37 @@ jobs:
               echo 'BYOND comparisons **not run** on this runner.' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+
+  isolated-e2e:
+    name: Isolated loopback gameplay, editor and role release checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-isolated
+          shared-key: ci-workspace-dev-fast
+      - run: npm ci --prefix client
+      - name: Build engine and equipment test binary before entering isolated loopback namespace
+        env:
+          DMRUN_PROFILE: dev-fast
+        run: |
+          cargo build --locked --profile dev-fast -p dmrun --bin dmrun
+          cargo test --locked --profile dev-fast -p dmrun --lib --no-run
       - name: Exercise round transitions, browser gameplay, world editor and role release on loopback only
+        env:
+          DMRUN_PROFILE: dev-fast
         run: |
           sudo -n unshare --net -- bash -ec '
             ip link set lo up
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
-              env HOME="$1" PATH="$2" bash tools/release-check.sh isolated
+              env HOME="$1" PATH="$2" DMRUN_PROFILE="${DMRUN_PROFILE:-dev-fast}" bash tools/release-check.sh isolated
           ' _ "$HOME" "$PATH"
 
   native-client:

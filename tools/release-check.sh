@@ -140,15 +140,26 @@ isolated() {
     npm --prefix client run build:native-shell
     npm --prefix client run build:launcher-web
     node studio/build.mjs
-    node client/scripts/check-web-input.mjs
-    node client/scripts/check-entry-hold.mjs
-    node client/scripts/check-diagnostic-summary.mjs
-    node client/scripts/check-keyboard-paths.mjs
-    node client/scripts/check-wall-fixtures.mjs
-    node client/scripts/check-wall-clicks.mjs
-    node client/scripts/check-game-layout.mjs
-    node client/scripts/check-world-editor.mjs
-    node --test client/scripts/check-studio-switch.mjs
+    # Run independent loopback browser checks across 2 parallel lanes to utilize CI cores safely.
+    (
+        set -euo pipefail
+        node client/scripts/check-web-input.mjs
+        node client/scripts/check-entry-hold.mjs
+        node client/scripts/check-diagnostic-summary.mjs
+        node client/scripts/check-keyboard-paths.mjs
+        node client/scripts/check-wall-fixtures.mjs
+        node client/scripts/check-wall-clicks.mjs
+        node client/scripts/check-game-layout.mjs
+    ) &
+    lane_a=$!
+    (
+        set -euo pipefail
+        node client/scripts/check-world-editor.mjs
+        node --test client/scripts/check-studio-switch.mjs
+    ) &
+    lane_b=$!
+    wait "$lane_a"
+    wait "$lane_b"
     # This ignored Rust fixture needs the real HTTP server and Chromium.
     # An empty --exact selection is a successful Cargo exit. Require one test.
     DMRUN_CLIENT_DIR="$root/client" CHROMIUM="$DMRUN_CHROMIUM" \

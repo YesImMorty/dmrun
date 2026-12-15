@@ -731,7 +731,7 @@ try {
             $deltaCargoArgs += @(
                 '--manifest-path', $manifestToml,
                 '--no-default-features',
-                '--profile', 'fast-release',
+                '--profile', $Profile,
                 '--bin', 'dmrun-delta',
                 '--message-format=json-render-diagnostics'
             )

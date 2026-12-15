@@ -83,11 +83,8 @@ jobs:
 
   prepare:
     name: Prepare verified frontend bundles
-    needs: [metadata, checks, trusted]
-    if: >-
-      !cancelled() && needs.metadata.result == 'success' && needs.checks.result == 'success' &&
-      ((needs.metadata.outputs.run_trusted == 'true' && needs.trusted.result == 'success') ||
-       (needs.metadata.outputs.run_trusted == 'false' && needs.trusted.result == 'skipped'))
+    needs: [metadata]
+    if: "!cancelled() && needs.metadata.result == 'success'"
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ needs.metadata.outputs.tag }}
@@ -135,10 +132,23 @@ jobs:
 
   package-windows:
     name: Build & package Windows x86_64
-    needs: prepare
+    needs: [metadata, prepare]
     if: "!cancelled() && needs.prepare.result == 'success'"
     runs-on: windows-latest
+    env:
+      # Avoid generating multi-hundred-MB MSVC PDBs for bundled dmrun.exe during release CI builds.
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
     steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+            Write-Output 'Added Windows Defender exclusions for Cargo & workspace paths.'
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -277,7 +287,7 @@ jobs:
 
   package-linux:
     name: Build & package Linux x86_64
-    needs: prepare
+    needs: [metadata, prepare]
     if: "!cancelled() && needs.prepare.result == 'success'"
     runs-on: ubuntu-latest
     steps:
@@ -358,11 +368,12 @@ jobs:
             if [[ -f "$PREV_BIN" && -f "$NEW_BIN" ]]; then
               PREV_VER="${PREV_TAG#[vV]}"
               cargo build \
+                --locked \
                 --manifest-path native-client/Cargo.toml \
                 --no-default-features \
-                --profile fast-release \
+                --profile release \
                 --bin dmrun-delta
-              DELTA_BIN="native-client/target/fast-release/dmrun-delta"
+              DELTA_BIN="native-client/target/release/dmrun-delta"
               PATCH_NAME="dmrun-client-linux-x86_64-${PREV_VER}-to-${CUR_VER}.dmrpatch"
               PATCH_PATH="dist/installers/${PATCH_NAME}"
               DELTA_JSON=$("$DELTA_BIN" create "$PREV_BIN" "$NEW_BIN" "$PATCH_PATH")
@@ -418,9 +429,12 @@ jobs:
     permissions:
       contents: write
     name: Assemble checksums, deltas.json & publish GitHub Release
-    needs: [prepare, package-windows, package-linux]
+    needs: [metadata, checks, trusted, prepare, package-windows, package-linux]
     if: >-
-      !cancelled() && needs.prepare.result == 'success' &&
+      !cancelled() && needs.metadata.result == 'success' && needs.checks.result == 'success' &&
+      ((needs.metadata.outputs.run_trusted == 'true' && needs.trusted.result == 'success') ||
+       (needs.metadata.outputs.run_trusted == 'false' && needs.trusted.result == 'skipped')) &&
+      needs.prepare.result == 'success' &&
       needs.package-windows.result == 'success' && needs.package-linux.result == 'success'
     runs-on: ubuntu-latest
     concurrency:
