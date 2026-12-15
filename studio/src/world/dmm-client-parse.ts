@@ -227,14 +227,15 @@ function parsePrefabStack(src: string, startAfterParen: number): { stack: Prefab
   return { stack, end: pos };
 }
 
-/**
- * Lightweight client-side BYOND / TGM `.dmm` parser producing a `FullMapResponse`
- * compatible with `MapDocument.fromFullMap(...)`.
- *
- * Enables opening local `.dmm` files directly via `<input type="file" accept=".dmm">`
- * even in offline demo mode or when the native OS file picker is unavailable.
- */
-export function parseDmmText(text: string, filename: string, targetZ?: number): FullMapResponse {
+interface ParsedDmmCore {
+  dict: Map<string, PrefabDto[]>;
+  blocks: CoordBlock[];
+  zLevels: number[];
+  keyLen: number;
+  tgm: boolean;
+}
+
+function parseDmmCore(text: string): ParsedDmmCore {
   const len = text.length;
   let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
@@ -329,12 +330,11 @@ export function parseDmmText(text: string, filename: string, targetZ?: number): 
   }
 
   const zLevels = Array.from(zSet).sort((a, b) => a - b);
-  const activeZ =
-    targetZ !== undefined && zSet.has(targetZ)
-      ? targetZ
-      : zSet.has(1)
-      ? 1
-      : zLevels[0];
+  return { dict, blocks, zLevels, keyLen, tgm };
+}
+
+function buildFullMapLayer(core: ParsedDmmCore, filename: string, activeZ: number): FullMapResponse {
+  const { dict, blocks, zLevels, keyLen, tgm } = core;
 
   let maxX = 1;
   let maxY = 1;
@@ -393,4 +393,30 @@ export function parseDmmText(text: string, filename: string, targetZ?: number): 
     keys,
     dictionary,
   };
+}
+
+/**
+ * Lightweight client-side BYOND / TGM `.dmm` parser producing a `FullMapResponse`
+ * compatible with `MapDocument.fromFullMap(...)`.
+ *
+ * Enables opening local `.dmm` files directly via `<input type="file" accept=".dmm">`
+ * even in offline demo mode or when the native OS file picker is unavailable.
+ */
+export function parseDmmText(text: string, filename: string, targetZ?: number): FullMapResponse {
+  const core = parseDmmCore(text);
+  const activeZ =
+    targetZ !== undefined && core.zLevels.includes(targetZ)
+      ? targetZ
+      : core.zLevels.includes(1)
+      ? 1
+      : core.zLevels[0];
+  return buildFullMapLayer(core, filename, activeZ);
+}
+
+/**
+ * Parse every Z-level inside a single `.dmm` text in a single pass, sorted ascending by Z.
+ */
+export function parseAllDmmZLevels(text: string, filename: string): FullMapResponse[] {
+  const core = parseDmmCore(text);
+  return core.zLevels.map((zl) => buildFullMapLayer(core, filename, zl));
 }

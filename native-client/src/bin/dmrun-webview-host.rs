@@ -564,8 +564,12 @@ mod linux_host {
 
                 match built {
                     Ok(webview) => {
+                        let wk = webview.webview();
+                        dmrun_client::native_webview::linux_gtk::apply_webkit_hw_accel_settings(
+                            &wk, false,
+                        );
                         dmrun_client::native_webview::linux_gtk::harden_webkit_webview(
-                            &webview.webview(),
+                            &wk,
                             cfg!(debug_assertions),
                         );
                         window.show_all();
@@ -656,8 +660,12 @@ mod linux_host {
 
                 match built {
                     Ok(webview) => {
+                        let wk = webview.webview();
+                        dmrun_client::native_webview::linux_gtk::apply_webkit_hw_accel_settings(
+                            &wk, false,
+                        );
                         dmrun_client::native_webview::linux_gtk::harden_webkit_webview(
-                            &webview.webview(),
+                            &wk,
                             cfg!(debug_assertions),
                         );
                         window.show_all();

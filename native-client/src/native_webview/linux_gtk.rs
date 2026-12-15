@@ -71,9 +71,10 @@ impl Default for FrameSlot {
 ///   right sidebar and top bar until hovered, and disables GPU compositing for in-game TGUI
 ///   windows. `Always` keeps the transparent overlay intact while `Priority::LOW` timer pacing,
 ///   `HitTestCache`, and disabled `backdrop-filter` keep hover/UI responsive.
-/// - **Opaque Launcher (`transparent == false`)**: defaults to `Never`. With no `GtkOverlay`
-///   alpha compositing and no `add_tick_callback`, the shared-memory Cairo backing store avoids
-///   `AcceleratedBackingStoreDMABuf` GPU fence stalls on hybrid Intel/NVIDIA Wayland setups.
+/// - **Opaque Launcher / Embedded Studio (`transparent == false`)**: defaults to `OnDemand`.
+///   Plain 2D HTML launcher views stay off unnecessary GPU DMABuf paths, while WebGL2 `<canvas>`
+///   views (such as embedded World Studio) activate GPU WebGL2 on demand instead of falling back
+///   to software `Canvas2D`.
 pub(crate) fn resolve_webkit_hw_accel_policy(
     env_override: Option<&str>,
     transparent: bool,
@@ -89,7 +90,20 @@ pub(crate) fn resolve_webkit_hw_accel_policy(
         }
         Some("never" | "0" | "false") => HardwareAccelerationPolicy::Never,
         _ if transparent => HardwareAccelerationPolicy::Always,
-        _ => HardwareAccelerationPolicy::Never,
+        _ => HardwareAccelerationPolicy::OnDemand,
+    }
+}
+
+/// Apply the resolved WebKitGTK `HardwareAccelerationPolicy` and WebGL/WebGL2 setting
+/// to a `WebView`, respecting any `DMRUN_WEBKIT_HW_ACCEL` environment override.
+pub fn apply_webkit_hw_accel_settings(webview: &WebView, transparent: bool) {
+    if let Some(settings) = WebViewExt::settings(webview) {
+        let hw_policy = resolve_webkit_hw_accel_policy(
+            std::env::var("DMRUN_WEBKIT_HW_ACCEL").ok().as_deref(),
+            transparent,
+        );
+        settings.set_enable_webgl(hw_policy != HardwareAccelerationPolicy::Never);
+        settings.set_hardware_acceleration_policy(hw_policy);
     }
 }
 
@@ -627,21 +641,16 @@ impl LinuxGtkOverlayHost {
         }
 
         if let Some(settings) = WebViewExt::settings(&webview) {
-            let hw_policy = resolve_webkit_hw_accel_policy(
-                std::env::var("DMRUN_WEBKIT_HW_ACCEL").ok().as_deref(),
-                config.transparent,
-            );
             settings.set_enable_javascript(true);
             settings.set_enable_javascript_markup(true);
-            settings.set_enable_webgl(hw_policy != HardwareAccelerationPolicy::Never);
             settings.set_enable_developer_extras(config.enable_devtools);
-            settings.set_hardware_acceleration_policy(hw_policy);
             settings.set_media_playback_requires_user_gesture(false);
             settings.set_enable_back_forward_navigation_gestures(false);
             if config.enable_devtools {
                 settings.set_enable_write_console_messages_to_stdout(true);
             }
         }
+        apply_webkit_hw_accel_settings(&webview, config.transparent);
         harden_webkit_webview(&webview, config.enable_devtools);
 
         if config.transparent {
@@ -1305,10 +1314,11 @@ mod tests {
             resolve_webkit_hw_accel_policy(None, true),
             HardwareAccelerationPolicy::Always
         );
-        // Opaque Launcher defaults to Never (smooth shared-memory Cairo without DMABuf fences).
+        // Opaque Launcher / Embedded Studio defaults to OnDemand (normal 2D HTML views stay
+        // off GPU DMABuf paths while WebGL2 canvases like World Studio activate GPU WebGL2).
         assert_eq!(
             resolve_webkit_hw_accel_policy(None, false),
-            HardwareAccelerationPolicy::Never
+            HardwareAccelerationPolicy::OnDemand
         );
         // Explicit env overrides always win regardless of `transparent`.
         for transparent in [false, true] {
@@ -1326,6 +1336,14 @@ mod tests {
             );
             assert_eq!(
                 resolve_webkit_hw_accel_policy(Some("ondemand"), transparent),
+                HardwareAccelerationPolicy::OnDemand
+            );
+            assert_eq!(
+                resolve_webkit_hw_accel_policy(Some("on-demand"), transparent),
+                HardwareAccelerationPolicy::OnDemand
+            );
+            assert_eq!(
+                resolve_webkit_hw_accel_policy(Some("on_demand"), transparent),
                 HardwareAccelerationPolicy::OnDemand
             );
             assert_eq!(

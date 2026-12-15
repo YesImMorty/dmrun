@@ -39,7 +39,7 @@ import { ParticleEmitter, particleColor, projectParticle, projectParticleCorners
 import { parseParticleCommand } from './particle-command.js';
 import {
   autologin, computerId, connection, focusGameControl, labelControl, login, mapDisplaySize, nameRefused, nameToken,
-  onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient, replacedElsewhere, revealDockedPanel,
+  onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient, replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel,
   saveNameToken, serverRebooting, setGameInputMode, setLocale, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, showInitialStatusPanel, trackWorldEntry, translatedText, whenWorldOpens,
   type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
@@ -7276,7 +7276,17 @@ await startAuth(() => {
       new Game(qs.get('autologin')!, locale);
     });
   } else {
-    login((key, locale) => new Game(key, locale));
+    const loopbackAuto = resolveLoopbackAutoconnect(location);
+    if (loopbackAuto) {
+      const keyInput = document.getElementById('key') as HTMLInputElement | null;
+      if (keyInput) keyInput.value = loopbackAuto.player;
+      whenWorldOpens(() => {
+        autologin(loopbackAuto.locale);
+        new Game(loopbackAuto.player, loopbackAuto.locale);
+      });
+    } else {
+      login((key, locale) => new Game(key, locale));
+    }
   }
 }, (key, locale, session) => {
   whenWorldOpens(() => {

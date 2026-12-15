@@ -1,3 +1,4 @@
+import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { classifyPrefabCategory, extractPipingLayer, isPrefabLocked, isPrefabVisible } from "./layers";
 import type {
   AtomKind,
@@ -5,6 +6,7 @@ import type {
   LayerCategory,
   LayerFilterState,
   MapRenderSource,
+  MergeMapResponse,
   PrefabDto,
   ProjectIndexV2,
   TypeMeta,
@@ -482,6 +484,30 @@ export function floodFillPoints(
   return out;
 }
 
+function stripZSuffix(stem: string): string {
+  const cleaned = stem.replace(/(?:[._-]?z\d+|_level\d+)$/i, "");
+  return cleaned || stem;
+}
+
+function deriveMergedTitle(paths: string[]): string {
+  const first = paths[0] ?? "merged";
+  const base = first.split(/[\\/]/).at(-1)?.replace(/\.dmm$/i, "") ?? "merged";
+  const root = stripZSuffix(base);
+  return paths.length > 1 ? `${root} (${paths.length} files)` : base;
+}
+
+function deriveSuggestedSavePath(paths: string[], label?: string): string {
+  const first = (paths[0] ?? "").replace(/\\/g, "/");
+  const lastSlash = first.lastIndexOf("/");
+  const dir = lastSlash >= 0 ? first.slice(0, lastSlash) : "_maps";
+  const rawStem = label
+    ? label.trim().replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "")
+    : stripZSuffix((lastSlash >= 0 ? first.slice(lastSlash + 1) : first).replace(/\.dmm$/i, "") || "station");
+  const stem = rawStem || "station";
+  const suffix = stem.endsWith("_merged") ? "" : "_merged";
+  return `${dir}/${stem}${suffix}.dmm`;
+}
+
 export class MapDocument implements MapRenderSource {
   path: string | null = null;
   sha256: string | null = null;
@@ -490,6 +516,10 @@ export class MapDocument implements MapRenderSource {
   height: number;
   z: number;
   zLevels: number[];
+  zSources?: Map<number, { path: string; sourceZ: number }>;
+  zNames?: Map<number, string>;
+  displayTitle?: string;
+  suggestedSavePath?: string;
   revision = 1;
   savedRevision = 1;
 
@@ -806,17 +836,110 @@ export class MapDocument implements MapRenderSource {
   }
 
   /**
+   * Construct a unified multi-Z `MapDocument` from `POST /api/v1/atelier/dmm/merge`.
+   * Z1 is populated immediately from `resp.first_layer`; remaining Z-levels are tracked
+   * in `zSources` for lazy loading and padding on demand.
+   */
+  static fromMergedMap(resp: MergeMapResponse, label?: string, zNames?: string[]): MapDocument {
+    const zLevels = resp.z_levels?.length ? [...resp.z_levels] : [1];
+    const doc = new MapDocument(resp.width, resp.height, 1, zLevels);
+    doc.tgm = true;
+    doc.loadZLevelPadded(resp.first_layer, 1, true);
+
+    if (zNames && zNames.length > 0) {
+      doc.zNames = new Map<number, string>();
+      zNames.forEach((n, idx) => {
+        if (n && n.trim()) doc.zNames!.set(idx + 1, n.trim());
+      });
+    }
+
+    if (resp.saved_path && resp.sha256) {
+      doc.path = resp.saved_path;
+      doc.sha256 = resp.sha256;
+      doc.zSources = undefined;
+      doc.displayTitle = undefined;
+      doc.suggestedSavePath = resp.saved_path;
+    } else {
+      doc.path = null;
+      doc.sha256 = null;
+      doc.zSources = new Map<number, { path: string; sourceZ: number }>();
+      for (const s of resp.sources) {
+        doc.zSources.set(s.z, { path: s.path, sourceZ: s.source_z });
+      }
+      const uniquePaths = Array.from(new Set(resp.sources.map((s) => s.path)));
+      doc.displayTitle = label?.trim() || deriveMergedTitle(uniquePaths);
+      doc.suggestedSavePath = deriveSuggestedSavePath(uniquePaths, label);
+    }
+
+    doc.savedRevision = doc.revision;
+    doc.dirtyAll = true;
+    return doc;
+  }
+
+  /**
+   * Merge one or more locally parsed `.dmm` texts directly in memory (preserving all
+   * Z-levels inside each file and padding smaller layers to the unified max bounds
+   * with `/turf/open/space` + `/area/space`).
+   */
+  static mergeParsedMaps(maps: Array<{ name: string; text: string }>): MapDocument {
+    if (!maps.length) {
+      throw new Error("mergeParsedMaps requires at least one .dmm map");
+    }
+
+    const parsedLayers: FullMapResponse[] = [];
+    let maxW = 1;
+    let maxH = 1;
+    for (const item of maps) {
+      const layers = parseAllDmmZLevels(item.text, item.name);
+      for (const layer of layers) {
+        maxW = Math.max(maxW, layer.width);
+        maxH = Math.max(maxH, layer.height);
+        parsedLayers.push(layer);
+      }
+    }
+
+    const zLevels = parsedLayers.map((_, idx) => idx + 1);
+    const doc = new MapDocument(maxW, maxH, 1, zLevels);
+    doc.path = null;
+    doc.sha256 = null;
+    doc.tgm = true;
+    doc.displayTitle = deriveMergedTitle(maps.map((m) => m.name));
+    doc.suggestedSavePath = deriveSuggestedSavePath(maps.map((m) => m.name));
+
+    for (let i = 0; i < parsedLayers.length; i++) {
+      doc.loadZLevelPadded(parsedLayers[i], i + 1, i === 0);
+    }
+
+    doc.switchZ(1);
+    doc.savedRevision = doc.revision;
+    doc.dirtyAll = true;
+    return doc;
+  }
+
+  get isMerged(): boolean {
+    return Boolean(this.zSources && this.zSources.size > 0);
+  }
+
+  /**
    * Load or refresh a Z-level from a `FullMapResponse`.
    * Dictionary entries are normalized once and shared by reference until mutated,
    * making 512×512 map loads fast and memory-light.
    */
-  loadZLevel(resp: FullMapResponse): void {
-    this.path = resp.path;
-    this.sha256 = resp.sha256;
-    this.tgm = resp.tgm;
-    this.width = resp.width;
-    this.height = resp.height;
-    if (resp.z_levels?.length) this.zLevels = [...resp.z_levels];
+  loadZLevel(resp: FullMapResponse, opts?: { switchTo?: boolean; targetZ?: number }): void {
+    const switchTo = opts?.switchTo ?? true;
+    const zl = opts?.targetZ ?? (resp.z || 1);
+    const isInitialLoad = this.layers.size === 0;
+
+    if (isInitialLoad) {
+      this.path = resp.path;
+      this.sha256 = resp.sha256;
+      this.tgm = resp.tgm;
+      this.width = resp.width;
+      this.height = resp.height;
+      if (resp.z_levels?.length) this.zLevels = [...resp.z_levels];
+    } else if (resp.z_levels?.length && !this.zSources) {
+      this.zLevels = [...resp.z_levels];
+    }
 
     const dictStacks = new Map<string, PrefabDto[]>();
     for (const [k, rawStack] of Object.entries(resp.dictionary)) {
@@ -829,23 +952,95 @@ export class MapDocument implements MapRenderSource {
     }
 
     const size = this.width * this.height;
-    const tiles: (PrefabDto[] | null)[] = new Array(size);
-    const orig: (PrefabDto[] | null)[] = new Array(size);
+    const tiles: (PrefabDto[] | null)[] = new Array(size).fill(null);
+    const orig: (PrefabDto[] | null)[] = new Array(size).fill(null);
     const keys = resp.keys;
-    for (let i = 0; i < size; i++) {
-      const k = keys[i];
-      const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? null) : null;
-      tiles[i] = stack;
-      orig[i] = stack;
+    if (resp.width === this.width && resp.height === this.height) {
+      for (let i = 0; i < size; i++) {
+        const k = keys[i];
+        const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? null) : null;
+        tiles[i] = stack;
+        orig[i] = stack;
+      }
+    } else {
+      const copyW = Math.min(resp.width, this.width);
+      const copyH = Math.min(resp.height, this.height);
+      for (let ty = 1; ty <= copyH; ty++) {
+        const srcRow = (ty - 1) * resp.width;
+        const dstRow = (ty - 1) * this.width;
+        for (let tx = 1; tx <= copyW; tx++) {
+          const k = keys[srcRow + (tx - 1)];
+          const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? null) : null;
+          tiles[dstRow + (tx - 1)] = stack;
+          orig[dstRow + (tx - 1)] = stack;
+        }
+      }
     }
 
-    const zl = resp.z || 1;
     this.layers.set(zl, tiles);
     this.originals.set(zl, orig);
+    if (!this.zLevels.includes(zl)) {
+      this.zLevels = [...this.zLevels, zl].sort((a, b) => a - b);
+    }
     const diffSet = new Set<number>();
     this.diffByZ.set(zl, diffSet);
-    this.z = zl;
-    this.diffTiles = diffSet;
+    if (switchTo) {
+      this.z = zl;
+      this.diffTiles = diffSet;
+    }
+    this.dirtyAll = true;
+    this.dirtyIndices.clear();
+    this.revision++;
+  }
+
+  /**
+   * Load a Z-level into the document's unified `(width, height)` frame, padding any
+   * out-of-bounds or missing tiles with `/turf/open/space` + `/area/space`.
+   */
+  loadZLevelPadded(resp: FullMapResponse, targetZ: number, switchTo = true): void {
+    const dictStacks = new Map<string, PrefabDto[]>();
+    for (const [k, rawStack] of Object.entries(resp.dictionary)) {
+      const normalized = rawStack.map((p) => ({
+        kind: p.kind || inferAtomKind(p.path),
+        path: p.path,
+        vars: p.vars ? p.vars.map((v) => ({ key: v.key, value: v.value })) : [],
+      }));
+      dictStacks.set(k, normalized);
+    }
+
+    const spaceStack: PrefabDto[] = [
+      makePrefab("/turf/open/space"),
+      makePrefab("/area/space"),
+    ];
+    const size = this.width * this.height;
+    const tiles: (PrefabDto[] | null)[] = new Array(size).fill(spaceStack);
+    const orig: (PrefabDto[] | null)[] = new Array(size).fill(spaceStack);
+
+    const copyW = Math.min(resp.width, this.width);
+    const copyH = Math.min(resp.height, this.height);
+    const keys = resp.keys;
+    for (let ty = 1; ty <= copyH; ty++) {
+      const srcRow = (ty - 1) * resp.width;
+      const dstRow = (ty - 1) * this.width;
+      for (let tx = 1; tx <= copyW; tx++) {
+        const k = keys[srcRow + (tx - 1)];
+        const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? spaceStack) : spaceStack;
+        tiles[dstRow + (tx - 1)] = stack;
+        orig[dstRow + (tx - 1)] = stack;
+      }
+    }
+
+    this.layers.set(targetZ, tiles);
+    this.originals.set(targetZ, orig);
+    if (!this.zLevels.includes(targetZ)) {
+      this.zLevels = [...this.zLevels, targetZ].sort((a, b) => a - b);
+    }
+    const diffSet = new Set<number>();
+    this.diffByZ.set(targetZ, diffSet);
+    if (switchTo) {
+      this.z = targetZ;
+      this.diffTiles = diffSet;
+    }
     this.dirtyAll = true;
     this.dirtyIndices.clear();
     this.revision++;
@@ -1509,8 +1704,15 @@ export class MapDocument implements MapRenderSource {
   }
 
   /**
+   * Alias for `exportToTgmString()`: serialize all loaded Z-levels `(1,1,1)`..`(1,1,N)` into TGM `.dmm`.
+   */
+  serializeTgm(): string {
+    return this.exportToTgmString();
+  }
+
+  /**
    * Serialize the active/loaded map document directly into a valid TGM-formatted `.dmm` string
-   * for offline/demo mode or newly created maps that have no workspace file yet.
+   * covering all loaded Z-levels for offline/demo mode, merged maps, or newly created maps.
    */
   exportToTgmString(): string {
     const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -1521,6 +1723,10 @@ export class MapDocument implements MapRenderSource {
       return `${p.path}{\n${entries}\n\t}`;
     };
 
+    const defaultSpaceStack: PrefabDto[] = [
+      makePrefab("/turf/open/space"),
+      makePrefab("/area/space"),
+    ];
     const keyByCanonical = new Map<string, string>();
     const defs: { key: string; stack: PrefabDto[] }[] = [];
     const sortedZ = this.getLoadedZLevels();
@@ -1528,17 +1734,28 @@ export class MapDocument implements MapRenderSource {
     // First pass: collect unique stacks so we pick a minimal key length.
     const canonicalList: { canonical: string; stack: PrefabDto[] }[] = [];
     const seen = new Set<string>();
+    let hasNullTile = false;
     for (const zl of sortedZ) {
       const layer = this.layers.get(zl);
       if (!layer) continue;
       for (let i = 0; i < layer.length; i++) {
         const stack = layer[i];
-        if (!stack) continue;
+        if (!stack) {
+          hasNullTile = true;
+          continue;
+        }
         const c = canonicalStackKey(stack);
         if (!seen.has(c)) {
           seen.add(c);
           canonicalList.push({ canonical: c, stack });
         }
+      }
+    }
+    if (hasNullTile || canonicalList.length === 0) {
+      const c = canonicalStackKey(defaultSpaceStack);
+      if (!seen.has(c)) {
+        seen.add(c);
+        canonicalList.push({ canonical: c, stack: defaultSpaceStack });
       }
     }
 
@@ -1575,16 +1792,35 @@ export class MapDocument implements MapRenderSource {
     }
     lines.push("");
 
-    const fallbackKey = defs[0]?.key ?? encodeKey(0);
+    const spaceKey =
+      keyByCanonical.get(canonicalStackKey(defaultSpaceStack)) ??
+      defs[0]?.key ??
+      encodeKey(0);
+    const totalCells = this.width * this.height * sortedZ.length;
+    const useTgmColumns = totalCells <= 2_000_000;
+
     for (const zl of sortedZ) {
       const layer = this.layers.get(zl);
       if (!layer) continue;
-      for (let x = 1; x <= this.width; x++) {
-        lines.push(`(${x},1,${zl}) = {"`);
+      if (useTgmColumns) {
+        for (let x = 1; x <= this.width; x++) {
+          lines.push(`(${x},1,${zl}) = {"`);
+          for (let y = this.height; y >= 1; y--) {
+            const stack = layer[this.tileIndex(x, y)];
+            const key = stack ? (keyByCanonical.get(canonicalStackKey(stack)) ?? spaceKey) : spaceKey;
+            lines.push(key);
+          }
+          lines.push('"}');
+        }
+      } else {
+        lines.push(`(1,1,${zl}) = {"`);
         for (let y = this.height; y >= 1; y--) {
-          const stack = layer[this.tileIndex(x, y)];
-          const key = stack ? (keyByCanonical.get(canonicalStackKey(stack)) ?? fallbackKey) : fallbackKey;
-          lines.push(key);
+          let row = "";
+          for (let x = 1; x <= this.width; x++) {
+            const stack = layer[this.tileIndex(x, y)];
+            row += stack ? (keyByCanonical.get(canonicalStackKey(stack)) ?? spaceKey) : spaceKey;
+          }
+          lines.push(row);
         }
         lines.push('"}');
       }
@@ -1640,7 +1876,7 @@ export class MapDocument implements MapRenderSource {
       height: this.height,
       z: this.z,
       z_levels: [...this.zLevels],
-      edits: this.path ? this.buildDiffEdits(true) : this.buildAllEdits(),
+      edits: this.path && this.sha256 && !this.zSources ? this.buildDiffEdits(true) : this.buildAllEdits(),
       updated_at: Date.now(),
     };
   }

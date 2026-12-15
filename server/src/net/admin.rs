@@ -484,6 +484,66 @@ pub(super) fn serve(
             );
             return;
         }
+        "/admin/map/clients" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            dispatch_mapping(req, mapping_tx, MappingCmd::MapClients, MAPPING_TIMEOUT);
+            return;
+        }
+        "/admin/map/control" => {
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"POST required"}));
+                return;
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct MapControlBody {
+                action: String,
+                #[serde(default)]
+                ckey: Option<String>,
+                #[serde(default)]
+                x: Option<i32>,
+                #[serde(default)]
+                y: Option<i32>,
+                #[serde(default)]
+                z: Option<i32>,
+                #[serde(default)]
+                type_path: Option<String>,
+                #[serde(default)]
+                mob_id: Option<u32>,
+                #[serde(default)]
+                resume: bool,
+            }
+            let Ok(body) = read_limited_body(&mut req, 65536) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let parsed: MapControlBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                    return;
+                }
+            };
+            dispatch_mapping(
+                req,
+                mapping_tx,
+                MappingCmd::MapControl {
+                    action: parsed.action,
+                    ckey: parsed.ckey,
+                    x: parsed.x,
+                    y: parsed.y,
+                    z: parsed.z,
+                    type_path: parsed.type_path,
+                    mob_id: parsed.mob_id,
+                    resume: parsed.resume,
+                },
+                MAPPING_TIMEOUT,
+            );
+            return;
+        }
         "/admin/vv/tile" => {
             if req.method() != &Method::Get {
                 auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
@@ -876,15 +936,38 @@ mod tests {
                         (200, json!({"ok": true, "cmd": "vv_spawn", "path": path, "xyz": [x, y, z], "vars": vars.len(), "skip_new": skip_new}))
                     }
                     MappingCmd::VvDelete { id } => (200, json!({"ok": true, "cmd": "vv_delete", "id": id})),
+                    MappingCmd::MapClients => (200, json!({"ok": true, "cmd": "map_clients", "clients": []})),
+                    MappingCmd::MapControl {
+                        action,
+                        ckey,
+                        x,
+                        y,
+                        z,
+                        type_path,
+                        mob_id,
+                        resume,
+                    } => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "cmd": "map_control",
+                            "action": action,
+                            "ckey": ckey,
+                            "xyz": [x, y, z],
+                            "type_path": type_path,
+                            "mob_id": mob_id,
+                            "resume": resume,
+                        }),
+                    ),
                 };
                 let _ = reply.send(resp);
             }
         });
 
-        // Serve 17 requests: first 16 with mapping_tx=Some, last 1 with mapping_tx=None (503).
+        // Serve 21 requests: first 20 with mapping_tx=Some, last 1 with mapping_tx=None (503).
         let worker = thread::spawn(move || {
-            for (idx, req) in listener.incoming_requests().take(17).enumerate() {
-                let m = if idx < 16 { Some(tx_clone.clone()) } else { None };
+            for (idx, req) in listener.incoming_requests().take(21).enumerate() {
+                let m = if idx < 20 { Some(tx_clone.clone()) } else { None };
                 serve(req, None, m);
             }
         });
@@ -990,11 +1073,31 @@ mod tests {
         let (st, v) = call_json("POST", "/admin/vv/delete", Some(r#"{"id":77}"#), None, true);
         assert_eq!((st, v["id"].as_u64()), (200, Some(77)));
 
-        // 16. Missing query params -> 400.
+        // 16..19. MapClients (GET + 405 on POST) and MapControl (POST + 405 on GET).
+        let (st, v) = call_json("GET", "/admin/map/clients", None, None, true);
+        assert_eq!((st, v["cmd"].as_str()), (200, Some("map_clients")));
+
+        let (st, _) = call_json("POST", "/admin/map/clients", None, None, true);
+        assert_eq!(st, 405);
+
+        let (st, v) = call_json(
+            "POST",
+            "/admin/map/control",
+            Some(r#"{"action":"human","ckey":"mapper","x":10,"y":12,"z":1,"type_path":"/mob/living/carbon/human","resume":true}"#),
+            None,
+            true,
+        );
+        assert_eq!((st, v["cmd"].as_str(), v["action"].as_str(), v["resume"].as_bool()), (200, Some("map_control"), Some("human"), Some(true)));
+        assert_eq!(v["xyz"], json!([10, 12, 1]));
+
+        let (st, _) = call_json("GET", "/admin/map/control", None, None, true);
+        assert_eq!(st, 405);
+
+        // 20. Missing query params -> 400.
         let (st, _) = call_json("GET", "/admin/vv/tile?x=1", None, None, true);
         assert_eq!(st, 400);
 
-        // 17. Unavailable mapping bridge (`mapping_tx = None`) -> 503.
+        // 21. Unavailable mapping bridge (`mapping_tx = None`) -> 503.
         let (st, _) = call_json("GET", "/admin/map/status", None, None, true);
         assert_eq!(st, 503);
 

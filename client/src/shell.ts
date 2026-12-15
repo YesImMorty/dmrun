@@ -4260,6 +4260,35 @@ export function takeHubPassportHandoff(): { passport: string; hubOrigin: string 
   return { passport, hubOrigin };
 }
 
+/**
+ * Parse `?autoconnect=1&player=<name>` ONLY on loopback hostnames (`127.0.0.1`,
+ * `localhost`, `[::1]`) so Live Mapping split-pane iframes join legacy/open local
+ * servers immediately without exposing non-loopback origins to URL-triggered auto-join.
+ */
+export function resolveLoopbackAutoconnect(
+  loc: Pick<Location, 'hostname' | 'search'>,
+  fallbackLocale: Locale = locale,
+): { player: string; locale: Locale } | null {
+  const host = (loc?.hostname ?? '').trim().toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
+    return null;
+  }
+  const params = new URLSearchParams(loc?.search ?? '');
+  const flag = (params.get('autoconnect') ?? '').trim().toLowerCase();
+  if (flag !== '1' && flag !== 'true') {
+    return null;
+  }
+  const rawPlayer = (params.get('player') ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 32);
+  const player = /[\p{Alphabetic}\p{Number}]/u.test(rawPlayer) ? rawPlayer : 'Mapper';
+  const rawLocale = params.get('locale');
+  const resolvedLocale = rawLocale ? normalizeLocale(rawLocale, fallbackLocale) : fallbackLocale;
+  return { player, locale: resolvedLocale };
+}
+
 export function autologin(next: Locale) {
   setLocale(next);
   $('login').remove();

@@ -101,9 +101,286 @@ pub struct DmmSearchResponse {
     pub matches: Vec<DmmSearchMatch>,
 }
 
+/// Station map preset discovered from `_maps/*.json` or `maps/*.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DmmStationPreset {
+    pub name: String,
+    pub json_path: String,
+    pub files: Vec<String>,
+    pub z_levels_hint: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_names: Vec<String>,
+}
+
+/// Response payload for `GET /api/v1/atelier/dmm/stations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DmmStationsResponse {
+    pub stations: Vec<DmmStationPreset>,
+}
+
 /// List `.dmm` files in the workspace matching an optional case-insensitive substring query.
 pub fn list_dmm_files(workspace_root: &Path, query: Option<&str>) -> Vec<FileEntry> {
     crate::list_files_by_ext(workspace_root, "dmm", query, 1000)
+}
+
+const MAX_STATION_JSON_ENTRIES: usize = 512;
+const MAX_STATION_JSON_BYTES: u64 = 1 << 20;
+const MAX_STATION_MAP_FILES: usize = 32;
+
+fn has_unsafe_rel_component(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains('\0') || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    normalized.split('/').any(|seg| seg == "..")
+}
+
+fn join_rel_parts(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .copied()
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn resolve_station_dmm_file(
+    workspace_root: &Path,
+    base_dir: &str,
+    map_path: &str,
+    raw_file: &str,
+) -> Option<String> {
+    let clean_file = raw_file.trim().replace('\\', "/");
+    if clean_file.is_empty() || has_unsafe_rel_component(&clean_file) {
+        return None;
+    }
+    if !Path::new(&clean_file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dmm"))
+    {
+        return None;
+    }
+
+    let clean_map_path = map_path.trim().replace('\\', "/");
+    if !clean_map_path.is_empty() && has_unsafe_rel_component(&clean_map_path) {
+        return None;
+    }
+    let trimmed_mp = clean_map_path.trim_matches('/');
+
+    let primary = if trimmed_mp.is_empty() {
+        join_rel_parts(&[base_dir, &clean_file])
+    } else if trimmed_mp == base_dir || trimmed_mp.starts_with(&format!("{base_dir}/")) {
+        join_rel_parts(&[trimmed_mp, &clean_file])
+    } else {
+        join_rel_parts(&[base_dir, trimmed_mp, &clean_file])
+    };
+
+    let check_candidate = |rel: &str| -> std::result::Result<bool, ()> {
+        match crate::resolve_sandboxed_path(workspace_root, rel) {
+            Ok(full) => Ok(full.is_file()
+                && full
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dmm"))),
+            Err(_) => Err(()),
+        }
+    };
+
+    match check_candidate(&primary) {
+        Ok(true) => return Some(primary),
+        Err(()) => return None,
+        Ok(false) => {}
+    }
+
+    // Secondary convenience check when `map_path` omits `map_files/` under `_maps/`.
+    if !trimmed_mp.is_empty()
+        && !trimmed_mp.starts_with("map_files/")
+        && trimmed_mp != "map_files"
+        && trimmed_mp != base_dir
+        && !trimmed_mp.starts_with(&format!("{base_dir}/"))
+    {
+        let fallback = join_rel_parts(&[base_dir, "map_files", trimmed_mp, &clean_file]);
+        if let Ok(true) = check_candidate(&fallback) {
+            return Some(fallback);
+        }
+    }
+
+    None
+}
+
+/// Discover SS13/TGStation-style station map config JSON presets under `_maps/*.json` and `maps/*.json`.
+pub fn list_dmm_stations(workspace_root: &Path) -> DmmStationsResponse {
+    if std::fs::canonicalize(workspace_root).is_err() {
+        return DmmStationsResponse {
+            stations: Vec::new(),
+        };
+    }
+
+    let mut stations = Vec::new();
+
+    for base_dir in ["_maps", "maps"] {
+        let Ok(dir_full) = crate::resolve_sandboxed_path(workspace_root, base_dir) else {
+            continue;
+        };
+        if !dir_full.is_dir() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir_full) else {
+            continue;
+        };
+
+        for (seen, entry) in rd.flatten().enumerate() {
+            if seen >= MAX_STATION_JSON_ENTRIES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let file_name_os = entry.file_name();
+            let Some(file_name) = file_name_os.to_str() else {
+                continue;
+            };
+            let is_json = Path::new(file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            if !is_json {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_STATION_JSON_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+
+            let raw_files: Vec<&str> = match obj.get("map_file") {
+                Some(serde_json::Value::String(s)) => {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    vec![s]
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    if arr.is_empty() || arr.len() > MAX_STATION_MAP_FILES {
+                        continue;
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    let mut valid = true;
+                    for item in arr {
+                        match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(s) => out.push(s),
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    out
+                }
+                _ => continue,
+            };
+
+            let map_path = obj
+                .get("map_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !map_path.trim().is_empty() && has_unsafe_rel_component(map_path) {
+                continue;
+            }
+
+            let mut resolved_files = Vec::with_capacity(raw_files.len());
+            let mut all_valid = true;
+            for raw_file in &raw_files {
+                match resolve_station_dmm_file(workspace_root, base_dir, map_path, raw_file) {
+                    Some(rel) => resolved_files.push(rel),
+                    None => {
+                        all_valid = false;
+                        break;
+                    }
+                }
+            }
+            if !all_valid || resolved_files.is_empty() {
+                continue;
+            }
+
+            let fallback_name = Path::new(file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name);
+            let name = obj
+                .get("map_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_name)
+                .to_owned();
+
+            let mut trait_count = 0usize;
+            let mut z_names = Vec::new();
+            if let Some(traits) = obj.get("traits").and_then(|v| v.as_array()) {
+                trait_count = traits.len();
+                let mut any_named = false;
+                let mut candidate_names = Vec::with_capacity(traits.len());
+                for (idx, tr_val) in traits.iter().enumerate() {
+                    let t_name = tr_val
+                        .as_object()
+                        .and_then(|m| {
+                            m.get("Name")
+                                .or_else(|| m.get("name"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(n) = t_name {
+                        any_named = true;
+                        candidate_names.push(n.to_owned());
+                    } else {
+                        candidate_names.push(format!("Z{}", idx + 1));
+                    }
+                }
+                if any_named {
+                    z_names = candidate_names;
+                }
+            }
+
+            let z_levels_hint = trait_count.max(resolved_files.len()).max(1);
+            stations.push(DmmStationPreset {
+                name,
+                json_path: format!("{base_dir}/{file_name}"),
+                files: resolved_files,
+                z_levels_hint,
+                z_names,
+            });
+        }
+    }
+
+    stations.sort_by(|a, b| {
+        (a.name.to_ascii_lowercase(), a.json_path.as_str())
+            .cmp(&(b.name.to_ascii_lowercase(), b.json_path.as_str()))
+    });
+
+    DmmStationsResponse { stations }
 }
 
 /// Read and parse a Standard or TGM `.dmm` file from disk.

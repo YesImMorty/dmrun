@@ -29,6 +29,7 @@ import {
   type TileBlock,
 } from "./map-doc";
 import type {
+  DmmStationPreset,
   FullMapResponse,
   GhostPreview,
   HoverHighlight,
@@ -36,10 +37,12 @@ import type {
   LintIssue,
   LintResponse,
   MapCamera,
+  MergeMapResponse,
   PrefabDto,
   ProjectIndexV2,
   SavedPrefab,
   SaveMapResponse,
+  SaveMergedResponse,
 } from "./project-types";
 import { WebGLMapRenderer } from "./renderer-gl";
 import { TypeTreePanel } from "./tree";
@@ -58,7 +61,7 @@ import {
   type TilePoint,
 } from "./smart-connect";
 import { LiveMappingController } from "./live-mode";
-import { parseDmmText } from "./dmm-client-parse";
+import { parseAllDmmZLevels } from "./dmm-client-parse";
 import { tr } from "./copy";
 import css from "./style.css";
 
@@ -168,9 +171,17 @@ function downloadBlob(filename: string, data: Blob | string): void {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+const naturalNameCompare = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+
 function mapBasename(doc: MapDocument): string {
-  if (!doc.path) return "untitled";
-  return doc.path.split(/[\\/]/).at(-1)?.replace(/\.dmm$/i, "") ?? "map";
+  if (doc.path) {
+    return doc.path.split(/[\\/]/).at(-1)?.replace(/\.dmm$/i, "") ?? "map";
+  }
+  if (doc.displayTitle) {
+    const clean = doc.displayTitle.replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "");
+    if (clean) return clean;
+  }
+  return "untitled";
 }
 
 function downloadDraftDoc(doc: MapDocument): void {
@@ -316,6 +327,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let tool: ToolId = "brush";
   let smartReplace = true;
   let showGrid = false;
+  let multiZPreview = doc.zLevels.length > 1;
   let sanitizeOnSave = true;
   let pruneKeysOnSave = false;
   let pasteMergeMode: PasteMergeMode = "replace";
@@ -589,6 +601,19 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (Number.isFinite(nextZ)) void switchOrLoadZ(nextZ);
   };
 
+  const multiZBtn = el("button", "wb2-chip-btn", svgIcon("layers", 14), el("span", "", tr("multiZPreview")));
+  multiZBtn.type = "button";
+  multiZBtn.dataset.action = "multiZPreview";
+  multiZBtn.title = tr("multiZPreviewTip");
+  multiZBtn.hidden = doc.zLevels.length <= 1;
+  multiZBtn.onclick = () => {
+    multiZPreview = !multiZPreview;
+    if (multiZPreview) ensureLowerZForPreview();
+    updateUI();
+    scheduleRender(false);
+    focusCanvas();
+  };
+
   const dmeBadge = el("button", "wb2-dme-badge mono", tr("dmeIndexing"));
   dmeBadge.type = "button";
   dmeBadge.title = tr("reindexDme");
@@ -663,7 +688,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   const topbar = el(
     "header",
     "wb2-topbar",
-    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, dmeBadge, workspaceBtn),
+    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, multiZBtn, dmeBadge, workspaceBtn),
     el("div", "wb2-top-right", openBtn, newBtn, saveBtn, exportBtn, liveBtn, focusBtn, toggleRightBtn),
   );
 
@@ -1070,6 +1095,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   };
 
   const backendStatus = el("span", "wb2-stat wb2-backend mono", renderer.backend.toUpperCase());
+  backendStatus.title = renderer.backend === "webgl2"
+    ? tr("backendWebgl2Tip")
+    : tr("backendCanvas2dTip");
   const brushStatus = el("span", "wb2-stat wb2-brush-stat mono", "");
   const modStatus = el("span", "wb2-mod-pill", "");
   modStatus.hidden = true;
@@ -1347,7 +1375,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     renderLintPane();
 
     try {
-      if (!api.demo && doc.path) {
+      if (!api.demo && doc.path && doc.sha256 && !doc.isMerged) {
         try {
           const resp = await api.request<LintResponse>("atelier/dmm/lint", {
             method: "POST",
@@ -1572,29 +1600,44 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   function openLocalDmmFilePicker(onOpened?: () => void): void {
     const fileInp = input("", "file");
     fileInp.accept = ".dmm";
+    fileInp.multiple = true;
     fileInp.hidden = true;
     fileInp.addEventListener("cancel", () => fileInp.remove(), { once: true });
     fileInp.onchange = async () => {
-      const f = fileInp.files?.[0];
+      const pickedFiles = Array.from(fileInp.files ?? []);
       fileInp.remove();
-      if (!f) return;
+      if (pickedFiles.length === 0) return;
       try {
         if (doc.dirty && !confirm(tr("discard"))) return;
-        const text = await f.text();
-        const parsed = parseDmmText(text, f.name);
-        const nextDoc = MapDocument.fromFullMap(parsed);
-        if (parsed.z_levels.length > 1) {
-          for (const zl of parsed.z_levels) {
-            if (zl !== parsed.z) {
-              nextDoc.loadZLevel(parseDmmText(text, f.name, zl));
-            }
+        if (pickedFiles.length === 1) {
+          const f = pickedFiles[0];
+          const text = await f.text();
+          const layers = parseAllDmmZLevels(text, f.name);
+          const nextDoc = MapDocument.fromFullMap(layers[0]);
+          for (let i = 1; i < layers.length; i++) {
+            nextDoc.loadZLevel(layers[i], { switchTo: false, targetZ: layers[i].z });
           }
-          nextDoc.switchZ(parsed.z);
+          nextDoc.switchZ(layers[0].z);
           nextDoc.savedRevision = nextDoc.revision;
+          adoptDocument(nextDoc);
+          fitCamera();
+          toast(`${f.name} (${doc.width}×${doc.height} · Z${doc.z})`);
+        } else {
+          pickedFiles.sort((a, b) => naturalNameCompare(a.name, b.name));
+          const loaded = await Promise.all(
+            pickedFiles.map(async (f) => ({ name: f.name, text: await f.text() })),
+          );
+          const nextDoc = MapDocument.mergeParsedMaps(loaded);
+          adoptDocument(nextDoc);
+          fitCamera();
+          toast(
+            tr("mergeOpenedToast")
+              .replace("{n}", String(pickedFiles.length))
+              .replace("{w}", String(doc.width))
+              .replace("{h}", String(doc.height))
+              .replace("{z}", String(doc.zLevels.length)),
+          );
         }
-        adoptDocument(nextDoc);
-        fitCamera();
-        toast(`${f.name} (${doc.width}×${doc.height} · Z${doc.z})`);
         onOpened?.();
       } catch (e) {
         toast((e as Error).message || tr("error"), true);
@@ -1604,7 +1647,77 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     fileInp.click();
   }
 
-  // --- Map Loading, Switching Z, New Map, Save, Export ---
+  // --- Map Loading, Switching Z, Multi-Z Merge, New Map, Save, Export ---
+  const loadingZPromises = new Map<number, Promise<boolean>>();
+
+  async function ensureZLoaded(targetZ: number): Promise<boolean> {
+    if (doc.hasZLoaded(targetZ)) return true;
+    if (!doc.zLevels.includes(targetZ) || api.demo) return false;
+    const inflight = loadingZPromises.get(targetZ);
+    if (inflight) return inflight;
+
+    const capturedDoc = doc;
+    const srcInfo = doc.zSources?.get(targetZ);
+    const reqPath = srcInfo ? srcInfo.path : doc.path;
+    const reqZ = srcInfo ? srcInfo.sourceZ : targetZ;
+    if (!reqPath) return false;
+
+    let job: Promise<boolean> | undefined;
+    job = (async () => {
+      try {
+        const resp = await api.request<FullMapResponse>("atelier/dmm/map", {
+          method: "POST",
+          body: { path: reqPath, z: reqZ },
+          signal,
+        });
+        if (signal.aborted || doc !== capturedDoc) return false;
+        if (srcInfo) {
+          doc.loadZLevelPadded(resp, targetZ, false);
+        } else {
+          doc.loadZLevel(resp, { switchTo: false, targetZ });
+        }
+        scheduleRender(true);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (loadingZPromises.get(targetZ) === job) {
+          loadingZPromises.delete(targetZ);
+        }
+      }
+    })();
+
+    loadingZPromises.set(targetZ, job);
+    return job;
+  }
+
+  function ensureLowerZForPreview(): void {
+    if (!multiZPreview || doc.z <= 1 || api.demo) return;
+    const z1 = doc.z - 1;
+    const z2 = doc.z - 2;
+    if (doc.zLevels.includes(z1) && !doc.hasZLoaded(z1)) {
+      void ensureZLoaded(z1).then((ok) => {
+        if (ok && multiZPreview && doc.z > 2 && doc.zLevels.includes(z2) && !doc.hasZLoaded(z2)) {
+          void ensureZLoaded(z2);
+        }
+      });
+    } else if (z2 >= 1 && doc.zLevels.includes(z2) && !doc.hasZLoaded(z2)) {
+      void ensureZLoaded(z2);
+    }
+  }
+
+  async function ensureAllZLoaded(): Promise<void> {
+    if (!doc.zSources || doc.zSources.size === 0) return;
+    for (const zl of doc.zLevels) {
+      if (!doc.hasZLoaded(zl)) {
+        const ok = await ensureZLoaded(zl);
+        if (!ok) {
+          throw new Error(`Failed to load Z${zl}`);
+        }
+      }
+    }
+  }
+
   async function openWorkspaceMap(
     path: string,
     z = 1,
@@ -1628,26 +1741,48 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     toast(`${path} (${doc.width}×${doc.height} · Z${doc.z})`);
   }
 
+  async function openMergedWorkspaceMaps(
+    paths: string[],
+    label?: string,
+    zNames?: string[],
+  ): Promise<void> {
+    if (paths.length === 0) return;
+    if (paths.length === 1 && (!zNames || zNames.length === 0)) {
+      await openWorkspaceMap(paths[0], 1);
+      return;
+    }
+    const resp = await api.request<MergeMapResponse>("atelier/dmm/merge", {
+      method: "POST",
+      body: { paths },
+      signal,
+    });
+    if (signal.aborted) return;
+    adoptDocument(MapDocument.fromMergedMap(resp, label, zNames));
+    fitCamera();
+    toast(
+      tr("mergeOpenedToast")
+        .replace("{n}", String(paths.length))
+        .replace("{w}", String(doc.width))
+        .replace("{h}", String(doc.height))
+        .replace("{z}", String(doc.zLevels.length)),
+    );
+  }
+
   async function switchOrLoadZ(targetZ: number): Promise<void> {
     if (doc.hasZLoaded(targetZ)) {
       doc.switchZ(targetZ);
-    } else if (doc.path && !api.demo) {
-      try {
-        const resp = await api.request<FullMapResponse>("atelier/dmm/map", {
-          method: "POST",
-          body: { path: doc.path, z: targetZ },
-          signal,
-        });
-        if (signal.aborted) return;
-        doc.loadZLevel(resp);
-      } catch (e) {
-        toast((e as Error).message || tr("error"), true);
+    } else if (!api.demo && (doc.zSources?.has(targetZ) || doc.path)) {
+      const ok = await ensureZLoaded(targetZ);
+      if (signal.aborted) return;
+      if (!ok || !doc.switchZ(targetZ)) {
+        toast(tr("error"), true);
         zSelect.value = String(doc.z);
         return;
       }
     } else {
       return;
     }
+    ensureLowerZForPreview();
     searchModal.syncHighlightsForActiveZ();
     applyLintHighlights();
     syncTreeAndHotbar();
@@ -1658,8 +1793,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   function adoptDocument(next: MapDocument): void {
+    loadingZPromises.clear();
     doc = next;
     sessionDoc = next;
+    multiZPreview = next.zLevels.length > 1;
     selection = null;
     selectedTile = { x: Math.ceil(doc.width / 2), y: Math.ceil(doc.height / 2) };
     lintIssues = [];
@@ -1670,6 +1807,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     inspectorPanel.setTile(selectedTile);
     liveMode.onTileSelected(selectedTile);
     updateUI();
+    ensureLowerZForPreview();
     scheduleRender(true);
   }
 
@@ -1689,7 +1827,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   async function saveCurrentMap(): Promise<void> {
     if (saving) return;
-    if (!doc.path || !doc.sha256 || api.demo) {
+    if (!doc.path || !doc.sha256 || doc.isMerged || api.demo) {
       openExportDialog();
       return;
     }
@@ -1741,8 +1879,11 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   }
 
   async function downloadFullDmm(): Promise<void> {
-    if (api.demo || !doc.path || !doc.sha256) {
-      downloadBlob(`${mapBasename(doc)}.dmm`, doc.exportToTgmString());
+    if (api.demo || !doc.path || !doc.sha256 || doc.isMerged) {
+      if (!api.demo && doc.isMerged) {
+        await ensureAllZLoaded();
+      }
+      downloadBlob(`${mapBasename(doc)}.dmm`, doc.serializeTgm());
       return;
     }
     const payload = doc.buildExportFullPayload({
@@ -1785,6 +1926,26 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     let selectedPath = "";
     let listTimer = 0;
+    let lastListedFiles: { path: string; name?: string }[] = [];
+    const mergeQueue: string[] = [];
+
+    // Station presets section (_maps/*.json)
+    const stationsSection = el("div", "stack");
+    stationsSection.hidden = true;
+    stationsSection.style.gap = "6px";
+    stationsSection.style.padding = "8px 10px";
+    stationsSection.style.borderRadius = "7px";
+    stationsSection.style.border = "1px solid var(--bd)";
+    stationsSection.style.background = "var(--s2)";
+
+    // Multi-Z merge queue panel (Z1 -> ZN)
+    const mergeQueueBox = el("div", "stack");
+    mergeQueueBox.hidden = true;
+    mergeQueueBox.style.gap = "6px";
+    mergeQueueBox.style.padding = "9px 10px";
+    mergeQueueBox.style.borderRadius = "7px";
+    mergeQueueBox.style.border = "1px solid color-mix(in srgb, var(--tl) 42%, var(--bd))";
+    mergeQueueBox.style.background = "var(--s2)";
 
     // Draft JSON import
     const draftFile = input("", "file");
@@ -1826,10 +1987,18 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     );
     browseLocalBtn.prepend(svgIcon("open", 15));
 
+    const mergeLocalBtn = action(tr("mergeLocalFiles"), () => {
+      openLocalDmmFilePicker(() => d.close());
+    });
+    mergeLocalBtn.prepend(svgIcon("layers", 15));
+
     const switchWsBtn = !api.demo
       ? action(tr("switchWorkspace"), async () => {
         await pickAndSwitchWorkspace(() => {
           selectedPath = "";
+          mergeQueue.length = 0;
+          renderMergeQueue();
+          void loadStations();
           void loadList();
         });
       })
@@ -1838,7 +2007,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
     const d = modal(
       tr("openMap"),
-      row(browseLocalBtn, switchWsBtn),
+      row(browseLocalBtn, mergeLocalBtn, switchWsBtn),
+      stationsSection,
       el("div", "wb2-open-grid",
         el("div", "stack",
           filterInp,
@@ -1852,6 +2022,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           field(tr("importDraftJson"), draftFile),
         ),
       ),
+      mergeQueueBox,
     );
     d.classList.add("wb-dialog", "wb2-open-dialog");
 
@@ -1879,8 +2050,238 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       }
     };
 
+    const renderMergeQueue = () => {
+      if (mergeQueue.length === 0) {
+        mergeQueueBox.hidden = true;
+        mergeQueueBox.replaceChildren();
+        return;
+      }
+      mergeQueueBox.hidden = false;
+
+      const clearBtn = el("button", "wb-mini-btn", tr("mergeClear"));
+      clearBtn.type = "button";
+      clearBtn.onclick = () => {
+        mergeQueue.length = 0;
+        renderMergeQueue();
+        renderFileRows();
+      };
+
+      const mergeOpenBtn = el(
+        "button",
+        "primary wb-mini-btn",
+        tr("mergeOpenBtn").replace("{n}", String(mergeQueue.length)),
+      );
+      mergeOpenBtn.type = "button";
+      mergeOpenBtn.onclick = async () => {
+        if (mergeQueue.length === 0) return;
+        if (doc.dirty && !confirm(tr("discard"))) return;
+        mergeOpenBtn.disabled = true;
+        try {
+          await openMergedWorkspaceMaps([...mergeQueue]);
+          d.close();
+        } catch (e) {
+          toast((e as Error).message || tr("error"), true);
+          mergeOpenBtn.disabled = false;
+        }
+      };
+
+      const headerRow = el(
+        "div",
+        "",
+        el("strong", "", tr("mergeQueueTitle")),
+        el("div", "row", clearBtn, mergeOpenBtn),
+      );
+      headerRow.style.display = "flex";
+      headerRow.style.alignItems = "center";
+      headerRow.style.justifyContent = "space-between";
+      headerRow.style.gap = "8px";
+      headerRow.style.flexWrap = "wrap";
+
+      const itemsEl = el("div", "stack");
+      itemsEl.style.gap = "4px";
+      itemsEl.style.maxHeight = "156px";
+      itemsEl.style.overflowY = "auto";
+
+      mergeQueue.forEach((p, idx) => {
+        const badge = el("span", "wb2-chip mono", `Z${idx + 1}`);
+        badge.style.flex = "none";
+
+        const pathSpan = el("span", "mono", p);
+        pathSpan.title = p;
+        pathSpan.style.flex = "1";
+        pathSpan.style.minWidth = "0";
+        pathSpan.style.overflow = "hidden";
+        pathSpan.style.textOverflow = "ellipsis";
+        pathSpan.style.whiteSpace = "nowrap";
+        pathSpan.style.fontSize = "11px";
+
+        const upBtn = el("button", "wb-icon-mini", "↑");
+        upBtn.type = "button";
+        upBtn.title = tr("moveUpShort");
+        upBtn.disabled = idx === 0;
+        upBtn.onclick = () => {
+          if (idx <= 0) return;
+          const tmp = mergeQueue[idx - 1];
+          mergeQueue[idx - 1] = mergeQueue[idx];
+          mergeQueue[idx] = tmp;
+          renderMergeQueue();
+          renderFileRows();
+        };
+
+        const downBtn = el("button", "wb-icon-mini", "↓");
+        downBtn.type = "button";
+        downBtn.title = tr("moveDownShort");
+        downBtn.disabled = idx === mergeQueue.length - 1;
+        downBtn.onclick = () => {
+          if (idx >= mergeQueue.length - 1) return;
+          const tmp = mergeQueue[idx + 1];
+          mergeQueue[idx + 1] = mergeQueue[idx];
+          mergeQueue[idx] = tmp;
+          renderMergeQueue();
+          renderFileRows();
+        };
+
+        const rmBtn = el("button", "wb-icon-mini danger", "×");
+        rmBtn.type = "button";
+        rmBtn.title = tr("remove");
+        rmBtn.onclick = () => {
+          mergeQueue.splice(idx, 1);
+          renderMergeQueue();
+          renderFileRows();
+        };
+
+        const itemRow = el("div", "", badge, pathSpan, upBtn, downBtn, rmBtn);
+        itemRow.style.display = "flex";
+        itemRow.style.alignItems = "center";
+        itemRow.style.gap = "5px";
+        itemRow.style.padding = "3px 6px";
+        itemRow.style.borderRadius = "5px";
+        itemRow.style.background = "var(--sf)";
+        itemRow.style.border = "1px solid var(--bd)";
+        itemsEl.append(itemRow);
+      });
+
+      mergeQueueBox.replaceChildren(headerRow, itemsEl);
+    };
+
+    const renderFileRows = () => {
+      if (!lastListedFiles.length) return;
+      listBox.replaceChildren(
+        ...lastListedFiles.map((f) => {
+          const b = el("button", "file-choice" + (f.path === selectedPath ? " current" : ""), f.path);
+          b.type = "button";
+          b.style.flex = "1";
+          b.style.minWidth = "0";
+          b.onclick = () => {
+            for (const child of listBox.querySelectorAll("button.file-choice")) {
+              child.classList.toggle("current", child === b);
+            }
+            void loadSummary(f.path);
+          };
+          b.ondblclick = () => {
+            if (!selectedPath) selectedPath = f.path;
+            openFullBtn.click();
+          };
+
+          const qIdx = mergeQueue.indexOf(f.path);
+          const addBtn = el(
+            "button",
+            "wb-mini-btn mono" + (qIdx >= 0 ? " primary-ghost" : ""),
+            qIdx >= 0 ? `Z${qIdx + 1} ✓` : tr("mergeAddZ"),
+          );
+          addBtn.type = "button";
+          addBtn.title = tr("mergeAddZTip");
+          addBtn.setAttribute("aria-pressed", String(qIdx >= 0));
+          addBtn.style.flex = "none";
+          addBtn.onclick = (e) => {
+            e.stopPropagation();
+            const cur = mergeQueue.indexOf(f.path);
+            if (cur >= 0) {
+              mergeQueue.splice(cur, 1);
+            } else if (mergeQueue.length < 32) {
+              mergeQueue.push(f.path);
+            }
+            renderMergeQueue();
+            renderFileRows();
+          };
+
+          const line = el("div", "", b, addBtn);
+          line.style.display = "flex";
+          line.style.alignItems = "center";
+          line.style.gap = "4px";
+          return line;
+        }),
+      );
+    };
+
+    const loadStations = async () => {
+      if (api.demo) {
+        stationsSection.hidden = true;
+        return;
+      }
+      try {
+        const resp = await api.request<{ stations: DmmStationPreset[] }>("atelier/dmm/stations", {
+          signal,
+        });
+        if (!d.open) return;
+        const stations = resp?.stations ?? [];
+        if (stations.length === 0) {
+          stationsSection.hidden = true;
+          stationsSection.replaceChildren();
+          return;
+        }
+        stationsSection.hidden = false;
+
+        const pillsWrap = el("div", "");
+        pillsWrap.style.display = "flex";
+        pillsWrap.style.flexWrap = "wrap";
+        pillsWrap.style.gap = "6px";
+        pillsWrap.style.maxHeight = "112px";
+        pillsWrap.style.overflowY = "auto";
+
+        for (const st of stations) {
+          const zBadge = el(
+            "span",
+            "wb2-chip mono",
+            st.files.length > 1
+              ? `${st.files.length} files · ${st.z_levels_hint}Z`
+              : `${st.z_levels_hint}Z`,
+          );
+          const btnEl = el(
+            "button",
+            "wb-mini-btn",
+            el("strong", "", st.name),
+            zBadge,
+          );
+          btnEl.type = "button";
+          btnEl.title = `${st.json_path}\n${st.files.join("\n")}`;
+          btnEl.style.display = "inline-flex";
+          btnEl.style.alignItems = "center";
+          btnEl.style.gap = "6px";
+          btnEl.onclick = async () => {
+            if (doc.dirty && !confirm(tr("discard"))) return;
+            btnEl.disabled = true;
+            try {
+              await openMergedWorkspaceMaps(st.files, st.name, st.z_names);
+              d.close();
+            } catch (e) {
+              toast((e as Error).message || tr("error"), true);
+              btnEl.disabled = false;
+            }
+          };
+          pillsWrap.append(btnEl);
+        }
+
+        const labelEl = el("div", "wb2-lp-sec-label", tr("stationPresetsTitle"));
+        stationsSection.replaceChildren(labelEl, pillsWrap);
+      } catch {
+        stationsSection.hidden = true;
+      }
+    };
+
     const loadList = async () => {
       if (api.demo) {
+        lastListedFiles = [];
         listBox.replaceChildren(muted(tr("noAssets")));
         return;
       }
@@ -1891,32 +2292,18 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           signal,
         });
         if (!d.open) return;
+        lastListedFiles = files;
         if (!files.length) {
           listBox.replaceChildren(muted(tr("noMatchingTypes")));
           return;
         }
-        listBox.replaceChildren(
-          ...files.map((f) => {
-            const b = el("button", "file-choice" + (f.path === selectedPath ? " current" : ""), f.path);
-            b.type = "button";
-            b.onclick = () => {
-              for (const child of listBox.querySelectorAll("button")) {
-                child.classList.toggle("current", child === b);
-              }
-              void loadSummary(f.path);
-            };
-            b.ondblclick = () => {
-              if (!selectedPath) selectedPath = f.path;
-              openFullBtn.click();
-            };
-            return b;
-          }),
-        );
+        renderFileRows();
         if (!selectedPath && files[0]) {
-          listBox.querySelector("button")?.classList.add("current");
+          listBox.querySelector("button.file-choice")?.classList.add("current");
           void loadSummary(files[0].path);
         }
       } catch (e) {
+        lastListedFiles = [];
         listBox.replaceChildren(muted((e as Error).message || tr("error")));
       }
     };
@@ -1961,6 +2348,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     };
 
     d.addEventListener("close", () => clearTimeout(listTimer), { once: true });
+    void loadStations();
     void loadList();
   }
 
@@ -2066,16 +2454,109 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       pruneKeysOnSave = pruneChk.checked;
     };
 
+    let saveWsBlock: HTMLElement | null = null;
+    if (!api.demo && (!doc.path || !doc.sha256 || doc.isMerged)) {
+      const savePathInp = input(doc.suggestedSavePath || `_maps/${mapBasename(doc)}.dmm`);
+      savePathInp.className = "mono";
+      savePathInp.placeholder = "_maps/merged_station.dmm";
+      const overwriteChk = input("", "checkbox");
+      const ensureDmm = (p: string) => (/\.dmm$/i.test(p) ? p : `${p}.dmm`);
+
+      const browseSaveBtn = action(tr("browse"), async () => {
+        const curBase = savePathInp.value.trim().split(/[\\/]/).at(-1) || `${mapBasename(doc)}.dmm`;
+        const picked = await pickOsPath(
+          {
+            kind: "save_file",
+            extensions: ["dmm"],
+            default_name: ensureDmm(curBase),
+            title: tr("saveMergedWorkspace"),
+          },
+          signal,
+        );
+        if (picked === null) {
+          toast(tr("pickerUnavailable"), true);
+          return;
+        }
+        if (picked.cancelled || !picked.path) return;
+        if (picked.in_workspace && picked.relative_path) {
+          savePathInp.value = ensureDmm(picked.relative_path);
+        } else if (confirm(tr("switchWorkspaceForSave").replace("{path}", picked.path))) {
+          const ws = await switchWorkspacePath(ensureDmm(picked.path));
+          await fetchProjectIndex(true);
+          if (ws.relative_path) {
+            savePathInp.value = ensureDmm(ws.relative_path);
+          }
+          toast(tr("workspaceSwitched").replace("{path}", ws.workspace_root));
+        }
+      });
+
+      const writeWsBtn = action(
+        tr("saveMergedBtn"),
+        async () => {
+          const rawPath = savePathInp.value.trim();
+          if (!rawPath) {
+            toast(tr("saveMergedPathHint"), true);
+            return;
+          }
+          const targetPath = ensureDmm(rawPath);
+          await ensureAllZLoaded();
+          const content = doc.serializeTgm();
+          const resp = await api.request<SaveMergedResponse>("atelier/dmm/save-merged", {
+            method: "POST",
+            body: {
+              path: targetPath,
+              content,
+              overwrite: overwriteChk.checked,
+            },
+            signal,
+          });
+          if (signal.aborted) return;
+          doc.path = resp.path;
+          doc.sha256 = resp.sha256;
+          doc.zSources = undefined;
+          doc.displayTitle = undefined;
+          doc.suggestedSavePath = resp.path;
+          doc.markSaved(resp.sha256);
+          try {
+            sessionStorage.removeItem(AUTOSAVE_KEY);
+          } catch {
+            // ignore
+          }
+          updateUI();
+          inspectorPanel.refresh();
+          scheduleRender(true);
+          toast(
+            tr("saveMergedSuccess")
+              .replace("{path}", resp.path)
+              .replace("{z}", String(resp.z_levels.length)),
+          );
+          d.close();
+        },
+        "primary",
+      );
+
+      saveWsBlock = el(
+        "div",
+        "stack",
+        field(tr("saveMergedWorkspace"), row(savePathInp, browseSaveBtn)),
+        el("label", "check", overwriteChk, tr("saveMergedOverwrite")),
+        row(writeWsBtn),
+        el("hr", "wb2-hr"),
+      );
+      saveWsBlock.style.gap = "8px";
+    }
+
     const d = modal(
       tr("export"),
       warningMsg ? el("div", "wb-feedback", warningMsg) : null,
+      saveWsBlock,
       el("label", "check", sanChk, tr("sanitizeOnSave")),
       el("label", "check", pruneChk, tr("pruneKeysOnSave")),
       row(
         action(tr("exportDmm"), async () => {
           await downloadFullDmm();
           d.close();
-        }, "primary"),
+        }, saveWsBlock ? "" : "primary"),
         action(tr("exportDraft"), () => {
           downloadDraftDoc(doc);
           d.close();
@@ -3056,6 +3537,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       filter,
       grid: showGrid,
       lightTheme,
+      multiZPreview: multiZPreview && doc.zLevels.length > 1,
       selection: activeSel,
       hover,
       ghost,
@@ -3092,6 +3574,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     coordStatus.textContent = p ? `X ${p.x}  Y ${p.y}  Z ${doc.z}` : `${doc.width}×${doc.height} Z${doc.z}`;
     zoomLabel.textContent = `${Math.round((camera.zoom / 32) * 100)}%`;
     backendStatus.textContent = renderer.backend.toUpperCase();
+    backendStatus.title = renderer.backend === "webgl2"
+      ? tr("backendWebgl2Tip")
+      : tr("backendCanvas2dTip");
 
     if (tool === "connect") {
       const cfg = getActiveSmartConfig();
@@ -3116,17 +3601,32 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   function updateUI(): void {
     const dirty = doc.dirty;
     document.documentElement.dataset.worldDirty = frame.dataset.dirty = String(dirty);
-    titleEl.textContent = doc.path ? doc.path.split(/[\\/]/).at(-1)! : tr("untitled");
-    titleEl.title = doc.path ?? tr("untitled");
+    const displayName = doc.displayTitle
+      ? doc.displayTitle
+      : doc.path
+      ? doc.path.split(/[\\/]/).at(-1)!
+      : tr("untitled");
+    titleEl.textContent = displayName;
+    titleEl.title = doc.path ?? doc.displayTitle ?? tr("untitled");
     dimsBadge.textContent = `${doc.width}×${doc.height}`;
 
     // Sync Z selector options
-    const wantedOptions = doc.zLevels.map((z) => String(z));
-    const currentOptions = Array.from(zSelect.options).map((o) => o.value);
+    const wantedOptions = doc.zLevels.map((z) => `${z}:${doc.zNames?.get(z) ?? ""}`);
+    const currentOptions = Array.from(zSelect.options).map((o) => `${o.value}:${o.dataset.zname ?? ""}`);
     if (wantedOptions.join(",") !== currentOptions.join(",")) {
-      zSelect.replaceChildren(...doc.zLevels.map((z) => new Option(`Z${z}`, String(z))));
+      zSelect.replaceChildren(
+        ...doc.zLevels.map((z) => {
+          const zName = doc.zNames?.get(z);
+          const opt = new Option(zName ? `Z${z} · ${zName}` : `Z${z}`, String(z));
+          if (zName) opt.dataset.zname = zName;
+          return opt;
+        }),
+      );
     }
     zSelect.value = String(doc.z);
+
+    multiZBtn.hidden = doc.zLevels.length <= 1;
+    multiZBtn.setAttribute("aria-pressed", String(multiZPreview));
 
     undoBtn.disabled = !doc.canUndo;
     redoBtn.disabled = !doc.canRedo;

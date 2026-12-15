@@ -89,6 +89,40 @@ export interface SaveMapResponse {
   pruned_keys: number;
 }
 
+export interface DmmStationPreset {
+  name: string;
+  json_path: string;
+  files: string[];
+  z_levels_hint: number;
+  z_names?: string[];
+}
+
+export interface MergeLayerSource {
+  z: number;
+  path: string;
+  source_z: number;
+  width: number;
+  height: number;
+}
+
+export interface MergeMapResponse {
+  width: number;
+  height: number;
+  z_levels: number[];
+  sources: MergeLayerSource[];
+  first_layer: FullMapResponse;
+  saved_path?: string;
+  sha256?: string;
+}
+
+export interface SaveMergedResponse {
+  ok: boolean;
+  path: string;
+  sha256: string;
+  bytes: number;
+  z_levels: number[];
+}
+
 export interface LintIssue {
   code: string;
   severity: "error" | "warning" | "info";
@@ -180,8 +214,10 @@ export interface MapRenderSource {
   z: number;
   /** Monotonic revision bumped whenever tile contents change */
   revision: number;
-  /** Returns ordered PrefabDto[] stack for tile (x, y) (1-based), or null for hole */
-  getStack(x: number, y: number): readonly PrefabDto[] | null;
+  /** Returns ordered PrefabDto[] stack for tile (x, y) (1-based) on active Z or explicit z, or null for hole */
+  getStack(x: number, y: number, z?: number): readonly PrefabDto[] | null;
+  /** Optional check whether a specific Z-level is currently loaded (enables multi-Z openspace preview) */
+  hasZLoaded?(z: number): boolean;
   /** Optional dirty tile indices since last render (empty/undefined => check revision) */
   consumeDirty?(): ReadonlySet<number> | "all";
   /** Optional per-tile diff highlight indices */

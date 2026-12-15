@@ -33,6 +33,9 @@ pub(crate) const MAX_STEP_TICKS: u32 = 10_000;
 const MAX_LITERAL_LIST_LEN: usize = 256;
 /// Maximum nesting depth for DM literal list serialization/comparison.
 const MAX_LITERAL_DEPTH: u32 = 4;
+/// BYOND sight bitflags granted to free-cam / ghost mapping observers
+/// (`SEE_MOBS | SEE_OBJS | SEE_TURFS`).
+const GHOST_SIGHT_FLAGS: i32 = (1 << 2) | (1 << 3) | (1 << 4);
 
 /// HTTP response `(status_code, json_body)` returned to the admin worker thread.
 pub(crate) type MappingReply = (u16, JsonValue);
@@ -154,6 +157,17 @@ pub(crate) enum MappingCmd {
         width: i32,
         height: i32,
     },
+    MapClients,
+    MapControl {
+        action: String,
+        ckey: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+        z: Option<i32>,
+        type_path: Option<String>,
+        mob_id: Option<u32>,
+        resume: bool,
+    },
 }
 
 impl MappingCmd {
@@ -261,6 +275,19 @@ pub(crate) fn handle_mapping_cmd(
             width,
             height,
         } => handle_capture_tiles(vm, x, y, z, width, height),
+        MappingCmd::MapClients => handle_map_clients(vm, mapping),
+        MappingCmd::MapControl {
+            action,
+            ckey,
+            x,
+            y,
+            z,
+            type_path,
+            mob_id,
+            resume,
+        } => handle_map_control(
+            vm, mapping, action, ckey, x, y, z, type_path, mob_id, resume,
+        ),
     }
 }
 
@@ -1704,6 +1731,740 @@ fn handle_capture_tiles(vm: &Vm, x: i32, y: i32, z: i32, width: i32, height: i32
 }
 
 // ---------------------------------------------------------------------------
+// Live Mapping Character Control (`MapClients` & `MapControl`)
+
+fn is_ghost_mob(vm: &Vm, mob_id: ObjId) -> bool {
+    let Some(obj) = vm.obj(mob_id) else {
+        return false;
+    };
+    if obj.kind != Kind::Mob {
+        return false;
+    }
+    if vm
+        .find_type("/mob/dead/observer")
+        .is_some_and(|ty| vm.is_subtype(obj.ty, ty))
+        || vm
+            .find_type("/mob/observer")
+            .is_some_and(|ty| vm.is_subtype(obj.ty, ty))
+    {
+        return true;
+    }
+    let density = obj
+        .vars
+        .get_sym(sym::DENSITY)
+        .and_then(Value::as_num)
+        .unwrap_or(1.0);
+    let sight = obj
+        .vars
+        .get_sym(sym::SIGHT)
+        .and_then(Value::as_num)
+        .map(|n| n as i32)
+        .unwrap_or(0);
+    density == 0.0 && (sight & GHOST_SIGHT_FLAGS) == GHOST_SIGHT_FLAGS
+}
+
+fn sorted_client_ids(vm: &Vm) -> Vec<ObjId> {
+    let mut ids: Vec<ObjId> = vm.clients.keys().copied().collect();
+    ids.sort_by_key(|id| id.0);
+    ids
+}
+
+fn client_key_and_ckey(vm: &Vm, cid: ObjId) -> (String, String) {
+    let key = vm
+        .obj(cid)
+        .and_then(|o| o.vars.get_sym(sym::KEY))
+        .map(|v| vm.flat(v).to_string())
+        .unwrap_or_default();
+    let ckey = vm
+        .obj(cid)
+        .and_then(|o| o.vars.get_sym(sym::CKEY))
+        .map(|v| vm.flat(v).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| super::ckey(&key));
+    (key, ckey)
+}
+
+fn handle_map_clients(vm: &Vm, mapping: &MappingState) -> MappingReply {
+    let mut clients_out = Vec::with_capacity(vm.clients.len());
+    for cid in sorted_client_ids(vm) {
+        let (key, ckey) = client_key_and_ckey(vm, cid);
+        let mob_id = vm.client_mob(cid);
+        let (mob_path, mob_name, x, y, z, is_ghost) = match mob_id.and_then(|mid| vm.obj(mid).map(|o| (mid, o))) {
+            Some((mid, mob)) => {
+                let path = vm.type_path(mob.ty).to_owned();
+                let name = mob
+                    .vars
+                    .get_sym(sym::NAME)
+                    .map(|v| vm.flat(v).to_string())
+                    .unwrap_or_default();
+                let coords = vm.coords(mid);
+                (
+                    Some(path),
+                    Some(name),
+                    coords.map(|c| c.0),
+                    coords.map(|c| c.1),
+                    coords.map(|c| c.2),
+                    is_ghost_mob(vm, mid),
+                )
+            }
+            None => (None, None, None, None, None, false),
+        };
+        clients_out.push(json!({
+            "ckey": ckey,
+            "key": key,
+            "mob_id": mob_id.map(|m| m.0),
+            "mob_path": mob_path,
+            "mob_name": mob_name,
+            "x": x,
+            "y": y,
+            "z": z,
+            "is_ghost": is_ghost,
+        }));
+    }
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "paused": mapping.paused,
+            "tick": vm.tick_count,
+            "clients": clients_out,
+        }),
+    )
+}
+
+fn resolve_target_client(vm: &Vm, ckey: Option<&str>) -> Result<ObjId, MappingReply> {
+    let ids = sorted_client_ids(vm);
+    if ids.is_empty() {
+        return Err((
+            409,
+            json!({
+                "ok": false,
+                "error": "no_connected_client",
+                "message": "No live client connected yet. Open the Live View or Native Client window first.",
+            }),
+        ));
+    }
+    let Some(raw) = ckey.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ids[0]);
+    };
+    let want = super::ckey(raw);
+    if want.is_empty() {
+        return Ok(ids[0]);
+    }
+    for cid in ids {
+        let (_, ck) = client_key_and_ckey(vm, cid);
+        if ck.eq_ignore_ascii_case(&want) {
+            return Ok(cid);
+        }
+    }
+    Err((
+        404,
+        json!({
+            "ok": false,
+            "error": "client_not_found",
+            "message": format!("No connected client matching ckey '{want}'."),
+        }),
+    ))
+}
+
+fn resolve_control_turf(
+    vm: &Vm,
+    fallback_mob: Option<ObjId>,
+    x: Option<i32>,
+    y: Option<i32>,
+    z: Option<i32>,
+) -> Result<(ObjId, (i32, i32, i32)), MappingReply> {
+    let maxx = vm.maxx.max(1);
+    let maxy = vm.maxy.max(1);
+    let maxz = vm.maxz.max(1);
+    let default_xyz = fallback_mob
+        .and_then(|mid| vm.coords(mid))
+        .unwrap_or(((maxx + 1) / 2, (maxy + 1) / 2, 1));
+    let tx = x.unwrap_or(default_xyz.0).clamp(1, maxx);
+    let ty = y.unwrap_or(default_xyz.1).clamp(1, maxy);
+    let tz = z.unwrap_or(default_xyz.2).clamp(1, maxz);
+
+    if let Some(&turf_id) = vm.grid.get(&(tx, ty, tz)) {
+        return Ok((turf_id, (tx, ty, tz)));
+    }
+    if let Some(open) = vm.first_open_turf() {
+        let xyz = vm.coords(open).unwrap_or((tx, ty, tz));
+        return Ok((open, xyz));
+    }
+    Err((
+        404,
+        json!({
+            "ok": false,
+            "error": "no_turf",
+            "message": format!("No turf available at ({tx}, {ty}, {tz})"),
+        }),
+    ))
+}
+
+fn resolve_mob_type(
+    vm: &Vm,
+    explicit: Option<&str>,
+    candidates: &[&str],
+    include_world_mob: bool,
+) -> Result<dm::objtree::NodeIndex, MappingReply> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(ty) = vm.find_type(raw) else {
+            return Err((
+                404,
+                json!({
+                    "ok": false,
+                    "error": "unknown_type",
+                    "message": format!("Unknown mob type path: {raw}"),
+                }),
+            ));
+        };
+        if vm.kind_of_type(ty) != Kind::Mob {
+            return Err((
+                400,
+                json!({
+                    "ok": false,
+                    "error": "invalid_mob_type",
+                    "message": format!("Type '{raw}' is not a /mob subtype"),
+                }),
+            ));
+        }
+        return Ok(ty);
+    }
+
+    for &path in candidates {
+        if let Some(ty) = vm.find_type(path) {
+            if vm.kind_of_type(ty) == Kind::Mob {
+                return Ok(ty);
+            }
+        }
+    }
+
+    if include_world_mob {
+        if let Some(Value::Path(wty)) = vm.obj(vm.world).and_then(|w| w.vars.get_sym(sym::MOB)) {
+            if vm.kind_of_type(*wty) == Kind::Mob {
+                return Ok(*wty);
+            }
+        }
+    }
+
+    if let Some(ty) = vm.find_type("/mob") {
+        return Ok(ty);
+    }
+
+    Err((
+        500,
+        json!({
+            "ok": false,
+            "error": "mob_type_unavailable",
+            "message": "No valid /mob type found in compiled ObjectTree",
+        }),
+    ))
+}
+
+fn clear_other_disconnected_keyed_mobs_for_control(vm: &mut Vm, keep: ObjId, want_ckey: &str) {
+    if want_ckey.is_empty() {
+        return;
+    }
+    let want_lower = want_ckey.to_lowercase();
+    let stale: Vec<ObjId> = vm.world_by_kind[Kind::Mob as usize]
+        .iter()
+        .filter(|&other| {
+            other != keep
+                && vm.obj(other).is_some_and(|mob| {
+                    matches!(mob.vars.get_sym(sym::CLIENT), None | Some(Value::Null))
+                        && matches!(
+                            mob.vars.get_sym(sym::CKEY),
+                            Some(Value::Text(ck)) if ck.flat().to_lowercase() == want_lower
+                        )
+                })
+        })
+        .collect();
+    for other in stale {
+        let old_keyed = vm.obj(other).is_some_and(|o| {
+            o.kind == Kind::Mob
+                && o.vars
+                    .get_sym(sym::KEY)
+                    .is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty()))
+        });
+        vm.gc_assign_own_sym(other, sym::KEY, Value::Null);
+        vm.gc_assign_own_sym(other, sym::CKEY, Value::Null);
+        vm.gc_sync_mob_key(other, old_keyed, false);
+        vm.gc_queue_candidate(other);
+    }
+}
+
+fn reset_client_view_caches(vm: &mut Vm, client_id: ObjId) {
+    if let Some(conn) = vm.clients.get_mut(&client_id) {
+        conn.last_view.clear();
+        conn.view_ids.clear();
+        conn.last_snapshot = None;
+        conn.spare_snapshot = None;
+        conn.last_stat.clear();
+        conn.stat_ids.clear();
+        conn.early_observer_view_tick = None;
+        conn.early_observer_view_order = None;
+        conn.move_trace = None;
+    }
+}
+
+fn attach_client_to_mob(
+    vm: &mut Vm,
+    client_id: ObjId,
+    new_mob: ObjId,
+    desired_turf: Option<ObjId>,
+    warnings: &mut Vec<String>,
+) -> Result<(), MappingReply> {
+    let old_mob = vm.client_mob(client_id);
+    let key_val = vm
+        .obj(client_id)
+        .and_then(|c| c.vars.get_sym(sym::KEY))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ckey_val = vm
+        .obj(client_id)
+        .and_then(|c| c.vars.get_sym(sym::CKEY))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ckey_str = match &ckey_val {
+        Value::Text(t) => t.flat().to_string(),
+        _ => String::new(),
+    };
+
+    // If another connected client previously owned `new_mob`, detach its mob/eye references.
+    let other_owners: Vec<ObjId> = vm
+        .clients
+        .keys()
+        .copied()
+        .filter(|&cid| cid != client_id && vm.client_mob(cid) == Some(new_mob))
+        .collect();
+    for other_cid in other_owners {
+        vm.gc_assign_own_sym(other_cid, sym::MOB, Value::Null);
+        vm.gc_assign_own_sym(other_cid, sym::EYE, Value::Null);
+        vm.gc_queue_candidate(other_cid);
+        reset_client_view_caches(vm, other_cid);
+    }
+
+    if !ckey_str.is_empty() {
+        clear_other_disconnected_keyed_mobs_for_control(vm, new_mob, &ckey_str);
+    }
+
+    if old_mob != Some(new_mob) {
+        if let Some(old) = old_mob {
+            vm.clear_player_step(old);
+            let old_keyed = vm.obj(old).is_some_and(|o| {
+                o.kind == Kind::Mob
+                    && o.vars
+                        .get_sym(sym::KEY)
+                        .is_some_and(|k| matches!(k, Value::Text(t) if !t.flat().is_empty()))
+            });
+            vm.gc_assign_own_sym(old, sym::CLIENT, Value::Null);
+            vm.gc_assign_own_sym(old, sym::KEY, Value::Null);
+            vm.gc_assign_own_sym(old, sym::CKEY, Value::Null);
+            vm.gc_sync_mob_key(old, old_keyed, false);
+            vm.gc_queue_candidate(old);
+        }
+
+        vm.clear_player_step(new_mob);
+        let new_keyed = vm.obj(new_mob).is_some_and(|o| {
+            o.kind == Kind::Mob
+                && o.vars
+                    .get_sym(sym::KEY)
+                    .is_some_and(|k| matches!(k, Value::Text(t) if !t.flat().is_empty()))
+        });
+        let has_key = matches!(&key_val, Value::Text(t) if !t.flat().is_empty());
+        vm.gc_assign_own_sym(new_mob, sym::CLIENT, Value::Ref(client_id));
+        vm.gc_assign_own_sym(new_mob, sym::KEY, key_val);
+        vm.gc_assign_own_sym(new_mob, sym::CKEY, ckey_val);
+        vm.gc_sync_mob_key(new_mob, new_keyed, has_key);
+        vm.gc_assign_own_sym(client_id, sym::MOB, Value::Ref(new_mob));
+        vm.gc_assign_own_sym(client_id, sym::EYE, Value::Ref(new_mob));
+        vm.gc_assign_own_sym(client_id, sym::PERSPECTIVE, Value::Num(0.0));
+        vm.gc_queue_candidate(new_mob);
+        vm.gc_queue_candidate(client_id);
+
+        if let Some(old) = old_mob {
+            if vm.obj(old).is_some() {
+                if let Some(Err(err)) = vm.run_task(move |vm| {
+                    vm.try_depth += 1;
+                    let res = vm.call_proc(Value::Ref(old), "Logout", Vec::new(), Value::Ref(old));
+                    vm.try_depth -= 1;
+                    res
+                }) {
+                    warnings.push(format!("Logout() runtime error: {}", err.msg));
+                }
+            }
+        }
+
+        if vm.obj(new_mob).is_some() {
+            if let Some(Err(err)) = vm.run_task(move |vm| {
+                vm.try_depth += 1;
+                let res = vm.call_proc(
+                    Value::Ref(new_mob),
+                    "Login",
+                    Vec::new(),
+                    Value::Ref(new_mob),
+                );
+                vm.try_depth -= 1;
+                res
+            }) {
+                warnings.push(format!("Login() runtime error: {}", err.msg));
+            }
+        }
+    }
+
+    if vm.obj(new_mob).is_none() {
+        return Err((
+            500,
+            json!({
+                "ok": false,
+                "error": "mob_deleted_in_login",
+                "message": format!("Mob #{} was deleted during Login()", new_mob.0),
+                "warnings": warnings,
+            }),
+        ));
+    }
+
+    // Re-assert desired turf if Login() warped the mob to a fixed lobby/spawn landmark.
+    if let Some(turf_id) = desired_turf {
+        if vm.obj(turf_id).is_some() && vm.obj(new_mob).and_then(|o| o.loc) != Some(turf_id) {
+            vm.relocate(new_mob, Some(turf_id));
+            vm.clear_player_step(new_mob);
+        }
+    }
+
+    // Ensure client mob/eye point cleanly at `new_mob`.
+    vm.gc_assign_own_sym(client_id, sym::MOB, Value::Ref(new_mob));
+    vm.gc_assign_own_sym(client_id, sym::EYE, Value::Ref(new_mob));
+    vm.gc_assign_own_sym(client_id, sym::PERSPECTIVE, Value::Num(0.0));
+    vm.gc_assign_own_sym(new_mob, sym::GLIDE_SIZE, Value::Num(0.0));
+    vm.atom_app_cache.remove(&new_mob);
+    if let Some(obj) = vm.obj_mut(new_mob) {
+        obj.vars.bump_rev();
+    }
+
+    reset_client_view_caches(vm, client_id);
+    vm.send_verbs(client_id);
+    Ok(())
+}
+
+fn apply_ghost_properties(vm: &mut Vm, mob_id: ObjId, is_plain_mob: bool, warnings: &mut Vec<String>) {
+    if let Err(err) = vm.set_var(&Value::Ref(mob_id), "density", Value::Num(0.0)) {
+        warnings.push(format!("ghost density: {}", err.msg));
+    }
+    let current_sight = vm
+        .obj(mob_id)
+        .and_then(|o| o.vars.get_sym(sym::SIGHT))
+        .and_then(Value::as_num)
+        .map(|n| n as i32)
+        .unwrap_or(0);
+    let next_sight = current_sight | GHOST_SIGHT_FLAGS;
+    if let Err(err) = vm.set_var(&Value::Ref(mob_id), "sight", Value::Num(next_sight as f32)) {
+        warnings.push(format!("ghost sight: {}", err.msg));
+    }
+    if is_plain_mob {
+        if let Err(err) = vm.set_var(&Value::Ref(mob_id), "invisibility", Value::Num(0.0)) {
+            warnings.push(format!("ghost invisibility: {}", err.msg));
+        }
+    }
+    vm.atom_app_cache.remove(&mob_id);
+    if let Some(obj) = vm.obj_mut(mob_id) {
+        obj.vars.bump_rev();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_map_control(
+    vm: &mut Vm,
+    mapping: &mut MappingState,
+    action: String,
+    ckey: Option<String>,
+    x: Option<i32>,
+    y: Option<i32>,
+    z: Option<i32>,
+    type_path: Option<String>,
+    mob_id: Option<u32>,
+    resume: bool,
+) -> MappingReply {
+    let action_norm = action.trim().to_ascii_lowercase();
+    if !matches!(action_norm.as_str(), "human" | "ghost" | "possess" | "teleport") {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "error": "invalid_action",
+                "message": "action must be one of: human, ghost, possess, teleport",
+            }),
+        );
+    }
+
+    let client_id = match resolve_target_client(vm, ckey.as_deref()) {
+        Ok(cid) => cid,
+        Err(reply) => return reply,
+    };
+    let (_, client_ckey) = client_key_and_ckey(vm, client_id);
+    let mut warnings: Vec<String> = Vec::new();
+
+    match action_norm.as_str() {
+        "human" | "ghost" => {
+            let is_ghost = action_norm == "ghost";
+            let ty = if is_ghost {
+                match resolve_mob_type(
+                    vm,
+                    type_path.as_deref(),
+                    &["/mob/dead/observer", "/mob/observer", "/mob"],
+                    false,
+                ) {
+                    Ok(ty) => ty,
+                    Err(reply) => return reply,
+                }
+            } else {
+                match resolve_mob_type(
+                    vm,
+                    type_path.as_deref(),
+                    &[
+                        "/mob/living/carbon/human",
+                        "/mob/living/simple_animal",
+                        "/mob/living",
+                    ],
+                    true,
+                ) {
+                    Ok(ty) => ty,
+                    Err(reply) => return reply,
+                }
+            };
+
+            let fallback_mob = vm.client_mob(client_id);
+            let (turf_id, (tx, ty_y, tz)) = match resolve_control_turf(vm, fallback_mob, x, y, z) {
+                Ok(v) => v,
+                Err(reply) => return reply,
+            };
+
+            let new_mob = match vm.instantiate(ty) {
+                Ok(id) => id,
+                Err(err) => {
+                    return (
+                        500,
+                        json!({
+                            "ok": false,
+                            "error": "instantiate_failed",
+                            "message": format!("Failed to instantiate {}: {}", vm.type_path(ty), err.msg),
+                        }),
+                    );
+                }
+            };
+            vm.relocate(new_mob, Some(turf_id));
+
+            if let Some(Err(err)) = vm.run_task(move |vm| {
+                vm.try_depth += 1;
+                let res = vm.call_proc(
+                    Value::Ref(new_mob),
+                    "New",
+                    vec![(None, Value::Ref(turf_id))],
+                    Value::Null,
+                );
+                vm.try_depth -= 1;
+                res
+            }) {
+                warnings.push(format!("New() runtime error: {}", err.msg));
+            }
+
+            if vm.obj(new_mob).is_none() {
+                return (
+                    500,
+                    json!({
+                        "ok": false,
+                        "error": "mob_deleted_in_new",
+                        "message": format!("Spawned mob {} was deleted during New()", vm.type_path(ty)),
+                        "warnings": warnings,
+                    }),
+                );
+            }
+
+            let is_plain_mob = vm.type_path(ty) == "/mob";
+            if is_ghost {
+                apply_ghost_properties(vm, new_mob, is_plain_mob, &mut warnings);
+            }
+
+            if let Err(reply) = attach_client_to_mob(vm, client_id, new_mob, Some(turf_id), &mut warnings) {
+                return reply;
+            }
+
+            // Re-apply ghost properties after Login() so observer noclip/sight always stick.
+            if is_ghost {
+                apply_ghost_properties(vm, new_mob, is_plain_mob, &mut warnings);
+            }
+
+            let final_xyz = vm.coords(new_mob).unwrap_or((tx, ty_y, tz));
+            mark_tile_dirty(vm, Some(final_xyz), false);
+
+            if resume && mapping.paused {
+                mapping.paused = false;
+                mapping.step_budget = 0;
+            }
+            vm.flush_views();
+
+            let mob_path = vm
+                .obj(new_mob)
+                .map(|o| vm.type_path(o.ty).to_owned())
+                .unwrap_or_else(|| vm.type_path(ty).to_owned());
+
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "action": action_norm,
+                    "ckey": client_ckey,
+                    "mob_id": new_mob.0,
+                    "mob_path": mob_path,
+                    "x": final_xyz.0,
+                    "y": final_xyz.1,
+                    "z": final_xyz.2,
+                    "paused": mapping.paused,
+                    "warnings": warnings,
+                }),
+            )
+        }
+        "possess" => {
+            let Some(mid) = mob_id else {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": "mob_id_required",
+                        "message": "mob_id is required for possess action",
+                    }),
+                );
+            };
+            let target_id = ObjId(mid);
+            let Some(obj) = vm.obj(target_id) else {
+                return (
+                    404,
+                    json!({
+                        "ok": false,
+                        "error": "mob_not_found",
+                        "message": format!("Mob #{mid} not found"),
+                    }),
+                );
+            };
+            if obj.kind != Kind::Mob {
+                return (
+                    400,
+                    json!({
+                        "ok": false,
+                        "error": "not_a_mob",
+                        "message": format!("Object #{mid} ({}) is not a /mob", vm.type_path(obj.ty)),
+                    }),
+                );
+            }
+
+            let desired_turf = if x.is_some() || y.is_some() || z.is_some() {
+                match resolve_control_turf(vm, Some(target_id), x, y, z) {
+                    Ok((tid, _)) => Some(tid),
+                    Err(reply) => return reply,
+                }
+            } else {
+                obj.loc
+                    .filter(|&loc| vm.obj(loc).is_some_and(|o| o.kind == Kind::Turf))
+            };
+
+            if let Err(reply) = attach_client_to_mob(vm, client_id, target_id, desired_turf, &mut warnings) {
+                return reply;
+            }
+
+            let final_xyz = vm.coords(target_id);
+            mark_tile_dirty(vm, final_xyz, false);
+
+            if resume && mapping.paused {
+                mapping.paused = false;
+                mapping.step_budget = 0;
+            }
+            vm.flush_views();
+
+            let mob_path = vm
+                .obj(target_id)
+                .map(|o| vm.type_path(o.ty).to_owned())
+                .unwrap_or_default();
+
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "action": "possess",
+                    "ckey": client_ckey,
+                    "mob_id": target_id.0,
+                    "mob_path": mob_path,
+                    "x": final_xyz.map(|c| c.0),
+                    "y": final_xyz.map(|c| c.1),
+                    "z": final_xyz.map(|c| c.2),
+                    "paused": mapping.paused,
+                    "warnings": warnings,
+                }),
+            )
+        }
+        "teleport" => {
+            let Some(mob_id) = vm.client_mob(client_id) else {
+                return (
+                    409,
+                    json!({
+                        "ok": false,
+                        "error": "client_has_no_mob",
+                        "message": "Connected client has no active mob to teleport.",
+                    }),
+                );
+            };
+            let before_xyz = vm.coords(mob_id);
+            let (turf_id, (tx, ty_y, tz)) = match resolve_control_turf(vm, Some(mob_id), x, y, z) {
+                Ok(v) => v,
+                Err(reply) => return reply,
+            };
+
+            vm.clear_player_step(mob_id);
+            vm.gc_assign_own_sym(mob_id, sym::GLIDE_SIZE, Value::Num(0.0));
+            vm.relocate(mob_id, Some(turf_id));
+            vm.clear_player_step(mob_id);
+            vm.gc_assign_own_sym(client_id, sym::EYE, Value::Ref(mob_id));
+            vm.gc_assign_own_sym(client_id, sym::PERSPECTIVE, Value::Num(0.0));
+            vm.atom_app_cache.remove(&mob_id);
+            if let Some(obj) = vm.obj_mut(mob_id) {
+                obj.vars.bump_rev();
+            }
+            reset_client_view_caches(vm, client_id);
+
+            mark_tile_dirty(vm, before_xyz, false);
+            mark_tile_dirty(vm, Some((tx, ty_y, tz)), false);
+
+            if resume && mapping.paused {
+                mapping.paused = false;
+                mapping.step_budget = 0;
+            }
+            vm.flush_views();
+
+            let mob_path = vm
+                .obj(mob_id)
+                .map(|o| vm.type_path(o.ty).to_owned())
+                .unwrap_or_default();
+
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "action": "teleport",
+                    "ckey": client_ckey,
+                    "mob_id": mob_id.0,
+                    "mob_path": mob_path,
+                    "x": tx,
+                    "y": ty_y,
+                    "z": tz,
+                    "paused": mapping.paused,
+                }),
+            )
+        }
+        _ => unreachable!(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 
 #[cfg(test)]
@@ -2330,5 +3091,433 @@ mod tests {
             updates.iter().any(|m| m.contains("Live Paused Edit")),
             "connected client must immediately see live VV edit while paused, got: {updates:?}"
         );
+    }
+
+    #[test]
+    fn map_clients_and_control_actions_cover_human_ghost_possess_teleport_and_errors() {
+        let mut fx = Fixture::new();
+        assert_eq!(fx.call(MappingCmd::Pause).0, 200);
+        assert!(fx.mapping.is_paused());
+
+        // 1. With no clients connected: MapClients returns empty list, and MapControl returns 409 no_connected_client.
+        let (st, empty_clients) = fx.call(MappingCmd::MapClients);
+        assert_eq!(st, 200, "{empty_clients}");
+        assert_eq!(empty_clients["ok"], true);
+        assert_eq!(empty_clients["paused"], true);
+        assert_eq!(empty_clients["tick"], 0);
+        assert!(empty_clients["clients"].as_array().unwrap().is_empty());
+
+        for action in ["human", "ghost", "possess", "teleport"] {
+            let (st, err_resp) = fx.call(MappingCmd::MapControl {
+                action: action.into(),
+                ckey: None,
+                x: Some(3),
+                y: Some(3),
+                z: Some(1),
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            });
+            assert_eq!(st, 409, "expected 409 no_connected_client for {action}: {err_resp}");
+            assert_eq!(err_resp["ok"], false);
+            assert_eq!(err_resp["error"], "no_connected_client");
+            assert!(err_resp["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+
+        // Invalid action returns 400.
+        let (st, bad_action) = fx.call(MappingCmd::MapControl {
+            action: "fly".into(),
+            ckey: None,
+            x: None,
+            y: None,
+            z: None,
+            type_path: None,
+            mob_id: None,
+            resume: false,
+        });
+        assert_eq!(st, 400, "{bad_action}");
+        assert_eq!(bad_action["error"], "invalid_action");
+
+        // 2. Connect a live client while paused; verify MapClients reports it.
+        let (tx, rx) = mpsc::channel();
+        let login = Login {
+            key: "Mapper One".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "77777".into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let client_id = fx.vm.connect(&login, WsOut::from_channel(tx));
+        fx.conns.insert(1, client_id);
+        fx.vm.flush_views();
+        while rx.try_iter().next().is_some() {}
+
+        let (st, list) = fx.call(MappingCmd::MapClients);
+        assert_eq!(st, 200, "{list}");
+        let clients = list["clients"].as_array().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0]["ckey"], "mapperone");
+        assert_eq!(clients[0]["key"], "Mapper One");
+        assert_eq!(clients[0]["x"], 2);
+        assert_eq!(clients[0]["y"], 2);
+        assert_eq!(clients[0]["z"], 1);
+        assert_eq!(clients[0]["is_ghost"], false);
+        let initial_mob_id = clients[0]["mob_id"].as_u64().unwrap() as u32;
+
+        // 3. `human`: spawns playable mob at clamped (5, 4, 1) while paused, updates client + old mob, flushes views!
+        let (st, human_resp) = fx.call(MappingCmd::MapControl {
+            action: "human".into(),
+            ckey: None,
+            x: Some(5),
+            y: Some(4),
+            z: Some(99), // clamped to maxz=1
+            type_path: None,
+            mob_id: None,
+            resume: false,
+        });
+        assert_eq!(st, 200, "{human_resp}");
+        assert_eq!(human_resp["ok"], true);
+        assert_eq!(human_resp["action"], "human");
+        assert_eq!(human_resp["ckey"], "mapperone");
+        assert_eq!(human_resp["x"], 5);
+        assert_eq!(human_resp["y"], 4);
+        assert_eq!(human_resp["z"], 1);
+        assert_eq!(human_resp["paused"], true);
+        let human_mob_id = ObjId(human_resp["mob_id"].as_u64().unwrap() as u32);
+        assert_ne!(human_mob_id.0, initial_mob_id);
+        assert_eq!(fx.vm.client_mob(client_id), Some(human_mob_id));
+        assert_eq!(fx.vm.coords(human_mob_id), Some((5, 4, 1)));
+        // Old mob must have client/key/ckey cleared.
+        let old_mob = fx.vm.obj(ObjId(initial_mob_id)).expect("old mob still alive");
+        assert!(matches!(old_mob.vars.get_sym(sym::CLIENT), None | Some(Value::Null)));
+        assert!(matches!(old_mob.vars.get_sym(sym::KEY), None | Some(Value::Null)));
+        assert!(matches!(old_mob.vars.get_sym(sym::CKEY), None | Some(Value::Null)));
+        // Flush views pushed a view frame while paused.
+        let msgs: Vec<String> = rx.try_iter().collect();
+        assert!(
+            msgs.iter().any(|m| m.contains("\"t\":\"view\"")),
+            "human control must immediately flush views while paused: {msgs:?}"
+        );
+
+        // 4. `ghost`: resolves /mob/dead/observer, sets density=0 and sight |= SEE_TURFS|SEE_MOBS|SEE_OBJS.
+        let (st, ghost_resp) = fx.call(MappingCmd::MapControl {
+            action: "ghost".into(),
+            ckey: Some("Mapper One".into()),
+            x: Some(3),
+            y: Some(5),
+            z: Some(1),
+            type_path: None,
+            mob_id: None,
+            resume: false,
+        });
+        assert_eq!(st, 200, "{ghost_resp}");
+        assert_eq!(ghost_resp["action"], "ghost");
+        assert_eq!(ghost_resp["mob_path"], "/mob/dead/observer");
+        assert_eq!(ghost_resp["x"], 3);
+        assert_eq!(ghost_resp["y"], 5);
+        assert_eq!(ghost_resp["z"], 1);
+        let ghost_id = ObjId(ghost_resp["mob_id"].as_u64().unwrap() as u32);
+        let ghost_obj = fx.vm.obj(ghost_id).unwrap();
+        assert_eq!(ghost_obj.vars.get_sym(sym::DENSITY).and_then(Value::as_num), Some(0.0));
+        let sight_bits = ghost_obj.vars.get_sym(sym::SIGHT).and_then(Value::as_num).unwrap_or(0.0) as i32;
+        assert_eq!(sight_bits & GHOST_SIGHT_FLAGS, GHOST_SIGHT_FLAGS);
+        let (_, clients_after_ghost) = fx.call(MappingCmd::MapClients);
+        assert_eq!(clients_after_ghost["clients"][0]["is_ghost"], true);
+        let msgs: Vec<String> = rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| m.contains("\"t\":\"view\"")));
+
+        // Explicit plain `/mob` ghost sets invisibility = 0 as well.
+        let (st, plain_ghost) = fx.call(MappingCmd::MapControl {
+            action: "ghost".into(),
+            ckey: None,
+            x: Some(4),
+            y: Some(2),
+            z: Some(1),
+            type_path: Some("/mob".into()),
+            mob_id: None,
+            resume: false,
+        });
+        assert_eq!(st, 200, "{plain_ghost}");
+        let plain_ghost_id = ObjId(plain_ghost["mob_id"].as_u64().unwrap() as u32);
+        let pg_obj = fx.vm.obj(plain_ghost_id).unwrap();
+        assert_eq!(pg_obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num), Some(0.0));
+        assert_eq!(pg_obj.vars.get_sym(sym::DENSITY).and_then(Value::as_num), Some(0.0));
+        assert_eq!(
+            (pg_obj.vars.get_sym(sym::SIGHT).and_then(Value::as_num).unwrap_or(0.0) as i32)
+                & GHOST_SIGHT_FLAGS,
+            GHOST_SIGHT_FLAGS
+        );
+        while rx.try_iter().next().is_some() {}
+
+        // 5. `possess`: error cases (missing mob_id -> 400, invalid id -> 404, non-mob -> 400) and valid NPC possess.
+        assert_eq!(
+            fx.call(MappingCmd::MapControl {
+                action: "possess".into(),
+                ckey: None,
+                x: None,
+                y: None,
+                z: None,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            })
+            .0,
+            400
+        );
+        assert_eq!(
+            fx.call(MappingCmd::MapControl {
+                action: "possess".into(),
+                ckey: None,
+                x: None,
+                y: None,
+                z: None,
+                type_path: None,
+                mob_id: Some(999_999),
+                resume: false,
+            })
+            .0,
+            404
+        );
+        // Crate on (2, 2, 1) is an /obj, not a /mob -> 400.
+        let (_, tile22) = fx.call(MappingCmd::VvTile { x: 2, y: 2, z: 1 });
+        let crate_id = tile22["movables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["path"] == "/obj/crate")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap() as u32;
+        assert_eq!(
+            fx.call(MappingCmd::MapControl {
+                action: "possess".into(),
+                ckey: None,
+                x: None,
+                y: None,
+                z: None,
+                type_path: None,
+                mob_id: Some(crate_id),
+                resume: false,
+            })
+            .0,
+            400
+        );
+
+        // Spawn an NPC mob at (4, 5, 1) and possess it; verify coordinates stay (4, 5, 1) even though /mob/Login() tries to move to (2, 2, 1)!
+        let (_, npc_spawn) = fx.call(MappingCmd::VvSpawn {
+            path: "/mob/npc".into(),
+            x: 4,
+            y: 5,
+            z: 1,
+            vars: vec![],
+            skip_new: false,
+        });
+        let npc_id = npc_spawn["atom"]["id"].as_u64().unwrap() as u32;
+        let (st, pos_resp) = fx.call(MappingCmd::MapControl {
+            action: "possess".into(),
+            ckey: None,
+            x: None,
+            y: None,
+            z: None,
+            type_path: None,
+            mob_id: Some(npc_id),
+            resume: false,
+        });
+        assert_eq!(st, 200, "{pos_resp}");
+        assert_eq!(pos_resp["action"], "possess");
+        assert_eq!(pos_resp["mob_id"], npc_id);
+        assert_eq!(pos_resp["mob_path"], "/mob/npc");
+        assert_eq!(pos_resp["x"], 4);
+        assert_eq!(pos_resp["y"], 5);
+        assert_eq!(pos_resp["z"], 1);
+        assert_eq!(fx.vm.client_mob(client_id), Some(ObjId(npc_id)));
+        assert_eq!(fx.vm.coords(ObjId(npc_id)), Some((4, 5, 1)));
+        let msgs: Vec<String> = rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| m.contains("\"t\":\"view\"")));
+
+        // 6. `teleport`: set cell_step & glide_size on active mob, teleport to (6, 6, 1) with resume=true.
+        assert!(fx.vm.set_cell_step(ObjId(npc_id), 8.0, -4.0));
+        fx.vm
+            .set_var(&Value::Ref(ObjId(npc_id)), "glide_size", Value::Num(8.0))
+            .unwrap();
+        assert!(fx.vm.obj(ObjId(npc_id)).unwrap().cell_step);
+
+        let (st, tp_resp) = fx.call(MappingCmd::MapControl {
+            action: "teleport".into(),
+            ckey: None,
+            x: Some(6),
+            y: Some(6),
+            z: Some(1),
+            type_path: None,
+            mob_id: None,
+            resume: true,
+        });
+        assert_eq!(st, 200, "{tp_resp}");
+        assert_eq!(tp_resp["action"], "teleport");
+        assert_eq!(tp_resp["mob_id"], npc_id);
+        assert_eq!(tp_resp["x"], 6);
+        assert_eq!(tp_resp["y"], 6);
+        assert_eq!(tp_resp["z"], 1);
+        assert_eq!(tp_resp["paused"], false);
+        assert!(!fx.mapping.paused, "resume=true must unpause mapping mode");
+        assert_eq!(fx.vm.coords(ObjId(npc_id)), Some((6, 6, 1)));
+        assert!(!fx.vm.obj(ObjId(npc_id)).unwrap().cell_step, "teleport must clear cell_step");
+        assert_eq!(
+            fx.vm
+                .obj(ObjId(npc_id))
+                .unwrap()
+                .vars
+                .get_sym(sym::GLIDE_SIZE)
+                .and_then(Value::as_num),
+            Some(0.0),
+            "teleport must clear glide_size"
+        );
+        let old_turf = *fx.vm.grid.get(&(4, 5, 1)).unwrap();
+        let new_turf = *fx.vm.grid.get(&(6, 6, 1)).unwrap();
+        assert!(!fx.vm.obj(old_turf).unwrap().contents.contains(ObjId(npc_id)));
+        assert!(fx.vm.obj(new_turf).unwrap().contents.contains(ObjId(npc_id)));
+        let msgs: Vec<String> = rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| m.contains("\"t\":\"view\"")));
+
+        // 7. Unknown ckey -> 404; invalid type_path (non-mob) -> 400; unknown type_path -> 404.
+        assert_eq!(
+            fx.call(MappingCmd::MapControl {
+                action: "teleport".into(),
+                ckey: Some("nobody".into()),
+                x: Some(1),
+                y: Some(1),
+                z: Some(1),
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            })
+            .0,
+            404
+        );
+        assert_eq!(
+            fx.call(MappingCmd::MapControl {
+                action: "human".into(),
+                ckey: None,
+                x: Some(1),
+                y: Some(1),
+                z: Some(1),
+                type_path: Some("/obj/crate".into()),
+                mob_id: None,
+                resume: false,
+            })
+            .0,
+            400
+        );
+        assert_eq!(
+            fx.call(MappingCmd::MapControl {
+                action: "human".into(),
+                ckey: None,
+                x: Some(1),
+                y: Some(1),
+                z: Some(1),
+                type_path: Some("/mob/does_not_exist".into()),
+                mob_id: None,
+                resume: false,
+            })
+            .0,
+            404
+        );
+    }
+
+    #[test]
+    fn map_control_human_prefers_ss13_human_type_and_runs_new_and_login() {
+        const HUMAN_DM: &str = r##"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    mob = /mob/new_player
+
+/mob/new_player
+    name = "lobby"
+
+/mob/living
+    density = 1
+
+/mob/living/carbon
+
+/mob/living/carbon/human
+    name = "Crewmember"
+    var/initialized = 0
+    var/logged_in = 0
+
+/mob/living/carbon/human/New(loc)
+    ..()
+    initialized = 1
+
+/mob/living/carbon/human/Login()
+    ..()
+    logged_in = 1
+    loc = locate(1, 1, 1)
+"##;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("human_test.dme");
+        std::fs::write(&dme, HUMAN_DM).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let fp = crate::replay::compute_world_fingerprint(&dme, ctx, tree, &[], &[]);
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let mut mapping = MappingState {
+            paused: true,
+            ..Default::default()
+        };
+        let mut conns = HashMap::default();
+        let (tx, _rx) = mpsc::channel();
+        let login = Login {
+            key: "Mapper".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1".into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let cid = vm.connect(&login, WsOut::from_channel(tx));
+        conns.insert(1, cid);
+        assert_eq!(
+            vm.type_path(vm.obj(vm.client_mob(cid).unwrap()).unwrap().ty),
+            "/mob/new_player"
+        );
+
+        let mctx = MappingContext {
+            dme_path: &dme,
+            dme_dir: dir.path(),
+            maps: &[],
+            defines: &[],
+            world_fingerprint: fp,
+        };
+        let (st, resp) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "human".into(),
+                ckey: None,
+                x: Some(4),
+                y: Some(3),
+                z: Some(1),
+                type_path: None,
+                mob_id: None,
+                resume: true,
+            },
+        );
+        assert_eq!(st, 200, "{resp}");
+        assert_eq!(resp["mob_path"], "/mob/living/carbon/human");
+        assert_eq!(resp["x"], 4);
+        assert_eq!(resp["y"], 3);
+        assert_eq!(resp["z"], 1);
+        assert_eq!(resp["paused"], false);
+        let mid = ObjId(resp["mob_id"].as_u64().unwrap() as u32);
+        assert_eq!(vm.get_var(&Value::Ref(mid), "initialized").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(mid), "logged_in").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.coords(mid), Some((4, 3, 1)));
     }
 }

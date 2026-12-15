@@ -11,7 +11,67 @@ import { tr } from "./copy";
 const POLL_INTERVAL_MS = 1500;
 const START_REQUEST_TIMEOUT_MS = 25_000;
 const STOP_REQUEST_TIMEOUT_MS = 10_000;
+const CLIENT_CONNECT_WAIT_MS = 5_000;
+const CLIENT_CONNECT_POLL_MS = 250;
 const MAX_CAPTURE_DIM = 64;
+
+function liveText(zh: string, en: string): string {
+  return document.documentElement.lang?.toLowerCase().startsWith("zh") ? zh : en;
+}
+
+function isEmbeddedInNativeApp(): boolean {
+  if (window.parent === window) return false;
+  try {
+    return new URLSearchParams(window.location.search).get("embed") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function buildLiveClientUrl(rawUrl: string): string {
+  if (!rawUrl) return "";
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    parsed.searchParams.set("autoconnect", "1");
+    parsed.searchParams.set("player", "Mapper");
+    return parsed.href;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export interface LiveClientInfo {
+  ckey: string;
+  key: string;
+  mob_id: number | null;
+  mob_path: string | null;
+  mob_name: string | null;
+  x: number | null;
+  y: number | null;
+  z: number | null;
+  is_ghost: boolean;
+}
+
+export interface LiveClientsResponse {
+  ok?: boolean;
+  paused?: boolean;
+  tick?: number;
+  clients?: LiveClientInfo[];
+}
+
+export interface LiveControlResponse {
+  ok?: boolean;
+  action?: string;
+  ckey?: string;
+  mob_id?: number;
+  mob_path?: string;
+  x?: number | null;
+  y?: number | null;
+  z?: number | null;
+  paused?: boolean;
+  error?: string;
+  message?: string;
+}
 
 export type LiveSessionPhase = "idle" | "booting" | "ready" | "error";
 
@@ -172,12 +232,14 @@ function parseLiveVvObjResponse(resp: unknown): {
   id: string;
   path: string;
   name: string;
+  kind: string;
   vars: LiveVvVarEntry[];
 } {
   const obj = (resp && typeof resp === "object" ? resp : {}) as Record<string, unknown>;
   const id = String(obj.id ?? obj.obj_id ?? "");
   const path = String(obj.path ?? obj.type ?? obj.type_path ?? "");
   const name = typeof obj.name === "string" ? obj.name : "";
+  const kind = typeof obj.kind === "string" && obj.kind ? obj.kind : inferAtomKind(path);
 
   const byName = new Map<string, LiveVvVarEntry>();
 
@@ -240,7 +302,7 @@ function parseLiveVvObjResponse(resp: unknown): {
     return a.name.localeCompare(b.name);
   });
 
-  return { id, path, name, vars };
+  return { id, path, name, kind, vars };
 }
 
 export class LiveMappingController {
@@ -289,7 +351,7 @@ export class LiveMappingController {
   private vvTile: { x: number; y: number; z: number } | null = null;
   private vvAtoms: LiveVvAtomSummary[] = [];
   private vvSelectedId: string | null = null;
-  private vvSelectedObj: { id: string; path: string; name: string; vars: LiveVvVarEntry[] } | null = null;
+  private vvSelectedObj: { id: string; path: string; name: string; kind: string; vars: LiveVvVarEntry[] } | null = null;
   private vvTileLoading = false;
   private vvObjLoading = false;
   private vvVarFilter = "";
@@ -714,11 +776,12 @@ export class LiveMappingController {
 
   private syncIframeUrl(): void {
     if (!this.httpUrl) return;
+    const clientUrl = buildLiveClientUrl(this.httpUrl);
     this.splitUrlBadge.textContent = this.httpUrl;
-    this.splitOpenTabLink.href = this.httpUrl;
-    if (this.iframeLoadedUrl !== this.httpUrl) {
-      this.iframeLoadedUrl = this.httpUrl;
-      this.iframeEl.src = this.httpUrl;
+    this.splitOpenTabLink.href = clientUrl;
+    if (this.iframeLoadedUrl !== clientUrl) {
+      this.iframeLoadedUrl = clientUrl;
+      this.iframeEl.src = clientUrl;
     }
   }
 
@@ -966,6 +1029,261 @@ export class LiveMappingController {
         this.renderBar();
       }
     }
+  }
+
+  // --- SS14-Style Character & Camera Control ---
+
+  private resolveControlTargetCoords(): { x: number; y: number; z: number } {
+    const doc = this.cb.getDoc();
+    const sel = this.cb.getSelectedTile();
+    if (sel) {
+      return {
+        x: Math.max(1, Math.min(doc.width, Math.round(sel.x))),
+        y: Math.max(1, Math.min(doc.height, Math.round(sel.y))),
+        z: doc.z,
+      };
+    }
+    const b = this.cb.getViewportCaptureBounds();
+    const cx = Math.round(b.x + Math.max(0, b.width - 1) / 2);
+    const cy = Math.round(b.y + Math.max(0, b.height - 1) / 2);
+    return {
+      x: Math.max(1, Math.min(doc.width, cx)),
+      y: Math.max(1, Math.min(doc.height, cy)),
+      z: b.z || doc.z,
+    };
+  }
+
+  private focusLiveIframe(): void {
+    if (!this.splitOpen) return;
+    requestAnimationFrame(() => {
+      if (this.signal.aborted || !this.splitOpen) return;
+      try {
+        this.iframeEl.focus();
+        this.iframeEl.contentWindow?.focus();
+      } catch {
+        // Cross-origin contentWindow focus may throw; iframeEl.focus() is sufficient.
+      }
+    });
+  }
+
+  private async waitForLiveClientConnected(timeoutMs = CLIENT_CONNECT_WAIT_MS): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.signal.aborted && Date.now() < deadline) {
+      try {
+        const resp = await api.request<LiveClientsResponse>("atelier/live/clients", {
+          signal: this.signal,
+        });
+        if (Array.isArray(resp?.clients) && resp.clients.length > 0) {
+          return true;
+        }
+      } catch {
+        // Ignore transient poll errors while client boots.
+      }
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, CLIENT_CONNECT_POLL_MS);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (this.signal.aborted) {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          this.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    }
+    return false;
+  }
+
+  private isNoConnectedClientError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const status = (err as { status?: number }).status;
+    const msg = err instanceof Error ? err.message : String(err);
+    return status === 409 && msg.includes("no_connected_client");
+  }
+
+  private async invokeLiveControl(
+    payload: {
+      action: "human" | "ghost" | "possess" | "teleport";
+      x?: number;
+      y?: number;
+      z?: number;
+      mob_id?: number;
+      resume?: boolean;
+    },
+    opts: {
+      retryLabel: string;
+      formatSuccess: (resp: LiveControlResponse) => string;
+      ensureSplitVisibleIfLoaded?: boolean;
+    },
+  ): Promise<void> {
+    if (this.busyAction || this.signal.aborted || this.phase !== "ready") return;
+    if (opts.ensureSplitVisibleIfLoaded && this.iframeLoadedUrl && !this.splitOpen && this.httpUrl) {
+      this.setSplitOpen(true);
+    }
+
+    const applySuccess = (resp: LiveControlResponse) => {
+      if (typeof resp?.paused === "boolean") {
+        this.paused = resp.paused;
+      }
+      toast(opts.formatSuccess(resp));
+      if (this.splitOpen) {
+        this.focusLiveIframe();
+      }
+      if (this.vvTile) {
+        void this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
+      }
+    };
+
+    this.busyAction = true;
+    this.renderBar();
+    this.renderVvPanel();
+    try {
+      const resp = await api.request<LiveControlResponse>("atelier/live/control", {
+        method: "POST",
+        body: payload,
+        signal: this.signal,
+      });
+      if (this.signal.aborted) return;
+      applySuccess(resp ?? {});
+    } catch (err) {
+      if (this.signal.aborted) return;
+      if (this.isNoConnectedClientError(err)) {
+        const useNativeWindow = isEmbeddedInNativeApp() && Boolean(this.httpUrl);
+        if (useNativeWindow) {
+          this.openNativeGameWindow();
+        } else {
+          if (this.httpUrl && !this.splitOpen) {
+            this.setSplitOpen(true);
+          }
+          toast(
+            liveText(
+              "已打开实时画面，正在等待客户端自动连入…",
+              "Opened Live View — waiting for client to auto-connect…",
+            ),
+          );
+        }
+        const connected = await this.waitForLiveClientConnected(
+          useNativeWindow ? Math.max(CLIENT_CONNECT_WAIT_MS, 12_000) : CLIENT_CONNECT_WAIT_MS,
+        );
+        if (this.signal.aborted) return;
+        if (connected) {
+          try {
+            const retryResp = await api.request<LiveControlResponse>("atelier/live/control", {
+              method: "POST",
+              body: payload,
+              signal: this.signal,
+            });
+            if (this.signal.aborted) return;
+            applySuccess(retryResp ?? {});
+            return;
+          } catch (retryErr) {
+            if (!this.signal.aborted) {
+              toast((retryErr as Error).message || tr("error"), true);
+            }
+            return;
+          }
+        }
+        toast(
+          liveText(
+            `实时客户端尚未连入，请等待画面连接后再点击一次「${opts.retryLabel}」`,
+            `No live client connected yet — click "${opts.retryLabel}" again once Live View connects.`,
+          ),
+          true,
+        );
+        return;
+      }
+      toast((err as Error).message || tr("error"), true);
+    } finally {
+      this.busyAction = false;
+      this.renderBar();
+      this.renderVvPanel();
+    }
+  }
+
+  async controlHumanAtTarget(): Promise<void> {
+    const pos = this.resolveControlTargetCoords();
+    await this.invokeLiveControl(
+      { action: "human", x: pos.x, y: pos.y, z: pos.z, resume: true },
+      {
+        retryLabel: liveText("操控角色", "Control Character"),
+        ensureSplitVisibleIfLoaded: true,
+        formatSuccess: (r) =>
+          liveText(
+            `已切换操控角色 ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z}) — 可直接使用 WASD 移动`,
+            `Controlling ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z}) — use WASD to move`,
+          ),
+      },
+    );
+  }
+
+  async controlGhostAtTarget(): Promise<void> {
+    const pos = this.resolveControlTargetCoords();
+    await this.invokeLiveControl(
+      { action: "ghost", x: pos.x, y: pos.y, z: pos.z, resume: true },
+      {
+        retryLabel: liveText("自由视角", "Free Ghost"),
+        ensureSplitVisibleIfLoaded: true,
+        formatSuccess: (r) =>
+          liveText(
+            `已切换自由观察视角 @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
+            `Free Ghost camera active @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
+          ),
+      },
+    );
+  }
+
+  async teleportToSelectedTile(): Promise<void> {
+    const pos = this.resolveControlTargetCoords();
+    await this.invokeLiveControl(
+      { action: "teleport", x: pos.x, y: pos.y, z: pos.z, resume: false },
+      {
+        retryLabel: liveText("传送到此格", "Teleport Here"),
+        ensureSplitVisibleIfLoaded: true,
+        formatSuccess: (r) =>
+          liveText(
+            `已传送到 (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
+            `Teleported to (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? pos.z})`,
+          ),
+      },
+    );
+  }
+
+  async possessLiveMob(id: string | number): Promise<void> {
+    const mobId = Number(id);
+    if (!Number.isFinite(mobId)) return;
+    await this.invokeLiveControl(
+      { action: "possess", mob_id: mobId, resume: true },
+      {
+        retryLabel: liveText("附身控制", "Possess"),
+        ensureSplitVisibleIfLoaded: true,
+        formatSuccess: (r) =>
+          liveText(
+            `已附身控制 #${r.mob_id ?? mobId} (${r.mob_path || "/mob"})`,
+            `Possessing #${r.mob_id ?? mobId} (${r.mob_path || "/mob"})`,
+          ),
+      },
+    );
+  }
+
+  openNativeGameWindow(): void {
+    if (!this.httpUrl || !isEmbeddedInNativeApp()) return;
+    window.parent.postMessage(
+      {
+        type: "dmrun:open-native-game",
+        url: this.httpUrl,
+        playerName: "Mapper",
+        title: "DMRun Live Mapping",
+      },
+      window.location.origin,
+    );
+    toast(
+      liveText(
+        "已打开原生客户端窗口（Mapper）",
+        "Opened native client window (Mapper)",
+      ),
+    );
   }
 
   async stepTicks(ticks: number): Promise<void> {
@@ -1484,6 +1802,64 @@ export class LiveMappingController {
     captureBtn.disabled = this.busyAction;
     captureBtn.onclick = () => void this.captureFromLive();
 
+    // SS14-Style Character & Camera Control group
+    const targetCoords = this.resolveControlTargetCoords();
+    const controlHumanBtn = el(
+      "button",
+      "wb-live-btn wb-live-ctrl-human",
+      "👤 " + liveText("操控角色", "Control Character"),
+    );
+    controlHumanBtn.type = "button";
+    controlHumanBtn.title = liveText(
+      `在 (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z}) 生成/切换可操控角色并启用 WASD 移动`,
+      `Control Character (WASD) at (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
+    );
+    controlHumanBtn.disabled = this.busyAction || !this.httpUrl;
+    controlHumanBtn.onclick = () => void this.controlHumanAtTarget();
+
+    const controlGhostBtn = el(
+      "button",
+      "wb-live-btn wb-live-ctrl-ghost",
+      "👻 " + liveText("自由视角", "Free Ghost"),
+    );
+    controlGhostBtn.type = "button";
+    controlGhostBtn.title = liveText(
+      `切换到穿墙自由观察者视角 @ (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
+      `Free Ghost noclip camera @ (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
+    );
+    controlGhostBtn.disabled = this.busyAction || !this.httpUrl;
+    controlGhostBtn.onclick = () => void this.controlGhostAtTarget();
+
+    const teleportBtn = el(
+      "button",
+      "wb-live-btn wb-live-ctrl-tp",
+      "📍 " + liveText("传送到此格", "Teleport Here"),
+    );
+    teleportBtn.type = "button";
+    teleportBtn.title = liveText(
+      `将当前实时角色传送到 (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
+      `Teleport active live character to (${targetCoords.x}, ${targetCoords.y}, Z${targetCoords.z})`,
+    );
+    teleportBtn.disabled = this.busyAction || !this.httpUrl;
+    teleportBtn.onclick = () => void this.teleportToSelectedTile();
+
+    const nativeBtn = isEmbeddedInNativeApp()
+      ? el(
+        "button",
+        "wb-live-btn wb-live-ctrl-native",
+        "🖥️ " + liveText("原生窗口", "Native Window"),
+      )
+      : null;
+    if (nativeBtn) {
+      nativeBtn.type = "button";
+      nativeBtn.title = liveText(
+        "在独立原生 wgpu 客户端窗口中运行实时映射测试",
+        "Open Live Mapping in native wgpu client window",
+      );
+      nativeBtn.disabled = !this.httpUrl;
+      nativeBtn.onclick = () => this.openNativeGameWindow();
+    }
+
     // Split-Pane WebGPU & Session controls
     const splitBtn = el("button", "wb-live-btn", tr("liveSplitToggle"));
     splitBtn.type = "button";
@@ -1493,7 +1869,7 @@ export class LiveMappingController {
 
     const openTabBtn = el("a", "wb-live-btn wb-live-link", "↗ " + tr("liveOpenTab"));
     if (this.httpUrl) {
-      openTabBtn.href = this.httpUrl;
+      openTabBtn.href = buildLiveClientUrl(this.httpUrl);
       openTabBtn.target = "_blank";
       openTabBtn.rel = "noopener noreferrer";
     } else {
@@ -1513,12 +1889,21 @@ export class LiveMappingController {
     stopBtn.disabled = this.busyAction;
     stopBtn.onclick = () => void this.stop();
 
+    const ctrlGroupChildren: (Node | null)[] = [
+      controlHumanBtn,
+      controlGhostBtn,
+      teleportBtn,
+      nativeBtn,
+    ];
+
     this.barEl.replaceChildren(
       el(
         "div",
         "wb-live-bar-row",
         statusPill,
         el("div", "wb-live-grp", playPauseBtn, step1Btn, step10Btn),
+        el("span", "wb2-sep"),
+        el("div", "wb-live-grp wb-live-ctrl-grp", ...ctrlGroupChildren),
         el("span", "wb2-sep"),
         el("div", "wb-live-grp", ckInp, saveCkBtn, snapSel, rewindBtn),
         el("span", "wb2-sep"),
@@ -1686,6 +2071,21 @@ export class LiveMappingController {
       ),
     ];
     if (obj?.path) vvVarChildren.push(el("div", "wb-var-target mono", obj.path));
+    if (obj && (obj.path.startsWith("/mob") || obj.kind === "mob")) {
+      const possessBtn = el(
+        "button",
+        "wb-live-btn wb-live-possess-btn",
+        "🎮 " + liveText("附身控制", "Possess"),
+      );
+      possessBtn.type = "button";
+      possessBtn.title = liveText(
+        `切换实时客户端操控此生物 #${obj.id} (${obj.path})`,
+        `Possess and control #${obj.id} (${obj.path})`,
+      );
+      possessBtn.disabled = this.busyAction || !Number.isFinite(Number(obj.id));
+      possessBtn.onclick = () => void this.possessLiveMob(obj.id);
+      vvVarChildren.push(el("div", "wb-live-vv-actions", possessBtn));
+    }
     vvVarChildren.push(
       filterInp,
       rowsWrap,

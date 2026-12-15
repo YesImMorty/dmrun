@@ -30,6 +30,8 @@ const MAX_EDITS: usize = (SIDE * SIDE) as usize;
 const FULL_SIDE: u32 = 512;
 const FULL_MAX_EDITS: usize = (FULL_SIDE * FULL_SIDE) as usize;
 const MAX_CREATE_Z_LEVELS: u32 = 16;
+const MAX_MERGE_PATHS: usize = 32;
+const MAX_MERGE_Z_LEVELS: usize = 64;
 
 const REGION_BODY_LIMIT: usize = 1024 * 1024;
 const EXPORT_BODY_LIMIT: usize = 4 * 1024 * 1024;
@@ -214,6 +216,73 @@ struct CreateMapResponse {
     width: u32,
     height: u32,
     z_levels: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeRequest {
+    paths: Vec<String>,
+    #[serde(default)]
+    save_as: Option<String>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MergeLayerSource {
+    z: u32,
+    path: String,
+    source_z: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+struct OwnedFullMapResponse {
+    path: String,
+    sha256: String,
+    tgm: bool,
+    width: u32,
+    height: u32,
+    z: u32,
+    z_levels: Vec<u32>,
+    x: u32,
+    y: u32,
+    keys: Vec<Option<String>>,
+    dictionary: BTreeMap<String, Vec<DmmPrefabDto>>,
+}
+
+#[derive(Serialize)]
+struct MergeResponse {
+    width: u32,
+    height: u32,
+    z_levels: Vec<u32>,
+    sources: Vec<MergeLayerSource>,
+    first_layer: OwnedFullMapResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveMergedRequest {
+    path: String,
+    content: String,
+    #[serde(default)]
+    overwrite: Option<bool>,
+    #[serde(default)]
+    create_backup: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct SaveMergedResponse {
+    ok: bool,
+    path: String,
+    sha256: String,
+    bytes: usize,
+    z_levels: Vec<u32>,
 }
 
 struct PatchOptions<'a> {
@@ -1114,11 +1183,378 @@ fn create_map(req: CreateMapRequest, root: &Path) -> Result<AtelierHttpResponse>
     }))
 }
 
+fn default_space_stack() -> Vec<DmmPrefabDto> {
+    vec![
+        DmmPrefabDto {
+            path: "/turf/open/space".to_owned(),
+            kind: "turf".to_owned(),
+            vars: Vec::new(),
+        },
+        DmmPrefabDto {
+            path: "/area/space".to_owned(),
+            kind: "area".to_owned(),
+            vars: Vec::new(),
+        },
+    ]
+}
+
+fn encode_tgm_key(mut idx: usize, key_len: usize) -> String {
+    let base = ALPHABET.len();
+    let mut chars = vec![b'a'; key_len];
+    for pos in (0..key_len).rev() {
+        chars[pos] = ALPHABET[idx % base];
+        idx /= base;
+    }
+    String::from_utf8(chars).expect("ASCII alphabet")
+}
+
+fn alloc_pad_key(
+    map: &Map<'_>,
+    dictionary: &BTreeMap<String, Vec<DmmPrefabDto>>,
+    space_stack: &[DmmPrefabDto],
+) -> String {
+    for (&k, def) in &map.dict {
+        if def.stack == space_stack {
+            return k.to_owned();
+        }
+    }
+    for width in map.width.max(1)..=MAX_KEY_BYTES {
+        let mut cursor = 0usize;
+        let max_try = (ALPHABET.len() as u64).saturating_pow(width as u32).min(4096) as usize;
+        while cursor < max_try {
+            let candidate = encode_tgm_key(cursor, width);
+            cursor += 1;
+            if !map.dict.contains_key(candidate.as_str()) && !dictionary.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    "__pad__".to_owned()
+}
+
+fn merge_maps(req: MergeRequest, root: &Path) -> Result<AtelierHttpResponse> {
+    ensure!(
+        !req.paths.is_empty() && req.paths.len() <= MAX_MERGE_PATHS,
+        "merge requires 1..={MAX_MERGE_PATHS} map paths"
+    );
+
+    if let Some(ref save_rel) = req.save_as {
+        let target = resolve_dmm_path(root, save_rel)?;
+        if target.exists() {
+            ensure!(!target.is_dir(), "target path is a directory");
+            if !req.overwrite.unwrap_or(false) {
+                return Ok(json_error(
+                    409,
+                    "target DMM already exists; pass overwrite: true to replace",
+                ));
+            }
+        }
+    }
+
+    let need_save = req.save_as.is_some();
+    let mut sources: Vec<MergeLayerSource> = Vec::new();
+    let mut max_w = 1u32;
+    let mut max_h = 1u32;
+    let mut next_z = 1u32;
+    let mut first_raw: Option<(String, String, u32)> = None;
+
+    let mut stack_to_id: HashMap<Vec<DmmPrefabDto>, usize> = HashMap::new();
+    let mut unique_stacks: Vec<Vec<DmmPrefabDto>> = Vec::new();
+    let mut saved_layers: Vec<(u32, u32, u32, Vec<Option<usize>>)> = Vec::new();
+
+    for rel_path in &req.paths {
+        let (src, _sha) = source(root, rel_path)?;
+        let map = Map::parse(&src)?;
+        let file_zs = map.z_levels();
+        ensure!(!file_zs.is_empty(), "DMM '{rel_path}' has no Z-levels");
+
+        let mut local_key_ids: HashMap<&str, usize> = HashMap::new();
+        for src_z in file_zs {
+            ensure!(
+                (next_z as usize) <= MAX_MERGE_Z_LEVELS,
+                "merged map exceeds {MAX_MERGE_Z_LEVELS} Z-levels"
+            );
+            let (w, h) = match map.bounds_for_z(src_z) {
+                Some((_min_x, max_x, _min_y, max_y)) => (max_x.max(1), max_y.max(1)),
+                None => (1, 1),
+            };
+            dimensions(w, h, FULL_SIDE)?;
+            max_w = max_w.max(w);
+            max_h = max_h.max(h);
+
+            sources.push(MergeLayerSource {
+                z: next_z,
+                path: rel_path.clone(),
+                source_z: src_z,
+                width: w,
+                height: h,
+            });
+
+            if need_save {
+                let mut cell_ids = Vec::with_capacity((w as usize) * (h as usize));
+                for ty in 1..=h {
+                    for tx in 1..=w {
+                        let id = if let Some(at) = map.offset(tx, ty, src_z) {
+                            let k = map.key(at);
+                            if let Some(&existing_id) = local_key_ids.get(k) {
+                                Some(existing_id)
+                            } else {
+                                let stack = &map.dict[k].stack;
+                                let global_id = if let Some(&gid) = stack_to_id.get(stack) {
+                                    gid
+                                } else {
+                                    ensure!(unique_stacks.len() < MAX_KEYS, "merged DMM dictionary full");
+                                    let gid = unique_stacks.len();
+                                    unique_stacks.push(stack.clone());
+                                    stack_to_id.insert(stack.clone(), gid);
+                                    gid
+                                };
+                                local_key_ids.insert(k, global_id);
+                                Some(global_id)
+                            }
+                        } else {
+                            None
+                        };
+                        cell_ids.push(id);
+                    }
+                }
+                saved_layers.push((next_z, w, h, cell_ids));
+            }
+
+            next_z += 1;
+        }
+
+        if first_raw.is_none() {
+            let first_source_z = sources[0].source_z;
+            drop(local_key_ids);
+            drop(map);
+            first_raw = Some((rel_path.clone(), src, first_source_z));
+        }
+    }
+
+    let z_levels: Vec<u32> = (1..=sources.len() as u32).collect();
+    let (first_path, first_src, first_source_z) =
+        first_raw.context("merge produced no Z-levels")?;
+    let first_map = Map::parse(&first_src)?;
+    let space_stack = default_space_stack();
+
+    let mut dictionary: BTreeMap<String, Vec<DmmPrefabDto>> = BTreeMap::new();
+    let mut keys: Vec<Option<String>> = Vec::with_capacity((max_w as usize) * (max_h as usize));
+    let mut cost = 0usize;
+    let mut pad_key: Option<String> = None;
+
+    for ty in 1..=max_h {
+        for tx in 1..=max_w {
+            if let Some(at) = first_map.offset(tx, ty, first_source_z) {
+                let k = first_map.key(at);
+                if !dictionary.contains_key(k) {
+                    let def = &first_map.dict[k];
+                    cost += def.cost;
+                    ensure!(
+                        cost <= FULL_MAP_DICT_COST_LIMIT,
+                        "merged map dictionary exceeds memory limit"
+                    );
+                    dictionary.insert(k.to_owned(), def.stack.clone());
+                }
+                keys.push(Some(k.to_owned()));
+            } else {
+                let pk = match &pad_key {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let allocated = alloc_pad_key(&first_map, &dictionary, &space_stack);
+                        dictionary
+                            .entry(allocated.clone())
+                            .or_insert_with(|| space_stack.clone());
+                        pad_key = Some(allocated.clone());
+                        allocated
+                    }
+                };
+                keys.push(Some(pk));
+            }
+        }
+    }
+
+    let mut first_layer = OwnedFullMapResponse {
+        path: first_path,
+        sha256: String::new(),
+        tgm: first_map.tgm,
+        width: max_w,
+        height: max_h,
+        z: 1,
+        z_levels: z_levels.clone(),
+        x: 1,
+        y: 1,
+        keys,
+        dictionary,
+    };
+
+    let mut saved_path = None;
+    let mut saved_sha256 = None;
+
+    if let Some(save_rel) = req.save_as {
+        let needs_pad = unique_stacks.is_empty()
+            || saved_layers
+                .iter()
+                .any(|(_, lw, lh, cells)| *lw < max_w || *lh < max_h || cells.iter().any(Option::is_none));
+        let space_id = if needs_pad {
+            if let Some(&gid) = stack_to_id.get(&space_stack) {
+                gid
+            } else {
+                ensure!(unique_stacks.len() < MAX_KEYS, "merged DMM dictionary full");
+                let gid = unique_stacks.len();
+                unique_stacks.push(space_stack.clone());
+                stack_to_id.insert(space_stack.clone(), gid);
+                gid
+            }
+        } else {
+            0
+        };
+
+        let mut key_len = 1usize;
+        let mut capacity = ALPHABET.len();
+        while capacity < unique_stacks.len().max(1) {
+            key_len += 1;
+            ensure!(key_len <= MAX_KEY_BYTES, "merged DMM requires too many keys");
+            capacity = capacity.saturating_mul(ALPHABET.len());
+        }
+
+        let encoded_keys: Vec<String> = (0..unique_stacks.len())
+            .map(|i| encode_tgm_key(i, key_len))
+            .collect();
+        let space_key = &encoded_keys[space_id];
+
+        let mut tgm = String::with_capacity(
+            256 + unique_stacks.len() * 64
+                + (max_w as usize) * (max_h as usize) * saved_layers.len() * (key_len + 1),
+        );
+        tgm.push_str(
+            "//MAP CONVERTED BY dmm2tgm.py THIS HEADER COMMENT PREVENTS RECONVERSION, DO NOT REMOVE\n",
+        );
+        for (i, stack) in unique_stacks.iter().enumerate() {
+            tgm.push('"');
+            tgm.push_str(&encoded_keys[i]);
+            tgm.push_str("\" = ");
+            tgm.push_str(&render_stack(stack, true, "\n"));
+            tgm.push('\n');
+        }
+        tgm.push('\n');
+
+        let total_cells = (max_w as usize) * (max_h as usize) * saved_layers.len();
+        let use_tgm_columns = total_cells <= 2_000_000;
+        for (target_z, lw, lh, cell_ids) in &saved_layers {
+            if use_tgm_columns {
+                for tx in 1..=max_w {
+                    tgm.push_str(&format!("({tx},1,{target_z}) = {{\"\n"));
+                    for ty in (1..=max_h).rev() {
+                        let k = if tx <= *lw && ty <= *lh {
+                            cell_ids[((ty - 1) * (*lw) + (tx - 1)) as usize]
+                                .map(|id| encoded_keys[id].as_str())
+                                .unwrap_or(space_key.as_str())
+                        } else {
+                            space_key.as_str()
+                        };
+                        tgm.push_str(k);
+                        tgm.push('\n');
+                    }
+                    tgm.push_str("\"}\n");
+                }
+            } else {
+                tgm.push_str(&format!("(1,1,{target_z}) = {{\"\n"));
+                for ty in (1..=max_h).rev() {
+                    for tx in 1..=max_w {
+                        let k = if tx <= *lw && ty <= *lh {
+                            cell_ids[((ty - 1) * (*lw) + (tx - 1)) as usize]
+                                .map(|id| encoded_keys[id].as_str())
+                                .unwrap_or(space_key.as_str())
+                        } else {
+                            space_key.as_str()
+                        };
+                        tgm.push_str(k);
+                    }
+                    tgm.push('\n');
+                }
+                tgm.push_str("\"}\n");
+            }
+        }
+
+        ensure!(tgm.len() <= MAX_DMM_BYTES, "merged DMM exceeds size limit");
+        Map::parse(&tgm)?;
+
+        let target = resolve_dmm_path(root, &save_rel)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let verified = resolve_dmm_path(root, &save_rel)?;
+        atomic_write_file(&verified, tgm.as_bytes())?;
+
+        let sha = format!("{:x}", Sha256::digest(tgm.as_bytes()));
+        first_layer.path = save_rel.clone();
+        first_layer.sha256 = sha.clone();
+        first_layer.tgm = true;
+        saved_path = Some(save_rel);
+        saved_sha256 = Some(sha);
+    }
+
+    Ok(json_ok(&MergeResponse {
+        width: max_w,
+        height: max_h,
+        z_levels,
+        sources,
+        first_layer,
+        saved_path,
+        sha256: saved_sha256,
+    }))
+}
+
+fn save_merged(req: SaveMergedRequest, root: &Path) -> Result<AtelierHttpResponse> {
+    let target = resolve_dmm_path(root, &req.path)?;
+    ensure!(
+        !req.content.is_empty() && req.content.len() <= MAX_DMM_BYTES,
+        "DMM content must be 1..={MAX_DMM_BYTES} bytes"
+    );
+
+    // Strictly validate DMM/TGM syntax before touching disk.
+    let parsed = Map::parse(&req.content)?;
+    let z_levels = parsed.z_levels();
+    drop(parsed);
+
+    let overwrite = req.overwrite.unwrap_or(false);
+    if target.exists() {
+        ensure!(!target.is_dir(), "target path is a directory");
+        if !overwrite {
+            return Ok(json_error(
+                409,
+                "target DMM already exists; pass overwrite: true to replace",
+            ));
+        }
+        if req.create_backup.unwrap_or(true) {
+            if let Ok(existing) = std::fs::read(&target) {
+                write_map_backup(root, &req.path, &existing)?;
+            }
+        }
+    }
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let verified = resolve_dmm_path(root, &req.path)?;
+    atomic_write_file(&verified, req.content.as_bytes())?;
+
+    let sha256 = format!("{:x}", Sha256::digest(req.content.as_bytes()));
+    Ok(json_ok(&SaveMergedResponse {
+        ok: true,
+        path: req.path,
+        sha256,
+        bytes: req.content.len(),
+        z_levels,
+    }))
+}
+
 pub(super) fn dispatch(route: &str, body: &[u8], root: &Path) -> AtelierHttpResponse {
     let limit = match route {
-        "dmm/region" | "dmm/map" | "dmm/create" => REGION_BODY_LIMIT,
+        "dmm/region" | "dmm/map" | "dmm/create" | "dmm/merge" => REGION_BODY_LIMIT,
         "dmm/export" => EXPORT_BODY_LIMIT,
-        "dmm/save" | "dmm/export-full" => FULL_EDIT_BODY_LIMIT,
+        "dmm/save" | "dmm/export-full" | "dmm/save-merged" => FULL_EDIT_BODY_LIMIT,
         _ => REGION_BODY_LIMIT,
     };
     if body.len() > limit {
@@ -1147,6 +1583,12 @@ pub(super) fn dispatch(route: &str, body: &[u8], root: &Path) -> AtelierHttpResp
         "dmm/create" => serde_json::from_slice::<CreateMapRequest>(body)
             .map_err(anyhow::Error::from)
             .and_then(|r| create_map(r, root)),
+        "dmm/merge" => serde_json::from_slice::<MergeRequest>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| merge_maps(r, root)),
+        "dmm/save-merged" => serde_json::from_slice::<SaveMergedRequest>(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| save_merged(r, root)),
         _ => return json_error(404, &format!("unknown dmm edit route: {route}")),
     };
     result.unwrap_or_else(error_response)

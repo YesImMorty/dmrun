@@ -333,13 +333,16 @@ export async function dmiEditor(
   }
   function refresh() {
     stateList.replaceChildren(
-      ...doc.sheet.states.map((s, i) =>
-        action((s.name || t("blankState")) + " · " + s.dirs + "×" + s.frames, () => {
+      ...doc.sheet.states.map((s, i) => {
+        const label = (s.name || t("blankState")) + " · " + s.dirs + "×" + s.frames;
+        const b = action(label, () => {
           doc.state = i;
           doc.frame = doc.dir = 0;
           refresh();
-        }, i === doc.state ? "selected" : "")
-      ),
+        }, i === doc.state ? "selected" : "");
+        b.title = label;
+        return b;
+      }),
       btn("newState", newState),
     );
     const dirs = select(["1", "4", "8"], String(state().dirs)),

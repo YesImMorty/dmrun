@@ -99,6 +99,53 @@ function artifactOsIconSvg(kind: DownloadArtifactKind): { icon: string; name: st
 
 type AuthTab = 'quick' | 'keypair' | 'email' | 'token';
 
+/**
+ * Strictly validate that a URL from embedded Studio `dmrun:open-native-game` points to a
+ * loopback HTTP server (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or
+ * `http://[::1]:<port>`). Rejects non-loopback hosts, non-HTTP schemes, credentials, and
+ * portless origins.
+ */
+export function parseLoopbackLiveGameUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:') return null;
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  if (!isLoopback) return null;
+  let portNum: number;
+  if (parsed.port) {
+    if (!/^[1-9]\d{0,4}$/.test(parsed.port)) return null;
+    portNum = Number(parsed.port);
+  } else {
+    const authority = trimmed.slice('http://'.length).split(/[/?#]/, 1)[0] ?? '';
+    if (!authority.endsWith(':80')) return null;
+    portNum = 80;
+  }
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+  const normalizedHost = host === '::1' ? '[::1]' : host;
+  return `http://${normalizedHost}:${portNum}`;
+}
+
+export function sanitizeLiveMappingPlayerName(raw: unknown): string {
+  if (typeof raw !== 'string') return 'Mapper';
+  const cleaned = raw.replace(/\s+/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32);
+  return /[\p{Alphabetic}\p{Number}]/u.test(cleaned) ? cleaned : 'Mapper';
+}
+
+export function sanitizeLiveMappingTitle(raw: unknown): string {
+  if (typeof raw !== 'string') return 'DMRun Live Mapping';
+  const cleaned = raw.replace(/\s+/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 80);
+  return cleaned || 'DMRun Live Mapping';
+}
+
 export class LauncherApp {
   readonly doc: Document;
   readonly win: Window;
@@ -423,6 +470,16 @@ export class LauncherApp {
         this.adapter.launchGame({
           address: data.address.trim(),
           title: typeof data.title === 'string' ? data.title : undefined,
+        });
+      } else if (data.type === 'dmrun:open-native-game') {
+        if (this.adapter.mode !== 'native') return;
+        if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;
+        const loopbackUrl = parseLoopbackLiveGameUrl(data.url);
+        if (!loopbackUrl) return;
+        this.adapter.launchGame({
+          address: loopbackUrl,
+          playerName: sanitizeLiveMappingPlayerName(data.playerName),
+          title: sanitizeLiveMappingTitle(data.title),
         });
       }
     }, { signal: this.listeners.signal });

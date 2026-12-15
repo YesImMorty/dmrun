@@ -33,7 +33,9 @@ fn editor_body_limit(method: &Method, url: &str) -> Option<usize> {
     }
     match url.split_once('?').map_or(url, |(path, _)| path) {
         "/api/v1/atelier/dmm/export" => Some(4 << 20),
-        "/api/v1/atelier/dmm/save" | "/api/v1/atelier/dmm/export-full" => Some(16 << 20),
+        "/api/v1/atelier/dmm/save"
+        | "/api/v1/atelier/dmm/export-full"
+        | "/api/v1/atelier/dmm/save-merged" => Some(16 << 20),
         "/api/v1/atelier/prefabs/save" => Some(4 << 20),
         "/api/v1/atelier/world" => Some(crate::preview::MAX_BODY),
         "/api/v1/atelier/live/patch" => Some(crate::live_mapping::MAX_PATCH_BODY),

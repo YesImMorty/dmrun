@@ -589,6 +589,7 @@ pre {
   position: sticky;
   top: 69px;
   padding: 15px;
+  overflow: hidden;
 }
 .rail > .row {
   justify-content: space-between;
@@ -597,7 +598,24 @@ pre {
   font-size: 16px;
 }
 .rail .fleet-card { padding: 10px 6px; }
-.rail > .stack { gap: 6px; overflow-y: auto; max-height: 65vh; }
+.rail > .stack { gap: 6px; overflow-x: hidden; overflow-y: auto; max-height: 65vh; min-width: 0; max-width: 100%; }
+.rail .panel {
+  overflow: hidden;
+  padding: 12px;
+}
+.rail .panel .row {
+  max-width: 100%;
+  min-width: 0;
+}
+.rail .panel button {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
 .fleet-card .stack { overflow-wrap: anywhere; min-width: 0; }
 .rail .fleet-card .stack > .mono { overflow-wrap: anywhere; }
 .rail > .stack > .fleet-card { align-self: stretch; }
@@ -759,8 +777,15 @@ pre {
   flex-shrink: 0;
 }
 .file-choice {
+  display: block;
   width: 100%;
-  justify-content: flex-start;
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+  align-self: stretch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: left;
   background: transparent;
   font: 12px/1.5 var(--mn);
@@ -768,6 +793,7 @@ pre {
 .rail > .stack,
 .hit-list {
   max-height: 55vh;
+  overflow-x: hidden;
   overflow-y: auto;
 }
 .hit-list {

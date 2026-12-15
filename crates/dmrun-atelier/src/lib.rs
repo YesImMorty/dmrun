@@ -24,9 +24,10 @@ pub use dmi_codec::{
     DmiSaveResult, DmiStateDto,
 };
 pub use dmm_inspector::{
-    inspect_dmm_tile, list_dmm_files, parse_dmm_file, parse_dmm_str, search_dmm, summarize_dmm,
-    DmmPrefabDto, DmmSearchMatch, DmmSearchResponse, DmmSummaryResponse, DmmTileResponse,
-    DmmVarDto, MinimapLegendItem, ParsedDmm,
+    inspect_dmm_tile, list_dmm_files, list_dmm_stations, parse_dmm_file, parse_dmm_str, search_dmm,
+    summarize_dmm, DmmPrefabDto, DmmSearchMatch, DmmSearchResponse, DmmStationPreset,
+    DmmStationsResponse, DmmSummaryResponse, DmmTileResponse, DmmVarDto, MinimapLegendItem,
+    ParsedDmm,
 };
 pub use gags_preview::{
     inspect_gags_config, list_gags_configs, render_gags_preview, GagsConfigInfo, GagsLayerTrace,
@@ -464,7 +465,7 @@ pub fn dispatch_http(
             },
             Err(err) => json_error(400, &format!("invalid gags/render JSON: {err}")),
         },
-        ("POST", "dmm/region" | "dmm/export" | "dmm/map" | "dmm/save" | "dmm/export-full" | "dmm/create") => {
+        ("POST", "dmm/region" | "dmm/export" | "dmm/map" | "dmm/save" | "dmm/export-full" | "dmm/create" | "dmm/merge" | "dmm/save-merged") => {
             dmm_edit::dispatch(sub, body, workspace_root)
         }
         ("POST", "dmm/lint") => dmm_lint::dispatch(body, workspace_root),
@@ -487,6 +488,7 @@ pub fn dispatch_http(
             let total = files.len();
             json_ok(&serde_json::json!({ "files": files, "total": total }))
         }
+        ("GET", "dmm/stations") => json_ok(&list_dmm_stations(workspace_root)),
         ("GET", "dmm/summary") => match require_param(&params, "path") {
             Ok(rel) => {
                 let z = params
@@ -548,12 +550,15 @@ pub fn dispatch_http(
                     | "gags/config"
                     | "gags/render"
                     | "dmm/list"
+                    | "dmm/stations"
                     | "dmm/region"
                     | "dmm/export"
                     | "dmm/map"
                     | "dmm/save"
                     | "dmm/export-full"
                     | "dmm/create"
+                    | "dmm/merge"
+                    | "dmm/save-merged"
                     | "dmm/lint"
                     | "dmm/summary"
                     | "dmm/tile"

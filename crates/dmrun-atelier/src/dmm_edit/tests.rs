@@ -1182,3 +1182,365 @@ fn save_with_live_dme_sanitize_strips_redundant_defaults() {
     assert!(!saved_src.contains("dir = 2"), "redundant dir=2 should be sanitized: {saved_src}");
     assert!(saved_src.contains(r#"name = "Bridge Lamp""#));
 }
+
+#[test]
+fn merge_two_single_z_maps_of_different_dimensions_pads_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // z1: 2x2 map
+    let z1 = r#""a" = (/turf/open/floor/iron, /area/station/deck1)
+"b" = (/turf/closed/wall, /area/station/deck1)
+
+(1,1,1) = {"
+ba
+ab
+"}
+"#;
+    // z2: 4x3 map with openspace over (1,1)
+    let z2 = r#""x" = (/turf/open/openspace, /area/station/deck2)
+"y" = (/obj/structure/table, /turf/open/floor/plating, /area/station/deck2)
+
+(1,1,1) = {"
+yyyy
+yxyy
+xxyy
+"}
+"#;
+    fs::create_dir_all(root.join("_maps")).unwrap();
+    fs::write(root.join("_maps/deck1.dmm"), z1).unwrap();
+    fs::write(root.join("_maps/deck2.dmm"), z2).unwrap();
+
+    // 1. In-memory merge (no save_as)
+    let raw = request(
+        root,
+        "merge",
+        json!({ "paths": ["_maps/deck1.dmm", "_maps/deck2.dmm"] }),
+        200,
+    );
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["width"], 4);
+    assert_eq!(resp["height"], 3);
+    assert_eq!(resp["z_levels"], json!([1, 2]));
+    assert_eq!(resp["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(resp["sources"][0], json!({
+        "z": 1, "path": "_maps/deck1.dmm", "source_z": 1, "width": 2, "height": 2
+    }));
+    assert_eq!(resp["sources"][1], json!({
+        "z": 2, "path": "_maps/deck2.dmm", "source_z": 1, "width": 4, "height": 3
+    }));
+
+    // Verify first_layer is padded to 4x3 and matches FullMapResponse schema.
+    let fl = &resp["first_layer"];
+    assert_eq!(fl["width"], 4);
+    assert_eq!(fl["height"], 3);
+    assert_eq!(fl["z"], 1);
+    assert_eq!(fl["z_levels"], json!([1, 2]));
+    assert_eq!(fl["x"], 1);
+    assert_eq!(fl["y"], 1);
+    let keys = fl["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 12);
+    let dict = fl["dictionary"].as_object().unwrap();
+
+    // Tile (1, 1) -> idx 0 (bottom-left of deck1: 'a' = iron floor)
+    let k_1_1 = keys[0].as_str().unwrap();
+    assert_eq!(dict[k_1_1][0]["path"], "/turf/open/floor/iron");
+    // Tile (2, 1) -> idx 1 ('b' = wall)
+    let k_2_1 = keys[1].as_str().unwrap();
+    assert_eq!(dict[k_2_1][0]["path"], "/turf/closed/wall");
+    // Tile (3, 1) -> idx 2 (outside deck1 2x2 -> padded with /turf/open/space + /area/space)
+    let k_3_1 = keys[2].as_str().unwrap();
+    assert_eq!(dict[k_3_1][0]["path"], "/turf/open/space");
+    assert_eq!(dict[k_3_1][1]["path"], "/area/space");
+    // Tile (1, 3) -> idx 8 (row y=3, outside deck1 2x2 -> padded)
+    let k_1_3 = keys[8].as_str().unwrap();
+    assert_eq!(dict[k_1_3][0]["path"], "/turf/open/space");
+
+    // 2. Merge with save_as writes valid multi-Z TGM file
+    let saved_raw = request(
+        root,
+        "merge",
+        json!({
+            "paths": ["_maps/deck1.dmm", "_maps/deck2.dmm"],
+            "save_as": "_maps/merged_out.dmm"
+        }),
+        200,
+    );
+    let saved_resp: Value = serde_json::from_slice(&saved_raw).unwrap();
+    assert_eq!(saved_resp["saved_path"], "_maps/merged_out.dmm");
+    assert!(saved_resp["sha256"].as_str().unwrap().len() == 64);
+
+    let merged_text = fs::read_to_string(root.join("_maps/merged_out.dmm")).unwrap();
+    let parsed = parse_dmm_str(&merged_text).unwrap();
+    assert_eq!(
+        inspect_parsed_tile(&parsed, "_maps/merged_out.dmm", 1, 1, 1).unwrap().prefabs[0].path,
+        "/turf/open/floor/iron"
+    );
+    assert_eq!(
+        inspect_parsed_tile(&parsed, "_maps/merged_out.dmm", 4, 3, 1).unwrap().prefabs[0].path,
+        "/turf/open/space"
+    );
+    assert_eq!(
+        inspect_parsed_tile(&parsed, "_maps/merged_out.dmm", 1, 1, 2).unwrap().prefabs[0].path,
+        "/turf/open/openspace"
+    );
+    assert_eq!(
+        inspect_parsed_tile(&parsed, "_maps/merged_out.dmm", 4, 3, 2).unwrap().prefabs[0].path,
+        "/obj/structure/table"
+    );
+
+    // 3. Re-saving without overwrite returns 409
+    request(
+        root,
+        "merge",
+        json!({
+            "paths": ["_maps/deck1.dmm", "_maps/deck2.dmm"],
+            "save_as": "_maps/merged_out.dmm"
+        }),
+        409,
+    );
+}
+
+#[test]
+fn merge_two_z_file_with_one_z_file_produces_three_z_levels() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let two_z = r#""a" = (/turf/open/floor/iron, /area/station/z1)
+"b" = (/turf/open/floor/plating, /area/station/z2)
+
+(1,1,1) = {"
+aa
+aa
+"}
+(1,1,2) = {"
+bb
+bb
+"}
+"#;
+    let one_z = r#""c" = (/turf/open/openspace, /area/station/z3)
+
+(1,1,1) = {"
+ccc
+ccc
+"}
+"#;
+    fs::write(root.join("base_2z.dmm"), two_z).unwrap();
+    fs::write(root.join("top_1z.dmm"), one_z).unwrap();
+
+    let raw = request(
+        root,
+        "merge",
+        json!({
+            "paths": ["base_2z.dmm", "top_1z.dmm"],
+            "save_as": "combined_3z.dmm"
+        }),
+        200,
+    );
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["width"], 3);
+    assert_eq!(resp["height"], 2);
+    assert_eq!(resp["z_levels"], json!([1, 2, 3]));
+    assert_eq!(resp["sources"].as_array().unwrap().len(), 3);
+    assert_eq!(resp["sources"][0]["source_z"], 1);
+    assert_eq!(resp["sources"][1]["source_z"], 2);
+    assert_eq!(resp["sources"][2]["path"], "top_1z.dmm");
+    assert_eq!(resp["sources"][2]["source_z"], 1);
+    assert_eq!(resp["sources"][2]["z"], 3);
+
+    let parsed = parse_dmm_str(&fs::read_to_string(root.join("combined_3z.dmm")).unwrap()).unwrap();
+    assert_eq!(inspect_parsed_tile(&parsed, "", 1, 1, 1).unwrap().prefabs[1].path, "/area/station/z1");
+    assert_eq!(inspect_parsed_tile(&parsed, "", 3, 1, 1).unwrap().prefabs[0].path, "/turf/open/space");
+    assert_eq!(inspect_parsed_tile(&parsed, "", 1, 1, 2).unwrap().prefabs[1].path, "/area/station/z2");
+    assert_eq!(inspect_parsed_tile(&parsed, "", 3, 1, 2).unwrap().prefabs[0].path, "/turf/open/space");
+    assert_eq!(inspect_parsed_tile(&parsed, "", 3, 2, 3).unwrap().prefabs[0].path, "/turf/open/openspace");
+}
+
+#[test]
+fn save_merged_validates_writes_and_backs_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let valid_tgm = "//MAP CONVERTED BY dmm2tgm.py\n\"a\" = (\n/turf/open/space,\n/area/space)\n\n(1,1,1) = {\"\na\n\"}\n(1,1,2) = {\"\na\n\"}\n";
+    let raw = request(
+        root,
+        "save-merged",
+        json!({ "path": "_maps/out/station_merged.dmm", "content": valid_tgm }),
+        200,
+    );
+    let resp: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["z_levels"], json!([1, 2]));
+    assert_eq!(resp["sha256"].as_str().unwrap().len(), 64);
+
+    // Conflict without overwrite
+    request(
+        root,
+        "save-merged",
+        json!({ "path": "_maps/out/station_merged.dmm", "content": valid_tgm }),
+        409,
+    );
+
+    // Overwrite succeeds and creates backup
+    let raw2 = request(
+        root,
+        "save-merged",
+        json!({
+            "path": "_maps/out/station_merged.dmm",
+            "content": valid_tgm,
+            "overwrite": true,
+            "create_backup": true
+        }),
+        200,
+    );
+    let resp2: Value = serde_json::from_slice(&raw2).unwrap();
+    assert_eq!(resp2["ok"], true);
+    assert!(root.join(".dmrun-cache/map-backups").exists());
+
+    // Malformed DMM content is rejected
+    request(
+        root,
+        "save-merged",
+        json!({ "path": "_maps/out/bad.dmm", "content": "not a valid dmm" }),
+        400,
+    );
+}
+
+#[test]
+fn stations_discovery_handles_string_and_array_map_files_and_rejects_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let tiny_dmm = "\"a\" = (/turf/open/space, /area/space)\n\n(1,1,1) = {\"\na\n\"}\n";
+    for rel in [
+        "_maps/map_files/AlphaStation/AlphaStation.dmm",
+        "_maps/map_files/MultiDeck/MultiDeck_z1.dmm",
+        "_maps/map_files/MultiDeck/MultiDeck_z2.dmm",
+        "maps/custom/Outpost.dmm",
+    ] {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, tiny_dmm).unwrap();
+    }
+
+    // 1. Single-file station JSON
+    fs::write(
+        root.join("_maps/alpha.json"),
+        json!({
+            "map_name": "Alpha Station",
+            "map_path": "map_files/AlphaStation",
+            "map_file": "AlphaStation.dmm"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 2. Multi-Z array station JSON with traits
+    fs::write(
+        root.join("_maps/multideck.json"),
+        json!({
+            "map_name": "Multi Deck Station",
+            "map_path": "map_files/MultiDeck",
+            "map_file": ["MultiDeck_z1.dmm", "MultiDeck_z2.dmm"],
+            "traits": [
+                { "Name": "Lower Deck", "Up": true },
+                { "Name": "Upper Deck", "Down": true }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3. maps/*.json discovery
+    fs::write(
+        root.join("maps/outpost.json"),
+        json!({
+            "map_name": "Orbital Outpost",
+            "map_path": "custom",
+            "map_file": "Outpost.dmm"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 4. Malicious path traversal station JSON must be ignored
+    fs::write(
+        root.join("_maps/evil_traversal.json"),
+        json!({
+            "map_name": "Evil",
+            "map_path": "../../etc",
+            "map_file": "passwd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("_maps/evil_file.json"),
+        json!({
+            "map_name": "Evil File",
+            "map_path": "map_files/AlphaStation",
+            "map_file": "../../../../etc/passwd.dmm"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Non-station JSON (no map_file) must be ignored
+    fs::write(root.join("_maps/unrelated.json"), r#"{"foo":"bar"}"#).unwrap();
+
+    let resp = dispatch_http("GET", "/api/v1/atelier/dmm/stations", "", b"", root).unwrap();
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let stations = body["stations"].as_array().unwrap();
+    assert_eq!(stations.len(), 3);
+
+    assert_eq!(stations[0]["name"], "Alpha Station");
+    assert_eq!(stations[0]["json_path"], "_maps/alpha.json");
+    assert_eq!(stations[0]["files"], json!(["_maps/map_files/AlphaStation/AlphaStation.dmm"]));
+    assert_eq!(stations[0]["z_levels_hint"], 1);
+
+    assert_eq!(stations[1]["name"], "Multi Deck Station");
+    assert_eq!(stations[1]["json_path"], "_maps/multideck.json");
+    assert_eq!(
+        stations[1]["files"],
+        json!([
+            "_maps/map_files/MultiDeck/MultiDeck_z1.dmm",
+            "_maps/map_files/MultiDeck/MultiDeck_z2.dmm"
+        ])
+    );
+    assert_eq!(stations[1]["z_levels_hint"], 2);
+    assert_eq!(stations[1]["z_names"], json!(["Lower Deck", "Upper Deck"]));
+
+    assert_eq!(stations[2]["name"], "Orbital Outpost");
+    assert_eq!(stations[2]["json_path"], "maps/outpost.json");
+    assert_eq!(stations[2]["files"], json!(["maps/custom/Outpost.dmm"]));
+}
+
+#[test]
+fn merge_and_save_merged_reject_path_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ok_dmm = "\"a\" = (/turf/open/space, /area/space)\n\n(1,1,1) = {\"\na\n\"}\n";
+    fs::write(root.join("ok.dmm"), ok_dmm).unwrap();
+
+    // Path traversal in merge `paths`
+    request(root, "merge", json!({ "paths": ["../etc/passwd"] }), 403);
+    request(root, "merge", json!({ "paths": ["ok.dmm", "../../secret.dmm"] }), 403);
+    // Path traversal in `save_as`
+    request(
+        root,
+        "merge",
+        json!({ "paths": ["ok.dmm"], "save_as": "../escape.dmm" }),
+        403,
+    );
+    // Path traversal in `save-merged`
+    request(
+        root,
+        "save-merged",
+        json!({ "path": "../escape.dmm", "content": ok_dmm }),
+        403,
+    );
+    // Empty or >32 paths rejected
+    request(root, "merge", json!({ "paths": [] }), 400);
+    let too_many: Vec<&str> = vec!["ok.dmm"; 33];
+    request(root, "merge", json!({ "paths": too_many }), 400);
+}

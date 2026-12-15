@@ -22,6 +22,7 @@ export interface RenderOptions {
   filter: LayerFilterState;
   grid: boolean;
   lightTheme?: boolean;
+  multiZPreview?: boolean;
   selection?: { x: number; y: number; width: number; height: number } | null;
   hover?: HoverHighlight | null;
   ghost?: GhostPreview | null;
@@ -31,6 +32,7 @@ type ImageSource = HTMLCanvasElement | HTMLImageElement | ImageBitmap;
 type RGBA = readonly [number, number, number, number];
 
 interface DrawItem {
+  zOffset: number;
   plane: number;
   layer: number;
   y: number;
@@ -169,6 +171,29 @@ function shortAreaLabel(path: string): string {
 function isSpaceArea(path: string): boolean {
   return path === "/area/space" || path.startsWith("/area/space/") || path === "/area/template_noop";
 }
+
+function isOpenspaceTurf(path: string): boolean {
+  return path === "/turf/open/openspace" || path.startsWith("/turf/open/openspace/");
+}
+
+function stackHasOpenspaceTurf(stack: readonly PrefabDto[] | null): boolean {
+  if (!stack) return false;
+  for (let i = 0; i < stack.length; i++) {
+    const p = stack[i];
+    if ((p.kind === "turf" || p.path.startsWith("/turf")) && isOpenspaceTurf(p.path)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function multiplyTint(color: RGBA, tint: readonly [number, number, number]): RGBA {
+  return [color[0] * tint[0], color[1] * tint[1], color[2] * tint[2], color[3]];
+}
+
+// Depth dim + subtle cool blue-slate tint for lower Z-levels visible through /turf/open/openspace
+const DEPTH_TINT_Z1: readonly [number, number, number] = [0.68, 0.72, 0.80];
+const DEPTH_TINT_Z2: readonly [number, number, number] = [0.48, 0.52, 0.62];
 
 function defaultLayerForCategory(cat: LayerCategory): number {
   switch (cat) {
@@ -846,80 +871,78 @@ export class WebGLMapRenderer {
       ? new Map<string, { sx: number; sy: number; count: number }>()
       : null;
 
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        const stack = source.getStack(x, y);
-        if (!stack || stack.length === 0) continue;
+    const pushStackItems = (
+      layerSource: MapRenderSource,
+      x: number,
+      y: number,
+      stack: readonly PrefabDto[],
+      zOffset: number,
+      tint: readonly [number, number, number] | null,
+      skipOpenspaceTurf: boolean,
+      trackAreaForTile: boolean,
+    ) => {
+      for (let si = 0; si < stack.length; si++) {
+        const prefab = stack[si];
+        const meta = resolveTypeMeta(index, prefab.path);
+        const cat = classifyPrefabCategory(prefab, meta);
 
-        for (let si = 0; si < stack.length; si++) {
-          const prefab = stack[si];
-          const meta = resolveTypeMeta(index, prefab.path);
-          const cat = classifyPrefabCategory(prefab, meta);
-
-          if (cat === "area") {
-            if (trackAreas && isPrefabVisible(prefab, filter, meta)) {
-              const key = (y - 1) * source.width + (x - 1);
-              areaGrid!.set(key, prefab.path);
-              if (areaCentroids && !isSpaceArea(prefab.path)) {
-                let acc = areaCentroids.get(prefab.path);
-                if (!acc) {
-                  acc = { sx: 0, sy: 0, count: 0 };
-                  areaCentroids.set(prefab.path, acc);
-                }
-                acc.sx += x;
-                acc.sy += y;
-                acc.count++;
+        if (cat === "area") {
+          if (trackAreaForTile && trackAreas && isPrefabVisible(prefab, filter, meta)) {
+            const key = (y - 1) * source.width + (x - 1);
+            areaGrid!.set(key, prefab.path);
+            if (areaCentroids && !isSpaceArea(prefab.path)) {
+              let acc = areaCentroids.get(prefab.path);
+              if (!acc) {
+                acc = { sx: 0, sy: 0, count: 0 };
+                areaCentroids.set(prefab.path, acc);
               }
+              acc.sx += x;
+              acc.sy += y;
+              acc.count++;
             }
-            continue;
           }
+          continue;
+        }
 
-          if (!isPrefabVisible(prefab, filter, meta)) continue;
+        if (skipOpenspaceTurf && cat === "turf" && isOpenspaceTurf(prefab.path)) {
+          continue;
+        }
 
-          const visual = this._atlas.resolveVisual(prefab);
-          if (visual) {
-            if (visual.color[3] <= 0.002) continue;
-            const resolved = this.resolveSmoothedSprites(source, x, y, prefab, visual);
-            let drewAny = false;
-            for (let oi = 0; oi < resolved.length; oi++) {
-              const r = resolved[oi];
-              if (r.sprite) {
-                drewAny = true;
-                items.push({
-                  plane: visual.plane,
-                  layer: visual.layer,
-                  y,
-                  stackIndex: si,
-                  x,
-                  widthPx: r.sprite.width,
-                  heightPx: r.sprite.height,
-                  pixelOffX: visual.pixelX + r.dx,
-                  pixelOffY: visual.pixelY + r.dy,
-                  sprite: r.sprite,
-                  color: visual.color,
-                });
-              }
-            }
-            if (!drewAny) {
-              const lay = placeholderLayout(cat);
+        if (!isPrefabVisible(prefab, filter, meta)) continue;
+
+        const visual = this._atlas.resolveVisual(prefab);
+        if (visual) {
+          if (visual.color[3] <= 0.002) continue;
+          const resolved = this.resolveSmoothedSprites(layerSource, x, y, prefab, visual);
+          const baseColor = tint ? multiplyTint(visual.color, tint) : visual.color;
+          let drewAny = false;
+          for (let oi = 0; oi < resolved.length; oi++) {
+            const r = resolved[oi];
+            if (r.sprite) {
+              drewAny = true;
               items.push({
+                zOffset,
                 plane: visual.plane,
                 layer: visual.layer,
                 y,
                 stackIndex: si,
                 x,
-                widthPx: lay.w,
-                heightPx: lay.h,
-                pixelOffX: lay.ox,
-                pixelOffY: lay.oy,
-                color: categoryPlaceholderRgba(cat, prefab.path),
+                widthPx: r.sprite.width,
+                heightPx: r.sprite.height,
+                pixelOffX: visual.pixelX + r.dx,
+                pixelOffY: visual.pixelY + r.dy,
+                sprite: r.sprite,
+                color: baseColor,
               });
             }
-          } else {
+          }
+          if (!drewAny) {
             const lay = placeholderLayout(cat);
+            const phCol = categoryPlaceholderRgba(cat, prefab.path);
             items.push({
-              plane: meta?.plane ?? 0,
-              layer: meta?.layer ?? defaultLayerForCategory(cat),
+              zOffset,
+              plane: visual.plane,
+              layer: visual.layer,
               y,
               stackIndex: si,
               x,
@@ -927,16 +950,86 @@ export class WebGLMapRenderer {
               heightPx: lay.h,
               pixelOffX: lay.ox,
               pixelOffY: lay.oy,
-              color: categoryPlaceholderRgba(cat, prefab.path),
+              color: tint ? multiplyTint(phCol, tint) : phCol,
             });
           }
+        } else {
+          const lay = placeholderLayout(cat);
+          const phCol = categoryPlaceholderRgba(cat, prefab.path);
+          items.push({
+            zOffset,
+            plane: meta?.plane ?? 0,
+            layer: meta?.layer ?? defaultLayerForCategory(cat),
+            y,
+            stackIndex: si,
+            x,
+            widthPx: lay.w,
+            heightPx: lay.h,
+            pixelOffX: lay.ox,
+            pixelOffY: lay.oy,
+            color: tint ? multiplyTint(phCol, tint) : phCol,
+          });
         }
+      }
+    };
+
+    const canMultiZ = Boolean(
+      opts.multiZPreview && source.z > 1 && typeof source.hasZLoaded === "function",
+    );
+    const z1 = source.z - 1;
+    const z2 = source.z - 2;
+    const hasZ1 = canMultiZ && source.hasZLoaded!(z1);
+    const hasZ2 = canMultiZ && z2 >= 1 && source.hasZLoaded!(z2);
+    const z1View: MapRenderSource | null = hasZ1
+      ? {
+        width: source.width,
+        height: source.height,
+        z: z1,
+        revision: source.revision,
+        getStack: (tx, ty) => source.getStack(tx, ty, z1),
+      }
+      : null;
+    const z2View: MapRenderSource | null = hasZ2
+      ? {
+        width: source.width,
+        height: source.height,
+        z: z2,
+        revision: source.revision,
+        getStack: (tx, ty) => source.getStack(tx, ty, z2),
+      }
+      : null;
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const stack = source.getStack(x, y);
+        if (!stack || stack.length === 0) continue;
+
+        let skipCurOpenspace = false;
+        if (hasZ1 && stackHasOpenspaceTurf(stack)) {
+          const lower1 = source.getStack(x, y, z1);
+          if (lower1 && lower1.length > 0) {
+            skipCurOpenspace = true;
+            let skipLower1Openspace = false;
+            if (hasZ2 && stackHasOpenspaceTurf(lower1)) {
+              const lower2 = source.getStack(x, y, z2);
+              if (lower2 && lower2.length > 0) {
+                skipLower1Openspace = true;
+                pushStackItems(z2View!, x, y, lower2, -2, DEPTH_TINT_Z2, false, false);
+              }
+            }
+            pushStackItems(z1View!, x, y, lower1, -1, DEPTH_TINT_Z1, skipLower1Openspace, false);
+          }
+        }
+
+        pushStackItems(source, x, y, stack, 0, null, skipCurOpenspace, true);
       }
     }
 
-    // Exact BYOND draw order: (plane ASC, layer ASC, y DESC (north behind south), stackIndex ASC)
+    // Exact BYOND draw order with lower Z-levels strictly behind active Z:
+    // (zOffset ASC, plane ASC, layer ASC, y DESC (north behind south), stackIndex ASC)
     items.sort(
       (a, b) =>
+        a.zOffset - b.zOffset ||
         a.plane - b.plane ||
         a.layer - b.layer ||
         b.y - a.y ||
@@ -1355,6 +1448,7 @@ export class WebGLMapRenderer {
           const sp = this._atlas.getSprite(visual);
           if (sp) {
             ghostItems.push({
+              zOffset: 0,
               plane: visual.plane,
               layer: visual.layer,
               y: ty,
@@ -1379,6 +1473,7 @@ export class WebGLMapRenderer {
         const lay = placeholderLayout(cat);
         const base = categoryPlaceholderRgba(cat, p.path);
         ghostItems.push({
+          zOffset: 0,
           plane: 0,
           layer: defaultLayerForCategory(cat),
           y: ty,

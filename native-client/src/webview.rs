@@ -548,15 +548,14 @@ impl WebViewHost {
         Some(builder)
     }
 
-    /// Apply WebKitGTK hardening guards (context menu allowlist, print/popup/zoom/history
-    /// blocks) to a built Linux `wry::WebView`.
+    /// Apply WebKitGTK hardware acceleration (WebGL2 OnDemand) and hardening guards
+    /// (context menu allowlist, print/popup/zoom/history blocks) to a built Linux `wry::WebView`.
     #[cfg(all(feature = "webview", target_os = "linux"))]
     pub fn harden_wry_webview(webview: &wry::WebView, enable_devtools: bool) {
         use wry::WebViewExtUnix;
-        crate::native_webview::linux_gtk::harden_webkit_webview(
-            &webview.webview(),
-            enable_devtools,
-        );
+        let wk = webview.webview();
+        crate::native_webview::linux_gtk::apply_webkit_hw_accel_settings(&wk, false);
+        crate::native_webview::linux_gtk::harden_webkit_webview(&wk, enable_devtools);
     }
 
     /// Extract `.dmf` skin browser control defaults, aliases (`parent.child` <-> leaf), and

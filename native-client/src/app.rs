@@ -194,6 +194,86 @@ fn normalize_http_base_key(raw: &str) -> String {
     }
 }
 
+pub(crate) fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    )
+}
+
+pub(crate) fn resolve_initial_session_token(
+    launch_opts: &LaunchOptions,
+    ep: &ServerEndpoint,
+    stdin_token: Option<&str>,
+    config: &AppConfig,
+) -> Option<String> {
+    if let Some(tok) = stdin_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tok.to_string());
+    }
+    // When spawned by the Launcher as `--game-window` for a loopback HTTP endpoint without
+    // `--session-stdin`, stay strictly in legacy key auth mode so stale tokens cached on a
+    // reused loopback port can never trigger `session_expired` / SSO / Hub bounces.
+    if launch_opts.game_window && !launch_opts.session_stdin && is_loopback_http_url(&ep.http_base)
+    {
+        return None;
+    }
+    config
+        .session_tokens
+        .get(&ep.http_base)
+        .or_else(|| config.session_tokens.get(ep.http_base.trim_end_matches('/')))
+        .cloned()
+}
+
+pub(crate) fn build_game_window_args(
+    address: &str,
+    title: &str,
+    player_name: &str,
+    launch_opts: &LaunchOptions,
+    pass_stdin: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--game-window".to_string(),
+        "--connect".to_string(),
+        address.to_string(),
+        "--title".to_string(),
+        title.to_string(),
+    ];
+    let trimmed_player = player_name.trim();
+    if !trimmed_player.is_empty() {
+        args.push("--key".to_string());
+        args.push(trimmed_player.to_string());
+    }
+    if let Some(theme) = launch_opts.theme {
+        match theme {
+            ThemeMode::Dark => {
+                args.push("--theme".to_string());
+                args.push("dark".to_string());
+            }
+            ThemeMode::Light => {
+                args.push("--theme".to_string());
+                args.push("light".to_string());
+            }
+            ThemeMode::System => {}
+        }
+    }
+    if launch_opts.radiance_cascades {
+        args.push("--radiance-cascades".to_string());
+    }
+    if launch_opts.require_discrete_gpu {
+        args.push("--require-discrete-gpu".to_string());
+    }
+    if pass_stdin {
+        args.push("--session-stdin".to_string());
+    }
+    args
+}
+
 fn fetch_auth_config_fast(ep: &ServerEndpoint, timeout: Duration) -> (Option<AuthConfig>, bool) {
     let url = ep.api_url("/auth/config");
     let is_loopback = url::Url::parse(&url)
@@ -2159,10 +2239,12 @@ impl DmrunApp {
             match parse_address(&addr) {
                 Ok(ParsedAddress::Dmrun(ep)) => {
                     let key = app.config.player_name.clone();
-                    let session = stdin_override
-                        .session_token
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| app.config.session_tokens.get(&ep.http_base).cloned());
+                    let session = resolve_initial_session_token(
+                        &launch_opts,
+                        &ep,
+                        stdin_override.session_token.as_deref(),
+                        &app.config,
+                    );
                     let title = stdin_override
                         .title
                         .or_else(|| launch_opts.initial_title.clone())
@@ -4881,8 +4963,13 @@ impl DmrunApp {
                     {
                         self.launch_preflight_in_flight = None;
                     }
+                    let is_loopback_probe = is_loopback_http_url(&http_base);
                     if let Some(existing) = self.web_launcher.probes.get_mut(&http_base) {
-                        if existing.auth_config.is_none() && auth_config.is_some() {
+                        if is_loopback_probe {
+                            existing.online = reachable;
+                            existing.auth_config = auth_config;
+                            self.web_launcher.dirty = true;
+                        } else if existing.auth_config.is_none() && auth_config.is_some() {
                             existing.auth_config = auth_config;
                             self.web_launcher.dirty = true;
                         }
@@ -6141,54 +6228,63 @@ impl DmrunApp {
         let has_override_token = session_token.is_some_and(|s| !s.trim().is_empty());
         if !has_override_token {
             if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
+                let is_loopback_http = is_loopback_http_url(&ep.http_base);
                 let has_cached_session = self
                     .cached_session_token_for(address, &ep.http_base)
                     .is_some();
-                if !has_cached_session {
-                    // Preflight unprobed servers via fast GET /auth/config (3s timeout) BEFORE
-                    // spawning `--game-window` so we never bounce into a duplicate Launcher window!
-                    if allow_preflight
-                        && !self.is_automated_run()
-                        && self.lookup_server_probe(address, &ep.http_base).is_none()
-                    {
-                        let norm_key = normalize_http_base_key(&ep.http_base);
-                        let duplicate = self
-                            .launch_preflight_in_flight
-                            .as_ref()
-                            .is_some_and(|(k, at)| {
-                                k == &norm_key && at.elapsed() < Duration::from_secs(4)
-                            });
-                        if duplicate {
-                            return;
-                        }
-                        self.launch_preflight_in_flight = Some((norm_key, Instant::now()));
-                        let tx = self.web_launcher.bg_tx.clone();
-                        let addr_owned = address.to_string();
-                        let http_base_owned = ep.http_base.clone();
-                        let player_owned = player_name.map(str::to_string);
-                        let title_owned = title.map(str::to_string);
-                        let ep_clone = ep.clone();
-                        self.rt.spawn_blocking(move || {
-                            let (auth_config, reachable) =
-                                fetch_auth_config_fast(&ep_clone, Duration::from_secs(3));
-                            let _ = tx.send(WebLauncherBgMsg::LaunchPreflight {
-                                address: addr_owned,
-                                http_base: http_base_owned,
-                                player_name: player_owned,
-                                title: title_owned,
-                                auth_config,
-                                reachable,
-                            });
+                // Preflight unprobed servers (and loopback HTTP endpoints, whose ephemeral
+                // ports may switch between legacy/auth runs) via fast GET /auth/config (3s
+                // timeout) BEFORE spawning `--game-window` so we never bounce on stale probes.
+                if allow_preflight
+                    && !self.is_automated_run()
+                    && (is_loopback_http
+                        || (!has_cached_session
+                            && self.lookup_server_probe(address, &ep.http_base).is_none()))
+                {
+                    let norm_key = normalize_http_base_key(&ep.http_base);
+                    let duplicate = self
+                        .launch_preflight_in_flight
+                        .as_ref()
+                        .is_some_and(|(k, at)| {
+                            k == &norm_key && at.elapsed() < Duration::from_secs(4)
                         });
+                    if duplicate {
                         return;
                     }
+                    self.launch_preflight_in_flight = Some((norm_key, Instant::now()));
+                    let tx = self.web_launcher.bg_tx.clone();
+                    let addr_owned = address.to_string();
+                    let http_base_owned = ep.http_base.clone();
+                    let player_owned = player_name.map(str::to_string);
+                    let title_owned = title.map(str::to_string);
+                    let ep_clone = ep.clone();
+                    self.rt.spawn_blocking(move || {
+                        let (auth_config, reachable) =
+                            fetch_auth_config_fast(&ep_clone, Duration::from_secs(3));
+                        let _ = tx.send(WebLauncherBgMsg::LaunchPreflight {
+                            address: addr_owned,
+                            http_base: http_base_owned,
+                            player_name: player_owned,
+                            title: title_owned,
+                            auth_config,
+                            reachable,
+                        });
+                    });
+                    return;
+                }
 
-                    let auth_required = self.server_requires_login(address, &ep.http_base);
-                    let passport_hub_enabled = self
+                if !has_cached_session {
+                    let probe_auth = self
                         .lookup_server_probe(address, &ep.http_base)
-                        .and_then(|p| p.auth_config.as_ref())
-                        .and_then(|a| a.passport_hub.as_ref())
-                        .is_some_and(|ph| ph.enabled);
+                        .and_then(|p| p.auth_config.as_ref());
+                    let known_legacy =
+                        probe_auth.is_some_and(|a| a.mode.eq_ignore_ascii_case("legacy"));
+                    let auth_required = self.server_requires_login(address, &ep.http_base);
+                    let passport_hub_enabled = !known_legacy
+                        && !(is_loopback_http && !auth_required)
+                        && probe_auth
+                            .and_then(|a| a.passport_hub.as_ref())
+                            .is_some_and(|ph| ph.enabled);
                     if passport_hub_enabled {
                         if let Some(passport) = self
                             .config
@@ -6314,6 +6410,13 @@ impl DmrunApp {
         }
         match parse_address(trimmed) {
             Ok(ParsedAddress::Dmrun(ep)) => {
+                let is_loopback_http = is_loopback_http_url(&ep.http_base);
+                let known_legacy = self
+                    .lookup_server_probe(trimmed, &ep.http_base)
+                    .and_then(|p| p.auth_config.as_ref())
+                    .is_some_and(|a| a.mode.eq_ignore_ascii_case("legacy"));
+                let skip_cached_session = known_legacy
+                    || (is_loopback_http && !self.server_requires_login(trimmed, &ep.http_base));
                 let name_override = player_name
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -6325,7 +6428,11 @@ impl DmrunApp {
                 let mut resolved_token: Option<String> = None;
                 let save_res = self.mutate_config_persisted(|cfg| {
                     if let Some(name) = name_override.as_ref() {
-                        cfg.player_name = name.clone();
+                        // Do not clobber a user's saved multiplayer name when launching an
+                        // ephemeral loopback Live Mapping window with e.g. `Mapper`.
+                        if !is_loopback_http || cfg.player_name.trim().is_empty() {
+                            cfg.player_name = name.clone();
+                        }
                     }
                     cfg.recent_addresses
                         .retain(|a| !a.eq_ignore_ascii_case(trimmed));
@@ -6334,7 +6441,7 @@ impl DmrunApp {
                     if let Some(tok) = token_override.as_ref() {
                         cfg.session_tokens.insert(ep.http_base.clone(), tok.clone());
                         resolved_token = Some(tok.clone());
-                    } else {
+                    } else if !skip_cached_session {
                         resolved_token = cfg
                             .session_tokens
                             .get(&ep.http_base)
@@ -6346,6 +6453,10 @@ impl DmrunApp {
                     tracing::warn!("Atomic config save before spawning game window failed: {err}");
                 }
                 self.push_settings_state();
+                let effective_player = name_override
+                    .as_deref()
+                    .unwrap_or_else(|| self.config.player_name.trim())
+                    .to_string();
                 let resolved_title = title
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -6363,38 +6474,19 @@ impl DmrunApp {
                         return;
                     }
                 };
-                let mut cmd = std::process::Command::new(&exe);
-                cmd.arg("--game-window")
-                    .arg("--connect")
-                    .arg(trimmed)
-                    .arg("--title")
-                    .arg(&resolved_title);
-                if !self.config.player_name.trim().is_empty() {
-                    cmd.arg("--key").arg(self.config.player_name.trim());
-                }
-                if let Some(theme) = self.launch_opts.theme {
-                    match theme {
-                        ThemeMode::Dark => {
-                            cmd.args(["--theme", "dark"]);
-                        }
-                        ThemeMode::Light => {
-                            cmd.args(["--theme", "light"]);
-                        }
-                        ThemeMode::System => {}
-                    }
-                }
-                if self.launch_opts.radiance_cascades {
-                    cmd.arg("--radiance-cascades");
-                }
-                if self.launch_opts.require_discrete_gpu {
-                    cmd.arg("--require-discrete-gpu");
-                }
-
                 // Pass any session token strictly over stdin pipe (NEVER via CLI args).
                 let pass_stdin = resolved_token.is_some();
+                let args = build_game_window_args(
+                    trimmed,
+                    &resolved_title,
+                    &effective_player,
+                    &self.launch_opts,
+                    pass_stdin,
+                );
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(&args);
                 if pass_stdin {
-                    cmd.arg("--session-stdin")
-                        .stdin(std::process::Stdio::piped());
+                    cmd.stdin(std::process::Stdio::piped());
                 } else {
                     cmd.stdin(std::process::Stdio::null());
                 }
@@ -6408,7 +6500,7 @@ impl DmrunApp {
                                 use std::io::Write;
                                 let payload = SessionStdinPayload {
                                     session_token: resolved_token,
-                                    player_name: Some(self.config.player_name.clone()),
+                                    player_name: Some(effective_player.clone()),
                                     title: Some(resolved_title.clone()),
                                 };
                                 if let Ok(line) = serde_json::to_string(&payload) {
@@ -16564,5 +16656,74 @@ mod tests {
             .expect("failed silent reauth must set PendingLaunch");
         assert!(pending.in_place);
         assert_eq!(pending.http_base, ep.http_base);
+    }
+
+    #[test]
+    fn loopback_live_mapping_http_connects_in_legacy_mode_without_sso_or_stale_tokens() {
+        assert!(is_loopback_http_url("http://127.0.0.1:18380"));
+        assert!(is_loopback_http_url("http://127.0.0.1:18380/"));
+        assert!(is_loopback_http_url("http://localhost:18380"));
+        assert!(is_loopback_http_url("http://[::1]:18380"));
+        assert!(!is_loopback_http_url("https://127.0.0.1:18380"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.example:18380"));
+        assert!(!is_loopback_http_url("http://192.168.1.5:18380"));
+        assert!(!is_loopback_http_url("http://user:pass@127.0.0.1:18380"));
+
+        let ep = match parse_address("http://127.0.0.1:18380").unwrap() {
+            ParsedAddress::Dmrun(ep) => ep,
+            _ => unreachable!(),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.session_tokens
+            .insert(ep.http_base.clone(), "stale-loopback-tok".into());
+
+        // Spawned `--game-window` without `--session-stdin` for loopback HTTP must ignore stale
+        // session tokens so legacy `--key Mapper` connects without `session_expired` bounce.
+        let gw_legacy = LaunchOptions {
+            game_window: true,
+            session_stdin: false,
+            ..LaunchOptions::default()
+        };
+        assert_eq!(
+            resolve_initial_session_token(&gw_legacy, &ep, None, &cfg),
+            None
+        );
+        // Explicit stdin token (auth-enabled local server) is always honored.
+        assert_eq!(
+            resolve_initial_session_token(&gw_legacy, &ep, Some("fresh-tok"), &cfg).as_deref(),
+            Some("fresh-tok")
+        );
+        // Remote HTTPS endpoints still use cached session tokens.
+        let remote_ep = match parse_address("https://station.example.org/").unwrap() {
+            ParsedAddress::Dmrun(ep) => ep,
+            _ => unreachable!(),
+        };
+        cfg.session_tokens
+            .insert(remote_ep.http_base.clone(), "remote-tok".into());
+        assert_eq!(
+            resolve_initial_session_token(&gw_legacy, &remote_ep, None, &cfg).as_deref(),
+            Some("remote-tok")
+        );
+
+        let args = build_game_window_args(
+            "http://127.0.0.1:18380",
+            "DMRun Live Mapping",
+            "Mapper",
+            &LaunchOptions::default(),
+            false,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--game-window",
+                "--connect",
+                "http://127.0.0.1:18380",
+                "--title",
+                "DMRun Live Mapping",
+                "--key",
+                "Mapper",
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "--session-stdin"));
     }
 }

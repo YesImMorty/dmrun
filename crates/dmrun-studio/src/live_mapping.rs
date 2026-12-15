@@ -266,6 +266,12 @@ impl LiveMappingManager {
             ("POST", "capture") => {
                 self.proxy("POST", "/admin/map/capture", query, body, PATCH_CAPTURE_TIMEOUT)
             }
+            ("GET", "clients") => {
+                self.proxy("GET", "/admin/map/clients", query, &[], DEFAULT_PROXY_TIMEOUT)
+            }
+            ("POST", "control") => {
+                self.proxy("POST", "/admin/map/control", query, body, DEFAULT_PROXY_TIMEOUT)
+            }
             ("GET", "vv/tile") => {
                 self.proxy("GET", "/admin/vv/tile", query, &[], DEFAULT_PROXY_TIMEOUT)
             }
@@ -292,11 +298,14 @@ impl LiveMappingManager {
                 | "snapshot/restore"
                 | "patch"
                 | "capture"
+                | "control"
                 | "vv/set"
                 | "vv/spawn"
                 | "vv/delete",
             ) => StudioResponse::error(405, "POST required"),
-            (_, "status" | "vv/tile" | "vv/obj") => StudioResponse::error(405, "GET required"),
+            (_, "status" | "clients" | "vv/tile" | "vv/obj") => {
+                StudioResponse::error(405, "GET required")
+            }
             _ => StudioResponse::error(404, format!("unknown live mapping endpoint: {path}")),
         }
     }
@@ -1386,6 +1395,54 @@ mod tests {
                                 "region": body_json.get("region").cloned().unwrap_or(json!(null)),
                             }),
                         ),
+                        ("GET", "/admin/map/clients") => respond_json(
+                            req,
+                            200,
+                            json!({
+                                "ok": true,
+                                "paused": true,
+                                "tick": 42,
+                                "clients": [{
+                                    "ckey": "mapper",
+                                    "key": "Mapper",
+                                    "mob_id": 101,
+                                    "mob_path": "/mob/living/carbon/human",
+                                    "mob_name": "Mapper",
+                                    "x": 10,
+                                    "y": 12,
+                                    "z": 1,
+                                    "is_ghost": false,
+                                }],
+                            }),
+                        ),
+                        ("POST", "/admin/map/control") => {
+                            if body_json.get("ckey").and_then(Value::as_str) == Some("missing") {
+                                respond_json(
+                                    req,
+                                    409,
+                                    json!({
+                                        "ok": false,
+                                        "error": "no_connected_client",
+                                        "message": "No live client connected yet.",
+                                    }),
+                                );
+                            } else {
+                                respond_json(
+                                    req,
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "action": body_json.get("action").cloned().unwrap_or(json!("")),
+                                        "ckey": "mapper",
+                                        "mob_id": body_json.get("mob_id").cloned().unwrap_or(json!(202)),
+                                        "x": body_json.get("x").cloned().unwrap_or(json!(10)),
+                                        "y": body_json.get("y").cloned().unwrap_or(json!(12)),
+                                        "z": body_json.get("z").cloned().unwrap_or(json!(1)),
+                                        "paused": !body_json.get("resume").and_then(Value::as_bool).unwrap_or(false),
+                                    }),
+                                );
+                            }
+                        }
                         ("GET", "/admin/vv/tile") => respond_json(
                             req,
                             200,
@@ -1483,6 +1540,8 @@ mod tests {
             ("POST", "/api/v1/atelier/live/snapshot/restore", ""),
             ("POST", "/api/v1/atelier/live/patch", ""),
             ("POST", "/api/v1/atelier/live/capture", ""),
+            ("GET", "/api/v1/atelier/live/clients", ""),
+            ("POST", "/api/v1/atelier/live/control", ""),
             ("GET", "/api/v1/atelier/live/vv/tile", "x=1&y=2&z=1"),
             ("GET", "/api/v1/atelier/live/vv/obj", "id=0x1"),
             ("POST", "/api/v1/atelier/live/vv/set", ""),
@@ -1707,6 +1766,53 @@ mod tests {
             mgr.dispatch_http("POST", "/api/v1/atelier/live/capture", "", &cap_body, ws.path(), None);
         assert_eq!(cap.status, 200);
         assert_eq!(resp_json(&cap)["captured"], true);
+
+        // 5b. Live character clients + control proxy and 405 method guards.
+        let clients_resp =
+            mgr.dispatch_http("GET", "/api/v1/atelier/live/clients", "", b"", ws.path(), None);
+        assert_eq!(clients_resp.status, 200);
+        let clients_json = resp_json(&clients_resp);
+        assert_eq!(clients_json["ok"], true);
+        assert_eq!(clients_json["clients"][0]["ckey"], "mapper");
+        assert_eq!(
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/clients", "", b"{}", ws.path(), None)
+                .status,
+            405
+        );
+
+        let ctrl_body = serde_json::to_vec(&json!({
+            "action": "human",
+            "x": 14,
+            "y": 18,
+            "z": 1,
+            "resume": true,
+        }))
+        .unwrap();
+        let ctrl_resp =
+            mgr.dispatch_http("POST", "/api/v1/atelier/live/control", "", &ctrl_body, ws.path(), None);
+        assert_eq!(ctrl_resp.status, 200);
+        let ctrl_json = resp_json(&ctrl_resp);
+        assert_eq!(ctrl_json["action"], "human");
+        assert_eq!(ctrl_json["x"], 14);
+        assert_eq!(ctrl_json["paused"], false);
+
+        let ctrl_409_body =
+            serde_json::to_vec(&json!({ "action": "ghost", "ckey": "missing" })).unwrap();
+        let ctrl_409 = mgr.dispatch_http(
+            "POST",
+            "/api/v1/atelier/live/control",
+            "",
+            &ctrl_409_body,
+            ws.path(),
+            None,
+        );
+        assert_eq!(ctrl_409.status, 409);
+        assert_eq!(resp_json(&ctrl_409)["error"], "no_connected_client");
+        assert_eq!(
+            mgr.dispatch_http("GET", "/api/v1/atelier/live/control", "", b"", ws.path(), None)
+                .status,
+            405
+        );
 
         // 6. VV tile / obj (including verifying `?token=` stripping) + set / spawn / delete.
         let vv_tile = mgr.dispatch_http(
