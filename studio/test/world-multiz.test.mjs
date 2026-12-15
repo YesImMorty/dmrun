@@ -12,6 +12,8 @@ const { outputFiles } = buildSync({
       'export { MapDocument } from "./map-doc";',
       'export { parseDmmText, parseAllDmmZLevels } from "./dmm-client-parse";',
       'export { defaultLayerFilter } from "./layers";',
+      'export { AtlasManager } from "./atlas";',
+      'export { parseColorMatrix, transformPixels } from "./color-matrix";',
       'export { WebGLMapRenderer } from "./renderer-gl";',
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('../src/world/', import.meta.url)),
@@ -34,6 +36,7 @@ const {
   parseAllDmmZLevels,
   defaultLayerFilter,
   WebGLMapRenderer,
+  AtlasManager, parseColorMatrix, transformPixels,
 } = await import('data:text/javascript;base64,' + Buffer.from(moduleText).toString('base64'));
 
 test('MapDocument.mergeParsedMaps pads different dimensions and round-trips multi-Z TGM', () => {
@@ -292,4 +295,95 @@ oo
   assert.equal(doc.hasOpenspaceTurf(3), true, 'Z3 has openspace');
 
   renderer.dispose();
+});
+
+test("saved and unedited Z levels remain isolated across edit, save, undo and redo", () => {
+  const doc = MapDocument.createBlank(2, 2, 2);
+  const old = doc.getStack(1, 1, 1);
+  const wall = [{ kind: "turf", path: "/turf/closed/wall", vars: [] }];
+  doc.setTileStack(1, 1, wall);
+  assert.deepEqual(doc.getOriginalStack(1, 1), old);
+  assert.deepEqual(doc.getStack(1, 1, 2), old);
+  doc.markSaved();
+  doc.undo();
+  assert.deepEqual(doc.getStack(1, 1), old);
+  assert.deepEqual(doc.getOriginalStack(1, 1), wall);
+  assert.equal(doc.totalChangedTiles, 1);
+  doc.redo();
+  assert.equal(doc.totalChangedTiles, 0);
+  assert.throws(() => MapDocument.createBlank(4096, 4096, 2), /browser limit/);
+  const sparse = '"a" = (/turf/open/floor)\n(4096,1,1) = {"\na\n"}\n(1,4096,2) = {"\na\n"}';
+  assert.throws(() => MapDocument.mergeParsedMaps([{ name: "sparse.dmm", text: sparse }]), /browser limit/);
+});
+
+test("DM color matrices preserve source alpha and procedural fallback respects inherited plane", () => {
+  const data = new Uint8ClampedArray([200, 40, 10, 128]);
+  transformPixels(data, parseColorMatrix("list(0,0,1, 0,1,0, 1,0,0)"));
+  assert.deepEqual([...data], [10, 40, 200, 128]);
+  transformPixels(data, parseColorMatrix("list(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,.5, 1,0,0,0)"));
+  assert.deepEqual([...data], [255, 40, 200, 64]);
+  assert.equal(parseColorMatrix("list(1,2,bad)"), undefined);
+  const atlas = new AtlasManager(() => {});
+  atlas.setIndex({ types: { "/turf/open/floor": { kind: "turf", plane: -7, alpha: 128, layer: 2.5 } } });
+  const tile = { path: "/turf/open/floor/iron", kind: "turf", vars: [] };
+  const visual = atlas.resolveVisual(tile);
+  assert.equal(visual.plane, -7);
+  assert.equal(visual.layer, 2.5);
+  assert.equal(visual.color[3], 128 / 255);
+  assert.equal(atlas.resolveVisual({ ...tile, vars: [{ key: "plane", value: "0" }] }).plane, 0);
+  atlas.dispose();
+});
+
+test("hover reuses tile resolution and edits, layer filters and atlas changes invalidate it", () => {
+  let calls = 0, invalidate;
+  const atlas = {
+    getIndex() {},
+    watch(fn) { invalidate = fn; return () => { invalidate = undefined; }; },
+    resolveVisual() { calls++; },
+  };
+  const ctx = { save() {}, restore() {}, fillRect() {}, strokeRect() {} };
+  const canvas = { clientWidth: 64, clientHeight: 64, getContext: type => type === "2d" ? ctx : null };
+  const renderer = new WebGLMapRenderer(canvas, atlas);
+  const doc = MapDocument.createBlank(2, 2);
+  const opts = { camera: { x: 1.5, y: 1.5, zoom: 32 }, filter: defaultLayerFilter(), grid: false };
+  renderer.render(doc, opts);
+  assert.equal(calls, 1);
+  renderer.render(doc, { ...opts, hover: { x: 1, y: 2, color: "hover" } });
+  assert.equal(calls, 1);
+  invalidate();
+  renderer.render(doc, opts);
+  assert.equal(calls, 2);
+  opts.filter.visible.turf = false;
+  renderer.render(doc, opts);
+  opts.filter.visible.turf = true;
+  renderer.render(doc, opts);
+  assert.equal(calls, 3);
+  doc.setTileStack(1, 1, [{ kind: "turf", path: "/turf/open/space", vars: [] }]);
+  renderer.render(doc, opts);
+  assert.equal(calls, 5);
+  renderer.dispose();
+  assert.equal(invalidate, undefined);
+});
+
+test("atlas evicts by decoded pixels and avoids reloading victims until the viewport changes", () => {
+  const atlas = new AtlasManager(() => {});
+  const evicted = [];
+  atlas.onEvict(src => evicted.push(src));
+  const sheet = path => ({
+    path, image: { path }, meta: { sheet_width: 8192, sheet_height: 4096 }, sprites: new Map(),
+  });
+  atlas.beginViewport("a");
+  atlas.insertSheetLru(sheet("one.dmi"));
+  atlas.insertSheetLru(sheet("two.dmi"));
+  assert.equal(atlas.getStats().sheetsLoaded, 1);
+  assert.deepEqual(evicted.map(x => x.path), ["one.dmi"]);
+  let requests = 0;
+  atlas.loadSheet = async () => { requests++; };
+  atlas.hasSheetState("one.dmi", "floor");
+  assert.equal(requests, 0);
+  atlas.beginViewport("b");
+  atlas.hasSheetState("one.dmi", "floor");
+  assert.equal(requests, 1);
+  atlas.dispose();
+  assert.deepEqual(evicted.map(x => x.path), ["one.dmi", "two.dmi"]);
 });

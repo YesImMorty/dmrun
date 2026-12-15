@@ -140,6 +140,8 @@ impl LogHub {
 }
 
 struct ManagedChild {
+    #[cfg(windows)]
+    job: Mutex<Option<crate::job::Job>>,
     generation: u64,
     pid: u32,
     stop_requested: Arc<AtomicBool>,
@@ -357,6 +359,10 @@ impl Supervisor {
 
         workspace.verify(&worktree).context("managed checkout changed before startup")?;
         workspace.pass_to(&mut cmd)?;
+        #[cfg(windows)]
+        let (mut child, job) = crate::job::spawn(&mut cmd)
+            .with_context(|| format!("failed to spawn {}", dmrun_bin.display()))?;
+        #[cfg(not(windows))]
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", dmrun_bin.display()))?;
@@ -369,6 +375,8 @@ impl Supervisor {
         let child_slot = Arc::new(Mutex::new(Some(child)));
 
         let managed = Arc::new(ManagedChild {
+            #[cfg(windows)]
+            job: Mutex::new(Some(job)),
             generation,
             pid,
             stop_requested: stop_requested.clone(),
@@ -444,6 +452,8 @@ impl Supervisor {
                     thread::sleep(Duration::from_millis(75));
                 };
 
+                #[cfg(windows)]
+                managed.job.lock().unwrap().take();
                 // Do not take a pending restart from a checkout being replaced.
                 let deployment = sup.deployment_lock(&id_owned);
                 let _guard = deployment.lock().unwrap();
@@ -585,7 +595,16 @@ impl Supervisor {
             }
         }
 
-        let deadline = Instant::now() + Duration::from_millis(STOP_GRACE_MS);
+        #[cfg(windows)]
+        let signalled = {
+            use std::io::Write;
+            let mut slot = managed.child.lock().unwrap();
+            slot.as_mut().and_then(|c| c.stdin.as_mut())
+                .is_some_and(|pipe| pipe.write_all(b"stop\n").is_ok())
+        };
+        #[cfg(not(windows))]
+        let signalled = true;
+        let deadline = Instant::now() + Duration::from_millis(if signalled { STOP_GRACE_MS } else { 0 });
         loop {
             let done = {
                 let mut guard = managed.child.lock().unwrap();
@@ -626,6 +645,8 @@ impl Supervisor {
             r.runtime.telemetry = None;
         });
         self.processes.lock().unwrap().remove(instance_id);
+        #[cfg(windows)]
+        managed.job.lock().unwrap().take();
         managed.workspace.lock().unwrap().take();
         self.push_studio_log(instance_id, format!("stopped pid {}", managed.pid));
         Ok(true)
@@ -700,6 +721,9 @@ impl Supervisor {
             format!("prewarming cache for {} ({})", rec.config.id, rec.config.dme_path),
         );
         let t0 = Instant::now();
+        #[cfg(windows)]
+        let output = crate::job::output(&mut cmd)?;
+        #[cfg(not(windows))]
         let output = cmd
             .output()
             .with_context(|| format!("spawn prewarm {}", dmrun_bin.display()))?;
@@ -754,7 +778,10 @@ impl Supervisor {
             let Ok(_guard) = lock.try_lock() else { continue };
             let Some(rec) = self.store.get(&id) else { continue };
             let base = instance_http_base(&rec.config);
-            let current = poll_instance_telemetry(&agent, &base, rec.runtime.pid);
+            let mut current = poll_instance_telemetry(&agent, &base, rec.runtime.pid);
+            if let Some(sample) = current.as_mut() {
+                supplement_standby(&agent, &rec.config, sample);
+            }
             let recovered = rec.runtime.deployment.phase == "recovering"
                 && rec.runtime.telemetry.as_ref().zip(current.as_ref())
                     .is_some_and(|(prev, next)| confirmed_recovery(prev, next));
@@ -837,6 +864,8 @@ fn build_prewarm_command(
     // run-only options such as replay, snapshot and network flags.
     let run = build_run_command(dmrun_bin, worktree, config);
     let mut cmd = Command::new(dmrun_bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.current_dir(worktree).arg("prewarm").arg(resolve_dme_arg(worktree, &config.dme_path));
     let mut args = run.get_args().skip(2);
     while let Some(arg) = args.next() {
@@ -870,6 +899,8 @@ pub fn build_run_command(
 ) -> Command {
     let dme_arg = resolve_dme_arg(worktree_dir, &config.dme_path);
     let mut cmd = Command::new(dmrun_bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.arg("run")
         .arg(&dme_arg)
         .arg("--http")
@@ -973,6 +1004,17 @@ pub fn instance_http_base(config: &InstanceConfig) -> String {
     format!("http://{host}:{}", config.http_port)
 }
 
+/// A managed round request must never forward credentials to an arbitrary host.
+pub(super) fn round_http_base(config: &InstanceConfig) -> Option<String> {
+    let base = instance_http_base(config);
+    let authority = base.strip_prefix("http://")?;
+    if authority == format!("localhost:{}", config.http_port) {
+        return Some(format!("http://127.0.0.1:{}", config.http_port));
+    }
+    let addr = authority.parse::<std::net::SocketAddr>().ok()?;
+    addr.ip().is_loopback().then_some(base)
+}
+
 fn resolve_dme_arg(worktree_dir: &Path, dme_path: &str) -> PathBuf {
     let p = Path::new(dme_path);
     if p.is_absolute() {
@@ -1006,6 +1048,34 @@ fn poll_instance_telemetry(agent: &ureq::Agent, base: &str, pid: Option<u32>) ->
     let ready = get_json_opt(agent, &format!("{base}/readyz"));
     let status = get_json_opt(agent, &format!("{base}/status"));
     decode_telemetry(health, ready, status, pid)
+}
+
+// Dashboard data only. Keep optional metrics out of the deployment probes
+// and never use them as evidence of readiness, idleness or a successful swap.
+fn supplement_standby(agent: &ureq::Agent, config: &InstanceConfig, sample: &mut LiveTelemetry) {
+    use std::io::Read;
+    let status = sample.raw_status.get_or_insert_with(|| serde_json::json!({}));
+    if !status.is_object() || ["warm_standby", "warm_standby_state", "warmStandby", "next_round_standby"]
+        .iter().any(|key| !status[*key].is_null()) {
+        return;
+    }
+    let Some(base) = round_http_base(config) else { return };
+    let mut request = agent.get(&format!("{base}/metrics")).timeout(Duration::from_millis(300));
+    if let Some(token) = config.extra_env.get("DMRUN_METRICS_TOKEN").filter(|s| !s.is_empty()) {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let Ok(response) = request.call() else { return };
+    if response.status() != 200 { return; }
+    let mut text = String::new();
+    if response.into_reader().take(64 * 1024).read_to_string(&mut text).is_err() { return; }
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(' ') else { continue };
+        if let ("dmrun_warm_standby_state" | "dmrun_warm_standby_bytes", Ok(value)) =
+            (key, value.parse::<u64>())
+        {
+            status[&key["dmrun_".len()..]] = value.into();
+        }
+    }
 }
 
 fn decode_telemetry(
@@ -1292,6 +1362,33 @@ mod tests {
         assert_eq!(received.stream, "stderr");
         assert_eq!(received.text, "live-event");
         assert_eq!(received.seq, 2051);
+    }
+
+    #[test]
+    fn standby_metrics_are_loopback_only_and_do_not_authorize_readiness() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut config: InstanceConfig = serde_json::from_value(serde_json::json!({
+            "id":"test", "name":"Test", "http_port":server.server_addr().to_ip().unwrap().port(),
+            "extra_env":{"DMRUN_METRICS_TOKEN":"metrics-only"}, "admin_token":"private"
+        })).unwrap();
+        let worker = thread::spawn(move || {
+            let req = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(req.url(), "/metrics");
+            assert!(req.headers().iter().any(|h|
+                h.field.equiv("Authorization") && h.value.as_str() == "Bearer metrics-only"));
+            req.respond(tiny_http::Response::from_string(
+                "# TYPE dmrun_warm_standby_state gauge\ndmrun_warm_standby_state 2\ndmrun_warm_standby_bytes 500\ndmrun_up 1\n"
+            )).unwrap();
+        });
+        let mut sample = LiveTelemetry::default();
+        supplement_standby(&ureq::agent(), &config, &mut sample);
+        worker.join().unwrap();
+        assert_eq!(sample.raw_status, Some(serde_json::json!({
+            "warm_standby_state":2, "warm_standby_bytes":500
+        })));
+        assert!(!sample.ready && !sample.readiness_verified && !sample.idle_verified);
+        config.bind_addr = "example.org".into();
+        assert!(round_http_base(&config).is_none());
     }
 
     #[test]

@@ -60,20 +60,34 @@ export class ViewAppearances {
   }
 }
 
-function expandOrder(previous: number[], runs: (number | [number, number])[] | null | undefined, legacy: number[]): number[] {
-  if (runs === undefined) return legacy;
-  if (runs === null) return previous;
-  const next: number[] = [];
+const MAX_ORDER_IDS = 1 << 20;
+
+export function expandOrder(previous: number[], runs: (number | [number, number])[] | null | undefined, legacy: number[] = []): number[] {
+  if (runs == null) {
+    const source = runs === null ? previous : legacy;
+    if (source.length > MAX_ORDER_IDS) throw new Error('View order exceeds limit');
+    return source;
+  }
+  // Validate the entire stream before expanding overlapping copies.
+  let count = 0;
   for (const part of runs) {
     if (typeof part === 'number') {
-      next.push(part);
+      if (!Number.isSafeInteger(part) || part < 0) throw new Error('Invalid view order ID');
+      count++;
     } else {
+      if (!Array.isArray(part) || part.length !== 2) throw new Error('Invalid view order range');
       const [start, length] = part;
-      if (!Number.isInteger(start) || !Number.isInteger(length) || start < 0 || length <= 0 || start + length > previous.length) {
+      if (!Number.isInteger(start) || !Number.isInteger(length) || start < 0 || length <= 0 || start + length > previous.length)
         throw new Error('Invalid view order range');
-      }
-      for (let i = start; i < start + length; i++) next.push(previous[i]);
+      count += length;
     }
+    if (count > MAX_ORDER_IDS) throw new Error('View order exceeds limit');
+  }
+  const next = new Array<number>(count);
+  let index = 0;
+  for (const part of runs) {
+    if (typeof part === 'number') next[index++] = part;
+    else for (let i = 0; i < part[1]; i++) next[index++] = previous[part[0] + i];
   }
   return next;
 }
@@ -122,18 +136,14 @@ export function applyPoses(atoms: Atom[], poses: PoseDelta[] | undefined): Atom[
     const oldStep = oldApp.step ?? [0, 0];
     const basePx = (oldApp.x ?? 0) - oldStep[0];
     const basePy = (oldApp.y ?? 0) - oldStep[1];
-    const app: App = { ...oldApp, d: dir };
-    if (sx !== 0 || sy !== 0) app.step = [sx, sy];
-    else delete app.step;
-    const nx = basePx + sx;
-    if (nx !== 0) app.x = nx;
-    else delete app.x;
-    const ny = basePy + sy;
-    if (ny !== 0) app.y = ny;
-    else delete app.y;
+    const { step: _step, x: _x, y: _y, ...rest } = oldApp;
+    const app: App = { ...rest, d: dir };
+    if (sx || sy) app.step = [sx, sy];
+    if (basePx + sx) app.x = basePx + sx;
+    if (basePy + sy) app.y = basePy + sy;
     const updated: Atom = [row[0], x, y, row[3], row[4], app];
     if (row.length > 7) {
-      updated[6] = glide !== 0 ? glide : (row[6] ?? 0);
+      updated[6] = glide;
       for (let i = 7; i < row.length; i++) (updated as unknown[])[i] = (row as unknown[])[i];
     } else if (glide !== 0) {
       updated[6] = glide;

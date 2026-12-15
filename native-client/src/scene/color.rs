@@ -3,13 +3,7 @@ use crate::protocol::{WireColor, WireColorEntry};
 /// Row-major BYOND 4×5 color matrix (4 input rows × 4 output channels + 1 constant row).
 pub type ColorMatrix = [f32; 20];
 
-pub const COLOR_IDENTITY: ColorMatrix = [
-    1.0, 0.0, 0.0, 0.0, // R row
-    0.0, 1.0, 0.0, 0.0, // G row
-    0.0, 0.0, 1.0, 0.0, // B row
-    0.0, 0.0, 0.0, 1.0, // A row
-    0.0, 0.0, 0.0, 0.0, // Constant offset row
-];
+pub use dmrun_client_core::scene_math::COLOR_IDENTITY;
 
 pub fn parse_hex_color(value: &str) -> Option<Vec<f32>> {
     let raw = value.strip_prefix('#').unwrap_or(value);
@@ -116,16 +110,23 @@ pub fn compose_color_matrices(matrices: &[ColorMatrix]) -> ColorMatrix {
 
 /// Apply a BYOND color matrix to a single straight-alpha RGBA8 pixel.
 pub fn apply_color_matrix_rgba(px: &mut [u8; 4], m: &ColorMatrix) {
-    let r = f32::from(px[0]) / 255.0;
-    let g = f32::from(px[1]) / 255.0;
-    let b = f32::from(px[2]) / 255.0;
-    let a = f32::from(px[3]) / 255.0;
-    let nr = (r * m[0] + g * m[4] + b * m[8] + a * m[12] + m[16]).clamp(0.0, 1.0);
-    let ng = (r * m[1] + g * m[5] + b * m[9] + a * m[13] + m[17]).clamp(0.0, 1.0);
-    let nb = (r * m[2] + g * m[6] + b * m[10] + a * m[14] + m[18]).clamp(0.0, 1.0);
-    let na = (r * m[3] + g * m[7] + b * m[11] + a * m[15] + m[19]).clamp(0.0, 1.0);
-    px[0] = (nr * 255.0).round() as u8;
-    px[1] = (ng * 255.0).round() as u8;
-    px[2] = (nb * 255.0).round() as u8;
-    px[3] = (na * 255.0).round() as u8;
+    apply_color_chain_rgba(px, std::slice::from_ref(m));
+}
+
+/// Clamp every straight-alpha stage, retaining invisible RGB until final quantization.
+pub fn apply_color_chain_rgba(px: &mut [u8; 4], matrices: &[ColorMatrix]) {
+    let rgba = px.map(|v| f32::from(v) / 255.);
+    *px = dmrun_client_core::scene_math::apply_color_matrix_chain(rgba, matrices, true)
+        .map(|v| (v * 255.).round() as u8);
+}
+
+#[test]
+fn cutoff_stages_cannot_be_folded() {
+    let mut low = COLOR_IDENTITY;
+    let mut high = COLOR_IDENTITY;
+    low[16] = -0.2;
+    high[16] = 0.2;
+    let mut px = [0; 4];
+    apply_color_chain_rgba(&mut px, &[low, high]);
+    assert_eq!(px, [51, 0, 0, 0]);
 }

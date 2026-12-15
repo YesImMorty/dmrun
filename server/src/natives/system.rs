@@ -342,7 +342,7 @@ impl Vm {
             return None;
         }
         // Ensure the resource is registered in the VM resource reference table.
-        self.resource_refs.borrow_mut().intern(&SharedName::from(path));
+        self.resource_refs.borrow_mut().intern(&ResourceName::from(path));
         Some(candidate)
     }
 
@@ -440,6 +440,7 @@ impl Vm {
             // shell(command): only in trusted mode (--trusted), as in DreamDaemon;
             // the exit code, or null when it cannot run. shell() asks if allowed.
             "shell" => {
+                if self.standby_mode && !a.is_empty() {crate::standby::request_reboot()}
                 if a.is_empty() {
                     Value::bool(crate::trusted())
                 } else if !crate::trusted() {
@@ -455,6 +456,7 @@ impl Vm {
             // startup(file, port, options...): another server (trusted mode
             // only); its address, or null.
             "startup" => {
+                if self.standby_mode {crate::standby::request_reboot()}
                 if !crate::trusted() {
                     self.warn_once("startup", "startup() needs --trusted (DreamDaemon's -trusted)");
                     return Ok(Some(Value::Null));
@@ -493,9 +495,11 @@ impl Vm {
         if name != "shutdown" {
             return Ok(None);
         }
+        if self.standby_mode {crate::standby::request_reboot()}
         if self.defer_savefile_exit(false) { return Ok(Some(Value::Null)); }
         self.flush_extension_audit();
         self.flush_savefiles_at_exit()?;
+        self.finalize_recordings()?;
         crate::exit_world(0, None)
     }
 

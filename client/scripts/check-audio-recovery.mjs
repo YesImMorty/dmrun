@@ -40,7 +40,7 @@ try {
     if (pathname === '/') return route.fulfill({
       contentType: 'text/html', body: '<button>Activate</button>',
     });
-    if (pathname === '/sound.js' || pathname === '/server-path.js') {
+    if (['/sound.js', '/server-path.js', '/acoustics.js', '/acoustic-hud.js', '/sight-grid.js'].includes(pathname)) {
       const body = readFileSync(new URL('../dist' + pathname, import.meta.url));
       return route.fulfill({ contentType: 'text/javascript', body });
     }

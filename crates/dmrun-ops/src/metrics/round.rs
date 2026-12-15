@@ -57,6 +57,12 @@ struct Totals {
 
 #[derive(Default)]
 pub struct RoundMetrics {
+    // Process counter, with a per-promotion rolling window. Only the game
+    // thread writes samples. Scrapers compute the median off the tick path.
+    returns: AtomicU64,
+    window_len: AtomicU64,
+    last_ms: AtomicU64,
+    samples: [[AtomicU64; 32]; 16],
     milestones_us: [AtomicU64; 7],
     phases: [Totals; 4],
 }
@@ -66,6 +72,36 @@ fn micros(value: Duration) -> u64 {
 }
 
 impl RoundMetrics {
+    pub fn reset(&self) {
+        self.window_len.store(0, Relaxed);
+        self.last_ms.store(0, Relaxed);
+        for t in &self.milestones_us {
+            t.store(0, Relaxed);
+        }
+        for p in &self.phases {
+            for t in [
+                &p.ticks,
+                &p.overruns,
+                &p.work_us,
+                &p.input_us,
+                &p.vm_us,
+                &p.views_us,
+                &p.max_work_us,
+                &p.max_input_wait_us,
+            ] {
+                t.store(0, Relaxed);
+            }
+        }
+    }
+    pub fn warm_return(&self, elapsed: Duration) {
+        let ms = elapsed.as_millis() as u64;
+        let i = self.window_len.load(Relaxed) as usize % 512;
+        self.samples[i / 32][i % 32].store(ms, Relaxed);
+        self.last_ms.store(ms, Relaxed);
+        self.window_len.fetch_add(1, Relaxed);
+        self.returns.fetch_add(1, Relaxed);
+    }
+
     pub fn mark(&self, stage: Startup, elapsed: Duration) {
         // Zero means the milestone hasn't been reached.
         self.milestones_us[stage as usize].store(micros(elapsed).max(1), Relaxed);
@@ -82,8 +118,7 @@ impl RoundMetrics {
         p.vm_us.fetch_add(micros(tick.vm), Relaxed);
         p.views_us.fetch_add(micros(tick.views), Relaxed);
         p.max_work_us.fetch_max(micros(tick.work), Relaxed);
-        p.max_input_wait_us
-            .fetch_max(micros(tick.max_input_wait), Relaxed);
+        p.max_input_wait_us.fetch_max(micros(tick.max_input_wait), Relaxed);
     }
 
     /// Small, fixed-cardinality overview for a managed Studio child. No
@@ -108,6 +143,22 @@ impl RoundMetrics {
     }
 
     pub(super) fn render(&self, out: &mut String) {
+        let n = self.window_len.load(Relaxed).min(512) as usize;
+        let mut samples: Vec<_> = self.samples.iter().flatten().take(n).map(|x| x.load(Relaxed)).collect();
+        samples.sort_unstable();
+        let median = if n == 0 {
+            0
+        } else {
+            samples[(n - 1) / 2].midpoint(samples[n / 2])
+        };
+        for (name, kind, value) in [
+            ("returns_total", "counter", self.returns.load(Relaxed)),
+            ("last_ms", "gauge", self.last_ms.load(Relaxed)),
+            ("median_ms", "gauge", median),
+        ] {
+            let _ = writeln!(out, "# TYPE dmrun_warm_rejoin_{name} {kind}");
+            let _ = writeln!(out, "dmrun_warm_rejoin_{name} {value}");
+        }
         // Plain names also work with the launcher's legacy two-column parser.
         for (stage, name) in [
             (Startup::Parsed, "parsed"),
@@ -151,6 +202,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn return_latency_window_is_round_scoped() {
+        let m = RoundMetrics::default();
+        for ms in [200, 100, 600] {
+            m.warm_return(Duration::from_millis(ms));
+        }
+        let mut out = String::new();
+        m.render(&mut out);
+        assert!(out.contains("dmrun_warm_rejoin_last_ms 600\n"));
+        assert!(out.contains("dmrun_warm_rejoin_median_ms 200\n"));
+        m.reset();
+        out.clear();
+        m.render(&mut out);
+        assert!(out.contains("dmrun_warm_rejoin_returns_total 3\n"));
+        assert!(out.contains("dmrun_warm_rejoin_median_ms 0\n"));
+    }
+
+    #[test]
     fn separates_fast_init_two_full_minutes_and_steady_with_actual_budgets() {
         let metrics = RoundMetrics::default();
         for (elapsed, phase, budget) in [
@@ -191,10 +259,7 @@ mod tests {
             "steady_ticks_total 1",
             "steady_overruns_total 0",
         ] {
-            assert!(
-                text.contains(&format!("dmrun_round_{expected}\n")),
-                "{expected}"
-            );
+            assert!(text.contains(&format!("dmrun_round_{expected}\n")), "{expected}");
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::protocol::{HttpClient, ServerEndpoint};
 use crate::render::maptext::parse_skin_font_faces;
 use crate::scene::dmi::{DmiMetadata, parse_dmi_from_png};
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use ring::digest::{SHA256, digest};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -59,8 +59,9 @@ fn normalize_cache_path(raw: &str) -> String {
 /// Returns `true` when `path` contains a 32-char (128-bit) or 64-char (256-bit)
 /// hexadecimal content hash token (allowing immutable `/cache/` blobs to be cached safely).
 fn contains_hex_content_hash(path: &str) -> bool {
-    path.split(['/', '.', '_', '-'])
-        .any(|tok| (tok.len() == 32 || tok.len() == 64) && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+    path.split(['/', '.', '_', '-']).any(|tok| {
+        (tok.len() == 32 || tok.len() == 64) && tok.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// Bounded, crash-safe persistent on-disk raw-byte cache shared by `AssetManager`
@@ -414,7 +415,9 @@ struct FontFetchJob {
 
 struct AssetCacheInner {
     attached_http_base: Option<String>,
-    sheets: LruCache<String, Arc<DecodedSpriteSheet>>,
+    // Mark hits without taking a write lock. Eviction promotes recently read
+    // entries under the writer lock, in the order established by the LRU.
+    sheets: LruCache<String, (Arc<DecodedSpriteSheet>, AtomicBool)>,
     sheets_bytes: usize,
     max_ram_bytes: usize,
     in_flight: HashSet<String>,
@@ -432,7 +435,7 @@ impl AssetCacheInner {
     }
 
     fn pop_sheet(&mut self, key: &str) -> bool {
-        if let Some(removed) = self.sheets.pop(key) {
+        if let Some((removed, _)) = self.sheets.pop(key) {
             self.sheets_bytes = self.sheets_bytes.saturating_sub(removed.rgba.len());
             true
         } else {
@@ -440,24 +443,37 @@ impl AssetCacheInner {
         }
     }
 
-    fn put_sheet(&mut self, key: String, sheet: Arc<DecodedSpriteSheet>, enforce_byte_budget: bool) {
+    fn put_sheet(
+        &mut self,
+        key: String,
+        sheet: Arc<DecodedSpriteSheet>,
+        enforce_byte_budget: bool,
+    ) {
         let added = sheet.rgba.len();
-        if let Some(prev) = self.sheets.put(key, sheet) {
-            self.sheets_bytes = self.sheets_bytes.saturating_sub(prev.rgba.len());
+        if !self.pop_sheet(&key) && self.sheets.len() == self.sheets.cap().get() {
+            self.evict_cold_sheet();
         }
+        self.sheets.put(key, (sheet, AtomicBool::new(false)));
         self.sheets_bytes = self.sheets_bytes.saturating_add(added);
         if enforce_byte_budget {
             self.evict_to_ram_budget();
         }
     }
 
-    fn evict_to_ram_budget(&mut self) {
-        while self.sheets_bytes > self.max_ram_bytes && self.sheets.len() > 8 {
-            if let Some((_, evicted)) = self.sheets.pop_lru() {
-                self.sheets_bytes = self.sheets_bytes.saturating_sub(evicted.rgba.len());
-            } else {
+    fn evict_cold_sheet(&mut self) {
+        while let Some((key, (sheet, mut touched))) = self.sheets.pop_lru() {
+            if !*touched.get_mut() {
+                self.sheets_bytes = self.sheets_bytes.saturating_sub(sheet.rgba.len());
                 break;
             }
+            *touched.get_mut() = false;
+            self.sheets.put(key, (sheet, touched));
+        }
+    }
+
+    fn evict_to_ram_budget(&mut self) {
+        while self.sheets_bytes > self.max_ram_bytes && self.sheets.len() > 8 {
+            self.evict_cold_sheet();
         }
     }
 }
@@ -472,7 +488,7 @@ impl AssetCacheInner {
 /// `ReloadAssets` invalidation, in-flight deduplication, and monotonic revision tracking.
 #[derive(Clone)]
 pub struct AssetManager {
-    inner: Arc<Mutex<AssetCacheInner>>,
+    inner: Arc<RwLock<AssetCacheInner>>,
     revision: Arc<AtomicU64>,
     req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     font_req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FontFetchJob>>>>,
@@ -508,7 +524,7 @@ impl AssetManager {
     fn with_disk_cache_inner(capacity: usize, disk_cache: Option<Arc<DiskCache>>) -> Self {
         let cap = NonZeroUsize::new(capacity.max(16)).expect("non-zero cache capacity");
         Self {
-            inner: Arc::new(Mutex::new(AssetCacheInner {
+            inner: Arc::new(RwLock::new(AssetCacheInner {
                 attached_http_base: None,
                 sheets: LruCache::new(cap),
                 sheets_bytes: 0,
@@ -535,7 +551,7 @@ impl AssetManager {
     /// `endpoint.http_base`, clearing RAM caches only when switching to a different server URL.
     pub fn attach_endpoint(&self, rt: &tokio::runtime::Handle, endpoint: ServerEndpoint) {
         {
-            let mut guard = self.inner.lock();
+            let mut guard = self.inner.write();
             let switching_server = guard
                 .attached_http_base
                 .as_deref()
@@ -693,13 +709,13 @@ impl AssetManager {
     pub fn detach(&self) {
         *self.req_tx.lock() = None;
         *self.font_req_tx.lock() = None;
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.in_flight.clear();
         guard.fonts_in_flight.clear();
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.clear_sheets();
         guard.in_flight.clear();
         guard.failed.clear();
@@ -712,7 +728,7 @@ impl AssetManager {
 
     /// Invalidate all cached and failed assets (for full `ReloadAssets` with empty path list).
     pub fn invalidate_all(&self) {
-        let base = self.inner.lock().attached_http_base.clone();
+        let base = self.inner.read().attached_http_base.clone();
         self.clear();
         if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
             dc.remove_server(&base);
@@ -727,7 +743,7 @@ impl AssetManager {
             return;
         }
         let base = {
-            let mut guard = self.inner.lock();
+            let mut guard = self.inner.write();
             let mut changed = false;
             for raw in paths {
                 let norm = raw.replace('\\', "/");
@@ -767,14 +783,14 @@ impl AssetManager {
     /// Configure the decoded-RGBA sprite sheet RAM budget in bytes (immediately trimming LRU
     /// entries if current residency exceeds the new cap).
     pub fn set_ram_budget_bytes(&self, max_bytes: usize) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.max_ram_bytes = max_bytes.max(4 * 1024 * 1024);
         guard.evict_to_ram_budget();
     }
 
     /// Active decoded-RGBA sprite sheet RAM budget in bytes.
     pub fn ram_budget_bytes(&self) -> usize {
-        self.inner.lock().max_ram_bytes
+        self.inner.read().max_ram_bytes
     }
 
     pub fn revision(&self) -> u64 {
@@ -787,8 +803,19 @@ impl AssetManager {
         if path.is_empty() {
             return None;
         }
-        let mut guard = self.inner.lock();
-        if let Some(sheet) = guard.sheets.get(path) {
+        {
+            let guard = self.inner.read();
+            if let Some((sheet, touched)) = guard.sheets.peek(path) {
+                touched.store(true, Ordering::Relaxed);
+                return Some(Arc::clone(sheet));
+            }
+            if guard.in_flight.contains(path) {
+                return None;
+            }
+        }
+        // Recheck after upgrading to exclusive access; another requester may have won.
+        let mut guard = self.inner.write();
+        if let Some((sheet, _)) = guard.sheets.get(path) {
             return Some(Arc::clone(sheet));
         }
         if guard.in_flight.contains(path) {
@@ -834,7 +861,7 @@ impl AssetManager {
             return;
         };
 
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         if guard.fonts_loaded.contains(&norm) || guard.fonts_in_flight.contains(&norm) {
             return;
         }
@@ -867,13 +894,13 @@ impl AssetManager {
     /// Drain all newly downloaded font resources so the render thread can register them into
     /// `WgpuCompositor` / `MaptextEngine`.
     pub fn take_loaded_fonts(&self) -> Vec<LoadedFontResource> {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         std::mem::take(&mut guard.ready_fonts)
     }
 
     /// Directly queue a pre-loaded font resource (for embedded fixtures or unit tests).
     pub fn insert_loaded_font(&self, font: LoadedFontResource) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.fonts_in_flight.remove(&font.path);
         guard.fonts_failed.remove(&font.path);
         guard.fonts_loaded.insert(font.path.clone());
@@ -883,7 +910,7 @@ impl AssetManager {
 
     /// Directly insert a pre-decoded sheet (for embedded icons or unit tests).
     pub fn insert_sheet(&self, sheet: DecodedSpriteSheet) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.in_flight.remove(&sheet.path);
         guard.failed.remove(&sheet.path);
         guard.put_sheet(sheet.path.clone(), Arc::new(sheet), false);
@@ -891,16 +918,16 @@ impl AssetManager {
     }
 
     pub fn loaded_count(&self) -> usize {
-        self.inner.lock().sheets.len()
+        self.inner.read().sheets.len()
     }
 
     pub fn loaded_font_count(&self) -> usize {
-        self.inner.lock().fonts_loaded.len()
+        self.inner.read().fonts_loaded.len()
     }
 
     /// Returns `true` when `path` recently failed and is still cooling down (or exhausted retries).
     pub fn is_failed(&self, path: &str) -> bool {
-        let guard = self.inner.lock();
+        let guard = self.inner.write();
         guard
             .failed
             .get(path)
@@ -908,17 +935,17 @@ impl AssetManager {
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.inner.lock().in_flight.len()
+        self.inner.read().in_flight.len()
     }
 
     pub fn failed_count(&self) -> usize {
-        self.inner.lock().failed.len()
+        self.inner.read().failed.len()
     }
 
     /// Record a failed fetch attempt for unit testing retry backoff behavior.
     #[cfg(test)]
     pub fn mark_failed_at(&self, path: &str, now: Instant) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.in_flight.remove(path);
         let prev = guard.failed.get(path).copied();
         guard
@@ -1023,7 +1050,7 @@ fn try_load_font_from_disk_blocking(
     disk: &DiskCache,
     endpoint: &ServerEndpoint,
     job: FontFetchJob,
-    inner: &Arc<Mutex<AssetCacheInner>>,
+    inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
 ) -> bool {
     let cached = if let Some(sc) = job.cache_scope.as_deref().filter(|s| !s.is_empty()) {
@@ -1039,7 +1066,7 @@ fn try_load_font_from_disk_blocking(
         return false;
     };
 
-    let mut guard = inner.lock();
+    let mut guard = inner.write();
     if guard.attached_http_base.as_deref() != Some(endpoint.http_base.as_str()) {
         return true;
     }
@@ -1060,7 +1087,7 @@ fn load_font_http_blocking(
     http: &HttpClient,
     endpoint: &ServerEndpoint,
     job: FontFetchJob,
-    inner: &Arc<Mutex<AssetCacheInner>>,
+    inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
     disk: Option<&DiskCache>,
 ) -> bool {
@@ -1095,7 +1122,7 @@ fn load_font_http_blocking(
         }
     }
 
-    let mut guard = inner.lock();
+    let mut guard = inner.write();
     if guard.attached_http_base.as_deref() != Some(endpoint.http_base.as_str()) {
         return should_prune;
     }
@@ -1126,26 +1153,46 @@ fn load_batch_from_disk_blocking(
     disk: &DiskCache,
     endpoint: &ServerEndpoint,
     paths: Vec<String>,
-    inner: &Arc<Mutex<AssetCacheInner>>,
+    inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
 ) -> Vec<String> {
     let mut missed = Vec::new();
     let mut decoded_hits: Vec<(String, DecodedSpriteSheet)> = Vec::new();
 
-    for path in paths {
-        if let Some(raw) = disk.get(&endpoint.http_base, "rsc", &path, false) {
-            if let Some(sheet) = decode_sprite_sheet(&path, &raw) {
-                decoded_hits.push((path, sheet));
-                continue;
-            }
-            // Corrupt/truncated cached file: unlink and re-download cleanly.
-            disk.remove(&endpoint.http_base, "rsc", &path);
+    let decode = |path: &String| {
+        let raw = disk.get(&endpoint.http_base, "rsc", path, false)?;
+        let sheet = decode_sprite_sheet(path, &raw);
+        if sheet.is_none() {
+            disk.remove(&endpoint.http_base, "rsc", path);
         }
-        missed.push(path);
+        sheet
+    };
+    let mut results: Vec<_> = paths.iter().map(|_| None).collect();
+    let chunk = paths.len().div_ceil(4).max(8);
+    std::thread::scope(|scope| {
+        for (paths, results) in paths.chunks(chunk).zip(results.chunks_mut(chunk)) {
+            let work = move || {
+                for (path, out) in paths.iter().zip(results) {
+                    *out = decode(path);
+                }
+            };
+            if paths.len() < 8 {
+                work();
+            } else {
+                scope.spawn(work);
+            }
+        }
+    });
+    for (path, result) in paths.into_iter().zip(results) {
+        if let Some(sheet) = result {
+            decoded_hits.push((path, sheet));
+        } else {
+            missed.push(path);
+        }
     }
 
     if !decoded_hits.is_empty() {
-        let mut guard = inner.lock();
+        let mut guard = inner.write();
         if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
             for (path, sheet) in decoded_hits {
                 guard.in_flight.remove(&path);
@@ -1163,7 +1210,7 @@ fn load_batch_http_blocking(
     http: &HttpClient,
     endpoint: &ServerEndpoint,
     paths: &[String],
-    inner: &Arc<Mutex<AssetCacheInner>>,
+    inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
     disk: Option<&DiskCache>,
 ) -> bool {
@@ -1181,14 +1228,16 @@ fn load_batch_http_blocking(
             None => http.fetch_rsc(endpoint, path).ok(),
         };
 
-        let decoded = bytes.as_deref().and_then(|raw| decode_sprite_sheet(path, raw));
+        let decoded = bytes
+            .as_deref()
+            .and_then(|raw| decode_sprite_sheet(path, raw));
         if let (Some(raw), Some(_), Some(dc)) = (bytes.as_deref(), decoded.as_ref(), disk) {
             if dc.put(&endpoint.http_base, "rsc", path, false, raw) {
                 should_prune = true;
             }
         }
 
-        let mut guard = inner.lock();
+        let mut guard = inner.write();
         if guard.attached_http_base.as_deref() != Some(endpoint.http_base.as_str()) {
             continue;
         }
@@ -1261,9 +1310,8 @@ mod tests {
             },
         };
         mgr.inner
-            .lock()
-            .sheets
-            .put("icons/mob/human.dmi".to_string(), Arc::new(sheet));
+            .write()
+            .put_sheet("icons/mob/human.dmi".to_string(), Arc::new(sheet), false);
         assert!(mgr.get_or_request("icons/mob/human.dmi").is_some());
         let rev0 = mgr.revision();
 
@@ -1347,10 +1395,8 @@ mod tests {
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dmrun_test_{label}_{}_{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dmrun_test_{label}_{}_{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -1364,9 +1410,15 @@ mod tests {
             "modular_zh/modules/i18n/fonts/fusion_pixel_12px_zh_hans.ttf"
         ));
         assert!(!DiskCache::is_cacheable(false, "icons/mob/human.dmi?v=123"));
-        assert!(!DiskCache::is_cacheable(false, "icons/mob/human.dmi?token=secret"));
+        assert!(!DiskCache::is_cacheable(
+            false,
+            "icons/mob/human.dmi?token=secret"
+        ));
         assert!(!DiskCache::is_cacheable(true, "scope1/dynamic_map.png"));
-        assert!(!DiskCache::is_cacheable(false, "cache/scope1/dynamic_map.png"));
+        assert!(!DiskCache::is_cacheable(
+            false,
+            "cache/scope1/dynamic_map.png"
+        ));
         // Content-hashed /cache/ paths (32-char or 64-char hex) ARE cacheable!
         assert!(DiskCache::is_cacheable(
             true,
@@ -1535,14 +1587,30 @@ mod tests {
         // 2. Reconnect to SAME server: RAM cache MUST be preserved (zero clearing, zero HTTP!).
         mgr1.detach();
         mgr1.attach_endpoint(rt.handle(), ep_same.clone());
-        assert_eq!(mgr1.loaded_count(), 10, "same-server reconnect must retain RAM sheets");
-        assert_eq!(mgr1.loaded_font_count(), 1, "same-server reconnect must retain loaded fonts");
+        assert_eq!(
+            mgr1.loaded_count(),
+            10,
+            "same-server reconnect must retain RAM sheets"
+        );
+        assert_eq!(
+            mgr1.loaded_font_count(),
+            1,
+            "same-server reconnect must retain loaded fonts"
+        );
         assert!(mgr1.get_or_request("icons/s0.dmi").is_some());
 
         // 3. Switch to DIFFERENT server URL: RAM cache MUST be cleared!
         mgr1.attach_endpoint(rt.handle(), ep_other);
-        assert_eq!(mgr1.loaded_count(), 0, "switching servers must clear RAM sheets");
-        assert_eq!(mgr1.loaded_font_count(), 0, "switching servers must clear loaded fonts");
+        assert_eq!(
+            mgr1.loaded_count(),
+            0,
+            "switching servers must clear RAM sheets"
+        );
+        assert_eq!(
+            mgr1.loaded_font_count(),
+            0,
+            "switching servers must clear loaded fonts"
+        );
 
         // 4. Fresh AssetManager (cold restart) with same disk cache dir: ZERO HTTP requests!
         let mgr2 = AssetManager::with_disk_cache_dir(
@@ -1579,4 +1647,32 @@ mod tests {
         let _ = srv_thread.join();
         let _ = fs::remove_dir_all(&cache_dir);
     }
+}
+
+#[test]
+fn read_hits_protect_hot_sheets_at_capacity() {
+    let mgr = AssetManager::new(16);
+    let mut cache = mgr.inner.write();
+    let sheet = Arc::new(DecodedSpriteSheet {
+        path: "test".into(),
+        width: 1,
+        height: 1,
+        rgba: vec![255; 4],
+        meta: DmiMetadata {
+            version: "4.0".into(),
+            width: 1,
+            height: 1,
+            states: Default::default(),
+            total_frames: 1,
+        },
+    });
+    for i in 0..16 {
+        cache.put_sheet(i.to_string(), sheet.clone(), true);
+    }
+    drop(cache);
+    assert!(mgr.get_or_request("0").is_some());
+    let mut cache = mgr.inner.write();
+    cache.put_sheet("16".to_owned(), sheet, true);
+    assert_eq!(cache.sheets_bytes, 16 * 4);
+    assert!(cache.sheets.contains("0") && !cache.sheets.contains("1"));
 }

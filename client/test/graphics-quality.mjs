@@ -25,7 +25,8 @@ test('native world surfaces follow the saved resolution and reconstruction choic
   assert.ok(hasNativeWorldSurfaces(loadQuality({ getItem: () => saved })));
 
   const high = qualityPreset('high');
-  assert.equal(hasNativeWorldSurfaces(high), false);
+  assert.equal(hasNativeWorldSurfaces(high), true);
+  assert.equal(hasNativeWorldSurfaces(overrideQuality(high, 'antiAliasing', 'off')), false);
   assert.equal(hasNativeWorldSurfaces(overrideQuality(custom, 'resolutionScale', '125%')), false);
   assert.ok(hasNativeWorldSurfaces(overrideQuality(high, 'antiAliasing', 'xbr-lite')));
 });

@@ -2329,6 +2329,7 @@ impl Vm {
 
     /// new /savefile(filename, timeout)
     pub fn savefile_open(&mut self, id: ObjId, args: &[Value]) -> RtResult<()> {
+        if self.standby_mode && !matches!(args.first(),None|Some(Value::Null)){crate::standby::request_reboot()}
         // Reopening the same path may return the very same Rc.
         if let Some(h) = self.ext.sf.handles.get(&id) {
             if self.ext.sf.graphs.keys().any(|&(_, handle)| handle == id) {
@@ -2433,11 +2434,11 @@ impl Vm {
         if self.ext.sf.deferred_exit.is_none_or(|(owner, _)| owner != task) { return Ok(()); }
         let Some((_, reboot)) = self.ext.sf.deferred_exit.take() else { return Ok(()) };
         if reboot {
-            self.prepare_reboot()?;
-            crate::reboot()
+            crate::standby::request_reboot()
         }
         self.flush_extension_audit();
         self.flush_savefiles_at_exit()?;
+        self.finalize_recordings()?;
         crate::exit_world(0, None)
     }
 

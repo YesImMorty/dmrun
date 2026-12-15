@@ -1,0 +1,327 @@
+use super::archive::{Archive, POV_SINGLE_VIEW, Result};
+use crate::protocol::{DecodedView, SessionEvent, ViewAppearances, decode_dmrb_frame};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub const SPEEDS: [f64; 6] = [0.25, 0.5, 1., 2., 4., 8.];
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten().filter(|e| {
+        e.get("admin").is_none_or(|a| a != true)
+            && e.get("vis")
+                .is_none_or(|v| v.is_null() || v == 0 || v == "public")
+    })
+}
+fn coord(v: &Value) -> Result<i32> {
+    let n = v.as_i64().ok_or("Missing coordinate")?;
+    if n.abs_diff(0) > 10_000_000 {
+        return Err("Invalid coordinate".into());
+    }
+    Ok(n as i32)
+}
+#[derive(Default)]
+struct World {
+    chunks: HashMap<(i32, i32, i32), Vec<Value>>,
+    mobs: Vec<Value>,
+    pov: Option<DecodedView>,
+    wt: f64,
+}
+pub struct Player {
+    pub archive: Archive,
+    pub tick: u32,
+    pub playing: bool,
+    pub speed: f64,
+    pub camera: [i32; 3],
+    pub follow: Option<u64>,
+    world: World,
+    apps: ViewAppearances,
+    debt: f64,
+    segment: usize,
+    rows: Vec<Value>,
+    cursor: usize,
+    dirty: bool,
+}
+impl Player {
+    pub fn open(path: &str) -> Result<Self> {
+        let archive = Archive::open(path)?;
+        let h = &archive.header;
+        let camera = [
+            h.max_x.clamp(1, 10_000_000).div_ceil(2) as i32,
+            h.max_y.clamp(1, 10_000_000).div_ceil(2) as i32,
+            1,
+        ];
+        let tick = archive.index.segments[0].start_tick;
+        Ok(Self {
+            archive,
+            tick,
+            playing: true,
+            speed: 1.,
+            camera,
+            follow: None,
+            world: World::default(),
+            apps: ViewAppearances::new(),
+            debt: 0.,
+            segment: 0,
+            rows: vec![],
+            cursor: 0,
+            dirty: true,
+        })
+    }
+    pub fn last(&self) -> u32 {
+        self.archive.index.segments.last().unwrap().end_tick
+    }
+    pub fn status(&self) -> Value {
+        json!({
+            "playing": self.playing, "tick": self.tick, "speed": self.speed,
+            "first": self.archive.index.segments[0].start_tick, "last": self.last(),
+            "camera": self.camera, "z":self.camera[2], "max_z":self.archive.header.max_z,
+            "follow": self.follow, "pov":self.archive.flags & POV_SINGLE_VIEW != 0,
+            "mobs": self.world.mobs.iter().take(512)
+                .map(|m|json!({"id":m["id"],"name":m["name"]})).collect::<Vec<_>>()
+        })
+    }
+    pub fn public_markers(&self) -> Value {
+        Value::Array(
+            self.archive
+                .index
+                .markers
+                .iter()
+                .filter(|m| m["vis"].is_null() || m["vis"] == 0 || m["vis"] == "public")
+                .filter(|m| m["admin"] != true && m["tick"].is_u64())
+                .take(1024)
+                .map(|m| json!({"tick":m["tick"],"kind":m["kind"],"label":m["label"]}))
+                .collect(),
+        )
+    }
+    fn apply(&mut self, t: &Value, events: &mut Vec<SessionEvent>, emit: bool) -> Result<()> {
+        let w = &mut self.world;
+        w.wt = t["wt"].as_f64().unwrap_or(w.wt);
+        if self.archive.flags & POV_SINGLE_VIEW != 0 {
+            if let Some(packet) = t["pov_dmrb_b64"].as_str() {
+                let bytes = crate::webview_ipc::decode_base64(packet)?;
+                w.pov = Some(decode_dmrb_frame(&bytes, &mut self.apps)?);
+            } else if t["pov_view"].is_object() {
+                let mut v = t["pov_view"].clone();
+                if v["t"].is_null() {
+                    v["t"] = json!("view");
+                }
+                if v["screen"].is_null() {
+                    v["screen"] = json!([]);
+                }
+                w.pov = Some(self.apps.decode_view_json(&v)?);
+            }
+        } else {
+            for c in items(&t["chunks"]) {
+                let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
+                let rows: Vec<_> = items(&c["rows"]).cloned().collect();
+                if rows.is_empty() {
+                    w.chunks.remove(&key);
+                } else {
+                    w.chunks.insert(key, rows);
+                }
+            }
+            if t["mobs"].is_array() {
+                w.mobs = items(&t["mobs"]).cloned().collect();
+            }
+        }
+        if emit {
+            for msg in items(&t["chat"]) {
+                if let Some(text) = msg
+                    .as_str()
+                    .or_else(|| msg["text"].as_str())
+                    .or_else(|| msg["html"].as_str())
+                {
+                    events.push(SessionEvent::ChatOutput {
+                        control: None,
+                        text: text.into(),
+                    });
+                }
+            }
+            for v in items(&t["sounds"]) {
+                if let Ok(cue) = serde_json::from_value(v.get("cue").unwrap_or(v).clone()) {
+                    events.push(SessionEvent::Sound(cue));
+                }
+            }
+            for v in items(&t["flicks"]) {
+                if let Ok(flick) = serde_json::from_value(v.clone()) {
+                    events.push(SessionEvent::Flick(flick));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn slice(&mut self) -> Result<DecodedView> {
+        if self.archive.flags & POV_SINGLE_VIEW != 0 {
+            return self.world.pov.clone().ok_or("Missing POV snapshot".into());
+        }
+        if let Some(m) = self
+            .follow
+            .and_then(|id| self.world.mobs.iter().find(|m| m["id"] == id))
+        {
+            self.camera = [coord(&m["x"])?, coord(&m["y"])?, coord(&m["z"])?];
+        }
+        let [x, y, z] = self.camera;
+        let chunk = |c: i32| (c - 1).div_euclid(16);
+        let mut atoms = vec![];
+        for cy in chunk(y - 7)..=chunk(y + 7) {
+            for cx in chunk(x - 7)..=chunk(x + 7) {
+                if let Some(rows) = self.world.chunks.get(&(z, cx, cy)) {
+                    for row in rows {
+                        if coord(&row[1])?.abs_diff(x) <= 7 && coord(&row[2])?.abs_diff(y) <= 7 {
+                            atoms.push(row.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":[]});
+        Ok(self.apps.decode_view_json(&v)?)
+    }
+    fn advance_to(&mut self, target: u32, seek: bool) -> Result<Vec<SessionEvent>> {
+        let target = target.clamp(self.archive.index.segments[0].start_tick, self.last());
+        if seek || self.rows.is_empty() {
+            self.world = World::default();
+            self.apps = ViewAppearances::new();
+            self.segment = self.archive.keyframe(target);
+            self.rows = self.archive.segment(self.segment)?;
+            self.cursor = 0;
+            self.debt = 0.;
+        }
+        let mut out = vec![];
+        let mut changed = self.dirty || seek;
+        loop {
+            if self.cursor >= self.rows.len() {
+                if self
+                    .archive
+                    .index
+                    .segments
+                    .get(self.segment + 1)
+                    .is_none_or(|e| e.start_tick > target)
+                {
+                    break;
+                }
+                self.segment += 1;
+                self.rows = self.archive.segment(self.segment)?;
+                self.cursor = 0;
+                if self.archive.index.segments[self.segment].keyframe {
+                    self.world = World::default();
+                    self.apps = ViewAppearances::new();
+                }
+                continue;
+            }
+            let n = self.rows[self.cursor]["tick"]
+                .as_u64()
+                .ok_or("Invalid tick")? as u32;
+            if n > target {
+                break;
+            }
+            let t = self.rows[self.cursor].take();
+            self.cursor += 1;
+            changed = true;
+            self.apply(&t, &mut out, !seek || n == target)?;
+        }
+        self.tick = target;
+        if target == self.last() {
+            self.playing = false;
+        }
+        self.dirty = false;
+        if !changed {
+            return Ok(out);
+        }
+        let mut v = self.slice()?;
+        if !(0..=128).contains(&v.rx)
+            || !(0..=128).contains(&v.ry)
+            || v.cx.unsigned_abs() > 10_000_000
+            || v.cy.unsigned_abs() > 10_000_000
+            || v.atoms
+                .iter()
+                .any(|a| a.x.unsigned_abs() > 10_000_000 || a.y.unsigned_abs() > 10_000_000)
+        {
+            return Err("Invalid replay viewport".into());
+        }
+        v.wt = Some(self.world.wt);
+        out.insert(
+            0,
+            SessionEvent::Clock {
+                wt: self.world.wt,
+                tl: v.tl,
+            },
+        );
+        out.insert(1, SessionEvent::View(Box::new(v)));
+        Ok(out)
+    }
+    pub fn seek(&mut self, t: u32) -> Result<Vec<SessionEvent>> {
+        self.advance_to(t, true)
+    }
+    pub fn advance(&mut self, secs: f64) -> Result<Vec<SessionEvent>> {
+        if self.rows.is_empty() {
+            return self.seek(self.tick);
+        }
+        // Full-world segment ticks are simulation tick_count, often sparse
+        // when record_hz < world.fps. POV ticks use the recorder clock.
+        let rate = if self.archive.flags & POV_SINGLE_VIEW != 0 {
+            self.archive.header.record_hz
+        } else {
+            (10. / self.archive.header.tick_lag).min(1000.)
+        };
+        if self.playing {
+            self.debt += secs * self.speed * rate;
+        }
+        let steps = if self.playing {
+            (self.debt as u32).min(64)
+        } else {
+            0
+        };
+        if steps == 0 && !self.dirty {
+            return Ok(vec![]);
+        }
+        self.debt -= steps as f64;
+        self.advance_to(self.tick.saturating_add(steps), false)
+    }
+    pub fn control(&mut self, c: &Value) -> Result<Vec<SessionEvent>> {
+        let action = c["action"].as_str().unwrap_or("");
+        if self.archive.flags & POV_SINGLE_VIEW != 0
+            && matches!(action, "camera" | "follow" | "pan" | "z")
+        {
+            return Ok(vec![]);
+        }
+        match action {
+            "play" => self.playing = self.tick < self.last(),
+            "pause" => self.playing = false,
+            "speed" => {
+                if let Some(s) = c["speed"].as_f64().filter(|s| SPEEDS.contains(s)) {
+                    self.speed = s
+                }
+            }
+            "step" => {
+                self.playing = false;
+                return self.seek(
+                    self.tick
+                        .saturating_add_signed(coord(&c["delta"])?.signum()),
+                );
+            }
+            "seek" => return self.seek(c["tick"].as_u64().ok_or("Missing tick")?.try_into()?),
+            "follow" => {
+                self.follow = c["id"].as_u64().or_else(|| c["mob_id"].as_u64());
+                self.dirty = true;
+            }
+            "camera" | "pan" | "z" => {
+                self.follow = None;
+                let h = &self.archive.header;
+                for (i, (key, d, max)) in [
+                    ("x", "dx", h.max_x),
+                    ("y", "dy", h.max_y),
+                    ("z", "dz", h.max_z),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let n = coord(&c[key]).unwrap_or(self.camera[i]) + coord(&c[d]).unwrap_or(0);
+                    self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        self.advance(0.)
+    }
+}

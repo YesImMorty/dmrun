@@ -369,8 +369,8 @@ pub fn select_frame_index(state: &DmiState, time_ds: f64) -> usize {
 /// frame 0 when an atom first enters a state and hold on their final frame once completed.
 #[derive(Debug, Default, Clone)]
 pub struct DmiTimelineTracker {
-    started_ds: HashMap<(u64, String, String), f64>,
-    seen_this_frame: std::collections::HashSet<(u64, String, String)>,
+    started_ds: HashMap<(u64, u64), f64>,
+    seen_this_frame: std::collections::HashSet<(u64, u64)>,
 }
 
 impl DmiTimelineTracker {
@@ -390,8 +390,11 @@ impl DmiTimelineTracker {
 
     /// Return elapsed deciseconds since `(atom_id, icon, state)` first began playing.
     pub fn elapsed_ds(&mut self, atom_id: u64, icon: &str, state: &str, now_ds: f64) -> f64 {
-        let key = (atom_id, icon.to_string(), state.to_string());
-        self.seen_this_frame.insert(key.clone());
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (icon, state).hash(&mut h);
+        let key = (atom_id, h.finish());
+        self.seen_this_frame.insert(key);
         let start = *self.started_ds.entry(key).or_insert(now_ds);
         (now_ds - start).max(0.0)
     }
@@ -404,7 +407,7 @@ impl DmiTimelineTracker {
 
     /// Prune entries whose atom IDs are no longer active.
     pub fn retain_atoms(&mut self, mut keep: impl FnMut(u64) -> bool) {
-        self.started_ds.retain(|(id, _, _), _| keep(*id));
+        self.started_ds.retain(|(id, _), _| keep(*id));
     }
 }
 

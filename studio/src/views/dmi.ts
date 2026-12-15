@@ -1,3 +1,4 @@
+import { studioPath } from "../paths.ts";
 import {
   action,
   api,
@@ -99,19 +100,20 @@ export function createDmi(open: (path: string) => Promise<void>, signal: AbortSi
       if (
         w.valueAsNumber * h.valueAsNumber * Number(dirs.value) * frames.valueAsNumber > 16_777_216
       ) throw Error(t("invalid"));
+      const target = studioPath(path.value);
       const files = await api.request<{ path: string }[]>("atelier/dmi/tree", {
-        query: { q: path.value, limit: 500 },
+        query: { q: target, limit: 500 },
         wrap: "files",
         signal,
       });
-      if (files.some((f) => f.path.toLowerCase() === path.value.toLowerCase())) {
+      if (files.some((f) => studioPath(f.path).toLowerCase() === target.toLowerCase())) {
         throw Error(t("duplicate"));
       }
       await api.request("atelier/dmi/create", {
         method: "POST",
         signal,
         body: {
-          path: path.value,
+          path: target,
           width: w.valueAsNumber,
           height: h.valueAsNumber,
           initial_state: name.value,
@@ -120,7 +122,7 @@ export function createDmi(open: (path: string) => Promise<void>, signal: AbortSi
         },
       });
       d.close();
-      await open(path.value);
+      await open(target);
     }),
   );
 }

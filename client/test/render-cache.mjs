@@ -46,6 +46,8 @@ assert.equal(surfaces.get('huge'), undefined);
 assert.equal(surfaces.get('first'), 4);
 
 const view = [672, 480, 12, 30, 10, 7];
+const quoted = { icon: 'a"b\\c', maptext: '<b>💡</b>\r\n\t\u0000\ud800' };
+assert.equal(spriteBatchKey(view, 4, [quoted], [0]), JSON.stringify([view, 4, [quoted], [0]]));
 const ops = [{ icon: 'a', alpha: 1, seq: 10 }, { icon: 'b', alpha: 0.5, seq: 11 }];
 const key = spriteBatchKey(view, 4, ops, [null, 0]);
 assert.equal(spriteBatchKey(view, 4, [{ ...ops[0], seq: 80 }, { ...ops[1], seq: 90 }], [null, 0]), key);

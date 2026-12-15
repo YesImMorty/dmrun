@@ -1,5 +1,5 @@
 import type { DemoTransport } from "./api.ts";
-import type { ConfigEntry, Hot, Instance, Profile } from "./types.ts";
+import type { ConfigEntry, Hot, Incident, Instance, Profile } from "./types.ts";
 import { presets } from "./context.ts";
 import { snippets, standardConfigs } from "./samples.ts";
 import { demoAtelier } from "./demo-atelier.ts";
@@ -66,11 +66,24 @@ flagship.test_merges.push({
   last_message: "Fast-forward",
 });
 const fleet = [flagship];
+const recording = new Map<string, number>(), standby = new Set<string>();
+const archive = { round_id: "42", map_name: "MetaStation", duration_ms: 3820000,
+  size_bytes: 34078720, markers_count: 3, kind: "visual", status: "final", path: "data/replays/42.dmrec" };
+const partial = { kind: "visual", status: "partial", round_id: "43", map_name: "Delta",
+  size_bytes: 131072, path: "data/replays/.pending/43.dmrec.partial" };
+const recovered = { ...partial, status: "recovered", path: "data/replays/.recovered/43.recovered.dmrec",
+  name: "43.recovered.dmrec", duration_ms: 25000 };
+let rescued = false;
+const incidents = new Map<string, Incident[]>([[flagship.id, [{
+  id: "1", captured_unix_ms: Date.now() - 45000, tick: 139800, spike_ms: 99, budget_ms: 50,
+  trigger_reason: "lag_spike", client_count: 26,
+}]]]);
 let serial = 1;
 function telemetry(i: Instance) {
   const secs = Math.floor((Date.now() - (i.runtime.started_at_ms ?? Date.now())) / 1000),
     online = i.runtime.state === "running";
   i.runtime.telemetry = {
+    raw_status: { next_round_standby: standby.has(i.id) },
     online,
     ready: online,
     phase: online ? "playing" : "offline",
@@ -174,12 +187,17 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
     return structuredClone(fleet);
   }
   if (path.startsWith("dev/")) {
+    if (path === "dev/replays") return [archive, rescued ? recovered : partial,
+      { kind: "deterministic", status: "final", path: "audit.dmreplay", size_bytes: 2048 }];
+    if (path === "dev/replays/verify") {
+      return { passed: true, elapsed_ms: 47, exit_code: 0, stderr: "[demo] 40 checkpoints" };
+    }
     const id = String(query.instance ?? b.instance_id ?? flagship.id);
     if (!sessions.has(id)) sessions.set(id, { hot: structuredClone(hotDefault), active: false });
     const session = sessions.get(id)!;
     if (path.endsWith("toolchain")) {
       return Object.fromEntries(
-        ["dmrun-lsp", "dmrun-dap", "dmrun-pack", "./dm", "BYOND 516", ".dmreplay"].map(
+        ["dmrun-lsp", "dmrun-dap", "dmrun-pack", "./dm", "BYOND 516"].map(
           (k) => [k, { available: true }],
         ),
       );
@@ -216,12 +234,47 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
   const [, id, ...suffix] = path.split("/"), op = suffix.join("/");
   const i = fleet.find((i) => i.id === decodeURIComponent(id));
   if (!i) throw Error(t("missing"));
+  if (suffix[0] === "incidents") {
+    const list = incidents.get(id) ?? [];
+    if (!suffix[1]) return list.slice();
+    if (suffix[1] === "capture" && method === "POST") {
+      list.unshift({ id: String(++serial), captured_unix_ms: Date.now(), tick: i.runtime.telemetry?.tick ?? 0,
+        spike_ms: 99, budget_ms: 50, trigger_reason: "manual", client_count: 26 });
+      incidents.set(id, list);
+      return { ok: true };
+    }
+    const item = list.find(r => r.id === suffix[1]);
+    if (!item) throw Error(t("missing"));
+    return { manifest: item, ticks: [
+      { tick: item.tick - 1, vm_ms: 22, gc_ms: 1, view_ms: 9, input_ms: 0 },
+      { tick: item.tick, vm_ms: 71, gc_ms: 8, view_ms: 16, input_ms: 4 },
+    ], heap_summary: { total_objs: 24910, live_lists: 1506, gc_pending: 47, gc_collecting: 9,
+      top_types: [["/turf/open/floor", 10481], ["/obj/item", 3245]] },
+      stacks_folded: "tick;vm;/mob/Life 52000\ntick;vm;/datum/controller/subsystem/atmos/fire 19000" };
+  }
+  if (op === "replay/recover" && method === "POST") {
+    const found = !rescued && i === flagship;
+    if (found) rescued = true;
+    return { recovered: found ? [{ name: recovered.name, incomplete: true, discarded_tail_bytes: 38 }] : [],
+      skipped: 0, errors: [] };
+  }
+  if (op === "replays") return [archive];
+  if (op === "prewarm-next-round") standby.add(id);
+  if (op === "replay/start") recording.set(id, Date.now());
+  if (op === "replay/stop") recording.delete(id);
+  if (op === "replay/status") {
+    const ticks = Math.floor((Date.now() - (recording.get(id) ?? Date.now())) / 50);
+    return { recording: recording.has(id), ticks, bytes: ticks * 128,
+      recovered: rescued && i === flagship ? [recovered] : [] };
+  }
   if (!op) {
     if (method === "DELETE") fleet.splice(fleet.indexOf(i), 1);
     else if (method === "PUT") Object.assign(i, b);
     return i;
   }
   if (["start", "restart", "stop"].includes(op)) {
+    standby.delete(id);
+    recording.delete(id);
     const d = i.runtime.deployment;
     if (op === "start" && d?.phase === "prepared_offline") {
       i.runtime.previous_commit = i.runtime.git_commit;

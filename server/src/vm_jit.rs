@@ -58,6 +58,12 @@ enum ValKind {
     ListSlot(u16),
 }
 
+// Move the buffers out during execution so a nested call cannot alias them.
+thread_local! {
+    static JIT_ITERS: std::cell::Cell<[Vec<u32>; MAX_JIT_ITERS]> =
+        const { std::cell::Cell::new([const { Vec::new() }; MAX_JIT_ITERS]) };
+}
+
 #[repr(C)]
 struct JitCtx {
     vm: *mut Vm,
@@ -71,7 +77,7 @@ struct JitCtx {
     budget_used: u64,
     src_obj: u32,
     out_num: f32,
-    // Managed by Rust Drop on stack frame exit (not accessed by JIT IR directly).
+    // Rust-only storage, never accessed directly by JIT IR.
     iter_storage: [Vec<u32>; MAX_JIT_ITERS],
 }
 
@@ -178,9 +184,7 @@ unsafe extern "C" fn jit_iter_start(
     buf.clear();
     let filter_ty = spec.filter_ty;
     let input_type = spec.input_type;
-    if buf.capacity() < borrowed.items.len() {
-        buf.reserve(borrowed.items.len() - buf.capacity());
-    }
+    buf.reserve(borrowed.items.len());
     for item in &borrowed.items {
         if let Some(ty) = filter_ty {
             if !vm.istype(item, ty) {
@@ -2126,11 +2130,12 @@ pub(super) fn try_exec_jit(vm: &mut Vm, f: &mut Frame, cp: &CProc) -> bool {
         budget_used: 0,
         src_obj,
         out_num: 0.0,
-        iter_storage: [const { Vec::new() }; MAX_JIT_ITERS],
+        iter_storage: JIT_ITERS.take(),
     };
 
     // SAFETY: `jit_ctx` pointers remain valid for the duration of this non-reentrant call.
     let status = unsafe { (compiled.entry)(&mut jit_ctx) };
+    JIT_ITERS.set(jit_ctx.iter_storage);
     match status {
         JIT_OK_NUM => {
             cp.jit_bailouts.set(0);

@@ -288,6 +288,9 @@ impl WorkspaceState {
             self.held_macros
                 .insert(token, up.map(|cmd| (cmd, byond_key.to_string())));
             if let Some(cmd) = down {
+                if !ctrl && !alt {
+                    self.predict_macro(&cmd, byond_key, now_ms);
+                }
                 self.run_macro_command(&cmd, byond_key, actions);
             }
             return true;
@@ -304,8 +307,8 @@ impl WorkspaceState {
                 self.held_move_keys.insert(token, bit);
                 let dir = self.held_move_dir();
                 if dir != 0 {
-                    let _ = self.prediction.predict_move(dir, now_ms);
-                    actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir }));
+                    let seq = self.prediction.issue_move(dir, now_ms);
+                    actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir, seq }));
                     self.next_move_repeat_ms = Some(now_ms + self.move_repeat_period_ms());
                 }
                 return true;
@@ -339,8 +342,8 @@ impl WorkspaceState {
         if now_ms >= due {
             let dir = self.held_move_dir();
             if dir != 0 {
-                let _ = self.prediction.predict_move(dir, now_ms);
-                actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir }));
+                let seq = self.prediction.issue_move(dir, now_ms);
+                actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir, seq }));
             }
             let late = (now_ms - due).max(0.0);
             let delay = if late < period * 0.5 {
@@ -363,6 +366,29 @@ impl WorkspaceState {
                 if let Some((cmd, orig_key)) = up {
                     self.run_macro_command(&cmd, &orig_key, actions);
                 }
+            }
+        }
+    }
+
+    pub fn predict_macro(&mut self, cmd: &str, key: &str, now_ms: f64) {
+        for line in split_skin_command_lines(cmd) {
+            let command = line.replace("[[*]]", key);
+            let mut words = command.trim().trim_start_matches('.').split_whitespace();
+            let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+            let name = match verb.as_str() {
+                "keydown" | "move" | "walk" => strip_outer_quotes(words.next().unwrap_or_default()),
+                _ => verb.as_str(),
+            };
+            let dir = match name.to_ascii_uppercase().as_str() {
+                "NORTHEAST" => Some(5),
+                "NORTHWEST" => Some(9),
+                "SOUTHEAST" => Some(6),
+                "SOUTHWEST" => Some(10),
+                _ => byond_key_to_move_dir(name),
+            };
+            if let Some(dir) = dir {
+                self.prediction.predict_move(dir, now_ms);
+                break;
             }
         }
     }
@@ -3116,7 +3142,7 @@ impl WorkspaceState {
         actions.push(target.packet(MousePhase::Down, button));
         self.active_drag = Some(ActiveDrag {
             id,
-            name,
+            name: name.to_string(),
             layers,
             preview: None,
             asset_revision: None,
@@ -3446,9 +3472,7 @@ fn ghost_texture(
     assets: &AssetManager,
     time_ds: f64,
 ) -> Option<egui::TextureHandle> {
-    use crate::scene::{
-        apply_color_matrix_rgba, compose_color_matrices, parse_color, try_frame_uv_rect,
-    };
+    use crate::scene::{apply_color_chain_rgba, parse_color, try_frame_uv_rect};
     use image::Pixel;
     let mut parts = Vec::new();
     let mut bounds = Rect::NOTHING;
@@ -3471,8 +3495,7 @@ fn ghost_texture(
             egui::vec2(w, h),
         );
         bounds = bounds.union(rect);
-        let matrix =
-            compose_color_matrices(&op.colors.iter().filter_map(parse_color).collect::<Vec<_>>());
+        let matrix = op.colors.iter().filter_map(parse_color).collect::<Vec<_>>();
         parts.push((sheet, uv, rect, matrix, op.alpha));
     }
     if parts.is_empty() || !bounds.is_finite() || bounds.width() > 1024. || bounds.height() > 1024.
@@ -3490,7 +3513,7 @@ fn ghost_texture(
             for x in 0..(rect.width() as u32).min(sheet.width.saturating_sub(x0)) {
                 let i = (((y0 + y) as usize) * sheet.width as usize + (x0 + x) as usize) * 4;
                 let mut px = sheet.rgba.get(i..i + 4)?.try_into().ok()?;
-                apply_color_matrix_rgba(&mut px, &matrix);
+                apply_color_chain_rgba(&mut px, &matrix);
                 px[3] = (px[3] as f32 * alpha.clamp(0., 1.)).round() as u8;
                 canvas
                     .get_pixel_mut(offset.x as u32 + x, offset.y as u32 + y)
@@ -5330,7 +5353,7 @@ mod workspace_tests {
             assert!(ws.handle_key_down(key, true, false, false, 0.0, &mut actions));
             assert!(matches!(
                 actions.pop(),
-                Some(WorkspaceAction::SendPacket(ClientPacket::Move { dir: d })) if d == dir
+                Some(WorkspaceAction::SendPacket(ClientPacket::Move { dir: d, .. })) if d == dir
             ));
             ws.handle_key_down(key, true, false, false, 50.0, &mut actions);
             ws.tick_held_movement(199.0, &mut actions);

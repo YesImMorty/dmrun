@@ -2,7 +2,7 @@ import type { GraphicsQuality } from './graphics-quality.js';
 import { TILE } from './sprites.js';
 
 const CAMERA_TRANSITION_RATE = 105; // inverse seconds
-const MAX_CAMERA_JUMP = 3 * TILE;
+const MAX_CAMERA_JUMP = 4 * TILE;
 const PULSE_MS = 180;
 
 export function reducedMotion(): boolean {

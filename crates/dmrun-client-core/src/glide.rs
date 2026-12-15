@@ -89,7 +89,8 @@ impl StepGlide {
     /// Instantaneous visual velocity `[vx, vy]` in pixels per millisecond at `now_ms`.
     #[inline]
     pub fn velocity_px_per_ms(&self, now_ms: f64) -> [f32; 2] {
-        if self.duration_ms <= 0.0 || now_ms < self.t0_ms || now_ms >= self.t0_ms + self.duration_ms {
+        if self.duration_ms <= 0.0 || now_ms < self.t0_ms || now_ms >= self.t0_ms + self.duration_ms
+        {
             return [0.0, 0.0];
         }
         let inv_d = 1.0 / (self.duration_ms as f32);
@@ -125,7 +126,9 @@ pub fn compute_step_glide(
     tick_ms: f64,
     now_ms: f64,
 ) -> Option<StepGlide> {
-    compute_step_glide_with_authority(previous, dx_tiles, dy_tiles, glide_size, tick_ms, now_ms, None)
+    compute_step_glide_with_authority(
+        previous, dx_tiles, dy_tiles, glide_size, tick_ms, now_ms, None,
+    )
 }
 
 #[inline]
@@ -162,6 +165,7 @@ pub fn compute_step_glide_with_authority(
         || !glide_size.is_finite()
         || !tick_ms.is_finite()
         || tick_ms <= 0.0
+        || tick_ms > MAX_STEP_INTERVAL_MS
         || !now_ms.is_finite()
     {
         return None;
@@ -355,8 +359,10 @@ pub fn compute_step_glide_with_authority(
     // Refill on sustained lateness when the remaining buffer cannot cover
     // another arrival delayed by the same amount.
     let late = previous.map_or(0.0, |p| (now_ms - p.t0_ms - duration).max(0.0));
-    let refill = prior_dist < 0.5 || (sub_tile && every_tick && prior_dist < late * speed);
-    let ms = if refill && total_dist >= distance - 0.5 {
+    // Scale the drained-buffer tolerance down to Q4 precision on tiny strides.
+    let epsilon = (distance / 16.0).min(0.5);
+    let refill = prior_dist < epsilon || (sub_tile && every_tick && prior_dist < late * speed);
+    let ms = if refill && total_dist >= distance - epsilon {
         let tick_boundary = (base / tick_ms - 1e-6).ceil() * tick_ms;
         if cadence.is_none() && !every_tick {
             (base + reserve).max(tick_boundary)
@@ -408,12 +414,29 @@ pub fn compute_trajectory_glide(
     tick_ms: f64,
     now_ms: f64,
 ) -> Option<StepGlide> {
+    compute_trajectory_glide_with_authority(
+        previous, dx_tiles, dy_tiles, glide_size, tick_ms, now_ms, None,
+    )
+}
+
+/// As [`compute_trajectory_glide`], using server `wt * 100` to measure the stride
+/// interval. Sampling and retargeting always stay on the local monotonic clock.
+pub fn compute_trajectory_glide_with_authority(
+    previous: Option<StepGlide>,
+    dx_tiles: f32,
+    dy_tiles: f32,
+    glide_size: f32,
+    tick_ms: f64,
+    now_ms: f64,
+    authority_time_ms: Option<f64>,
+) -> Option<StepGlide> {
     let tile = TILE_SIZE_PX;
     if !dx_tiles.is_finite()
         || !dy_tiles.is_finite()
         || !glide_size.is_finite()
         || !tick_ms.is_finite()
         || tick_ms <= 0.0
+        || tick_ms > MAX_STEP_INTERVAL_MS
         || !now_ms.is_finite()
     {
         return None;
@@ -454,17 +477,25 @@ pub fn compute_trajectory_glide(
         return None;
     }
 
-    // Track observed arrival cadence for responsive auto-speed (`glide_size == 0`) items.
-    // Ignore stale previous glides older than 550ms so an unrelated past move never skews duration.
-    let recent_prev = previous.filter(|p| {
-        let dt = now_ms - p.t0_ms;
-        dt >= 0.0 && dt <= 550.0
-    });
-    let observed_dt = recent_prev
-        .map(|p| now_ms - p.t0_ms)
-        .filter(|&dt| dt >= tick_ms * 0.6);
+    // A delivery stall or two packets in the same frame should not change
+    // the learned cadence. Fall back to arrival deltas only without a clock pair.
+    let auth = authority_time_ms.filter(|t| t.is_finite());
+    let server_dt = auth
+        .zip(previous.and_then(|p| p.authority_time_ms))
+        .map(|(t, prev)| t - prev);
+    let elapsed = if auth.is_some() {
+        server_dt
+    } else {
+        previous.map(|p| now_ms - p.t0_ms)
+    };
+    let recent_prev = previous.filter(|_| elapsed.is_some_and(|dt| (0.0..=550.0).contains(&dt)));
+    let observed_dt = elapsed.filter(|&dt| dt >= tick_ms * 0.6 && dt <= 550.0);
+    let authority_interval_ms = server_dt.and(observed_dt);
     let cadence_ms = match (
-        recent_prev.map(|p| p.cadence_ms).filter(|&c| c > 0.0),
+        recent_prev
+            .filter(|p| auth.is_none() || p.authority_interval_ms.is_some())
+            .map(|p| p.cadence_ms)
+            .filter(|&c| c > 0.0),
         observed_dt,
     ) {
         (Some(prev_c), Some(dt)) => prev_c * 0.6 + dt * 0.4,
@@ -478,13 +509,21 @@ pub fn compute_trajectory_glide(
         let speed = if glide_size > 0.0 { glide_size } else { 12.0 };
         let tile_ms = f64::from(tile / speed) * tick_ms;
         let span_tiles = f64::from(ox.abs().max(oy.abs()) / tile);
-        let min_ms = if glide_size > 0.0 { tick_ms * 0.9 } else { tick_ms * 1.1 };
-        let max_ms = if glide_size > 0.0 { tick_ms * 3.0 } else { tick_ms * 3.5 };
+        let min_ms = if glide_size > 0.0 {
+            tick_ms * 0.9
+        } else {
+            tick_ms * 1.1
+        };
+        let max_ms = if glide_size > 0.0 {
+            tick_ms * 3.0
+        } else {
+            tick_ms * 3.5
+        };
         (span_tiles * tile_ms).clamp(min_ms, max_ms)
     } else if dist_tiles < 0.95 && glide_size == 0.0 {
         // Gentle within-tile drop / nudge / fractional pixel slide.
         let base = f64::from(span_px / tile) * 180.0;
-        base.clamp(tick_ms * 1.1, 180.0)
+        base.clamp((tick_ms * 1.1).min(180.0), 180.0)
     } else if glide_size > 0.0 {
         // Respect authored DM glide speed while covering tick boundaries cleanly.
         let tile_ms = f64::from(tile / glide_size) * tick_ms;
@@ -494,16 +533,42 @@ pub fn compute_trajectory_glide(
     } else {
         // Default `glide_size == 0`: responsive 6.4 px/tick (~250ms/tile at 50ms ticks),
         // smoothly adapting to real conveyor / pulling / throwing cadence.
-        let default_tile_ms = (f64::from(tile / 6.4) * tick_ms).clamp(tick_ms * 1.2, 280.0);
+        let default_tile_ms =
+            (f64::from(tile / 6.4) * tick_ms).clamp((tick_ms * 1.2).min(280.0), 280.0);
         let target = if cadence_ms > 0.0 {
-            (cadence_ms * 1.12).clamp(tick_ms * 1.05, 340.0)
+            (cadence_ms * 1.12).clamp((tick_ms * 1.05).min(340.0), 340.0)
         } else {
             default_tile_ms
         };
         let lag_ratio = f64::from((span_px / tile).clamp(0.85, 1.5));
-        (target * lag_ratio.min(1.25)).clamp(tick_ms, 380.0)
+        (target * lag_ratio.min(1.25)).clamp(tick_ms.min(380.0), 380.0)
     };
-    let duration_ms = ms.max(1.0);
+    // Sustained straight pixel motion must not ease to a stop every tick.
+    // Keep Hermite interpolation for turns and one-shot nudges.
+    if dist_tiles < 0.95
+        && authority_interval_ms.is_some()
+        && previous.is_some_and(|p| p.dx == dx_tiles && p.dy == dy_tiles)
+        && cadence_ms <= tick_ms + 1.0
+    {
+        let stride = dist_tiles * tile;
+        let mut run = compute_step_glide_with_authority(
+            previous, dx_tiles, dy_tiles, stride, tick_ms, now_ms, auth,
+        )?;
+        run.cadence_ms = cadence_ms;
+        return Some(run);
+    }
+    let duration_ms = if dist_tiles < 0.95 && auth.is_some() {
+        if cadence_ms <= tick_ms + 1.0 {
+            ms.max(tick_ms * 1.6)
+        } else if glide_size == 0.0 {
+            cadence_ms * 1.12
+        } else {
+            ms
+        }
+    } else {
+        ms
+    }
+    .max(1.0);
 
     // Compute C1-continuous Cubic Hermite initial tangent M0 = dP/du at u = 0.
     // Default launch from rest: M0 = -1.25 * P0 (snappy immediate response, strict monotonic ease-out).
@@ -558,8 +623,8 @@ pub fn compute_trajectory_glide(
         curved: true,
         cadence_ms,
         pixel_only: false,
-        authority_time_ms: None,
-        authority_interval_ms: None,
+        authority_time_ms: auth,
+        authority_interval_ms,
         avg_step_px: None,
         phase_max_ms: None,
     })
@@ -568,6 +633,87 @@ pub fn compute_trajectory_glide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trajectory_clock_survives_batched_delivery_and_resets_on_rewind() {
+        let step = |p, now, wt| {
+            compute_trajectory_glide_with_authority(p, -1., 0., 0., 50., now, Some(wt)).unwrap()
+        };
+        let a = step(None, 10., 100.);
+        let b = step(Some(a), 700., 200.);
+        let c = step(Some(b), 700., 300.);
+        assert_eq!(c.cadence_ms, 100.);
+        assert_eq!(c.authority_interval_ms, Some(100.));
+        assert_eq!(c.t0_ms, 700.);
+        assert_eq!(step(Some(c), 750., 20.).cadence_ms, 0.);
+        let q4 =
+            compute_trajectory_glide_with_authority(None, -1. / 512., 0., 0., 50., 0., Some(0.))
+                .unwrap();
+        assert!(q4.is_active(75.));
+        assert_eq!(q4.ox, -1. / 16.);
+        let mut last = q4;
+        for i in 1..60 {
+            let t = i as f64 * 50.;
+            let now = t + [0., 4., -3.][i % 3];
+            let next = compute_trajectory_glide_with_authority(
+                Some(last),
+                -1. / 512.,
+                0.,
+                0.,
+                50.,
+                now,
+                Some(t),
+            )
+            .unwrap();
+            assert!(last.is_active(now));
+            assert!((next.ox + 1. / 16. - last.sample(now)[0]).abs() < 1e-6);
+            assert!((next.velocity_px_per_ms(now)[0] - 1. / 800.).abs() < 1e-7);
+            last = next;
+        }
+    }
+
+    #[test]
+    fn authoritative_trajectory_does_not_blend_in_old_arrival_cadence() {
+        let a = compute_trajectory_glide(None, -1., 0., 0., 50., 10.).unwrap();
+        let b = compute_trajectory_glide(Some(a), -1., 0., 0., 50., 410.).unwrap();
+        assert_eq!(b.cadence_ms, 400.);
+        let c = compute_trajectory_glide_with_authority(Some(b), -1., 0., 0., 50., 480., Some(0.))
+            .unwrap();
+        let d =
+            compute_trajectory_glide_with_authority(Some(c), -1., 0., 0., 50., 640., Some(100.))
+                .unwrap();
+        assert_eq!(d.cadence_ms, 100.);
+        assert!(
+            compute_trajectory_glide_with_authority(None, -0.1, 0., 0., 200., 0., Some(0.))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn q4_stride_keeps_velocity_and_collinear_residue() {
+        let mut prev: Option<StepGlide> = None;
+        for i in 0..80 {
+            let t = i as f64 * 50.;
+            let now = t + [0., 5., -5., 3.][i % 4];
+            let g = compute_step_glide_with_authority(
+                prev,
+                -1. / 512.,
+                if i == 0 { -1. / 512. } else { 0. },
+                1. / 16.,
+                50.,
+                now,
+                Some(t),
+            )
+            .unwrap();
+            if let Some(p) = prev {
+                assert!(p.is_active(now));
+                assert!((g.ox + 1. / 16. - p.sample(now)[0]).abs() < 1e-6);
+                assert_eq!(g.oy, 0.);
+                assert!((g.velocity_px_per_ms(now)[0] - 1. / 800.).abs() < 1e-7);
+            }
+            prev = Some(g);
+        }
+    }
 
     #[test]
     fn no_steps_negative_glide_size_snaps_immediately() {
@@ -657,7 +803,10 @@ mod tests {
         for step in 1..=20 {
             let t = 100.0 + g.duration_ms * (step as f64 / 20.0);
             let [sx, sy] = g.sample(t);
-            assert!(sx >= prev_x - 1e-4 && sx <= 1e-4, "overshoot x={sx} prev={prev_x}");
+            assert!(
+                sx >= prev_x - 1e-4 && sx <= 1e-4,
+                "overshoot x={sx} prev={prev_x}"
+            );
             assert!(sy <= 1e-4, "overshoot y={sy}");
             prev_x = sx;
         }
@@ -795,8 +944,9 @@ mod tests {
         // Server steps 1 tile every 200 ms (`wt * 100 = 1000, 1200, 1400, 1600`), while
         // `glide_size = 0` defaults to 400 ms/tile and WAN arrival times jitter wildly
         // (dt = 260 ms late, then 140 ms early, then 220 ms late).
-        let g1 = compute_step_glide_with_authority(None, -1.0, 0.0, 0.0, 50.0, 1000.0, Some(1000.0))
-            .expect("step 1");
+        let g1 =
+            compute_step_glide_with_authority(None, -1.0, 0.0, 0.0, 50.0, 1000.0, Some(1000.0))
+                .expect("step 1");
         assert_eq!(g1.authority_time_ms, Some(1000.0));
         assert_eq!(g1.authority_interval_ms, None);
 

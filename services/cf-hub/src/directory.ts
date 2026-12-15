@@ -5,6 +5,7 @@
 //   POST /api/v1/servers/heartbeat  (authenticated server heartbeat)
 // Follows frozen DMRun directory JSON schema v1 with edge cache & CORS headers.
 
+import { consumeWindow, readBoundedJson, readBoundedBytes } from "./bounded.ts";
 import {
   bytesToHex,
   constantTimeEqualString,
@@ -68,11 +69,6 @@ interface ServerDbRow {
 interface TokenLookupRow {
   token_hash: string | null;
   expires_at_ms?: number | null;
-}
-
-interface RateLimitRow {
-  count: number;
-  window_start_ms: number;
 }
 
 const DEFAULT_STALE_TTL_MS = 180_000;
@@ -308,6 +304,7 @@ function applyDirectoryFilters(servers: DirectoryServer[], params: URLSearchPara
     : [];
   const q = params.get("q")?.trim().toLowerCase() ?? "";
 
+  if (!lang && !codebase && !requiredTags.length && !q) return servers;
   return servers.filter((srv) => {
     if (lang && srv.language.toLowerCase() !== lang) {
       return false;
@@ -355,7 +352,7 @@ async function queryLiveServers(
                 players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms
          FROM servers
          WHERE online = 1 AND expires_at_ms > ?1 AND last_seen_ms >= ?2
-         ORDER BY players DESC, name ASC`,
+         ORDER BY players DESC, name ASC, id ASC`,
       )
       .bind(nowMs, minLastSeenMs)
       .all<ServerDbRow>();
@@ -369,7 +366,7 @@ async function queryLiveServers(
                 players, max_players, auth_mode, pubkey_auth, sso_label, online, last_seen_ms
          FROM servers
          WHERE online = 1 AND expires_at_ms > ?1 AND last_seen_ms >= ?2
-         ORDER BY players DESC, name ASC`,
+         ORDER BY players DESC, name ASC, id ASC`,
       )
       .bind(nowMs, minLastSeenMs)
       .all<ServerDbRow>();
@@ -418,53 +415,6 @@ export async function handleListServers(
   };
 
   return jsonResponse(body, 200, DIRECTORY_CACHE_CONTROL);
-}
-
-async function readBoundedJson(request: Request, maxBytes: number): Promise<Record<string, unknown> | null> {
-  const contentLength = request.headers.get("Content-Length");
-  if (contentLength) {
-    const declared = Number.parseInt(contentLength, 10);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      return null;
-    }
-  }
-  const reader = request.body?.getReader();
-  if (!reader) return null;
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          return null;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(merged));
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 export async function handleHeartbeat(
@@ -927,38 +877,7 @@ async function consumeClaimRateLimit(
   const ipHash = await sha256Hex(clientIp);
   const key = `server_claim:${ipHash}`;
 
-  const existing = await db
-    .prepare("SELECT count, window_start_ms FROM rate_limits WHERE key = ?1")
-    .bind(key)
-    .first<RateLimitRow>();
-
-  if (
-    existing &&
-    nowMs - existing.window_start_ms < CLAIM_RATE_LIMIT_WINDOW_MS &&
-    existing.count >= CLAIM_RATE_LIMIT_MAX_PER_HOUR
-  ) {
-    const remainingMs = existing.window_start_ms + CLAIM_RATE_LIMIT_WINDOW_MS - nowMs;
-    return { allowed: false, retryAfterSecs: Math.max(1, Math.ceil(remainingMs / 1000)) };
-  }
-
-  await db
-    .prepare(
-      `INSERT INTO rate_limits (key, count, window_start_ms)
-       VALUES (?1, 1, ?2)
-       ON CONFLICT(key) DO UPDATE SET
-         count = CASE
-           WHEN ?2 - rate_limits.window_start_ms >= ?3 THEN 1
-           ELSE rate_limits.count + 1
-         END,
-         window_start_ms = CASE
-           WHEN ?2 - rate_limits.window_start_ms >= ?3 THEN ?2
-           ELSE rate_limits.window_start_ms
-         END`,
-    )
-    .bind(key, nowMs, CLAIM_RATE_LIMIT_WINDOW_MS)
-    .run();
-
-  return { allowed: true };
+  return consumeWindow(db, key, nowMs, CLAIM_RATE_LIMIT_MAX_PER_HOUR, CLAIM_RATE_LIMIT_WINDOW_MS);
 }
 
 async function pruneClaimRateLimits(db: D1DatabaseLike, nowMs: number): Promise<void> {
@@ -1005,34 +924,9 @@ async function probeServerStatus(
       await response.body?.cancel().catch(() => {});
       return { ok: false, detail: `status endpoint returned HTTP ${response.status}` };
     }
-    const reader = response.body?.getReader();
-    if (!reader) {
-      return { ok: false, detail: "empty status response body" };
-    }
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.byteLength;
-          if (total > MAX_CLAIM_PROBE_BODY_BYTES) {
-            await reader.cancel();
-            return { ok: false, detail: "status response too large" };
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+    const merged = await readBoundedBytes(response, MAX_CLAIM_PROBE_BODY_BYTES);
+    if (!merged) return { ok: false, detail: "status response too large" };
+    if (!merged.length) return { ok: false, detail: "empty status response body" };
     let parsed: unknown;
     try {
       parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(merged));
@@ -1052,9 +946,7 @@ async function probeServerStatus(
       ok: false,
       detail: isAbort
         ? "timed out waiting for GET /status"
-        : error instanceof Error
-          ? error.message
-          : "network error probing GET /status",
+        : "network error probing GET /status",
     };
   } finally {
     clearTimeout(timer);

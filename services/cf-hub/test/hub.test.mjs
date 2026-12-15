@@ -18,6 +18,7 @@ import {
   verifyPassport,
   verifyReleaseManifestSignature,
 } from "../src/crypto.ts";
+import { consumeWindow, readBoundedJson } from "../src/bounded.ts";
 import { validateClaimAddress } from "../src/directory.ts";
 import { validateMirrorUrl } from "../src/mirrors.ts";
 import { stripPgpSignature } from "../src/releases.ts";
@@ -3980,6 +3981,30 @@ describe("12. Security Hardening Regressions (Claim Hijack, Shared-IP BYOND, Mir
 });
 
 describe("13. Generic External Community SSO IdP (OAuth2 PKCE + Signed Handoff -> DMRun Passport)", () => {
+  it("rejects signed handoffs with missing or inverted issuance bounds", async () => {
+    const secret = "community-handoff-shared-secret-2026";
+    const h = await createTestHarness({
+      EXTERNAL_SSO_PROVIDERS_JSON: JSON.stringify([{
+        id: "portal", label: "Portal", protocol: "signed_handoff",
+        authorize_url: "https://portal.example/handoff",
+      }]),
+      EXTERNAL_SSO_SECRETS_JSON: JSON.stringify({ portal: secret }),
+    });
+    const now = Math.floor(h.getNow() / 1000);
+    for (const times of [{ exp: now + 3600 }, { exp: now + 1, iat: now + 2 }]) {
+      const start = await h.req("POST", "/api/v1/auth/external/portal/start", { mode: "login" });
+      assert.equal(start.status, 200);
+      const state = start.json.session_id;
+      const token = await signExternalHandoffToken({ sub: "user", state, ...times }, secret);
+      const url = new URL("https://hub.dmrun.org/api/v1/auth/external/portal/callback");
+      url.search = new URLSearchParams({ state, token }).toString();
+      const resp = await worker.fetch(new Request(url), h.env, h.ctx);
+      assert.equal(resp.status, 400);
+      assert.match(await resp.text(), /invalid_handoff_token/);
+      assert.equal(resp.headers.get("Cache-Control"), "no-store");
+    }
+  });
+
   it("exposes public external_providers in /api/v1/auth/config and completes signed_handoff desktop + poll + unlink flows", async () => {
     const handoffSecret = "community-handoff-shared-secret-2026";
     const providers = [
@@ -4252,5 +4277,64 @@ describe("13. Generic External Community SSO IdP (OAuth2 PKCE + Signed Handoff -
     assert.equal(dupPoll.status, 200);
     assert.equal(dupPoll.json.status, "error");
     assert.equal(dupPoll.json.error, "external_account_taken");
+  });
+});
+
+describe("Bounded Worker requests and mirror forwarding", () => {
+  it("admits exactly the window quota under concurrency and resets at the boundary", async () => {
+    const db = createMockD1();
+    const attempt = (now) => consumeWindow(db, "test:ip", now, 3, 60_000);
+    const burst = await Promise.all(Array.from({ length: 24 }, () => attempt(0)));
+    assert.equal(burst.filter((r) => r.allowed).length, 3);
+    assert.deepEqual(await attempt(59_999), { allowed: false, retryAfterSecs: 1 });
+    assert.deepEqual(await attempt(60_000), { allowed: true });
+    assert.equal(db.sqlite.prepare("SELECT count FROM rate_limits").get().count, 1);
+    db.sqlite.close();
+  });
+
+  it("bounds fragmented UTF-8, ignores misleading lengths and cancels overflow", async () => {
+    const bytes = new TextEncoder().encode('{"key":"汉字"}');
+    let cancelled = false;
+    const fragments = () => new Response(new ReadableStream({
+      start(controller) {
+        for (const b of bytes) controller.enqueue(Uint8Array.of(b));
+        controller.close();
+      },
+      cancel() { cancelled = true; },
+    }), { headers: { "Content-Length": "1" } });
+    assert.deepEqual(await readBoundedJson(fragments(), bytes.length), { key: "汉字" });
+    assert.equal(await readBoundedJson(fragments(), 4), null);
+    assert.equal(cancelled, true);
+    assert.equal(await readBoundedJson(new Response(Uint8Array.of(255)), 1), null);
+    assert.deepEqual(await readBoundedJson(new Response(" "), 1, true), {});
+  });
+
+  it("does not sign caller IP hints or cache private upstream responses", async () => {
+    const headers = { "X-DMRun-Client-IP": "192.0.2.2", "X-Forwarded-For": "192.0.2.3" };
+    let forwarded;
+    const env = {
+      MIRROR_FORWARD_SECRET: "test-secret",
+      fetchUpstream: async (_url, init) => {
+        forwarded = new Headers(init.headers);
+        return Response.json({}, { headers: { "Cache-Control": "private" } });
+      },
+    };
+    for (const path of ["auth/config", "servers"]) {
+      const result = await mirrorWorker.fetch(new Request("https://mirror.example/api/v1/" + path, { headers }), env);
+      assert.equal(result.headers.get("Cache-Control"), "no-store");
+      assert.equal(forwarded.has("X-DMRun-Client-IP"), false);
+      assert.equal(forwarded.has("X-Forwarded-For"), false);
+    }
+  });
+
+  it("matches regional routing hints by hostname only", async () => {
+    const env = { CN_DL_ORIGIN: "https://cn.example", BYOND_AUTH_URL: "global", BYOND_AUTH_URL_CN: "cn" };
+    for (const [origin, expected] of [["https://cn.example", "cn"], ["https://cn.example.invalid", "global"]]) {
+      const resp = await worker.fetch(new Request("https://hub.example/api/v1/auth/config", {
+        headers: { Origin: origin },
+      }), env);
+      assert.equal((await resp.json()).byond_url, expected);
+      assert.equal(resp.headers.get("Cache-Control"), "no-store");
+    }
   });
 });

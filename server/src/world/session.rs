@@ -260,7 +260,7 @@ impl Vm {
                 let _ = out.send(serde_json::json!({"t": "map_format", "format": map_format}).to_string());
             }
         }
-        self.clients.insert(client, ClientConn { cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), delta_enabled: login.view_delta, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
+        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), delta_enabled: login.view_delta, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
         // New sees the returning mob as usr before its parent attaches client.mob.
         self.top_level(move |vm| {
             let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);
@@ -273,6 +273,8 @@ impl Vm {
                 }
                 // Both transports report Disconnect and run the usual Del path.
                 vm.send_raw(client, crate::net::CLOSE);
+            } else if let Some(boot) = vm.clients.get(&client).and_then(|c| c.out.rejoin_from()) {
+                crate::net::admission::joined_from(boot);
             }
             result
         });
@@ -280,6 +282,10 @@ impl Vm {
             self.send(client, serde_json::json!({"t":"popup_mode","enabled":false}));
         }
         self.send_verbs(client);
+        if crate::replay_visual::recording(){
+            let mob=self.client_mob(client);
+            crate::replay_visual::event("markers",serde_json::json!({"kind":"join","label":"Join","mob_id":mob.map(|m|m.0),"vis":"public"}));
+        }
         client
     }
 
@@ -292,7 +298,7 @@ impl Vm {
         };
         // native_resources is installed after the native listener is configured.
         // The regular network status tick also catches changes made by sleeping DM procs.
-        if self.ext.native_resources.is_some() {
+        if !self.standby_mode && self.ext.native_resources.is_some() {
             let hub_path = self.world_string_var("hub");
             let visible = self.get_var(&world, "visibility").is_ok_and(|v| v.truthy());
             let publish = visible && !hub_path.is_empty() && crate::net::admission::can_advertise();
@@ -310,7 +316,7 @@ impl Vm {
         serde_json::json!({
             "name": crate::text::strip_markers(&name),
             "players": self.clients.len(),
-            "boot": crate::BOOT_TIME.get().copied().unwrap_or(0),
+            "boot": crate::BOOT_TIME.load(std::sync::atomic::Ordering::Acquire),
         })
     }
 

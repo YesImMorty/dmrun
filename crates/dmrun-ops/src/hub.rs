@@ -7,9 +7,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -25,6 +25,8 @@ const MIN_TTL_SECS: u64 = 30;
 const MAX_TTL_SECS: u64 = 300;
 const MAX_DYNAMIC_SERVERS: usize = 1024;
 const MAX_HUB_CONCURRENT_REQUESTS: usize = 256;
+const HUB_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+const RATE_SHARDS: usize = 32;
 const MAX_RATE_BUCKETS: usize = 16_384;
 const MIGRATION_CHALLENGE_TTL_SECS: u64 = 900;
 const CHALLENGE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -129,13 +131,15 @@ impl Default for RatePolicy {
 
 /// Sliding-window rate limiter returning `Retry-After` seconds on exhaustion.
 struct RateLimiter {
-    buckets: Mutex<HashMap<String, VecDeque<u64>>>,
+    hasher: std::hash::RandomState,
+    buckets: [Mutex<HashMap<String, VecDeque<u64>>>; RATE_SHARDS],
 }
 
 impl RateLimiter {
     fn new() -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
+            hasher: std::hash::RandomState::new(),
+            buckets: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         }
     }
 
@@ -143,8 +147,12 @@ impl RateLimiter {
         if limit == 0 || window_ms == 0 {
             return Ok(0);
         }
-        let mut buckets = self.buckets.lock().unwrap();
-        if buckets.len() >= MAX_RATE_BUCKETS {
+        use std::hash::BuildHasher;
+        let bucket_key = format!("{scope}:{key}");
+        let shard = self.hasher.hash_one(&bucket_key) as usize % RATE_SHARDS;
+        let mut buckets = self.buckets[shard].lock().unwrap();
+        const CAP: usize = MAX_RATE_BUCKETS / RATE_SHARDS;
+        if buckets.len() >= CAP && !buckets.contains_key(&bucket_key) {
             let cutoff = now_ms.saturating_sub(window_ms);
             buckets.retain(|_, entries| {
                 while entries.front().is_some_and(|&ts| ts <= cutoff) {
@@ -152,7 +160,7 @@ impl RateLimiter {
                 }
                 !entries.is_empty()
             });
-            if buckets.len() >= MAX_RATE_BUCKETS {
+            if buckets.len() >= CAP {
                 // Evict oldest-activity bucket to preserve strict memory bound.
                 if let Some(victim) = buckets
                     .iter()
@@ -163,7 +171,6 @@ impl RateLimiter {
                 }
             }
         }
-        let bucket_key = format!("{scope}:{key}");
         let entries = buckets.entry(bucket_key).or_default();
         let cutoff = now_ms.saturating_sub(window_ms);
         while entries.front().is_some_and(|&ts| ts <= cutoff) {
@@ -2025,51 +2032,55 @@ pub fn run(cfg: HubConfig) -> anyhow::Result<()> {
         state.static_specs.len()
     );
     let bind_loopback = cfg.bind.is_loopback();
-    let active_workers = Arc::new(AtomicUsize::new(0));
+    serve_requests(&server, &state, bind_loopback)
+}
 
-    struct WorkerSlot(Arc<AtomicUsize>);
-    impl Drop for WorkerSlot {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
+fn serve_requests(server: &tiny_http::Server, state: &HubState, bind_loopback: bool) -> anyhow::Result<()> {
+    use std::sync::mpsc::{sync_channel, TrySendError};
 
-    for req in server.incoming_requests() {
-        let prev = active_workers.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_HUB_CONCURRENT_REQUESTS {
-            active_workers.fetch_sub(1, Ordering::AcqRel);
-            json_response(req, 503, json!({ "error": "server_busy" }));
-            continue;
-        }
-        let slot = WorkerSlot(active_workers.clone());
-        let state = state.clone();
-        let ip = client_ip(&req, bind_loopback);
-        if std::thread::Builder::new()
-            .name("dmrun-hub-req".into())
-            .spawn(move || {
-                let _slot = slot;
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).clamp(4, 32);
+    std::thread::scope(|scope| {
+        let (tx, rx) = sync_channel::<(Instant, tiny_http::Request)>(MAX_HUB_CONCURRENT_REQUESTS - workers);
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..workers {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new().name(format!("dmrun-hub-{i}")).spawn_scoped(scope, move || loop {
+                // Release the receiver before doing any socket or database work.
+                let next = rx.lock().unwrap().recv();
+                let Ok((queued, req)) = next else { break };
+                if queued.elapsed() >= HUB_QUEUE_TIMEOUT {
+                    json_response(req, 503, json!({ "error": "server_busy" }));
+                    continue;
+                }
+                let ip = client_ip(&req, bind_loopback);
                 state.handle_request(req, &ip);
-            })
-            .is_err()
-        {
-            // WorkerSlot was moved into the closure only if spawn succeeded; on Err it's dropped here.
-            eprintln!("[hub] failed to spawn request worker thread");
+            })?;
         }
-    }
-    Ok(())
+        drop(rx);
+        for req in server.incoming_requests() {
+            match tx.try_send((Instant::now(), req)) {
+                Ok(()) => {}
+                Err(TrySendError::Full((_, req))) => {
+                    json_response(req, 503, json!({ "error": "server_busy" }));
+                }
+                Err(TrySendError::Disconnected(_)) => anyhow::bail!("hub workers stopped"),
+            }
+        }
+        // Dropping the sender lets all scoped workers drain and exit.
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     struct TestHub {
         _dir: tempfile::TempDir,
         base_url: String,
         state: Arc<HubState>,
-        stop: Arc<AtomicBool>,
+        server: Arc<tiny_http::Server>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -2101,22 +2112,17 @@ mod tests {
             });
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let addr = server.server_addr().to_ip().unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
+            let server = Arc::new(server);
+            let worker_server = Arc::clone(&server);
             let worker_state = state.clone();
             let handle = thread::spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(25)) {
-                        let ip = client_ip(&req, true);
-                        worker_state.handle_request(req, &ip);
-                    }
-                }
+                serve_requests(&worker_server, &worker_state, true).unwrap();
             });
             Self {
                 _dir: dir,
                 base_url: format!("http://{addr}"),
                 state,
-                stop,
+                server,
                 handle: Some(handle),
             }
         }
@@ -2158,10 +2164,27 @@ mod tests {
 
     impl Drop for TestHub {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.server.unblock();
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
+        }
+    }
+
+    #[test]
+    fn full_rate_shard_keeps_existing_keys_and_bounds_new_ones() {
+        let limiter = RateLimiter::new();
+        for n in 0..MAX_RATE_BUCKETS * 2 {
+            limiter.check("ip", &n.to_string(), 1, 60_000, 100_000).unwrap();
+        }
+        for shard in &limiter.buckets {
+            let key = {
+                let buckets = shard.lock().unwrap();
+                assert!(buckets.len() <= MAX_RATE_BUCKETS / RATE_SHARDS);
+                buckets.keys().next().unwrap()[3..].to_string()
+            };
+            assert_eq!(limiter.check("ip", &key, 1, 60_000, 101_000), Err(59));
+            assert_eq!(limiter.check("ip", &key, 1, 60_000, 160_000), Ok(0));
         }
     }
 

@@ -42,6 +42,16 @@ export class NativeLauncherAdapter implements LauncherHostAdapter {
   readonly mode = 'native' as const;
   constructor(private readonly send: (msg: ShellToHostMsg) => void) {}
 
+  async listReplays(address='') {
+    this.act('list_local_replays');
+    this.act('fetch_server_replays',{address});
+  }
+  openReplay(source?:File|string, assetBase?:string) {
+    const path = typeof source==='string' ? source : (source as (File & {path?:string}) | undefined)?.path;
+    const payload=/^https?:/.test(path ?? '') ? {url:path} : {path};
+    this.act('open_replay_file',path ? {...payload,...(assetBase && {asset_base_url:assetBase})} : undefined);
+  }
+
   private act(action: NativeActionKind, payload?: Record<string, unknown>): void {
     this.send(payload ? { t: 'native_action', action, payload } : { t: 'native_action', action });
   }
@@ -224,6 +234,33 @@ export function normalizePassportReturnUrl(raw: string | null | undefined): stri
 
 export class WebLauncherAdapter implements LauncherHostAdapter {
   readonly mode = 'web' as const;
+  async listReplays() {
+    const res = await this.fetchImpl('/api/replays',{cache:'no-store'});
+    if (!res.ok) throw Error('Replay listing unavailable');
+    const items = await res.json();
+    const list = Array.isArray(items) ? items : items.replays ?? items.items ?? [];
+    return list.map((row:import('./replay-browser.js').ReplayListing & {header?:object})=>({...row.header,...row}));
+  }
+  async replayDetails(id:string) {
+    const res=await this.fetchImpl('/api/replays/'+encodeURIComponent(id)+'/index');
+    if (!res.ok) throw Error('Replay index unavailable');
+    const {index}=await res.json();
+    return {markers:index.markers?.length, mobs:index.mobs?.length, player_count:index.player_count};
+  }
+  openReplay(source?:File|string) {
+    if (!source) return;
+    const frame=document.createElement('iframe');
+    frame.title='Round replay';
+    frame.style.cssText='position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:#101219';
+    const onMessage=(e:MessageEvent)=>{
+      if (e.origin!==location.origin || e.source!==frame.contentWindow) return;
+      if (e.data==='replay-ready') frame.contentWindow?.postMessage({source},location.origin);
+      if (e.data==='replay-close') {frame.remove();window.removeEventListener('message',onMessage);}
+    };
+    window.addEventListener('message',onMessage);
+    frame.src='./replay.html?replay=1';
+    document.body.append(frame);
+  }
   private app: LauncherApp | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly storage: Storage | null;

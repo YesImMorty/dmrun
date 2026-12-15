@@ -1,3 +1,4 @@
+import { studioPath } from "./paths.ts";
 import { api, HttpError, withBridgeToken } from "./api";
 import { demoTransport } from "./demo";
 import type { Info, Instance } from "./types";
@@ -304,7 +305,7 @@ async function create(chosen?: string) {
   }
   const picker = select(Object.keys(presets), preset),
     name = input(),
-    repo = input("", "url"),
+    repo = input(),
     branch = input("master"),
     dme = input("tgstation.dme"),
     port = numeric(nextPort, 1, 65535);
@@ -330,9 +331,9 @@ async function create(chosen?: string) {
     ], async () => {
       await submit(
         name.value.trim(),
-        repo.value.trim(),
+        studioPath(repo.value),
         branch.value,
-        dme.value,
+        studioPath(dme.value),
         port.valueAsNumber,
       );
       dialog.close();

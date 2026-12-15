@@ -85,6 +85,20 @@ impl Vm {
     fn extension(&mut self, library: &str, func: &str, args: &[Value], execute: bool, usr: Value) -> RtResult<Value> {
         let rustg = matches!(library.rsplit('/').next(), Some("rust_g" | "rust_g.dll" | "librust_g.so"))
             && crate::byond_api::relative_library_path(library).is_some();
+        if self.standby_mode {
+            // Only the built-in implementation is isolated. Never enter an
+            // external library or run an export that writes shared state.
+            let external = crate::settings::env_var_os("DMRUN_RUSTG_EXTERNAL").as_deref() == Some("1".as_ref());
+            let writes = ["http_", "sql_", "redis_", "log_", "iconforge_"].iter().any(|p|func.starts_with(p))
+                || matches!(func, "file_write" | "file_append" | "create_qr_code_png"
+                    | "dmi_create_png" | "dmi_resize_png" | "dmi_inject_metadata" | "dmi_strip_metadata");
+            if !rustg || external || (execute && writes) { crate::standby::request_reboot() }
+        }
+        if execute && matches!(func, "file_read" | "file_exists" | "file_get_line_count" | "file_seek_line"
+                | "hash_file" | "toml_file_to_json" | "dmi_icon_states" | "dmi_read_metadata") {
+            let pos = usize::from(func == "hash_file");
+            crate::standby::opened(Path::new(self.flat(&arg(args, pos)).as_ref()));
+        }
         let response = (|| {
             if !rustg {
                 return self.byond_api_call(library, func, args, usr, execute);
@@ -98,6 +112,7 @@ impl Vm {
             if let Some(value) = self.rustg_export(func, args, execute)? {
                 return Ok(Some(value));
             }
+            if self.standby_mode { crate::standby::request_reboot() }
             self.byond_api_call(library, func, args, usr, execute)
         })();
         match response {
@@ -3025,3 +3040,5 @@ mod tests {
         mock.join().unwrap();
     }
 }
+
+pub(crate) fn reset_round(){RUSTG_LOGS.with_borrow_mut(|x|x.clear());}

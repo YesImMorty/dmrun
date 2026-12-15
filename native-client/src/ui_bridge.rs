@@ -96,6 +96,13 @@ pub enum UiBridgeEvent {
     StageFocus {
         focused: bool,
     },
+    InteractionLens {
+        active: bool,
+        cursor_x: f64,
+        cursor_y: f64,
+        zoom: u32,
+        size_px: u32,
+    },
     MapPointer {
         kind: String,
         x: f64,
@@ -155,6 +162,10 @@ pub enum UiBridgeEvent {
     },
     StatPanel {
         name: String,
+    },
+    InspectorTelemetry,
+    Inspect {
+        id: u64,
     },
     StatClick {
         id: u64,
@@ -395,6 +406,7 @@ fn is_session_ui_packet_json(raw: &str) -> bool {
             | "native_session_connected"
             | "native_session_reset"
             | "native_submap_ops"
+            | "acoustic_pulse"
             | "browse"
             | "browse_rsc"
             | "output"
@@ -549,6 +561,7 @@ struct BridgeShared {
     disk_index: RwLock<HashMap<String, PathBuf>>,
     storage: RwLock<StorageState>,
     outbound: RwLock<OutboundState>,
+    acoustic_hud: RwLock<crate::audio::AcousticHud>,
     shell_ready_flag: AtomicBool,
     event_tx: mpsc::UnboundedSender<UiBridgeEvent>,
     http_agent: ureq::Agent,
@@ -902,6 +915,7 @@ impl UiBridgeServer {
             disk_index: RwLock::new(HashMap::new()),
             storage: RwLock::new(storage),
             outbound: RwLock::new(OutboundState::new()),
+            acoustic_hud: Default::default(),
             shell_ready_flag: AtomicBool::new(false),
             event_tx,
             http_agent,
@@ -1007,6 +1021,21 @@ impl UiBridgeHandle {
     pub fn send_json(&self, msg: &Value) {
         if let Ok(text) = serde_json::to_string(msg) {
             self.shared.outbound.write().send_or_buffer(text);
+        }
+    }
+
+    pub fn set_acoustic_hud(&self, mode: crate::audio::AcousticHud) {
+        *self.shared.acoustic_hud.write() = mode;
+    }
+
+    pub fn send_acoustic_pulse(&self, pulse: crate::audio::AcousticPulseMsg) {
+        if self.is_shell_ready() {
+            self.send_json(&serde_json::json!({
+                "t":"acoustic_pulse", "sector":pulse.sector,
+                // The shared SVG overlay consumes unit values.
+                "intensity":f64::from(pulse.intensity)/255.,
+                "diffusion":f64::from(pulse.diffusion)/255., "category":pulse.category, "duration_ms":pulse.duration_ms,
+            }));
         }
     }
 
@@ -1792,9 +1821,16 @@ async fn dispatch_http_request(
             .is_ok();
         }
         "/native-shell.js" | "/app.js" => {
-            let bytes = shared
+            let bundle = shared
                 .load_shell_bundle_file("app.js")
                 .unwrap_or_else(|| EMBEDDED_NATIVE_SHELL_JS.to_vec());
+            let mut bytes = include_bytes!("app/hud_settings.js").to_vec();
+            bytes.push(b'(');
+            serde_json::to_writer(&mut bytes, &*shared.acoustic_hud.read()).unwrap();
+            bytes.extend_from_slice(b");\n");
+            bytes.extend_from_slice(&bundle);
+            bytes.extend_from_slice(include_bytes!("inspector.js"));
+            bytes.extend_from_slice(include_bytes!("replay/shell.js"));
             let extra = [
                 ("Cache-Control", "no-store"),
                 ("X-Content-Type-Options", "nosniff"),
@@ -1937,8 +1973,9 @@ async fn handle_storage_api(
             .is_ok();
         };
 
-        let res = {
-            let mut st = shared.storage.write();
+        let bridge = Arc::clone(shared);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut st = bridge.storage.write();
             if let Some(op) = payload.get("op").and_then(Value::as_str) {
                 match op {
                     "remove" => {
@@ -1980,7 +2017,9 @@ async fn handle_storage_api(
             } else {
                 Ok(())
             }
-        };
+        })
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
 
         if let Err(e) = res {
             tracing::warn!("Failed persisting hubStorage: {e}");
@@ -2093,7 +2132,12 @@ async fn handle_proxy_request(
         None => raw_cache_key,
     };
     let disk_entry = if cacheable {
-        shared.read_disk_cache_with_etag(&disk_cache_key)
+        let bridge = Arc::clone(shared);
+        let key = disk_cache_key.clone();
+        tokio::task::spawn_blocking(move || bridge.read_disk_cache_with_etag(&key))
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -2202,7 +2246,7 @@ async fn handle_proxy_request(
     })
     .await;
 
-    let fetched = match fetch_res {
+    let mut fetched = match fetch_res {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             tracing::debug!("UiBridge proxy upstream error for {}: {e}", req.raw_target);
@@ -2267,12 +2311,24 @@ async fn handle_proxy_request(
             .unwrap_or_else(|| guess_content_type(&decoded_path).to_string());
         let mime = refine_image_content_type(&raw_mime, &fetched.body);
         if cacheable && !fetched.body.is_empty() {
-            shared.write_disk_cache_with_etag(
-                &disk_cache_key,
-                &mime,
-                fetched.etag.as_deref(),
-                &fetched.body,
-            );
+            let bridge = Arc::clone(shared);
+            let cache_mime = mime.clone();
+            let body = fetched.body;
+            let etag = fetched.etag;
+            let Ok(body) = tokio::task::spawn_blocking(move || {
+                bridge.write_disk_cache_with_etag(
+                    &disk_cache_key,
+                    &cache_mime,
+                    etag.as_deref(),
+                    &body,
+                );
+                body
+            })
+            .await
+            else {
+                return false;
+            };
+            fetched.body = body;
         }
         let upstream_immutable = fetched
             .cache_control
@@ -2817,7 +2873,7 @@ async fn handle_ws_upgrade(stream: PrefixedStream, shared: Arc<BridgeShared>) {
     while let Some(msg) = ws_stream.next().await {
         match msg {
             Ok(Message::Text(text)) => {
-                handle_shell_ws_message(text.as_str(), &shared);
+                handle_shell_ws_message(text.as_str(), &shared).await;
             }
             Ok(Message::Close(_)) => break,
             Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => {}
@@ -2838,7 +2894,7 @@ async fn handle_ws_upgrade(stream: PrefixedStream, shared: Arc<BridgeShared>) {
     }
 }
 
-fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
+async fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         tracing::warn!("Ignoring invalid JSON from Native UI Shell");
         return;
@@ -2854,28 +2910,26 @@ fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
             tracing::debug!("Native UI Shell ready (flushed {flushed} buffered messages)");
             let _ = shared.event_tx.send(UiBridgeEvent::ShellReady);
         }
-        "storage_set" => {
-            if let Some(key) = val.get("key").and_then(Value::as_str) {
-                let value = val
-                    .get("value")
-                    .cloned()
-                    .and_then(value_to_storage_string)
-                    .unwrap_or_default();
-                if let Err(e) = shared.storage.write().set(key.to_string(), value) {
-                    tracing::warn!("hubStorage set failed: {e}");
+        "storage_set" | "storage_remove" | "storage_clear" => {
+            // Preserve websocket ordering without blocking the runtime on fsync.
+            let shared = Arc::clone(shared);
+            let result = tokio::task::spawn_blocking(move || {
+                let mut storage = shared.storage.write();
+                match (val["t"].as_str(), val["key"].as_str()) {
+                    (Some("storage_set"), Some(key)) => storage.set(
+                        key.to_owned(),
+                        value_to_storage_string(val["value"].clone()).unwrap_or_default(),
+                    ),
+                    (Some("storage_remove"), Some(key)) => storage.remove(key),
+                    (Some("storage_clear"), _) => storage.clear(),
+                    _ => Ok(()),
                 }
-            }
-        }
-        "storage_remove" => {
-            if let Some(key) = val.get("key").and_then(Value::as_str) {
-                if let Err(e) = shared.storage.write().remove(key) {
-                    tracing::warn!("hubStorage remove failed: {e}");
-                }
-            }
-        }
-        "storage_clear" => {
-            if let Err(e) = shared.storage.write().clear() {
-                tracing::warn!("hubStorage clear failed: {e}");
+            })
+            .await;
+            match result {
+                Err(e) => tracing::warn!("hubStorage worker failed: {e}"),
+                Ok(Err(e)) => tracing::warn!("hubStorage save failed: {e}"),
+                Ok(Ok(())) => {}
             }
         }
         _ => {
@@ -2959,6 +3013,16 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         }
         "stage_focus" => Some(UiBridgeEvent::StageFocus {
             focused: bool_at("focused"),
+        }),
+        "native_action" if val["action"] == "interaction_lens" => {
+            parse_shell_event("interaction_lens", val.get("payload")?)
+        }
+        "interaction_lens" => Some(UiBridgeEvent::InteractionLens {
+            active: bool_at("active"),
+            cursor_x: f64_at("cursor_x"),
+            cursor_y: f64_at("cursor_y"),
+            zoom: val.get("zoom").map_or(3, |_| u32_at("zoom")),
+            size_px: val.get("size_px").map_or(160, |_| u32_at("size_px")),
         }),
         "map_pointer" => Some(UiBridgeEvent::MapPointer {
             kind: str_at("kind"),
@@ -3083,13 +3147,22 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         "statpanel" => Some(UiBridgeEvent::StatPanel {
             name: str_at("name"),
         }),
+        "telemetry"=>Some(UiBridgeEvent::InspectorTelemetry),
+        "inspect" => Some(UiBridgeEvent::Inspect { id: u64_at("id") }),
         "stat_click" => Some(UiBridgeEvent::StatClick { id: u64_at("id") }),
         "open_external" => Some(UiBridgeEvent::OpenExternal { url: str_at("url") }),
         "native_action" => Some(UiBridgeEvent::NativeAction {
             action: str_at("action"),
             payload: val.get("payload").cloned().unwrap_or(Value::Null),
         }),
-        "launcher_pick_path" | "launcher_close_auth_modal" => Some(UiBridgeEvent::NativeAction {
+        "list_local_replays"
+        | "open_replay_file"
+        | "fetch_server_replays"
+        | "replay_control"
+        | "save_pov_clip"
+        | "toggle_pov_recorder"
+        | "launcher_pick_path"
+        | "launcher_close_auth_modal" => Some(UiBridgeEvent::NativeAction {
             action: tag.to_string(),
             payload: val.clone(),
         }),
@@ -4086,6 +4159,16 @@ mod tests {
                 vec!["native_init", "browse", "native_mode", "native_submap_ops"]
             );
 
+            let reboot = serde_json::json!({"t":"reboot","warm":true,"previous_boot":123,"retry_after_ms":40,"jitter_ms":250});
+            bridge.send_server_packet(&reboot);
+            bridge.send_acoustic_pulse(crate::audio::AcousticPulseMsg {
+                sector:2, intensity:204, diffusion:51, category:"impact", duration_ms:550,
+            });
+            for expected in [reboot,serde_json::json!({"t":"acoustic_pulse","sector":2,
+                "intensity":0.8,"diffusion":0.2,"category":"impact","duration_ms":550})] {
+                let frame = tokio::time::timeout(Duration::from_secs(2),ws.next()).await.unwrap().unwrap().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap(),expected);
+            }
             // Send Shell -> Rust events across the contract.
             let inbound = [
                 r#"{"t":"stage_rect","x":0,"y":0,"w":900,"h":860,"dpr":2.0,"physX":0,"physY":0,"physW":1800,"physH":1720}"#,
@@ -5394,4 +5477,34 @@ mod tests {
             ]
         );
     }
+}
+
+#[test]
+fn inspector_wire_roundtrip() {
+    let command = serde_json::json!({"t":"inspect","id":42});
+    assert!(matches!(
+        parse_shell_event("inspect", &command),
+        Some(UiBridgeEvent::Inspect { id: 42 })
+    ));
+    assert_eq!(
+        serde_json::to_value(crate::protocol::ClientPacket::Inspect { id: 42 }).unwrap(),
+        command
+    );
+    assert!(crate::protocol::is_ui_bridge_packet_tag("inspect_reply"));
+}
+
+#[test]
+fn lens_native_action_preserves_css_precision_and_defaults() {
+    let msg = serde_json::json!({"t":"native_action","action":"interaction_lens",
+        "payload":{"active":true,"cursor_x":32.5,"cursor_y":60.25}});
+    assert!(matches!(
+        parse_shell_event("native_action", &msg),
+        Some(UiBridgeEvent::InteractionLens {
+            active: true,
+            cursor_x: 32.5,
+            cursor_y: 60.25,
+            zoom: 3,
+            size_px: 160
+        })
+    ));
 }

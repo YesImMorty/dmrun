@@ -579,15 +579,25 @@ mod tests {
         bytes
     }
 
+    // The stock archive IDs are byte-specific. The hello project is editable
+    // in Studio, so keep its frequently edited floor sheet as a golden fixture.
+    fn stock_icon(name: &str) -> std::path::PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if name == "floors.dmi" {
+            root.join("tests/fixtures/stock-floor.dmi")
+        } else {
+            root.join("../../examples/hello/icons").join(name)
+        }
+    }
+
     #[test]
     fn source_snapshot_matches_stock_ids_and_survives_source_removal() {
         let dir = tempfile::tempdir().unwrap();
         let names = ["floors", "pets", "toy", "walls"];
         let ids: [u32; 4] = [0x639a797e, 0x2744b2d7, 0x58e8e372, 0x045d028a];
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello/icons");
         let paths: Vec<_> = names.iter().map(|name| format!("{name}.dmi")).collect();
         for path in &paths {
-            std::fs::copy(source.join(path), dir.path().join(path)).unwrap();
+            std::fs::copy(stock_icon(path), dir.path().join(path)).unwrap();
         }
         let mut input = paths.clone();
         input.reverse();
@@ -609,7 +619,7 @@ mod tests {
         assert_eq!(packed, packed_bytes(&second));
         let mut decoded = flate2::read::GzDecoder::new(packed.as_slice());
         for (i, path) in paths.iter().enumerate() {
-            let bytes = std::fs::read(source.join(path)).unwrap();
+            let bytes = std::fs::read(stock_icon(path)).unwrap();
             let mut header = [0; 22];
             decoded.read_exact(&mut header).unwrap();
             assert_eq!(&header[4..6], &[1, 3]);
@@ -628,9 +638,8 @@ mod tests {
     #[test]
     fn native_file_refs_keep_vm_slots_without_publishing_unavailable_files() {
         let dir = tempfile::tempdir().unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello/icons");
         for (name, fixture) in [("zebra.dmi", "walls.dmi"), ("ant.dmi", "floors.dmi")] {
-            std::fs::copy(source.join(fixture), dir.path().join(name)).unwrap();
+            std::fs::copy(stock_icon(fixture), dir.path().join(name)).unwrap();
         }
         std::fs::write(dir.path().join("spacer.txt"), b"not a public icon").unwrap();
         let names = ["zebra.dmi", "spacer.txt", "ant.dmi", "missing.dmi"];
@@ -655,13 +664,12 @@ mod tests {
         flate2::read::GzDecoder::new(packed_bytes(&batch.bundle).as_slice())
             .read_to_end(&mut raw).unwrap();
         assert_eq!(&raw[22..30], b"ant.dmi\0");
-        assert_eq!(raw[30..], std::fs::read(source.join("floors.dmi")).unwrap());
+        assert_eq!(raw[30..], std::fs::read(stock_icon("floors.dmi")).unwrap());
     }
 
     #[test]
     fn source_preload_resolves_same_basename_by_full_path() {
         let dir = tempfile::tempdir().unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello/icons");
         let icons = [
             ("cargo/door.dmi", "floors.dmi", 0x639a797e_u32),
             ("shuttle/door.dmi", "walls.dmi", 0x045d028a_u32),
@@ -669,7 +677,7 @@ mod tests {
         for (name, fixture, _) in icons {
             let path = dir.path().join(name);
             std::fs::create_dir(path.parent().unwrap()).unwrap();
-            std::fs::copy(source.join(fixture), path).unwrap();
+            std::fs::copy(stock_icon(fixture), path).unwrap();
         }
         std::fs::create_dir(dir.path().join("medbay")).unwrap();
         let missing = "medbay/door.dmi";
@@ -692,7 +700,7 @@ mod tests {
             flate2::read::GzDecoder::new(packed_bytes(&transfer.bundle).as_slice())
                 .read_to_end(&mut raw)
                 .unwrap();
-            let expected = std::fs::read(source.join(fixture)).unwrap();
+            let expected = std::fs::read(stock_icon(fixture)).unwrap();
             assert_eq!(&raw[6..10], &id.to_le_bytes());
             let record = raw[22..].strip_prefix(name.as_bytes()).unwrap();
             assert_eq!(record.first(), Some(&0));

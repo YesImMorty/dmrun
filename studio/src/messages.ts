@@ -76,6 +76,55 @@ stop|平滑停止|Graceful stop||停止|중지|Стоп|Detener
 restart|立即重启|Restart now|立即重啟|再起動|재시작|Рестарт|Reiniciar
 deploy|回合结束部署|Deploy at round end
 prewarm|预热缓存|Prewarm cache|預熱缓存
+roundControls|下回合待命与回放|Next-Round Standby & Replay
+standby|内存待命|In-memory standby
+warmNext|预热下回合|Prewarm Next Round
+warming|预热中|Warming
+snapshotReady|快照就绪|Snapshot ready
+liveReady|下回合已在内存中就绪|Live standby ready
+standbyDisabled|此实例未启用回合待命。|Warm standby is disabled on this instance.
+recording|录制中|Recording
+liveReplay|本回合录制|Round recording
+roundTick|回合 Tick {n}|Round tick {n}
+replayDropped|丢弃 {n}|Dropped {n}
+startReplay|开始录制|Start recording
+stopReplay|停止录制|Stop recording
+bookmarkName|书签名称|Bookmark label
+addBookmark|添加书签|Add Bookmark
+archives|回合存档|Archived rounds
+unpublished|回放发布未开启或服务器版本不支持。|Replay publishing is disabled or unsupported.
+downloadReplay|下载 .dmrec|Download .dmrec
+watchReplay|在客户端观看|Watch in Client
+copyReplay|复制回放链接|Copy replay URL
+roundQueued|已提交请求|Request accepted
+unsupportedRound|此功能需要更新版本的 dmrun 服务器。|Upgrade the dmrun server to use this feature.
+replays|工作区回放|Workspace Replays
+recoverPartial|恢复中断录制|Recover Partial|恢復中斷錄製
+recoverTarget|恢复 {name} 中所有未锁定的录制|Recover all unlocked recordings on {name}
+recoverOffline|请选择运行中的实例来恢复录制。|Select a running instance to recover recordings.
+recoveryResult|已恢复 {n} · 已跳过 {skip} · 失败 {errors}|Recovered {n} · Skipped {skip} · Failed {errors}
+lostTail|录制不完整，丢弃末尾 {size}|Incomplete recording, discarded {size} at the end
+blackbox|飞行记录器 · 黑匣子|Flight Recorder · Blackbox|飛行記錄器 · 黑匣子
+captureBlackbox|捕获黑匣子|Capture Blackbox|擷取黑匣子
+captureUnavailable|飞行记录器已停用或正在捕获。|Flight recorder is disabled or a capture is pending.
+incidentGone|事件已不可用，请刷新列表。|Incident unavailable. Refresh the list.
+emptyStacks|无调用栈。捕获时需开启性能采样。|No stacks recorded. Start profiling before capture.
+clientsCount|{n} 个客户端|{n} clients|{n} 個用戶端
+spikeBudget|耗时 / 预算|Spike / budget|耗時 / 預算
+tickHistory|历史 Tick|Tick history|歷史 Tick
+objectsCount|{n} 个对象|{n} objects
+listsCount|{n} 个列表|{n} lists
+gcQueue|GC 待处理 {pending} · 回收中 {active}|GC pending {pending} · collecting {active}
+heapSummary|堆内存摘要|Heap summary|堆記憶體摘要
+hotProcedures|热点过程|Hot procedures|熱點程序
+markers|{n} 个标记|{n} markers
+oneMarker|1 个标记|1 marker
+exitCode|退出码 {n}|Exit code {n}
+verifyReplay|验证确定性|Verify Determinism
+verifyingReplay|正在验证…|Verifying…
+verifyPass|验证通过|Passed
+verifyFail|验证失败|Failed
+verifyTimeout|验证超时|Timed out
 rollback|回退版本|Roll back
 game|打开游戏|Open game|打開游戏
 git|Git 与定时更新|Git & scheduling|Git 与定時更新

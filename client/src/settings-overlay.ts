@@ -1,3 +1,6 @@
+import { hudSettings, updateHud } from './hud-settings.js';
+import type { AcousticMode } from './acoustic-hud.js';
+import { choices, MAX_GI_INTENSITY, namedPreset, overrideQuality, qualityPreset, resolutionFactor, type GraphicsQuality } from './graphics-quality.js';
 // Full WebView Slide-Over Settings & Hardware Telemetry Overlay Drawer.
 // Replaces the legacy egui SettingsDrawerState completely so native-client
 // never hides the WebView to expose egui. Works in both Native (Launcher &
@@ -28,13 +31,16 @@ import {
 import { renderMarkdownInto, selectLocalizedReleaseNotes } from './markdown-lite.js';
 import { installCustomSelectObserver } from './custom-select.js';
 
-export type SettingsSectionFilter = 'all' | 'general' | 'display' | 'audio' | 'telemetry' | 'network' | 'update';
-export type MapScalingMode = 'fit' | 'integer' | 'pixel';
+export function isSettingsShortcut(e: KeyboardEvent): boolean {
+  return !e.defaultPrevented && !e.repeat && !e.isComposing && e.keyCode !== 229 &&
+    (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'Comma';
+}
+
+export type SettingsSectionFilter = 'all' | 'general' | 'display' | 'audio' | 'input' | 'gameplay' | 'telemetry' | 'network' | 'update';
+export type MapScalingMode = GraphicsQuality['scalingMode'];
 export type BackgroundAudioMode = 'duck' | 'mute' | 'off';
 
-export type OverlayRenderSettings = NativeRenderSettings & {
-  mapScaling?: MapScalingMode;
-};
+export type OverlayRenderSettings = NativeRenderSettings;
 
 export type OverlayAudioSettings = NativeAudioSettings & {
   backgroundAudio?: BackgroundAudioMode;
@@ -122,6 +128,8 @@ export interface SettingsOverlayOptions {
   doc?: Document;
   mount: HTMLElement;
   isNative: boolean;
+  /** Game-specific controls stay in the owning host. Absent on the standalone web launcher. */
+  webGame?: (section: SettingsSectionFilter, card: HTMLElement) => void;
   locale?: Locale;
   callbacks: SettingsOverlayCallbacks;
 }
@@ -187,7 +195,7 @@ const COPY = {
     radianceCascades: '全局光照',
     tipRadianceCascades: '开启 2D Radiance Cascades 实时全局光照与柔和光线漫反射（游戏内按 Ctrl+Alt+F8 可快速切换；关闭以保持经典 SS13 光照）。',
     giIntensity: '全局光照强度',
-    tipGiIntensity: '调节 2D Radiance Cascades 全局光照的漫反射亮度与环境遮蔽强度（25%–200%）。',
+    tipGiIntensity: '调节 2D Radiance Cascades 全局光照的漫反射亮度与环境遮蔽强度（0%–150%）。',
     mapScaling: '地图缩放',
     scaleFit: '适应窗口',
     scaleInteger: '整数像素',
@@ -339,7 +347,7 @@ const COPY = {
     radianceCascades: 'Global Illumination',
     tipRadianceCascades: 'Enable real-time 2D Radiance Cascades Global Illumination (press Ctrl+Alt+F8 in-game to toggle; off preserves classic SS13 lighting).',
     giIntensity: 'GI Intensity',
-    tipGiIntensity: 'Adjust 2D Radiance Cascades bounce light brightness and ambient occlusion strength (25%–200%).',
+    tipGiIntensity: 'Adjust 2D Radiance Cascades bounce light brightness and ambient occlusion strength (0%–150%).',
     mapScaling: 'Map Scaling',
     scaleFit: 'Fit Window',
     scaleInteger: 'Integer Pixel',
@@ -491,7 +499,7 @@ const COPY = {
     radianceCascades: '全域光照',
     tipRadianceCascades: '開啟 2D Radiance Cascades 即時全域光照與柔和光線漫反射（遊戲內按 Ctrl+Alt+F8 可快速切換；關閉以保持經典 SS13 光照）。',
     giIntensity: '全域光照強度',
-    tipGiIntensity: '調整 2D Radiance Cascades 全域光照的漫反射亮度與環境遮蔽強度（25%–200%）。',
+    tipGiIntensity: '調整 2D Radiance Cascades 全域光照的漫反射亮度與環境遮蔽強度（0%–150%）。',
     mapScaling: '地圖縮放',
     scaleFit: '適應視窗',
     scaleInteger: '整數像素',
@@ -643,7 +651,7 @@ const COPY = {
     radianceCascades: 'グローバルイルミネーション',
     tipRadianceCascades: '2D Radiance Cascades リアルタイム GI と柔らかな光拡散を有効にします（ゲーム中 Ctrl+Alt+F8 で切替可能）。',
     giIntensity: 'GI 強度',
-    tipGiIntensity: '2D Radiance Cascades グローバルイルミネーションの明るさとアンビエントオクルージョン強度を調整します（25%–200%）。',
+    tipGiIntensity: '2D Radiance Cascades グローバルイルミネーションの明るさとアンビエントオクルージョン強度を調整します（0%–150%）。',
     mapScaling: 'マップ拡大縮小',
     scaleFit: 'ウィンドウに合わせる',
     scaleInteger: '整数倍ピクセル',
@@ -795,7 +803,7 @@ const COPY = {
     radianceCascades: '전역 조명',
     tipRadianceCascades: '실시간 2D Radiance Cascades 전역 조명을 활성화합니다 (게임 중 Ctrl+Alt+F8 로 전환, 끄면 클래식 SS13 조명 유지).',
     giIntensity: '전역 조명 강도',
-    tipGiIntensity: '2D Radiance Cascades 전역 조명의 간접광 밝기와 환경 차폐 강도를 조절합니다 (25%–200%).',
+    tipGiIntensity: '2D Radiance Cascades 전역 조명의 간접광 밝기와 환경 차폐 강도를 조절합니다 (0%–150%).',
     mapScaling: '맵 스케일링',
     scaleFit: '창에 맞춤',
     scaleInteger: '정수 배율',
@@ -947,7 +955,7 @@ const COPY = {
     radianceCascades: 'Глобальное освещение',
     tipRadianceCascades: 'Включить 2D Radiance Cascades GI в реальном времени (в игре переключается по Ctrl+Alt+F8; выкл. сохраняет классический свет SS13).',
     giIntensity: 'Интенсивность GI',
-    tipGiIntensity: 'Настройка яркости отражённого света и затенения 2D Radiance Cascades (25%–200%).',
+    tipGiIntensity: 'Настройка яркости отражённого света и затенения 2D Radiance Cascades (0%–150%).',
     mapScaling: 'Масштаб карты',
     scaleFit: 'По окну',
     scaleInteger: 'Целочисленный',
@@ -1099,7 +1107,7 @@ const COPY = {
     radianceCascades: 'Iluminación global',
     tipRadianceCascades: 'Activa 2D Radiance Cascades GI en tiempo real (pulsa Ctrl+Alt+F8 en partida para alternar; desactivado conserva la luz clásica).',
     giIntensity: 'Intensidad de GI',
-    tipGiIntensity: 'Ajusta el brillo de luz indirecta y oclusión ambiental de 2D Radiance Cascades (25%–200%).',
+    tipGiIntensity: 'Ajusta el brillo de luz indirecta y oclusión ambiental de 2D Radiance Cascades (0%–150%).',
     mapScaling: 'Escala del mapa',
     scaleFit: 'Ajustar a ventana',
     scaleInteger: 'Píxel entero',
@@ -1209,13 +1217,14 @@ export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverla
     movementPrediction: true,
     developerMode: false,
     render: {
-      preset: 'crisp_pixel',
+      preset: 'original',
       resolutionScale: 1.0,
       smoothCamera: true,
-      antiAliasing: false,
+      antiAliasing: 'off', smoothLighting: false, bloom: 'off', tonemap: 'off',
+      sharpening: 0, hidpiMaptext: true, atmosphere: false,
       fogOfWar: true,
       radianceCascades: false,
-      giIntensity: 1.0,
+      giIntensity: 0.7,
       vsync: true,
       maxFps: 0,
       mapScaling: 'fit',
@@ -1304,8 +1313,8 @@ function normalizePreset(raw: unknown): GraphicsPresetId {
   const s = String(raw ?? '').toLowerCase().replace(/[\s-]+/g, '_');
   if (s === 'performance' || s === 'low' || s === 'fast' || s === 'low_end') return 'performance';
   if (s === 'ultra' || s === 'ultragi') return 'ultra';
-  if (s === 'balanced' || s === 'medium' || s === 'high') return 'balanced';
-  return 'crisp_pixel';
+  if (s === 'balanced' || s === 'medium' || s === 'high') return 'high';
+  return s === 'custom' ? 'custom' : namedPreset(s) ?? 'original';
 }
 
 function normalizeGpuPreference(raw: unknown): GpuPreference {
@@ -1317,7 +1326,7 @@ function normalizeGpuPreference(raw: unknown): GpuPreference {
 
 function normalizeMapScaling(raw: unknown): MapScalingMode {
   const s = String(raw ?? '').toLowerCase().trim();
-  if (s === 'integer' || s === 'pixel') return s;
+  if (s === 'integer' || s === 'pixel' || s === 'stretch') return s;
   return 'fit';
 }
 
@@ -1349,6 +1358,7 @@ export class SettingsOverlay {
   readonly doc: Document;
   readonly win: Window;
   readonly isNative: boolean;
+  readonly webGame?: SettingsOverlayOptions['webGame'];
   readonly root: HTMLDivElement;
   private readonly drawer: HTMLElement;
   private readonly bodyEl: HTMLElement;
@@ -1391,6 +1401,7 @@ export class SettingsOverlay {
     this.win = this.doc.defaultView ?? window;
     installCustomSelectObserver(this.doc);
     this.isNative = options.isNative;
+    this.webGame = options.webGame;
     this.callbacks = options.callbacks;
     const AbortCtor = (this.win as unknown as { AbortController?: typeof AbortController }).AbortController ?? AbortController;
     this.listeners = new AbortCtor();
@@ -1520,7 +1531,7 @@ export class SettingsOverlay {
   open(section?: SettingsSectionFilter): void {
     const prevFilter = this.filter;
     if (section) {
-      this.filter = section === 'telemetry' && !this.state.developerMode ? 'all' : section;
+      this.filter = section === 'telemetry' && !this.webGame && !this.state.developerMode ? 'all' : section;
     }
     const wasOpen = this.openState;
     if (!wasOpen) this.returnFocus = this.doc.activeElement as HTMLElement | null;
@@ -1619,6 +1630,14 @@ export class SettingsOverlay {
           ? Math.round(parsedRefresh)
           : this.state.render.displayRefreshHz ?? null);
 
+    const preset = rawRender.preset === undefined ? this.state.render.preset : normalizePreset(rawRender.preset);
+    const defaults = qualityPreset(preset);
+    const prev = rawRender.preset === undefined || preset === 'custom' ? this.state.render : defaults;
+    const scaling = rawRender.scalingMode ?? rawRender.scaling_mode ?? rawRender.mapScaling ?? rawRender.map_scaling;
+    const qualityValue = <K extends 'antiAliasing' | 'sharpening' | 'bloom' | 'tonemap' | 'smoothLighting' | 'hidpiMaptext' | 'atmosphere' | 'giIntensity' | 'dustDensity' | 'reducePlaneFilters'>(k: K): GraphicsQuality[K] => {
+      const snake = k.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+      return overrideQuality(defaults, k, rawRender[k] ?? rawRender[snake] ?? prev[k])[k];
+    };
     this.state = {
       themeMode,
       uiScale,
@@ -1636,25 +1655,23 @@ export class SettingsOverlay {
         ? Boolean(msg.developerMode ?? msg.developer_mode)
         : this.state.developerMode,
       render: {
-        preset: rawRender.preset !== undefined ? normalizePreset(rawRender.preset) : this.state.render.preset,
-        resolutionScale: Number(rawRender.resolutionScale ?? rawRender.resolution_scale ?? this.state.render.resolutionScale),
+        preset,
+        resolutionScale: resolutionFactor(rawRender.resolutionScale ?? rawRender.resolution_scale ?? this.state.render.resolutionScale),
         smoothCamera: Boolean(rawRender.smoothCamera ?? rawRender.smooth_camera ?? this.state.render.smoothCamera),
-        antiAliasing: Boolean(rawRender.antiAliasing ?? rawRender.anti_aliasing ?? this.state.render.antiAliasing),
-        fogOfWar: Boolean(rawRender.fogOfWar ?? rawRender.fog_of_war ?? this.state.render.fogOfWar),
-        radianceCascades: Boolean(rawRender.radianceCascades ?? rawRender.radiance_cascades ?? this.state.render.radianceCascades),
-        giIntensity: (() => {
-          const rawGi = Number(rawRender.giIntensity ?? rawRender.gi_intensity ?? this.state.render.giIntensity);
-          return Number.isFinite(rawGi) ? Math.max(0.25, Math.min(2.0, rawGi)) : this.state.render.giIntensity;
-        })(),
+        antiAliasing: qualityValue('antiAliasing'), smoothLighting: qualityValue('smoothLighting'),
+        bloom: qualityValue('bloom'), tonemap: qualityValue('tonemap'), sharpening: qualityValue('sharpening'),
+        hidpiMaptext: qualityValue('hidpiMaptext'), atmosphere: qualityValue('atmosphere'),
+        fogOfWar: Boolean(rawRender.fogOfWar ?? rawRender.fog_of_war ?? (prev === defaults ? preset !== 'performance' : this.state.render.fogOfWar)),
+        radianceCascades: Boolean(rawRender.gi2d ?? rawRender.radianceCascades ?? rawRender.radiance_cascades ?? (prev === defaults ? defaults.gi2d : this.state.render.radianceCascades)),
+        giIntensity: qualityValue('giIntensity'),
+        volumetricBeams: overrideQuality(defaults,'volumetric',rawRender.volumetricBeams ?? rawRender.volumetric_beams ??
+          rawRender.volumetric ?? (prev === defaults ? defaults.volumetric : this.state.render.volumetricBeams)).volumetric,
+        dustDensity: qualityValue('dustDensity'),
         vsync: Boolean(rawRender.vsync ?? this.state.render.vsync),
         maxFps,
-        mapScaling: (rawRender.mapScaling ?? rawRender.map_scaling) !== undefined
-          ? normalizeMapScaling(rawRender.mapScaling ?? rawRender.map_scaling)
-          : (this.state.render.mapScaling ?? 'fit'),
+        mapScaling: normalizeMapScaling(scaling ?? this.state.render.mapScaling),
         displayRefreshHz,
-        reducePlaneFilters: Boolean(
-          rawRender.reducePlaneFilters ?? rawRender.reduce_plane_filters ?? this.state.render.reducePlaneFilters ?? false,
-        ),
+        reducePlaneFilters: qualityValue('reducePlaneFilters'),
         gpuPreference: (rawRender.gpuPreference ?? rawRender.gpu_preference) !== undefined
           ? normalizeGpuPreference(rawRender.gpuPreference ?? rawRender.gpu_preference)
           : (this.state.render.gpuPreference ?? 'auto'),
@@ -1685,7 +1702,7 @@ export class SettingsOverlay {
       },
     };
 
-    const forcedTabReset = !this.state.developerMode && this.filter === 'telemetry';
+    const forcedTabReset = !this.webGame && !this.state.developerMode && this.filter === 'telemetry';
     if (forcedTabReset) {
       this.filter = 'all';
     }
@@ -1760,6 +1777,20 @@ export class SettingsOverlay {
   }
 
   private emitPatch(patch: Record<string, unknown>): void {
+    const render = patch.render as Partial<OverlayRenderSettings> | undefined;
+    const custom = render && !render.preset && render.gpuPreference === undefined;
+    if (custom) {
+      this.state.render.preset = 'custom';
+      for (const button of this.bodyEl.querySelectorAll('[data-preset-option]')) button.setAttribute('aria-pressed', 'false');
+    }
+    // Rust serializes the AA enum with snake_case, unlike the browser storage schema.
+    if (this.isNative && render) {
+      const wire = { ...render };
+      if (custom) wire.preset = 'custom';
+      if (wire.mapScaling) wire.scalingMode = wire.mapScaling;
+      patch = { ...patch, render: typeof wire.antiAliasing === 'string'
+        ? { ...wire, antiAliasing: wire.antiAliasing.replace('-', '_') } : wire };
+    }
     this.callbacks.onUpdateSettings(patch);
   }
 
@@ -1828,13 +1859,13 @@ export class SettingsOverlay {
   private render(opts?: { resetScroll?: boolean }): void {
     this.hideTooltip();
     let resetScroll = Boolean(opts?.resetScroll);
-    if (!this.state.developerMode && this.filter === 'telemetry') {
+    if (!this.webGame && !this.state.developerMode && this.filter === 'telemetry') {
       this.filter = 'all';
       resetScroll = true;
     }
     const prevScrollTop = resetScroll ? 0 : this.bodyEl.scrollTop;
     const focusTarget = this.openState ? this.captureFocusTarget() : null;
-    const headerTitleKey: CopyKey = !this.isNative
+    const headerTitleKey: CopyKey = !this.isNative && !this.webGame
       ? 'titleWeb'
       : this.state.developerMode
         ? 'titleDev'
@@ -1848,7 +1879,7 @@ export class SettingsOverlay {
     const titleWrap = this.el('div', 'dm-settings-title-wrap');
     titleWrap.append(
       this.el('h2', 'dm-settings-title', this.t(headerTitleKey)),
-      this.el('span', 'dm-settings-sub', this.t(this.isNative ? 'subtitleNative' : 'subtitleWeb')),
+      this.el('span', 'dm-settings-sub', this.t(this.isNative || this.webGame ? 'subtitleNative' : 'subtitleWeb')),
     );
     const closeBtn = this.el('button', 'icon-btn icon-btn-bordered');
     closeBtn.id = 'dm-settings-close';
@@ -1877,12 +1908,15 @@ export class SettingsOverlay {
           ['general', 'tabGeneral'],
           ['network', 'tabNetwork'],
         ];
+    if (this.webGame) tabs.splice(2, 1, ['display', 'tabDisplay'], ['audio', 'tabAudio'], ['telemetry', 'tabTelemetry']);
+    if (this.webGame || this.isNative) tabs.splice(4, 0, ['input', 'movementPrediction'], ['gameplay', 'systemGeneral']);
     for (const [id, key] of tabs) {
-      const btn = this.el('button', '', this.t(key));
+      const name = id === 'input' || id === 'gameplay' ? this.gameTab(id) : this.t(key);
+      const btn = this.el('button', '', name);
       btn.type = 'button';
       btn.dataset.settingsTab = id;
       btn.setAttribute('aria-pressed', String(this.filter === id));
-      if (id === 'telemetry' && !this.state.developerMode) {
+      if (id === 'telemetry' && !this.webGame && !this.state.developerMode) {
         btn.hidden = true;
         btn.setAttribute('aria-hidden', 'true');
       }
@@ -1907,14 +1941,55 @@ export class SettingsOverlay {
     if (this.isNative) {
       this.updaterCardEl = this.buildUpdaterCard();
       this.bodyEl.append(this.updaterCardEl);
-      this.bodyEl.append(this.buildRendererCard());
-      this.bodyEl.append(this.buildAudioCard());
-      this.bodyEl.append(this.buildTelemetryCard());
-    } else {
-      this.updaterCardEl = null;
+    } else this.updaterCardEl = null;
+    if (this.isNative || this.webGame) {
+      this.bodyEl.append(this.buildRendererCard(), this.buildAudioCard());
+      for (const id of ['input', 'gameplay'] as const) {
+        const card = this.el('section', 'dm-settings-card');
+        card.dataset.section = id;
+        card.hidden = !this.showSection(id);
+        card.append(this.el('h3', 'dm-settings-card-title', this.gameTab(id)));
+        const input = id === 'input';
+        const field = input ? 'movementPrediction' : 'preferBinaryView';
+        card.append(this.buildCheckboxRow(
+          input ? 'dm-opt-prediction' : 'dm-opt-binary-view',
+          this.t(input ? 'movementPrediction' : 'binaryView'), this.state[field],
+          checked => {
+            this.state = { ...this.state, [field]: checked };
+            this.emitPatch({ [field]: checked });
+          },
+          this.t(input ? 'tipMovementPrediction' : 'tipBinaryView'),
+        ));
+        if (!input) {
+          const zh=this.state.locale.startsWith('zh');
+          const fire=(action:string,enabled?:boolean)=>this.doc.dispatchEvent(new CustomEvent('dmrun-pov',{detail:{action,enabled}}));
+          let enabled=false;
+          try { enabled=this.win.localStorage.getItem('dmrun-pov')==='1'; } catch {}
+          card.append(this.buildCheckboxRow('dm-opt-pov',zh?'本地视角录制':'Record local POV',enabled,value=>{
+            try {this.win.localStorage.setItem('dmrun-pov',value?'1':'0');} catch {}
+            fire('toggle_pov_recorder',value);
+          },zh?'保留最近 3 分钟，最多 32 MiB':'Keep up to 3 minutes or 32 MiB on this device.'));
+          const save=this.el('button','shell-btn',zh?'保存回放 (.dmrec) · Alt+F9':'Save Clip (.dmrec) · Alt+F9');
+          save.id='dm-save-pov';
+          save.onclick=()=>fire('save_pov_clip');
+          card.append(save);
+        }
+        this.bodyEl.append(card);
+      }
+      if (this.isNative) this.bodyEl.append(this.buildTelemetryCard());
+      if (this.webGame) {
+        const diagnostics = this.el('section', 'dm-settings-card');
+        diagnostics.dataset.section = 'telemetry';
+        diagnostics.hidden = !this.showSection('telemetry');
+        diagnostics.append(this.el('h3', 'dm-settings-card-title', this.t('tabTelemetry')));
+        this.bodyEl.append(diagnostics);
+        for (const section of this.bodyEl.querySelectorAll<HTMLElement>('[data-section]')) {
+          if (section.dataset.section === 'general' && section.id !== 'dm-settings-system-card') continue;
+          this.webGame(section.dataset.section as SettingsSectionFilter, section);
+        }
+      }
     }
-    this.bodyEl.append(this.buildSsoCard());
-    this.bodyEl.append(this.buildMirrorsCard());
+    if (!this.webGame) this.bodyEl.append(this.buildSsoCard(), this.buildMirrorsCard());
     this.drawer.append(this.bodyEl);
     this.bodyEl.scrollTop = prevScrollTop;
 
@@ -2040,7 +2115,7 @@ export class SettingsOverlay {
         this.t('developerMode'),
         this.state.developerMode,
         (checked) => {
-          const forcedTabReset = !checked && this.filter === 'telemetry';
+          const forcedTabReset = !this.webGame && !checked && this.filter === 'telemetry';
           this.state = { ...this.state, developerMode: checked };
           if (forcedTabReset) {
             this.filter = 'all';
@@ -2055,6 +2130,12 @@ export class SettingsOverlay {
     return card;
   }
 
+  private gameTab(id: 'input' | 'gameplay') {
+    const labels: Record<string, string[]> = { 'zh-Hans': ['输入', '游戏'], 'zh-Hant': ['輸入', '遊戲'],
+      ja: ['入力', 'ゲーム'], ko: ['입력', '게임'], ru: ['Ввод', 'Игра'], es: ['Entrada', 'Juego'] };
+    return (labels[this.state.locale] ?? ['Input', 'Gameplay'])[id === 'input' ? 0 : 1];
+  }
+
   private buildRendererCard(): HTMLElement {
     const card = this.el('section', 'dm-settings-card');
     card.dataset.section = 'display';
@@ -2063,40 +2144,10 @@ export class SettingsOverlay {
 
     // Preset segmented
     const presetSeg = this.el('div', 'dm-seg-group');
-    const presetUpdates: Record<GraphicsPresetId, Partial<NativeRenderSettings>> = {
-      performance: {
-        preset: 'performance',
-        resolutionScale: 1.0,
-        antiAliasing: false,
-        fogOfWar: false,
-        radianceCascades: false,
-        reducePlaneFilters: true,
-      },
-      crisp_pixel: {
-        preset: 'crisp_pixel',
-        resolutionScale: 1.0,
-        antiAliasing: false,
-        radianceCascades: false,
-        reducePlaneFilters: false,
-      },
-      balanced: {
-        preset: 'balanced',
-        antiAliasing: true,
-        radianceCascades: false,
-        reducePlaneFilters: false,
-      },
-      ultra: {
-        preset: 'ultra',
-        antiAliasing: true,
-        fogOfWar: true,
-        radianceCascades: true,
-        reducePlaneFilters: false,
-      },
-    };
     for (const [preset, key, tipKey] of [
       ['performance', 'presetPerformance', 'tipPresetPerformance'],
-      ['crisp_pixel', 'presetCrisp', 'tipPresetCrisp'],
-      ['balanced', 'presetBalanced', 'tipPresetBalanced'],
+      ['original', 'presetCrisp', 'tipPresetCrisp'],
+      ['high', 'presetBalanced', 'tipPresetBalanced'],
       ['ultra', 'presetUltra', 'tipPresetUltra'],
     ] as const) {
       const btn = this.el('button', '', this.t(key));
@@ -2105,9 +2156,15 @@ export class SettingsOverlay {
       btn.setAttribute('aria-pressed', String(this.state.render.preset === preset));
       this.attachTooltip(btn, this.t(tipKey));
       btn.addEventListener('click', () => {
-        const nextRender: NativeRenderSettings = {
+        const q = qualityPreset(preset);
+        const nextRender: OverlayRenderSettings = {
           ...this.state.render,
-          ...presetUpdates[preset],
+          preset, resolutionScale: preset === 'performance' ? Math.min(1, this.state.render.resolutionScale) : this.state.render.resolutionScale,
+          antiAliasing: q.antiAliasing, smoothLighting: q.smoothLighting,
+          sharpening: q.sharpening, bloom: q.bloom, tonemap: q.tonemap, hidpiMaptext: q.hidpiMaptext,
+          volumetricBeams:q.volumetric, dustDensity:q.dustDensity,
+          atmosphere: q.atmosphere, radianceCascades: q.gi2d, giIntensity: q.giIntensity,
+          reducePlaneFilters: q.reducePlaneFilters, fogOfWar: !q.reducePlaneFilters,
         };
         this.state = { ...this.state, render: nextRender };
         this.emitPatch({ render: nextRender });
@@ -2118,7 +2175,7 @@ export class SettingsOverlay {
     card.append(presetSeg);
 
     // Resolution scale slider (0.5..2.0 step 0.25)
-    card.append(this.buildSliderRow(
+    if (!this.webGame) card.append(this.buildSliderRow(
       'dm-opt-res-scale',
       this.t('resolutionScale'),
       this.state.render.resolutionScale,
@@ -2217,13 +2274,13 @@ export class SettingsOverlay {
       }, this.t(tipKey));
     };
 
-    // GI Intensity slider (0.25..2.0, enabled whenever Radiance Cascades GI is active)
+    // GI Intensity slider (0..1.5, enabled whenever Radiance Cascades GI is active)
     const giIntensityRow = this.buildSliderRow(
       'dm-opt-gi-intensity',
       this.t('giIntensity'),
-      Math.max(0.25, Math.min(2.0, Number(this.state.render.giIntensity) || 1.0)),
-      0.25,
-      2.0,
+      this.state.render.giIntensity,
+      0,
+      MAX_GI_INTENSITY,
       0.05,
       (v) => `${Math.round(v * 100)}%`,
       (v) => {
@@ -2252,7 +2309,7 @@ export class SettingsOverlay {
       this.t('tipRadianceCascades'),
     );
 
-    // Map Scaling dropdown (fit | integer | pixel -> ViewportConfig)
+    // Map Scaling dropdown (fit | integer | pixel | stretch -> ViewportConfig)
     const scalingRow = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t('tipMapScaling'));
     scalingRow.append(this.el('span', '', this.t('mapScaling')));
     const scalingSel = this.el('select', 'dm-setting-select');
@@ -2275,6 +2332,11 @@ export class SettingsOverlay {
       this.emitPatch({ render: { mapScaling: next } });
     });
     scalingRow.append(scalingSel);
+
+    const stretch = this.el('option', '', this.state.locale.startsWith('zh') ? '拉伸' : 'Stretch');
+    stretch.value = 'stretch';
+    stretch.selected = currentScaling === 'stretch';
+    scalingSel.append(stretch);
 
     // GPU Preference dropdown (hybrid-graphics adapter selection, applied on restart)
     const gpuRow = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t('tipGpuPreference'));
@@ -2300,35 +2362,51 @@ export class SettingsOverlay {
     });
     gpuRow.append(gpuSel);
 
+    card.append(giToggleRow, giIntensityRow);
+    for (const field of ['antiAliasing', 'bloom', 'tonemap'] as const) {
+      const row = this.el('label', 'dm-setting-row');
+      const select = this.el('select', 'dm-setting-select');
+      select.id = 'dm-opt-' + (field === 'antiAliasing' ? 'aa' : field);
+      for (const value of choices[field]) {
+        const opt = this.el('option', '', value === 'smaa' || value === 'aces' ? value.toUpperCase() : value);
+        opt.value = value;
+        opt.selected = this.state.render[field] === value;
+        select.append(opt);
+      }
+      select.onchange = () => {
+        this.state.render = { ...this.state.render, [field]: select.value };
+        this.emitPatch({ render: { [field]: select.value } });
+      };
+      row.append(this.el('span', '', field === 'antiAliasing' ? this.t(field) : field === 'bloom' ? 'Bloom' : 'Tonemap'), select);
+      card.append(row);
+    }
+    const zh = this.state.locale.startsWith('zh');
+    card.append(this.buildCheckboxRow('dm-opt-lens', zh ? '3× 交互放大镜 (Alt+Z)' : '3× interaction lens (Alt+Z)',
+      hudSettings(this.doc).lens, lens => updateHud(this.doc,{lens})));
+    card.append(this.buildSliderRow('dm-opt-dust', zh ? '尘埃密度' : 'Dust density', this.state.render.dustDensity ?? .35,
+      0, 1, .05, v => Math.round(v * 100) + '%', dustDensity => {
+        this.state.render.dustDensity = dustDensity;
+        this.emitPatch({render:{dustDensity}});
+      }));
+    for (const [field, label] of [['volumetricBeams', zh ? '体积手电光束' : 'Volumetric flashlight beams'],
+      ['smoothLighting', zh ? '平滑光照' : 'Smooth lighting'],
+      ['hidpiMaptext', zh ? '高清地图文字' : 'HiDPI map text'], ['atmosphere', zh ? '大气效果' : 'Atmosphere']] as const) {
+      card.append(this.buildCheckboxRow('dm-opt-' + field, label, !!this.state.render[field], checked => {
+        this.state.render = { ...this.state.render, [field]: checked };
+        this.emitPatch({ render: { [field]: checked } });
+      }));
+    }
+    card.append(this.buildSliderRow('dm-opt-sharpening', zh ? '锐化' : 'Sharpening', this.state.render.sharpening ?? 0,
+      0, 1, 0.05, v => Math.round(v * 100) + '%', v => {
+        this.state.render.sharpening = v;
+        this.emitPatch({ render: { sharpening: v } });
+      }));
     card.append(
-      giToggleRow,
-      giIntensityRow,
-      renderToggle('dm-opt-aa', 'antiAliasing', 'antiAliasing', 'tipAntiAliasing'),
       renderToggle('dm-opt-smooth-cam', 'smoothCamera', 'smoothCamera', 'tipSmoothCamera'),
       renderToggle('dm-opt-fog', 'fogOfWar', 'fogOfWar', 'tipFogOfWar'),
       renderToggle('dm-opt-reduce-filters', 'reducePlaneFilters', 'reducePlaneFilters', 'tipReducePlaneFilters'),
       scalingRow,
-      gpuRow,
-      this.buildCheckboxRow(
-        'dm-opt-binary-view',
-        this.t('binaryView'),
-        this.state.preferBinaryView,
-        (checked) => {
-          this.state = { ...this.state, preferBinaryView: checked };
-          this.emitPatch({ preferBinaryView: checked });
-        },
-        this.t('tipBinaryView'),
-      ),
-      this.buildCheckboxRow(
-        'dm-opt-prediction',
-        this.t('movementPrediction'),
-        this.state.movementPrediction,
-        (checked) => {
-          this.state = { ...this.state, movementPrediction: checked };
-          this.emitPatch({ movementPrediction: checked });
-        },
-        this.t('tipMovementPrediction'),
-      ),
+      ...(this.isNative ? [gpuRow] : []),
     );
 
     return card;
@@ -2350,6 +2428,20 @@ export class SettingsOverlay {
       },
       this.t('tipMuteAll'),
     ));
+
+    const acousticRow = this.el('label','dm-setting-row');
+    const acoustic = this.el('select','dm-setting-select');
+    acoustic.id = 'dm-opt-acoustic-hud';
+    const zh = this.state.locale.startsWith('zh');
+    for (const [value,label] of [['off',zh?'关闭':'Off'],['minimal',zh?'精简':'Minimal'],['accessibility',zh?'无障碍':'Accessibility']]) {
+      const option = this.el('option','',label);
+      option.value = value;
+      acoustic.append(option);
+    }
+    acoustic.value = hudSettings(this.doc).acoustic;
+    acoustic.onchange = () => updateHud(this.doc,{acoustic:acoustic.value as AcousticMode});
+    acousticRow.append(this.el('span','',zh?'声音方向提示':'Directional sound HUD'),acoustic);
+    card.append(acousticRow);
 
     const buses: [string, keyof NativeAudioSettings, CopyKey, CopyKey, string][] = [
       ['dm-opt-vol-master', 'master', 'master', 'tipMaster', 'var(--accent)'],
@@ -2429,6 +2521,8 @@ export class SettingsOverlay {
           'var(--accent-2)',
           this.t('tipWallOcclusion'),
         ),
+      );
+      if (this.isNative) card.append(
         this.buildSliderRow(
           'dm-opt-reverb',
           this.t('hallwayReverb'),
@@ -2446,6 +2540,7 @@ export class SettingsOverlay {
         ),
       );
 
+      if (this.webGame) return card;
       // Live acoustic indicator box (Developer Mode only)
       const box = this.el('div', 'dm-acoustic-box dm-dev-only');
       box.hidden = !this.state.developerMode;

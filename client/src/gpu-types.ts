@@ -148,10 +148,24 @@ export type GPUPlaneFilter =
 
 export enum PostPass {
   Extract = 21, Kawase, Combine, Lighting,
-  Plate, Seed, Flood, Transport, Bilateral, Material, Coverage, Guard, Upscale, Finish, SmaaEdges, SmaaWeights, SmaaBlend,
+  Plate, Seed, Flood, Transport, Bilateral, Material, Coverage, Guard, Upscale, Finish, SmaaEdges, SmaaWeights, SmaaBlend, PackLight, Occlude, Peaks, Direct, Carve, Protect, Reproject,
+}
+
+export type WallTransform = readonly [number, number, number, number];
+export interface WallGrid { grid: GPUSurface; transform: WallTransform; version: string }
+
+export interface LightingFrame {
+  lights?: import('./protocol.js').VisibleLight[];
+  origin: [number,number];
+  z?: number;
+  solid?: string;
+  transform: WallTransform;
 }
 
 export const ultraEntry = {
+  [PostPass.Peaks]: 'peaks', [PostPass.Direct]: 'directLight', [PostPass.Carve]: 'carve',
+  [PostPass.Protect]: 'protect', [PostPass.Reproject]: 'reproject',
+  [PostPass.PackLight]: 'packLight', [PostPass.Occlude]: 'occlude',
   [PostPass.SmaaEdges]: 'smaaEdges', [PostPass.SmaaWeights]: 'smaaWeights', [PostPass.SmaaBlend]: 'smaaBlend',
   [PostPass.Plate]: 'plate', [PostPass.Seed]: 'seed', [PostPass.Flood]: 'flood',
   [PostPass.Transport]: 'transport', [PostPass.Bilateral]: 'bilateral', [PostPass.Material]: 'material',
@@ -270,7 +284,9 @@ export interface GPUBackend {
     filter: Extract<GPUPlaneFilter, { type: 'shadow' | 'bloom' | 'blur' }>,
     damage?: SurfaceBounds, fieldOnly?: boolean): void;
   create(width: number, height: number, hdr?: boolean): GPUSurface;
-  post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags?: number, giScale?: number): void;
+  cascades?(target: GPUSurface, far: GPUSurface, plate: GPUSurface, distance: GPUSurface,
+    history: GPUSurface, world: GPUSurface, tile: number, shift?: readonly number[]): void;
+  post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags?: number, giScale?: number, walls?: WallTransform, elapsedSeconds?: number): void;
   destroy(surface: GPUSurface): void;
   clear(surface: GPUSurface, rgba?: [number, number, number, number]): void;
   /** Upload bottom-up RGBA. WebGPU also supports uploading a pixel rectangle. */
@@ -367,6 +383,8 @@ export function packSpriteVertices(
   scaleX = 1,
   scaleY = 1,
   indexed = false,
+  matrixIndex?: number,
+  clipIndex = -1,
 ): number {
   const matrix = sprite.matrix;
   if (matrix && matrix.length !== 20) throw new Error('Invalid sprite color matrix');
@@ -412,6 +430,18 @@ export function packSpriteVertices(
     w0 = w1 = w2 = w3 = 1;
   }
 
+  // WebGPU consumes four homogeneous corners, a UV rect and one metadata vec4.
+  // Matrix and oriented-clip records are shared by instances within a submission.
+  if (matrixIndex !== undefined) {
+    out[pos] = x0; out[pos+1] = y0; out[pos+2] = w0;
+    out[pos+3] = x1; out[pos+4] = y1; out[pos+5] = w1;
+    out[pos+6] = x2; out[pos+7] = y2; out[pos+8] = w2;
+    out[pos+9] = x3; out[pos+10] = y3; out[pos+11] = w3;
+    out[pos+12] = u0; out[pos+13] = v0; out[pos+14] = u1; out[pos+15] = v1;
+    out[pos+16] = alpha; out[pos+17] = (texSlot ?? 0) * 4 + coloredFlag;
+    out[pos+18] = matrixIndex; out[pos+19] = clipIndex;
+    return pos + 20;
+  }
   pos = writeSpriteVertex(out, pos, x0, y0, w0, u0, v0, alpha, coloredFlag, matrix, texSlot);
   pos = writeSpriteVertex(out, pos, x1, y1, w1, u1, v0, alpha, coloredFlag, matrix, texSlot);
   pos = writeSpriteVertex(out, pos, x2, y2, w2, u0, v1, alpha, coloredFlag, matrix, texSlot);

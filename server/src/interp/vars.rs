@@ -1200,7 +1200,7 @@ impl Vm {
             }
         }
         if k.is_atom() && sym == sym::OPACITY {
-            self.opacity_rev = self.opacity_rev.wrapping_add(1);
+            self.invalidate_atom_opacity(id);
         }
         if anchored_truthy {
             self.clear_player_step(id);

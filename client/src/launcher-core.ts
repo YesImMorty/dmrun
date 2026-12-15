@@ -12,11 +12,11 @@ import { DEFAULT_DIRECTORY_MIRRORS, SettingsOverlay, type SettingsSectionFilter 
 import { type Locale } from './i18n-locales.js';
 import { type LauncherApp } from './launcher-app.js';
 
-export type LauncherTab = 'home' | 'sites' | 'host' | 'studio' | 'download' | 'features';
+export type LauncherTab = 'replays' | 'home' | 'sites' | 'host' | 'studio' | 'download' | 'features';
 export type SitesFilter = 'all' | 'saved' | 'directory';
 export type DownloadMirrorId = 'cn' | 'global';
 export type StudioPersona = 'world' | 'dmi' | 'gags' | 'dmm' | 'developer' | 'operator';
-export type DetectedOs = 'windows' | 'linux-deb' | 'linux-rpm' | 'linux';
+export type DetectedOs = 'windows' | 'linux-deb' | 'linux-rpm' | 'linux' | 'macos' | 'unknown';
 export type DownloadArtifactKind = 'win-exe' | 'win-zip' | 'linux-run' | 'linux-deb' | 'linux-rpm' | 'linux-targz' | 'other';
 
 export interface ReleaseArtifact {
@@ -126,6 +126,9 @@ export interface LauncherPickPathOpts {
 
 export interface LauncherHostAdapter {
   readonly mode: 'native' | 'web';
+  listReplays?(address?:string): Promise<import('./replay-browser.js').ReplayListing[] | void>;
+  replayDetails?(id:string): Promise<import('./replay-browser.js').ReplayListing>;
+  openReplay?(source?:File | string, assetBase?:string): void;
   initialize?(app: LauncherApp): void | Promise<void>;
   dispose?(): void;
   getHubPassport?(): string | null;
@@ -660,7 +663,7 @@ export function detectUserOs(env?: {
   if (/\blinux\b|\bx11\b|nixos|\barch\b|manjaro|gentoo|wayland/.test(combined) || uad === 'linux') {
     return 'linux';
   }
-  return 'windows';
+  return /macintosh|macintel|mac os|macos/.test(combined) ? 'macos' : 'unknown';
 }
 
 const ARTIFACT_ORDER_RANK: Record<DownloadArtifactKind, number> = {
@@ -673,7 +676,7 @@ const ARTIFACT_ORDER_RANK: Record<DownloadArtifactKind, number> = {
   other: 6,
 };
 
-export const OS_PRIMARY_ARTIFACT_KIND: Record<DetectedOs, DownloadArtifactKind> = {
+export const OS_PRIMARY_ARTIFACT_KIND: Partial<Record<DetectedOs, DownloadArtifactKind>> = {
   windows: 'win-exe',
   'linux-deb': 'linux-deb',
   'linux-rpm': 'linux-rpm',

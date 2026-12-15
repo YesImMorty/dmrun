@@ -1,5 +1,7 @@
 //! Bound PNG metadata and scanline inflation before decoding a bitmap.
 
+use std::borrow::Cow;
+
 use anyhow::{ensure, Context, Result};
 use flate2::{Decompress, FlushDecompress, Status};
 
@@ -23,7 +25,7 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
         bytes[26..28] == [0, 0],
         "invalid PNG compression or filter method"
     );
-    let mut packed_pixels = Vec::new();
+    let mut packed_pixels: Cow<'_, [u8]> = Cow::Borrowed(&[]);
     let mut saw_pixels = false;
     let mut desc = None;
     let mut palette = false;
@@ -33,7 +35,8 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
         let chunk = chunk?;
         ensure!(!ended && chunk.check_crc(), "invalid PNG chunk");
         let data = chunk.data();
-        match &chunk.name() {
+        let name = chunk.name();
+        match &name {
             b"PLTE" => {
                 ensure!(
                     !palette
@@ -47,7 +50,11 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
             b"IDAT" => {
                 saw_pixels = true;
                 if check_pixels {
-                    packed_pixels.extend_from_slice(data);
+                    if packed_pixels.is_empty() {
+                        packed_pixels = Cow::Borrowed(data);
+                    } else {
+                        packed_pixels.to_mut().extend_from_slice(data);
+                    }
                 }
             }
             b"IEND" => {
@@ -59,7 +66,7 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
                 // when the particular field is ignored by the DMI reader.
                 let (key, value) = split_nul(data)?;
                 ensure!((1..=79).contains(&key.len()), "invalid PNG keyword");
-                let compressed = match &chunk.name() {
+                let compressed = match &name {
                     b"zTXt" | b"iCCP" => Some(
                         value
                             .strip_prefix(&[0])
@@ -81,16 +88,16 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
                     .checked_sub(header_len)
                     .context("PNG metadata too large")?;
                 let dmi = key == b"Description"
-                    && matches!(&chunk.name(), b"tEXt" | b"zTXt")
+                    && matches!(&name, b"tEXt" | b"zTXt")
                     && desc.is_none();
                 if let Some(packed) = compressed {
                     let mut text = dmi.then(Vec::new);
                     remaining -= inflate_metadata(packed, remaining, text.as_mut())?;
-                    if dmi {
-                        desc = text;
+                    if let Some(text) = text {
+                        desc = Some(Cow::Owned(text));
                     }
                 } else if dmi {
-                    desc = Some(value.to_vec());
+                    desc = Some(Cow::Borrowed(value));
                 }
             }
             other => ensure!(other[0].is_ascii_lowercase(), "unknown critical PNG chunk"),
@@ -127,20 +134,43 @@ pub(super) fn inspect(bytes: &[u8], check_pixels: bool) -> Result<(usize, usize,
     Ok((width, height, meta))
 }
 
-fn inflate_metadata(packed: &[u8], limit: usize, mut text: Option<&mut Vec<u8>>) -> Result<usize> {
-    let mut decoder = Decompress::new(true);
+fn inflate_metadata(packed: &[u8], limit: usize, text: Option<&mut Vec<u8>>) -> Result<usize> {
+    // Reuse the zlib workspace across independent sheets on this worker.
+    // Reset before every stream, including after a rejected previous chunk.
+    thread_local! {
+        static DECODER: std::cell::RefCell<Decompress> = std::cell::RefCell::new(Decompress::new(true));
+    }
+    DECODER.with_borrow_mut(|decoder| {
+        decoder.reset(true);
+        inflate_stream(decoder, packed, limit, text)
+    })
+}
+
+fn inflate_stream(
+    decoder: &mut Decompress,
+    packed: &[u8],
+    limit: usize,
+    mut text: Option<&mut Vec<u8>>,
+) -> Result<usize> {
     let mut buf = [0; 8192];
     loop {
         let input = decoder.total_in() as usize;
         let output = decoder.total_out() as usize;
-        let count = buf.len().min(limit - output + 1);
-        let status =
-            decoder.decompress(&packed[input..], &mut buf[..count], FlushDecompress::None)?;
+        // Permit one overflow byte to distinguish an exact fit from a
+        // longer stream. The decoder never grows the output Vec itself.
+        let budget = limit - output + 1;
+        let status = if let Some(text) = text.as_deref_mut() {
+            if text.len() == text.capacity() {
+                let grow = if output == 0 { (packed.len() * 8).clamp(1024, 8192) } else { output };
+                text.reserve_exact(grow.min(budget));
+            }
+            decoder.decompress_vec(&packed[input..], text, FlushDecompress::None)?
+        } else {
+            let count = buf.len().min(budget);
+            decoder.decompress(&packed[input..], &mut buf[..count], FlushDecompress::None)?
+        };
         let end = decoder.total_out() as usize;
         ensure!(end <= limit, "inflated PNG metadata too large");
-        if let Some(text) = text.as_deref_mut() {
-            text.extend_from_slice(&buf[..end - output]);
-        }
         if status == Status::StreamEnd {
             ensure!(
                 decoder.total_in() as usize == packed.len(),
@@ -317,6 +347,47 @@ mod tests {
             [&valid[..], b"trailing"].concat(),
         ] {
             assert!(validate_scanlines(3, 3, &png_format, &packed).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn description_inflation_grows_within_budget_and_rejects_trailing_bytes() {
+        let data = vec![b'a'; 70_000];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&data).unwrap();
+        let mut packed = encoder.finish().unwrap();
+        let mut text = Vec::new();
+        assert_eq!(inflate_metadata(&packed, data.len(), Some(&mut text)).unwrap(), data.len());
+        assert_eq!(data, text);
+        assert!(inflate_metadata(&packed, data.len() - 1, Some(&mut Vec::new())).is_err());
+        packed.push(0);
+        assert!(inflate_metadata(&packed, data.len(), Some(&mut Vec::new())).is_err());
+    }
+
+    #[test]
+    fn plain_and_compressed_descriptions_agree_and_crc_is_checked() {
+        let desc = b"# BEGIN DMI\nversion = 4.0\nwidth = 1\nheight = 1\nstate = \"icon\"\n# END DMI\n";
+        let mut z = ZlibEncoder::new(b"Description\0\0".to_vec(), Compression::fast());
+        z.write_all(desc).unwrap();
+        let plain = [b"Description\0".as_slice(), desc].concat();
+        for (key, data) in [(b"tEXt", plain), (b"zTXt", z.finish().unwrap())] {
+            let mut encoder = lodepng::Encoder::new();
+            encoder.info_png_mut().create_chunk(lodepng::ChunkPosition::IHDR, key, &data).unwrap();
+            let pixel = lodepng::RGBA::new(1, 2, 3, 255);
+            let mut bytes = encoder.encode(&[pixel], 1, 1).unwrap();
+            let layout = Metadata::inspect_layout(&bytes).unwrap();
+            assert_eq!(layout.states[0].name, "icon");
+            assert_eq!(Metadata::inspect(&bytes).unwrap().2, layout);
+            let at = bytes.windows(4).position(|s| s == b"IDAT").unwrap();
+            bytes[at + 4] ^= 1;
+            assert!(Metadata::inspect_layout(&bytes).is_err());
         }
     }
 }

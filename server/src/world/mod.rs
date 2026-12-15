@@ -16,7 +16,7 @@ pub(crate) mod native_view;
 mod session;
 mod stock_visibility;
 pub(crate) mod tick;
-mod topic;
+pub(crate) mod topic;
 pub(crate) mod verbs;
 pub(crate) mod view;
 

@@ -48,11 +48,17 @@ impl Binary {
             cmd.arg("--studio-reboot");
             dmrun_core::deployment::REBOOT_PROTOCOL
         } else { PROTOCOL };
-        let mut probe = cmd
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        let (mut probe, job) = crate::job::spawn(&mut cmd)?;
+        #[cfg(not(windows))]
+        let mut probe = cmd.spawn()?;
         let start = Instant::now();
         loop {
             if let Some(status) = probe.try_wait()? {
+                // Close inherited stdout writers before reading to EOF.
+                #[cfg(windows)]
+                drop(job);
                 let mut output = String::new();
                 probe.stdout.take().unwrap().take(128).read_to_string(&mut output)?;
                 anyhow::ensure!(status.success() && output.trim() == expected,

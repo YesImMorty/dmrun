@@ -24,6 +24,15 @@ pub use round::{RoundMetrics, RoundPhase, RoundTick, Startup};
 /// Lock-free runtime metrics registry.
 pub struct Metrics {
     pub round: RoundMetrics,
+    pub flight_recorder_incidents_total: AtomicU64,
+    pub flight_recorder_dropped_total: AtomicU64,
+    pub round_number:AtomicU64,
+    pub warm_standby_state:AtomicU64,
+    pub warm_standby_bytes:AtomicU64,
+    pub warm_standby_build_ms:AtomicU64,
+    pub warm_standby_swap_ms:AtomicU64,
+    pub warm_standby_swaps_total:AtomicU64,
+    pub warm_standby_invalidations_total:AtomicU64,
     up: AtomicU64,
     boot_epoch_ms: AtomicU64,
     started_at: Instant,
@@ -84,6 +93,15 @@ pub struct ProcSample {
 }
 
 impl Metrics {
+    pub fn begin_new_round(&self){
+        self.round.reset();
+        self.round_number.fetch_add(1,Ordering::Relaxed);
+        self.tick_ring_count.store(0,Ordering::Relaxed);
+        self.tick_ring_write.store(0,Ordering::Relaxed);
+        self.tick_last_us.store(0,Ordering::Relaxed);
+        self.set_sessions(0,0);
+    }
+
     pub fn new() -> Self {
         let boot_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -95,6 +113,15 @@ impl Metrics {
     pub fn with_boot_epoch_ms(boot_epoch_ms: u64) -> Self {
         Self {
             round: RoundMetrics::default(),
+            flight_recorder_incidents_total: Default::default(),
+            flight_recorder_dropped_total: Default::default(),
+            round_number:AtomicU64::new(1),
+            warm_standby_state:Default::default(),
+            warm_standby_bytes:Default::default(),
+            warm_standby_build_ms:Default::default(),
+            warm_standby_swap_ms:Default::default(),
+            warm_standby_swaps_total:Default::default(),
+            warm_standby_invalidations_total:Default::default(),
             up: AtomicU64::new(0),
             boot_epoch_ms: AtomicU64::new(boot_epoch_ms),
             started_at: Instant::now(),
@@ -199,6 +226,16 @@ impl Metrics {
         let save_warnings = self.binary_savefile_warnings();
 
         let mut out = String::with_capacity(2048);
+        for (key,v) in [
+            ("flight_recorder_incidents_total", &self.flight_recorder_incidents_total),
+            ("flight_recorder_dropped_total", &self.flight_recorder_dropped_total),
+            ("round_number",&self.round_number),("warm_standby_state",&self.warm_standby_state),
+            ("warm_standby_bytes",&self.warm_standby_bytes),("warm_standby_build_ms",&self.warm_standby_build_ms),
+            ("warm_standby_swap_ms",&self.warm_standby_swap_ms),("warm_standby_swaps_total",&self.warm_standby_swaps_total),
+            ("warm_standby_invalidations_total",&self.warm_standby_invalidations_total)]{
+            let kind=if key.ends_with("_total"){"counter"}else{"gauge"};
+            let _=writeln!(out,"# TYPE dmrun_{key} {kind}\ndmrun_{key} {}",v.load(Ordering::Relaxed));
+        }
         let _ = writeln!(out, "# HELP dmrun_up Whether the DMRun game server is up and serving (1 = up, 0 = stopping).");
         let _ = writeln!(out, "# TYPE dmrun_up gauge");
         let _ = writeln!(out, "dmrun_up {up}");
@@ -272,11 +309,13 @@ impl Metrics {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn parse_statm_rss(statm: &str, page_size: u64) -> Option<u64> {
     let resident_pages = statm.split_ascii_whitespace().nth(1)?.parse::<u64>().ok()?;
     resident_pages.checked_mul(page_size)
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn parse_status_threads(status: &str) -> Option<u64> {
     status.lines().find_map(|line| {
         let rest = line.strip_prefix("Threads:")?;
@@ -310,7 +349,44 @@ pub fn sample_proc_self() -> ProcSample {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn sample_proc_self() -> ProcSample {
+    use std::os::windows::io::RawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_and_pagefile: [usize; 6],
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<Counters>() == 72);
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(process: RawHandle, info: *mut Counters, len: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> RawHandle;
+        fn GetProcessHandleCount(process: RawHandle, count: *mut u32) -> i32;
+    }
+    let size = std::mem::size_of::<Counters>() as u32;
+    let mut info = Counters { size, ..Default::default() };
+    let mut handles = 0;
+    // SAFETY: borrowed process pseudo handle and initialized PROCESS_MEMORY_COUNTERS.
+    unsafe {
+        let process = GetCurrentProcess();
+        GetProcessMemoryInfo(process, &mut info, size);
+        GetProcessHandleCount(process, &mut handles);
+    }
+    let threads = dmrun_core::windows_threads::ids(std::process::id())
+        .map_or(0, |ids| ids.len() as u64);
+    ProcSample { rss_bytes: info.working_set as u64, open_fds: handles.into(), threads }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn sample_proc_self() -> ProcSample {
     ProcSample::default()
 }
@@ -442,6 +518,26 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn promotion_clears_round_samples_and_preserves_process_counters() {
+        let m = Metrics::new();
+        m.record_tick(Duration::from_millis(42), Duration::from_millis(10));
+        m.set_sessions(200, 7);
+        m.warm_standby_swaps_total.store(1, Ordering::Relaxed);
+        m.round.mark(Startup::FirstView, Duration::from_secs(1));
+        m.begin_new_round();
+        let text = m.render_prometheus_with_proc(ProcSample::default());
+        for line in [
+            "dmrun_round_number 2", "dmrun_warm_standby_swaps_total 1",
+            "dmrun_players_online 0", "dmrun_ticks_total 1",
+        ] {
+            assert!(text.lines().any(|s| s == line), "{line}");
+        }
+        assert_eq!(m.tick_ring_summary_ms(), (0., 0.));
+        assert!(text.lines().any(|s| s.strip_prefix("dmrun_round_ms_to_first_view ")
+            .is_some_and(|n| n.parse::<f64>() == Ok(0.))));
+    }
+
+    #[test]
     fn prometheus_exposition_contains_all_required_metrics_and_values() {
         let m = Metrics::with_boot_epoch_ms(1_700_000_000_500);
         m.set_up(true);
@@ -542,18 +638,18 @@ mod tests {
     }
 
     #[test]
-    fn proc_parsers_and_linux_sampling_work() {
+    fn proc_parsers_and_sampling_work() {
         assert_eq!(parse_statm_rss("10000 2500 500 10 0 1200 0\n", 4096), Some(2500 * 4096));
         assert_eq!(parse_statm_rss("", 4096), None);
         assert_eq!(parse_status_threads("Name:\tdmrun\nThreads:\t17\nVmRSS:\t1024 kB\n"), Some(17));
         assert_eq!(parse_status_threads("Name:\tdmrun\n"), None);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let sample = sample_proc_self();
-            assert!(sample.rss_bytes > 0, "expected positive RSS on Linux");
-            assert!(sample.open_fds > 0, "expected positive open FD count on Linux");
-            assert!(sample.threads >= 1, "expected at least 1 thread on Linux");
+            assert!(sample.rss_bytes > 0, "expected positive RSS");
+            assert!(sample.open_fds > 0, "expected open descriptors or handles");
+            assert!(sample.threads >= 1, "expected at least 1 thread");
         }
     }
 

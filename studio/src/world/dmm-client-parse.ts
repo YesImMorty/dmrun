@@ -333,7 +333,16 @@ function parseDmmCore(text: string): ParsedDmmCore {
   return { dict, blocks, zLevels, keyLen, tgm };
 }
 
-function buildFullMapLayer(core: ParsedDmmCore, filename: string, activeZ: number): FullMapResponse {
+// Limit aggregate dense tile slots, including padding between different maps.
+export const MAX_MAP_TILES = 4096 * 4096;
+export function checkMapSize(width: number, height: number, count: number): void {
+  if (![width, height, count].every(n => Number.isSafeInteger(n) && n > 0) ||
+      width > 4096 || height > 4096 || width * height * count > MAX_MAP_TILES) {
+    throw new Error(`DMM dimensions ${width}x${height}x${count} exceed browser limit`);
+  }
+}
+
+function buildFullMapLayer(core: ParsedDmmCore, filename: string, activeZ: number, budget = MAX_MAP_TILES): FullMapResponse {
   const { dict, blocks, zLevels, keyLen, tgm } = core;
 
   let maxX = 1;
@@ -349,9 +358,8 @@ function buildFullMapLayer(core: ParsedDmmCore, filename: string, activeZ: numbe
     }
   }
 
-  if (maxX > 4096 || maxY > 4096) {
-    throw new Error(`DMM dimensions ${maxX}x${maxY} exceed browser limit (4096)`);
-  }
+  checkMapSize(maxX, maxY, 1);
+  if (maxX * maxY > budget) throw new Error("DMM exceeds browser tile budget");
 
   const keys: (string | null)[] = new Array(maxX * maxY).fill(null);
   const dictionary: Record<string, PrefabDto[]> = Object.create(null);
@@ -416,7 +424,17 @@ export function parseDmmText(text: string, filename: string, targetZ?: number): 
 /**
  * Parse every Z-level inside a single `.dmm` text in a single pass, sorted ascending by Z.
  */
-export function parseAllDmmZLevels(text: string, filename: string): FullMapResponse[] {
+export function parseAllDmmZLevels(text: string, filename: string, budget = MAX_MAP_TILES): FullMapResponse[] {
   const core = parseDmmCore(text);
-  return core.zLevels.map((zl) => buildFullMapLayer(core, filename, zl));
+  const byZ = new Map<number, ParsedDmmCore["blocks"]>();
+  for (const block of core.blocks) {
+    const blocks = byZ.get(block.z0);
+    if (blocks) blocks.push(block);
+    else byZ.set(block.z0, [block]);
+  }
+  return core.zLevels.map((zl) => {
+    const layer = buildFullMapLayer({ ...core, blocks: byZ.get(zl)! }, filename, zl, budget);
+    budget -= layer.keys.length;
+    return layer;
+  });
 }

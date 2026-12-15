@@ -1,3 +1,4 @@
+import { transformPixels } from "./color-matrix";
 import { type AtlasManager, type ResolvedVisual, type SpriteEntry, resolveTypeMeta } from "./atlas";
 import { isBuiltinIcon } from "./builtin-sprites";
 import {
@@ -43,6 +44,7 @@ interface DrawItem {
   pixelOffX: number;
   pixelOffY: number;
   sprite?: SpriteEntry;
+  matrix?: readonly number[];
   color: RGBA;
 }
 
@@ -365,10 +367,18 @@ export class WebGLMapRenderer {
   // Reusable draw list & caches
   private drawList: DrawItem[] = [];
   private areaLabels = new Map<string, AreaLabelEntry>();
-  private tintCanvas: HTMLCanvasElement | null = null;
+  private spriteIds = new WeakMap<SpriteEntry, number>();
+  private nextSpriteId = 0;
+  private lastTint?: { sprite: SpriteEntry; r: number; g: number; b: number; result: SpriteEntry };
+  private variants = new Map<string, SpriteEntry>();
+  private variantPixels = 0;
+  private sceneCache?: Pick<OverlayDrawContext, "source" | "areaGrid" | "areaCentroids"> & { key: string };
+  private unwatch?: () => void;
+  private lastMinimap?: { target: HTMLCanvasElement; key: string };
 
   // Cached minimap surface
   private minimapCache: {
+    source: MapRenderSource;
     canvas: HTMLCanvasElement;
     width: number;
     height: number;
@@ -389,8 +399,12 @@ export class WebGLMapRenderer {
       this.ctx2d = this._canvas.getContext("2d");
     }
 
+    this.unwatch = _atlas.watch?.(() => { this.sceneCache = undefined; });
     if (typeof _atlas?.onEvict === "function") {
-      this.unsubscribeEvict = _atlas.onEvict((src) => this.deleteTextureForSource(src));
+      this.unsubscribeEvict = _atlas.onEvict((src) => {
+        this.sceneCache = undefined;
+        this.deleteTextureForSource(src);
+      });
     }
 
     if (this.backend === "webgl2" && typeof _canvas.addEventListener === "function") {
@@ -552,8 +566,8 @@ export class WebGLMapRenderer {
   private sizeCanvas(): { cssW: number; cssH: number; backingW: number; backingH: number; dpr: number } {
     const css = this.cssSize();
     const rawDpr =
-      (typeof window !== "undefined" ? window.devicePixelRatio : 0) ||
       this._canvas.ownerDocument?.defaultView?.devicePixelRatio ||
+      (typeof window !== "undefined" ? window.devicePixelRatio : 0) ||
       1;
     const clampedDpr = Math.min(
       Math.max(1, rawDpr),
@@ -595,12 +609,17 @@ export class WebGLMapRenderer {
   }
 
   invalidateAll(): void {
+    this.sceneCache = undefined;
+    this._atlas.beginViewport?.("");
+    this.drawList.length = 0;
+    this.lastMinimap = undefined;
     this.minimapCache = null;
   }
 
   private deleteTextureForSource(src: ImageSource): void {
     const rec = this.textures.get(src);
     if (!rec) return;
+    if (this.instanceCount && this.batchTextures.includes(rec.tex)) this.flushGLBatch();
     this.textures.delete(src);
     if (this.gl && !this.gl.isContextLost()) {
       this.gl.deleteTexture(rec.tex);
@@ -613,6 +632,9 @@ export class WebGLMapRenderer {
 
     let rec = this.textures.get(src);
     if (!rec) {
+      if (this.textures.size >= 2048) {
+        this.deleteTextureForSource(this.textures.keys().next().value!);
+      }
       const tex = gl.createTexture();
       if (!tex) return null;
       const dims = sourceDims(src);
@@ -651,7 +673,7 @@ export class WebGLMapRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
     // Orphan buffer to prevent GPU pipeline stalls across multiple chunks in one frame
     gl.bufferData(gl.ARRAY_BUFFER, this.instanceData.byteLength, gl.STREAM_DRAW);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData.subarray(0, this.instanceCount * INSTANCE_FLOATS));
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData, 0, this.instanceCount * INSTANCE_FLOATS);
 
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.instanceCount);
 
@@ -835,19 +857,25 @@ export class WebGLMapRenderer {
     ctx.textAlign = "center";
     ctx.fillText(label, w * 0.5, h * 0.5 + 0.5, w - 8);
 
+    if (this.areaLabels.size >= 256) {
+      const oldest = this.areaLabels.keys().next().value!;
+      this.deleteTextureForSource(this.areaLabels.get(oldest)!.canvas);
+      this.areaLabels.delete(oldest);
+    }
     const entry = { canvas: c, width: w, height: h };
     this.areaLabels.set(path, entry);
     return entry;
   }
 
-  render(source: MapRenderSource, opts: RenderOptions): void {
+  render(source: MapRenderSource, opts: RenderOptions) {
     if (this.disposed || this.contextLost) return;
-    if (source.consumeDirty) source.consumeDirty();
+    const dirty = source.consumeDirty?.();
 
-    const { camera, filter } = opts;
+    const { camera } = opts;
     if (!(camera.zoom > 0)) return;
 
-    const { cssW, cssH, backingW, backingH, dpr } = this.sizeCanvas();
+    const viewport = this.sizeCanvas();
+    const { cssW, cssH, backingW, backingH, dpr } = viewport;
     const tileCss = Math.max(1, camera.zoom);
     const tilePx = tileCss * dpr;
     const iconScale = tilePx / 32;
@@ -860,8 +888,49 @@ export class WebGLMapRenderer {
     const minY = Math.max(1, Math.floor(camera.y - halfTilesY) - 2);
     const maxY = Math.min(source.height, Math.ceil(camera.y + halfTilesY) + 2);
 
+    // Only the world-space draw list depends on tile content. Camera
+    // uniforms, hover, selection, live markers and other overlays stay live.
+    const key = JSON.stringify([source.revision, source.width, source.height, source.z,
+      minX, maxX, minY, maxY, opts.multiZPreview, camera.zoom >= 10, opts.filter]);
+    if (dirty === "all" || dirty?.size || this.sceneCache?.source !== source || this.sceneCache.key !== key) {
+      this._atlas.beginViewport?.(key);
+      const areas = this.buildDrawList(source, opts, minX, maxX, minY, maxY);
+      this.sceneCache = { source, key, ...areas };
+    }
+    const { areaGrid, areaCentroids } = this.sceneCache;
+    const items = this.drawList;
+    const drawContext: OverlayDrawContext = {
+      source,
+      opts,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      tilePx,
+      iconScale,
+      dpr,
+      backingW,
+      backingH,
+      areaGrid,
+      areaCentroids,
+    };
+
+    if (this.backend === "webgl2" && this.gl && this.program && this.vao) {
+      this.renderWebGL2(items, drawContext);
+    } else if (this.ctx2d) {
+      this.renderCanvas2D(items, drawContext);
+    }
+    return viewport;
+  }
+
+  private buildDrawList(
+    source: MapRenderSource, opts: RenderOptions,
+    minX: number, maxX: number, minY: number, maxY: number,
+  ) {
+    const { filter, camera } = opts;
     const index = this._atlas.getIndex();
     const items = this.drawList;
+    const visuals = new Map<PrefabDto, ResolvedVisual | undefined>();
     items.length = 0;
 
     // Track visible area map when areaTint or areaLabels are enabled
@@ -910,7 +979,9 @@ export class WebGLMapRenderer {
 
         if (!isPrefabVisible(prefab, filter, meta)) continue;
 
-        const visual = this._atlas.resolveVisual(prefab);
+        // DMM dictionary stacks are immutable and shared across cells.
+        if (!visuals.has(prefab)) visuals.set(prefab, this._atlas.resolveVisual(prefab));
+        const visual = visuals.get(prefab);
         if (visual) {
           if (visual.color[3] <= 0.002) continue;
           const resolved = this.resolveSmoothedSprites(layerSource, x, y, prefab, visual);
@@ -932,6 +1003,7 @@ export class WebGLMapRenderer {
                 pixelOffX: visual.pixelX + r.dx,
                 pixelOffY: visual.pixelY + r.dy,
                 sprite: r.sprite,
+                matrix: visual.matrix,
                 color: baseColor,
               });
             }
@@ -1036,27 +1108,7 @@ export class WebGLMapRenderer {
         a.stackIndex - b.stackIndex,
     );
 
-    const drawContext: OverlayDrawContext = {
-      source,
-      opts,
-      minX,
-      maxX,
-      minY,
-      maxY,
-      tilePx,
-      iconScale,
-      dpr,
-      backingW,
-      backingH,
-      areaGrid,
-      areaCentroids,
-    };
-
-    if (this.backend === "webgl2" && this.gl && this.program && this.vao) {
-      this.renderWebGL2(items, drawContext);
-    } else if (this.ctx2d) {
-      this.renderCanvas2D(items, drawContext);
-    }
+    return { areaGrid, areaCentroids };
   }
 
   private renderWebGL2(items: readonly DrawItem[], dc: OverlayDrawContext): void {
@@ -1077,7 +1129,7 @@ export class WebGLMapRenderer {
     gl.uniform4f(this.uCamera, camera.x, camera.y, tilePx, iconScale);
     gl.uniform2f(this.uViewport, backingW, backingH);
 
-    this.currentLinearFilter = camera.zoom < 12;
+    this.currentLinearFilter = tilePx < 12;
     this.instanceCount = 0;
     this.batchTextures.length = 0;
 
@@ -1085,7 +1137,8 @@ export class WebGLMapRenderer {
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (it.sprite) {
-        this.pushGLSprite(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, it.sprite, it.color);
+        const sprite = it.matrix ? this.variant(it.sprite, it.matrix) : it.sprite;
+        this.pushGLSprite(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, sprite, it.color);
       } else {
         this.pushGLSolid(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, it.color);
       }
@@ -1101,58 +1154,61 @@ export class WebGLMapRenderer {
     gl.bindVertexArray(null);
   }
 
+  // Transform straight RGBA once per sprite and matrix. Canvas multiply
+  // compositing would mix the tint into semi-transparent edge pixels.
+  private variant(sprite: SpriteEntry, matrix: readonly number[]): SpriteEntry {
+    let id = this.spriteIds.get(sprite);
+    if (id === undefined) this.spriteIds.set(sprite, id = ++this.nextSpriteId);
+    const key = id + ":" + matrix.join(",");
+    const hit = this.variants.get(key);
+    if (hit) return hit;
+
+    const { sw, sh } = sprite;
+    const pixels = sw * sh;
+    const budget = 4 * 1024 * 1024;
+    if (pixels <= 0 || pixels > budget) return sprite;
+    const canvas = this._canvas.ownerDocument?.createElement("canvas");
+    if (!canvas) return sprite;
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return sprite;
+    ctx.drawImage(sprite.source, sprite.sx, sprite.sy, sw, sh, 0, 0, sw, sh);
+    const image = ctx.getImageData(0, 0, sw, sh);
+    transformPixels(image.data, matrix);
+    ctx.putImageData(image, 0, 0);
+    while (this.variants.size >= 512 || this.variantPixels + pixels > budget) {
+      const oldest = this.variants.keys().next().value!;
+      const entry = this.variants.get(oldest)!;
+      this.deleteTextureForSource(entry.source);
+      this.variants.delete(oldest);
+      this.variantPixels -= entry.sw * entry.sh;
+    }
+    const result = { source: canvas, sx: 0, sy: 0, sw, sh, width: sprite.width, height: sprite.height };
+    this.variants.set(key, result);
+    this.variantPixels += pixels;
+    return result;
+  }
+
   private drawTintedCanvas2D(
-    ctx: CanvasRenderingContext2D,
-    sprite: SpriteEntry,
-    color: RGBA,
-    left: number,
-    top: number,
-    drawW: number,
-    drawH: number,
+    ctx: CanvasRenderingContext2D, sprite: SpriteEntry, color: RGBA,
+    left: number, top: number, drawW: number, drawH: number,
   ): void {
     const [r, g, b, a] = color;
     if (a <= 0.002) return;
-
-    const prevAlpha = ctx.globalAlpha;
-    ctx.globalAlpha = a;
-
-    if (r >= 0.996 && g >= 0.996 && b >= 0.996) {
-      ctx.drawImage(sprite.source, sprite.sx, sprite.sy, sprite.sw, sprite.sh, left, top, drawW, drawH);
-      ctx.globalAlpha = prevAlpha;
-      return;
-    }
-
-    // Tinted sprite via reusable scratch canvas
-    if (!this.tintCanvas) {
-      const doc = this._canvas.ownerDocument;
-      if (doc && typeof doc.createElement === "function") {
-        this.tintCanvas = doc.createElement("canvas");
+    if (r !== 1 || g !== 1 || b !== 1) {
+      const prev = this.lastTint;
+      if (prev?.sprite === sprite && prev.r === r && prev.g === g && prev.b === b) {
+        sprite = prev.result;
+      } else {
+        const result = this.variant(sprite, [r, 0, 0, 0, 0, g, 0, 0, 0, 0, b, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        this.lastTint = { sprite, r, g, b, result };
+        sprite = result;
       }
     }
-    const scratch = this.tintCanvas;
-    const tctx = scratch?.getContext("2d");
-    if (!scratch || !tctx) {
-      ctx.drawImage(sprite.source, sprite.sx, sprite.sy, sprite.sw, sprite.sh, left, top, drawW, drawH);
-      ctx.globalAlpha = prevAlpha;
-      return;
-    }
-
-    const sw = Math.max(1, Math.round(sprite.sw));
-    const sh = Math.max(1, Math.round(sprite.sh));
-    if (scratch.width !== sw) scratch.width = sw;
-    if (scratch.height !== sh) scratch.height = sh;
-
-    tctx.globalCompositeOperation = "source-over";
-    tctx.clearRect(0, 0, sw, sh);
-    tctx.drawImage(sprite.source, sprite.sx, sprite.sy, sprite.sw, sprite.sh, 0, 0, sw, sh);
-    tctx.globalCompositeOperation = "multiply";
-    tctx.fillStyle = rgbaToCss([r, g, b, 1]);
-    tctx.fillRect(0, 0, sw, sh);
-    tctx.globalCompositeOperation = "destination-in";
-    tctx.drawImage(sprite.source, sprite.sx, sprite.sy, sprite.sw, sprite.sh, 0, 0, sw, sh);
-    tctx.globalCompositeOperation = "source-over";
-
-    ctx.drawImage(scratch, 0, 0, sw, sh, left, top, drawW, drawH);
+    const prevAlpha = ctx.globalAlpha;
+    ctx.globalAlpha = a;
+    ctx.drawImage(sprite.source, sprite.sx, sprite.sy, sprite.sw, sprite.sh, left, top, drawW, drawH);
     ctx.globalAlpha = prevAlpha;
   }
 
@@ -1162,7 +1218,7 @@ export class WebGLMapRenderer {
     const { camera } = opts;
 
     ctx.save();
-    ctx.imageSmoothingEnabled = camera.zoom < 12;
+    ctx.imageSmoothingEnabled = tilePx < 12;
     ctx.fillStyle = opts.lightTheme ? "#d6e0ed" : "#08101c";
     ctx.fillRect(0, 0, backingW, backingH);
 
@@ -1202,14 +1258,16 @@ export class WebGLMapRenderer {
       const drawH = hPx * iconScale;
       const left = tileLeft + ox * iconScale;
       const top = tileBottom - oy * iconScale - drawH;
-      this.drawTintedCanvas2D(ctx, sprite, color, left, top, drawW, drawH);
+      const x = Math.round(left), y = Math.round(top);
+      this.drawTintedCanvas2D(ctx, sprite, color, x, y, Math.round(left + drawW) - x, Math.round(top + drawH) - y);
     };
 
     // 1. Map sprites & placeholders
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (it.sprite) {
-        drawSprite(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, it.sprite, it.color);
+        const sprite = it.matrix ? this.variant(it.sprite, it.matrix) : it.sprite;
+        drawSprite(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, sprite, it.color);
       } else {
         drawSolid(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, it.color);
       }
@@ -1459,6 +1517,7 @@ export class WebGLMapRenderer {
               pixelOffX: visual.pixelX,
               pixelOffY: visual.pixelY,
               sprite: sp,
+              matrix: visual.matrix,
               color: [
                 visual.color[0] * tintSprite[0],
                 visual.color[1] * tintSprite[1],
@@ -1474,8 +1533,8 @@ export class WebGLMapRenderer {
         const base = categoryPlaceholderRgba(cat, p.path);
         ghostItems.push({
           zOffset: 0,
-          plane: 0,
-          layer: defaultLayerForCategory(cat),
+          plane: visual?.plane ?? 0,
+          layer: visual?.layer ?? defaultLayerForCategory(cat),
           y: ty,
           stackIndex: i,
           x: tx,
@@ -1490,7 +1549,8 @@ export class WebGLMapRenderer {
       for (let i = 0; i < ghostItems.length; i++) {
         const it = ghostItems[i];
         if (it.sprite) {
-          sink.sprite(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, it.sprite, it.color);
+          const sprite = it.matrix ? this.variant(it.sprite, it.matrix) : it.sprite;
+          sink.sprite(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, sprite, it.color);
         } else {
           sink.solid(it.x, it.y, it.widthPx, it.heightPx, it.pixelOffX, it.pixelOffY, it.color);
         }
@@ -1582,11 +1642,15 @@ export class WebGLMapRenderer {
     // Rebuild cached 1px-per-tile bitmap only when map revision / dimensions / z change
     const needsRebuild =
       !this.minimapCache ||
+      this.minimapCache.source !== source ||
       this.minimapCache.width !== source.width ||
       this.minimapCache.height !== source.height ||
       this.minimapCache.z !== source.z ||
       this.minimapCache.revision !== source.revision;
 
+    const key = [tw, th, viewportW, viewportH, camera.x, camera.y, camera.zoom, source.player?.x, source.player?.y].join(":");
+    if (!needsRebuild && this.lastMinimap?.target === target && this.lastMinimap.key === key) return;
+    this.lastMinimap = { target, key };
     if (needsRebuild) {
       const doc = target.ownerDocument ?? this._canvas.ownerDocument;
       let cacheCanvas = this.minimapCache?.canvas;
@@ -1614,6 +1678,7 @@ export class WebGLMapRenderer {
           }
           cctx.putImageData(img, 0, 0);
           this.minimapCache = {
+            source,
             canvas: cacheCanvas,
             width: source.width,
             height: source.height,
@@ -1713,7 +1778,11 @@ export class WebGLMapRenderer {
     this.drawList.length = 0;
     this.areaLabels.clear();
     this.minimapCache = null;
-    this.tintCanvas = null;
+    this.lastMinimap = undefined;
+    this.unwatch?.();
+    this.sceneCache = undefined;
+    this.variants.clear();
+    this.lastTint = undefined;
     this.gl = null;
     this.ctx2d = null;
     this.program = null;

@@ -1,0 +1,200 @@
+use super::*;
+use crate::replay::{Playback, Update, recorder};
+use serde_json::{Value, json};
+
+impl DmrunApp {
+    fn replay_reply(&mut self, mut reply: Value) {
+        reply["t"] = json!("replay_state");
+        reply["enabled"] = json!(self.replay.recording());
+        self.launcher.replays.enabled = self.replay.recording();
+        if let Some(files) = reply["files"].as_array() {
+            self.launcher.replays.files = files
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+        }
+        if let Some(msg) = reply["message"].as_str() {
+            self.launcher.replays.message = msg.into();
+            self.toasts.push(msg, ToastSeverity::Info, 4.);
+        }
+        if let Some(bridge) = &self.ui_bridge {
+            bridge.send_json(&reply);
+        }
+    }
+    pub(super) fn replay_action(&mut self, a: &str, p: &Value) {
+        let mut reply = json!({});
+        match a {
+            "list_local_replays" => reply["files"] = json!(recorder::list()),
+            "fetch_server_replays" => {
+                let base = p["address"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        self.active_endpoint
+                            .as_ref()
+                            .map(|ep| ep.http_base.as_str())
+                    })
+                    .unwrap_or("");
+                if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(base) {
+                    self.replay.fetch(ep.http_base);
+                } else {
+                    reply["message"] = json!("Enter a DMRun server address");
+                }
+            }
+            "toggle_pov_recorder" => self
+                .replay
+                .record(p["enabled"].as_bool().unwrap_or(!self.replay.recording())),
+            "save_pov_clip" => {
+                let now = self.start_instant.elapsed().as_millis() as u64;
+                if !self.replay.save(
+                    now,
+                    self.active_endpoint.as_ref().map(|ep| ep.http_base.clone()),
+                ) {
+                    reply["message"] = json!("POV recording is off or busy");
+                }
+            }
+            "open_replay_file" => {
+                let path = p["path"]
+                    .as_str()
+                    .or_else(|| p["url"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if path.is_empty() {
+                    self.replay.choose_file(p["asset_base_url"].clone());
+                    return;
+                }
+                if path.to_ascii_lowercase().ends_with(".dmrec")
+                    || path.starts_with("http://")
+                    || path.starts_with("https://")
+                {
+                    let assets = p["asset_base_url"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    self.replay.playback = Some(Playback::open(path.to_owned(), assets));
+                    reply["message"] = json!("Opening replay…");
+                } else {
+                    reply["message"] = json!("Choose a .dmrec file or replay URL");
+                }
+            }
+            "replay_control" => {
+                if p["action"] == "close" {
+                    self.disconnect();
+                    reply["player"] = Value::Null;
+                } else if let Some(player) = &self.replay.playback {
+                    if matches!(p["action"].as_str(), Some("seek" | "step" | "pause")) {
+                        self.audio.stop_all();
+                        self.pending_flicks.clear();
+                    }
+                    player.control(p.clone());
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.replay_reply(reply);
+    }
+    pub(super) fn poll_replay(&mut self) -> Vec<SessionEvent> {
+        while let Ok(msg) = self.replay.replies.try_recv() {
+            if msg["selection"].is_object() {
+                self.replay_action("open_replay_file", &msg["selection"]);
+            } else {
+                self.replay_reply(msg);
+            }
+        }
+        let mut events = vec![];
+        while let Some(update) = self
+            .replay
+            .playback
+            .as_ref()
+            .and_then(|p| p.rx.try_recv().ok())
+        {
+            match update {
+                Update::Error(e) => {
+                    self.replay.playback = None;
+                    if !self.replay.status.is_null() {
+                        self.disconnect();
+                    }
+                    self.replay_reply(json!({"message":e,"player":null}));
+                    break;
+                }
+                Update::Ready(base, title) => {
+                    let player = self.replay.playback.take();
+                    self.disconnect_inner(false);
+                    self.replay.playback = player;
+                    self.workspace.reset_for_connection(title.clone());
+                    self.camera = CameraFollow::new(self.config.render.smooth_camera);
+                    if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&base) {
+                        self.assets.attach_endpoint(self.rt.handle(), ep.clone());
+                        self.audio.attach_endpoint(self.rt.handle(), ep);
+                    } else {
+                        self.replay_reply(json!({"message":"No asset server in archive. Reopen with the original server address to load sprites and audio."}));
+                    }
+                    self.screen = AppScreen::Workspace;
+                    self.workspace.connection_status = "Replay".into();
+                    self.workspace.connected = true;
+                    if let Some(bridge) = &self.ui_bridge {
+                        bridge.send_init(
+                            &base,
+                            &title,
+                            "Replay",
+                            &self.config.locale,
+                            env!("CARGO_PKG_VERSION"),
+                        );
+                        bridge.send_mode(NativeMode::InGame);
+                    }
+                    self.sync_native_webview_visibility();
+                }
+                Update::Frame(status, ev) => {
+                    self.replay.status = status;
+                    events.extend(ev);
+                    self.replay_reply(json!({"player":self.replay.status}));
+                }
+            }
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn playback_worker_routes_view_chat_clock_and_close_without_ws() {
+    use crate::protocol::ViewAppearances;
+    let mut app = DmrunApp::new(LaunchOptions::default()).unwrap();
+    let mut recorder = recorder::Recorder::default();
+    let v = ViewAppearances::new()
+        .decode_view_json(&json!({"t":"view","atoms":[],"screen":[],"wt":14.5,"cx":42,"cy":18}))
+        .unwrap();
+    recorder.push(10, &SessionEvent::View(Box::new(v))).unwrap();
+    recorder
+        .push(
+            11,
+            &SessionEvent::ChatOutput {
+                control: None,
+                text: "Round start".into(),
+            },
+        )
+        .unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "dmrun-app-{}-{}.dmrec",
+        std::process::id(),
+        app.start_instant.elapsed().as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(&mut file, &recorder.encode(20, None).unwrap()).unwrap();
+    drop(file);
+    app.replay_action("open_replay_file", &json!({"path":path}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.current_view.is_none() && Instant::now() < deadline {
+        app.drain_network_events(100.);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.ws.is_none());
+    assert_eq!(app.current_view.as_ref().unwrap().cx, 42);
+    assert_eq!(app.current_time_ds(500., 0.5), 14.5);
+    assert!(!app.workspace.chat.is_empty());
+    app.replay_action("replay_control", &json!({"action":"close"}));
+    assert!(app.current_view.is_none() && app.replay.playback.is_none());
+    std::fs::remove_file(path).unwrap();
+}

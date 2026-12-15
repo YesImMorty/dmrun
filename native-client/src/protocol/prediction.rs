@@ -1,88 +1,19 @@
 use crate::protocol::delta::DecodedView;
 use crate::protocol::types::AtomRow;
-use std::collections::{HashMap, VecDeque};
+use dmrun_client_core::prediction;
+pub use prediction::{
+    PendingMoveInput, PredictionStats, SNAP_TELEPORT_TILES, TILE_SIZE_PX, delta_to_dir,
+    dir_to_delta,
+};
 
-/// Standard BYOND tile edge length in logical pixels.
-pub const TILE_SIZE_PX: f32 = 32.0;
-
-/// Corrections larger than this many tiles snap immediately instead of smoothing
-/// (prevents camera lag on teleports, pod launches, or admin jumps).
-pub const SNAP_TELEPORT_TILES: f32 = 3.0;
-
-/// Maximum queued unacknowledged inputs retained in memory.
-const MAX_PENDING_INPUTS: usize = 64;
-
-/// Convert a BYOND directional bitmask (`1=N, 2=S, 4=E, 8=W`) into a tile step `(dx, dy)`.
-/// Opposing directions cancel out cleanly.
-pub fn dir_to_delta(dir: u8) -> (i32, i32) {
-    let mut dx = 0i32;
-    let mut dy = 0i32;
-    if (dir & 1) != 0 {
-        dy += 1;
-    }
-    if (dir & 2) != 0 {
-        dy -= 1;
-    }
-    if (dir & 4) != 0 {
-        dx += 1;
-    }
-    if (dir & 8) != 0 {
-        dx -= 1;
-    }
-    (dx, dy)
-}
-
-/// Convert a `(dx, dy)` step back into a canonical BYOND directional bitmask.
-pub fn delta_to_dir(dx: i32, dy: i32) -> u8 {
-    let mut d = 0u8;
-    if dy > 0 {
-        d |= 1;
-    } else if dy < 0 {
-        d |= 2;
-    }
-    if dx > 0 {
-        d |= 4;
-    } else if dx < 0 {
-        d |= 8;
-    }
-    d
-}
-
-/// One unacknowledged client movement step tracked until the authoritative server
-/// catches up or reconciles the player's position.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PendingMoveInput {
-    pub seq: u32,
-    pub dir: u8,
-    pub sent_at_ms: f64,
-    pub predicted_x: i32,
-    pub predicted_y: i32,
-}
-
-/// Live prediction telemetry exposed for the F3 Performance & Telemetry HUD.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct PredictionStats {
-    pub pending_inputs: usize,
-    pub reconcile_error_px: f32,
-    pub mispredictions_total: u64,
-    pub predictions_total: u64,
-    pub snaps_total: u64,
-    pub enabled: bool,
-}
-
-/// Local tile walkability / density oracle built from the latest authoritative `DecodedView`.
-///
-/// Prevents client-side movement prediction from walking through walls, closed airlocks,
-/// or solid furniture by combining the server's `sightOpaque` bitfield with dense turf/atom
-/// heuristics and optional explicit overrides.
+/// Native view metadata alongside the shared collision grid.
 #[derive(Debug, Clone, Default)]
 pub struct TileWalkability {
     pub cx: i32,
     pub cy: i32,
     pub rx: i32,
     pub ry: i32,
-    /// Map of `(x, y) -> blocked` (`true` = impassable, `false` = passable).
-    tiles: HashMap<(i32, i32), bool>,
+    grid: prediction::TileWalkability,
 }
 
 impl TileWalkability {
@@ -90,102 +21,53 @@ impl TileWalkability {
         Self {
             cx,
             cy,
-            rx: rx.max(0),
-            ry: ry.max(0),
-            tiles: HashMap::new(),
+            rx,
+            ry,
+            grid: prediction::TileWalkability::new(cx, cy, rx, ry),
         }
     }
 
-    /// Build a walkability oracle from the latest `DecodedView`'s `sight_turf_opaque` grid
-    /// (falling back to `sight_opaque` for legacy servers) and visible turf/atom occupancy.
     pub fn from_view(view: &DecodedView) -> Self {
-        let mut oracle = Self::new(view.cx, view.cy, view.rx, view.ry);
-
-        // 1. Unpack bottom-up hex-nibble `sight_turf_opaque` bitset (falling back to legacy
-        //    `sight_opaque`): only solid opaque turfs are unwalkable walls (smoke is walkable!).
-        let cols = (2 * view.rx + 1).max(1) as usize;
-        let rows = (2 * view.ry + 1).max(1) as usize;
-        let total = cols * rows;
-        let expected_hex = total.div_ceil(4);
-        let turf_opaque_hex = view
-            .sight_turf_opaque
-            .as_deref()
-            .filter(|h| h.len() == expected_hex)
-            .or(view.sight_opaque.as_deref());
-        if let Some(opaque_hex) = turf_opaque_hex {
-            if opaque_hex.len() == expected_hex {
-                let bytes = opaque_hex.as_bytes();
-                let min_x = view.cx - view.rx;
-                let min_y = view.cy - view.ry;
-                for i in 0..total {
-                    let nib = hex_nibble(bytes[i >> 2]);
-                    let bit = 1u8 << (i & 3);
-                    let gx = (i % cols) as i32;
-                    let gy = (i / cols) as i32;
-                    let is_opaque = (nib & bit) != 0;
-                    oracle.tiles.insert((min_x + gx, min_y + gy), is_opaque);
-                }
-            }
+        let dense = view
+            .atoms
+            .iter()
+            .filter(|a| {
+                Some(a.id) != view.mob_id && Some(a.id) != view.eye_id && atom_blocks_movement(a)
+            })
+            .map(|a| (a.x, a.y));
+        let (cx, cy, rx, ry) = (view.cx, view.cy, view.rx, view.ry);
+        let grid = prediction::TileWalkability::from_masks(
+            cx,
+            cy,
+            rx,
+            ry,
+            view.solid_mask().as_deref(),
+            view.sight_opaque.as_deref(),
+            dense,
+        );
+        Self {
+            cx,
+            cy,
+            rx,
+            ry,
+            grid,
         }
-
-        // 2. Refine occupancy from visible turfs (`rank == 0`) and dense movables (`rank == 1`).
-        let self_ids = [view.mob_id, view.eye_id];
-        for atom in &view.atoms {
-            if self_ids.iter().flatten().any(|&id| id == atom.id) {
-                continue;
-            }
-            let pos = (atom.x, atom.y);
-            // Ensure tile is known (defaults to walkable unless marked blocked).
-            let entry = oracle.tiles.entry(pos).or_insert(false);
-            if *entry {
-                continue;
-            }
-            if atom_blocks_movement(atom) {
-                *entry = true;
-            }
-        }
-
-        oracle
     }
 
-    /// Explicitly mark a tile as blocked (`true`) or walkable (`false`).
     pub fn set_blocked(&mut self, x: i32, y: i32, blocked: bool) {
-        self.tiles.insert((x, y), blocked);
+        self.grid.set_blocked(x, y, blocked)
     }
-
-    /// Returns `true` when tile `(x, y)` is known to be blocked/impassable.
     pub fn is_blocked(&self, x: i32, y: i32) -> bool {
-        self.tiles.get(&(x, y)).copied().unwrap_or(false)
+        self.grid.is_blocked(x, y)
     }
-
-    /// Returns `true` when tile `(x, y)` is passable for local movement prediction.
     pub fn is_walkable(&self, x: i32, y: i32) -> bool {
-        !self.is_blocked(x, y)
+        self.grid.is_walkable(x, y)
     }
-
-    /// Check whether stepping from `(from_x, from_y)` by `(dx, dy)` is locally walkable.
-    /// Diagonal steps require the destination to be walkable and forbid squeezing through
-    /// two adjacent diagonal corner walls.
-    pub fn can_step(&self, from_x: i32, from_y: i32, dx: i32, dy: i32) -> bool {
-        if dx == 0 && dy == 0 {
-            return false;
-        }
-        let nx = from_x + dx;
-        let ny = from_y + dy;
-        if self.is_blocked(nx, ny) {
-            return false;
-        }
-        if dx != 0 && dy != 0 {
-            // Prevent diagonal corner clipping when both cardinal neighbors are walls.
-            if self.is_blocked(from_x + dx, from_y) && self.is_blocked(from_x, from_y + dy) {
-                return false;
-            }
-        }
-        true
+    pub fn can_step(&self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+        self.grid.can_step(x, y, dx, dy)
     }
-
     pub fn blocked_tile_count(&self) -> usize {
-        self.tiles.values().filter(|&&b| b).count()
+        self.grid.blocked_tile_count()
     }
 }
 
@@ -195,20 +77,13 @@ fn atom_blocks_movement(atom: &AtomRow) -> bool {
     if atom.loc.is_some() {
         return false;
     }
+    if let Some(dense) = atom.app.density {
+        return dense;
+    }
     let layer = atom.app.l.unwrap_or(2.0);
     let name_lower = atom.name.to_ascii_lowercase();
-    let icon_lower = atom
-        .app
-        .i
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let state_lower = atom
-        .app
-        .s
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let icon_lower = atom.app.i.as_deref().unwrap_or("").to_ascii_lowercase();
+    let state_lower = atom.app.s.as_deref().unwrap_or("").to_ascii_lowercase();
 
     match atom.rank {
         // Turf (`rank == 0`): solid walls, rocks, closed borders.
@@ -266,47 +141,23 @@ fn atom_blocks_movement(atom: &AtomRow) -> bool {
     }
 }
 
-#[inline]
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
-
-/// Competitive-game client-side movement prediction & server reconciliation engine.
-///
-/// - Predicts local tile steps immediately on player keypress using `TileWalkability`.
-/// - Retains a ring of unacknowledged `PendingMoveInput`s.
-/// - Reconciles against authoritative `DecodedView` updates:
-///   - Drops acknowledged inputs and replays remaining in-flight steps for zero-jitter
-///     responsiveness across 0–200 ms RTT.
-///   - Applies smooth exponential pixel reconciliation (`reconcile_offset_px`) on minor
-///     mispredictions (`<= 3` tiles).
-///   - Snaps cleanly on large teleports (`> 3` tiles) or Z-level transitions.
+/// Let the core reconcile tile inputs, then apply native wire sequencing,
+/// measured sub-tile strides and visual smoothing on top.
 #[derive(Debug, Clone)]
 pub struct PredictionEngine {
     pub enabled: bool,
-    next_seq: u32,
-    pending: VecDeque<PendingMoveInput>,
-    initialized: bool,
-    auth_x: i32,
-    auth_y: i32,
-    auth_z: Option<i32>,
-    pred_x: i32,
-    pred_y: i32,
-    /// Visual reconciliation offset in logical pixels, exponentially decaying toward `[0, 0]`.
-    reconcile_offset_px: [f32; 2],
-    /// Exponential decay rate (1/seconds). Higher values settle faster.
     pub reconcile_decay_rate: f32,
-    /// Dynamic expiration window (ms) for unacknowledged inputs before assuming server rejection.
-    ack_timeout_ms: f64,
+    engine: prediction::PredictionEngine,
+    timeout: f64,
+    // Every wire move has a sequence, including locally blocked attempts.
+    wire_seq: u32,
+    last_wire_ack: Option<u32>,
+    wire_map: std::collections::VecDeque<(u32, u32)>,
+    pixel_stride: f32,
+    last_step: Option<[f32; 2]>,
+    visual: [f32; 2],
+    eye: Option<u64>,
     walkability: TileWalkability,
-    mispredictions_total: u64,
-    predictions_total: u64,
-    snaps_total: u64,
 }
 
 impl Default for PredictionEngine {
@@ -317,140 +168,180 @@ impl Default for PredictionEngine {
 
 impl PredictionEngine {
     pub fn new() -> Self {
+        let engine = prediction::PredictionEngine::new();
         Self {
-            enabled: true,
-            next_seq: 1,
-            pending: VecDeque::with_capacity(MAX_PENDING_INPUTS),
-            initialized: false,
-            auth_x: 0,
-            auth_y: 0,
-            auth_z: None,
-            pred_x: 0,
-            pred_y: 0,
-            reconcile_offset_px: [0.0, 0.0],
-            reconcile_decay_rate: 16.0,
-            ack_timeout_ms: 350.0,
+            enabled: engine.enabled,
+            reconcile_decay_rate: engine.reconcile_decay_rate,
+            engine,
+            timeout: 350.,
+            wire_seq: 0,
+            last_wire_ack: None,
+            wire_map: Default::default(),
+            pixel_stride: TILE_SIZE_PX,
+            last_step: None,
+            visual: [0.; 2],
+            eye: None,
             walkability: TileWalkability::default(),
-            mispredictions_total: 0,
-            predictions_total: 0,
-            snaps_total: 0,
+        }
+    }
+    pub fn set_rtt_ms(&mut self, rtt_ms: f32) {
+        if rtt_ms.is_finite() && rtt_ms >= 0. {
+            self.timeout = (rtt_ms as f64 * 2. + 180.).clamp(220., 1500.);
+        }
+        self.engine.set_rtt_ms(rtt_ms)
+    }
+    pub fn ack_timeout_ms(&self) -> f64 {
+        self.timeout
+    }
+    pub fn pending_inputs(&self) -> &std::collections::VecDeque<PendingMoveInput> {
+        self.engine.pending_inputs()
+    }
+    pub fn predicted_tile(&self) -> (i32, i32) {
+        self.engine.predicted_tile()
+    }
+    pub fn authoritative_tile(&self) -> (i32, i32) {
+        self.engine.authoritative_tile()
+    }
+    pub fn reconcile_offset_px(&self) -> [f32; 2] {
+        self.engine.reconcile_offset_px()
+    }
+    pub fn visual_delta_from_auth_px(&self) -> [f32; 2] {
+        if self.enabled { self.visual } else { [0.; 2] }
+    }
+    pub fn visual_world_px(&self) -> [f32; 2] {
+        let (x, y) = self.authoritative_tile();
+        let delta = self.visual_delta_from_auth_px();
+        let step = self.last_step.unwrap_or_default();
+        [
+            x as f32 * TILE_SIZE_PX + step[0] + delta[0],
+            y as f32 * TILE_SIZE_PX + step[1] + delta[1],
+        ]
+    }
+    pub fn tick_smoothing(&mut self, dt_secs: f32) {
+        if !dt_secs.is_finite() || dt_secs <= 0. {
+            return;
+        }
+        self.engine.reconcile_decay_rate = self.reconcile_decay_rate;
+        self.engine.tick_smoothing(dt_secs);
+        // Interpolate pending displacement independently of the authoritative
+        // glide. Acknowledged motion is already represented by that glide.
+        let mut target = [0.; 2];
+        for p in self.pending_inputs() {
+            let (dx, dy) = dir_to_delta(p.dir);
+            target[0] += dx as f32 * self.pixel_stride;
+            target[1] += dy as f32 * self.pixel_stride;
+        }
+        let alpha = 1. - (-self.reconcile_decay_rate.max(12.) * dt_secs.clamp(0., 0.25)).exp();
+        for (v, t) in self.visual.iter_mut().zip(target) {
+            *v += (t - *v) * alpha;
+            if (*v - t).abs() < 0.05 {
+                *v = t;
+            }
+        }
+    }
+    pub fn stats(&self) -> PredictionStats {
+        PredictionStats {
+            enabled: self.enabled,
+            ..self.engine.stats()
         }
     }
 
-    /// Clear all prediction state (e.g., on disconnect / reconnect).
     pub fn reset(&mut self) {
-        self.pending.clear();
-        self.initialized = false;
-        self.auth_x = 0;
-        self.auth_y = 0;
-        self.auth_z = None;
-        self.pred_x = 0;
-        self.pred_y = 0;
-        self.reconcile_offset_px = [0.0, 0.0];
+        self.engine.reset();
+        self.last_wire_ack = None;
+        self.wire_map.clear();
+        self.visual = [0.; 2];
+        self.eye = None;
+        self.pixel_stride = TILE_SIZE_PX;
+        self.last_step = None;
         self.walkability = TileWalkability::default();
-        self.mispredictions_total = 0;
-        self.predictions_total = 0;
-        self.snaps_total = 0;
     }
-
-    /// Tune the unacknowledged input timeout from live measured WebSocket RTT so
-    /// in-flight steps never prematurely roll back across 0–200 ms RTT.
-    pub fn set_rtt_ms(&mut self, rtt_ms: f32) {
-        let rtt = f64::from(rtt_ms.clamp(0.0, 1000.0));
-        self.ack_timeout_ms = (rtt * 1.75 + 140.0).clamp(220.0, 850.0);
-    }
-
-    pub fn ack_timeout_ms(&self) -> f64 {
-        self.ack_timeout_ms
-    }
-
     pub fn walkability(&self) -> &TileWalkability {
         &self.walkability
     }
-
     pub fn walkability_mut(&mut self) -> &mut TileWalkability {
         &mut self.walkability
     }
 
-    pub fn pending_inputs(&self) -> &VecDeque<PendingMoveInput> {
-        &self.pending
-    }
-
-    pub fn predicted_tile(&self) -> (i32, i32) {
-        (self.pred_x, self.pred_y)
-    }
-
-    pub fn authoritative_tile(&self) -> (i32, i32) {
-        (self.auth_x, self.auth_y)
-    }
-
-    /// Current visual reconciliation error offset in logical pixels.
-    pub fn reconcile_offset_px(&self) -> [f32; 2] {
-        self.reconcile_offset_px
-    }
-
-    /// Total visual displacement from the authoritative server tile `(auth_x, auth_y)`
-    /// to the smoothed predicted visual position, in logical pixels.
-    pub fn visual_delta_from_auth_px(&self) -> [f32; 2] {
-        if !self.enabled || !self.initialized {
-            return [0.0, 0.0];
+    // Native exposes a replaceable grid with view coordinates. Loan its backing
+    // bitset to the core for each simulation operation without copying cells.
+    fn simulate<T>(
+        &mut self,
+        (x, y): (i32, i32),
+        f: impl FnOnce(&mut prediction::PredictionEngine) -> T,
+    ) -> T {
+        self.engine.enabled = self.enabled;
+        if self.pixel_stride < TILE_SIZE_PX {
+            // One core step represents one measured pixel stride. Project the
+            // reachable input grid onto world tiles, including both edges of
+            // a tile-sized footprint straddling a physical tile boundary.
+            let r = self.pending_inputs().len() as i32 + 1;
+            let mut grid = prediction::TileWalkability::new(x, y, r, r);
+            let step = self.last_step.unwrap_or_default();
+            let span = |base: i32, offset: f32, n: i32| {
+                let p = (offset + n as f32 * self.pixel_stride) / TILE_SIZE_PX;
+                base.saturating_add(p.floor() as i32)..=base.saturating_add(p.ceil() as i32)
+            };
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if span(x, step[0], dx).any(|tx| {
+                        span(y, step[1], dy).any(|ty| self.walkability.is_blocked(tx, ty))
+                    }) {
+                        grid.set_blocked(x.saturating_add(dx), y.saturating_add(dy), true);
+                    }
+                }
+            }
+            *self.engine.walkability_mut() = grid;
+            return f(&mut self.engine);
         }
-        [
-            (self.pred_x - self.auth_x) as f32 * TILE_SIZE_PX + self.reconcile_offset_px[0],
-            (self.pred_y - self.auth_y) as f32 * TILE_SIZE_PX + self.reconcile_offset_px[1],
-        ]
+        std::mem::swap(self.engine.walkability_mut(), &mut self.walkability.grid);
+        let result = f(&mut self.engine);
+        std::mem::swap(self.engine.walkability_mut(), &mut self.walkability.grid);
+        result
     }
 
-    /// Smoothed predicted visual world position in logical pixels.
-    pub fn visual_world_px(&self) -> [f32; 2] {
-        [
-            self.pred_x as f32 * TILE_SIZE_PX + self.reconcile_offset_px[0],
-            self.pred_y as f32 * TILE_SIZE_PX + self.reconcile_offset_px[1],
-        ]
-    }
-
-    /// Immediately predict a local movement input on keypress.
-    ///
-    /// Returns `Some(PendingMoveInput)` if the predicted step was walkable and enqueued,
-    /// or `None` if prediction is disabled, uninitialized, `dir == 0`, or blocked by a wall.
     pub fn predict_move(&mut self, dir: u8, sent_at_ms: f64) -> Option<PendingMoveInput> {
-        if !self.enabled || !self.initialized || dir == 0 {
-            return None;
-        }
-        let (dx, dy) = dir_to_delta(dir);
-        if dx == 0 && dy == 0 {
-            return None;
-        }
-        if !self.walkability.can_step(self.pred_x, self.pred_y, dx, dy) {
-            return None;
-        }
+        self.simulate(self.authoritative_tile(), |engine| {
+            engine.predict_move(dir, sent_at_ms)
+        })
+    }
 
-        let next_x = self.pred_x + dx;
-        let next_y = self.pred_y + dy;
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-
-        self.pred_x = next_x;
-        self.pred_y = next_y;
-        self.predictions_total += 1;
-
-        let entry = PendingMoveInput {
-            seq,
-            dir,
-            sent_at_ms,
-            predicted_x: next_x,
-            predicted_y: next_y,
-        };
-        if self.pending.len() >= MAX_PENDING_INPUTS {
-            self.pending.pop_front();
+    pub fn issue_move(&mut self, dir: u8, ms: f64) -> u32 {
+        self.wire_seq = self.wire_seq.wrapping_add(1).max(1);
+        if let Some(p) = self.predict_move(dir, ms) {
+            self.wire_map.push_back((self.wire_seq, p.seq));
+            if self.wire_map.len() > 64 {
+                self.wire_map.pop_front();
+            }
         }
-        self.pending.push_back(entry);
-        Some(entry)
+        self.wire_seq
     }
 
     /// Reconcile against an authoritative `DecodedView` frame from the server.
     pub fn on_authoritative_view(&mut self, view: &DecodedView, now_ms: f64) {
-        self.on_authoritative_view_with_ack(view, None, now_ms);
+        let mut ack = None;
+        if let Some(wire) = view.ack_seq.filter(|&s| s != 0) {
+            if self
+                .last_wire_ack
+                .is_some_and(|old| wire.wrapping_sub(old) >= 1 << 31)
+            {
+                return;
+            }
+            self.last_wire_ack = Some(wire);
+            while self
+                .wire_map
+                .front()
+                .is_some_and(|&(seq, _)| wire.wrapping_sub(seq) < 1 << 31)
+            {
+                ack = self.wire_map.pop_front().map(|p| p.1);
+            }
+            if self.wire_seq == 0 && !self.pending_inputs().is_empty() {
+                ack = Some(wire);
+            } else if ack.is_none() && !self.wire_map.is_empty() {
+                ack = self.pending_inputs().front().map(|p| p.seq.wrapping_sub(1));
+            }
+        }
+        self.on_authoritative_view_with_ack(view, ack, now_ms);
     }
 
     /// Reconcile against an authoritative `DecodedView` with an optional explicit
@@ -461,183 +352,81 @@ impl PredictionEngine {
         ack_seq: Option<u32>,
         now_ms: f64,
     ) {
+        if self.engine.is_stale_ack(ack_seq) {
+            return;
+        }
+        let eye = view.eye_id.or(view.mob_id);
+        if self.eye != eye {
+            let last = self.last_wire_ack;
+            self.reset();
+            self.eye = eye;
+            self.last_wire_ack = last;
+        }
         self.walkability = TileWalkability::from_view(view);
-        let (eye_x, eye_y) = authoritative_eye_coords(view);
-
-        if !self.initialized {
-            self.initialized = true;
-            self.auth_x = eye_x;
-            self.auth_y = eye_y;
-            self.auth_z = view.cz;
-            self.pred_x = eye_x;
-            self.pred_y = eye_y;
-            self.reconcile_offset_px = [0.0, 0.0];
-            self.pending.clear();
-            return;
-        }
-
-        // Z-level transition always snaps cleanly.
-        if self.auth_z.is_some() && view.cz.is_some() && self.auth_z != view.cz {
-            self.auth_x = eye_x;
-            self.auth_y = eye_y;
-            self.auth_z = view.cz;
-            self.pred_x = eye_x;
-            self.pred_y = eye_y;
-            self.reconcile_offset_px = [0.0, 0.0];
-            self.pending.clear();
-            self.snaps_total += 1;
-            return;
-        }
-        self.auth_z = view.cz;
-
-        if !self.enabled {
-            self.auth_x = eye_x;
-            self.auth_y = eye_y;
-            self.pred_x = eye_x;
-            self.pred_y = eye_y;
-            self.reconcile_offset_px = [0.0, 0.0];
-            self.pending.clear();
-            return;
-        }
-
-        let prev_auth = (self.auth_x, self.auth_y);
-        let old_visual = self.visual_world_px();
-        let old_pred = (self.pred_x, self.pred_y);
-
-        self.auth_x = eye_x;
-        self.auth_y = eye_y;
-
-        // Explicit sequence acknowledgement path (for servers/protocols echoing input seq).
-        if let Some(acked) = ack_seq {
-            while let Some(front) = self.pending.front() {
-                if front.seq <= acked {
-                    self.pending.pop_front();
-                } else {
-                    break;
+        let (x, y) = authoritative_eye_coords(view);
+        let prev = self.authoritative_tile();
+        let step = view.eye_step_frac.or(view.eye_step);
+        let mut ack = ack_seq;
+        if let (Some(old), Some(new)) = (self.last_step, step) {
+            let dx = (x as f64 - prev.0 as f64) as f32 * TILE_SIZE_PX + new[0] - old[0];
+            let dy = (y as f64 - prev.1 as f64) as f32 * TILE_SIZE_PX + new[1] - old[1];
+            // A coalesced view may acknowledge several inputs at once.
+            let mut net = (0_i32, 0_i32);
+            if let Some(seq) = ack_seq {
+                for p in self
+                    .pending_inputs()
+                    .iter()
+                    .take_while(|p| seq.wrapping_sub(p.seq) < 1 << 31)
+                {
+                    let d = dir_to_delta(p.dir);
+                    net.0 += d.0;
+                    net.1 += d.1;
                 }
             }
-            self.replay_and_reconcile(eye_x, eye_y, old_pred, old_visual, false);
-            return;
+            let stride = dx.abs().max(dy.abs()) / net.0.abs().max(net.1.abs()).max(1) as f32;
+            if stride > 0. && stride <= TILE_SIZE_PX {
+                self.pixel_stride = stride;
+                if stride < TILE_SIZE_PX && ack.is_none() {
+                    ack = self
+                        .pending_inputs()
+                        .front()
+                        .filter(|p| {
+                            let (a, b) = dir_to_delta(p.dir);
+                            dx * a as f32 + dy * b as f32 > 0.
+                        })
+                        .map(|p| p.seq);
+                }
+            }
         }
-
-        // Trajectory-matched acknowledgement path (stock DMRun servers without seq echo):
-        // 1. Did the server advance onto one of our pending predicted coordinates?
-        if let Some(matched_idx) = self
-            .pending
+        self.last_step = step;
+        let before = self.stats().snaps_total;
+        // Retain the same timeout even when linked against a core that
+        // limits its internal RTT estimator to 850 ms.
+        let expiry_now = now_ms + self.engine.ack_timeout_ms() - self.timeout;
+        if let Some(expired) = self
+            .pending_inputs()
             .iter()
-            .position(|p| p.predicted_x == eye_x && p.predicted_y == eye_y)
+            .take_while(|p| now_ms - p.sent_at_ms > self.timeout)
+            .last()
         {
-            for _ in 0..=matched_idx {
-                self.pending.pop_front();
-            }
-            self.replay_and_reconcile(eye_x, eye_y, old_pred, old_visual, false);
-            return;
-        }
-
-        // 2. Server stayed at previous authoritative tile (e.g. periodic tick while our
-        //    latest move is still in flight across RTT): keep fresh inputs, expire timed-out ones.
-        if (eye_x, eye_y) == prev_auth {
-            let mut expired_any = false;
-            while let Some(front) = self.pending.front() {
-                if now_ms - front.sent_at_ms > self.ack_timeout_ms {
-                    self.pending.pop_front();
-                    expired_any = true;
-                } else {
-                    break;
-                }
-            }
-            self.replay_and_reconcile(eye_x, eye_y, old_pred, old_visual, expired_any);
-            return;
-        }
-
-        // 3. Server moved the player to an unexpected tile (teleport, slip, stun, pull, conveyor).
-        self.pending.clear();
-        self.pred_x = eye_x;
-        self.pred_y = eye_y;
-        self.mispredictions_total += 1;
-        self.apply_visual_error(old_pred, old_visual);
-    }
-
-    fn replay_and_reconcile(
-        &mut self,
-        start_x: i32,
-        start_y: i32,
-        old_pred: (i32, i32),
-        old_visual: [f32; 2],
-        expired_stale: bool,
-    ) {
-        let mut cx = start_x;
-        let mut cy = start_y;
-        let mut replayed = VecDeque::with_capacity(self.pending.len());
-        let mut blocked_during_replay = false;
-
-        for mut input in self.pending.drain(..) {
-            let (dx, dy) = dir_to_delta(input.dir);
-            if self.walkability.can_step(cx, cy, dx, dy) {
-                cx += dx;
-                cy += dy;
-                input.predicted_x = cx;
-                input.predicted_y = cy;
-                replayed.push_back(input);
-            } else {
-                blocked_during_replay = true;
+            if ack.is_none_or(|seq| expired.seq.wrapping_sub(seq) < 1 << 31) {
+                ack = Some(expired.seq);
             }
         }
-        self.pending = replayed;
-        self.pred_x = cx;
-        self.pred_y = cy;
-
-        if (cx, cy) != old_pred || expired_stale || blocked_during_replay {
-            if (cx, cy) != old_pred {
-                self.mispredictions_total += 1;
-            }
-            self.apply_visual_error(old_pred, old_visual);
+        self.simulate((x, y), |engine| {
+            engine.reconcile(x, y, view.cz, ack, expiry_now)
+        });
+        if self.stats().snaps_total != before
+            && (self.pixel_stride == TILE_SIZE_PX || x.abs_diff(prev.0).max(y.abs_diff(prev.1)) > 3)
+        {
+            self.visual = [0.; 2];
+            self.pixel_stride = TILE_SIZE_PX;
         }
-    }
-
-    fn apply_visual_error(&mut self, old_pred: (i32, i32), old_visual: [f32; 2]) {
-        let dx_tiles = (self.pred_x - old_pred.0) as f32;
-        let dy_tiles = (self.pred_y - old_pred.1) as f32;
-        let dist_tiles = dx_tiles.hypot(dy_tiles);
-
-        if dist_tiles > SNAP_TELEPORT_TILES {
-            // Large teleport (> 3 tiles): snap cleanly with zero rubber-band lag.
-            self.reconcile_offset_px = [0.0, 0.0];
-            self.snaps_total += 1;
-        } else {
-            // Smooth exponential reconciliation from old visual position to new target.
-            let target_x = self.pred_x as f32 * TILE_SIZE_PX;
-            let target_y = self.pred_y as f32 * TILE_SIZE_PX;
-            self.reconcile_offset_px = [old_visual[0] - target_x, old_visual[1] - target_y];
+        if !self.enabled {
+            self.visual = [0.; 2];
         }
-    }
-
-    /// Advance exponential reconciliation smoothing by `dt_secs` seconds.
-    pub fn tick_smoothing(&mut self, dt_secs: f32) {
-        let dt = dt_secs.clamp(0.0, 0.25);
-        if dt <= 0.0 {
-            return;
-        }
-        let decay = (-self.reconcile_decay_rate.max(1.0) * dt).exp();
-        self.reconcile_offset_px[0] *= decay;
-        self.reconcile_offset_px[1] *= decay;
-        if self.reconcile_offset_px[0].abs() < 0.05 {
-            self.reconcile_offset_px[0] = 0.0;
-        }
-        if self.reconcile_offset_px[1].abs() < 0.05 {
-            self.reconcile_offset_px[1] = 0.0;
-        }
-    }
-
-    /// Snapshot live telemetry stats for the F3 Performance & Telemetry HUD.
-    pub fn stats(&self) -> PredictionStats {
-        PredictionStats {
-            pending_inputs: self.pending.len(),
-            reconcile_error_px: self.reconcile_offset_px[0].hypot(self.reconcile_offset_px[1]),
-            mispredictions_total: self.mispredictions_total,
-            predictions_total: self.predictions_total,
-            snaps_total: self.snaps_total,
-            enabled: self.enabled,
+        if self.pending_inputs().is_empty() {
+            self.wire_map.clear();
         }
     }
 }
@@ -671,6 +460,10 @@ mod tests {
             eye_mount: None,
             sight_shade: Some("000".into()),
             sight_opaque: Some("820".into()),
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: Some("800".into()),
             sight_flags: 0,
             cx: 10,
@@ -690,6 +483,16 @@ mod tests {
         assert!(oracle.can_step(10, 10, 1, 0));
         assert!(oracle.is_blocked(9, 10));
         assert!(!oracle.can_step(10, 10, -1, 0));
+
+        // A delayed ack must not replace the collision grid for the current eye.
+        let mut engine = PredictionEngine::new();
+        engine.on_authoritative_view_with_ack(&view, Some(2), 0.);
+        let mut stale = view.clone();
+        stale.sight_turf_opaque = Some("000".into());
+        engine.on_authoritative_view_with_ack(&stale, Some(1), 5.);
+        assert!(engine.predict_move(8, 6.).is_none());
+        engine.walkability_mut().set_blocked(9, 10, false);
+        assert!(engine.predict_move(8, 7.).is_some());
 
         // Legacy fallback when sight_turf_opaque is absent
         let legacy = DecodedView {

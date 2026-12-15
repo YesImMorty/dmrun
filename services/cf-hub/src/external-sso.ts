@@ -9,6 +9,7 @@
 //   GET  /api/v1/auth/external/links
 //   POST /api/v1/auth/external/:provider/unlink
 
+import { readBoundedJson } from "./bounded.ts";
 import {
   authJson,
   authenticatePassportBearer,
@@ -428,7 +429,9 @@ async function verifyExternalHandoffToken(
   if (exp <= nowSecs || (iat > 0 && iat > nowSecs + HANDOFF_CLOCK_SKEW_SECS)) {
     return { ok: false, error: "handoff_expired" };
   }
-  if (iat > 0 && exp - iat > HANDOFF_MAX_LIFETIME_SECS) {
+  if (!Number.isSafeInteger(exp) || !Number.isSafeInteger(iat) ||
+      ("iat" in payload && (iat <= 0 || iat >= exp)) ||
+      exp - (iat || nowSecs) > HANDOFF_MAX_LIFETIME_SECS) {
     return { ok: false, error: "invalid_handoff_token" };
   }
   const tokenState = typeof payload["state"] === "string" ? payload["state"].trim() : "";
@@ -491,43 +494,6 @@ function extractExternalClaims(
   return { sub, displayKey, ckey, ckeyVerified, email, emailVerified, isBanned };
 }
 
-async function readBoundedResponseJson(response: Response): Promise<Record<string, unknown> | null> {
-  const reader = response.body?.getReader();
-  if (!reader) return null;
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > MAX_UPSTREAM_BODY_BYTES) {
-          await reader.cancel();
-          return null;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    const parsed: unknown = JSON.parse(TEXT_DECODER_STRICT.decode(merged));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 async function fetchOAuth2Claims(
   env: HubEnv,
   provider: ExternalSsoProviderConfig,
@@ -565,7 +531,7 @@ async function fetchOAuth2Claims(
     await tokenResp.body?.cancel().catch(() => {});
     return { ok: false, error: "upstream_error" };
   }
-  const tokenJson = await readBoundedResponseJson(tokenResp);
+  const tokenJson = await readBoundedJson(tokenResp, MAX_UPSTREAM_BODY_BYTES);
   const accessToken =
     typeof tokenJson?.["access_token"] === "string" ? tokenJson["access_token"].trim() : "";
   if (!accessToken) {
@@ -589,7 +555,7 @@ async function fetchOAuth2Claims(
     await userResp.body?.cancel().catch(() => {});
     return { ok: false, error: "upstream_error" };
   }
-  const userJson = await readBoundedResponseJson(userResp);
+  const userJson = await readBoundedJson(userResp, MAX_UPSTREAM_BODY_BYTES);
   if (!userJson) {
     return { ok: false, error: "upstream_error" };
   }
@@ -1208,12 +1174,6 @@ export async function handleExternalCallback(
     return finishCallbackError(env, null, "sso_expired");
   }
 
-  const upstreamError = url.searchParams.get("error")?.trim();
-  if (upstreamError) {
-    const safeErr = /^[a-z0-9_-]{1,64}$/i.test(upstreamError) ? upstreamError.toLowerCase() : "upstream_error";
-    return finishCallbackError(env, session, safeErr);
-  }
-
   // Atomically claim the pending session so a callback replay cannot execute twice.
   const claimRes = await env.DB.prepare(
     `UPDATE external_auth_sessions
@@ -1224,6 +1184,12 @@ export async function handleExternalCallback(
     .run();
   if ((claimRes.meta?.changes ?? 0) !== 1) {
     return finishCallbackError(env, null, "sso_expired");
+  }
+
+  const upstreamError = url.searchParams.get("error")?.trim();
+  if (upstreamError) {
+    const safeErr = /^[a-z0-9_-]{1,64}$/i.test(upstreamError) ? upstreamError.toLowerCase() : "upstream_error";
+    return finishCallbackError(env, session, safeErr);
   }
 
   let rawClaims: Record<string, unknown>;

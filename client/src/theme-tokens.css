@@ -3,7 +3,7 @@
  * palette from native-client/src/ui/theme.rs, shared across:
  *   1. Native Launcher & In-Game WebView Shell (`client/dist/native-shell/`)
  *   2. Standalone Web Launcher (`client/dist/launcher-web/`, dmrun.org)
- *   3. Web Game Client (`client/index.html`, mirrored inline for single-file bootstrap)
+ *   3. Web Game Client (`client/index.html`, bundled into entry.js)
  */
 
 :root,

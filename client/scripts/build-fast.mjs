@@ -52,6 +52,7 @@ export async function buildFast(options = {}) {
     build({
       entryPoints: bundled,
       bundle: true,
+      loader: { '.css': 'text' },
       format: 'esm',
       target: 'es2022',
       outdir,

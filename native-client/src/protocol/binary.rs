@@ -2102,7 +2102,7 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             x,
             y,
             rank,
-            name,
+            name: name.into(),
             app,
             glide,
             loc,
@@ -2216,8 +2216,8 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             };
             rows.push(ScreenObjRow {
                 id,
-                screen_loc,
-                name,
+                screen_loc: screen_loc.into(),
+                name: name.into(),
                 app,
             });
         }
@@ -2369,6 +2369,56 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
         let _ac_present = (em & EXTRA_AC_PRESENT) != 0;
     }
 
+    let (mut ack_seq, mut sight_solid_opaque, mut visible_lights, mut eye_step_frac) =
+        (None, None, None, None);
+    if body.get(cur.pos) == Some(&0xe2) {
+        cur.pos += 1;
+        let mask = cur.read_u16()?;
+        if mask == 0 || mask & !15 != 0 {
+            return Err("unknown EXT2 mask".into());
+        }
+        if mask & 1 != 0 {
+            ack_seq = Some(cur.read_var_u32()?);
+        }
+        if mask & 2 != 0 {
+            let n = cur.read_var_u32()?;
+            let len = cur.read_var_u32()? as usize;
+            if len > 8192 || len != n.div_ceil(2) as usize {
+                return Err("invalid EXT2 solid mask length".into());
+            }
+            sight_solid_opaque = Some(bitmask_to_hex(n, cur.read_slice(len)?));
+        }
+        if mask & 4 != 0 {
+            let count = cur.read_var_u32()?;
+            if count > 64 {
+                return Err("too many EXT2 lights".into());
+            }
+            let mut lights = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let l = super::VisibleLight {
+                    x_px: cur.read_f32()?,
+                    y_px: cur.read_f32()?,
+                    radius_px: cur.read_f32()?,
+                    bulb_r: cur.read_f32()?,
+                    rgb: cur.read_slice(4)?[..3].try_into().unwrap(),
+                    dir_deg: cur.read_i16()?,
+                    cone_half_deg: cur.read_u16()?,
+                };
+                if !l.valid() {
+                    return Err("invalid EXT2 light".into());
+                }
+                lights.push(l);
+            }
+            visible_lights = Some(lights);
+        }
+        if mask & 8 != 0 {
+            eye_step_frac = Some([
+                cur.read_var_i32()? as f32 / 16.,
+                cur.read_var_i32()? as f32 / 16.,
+            ]);
+            eye_step = eye_step_frac;
+        }
+    }
     if cur.pos != body.len() {
         return Err(format!(
             "trailing {} unread bytes in DMRB packet",
@@ -2395,6 +2445,10 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
 
     Ok(DecodedView {
         is_delta: header.is_delta,
+        ack_seq,
+        sight_solid_opaque,
+        visible_lights,
+        eye_step_frac,
         mob_id,
         eye_id,
         eye_step,
@@ -2420,7 +2474,8 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
         pipeline: header.pipeline,
         atoms: apps.current_atoms().to_vec(),
         screen: apps.current_screen().to_vec(),
-    })
+    }
+    .with_fractional_eye())
 }
 
 #[cfg(test)]
@@ -2727,7 +2782,7 @@ mod tests {
             .expect("malformed complex JSON fields must be skipped instead of erroring");
         assert_eq!(view.atoms.len(), 2);
         assert_eq!(view.atoms[0].id, 77);
-        assert_eq!(view.atoms[0].name, "Player");
+        assert_eq!(view.atoms[0].name.as_ref(), "Player");
         assert_eq!(view.atoms[0].app.i.as_deref(), Some("icons/mob/human.dmi"));
         assert_eq!(view.atoms[0].app.s.as_deref(), Some("idle"));
         assert!(view.atoms[0].app.filters.is_none());
@@ -2947,5 +3002,34 @@ mod tests {
             decode_dmrb_frame(&encoded_legacy, &mut apps).expect("decode legacy DMRB");
         assert_eq!(decoded_legacy.sight_opaque.as_deref(), Some("f300001"));
         assert_eq!(decoded_legacy.sight_turf_opaque, None);
+    }
+
+    #[test]
+    fn ext2_binary_json_parity_and_limits() {
+        let mut packet = encode_dmrb_frame(&DmrbFrameSpec::default(), false).unwrap();
+        let n = packet.len();
+        packet.extend([0xe2, 15, 0, 73, 2, 1, 0x12, 1]);
+        for f in [10f32, 12., 200., 4.] {
+            packet.extend(f.to_le_bytes());
+        }
+        packet.extend([3, 4, 5, 0, 90, 0, 45, 0]);
+        write_var_i32(&mut packet, -7);
+        write_var_i32(&mut packet, 19);
+        let v = decode_dmrb_frame(&packet, &mut ViewAppearances::new()).unwrap();
+        let j=ViewAppearances::new().decode_view_json(&serde_json::json!({
+            "t":"view","atoms":[],"screen":[],"ackSeq":73,"sightSolidOpaque":bitmask_to_hex(2,&[0x12]),
+            "lights":[[10,12,200,4,3,4,5,90,45]],"eyeStepFrac":[-7,19]
+        })).unwrap();
+        assert_eq!(v.visible_lights.as_ref().unwrap().len(), 1);
+        assert_eq!(v.visible_lights, j.visible_lights);
+        assert_eq!(v.ack_seq, j.ack_seq);
+        assert_eq!(v.eye_step, j.eye_step);
+        assert_eq!(v.eye_step, Some([-7. / 16., 19. / 16.]));
+        assert_eq!(v.sight_solid_opaque, j.sight_solid_opaque);
+        packet.pop();
+        assert!(decode_dmrb_frame(&packet, &mut ViewAppearances::new()).is_err());
+        packet.truncate(n);
+        packet.extend([0xe2, 4, 0, 65]);
+        assert!(decode_dmrb_frame(&packet, &mut ViewAppearances::new()).is_err());
     }
 }

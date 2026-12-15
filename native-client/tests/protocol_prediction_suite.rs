@@ -40,6 +40,10 @@ fn make_simple_view(cx: i32, cy: i32, cz: Option<i32>, atoms: Vec<AtomRow>) -> D
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx,
@@ -61,7 +65,7 @@ fn make_atom(id: u64, x: i32, y: i32, rank: u8, name: &str, icon: &str, state: &
         x,
         y,
         rank,
-        name: name.to_string(),
+        name: name.into(),
         app: Arc::new(App {
             i: Some(icon.to_string()),
             s: Some(state.to_string()),
@@ -374,7 +378,7 @@ fn dmrb_v1_binary_protocol_full_delta_deflate_and_varint_roundtrip() {
     );
     assert_eq!(decoded_full.atoms[2].loc_plane, Some(14));
     assert_eq!(decoded_full.screen.len(), 1);
-    assert_eq!(decoded_full.screen[0].screen_loc, "CENTER");
+    assert_eq!(decoded_full.screen[0].screen_loc.as_ref(), "CENTER");
 
     // 3. Delta DMRB v1 frame reusing cached slot 0, order runs, and PoseDelta
     let delta_spec = DmrbFrameSpec {
@@ -1256,9 +1260,9 @@ fn live_dmrun_server_view_bin_e2e_matches_json_delta_and_measures_wire_bytes() {
         client_a.send(ClientPacket::Command {
             text: "notebook".into(),
         });
-        for (dir_a, dir_b) in [(4u8, 8u8), (1, 1), (4, 8), (2, 2)] {
-            client_a.send(ClientPacket::Move { dir: dir_a });
-            client_b.send(ClientPacket::Move { dir: dir_b });
+        for (seq,(dir_a, dir_b)) in (1..).zip([(4u8, 8u8), (1, 1), (4, 8), (2, 2)]) {
+            client_a.send(ClientPacket::Move { dir: dir_a, seq });
+            client_b.send(ClientPacket::Move { dir: dir_b, seq });
             let step_deadline = std::time::Instant::now() + Duration::from_millis(300);
             while std::time::Instant::now() < step_deadline {
                 col_a.drain(&mut client_a);
@@ -1480,6 +1484,10 @@ fn bug2_camera_glide_zero_backwards_sliding_and_no_steps_ghost() {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx,
@@ -1656,9 +1664,12 @@ fn bug2_skin_macros_runtime_install_and_continuous_held_movement() {
     assert!(ws.skin_tree.has_any_macro());
 
     let mut actions = Vec::new();
+    ws.on_authoritative_view(&make_simple_view(5, 5, Some(1), vec![]), 0.);
     // Press W -> KeyDown W ...; repeat press while held is ignored; release W -> KeyUp W ...
     assert!(ws.handle_key_down("W", false, false, false, 100.0, &mut actions));
     assert!(ws.handle_key_down("W", false, false, false, 150.0, &mut actions));
+    assert_eq!(ws.prediction.pending_inputs().len(), 1);
+    assert_eq!(ws.prediction.predicted_tile(), (5, 6));
     assert_eq!(actions.len(), 1);
     match &actions[0] {
         WorkspaceAction::SendPacket(ClientPacket::Command { text }) => {
@@ -1711,7 +1722,7 @@ fn bug2_skin_macros_runtime_install_and_continuous_held_movement() {
     assert_eq!(moves.len(), 1);
     assert!(matches!(
         moves[0],
-        WorkspaceAction::SendPacket(ClientPacket::Move { dir: 4 })
+        WorkspaceAction::SendPacket(ClientPacket::Move { dir: 4, .. })
     ));
 
     // Holding D across multiple ticks emits continuous Move packets without re-tapping!
@@ -1728,7 +1739,7 @@ fn bug2_skin_macros_runtime_install_and_continuous_held_movement() {
     legacy.handle_key_down("W", false, false, false, 160.0, &mut moves);
     assert!(matches!(
         moves.last(),
-        Some(WorkspaceAction::SendPacket(ClientPacket::Move { dir: 5 }))
+        Some(WorkspaceAction::SendPacket(ClientPacket::Move { dir: 5, .. }))
     ));
     let count_before_release = moves.len();
     legacy.release_all_keys(&mut moves);
@@ -1757,6 +1768,10 @@ fn bug3_hud_screen_click_hit_testing() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 10,
@@ -2298,4 +2313,103 @@ fn bug2_sight_turf_opaque_wire_and_smoke_prediction_walkability() {
     let legacy_oracle = TileWalkability::from_view(&smoke_and_wall_view);
     assert!(legacy_oracle.is_blocked(9, 10));
     assert!(legacy_oracle.is_blocked(11, 10));
+}
+
+#[test]
+fn wired_sequences_pixel_steps_density_and_glide() {
+    use dmrun_client::{
+        scene::CameraFollow,
+        ui::{WorkspaceAction, WorkspaceState},
+    };
+    let mut w = WorkspaceState::new();
+    w.prediction.set_rtt_ms(1000.);
+    assert_eq!(w.prediction.ack_timeout_ms(), 1500.);
+    let mut apps = ViewAppearances::new();
+    let mut view=apps.decode_view_json(&json!({"t":"view","cx":10,"cy":10,"rx":2,"ry":2,"eyeId":1,"mobId":1,"eyeStepFrac":[0,0],"screen":[],
+        "atoms":[[2,9,10,1,"custom",{"density":1}],[3,11,10,1,"airlock",{"density":0,"l":3}],[1,10,10,2,"eye",{}]]})).unwrap();
+    w.on_authoritative_view(&view, 0.);
+    assert!(w.prediction.walkability().is_blocked(9, 10));
+    assert!(!w.prediction.walkability().is_blocked(11, 10));
+    let mut acts = Vec::new();
+    w.handle_key_down("A", false, false, false, 1., &mut acts);
+    w.handle_key_up("A", &mut acts);
+    w.handle_key_down("D", false, false, false, 3., &mut acts);
+    w.handle_key_up("D", &mut acts);
+    for (i, a) in acts.iter().enumerate() {
+        let WorkspaceAction::SendPacket(p) = a else {
+            panic!()
+        };
+        let packet = serde_json::to_value(p).unwrap();
+        assert_eq!(packet["seq"], i + 1);
+    }
+    view.ack_seq = Some(1);
+    w.on_authoritative_view(&view, 1000.);
+    assert_eq!(w.prediction.pending_inputs().len(), 1);
+    view.ack_seq = Some(2);
+    view.eye_step_frac = Some([3.5, 0.]);
+    w.on_authoritative_view(&view, 1100.);
+    assert_eq!(w.prediction.pending_inputs().len(), 0);
+    let mut cam = CameraFollow::new(true);
+    cam.on_view(&view, 1100.);
+    w.handle_key_down("D", false, false, false, 1110., &mut acts);
+    w.prediction.tick_smoothing(0.05);
+    let px = w.prediction_offset_px();
+    assert!(px[0] > 0. && px[0] < 3.5);
+    cam.prediction_px = px;
+    assert_eq!(cam.eye_movement_offset(1111.).raw(), [3.5 + px[0], 0.]);
+    assert_eq!(cam.atom_offset(1, 1111.), px);
+    view.ack_seq = Some(3);
+    view.eye_step_frac = Some([7., 0.]);
+    cam.on_view(&view, 1200.);
+    let g = cam.eye_glide.unwrap();
+    assert_eq!(
+        cam.eye_movement_offset(1200.).raw()[0],
+        g.sample(1200.)[0] + 7. + px[0]
+    );
+    w.on_authoritative_view(&view, 1200.);
+    w.prediction.tick_smoothing(0.05);
+    assert!(w.prediction_offset_px()[0] < px[0]);
+    let ParsedAddress::Dmrun(ep) = parse_address("localhost:8080").unwrap() else {
+        panic!()
+    };
+    assert!(
+        build_ws_url(&ep, &WsConnectOptions::default(), true)
+            .unwrap()
+            .query_pairs()
+            .any(|(k, v)| k == "ext2" && v == "1")
+    );
+}
+
+#[test]
+fn fractional_eye_keeps_authored_pixel_offsets_and_dictionary_intact() {
+    let mut apps = ViewAppearances::new();
+    let v = apps
+        .decode_view_json(&json!({
+            "t":"view","eyeId":5,"eyeStepFrac":[55,-13],"atoms":[
+                [5,1,1,2,"eye",{"step":[3,-1],"x":8,"y":-5}]
+            ], "screen":[]
+        }))
+        .unwrap();
+    let sprite = &v.atoms[0].app;
+    assert_eq!(sprite.step, Some([3.4375, -0.8125]));
+    assert_eq!(sprite.x, Some(8.4375));
+    assert_eq!(sprite.y, Some(-4.8125));
+    assert_eq!(apps.current_atoms()[0].app.step, Some([3., -1.]));
+}
+
+#[test]
+fn pixel_prediction_tests_the_physical_footprint_during_bursts() {
+    let mut apps = ViewAppearances::new();
+    let mut v=apps.decode_view_json(&json!({"t":"view","cx":10,"cy":10,"eyeStepFrac":[0,0],"atoms":[[5,12,10,1,"wall",{"density":true}]],"screen":[]})).unwrap();
+    let mut pred = PredictionEngine::new();
+    pred.on_authoritative_view(&v, 0.);
+    v.eye_step_frac = Some([4., 0.]);
+    pred.on_authoritative_view(&v, 50.);
+    for n in 1..=7 {
+        assert!(pred.predict_move(4, 50. + n as f64).is_some());
+    }
+    // The next four pixels would put the right edge inside x=12.
+    assert!(pred.predict_move(4, 59.).is_none());
+    pred.tick_smoothing(0.25);
+    assert!((26.0..=28.0).contains(&pred.visual_delta_from_auth_px()[0]));
 }

@@ -35,6 +35,12 @@ const VM_SYNC_INTERVAL_TICKS: u32 = 4;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static VM_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+// Unit tests run independent worlds concurrently. Only the VM in the
+// profiling test may spend its session's tick budget. The real server
+// accepts start requests from a separate HTTP worker.
+#[cfg(test)]
+static TEST_VM_OWNER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
 /// Fast lock-free check whether profiling is currently recording.
 #[inline(always)]
 pub fn is_active() -> bool {
@@ -45,7 +51,10 @@ pub fn is_active() -> bool {
 /// while recording or when restoring `vm.profile.enabled` after an HTTP stop.
 #[inline(always)]
 pub(crate) fn vm_hook_active() -> bool {
-    VM_HOOK_ACTIVE.load(Ordering::Relaxed)
+    if !VM_HOOK_ACTIVE.load(Ordering::Relaxed) { return false; }
+    #[cfg(test)]
+    if *TEST_VM_OWNER.lock().unwrap() != Some(std::thread::current().id()) { return false; }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -920,10 +929,64 @@ static GLOBAL: LazyLock<GlobalProfiler> = LazyLock::new(|| GlobalProfiler {
     flushed_cv: Condvar::new(),
 });
 
+// Reuse counters already accumulated by the live profiler. Never wait for an
+// admin export, stop a session, or copy its tick/span rings during a spike.
+#[derive(Default)]
+pub(crate) struct FlightProfile {
+    procs: Vec<(String, ProcAggregate)>,
+    folded: Vec<(String, u64)>,
+}
+pub(crate) fn flight_profile() -> FlightProfile {
+    if !is_active() { return FlightProfile::default(); }
+    let Ok(state) = GLOBAL.state.try_lock() else { return FlightProfile::default() };
+    state.flight_profile()
+}
+impl Profiler {
+    fn flight_profile(&self) -> FlightProfile {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let counters = self.effective_procs();
+        let mut hottest = BinaryHeap::with_capacity(21);
+        for (name, agg) in counters {
+            if name.len() > 1024 { continue; }
+            let entry = Reverse((agg.self_ns, name));
+            if hottest.len() < 20 || hottest.peek().is_some_and(|min| entry < *min) {
+                hottest.push(entry);
+                if hottest.len() > 20 { hottest.pop(); }
+            }
+        }
+        let procs = hottest.into_sorted_vec().into_iter()
+            .map(|Reverse((_, name))| (name.clone(), counters[name])).collect();
+        let mut budget: usize = 512 << 10;
+        let folded = self.folded_stacks.iter().take(4096).filter_map(|(stack,&ns)| {
+            budget = budget.checked_sub(stack.len() + 32)?;
+            Some((stack.clone(),ns))
+        }).collect();
+        FlightProfile { procs, folded }
+    }
+}
+impl FlightProfile {
+    pub(crate) fn render(self) -> (Vec<Value>, String) {
+        let mut stacks = String::new();
+        for (stack,ns) in self.folded {
+            let _ = writeln!(stacks,"{stack} {}",ns_to_us_nonzero(ns));
+        }
+        let fallback = stacks.is_empty();
+        let procs = self.procs.into_iter().map(|(name,a)| {
+            if fallback {
+                let _ = writeln!(stacks,"tick;vm;{} {}",sanitize_frame(&name),ns_to_us_nonzero(a.self_ns));
+            }
+            json!({"name":name,"calls":a.calls,"self_ms":a.self_ns as f64/1e6,"total_ms":a.total_ns as f64/1e6})
+        }).collect();
+        (procs,stacks)
+    }
+}
+
 /// Start a new global live profiling session.
 pub fn start(config: ProfileConfig) -> Value {
     let mut state = GLOBAL.state.lock().unwrap();
     let session_id = state.start(config);
+    #[cfg(test)]
+    { *TEST_VM_OWNER.lock().unwrap() = Some(std::thread::current().id()); }
     VM_HOOK_ACTIVE.store(true, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
     json!({
@@ -1111,7 +1174,7 @@ pub fn enter_proc_with(name_fn: impl FnOnce() -> String) -> ProcGuard {
 
 #[cold]
 pub(crate) fn enter_vm_proc(vm: &Vm, ty: NodeIndex, name: &'static str) -> ProcGuard {
-    if !is_active() {
+    if !is_active() || vm.standby_mode || !vm_hook_active() {
         return ProcGuard { active: false };
     }
     let owner = vm.type_path(ty).trim_end_matches('/');
@@ -1210,7 +1273,7 @@ pub struct GcGuard {
 
 #[inline(always)]
 pub fn enter_gc() -> GcGuard {
-    if !is_active() {
+    if !is_active() && !crate::flight_recorder::enabled() {
         return GcGuard { start: None };
     }
     GcGuard {
@@ -1222,7 +1285,11 @@ impl Drop for GcGuard {
     #[inline(always)]
     fn drop(&mut self) {
         if let Some(start) = self.start {
-            record_gc_duration(start.elapsed());
+            let elapsed = start.elapsed();
+            if crate::flight_recorder::enabled() {
+                crate::flight_recorder::record_gc(elapsed);
+            }
+            record_gc_duration(elapsed);
         }
     }
 }
@@ -1403,6 +1470,15 @@ impl VmProfileBridge {
             self.last_native_stats = current_natives;
         }
     }
+}
+
+/// Forget object counters and procedure baselines before replacing the VM.
+/// An active process-wide recording will attach to the next world on tick 1.
+pub(crate) fn detach_round(vm: &mut Vm) {
+    VM_BRIDGE.with_borrow_mut(|bridge| bridge.restore_vm(vm));
+    let mut state = GLOBAL.state.lock().unwrap();
+    state.vm_attached = false;
+    VM_HOOK_ACTIVE.store(state.active, Ordering::Release);
 }
 
 /// Called at the start of `Vm::tick()` only when `vm_hook_active()` is true.
@@ -1655,6 +1731,24 @@ mod tests {
             let _gc = enter_gc();
         }
         assert!(!called, "lazy proc name closure must not execute when disabled");
+    }
+
+    #[test]
+    fn incident_samples_are_bounded_and_leave_live_stacks_intact() {
+        let mut p = Profiler::default();
+        p.start(ProfileConfig::default());
+        for i in 1..=30 {
+            let proc = format!("/proc/work{i}");
+            p.record_span(Cow::Owned(proc.clone()), "proc", &format!("tick;vm;{proc}"), 0, i*1000, i*1000);
+        }
+        let before = p.export_folded();
+        let (top, stacks) = p.flight_profile().render();
+        assert_eq!(top.len(), 20);
+        assert_eq!(top[0]["name"], "/proc/work30");
+        assert_eq!(top[19]["name"], "/proc/work11");
+        assert!(stacks.contains("tick;vm;/proc/work30 30\n"));
+        assert!(p.is_recording());
+        assert_eq!(p.export_folded(), before);
     }
 
     #[test]

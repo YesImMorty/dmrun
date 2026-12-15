@@ -23,9 +23,15 @@ impl Listener {
         match self {
             Self::Tcp(l) => l
                 .accept()
-                .map(|(conn, addr)| {
+                .and_then(|(conn, addr)| {
                     let _ = conn.set_nodelay(true);
-                    (Connection::from(conn), Some(addr))
+                    // Apply to accepted sockets before reading even the request line.
+                    #[cfg(windows)]
+                    {
+                        conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+                        conn.set_write_timeout(Some(std::time::Duration::from_secs(20)))?;
+                    }
+                    Ok((Connection::from(conn), Some(addr)))
                 }),
             #[cfg(unix)]
             Self::Unix(l) => l.accept().map(|(conn, _)| (Connection::from(conn), None)),
@@ -47,14 +53,14 @@ impl From<unix_net::UnixListener> for Listener {
 /// Unified connection. Either a [`TcpStream`] or [`std::os::unix::net::UnixStream`].
 #[derive(Debug)]
 pub(crate) enum Connection {
-    Tcp(TcpStream),
+    Tcp(std::sync::Arc<TcpStream>),
     #[cfg(unix)]
     Unix(unix_net::UnixStream),
 }
 impl std::io::Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.read(buf),
+            Self::Tcp(s) => (&**s).read(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
         }
@@ -63,7 +69,7 @@ impl std::io::Read for Connection {
 impl std::io::Write for Connection {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.write(buf),
+            Self::Tcp(s) => (&**s).write(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.write(buf),
         }
@@ -71,7 +77,7 @@ impl std::io::Write for Connection {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Tcp(s) => s.flush(),
+            Self::Tcp(s) => (&**s).flush(),
             #[cfg(unix)]
             Self::Unix(s) => s.flush(),
         }
@@ -97,7 +103,7 @@ impl Connection {
 
     pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
         match self {
-            Self::Tcp(s) => s.try_clone().map(Self::from),
+            Self::Tcp(s) => Ok(Self::Tcp(s.clone())),
             #[cfg(unix)]
             Self::Unix(s) => s.try_clone().map(Self::from),
         }
@@ -105,7 +111,7 @@ impl Connection {
 }
 impl From<TcpStream> for Connection {
     fn from(s: TcpStream) -> Self {
-        Self::Tcp(s)
+        Self::Tcp(s.into())
     }
 }
 #[cfg(unix)]

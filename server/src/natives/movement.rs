@@ -535,7 +535,13 @@ impl Vm {
                 }
                 let (rx, ry) = dist.unwrap_or_else(|| self.world_view_extent());
                 let atoms = self.spatial_query(name, center, rx, ry);
-                Value::list(atoms.into_iter().map(Value::Ref).collect())
+                let list = Value::list(atoms.into_iter().map(Value::Ref).collect());
+                if crate::replay_visual::recording() {
+                    if let Some(pos) = self.coords(center) {
+                        crate::replay_visual::spatial(&list, pos);
+                    }
+                }
+                list
             }
             _ => return Ok(None),
         }))

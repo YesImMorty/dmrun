@@ -1,3 +1,7 @@
+import { acousticSector, type AcousticPulse } from './acoustic-hud.js';
+import { spatialAcoustics } from './acoustics.js';
+export { acousticDepth } from './acoustics.js';
+import type { ViewMsg } from './protocol.js';
 // BYOND /sound playback with WebAudio: `player << sound(...)` arrives as a
 // cue with the sound's vars. Channels follow BYOND: a cue on a channel
 // replaces what plays there (or queues after it with `wait`); channel 0 takes
@@ -9,6 +13,7 @@ import { resourceKey } from './server-path.js';
 
 export interface SoundCue {
   file: string;
+  category?: AcousticPulse['category'] | 'ui' | 'music';
   volume?: number;
   channel?: number;
   repeat?: number;
@@ -36,7 +41,7 @@ const TRACKER_EXT = new Set(['mod', 'xm', 's3m', 'it', 'oxm']);
 function isTracker(file: string): boolean {
   const path = file.split(/[?#]/, 1)[0];
   const dot = path.lastIndexOf('.');
-  return dot > path.lastIndexOf('/') && TRACKER_EXT.has(path.slice(dot + 1).toLowerCase());
+  return dot > Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) && TRACKER_EXT.has(path.slice(dot + 1).toLowerCase());
 }
 
 export type BackgroundAudio = 'off' | 'duck' | 'mute';
@@ -101,8 +106,8 @@ export function classifySound(
   ambienceChannels: ReadonlySet<number> = DEFAULT_AMBIENCE_CHANNELS,
 ): SoundBus {
   const channel = cue.channel ?? 0;
-  if (isTracker(cue.file) || musicChannels.has(channel)) return 'music';
-  if (ambienceChannels.has(channel) || /(?:^|[/\\])ambi(?:ence|ent)(?:[/\\])/i.test(cue.file ?? '')) return 'ambience';
+  if (isTracker(cue.file ?? '') || musicChannels.has(channel) || /music|lobby/i.test(cue.file ?? '')) return 'music';
+  if (ambienceChannels.has(channel) || /ambi(?:ence|ent)/i.test((cue.file ?? '').split(/[?#]/, 1)[0])) return 'ambience';
   return 'sfx';
 }
 
@@ -113,7 +118,21 @@ export interface SoundDiagnostic {
   error: unknown;
 }
 
+/** Convert a started voice to a bounded, anonymous HUD cue. */
+export function acousticPulse(cue: SoundCue, bus: SoundBus, gain: number, diffusion: number): AcousticPulse | undefined {
+  if (bus !== 'sfx' || !cue.file || !Number.isFinite(gain) || gain < .03 ||
+      (cue.status ?? 0) & (SOUND_MUTE | SOUND_PAUSED) || cue.category === 'music' || cue.category === 'ui' ||
+      /(?:^|[\\/_.-])(?:ui|interface|buttons?|music|lobby)(?:[\\/_.-]|$)/i.test(cue.file)) return;
+  const sector = acousticSector(cue.x ?? 0,cue.z ?? 0);
+  if (sector === undefined) return;
+  const category = cue.category ?? (/alarm|siren/i.test(cue.file) ? 'alarm' : /footstep|steps?[/_]/i.test(cue.file)
+    ? 'footstep' : /impact|crash|smash/i.test(cue.file) ? 'impact' : 'sfx');
+  return {sector, category, intensity:Math.min(1,Math.round(gain*16)/16 || 1/16), diffusion,
+    duration_ms:category === 'alarm' ? 900 : category === 'footstep' ? 350 : 600};
+}
+
 export interface SoundPlayerOptions {
+  onAcousticPulse?: (pulse: AcousticPulse) => void;
   musicChannels?: ReadonlySet<number>;
   ambienceChannels?: ReadonlySet<number>;
   onDiagnostic?: (diagnostic: SoundDiagnostic) => void;
@@ -129,6 +148,8 @@ interface Playing {
   gain: GainNode;
   panner: PannerNode | StereoPannerNode;
   bus?: SoundBus;
+  spatial?: ReturnType<typeof spatialAcoustics>;
+  started?: boolean;
   lowpass?: BiquadFilterNode;
   cue: SoundCue;
   queue: SoundCue[];
@@ -204,6 +225,24 @@ export function audioAcceptHeader(canPlay?: (mime: string) => string): string {
 }
 
 export class SoundPlayer {
+  private view?: ViewMsg;
+  private strength = 1;
+  private listenerInSpace = false;
+  setView(view: ViewMsg | undefined, strength = 1) {
+    const old = this.view;
+    // Older servers only identify open space at the listener via the turf row.
+    const vacuum = !!view && !view.vacuum && (old?.atoms === view.atoms && old.cx === view.cx && old.cy === view.cy
+      ? this.listenerInSpace : view.atoms.some(a => !a[3] && a[1] === view.cx && a[2] === view.cy &&
+          (/^space$/i.test(a[4]) || /\/space\.dmi$/i.test(a[5].i ?? ''))));
+    this.view = view;
+    if (this.strength === strength && this.listenerInSpace === vacuum && old?.vacuum === view?.vacuum &&
+        old?.cx === view?.cx && old?.cy === view?.cy && old?.rx === view?.rx && old?.ry === view?.ry &&
+        old?.sightSolidOpaque === view?.sightSolidOpaque && old?.sightTurfOpaque === view?.sightTurfOpaque && old?.sightOpaque === view?.sightOpaque) return;
+    this.strength = strength;
+    this.listenerInSpace = vacuum;
+    for (const p of this.channels.values()) if (p.cue.x || p.cue.z) this.routeVoice(p);
+  }
+
   private ctx: AudioContext | null = null;
   private ran = false;
   private resuming?: { gesture: boolean; at: number };
@@ -311,8 +350,19 @@ export class SoundPlayer {
     const ctx = this.ctx!;
     const bus = this.routes.get(p.channel) ?? this.routes.get(p.cue.channel ?? 0)
       ?? classifySound(p.cue, this.options.musicChannels, this.options.ambienceChannels);
-    const cutoff = this.mixer.airAbsorption && bus !== 'music' && !p.tracker
+    let cutoff = this.mixer.airAbsorption && bus !== 'music' && !p.tracker
       ? airAbsorptionCutoff(p.cue, ctx.sampleRate) : null;
+    const cue = p.cue;
+    const spatial = this.view && bus !== 'music' && !p.tracker && (cue.x || cue.z)
+      ? spatialAcoustics(this.view, cue.x ?? 0, cue.z ?? 0, cue.falloff, this.strength, .35, this.listenerInSpace)
+      : undefined;
+    p.spatial = spatial;
+    // The core gain already includes distance. Avoid attenuating twice in Web Audio.
+    if (!(p.panner instanceof StereoPannerNode)) p.panner.rolloffFactor = spatial ? 0 : 1;
+    if (spatial && spatial.cutoff < 22000)
+      cutoff = Math.min(cutoff ?? ctx.sampleRate * .48, spatial.cutoff);
+    const silent = p.paused || ((cue.status ?? 0) & SOUND_MUTE);
+    this.setGain(p.gain.gain, silent ? 0 : Math.max(0, Math.min(100, cue.volume ?? 100)) / 100 * (spatial?.gain ?? 1));
     if (p.bus !== bus || !!p.lowpass !== (cutoff !== null)) {
       p.panner.disconnect();
       p.lowpass?.disconnect();
@@ -374,6 +424,7 @@ export class SoundPlayer {
       if (ctx.state === 'running') {
         this.ran = true;
         this.resuming = undefined;
+        for (const p of this.channels.values()) this.notifyStarted(p);
       }
     };
     if (old) this.restoreVoices(old);
@@ -403,6 +454,8 @@ export class SoundPlayer {
     }
   }
 
+  /** Optional local clip cache. Only retain already received resources. */
+  onResource?: (file:string, bytes:ArrayBuffer)=>void;
   private buffer(file: string): Promise<AudioBuffer | null> {
     const retry = this.retryAt.get(file);
     if (retry !== undefined) {
@@ -415,7 +468,10 @@ export class SoundPlayer {
       if (!ctx) return Promise.resolve(null);
       b = fetch(this.url(file), { headers: { Accept: audioAcceptHeader() }, signal: AbortSignal.timeout?.(15_000) })
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
-        .then((data) => (this.ctx ?? ctx).decodeAudioData(data))
+        .then(data => {
+          this.onResource?.(file,data);
+          return (this.ctx ?? ctx).decodeAudioData(data);
+        })
         .catch((e) => {
           if (this.buffers.get(file) === b) {
             this.buffers.delete(file);
@@ -435,6 +491,7 @@ export class SoundPlayer {
     if (!b) {
       b = Promise.resolve().then(() => fetch(this.url(file), { signal: AbortSignal.timeout(15_000) }))
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then(data=>{this.onResource?.(file,data);return data;})
         .catch((error) => { if (this.trackerFiles.get(file) === b) this.trackerFiles.delete(file); throw error; });
       this.trackerFiles.set(file, b);
     }
@@ -669,6 +726,21 @@ export class SoundPlayer {
     p.mark = ctx.currentTime;
     source.onended = () => this.finished(p.channel, p);
     source.start(0, offset);
+    this.notifyStarted(p);
+  }
+
+  /** A suspended context can accept start() long before audible playback. */
+  private notifyStarted(p: Playing) {
+    if (p.started || !p.source || p.paused || !this.options.onAcousticPulse || this.ctx?.state !== 'running') return;
+    p.started = true;
+    const cue = p.cue;
+    const gains = mixerGains(this.mixer, typeof document !== 'undefined' && document.hidden);
+    const distance = Math.hypot(cue.x ?? 0, cue.y ?? 0, cue.z ?? 0);
+    const spatialGain = p.spatial?.gain ?? Math.min(1, Math.max(.1,cue.falloff ?? 1) / distance);
+    const gain = gains.master * gains.sfx * unit((cue.volume ?? 100)/100) * spatialGain;
+    const diffusion = p.spatial ? Math.min(1, Math.max(p.spatial.walls * .65, p.spatial.cutoff <= 350 ? 1 : 0)) : 0;
+    const pulse = acousticPulse(cue,p.bus!,gain,diffusion);
+    if (pulse) this.options.onAcousticPulse(pulse);
   }
 
   private updatePending(pending: PendingStart, cue: SoundCue) {
@@ -869,10 +941,10 @@ export class SoundPlayer {
       if (p.cue.repeat && p.duration > 0) p.position %= p.duration;
       p.mark = this.ctx?.currentTime ?? 0;
     }
-    const muted = !!(status & SOUND_MUTE);
     const paused = !!(status & SOUND_PAUSED);
     const wasPaused = p.paused;
     p.paused = paused;
+    this.routeVoice(p);
     const clamped = this.rateOf(cue, p.sampleRate);
     p.rate = clamped;
     if (p.tracker) {
@@ -889,7 +961,6 @@ export class SoundPlayer {
         p.source.loop = !!cue.repeat;
       }
     }
-    this.setGain(p.gain.gain, muted || paused ? 0 : Math.max(0, Math.min(100, cue.volume ?? 100)) / 100);
     if (p.panner instanceof StereoPannerNode) {
       p.panner.pan.value = Math.max(-1, Math.min(1, (cue.pan ?? 0) / 100));
     } else {
@@ -899,6 +970,5 @@ export class SoundPlayer {
       p.panner.positionY.value = cue.y ?? 0;
       p.panner.positionZ.value = -(cue.z ?? 0);
     }
-    this.routeVoice(p);
   }
 }

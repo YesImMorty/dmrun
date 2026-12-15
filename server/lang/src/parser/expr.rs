@@ -366,11 +366,11 @@ impl Parser<'_> {
 
     fn parse_argument_list(&mut self) -> Box<[Expression]> {
         self.paren_depth += 1;
-        let mut args = Vec::new();
         if self.consume_punct(Punctuation::RParen) {
             self.paren_depth -= 1;
-            return args.into_boxed_slice();
+            return Box::new([]);
         }
+        let mut args = Vec::with_capacity(2);
         loop {
             if self.at_punct(Punctuation::Comma) {
                 args.push(null_expression());
@@ -511,6 +511,11 @@ impl Parser<'_> {
                 None => { self.error("expected a path component"); break; }
             }
         }
+        if path.iter().any(|(op, name)| {
+            *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
+        }) {
+            self.has_relative_prefabs = true;
+        }
         let vars = if self.consume_punct(Punctuation::LBrace) {
             let mut vars = Vec::new();
             while !self.at_punct(Punctuation::RBrace) && !matches!(self.token(), Token::Eof) {
@@ -530,11 +535,6 @@ impl Parser<'_> {
         } else {
             Box::new([])
         };
-        if path.iter().any(|(op, name)| {
-            *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
-        }) {
-            self.has_relative_prefabs = true;
-        }
         Prefab { path: path.into_boxed_slice(), vars }
     }
 

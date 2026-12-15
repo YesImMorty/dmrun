@@ -101,8 +101,7 @@ export class TileAtlas {
       }
       dy += count;
     }
-    const canvas = document.createElement('canvas');
-    canvas.width = w; canvas.height = h;
+    const canvas = cropCanvas(w,h);
     canvas.getContext('2d', {willReadFrequently: true})!.putImageData(image, 0, 0);
     return canvas;
   }
@@ -117,4 +116,14 @@ export function bandCanvas(img: HTMLImageElement | HTMLCanvasElement, x: number,
     try { return bands.canvas(x,y,w,h); }
     catch { tileAtlases.delete(img); /* A valid native image can still draw an unsupported private band. */ }
   }
+}
+
+// The GPU uploader consumes a crop synchronously. Do not retain the canvas.
+let scratch: HTMLCanvasElement | undefined;
+export function cropCanvas(w:number, h:number): HTMLCanvasElement {
+  const canvas = scratch ??= document.createElement('canvas');
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+  } else canvas.getContext('2d', {willReadFrequently:true})?.clearRect?.(0,0,w,h);
+  return canvas;
 }

@@ -1,5 +1,15 @@
 export const POST_SAMPLE_GLSL = `// Retained pixel-art planes use the same rounded straight texels as an
 // explicit RGBA8 conversion. Smooth text interpolates premultiplied coverage.
+vec3 srgbToLinear(vec3 c) {
+  return mix(pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+}
+vec3 linearToSrgb(vec3 c) {
+  return mix(1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+}
+float wallAt(vec2 q) {
+  ivec2 cell = ivec2(floor((q * wallTransform.xy - wallTransform.zw) / 32.0));
+  return texelFetch(dst, clamp(cell, ivec2(0), ivec2(textureSize(dst,0))-1), 0).g;
+}
 vec4 straightTexel(vec4 c, int encoding) {
   if (encoding == 0) return c;
   c.rgb = c.a > 0.0 ? clamp(c.rgb / c.a, 0.0, 1.0) : vec3(0.0);
@@ -28,6 +38,7 @@ in vec2 uv;
 out vec4 result;
 uniform sampler2D src, dst;
 uniform vec2 pixelScale;
+uniform vec4 wallTransform;
 uniform int mode;
 uniform int premultiplied, auxPremultiplied;
 ${POST_SAMPLE_GLSL}
@@ -41,55 +52,46 @@ float luminance(vec3 rgb) { return dot(rgb, vec3(0.2126, 0.7152, 0.0722)); }
 float peak(vec3 rgb) { return max(rgb.r, max(rgb.g, rgb.b)); }
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 
-// Emit reflected light in linear space. Alpha zero marks a structural silhouette.
-// Smooth dark floors remain receivers unless the authored light plate or a local edge blocks them.
+// RGB is the authored light before inverse alpha. Alpha carries coverage only.
+vec4 packLight(vec2 uv, int flags) {
+  vec4 lamp = sampleSrc(uv);
+  return vec4(srgbToLinear(lamp.rgb) * lamp.a, sampleAux(uv).a);
+}
+vec4 occlude(vec2 uv, int flags) {
+  if (wallAt(uv) > 0.35) { return vec4(0.0, 0.0, 0.0, 1.0); }
+  return vec4(sampleSrc(uv).rgb, 0.0);
+}
+vec3 lampAt(vec2 q, int flags) {
+  vec4 lamp = sampleAux(q);
+  if ((flags & 2) != 0) { return lamp.rgb; }
+  return srgbToLinear(lamp.rgb) * lamp.a;
+}
+float chromaOf(vec3 c) { return peak(c) - min(c.r, min(c.g, c.b)); }
 vec4 plate(vec2 uv, int flags) {
-  vec2 texel = 1.0 / srcSize();
+  if ((flags & 1) == 0) { return vec4(0.0); }
+  vec2 stepUV = pixelScale.x / srcSize();
   vec3 emission = vec3(0.0);
-  vec3 avgLin = vec3(0.0);
-  float darkest = 1.0;
-  float brightest = 0.0;
-  float energy = 0.0;
+  vec3 lamp = lampAt(uv, flags);
+  vec3 localAvg = vec3(0.0);
   for (int i = 0; i < 4; i++) {
-    vec2 q = uv + vec2(float(i & 1) - 0.5, float(i >> 1) - 0.5) * texel * pixelScale.x;
+    vec2 delta = vec2(float(i & 1) - 0.5, float(i >> 1) - 0.5) * stepUV * 1.4;
+    vec2 q = uv + delta;
     vec4 c = sampleSrc(q);
-    float y = luminance(c.rgb) * c.a;
-    darkest = min(darkest, y);
-    brightest = max(brightest, y);
-    float pk = peak(c.rgb);
-    float chroma = pk - min(c.r, min(c.g, c.b));
-    vec3 cLin = c.rgb * c.rgb;
-    avgLin += cLin * c.a * 0.25;
-    // Require genuinely bright & saturated highlights so ordinary diffuse props
-    // (plants, vending machines, uniforms) never falsely glow like neon lamps.
-    float strength = smoothstep(0.86, 0.99, pk) * smoothstep(0.16, 0.44, chroma) * c.a;
-    emission += cLin * strength * 0.25;
-    energy += y * 0.25;
+    vec3 surface = srgbToLinear(c.rgb) * c.a;
+    if ((flags & 2) != 0) { emission += surface * sampleAux(q).a * 0.25; }
+    emission += (surface - min(surface.r,min(surface.g,surface.b))) * lamp * 0.015;
+    vec2 axis = i >= 2 ? vec2(0.0,delta.x) : vec2(delta.x,0.0);
+    localAvg += (lampAt(uv + axis * (6.0 / 0.7), flags) +
+      lampAt(uv + axis * (18.0 / 0.7), flags)) * 0.125;
   }
-  vec4 lamp = sampleAux(uv);
-  float direct = energy;
-  if ((flags & 1) != 0) {
-    direct = mix(1.0, luminance(lamp.rgb), lamp.a);
-    vec3 lampLin = lamp.rgb * lamp.rgb;
-    float lampHot = smoothstep(0.45, 0.95, luminance(lamp.rgb)) * lamp.a;
-    vec3 diffuseBounce = avgLin * lampLin * (0.28 * lamp.a);
-    vec3 lampBounce = lampLin * (0.22 * lampHot);
-    emission = emission * (0.55 + 0.45 * direct) + diffuseBounce + lampBounce;
-  }
-  float edge = max(luminance(sampleSrc(uv + vec2(2.0, 0.0) * texel).rgb),
-                   luminance(sampleSrc(uv - vec2(2.0, 0.0) * texel).rgb));
-  edge = max(edge, max(luminance(sampleSrc(uv + vec2(0.0, 2.0) * texel).rgb),
-                       luminance(sampleSrc(uv - vec2(0.0, 2.0) * texel).rgb)));
-  bool wall = (darkest < 0.10 && max(edge, brightest) - darkest > 0.09) ||
-              ((flags & 1) != 0 && direct < 0.055);
-  float guide = 0.08 + 0.92 * (direct * 0.7 + energy * 0.3);
-  if (wall) { guide = 0.0; }
-  return vec4(emission, guide);
+  float colored = smoothstep(0.10, 0.35, chromaOf(lamp)) * smoothstep(0.45, 1.0, peak(lamp));
+  emission += max(max(lamp - localAvg - 0.08, vec3(0.0)), lamp * colored * 0.7);
+  return vec4(min(emission, vec3(1.0)), 0.0);
 }
 
 // Base-256 encoding also preserves exact integer coordinates on WebGL2 RGBA8-only devices.
 vec4 seed(vec2 uv, int flags) {
-  if (sampleSrc(uv).a > 0.001) { return vec4(0.0); }
+  if (sampleSrc(uv).a <= 0.35) { return vec4(0.0); }
   vec2 xy = floor(uv * srcSize()) + 1.0;
   vec2 hi = floor(xy / 256.0);
   return vec4(xy - hi * 256.0, hi) / 255.0;
@@ -114,128 +116,201 @@ vec4 flood(vec2 uv, int stride) {
   return result;
 }
 
-// Eight stratified directions, bounded sphere steps and angular visibility for area emitters.
-// The maximum stride limits how far a ray can skip over a small light in open space.
+// Bin local maxima and emissive coverage into energy-weighted centroids.
+vec4 peaks(vec2 uv, int flags) {
+  vec2 sum = vec2(0.0);
+  float weight = 0.0;
+  float power = 0.0;
+  for (int j = 0; j < 8; j++) {
+    for (int i = 0; i < 8; i++) {
+      vec2 q = uv + (vec2(float(i), float(j)) - 3.5) / 64.0;
+      float energy = peak(sampleSrc(q).rgb);
+      float w = energy * energy;
+      sum += q * w;
+      weight += w;
+      power = max(power, energy);
+    }
+  }
+  return vec4(sum / max(weight,0.00001), power, 1.0);
+}
+float sdf(vec2 p) {
+  vec2 site = unpackSeed(loadSrc(ivec2(p)));
+  if (site.x < 0.0) { return 1e4; }
+  return length(p - site - 0.5) - 0.707107;
+}
+float coneTrace(vec2 start, vec2 dir, float dist, float bulb, float tile) {
+  float t = 0.75;
+  float vis = 1.0;
+  if (sdf(start) <= 0.0) {
+    vec2 normal = vec2(sdf(start + vec2(1.0,0.0)) - sdf(start - vec2(1.0,0.0)),
+                       sdf(start + vec2(0.0,1.0)) - sdf(start - vec2(0.0,1.0)));
+    if (dot(normal, dir) <= 0.0) { return 0.0; }
+    t = 1.5;
+  }
+  for (int j = 0; j < 64; j++) {
+    if (t >= dist - 0.5) { break; }
+    vec2 p = start + t * dir;
+    if (any(lessThan(p,vec2(0.0))) || any(greaterThanEqual(p,srcSize()))) { break; }
+    float d = sdf(p);
+    if (d <= 0.0) { return 0.0; }
+    vis = min(vis, clamp(dist * d / (t * max(0.05,bulb)), 0.0, 1.0));
+    t += clamp(d,0.45,tile * 0.75);
+  }
+  return vis;
+}
+vec4 directLight(vec2 uv, int count) {
+  vec2 start = uv * srcSize();
+  float tile = max(pixelScale.x,1.0);
+  vec3 beamRgb = vec3(0.0);
+  float blocked = 0.0;
+  float total = 0.0;
+  for (int i = 0; i < 64; i++) {
+    vec2 pos = vec2(0.0);
+    float weight = 0.0;
+    float radius = 7.0 * tile;
+    float bulb = 0.16 * tile;
+    vec3 scatter = vec3(0.0);
+    if (count == 0) {
+      vec4 lamp = loadAux(ivec2(i % 8,i / 8));
+      if (lamp.z < 0.035) { continue; }
+      pos = lamp.xy * srcSize();
+      weight = lamp.z;
+    } else {
+      if (i >= count) { break; }
+      vec4 a = loadAux(ivec2(0,i)) * 255.0;
+      vec4 b = loadAux(ivec2(1,i)) * 255.0;
+      vec4 c = loadAux(ivec2(2,i));
+      pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / wallTransform.xy;
+      radius = (b.x + b.y * 256.0) * tile / 512.0;
+      bulb = b.z * tile / 128.0;
+      float angle = b.w * (6.2831853 / 255.0);
+      if (c.a < 0.999 && dot(start-pos,vec2(cos(angle),sin(angle))) < length(start-pos)*cos(c.a*3.14159265)) { continue; }
+      weight = peak(c.rgb);
+      if (c.a < 0.999) {
+        float edge = cos(c.a * 3.14159265);
+        float facing = dot(start-pos,vec2(cos(angle),sin(angle))) / max(length(start-pos),0.001);
+        scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge,1.0,0.35), facing));
+      }
+    }
+    float dist = length(pos - start);
+    if (dist >= radius) { continue; }
+    float radial = 1.0 - smoothstep(0.45,1.0,dist / radius);
+    weight *= radial;
+    total += weight;
+    float rayVis = 1.0;
+    if (dist > 0.75) {
+      rayVis = coneTrace(start,(pos-start)/dist,dist,bulb,tile);
+      blocked += weight * (1.0 - rayVis);
+    }
+    beamRgb += scatter * (radial * rayVis);
+  }
+  // 89/255 stays below 0.35 even after storage quantization.
+  return vec4(1.0 - blocked / max(1.0,total), min(beamRgb,vec3(89.0 / 255.0)));
+}
+vec4 carve(vec2 uv, int flags) {
+  vec4 field = sampleSrc(uv);
+  float shadowVis = sampleAux(uv).r;
+  float localAO = mix(1.0, 0.76 + 0.24 * smoothstep(0.15,0.85,field.a), clamp(pixelScale.x,0.0,1.0));
+  return vec4(field.rgb, mix(0.18 * localAO,localAO,shadowVis));
+}
+vec4 protect(vec2 uv, int flags) {
+  return mix(sampleSrc(uv),vec4(0.0,0.0,0.0,1.0),sampleAux(uv).a);
+}
+vec4 reproject(vec2 uv, int flags) {
+  vec2 q = uv + wallTransform.xy;
+  vec4 current = sampleSrc(uv);
+  if (any(lessThan(q,vec2(0.0))) || any(greaterThanEqual(q,vec2(1.0)))) { return current; }
+  vec4 old = sampleAux(q);
+  float confidence = 0.7 * (1.0 - smoothstep(0.03,0.18,length(old-current)));
+  return mix(current,old,confidence);
+}
+
+// Distances in field texels. Each ray may redistribute at most its incident energy.
 vec4 transport(vec2 uv, int flags) {
   vec2 dims = srcSize();
   vec2 origin = uv * dims;
-  vec4 center = sampleSrc(uv);
+  if ((flags & 1) == 0 || sampleSrc(uv).a > 0.35) { return vec4(0.0,0.0,0.0,1.0); }
+  float tile = max(pixelScale.x, 1.0);
   vec3 flux = vec3(0.0);
-  float scale = pixelScale.x;
   float contact = 0.0;
-  if ((flags & 1) != 0 && center.a > 0.001) {
-    float rotation = noise(floor(origin)) * 0.78539816;
-    vec2 dir = vec2(cos(rotation), sin(rotation));
-    for (int ray = 0; ray < 8; ray++) {
-      float travel = 1.0;
-      float visibility = 1.0;
-      for (int stepIndex = 0; stepIndex < 10; stepIndex++) {
-        vec2 pos = origin + dir * (travel * scale);
-        if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= dims.x || pos.y >= dims.y) { break; }
-        vec2 site = unpackSeed(loadAux(ivec2(pos)));
-        float distanceToWall = 64.0;
-        if (site.x >= 0.0) { distanceToWall = max(0.0, length(pos - site - 0.5) - 0.7071) / scale; }
-        if (distanceToWall < 0.12) {
-          contact += max(0.0, 1.0 - travel / 4.0) * 0.125;
-          break;
-        }
-        visibility = min(visibility, clamp(3.5 * distanceToWall / travel, 0.0, 1.0));
-        float stride = clamp(distanceToWall, 0.75, 3.75);
-        flux += sampleSrc(pos / dims).rgb * (visibility * stride / (5.0 + travel * travel * 0.12));
-        travel += stride;
-        if (travel > 30.0) { break; }
+  float angle = noise(floor(uv * wallTransform.xy + wallTransform.zw)) * 0.39269908;
+  vec2 dir = vec2(cos(angle),sin(angle));
+  for (int ray = 0; ray < 16; ray++) {
+    float travel = 0.75;
+    float transmittance = 1.0;
+    for (int j = 0; j < 32; j++) {
+      vec2 pos = origin + dir * travel;
+      if (travel > 9.0 * tile || pos.x < 0.0 || pos.y < 0.0 || pos.x >= dims.x || pos.y >= dims.y) { break; }
+      vec2 site = unpackSeed(loadAux(ivec2(pos)));
+      float distanceToWall = tile;
+      if (site.x >= 0.0) { distanceToWall = length(pos - site - 0.5) - 0.707107; }
+      vec4 tap = loadSrc(ivec2(pos));
+      if (distanceToWall <= 0.0 || tap.a > 0.35) {
+        contact += (1.0 - smoothstep(0.0, 1.35, travel / tile)) * 0.0625;
+        break;
       }
-      dir = vec2(dir.x - dir.y, dir.x + dir.y) * 0.70710678;
+      float stride = min(clamp(distanceToWall, 0.5, tile * 0.5), 9.0 * tile - travel);
+      float alpha = 1.0 - exp(-peak(tap.rgb) * (stride / tile) * 4.0);
+      float t = travel / tile;
+      flux += tap.rgb * (transmittance * alpha * 0.0625 / (1.0 + t * 0.28 + t * t * 0.06));
+      transmittance *= (1.0 - alpha);
+      if (stride <= 0.0) { break; }
+      travel += stride;
     }
-    flux *= 0.125;
+    dir = dir * 0.92387953 + vec2(-dir.y,dir.x) * 0.38268343;
   }
-  if ((flags & 2) != 0 && center.a > 0.001) {
-    vec3 scatter = vec3(0.0);
-    // Gather a radial halo over three distance bands, attenuated by intervening darkness.
-    for (int ray = 0; ray < 8; ray++) {
-      float angle = float(ray) * 0.78539816;
-      vec2 dir = vec2(cos(angle), sin(angle)) / dims;
-      float transmission = 1.0;
-      for (int band = 1; band <= 3; band++) {
-        vec2 q = uv + dir * (float(band * band) * scale);
-        vec4 haze = sampleSrc(q);
-        transmission *= smoothstep(0.005, 0.08, haze.a);
-        scatter += haze.rgb * (0.018 * transmission / float(band));
-      }
-    }
-    flux += min(scatter, vec3(0.24));
-  }
-  return vec4(flux + vec3(0.04 - contact * 0.032), center.a);
+  return vec4(flux, 1.0 - contact);
 }
 
 vec4 bilateral(vec2 uv, int flags) {
-  vec2 texel = 1.0 / srcSize();
-  float guide = sampleAux(uv).a;
+  ivec2 p = ivec2(uv * srcSize());
+  if (loadAux(p).a > 0.35) { return loadSrc(p); }
   vec4 total = vec4(0.0);
   float weights = 0.0;
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
-      vec4 tap = sampleSrc(uv + vec2(float(x), float(y)) * texel);
-      float spatial = float((2 - abs(x)) * (2 - abs(y)));
-      float weight = spatial / (1.0 + 36.0 * abs(tap.a - guide));
-      total += tap * weight;
+      ivec2 q = p + ivec2(x,y)*max(flags,1);
+      bool closed = false;
+      for (int k = 1; k <= flags; k++) {
+        if (loadAux(p + ivec2(x,y)*k).a > 0.35 || loadAux(p + ivec2(x,0)*k).a > 0.35 ||
+            loadAux(p + ivec2(0,y)*k).a > 0.35) { closed = true; break; }
+      }
+      if (closed) { continue; }
+      float weight = float((2 - abs(x)) * (2 - abs(y)));
+      total += loadSrc(q) * weight;
       weights += weight;
     }
   }
   return total / weights;
 }
-float heightAt(vec2 uv) { return luminance(sampleSrc(uv).rgb); }
+float dustLayer(vec2 p) {
+  vec2 cell = floor(p);
+  vec2 d = fract(p) - 0.5;
+  return noise(cell) * (1.0 - smoothstep(0.0,0.24,dot(d,d)));
+}
 vec4 material(vec2 uv, int flags) {
   vec4 base = sampleSrc(uv);
-  // Reconstruct quarter-resolution light using the full-resolution receiver as the range guide.
+  // Dynamic material variant reads the retained direct visibility texture.
+  if ((flags & 4) != 0) {
+    if (base.a == 0.0 || peak(base.rgb) == 0.0) { return base; }
+    vec3 beam = loadAux(ivec2(uv * vec2(textureSize(dst,0)))).gba;
+    if (peak(beam) == 0.0) { return base; }
+    vec2 p = uv * wallTransform.xy + wallTransform.zw;
+    float t = pixelScale.y;
+    float dust = 0.6 * dustLayer(p * 0.18 + t * vec2(0.16,-0.21))
+               + 0.4 * dustLayer(p * 0.36 + t * vec2(-0.23,-0.32));
+    vec3 linear = srgbToLinear(base.rgb);
+    vec3 air = beam * (0.28 + 0.72 * dust * pixelScale.x);
+    return vec4(linearToSrgb(linear + air * (1.0 - linear)),base.a);
+  }
   vec4 field = sampleAux(uv);
-  if ((flags & 2) != 0) {
-    vec2 dims = vec2(textureSize(dst, 0));
-    vec2 coord = uv * dims - 0.5;
-    vec2 f = fract(coord);
-    vec4 sum = vec4(0.0);
-    float total = 0.0;
-    for (int i = 0; i < 4; i++) {
-      vec2 corner = vec2(i & 1, i >> 1);
-      vec2 p = floor(coord) + corner;
-      vec4 neighbor = sampleSrc((p + 0.5) / dims);
-      vec2 spatial = mix(1.0 - f, f, corner);
-      float difference = abs(luminance(base.rgb) * base.a - luminance(neighbor.rgb) * neighbor.a);
-      float weight = spatial.x * spatial.y / (1.0 + 36.0 * difference);
-      sum += loadAux(ivec2(p)) * weight;
-      total += weight;
-    }
-    field = sum / total;
-  }
-  vec3 indirect = field.rgb - vec3(0.04);
-  // Protect bright lit sprites (characters, plants, machines) from neon self-blowout
-  // while keeping soft bounce in shadows and subtle contact AO near walls.
-  float highlightProtect = 1.0 - smoothstep(0.32, 0.88, luminance(base.rgb)) * 0.72;
-  vec3 bounceAdd = max(indirect, vec3(0.0)) * highlightProtect;
-  vec3 contactSub = min(indirect, vec3(0.0));
-  vec3 rgb = base.rgb + clamp(bounceAdd + contactSub, vec3(-0.04), vec3(1.0)) * (vec3(0.025) + 0.065 * base.rgb);
-  if ((flags & 1) != 0) {
-    vec2 dx = vec2(1.0 / srcSize().x, 0.0);
-    vec2 dy = vec2(0.0, 1.0 / srcSize().y);
-    float a = heightAt(uv-dx+dy);
-    float b = heightAt(uv+dy);
-    float c = heightAt(uv+dx+dy);
-    float d = heightAt(uv-dx);
-    float f = heightAt(uv+dx);
-    float g = heightAt(uv-dx-dy);
-    float h = heightAt(uv-dy);
-    float i = heightAt(uv+dx-dy);
-    vec3 n = normalize(vec3((a+2.0*d+g-c-2.0*f-i)*0.7, (g+2.0*h+i-a-2.0*b-c)*0.7, 1.0));
-    vec4 lx = sampleAux(uv+dx*4.0) - sampleAux(uv-dx*4.0);
-    vec4 ly = sampleAux(uv+dy*4.0) - sampleAux(uv-dy*4.0);
-    vec2 slope = vec2(lx.a + luminance(lx.rgb), ly.a + luminance(ly.rgb));
-    vec3 light = normalize(vec3(slope * 4.0, 0.38));
-    vec3 halfway = normalize(light + vec3(0.0, 0.0, 1.0));
-    float gloss = pow(max(0.0, dot(n, halfway)), 22.0) * smoothstep(0.015, 0.19, length(slope));
-    rgb += base.rgb * (dot(n, light) - light.z) * 0.06 +
-           (vec3(0.016) + clamp(indirect, vec3(0.0), vec3(1.0)) * 0.018) * gloss * smoothstep(0.02, 0.25, peak(base.rgb));
-  }
-  return vec4(max(rgb, vec3(0.0)), base.a);
+  vec3 baseLin = srgbToLinear(base.rgb);
+  float localAO = mix(1.0, 0.76 + 0.24 * smoothstep(0.15,0.85,field.a), clamp(pixelScale.x,0.0,1.0));
+  vec3 authored = baseLin * ((flags & 1) != 0 ? field.a : localAO);
+  // Redistribute the available contrast without adding energy to black or white.
+  vec3 tint = max(vec3(0.0),vec3(peak(field.rgb)) - field.rgb);
+  vec3 lit = authored * (1.0 - clamp(tint * pixelScale.x * 2.5,vec3(0.0),vec3(0.35)));
+  return vec4(min(base.rgb,linearToSrgb(lit)),base.a);
 }
 
 vec4 coverage(vec2 uv, int flags) {
@@ -301,12 +376,12 @@ vec4 finishPixel(vec2 uv, int flags) {
     vec3 e = loadSrc(p+ivec2(0,-1)).rgb;
     vec3 lo = min(rgb, min(min(a,b),min(d,e)));
     vec3 hi = max(rgb, max(max(a,b),max(d,e)));
-    float low = lo.g*lo.g;
-    float high = hi.g*hi.g;
+    float low = srgbToLinear(lo).g;
+    float high = srgbToLinear(hi).g;
     float amplitude = sqrt(clamp(min(low, 1.0-high)/max(high,0.00001), 0.0, 1.0));
-    float w = -amplitude / (8.0 - 0.75 * float(flags >> 3));
-    vec3 linear = (rgb*rgb + (a*a + b*b + d*d + e*e)*w) / (1.0 + 4.0*w);
-    rgb = clamp(sqrt(max(linear,vec3(0.0))),lo,hi);
+    float w = -amplitude / (8.0 - (2.25 / 255.0) * float(flags >> 3));
+    vec3 linear = (srgbToLinear(rgb) + (srgbToLinear(a) + srgbToLinear(b) + srgbToLinear(d) + srgbToLinear(e))*w) / (1.0 + 4.0*w);
+    rgb = clamp(linearToSrgb(max(linear,vec3(0.0))),lo,hi);
   }
   if ((flags & 2) != 0) {
     vec2 r = uv * 2.0 - 1.0;

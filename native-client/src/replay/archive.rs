@@ -1,0 +1,343 @@
+//! DMRREC1 independent, length-bounded segments. Reads run on the replay worker.
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    time::Duration,
+};
+
+pub const FULL_WORLD: u32 = 1;
+pub const POV_SINGLE_VIEW: u32 = 2;
+pub const HAS_ADMIN_TRACK: u32 = 4;
+const LIMIT: usize = 256 << 20;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ReplayArchiveHeader {
+    pub round_id: Value,
+    pub world_name: String,
+    pub map_name: String,
+    pub max_x: u32,
+    pub max_y: u32,
+    pub max_z: u32,
+    pub icon_size: u32,
+    pub tick_lag: f64,
+    pub record_hz: f64,
+    pub started_unix_ms: u64,
+    pub ended_unix_ms: Option<u64>,
+    pub asset_base_url: Option<String>,
+    pub asset_hash: Option<String>,
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Entry {
+    #[serde(alias = "segment_id")]
+    pub id: u32,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    pub start_wt: f64,
+    pub end_wt: f64,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub keyframe: bool,
+}
+#[derive(Serialize, Deserialize, Default)]
+pub struct Index {
+    pub segments: Vec<Entry>,
+    pub total_ticks: u32,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub markers: Vec<Value>,
+    #[serde(default)]
+    pub mobs: Vec<Value>,
+}
+enum Source {
+    Local(File),
+    Remote(String),
+}
+fn range(url: &str, range: &str, expected: usize) -> Result<(Vec<u8>, u64)> {
+    let resp = ureq::get(url)
+        .timeout(Duration::from_secs(12))
+        .set("Accept-Encoding", "identity")
+        .set("Range", &format!("bytes={range}"))
+        .call()?;
+    if resp.status() != 206 {
+        return Err("Replay server did not honor Range".into());
+    }
+    let (span, total) = resp
+        .header("Content-Range")
+        .and_then(|s| s.strip_prefix("bytes "))
+        .and_then(|s| s.split_once('/'))
+        .ok_or("Missing Content-Range")?;
+    let total = total.parse::<u64>()?;
+    let valid = if range.starts_with('-') {
+        format!(
+            "{}-{}",
+            total.checked_sub(expected as u64).ok_or("Short archive")?,
+            total - 1
+        )
+    } else {
+        range.into()
+    };
+    if valid != span {
+        return Err("Wrong byte range".into());
+    }
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(expected as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != expected {
+        return Err("Short range".into());
+    }
+    Ok((bytes, total))
+}
+impl Source {
+    fn read(&mut self, off: u64, len: u64) -> Result<Vec<u8>> {
+        if len == 0 || len > LIMIT as u64 + 24 {
+            return Err("Invalid replay range length".into());
+        }
+        let end = off.checked_add(len - 1).ok_or("Range overflow")?;
+        match self {
+            Self::Local(f) => {
+                f.seek(SeekFrom::Start(off))?;
+                let mut v = vec![0; len as usize];
+                f.read_exact(&mut v)?;
+                Ok(v)
+            }
+            Self::Remote(url) => Ok(range(url, &format!("{off}-{end}"), len as usize)?.0),
+        }
+    }
+}
+pub struct Archive {
+    src: Source,
+    pub header: ReplayArchiveHeader,
+    pub index: Index,
+    pub flags: u32,
+    keys: Vec<usize>,
+}
+fn word(bytes: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
+}
+impl Archive {
+    pub fn open(path: &str) -> Result<Self> {
+        let (mut src, tail, total) = if path.starts_with("http://") || path.starts_with("https://")
+        {
+            let (tail, n) = range(path, "-52", 52)?;
+            (Source::Remote(path.to_owned()), tail, n)
+        } else {
+            let mut f = File::open(path)?;
+            let n = f.metadata()?.len();
+            if n < 72 {
+                return Err("Truncated replay".into());
+            }
+            f.seek(SeekFrom::End(-52))?;
+            let mut tail = vec![0; 52];
+            f.read_exact(&mut tail)?;
+            f.rewind()?;
+            let mut hash = Context::new(&SHA256);
+            let mut buf = vec![0; 65536];
+            let mut reader = (&mut f).take(n - 32);
+            loop {
+                let count = reader.read(&mut buf)?;
+                if count == 0 {
+                    break;
+                }
+                hash.update(&buf[..count]);
+            }
+            if hash.finish().as_ref() != &tail[20..] {
+                return Err("Replay SHA-256 mismatch".into());
+            }
+            (Source::Local(f), tail, n)
+        };
+        let offset = u64::from_le_bytes(tail[..8].try_into()?);
+        let len = word(&tail, 8) as u64;
+        if &tail[12..20] != b"DMRIDX1\0"
+            || offset.checked_add(len + 52) != Some(total)
+            || len > 64 << 20
+        {
+            return Err("Bad replay footer".into());
+        }
+        let index: Index = serde_json::from_slice(&src.read(offset, len)?)?;
+        let prefix = src.read(0, 20)?;
+        let flags = word(&prefix, 12);
+        let hlen = word(&prefix, 16) as u64;
+        if &prefix[..8] != b"DMRREC1\0"
+            || word(&prefix, 8) != 1
+            || flags & !7 != 0
+            || !matches!(flags & 3, FULL_WORLD | POV_SINGLE_VIEW)
+            || hlen > 1 << 20
+            || 20 + hlen > offset
+        {
+            return Err("Invalid DMRREC1 header".into());
+        }
+        let header: ReplayArchiveHeader = serde_json::from_slice(&src.read(20, hlen)?)?;
+        if !(0.01..=1000.).contains(&header.record_hz) || header.tick_lag <= 0. {
+            return Err("Invalid replay rate".into());
+        }
+        let mut keys = vec![];
+        let mut next = 20 + hlen;
+        for (i, e) in index.segments.iter().enumerate() {
+            if e.offset != next
+                || e.id as usize != i
+                || e.byte_len < 24
+                || e.end_tick < e.start_tick
+                || i > 0 && e.start_tick < index.segments[i - 1].end_tick
+            {
+                return Err("Invalid segment index".into());
+            }
+            next = e
+                .offset
+                .checked_add(e.byte_len)
+                .filter(|&v| v <= offset)
+                .ok_or("Segment out of bounds")?;
+            if e.keyframe {
+                keys.push(i);
+            }
+        }
+        if next != offset || keys.first() != Some(&0) {
+            return Err("Missing initial keyframe".into());
+        }
+        Ok(Self {
+            src,
+            header,
+            index,
+            flags,
+            keys,
+        })
+    }
+    pub fn keyframe(&self, tick: u32) -> usize {
+        self.keys[self
+            .keys
+            .partition_point(|&i| self.index.segments[i].start_tick <= tick)
+            .saturating_sub(1)]
+    }
+    pub fn segment(&mut self, i: usize) -> Result<Vec<Value>> {
+        let e = self.index.segments.get(i).ok_or("Missing segment")?;
+        let b = self.src.read(e.offset, e.byte_len)?;
+        let size = word(&b, 16) as usize;
+        if word(&b, 0) != e.id
+            || word(&b, 8) != e.start_tick
+            || word(&b, 12) != e.end_tick
+            || word(&b, 4) > 1
+            || size > LIMIT
+            || word(&b, 20) as usize != b.len() - 24
+        {
+            return Err("Invalid segment prefix".into());
+        }
+        let mut out = vec![];
+        let raw = if word(&b, 4) == 1 {
+            let mut decoder = DeflateDecoder::new(&b[24..]);
+            (&mut decoder).take(size as u64 + 1).read_to_end(&mut out)?;
+            if decoder.total_in() != e.byte_len - 24 {
+                return Err("Trailing deflate data".into());
+            }
+            &out[..]
+        } else {
+            &b[24..]
+        };
+        if raw.len() != size {
+            return Err("Segment size mismatch".into());
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            keyframe: bool,
+            ticks: Vec<Value>,
+        }
+        let body: Body = serde_json::from_slice(raw)?;
+        if body.keyframe != e.keyframe
+            || body.ticks.first().is_none_or(|t| t["tick"] != e.start_tick)
+            || body.ticks.last().is_none_or(|t| t["tick"] != e.end_tick)
+        {
+            return Err("Replay index mismatch".into());
+        }
+        let mut prev = None;
+        for t in &body.ticks {
+            let n = t["tick"].as_u64().ok_or("Missing tick")?;
+            if n < e.start_tick as u64 || n > e.end_tick as u64 || prev.is_some_and(|p| p > n) {
+                return Err("Unordered replay ticks".into());
+            }
+            prev = Some(n);
+        }
+        Ok(body.ticks)
+    }
+}
+
+pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut z = DeflateEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(raw)?;
+    Ok(z.finish()?)
+}
+pub fn encode(
+    header: &ReplayArchiveHeader,
+    flags: u32,
+    bodies: impl IntoIterator<Item = Value>,
+) -> Result<Vec<u8>> {
+    encode_stream(header, flags, bodies.into_iter().map(Ok))
+}
+pub(super) fn encode_stream(
+    header: &ReplayArchiveHeader,
+    flags: u32,
+    bodies: impl Iterator<Item = Result<Value>>,
+) -> Result<Vec<u8>> {
+    let mut out = b"DMRREC1\0".to_vec();
+    let h = serde_json::to_vec(header)?;
+    for n in [1, flags, h.len() as u32] {
+        out.extend(n.to_le_bytes());
+    }
+    out.extend(h);
+    let mut index = Index::default();
+    for body in bodies {
+        let body = body?;
+        let ticks = body["ticks"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or("Empty segment")?;
+        let (first, last) = (&ticks[0], ticks.last().unwrap());
+        let raw = serde_json::to_vec(&body)?;
+        let z = compress(&raw)?;
+        if raw.len() > LIMIT || z.len() + 24 > LIMIT {
+            return Err("Clip segment too large".into());
+        }
+        let e = Entry {
+            id: index.segments.len() as u32,
+            start_tick: first["tick"].as_u64().ok_or("tick")?.try_into()?,
+            end_tick: last["tick"].as_u64().ok_or("tick")?.try_into()?,
+            start_wt: first["wt"].as_f64().unwrap_or_default(),
+            end_wt: last["wt"].as_f64().unwrap_or_default(),
+            offset: out.len() as u64,
+            byte_len: z.len() as u64 + 24,
+            keyframe: body["keyframe"] == true,
+        };
+        for n in [
+            e.id,
+            1,
+            e.start_tick,
+            e.end_tick,
+            raw.len() as u32,
+            z.len() as u32,
+        ] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(z);
+        index.total_ticks = e.end_tick;
+        index.segments.push(e);
+    }
+    if index.segments.is_empty() {
+        return Err("No recorded frames".into());
+    }
+    index.duration_ms = header
+        .ended_unix_ms
+        .map(|t| t.saturating_sub(header.started_unix_ms))
+        .unwrap_or_else(|| (index.total_ticks as f64 * 1000. / header.record_hz) as u64);
+    let off = out.len() as u64;
+    let bytes = serde_json::to_vec(&index)?;
+    out.extend_from_slice(&bytes);
+    out.extend(off.to_le_bytes());
+    out.extend((bytes.len() as u32).to_le_bytes());
+    out.extend(b"DMRIDX1\0");
+    let hash = ring::digest::digest(&SHA256, &out);
+    out.extend(hash.as_ref());
+    Ok(out)
+}

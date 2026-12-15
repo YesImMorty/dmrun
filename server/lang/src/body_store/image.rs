@@ -59,7 +59,7 @@ impl Serialize for Ident2 {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         WRITE.with_borrow_mut(|slot| {
             let tables = slot.as_mut().ok_or_else(|| serde::ser::Error::custom("missing image dictionary"))?;
-            s.serialize_u32(tables.names.index(self.as_str()) as u32)
+            s.serialize_u32(tables.names.shared_index(self) as u32)
         })
     }
 }
@@ -152,7 +152,7 @@ pub(crate) fn encode(graph: &[Type], pragmas: &crate::PragmaState) -> Result<Vec
     });
     let chunks = chunks?;
     let body_names = tables.body_names.take().and_then(|d| d.get().map(|words|
-        words.iter().map(|s| tables.names.index(s) as u32).collect())).unwrap_or_default();
+        words.iter().map(|s| tables.names.shared_index(s) as u32).collect())).unwrap_or_default();
     let mut paths = vec![Arc::default(); tables.paths.len()];
     for (path, i) in tables.paths { paths[i as usize] = path; }
     let header = Image {

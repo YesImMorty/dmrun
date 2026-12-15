@@ -1,3 +1,85 @@
+export interface ReplayArchive {
+  id?: string;
+  path?: string;
+  header?: { map_name?: string; world_name?: string; round_id?: string | number };
+  byte_len?: number;
+  round_id?: string | number;
+  filename?: string;
+  map_name?: string;
+  world_name?: string;
+  total_ticks?: number;
+  duration_ms?: number;
+  markers_count?: number;
+  mobs_count?: number;
+  size_bytes?: number;
+  download_url?: string;
+  watch_url?: string;
+}
+export interface LocalReplay extends ReplayArchive {
+  path: string;
+  status: "final" | "partial" | "recovered";
+  started_unix_ms?: number;
+  ended_unix_ms?: number;
+  kind: "visual" | "deterministic";
+  format: "DMRREC1" | "DMRPLAY1";
+  version?: number;
+  flags?: number;
+  error?: string;
+}
+export interface Incident {
+  id: string;
+  captured_unix_ms: number;
+  tick: number;
+  spike_ms: number;
+  budget_ms: number;
+  trigger_reason: string;
+  client_count: number;
+}
+export interface IncidentDetail {
+  manifest: Incident;
+  ticks: { tick: number; vm_ms: number; gc_ms: number; view_ms: number; input_ms: number }[];
+  stacks_folded?: string;
+  heap_summary?: {
+    total_objs: number;
+    live_lists: number;
+    gc_pending: number;
+    gc_collecting: number;
+    top_types: [string, number][];
+  };
+}
+export interface Verification {
+  passed: boolean;
+  exit_code: number;
+  timed_out: boolean;
+  elapsed_ms: number;
+  stdout: string;
+  stderr: string;
+}
+export interface RecoveryReport {
+  recovered: { name: string; discarded_tail_bytes: number; incomplete: boolean }[];
+  skipped: number;
+  errors: { name: string; error: string }[];
+}
+export interface Recording {
+  recording: boolean;
+  recovered?: (ReplayArchive & { name: string })[];
+  dropped?: number;
+  ticks?: number;
+  total_ticks?: number;
+  bytes?: number;
+  size_bytes?: number;
+  bytes_written?: number;
+}
+export type Standby = boolean | string | { state?: string; status?: string; ready?: boolean };
+export interface RoundStatus {
+  warm_standby_state?: number | string;
+  warm_standby_bytes?: number;
+  warmStandby?: Standby;
+  prewarm_next_round?: Standby;
+  next_round?: Standby;
+  warm_standby?: Standby;
+  next_round_standby?: Standby;
+}
 export interface RoundWindow {
   ticks: number;
   overruns: number;
@@ -18,6 +100,7 @@ export interface Deployment {
   rollback_count: number;
 }
 export interface Telemetry {
+  raw_status?: RoundStatus;
   admission_idle?: boolean;
   save_warnings?: number;
   runtime_errors?: number;

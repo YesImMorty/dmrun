@@ -30,7 +30,7 @@ mod call;
 pub(crate) use call::CallArgs;
 mod error;
 mod profile;
-mod resources;
+pub(crate) mod resources;
 pub(crate) use profile::Profile;
 mod bridge;
 
@@ -483,6 +483,7 @@ impl VarStore {
 
     #[inline]
     pub fn bump_rev(&mut self) {
+        self.invalidate_huds();
         self.rev = self.rev.saturating_add(2);
     }
 
@@ -1003,7 +1004,40 @@ const _: () = assert!(std::mem::size_of::<ObjContents>() == 8);
 const _: () = assert!(std::mem::size_of::<VarStore>() == 32);
 const _: () = assert!(std::mem::size_of::<Obj>() == 80);
 
+// Obj is boxed. Use its stable variable-store address only as an opaque
+// invalidation key. Weak flags never own clients or HUD objects. Reusing an
+// address can only cause an extra validation.
+thread_local! {
+    static HUD_WATCHERS: std::cell::RefCell<crate::fast::HashMap<usize, Vec<std::rc::Weak<std::cell::Cell<bool>>>>> =
+        Default::default();
+}
+impl VarStore {
+    pub(crate) fn watch_hud(&self, valid: &Rc<std::cell::Cell<bool>>) {
+        HUD_WATCHERS.with_borrow_mut(|all| {
+            let watchers = all.entry(self as *const _ as usize).or_default();
+            watchers.retain(|w| w.strong_count() != 0);
+            watchers.push(Rc::downgrade(valid));
+        });
+    }
+    pub(crate) fn invalidate_huds(&self) {
+        HUD_WATCHERS.with_borrow_mut(|all| {
+            if !all.is_empty() {
+                if let Some(watchers) = all.remove(&(self as *const _ as usize)) {
+                    for flag in watchers.into_iter().filter_map(|w| w.upgrade()) {
+                        flag.set(false);
+                    }
+                }
+            }
+        });
+    }
+}
+pub(crate) fn reset_huds() {
+    HUD_WATCHERS.with_borrow_mut(|all| all.clear());
+}
 pub struct ClientConn {
+    pub(crate) extent_cache:std::cell::RefCell<Option<(String,(i32,i32))>>,
+    pub(crate) last_input_seq:Option<u32>,
+    pub(crate) force_full:bool,
     pub cache_scope: String,
     pub out: crate::net::WsOut,
     /// The last legacy stat panels sent (sent again only when they change),
@@ -1271,9 +1305,21 @@ pub(crate) struct PromptState {
     pub answer: Option<Value>,
 }
 
+/// The first compiler context belongs to the process. A live generation
+/// owns its registry and releases it with the last local VM at round end.
+#[derive(Clone)]
+pub enum VmContext {
+    Boot(&'static dm::Context),
+    Generation(Rc<dm::Context>),
+}
+impl std::ops::Deref for VmContext {
+    type Target=dm::Context;
+    fn deref(&self)->&dm::Context{match self{Self::Boot(c)=>c,Self::Generation(c)=>c}}
+}
+
 pub struct Vm {
     pub(crate) headless: bool,
-    pub ctx: &'static dm::Context,
+    pub ctx: VmContext,
     pub tree: &'static ObjectTree,
     /// Interned variable, proc, and global symbol table.
     pub(crate) syms: SymTable,
@@ -1296,6 +1342,7 @@ pub struct Vm {
     /// Stable IDs index this table; boxing releases the object allocation on
     /// deletion while retaining a small tombstone for each never-reused ID.
     pub objs: Vec<Option<Box<Obj>>>,
+    pub(crate) flight_counts: Option<crate::flight_recorder::TypeCounts>,
     /// Shared initial name for objects that have no atom name.
     empty_name: Text,
     /// Deleted slots are never reused; only their count is needed for diagnostics.
@@ -1376,10 +1423,11 @@ pub struct Vm {
     spawn_seq: u64,
     pub(crate) tpl_cache: HashMap<usize, Rc<Template>>,
     pub(crate) str_cache: HashMap<usize, Text>,
-    res_cache: HashMap<&'static str, SharedName>,
-    compiled_resources: Option<resources::CompiledResources>,
-    file_refs: std::cell::RefCell<RefInterner<SharedName>>,
-    pub(crate) resource_refs: std::cell::RefCell<RefInterner<SharedName>>,
+    res_cache: HashMap<&'static str, ResourceName>,
+    pub(crate) compiled_resources: Option<std::sync::Arc<resources::CompiledResources>>,
+    pub(crate) standby_mode:bool,
+    file_refs: std::cell::RefCell<RefInterner<ResourceName>>,
+    pub(crate) resource_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) proc_refs: std::cell::RefCell<RefInterner<Rc<ProcRef>>>,
     pub(crate) list_refs: std::cell::RefCell<HashMap<usize, std::rc::Weak<std::cell::RefCell<DmList>>>>,
     pub(crate) list_refs_gc_at: std::cell::Cell<usize>,
@@ -1536,6 +1584,8 @@ pub fn native_stats_enabled() -> bool {
 
 #[derive(Default)]
 pub(crate) struct Caches {
+    pub(crate) scheduler: crate::tasks::SchedulerScratch,
+    pub(crate) sleeping_tasks: crate::tasks::SleepingPrefix,
     pub(crate) sleeping_spawns: crate::tasks::SleepingPrefix,
     pub(crate) timer_sample: crate::tasks::TimerSample,
     pub(crate) view_pass: Option<Box<crate::world::view::ViewPass>>,
@@ -1802,7 +1852,7 @@ pub fn parse_ref(s: &str) -> Option<ObjId> {
 }
 
 impl Vm {
-    pub fn resource_ref_string(&self, r: &SharedName) -> String {
+    pub fn resource_ref_string(&self, r: &ResourceName) -> String {
         let id = self.resource_refs.borrow_mut().intern(r);
         format!("[0x{:x}]", REF_RESOURCE_BASE + id)
     }

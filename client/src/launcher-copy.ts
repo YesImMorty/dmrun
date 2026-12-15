@@ -1,6 +1,7 @@
 import type { Locale } from './i18n-locales.js';
 
 const COPY_ZH_HANS = {
+  tabReplays: '回放',
   tabHome: '首页',
   tabSites: '站点',
   tabHost: '本地与服主',
@@ -317,6 +318,7 @@ type CopyDict = Record<CopyKey, string>;
 const COPY: Record<Locale, CopyDict> = {
   'zh-Hans': COPY_ZH_HANS,
   'zh-Hant': {
+    tabReplays: '回放',
     tabHome: '首頁',
     tabSites: '站點',
     tabHost: '本機與服主',
@@ -627,6 +629,7 @@ const COPY: Record<Locale, CopyDict> = {
     ssoDomainSignOut: '登出此社群 SSO',
   },
   en: {
+    tabReplays: 'Replays',
     tabHome: 'Home',
     tabSites: 'Sites',
     tabHost: 'Host',
@@ -937,6 +940,7 @@ const COPY: Record<Locale, CopyDict> = {
     ssoDomainSignOut: 'Sign out SSO',
   },
   ja: {
+    tabReplays: 'リプレイ',
     tabHome: 'ホーム',
     tabSites: 'ステーション',
     tabHost: 'ローカル・運営',
@@ -1247,6 +1251,7 @@ const COPY: Record<Locale, CopyDict> = {
     ssoDomainSignOut: 'この SSO をログアウト',
   },
   ko: {
+    tabReplays: '리플레이',
     tabHome: '홈',
     tabSites: '스테이션',
     tabHost: '로컬 및 호스트',
@@ -1557,6 +1562,7 @@ const COPY: Record<Locale, CopyDict> = {
     ssoDomainSignOut: '이 SSO 로그아웃',
   },
   ru: {
+    tabReplays: 'Повторы',
     tabHome: 'Главная',
     tabSites: 'Станции',
     tabHost: 'Сервер',
@@ -1867,6 +1873,7 @@ const COPY: Record<Locale, CopyDict> = {
     ssoDomainSignOut: 'Выйти из этого SSO',
   },
   es: {
+    tabReplays: 'Repeticiones',
     tabHome: 'Inicio',
     tabSites: 'Estaciones',
     tabHost: 'Servidor',

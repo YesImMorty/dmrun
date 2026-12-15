@@ -1,4 +1,4 @@
-import { api, buildAtelierImageUrl, withBridgeToken } from "./api";
+import { api, buildAtelierImageUrl, HttpError, withBridgeToken } from "./api";
 import type { Context } from "./context";
 import { blankState, demoImage } from "./demo-atelier";
 import { t } from "./i18n";
@@ -7,12 +7,15 @@ import { imports } from "./views/overview";
 
 // Use a classic script for the optional workbench so file:// previews and
 // embedded WebViews can load it without module CORS or a second API session.
-const services = { ...ui, t, api, withBridgeToken, buildAtelierImageUrl, blankState, demoImage, imports };
-type Tools = Record<"developer" | "atelier", (ctx: Context) => void>;
+const services = { ...ui, t, api, HttpError, withBridgeToken, buildAtelierImageUrl, blankState, demoImage, imports };
+type ToolView = "developer" | "atelier";
+type Tools = Record<ToolView, (ctx: Context) => void> & {
+  roundControls: typeof import("./views/rounds").roundControls;
+};
 export type WorkbenchScript = HTMLScriptElement & { services: typeof services; tools?: Tools };
 
 let pending: Promise<Tools> | undefined;
-function load() {
+export function loadTools() {
   return pending ??= new Promise<Tools>((resolve, reject) => {
     const s = document.createElement("script") as WorkbenchScript;
     s.services = services;
@@ -29,11 +32,11 @@ function load() {
   });
 }
 
-export const toolView = (name: keyof Tools) => async (ctx: Context) => {
+export const toolView = (name: ToolView) => async (ctx: Context) => {
   const wait = ui.muted(t("loading"));
   ctx.root.append(wait);
   try {
-    const tools = await load();
+    const tools = await loadTools();
     if (!ctx.signal.aborted) tools[name](ctx);
   } catch (e) {
     if (!ctx.signal.aborted) {

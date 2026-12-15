@@ -66,6 +66,7 @@ impl Vm {
 
     /// Methods of /database and /database/query; None when `name` is not one.
     pub fn database_method(&mut self, id: ObjId, is_query: bool, name: &str, args: &[Value]) -> RtResult<Option<Value>> {
+        if self.standby_mode{crate::standby::request_reboot()}
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         if !is_query {
             return Ok(Some(match name {
@@ -73,7 +74,7 @@ impl Vm {
                     if matches!(arg(0), Value::Null) {
                         return Ok(Some(Value::Null));
                     }
-                    match rusqlite::Connection::open(self.db_path(&arg(0))) {
+                    match open_database(self.db_path(&arg(0))) {
                         Ok(c) => {
                             self.ext.db.open.insert(id, c);
                             self.ext.db.errors.remove(&id);
@@ -122,7 +123,7 @@ impl Vm {
                 let temp;
                 let conn = match target.as_ref().and_then(|db| self.ext.db.open.get(&db)) {
                     Some(c) => c,
-                    None => match rusqlite::Connection::open(self.db_path(&target)) {
+                    None => match open_database(self.db_path(&target)) {
                         Ok(c) => {
                             temp = c;
                             &temp
@@ -135,7 +136,7 @@ impl Vm {
                     },
                 };
                 let result = (|| -> rusqlite::Result<(Vec<String>, Vec<Vec<Sql>>, i64)> {
-                    let mut stmt = conn.prepare(&text)?;
+                    let mut stmt = conn.prepare_cached(&text)?;
                     let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
                     let n = columns.len();
                     let mut rows = Vec::new();
@@ -207,5 +208,23 @@ impl Vm {
             "ErrorMsg" => q.error.as_ref().map(|e| Value::str(&e.1)).unwrap_or(Value::Null),
             _ => return Ok(None),
         }))
+    }
+}
+
+fn open_database(path: std::path::PathBuf) -> rusqlite::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open(path)?;
+    conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    Ok(conn)
+}
+
+#[test]
+fn file_database_uses_wal_normal_sync_and_busy_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_database(dir.path().join("world.db")).unwrap();
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    for (query, expected) in [("PRAGMA synchronous", 1), ("PRAGMA busy_timeout", 5000)] {
+        let value: i32 = conn.query_row(query, [], |r| r.get(0)).unwrap();
+        assert_eq!(value, expected);
     }
 }

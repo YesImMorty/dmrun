@@ -11,13 +11,15 @@
 
 pub mod auth;
 pub mod developer;
+#[cfg(windows)]
+mod job;
 pub mod fs_picker;
 pub mod live_mapping;
 pub mod operator;
 mod preview;
 pub mod server;
 #[cfg(target_os = "linux")]
-pub mod xdg_portal;
+pub use dmrun_core::xdg_portal;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

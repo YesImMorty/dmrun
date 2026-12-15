@@ -326,6 +326,10 @@ pub enum ReplayEvent {
         obj_count: u32,
         world_time: f32,
     },
+    /// Appended to retain the bincode discriminants of all historical events.
+    /// Replay world/New with this seed, then reseed to header.random_seed
+    /// at the promotion tick, immediately before its first checkpoint.
+    WarmStart { boot_seed: u64 },
 }
 
 impl ReplayEvent {
@@ -340,6 +344,7 @@ impl ReplayEvent {
             Self::RawInput { .. } => "RawInput",
             Self::WorldTopic { .. } => "WorldTopic",
             Self::Checkpoint { .. } => "Checkpoint",
+            Self::WarmStart { .. } => "WarmStart",
         }
     }
 }
@@ -351,6 +356,13 @@ pub struct ReplayFile {
 }
 
 impl ReplayFile {
+    pub fn boot_seed(&self) -> u64 {
+        match self.events.first().map(|e| &e.event) {
+            Some(ReplayEvent::WarmStart { boot_seed }) => *boot_seed,
+            _ => self.header.random_seed,
+        }
+    }
+
     /// Serialize, zlib-compress, checksum with SHA-256, and atomically write to `path`.
     pub fn save(&self, path: &Path) -> Result<usize> {
         let encoded = bincode::DefaultOptions::new()
@@ -470,7 +482,7 @@ impl ReplayFile {
                     "obj_count": obj_count,
                     "world_time": world_time,
                 }));
-            } else {
+            } else if !matches!(entry.event, ReplayEvent::WarmStart { .. }) {
                 input_events += 1;
             }
         }
@@ -1163,12 +1175,12 @@ impl ReplayRecorder {
                     tick_lag,
                     defines,
                     created_unix_ms: now_unix_ms(),
-                    checkpoint_interval: checkpoint_interval.max(1),
+                    checkpoint_interval,
                     total_ticks: 0,
                 },
                 events: Vec::new(),
             },
-            checkpoint_interval: checkpoint_interval.max(1),
+            checkpoint_interval,
             last_checkpoint_tick: 0,
             echo_world_log,
             printed_log_lines: 0,
@@ -1215,7 +1227,7 @@ impl ReplayRecorder {
         self.flush_world_log_echo(vm);
         self.file.header.total_ticks = vm.tick_count;
         self.file.header.tick_lag = vm.tick_lag();
-        if vm.tick_count > 0 && vm.tick_count % self.checkpoint_interval == 0 {
+        if self.checkpoint_interval!=0 && vm.tick_count > 0 && vm.tick_count % self.checkpoint_interval == 0 {
             self.record_checkpoint(vm);
         }
     }
@@ -1279,7 +1291,14 @@ pub fn install_recorder(recorder: ReplayRecorder) {
     REPLAY_TICK_HOOK.with(|b| b.set(true));
 }
 
-/// Uninstall and return the active `ReplayRecorder` on this thread, disabling hooks.
+pub(crate) fn finish_for_reboot(vm: &Vm) -> Result<()> {
+    if let Some(rec) = take_recorder() {
+        let s = rec.finish(vm)?;
+        eprintln!("[replay] saved {} at reboot", s.path.display());
+    }
+    Ok(())
+}
+
 pub fn take_recorder() -> Option<ReplayRecorder> {
     REPLAY_RECORDING.with(|b| b.set(false));
     REPLAY_TICK_HOOK.with(|b| b.set(false));
@@ -1487,7 +1506,7 @@ impl ReplayPlayer {
             if entry.tick > tick {
                 break;
             }
-            if matches!(entry.event, ReplayEvent::Checkpoint { .. }) {
+            if matches!(entry.event, ReplayEvent::Checkpoint { .. } | ReplayEvent::WarmStart { .. }) {
                 if entry.tick == tick {
                     // Leave checkpoints at `tick` for post-tick verification.
                     break;
@@ -1604,7 +1623,7 @@ impl ReplayPlayer {
                 });
                 self.input_events_replayed += 1;
             }
-            ReplayEvent::Checkpoint { .. } => {}
+            ReplayEvent::Checkpoint { .. } | ReplayEvent::WarmStart { .. } => {}
         }
     }
 
@@ -1627,6 +1646,11 @@ impl ReplayPlayer {
         while let Some(entry) = self.file.events.get(self.cursor) {
             if entry.tick > tick {
                 break;
+            }
+            if let ReplayEvent::WarmStart { .. } = entry.event {
+                seed_rng(self.file.header.random_seed);
+                self.cursor += 1;
+                continue;
             }
             let ReplayEvent::Checkpoint {
                 tick: cp_tick,
@@ -1680,8 +1704,14 @@ impl ReplayPlayer {
                 break;
             }
             vm.tick_start = std::time::Instant::now();
-            self.inject_tick_events(vm, tick);
-            vm.tick();
+            let step=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                self.inject_tick_events(vm,tick);
+                vm.tick();
+            }));
+            if let Err(p)=step {
+                if !p.is::<crate::standby::WorldReboot>(){std::panic::resume_unwind(p)}
+                ensure!(tick==target_ticks,"unexpected reboot at tick {tick}");
+            }
             vm.flush_extension_audit();
             if let Err(mismatch) = self.verify_tick_checkpoints(vm, tick) {
                 bail!("{mismatch}");

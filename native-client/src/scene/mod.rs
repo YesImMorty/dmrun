@@ -20,7 +20,10 @@ pub use camera::{
     build_hit_test_ops, build_hit_test_ops_animated, build_hit_test_ops_with_anim,
     compute_stage_present_rect, departing_view_edge, hit_test,
 };
-pub use color::{COLOR_IDENTITY, ColorMatrix, apply_color_matrix_rgba, compose_color_matrices, parse_color};
+pub use color::{
+    COLOR_IDENTITY, ColorMatrix, apply_color_chain_rgba, apply_color_matrix_rgba,
+    compose_color_matrices, parse_color,
+};
 pub use dmi::{
     DmiMetadata, DmiState, DmiTimelineTracker, MOVEMENT_STATE_PREFIX, dir_to_slot, frame_uv_rect,
     lookup_state, parse_dmi_description, parse_dmi_from_png, select_frame_index,

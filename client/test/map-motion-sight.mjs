@@ -170,7 +170,7 @@ test('full tile eye movement learns authoritative cadence across delayed dispatc
   const a = stepGlide(undefined, 1, 0, 50, tick, 0, 0);
   const b = stepGlide(a, 1, 0, 50, tick, 180, 100);
   const c = stepGlide(b, 1, 0, 50, tick, 182, 200);
-  assert.equal(a.ms, 50);
+  assert.equal(a.ms, 67.5); // One-tick fast movement reserve
   assert(c.ms >= 100 && c.ms <= 107);
   // The packet burst must not introduce an extrapolated position.
   assert(glideAt(c, 232)[0] > 0);
@@ -214,7 +214,7 @@ test('clocked turns begin at the confirmed corner', () => {
   const first = stepGlide(undefined, -1, 0, 50, 50, 0, 0);
   const turn = stepGlide(first, 0, -1, 50, 50, 25, 50);
   assert.deepEqual(glideAt(turn, 25), [0, -32]);
-  assert(glideAt(turn, 50)[1] <= -13 && glideAt(turn, 50)[1] >= -19);
+  assert.equal(glideAt(turn, 50)[1], -32 * (1 - 25 / 67.5));
 });
 
 test('jittery pixel-step cadences glide without premature stalls', () => {
@@ -390,7 +390,7 @@ test('early packets retain linear speed and a long pause resets phase', () => {
     glide = next;
   }
   const fresh = stepGlide(glide, -1, 0, 150, 50, 30000, 40000);
-  assert.equal(fresh.phaseMax, undefined);
+  assert.equal(fresh.phaseMax, -10000); // Reset to current arrival phase
   assert.equal(fresh.authorityInterval, undefined);
   assert.equal(fresh.before, undefined);
 });

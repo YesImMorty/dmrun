@@ -316,21 +316,31 @@ impl State {
 
 fn invalid_data(message: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message.into()) }
 
+fn next_line<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    if rest.is_empty() { return None; }
+    let end = rest.find('\n').map_or(rest.len(), |i| i + 1);
+    let (line, tail) = rest.split_at(end);
+    *rest = tail;
+    Some(line)
+}
+
 fn parse_metadata(data: &str) -> io::Result<Metadata> {
     if data.len() > MAX_PNG_METADATA { return Err(invalid_data("DMI metadata too large")); }
     let data = data.strip_prefix('\u{feff}').unwrap_or(data);
     let mut metadata = Metadata { width: 32, height: 32, states: Vec::new(), state_names: BTreeMap::new() };
     if data.is_empty() { return Ok(metadata) }
-    let mut lines = data.split_inclusive('\n');
-    if lines.next().map(str::trim) != Some("# BEGIN DMI") || lines.next().map(str::trim) != Some("version = 4.0") {
+    // Keep the unconsumed suffix so even multiline names can be borrowed
+    // verbatim from the original description.
+    let mut lines = data;
+    if next_line(&mut lines).map(str::trim) != Some("# BEGIN DMI") || next_line(&mut lines).map(str::trim) != Some("version = 4.0") {
         return Err(invalid_data("DMI metadata must start with # BEGIN DMI and version = 4.0"));
     }
 
     let mut state: Option<State> = None;
     let mut frames_so_far = 0usize;
-    let mut duplicates: HashMap<String, u32> = HashMap::new();
+    let mut duplicates: HashMap<&str, u32> = HashMap::new();
     let mut ended = false;
-    while let Some(raw) = lines.next() {
+    while let Some(raw) = next_line(&mut lines) {
         let text = raw.trim();
         if text == "# END DMI" {
             ended = true;
@@ -352,19 +362,18 @@ fn parse_metadata(data: &str) -> io::Result<Metadata> {
                 // an open quote survive unchanged (including metadata-like text).
                 let (_, rhs) = raw.split_once('=').unwrap();
                 let mut part = rhs.trim_start().strip_prefix('"').ok_or_else(|| invalid_data("state name must be quoted"))?;
-                let mut name = String::new();
-                loop {
+                let start = data.len() - lines.len() - part.len();
+                let name = loop {
                     if let Some(last) = part.trim_end().strip_suffix('"') {
-                        name.push_str(last);
-                        break;
+                        let end = data.len() - lines.len() - (part.len() - last.len());
+                        break &data[start..end];
                     }
-                    name.push_str(part);
-                    part = lines.next().ok_or_else(|| invalid_data("unterminated quoted state name"))?;
-                }
-                let duplicate = duplicates.entry(name.clone()).or_insert(0);
+                    part = next_line(&mut lines).ok_or_else(|| invalid_data("unterminated quoted state name"))?;
+                };
+                let duplicate = duplicates.entry(name).or_insert(0);
                 let new_state = State {
                     offset: frames_so_far,
-                    name,
+                    name: name.to_owned(),
                     loop_: 0,
                     duplicate_index: *duplicate,
                     rewind: false,
@@ -397,28 +406,37 @@ fn parse_metadata(data: &str) -> io::Result<Metadata> {
             }
             "delay" => {
                 let state = state.as_mut().ok_or_else(|| invalid_data("delay outside a state"))?;
-                let mut delays: Vec<f32> = value.split(',').take(MAX_DMI_SPRITES + 1).map(|item| item.trim().parse().map_err(|_| invalid_data("invalid delay"))).collect::<Result<_, _>>()?;
-                if delays.len() > MAX_DMI_SPRITES { return Err(invalid_data("too many DMI delays")); }
-                if delays.is_empty() || delays.iter().any(|delay| !delay.is_finite() || *delay < 0.0) {
-                    return Err(invalid_data("delay must be finite and nonnegative"));
-                }
-                match state.frames {
-                    Frames::One => {
-                        if delays.iter().all(|delay| *delay == 1.0) {
-                            state.frames = Frames::Count(delays.len());
-                        } else {
-                            state.frames = Frames::Delays(delays);
-                        }
-                    }
-                    Frames::Count(count) => {
-                        delays.truncate(count);
-                        if delays.iter().any(|delay| *delay != 1.0) {
-                            delays.resize(count, delays.last().copied().unwrap_or(1.0));
-                            state.frames = Frames::Delays(delays);
-                        }
-                    }
+                let declared = match state.frames {
+                    Frames::One => None,
+                    Frames::Count(count) => Some(count),
                     Frames::Delays(_) => return Err(invalid_data("duplicate delay")),
+                };
+                // Most sheets use only unit delays. Materialize a vector only
+                // on the first non-unit value within the actual frame range.
+                let mut delays = Vec::new();
+                let mut count = 0;
+                for item in value.split(',') {
+                    if count == MAX_DMI_SPRITES { return Err(invalid_data("too many DMI delays")); }
+                    let delay: f32 = item.trim().parse().map_err(|_| invalid_data("invalid delay"))?;
+                    if !delay.is_finite() || delay < 0.0 {
+                        return Err(invalid_data("delay must be finite and nonnegative"));
+                    }
+                    if count < declared.unwrap_or(MAX_DMI_SPRITES) && (delay != 1.0 || !delays.is_empty()) {
+                        if delays.is_empty() {
+                            delays.reserve_exact(declared.unwrap_or(count + 1));
+                            delays.resize(count, 1.0);
+                        }
+                        delays.push(delay);
+                    }
+                    count += 1;
                 }
+                let frames = declared.unwrap_or(count);
+                state.frames = if let Some(&last) = delays.last() {
+                    delays.resize(frames, last);
+                    Frames::Delays(delays)
+                } else {
+                    Frames::Count(frames)
+                };
                 sprite_end(state)?;
             }
             "loop" => state.as_mut().ok_or_else(|| invalid_data("loop outside a state"))?.loop_ = value.parse().map_err(|_| invalid_data("invalid loop"))?,
@@ -501,5 +519,30 @@ mod tests {
         assert_eq!(metadata.states.len(), 2);
         assert_eq!(metadata.state_names.len(), 2);
         assert_eq!(metadata.states[1].duplicate_index, 1);
+    }
+
+    #[test]
+    fn large_state_table_preserves_offsets_duplicates_and_line_endings() {
+        let mut data = String::from("\u{feff}# BEGIN DMI\r\nversion = 4.0\r\n");
+        for _ in 0..4096 {
+            data.push_str("state = \"雪 \r\n x\"  \r\nframes = 3\ndelay = 1,1,1,2\n");
+        }
+        data.push_str("# END DMI");
+        let meta = Metadata::meta_from_str(&data).unwrap();
+        assert_eq!(meta.states.len(), 4096);
+        let last = meta.get_icon_state(&StateIndex("雪 \r\n x".into(), 4095)).unwrap();
+        assert_eq!(last.offset, 4095 * 3);
+        assert_eq!(last.frames, Frames::Count(3));
+    }
+
+    #[test]
+    fn delayed_non_unit_frames_pad_and_discarded_delays_still_validate() {
+        let parse = |delays: &str| Metadata::meta_from_str(&format!(
+            "# BEGIN DMI\nversion = 4.0\nstate = \"\"\nframes = 4\ndelay = {delays}\n# END DMI"
+        ));
+        assert_eq!(parse("1,1,2").unwrap().states[0].frames, Frames::Delays(vec![1., 1., 2., 2.]));
+        for tail in ["NaN", "-1", "inf", ""] {
+            assert!(parse(&format!("1,1,1,1,{tail}")).is_err());
+        }
     }
 }

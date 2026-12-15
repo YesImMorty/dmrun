@@ -3,14 +3,10 @@ use crate::scene::color::parse_hex_color;
 use crate::scene::{CameraFollow, PLANE_MASTER, TILE_LOGICAL};
 use bytemuck::{Pod, Zeroable};
 
-/// Resolution of the scene emissive + opacity grid (`128 × 128`).
-pub const RC_SCENE_SIZE: u32 = 128;
-/// Resolution of the multi-level Radiance Cascades atlas (`256 × 256`).
-/// - Cascade 0: 128×128 probes × 4 rays (2×2 angular)
-/// - Cascade 1: 64×64 probes × 16 rays (4×4 angular)
-/// - Cascade 2: 32×32 probes × 64 rays (8×8 angular)
-/// - Cascade 3: 16×16 probes × 256 rays (16×16 angular)
-pub const RC_CASCADE_ATLAS_SIZE: u32 = 256;
+/// Full-viewport wall field and emission grid.
+pub const RC_SCENE_SIZE: u32 = 256;
+/// 128² probes with 16 directions, halving spatial resolution per level.
+pub const RC_CASCADE_ATLAS_SIZE: u32 = 512;
 /// Number of hierarchical spatial-angular cascades merged top-down (`3 -> 2 -> 1 -> 0`).
 pub const RC_CASCADE_LEVELS: u32 = 4;
 
@@ -45,6 +41,13 @@ pub struct RadianceSceneGrid {
     pub rgba: Vec<u8>,
     pub light_count: usize,
     pub occluder_cells: usize,
+    pub lights: Option<Vec<crate::protocol::VisibleLight>>,
+    pub time_ms: f64,
+    pub volumetric_beams: bool,
+    pub dust_density: f32,
+    pub(super) reuse_static_gi: bool,
+    pub camera_px: [f32; 2],
+    pub z: Option<i32>,
 }
 
 /// Uniform buffer for `cs_radiance_cascade` (one slot per cascade level so all 4 levels
@@ -58,8 +61,7 @@ pub struct RadianceCascadeUniform {
     pub scene_size: u32,
     pub t_start: f32,
     pub t_end: f32,
-    pub base_interval: f32,
-    pub gi_boost: f32,
+    pub tile_uv: [f32; 2],
 }
 
 /// Uniform buffer for `cs_extract_rc_scene` (GPU world/lighting/emissive radiance extraction).
@@ -70,6 +72,7 @@ pub struct RadianceExtractUniform {
     pub has_emissive: u32,
     pub use_scene_bounce: u32,
     pub bounce_strength: f32,
+    pub reproj: [f32; 4],
 }
 
 /// Uniform buffer for `fs_radiance_composite`.
@@ -80,11 +83,14 @@ pub struct RadianceCompositeUniform {
     pub atlas_size: f32,
     pub gi_intensity: f32,
     pub ambient_floor: f32,
-    pub exposure: f32,
+    pub dust_density: f32,
+    pub camera_px: [f32; 2],
+    pub time_s: f32,
+    pub beams: u32,
     pub _pad: [f32; 2],
 }
 
-/// Build the `128 × 128` scene emissive & opacity grid directly from a live `DecodedView`
+/// Build the `256 × 256` scene emissive & opacity grid directly from a live `DecodedView`
 /// plus optional explicit lights and occluders.
 pub fn build_radiance_scene_grid(
     view: Option<&DecodedView>,
@@ -93,258 +99,356 @@ pub fn build_radiance_scene_grid(
     extra_occluders: &[OccluderRect2D],
     now_ms: f64,
 ) -> RadianceSceneGrid {
-    let w = RC_SCENE_SIZE as usize;
-    let h = RC_SCENE_SIZE as usize;
-    let mut accum = vec![[0.0f32; 4]; w * h];
-    let mut light_count = 0usize;
+    let fog = view.and_then(|v| {
+        let solid = v.solid_mask();
+        dmrun_client_core::build_fog_grid(
+            None,
+            v.sight_opaque.as_deref().or(solid.as_deref()),
+            solid.as_deref(),
+            v.rx,
+            v.ry,
+        )
+    });
+    SceneGridScratch::default().build(
+        view,
+        camera,
+        extra_lights,
+        extra_occluders,
+        now_ms,
+        fog.as_ref(),
+        camera.camera_offset(now_ms).raw(),
+    )
+}
 
-    // 1. Extract walls and (for bare worlds without authored lighting planes) emissive fixtures.
-    if let Some(v) = view {
-        let cols = (2 * v.rx + 1).max(1) as f32;
-        let rows = (2 * v.ry + 1).max(1) as f32;
-        let logical = camera.logical_view_size();
-        let lw = logical.x.get().max(1.0);
-        let lh = logical.y.get().max(1.0);
-        let cam = camera.camera_offset(now_ms);
-        let tile = TILE_LOGICAL.get();
+#[derive(Default)]
+pub(super) struct SceneGridScratch {
+    accum: Vec<[f32; 4]>,
+    pub cached: Option<RadianceSceneGrid>,
+}
 
-        // Detect whether this world has an authored SS13 lighting / emissive plane pipeline
-        // (tg, NovaSector, Goonstation). When true, real GPU lighting & emissive planes supply
-        // physically grounded bounce light via `cs_extract_rc_scene`, so we NEVER inject fake
-        // name-heuristic neon bulbs or a tile-snapped fake player lantern!
-        let has_authored_lighting = v.screen.iter().any(|scr| {
-            let is_pm = (scr.app.f.unwrap_or(0) & PLANE_MASTER) != 0;
-            if !is_pm {
-                return false;
-            }
-            if scr.app.b == Some(4) {
-                return true;
-            }
-            scr.app.rt.as_deref().is_some_and(|rt| {
-                contains_ascii_ci(rt, "lighting")
-                    || contains_ascii_ci(rt, "emissive")
-                    || contains_ascii_ci(rt, "Game rendering plate")
-            })
-        }) || v.atoms.iter().any(|atom| {
-            let icon_str = atom.app.i.as_deref().unwrap_or("");
-            contains_ascii_ci(icon_str, "lighting_overlay")
-                || contains_ascii_ci(icon_str, "lighting_object")
-        });
+impl SceneGridScratch {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        &mut self,
+        view: Option<&DecodedView>,
+        camera: &CameraFollow,
+        extra_lights: &[PointLight2D],
+        extra_occluders: &[OccluderRect2D],
+        now_ms: f64,
+        fog: Option<&dmrun_client_core::FogGrid>,
+        cam: [f32; 2],
+    ) -> RadianceSceneGrid {
+        let w = RC_SCENE_SIZE as usize;
+        let h = RC_SCENE_SIZE as usize;
+        self.accum.resize(w * h, [0.; 4]);
+        self.accum.fill([0.; 4]);
+        let mut accum = self.accum.as_mut_slice();
+        let mut light_count = 0usize;
 
-        // 1a. Sub-pixel smooth opaque walls from BYOND `sight_turf_opaque` bitmask
-        //     (falling back to legacy `sight_opaque` so smoke plumes don't block GI like walls).
-        let cols_u = cols as usize;
-        let rows_u = rows as usize;
-        let total = cols_u * rows_u;
-        let expected_hex = total.div_ceil(4);
-        let turf_opaque = v
-            .sight_turf_opaque
-            .as_deref()
-            .filter(|h| h.len() == expected_hex)
-            .or(v.sight_opaque.as_deref());
-        if let Some(opaque) = turf_opaque {
-            if opaque.len() == expected_hex {
-                let bytes = opaque.as_bytes();
-                for i in 0..total {
-                    let nib = hex_nibble(bytes[i >> 2]);
-                    if (nib & (1u8 << (i & 3))) != 0 {
-                        let gx = (i % cols_u) as f32;
-                        let gy = (i / cols_u) as f32;
-                        let x0 = (gx * tile - cam.x.get()) / lw;
-                        let y0 = (gy * tile - cam.y.get()) / lh;
-                        let x1 = ((gx + 1.0) * tile - cam.x.get()) / lw;
-                        let y1 = ((gy + 1.0) * tile - cam.y.get()) / lh;
-                        paint_occluder_rect(&mut accum, w, h, x0, y0, x1, y1);
+        // 1. Extract walls and (for bare worlds without authored lighting planes) emissive fixtures.
+        if let Some(v) = view {
+            let logical = camera.logical_view_size();
+            let lw = logical.x.get().max(1.0);
+            let lh = logical.y.get().max(1.0);
+            let tile = TILE_LOGICAL.get();
+
+            // Detect whether this world has an authored SS13 lighting / emissive plane pipeline
+            // (tg, NovaSector, Goonstation). When true, real GPU lighting & emissive planes supply
+            // physically grounded bounce light via `cs_extract_rc_scene`, so we NEVER inject fake
+            // name-heuristic neon bulbs or a tile-snapped fake player lantern!
+            let has_authored_lighting = v.screen.iter().any(|scr| {
+                let is_pm = (scr.app.f.unwrap_or(0) & PLANE_MASTER) != 0;
+                if !is_pm {
+                    return false;
+                }
+                if scr.app.b == Some(4) {
+                    return true;
+                }
+                scr.app.rt.as_deref().is_some_and(|rt| {
+                    contains_ascii_ci(rt, "lighting")
+                        || contains_ascii_ci(rt, "emissive")
+                        || contains_ascii_ci(rt, "Game rendering plate")
+                })
+            }) || v.atoms.iter().any(|atom| {
+                let icon_str = atom.app.i.as_deref().unwrap_or("");
+                contains_ascii_ci(icon_str, "lighting_overlay")
+                    || contains_ascii_ci(icon_str, "lighting_object")
+            });
+
+            // Use the exact turf channel sampled by smooth lighting. The
+            // compositor already decoded it once for this view revision.
+            if let Some(grid) = fog {
+                for (i, cell) in grid.rgba.chunks_exact(4).enumerate() {
+                    if cell[1] == 0 {
+                        continue;
                     }
+                    let x = (i % grid.cols as usize) as f32 * tile - cam[0];
+                    let y = (i / grid.cols as usize) as f32 * tile - cam[1];
+                    paint_occluder_rect(
+                        &mut accum,
+                        w,
+                        h,
+                        x / lw,
+                        y / lh,
+                        (x + tile) / lw,
+                        (y + tile) / lh,
+                    );
                 }
             }
-        }
 
-        // 1b. Scan visible atoms for solid walls & real particle emitters (plus heuristic fixtures
-        //     ONLY on bare worlds without an authored lighting pipeline).
-        let mut live_lights_found = 0usize;
-        for atom in &v.atoms {
-            let [gx, gy] = camera.atom_offset(atom.id, now_ms);
-            let px = ((atom.x - (camera.cx - camera.rx)) as f32) * tile + gx - cam.x.get();
-            let py = ((atom.y - (camera.cy - camera.ry)) as f32) * tile + gy - cam.y.get();
-            let u0 = px / lw;
-            let v0 = py / lh;
-            let u1 = (px + tile) / lw;
-            let v1 = (py + tile) / lh;
-            let uc = (u0 + u1) * 0.5;
-            let vc = (v0 + v1) * 0.5;
+            // 1b. Scan visible atoms for solid walls & real particle emitters (plus heuristic fixtures
+            //     ONLY on bare worlds without an authored lighting pipeline).
+            let mut live_lights_found = 0usize;
+            for atom in &v.atoms {
+                let [gx, gy] = camera.atom_offset(atom.id, now_ms);
+                let px = ((atom.x - (camera.cx - camera.rx)) as f32) * tile + gx - cam[0];
+                let py = ((atom.y - (camera.cy - camera.ry)) as f32) * tile + gy - cam[1];
+                let u0 = px / lw;
+                let v0 = py / lh;
+                let u1 = (px + tile) / lw;
+                let v1 = (py + tile) / lh;
+                let uc = (u0 + u1) * 0.5;
+                let vc = (v0 + v1) * 0.5;
 
-            let is_wall_atom = (atom.rank == 0 || atom.app.p == Some(-105))
-                && (contains_ascii_ci(&atom.name, "wall")
-                    || contains_ascii_ci(&atom.name, "bulkhead")
-                    || atom.name.contains('墙')
-                    || atom
-                        .app
-                        .i
-                        .as_deref()
-                        .is_some_and(|i| contains_ascii_ci(i, "wall")));
-            if is_wall_atom {
-                paint_occluder_rect(&mut accum, w, h, u0, v0, u1, v1);
-                continue;
-            }
+                let is_wall_atom = (atom.rank == 0 || atom.app.p == Some(-105))
+                    && (contains_ascii_ci(&atom.name, "wall")
+                        || contains_ascii_ci(&atom.name, "bulkhead")
+                        || atom.name.contains('墙')
+                        || atom
+                            .app
+                            .i
+                            .as_deref()
+                            .is_some_and(|i| contains_ascii_ci(i, "wall")));
+                let movable = atom.rank == 1
+                    && atom.loc.is_none()
+                    && atom.app.density != Some(false)
+                    && atom.app.opacity.unwrap_or_else(|| {
+                        let state = atom.app.s.as_deref().unwrap_or_default();
+                        !["open", "broken", "glass", "transparent"].iter().any(|k| {
+                            contains_ascii_ci(state, k) || contains_ascii_ci(&atom.name, k)
+                        }) && [
+                            "airlock",
+                            "firelock",
+                            "blast door",
+                            "shutter",
+                            "pillar",
+                            "bulkhead",
+                            "气闸",
+                            "防火门",
+                            "卷帘门",
+                            "柱",
+                        ]
+                        .iter()
+                        .any(|k| {
+                            contains_ascii_ci(&atom.name, k)
+                                || contains_ascii_ci(atom.app.i.as_deref().unwrap_or_default(), k)
+                        })
+                    });
+                if v.sight_solid_opaque.is_none() && (is_wall_atom || movable) {
+                    paint_occluder_rect(&mut accum, w, h, u0, v0, u1, v1);
+                    continue;
+                }
 
-            if atom.app.particles.is_some() {
-                paint_point_light(
-                    &mut accum,
-                    w,
-                    h,
-                    &mut light_count,
-                    PointLight2D {
-                        uv: [uc, vc],
-                        radius_uv: 0.026,
-                        color: [1.0, 0.72, 0.35],
-                        intensity: if has_authored_lighting { 0.75 } else { 1.35 },
-                    },
-                );
-                live_lights_found += 1;
-                continue;
-            }
+                if atom.app.particles.is_some() {
+                    paint_point_light(
+                        &mut accum,
+                        w,
+                        h,
+                        &mut light_count,
+                        PointLight2D {
+                            uv: [uc, vc],
+                            radius_uv: 0.026,
+                            color: [1.0, 0.72, 0.35],
+                            intensity: if has_authored_lighting { 0.75 } else { 1.35 },
+                        },
+                    );
+                    live_lights_found += 1;
+                    continue;
+                }
 
-            // On worlds with authored SS13 lighting/emissive planes, GPU `cs_extract_rc_scene`
-            // samples the actual lighting & emissive textures at sub-pixel precision — skip
-            // crude atom-name / overlay heuristics that caused plants & props to glow weirdly!
-            if has_authored_lighting {
-                continue;
-            }
+                // On worlds with authored SS13 lighting/emissive planes, GPU `cs_extract_rc_scene`
+                // samples the actual lighting & emissive textures at sub-pixel precision — skip
+                // crude atom-name / overlay heuristics that caused plants & props to glow weirdly!
+                // Turf overlays include white additive floor decals, never infer
+                // a point light from them, even without a lighting master.
+                if has_authored_lighting || atom.rank == 0 {
+                    continue;
+                }
 
-            let state_str = atom.app.s.as_deref().unwrap_or("");
-            let bright_overlay_color = extract_bright_overlay_light(&atom.app);
-            let has_additive = atom.app.b == Some(2)
-                || atom
-                    .app
-                    .o
-                    .as_ref()
-                    .is_some_and(|ov| ov.iter().any(|o| o.b == Some(2) && !is_dark_color_matrix(o)));
+                let state_str = atom.app.s.as_deref().unwrap_or("");
+                let bright_overlay_color = extract_bright_overlay_light(&atom.app);
+                let has_additive = atom.app.b == Some(2)
+                    || atom.app.o.as_ref().is_some_and(|ov| {
+                        ov.iter()
+                            .any(|o| o.b == Some(2) && !is_dark_color_matrix(o))
+                    });
 
-            if let Some(rgb) = bright_overlay_color {
-                let (radius_uv, intensity) = if atom.rank == 0 {
-                    (0.014, 0.14)
-                } else {
-                    (0.026, 0.95)
-                };
-                paint_point_light_capped(
-                    &mut accum,
-                    w,
-                    h,
-                    &mut light_count,
-                    PointLight2D {
-                        uv: [uc, vc],
-                        radius_uv,
-                        color: rgb,
-                        intensity,
-                    },
-                    if atom.rank == 0 { 0.35 } else { 1.6 },
-                );
-                if atom.rank > 0 {
+                if let Some(rgb) = bright_overlay_color {
+                    paint_point_light(
+                        &mut accum,
+                        w,
+                        h,
+                        &mut light_count,
+                        PointLight2D {
+                            uv: [uc, vc],
+                            radius_uv: 0.026,
+                            color: rgb.map(dmrun_client_core::srgb_to_linear),
+                            intensity: 0.95,
+                        },
+                    );
+                    live_lights_found += 1;
+                } else if has_additive
+                    || contains_ascii_ci(&atom.name, "lamp")
+                    || contains_ascii_ci(state_str, "tube")
+                    || contains_ascii_ci(state_str, "bulb")
+                {
+                    paint_point_light(
+                        &mut accum,
+                        w,
+                        h,
+                        &mut light_count,
+                        PointLight2D {
+                            uv: [uc, vc],
+                            radius_uv: 0.026,
+                            color: [1.0, 0.94, 0.80],
+                            intensity: 1.15,
+                        },
+                    );
+                    live_lights_found += 1;
+                } else if has_ai_word(&atom.name) || has_ai_word(state_str) {
+                    paint_point_light(
+                        &mut accum,
+                        w,
+                        h,
+                        &mut light_count,
+                        PointLight2D {
+                            uv: [uc, vc],
+                            radius_uv: 0.030,
+                            color: [0.32, 0.86, 1.0],
+                            intensity: 1.25,
+                        },
+                    );
+                    live_lights_found += 1;
+                } else if contains_ascii_ci(&atom.name, "nuke")
+                    || contains_ascii_ci(&atom.name, "nuclear")
+                {
+                    paint_point_light(
+                        &mut accum,
+                        w,
+                        h,
+                        &mut light_count,
+                        PointLight2D {
+                            uv: [uc, vc],
+                            radius_uv: 0.030,
+                            color: [1.0, 0.32, 0.22],
+                            intensity: 1.25,
+                        },
+                    );
                     live_lights_found += 1;
                 }
-            } else if has_additive
-                || contains_ascii_ci(&atom.name, "lamp")
-                || contains_ascii_ci(state_str, "tube")
-                || contains_ascii_ci(state_str, "bulb")
-            {
+            }
+
+            // Bare worlds with ZERO authored lighting and ZERO detected light fixtures (e.g. Hello Station):
+            // inject one subtle warm lantern locked to the player's smoothly-interpolated viewport UV
+            // (NEVER subtracting `cam_off`, which caused tile-by-tile jumping!).
+            if let Some(lights) = &v.visible_lights {
+                // Seed only chromatic irradiance at the physical bulb, not
+                // its entire influence radius. Neutral light remains authored.
+                for l in lights.iter().take(64) {
+                    let min = *l.rgb.iter().min().unwrap();
+                    if min == *l.rgb.iter().max().unwrap() {
+                        continue;
+                    }
+                    let x = l.x_px - (camera.cx - camera.rx - 1) as f32 * tile - cam[0];
+                    let y = l.y_px - (camera.cy - camera.ry - 1) as f32 * tile - cam[1];
+                    paint_point_light(
+                        &mut accum,
+                        w,
+                        h,
+                        &mut light_count,
+                        PointLight2D {
+                            uv: [x / lw, y / lh],
+                            radius_uv: l.bulb_r.clamp(2., 8.) / lw.max(lh),
+                            color: l.rgb.map(|c| (c - min) as f32 / 255.),
+                            intensity: 0.75,
+                        },
+                    );
+                }
+            }
+            if !has_authored_lighting && live_lights_found == 0 && v.visible_lights.is_none() {
+                let eye_uv = camera.eye_viewport_uv(Some(v), now_ms);
                 paint_point_light(
                     &mut accum,
                     w,
                     h,
                     &mut light_count,
                     PointLight2D {
-                        uv: [uc, vc],
-                        radius_uv: 0.026,
-                        color: [1.0, 0.94, 0.80],
-                        intensity: 1.15,
+                        uv: eye_uv,
+                        radius_uv: 0.036,
+                        color: [1.0, 0.88, 0.68],
+                        intensity: 0.95,
                     },
                 );
-                live_lights_found += 1;
-            } else if has_ai_word(&atom.name) || has_ai_word(state_str) {
-                paint_point_light(
-                    &mut accum,
-                    w,
-                    h,
-                    &mut light_count,
-                    PointLight2D {
-                        uv: [uc, vc],
-                        radius_uv: 0.030,
-                        color: [0.32, 0.86, 1.0],
-                        intensity: 1.25,
-                    },
-                );
-                live_lights_found += 1;
-            } else if contains_ascii_ci(&atom.name, "nuke")
-                || contains_ascii_ci(&atom.name, "nuclear")
-            {
-                paint_point_light(
-                    &mut accum,
-                    w,
-                    h,
-                    &mut light_count,
-                    PointLight2D {
-                        uv: [uc, vc],
-                        radius_uv: 0.030,
-                        color: [1.0, 0.32, 0.22],
-                        intensity: 1.25,
-                    },
-                );
-                live_lights_found += 1;
             }
         }
 
-        // Bare worlds with ZERO authored lighting and ZERO detected light fixtures (e.g. Hello Station):
-        // inject one subtle warm lantern locked to the player's smoothly-interpolated viewport UV
-        // (NEVER subtracting `cam_off`, which caused tile-by-tile jumping!).
-        if !has_authored_lighting && live_lights_found == 0 {
-            let eye_uv = camera.eye_viewport_uv(Some(v), now_ms);
-            paint_point_light(
-                &mut accum,
-                w,
-                h,
-                &mut light_count,
-                PointLight2D {
-                    uv: eye_uv,
-                    radius_uv: 0.036,
-                    color: [1.0, 0.88, 0.68],
-                    intensity: 0.95,
-                },
-            );
+        // 2. Inject explicit occluders & lights (synthetic scenes / custom fixtures).
+        for occ in extra_occluders {
+            paint_occluder_rect(&mut accum, w, h, occ.x0, occ.y0, occ.x1, occ.y1);
+        }
+        for &light in extra_lights {
+            paint_point_light(&mut accum, w, h, &mut light_count, light);
+        }
+
+        // Encode linear HDR radiance into RGBA8 (RGB / 2.0 -> [0, 1], decoded * 2.0 in shader)
+        // and sub-pixel wall occluder coverage into alpha (`0..=255`).
+        let mut rgba = self.cached.take().map(|g| g.rgba).unwrap_or_default();
+        rgba.resize(w * h * 4, 0);
+        let mut occluder_cells = 0usize;
+        for (i, cell) in accum.iter().enumerate() {
+            let off = i * 4;
+            rgba[off] = ((cell[0] * 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba[off + 1] = ((cell[1] * 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba[off + 2] = ((cell[2] * 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let cov = cell[3].clamp(0.0, 1.0);
+            if cov > 0.5 {
+                occluder_cells += 1;
+            }
+            rgba[off + 3] = (cov * 255.0 + 0.5) as u8;
+        }
+
+        RadianceSceneGrid {
+            width: RC_SCENE_SIZE,
+            height: RC_SCENE_SIZE,
+            rgba,
+            light_count,
+            occluder_cells,
+            lights: view
+                .and_then(|v| v.visible_lights.clone())
+                .map(|mut lights| {
+                    // EXT2 positions are absolute pixels, with tile (1,1) centered at (16,16).
+                    for l in &mut lights {
+                        l.x_px -= (camera.cx - camera.rx - 1) as f32 * 32. + cam[0];
+                        l.y_px -= (camera.cy - camera.ry - 1) as f32 * 32. + cam[1];
+                    }
+                    lights
+                }),
+            time_ms: now_ms,
+            volumetric_beams: false,
+            dust_density: 1.,
+            reuse_static_gi: false,
+            camera_px: [
+                camera.cx as f32 * 32. + cam[0],
+                camera.cy as f32 * 32. + cam[1],
+            ],
+            z: camera.cz,
         }
     }
+}
 
-    // 2. Inject explicit occluders & lights (synthetic scenes / custom fixtures).
-    for occ in extra_occluders {
-        paint_occluder_rect(&mut accum, w, h, occ.x0, occ.y0, occ.x1, occ.y1);
-    }
-    for &light in extra_lights {
-        paint_point_light(&mut accum, w, h, &mut light_count, light);
-    }
-
-    // Encode linear HDR radiance into RGBA8 (RGB / 2.0 -> [0, 1], decoded * 2.0 in shader)
-    // and sub-pixel wall occluder coverage into alpha (`0..=255`).
-    let mut rgba = vec![0u8; w * h * 4];
-    let mut occluder_cells = 0usize;
-    for (i, cell) in accum.iter().enumerate() {
-        let off = i * 4;
-        rgba[off] = ((cell[0] * 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        rgba[off + 1] = ((cell[1] * 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        rgba[off + 2] = ((cell[2] * 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let cov = cell[3].clamp(0.0, 1.0);
-        if cov > 0.5 {
-            occluder_cells += 1;
-        }
-        rgba[off + 3] = (cov * 255.0 + 0.5) as u8;
-    }
-
-    RadianceSceneGrid {
-        width: RC_SCENE_SIZE,
-        height: RC_SCENE_SIZE,
-        rgba,
-        light_count,
-        occluder_cells,
-    }
+fn tile_interval(level: u32) -> (f32, f32) {
+    const EDGES: [f32; 5] = [0., 1.35, 3., 5.5, 9.];
+    (EDGES[level as usize], EDGES[level as usize + 1])
 }
 
 /// Compute the 4 geometric cascade ray intervals `[t_start, t_end]` for `RC_CASCADE_LEVELS`.
@@ -389,39 +493,6 @@ fn paint_occluder_rect(
             let cov = ((cx1 - cx0).max(0.0) * cov_y).clamp(0.0, 1.0);
             let cell = &mut accum[y * w + x];
             cell[3] = cell[3].max(cov);
-        }
-    }
-}
-
-#[inline]
-fn paint_point_light_capped(
-    accum: &mut [[f32; 4]],
-    w: usize,
-    h: usize,
-    light_count: &mut usize,
-    light: PointLight2D,
-    max_channel: f32,
-) {
-    *light_count += 1;
-    let cx = light.uv[0] * w as f32;
-    let cy = light.uv[1] * h as f32;
-    let rad = (light.radius_uv * w as f32).max(1.25);
-    let min_x = (cx - rad).floor().max(0.0) as usize;
-    let max_x = (cx + rad).ceil().min((w - 1) as f32) as usize;
-    let min_y = (cy - rad).floor().max(0.0) as usize;
-    let max_y = (cy + rad).ceil().min((h - 1) as f32) as usize;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let dx = (x as f32 + 0.5) - cx;
-            let dy = (y as f32 + 0.5) - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= rad {
-                let falloff = (1.0 - dist / rad).powf(0.75) * light.intensity;
-                let cell = &mut accum[y * w + x];
-                cell[0] = (cell[0] + light.color[0] * falloff).min(max_channel);
-                cell[1] = (cell[1] + light.color[1] * falloff).min(max_channel);
-                cell[2] = (cell[2] + light.color[2] * falloff).min(max_channel);
-            }
         }
     }
 }
@@ -483,8 +554,14 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 fn is_dark_color_matrix(app: &App) -> bool {
     match &app.c {
         Some(WireColor::Matrix(_)) => extract_bright_color(app).is_none(),
-        Some(WireColor::Hex(h)) => parse_hex_color(h)
-            .is_some_and(|v| v.first().copied().unwrap_or(0.0).max(v.get(1).copied().unwrap_or(0.0)).max(v.get(2).copied().unwrap_or(0.0)) < 0.12),
+        Some(WireColor::Hex(h)) => parse_hex_color(h).is_some_and(|v| {
+            v.first()
+                .copied()
+                .unwrap_or(0.0)
+                .max(v.get(1).copied().unwrap_or(0.0))
+                .max(v.get(2).copied().unwrap_or(0.0))
+                < 0.12
+        }),
         None => false,
     }
 }
@@ -548,28 +625,52 @@ fn extract_bright_overlay_light(app: &App) -> Option<[f32; 3]> {
     walk(app, 0)
 }
 
-#[inline]
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
-
 /// Real-Time 2D Radiance Cascades Global Illumination GPU Pipeline.
 ///
 /// Pipeline stages per frame when enabled:
-/// 1. Upload `128×128` sub-pixel smooth wall occluder + explicit light grid.
+/// 1. Upload `256×256` sub-pixel smooth wall occluder + explicit light grid.
 /// 2. Compute pass `cs_extract_rc_scene`: extract smooth linear HDR radiance directly from
 ///    the GPU world plate + authoritative SS13 lighting & emissive planes (zero tile-snapping!).
-/// 3. Compute pass `cs_build_sdf`: build bounded exact 2D distance field to nearest wall/emitter.
+/// 3. Compute pass `cs_build_sdf`: build full-viewport jump-flood distance field to nearest opaque wall.
 /// 4. 4× Compute pass `cs_radiance_cascade` (`c = 3 -> 2 -> 1 -> 0`): Beer-Lambert sphere-traced
 ///    interval raymarching + top-down bilinear spatial & angular cascade merging (`Rgba16Float`).
 /// 5. Render pass `fs_radiance_composite`: energy-preserving indirect bounce GI + wall-corner AO
 ///    onto the world plate (strictly before HUD!).
+type CachedViews = (
+    [wgpu::TextureView; 3],
+    wgpu::BindGroup,
+    wgpu::BindGroup,
+    wgpu::BindGroup,
+);
+
+fn sampled(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            multisampled: false,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        },
+        count: None,
+    }
+}
+fn bind<'a>(binding: u32, view: &'a wgpu::TextureView) -> wgpu::BindGroupEntry<'a> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+struct History {
+    time: f64,
+    cam: [f32; 2],
+    size: [f32; 2],
+    z: Option<i32>,
+    walls: usize,
+}
+
 pub struct RadianceCascadesPass {
+    cached_views: parking_lot::Mutex<Option<CachedViews>>,
     extract_pipeline: wgpu::ComputePipeline,
     sdf_pipeline: wgpu::ComputePipeline,
     cascade_pipeline: wgpu::ComputePipeline,
@@ -591,7 +692,14 @@ pub struct RadianceCascadesPass {
     cascade_b_view: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
 
-    sdf_bg: wgpu::BindGroup,
+    sdf_bg: [wgpu::BindGroup; 8],
+    shadow_pipeline: wgpu::ComputePipeline,
+    peaks_pipeline: wgpu::ComputePipeline,
+    sources: wgpu::Buffer,
+    peaks: wgpu::Buffer,
+    shadow_bg: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    history: parking_lot::Mutex<Option<History>>,
     cascade_bgs: [wgpu::BindGroup; RC_CASCADE_LEVELS as usize],
     extract_uniform_buf: wgpu::Buffer,
     _cascade_uniform_bufs: [wgpu::Buffer; RC_CASCADE_LEVELS as usize],
@@ -599,6 +707,10 @@ pub struct RadianceCascadesPass {
 }
 
 impl RadianceCascadesPass {
+    pub(super) fn reset_history(&self) {
+        *self.history.lock() = None;
+    }
+
     pub fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
@@ -662,7 +774,7 @@ impl RadianceCascadesPass {
         });
         let dummy_black_view = dummy_black_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let sdf_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let sdf_desc = wgpu::TextureDescriptor {
             label: Some("rc_sdf_tex"),
             size: wgpu::Extent3d {
                 width: RC_SCENE_SIZE,
@@ -672,10 +784,17 @@ impl RadianceCascadesPass {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        };
+        let sdf_tex = device.create_texture(&sdf_desc);
+        let temp = device
+            .create_texture(&sdf_desc)
+            .create_view(&Default::default());
+        let shadow_view = device
+            .create_texture(&sdf_desc)
+            .create_view(&Default::default());
         let sdf_view = sdf_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let make_cascade_tex = |label: &str| {
@@ -703,6 +822,7 @@ impl RadianceCascadesPass {
         let extract_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rc_extract_bgl"),
             entries: &[
+                sampled(7, wgpu::ShaderStages::COMPUTE),
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -786,60 +906,74 @@ impl RadianceCascadesPass {
         });
 
         // ── 1. SDF Compute Pipeline ──
-        let sdf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rc_sdf_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        let compute = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let sdf_pipeline = compute("cs_build_sdf");
+        let sdf_bg = std::array::from_fn(|i| {
+            let jump = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("jump"),
+                contents: bytemuck::bytes_of(&(128u32 >> i)),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let input = if i == 0 {
+                &extract_view
+            } else if i % 2 == 1 {
+                &temp
+            } else {
+                &sdf_view
+            };
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("JFA"),
+                layout: &sdf_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    bind(0, input),
+                    bind(1, if i % 2 == 0 { &temp } else { &sdf_view }),
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: jump.as_entire_binding(),
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
+                ],
+            })
         });
-        let sdf_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rc_sdf_layout"),
-            bind_group_layouts: &[&sdf_bgl],
-            push_constant_ranges: &[],
+        let shadow_pipeline = compute("cs_raytraced_shadows");
+        let peaks_pipeline = compute("cs_light_peaks");
+        let sources = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible lights"),
+            size: 16 + 64 * 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let sdf_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rc_sdf_pipeline"),
-            layout: Some(&sdf_layout),
-            module: shader,
-            entry_point: Some("cs_build_sdf"),
-            compilation_options: Default::default(),
-            cache: None,
+        let peaks = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light peaks"),
+            size: 64 * 48,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
         });
-        let sdf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rc_sdf_bg"),
-            layout: &sdf_bgl,
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow rays"),
+            layout: &shadow_pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&extract_view),
+                    resource: sources.as_entire_binding(),
                 },
+                bind(1, &sdf_view),
                 wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&sdf_view),
+                    binding: 2,
+                    resource: peaks.as_entire_binding(),
                 },
+                bind(3, &shadow_view),
             ],
         });
 
-        // ── 2. Radiance Cascade Compute Pipeline ──
         let cascade_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rc_cascade_bgl"),
             entries: &[
@@ -920,15 +1054,15 @@ impl RadianceCascadesPass {
                 has_emissive: 0,
                 use_scene_bounce: 1,
                 bounce_strength: 1.0,
+                reproj: [0.; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let base_interval = 0.022f32;
         let cascade_uniform_bufs: [wgpu::Buffer; RC_CASCADE_LEVELS as usize] =
             std::array::from_fn(|level_usize| {
                 let level = level_usize as u32;
-                let (t_start, t_end) = cascade_interval(level, base_interval);
+                let (t_start, t_end) = tile_interval(level);
                 let u = RadianceCascadeUniform {
                     cascade_index: level,
                     cascade_count: RC_CASCADE_LEVELS,
@@ -936,8 +1070,7 @@ impl RadianceCascadesPass {
                     scene_size: RC_SCENE_SIZE,
                     t_start,
                     t_end,
-                    base_interval,
-                    gi_boost: 1.0,
+                    tile_uv: [1. / 15.; 2],
                 };
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&format!("rc_cascade_u_{level}")),
@@ -985,6 +1118,9 @@ impl RadianceCascadesPass {
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rc_composite_bgl"),
             entries: &[
+                sampled(4, wgpu::ShaderStages::FRAGMENT),
+                sampled(5, wgpu::ShaderStages::FRAGMENT),
+                sampled(6, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1063,9 +1199,8 @@ impl RadianceCascadesPass {
                 logical_size: [480.0, 480.0],
                 atlas_size: RC_CASCADE_ATLAS_SIZE as f32,
                 gi_intensity: 1.0,
-                ambient_floor: 1.0,
-                exposure: 1.0,
-                _pad: [0.0; 2],
+                ambient_floor: 0.12,
+                ..Zeroable::zeroed()
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1075,6 +1210,7 @@ impl RadianceCascadesPass {
             sdf_pipeline,
             cascade_pipeline,
             composite_pipeline,
+            cached_views: Default::default(),
             extract_bgl,
             composite_bgl,
             scene_tex,
@@ -1090,6 +1226,13 @@ impl RadianceCascadesPass {
             cascade_b_view,
             linear_sampler,
             sdf_bg,
+            shadow_pipeline,
+            peaks_pipeline,
+            shadow_bg,
+            shadow_view,
+            sources,
+            peaks,
+            history: Default::default(),
             cascade_bgs,
             extract_uniform_buf,
             _cascade_uniform_bufs: cascade_uniform_bufs,
@@ -1128,6 +1271,7 @@ impl RadianceCascadesPass {
     /// Execute the complete 2D Radiance Cascades pipeline with optional authoritative GPU
     /// lighting & emissive planes so real station lights and colored diffuse bounce glide at
     /// sub-pixel precision with zero artificial item self-glow!
+    /// Returns true if only the resolve ran on previously computed GI.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_with_scene(
         &self,
@@ -1142,7 +1286,27 @@ impl RadianceCascadesPass {
         use_scene_bounce: bool,
         logical_size: [f32; 2],
         gi_intensity: f32,
-    ) {
+    ) -> bool {
+        let views = [
+            src_scene_view.clone(),
+            lighting_view.unwrap_or(&self.dummy_black_view).clone(),
+            emissive_view.unwrap_or(&self.dummy_black_view).clone(),
+        ];
+        let mut cache = self.cached_views.lock();
+        if grid.reuse_static_gi {
+            if let Some((_, _, comp_bg, _)) = cache.as_ref().filter(|entry| entry.0 == views) {
+                self.resolve(
+                    queue,
+                    encoder,
+                    dst_view,
+                    comp_bg,
+                    grid,
+                    logical_size,
+                    gi_intensity,
+                );
+                return true;
+            }
+        }
         // 1. Upload sub-pixel wall occluder + explicit light grid.
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1165,7 +1329,64 @@ impl RadianceCascadesPass {
         );
 
         // 1b. Compute pass: combine wall occluders with GPU lighting/emissive/bounce radiance.
+        let previous = self.history.lock().replace(History {
+            time: grid.time_ms,
+            cam: grid.camera_px,
+            size: logical_size,
+            z: grid.z,
+            walls: grid.occluder_cells,
+        });
+        let mut reproj = [0.; 4];
+        if let Some(h) = previous.filter(|h| {
+            grid.time_ms > h.time
+                && grid.time_ms - h.time < 500.
+                && h.z == grid.z
+                && h.size == logical_size
+                && h.walls == grid.occluder_cells
+        }) {
+            for i in 0..2 {
+                reproj[i] = (grid.camera_px[i] - h.cam[i]) / logical_size[i].max(1.);
+            }
+            if reproj[0].abs().max(reproj[1].abs()) < 0.25 {
+                reproj[2] = 1.;
+            }
+        }
+        let legacy = gi_intensity > 0.
+            && grid.lights.is_none()
+            && (lighting_view.is_some() || emissive_view.is_some());
+        let mut data = [[0f32; 4]; 1 + 3 * 64];
+        let lights = grid.lights.as_deref().unwrap_or_default();
+        data[0] = [
+            logical_size[0],
+            logical_size[1],
+            if legacy {
+                64.
+            } else {
+                lights.len().min(64) as f32
+            },
+            if legacy { 1. } else { 0. },
+        ];
+        for (i, l) in lights.iter().take(64).enumerate() {
+            data[1 + i * 3] = [l.x_px, l.y_px, l.radius_px, l.bulb_r];
+            data[2 + i * 3] = [
+                l.rgb[0] as f32 / 255.,
+                l.rgb[1] as f32 / 255.,
+                l.rgb[2] as f32 / 255.,
+                1.,
+            ];
+            let angle = (l.dir_deg as f32).to_radians();
+            if (1..180).contains(&l.cone_half_deg) {
+                data[3 + i * 3] = [
+                    angle.cos(),
+                    angle.sin(),
+                    (l.cone_half_deg as f32).to_radians().cos(),
+                    1.,
+                ];
+            }
+        }
+        queue.write_buffer(&self.sources, 0, bytemuck::cast_slice(&data));
         let ext_u = RadianceExtractUniform {
+            reproj,
             has_lighting: u32::from(lighting_view.is_some()),
             has_emissive: u32::from(emissive_view.is_some()),
             use_scene_bounce: u32::from(use_scene_bounce),
@@ -1173,70 +1394,137 @@ impl RadianceCascadesPass {
         };
         queue.write_buffer(&self.extract_uniform_buf, 0, bytemuck::bytes_of(&ext_u));
 
-        let extract_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rc_extract_bg"),
-            layout: &self.extract_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.extract_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(src_scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        lighting_view.unwrap_or(&self.dummy_black_view),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        emissive_view.unwrap_or(&self.dummy_black_view),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&self.extract_view),
-                },
-            ],
-        });
+        if cache.as_ref().is_none_or(|entry| entry.0 != views) {
+            let extract_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rc_extract_bg"),
+                layout: &self.extract_bgl,
+                entries: &[
+                    bind(7, &self.cascade_b_view),
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.extract_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(src_scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            lighting_view.unwrap_or(&self.dummy_black_view),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            emissive_view.unwrap_or(&self.dummy_black_view),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&self.extract_view),
+                    },
+                ],
+            });
+            let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rc_composite_bg"),
+                layout: &self.composite_bgl,
+                entries: &[
+                    bind(4, &self.extract_view),
+                    bind(5, &self.shadow_view),
+                    bind(6, &views[2]),
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src_scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.cascade_b_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.composite_uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let peaks_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("peak extraction"),
+                layout: &self.peaks_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.sources.as_entire_binding(),
+                    },
+                    bind(1, &views[1]),
+                    bind(2, &views[2]),
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.peaks.as_entire_binding(),
+                    },
+                ],
+            });
+            *cache = Some((views, extract_bg, comp_bg, peaks_bg));
+        }
+        let (_, extract_bg, comp_bg, peaks_bg) = cache.as_ref().unwrap();
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rc_extract_scene_compute"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.extract_pipeline);
-            cpass.set_bind_group(0, &extract_bg, &[]);
+            cpass.set_bind_group(0, extract_bg, &[]);
             let groups = RC_SCENE_SIZE.div_ceil(8);
             cpass.dispatch_workgroups(groups, groups, 1);
         }
 
-        // 2. Compute pass: build bounded exact 2D distance field from opacity/emissive grid.
+        // 2. Compute pass: jump-flood full distance field from wall opacity alone.
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rc_sdf_compute"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.sdf_pipeline);
-            cpass.set_bind_group(0, &self.sdf_bg, &[]);
             let groups = RC_SCENE_SIZE.div_ceil(8);
+            for bg in &self.sdf_bg {
+                cpass.set_bind_group(0, bg, &[]);
+                cpass.dispatch_workgroups(groups, groups, 1);
+            }
+            if legacy {
+                cpass.set_pipeline(&self.peaks_pipeline);
+                cpass.set_bind_group(0, peaks_bg, &[]);
+                cpass.dispatch_workgroups(1, 1, 1);
+            }
+            cpass.set_pipeline(&self.shadow_pipeline);
+            cpass.set_bind_group(0, &self.shadow_bg, &[]);
             cpass.dispatch_workgroups(groups, groups, 1);
         }
 
         // 3. Compute passes: top-down Radiance Cascades raymarching + bilinear merge (3 -> 2 -> 1 -> 0).
         let cascade_groups = RC_CASCADE_ATLAS_SIZE.div_ceil(8);
         for level in (0..RC_CASCADE_LEVELS as usize).rev() {
+            let tile_uv = logical_size.map(|v| TILE_LOGICAL.get() / v.max(1.));
+            queue.write_buffer(
+                &self._cascade_uniform_bufs[level],
+                24,
+                bytemuck::bytes_of(&tile_uv),
+            );
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rc_cascade_level_compute"),
                 timestamp_writes: None,
@@ -1246,41 +1534,44 @@ impl RadianceCascadesPass {
             cpass.dispatch_workgroups(cascade_groups, cascade_groups, 1);
         }
 
+        self.resolve(
+            queue,
+            encoder,
+            dst_view,
+            comp_bg,
+            grid,
+            logical_size,
+            gi_intensity,
+        );
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        comp_bg: &wgpu::BindGroup,
+        grid: &RadianceSceneGrid,
+        logical_size: [f32; 2],
+        gi_intensity: f32,
+    ) {
         // 4. Final Radiance Resolve & GI Composite onto destination world plate.
         let comp_u = RadianceCompositeUniform {
             logical_size,
             atlas_size: RC_CASCADE_ATLAS_SIZE as f32,
-            gi_intensity: gi_intensity.clamp(0.0, 2.5),
-            ambient_floor: 1.0,
-            exposure: 1.0,
+            gi_intensity: gi_intensity.clamp(0.0, 1.5),
+            ambient_floor: 0.12,
+            dust_density: grid.dust_density.clamp(0., 1.),
+            camera_px: grid.camera_px,
+            time_s: (grid.time_ms * 0.001) as f32,
+            beams: u32::from(grid.volumetric_beams),
             _pad: [0.0; 2],
         };
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
         // Cascade 0 always outputs into `cascade_b_view` (level 0 is even).
-        let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rc_composite_bg"),
-            layout: &self.composite_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.cascade_b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.composite_uniform_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dmrun_radiance_cascades_composite"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1296,7 +1587,7 @@ impl RadianceCascadesPass {
             occlusion_query_set: None,
         });
         rpass.set_pipeline(&self.composite_pipeline);
-        rpass.set_bind_group(0, &comp_bg, &[]);
+        rpass.set_bind_group(0, comp_bg, &[]);
         rpass.draw(0..4, 0..1);
 
         let _ = &self.cascade_a_view;
@@ -1323,6 +1614,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: Some("820".into()),
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: Some("800".into()),
             sight_flags: 0,
             cx: 10,
@@ -1357,4 +1652,167 @@ mod tests {
         assert_eq!(sample_alpha(&legacy_grid, 1.0 / 6.0, 0.5), 255);
         assert_eq!(sample_alpha(&legacy_grid, 5.0 / 6.0, 0.5), 255);
     }
+}
+
+#[test]
+fn cascade_energy_and_reflectance_bounds() {
+    let mut t = 1.0_f64;
+    let mut energy = 0.;
+    let mut end = 0.;
+    for level in 0..4 {
+        let (start, stop) = tile_interval(level);
+        assert_eq!(start, end);
+        end = stop;
+        for density in [0.0_f64, 0.02, 0.15, 1.] {
+            let alpha = 1. - (-density * f64::from(stop - start)).exp();
+            energy += t * alpha;
+            t *= 1. - alpha;
+            assert!((energy + t - 1.).abs() < 1e-12);
+            assert!(energy <= 1.0);
+        }
+    }
+    assert_eq!(end, 9.);
+    let composite = |base: f64, gi: f64, ao: f64| {
+        let headroom = 1. - base;
+        base * ao + (base * gi * 0.7 * (0.25 + 0.75 * headroom)).min(headroom)
+    };
+    for ao in [0.76, 1.] {
+        assert_eq!(composite(0., energy, ao), 0.);
+        assert!(composite(0.216, energy, ao) < 0.35);
+        assert!(composite(1., energy, ao) <= 1.);
+    }
+    assert_eq!(composite(0.216, 0., 1.), 0.216);
+}
+
+#[cfg(test)]
+#[test]
+fn full_viewport_jump_flood_gpu_time() {
+    // Measure just the 8 production dispatches. Do not impose a timing
+    // assertion on CI machines, fallback adapters, or cold GPUs.
+    let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+        return;
+    };
+    if !gpu
+        .adapter
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return;
+    }
+    let (device, queue) = pollster::block_on(gpu.adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        },
+        None,
+    ))
+    .unwrap();
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(crate::render::SHADERS_WGSL.into()),
+    });
+    let rc = RadianceCascadesPass::new(&device, &shader, wgpu::TextureFormat::Rgba8Unorm);
+    const SAMPLES: u32 = 128;
+    let stamps = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: None,
+        ty: wgpu::QueryType::Timestamp,
+        count: SAMPLES * 2,
+    });
+    let buf = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: SAMPLES as u64 * 16,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let result = buf(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+    let staging = buf(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let grid = build_radiance_scene_grid(
+        None,
+        &CameraFollow::new(false),
+        &[],
+        &[
+            OccluderRect2D {
+                x0: 0.28,
+                x1: 0.35,
+                y0: 0.,
+                y1: 0.8,
+            },
+            OccluderRect2D {
+                x0: 0.61,
+                x1: 0.68,
+                y0: 0.25,
+                y1: 1.,
+            },
+        ],
+        0.,
+    );
+    let tex = || {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+    rc.execute(
+        &device,
+        &queue,
+        &mut encoder,
+        &grid,
+        &tex(),
+        &tex(),
+        [480.; 2],
+        1.,
+    );
+    for i in 0..SAMPLES {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: &stamps,
+                beginning_of_pass_write_index: Some(2 * i),
+                end_of_pass_write_index: Some(2 * i + 1),
+            }),
+        });
+        pass.set_pipeline(&rc.sdf_pipeline);
+        for bg in &rc.sdf_bg {
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(32, 32, 1);
+        }
+    }
+    encoder.resolve_query_set(&stamps, 0..2 * SAMPLES, &result, 0);
+    encoder.copy_buffer_to_buffer(&result, 0, &staging, 0, SAMPLES as u64 * 16);
+    queue.submit(Some(encoder.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv().unwrap().unwrap();
+    let bytes = staging.slice(..).get_mapped_range();
+    let mut times: Vec<_> = bytemuck::cast_slice::<u8, u64>(&bytes)
+        .chunks_exact(2)
+        .map(|p| p[1].saturating_sub(p[0]))
+        .collect();
+    times.sort_unstable();
+    let us = |idx: usize| times[idx] as f32 * queue.get_timestamp_period() / 1000.;
+    eprintln!(
+        "{} JFA 256², 8 jumps, 128 samples: p50 {:.2} µs, p95 {:.2} µs",
+        gpu.info.adapter_name,
+        us(64),
+        us(121)
+    );
 }

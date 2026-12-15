@@ -86,6 +86,43 @@ pub struct OperatorManager {
 }
 
 impl OperatorManager {
+    pub(crate) fn proxy_round(
+        &self,
+        id: &str,
+        method: &str,
+        endpoint: &str,
+        body: Option<&serde_json::Value>,
+    ) -> crate::StudioResponse {
+        use crate::StudioResponse;
+        let Some(rec) = self.store.get(id) else {
+            return StudioResponse::error(404, "instance not found");
+        };
+        let Some(base) = supervisor::round_http_base(&rec.config) else {
+            return StudioResponse::error(400, "round controls require a loopback listener");
+        };
+        let token = rec.config.admin_token.trim();
+        let mut response = crate::developer::proxy_request(
+            &base, method, endpoint, body, (!token.is_empty()).then_some(token),
+        );
+        match response.status {
+            404 if endpoint == "/api/replays" => StudioResponse::json(404, serde_json::json!({
+                "ok": false, "unsupported": true,
+                "error": "Replay publishing is disabled or unavailable on this dmrun server. Check replay.publish_after_round_end and the server version."
+            })),
+            404 => StudioResponse::json(404, serde_json::json!({
+                "ok": false, "unsupported": true,
+                "error": format!("This dmrun server does not support {endpoint}. Upgrade the instance to use this feature.")
+            })),
+            // A server credential failure must not lock the Studio session.
+            401 => StudioResponse::error(403, "dmrun rejected the instance admin token"),
+            300..=399 => StudioResponse::error(502, "unexpected redirect from dmrun"),
+            _ => {
+                response.content_type = "application/json; charset=utf-8".into();
+                response
+            }
+        }
+    }
+
     pub fn new(
         data_dir: PathBuf,
         dmrun_bin: Option<PathBuf>,

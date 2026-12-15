@@ -5,6 +5,7 @@ pub mod config;
 pub mod delta_update;
 pub mod native_webview;
 pub mod protocol;
+pub mod replay;
 pub mod render;
 pub mod scene;
 pub mod studio_bridge;

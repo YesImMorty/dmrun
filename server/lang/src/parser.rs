@@ -29,6 +29,7 @@ pub struct Parser<'ctx> {
     paren_depth: usize,
     c_switch_counter: usize,
     has_relative_prefabs: bool,
+    relative_procs: std::collections::BTreeSet<(crate::objtree::NodeIndex, usize)>,
 }
 
 // Most lookahead is two tokens. A ternary can inspect the rest of its
@@ -118,6 +119,7 @@ impl<'ctx> Parser<'ctx> {
             ternary_depth: 0, ternary_bases: Vec::new(), paren_depth: 0,
             c_switch_counter: 0,
             has_relative_prefabs: false,
+            relative_procs: Default::default(),
         }
     }
 
@@ -140,9 +142,7 @@ impl<'ctx> Parser<'ctx> {
         let fatal = false;
         drop(self.tokens);
         drop(self.type_paths);
-        if self.has_relative_prefabs {
-            self.tree.resolve_relative_prefabs(&mut self.names);
-        }
+        self.tree.resolve_relative_prefabs(&mut self.names, self.has_relative_prefabs, self.relative_procs);
         self.tree.compact(&mut self.names);
         self.names.finish();
         (fatal, self.tree.finish(self.ctx, fatal))
@@ -397,7 +397,7 @@ impl<'ctx> Parser<'ctx> {
                 self.error("expected a proc name");
                 return;
             }
-            let name = path.segments[name_index].clone();
+            let name = std::mem::take(&mut path.segments[name_index]);
             let owner_end = marker.unwrap_or(name_index);
             let owner = self.owner_path(current_type, &path, &path.segments[..owner_end]);
             self.parse_proc_tail(&owner, name, kind, flags, location);
@@ -420,10 +420,10 @@ impl<'ctx> Parser<'ctx> {
 
         if self.consume_punct(Punctuation::Assign) {
             let value = self.parse_expression_inner();
-            let name = path.segments.last().unwrap().clone();
+            let name = path.segments.last().unwrap();
             let owner = self.owner_path(current_type, &path, &path.segments[..path.segments.len() - 1]);
             let ty = self.tree.require_type(location, &owner);
-            self.tree.override_var(ty, &name, location, DocCollection::default(), value);
+            self.tree.override_var(ty, name, location, DocCollection::default(), value);
             return;
         }
 
@@ -435,6 +435,7 @@ impl<'ctx> Parser<'ctx> {
     }
 
     fn parse_proc_tail(&mut self, owner: &str, name: String, kind: Option<ProcDeclKind>, flags: Option<ProcFlags>, location: Location) {
+        let outer_relative = std::mem::take(&mut self.has_relative_prefabs);
         self.expect_punct(Punctuation::LParen, "`(` after proc name");
         let parameters = self.parse_parameters();
         let return_type = if self.at_ident("as") {
@@ -453,7 +454,10 @@ impl<'ctx> Parser<'ctx> {
         if let Err(error) = self.tree.register_proc(self.ctx, location, ty, &name, declaration, parameters, return_type, code, None) {
             error.register(self.ctx);
             self.had_error = true;
+        } else if self.has_relative_prefabs {
+            self.relative_procs.insert((ty, self.tree.proc_slot(ty, &name)));
         }
+        self.has_relative_prefabs = outer_relative;
     }
 
     fn parse_proc_return_type(&mut self) -> ProcReturnType {
@@ -520,16 +524,19 @@ impl<'ctx> Parser<'ctx> {
         DeclPath { first, segments }
     }
 
-    fn owner_path(&self, current_type: &str, path: &DeclPath, tail: &[String]) -> String {
-        let mut components: Vec<&str> = Vec::new();
+    fn owner_path<'a>(&self, current_type: &'a str, path: &DeclPath, tail: &[String]) -> std::borrow::Cow<'a, str> {
         let shorthand = path.segments.is_empty() || path.segments.first().is_some_and(|part| matches!(part.as_str(), "proc" | "verb" | "var"));
-        if (path.first != Some(PathOp::Slash) || shorthand) && !current_type.is_empty() {
-            components.extend(current_type.trim_matches('/').split('/').filter(|s| !s.is_empty()));
+        let base = if path.first == Some(PathOp::Slash) && !shorthand { "" } else { current_type };
+        if tail.is_empty() { return base.into(); }
+        let mut owner = String::with_capacity(base.len() + tail.iter().map(|s| s.len() + 1).sum::<usize>());
+        owner.push_str(base);
+        for part in tail {
+            if !matches!(part.as_str(), "proc" | "verb" | "var") {
+                owner.push('/');
+                owner.push_str(part);
+            }
         }
-        // `tail` is a suffix of `path.segments`; when it is the complete path,
-        // use it directly. For proc owners, exclude marker and proc name.
-        components.extend(tail.iter().map(String::as_str).filter(|part| !matches!(*part, "proc" | "verb" | "var")));
-        if components.is_empty() { String::new() } else { format!("/{}", components.join("/")) }
+        owner.into()
     }
 
     fn type_path(&mut self, path: &[Ident]) -> std::sync::Arc<[Ident]> {
@@ -541,19 +548,27 @@ impl<'ctx> Parser<'ctx> {
 
     fn var_type_from_components(&mut self, components: &[String]) -> VarType {
         let mut flags = VarTypeFlags::empty();
-        let mut type_path = Vec::new();
-        for component in components {
-            match component.as_str() {
-                "static" | "global" => flags |= VarTypeFlags::STATIC,
-                "const" => flags |= VarTypeFlags::CONST,
-                "tmp" => flags |= VarTypeFlags::TMP,
-                "final" => flags |= VarTypeFlags::FINAL,
-                "private" => flags |= VarTypeFlags::PRIVATE,
-                "protected" => flags |= VarTypeFlags::PROTECTED,
-                _ => type_path.push(component.clone()),
-            }
+        let mut filtered: Option<Vec<Ident>> = None;
+        for (i, component) in components.iter().enumerate() {
+            let flag = match component.as_str() {
+                "static" | "global" => VarTypeFlags::STATIC,
+                "const" => VarTypeFlags::CONST,
+                "tmp" => VarTypeFlags::TMP,
+                "final" => VarTypeFlags::FINAL,
+                "private" => VarTypeFlags::PRIVATE,
+                "protected" => VarTypeFlags::PROTECTED,
+                _ => {
+                    if let Some(path) = &mut filtered {
+                        path.push(component.clone());
+                    }
+                    continue;
+                }
+            };
+            flags |= flag;
+            filtered.get_or_insert_with(|| components[..i].to_vec());
         }
-        VarType { flags, type_path: self.type_path(&type_path), input_type: InputType::empty() }
+        let type_path = filtered.as_deref().unwrap_or(components);
+        VarType { flags, type_path: self.type_path(type_path), input_type: InputType::empty() }
     }
 
     fn parse_var_list(&mut self, allow_multiple: bool) -> Vec<VarStatement> {
@@ -562,7 +577,7 @@ impl<'ctx> Parser<'ctx> {
     }
 
     fn parse_var_list_tail(&mut self, mut var_type: VarType, mut name: String, allow_multiple: bool) -> Vec<VarStatement> {
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(1);
         loop {
             let suffix = self.parse_var_suffix();
             if suffix.list.iter().any(Option::is_none) && var_type.type_path.is_empty() {
@@ -581,10 +596,12 @@ impl<'ctx> Parser<'ctx> {
             if self.at_ident("as") {
                 var_type.input_type = self.parse_as_input_type();
             }
-            result.push(VarStatement { var_type: var_type.clone(), name: self.names.intern(&name), value });
+            let name_id = self.names.intern(&name);
             if !allow_multiple || !self.consume_punct(Punctuation::Comma) {
+                result.push(VarStatement { var_type, name: name_id, value });
                 break;
             }
+            result.push(VarStatement { var_type: var_type.clone(), name: name_id, value });
             let Some((next_name, _)) = self.take_ident() else {
                 self.error("expected a variable name after `,`");
                 break;

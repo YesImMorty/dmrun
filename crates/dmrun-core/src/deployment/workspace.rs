@@ -1,5 +1,5 @@
 //! Linux Studio and ops/role-release.py share a workspace flock protocol.
-//! Keep the ordinary standalone runner and other platforms unchanged.
+//! Windows uses LockFileEx on sidecars keyed by volume and directory ID.
 use std::{io, path::Path, process::Command};
 
 const INHERITED: &str = "DMRUN_STUDIO_WORKSPACE_FDS";
@@ -8,6 +8,8 @@ const INHERITED: &str = "DMRUN_STUDIO_WORKSPACE_FDS";
 pub struct WorkspaceLock {
     #[cfg(target_os = "linux")]
     files: Vec<std::fs::File>,
+    #[cfg(windows)]
+    locks: win::Locks,
     parent_only: bool,
 }
 
@@ -32,7 +34,9 @@ impl WorkspaceLock {
     pub fn verify(&self, path: &Path) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         linux::verify(&self.files, path)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        self.locks.verify(path)?;
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = path;
         Ok(())
     }
@@ -42,6 +46,8 @@ impl WorkspaceLock {
             return Err(io::Error::other("cannot pass a parent-only reservation"));
         }
         cmd.env_remove(INHERITED);
+        #[cfg(windows)]
+        cmd.env(INHERITED, &self.locks.identity);
         #[cfg(target_os = "linux")]
         linux::pass_to(&self.files, cmd)?;
         Ok(())
@@ -54,6 +60,8 @@ fn acquire(path: &Path, parent_only: bool, inherit: bool) -> io::Result<Workspac
     let lock = WorkspaceLock {
         #[cfg(target_os = "linux")]
         files: linux::acquire(path, parent_only, inherit)?,
+        #[cfg(windows)]
+        locks: win::acquire(path, parent_only, inherit)?,
         parent_only,
     };
     lock.verify(path)?;
@@ -253,4 +261,83 @@ mod tests {
         assert!(child.wait().unwrap().success());
         let _reused = lock_workspace(dir.path()).unwrap();
     }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    pub(super) struct Locks {
+        pub(super) identity: String,
+        _files: Vec<File>,
+    }
+
+    fn ids(path: &Path) -> io::Result<Vec<String>> {
+        path.canonicalize()?.ancestors().map(|dir| {
+            let directory = File::options().read(true).access_mode(0x80)
+                .custom_flags(0x02000000).open(dir)?; // BACKUP_SEMANTICS
+            let (volume, index, ..) = crate::cached_file::win32::stamp(&directory)?;
+            Ok(format!("{volume:x}-{index:x}"))
+        }).collect()
+    }
+
+    impl Locks {
+        pub(super) fn verify(&self, path: &Path) -> io::Result<()> {
+            if self.identity != ids(path)?.join(",") {
+                return Err(io::Error::other("managed workspace ancestry changed"));
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn acquire(path: &Path, parent_only: bool, inherit: bool) -> io::Result<Locks> {
+        let ids = ids(path)?;
+        let identity = ids.join(",");
+        let parent = inherit && std::env::var_os(INHERITED).is_some();
+        if parent && std::env::var(INHERITED).as_deref() != Ok(identity.as_str()) {
+            return Err(io::Error::other("managed checkout changed before launch"));
+        }
+        let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir).join("dmrun/workspace-locks");
+        std::fs::create_dir_all(&base)?;
+        let mut files = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            // File::try_lock[_shared] uses LockFileEx. Deny delete sharing.
+            let open = |suffix: &str| File::options().read(true).write(true).create(true)
+                .truncate(false).share_mode(3).open(base.join(format!("{id}.{suffix}")));
+            let shared = parent_only || i != 0;
+            // The supervisor keeps the primary lock while the child holds a
+            // second one. Check both before granting a new reservation.
+            if !parent {
+                let file = open("studio")?;
+                super::super::try_lock(&file, shared)?;
+                files.push(file);
+            }
+            let child = open("world")?;
+            super::super::try_lock(&child, shared)?;
+            if inherit { files.push(child); }
+        }
+        Ok(Locks { identity, _files: files })
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_workspace_locks_exclude_nested_paths_and_release_on_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("world");
+    let nested = path.join("nested");
+    let sibling = root.path().join("sibling");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    let held = lock_workspace(&path).unwrap();
+    assert!(lock_workspace(&path).is_err());
+    assert!(lock_workspace(&nested).is_err());
+    assert!(lock_workspace(root.path()).is_err());
+    let _other = lock_workspace(&sibling).unwrap();
+    held.verify(&path).unwrap();
+    drop(held);
+    let _next = lock_workspace(&nested).unwrap();
 }

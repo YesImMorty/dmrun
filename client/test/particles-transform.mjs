@@ -149,7 +149,7 @@ test('bound1/bound2 clipping and empty/oriented clips behave consistently on Can
   };
   const glComp = Object.create(GLCompositor.prototype);
   Object.assign(glComp, {
-    gl, spriteProgram: {}, spriteVao: {}, spriteBuffer: {}, spriteCap: 8, spriteOffset: 0,
+    gl, runs: [], damageBounds: [0,0,0,0], spriteProgram: {}, spriteVao: {}, spriteBuffer: {}, spriteCap: 8, spriteOffset: 0,
     spriteVertices: new Float32Array(8 * 4 * 31), textureSlots: 8, batchTextures: [], batchSmooth: [],
     scissor: [0, 0, 0, 0], activeSlots: 0, samplerUnits: {}, samplerMaps: Array.from({ length: 9 }, () => new Int32Array(8)),
     linearSampler: {}, regionLighting: false, writes: new WeakMap(), nextContentRevision: 0,
@@ -173,7 +173,7 @@ test('bound1/bound2 clipping and empty/oriented clips behave consistently on Can
   const wgpuComp = Object.create(WebGPUCompositor.prototype);
   Object.assign(wgpuComp, {
     regionLighting: false, writes: new WeakMap(), nextContentRevision: 0,
-    vertexBuffer: { size: 65536 }, vertexBytes: 0, vertexStaging: new Float32Array(16384),
+    slots: [], vertexBuffer: { size: 65536 }, vertexBytes: 0, vertexStaging: new Float32Array(16384),
     encoderSurfaces: new Set(), scissor: [0, 0, 0, 0],
     spritePipelines: new Map([[0, {}]]),
     regionClearPipeline: {},

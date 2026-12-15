@@ -22,6 +22,15 @@ USAGE:
     );
 }
 
+fn print_json(report: &impl serde::Serialize) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let mut writer = BufWriter::with_capacity(128 * 1024, std::io::stdout().lock());
+    serde_json::to_writer_pretty(&mut writer, report)?;
+    writeln!(writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("dmrun-pack error: {err:#}");
@@ -94,7 +103,7 @@ fn cmd_build(mut args: impl Iterator<Item = String>) -> Result<()> {
     let report = build_bundle(&dme, &out, &options)?;
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
     } else {
         let m = &report.manifest;
         let s = &m.stats;
@@ -128,12 +137,12 @@ fn cmd_build(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_inspect(mut args: impl Iterator<Item = String>) -> Result<()> {
+fn cmd_inspect(args: impl Iterator<Item = String>) -> Result<()> {
     let mut pkg: Option<PathBuf> = None;
     let mut json_output = false;
     let mut list_entries = false;
 
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
             "--json" => json_output = true,
             "--list" | "-l" => list_entries = true,
@@ -148,7 +157,7 @@ fn cmd_inspect(mut args: impl Iterator<Item = String>) -> Result<()> {
     let report = inspect_bundle(&pkg)?;
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
     } else {
         let m = &report.manifest;
         let s = &m.stats;
@@ -201,11 +210,11 @@ fn cmd_inspect(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify(mut args: impl Iterator<Item = String>) -> Result<()> {
+fn cmd_verify(args: impl Iterator<Item = String>) -> Result<()> {
     let mut pkg: Option<PathBuf> = None;
     let mut json_output = false;
 
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
             "--json" => json_output = true,
             other if !other.starts_with('-') && pkg.is_none() => {
@@ -219,7 +228,7 @@ fn cmd_verify(mut args: impl Iterator<Item = String>) -> Result<()> {
     let report = verify_bundle(&pkg)?;
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
     } else {
         println!(
             "OK: verified {} entries ({} bytes) in {:.2} ms",
@@ -254,7 +263,7 @@ fn cmd_unpack(mut args: impl Iterator<Item = String>) -> Result<()> {
     let report = unpack_bundle(&pkg, &out_dir)?;
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
     } else {
         println!(
             "Unpacked {} files ({} bytes) into {} in {:.2} ms",
@@ -294,7 +303,7 @@ fn cmd_inspect_rsc(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        print_json(&summary)?;
     } else {
         println!(
             "RSC Archive: {} ({} bytes, {} active / {} deleted records, {} valid CRC, {} payload bytes)",

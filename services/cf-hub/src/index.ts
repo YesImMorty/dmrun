@@ -156,7 +156,7 @@ function corsPreflightResponse(): Response {
     status: 204,
     headers: {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
       "Access-Control-Max-Age": "86400",
     },
@@ -487,6 +487,7 @@ const worker = {
     try {
       const response = await routeRequest(request, env, ctx);
       if (request.method === "HEAD") {
+        await response.body?.cancel().catch(() => {});
         return new Response(null, { status: response.status, headers: response.headers });
       }
       return response;

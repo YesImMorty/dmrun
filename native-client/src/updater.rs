@@ -3457,7 +3457,7 @@ fn encode_base64_standard(input: &[u8]) -> String {
 }
 
 /// Encode a Windows script string as UTF-16 LE with BOM (`0xFF, 0xFE`).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(test)]
 fn encode_utf16le_bom(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 + text.len() * 2);
     bytes.push(0xFF);
@@ -3666,6 +3666,25 @@ pub fn apply_delta_and_relaunch(
 ) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let (_lock, recovery) = linux_delta_backup(target_exe, staged_exe, patch_file)?;
+    #[cfg(target_os = "windows")]
+    let _lock = {
+        let dir = target_exe.parent().ok_or("Missing application directory")?;
+        if staged_exe.parent() != Some(dir) || target_exe == staged_exe {
+            return Err("Expected distinct sibling files".into());
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".dmrun-update.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|e| format!("Update in progress: {e}"))?;
+        let (header, _) = crate::delta_update::inspect_patch_file(patch_file)?;
+        verify_file_sha256(target_exe, &header.from_sha256_hex())?;
+        verify_file_sha256(staged_exe, &header.to_sha256_hex())?;
+        lock
+    };
     let backup_opt = match commit_delta_binary_replace(target_exe, staged_exe) {
         Ok(backup) => backup,
         Err(e) => {
@@ -3813,29 +3832,7 @@ pub fn launch_verified_installer(installer_path: &Path) -> Result<(), String> {
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Failed locating current executable: {e}"))?;
         let pid = std::process::id();
-        let parent_dir = installer_path.parent().unwrap_or_else(|| Path::new("."));
-
-        // Primary: `wscript.exe //B //Nologo` is a native Windows GUI-subsystem host
-        // (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) — it NEVER allocates a console or Windows Terminal
-        // tab, and uses real `WScript.Sleep` + WMI PID wait (zero `cmd.exe`/`find`/`timeout`).
-        let vbs_script = render_windows_update_vbs(pid, installer_path, &current_exe)?;
-        let vbs_path = parent_dir.join("dmrun-apply-update.vbs");
-        fs::write(&vbs_path, encode_utf16le_bom(&vbs_script))
-            .map_err(|e| format!("Failed writing update helper {}: {e}", vbs_path.display()))?;
-
-        let wscript_spawn = std::process::Command::new("wscript.exe")
-            .args(["//B", "//Nologo", &vbs_path.to_string_lossy()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if wscript_spawn.is_ok() {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&vbs_path);
-
-        // Fallback (if VBScript optional feature is disabled on a future Windows build):
-        // hidden PowerShell using `CREATE_NO_WINDOW` ONLY (never `DETACHED_PROCESS`).
+        // VBScript is an optional feature on recent Windows installations.
         let ps_script = render_windows_update_ps(pid, installer_path, &current_exe)?;
         let utf16le: Vec<u8> = ps_script
             .encode_utf16()
@@ -3882,7 +3879,8 @@ pub fn launch_verified_installer(installer_path: &Path) -> Result<(), String> {
             current_exe.as_deref(),
         );
 
-        let script = "trap '' HUP; sleep 1; \
+        use std::os::unix::process::CommandExt;
+        let script = "trap '' HUP; while kill -0 \"$4\" 2>/dev/null; do sleep 0.2; done; \
             if [ -n \"$2\" ]; then \"$1\" --yes --cli --prefix \"$2\"; else \"$1\" --yes --cli; fi && \
             if [ -n \"$3\" ] && [ -x \"$3\" ]; then exec \"$3\"; \
             elif [ -x \"$HOME/.local/bin/dmrun-client\" ]; then exec \"$HOME/.local/bin/dmrun-client\"; fi";
@@ -3894,6 +3892,8 @@ pub fn launch_verified_installer(installer_path: &Path) -> Result<(), String> {
             .arg(installer_path)
             .arg(prefix_opt.unwrap_or_default())
             .arg(&relaunch)
+            .arg(std::process::id().to_string())
+            .process_group(0)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

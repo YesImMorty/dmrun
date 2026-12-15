@@ -4,7 +4,7 @@ use std::io::Write;
 
 const HEADER_BYTES: usize = 18;
 const MAX_DATAGRAM: usize = 1150;
-const MAX_PACKET: usize = 16 * 1024;
+const MAX_PACKET: usize = 48 * 1024;
 const MAX_SHARDS: usize = 4;
 
 /// None means the packet should be sent on an independent reliable stream.
@@ -16,9 +16,14 @@ pub(super) fn encode(generation: u32, seq: u32, text: &str, max_datagram: usize,
     let limit = max_datagram.min(MAX_DATAGRAM).checked_sub(HEADER_BYTES)?;
     if limit == 0 { return None; }
 
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(text.as_bytes()).ok()?;
-    let packed = encoder.finish().ok()?;
+    thread_local! {
+        static ENCODER: std::cell::RefCell<DeflateEncoder<Vec<u8>>> =
+            std::cell::RefCell::new(DeflateEncoder::new(Vec::new(),Compression::fast()));
+    }
+    let packed=ENCODER.with_borrow_mut(|encoder|{
+        encoder.write_all(text.as_bytes()).ok()?;
+        encoder.reset(Vec::new()).ok()
+    })?;
     let stride = limit.min(packed.len());
     let count = packed.len().div_ceil(stride);
     if count > MAX_SHARDS { return None; }

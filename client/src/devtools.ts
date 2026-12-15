@@ -167,6 +167,7 @@ export class DevTools {
     private send: (msg: object) => void,
     private graphSource: () => { ops: readonly DrawOp[]; masters: ReadonlyMap<number, App>; map: HTMLCanvasElement; output: HTMLCanvasElement; preference?: RendererPreference; webgpu?: WebGPUStatus; gpuMs?: number; localLightingBytes?: number },
     private readonly quicStatus?: () => ViewQuicStatus,
+    private readonly native = false,
   ) {
     const q = new URLSearchParams(location.search);
     this.traceDownload.type = 'button';
@@ -193,8 +194,8 @@ export class DevTools {
     this.btnInsp.addEventListener('click', () => this.toggleInspector());
     onLocaleChange(() => this.refreshLocale());
     this.developerMode = playerSettings().display.developerMode;
-    if (q.get('telemetry') === '1' || (this.developerMode && store.get('telemetry') === '1')) this.setTelemetry(true);
-    if (q.get('inspector') === '1') this.setInspector(true);
+    if (!native && (q.get('telemetry') === '1' || (this.developerMode && store.get('telemetry') === '1'))) this.setTelemetry(true);
+    if (!native && q.get('inspector') === '1') this.setInspector(true);
     this.syncToolbarVisibility();
   }
 
@@ -268,7 +269,39 @@ export class DevTools {
     this.setInspector(force ?? !this.inspectorOpen);
   }
 
+  private nativeGraph?: PlaneNodeSummary[];
+  private atomInput = '';
+  private refreshId?: number;
+  private nativeSelection = 0;
+
+  recordPlanes(msg: import('./native-bridge.js').InspectPlanesMsg) {
+    if (!this.inspectorOpen) return;
+    this.nativeSelection = msg.id;
+    this.nativeGraph = msg.graph.map(row => {
+      const sources = new Set<string>();
+      if (row.source) sources.add(row.source);
+      for (const f of row.filters ?? []) if (f.render_source) sources.add(f.render_source);
+      return { plane: row.plane, sprites: 0, target: row.target ?? undefined, blend: row.blend,
+        filters: (row.filters ?? []).map(f => f.type ?? 'filter'), sources: [...sources] };
+    });
+    if (this.tab === 'graph') this.renderInspector();
+  }
+
+  private refreshInspector() {
+    if (!this.native) this.send({ t: 'telemetry' });
+    else this.send({ t: 'inspect', id: this.nativeSelection });
+  }
+
   private setInspector(open: boolean) {
+    if (this.refreshId !== undefined) window.clearInterval(this.refreshId);
+    this.refreshId = undefined;
+    if (this.native && open) this.refreshId = window.setInterval(() => this.refreshInspector(), 1500);
+    if (!open && this.native) {
+      this.inspected = this.server = null;
+      this.nativeSelection = 0;
+      this.atomInput = '';
+      this.nativeGraph = undefined;
+    }
     this.inspectorOpen = open;
     this.drawer.hidden = !open;
     this.btnInsp.classList.toggle('on', open);
@@ -281,7 +314,7 @@ export class DevTools {
         else document.getElementById('view')?.focus({ preventScroll: true });
       }
     } else {
-      this.send({ t: 'telemetry' });
+      this.refreshInspector();
       this.renderInspector();
     }
   }
@@ -289,6 +322,7 @@ export class DevTools {
   inspectId(id: number) {
     if (!id) return;
     if (!this.inspectorOpen) this.setInspector(true);
+    if (this.native) this.nativeSelection = id;
     this.pendingId = id;
     this.tab = 'atom';
     this.send({ t: 'inspect', id });
@@ -332,6 +366,7 @@ export class DevTools {
   }
 
   recordInspectReply(reply: InspectReplyMsg) {
+    if (this.native && (!this.inspectorOpen || (this.nativeSelection && reply.id !== this.nativeSelection))) return;
     this.pendingId = null;
     this.inspected = reply;
     if (!this.inspectorOpen) this.setInspector(true);
@@ -570,6 +605,27 @@ export class DevTools {
     closeBtn.title = text('inspClose');
     closeBtn.setAttribute('aria-label', closeBtn.title);
     closeBtn.onclick = () => this.setInspector(false);
+    if (this.native) {
+      const input = el('input', 'insp-id');
+      input.inputMode = 'numeric';
+      input.placeholder = 'Atom ID';
+      input.setAttribute('aria-label', 'Atom ID');
+      input.dataset.inspectorFocus = 'id';
+      input.value = this.atomInput;
+      input.oninput = () => { this.atomInput = input.value; };
+      input.onkeydown = e => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const id = Number(input.value);
+        if (Number.isSafeInteger(id) && id > 0) this.inspectId(id);
+      };
+      pickBtn.onclick = () => {
+        this.atomInput = '';
+        this.nativeSelection = 0;
+        this.refreshInspector();
+      };
+      head.append(input);
+    }
     head.append(pickBtn, closeBtn);
     this.drawer.append(head);
 
@@ -581,7 +637,7 @@ export class DevTools {
       b.setAttribute('aria-pressed', String(this.tab === id));
       b.onclick = () => {
         this.tab = id;
-        if (id === 'graph') this.send({ t: 'telemetry' });
+        if (id === 'graph') this.refreshInspector();
         this.renderInspector();
       };
       tabs.append(b);
@@ -686,12 +742,12 @@ export class DevTools {
     }
 
     const { ops, masters } = this.graphSource();
-    const planes = summarizePlaneGraph(ops, masters);
+    const planes = this.nativeGraph ?? summarizePlaneGraph(ops, masters);
     const gCard = el('div', 'insp-card');
     for (const p of planes) {
       const row = el('div', 'insp-edge');
       const left = el('span', undefined, text('inspPlane', { plane: p.plane }));
-      const tags = [text('inspSprites', { count: p.sprites }), text(BLEND_NAMES[p.blend] ?? 'inspBlendUnknown', { blend: p.blend })];
+      const tags = [...(this.native ? [] : [text('inspSprites', { count: p.sprites })]), text(BLEND_NAMES[p.blend] ?? 'inspBlendUnknown', { blend: p.blend })];
       if (p.target) tags.push(text('inspectorTargets', { target: p.target }));
       if (p.filters.length) tags.push(text('inspectorFilters', { filters: p.filters.join(' + ') }));
       if (p.sources.length) tags.push(text('inspectorSources', { source: p.sources.join(', ') }));

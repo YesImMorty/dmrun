@@ -162,7 +162,7 @@ impl Vm {
     }
 
     pub fn tick(&mut self) -> Duration {
-        let prof = crate::profiler::vm_hook_active();
+        let prof = !self.standby_mode && crate::profiler::vm_hook_active();
         let vm_start = if prof {
             crate::profiler::on_vm_tick_begin(self);
             Some(Instant::now())
@@ -180,7 +180,7 @@ impl Vm {
         if !self.continuing_pass() {
             self.tick_count += 1;
             self.clock_tick_lag = self.tick_lag();
-            if self.tick_count % 20 == 0 {
+            if !self.standby_mode && self.tick_count % 20 == 0 {
                 crate::interp::reload_trace_file();
                 self.eval_debug_file();
             }
@@ -215,7 +215,7 @@ impl Vm {
         if !self.clients.is_empty() && self.stat_defined() {
             // Preserve each client's cadence without running every Stat() on the same tick.
             let phase = self.tick_count % per_second;
-            let ids: Vec<ObjId> = self.clients.keys().copied().filter(|id| u64::from(id.0) % per_second == phase).collect();
+            let ids: smallvec::SmallVec<[ObjId; 16]> = self.clients.keys().copied().filter(|id| u64::from(id.0) % per_second == phase).collect();
             for c in ids {
                 self.refresh_stat(c);
             }
@@ -229,9 +229,9 @@ impl Vm {
                 !tracks.is_empty()
             });
             if !self.clients.is_empty() {
-                let clock = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string();
+                let clock: std::sync::Arc<str> = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string().into();
                 for c in self.clients.values() {
-                    let _ = c.out.send(clock.clone());
+                    c.out.broadcast_event(&clock);
                 }
             }
         }
@@ -243,7 +243,14 @@ impl Vm {
         self.send_views();
         self.caches.view_time = None;
         for (id, flick) in std::mem::take(&mut self.ext.flicks) {
-            let mut ws_msg: Option<String> = None;
+            if crate::replay_visual::recording(){
+                let v=match &flick{
+                    Flick::State{state,icon}=>json!({"id":id.0,"kind":"state","value":state,"icon":icon,"vis":"public"}),
+                    Flick::Icon(path)=>json!({"id":id.0,"kind":"icon","value":path,"vis":"public"})
+                };
+                crate::replay_visual::event("flicks",v);
+            }
+            let mut ws_msg: Option<std::sync::Arc<str>> = None;
             let obj = self.obj(id);
             let atom_kind = if obj.is_some_and(|o| o.kind == Kind::Mob) { 1 } else { 2 };
             let dir = obj.and_then(|o| o.vars.get_sym(sym::DIR))
@@ -275,9 +282,9 @@ impl Vm {
                         match &flick {
                             Flick::State { state, icon } => json!({"t": "flick", "id": id.0, "kind": "state", "value": state, "icon": icon}),
                             Flick::Icon(path) => json!({"t": "flick", "id": id.0, "kind": "icon", "value": path}),
-                        }.to_string()
+                        }.to_string().into()
                     });
-                    let _ = client.out.send(msg.clone());
+                    client.out.broadcast_event(msg);
                 }
             }
         }
@@ -298,9 +305,9 @@ impl Vm {
         self.last_tick_ms = tick_ms;
         self.avg_tick_ms = if self.avg_tick_ms == 0.0 { tick_ms } else { self.avg_tick_ms * 0.85 + tick_ms * 0.15 };
         if !self.clients.is_empty() && self.tick_count % per_second == 0 {
-            let stats = self.server_stats_json().to_string();
+            let stats: std::sync::Arc<str> = self.server_stats_json().to_string().into();
             for client in self.clients.values() {
-                let _ = client.out.send(stats.clone());
+                client.out.broadcast_event(&stats);
             }
         }
         if crate::replay::tick_hook_active() {
@@ -478,7 +485,11 @@ mod tests {
         out.send(barrier.clone()).unwrap();
         let mut byte = [0];
         assert_eq!(ws.get_ref().peek(&mut byte).unwrap(), 1);
-        for frame in 0..17 {
+        for frame in 0..25 {
+            if frame==6{
+                assert!(out.pending_views()<6,"slow client must coalesce before overflow");
+                assert!(!out.waiting_for_full());
+            }
             rename(&mut vm, &format!("queued floor {frame}"));
             vm.tick();
         }
@@ -497,7 +508,7 @@ mod tests {
         let full = read_view(&mut ws);
         assert_eq!(full["t"], "view");
         let row = full["atoms"].as_array().unwrap().iter().find(|row| row[0] == tile.0).unwrap();
-        assert_eq!(row[4], "queued floor 16");
+        assert_eq!(row[4], "queued floor 24");
 
         rename(&mut vm, "after resync");
         vm.tick();

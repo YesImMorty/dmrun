@@ -105,6 +105,7 @@ fn list_key(list: &ListRef, expression: bool) -> usize {
 /// overflow holds additional aliases without imposing a count limit.
 #[derive(Default)]
 pub(crate) struct StoredLists {
+    pub(crate) live: usize,
     pages: HashMap<usize, [u64; 8]>,
     overflow: HashMap<usize, usize>,
 }
@@ -134,6 +135,7 @@ impl StoredLists {
         } else {
             *word += 1 << shift;
         }
+        self.live += usize::from(count == 0);
         count == 0
     }
 
@@ -154,12 +156,14 @@ impl StoredLists {
         }
         words[index] -= 1 << shift;
         if words[index] == 0 && words.iter().all(|&w| w == 0) { entry.remove(); }
+        self.live -= usize::from(count == 1);
         count == 1
     }
 
     fn from_census(counts: HashMap<usize, usize>) -> Self {
         let mut table = Self::default();
         for (ptr, count) in counts {
+            table.live += usize::from(count != 0);
             let (page, index, shift) = Self::location(ptr);
             table.pages.entry(page).or_default()[index] |= (count.min(3) as u64) << shift;
             if count > 3 { table.overflow.insert(ptr, count - 3); }
@@ -1485,7 +1489,7 @@ impl Vm {
         if !self.has_gc_pending() || !self.gc_collecting.insert(task) {
             return Ok(());
         }
-        let _gc_prof = crate::profiler::enter_gc();
+        let _gc_prof = (!self.standby_mode).then(crate::profiler::enter_gc);
         let mut deferred = DeferredCensus::new(self);
         let result = (|| {
             if self.gc_heap.is_empty() && self.gc_pending.len() == 1 {

@@ -131,8 +131,17 @@ pub fn any_zero_u8(slice: &[u8]) -> bool {
 
 /// SIMD-accelerated transform from contiguous SoA `turf_opacity` bytes (`0` = clear, nonzero = opaque)
 /// into visibility `clear` bytes (`1` = clear, `0` = opaque).
+#[cfg(test)]
 #[inline]
 pub fn opacity_to_clear_u8(src: &[u8], dst: &mut [u8]) {
+    // SAFETY: initialized u8 can be viewed as MaybeUninit<u8>. The kernel
+    // only writes initialized bytes, even if the length assertion fails.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+    write_clear(src, dst);
+}
+
+#[inline]
+fn write_clear(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
     assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     {
@@ -156,21 +165,30 @@ pub fn opacity_to_clear_u8(src: &[u8], dst: &mut [u8]) {
             }
         }
         for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
-            *d = u8::from(s == 0);
+            d.write(u8::from(s == 0));
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         for (d, &s) in dst.iter_mut().zip(src) {
-            *d = u8::from(s == 0);
+            d.write(u8::from(s == 0));
         }
     }
 }
 
 /// SIMD-accelerated transform from contiguous SoA `turf_opacity` bytes
 /// into turf-only opacity bytes (`1` = turf itself has `opacity`, `0` = transparent turf).
+#[cfg(test)]
 #[inline]
 pub fn opacity_to_turf_opaque_u8(src: &[u8], dst: &mut [u8]) {
+    // SAFETY: initialized u8 can be viewed as MaybeUninit<u8>. The kernel
+    // only writes initialized bytes, even if the length assertion fails.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+    write_turf_opaque(src, dst);
+}
+
+#[inline]
+fn write_turf_opaque(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
     assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     {
@@ -190,13 +208,13 @@ pub fn opacity_to_turf_opaque_u8(src: &[u8], dst: &mut [u8]) {
             }
         }
         for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
-            *d = s & OPACITY_TURF_BIT;
+            d.write(s & OPACITY_TURF_BIT);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         for (d, &s) in dst.iter_mut().zip(src) {
-            *d = s & OPACITY_TURF_BIT;
+            d.write(s & OPACITY_TURF_BIT);
         }
     }
 }
@@ -219,6 +237,7 @@ struct ZLevelSoa {
     turf_density: Vec<u8>,
     chunk_rev: Vec<u64>,
     chunk_opacity_rev: Vec<u64>,
+    last_opacity_edit: u64,
     chunk_density_rev: Vec<u64>,
 }
 
@@ -243,6 +262,7 @@ impl ZLevelSoa {
             turf_opacity: vec![0; len],
             turf_density: vec![0; len],
             chunk_rev: vec![1; num_chunks],
+            last_opacity_edit: 0,
             chunk_opacity_rev: vec![0; num_chunks],
             chunk_density_rev: vec![0; num_chunks],
         }
@@ -323,6 +343,10 @@ impl ZLevelSoa {
 
 #[derive(Default)]
 pub struct TurfGrid {
+    // Local edits clear only their 16x16 chunks. A revision change not
+    // recorded here (map reload, restore) invalidates every chunk.
+    local_revision: u64,
+    base_revision: u64,
     // 0-based by `(z - 1)`; `None` means no direct tile has been inserted on that Z-level.
     levels: Vec<Option<ZLevelSoa>>,
     // Unusual DMM coordinates must not force huge largely empty allocations.
@@ -330,6 +354,31 @@ pub struct TurfGrid {
 }
 
 impl TurfGrid {
+    fn opacity_epoch(&self, revision: u64) -> u64 {
+        if self.local_revision == revision { self.base_revision } else { revision }
+    }
+
+    pub(crate) fn level_opacity_revision(&self, z: i32, revision: u64) -> u64 {
+        if !self.sparse.is_empty() { return revision; }
+        self.opacity_epoch(revision).max(self.level(z).map_or(0, |l| l.last_opacity_edit))
+    }
+
+    pub(crate) fn invalidate_opacity(&mut self, (x, y, z): Position, revision: u64) {
+        if self.local_revision != revision {
+            self.base_revision = self.opacity_epoch(revision.wrapping_sub(1)).max(1);
+            self.local_revision = revision;
+        }
+        if !Self::direct((x,y,z)) { return; }
+        let Some(level) = self.level_mut(z) else { return };
+        level.last_opacity_edit = revision;
+        let (x,y) = (x as usize, y as usize);
+        if x <= level.stride && y <= level.rows {
+            let ci = level.chunk_idx((x-1) >> CHUNK_SHIFT, (y-1) >> CHUNK_SHIFT);
+            level.chunk_opacity_rev[ci] = 0;
+        }
+    }
+
+
     #[inline]
     fn direct((x, y, z): Position) -> bool {
         (1..=MAX_DIRECT_XY as i32).contains(&x)
@@ -628,6 +677,7 @@ impl TurfGrid {
     /// all tiles in the chunk are clear (and synced at `opacity_rev`), or `None` if unsynced/OOB.
     #[inline]
     pub fn chunk_has_opaque(&self, z: i32, cx: i32, cy: i32, opacity_rev: u64) -> Option<bool> {
+        let opacity_rev = self.opacity_epoch(opacity_rev);
         if opacity_rev == 0 || !self.sparse.is_empty() || cx < 0 || cy < 0 {
             return None;
         }
@@ -666,6 +716,7 @@ impl TurfGrid {
         opacity_rev: u64,
         mut eval_tile: impl FnMut(ObjId) -> u8,
     ) -> bool {
+        let opacity_rev = self.opacity_epoch(opacity_rev);
         if opacity_rev == 0 || cx < 0 || cy < 0 {
             return false;
         }
@@ -823,6 +874,7 @@ impl TurfGrid {
     /// is already synchronized to `opacity_rev` and no sparse coordinates exist.
     #[inline]
     pub fn rect_opacity_synced(&self, z: i32, x0: i32, x1: i32, y0: i32, y1: i32, opacity_rev: u64) -> bool {
+        let opacity_rev = self.opacity_epoch(opacity_rev);
         if opacity_rev == 0 || !self.sparse.is_empty() || !(1..=MAX_DIRECT_Z as i32).contains(&z) {
             return false;
         }
@@ -911,8 +963,9 @@ impl TurfGrid {
             let row_base = ((y - 1) as usize) << level.stride_shift;
             let src = &level.turf_opacity[row_base + x_start_idx..row_base + x_start_idx + span];
             let dst_start = out.len();
-            out.resize(dst_start + span, 0);
-            opacity_to_clear_u8(src, &mut out[dst_start..dst_start + span]);
+            write_clear(src, &mut out.spare_capacity_mut()[..span]);
+            // SAFETY: the kernel initialized the entire reserved span.
+            unsafe { out.set_len(dst_start + span); }
             if right_pad > 0 {
                 out.resize(out.len() + right_pad, 1);
             }
@@ -983,11 +1036,13 @@ impl TurfGrid {
             let row_base = ((y - 1) as usize) << level.stride_shift;
             let src = &level.turf_opacity[row_base + x_start_idx..row_base + x_start_idx + span];
             let dst_clear = out_clear.len();
-            out_clear.resize(dst_clear + span, 0);
-            opacity_to_clear_u8(src, &mut out_clear[dst_clear..dst_clear + span]);
+            write_clear(src, &mut out_clear.spare_capacity_mut()[..span]);
+            // SAFETY: the kernel initialized the entire reserved span.
+            unsafe { out_clear.set_len(dst_clear + span); }
             let dst_turf = out_turf_opaque.len();
-            out_turf_opaque.resize(dst_turf + span, 0);
-            opacity_to_turf_opaque_u8(src, &mut out_turf_opaque[dst_turf..dst_turf + span]);
+            write_turf_opaque(src, &mut out_turf_opaque.spare_capacity_mut()[..span]);
+            // SAFETY: the kernel initialized the entire reserved span.
+            unsafe { out_turf_opaque.set_len(dst_turf + span); }
             if right_pad > 0 {
                 out_clear.resize(out_clear.len() + right_pad, 1);
                 out_turf_opaque.resize(out_turf_opaque.len() + right_pad, 0);
@@ -1025,6 +1080,22 @@ impl TurfGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opacity_edit_skips_unrelated_chunks_and_z_levels() {
+        let mut grid = TurfGrid::default();
+        for (id, x, z) in [(1, 1, 1), (2, 17, 1), (3, 1, 2)] {
+            grid.insert((x, 1, z), ObjId(id));
+            grid.sync_chunk_opacity(z, (x-1)/16, 0, 4, |_| 0);
+        }
+        grid.invalidate_opacity((1,1,1), 5);
+        assert_eq!(grid.level_opacity_revision(2, 5), 4);
+        assert!(!grid.rect_opacity_synced(1, 1, 1, 1, 1, 5));
+        assert!(grid.rect_opacity_synced(1, 17, 17, 1, 1, 5));
+        assert!(grid.rect_opacity_synced(2, 1, 1, 1, 1, 5));
+        grid.sync_chunk_opacity(2, 0, 0, 5, |_| panic!("unrelated Z rescan"));
+        assert!(!grid.rect_opacity_synced(2, 1, 1, 1, 1, 6));
+    }
 
     #[test]
     fn sparse_rows_and_overwritten_tiles_follow_coordinate_order() {

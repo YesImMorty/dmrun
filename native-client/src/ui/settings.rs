@@ -264,7 +264,7 @@ impl SettingsDrawerState {
                                     ui,
                                     locale.tr("渲染与网络", "Renderer & Network"),
                                     |ui| {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             for (preset, zh, en, tip_zh, tip_en) in [
                                                 (
                                                     GraphicsPreset::Performance,
@@ -274,18 +274,18 @@ impl SettingsDrawerState {
                                                     "Disables anti-aliasing, soft ray shadows, and GI while simplifying plane filters for low-VRAM or integrated GPUs.",
                                                 ),
                                                 (
-                                                    GraphicsPreset::CrispPixel,
+                                                    GraphicsPreset::Original,
                                                     "像素锐利",
-                                                    "Crisp Pixel",
+                                                    "Original",
                                                     "关闭抗锯齿与全局光照，保留原汁原味的锐利像素画面与最低 GPU 占用。",
                                                     "Nearest-neighbor crisp pixels with AA and GI off for classic SS13 clarity.",
                                                 ),
                                                 (
-                                                    GraphicsPreset::Balanced,
-                                                    "均衡",
-                                                    "Balanced",
-                                                    "启用线性滤波抗锯齿，兼顾柔和像素边缘与高帧率。",
-                                                    "Enables smooth linear filtering while keeping high frame rates.",
+                                                    GraphicsPreset::High,
+                                                    "高画质",
+                                                    "High",
+                                                    "启用平滑光照、锐利双线性缩放与轻微辉光。",
+                                                    "Smooth lighting, sharp bilinear scaling and subtle bloom.",
                                                 ),
                                                 (
                                                     GraphicsPreset::Ultra,
@@ -294,6 +294,7 @@ impl SettingsDrawerState {
                                                     "启用抗锯齿与 2D Radiance Cascades 实时全局光照，呈现柔和光线漫反射。",
                                                     "Enables anti-aliasing and real-time 2D Radiance Cascades Global Illumination.",
                                                 ),
+                                                (GraphicsPreset::Custom, "自定义", "Custom", "保留当前画质设置。", "Keep current graphics settings."),
                                             ] {
                                                 let selected = render_settings.preset == preset;
                                                 let btn = egui::Button::new(
@@ -315,25 +316,7 @@ impl SettingsDrawerState {
                                                     .on_hover_text(locale.tr(tip_zh, tip_en))
                                                     .clicked()
                                                 {
-                                                    render_settings.preset = preset;
-                                                    render_settings.anti_aliasing = !matches!(
-                                                        preset,
-                                                        GraphicsPreset::Performance
-                                                            | GraphicsPreset::CrispPixel
-                                                    );
-                                                    render_settings.radiance_cascades =
-                                                        matches!(preset, GraphicsPreset::Ultra);
-                                                    render_settings.reduce_plane_filters =
-                                                        matches!(preset, GraphicsPreset::Performance);
-                                                    if matches!(preset, GraphicsPreset::Performance)
-                                                    {
-                                                        render_settings.fog_of_war = false;
-                                                        render_settings.resolution_scale =
-                                                            render_settings.resolution_scale.min(1.0);
-                                                    } else if matches!(preset, GraphicsPreset::Ultra)
-                                                    {
-                                                        render_settings.fog_of_war = true;
-                                                    }
+                                                    render_settings.apply_preset(preset);
                                                     changed = true;
                                                 }
                                             }
@@ -447,15 +430,7 @@ impl SettingsDrawerState {
                                                 "Enable real-time 2D Radiance Cascades Global Illumination (press Ctrl+Alt+F8 in-game to toggle; off preserves classic lighting).",
                                             ),
                                         );
-                                        changed |= settings_checkbox(
-                                            ui,
-                                            &mut render_settings.anti_aliasing,
-                                            locale.tr("像素抗锯齿", "Anti-Aliasing"),
-                                            locale.tr(
-                                                "对地图与精灵纹理启用线性滤波平滑边缘；关闭时保持锐利的邻近像素采样。",
-                                                "Apply linear texture filtering to smooth sprite edges; disable for crisp nearest-neighbor pixels.",
-                                            ),
-                                        );
+                                        changed |= visual_controls(ui,*locale,render_settings);
                                         changed |= settings_checkbox(
                                             ui,
                                             &mut render_settings.smooth_camera,
@@ -485,13 +460,11 @@ impl SettingsDrawerState {
                                         );
                                         ui.horizontal(|ui| {
                                             ui.label(locale.tr("显卡偏好", "GPU Preference"));
-                                            let cur_pref =
-                                                crate::render::compositor::sanitize_gpu_preference(
-                                                    &render_settings.gpu_preference,
-                                                );
-                                            let pref_label = |p: &str| match p {
-                                                "low_power" => locale.tr("核显省电", "Low Power (iGPU)"),
-                                                "high_performance" => {
+                                            use dmrun_client_core::GpuPreference;
+                                            let cur_pref = render_settings.gpu_preference;
+                                            let pref_label = |p| match p {
+                                                GpuPreference::LowPower => locale.tr("核显省电", "Low Power (iGPU)"),
+                                                GpuPreference::HighPerformance => {
                                                     locale.tr("独显性能", "High Performance (dGPU)")
                                                 }
                                                 _ => locale.tr("自动", "Auto"),
@@ -500,7 +473,7 @@ impl SettingsDrawerState {
                                                 .selected_text(pref_label(cur_pref))
                                                 .show_ui(ui, |ui| {
                                                     for opt in
-                                                        ["auto", "low_power", "high_performance"]
+                                                        [GpuPreference::Auto, GpuPreference::LowPower, GpuPreference::HighPerformance]
                                                     {
                                                         if ui
                                                             .selectable_label(
@@ -510,7 +483,7 @@ impl SettingsDrawerState {
                                                             .clicked()
                                                         {
                                                             render_settings.gpu_preference =
-                                                                opt.to_string();
+                                                                opt;
                                                             changed = true;
                                                         }
                                                     }
@@ -1147,4 +1120,80 @@ mod tests {
         assert!(any_text(&output, "音频后端"));
         assert!(any_text(&output, "TGUI 后端"));
     }
+}
+
+fn visual_controls(ui: &mut egui::Ui, locale: UiLocale, render: &mut RenderSettings) -> bool {
+    use crate::render::{AntiAliasing, Bloom, MapScalingMode, Tonemap};
+    fn choices<T: PartialEq>(
+        ui: &mut egui::Ui,
+        name: &str,
+        value: &mut T,
+        options: impl IntoIterator<Item = (T, &'static str)>,
+    ) -> bool {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(name);
+            for (variant, label) in options {
+                changed |= ui.selectable_value(value, variant, label).changed();
+            }
+        });
+        changed
+    }
+    let off = locale.tr("关闭", "Off");
+    let mut changed = choices(
+        ui,
+        locale.tr("像素抗锯齿", "Anti-Aliasing"),
+        &mut render.anti_aliasing,
+        [
+            (AntiAliasing::Off, off),
+            (AntiAliasing::SharpBilinear, "Sharp bilinear"),
+            (AntiAliasing::XbrLite, "xBR-lite"),
+            (AntiAliasing::Smaa, "SMAA-lite"),
+        ],
+    );
+    ui.collapsing(locale.tr("高级图像设置", "Advanced graphics"), |ui| {
+        changed |= choices(
+            ui,
+            locale.tr("地图缩放", "Map scaling"),
+            &mut render.scaling_mode,
+            [
+                (MapScalingMode::Fit, locale.tr("适应", "Fit")),
+                (MapScalingMode::Integer, locale.tr("整数", "Integer")),
+                (MapScalingMode::Pixel, locale.tr("像素", "Pixel")),
+                (MapScalingMode::Stretch, locale.tr("拉伸", "Stretch")),
+            ],
+        );
+        changed |= choices(
+            ui,
+            locale.tr("辉光", "Bloom"),
+            &mut render.bloom,
+            [
+                (Bloom::Off, off),
+                (Bloom::Subtle, locale.tr("轻微", "Subtle")),
+                (Bloom::Medium, locale.tr("中等", "Medium")),
+            ],
+        );
+        changed |= choices(
+            ui,
+            locale.tr("色调映射", "Tone mapping"),
+            &mut render.tonemap,
+            [(Tonemap::Off, off), (Tonemap::Aces, "ACES")],
+        );
+        changed |= ui
+            .checkbox(
+                &mut render.smooth_lighting,
+                locale.tr("平滑光照", "Smooth lighting"),
+            )
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut render.sharpening, 0.0..=1.0).text("CAS"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut render.gi_intensity, 0.0..=1.5).text("GI"))
+            .changed();
+    });
+    if changed {
+        render.preset = GraphicsPreset::Custom;
+    }
+    changed
 }

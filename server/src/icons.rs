@@ -21,19 +21,45 @@ const CLEAR: RGBA = RGBA { r: 0, g: 0, b: 0, a: 0 };
 type Pixels = Rc<Vec<RGBA>>;
 
 type FrameDigest = [u8; 32];
+type FrameSlot<T> = Option<(Weak<Vec<RGBA>>, T)>;
 
 thread_local! {
-    // A weak identity neither retains pixels nor survives Rc::make_mut.
-    static FRAME_DIGESTS: RefCell<Vec<Option<(Weak<Vec<RGBA>>, FrameDigest)>>> =
+    // Cache only shared immutable frames. Unique frames remain directly writable.
+    static FRAME_DIGESTS: RefCell<Vec<FrameSlot<FrameDigest>>> =
         RefCell::new(vec![None; 4096]);
+    static MASKS: RefCell<Vec<FrameSlot<bool>>> =
+        RefCell::new(vec![None; 256]);
+}
+
+fn frame_slot(frame: &Pixels, len: usize) -> usize {
+    let addr = Rc::as_ptr(frame) as usize;
+    ((addr >> 4) ^ (addr >> 16)) % len
+}
+
+fn writable_pixels(frame: &mut Pixels) -> &mut Vec<RGBA> {
+    // A cached shared frame can become unique after other icons are dropped.
+    // Evict our weak keys before mutation to keep its Rc allocation in place.
+    if Rc::strong_count(frame) == 1 && Rc::weak_count(frame) != 0 {
+        fn forget<T>(slots: &mut [FrameSlot<T>], frame: &Pixels) {
+            let index = frame_slot(frame, slots.len());
+            if slots[index].as_ref().is_some_and(|(key, _)| key.as_ptr() == Rc::as_ptr(frame)) {
+                slots[index] = None;
+            }
+        }
+        FRAME_DIGESTS.with_borrow_mut(|slots| forget(slots, frame));
+        MASKS.with_borrow_mut(|slots| forget(slots, frame));
+    }
+    Rc::make_mut(frame)
 }
 
 fn frame_digest(frame: &Pixels) -> FrameDigest {
     use sha2::{Digest, Sha256};
+    if Rc::strong_count(frame) == 1 {
+        return Sha256::digest(lodepng::bytemuck::cast_slice::<RGBA, u8>(frame.as_slice())).into();
+    }
     let ptr = Rc::as_ptr(frame);
     FRAME_DIGESTS.with_borrow_mut(|slots| {
-        let address = ptr as usize;
-        let index = ((address >> 4) ^ (address >> 16)) % slots.len();
+        let index = frame_slot(frame, slots.len());
         let slot = &mut slots[index];
         if let Some((id, digest)) = slot {
             if id.as_ptr() == ptr { return *digest; }
@@ -177,7 +203,7 @@ impl Sprite {
             // batches in single precision, then handles its last 1..16 pixels
             // with extended precision. Half-integer products distinguish them.
             let batch_end = image.len().saturating_sub(1) / 16 * 16;
-            for (i, p) in Rc::make_mut(image).iter_mut().enumerate() {
+            for (i, p) in writable_pixels(image).iter_mut().enumerate() {
                 let [r, g, b] = std::array::from_fn(|c| {
                     let v = [p.r, p.g, p.b][c];
                     let product = if i < batch_end {
@@ -199,7 +225,7 @@ impl Sprite {
 
     pub fn map_pixels(&mut self, f: impl Fn(RGBA) -> RGBA) {
         for img in &mut self.images {
-            for p in Rc::make_mut(img) {
+            for p in writable_pixels(img) {
                 *p = f(*p);
             }
         }
@@ -551,14 +577,12 @@ fn over(top: RGBA, bottom: RGBA) -> RGBA {
 /// Loaded frames are immutable until detached by Rc::make_mut. Remember the
 /// mask classification without keeping its pixels alive.
 fn white_mask(frame: &Pixels) -> bool {
-    thread_local! {
-        static MASKS: RefCell<Vec<Option<(Weak<Vec<RGBA>>, bool)>>> =
-            RefCell::new(vec![None; 256]);
+    if Rc::strong_count(frame) == 1 {
+        return frame.iter().all(|p| *p == RGBA::new(255, 255, 255, 255));
     }
     let ptr = Rc::as_ptr(frame);
     MASKS.with_borrow_mut(|slots| {
-        let addr = ptr as usize;
-        let index = ((addr >> 4) ^ (addr >> 16)) % slots.len();
+        let index = frame_slot(frame, slots.len());
         if let Some((key, white)) = &slots[index] {
             if key.as_ptr() == ptr { return *white; }
         }
@@ -573,7 +597,7 @@ fn blend_image(dst: &mut Pixels, width: u32, src: &Pixels, sw: u32, mode: Blend,
         return;
     }
     transform_frame(dst, width, PixelOp::Blend(mode, sw, x, y), Some(src), |dst| {
-        blend_frame(Rc::make_mut(dst).as_mut_slice(), width, src, sw, mode, x, y);
+        blend_frame(writable_pixels(dst).as_mut_slice(), width, src, sw, mode, x, y);
     });
 }
 
@@ -1868,7 +1892,7 @@ impl Vm {
                         self.icon_mut(id).for_each(|s| {
                             for frame in &mut s.images {
                                 transform_frame(frame, s.w, op, None, |frame| {
-                                    for pixel in Rc::make_mut(frame) {
+                                    for pixel in writable_pixels(frame) {
                                         *pixel = blend_color(*pixel, c, mode);
                                     }
                                 });
@@ -1974,7 +1998,7 @@ impl Vm {
                 self.icon_mut(id).for_each(|s| {
                     let (w, h) = (s.w as i32, s.h as i32);
                     for img in &mut s.images {
-                        let img = Rc::make_mut(img);
+                        let img = writable_pixels(img);
                         for by in ly.max(1)..=hy.min(h) {
                             for bx in lx.max(1)..=hx.min(w) {
                                 img[((h - by) * w + bx - 1) as usize] = c;
@@ -2231,7 +2255,15 @@ mod pixel_tests {
     fn frame_digest_follows_a_write_to_a_unique_frame() {
         let mut frame = Rc::new(vec![CLEAR]);
         let before = frame_digest(&frame);
-        Rc::make_mut(&mut frame)[0].a = 255;
+        assert_eq!(Rc::weak_count(&frame), 0);
+        let shared = frame.clone();
+        assert_eq!(frame_digest(&shared), before);
+        assert!(!white_mask(&shared));
+        drop(shared);
+        let ptr = Rc::as_ptr(&frame);
+        writable_pixels(&mut frame)[0].a = 255;
+        assert_eq!(ptr, Rc::as_ptr(&frame));
+        assert_eq!(Rc::weak_count(&frame), 0);
         assert_ne!(frame_digest(&frame), before);
     }
 
@@ -2334,3 +2366,5 @@ mod pixel_tests {
         }
     }
 }
+
+pub(crate) fn reset_round(){PIXEL_CACHE.with_borrow_mut(|x|*x=Default::default());}

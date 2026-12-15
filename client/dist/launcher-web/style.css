@@ -3,7 +3,7 @@
  * palette from native-client/src/ui/theme.rs, shared across:
  *   1. Native Launcher & In-Game WebView Shell (`client/dist/native-shell/`)
  *   2. Standalone Web Launcher (`client/dist/launcher-web/`, dmrun.org)
- *   3. Web Game Client (`client/index.html`, mirrored inline for single-file bootstrap)
+ *   3. Web Game Client (`client/index.html`, bundled into entry.js)
  */
 
 :root,
@@ -3185,6 +3185,16 @@ button.dm-lbar-ver:hover {
     scroll-behavior: auto !important;
   }
 }
+
+.dm-replay-drop,.dm-replay-row,.dm-replay-refresh {
+  display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap;
+  width:100%; padding:18px; margin:8px 0; border:1px solid var(--line-2); color:var(--fg);
+  border-radius:12px; background:var(--panel); cursor:pointer; font:inherit;
+}
+.dm-replay-drop {justify-content:center; min-height:132px; border-style:dashed; color:var(--accent)}
+.dm-replay-refresh {width:auto; margin:20px 0; padding:9px 14px}
+.dm-replay-row span {color:var(--muted);font-variant-numeric:tabular-nums}
+:is(.dm-replay-drop,.dm-replay-row,.dm-replay-refresh):hover {border-color:var(--accent)}
 
 
 /* Full WebView Slide-Over Settings & Hardware Telemetry Drawer.

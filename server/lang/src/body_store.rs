@@ -35,6 +35,15 @@ impl Names {
         index
     }
 
+    fn shared_index(&mut self, word: &Ident2) -> usize {
+        self.ids.get(word).copied().unwrap_or_else(|| self.insert(word.clone()))
+    }
+
+    pub(crate) fn intern_shared(&mut self, word: &Ident2) -> Ident2 {
+        let index = self.shared_index(word);
+        self.words[index].clone()
+    }
+
     pub(crate) fn intern(&mut self, word: &str) -> Ident2 {
         let index = self.index(word);
         self.words[index].clone()
@@ -76,30 +85,18 @@ impl BodyExpr {
         if packed.is_empty() {
             return;
         }
-        let mut exprs = Vec::new();
-        {
-            let mut input = Reader {
-                bytes: &packed,
-                dictionary: &names.words,
-                location: 0,
-            };
-            while !input.bytes.is_empty() {
-                exprs.push(Expression::read(&mut input));
-            }
-        }
-        for expr in &mut exprs {
-            visit(expr);
-        }
         let mut bytes = Vec::with_capacity(packed.len());
-        let mut location = 0u64;
-        for expr in exprs {
-            let mut output = Writer {
-                bytes: &mut bytes,
-                names,
-                location,
-            };
+        let mut remaining = packed.as_ref();
+        let (mut read_loc, mut write_loc) = (0, 0);
+        while !remaining.is_empty() {
+            let mut input = Reader { bytes: remaining, dictionary: &names.words, location: read_loc };
+            let mut expr = Expression::read(&mut input);
+            remaining = &remaining[remaining.len() - input.bytes.len()..];
+            read_loc = input.location;
+            visit(&mut expr);
+            let mut output = Writer { bytes: &mut bytes, names, location: write_loc };
             expr.write(&mut output);
-            location = output.location;
+            write_loc = output.location;
         }
         *packed = bytes.into_boxed_slice();
     }
@@ -244,12 +241,7 @@ impl Codec for Location {
 
 impl Codec for Ident2 {
     fn write(&self, out: &mut Writer<'_>) {
-        let index = out
-            .names
-            .ids
-            .get(self)
-            .copied()
-            .unwrap_or_else(|| out.names.insert(self.clone()));
+        let index = out.names.shared_index(self);
         out.number(index as u64);
     }
     fn read(input: &mut Reader<'_>) -> Self {

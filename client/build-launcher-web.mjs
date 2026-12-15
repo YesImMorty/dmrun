@@ -73,3 +73,11 @@ const kb = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
 console.log(
   `build:launcher-web -> ${outdir} (index.html ${kb(htmlStat.size)}, app.js ${kb(jsStat.size)}, style.css ${kb(cssStat.size)})`,
 );
+
+// Ship the same GPU renderer in a disposable read-only game frame.
+await writeFile(resolve(outdir,'replay.html'),await readFile(resolve(clientDir,'index.html')));
+await build({
+  entryPoints:['entry.ts','atlas-inflate.ts'].map(n=>resolve(clientDir,'src',n)),
+  outdir:resolve(outdir,'dist'),bundle:true,format:'esm',loader:{'.css':'text'},target:'es2022',minify:true,
+});
+await copyFile(heroWebpSrc,resolve(outdir,'dist/hero-station.webp'));

@@ -38,27 +38,22 @@ const MAX_AUDIO_DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum concurrent audio HTTP downloads so sound bursts don't open dozens of TCP sockets.
 const MAX_CONCURRENT_AUDIO_HTTP: usize = 4;
 
-/// Default unoccluded low-pass cutoff frequency (Hz).
-pub const CLEAR_LOWPASS_HZ: f32 = 22_000.0;
-/// Muffled single-wall low-pass cutoff frequency (Hz).
-pub const SINGLE_WALL_LOWPASS_HZ: f32 = 900.0;
-/// Double-wall deep muffled low-pass cutoff frequency (Hz).
-pub const DOUBLE_WALL_LOWPASS_HZ: f32 = 480.0;
-/// Heavy multi-wall low-pass cutoff frequency (Hz).
-pub const HEAVY_WALL_LOWPASS_HZ: f32 = 260.0;
-/// Vacuum suit-conduction low-pass cutoff frequency (Hz).
-pub const VACUUM_LOWPASS_HZ: f32 = 350.0;
+pub use acoustics::{
+    CLEAR_LOWPASS_HZ, DOUBLE_WALL_LOWPASS_HZ, HEAVY_WALL_LOWPASS_HZ, SINGLE_WALL_LOWPASS_HZ,
+    VACUUM_LOWPASS_HZ,
+};
+use dmrun_client_core::acoustics;
 
 fn default_true() -> bool {
     true
 }
 
 fn default_occlusion_strength() -> f32 {
-    1.0
+    acoustics::AcousticSettings::default().occlusion_strength
 }
 
 fn default_reverb_amount() -> f32 {
-    0.35
+    acoustics::AcousticSettings::default().reverb_amount
 }
 
 /// Behavior for game audio when the desktop window loses focus or is minimized.
@@ -107,9 +102,135 @@ impl BackgroundAudio {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcousticHud {
+    #[default]
+    Off,
+    Minimal,
+    Accessibility,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AcousticPulseMsg {
+    pub sector: u8,
+    pub intensity: u8,
+    pub diffusion: u8,
+    pub category: &'static str,
+    pub duration_ms: u32,
+}
+
+const PULSE_WINDOW: Duration = Duration::from_millis(100);
+
+/// One fixed merge window per direction. Keep the strongest cue and never
+/// extend the deadline, even for a continuous stream of footsteps.
+#[derive(Default)]
+struct AcousticPulses {
+    merging: [Option<(Instant, AcousticPulseMsg)>; 8],
+    ready: [Option<AcousticPulseMsg>; 8],
+}
+
+impl AcousticPulses {
+    #[cfg(any(feature = "audio", test))]
+    fn played(
+        &mut self,
+        now: Instant,
+        cue: &SoundCue,
+        bus: AudioBus,
+        sink_gain: f32,
+        params: SpatialAcousticParams,
+        mode: AcousticHud,
+    ) {
+        let gain = sink_gain * params.gain;
+        let (dx, dy) = (cue.x, if cue.y != 0. { cue.y } else { cue.z });
+        if mode == AcousticHud::Off
+            || bus != AudioBus::Sfx
+            || !gain.is_finite()
+            || gain < 0.03
+            || cue.status & (SOUND_MUTE | SOUND_PAUSED | SOUND_UPDATE) != 0
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || (dx == 0. && dy == 0.)
+        {
+            return;
+        }
+        let Some(file) = cue.file.as_deref().filter(|f| !f.is_empty()) else {
+            return;
+        };
+        if file.split(['/', '\\', '_', '.', '-']).any(|part| {
+            [
+                "ui",
+                "interface",
+                "tgui",
+                "button",
+                "buttons",
+                "hud",
+                "music",
+                "lobby",
+            ]
+            .iter()
+            .any(|k| part.eq_ignore_ascii_case(k))
+        }) {
+            return;
+        }
+        let has = |key| contains_ascii_case_insensitive(file, key);
+        let category = match cue.category.as_deref() {
+            Some("ui" | "music" | "ambience") => return,
+            Some("alarm") => "alarm",
+            Some("footstep") => "footstep",
+            Some("impact") => "impact",
+            Some("sfx") => "sfx",
+            _ if has("alarm") || has("siren") => "alarm",
+            _ if has("footstep") || has("steps/") || has("step_") => "footstep",
+            _ if has("impact") || has("crash") || has("smash") => "impact",
+            _ => "sfx",
+        };
+        let duration_ms = match category {
+            "alarm" => 900,
+            "footstep" => 350,
+            _ => 600,
+        };
+        let sector = ((dx.atan2(dy) / (PI / 4.)).round() as i32).rem_euclid(8) as usize;
+        let msg = AcousticPulseMsg {
+            sector: sector as u8,
+            intensity: (gain.clamp(0., 1.) * 255.).round() as u8,
+            diffusion: (params.walls_occluded.min(8) * 24 + 63 * u32::from(params.in_vacuum)) as u8,
+            category,
+            duration_ms,
+        };
+        let slot = &mut self.merging[sector];
+        if let Some((start, prev)) = slot {
+            if now.saturating_duration_since(*start) < PULSE_WINDOW {
+                if msg.intensity > prev.intensity {
+                    prev.category = msg.category;
+                }
+                prev.intensity = prev.intensity.max(msg.intensity);
+                prev.diffusion = prev.diffusion.max(msg.diffusion);
+                prev.duration_ms = prev.duration_ms.max(msg.duration_ms);
+                return;
+            }
+            self.ready[sector] = Some(*prev);
+        }
+        *slot = Some((now, msg));
+    }
+
+    fn drain(&mut self, now: Instant, mut send: impl FnMut(AcousticPulseMsg)) {
+        for (ready, slot) in self.ready.iter_mut().zip(&mut self.merging) {
+            if let Some(msg) = ready.take() {
+                send(msg);
+            }
+            if slot.is_some_and(|(at, _)| now.saturating_duration_since(at) >= PULSE_WINDOW) {
+                send(slot.take().unwrap().1);
+            }
+        }
+    }
+}
+
 /// 4-bus mixer & 3A spatial acoustics configuration controlled from the Settings & Telemetry drawer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioMixerConfig {
+    #[serde(default, alias = "acousticHud")]
+    pub acoustic_hud: AcousticHud,
     pub master: f32,
     pub music: f32,
     pub sfx: f32,
@@ -135,6 +256,7 @@ pub type AudioConfig = AudioMixerConfig;
 impl Default for AudioMixerConfig {
     fn default() -> Self {
         Self {
+            acoustic_hud: AcousticHud::Off,
             master: 0.85,
             music: 0.70,
             sfx: 0.90,
@@ -256,204 +378,62 @@ pub struct AcousticGrid {
     pub cy: i32,
     pub rx: i32,
     pub ry: i32,
-    cols: usize,
-    rows: usize,
-    opaque: Vec<bool>,
-    vacuum: Vec<bool>,
-    has_turf: Vec<bool>,
+    grid: acoustics::AcousticGrid,
+}
+
+impl std::ops::Deref for AcousticGrid {
+    type Target = acoustics::AcousticGrid;
+    fn deref(&self) -> &Self::Target {
+        &self.grid
+    }
+}
+impl std::ops::DerefMut for AcousticGrid {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.grid
+    }
 }
 
 impl AcousticGrid {
     pub fn new(cx: i32, cy: i32, rx: i32, ry: i32) -> Self {
-        let rx = rx.max(0);
-        let ry = ry.max(0);
-        let cols = (2 * rx + 1) as usize;
-        let rows = (2 * ry + 1) as usize;
-        let total = cols * rows;
         Self {
             cx,
             cy,
             rx,
             ry,
-            cols,
-            rows,
-            opaque: vec![false; total],
-            vacuum: vec![false; total],
-            has_turf: vec![false; total],
+            grid: acoustics::AcousticGrid::new(cx, cy, rx, ry),
         }
     }
 
-    /// Build an `AcousticGrid` directly from a `DecodedView` (`sight_turf_opaque` / legacy
-    /// `sight_opaque` + visible turfs).
     pub fn from_view(view: &DecodedView) -> Self {
-        let mut grid = Self::new(view.cx, view.cy, view.rx, view.ry);
-
-        // 1. Unpack bottom-up `sight_turf_opaque` hex bitset (falling back to legacy
-        //    `sight_opaque`) into wall opacity so opaque smoke never acts as concrete walls.
-        let total = grid.cols * grid.rows;
-        let expected_hex = total.div_ceil(4);
-        let turf_opaque_hex = view
-            .sight_turf_opaque
-            .as_deref()
-            .filter(|h| h.len() == expected_hex)
-            .or(view.sight_opaque.as_deref());
-        if let Some(opaque_hex) = turf_opaque_hex {
-            if opaque_hex.len() == expected_hex {
-                let bytes = opaque_hex.as_bytes();
-                for i in 0..total {
-                    let nib = hex_nibble(bytes[i >> 2]);
-                    let bit = 1u8 << (i & 3);
-                    if (nib & bit) != 0 {
-                        grid.opaque[i] = true;
-                    }
-                }
-            }
-        }
-
-        // 2. Scan visible turfs (`rank == 0`) to classify walls & space/vacuum turfs
-        //    using zero-allocation ASCII case-insensitive matching.
-        for atom in &view.atoms {
-            if atom.rank != 0 {
-                continue;
-            }
-            let Some(idx) = grid.cell_index(atom.x, atom.y) else {
-                continue;
-            };
-            grid.has_turf[idx] = true;
-
-            let name = atom.name.as_str();
+        let (cx, cy, rx, ry) = (view.cx, view.cy, view.rx, view.ry);
+        let mut grid = acoustics::AcousticGrid::from_masks(
+            cx,
+            cy,
+            rx,
+            ry,
+            view.sight_turf_opaque.as_deref(),
+            view.sight_opaque.as_deref(),
+            None,
+        );
+        // The wire view supplies space as ordinary turf appearances.
+        for atom in view.atoms.iter().filter(|atom| atom.rank == 0) {
+            let name = atom.name.as_ref();
             let icon = atom.app.i.as_deref().unwrap_or("");
             let state = atom.app.s.as_deref().unwrap_or("");
 
             if is_space_turf(name, icon, state) {
-                grid.vacuum[idx] = true;
+                grid.set_vacuum(atom.x, atom.y, true);
             } else if is_opaque_wall_turf(name, icon, state) {
-                grid.opaque[idx] = true;
+                grid.set_opaque(atom.x, atom.y, true);
             }
         }
-
-        grid
-    }
-
-    #[inline]
-    fn cell_index(&self, x: i32, y: i32) -> Option<usize> {
-        let gx = x - (self.cx - self.rx);
-        let gy = y - (self.cy - self.ry);
-        if gx < 0 || gy < 0 || (gx as usize) >= self.cols || (gy as usize) >= self.rows {
-            return None;
+        Self {
+            cx,
+            cy,
+            rx,
+            ry,
+            grid,
         }
-        Some((gy as usize) * self.cols + (gx as usize))
-    }
-
-    pub fn set_opaque(&mut self, x: i32, y: i32, opaque: bool) {
-        if let Some(idx) = self.cell_index(x, y) {
-            self.opaque[idx] = opaque;
-            self.has_turf[idx] = true;
-        }
-    }
-
-    pub fn set_vacuum(&mut self, x: i32, y: i32, vacuum: bool) {
-        if let Some(idx) = self.cell_index(x, y) {
-            self.vacuum[idx] = vacuum;
-            self.has_turf[idx] = true;
-        }
-    }
-
-    pub fn is_opaque(&self, x: i32, y: i32) -> bool {
-        self.cell_index(x, y).is_some_and(|i| self.opaque[i])
-    }
-
-    pub fn is_vacuum(&self, x: i32, y: i32) -> bool {
-        self.cell_index(x, y).is_some_and(|i| self.vacuum[i])
-    }
-
-    /// Estimate local indoor enclosure (`0.0` = open plaza/space, `1.0` = tight corridor)
-    /// by sampling surrounding tiles within radius 2 around listener and source.
-    fn estimate_enclosure(&self, lx: i32, ly: i32, sx: i32, sy: i32) -> f32 {
-        let mut wall_hits = 0u32;
-        let mut samples = 0u32;
-        for &(px, py) in &[(lx, ly), (sx, sy)] {
-            for dy in -2..=2 {
-                for dx in -2..=2 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    if let Some(idx) = self.cell_index(px + dx, py + dy) {
-                        samples += 1;
-                        if self.opaque[idx] {
-                            wall_hits += 1;
-                        }
-                    }
-                }
-            }
-        }
-        if samples == 0 {
-            0.25
-        } else {
-            ((wall_hits as f32 / samples as f32) * 2.4).clamp(0.0, 1.0)
-        }
-    }
-
-    /// 2D Amanatides-Woo grid DDA raycast from `(listener_x, listener_y)` to `(source_x, source_y)`.
-    /// Returns `(walls_occluded, crosses_vacuum)`.
-    pub fn raycast_occlusion(&self, lx: i32, ly: i32, sx: i32, sy: i32) -> (u32, bool) {
-        let mut crosses_vacuum = self.is_vacuum(lx, ly) || self.is_vacuum(sx, sy);
-        if lx == sx && ly == sy {
-            return (0, crosses_vacuum);
-        }
-
-        let dx = (sx - lx) as f32;
-        let dy = (sy - ly) as f32;
-        let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
-        let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
-
-        let t_delta_x = if dx != 0.0 { (1.0 / dx).abs() } else { f32::INFINITY };
-        let t_delta_y = if dy != 0.0 { (1.0 / dy).abs() } else { f32::INFINITY };
-
-        // Start from tile center (lx + 0.5, ly + 0.5): first boundary is 0.5 tiles away.
-        let mut t_max_x = if step_x != 0 { 0.5 * t_delta_x } else { f32::INFINITY };
-        let mut t_max_y = if step_y != 0 { 0.5 * t_delta_y } else { f32::INFINITY };
-
-        let mut cx = lx;
-        let mut cy = ly;
-        let mut walls = 0u32;
-        let max_steps = ((sx - lx).abs() + (sy - ly).abs() + 4).min(128) as usize;
-
-        for _ in 0..max_steps {
-            if cx == sx && cy == sy {
-                break;
-            }
-            if t_max_x < t_max_y {
-                cx += step_x;
-                t_max_x += t_delta_x;
-            } else if t_max_y < t_max_x {
-                cy += step_y;
-                t_max_y += t_delta_y;
-            } else {
-                // Exact corner crossing: step both axes and inspect corner neighbors.
-                let next_x = cx + step_x;
-                let next_y = cy + step_y;
-                if self.is_opaque(next_x, cy) && self.is_opaque(cx, next_y) {
-                    walls += 1;
-                }
-                cx = next_x;
-                cy = next_y;
-                t_max_x += t_delta_x;
-                t_max_y += t_delta_y;
-            }
-
-            if cx == sx && cy == sy {
-                break;
-            }
-            if self.is_opaque(cx, cy) {
-                walls += 1;
-            }
-            if self.is_vacuum(cx, cy) {
-                crosses_vacuum = true;
-            }
-        }
-
-        (walls, crosses_vacuum)
     }
 }
 
@@ -486,9 +466,9 @@ impl AcousticGridSignature {
             h.wrapping_mul(FNV_PRIME)
         }
 
-        let cols = (2 * view.rx + 1).max(1) as usize;
-        let rows = (2 * view.ry + 1).max(1) as usize;
-        let expected_hex = (cols * rows).div_ceil(4);
+        let cols = (2 * i64::from(view.rx) + 1).max(1) as usize;
+        let rows = (2 * i64::from(view.ry) + 1).max(1) as usize;
+        let expected_hex = cols.saturating_mul(rows).div_ceil(4);
         let effective_opaque = view
             .sight_turf_opaque
             .as_deref()
@@ -584,16 +564,6 @@ fn is_opaque_wall_turf(name: &str, icon: &str, state: &str) -> bool {
         || starts_with_ascii_case_insensitive(state, "rwall")
 }
 
-#[inline]
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
-
 /// Compute 3A spatial acoustic parameters by raycasting `(listener_x, listener_y) -> (source_x, source_y)`
 /// through the visible `AcousticGrid`.
 pub fn compute_spatial_acoustics(
@@ -605,73 +575,42 @@ pub fn compute_spatial_acoustics(
     falloff: f32,
     config: &AudioMixerConfig,
 ) -> SpatialAcousticParams {
-    let dx = (source_x - listener_x) as f32;
-    let dy = (source_y - listener_y) as f32;
-    let dist = dx.hypot(dy);
-    let pan = if dist > 0.001 {
-        (dx / (dist + 1.5)).clamp(-1.0, 1.0)
-    } else {
-        0.0
+    let listener = (listener_x, listener_y);
+    let source = (source_x, source_y);
+    let settings = acoustics::AcousticSettings {
+        occlusion_strength: config.occlusion_strength,
+        reverb_amount: config.reverb_amount,
     };
-
+    let result = acoustics::compute_with_settings(grid, listener, source, falloff, settings);
+    // Native exposes signed pan to the mixer and supports BYOND cue overrides.
+    let pan = (result.pan_r.atan2(result.pan_l) / std::f32::consts::FRAC_PI_4 - 1.).clamp(-1., 1.);
     if !config.spatial_acoustics {
         return SpatialAcousticParams {
-            gain: 1.0,
             pan,
-            lowpass_cutoff_hz: CLEAR_LOWPASS_HZ,
-            reverb_mix: 0.0,
-            vacuum_attenuation: 1.0,
-            walls_occluded: 0,
-            in_vacuum: false,
+            ..SpatialAcousticParams::clear()
         };
     }
 
-    let (walls_occluded, in_vacuum) = grid.raycast_occlusion(listener_x, listener_y, source_x, source_y);
-    let falloff_eff = if falloff > 0.0 { falloff } else { 1.0 };
-    let dist_gain = (1.0 / (1.0 + (dist / (3.0 * falloff_eff)).powf(1.35))).clamp(0.04, 1.0);
-
-    let strength = config.occlusion_strength.clamp(0.0, 1.0);
-    let (wall_cutoff_hz, wall_gain) = if walls_occluded == 0 {
-        (CLEAR_LOWPASS_HZ, 1.0)
+    // The core returns combined gain. Only disambiguate vacuum from heavy
+    // walls for telemetry on paths at or below the vacuum cutoff.
+    let in_vacuum = result.lowpass_cutoff_hz <= VACUUM_LOWPASS_HZ
+        && grid
+            .raycast_occlusion(listener_x, listener_y, source_x, source_y)
+            .1;
+    let vacuum_attenuation = if in_vacuum {
+        let adjacent = source_x.abs_diff(listener_x) <= 1 && source_y.abs_diff(listener_y) <= 1;
+        let transmission = if adjacent { 0.18 } else { 0.04 };
+        1. - settings.occlusion_strength.clamp(0., 1.) * (1. - transmission)
     } else {
-        let target_hz = match walls_occluded {
-            1 => SINGLE_WALL_LOWPASS_HZ,
-            2 => DOUBLE_WALL_LOWPASS_HZ,
-            _ => HEAVY_WALL_LOWPASS_HZ,
-        };
-        let cutoff = (CLEAR_LOWPASS_HZ.ln() * (1.0 - strength) + target_hz.ln() * strength).exp();
-        let raw_atten = 0.42_f32.powi(walls_occluded.min(6) as i32);
-        let gain = (1.0 - strength * (1.0 - raw_atten)).clamp(0.05, 1.0);
-        (cutoff, gain)
+        1.
     };
-
-    let (vacuum_attenuation, lowpass_cutoff_hz) = if in_vacuum {
-        let vac_atten = if dist <= 1.5 { 0.18 } else { 0.04 };
-        let vac_atten = 1.0 - strength * (1.0 - vac_atten);
-        let cutoff = wall_cutoff_hz.min(VACUUM_LOWPASS_HZ);
-        (vac_atten.clamp(0.02, 1.0), cutoff)
-    } else {
-        (1.0, wall_cutoff_hz)
-    };
-
-    let reverb_mix = if in_vacuum {
-        0.0
-    } else {
-        let enclosure = grid.estimate_enclosure(listener_x, listener_y, source_x, source_y);
-        let dist_factor = (dist / 10.0).clamp(0.0, 1.0);
-        (config.reverb_amount.clamp(0.0, 1.0) * (0.08 + 0.34 * dist_factor) * (0.45 + 0.55 * enclosure))
-            .clamp(0.0, 0.65)
-    };
-
-    let gain = (dist_gain * wall_gain * vacuum_attenuation).clamp(0.0, 1.0);
-
     SpatialAcousticParams {
-        gain,
+        gain: result.occlusion_gain,
         pan,
-        lowpass_cutoff_hz,
-        reverb_mix,
+        lowpass_cutoff_hz: result.lowpass_cutoff_hz,
+        reverb_mix: result.reverb_mix,
         vacuum_attenuation,
-        walls_occluded,
+        walls_occluded: result.wall_hits,
         in_vacuum,
     }
 }
@@ -719,8 +658,8 @@ pub fn compute_cue_acoustics(
         grid,
         grid.cx,
         grid.cy,
-        grid.cx + rel_x,
-        grid.cy + rel_y,
+        grid.cx.saturating_add(rel_x),
+        grid.cy.saturating_add(rel_y),
         cue.falloff,
         config,
     );
@@ -845,7 +784,8 @@ pub struct SpatialDspProcessor {
     params: SpatialAcousticParams,
     lpf_l: BiquadLowPass,
     lpf_r: BiquadLowPass,
-    reverb: HallwayReverb,
+    reverb: Option<HallwayReverb>,
+    pan: [f32; 2],
 }
 
 impl SpatialDspProcessor {
@@ -856,15 +796,25 @@ impl SpatialDspProcessor {
             params,
             lpf_l: BiquadLowPass::new(sr_f, params.lowpass_cutoff_hz),
             lpf_r: BiquadLowPass::new(sr_f, params.lowpass_cutoff_hz),
-            reverb: HallwayReverb::new(sample_rate),
+            reverb: (params.reverb_mix > 0.001).then(|| HallwayReverb::new(sample_rate)),
+            pan: Self::pan_gains(params.pan),
         }
     }
 
     pub fn set_params(&mut self, params: SpatialAcousticParams) {
         self.params = params;
+        self.pan = Self::pan_gains(params.pan);
+        if params.reverb_mix > 0.001 && self.reverb.is_none() {
+            self.reverb = Some(HallwayReverb::new(self.sample_rate));
+        }
         let sr_f = self.sample_rate as f32;
         self.lpf_l.set_cutoff(sr_f, params.lowpass_cutoff_hz);
         self.lpf_r.set_cutoff(sr_f, params.lowpass_cutoff_hz);
+    }
+
+    fn pan_gains(pan: f32) -> [f32; 2] {
+        let (r, l) = ((pan.clamp(-1., 1.) + 1.) * 0.25 * PI).sin_cos();
+        [l * std::f32::consts::SQRT_2, r * std::f32::consts::SQRT_2]
     }
 
     pub fn params(&self) -> SpatialAcousticParams {
@@ -875,15 +825,18 @@ impl SpatialDspProcessor {
     /// hallway reverb, constant-power stereo panning, and gain attenuation.
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let fl = self.lpf_l.process(left);
-        let fr = self.lpf_r.process(right);
-        let (rl, rr) = self.reverb.process_stereo(fl, fr, self.params.reverb_mix);
-
-        // Constant-power pan law (`-1.0` left .. `+1.0` right).
-        let angle = (self.params.pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * PI;
-        let pan_l = angle.cos() * std::f32::consts::SQRT_2;
-        let pan_r = angle.sin() * std::f32::consts::SQRT_2;
-
+        let (fl, fr) = if self.params.lowpass_cutoff_hz >= CLEAR_LOWPASS_HZ {
+            (left, right)
+        } else {
+            (self.lpf_l.process(left), self.lpf_r.process(right))
+        };
+        let (rl, rr) = match &mut self.reverb {
+            Some(r) if self.params.reverb_mix > 0.001 => {
+                r.process_stereo(fl, fr, self.params.reverb_mix)
+            }
+            _ => (fl, fr),
+        };
+        let [pan_l, pan_r] = self.pan;
         let g = self.params.gain;
         (
             (rl * pan_l * g).clamp(-1.0, 1.0),
@@ -1867,10 +1820,15 @@ struct PreparedRodioStream {
 }
 
 #[cfg(feature = "audio")]
+enum PreparedAudio {
+    Stream(PreparedRodioStream),
+    Tracker(Box<ProTrackerSource>, f64),
+}
+#[cfg(feature = "audio")]
 struct DecodedStreamReady {
     pending: PendingSoundCue,
     file_key: String,
-    result: Result<PreparedRodioStream, String>,
+    result: Result<PreparedAudio, String>,
 }
 
 fn prepare_fetched_entry(key: &str, bytes: Vec<u8>) -> Result<CachedSoundEntry, String> {
@@ -1935,6 +1893,7 @@ pub trait AudioEngine: Send {
 /// `offset`/`wait` queueing, `SoundQuery`, pure-Rust ProTracker `.mod` playback, and 3A voxel
 /// wall-occlusion spatial acoustics.
 pub struct AudioHost {
+    pulses: AcousticPulses,
     channels: HashMap<i32, ActiveChannel>,
     channel_queues: HashMap<i32, VecDeque<SoundCue>>,
     known_durations: HashMap<String, (f64, u32)>,
@@ -2002,6 +1961,7 @@ impl AudioHost {
         #[cfg(feature = "audio")]
         let (decode_tx, decode_rx) = mpsc::channel();
         Self {
+            pulses: AcousticPulses::default(),
             channels: HashMap::new(),
             channel_queues: HashMap::new(),
             known_durations: HashMap::new(),
@@ -2077,6 +2037,7 @@ impl AudioHost {
         self.endpoint = None;
         self.rt = None;
         self.stop_all();
+        self.acoustic_grid = None;
         self.last_acoustic_grid_sig = None;
         self.in_flight.clear();
         self.failed_files.clear();
@@ -2193,7 +2154,8 @@ impl AudioHost {
             }
             next_cue.channel = chan_id;
             next_cue.wait = false;
-            self.start_channel_cue(&next_cue, mixer);
+            let acoustics = compute_cue_acoustics(self.acoustic_grid.as_ref(), &next_cue, mixer);
+            self.start_channel_cue(&next_cue, mixer, acoustics);
             return true;
         }
         self.channels.remove(&chan_id);
@@ -2452,7 +2414,18 @@ impl AudioHost {
                     pending.cue = ch.cue.clone();
                     pending.cue.file = Some(ch.file.clone());
                     pending.cue.offset = offset;
-                    self.attach_prepared_stream(&pending, &ready.file_key, prepared, mixer);
+                    match prepared {
+                        PreparedAudio::Stream(stream) => {
+                            self.attach_prepared_stream(&pending, &ready.file_key, stream, mixer)
+                        }
+                        PreparedAudio::Tracker(source, offset) => {
+                            let dur = source.total_duration_secs();
+                            if dur > 0. {
+                                self.register_known_duration(&ready.file_key, dur, MOD_SAMPLE_RATE);
+                            }
+                            self.play_protracker_module(&pending, *source, offset, mixer);
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::debug!("Failed decoding audio stream '{}': {err}", ready.file_key);
@@ -2662,6 +2635,14 @@ impl AudioHost {
             }
         }
         self.sinks.insert(pending.chan_id, sink);
+        self.pulses.played(
+            Instant::now(),
+            &pending.cue,
+            pending.bus,
+            sink_vol,
+            pending.dsp_control.params(),
+            mixer.acoustic_hud,
+        );
     }
 
     fn dispatch_raw_stream_playback(
@@ -2675,16 +2656,13 @@ impl AudioHost {
         let file_key = normalize_sound_path(file_name);
 
         // Pure-Rust ProTracker `.mod` path works unconditionally for duration probing & audio playback.
+        #[cfg(not(feature = "audio"))]
         if is_protracker_mod(&file_key) {
             match ProTrackerModule::parse(bytes.as_ref()) {
                 Ok(module) => {
                     let dur = module.estimated_duration_secs();
                     if dur > 0.0 {
                         self.register_known_duration(&file_key, dur, MOD_SAMPLE_RATE);
-                    }
-                    #[cfg(feature = "audio")]
-                    {
-                        self.play_protracker_module(pending, Arc::new(module), mixer);
                     }
                     return;
                 }
@@ -2713,34 +2691,55 @@ impl AudioHost {
             let work = move || {
                 use rodio::Source;
                 let is_ogg = is_ogg_audio(&key_owned, bytes.as_ref());
-                let result = decode_rodio_safe(bytes).map(|mut decoder| {
-                    let sample_rate = decoder.sample_rate();
-                    let duration_secs = decoder.total_duration().map(|d| d.as_secs_f64());
-                    let raw_offset = finite_nonneg_offset(pending_owned.cue.offset);
-                    let effective_offset = match duration_secs {
-                        Some(dur) if dur > 0.0 && pending_owned.cue.repeat != 0 => raw_offset % dur,
-                        _ => raw_offset,
-                    };
-                    let seek_done = if effective_offset > 0.001
-                        && duration_secs.is_none_or(|dur| dur <= 0.0 || effective_offset < dur)
-                    {
-                        try_seek_decoder_safe(
-                            &mut decoder,
-                            Duration::from_secs_f64(effective_offset),
-                            !is_ogg,
-                        )
-                    } else {
-                        true
-                    };
-                    PreparedRodioStream {
-                        decoder,
-                        sample_rate,
-                        duration_secs,
-                        effective_offset,
-                        seek_done,
-                        is_ogg,
-                    }
-                });
+                let result = if is_protracker_mod(&key_owned) {
+                    ProTrackerModule::parse(&bytes).map(|module| {
+                        let repeat = pending_owned.cue.repeat != 0;
+                        let mut tracker = ProTrackerSource::new(Arc::new(module), repeat);
+                        let duration = tracker.total_duration_secs();
+                        let mut offset = finite_nonneg_offset(pending_owned.cue.offset);
+                        if repeat && duration > 0. {
+                            offset %= duration;
+                        }
+                        if offset > 0.001 {
+                            tracker.seek_seconds(offset);
+                        }
+                        PreparedAudio::Tracker(Box::new(tracker), offset)
+                    })
+                } else {
+                    decode_rodio_safe(bytes)
+                        .map(|mut decoder| {
+                            let sample_rate = decoder.sample_rate();
+                            let duration_secs = decoder.total_duration().map(|d| d.as_secs_f64());
+                            let raw_offset = finite_nonneg_offset(pending_owned.cue.offset);
+                            let effective_offset = match duration_secs {
+                                Some(dur) if dur > 0.0 && pending_owned.cue.repeat != 0 => {
+                                    raw_offset % dur
+                                }
+                                _ => raw_offset,
+                            };
+                            let seek_done = if effective_offset > 0.001
+                                && duration_secs
+                                    .is_none_or(|dur| dur <= 0.0 || effective_offset < dur)
+                            {
+                                try_seek_decoder_safe(
+                                    &mut decoder,
+                                    Duration::from_secs_f64(effective_offset),
+                                    !is_ogg,
+                                )
+                            } else {
+                                true
+                            };
+                            PreparedRodioStream {
+                                decoder,
+                                sample_rate,
+                                duration_secs,
+                                effective_offset,
+                                seek_done,
+                                is_ogg,
+                            }
+                        })
+                        .map(PreparedAudio::Stream)
+                };
                 let _ = tx.send(DecodedStreamReady {
                     pending: pending_owned,
                     file_key: key_owned,
@@ -2841,31 +2840,29 @@ impl AudioHost {
             }
         }
         self.sinks.insert(pending.chan_id, sink);
+        self.pulses.played(
+            Instant::now(),
+            &pending.cue,
+            pending.bus,
+            sink_vol,
+            pending.dsp_control.params(),
+            mixer.acoustic_hud,
+        );
     }
 
     #[cfg(feature = "audio")]
     fn play_protracker_module(
         &mut self,
         pending: &PendingSoundCue,
-        module: Arc<ProTrackerModule>,
+        tracker: ProTrackerSource,
+        effective_offset: f64,
         mixer: &AudioMixerConfig,
     ) {
         if !self.output.ready() {
             return;
         }
-        let mut tracker = ProTrackerSource::new(module, pending.cue.repeat != 0);
         let dur = tracker.total_duration_secs();
-        let raw_offset = finite_nonneg_offset(pending.cue.offset);
-        let effective_offset = if dur > 0.0 && pending.cue.repeat != 0 {
-            raw_offset % dur
-        } else {
-            raw_offset
-        };
-        if effective_offset > 0.001 {
-            tracker.seek_seconds(effective_offset);
-        }
-        let spatial =
-            SpatialRodioSource::with_control(tracker, Arc::clone(&pending.dsp_control));
+        let spatial = SpatialRodioSource::with_control(tracker, Arc::clone(&pending.dsp_control));
         let Some(sink) = self.output.sink() else {
             return;
         };
@@ -2893,6 +2890,30 @@ impl AudioHost {
             ch.mark = Instant::now();
         }
         self.sinks.insert(pending.chan_id, sink);
+        self.pulses.played(
+            Instant::now(),
+            &pending.cue,
+            pending.bus,
+            sink_vol,
+            pending.dsp_control.params(),
+            mixer.acoustic_hud,
+        );
+    }
+
+    pub fn drain_acoustic_pulses(
+        &mut self,
+        mixer: &AudioMixerConfig,
+        send: impl FnMut(AcousticPulseMsg),
+    ) {
+        if mixer.muted
+            || mixer.acoustic_hud == AcousticHud::Off
+            || mixer.sfx <= 0.
+            || mixer.master <= 0.
+        {
+            self.pulses = AcousticPulses::default();
+        } else {
+            self.pulses.drain(Instant::now(), send);
+        }
     }
 
     pub fn active_channel_list(&self) -> Vec<&ActiveChannel> {
@@ -3064,15 +3085,15 @@ impl AudioHost {
             return acoustics;
         }
 
-        self.start_channel_cue(cue, mixer)
+        self.start_channel_cue(cue, mixer, acoustics)
     }
 
     fn start_channel_cue(
         &mut self,
         cue: &SoundCue,
         mixer: &AudioMixerConfig,
+        acoustics: SpatialAcousticParams,
     ) -> SpatialAcousticParams {
-        let acoustics = compute_cue_acoustics(self.acoustic_grid.as_ref(), cue, mixer);
         let bus = classify_sound_bus(cue);
         let chan_id = if cue.channel != 0 {
             cue.channel
@@ -3206,7 +3227,6 @@ impl AudioHost {
 
         let file_key = normalize_sound_path(cue.file.as_deref().unwrap_or(""));
         if is_protracker_mod(&file_key) {
-            let module = Arc::new(ProTrackerModule::parse(&bytes)?);
             let pending = PendingSoundCue {
                 chan_id,
                 seq: *self.channel_seq.get(&chan_id).unwrap_or(&0),
@@ -3214,7 +3234,7 @@ impl AudioHost {
                 bus: classify_sound_bus(cue),
                 dsp_control: control,
             };
-            self.play_protracker_module(&pending, module, mixer);
+            self.dispatch_raw_stream_playback(&pending, bytes.into(), mixer);
             return Ok(acoustics);
         }
 
@@ -3236,11 +3256,12 @@ impl AudioHost {
         let bus = classify_sound_bus(cue);
         let muted = (cue.status & SOUND_MUTE) != 0;
         let paused = (cue.status & SOUND_PAUSED) != 0;
-        sink.set_volume(if muted {
+        let sink_gain = if muted {
             0.0
         } else {
             self.effective_channel_gain(mixer, bus, cue.volume)
-        });
+        };
+        sink.set_volume(sink_gain);
         let speed = playback_rate_of(cue.frequency, sample_rate);
         if (speed - 1.0).abs() > 1e-3 {
             sink.set_speed(speed);
@@ -3284,6 +3305,14 @@ impl AudioHost {
         } else {
             sink.detach();
         }
+        self.pulses.played(
+            Instant::now(),
+            cue,
+            bus,
+            sink_gain,
+            acoustics,
+            mixer.acoustic_hud,
+        );
         Ok(acoustics)
     }
 }
@@ -3324,6 +3353,7 @@ impl AudioEngine for AudioHost {
     }
 
     fn stop_all(&mut self) {
+        self.pulses = AcousticPulses::default();
         self.channels.clear();
         self.channel_queues.clear();
         self.channel_seq.clear();
@@ -3358,6 +3388,188 @@ impl AudioEngine for AudioHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acoustic_pulses_compass_merge_and_diffusion() {
+        let now = Instant::now();
+        let mut pulses = AcousticPulses::default();
+        for (x, y) in [
+            (0., 1.),
+            (1., 1.),
+            (1., 0.),
+            (1., -1.),
+            (0., -1.),
+            (-1., -1.),
+            (-1., 0.),
+            (-1., 1.),
+        ] {
+            let mut cue = SoundCue {
+                file: Some("sound/footsteps/metal.ogg".into()),
+                x,
+                y,
+                ..Default::default()
+            };
+            pulses.played(
+                now,
+                &cue,
+                AudioBus::Sfx,
+                0.4,
+                SpatialAcousticParams::clear(),
+                AcousticHud::Minimal,
+            );
+            cue.file = Some("private/ALARM.ogg".into());
+            pulses.played(
+                now + Duration::from_millis(99),
+                &cue,
+                AudioBus::Sfx,
+                0.8,
+                SpatialAcousticParams::clear(),
+                AcousticHud::Minimal,
+            );
+        }
+        let mut result = Vec::new();
+        pulses.drain(now + PULSE_WINDOW, |p| result.push(p));
+        assert_eq!(result.len(), 8);
+        for (i, p) in result.iter().enumerate() {
+            assert_eq!(p.sector, i as u8);
+            assert_eq!(p.intensity, 204);
+            assert_eq!(p.category, "alarm");
+            assert_eq!(p.diffusion, 0);
+        }
+        let cue = SoundCue {
+            file: Some("sound/impact.ogg".into()),
+            z: -1.,
+            ..Default::default()
+        };
+        for walls in 0..=9 {
+            for vacuum in [false, true] {
+                let params = SpatialAcousticParams {
+                    walls_occluded: walls,
+                    in_vacuum: vacuum,
+                    ..Default::default()
+                };
+                pulses.played(
+                    now,
+                    &cue,
+                    AudioBus::Sfx,
+                    0.03,
+                    params,
+                    AcousticHud::Accessibility,
+                );
+                pulses.drain(now + PULSE_WINDOW, |p| result.push(p));
+                let p = result.last().unwrap();
+                assert_eq!((p.sector, p.category), (4, "impact"));
+                assert_eq!(p.diffusion, walls.min(8) as u8 * 24 + 63 * u8::from(vacuum));
+            }
+        }
+    }
+
+    #[test]
+    fn acoustic_pulses_require_audible_positional_playback() {
+        let mut pulses = AcousticPulses::default();
+        let now = Instant::now();
+        let cue = SoundCue {
+            file: Some("sound/footstep.ogg".into()),
+            x: 1.,
+            volume: 100.,
+            ..Default::default()
+        };
+        pulses.played(
+            now,
+            &SoundCue {
+                category: Some("ui".into()),
+                ..cue.clone()
+            },
+            AudioBus::Sfx,
+            1.,
+            SpatialAcousticParams::clear(),
+            AcousticHud::Minimal,
+        );
+        for (bus, gain, status, x, mode, file) in [
+            (
+                AudioBus::Music,
+                1.,
+                0,
+                1.,
+                AcousticHud::Minimal,
+                "alarm.ogg",
+            ),
+            (
+                AudioBus::Ambience,
+                1.,
+                0,
+                1.,
+                AcousticHud::Minimal,
+                "area.ogg",
+            ),
+            (
+                AudioBus::Sfx,
+                1.,
+                0,
+                1.,
+                AcousticHud::Minimal,
+                "sound/UI/alert.ogg",
+            ),
+            (AudioBus::Sfx, 1., 0, 0., AcousticHud::Minimal, "alarm.ogg"),
+            (AudioBus::Sfx, 1., 0, 1., AcousticHud::Off, "impact.ogg"),
+            (
+                AudioBus::Sfx,
+                0.029,
+                0,
+                1.,
+                AcousticHud::Minimal,
+                "footstep.ogg",
+            ),
+            (
+                AudioBus::Sfx,
+                1.,
+                SOUND_MUTE,
+                1.,
+                AcousticHud::Minimal,
+                "alarm.ogg",
+            ),
+            (
+                AudioBus::Sfx,
+                1.,
+                SOUND_PAUSED,
+                1.,
+                AcousticHud::Minimal,
+                "alarm.ogg",
+            ),
+            (
+                AudioBus::Sfx,
+                1.,
+                SOUND_UPDATE,
+                1.,
+                AcousticHud::Minimal,
+                "alarm.ogg",
+            ),
+        ] {
+            pulses.played(
+                now,
+                &SoundCue {
+                    file: Some(file.into()),
+                    x,
+                    status,
+                    ..Default::default()
+                },
+                bus,
+                gain,
+                SpatialAcousticParams::clear(),
+                mode,
+            );
+        }
+        pulses.drain(now + PULSE_WINDOW, |_| panic!("ineligible pulse"));
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig {
+            acoustic_hud: AcousticHud::Minimal,
+            ..Default::default()
+        };
+        host.handle_cue(&cue, &mixer);
+        host.pulses.drain(Instant::now() + PULSE_WINDOW, |_| {
+            panic!("uncached cue never played")
+        });
+    }
 
     fn build_minimal_protracker_mod() -> Vec<u8> {
         let mut bytes = vec![0u8; 1084 + 64 * 4 * 4 + 64];
@@ -3812,6 +4024,25 @@ mod tests {
     }
 
     #[test]
+    fn spatial_dsp_uses_shared_equal_power_pan_and_occlusion() {
+        let mut grid = AcousticGrid::new(0, 0, 5, 5);
+        grid.set_opaque(1, 0, true);
+        grid.set_vacuum(-2, 0, true);
+        let mixer = AudioMixerConfig::default();
+        for (x, y) in [(0, 0), (5, 1), (-3, 0), (0, 4)] {
+            let params = compute_spatial_acoustics(&grid, 0, 0, x, y, 1., &mixer);
+            let expected = acoustics::compute_spatial_acoustics(&grid, (0, 0), (x, y), 1.);
+            let dsp = SpatialDspProcessor::new(44100, params);
+            assert!((dsp.pan[0] - expected.pan_l).abs() < 1e-6);
+            assert!((dsp.pan[1] - expected.pan_r).abs() < 1e-6);
+            assert_eq!(params.gain, expected.occlusion_gain);
+            assert_eq!(params.reverb_mix, expected.reverb_mix);
+            assert_eq!(params.lowpass_cutoff_hz, expected.lowpass_cutoff_hz);
+            assert_eq!(params.in_vacuum, x < 0);
+        }
+    }
+
+    #[test]
     fn acoustic_grid_signature_memoizes_unchanged_views_and_invalidates_on_turf_change() {
         use crate::protocol::{App, AtomRow};
 
@@ -3820,7 +4051,7 @@ mod tests {
             x,
             y,
             rank: 0,
-            name: name.to_string(),
+            name: name.into(),
             app: Arc::new(App::default()),
             glide: None,
             loc: None,
@@ -3840,6 +4071,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx: 10,
@@ -3890,6 +4125,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: Some("820".into()),
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: Some("800".into()),
             sight_flags: 0,
             cx: 10,

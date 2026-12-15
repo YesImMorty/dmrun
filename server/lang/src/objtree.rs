@@ -12,16 +12,85 @@ use crate::ast::{
 use crate::constants::{Arguments, Constant, Pop};
 use crate::{Context, DMError, Location, Severity};
 
+// Most types have very few members. Keep those as a single Vec, and
+// promote larger sets to an indexed representation without growing Type.
+// Only the source-ordered entries are part of the compiled image.
+const INDEX_THRESHOLD: usize = 32;
+type Members<V> = Vec<(Ident2, V)>;
+
+#[derive(Clone, PartialEq)]
+enum Entries<V> {
+    Small(Members<V>),
+    Indexed(Box<(Members<V>, HashMap<Ident2, usize>)>),
+}
+
+impl<V> Default for Entries<V> {
+    fn default() -> Self { Self::Small(Vec::new()) }
+}
+
+impl<V> Deref for Entries<V> {
+    type Target = [(Ident2, V)];
+    fn deref(&self) -> &Self::Target {
+        match self { Self::Small(items) => items, Self::Indexed(pair) => &pair.0 }
+    }
+}
+
+impl<V> std::ops::DerefMut for Entries<V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self { Self::Small(items) => items, Self::Indexed(pair) => &mut pair.0 }
+    }
+}
+
+impl<V> Entries<V> {
+    fn build(items: Members<V>) -> Self {
+        if items.len() < INDEX_THRESHOLD { return Self::Small(items); }
+        let index = items.iter().enumerate().map(|(i, (key, _))| (key.clone(), i)).collect();
+        Self::Indexed(Box::new((items, index)))
+    }
+
+    fn append(&mut self, key: Ident2, value: V) {
+        match self {
+            Self::Small(items) => {
+                if items.is_empty() { items.reserve_exact(1); }
+                items.push((key, value));
+                if items.len() == INDEX_THRESHOLD {
+                    *self = Self::build(std::mem::take(items));
+                }
+            }
+            Self::Indexed(pair) => {
+                pair.1.insert(key.clone(), pair.0.len());
+                pair.0.push((key, value));
+            }
+        }
+    }
+}
+
+impl<V: fmt::Debug> fmt::Debug for Entries<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.deref().fmt(f) }
+}
+
+impl<V: serde::Serialize> serde::Serialize for Entries<V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.deref().serialize(serializer)
+    }
+}
+
+impl<'de, V: serde::Deserialize<'de>> serde::Deserialize<'de> for Entries<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Members::deserialize(deserializer).map(Self::build)
+    }
+}
+
 /// An insertion-ordered map with the small API used by the runtime.
 ///
 /// Keys are allocated once. Replacing a value never changes its position.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OrderedMap<V> {
-    entries: Vec<(Ident2, V)>,
+    entries: Entries<V>,
 }
 
 impl<V> OrderedMap<V> {
-    pub fn new() -> Self { Self { entries: Vec::new() } }
+    pub fn new() -> Self { Self { entries: Entries::default() } }
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
@@ -51,28 +120,36 @@ impl<V> OrderedMap<V> {
         if let Some(index) = self.position(&name) {
             return Some(std::mem::replace(&mut self.entries[index].1, value));
         }
-        self.entries.push((name.into(), value));
+        self.entries.append(name.into(), value);
         None
     }
     pub fn get_or_insert_with(&mut self, name: String, make: impl FnOnce() -> V) -> &mut V {
         let index = match self.position(&name) {
             Some(index) => index,
             None => {
-                self.entries.push((name.into(), make()));
+                self.entries.append(name.into(), make());
                 self.entries.len() - 1
             }
         };
         &mut self.entries[index].1
     }
     fn compact(&mut self, names: &mut crate::body_store::Names) {
-        self.entries.shrink_to_fit();
-        for (key, _) in &mut self.entries {
-            *key = names.intern(key);
+        let mut items = match std::mem::take(&mut self.entries) {
+            Entries::Small(items) => items,
+            Entries::Indexed(pair) => pair.0,
+        };
+        items.shrink_to_fit();
+        for (key, _) in &mut items {
+            *key = names.intern_shared(key);
         }
+        self.entries = Entries::build(items);
     }
 
     fn position(&self, name: &str) -> Option<usize> {
-        self.entries.iter().position(|(key, _)| key == name)
+        match &self.entries {
+            Entries::Small(items) => items.iter().position(|(key, _)| key == name),
+            Entries::Indexed(pair) => pair.1.get(name).copied(),
+        }
     }
 }
 
@@ -499,7 +576,7 @@ impl Hash for ProcRef<'_> {
 #[derive(Debug)]
 pub struct ObjectTree {
     graph: Vec<Type>,
-    types: HashMap<String, NodeIndex>,
+    types: HashMap<Box<str>, NodeIndex>,
     pragmas: crate::PragmaState,
 }
 impl Default for ObjectTree {
@@ -601,6 +678,14 @@ impl IndexMut<NodeIndex> for ObjectTree {
     fn index_mut(&mut self, idx: NodeIndex) -> &mut Type { self.graph.get_mut(idx.index()).expect("node index out of range") }
 }
 
+// Child lists are traversed in reverse insertion order for the DFS stack.
+// Index zero denotes the root and therefore can never be a child or sibling.
+#[derive(Default, Clone, Copy)]
+struct DeclarationLinks {
+    last_child: u32,
+    previous: u32,
+}
+
 pub struct ObjectTreeBuilder {
     inner: ObjectTree,
     symbols: SymbolIdSource,
@@ -608,8 +693,9 @@ pub struct ObjectTreeBuilder {
     // DreamMaker visits the lexical declaration tree depth first. Keep this
     // separate from inheritance and from the source order of field writes.
     pub(crate) declaration_node: usize,
-    declaration_children: Vec<Vec<usize>>,
-    declaration_names: HashMap<(usize, String), usize>,
+    declaration_children: Vec<DeclarationLinks>,
+    declaration_parts: HashMap<Box<str>, u32>,
+    declaration_names: HashMap<(u32, u32), u32>,
 }
 impl Default for ObjectTreeBuilder {
     fn default() -> Self {
@@ -626,49 +712,52 @@ impl Default for ObjectTreeBuilder {
             next_var_order: 1,
             declaration_node: 0,
             // The explicit /var group already exists before user source.
-            declaration_children: vec![vec![1], vec![]],
-            declaration_names: HashMap::from([((0, "var".to_owned()), 1)]),
+            declaration_children: vec![DeclarationLinks { last_child: 1, previous: 0 }, DeclarationLinks::default()],
+            declaration_parts: HashMap::from([(Box::from("var"), 0)]),
+            declaration_names: HashMap::from([((0, 0), 1)]),
         }
     }
 }
 impl ObjectTreeBuilder {
-    pub(crate) fn resolve_relative_prefabs(&mut self, names: &mut crate::body_store::Names) {
-        let type_count = self.inner.graph.len();
-        for idx in 0..type_count {
-            let owner = NodeIndex::new(idx);
-            let var_names: Vec<String> = self.inner[owner].vars.keys().cloned().collect();
-            for name in var_names {
-                let mut expr = self.inner[owner].vars.get_mut(&name).and_then(|v| v.value.expression.take());
-                if let Some(expr) = &mut expr {
-                    resolve_prefabs_in_expr(&self.inner, owner, expr);
-                }
-                if let Some(v) = self.inner[owner].vars.get_mut(&name) {
-                    v.value.expression = expr;
-                }
-            }
-            let proc_names: Vec<String> = self.inner[owner].procs.keys().cloned().collect();
-            for name in proc_names {
-                let proc_len = self.inner[owner].procs.get(&name).map_or(0, |p| p.value.len());
-                for p_idx in 0..proc_len {
-                    let mut params = std::mem::take(&mut self.inner[owner].procs[name.as_str()].value[p_idx].parameters);
-                    for param in params.iter_mut() {
-                        if let Some(expr) = &mut param.default {
-                            resolve_prefabs_in_expr(&self.inner, owner, expr);
-                        }
-                        if let Some(expr) = &mut param.in_list {
-                            resolve_prefabs_in_expr(&self.inner, owner, expr);
-                        }
-                    }
-                    self.inner[owner].procs[name.as_str()].value[p_idx].parameters = params;
+    // Member slots are append-only. Mark the entire overload set so late
+    // declarations that insert a definition at the front cannot shift a mark.
+    pub(crate) fn proc_slot(&self, owner: NodeIndex, name: &str) -> usize {
+        self.inner[owner].procs.position(name).expect("registered procedure")
+    }
 
-                    let mut code = self.inner[owner].procs[name.as_str()].value[p_idx].code.take();
-                    if let Some(block) = &mut code {
-                        let mut visited = HashSet::new();
-                        resolve_prefabs_in_block(&self.inner, owner, block, names, &mut visited);
-                    }
-                    self.inner[owner].procs[name.as_str()].value[p_idx].code = code;
+    pub(crate) fn resolve_relative_prefabs(
+        &mut self,
+        names: &mut crate::body_store::Names,
+        include_vars: bool,
+        procs: std::collections::BTreeSet<(NodeIndex, usize)>,
+    ) {
+        if include_vars {
+            for owner in self.inner.node_indices() {
+                for slot in 0..self.inner[owner].vars.len() {
+                    let Some(mut expr) = self.inner[owner].vars.entries[slot].1.value.expression.take() else { continue };
+                    resolve_prefabs_in_expr(&self.inner, owner, &mut expr);
+                    self.inner[owner].vars.entries[slot].1.value.expression = Some(expr);
                 }
             }
+        }
+        let mut visited = HashSet::new();
+        for (owner, slot) in procs {
+            let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
+            for proc in &mut definitions {
+                for param in &mut proc.parameters {
+                    if let Some(expr) = &mut param.default {
+                        resolve_prefabs_in_expr(&self.inner, owner, expr);
+                    }
+                    if let Some(expr) = &mut param.in_list {
+                        resolve_prefabs_in_expr(&self.inner, owner, expr);
+                    }
+                }
+                if let Some(block) = &mut proc.code {
+                    visited.clear();
+                    resolve_prefabs_in_block(&self.inner, owner, block, names, &mut visited);
+                }
+            }
+            self.inner[owner].procs.entries[slot].1.value = definitions;
         }
     }
 
@@ -687,13 +776,23 @@ impl ObjectTreeBuilder {
     pub(crate) fn enter_declaration(&mut self, name: Option<&str>) {
         let parent = self.declaration_node;
         let next = self.declaration_children.len();
-        let node = match name {
-            Some(name) => *self.declaration_names.entry((parent, name.to_owned())).or_insert(next),
-            None => next,
+        let child = u32::try_from(next).expect("too many declarations");
+        let node = if let Some(name) = name {
+            let part = match self.declaration_parts.get(name) {
+                Some(&id) => id,
+                None => {
+                    let id = self.declaration_parts.len() as u32;
+                    self.declaration_parts.insert(name.into(), id);
+                    id
+                }
+            };
+            *self.declaration_names.entry((parent as u32, part)).or_insert(child) as usize
+        } else {
+            next
         };
         if node == next {
-            self.declaration_children.push(Vec::new());
-            self.declaration_children[parent].push(node);
+            let previous = std::mem::replace(&mut self.declaration_children[parent].last_child, child);
+            self.declaration_children.push(DeclarationLinks { last_child: 0, previous });
         }
         self.declaration_node = node;
     }
@@ -705,16 +804,31 @@ impl ObjectTreeBuilder {
         while let Some(node) = stack.pop() {
             ranks[node] = rank;
             rank += 1;
-            stack.extend(self.declaration_children[node].iter().rev());
+            let mut child = self.declaration_children[node].last_child;
+            while child != 0 {
+                stack.push(child as usize);
+                child = self.declaration_children[child as usize].previous;
+            }
         }
         let mut ends = ranks.clone();
         for (node, children) in self.declaration_children.iter().enumerate().rev() {
-            if let Some(&last) = children.last() { ends[node] = ends[last]; }
+            if children.last_child != 0 { ends[node] = ends[children.last_child as usize]; }
         }
+        // Graph insertion always precedes its children. Reuse the lexical
+        // parent's lookup instead of splitting and allocating its full path.
+        let mut nodes = Vec::with_capacity(self.inner.graph.len());
         for ty in &mut self.inner.graph {
-            let node = ty.path.split('/').filter(|s| !s.is_empty()).try_fold(0, |parent, part|
-                self.declaration_names.get(&(parent, part.to_owned())).copied());
-            ty.declaration_end = node.map_or(usize::MAX, |node| ends[node]);
+            let node = if ty.is_root() {
+                Some(0u32)
+            } else {
+                let parent: Option<u32> = nodes[ty.parent_path.index()];
+                parent.and_then(|parent| {
+                    let &part = self.declaration_parts.get(ty.name())?;
+                    self.declaration_names.get(&(parent, part)).copied()
+                })
+            };
+            nodes.push(node);
+            ty.declaration_end = node.map_or(usize::MAX, |node| ends[node as usize]);
             for (_, var) in &mut ty.vars {
                 var.value.declaration_order = ranks[var.value.declaration_order];
             }
@@ -733,8 +847,22 @@ impl ObjectTreeBuilder {
 
     pub fn require_type(&mut self, location: Location, path: &str) -> NodeIndex {
         if path.is_empty() || path == "/" { return self.root_index(); }
-        let mut current = self.root_index();
         let specificity = path.split('/').filter(|part| !part.is_empty()).count() + 1;
+        if let Some(&found) = self.inner.types.get(path) {
+            // Match subtype_or_add's location updates even when the complete
+            // owner path is known (including previously implicit ancestors).
+            let mut current = found;
+            while current != self.root_index() {
+                let ty = &mut self.inner[current];
+                if specificity < ty.location_specificity {
+                    ty.location = location;
+                    ty.location_specificity = specificity;
+                }
+                current = ty.parent_path;
+            }
+            return found;
+        }
+        let mut current = self.root_index();
         for part in path.split('/').filter(|part| !part.is_empty()) {
             current = self.subtype_or_add(location, current, part, specificity);
         }
@@ -753,6 +881,7 @@ impl ObjectTreeBuilder {
     pub fn finish(mut self, context: &Context, parser_fatal_errored: bool) -> ObjectTree {
         self.inner.pragmas = context.pragmas().clone();
         self.number_declarations();
+        drop(std::mem::take(&mut self.declaration_parts));
         drop(std::mem::take(&mut self.declaration_names));
         drop(std::mem::take(&mut self.declaration_children));
         self.assign_parent_types(context);
@@ -769,57 +898,60 @@ impl ObjectTreeBuilder {
             let path = self.inner[idx].path.as_str();
             let no_parent = matches!(path,
                 "/datum" | "/list" | "/alist" | "/savefile" | "/world" | "/vector" | "/pixloc" | "/callee");
-            let override_value = self.inner[idx].vars.get("parent_type").and_then(|var| {
-                let value = (var.value.location, var.value.constant.clone(), var.value.expression.clone());
-                (value.1.is_some() || value.2.is_some()).then_some(value)
-            });
-            if no_parent {
-                if override_value.as_ref().is_some_and(|(_, constant, expression)| constant.is_some() || expression.is_some()) {
-                    let location = override_value.as_ref().unwrap().0;
-                    context.register_error(DMError::new(location, format!("not allowed to change {path}/parent_type")));
+            let override_value = self.inner[idx].vars.get("parent_type")
+                .map(|var| &var.value)
+                .filter(|value| value.constant.is_some() || value.expression.is_some());
+            let parent_idx = if no_parent {
+                if let Some(value) = override_value {
+                    context.register_error(DMError::new(value.location, format!("not allowed to change {path}/parent_type")));
                 }
-                self.inner[idx].parent_type = NodeIndex::end();
-                continue;
-            }
-            let mut parent = if path == "/atom" { "/datum".to_owned() }
-                else if path == "/turf" || path == "/area" { "/atom".to_owned() }
-                else if path == "/obj" || path == "/mob" { "/atom/movable".to_owned() }
-                else if path == "/client" { String::new() }
-                else if let Some(slash) = path.rfind('/') {
-                    if slash == 0 { "/datum".to_owned() } else { path[..slash].to_owned() }
-                } else { "/datum".to_owned() };
-            let mut location = self.inner[idx].location;
-            if let Some((var_location, constant, expression)) = override_value {
-                location = var_location;
-                match parent_constant(constant.as_ref(), expression.as_ref()) {
-                    Some(value) if value.is_empty() && path == "/client" => parent.clear(),
-                    Some(value) if !value.is_empty() => parent = value,
-                    _ => {
-                        context.register_error(DMError::new(location, format!("invalid parent type for {path}")));
-                        self.inner[idx].parent_type = NodeIndex::new(0);
-                        continue;
-                    }
-                }
-            }
-            if parent.is_empty() {
-                self.inner[idx].parent_type = NodeIndex::end();
-            } else if let Some(&parent_idx) = self.inner.types.get(&parent) {
-                self.inner[idx].parent_type = parent_idx;
+                NodeIndex::end()
+            } else if override_value.is_none() && self.inner[idx].parent_path != self.root_index() {
+                // Every nested type already knows its lexical parent.
+                self.inner[idx].parent_path
             } else {
-                context.register_error(DMError::new(location, format!("bad parent type for {path}: {parent}")));
-                self.inner[idx].parent_type = NodeIndex::new(0);
-            }
+                let explicit;
+                let (parent, location) = if let Some(value) = override_value {
+                    explicit = parent_constant(value.constant.as_ref(), value.expression.as_ref());
+                    let Some(parent) = explicit.as_deref().filter(|p| !p.is_empty() || path == "/client") else {
+                        context.register_error(DMError::new(value.location, format!("invalid parent type for {path}")));
+                        self.inner[idx].parent_type = self.root_index();
+                        continue;
+                    };
+                    (parent, value.location)
+                } else {
+                    let parent = match path {
+                        "/turf" | "/area" => "/atom",
+                        "/obj" | "/mob" => "/atom/movable",
+                        "/client" => "",
+                        _ => "/datum",
+                    };
+                    (parent, self.inner[idx].location)
+                };
+                if parent.is_empty() {
+                    NodeIndex::end()
+                } else if let Some(&idx) = self.inner.types.get(parent) {
+                    idx
+                } else {
+                    context.register_error(DMError::new(location, format!("bad parent type for {path}: {parent}")));
+                    self.root_index()
+                }
+            };
+            self.inner[idx].parent_type = parent_idx;
         }
-        // Invalid source must not leave the runtime with an infinite parent walk.
+        // Each walk marks its own chain. A previous walk has already checked
+        // the entire tail and broken any cycle, so each node is visited once.
+        let mut seen = vec![NodeIndex::end(); self.inner.type_count()];
         for start in self.inner.node_indices() {
-            let mut seen = HashSet::new();
             let mut current = Some(start);
             while let Some(idx) = current {
-                if !seen.insert(idx) {
-                    self.inner[idx].parent_type = NodeIndex::new(0);
+                if seen[idx.index()] == start {
+                    self.inner[idx].parent_type = self.root_index();
                     context.register_error(DMError::new(self.inner[idx].location, format!("parent_type cycle involving {}", self.inner[idx].path)));
                     break;
                 }
+                if seen[idx.index()] != NodeIndex::end() { break; }
+                seen[idx.index()] = start;
                 current = self.inner[idx].parent_type_index();
             }
         }
@@ -838,7 +970,11 @@ impl ObjectTreeBuilder {
             }
             Err(pos) => pos,
         };
-        let path = format!("{}/{}", self.inner[parent].path, child);
+        let prefix = &self.inner[parent].path;
+        let mut path = String::with_capacity(prefix.len() + 1 + child.len());
+        path.push_str(prefix);
+        path.push('/');
+        path.push_str(child);
         let idx = NodeIndex::new(self.inner.graph.len());
         let ty = Type {
             declaration_end: 0, path: path.clone(), path_last_slash: self.inner[parent].path.len(), location,
@@ -848,7 +984,7 @@ impl ObjectTreeBuilder {
         };
         self.inner.graph.push(ty);
         self.inner[parent].children.insert(insert_at, idx);
-        self.inner.types.insert(path, idx);
+        self.inner.types.insert(path.into_boxed_str(), idx);
         idx
     }
 
@@ -857,14 +993,15 @@ impl ObjectTreeBuilder {
         value.declaration_order = self.declaration_node;
         value.source_order = self.next_var_order;
         self.next_var_order = self.next_var_order.checked_add(1).expect("variable source order exhausted");
-        if self.inner[ty].vars.contains_key(name) {
-            let var = self.inner[ty].vars.get_mut(name).expect("existing variable");
+        let vars = &mut self.inner[ty].vars;
+        if let Some(index) = vars.position(name) {
+            let var = &mut vars.entries[index].1;
             var.value = value;
             if declaration.is_some() { var.declaration = declaration; }
             return var;
         }
-        self.inner[ty].vars.insert(name.to_owned(), TypeVar { value, declaration });
-        self.inner[ty].vars.get_mut(name).expect("inserted variable")
+        vars.entries.append(name.into(), TypeVar { value, declaration });
+        &mut vars.entries.last_mut().unwrap().1
     }
 
     pub fn declare_var(&mut self, ty: NodeIndex, name: &str, location: Location, docs: DocCollection, var_type: VarType, expression: Option<Expression>) -> &mut TypeVar {
@@ -883,9 +1020,10 @@ impl ObjectTreeBuilder {
     pub fn register_proc(&mut self, context: &Context, location: Location, parent: NodeIndex, name: &str,
         declaration: Option<ProcDeclBuilder>, parameters: Vec<Parameter>, return_type: ProcReturnType,
         code: Option<Block>, body_range: Option<Range<Location>>) -> Result<(usize, &mut ProcValue), DMError> {
-        let late_declaration = declaration.is_some() && self.inner[parent].procs.get(name).is_some_and(|proc| !proc.value.is_empty());
-        let owner_path = late_declaration.then(|| self.inner[parent].path.clone());
-        let proc = self.inner[parent].procs.get_or_insert_with(name.to_owned(), TypeProc::default);
+        let owner = &mut self.inner[parent];
+        let proc = owner.procs.get_or_insert_with(name.to_owned(), || TypeProc {
+            value: Vec::with_capacity(1), declaration: None,
+        });
         if let Some(builder) = declaration {
             if let Some(previous) = &proc.declaration {
                 DMError::new(location, format!("duplicate definition of {}", name))
@@ -899,7 +1037,7 @@ impl ObjectTreeBuilder {
         let value = ProcValue { declaration_order: self.declaration_node, location, parameters: parameters.into_boxed_slice(), docs: DocCollection::default(), code, body_range: body_range.map(Box::new) };
         let len = proc.value.len();
         if declaration.is_some() && len != 0 {
-            DMError::new(proc.value[0].location, format!("override of {}/{} precedes definition", owner_path.as_deref().unwrap_or(""), name))
+            DMError::new(proc.value[0].location, format!("override of {}/{} precedes definition", owner.path, name))
                 .set_severity(Severity::Hint).register(context);
             proc.value.insert(0, value);
             Ok((len, proc.value.first_mut().expect("inserted proc")))
@@ -1056,8 +1194,8 @@ fn apply_world_icon_size(tree: &mut ObjectTree) {
 
 fn evaluate_all(context: &Context, tree: &mut ObjectTree) {
     for ty in tree.node_indices() {
-        let names: Vec<String> = tree[ty].vars.keys().cloned().collect();
-        for name in names {
+        for slot in 0..tree[ty].vars.len() {
+            let name = tree[ty].vars.entries[slot].0.clone();
             let evaluable = tree[ty].get_var_declaration(&name, tree).is_none_or(|declaration| {
                 let flags = declaration.var_type.flags;
                 let const_evaluable = flags.is_const() || flags.bits() & (VarTypeFlags::STATIC | VarTypeFlags::PROTECTED).bits() == 0;
@@ -1100,7 +1238,7 @@ fn fold_identifier(tree: &mut ObjectTree, ty: NodeIndex, name: &str, require_con
     let expression = {
         let var = &mut tree[idx].vars.get_mut(name).expect("looked up variable").value;
         if var.being_evaluated { return Err(FoldFailure::Recursive(var.location, name.to_owned())); }
-        let Some(expression) = var.expression.clone() else {
+        let Some(expression) = var.expression.take() else {
             let value = Constant::Null((!declaration.var_type.type_path.is_empty()).then(|| declaration.var_type.type_path.to_vec().into_boxed_slice()));
             var.constant = Some(value.clone());
             return Ok(value);
@@ -1108,9 +1246,10 @@ fn fold_identifier(tree: &mut ObjectTree, ty: NodeIndex, name: &str, require_con
         var.being_evaluated = true;
         expression
     };
-    let type_hint = declaration.var_type.type_path.clone();
+    let type_hint = declaration.var_type.type_path;
     let result = Folder { tree, ty: idx, type_hint: &type_hint }.expression(&expression);
     let var = &mut tree[idx].vars.get_mut(name).expect("folded variable").value;
+    var.expression = Some(expression);
     var.being_evaluated = false;
     if let Ok(value) = &result { var.constant = Some(value.clone()); }
     result
@@ -1375,7 +1514,7 @@ impl ObjectTree {
         let (graph, pragmas) = crate::body_store::image::decode(bytes)?;
         anyhow::ensure!(graph.first().is_some_and(Type::is_root), "missing global type");
         let types = graph.iter().enumerate().skip(1)
-            .map(|(index, ty)| (ty.path.clone(), NodeIndex::new(index))).collect();
+            .map(|(index, ty)| (Box::from(ty.path.as_str()), NodeIndex::new(index))).collect();
         Ok(Self { graph, types, pragmas })
     }
 }
@@ -1385,8 +1524,7 @@ fn resolve_prefab_path(tree: &ObjectTree, owner: NodeIndex, prefab: &mut crate::
         *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
     });
     if has_rel && !prefab.path.iter().any(|(_, name)| matches!(name.as_str(), "proc" | "verb")) {
-        let pieces: Vec<(PathOp, &str)> = prefab.path.iter().map(|(op, s)| (*op, s.as_str())).collect();
-        if let Some(NavigatePathResult::Type(resolved)) = TypeRef::new(tree, owner).navigate_path(&pieces) {
+        if let Some(NavigatePathResult::Type(resolved)) = TypeRef::new(tree, owner).navigate_path(&prefab.path) {
             if !resolved.is_root() {
                 prefab.path = resolved
                     .path

@@ -718,6 +718,44 @@ fn dispatch_instance_api(
     } else { None };
 
     match (method, sub) {
+        (Method::Get, ["replay", "status"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/replay/status", None)
+        }
+        (Method::Get, ["replays"]) => {
+            state.operator.proxy_round(id, "GET", "/api/replays", None)
+        }
+        (Method::Get, ["incidents"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/incidents", None)
+        }
+        (Method::Get, ["incidents", incident]) if *incident != "capture" => {
+            // Only a single opaque ID can be appended to the authenticated admin URL.
+            if incident.len() > 128
+                || !incident.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return StudioResponse::error(400, "invalid incident ID");
+            }
+            state.operator.proxy_round(id, "GET", &format!("/admin/incidents/{incident}"), None)
+        }
+        (Method::Post, ["replay", "start" | "stop" | "bookmark" | "recover"]
+            | ["incidents", "capture"] | ["prewarm-next-round"]) => {
+            let endpoint = match sub {
+                ["replay", "start"] => "/admin/replay/start",
+                ["replay", "stop"] => "/admin/replay/stop",
+                ["replay", "bookmark"] => "/admin/replay/bookmark",
+                ["replay", "recover"] => "/admin/replay/recover",
+                ["incidents", "capture"] => "/admin/incidents/capture",
+                _ => "/admin/prewarm-next-round",
+            };
+            let body: Option<serde_json::Value> = match parse_optional_json_body(req, 16 * 1024) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            state.operator.proxy_round(id, "POST", endpoint, body.as_ref())
+        }
+        (_, ["replay", "status" | "start" | "stop" | "bookmark" | "recover"]
+            | ["incidents"] | ["incidents", _] | ["prewarm-next-round"] | ["replays"]) => {
+            StudioResponse::error(405, "method not allowed")
+        }
         // CRUD
         (Method::Get, []) => match state.operator.get_view(id) {
             Some(view) => StudioResponse::json(200, json!({ "ok": true, "instance": view })),
@@ -1298,6 +1336,22 @@ fn dispatch_dev_api(
     state: &SharedState,
 ) -> StudioResponse {
     match (method, path) {
+        (Method::Get, "/api/v1/dev/replays") => {
+            let replays = developer::replays::list(&state.workspace_root());
+            StudioResponse::json(200, json!({ "ok": true, "replays": replays }))
+        }
+        (Method::Post, "/api/v1/dev/replays/verify") => {
+            #[derive(Deserialize)]
+            struct Verify { path: String }
+            let body: Verify = match parse_json_body(req, 8192) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            developer::replays::verify(&state.workspace_root(), &body.path, state.dmrun_bin.as_deref())
+        }
+        (_, "/api/v1/dev/replays" | "/api/v1/dev/replays/verify") => {
+            StudioResponse::error(405, "method not allowed")
+        }
         (Method::Get, "/api/v1/dev/toolchain") => {
             let ws = state.workspace_root();
             let report = developer::detect_toolchain(

@@ -1414,7 +1414,7 @@ test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay t
   maxFpsSel.dispatchEvent(new window.Event('change'));
   assert.deepEqual(
     sent.find((m) => m.t === 'native_action' && m.action === 'update_settings')?.payload,
-    { render: { vsync: false, maxFps: 60 } },
+    { render: { preset: 'custom', vsync: false, maxFps: 60 } },
   );
   // Toggling VSync ON switches FPS Limit to Match Display Refresh ('vsync') and emits { vsync: true, maxFps: 0 }.
   sent.length = 0;
@@ -1423,7 +1423,7 @@ test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay t
   vsyncChk.dispatchEvent(new window.Event('change'));
   assert.deepEqual(
     sent.find((m) => m.t === 'native_action' && m.action === 'update_settings')?.payload,
-    { render: { vsync: true, maxFps: 0 } },
+    { render: { preset: 'custom', vsync: true, maxFps: 0 } },
   );
   assert.equal(document.getElementById('dm-opt-max-fps').value, 'vsync');
 
@@ -2284,4 +2284,136 @@ test('DMF infobuttons render in #skin-actions, honor live winset updates, and ro
   // Session reset clears #skin-actions.
   shell.handleHostMessage({ t: 'native_session_reset' });
   assert.deepEqual(labels(), []);
+});
+
+test('native F4 inspector uses the shared drawer and consumes live plane and atom replies', t => {
+  const {window, document, sent, shell} = createHarness(t);
+  shell.handleHostMessage({t:'native_mode',mode:'ingame'});
+  shell.handleHostMessage({t:'native_settings_state',developerMode:true});
+  const view = document.getElementById('view');
+  view.focus();
+  const f4 = () => view.dispatchEvent(new window.KeyboardEvent('keydown',{key:'F4',code:'F4',bubbles:true,cancelable:true}));
+  f4();
+  const panel = document.getElementById('inspector');
+  assert.equal(panel.hidden, false);
+  assert.ok(sent.some(m => m.t === 'inspect' && m.id === 0));
+  shell.handleHostMessage({t:'inspect_planes',id:7,graph:[{id:17,plane:5,blend:4,source:'*map',target:'lighting_plane',filters:null},
+    {id:18,plane:6,blend:0,source:null,target:null,filters:[]}]});
+  shell.handleHostMessage({t:'inspect_reply',id:7,name:'console',vars:[['value','abc']]});
+  assert.match(panel.textContent,/console/);
+  panel.querySelector('[data-inspector-focus=vars]').click();
+  assert.match(panel.textContent,/abc/);
+  panel.querySelector('[data-inspector-focus=graph]').click();
+  assert.match(panel.textContent,/lighting_plane/);
+  f4();
+  assert.equal(panel.hidden, true);
+});
+
+test('native in-game settings normalize core fields, emit wire AA and restore keyboard focus', t => {
+  const {window, document, sent, shell} = createHarness(t);
+  const view = document.getElementById('view');
+  const key = (code, options = {}) => document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown',
+    {key:code,code,bubbles:true,cancelable:true,...options}));
+  shell.handleHostMessage({t:'native_mode',mode:'ingame'});
+  shell.handleHostMessage({t:'native_settings_state',developerMode:true,render:{
+    preset:'balanced', antiAliasing:true, giIntensity:4, scalingMode:'stretch', resolutionScale:1.25,
+    radianceCascades:true, vsync:false, maxFps:90,
+  }});
+  view.focus();
+  key('Comma',{ctrlKey:true,isComposing:true});
+  assert.equal(shell.settingsOverlay.isOpen,false);
+  key('Comma',{ctrlKey:true});
+  const get = id => document.getElementById(id);
+  assert.equal(document.activeElement.id,'dm-settings-close');
+  assert.equal(get('dm-opt-aa').value,'smaa');
+  assert.equal(get('dm-opt-map-scaling').value,'stretch');
+  assert.equal(get('dm-opt-gi-intensity').max,'1.5');
+  assert.equal(get('dm-opt-gi-intensity').value,'1.5');
+  document.querySelector('[data-preset-option="high"]').click();
+  const settings = sent.filter(m => m.t === 'native_action' && m.action === 'update_settings').at(-1).payload.render;
+  assert.equal(settings.antiAliasing,'sharp_bilinear');
+  assert.equal(settings.scalingMode,'stretch');
+  assert.equal(settings.giIntensity,.7);
+  assert.equal(settings.resolutionScale,1.25);
+  assert.equal(settings.maxFps,90);
+  key('Escape');
+  assert.equal(document.activeElement,view);
+  key('F4',{shiftKey:true});
+  assert.equal(get('inspector').hidden,false);
+  key('Escape');
+  assert.equal(get('inspector').hidden,true);
+});
+
+test('native replay bridge routes the shared HUD to Rust and keeps listing notifications separate', t=>{
+  const {shell,document,sent,window}=createHarness(t);
+  assert.equal(shell.replayInstalled,true);
+  shell.handleHostMessage({t:'replay_state',player:{tick:2,first:1,last:20,playing:true,speed:1,
+    camera:[16,8,2],mobs:[{id:1,name:'Alice'}],follow:null,pov:false}});
+  const hud=document.getElementById('replay-hud');
+  assert.ok(hud);
+  const sendButton=label=>[...hud.querySelectorAll('button')].find(b=>b.textContent===label).click();
+  sendButton('Pause');
+  assert.deepEqual(sent.at(-1),{t:'native_action',action:'replay_control',payload:{action:'pause'}});
+  const select=hud.querySelector('[aria-label="Follow mob"]');
+  select.value='1';
+  select.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(sent.at(-1).payload,{action:'follow',id:1});
+  shell.handleHostMessage({t:'replay_state',files:['/tmp/test.dmrec'],enabled:true});
+  assert.ok(hud.isConnected);
+  sendButton('Close ×');
+  assert.equal(sent.at(-1).payload.action,'close');
+  assert.equal(hud.isConnected,false);
+});
+
+test('native warm reboot uses packet boot, jitter and admission, legacy waits 3000 ms', async t => {
+  const {shell,sent,document}=createHarness(t);
+  t.mock.timers.enable({apis:['setTimeout','setInterval','Date']});
+  t.mock.method(Math,'random',()=>.5);
+  const calls=[];
+  const responses=[{boot:7},{boot:8,admission_open:false},{boot:8},{boot:9}];
+  t.mock.method(globalThis,'fetch',async()=>{calls.push(Date.now());return Response.json(responses.shift());});
+  const tick=async ms=>{t.mock.timers.tick(ms);await new Promise(r=>setImmediate(r));};
+  shell.handleHostMessage({t:'reboot',warm:true,previous_boot:7,retry_after_ms:40,jitter_ms:250});
+  assert.ok(document.getElementById('round-transition'));
+  await tick(164);
+  assert.deepEqual(calls,[]);
+  await tick(1);
+  await tick(100);
+  assert.ok(!sent.some(m=>m.action==='reconnect'));
+  await tick(100);
+  assert.deepEqual(calls,[165,265,365]);
+  assert.deepEqual(sent.filter(m=>m.action==='reconnect'),[{t:'native_action',action:'reconnect',payload:{rejoin_from:7}}]);
+  shell.handleHostMessage({t:'reboot'});
+  await tick(2999);
+  assert.equal(calls.length,3);
+  await tick(1);
+  assert.equal(calls.at(-1),3365);
+});
+
+test('native settings route beam toggle, shared acoustic arcs and GPU lens action', t=>{
+  const {shell,sent,document,window}=createHarness(t);
+  shell.handleHostMessage({t:'native_mode',mode:'ingame'});
+  shell.handleHostMessage({t:'native_settings_state',render:{preset:'ultra',volumetric_beams:false}});
+  shell.settingsOverlay.open();
+  const beam=document.getElementById('dm-opt-volumetricBeams');
+  assert.equal(beam.checked,false);
+  beam.click();
+  assert.equal(sent.filter(m=>m.action==='update_settings').at(-1).payload.render.volumetricBeams,true);
+  const acoustic=document.getElementById('dm-opt-acoustic-hud');
+  acoustic.value='accessibility';
+  acoustic.dispatchEvent(new window.Event('change'));
+  shell.settingsOverlay.close();
+  shell.handleHostMessage({t:'acoustic_pulse',sector:3,diffusion:.9,intensity:.8,category:'alarm',duration_ms:600});
+  assert.ok(document.querySelector('#stage svg path[transform="rotate(135)"]'));
+  const view=document.getElementById('view');
+  const toggle=()=>view.dispatchEvent(new window.KeyboardEvent('keydown',{code:'KeyZ',key:'z',altKey:true,bubbles:true,cancelable:true}));
+  toggle();
+  view.dispatchEvent(new window.MouseEvent('pointerenter',{clientX:20,clientY:30}));
+  const lens=()=>sent.filter(m=>m.action==='interaction_lens').at(-1).payload;
+  assert.deepEqual(lens(),{active:true,cursor_x:20,cursor_y:30,zoom:3,size_px:160});
+  shell.handleHostMessage({t:'hover_target',name:'Terminal'});
+  assert.equal(document.querySelector('#interaction-lens').textContent,'Terminal');
+  assert.equal(document.querySelector('#interaction-lens canvas'),null);
+  toggle();
+  assert.equal(lens().active,false);
 });

@@ -1,9 +1,10 @@
+import { isDmrbFrame } from './protocol.js';
 const HEADER_BYTES = 18;
 const MAX_DATAGRAM = 1150;
-const MAX_DECODED = 16 * 1024;
+const MAX_DECODED = 48 * 1024;
 const MAX_SHARDS = 4;
-const WINDOW = 3;
-const TTL_MS = 120;
+export const WINDOW = 8;
+export const datagramTTL = (rtt: number) => Math.max(150, rtt + 80);
 
 interface PartialRescue {
   readonly deadline: number;
@@ -31,14 +32,14 @@ export class RescueDatagrams {
   private readonly active = new Map<number, PartialRescue>();
   private readonly completed = new Map<number, number>();
 
-  constructor(private readonly generation: number, private readonly getNext: () => number) {}
+  constructor(private readonly generation: number, private readonly getNext: () => number, private readonly rtt = () => 0) {}
 
   push(bytes: Uint8Array<ArrayBuffer>, now: number): CompressedRescue | undefined {
     const next = this.getNext();
     for (const [seq, partial] of this.active) {
       if (seq < next || now >= partial.deadline) {
         this.active.delete(seq);
-        if (seq >= next) this.completed.set(seq, now + TTL_MS);
+        if (seq >= next) this.completed.set(seq, now + datagramTTL(this.rtt()));
       }
     }
     for (const [seq, deadline] of this.completed) {
@@ -59,7 +60,7 @@ export class RescueDatagrams {
     let record = this.active.get(seq);
     if (!record) {
       record = {
-        deadline: now + TTL_MS, count, stride, packedLength, decodedLength,
+        deadline: now + datagramTTL(this.rtt()), count, stride, packedLength, decodedLength,
         shards: new Array(count + 1), received: 0, wireBytes: 0,
       };
       this.active.set(seq, record);
@@ -90,7 +91,7 @@ export class RescueDatagrams {
 }
 
 /** Enforce the decoded cap before accepting JSON or handing it to the game. */
-export async function inflateRescueDatagram(packet: CompressedRescue): Promise<string | undefined> {
+export async function inflateRescueDatagram(packet: CompressedRescue): Promise<string | Uint8Array | undefined> {
   try {
     const stream = new Blob([packet.packed]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
     const reader = stream.getReader();
@@ -106,6 +107,6 @@ export async function inflateRescueDatagram(packet: CompressedRescue): Promise<s
       out.set(next.value, at);
       at += next.value.length;
     }
-    if (at === out.length) return new TextDecoder('utf-8', { fatal: true }).decode(out);
+    if (at === out.length) return isDmrbFrame(out) ? out : new TextDecoder('utf-8', { fatal: true }).decode(out);
   } catch { /* An invalid rescue copy must not poison the reliable decoder. */ }
 }

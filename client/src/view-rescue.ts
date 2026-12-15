@@ -1,21 +1,27 @@
+import { isDmrbFrame } from './protocol.js';
 import type { ServerMsg, ViewMsg } from './protocol.js';
-import { RescueDatagrams, inflateRescueDatagram } from './view-rescue-datagram.js';
+import { WINDOW, RescueDatagrams, inflateRescueDatagram } from './view-rescue-datagram.js';
 
+type BinaryView = { t: 'binary'; data: Uint8Array };
+function binaryPacket(data: Uint8Array): WrappedView {
+  if (!isDmrbFrame(data) || data.length < 38 || data[4] !== 1) throw new Error('Invalid binary rescue');
+  return { t: 'rescue_packet', seq: new DataView(data.buffer, data.byteOffset).getUint32(6,true), packet: { t:'binary', data } };
+}
 interface WrappedView {
   t: 'rescue_packet';
   seq: number;
-  packet: ServerMsg;
+  packet: ServerMsg | BinaryView;
 }
 
 export type RescueWire = ServerMsg | WrappedView | { t: 'rescue_offer'; ticket: string } | { t: 'rescue_capable'; quic?: { url: string; pin?: string } };
-type Deliver = (packet: ServerMsg, wireBytes: number) => void;
+type Deliver = (packet: ServerMsg | BinaryView, wireBytes: number) => void;
 
 export interface RescueAuxiliarySocket {
   readonly readyState: number;
   onopen: ((event: Event) => void) | null;
   onclose: ((event: CloseEvent) => void) | null;
   onerror: ((event: Event) => void) | null;
-  onmessage: ((event: MessageEvent<string>) => void) | null;
+  onmessage: ((event: MessageEvent<string | ArrayBuffer>) => void) | null;
   ondatagram?: ((bytes: Uint8Array<ArrayBuffer>) => void) | null;
   send(text: string): void;
   close(): void;
@@ -43,9 +49,9 @@ interface RequestLease {
   pending: boolean;
 }
 
-const MAX_BYTES = 16 * 1024;
+const MAX_BYTES = 48 * 1024;
 const REQUEST_INTERVAL = 42;
-const REQUEST_TIMEOUT = 155;
+export const requestTimeout = (rtt: number) => Math.max(160, rtt * 1.5 + 80);
 const RECENT_RESCUE = 1600;
 const RECENT_STEP = 320;
 const MAX_SEQUENCE = 0xffffffff;
@@ -62,6 +68,12 @@ export class ViewRescue {
   readonly stats = { primary: 0, auxiliary: 0, repairedViews: 0, duplicate: 0, misses: 0,
     barriers: 0, timeouts: 0, requests: 0, rejected: 0, auxiliaryBytes: 0, datagramBytes: 0, datagrams: 0, parityRepairs: 0 };
   private socket?: RescueAuxiliarySocket;
+  rtt = 0;
+  pairOnJoin() {
+    const delay = Math.floor(Math.random() * 2001);
+    this.retryAt = performance.now() + delay;
+    setTimeout(() => this.connectNow(), delay);
+  }
   capable = false;
   proactive = false;
   private lastOffer = -Infinity;
@@ -77,7 +89,7 @@ export class ViewRescue {
   private lastDirection = 0;
   private cadence = 0;
   private lease?: RequestLease;
-  private readonly waiting = new Map<number, { packet: ServerMsg; bytes: number; parity: boolean }>();
+  private readonly waiting = new Map<number, { packet: ServerMsg | BinaryView; bytes: number; parity: boolean }>();
 
   constructor(private readonly auxiliaryUrl: URL, private readonly getDirection: () => number,
     private readonly requestOffer: () => void, private readonly options: ViewRescueOptions = {}) {}
@@ -104,6 +116,7 @@ export class ViewRescue {
       this.scheduleRetry();
       return;
     }
+    if ('binaryType' in socket) socket.binaryType = 'arraybuffer';
     this.socket = socket;
     socket.onopen = () => socket.send(JSON.stringify({ t: 'rescue_pair', ticket, session }));
     const close = () => { if (this.socket === socket) this.stopAuxiliary(); };
@@ -111,11 +124,11 @@ export class ViewRescue {
     socket.onerror = close;
     const utf8 = new TextEncoder();
     let datagrams: RescueDatagrams | undefined;
-    const accept = (text: string, bytes: number, seq?: number, parity = false, lease?: RequestLease) => {
+    const accept = (text: string | Uint8Array, bytes: number, seq?: number, parity = false, lease?: RequestLease) => {
       if (!this.active || this.socket !== socket) return;
       if (lease && this.lease !== lease) return;
       let message;
-      try { message = JSON.parse(text); } catch {
+      try { message = typeof text === "string" ? JSON.parse(text) : binaryPacket(text); } catch {
         this.stats.rejected++;
         if (seq === undefined) this.stopAuxiliary();
         return;
@@ -124,7 +137,7 @@ export class ViewRescue {
         if (this.ready) return;
         this.ready = true;
         if (socket.ondatagram !== undefined && safeSequence(message.generation)) {
-          datagrams = new RescueDatagrams(message.generation, () => this.next);
+          datagrams = new RescueDatagrams(message.generation, () => this.next, () => this.rtt);
         }
         return;
       }
@@ -136,8 +149,17 @@ export class ViewRescue {
         }
         return;
       }
+      // The WS/QUIC bridge can put exact DMRB bytes in a JSON envelope.
+      if (message?.t === 'rescue_packet' && message.packet?.t === 'dmrb') {
+        try {
+          const packet = binaryPacket(Uint8Array.from(atob(message.packet.dmrb_b64), c=>c.charCodeAt(0)));
+          if (packet.seq !== message.seq) throw Error('Inconsistent binary sequence');
+          message = packet;
+          text = packet.packet.t === 'binary' ? packet.packet.data : text;
+        } catch {this.stats.rejected++;return;}
+      }
       if (!this.ready || message?.t !== 'rescue_packet' || !safeSequence(message.seq) ||
-          (seq !== undefined && seq !== message.seq) || !safePacket(message.packet)) {
+          (seq !== undefined && seq !== message.seq) || (typeof text === 'string' && !safePacket(message.packet))) {
         this.stats.rejected++;
         if (seq === undefined) this.stopAuxiliary();
         return;
@@ -146,10 +168,10 @@ export class ViewRescue {
     };
     socket.onmessage = event => {
       if (!this.active || this.socket !== socket) return;
-      const bytes = typeof event.data === 'string' ? utf8.encode(event.data).byteLength : Infinity;
+      const bytes = typeof event.data === 'string' ? utf8.encode(event.data).byteLength : event.data.byteLength;
       if (bytes > MAX_BYTES) { this.stats.rejected++; this.stopAuxiliary(); return; }
       this.stats.auxiliaryBytes += bytes;
-      accept(event.data, bytes);
+      accept(typeof event.data === 'string' ? event.data : new Uint8Array(event.data), bytes);
     };
     if (socket.ondatagram !== undefined) socket.ondatagram = bytes => {
       this.stats.datagrams++;
@@ -160,7 +182,7 @@ export class ViewRescue {
       if (!datagrams || (!acceptProactive && (!lease || !this.sameIntent(lease, now)))) return;
       const assembled = datagrams.push(bytes, now);
       const base = lease && this.sameIntent(lease, now) ? lease.from : this.next;
-      const windowSize = lease && this.sameIntent(lease, now) ? 3 : 4;
+      const windowSize = WINDOW;
       if (!assembled || assembled.seq < base || assembled.seq >= base + windowSize) return;
       void inflateRescueDatagram(assembled).then(text => {
         if (text !== undefined && performance.now() < assembled.deadline) {
@@ -177,8 +199,8 @@ export class ViewRescue {
     const acceptProactive = this.proactive && this.ready && !document.hidden;
     if (message.seq < this.next) { this.stats.duplicate++; return; }
     if (leaseActive) {
-      if (message.seq < lease.from || message.seq >= lease.from + 3) return;
-    } else if (!acceptProactive || message.seq >= this.next + 4) {
+      if (message.seq < lease.from || message.seq >= lease.from + WINDOW) return;
+    } else if (!acceptProactive || message.seq >= this.next + WINDOW) {
       return;
     }
     if (this.waiting.has(message.seq)) { this.stats.duplicate++; return; }
@@ -197,7 +219,7 @@ export class ViewRescue {
       if (lease) lease.pending = false;
       this.stats.auxiliary++;
       if (ready.parity) this.stats.parityRepairs++;
-      if (ready.packet.t === 'view' || ready.packet.t === 'view_delta') {
+      if (ready.packet.t === 'binary' || ready.packet.t === 'view' || ready.packet.t === 'view_delta') {
         this.stats.repairedViews++;
         if (lease) this.warmUntil = performance.now() + RECENT_RESCUE;
       }
@@ -206,7 +228,11 @@ export class ViewRescue {
 
   // Accept in wire order, before appearance caches or game side effects see
   // the packet. The caller still decodes every primary compressed envelope.
-  primary(message: WrappedView, now: number): ServerMsg | undefined {
+  primaryBinary(data: Uint8Array, now: number) {
+    return !this.capable || !!this.primary(binaryPacket(data), now);
+  }
+
+  primary(message: WrappedView, now: number): ServerMsg | BinaryView | undefined {
     if (!safeSequence(message.seq) || !message.packet || typeof message.packet.t !== 'string' ||
         message.seq > this.next) throw new Error('Invalid primary view sequence');
     this.lastPrimary = now;
@@ -292,7 +318,7 @@ export class ViewRescue {
     this.lastLookup = now;
     this.clearRequest();
     this.lease = { from: this.next, direction, revision: this.options.getIntentRevision?.() ?? 0,
-      expires: now + REQUEST_TIMEOUT, pending: true };
+      expires: now + requestTimeout(this.rtt), pending: true };
     this.stats.requests++;
     socket.send(JSON.stringify({ t: 'rescue_get', from: this.next, grace: warm ? 45 : 0 }));
   }

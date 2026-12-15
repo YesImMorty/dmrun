@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 const RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-const STALLED: Duration = Duration::from_secs(5);
+const HEARTBEAT: Duration = Duration::from_millis(250);
+// Five missed callbacks tolerate scheduler jitter and slow device startup.
+const STALLED: Duration = Duration::from_millis(5 * HEARTBEAT.as_millis() as u64);
 
 struct Active {
     handle: OutputStreamHandle,
@@ -107,6 +109,19 @@ impl Output {
         self.backoff = (self.backoff * 2).min(MAX_RETRY);
     }
 
+    // Retry an established stream immediately on loss. If the replacement
+    // never consumes samples, retain exponential backoff to avoid a probe loop.
+    fn lost(&mut self, reason: &str, now: Instant) {
+        if self.backoff == RETRY {
+            tracing::warn!("Audio output lost: {reason}. Retrying on next playback poll");
+            self.active = None;
+            self.retry_at = now;
+            self.backoff = RETRY * 2;
+        } else {
+            self.failed(reason, now);
+        }
+    }
+
     /// True once per successful reopen. A device error can leave rodio's
     /// handle alive while CPAL has completely stopped consuming samples.
     pub(super) fn poll(&mut self, now: Instant, wanted: bool, has_sinks: bool) -> bool {
@@ -119,7 +134,7 @@ impl Output {
             } else if !wanted || !has_sinks {
                 self.last_progress = now;
             } else if now.saturating_duration_since(self.last_progress) >= STALLED {
-                self.failed("device stopped consuming audio", now);
+                self.lost("device stopped consuming audio", now);
             }
         } else if let Some(rx) = &self.opening {
             match rx.try_recv() {
@@ -140,11 +155,11 @@ impl Output {
         // No test tone, extra source, hardware enumeration or polling thread.
         let (sink, queue) = Sink::new_idle();
         let progress = Arc::clone(&self.progress);
-        let source = queue.periodic_access(Duration::from_millis(250), move |_| {
+        let source = queue.periodic_access(HEARTBEAT, move |_| {
             progress.fetch_add(1, Ordering::Relaxed);
         });
         if let Err(error) = device.handle.play_raw(source) {
-            self.failed(&error.to_string(), Instant::now());
+            self.lost(&error.to_string(), Instant::now());
             return None;
         }
         Some(sink)
@@ -173,4 +188,16 @@ fn failed_device_probes_are_serialized_and_back_off_even_after_a_thread_exit() {
         assert!(!out.poll(now, false, false));
         assert!(out.opening.is_none());
     }
+}
+
+#[test]
+fn stream_loss_retries_immediately_once_then_backs_off() {
+    let now = Instant::now();
+    let mut out = Output::idle(now);
+    out.lost("device removed", now);
+    assert_eq!(out.retry_at, now);
+    assert!(!out.poll(now, false, false));
+    assert!(out.opening.is_none());
+    out.lost("replacement stalled", now + STALLED);
+    assert_eq!(out.retry_at, now + STALLED + RETRY * 2);
 }

@@ -591,11 +591,19 @@ impl Vm {
                     let _ = Frame::next_id();
                     self.budget += statements;
                     self.vm_stats.vm_calls += 1;
-                    self.gc_retain(&src);
-                    self.gc_retain(&usr);
+                    // No calls, yields or collection between retain and release.
+                    // A zero-count reference still needs its candidate transition.
+                    let rooted = |v: &Value| match v {
+                        Value::Ref(id) | Value::Icon(id) => self.gc_counts.as_ref()
+                            .and_then(|counts| counts.get(id.0 as usize)).is_some_and(|&n| n != 0),
+                        _ => !v.is_gc(),
+                    };
+                    let (keep_src, keep_usr) = (!rooted(&src), !rooted(&usr));
+                    if keep_src { self.gc_retain(&src); }
+                    if keep_usr { self.gc_retain(&usr); }
                     self.gc_retain(&value);
-                    self.gc_release(&src);
-                    self.gc_release(&usr);
+                    if keep_src { self.gc_release(&src); }
+                    if keep_usr { self.gc_release(&usr); }
                     self.gc_release(&value);
                     return Ok(value);
                 }

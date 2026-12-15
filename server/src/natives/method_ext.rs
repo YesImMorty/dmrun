@@ -10,13 +10,18 @@ fn normalize_config_set(raw: &str) -> &str {
 }
 
 impl Vm {
+    pub(crate) fn finalize_recordings(&mut self) -> RtResult<()> {
+        if let Err(e) = crate::replay::finish_for_reboot(self) { return err(e.to_string()); }
+        if let Err(e) = crate::replay_visual::finish(self) { return err(e.to_string()); }
+        Ok(())
+    }
+
     pub(crate) fn prepare_reboot(&mut self) -> RtResult<()> {
         self.flush_extension_audit();
         self.flush_savefiles_at_exit()?;
+        self.finalize_recordings()?;
         crate::begin_reboot();
-        for c in self.clients.keys() {
-            self.send(*c, serde_json::json!({ "t": "reboot" }));
-        }
+        crate::standby::notify_reboot(self.clients.values().map(|c| c.out.clone()), false);
         crate::byond::hub::stop();
         Ok(())
     }
@@ -106,7 +111,12 @@ impl Vm {
                 }
             }
             ("/world", "SetConfig") => {
+                if self.flat(&arg(args,0)).as_ref()=="dmrun" && self.flat(&arg(args,1)).as_ref()=="prewarm_next_round" && self.flat(&arg(args,2)).as_ref()=="1" {
+                    if !self.standby_mode {crate::standby::arm();}
+                    return Ok(Some(Value::Num(1.)));
+                }
                 let raw_set = self.flat(&arg(args, 0)).to_string();
+                if self.standby_mode {crate::standby::request_reboot()}
                 let set = normalize_config_set(&raw_set).to_string();
                 if set == "ban" {
                     self.set_world_ban(args)?;
@@ -142,8 +152,7 @@ impl Vm {
             }
             ("/world", "Reboot") => {
                 if self.defer_savefile_exit(true) { return Ok(Some(Value::Null)); }
-                self.prepare_reboot()?;
-                crate::reboot()
+                crate::standby::request_reboot()
             }
             ("/world", "IsBanned") => self.check_world_ban(args)?,
             ("/world", "IsSubscribed") => Value::bool(false),

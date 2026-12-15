@@ -1,4 +1,6 @@
+import { studioPath } from "./paths.ts";
 import { t } from "./i18n.ts";
+export { replayLinks } from "./replays.ts";
 export type Query = Record<string, string | number | undefined>;
 export function buildApiUrl(path: string, query: Query = {}) {
   const [base, existing] = path.split("?");
@@ -24,7 +26,7 @@ export function buildSseUrl(id: string, token = "") {
 }
 export function buildAtelierImageUrl(path: string, token = "") {
   return buildApiUrl("atelier/dmi/image", {
-    path,
+    path: studioPath(path),
     token: token || undefined,
     dmrun_tok: api.bridgeToken || undefined,
   });
@@ -85,6 +87,7 @@ export const api = {
       if (session !== api.session) throw new DOMException("Stale session", "AbortError");
       if (response.status === 401) this.onUnauthorized();
       const raw = await response.text();
+      signal?.throwIfAborted();
       if (session !== api.session) throw new DOMException("Stale session", "AbortError");
       try {
         payload = raw ? JSON.parse(raw) : {};

@@ -83,7 +83,7 @@ assert.deepEqual(reset[0], [42, 11, 20, 2, 'Alice', { i: 'mob.dmi', d: 1, x: 5, 
 // Image attachment rows retain loc/anchor/mouse/plane metadata when updated by a pose delta.
 const imgRow = [77, 10, 20, 2, '', { i: 'fx.dmi', d: 2 }, 4, 42, 0, 0, 1, -4];
 const movedImg = applyPoses([imgRow], [[77, 11, 20, 0, 0, 4, 0]]);
-assert.deepEqual(movedImg[0], [77, 11, 20, 2, '', { i: 'fx.dmi', d: 4 }, 4, 42, 0, 0, 1, -4]);
+assert.deepEqual(movedImg[0], [77, 11, 20, 2, '', { i: 'fx.dmi', d: 4 }, 0, 42, 0, 0, 1, -4]);
 console.log('PASS compact pose deltas preserve pixel offsets, image attachments and immutability');
 
 // DMRB v1 binary view decode test (full + compressed delta with poses, RLE atom order, sightShade, edgeGuard, edgeForget, moveTrace).

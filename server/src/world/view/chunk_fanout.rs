@@ -2,8 +2,8 @@
 //!
 //! Partitions each Z-level into `16×16` tile chunks keyed by `(z, cx, cy, locale, see, icon_size)`.
 //! When 50–400 players crowd the same station hall, bar, or shuttle, each visible chunk is
-//! validated and bundled ONCE into an immutable `Arc<ChunkPayload>` (with per-tile row offsets,
-//! flat dependency witness, and lazily pre-encoded `DMRB` v1 binary chunk bytes), and every
+//! validated and bundled ONCE into an immutable `Rc<ChunkPayload>` (with per-tile row offsets,
+//! flat dependency witness, and lazy per-row binary caches), and every
 //! overlapping viewer extracts zero-copy `&[Handle]` horizontal spans directly in exact
 //! row-major `(y, x)` wire order.
 //!
@@ -11,7 +11,7 @@
 //! actually requested by at least one viewer.
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use super::super::grid::{chunk_origin, CHUNK_SIZE};
 use super::*;
@@ -71,8 +71,6 @@ pub(super) struct ChunkPayload {
     pub tile_ends: [[u32; CHUNK_SIZE]; CHUNK_SIZE],
     /// Immutable row-major handles across all populated non-multi tiles in this chunk.
     pub rows: Box<[Handle]>,
-    /// Lazily pre-encoded `DMRB` v1 binary chunk row bytes (`Send + Sync`), built once per dirty chunk.
-    pub binary_rows: OnceLock<Arc<[u8]>>,
 }
 
 impl ChunkPayload {
@@ -103,16 +101,6 @@ impl ChunkPayload {
         let end = self.tile_ends[ly][lx] as usize;
         Some(&self.rows[start..end])
     }
-
-    /// Lazily encode this chunk's rows into compact `DMRB` v1 binary chunk bytes once per dirty chunk.
-    #[allow(dead_code)]
-    pub fn preencoded_binary(&self, dict: &dictionary::Dictionary) -> Arc<[u8]> {
-        Arc::clone(self.binary_rows.get_or_init(|| {
-            let ox = chunk_origin(self.key.cx);
-            let oy = chunk_origin(self.key.cy);
-            Arc::from(super::binary_wire::encode_chunk_handles(ox, oy, &self.rows, dict))
-        }))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +111,7 @@ struct TurfWitness {
     mov_start: u32,
     mov_len: u16,
     tile_flat_ok: bool,
+    deps:(usize,usize,usize,usize,bool),
 }
 
 struct ChunkEntry {
@@ -138,7 +127,7 @@ struct ChunkEntry {
     tile_witness_idx: [u16; CHUNK_SIZE * CHUNK_SIZE],
     turf_witnesses: Vec<TurfWitness>,
     movable_witnesses: Vec<(ObjId, proof::Stamp)>,
-    payload: Arc<ChunkPayload>,
+    payload: Rc<ChunkPayload>,
 }
 
 impl ChunkEntry {
@@ -336,15 +325,15 @@ impl ChunkFanoutCache {
         self.chunks.len()
     }
 
-    /// Obtain an immutable `Arc<ChunkPayload>` covering every tile bit set in `needed_mask`.
+    /// Obtain an immutable `Rc<ChunkPayload>` covering every tile bit set in `needed_mask`.
     ///
     /// - Fast path 1 (in-pass hit): `entry.pass == self.pass` and `populated_mask` already covers
-    ///   `needed_mask` -> O(1) `Arc::clone` with zero VM inspection.
+    ///   `needed_mask` -> O(1) `Rc::clone` with zero VM inspection.
     /// - Fast path 2 (cross-pass flat witness hit): chunk was populated on the previous pass,
     ///   `populated_mask` covers `needed_mask`, and `validate_flat` succeeds -> O(chunk) sequential
-    ///   check, reuses the exact same `Arc<ChunkPayload>` (including `binary_rows`) with zero rebuild.
+    ///   check, reuses the exact same `Rc<ChunkPayload>` with zero rebuild.
     /// - Rebuild path: refreshes ONLY dirty or newly requested tiles (surgically reusing unchanged
-    ///   tiles' `Handle`s from the previous payload!), builds ONE `Arc<ChunkPayload>` for all viewers.
+    ///   tiles' `Handle`s from the previous payload!), builds ONE `Rc<ChunkPayload>` for all viewers.
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_populate(
         &mut self,
@@ -356,7 +345,7 @@ impl ChunkFanoutCache {
         key: ChunkKey,
         needed_mask: [u16; CHUNK_SIZE],
         budget: &Rc<Budget>,
-    ) -> Option<Arc<ChunkPayload>> {
+    ) -> Option<Rc<ChunkPayload>> {
         if mask_is_empty(&needed_mask) {
             return None;
         }
@@ -366,7 +355,7 @@ impl ChunkFanoutCache {
         if let Some(entry) = self.chunks.get_mut(&key) {
             if entry.pass == pass && masks_cover(&entry.payload.populated_mask, &needed_mask) {
                 self.stats.in_pass_hits += 1;
-                return Some(Arc::clone(&entry.payload));
+                return Some(Rc::clone(&entry.payload));
             }
             if entry.pass != pass
                 && masks_cover(&entry.payload.populated_mask, &needed_mask)
@@ -374,7 +363,7 @@ impl ChunkFanoutCache {
             {
                 entry.pass = pass;
                 self.stats.cross_pass_revalidations += 1;
-                return Some(Arc::clone(&entry.payload));
+                return Some(Rc::clone(&entry.payload));
             }
         } else if self.chunks.len() >= MAX_CHUNKS {
             return None;
@@ -384,7 +373,7 @@ impl ChunkFanoutCache {
         self.stats.rebuilds += 1;
         let prev = self.chunks.remove(&key);
         let entry = self.build_entry(vm, tiles, builder, multi_turfs, client, key, needed_mask, budget, prev);
-        let payload = Arc::clone(&entry.payload);
+        let payload = Rc::clone(&entry.payload);
         self.chunks.insert(key, entry);
         Some(payload)
     }
@@ -466,6 +455,16 @@ impl ChunkFanoutCache {
                 continue;
             }
             let wy = base_y + ly as i32;
+            // Drawing can mutably borrow the VM. Snapshot just the active
+            // IDs on the stack before releasing the immutable grid borrow.
+            let row_slice = vm.grid.row_slice(wy, key.z);
+            let mut turfs = [None; CHUNK_SIZE];
+            let mut active = rmask;
+            while active != 0 {
+                let lx = active.trailing_zeros() as usize;
+                turfs[lx] = vm.grid.get_in_row(row_slice, base_x + lx as i32, wy, key.z);
+                active &= active - 1;
+            }
             for lx in 0..CHUNK_SIZE {
                 let bit = 1u16 << lx;
                 if (rmask & bit) == 0 {
@@ -473,11 +472,7 @@ impl ChunkFanoutCache {
                     continue;
                 }
                 let wx = base_x + lx as i32;
-                let turf_opt = {
-                    let row_slice = vm.grid.row_slice(wy, key.z);
-                    vm.grid.get_in_row(row_slice, wx, wy, key.z)
-                };
-                let Some(turf_id) = turf_opt else {
+                let Some(turf_id) = turfs[lx] else {
                     tile_ends[ly][lx] = rows_out.len() as u32;
                     continue;
                 };
@@ -501,22 +496,11 @@ impl ChunkFanoutCache {
                     let old_ml = old_tw.mov_len as usize;
                     movable_witnesses.extend_from_slice(&old.movable_witnesses[old_ms..old_ms + old_ml]);
 
-                    let mut tile_flat_ok = old_tw.tile_flat_ok;
-                    if flat_valid && tile_flat_ok {
-                        for row in old_rows {
-                            if !row.extract_flat_deps(
-                                vm,
-                                key.icon_size,
-                                &mut flat_lists,
-                                &mut flat_children,
-                                &mut flat_has_interned,
-                            ) {
-                                tile_flat_ok = false;
-                                flat_valid = false;
-                                break;
-                            }
-                        }
-                    }
+                    let (a,b,c,d,interned)=old_tw.deps;
+                    let deps=(flat_lists.len(),flat_lists.len()+b-a,flat_children.len(),flat_children.len()+d-c,interned);
+                    flat_lists.extend_from_slice(&old.flat_lists[a..b]);
+                    flat_children.extend_from_slice(&old.flat_children[c..d]);
+                    flat_has_interned |= interned;
                     tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
                     turf_witnesses.push(TurfWitness {
                         turf_id,
@@ -524,7 +508,7 @@ impl ChunkFanoutCache {
                         contents_len: old_tw.contents_len,
                         mov_start,
                         mov_len: old_tw.mov_len,
-                        tile_flat_ok,
+                        tile_flat_ok:true, deps,
                     });
                     tile_ends[ly][lx] = rows_out.len() as u32;
                     continue;
@@ -578,6 +562,7 @@ impl ChunkFanoutCache {
                                         mov_start,
                                         mov_len: mov_count as u16,
                                         tile_flat_ok: true,
+                                        deps:(flat_lists.len()-t_lists.len(),flat_lists.len(),flat_children.len()-t_children.len(),flat_children.len(),t_epoch.is_some()),
                                     });
                                 } else {
                                     movable_witnesses.truncate(mov_start as usize);
@@ -593,18 +578,11 @@ impl ChunkFanoutCache {
             }
         }
 
-        // Deduplicate list watchers so chunk validation checks each aliased list only once.
-        if flat_valid && flat_lists.len() > 1 {
-            flat_lists.sort_unstable_by_key(Rc::as_ptr);
-            flat_lists.dedup_by(|a, b| Rc::ptr_eq(a, b));
-        } else if !flat_valid {
-            flat_lists.clear();
-            flat_children.clear();
-        }
+        // Keep the per-tile ranges stable even in partially reusable chunks.
         let flat_interned_epoch = (flat_valid && flat_has_interned).then_some(vm.interned_appearance_changes);
 
         let content_rev = prev.as_ref().map_or(1, |p| p.content_rev.wrapping_add(1).max(1));
-        // Reuse previous Arc<ChunkPayload> if masks, offsets, and every Handle pointer match identically.
+        // Reuse previous Rc<ChunkPayload> if masks, offsets, and every Handle pointer match identically.
         let payload = if let Some(old) = prev.filter(|p| {
             p.payload.populated_mask == target_mask
                 && p.payload.multi_mask == multi_mask
@@ -615,7 +593,7 @@ impl ChunkFanoutCache {
         }) {
             old.payload
         } else {
-            Arc::new(ChunkPayload {
+            Rc::new(ChunkPayload {
                 key,
                 grid_chunk_rev,
                 content_rev,
@@ -624,7 +602,6 @@ impl ChunkFanoutCache {
                 row_starts,
                 tile_ends,
                 rows: rows_out.into_boxed_slice(),
-                binary_rows: OnceLock::new(),
             })
         };
 

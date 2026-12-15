@@ -645,8 +645,9 @@ pub fn flatten_atom_with_side_map_glide(
                     || has_inset_child
                     || app.rt.is_some()));
 
-        let mut next_groups = Vec::with_capacity(groups.len() + 1);
+        let mut next_groups = Vec::new();
         if open_group {
+            next_groups.reserve(groups.len() + 1);
             let gid = *seq;
             *seq += 1;
             next_groups.push(gid);
@@ -684,10 +685,12 @@ pub fn flatten_atom_with_side_map_glide(
                 flick_elapsed_ds,
                 flick_fallback: flick_fallback.clone(),
             });
-        } else {
-            next_groups.extend_from_slice(groups);
         }
-
+        let next_groups = if open_group {
+            next_groups.as_slice()
+        } else {
+            groups
+        };
         let group_id = next_groups.first().copied();
         let member_alpha = if open_group && keep_together { 1.0 } else { a };
         let member_colors: &[WireColor] = if open_group && keep_together { &[] } else { &c };
@@ -730,7 +733,7 @@ pub fn flatten_atom_with_side_map_glide(
             }
         };
 
-        let child_stack: &[u64] = if keep_together { &next_groups } else { groups };
+        let child_stack: &[u64] = if keep_together { next_groups } else { groups };
 
         let run_child = |capp: &App,
                          under_flag: bool,
@@ -2111,6 +2114,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx: 5,
@@ -2332,23 +2339,24 @@ mod tests {
 
     #[test]
     fn compute_plane_hit_modes_matches_tg_plane_masters_and_excludes_light_from_drag_ghost() {
-        let pm = |id: u64, plane: i32, m: Option<u8>, a: Option<f32>, rt: Option<&str>| ScreenObjRow {
-            id,
-            screen_loc: "CENTER".into(),
-            name: format!("pm_{plane}"),
-            app: Arc::new(App {
-                f: Some(PLANE_MASTER),
-                p: Some(plane),
-                m,
-                a,
-                rt: rt.map(str::to_string),
-                ..Default::default()
-            }),
-        };
+        let pm =
+            |id: u64, plane: i32, m: Option<u8>, a: Option<f32>, rt: Option<&str>| ScreenObjRow {
+                id,
+                screen_loc: "CENTER".into(),
+                name: format!("pm_{plane}").into(),
+                app: Arc::new(App {
+                    f: Some(PLANE_MASTER),
+                    p: Some(plane),
+                    m,
+                    a,
+                    rt: rt.map(str::to_string),
+                    ..Default::default()
+                }),
+            };
         let relay = |id: u64, dst_plane: i32, rs: &str, m: Option<u8>| ScreenObjRow {
             id,
             screen_loc: "1,1".into(),
-            name: format!("relay_{rs}"),
+            name: format!("relay_{rs}").into(),
             app: Arc::new(App {
                 f: Some(PASS_MOUSE | KEEP_TOGETHER),
                 p: Some(dst_plane),
@@ -2404,6 +2412,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx: 10,

@@ -9,11 +9,11 @@
 //! - `[48..52]`              `u32 LE` manifest JSON length in bytes (`M`)
 //! - `[52..52+M]`            UTF-8 canonical `manifest.json`
 //! - `[52+M..]`              Deterministic gzip stream (`mtime = 0`) of raw entry
-//!                           payloads concatenated in manifest entry order
+//!   payloads concatenated in manifest entry order
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,7 +25,8 @@ use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::rsc::{byond_content_crc, hex_lower, sanitize_relative_path};
+use crate::output::{extraction_path, validate_path, PendingFile, IO_SIZE};
+use crate::rsc::{hex_lower, update_crc};
 
 pub const MAGIC: &[u8; 8] = b"DMRUNPKG";
 pub const FORMAT_VERSION: u16 = 1;
@@ -191,7 +192,11 @@ impl<I: Iterator<Item = LocatedToken>> Iterator for ResourceCollector<'_, I> {
 /// Parse `<world.dme>` with `dmrun-lang`, collect all transitive includes and
 /// referenced media resources, verify zero missing files, and write a
 /// deterministic `.dmrunpkg` bundle.
-pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) -> Result<BuildReport> {
+pub fn build_bundle(
+    dme_path: &Path,
+    out_path: &Path,
+    options: &BuildOptions,
+) -> Result<BuildReport> {
     let start = Instant::now();
     let dme_canon = dme_path
         .canonicalize()
@@ -217,14 +222,15 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
     }
     let dmrun_json = env_dir.join("dmrun.json");
     if dmrun_json.is_file() {
-        if let Ok(text) = fs::read_to_string(&dmrun_json) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(arr) = val.get("defines").and_then(serde_json::Value::as_array) {
-                    for item in arr.iter().filter_map(serde_json::Value::as_str) {
-                        let (k, v) = parse_define_spec(item);
-                        if seen_def_names.insert(k.clone()) {
-                            effective_defines.push((k, v));
-                        }
+        let canon = dmrun_json.canonicalize()?;
+        relative_posix_path(&env_dir, &canon)?;
+        let reader = BufReader::with_capacity(IO_SIZE, File::open(canon)?);
+        if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(reader) {
+            if let Some(arr) = val.get("defines").and_then(serde_json::Value::as_array) {
+                for item in arr.iter().filter_map(serde_json::Value::as_str) {
+                    let (k, v) = parse_define_spec(item);
+                    if seen_def_names.insert(k.clone()) {
+                        effective_defines.push((k, v));
                     }
                 }
             }
@@ -233,7 +239,13 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
 
     let ctx = dm::Context::default();
     let mut pp = dm::preprocessor::Preprocessor::with_dependencies(&ctx, dme_canon.clone(), true)
-        .map_err(|e| anyhow::anyhow!("failed to preprocess {}: {}", dme_canon.display(), e.description()))?;
+        .map_err(|e| {
+        anyhow::anyhow!(
+            "failed to preprocess {}: {}",
+            dme_canon.display(),
+            e.description()
+        )
+    })?;
     for (name, val) in &effective_defines {
         pp.define(name, val);
     }
@@ -273,7 +285,7 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
                 missing_files.push(format!("missing included file: {}", path.display()));
                 continue;
             }
-            let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let canon = path.canonicalize()?;
             let rel = relative_posix_path(&env_dir, &canon)?;
             if rel == entry_dme_rel {
                 continue;
@@ -294,7 +306,7 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
                 missing_files.push(format!("missing {} file: {}", kind.as_str(), p.display()));
                 continue;
             }
-            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            let canon = p.canonicalize()?;
             let rel = relative_posix_path(&env_dir, &canon)?;
             collected.entry(rel).or_insert((kind, canon));
         }
@@ -303,7 +315,7 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
     // Resolve every referenced `'resource'` literal against env_dir & FILE_DIR.
     for res in &referenced_resources {
         let normalized = res.replace('\\', "/");
-        if let Some(found) = resolve_asset_file(&env_dir, &file_dirs, &normalized) {
+        if let Some(found) = resolve_asset_file(&env_dir, &file_dirs, &normalized)? {
             let rel = relative_posix_path(&env_dir, &found)?;
             let kind = classify_resource_file(&found);
             collected.entry(rel).or_insert((kind, found));
@@ -314,21 +326,22 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
 
     // Include `dmrun.json` and `i18n/*.json` runtime config/localization files if present.
     if dmrun_json.is_file() {
-        let canon = dmrun_json.canonicalize().unwrap_or(dmrun_json);
+        let canon = dmrun_json.canonicalize()?;
         let rel = relative_posix_path(&env_dir, &canon)?;
         collected.entry(rel).or_insert((EntryKind::Config, canon));
     }
     let i18n_dir = env_dir.join("i18n");
     if i18n_dir.is_dir() {
-        if let Ok(read_dir) = fs::read_dir(&i18n_dir) {
-            let mut files: Vec<PathBuf> = read_dir
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")))
-                .collect();
-            files.sort();
-            for f in files {
-                let canon = f.canonicalize().unwrap_or(f);
+        relative_posix_path(&env_dir, &i18n_dir.canonicalize()?)?;
+        // The manifest BTreeMap is already sorted. Avoid a second filename list.
+        for entry in fs::read_dir(&i18n_dir)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && path.is_file()
+            {
+                let canon = path.canonicalize()?;
                 let rel = relative_posix_path(&env_dir, &canon)?;
                 collected.entry(rel).or_insert((EntryKind::I18n, canon));
             }
@@ -375,14 +388,16 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
         }
     }
 
-    // Build deterministic manifest entries and compressed payload stream in one pass.
+    // Release compiler state before processing potentially large media.
+    drop(tree);
+    drop(pp);
+    drop(ctx);
+
+    // Hashes have fixed-width hex encodings. Reserve the exact manifest
+    // length up front so the gzip stream can go directly to the output file.
     let mut entries = Vec::with_capacity(collected.len());
     let mut raw_offset = 0u64;
-    let mut compressed_payload: Vec<u8> = Vec::new();
-    let mut gz = GzBuilder::new()
-        .mtime(0)
-        .operating_system(3) // Unix, fixed for determinism across OSes
-        .write(&mut compressed_payload, Compression::new(options.compression_level.min(9)));
+    let output_canon = out_path.canonicalize().ok();
 
     let mut source_files = 0usize;
     let mut map_files = 0usize;
@@ -392,16 +407,13 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
     let mut config_files = 0usize;
 
     for (rel_path, (kind, abs_path)) in &collected {
-        let bytes = fs::read(abs_path)
-            .with_context(|| format!("failed to read entry {}", abs_path.display()))?;
-        let sha256 = hex_lower(&Sha256::digest(&bytes));
-        let byond_crc32 = if matches!(kind, EntryKind::Icon | EntryKind::Sound) {
-            Some(format!("{:08x}", byond_content_crc(&bytes)))
-        } else {
-            None
-        };
-        let size = bytes.len() as u64;
-        gz.write_all(&bytes)?;
+        ensure!(
+            output_canon.as_ref() != Some(abs_path),
+            "bundle would overwrite input {rel_path}"
+        );
+        let size = fs::metadata(abs_path)?.len();
+        let sha256 = "0".repeat(64);
+        let byond_crc32 = matches!(kind, EntryKind::Icon | EntryKind::Sound).then(|| "0".repeat(8));
 
         match kind {
             EntryKind::Dme | EntryKind::Source => source_files += 1,
@@ -422,11 +434,11 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
             sha256,
             byond_crc32,
         });
-        raw_offset += size;
+        raw_offset = raw_offset
+            .checked_add(size)
+            .context("bundle size overflow")?;
     }
-    gz.finish()?;
-
-    let root_sha256 = compute_root_sha256(&entries);
+    let root_sha256 = "0".repeat(64);
 
     let mut define_strings: Vec<String> = effective_defines
         .into_iter()
@@ -449,7 +461,7 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
         macros: macro_count,
     };
 
-    let manifest = BundleManifest {
+    let mut manifest = BundleManifest {
         format_version: FORMAT_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
         world_name,
@@ -461,19 +473,37 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
         entries,
     };
 
-    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    validate_entries(&manifest)?;
+    let mut manifest_bytes = serde_json::to_vec(&manifest)?;
     ensure!(
         manifest_bytes.len() <= MAX_MANIFEST_BYTES,
         "manifest JSON exceeds size limit"
     );
-    let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let out_file = File::create(out_path)
-        .with_context(|| format!("failed to create bundle {}", out_path.display()))?;
-    let mut writer = BufWriter::new(out_file);
+    let (pending, file) = PendingFile::create(out_path)?;
+    let mut writer = BufWriter::with_capacity(IO_SIZE, file);
+    let payload_start = (HEADER_SIZE + manifest_bytes.len()) as u64;
+    writer.seek(SeekFrom::Start(payload_start))?;
+    write_payload(
+        &mut writer,
+        &mut manifest.entries,
+        collected.into_values().map(|(_, path)| path),
+        options.compression_level,
+    )?;
+    let package_bytes = writer.stream_position()?;
+    let compressed_payload_bytes = package_bytes - payload_start;
+
+    manifest.root_sha256 = compute_root_sha256(&manifest.entries);
+    manifest_bytes.clear();
+    serde_json::to_writer(&mut manifest_bytes, &manifest)?;
+    ensure!(
+        (HEADER_SIZE + manifest_bytes.len()) as u64 == payload_start,
+        "manifest length changed"
+    );
+    let manifest_sha256 = Sha256::digest(&manifest_bytes);
+    writer.rewind()?;
     writer.write_all(MAGIC)?;
     writer.write_all(&FORMAT_VERSION.to_le_bytes())?;
     writer.write_all(&CODEC_GZIP.to_le_bytes())?;
@@ -481,12 +511,12 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
     writer.write_all(&manifest_sha256)?;
     writer.write_all(&(manifest_bytes.len() as u32).to_le_bytes())?;
     writer.write_all(&manifest_bytes)?;
-    writer.write_all(&compressed_payload)?;
     writer.flush()?;
+    drop(writer);
+    pending.publish(out_path)?;
 
-    let package_bytes = HEADER_SIZE as u64 + manifest_bytes.len() as u64 + compressed_payload.len() as u64;
     let compression_ratio = if raw_offset > 0 {
-        compressed_payload.len() as f64 / raw_offset as f64
+        compressed_payload_bytes as f64 / raw_offset as f64
     } else {
         1.0
     };
@@ -495,11 +525,129 @@ pub fn build_bundle(dme_path: &Path, out_path: &Path, options: &BuildOptions) ->
         output_path: out_path.display().to_string(),
         package_bytes,
         manifest_bytes: manifest_bytes.len(),
-        compressed_payload_bytes: compressed_payload.len() as u64,
+        compressed_payload_bytes,
         compression_ratio,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         manifest,
     })
+}
+
+// One ordered compression worker overlaps SHA/CRC and reads with deflate.
+// Recycle two chunks, packing small files together to amortize handoffs.
+fn write_payload(
+    writer: &mut BufWriter<File>,
+    entries: &mut [BundleEntry],
+    paths: impl Iterator<Item = PathBuf>,
+    level: u32,
+) -> Result<()> {
+    use std::sync::mpsc::sync_channel;
+    let (ready, chunks) = sync_channel::<(Vec<u8>, usize)>(2);
+    let (recycle, free) = sync_channel(2);
+    for _ in 0..2 {
+        recycle.send(vec![0; IO_SIZE])?;
+    }
+    std::thread::scope(|scope| {
+        let compressor = scope.spawn(move || -> io::Result<()> {
+            let mut gz = GzBuilder::new()
+                .mtime(0)
+                .operating_system(3)
+                .write(writer, Compression::new(level.min(9)));
+            for (buf, n) in chunks {
+                gz.write_all(&buf[..n])?;
+                let _ = recycle.send(buf);
+            }
+            gz.finish()?;
+            Ok(())
+        });
+        let produce = (move || -> Result<()> {
+            let mut buf = free.recv()?;
+            let mut used = 0;
+            for (entry, path) in entries.iter_mut().zip(paths) {
+                let mut file =
+                    File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+                let mut sha = Sha256::new();
+                let mut crc = u32::MAX;
+                let mut remaining = entry.size;
+                while remaining > 0 {
+                    let n = remaining.min((IO_SIZE - used) as u64) as usize;
+                    let chunk = &mut buf[used..used + n];
+                    file.read_exact(chunk)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    sha.update(&*chunk);
+                    if entry.byond_crc32.is_some() {
+                        crc = update_crc(crc, chunk);
+                    }
+                    remaining -= n as u64;
+                    used += n;
+                    if used == IO_SIZE {
+                        ready.send((buf, used))?;
+                        buf = free.recv()?;
+                        used = 0;
+                    }
+                }
+                ensure!(
+                    file.metadata()?.len() == entry.size,
+                    "input size changed: {}",
+                    entry.path
+                );
+                entry.sha256 = hex_lower(&sha.finalize());
+                if entry.byond_crc32.is_some() {
+                    entry.byond_crc32 = Some(format!("{crc:08x}"));
+                }
+            }
+            if used != 0 {
+                ready.send((buf, used))?;
+            }
+            Ok(())
+        })();
+        compressor
+            .join()
+            .map_err(|_| anyhow::anyhow!("compression worker panicked"))??;
+        produce
+    })
+}
+
+fn validate_entries(manifest: &BundleManifest) -> Result<()> {
+    let mut seen = HashSet::with_capacity(manifest.entries.len());
+    let mut offset = 0u64;
+    let mut found_dme = false;
+    for entry in &manifest.entries {
+        validate_path(&entry.path)?;
+        ensure!(
+            seen.insert(entry.path.to_lowercase()),
+            "duplicate or case-colliding entry: {}",
+            entry.path
+        );
+        ensure!(
+            entry.sha256.len() == 64 && entry.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid SHA-256 for {}",
+            entry.path
+        );
+        ensure!(
+            entry.offset == offset,
+            "entry {} offset mismatch",
+            entry.path
+        );
+        offset = offset
+            .checked_add(entry.size)
+            .context("bundle size overflow")?;
+        found_dme |= entry.kind == EntryKind::Dme && entry.path == manifest.entry_dme;
+    }
+    for path in &seen {
+        for (i, _) in path.match_indices('/') {
+            ensure!(
+                !seen.contains(&path[..i]),
+                "archive file conflicts with directory: {path}"
+            );
+        }
+    }
+    ensure!(found_dme, "invalid entry DME");
+    ensure!(
+        manifest.stats.total_files == seen.len()
+            && manifest.stats.total_uncompressed_bytes == offset,
+        "invalid bundle totals"
+    );
+    Ok(())
 }
 
 struct ParsedHeader {
@@ -566,6 +714,7 @@ fn read_and_validate_header<R: Read>(reader: &mut R, package_bytes: u64) -> Resu
         manifest.format_version
     );
 
+    validate_entries(&manifest)?;
     let expected_root = compute_root_sha256(&manifest.entries);
     ensure!(
         manifest.root_sha256 == expected_root,
@@ -587,7 +736,7 @@ pub fn inspect_bundle(pkg_path: &Path) -> Result<InspectReport> {
     let file = File::open(pkg_path)
         .with_context(|| format!("failed to open bundle {}", pkg_path.display()))?;
     let package_bytes = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(IO_SIZE, file);
     let parsed = read_and_validate_header(&mut reader, package_bytes)?;
     let compressed_payload_bytes = package_bytes - HEADER_SIZE as u64 - parsed.manifest_len as u64;
     let raw = parsed.manifest.stats.total_uncompressed_bytes;
@@ -617,7 +766,7 @@ pub fn verify_bundle(pkg_path: &Path) -> Result<VerifyReport> {
     let file = File::open(pkg_path)
         .with_context(|| format!("failed to open bundle {}", pkg_path.display()))?;
     let package_bytes = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(IO_SIZE, file);
     let parsed = read_and_validate_header(&mut reader, package_bytes)?;
     let manifest_sha256 = hex_lower(&parsed.manifest_sha256);
 
@@ -639,19 +788,8 @@ pub fn unpack_bundle(pkg_path: &Path, out_dir: &Path) -> Result<UnpackReport> {
     let file = File::open(pkg_path)
         .with_context(|| format!("failed to open bundle {}", pkg_path.display()))?;
     let package_bytes = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(IO_SIZE, file);
     let parsed = read_and_validate_header(&mut reader, package_bytes)?;
-
-    // Validate all entry paths up front before touching the filesystem.
-    let mut seen = HashSet::new();
-    for entry in &parsed.manifest.entries {
-        sanitize_relative_path(&entry.path)?;
-        ensure!(
-            seen.insert(entry.path.as_str()),
-            "duplicate entry path in manifest: {}",
-            entry.path
-        );
-    }
 
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
@@ -677,44 +815,32 @@ fn stream_verify_entries(
 ) -> Result<(usize, u64)> {
     let mut gz = GzDecoder::new(&mut reader);
     let mut expected_offset = 0u64;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; IO_SIZE];
 
     for entry in &manifest.entries {
-        ensure!(
-            entry.offset == expected_offset,
-            "entry {} offset mismatch (manifest={}, expected={expected_offset})",
-            entry.path,
-            entry.offset
-        );
-        let safe_rel = sanitize_relative_path(&entry.path)?;
-        let mut out_file = match extract_dir {
-            Some(dir) => {
-                let dest = dir.join(&safe_rel);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                Some(BufWriter::new(File::create(&dest).with_context(|| {
-                    format!("failed to create extracted file {}", dest.display())
-                })?))
-            }
-            None => None,
+        let mut out_file = if let Some(dir) = extract_dir {
+            let dest = extraction_path(dir, &entry.path)?;
+            let (pending, file) = PendingFile::create(&dest)?;
+            Some((dest, pending, file))
+        } else {
+            None
         };
 
         let mut remaining = entry.size;
         let mut hasher = Sha256::new();
         while remaining > 0 {
-            let chunk = (remaining as usize).min(buf.len());
+            let chunk = remaining.min(buf.len() as u64) as usize;
             gz.read_exact(&mut buf[..chunk]).with_context(|| {
-                format!("corrupt or truncated gzip stream while reading {}", entry.path)
+                format!(
+                    "corrupt or truncated gzip stream while reading {}",
+                    entry.path
+                )
             })?;
             hasher.update(&buf[..chunk]);
-            if let Some(ref mut w) = out_file {
+            if let Some((_, _, w)) = &mut out_file {
                 w.write_all(&buf[..chunk])?;
             }
             remaining -= chunk as u64;
-        }
-        if let Some(mut w) = out_file {
-            w.flush()?;
         }
 
         let actual_sha = hex_lower(&hasher.finalize());
@@ -724,6 +850,10 @@ fn stream_verify_entries(
             entry.path,
             entry.sha256
         );
+        if let Some((dest, pending, file)) = out_file {
+            drop(file);
+            pending.publish(&dest)?;
+        }
         expected_offset += entry.size;
     }
 
@@ -781,25 +911,28 @@ fn relative_posix_path(env_dir: &Path, file: &Path) -> Result<String> {
             ),
         )
     })?;
-    let posix = rel.to_string_lossy().replace('\\', "/");
-    sanitize_relative_path(&posix)?;
+    // Strip the native root (including Windows verbatim/UNC prefix) before
+    // normalizing separators. Never alias non-UTF8 or literal Unix backslashes.
+    let name = rel.to_str().context("archive path must be UTF-8")?;
+    #[cfg(unix)]
+    ensure!(
+        !name.contains('\\'),
+        "literal backslash in Unix filename: {name}"
+    );
+    let posix = name.replace('\\', "/");
+    validate_path(&posix)?;
     Ok(posix)
 }
 
-fn resolve_asset_file(env_dir: &Path, file_dirs: &[PathBuf], rel: &str) -> Option<PathBuf> {
-    let direct = env_dir.join(rel);
-    let candidate = dm::fix_case(&direct);
-    if candidate.is_file() {
-        return Some(candidate.canonicalize().unwrap_or_else(|_| candidate.into_owned()));
-    }
-    for dir in file_dirs.iter().rev() {
+fn resolve_asset_file(env_dir: &Path, file_dirs: &[PathBuf], rel: &str) -> Result<Option<PathBuf>> {
+    for dir in std::iter::once(env_dir).chain(file_dirs.iter().rev().map(PathBuf::as_path)) {
         let joined = dir.join(rel);
-        let cand = dm::fix_case(&joined);
-        if cand.is_file() {
-            return Some(cand.canonicalize().unwrap_or_else(|_| cand.into_owned()));
+        let candidate = dm::fix_case(&joined);
+        if candidate.is_file() {
+            return Ok(Some(candidate.canonicalize()?));
         }
     }
-    None
+    Ok(None)
 }
 
 fn classify_included_file(path: &Path) -> EntryKind {
@@ -828,9 +961,9 @@ fn classify_resource_file(path: &Path) -> EntryKind {
         Some("dmi" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico") => {
             EntryKind::Icon
         }
-        Some("ogg" | "wav" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw" | "flac") => {
-            EntryKind::Sound
-        }
+        Some(
+            "ogg" | "wav" | "mp3" | "mid" | "midi" | "mod" | "xm" | "s3m" | "it" | "raw" | "flac",
+        ) => EntryKind::Sound,
         Some("ttf" | "otf" | "woff" | "woff2") => EntryKind::Font,
         Some("dmm") => EntryKind::Map,
         Some("dmf") => EntryKind::Skin,

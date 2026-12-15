@@ -6,14 +6,13 @@ use dm::objtree::NodeIndex;
 
 use crate::text::Text;
 
-/// A shared name stored behind a thin pointer.
-/// The extra indirection can be shared across instances and procedure values.
+/// Procedure names use one allocation for both the count and UTF-8 bytes.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SharedName(Rc<Box<str>>);
+pub struct SharedName(Rc<str>);
 
 impl AsRef<str> for SharedName {
-    fn as_ref(&self) -> &str { self.0.as_ref().as_ref() }
+    fn as_ref(&self) -> &str { self.0.as_ref() }
 }
 
 impl std::borrow::Borrow<str> for SharedName {
@@ -30,26 +29,71 @@ impl std::fmt::Display for SharedName {
 }
 
 impl From<&str> for SharedName {
-    fn from(name: &str) -> Self { Self(Rc::new(name.into())) }
+    fn from(name: &str) -> Self { Self(Rc::from(name)) }
 }
 
 impl From<String> for SharedName {
-    fn from(name: String) -> Self { Self(Rc::new(name.into_boxed_str())) }
+    fn from(name: String) -> Self { Self(Rc::from(name)) }
 }
 
 impl From<std::borrow::Cow<'_, str>> for SharedName {
-    fn from(name: std::borrow::Cow<'_, str>) -> Self { Self(Rc::new(name.into_owned().into_boxed_str())) }
+    fn from(name: std::borrow::Cow<'_, str>) -> Self { Self(Rc::from(name.as_ref())) }
+}
+
+/// ResourceFile is embedded in every Value. A fat pointer here would
+/// increase the VM's 16-byte value size. Keep common paths inline in the Rc.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResourceName(Rc<smallvec::SmallVec<[u8; 32]>>);
+
+impl AsRef<str> for ResourceName {
+    fn as_ref(&self) -> &str {
+        // SAFETY: bytes come only from str and are immutable thereafter.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+impl std::ops::Deref for ResourceName {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_ref() }
+}
+
+impl std::borrow::Borrow<str> for ResourceName {
+    fn borrow(&self) -> &str { self }
+}
+
+impl std::hash::Hash for ResourceName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.as_ref().hash(state); }
+}
+
+impl std::fmt::Debug for ResourceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.as_ref().fmt(f) }
+}
+
+impl std::fmt::Display for ResourceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self) }
+}
+
+impl From<&str> for ResourceName {
+    fn from(path: &str) -> Self { Self(Rc::new(smallvec::SmallVec::from_slice(path.as_bytes()))) }
+}
+
+impl From<String> for ResourceName {
+    fn from(path: String) -> Self { Self(Rc::new(smallvec::SmallVec::from_vec(path.into_bytes()))) }
+}
+
+impl From<std::borrow::Cow<'_, str>> for ResourceName {
+    fn from(path: std::borrow::Cow<'_, str>) -> Self { Self::from(path.as_ref()) }
 }
 
 /// Cached entries keep their identity when passed to fcopy_rsc. A file()
 /// handle with the same spelling still denotes the current filesystem file.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ResourceFile {
-    Cached(SharedName),
-    Filesystem(SharedName),
+    Cached(ResourceName),
+    Filesystem(ResourceName),
 }
 
-impl<T: Into<SharedName>> From<T> for ResourceFile {
+impl<T: Into<ResourceName>> From<T> for ResourceFile {
     fn from(path: T) -> Self { Self::Filesystem(path.into()) }
 }
 
@@ -519,7 +563,7 @@ pub(crate) enum ClientList {
 }
 
 impl Value {
-    pub fn cached_resource(path: impl Into<SharedName>) -> Self {
+    pub fn cached_resource(path: impl Into<ResourceName>) -> Self {
         Self::Resource(ResourceFile::Cached(path.into()))
     }
 
@@ -531,10 +575,7 @@ impl Value {
         Value::Num(if b { 1.0 } else { 0.0 })
     }
 
-    pub fn list(mut items: Vec<Value>) -> Value {
-        if items.len() <= 3 && items.capacity() > items.len() {
-            items.shrink_to_fit();
-        }
+    pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(DmList { storage: ListStorage { items: items.into(), ..Default::default() } })))
     }
 

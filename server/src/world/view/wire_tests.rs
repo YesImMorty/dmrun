@@ -5,6 +5,27 @@ use std::sync::mpsc::{channel, Receiver};
 
 type WireRows = Vec<(ObjId, String)>;
 
+// Session threads complete WebSocket handshakes concurrently. Allocate clients
+// in accept order so each fixture controls the intended viewer and wire IDs.
+fn connect_in_order<const N: usize>(
+    vm: &mut Vm,
+    recv: &Receiver<crate::net::NetEvent>,
+    timeout: std::time::Duration,
+    keys: [&str; N],
+) -> [ObjId; N] {
+    let mut sessions = std::array::from_fn::<_, N, _>(|_| {
+        let crate::net::NetEvent::Connect { conn, login, out } = recv.recv_timeout(timeout).unwrap() else {
+            panic!("expected connect");
+        };
+        (conn, login, out)
+    });
+    sessions.sort_by_key(|(conn, _, _)| *conn);
+    for ((_, login, _), key) in sessions.iter().zip(keys) {
+        assert_eq!(login.key, key);
+    }
+    sessions.map(|(_, login, out)| vm.connect(&login, out))
+}
+
 #[derive(PartialEq)]
 struct Frame {
     header: String,
@@ -2026,7 +2047,7 @@ fn chunk_fanout_reuses_arc_payload_and_surgical_tiles_across_crowded_hall() {
     // Tick 0: initial crowded hall pass populates 16×16 chunks ONCE and hits across remaining 23 players.
     vm.send_views();
     let stats0 = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
-    assert!(stats0.in_pass_hits >= 20, "expected heavy in-pass Arc<ChunkPayload> hits, got {stats0:?}");
+    assert!(stats0.in_pass_hits >= 20, "expected heavy in-pass Rc<ChunkPayload> hits, got {stats0:?}");
     assert!(stats0.rebuilds <= 12, "expected few chunk builds for 24 crowded viewers, got {stats0:?}");
 
     // Tick 1: completely stationary -> cross-pass flat chunk witness validates without rebuilding!
@@ -2578,6 +2599,7 @@ fn bench_s2_soa_chunked_binary() {
                 OrderUpdate::Unchanged,
                 &[],
                 binary_wire::BinaryViewExtras {
+                    ext2:None,
                     eye: eye0,
                     time: None,
                     edge_guard: &empty_guard,
@@ -2610,6 +2632,7 @@ fn bench_s2_soa_chunked_binary() {
                 OrderUpdate::Unchanged,
                 &[],
                 binary_wire::BinaryViewExtras {
+                    ext2:None,
                     eye: eye0,
                     time: None,
                     edge_guard: &empty_guard,
@@ -2692,6 +2715,7 @@ fn bench_s2_soa_chunked_binary() {
                 OrderUpdate::Unchanged,
                 &poses,
                 binary_wire::BinaryViewExtras {
+                    ext2:None,
                     eye: eye1,
                     time: None,
                     edge_guard: &empty_guard,
@@ -2724,6 +2748,7 @@ fn bench_s2_soa_chunked_binary() {
                 OrderUpdate::Unchanged,
                 &poses,
                 binary_wire::BinaryViewExtras {
+                    ext2:None,
                     eye: eye1,
                     time: None,
                     edge_guard: &empty_guard,
@@ -2755,6 +2780,7 @@ fn bench_s2_soa_chunked_binary() {
         assert_eq!(r0.atoms.len(), atoms0.len());
         assert_eq!(r1.atoms.len(), atoms1.len());
 
+        assert_eq!([full_bin_raw.len(),full_bin_def.len(),delta_bin_raw.len(),delta_bin_def.len()],[3496,1618,290,246],"legacy DMRB v1 without EXT2");
         let _ = (&mut j_known_base, &mut j_layers_base);
         println!("  Full Snapshot ({} atoms + {} HUD):", atoms0.len(), screen0.len());
         println!("    JSON full (uncompacted)  : {:6} B", full_json_raw.len());
@@ -3195,11 +3221,7 @@ fn push_am_and_pull_emit_matching_smooth_glide_over_json_poses_and_dmrb() {
     };
     let mut ws_json = open("key=PushJ&view=delta&appearances=cache&order=runs&poses=1");
     let mut ws_bin = open("key=PushB&view=bin&poses=1");
-    let mut clients = Vec::new();
-    for _ in 0..2 {
-        let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else { panic!("expected connect") };
-        clients.push(vm.connect(&login, out));
-    }
+    let clients = connect_in_order(&mut vm, &recv, timeout, ["PushJ", "PushB"]);
     let pusher_client = clients[0];
     let pusher_mob = vm.client_mob(pusher_client).unwrap();
     let crate_id = vm.tags["crate"];
@@ -3353,13 +3375,7 @@ fn client_pixel_offset_and_animate_expand_pvs_preserve_los_and_stream_json_and_d
     // Add 2 extra idle viewers so total browser_count >= 4, exercising parallel view fanout too.
     let mut ws_idle1 = open("key=Idle1&view=delta");
     let mut ws_idle2 = open("key=Idle2&view=delta");
-    let mut clients = Vec::new();
-    for _ in 0..4 {
-        let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
-            panic!("expected connect");
-        };
-        clients.push(vm.connect(&login, out));
-    }
+    let clients = connect_in_order(&mut vm, &recv, timeout, ["PeerJ", "PeerB", "Idle1", "Idle2"]);
     let client_j = clients[0];
     let client_b = clients[1];
 
@@ -3748,13 +3764,7 @@ fn subtile_recoil_keeps_parallel_path_los_pvs_and_departing_ground() {
     let mut ws_bin = open("key=ShotB&view=bin&sight=shade&edge=guard");
     let mut ws_idle1 = open("key=Idle1&view=delta");
     let mut ws_idle2 = open("key=Idle2&view=delta");
-    let mut clients = Vec::new();
-    for _ in 0..4 {
-        let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
-            panic!("expected connect");
-        };
-        clients.push(vm.connect(&login, out));
-    }
+    let clients = connect_in_order(&mut vm, &recv, timeout, ["ShotJ", "ShotB", "Idle1", "Idle2"]);
     let client_j = clients[0];
     let client_b = clients[1];
     let mob_j = vm.client_mob(client_j).unwrap();
@@ -4401,13 +4411,7 @@ fn screen_image_direct_on_client_screen_json_dmrb_and_parallel_parity() {
         let mut ws_bin = open("key=BinHud&view=bin");
         let mut ws_p3 = open("key=Peer3&view=delta");
         let mut ws_p4 = open("key=Peer4&view=delta");
-        let mut clients = Vec::new();
-        for _ in 0..4 {
-            let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
-                panic!("expected connect");
-            };
-            clients.push(vm.connect(&login, out));
-        }
+        let clients = connect_in_order(&mut vm, &recv, timeout, ["JsonHud", "BinHud", "Peer3", "Peer4"]);
         let c_json = clients[0];
         let c_bin = clients[1];
 
@@ -4940,4 +4944,45 @@ fn screen_image_on_vis_contents_inventory_item_repro_204a_204b() {
         per_thread_wires[0], per_thread_wires[1],
         "single-thread and parallel wire streams must be byte-for-byte identical for vis_contents screen images"
     );
+}
+
+#[test]
+fn stagger_initial_binary_views_for_two_hundred_joiners() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("join.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 32
+    maxy = 32
+    maxz = 1
+    view = 2
+/mob/Login()
+    ..()
+    loc = locate(rand(1,32), rand(1,32), 1)
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    for i in 0..200 {
+        let login = crate::net::Login {
+            key: format!("Join{i}"),
+            locale: "en".into(),
+            address: "127.0.0.1".into(),
+            token: String::new(),
+            cid: String::new(),
+            view_delta: true,
+        };
+        vm.connect(&login, crate::net::WsOut::test_browser());
+    }
+    assert_eq!(vm.clients.len(), 200);
+    for pass in 1..=9 {
+        vm.tick_count += 1;
+        vm.send_views();
+        let sent = vm.clients.values().filter(|c| c.out.pending_views() > 0).count();
+        assert_eq!(sent, (pass * 24).min(200));
+    }
 }

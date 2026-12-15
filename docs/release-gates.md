@@ -1,10 +1,24 @@
 # Desktop release checks
 
-The release workflow runs the reusable CI workflow at the candidate revision.
-Publishing additionally requires an approved Linux runner with the stock SDK
-and a discrete GPU. A skipped, failed or cancelled required job blocks the
-frontend upload, both packaging jobs and the GitHub Release. The final job
-requires both platform packages and verifies the combined SHA-256 manifest.
+After metadata validation, the [desktop release workflow](../.github/workflows/release-client.yml)
+starts [CI](../.github/workflows/ci.yml) and frontend preparation in parallel.
+Windows and Linux package the same frontend artifact. Final assembly requires
+successful CI, both packages and the trusted job when enabled. It checks the
+combined SHA-256 manifest before publication.
+
+## Windows and Linux coverage
+
+| Gate | Both hosts | Additional coverage |
+| --- | --- | --- |
+| Shared client core | Run native tests, build a `wasm32-unknown-unknown` module and [exercise its exports in Node](../crates/dmrun-client-core/tests/wasm-smoke.mjs). | Linux also tests the crate in the locked workspace. |
+| Server and tools | Test `dmrun-lang`, `dmrun-pack`, server, core and Studio libraries, managed reboot, world snapshots and Atelier preview. | Windows runs MSVC and Job Object tests. Linux runs the full workspace, deployment, isolated loopback and JIT checks. |
+| Web and Studio | Type-check and build the client, native shell, web launcher and Studio. Run client and Studio tests, including browser fixtures. | Linux checks committed bundles, services, layouts and the editor extension. |
+| Native client | Test the headless library, protocol, prediction and live views against the local server. Validate WGSL and round-trip both delta codecs. | Release builds enable audio and WebView. Discrete GPU qualification runs on the trusted Linux host. |
+
+CI and release builds set `NODE_OPTIONS=--max-old-space-size=2048` per Node
+process. Windows limits client and Studio tests to two workers. On hosted
+Linux the full and Web gates use two CPUs so nested runners that derive
+concurrency from CPU affinity stay bounded.
 
 ## Local and pull request checks
 
@@ -20,6 +34,7 @@ the Cargo executable path, so run them sequentially in a single checkout.
 
 ```sh
 npm ci --prefix client
+export NODE_OPTIONS=--max-old-space-size=2048
 export DMRUN_PROFILE=dev-fast
 bash tests/release-gates.sh
 bash tools/release-check.sh web
@@ -154,10 +169,10 @@ rebuild the game, alter live data, or perform a full browser decode.
    off this host. Register the `dmrun-release-516` label alongside
    `self-hosted`, `linux` and `x64`. Set the repository variable
    `DMRUN_RELEASE_RUNNER_READY=1` only after provisioning, and clear it when
-   the runner becomes unavailable. When `DMRUN_RELEASE_RUNNER_READY=1` is set,
-   release publication runs and requires the self-hosted `trusted` job; when
-   unset, the `trusted` job is skipped and publication runs on GitHub-hosted
-   runners after the full CI workflow passes.
+   the runner becomes unavailable. For a new build, `publish_release=true`
+   and `DMRUN_RELEASE_RUNNER_READY=1` together require the self-hosted
+   `trusted` job. Otherwise the workflow skips it. Hosted checks alone
+   provide no evidence of stock SDK or discrete GPU qualification.
 
 ## Linux update rehearsal
 
@@ -254,18 +269,23 @@ double. They never publish a release.
 
 ```sh
 bash tests/release-gates.sh
-python3 -B tests/client-release.py Manifest Metadata Publication
+python3 -B tests/client-release.py Manifest Metadata Publication VerifyRun
 ```
 
 ## Publish or rehearse
 
 Use a protected `v<version>` tag matching `native-client/Cargo.toml`, or
 dispatch from the default branch. An existing release tag must point at the
-tested commit. Missing runner readiness blocks publication immediately.
-Without the approved SDK or GPU, dispatch with `publish_release=false`
-to rehearse packaging after ordinary CI. This creates Actions artifacts
-under the repository's artifact visibility settings and skips GitHub Release
-publication. Set `previous_tag=none` to skip delta generation.
+tested commit. To rehearse packaging, leave `publish_run_id` empty and set
+`publish_release=false`. This produces Actions artifacts and skips GitHub
+Release publication. Set `previous_tag=none` to skip delta generation.
+
+**A nonempty `publish_run_id` selects publication even if `publish_release`
+is false.** This path checks the prior workflow, tag target, CI results,
+frontend preparation and both packaging jobs before downloading their
+artifacts and rebuilding the manifest. With runner readiness set to `1`,
+the prior trusted job must also have succeeded. Supply `tag` explicitly
+when the original run was dispatched from a branch.
 
 The gates exercise disposable worlds and headless renderers. They do not
 verify interactive installation, OS-specific WebView behavior or production

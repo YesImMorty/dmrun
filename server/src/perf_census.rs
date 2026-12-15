@@ -310,6 +310,8 @@ fn smaps_rollup() -> Option<[usize; 3]> {
 pub(crate) fn dump(vm: &Vm) {
     // Capture process memory before allocating the census's working sets.
     let smaps = smaps_rollup();
+    #[cfg(windows)]
+    let process = crate::metrics::sample_proc_self();
     let mut census = Census::default();
     let mut types: HashMap<NodeIndex, usize> = HashMap::default();
     let mut live_objs = 0;
@@ -438,6 +440,9 @@ pub(crate) fn dump(vm: &Vm) {
         size_of::<Vm>(), size_of::<Option<Box<Obj>>>(), size_of::<Obj>(), size_of::<VarStore>(),
         size_of::<TypeDefaults>(), size_of::<DmList>(), size_of::<Value>(), size_of::<Text>(),
     );
+    #[cfg(windows)]
+    eprintln!("[heap-rss] rss_mib={:.2} handles={} threads={} rss_minus_tracked_mib={:.2}",
+        mib(process.rss_bytes as usize), process.open_fds, process.threads, mib(process.rss_bytes as usize) - mib(tracked));
     if let Some([rss, pss, anon]) = smaps {
         eprintln!(
             "[heap-rss] rss_mib={:.2} pss_mib={:.2} anon_mib={:.2} rss_minus_tracked_mib={:.2} anon_minus_tracked_mib={:.2}",

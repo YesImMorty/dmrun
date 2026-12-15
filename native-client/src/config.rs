@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::render::settings::AntiAliasingExt;
 pub use crate::audio::{AudioConfig, AudioMixerConfig, BackgroundAudio};
 use crate::render::{DEFAULT_MAX_FPS, RenderSettings};
 use serde::{Deserialize, Serialize};
@@ -342,6 +344,20 @@ impl LauncherPresets {
     }
 }
 
+// Older Native saves accepted arbitrary GPU names. Preserve the user's
+// remaining settings even when the saved adapter preference is obsolete.
+fn read_native_render_settings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<RenderSettings, D::Error> {
+    let mut value = serde_json::Value::deserialize(d)?;
+    for key in ["gpuPreference", "gpu_preference"] {
+        if let Some(serde_json::Value::String(raw)) = value.get_mut(key) {
+            *raw = crate::render::settings::sanitize_gpu_preference(raw).into();
+        }
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
 fn default_ui_scale() -> f32 {
     1.0
 }
@@ -380,7 +396,7 @@ pub struct AppConfig {
     /// Global DMRun Hub Ed25519 passport (`dmrp1.<payload>.<sig>`) for cross-server SSO.
     #[serde(default)]
     pub hub_passport: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_native_render_settings")]
     pub render: RenderSettings,
     #[serde(default)]
     pub audio: AudioMixerConfig,
@@ -691,9 +707,10 @@ impl AppConfig {
             return false;
         }
         self.low_vram_auto_tuned_v5 = true;
-        self.render.preset = crate::render::GraphicsPreset::Performance;
+        self.render
+            .apply_preset(crate::render::GraphicsPreset::Performance);
         self.render.resolution_scale = self.render.resolution_scale.min(1.0);
-        self.render.anti_aliasing = false;
+        self.render.anti_aliasing = crate::render::AntiAliasing::Off;
         self.render.fog_of_war = false;
         self.render.radiance_cascades = false;
         self.render.reduce_plane_filters = true;
@@ -1222,6 +1239,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_effects_follow_presets_and_persist_overrides() {
+        use crate::render::GraphicsPreset::*;
+        let mut cfg = AppConfig::default();
+        for preset in [Ultra, High, Performance, Original, Ultra] {
+            cfg.render.apply_preset(preset);
+            assert_eq!(cfg.render.volumetric_beams, preset == Ultra);
+        }
+        let legacy: AppConfig = serde_json::from_str(r#"{"render":{"preset":"ultra"}}"#).unwrap();
+        assert!(legacy.render.volumetric_beams);
+        cfg.render.volumetric_beams = false;
+        cfg.render.dust_density = 0.375;
+        for name in ["off", "minimal", "accessibility"] {
+            cfg.audio.acoustic_hud = serde_json::from_value(name.into()).unwrap();
+            let saved = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(saved["audio"]["acoustic_hud"], name);
+            assert_eq!(saved["render"]["volumetric_beams"], false);
+            let restored: AppConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.render, cfg.render);
+            assert_eq!(restored.audio.acoustic_hud, cfg.audio.acoustic_hud);
+        }
+    }
+
+    #[test]
     fn defaults_are_dark_and_neutral_without_hardcoded_sso() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.theme_mode, ThemeMode::Dark);
@@ -1483,7 +1523,7 @@ mod tests {
         proc_b
             .update_file_merged(&path, |cfg| {
                 cfg.render.preset = GraphicsPreset::Ultra;
-                cfg.render.anti_aliasing = true;
+                cfg.render.anti_aliasing = crate::render::AntiAliasing::XbrLite;
                 cfg.render.radiance_cascades = true;
                 cfg.render.fog_of_war = false;
                 cfg.render.smooth_camera = false;
@@ -1500,8 +1540,8 @@ mod tests {
 
         // Process A (still holding stale CrispPixel in memory) records a recent address
         // when launching another game window, then saves its window layout on close.
-        assert_eq!(proc_a.render.preset, GraphicsPreset::CrispPixel);
-        assert!(!proc_a.render.anti_aliasing);
+        assert_eq!(proc_a.render.preset, GraphicsPreset::Original);
+        assert!(!proc_a.render.anti_aliasing.enabled());
         assert!(!proc_a.render.radiance_cascades);
 
         proc_a
@@ -1514,7 +1554,7 @@ mod tests {
         assert_eq!(proc_a.preset_brand.name, "Community Station");
         assert_eq!(proc_a.window_size, [1600.0, 960.0]);
         assert_eq!(proc_a.render.preset, GraphicsPreset::Ultra);
-        assert!(proc_a.render.anti_aliasing);
+        assert!(proc_a.render.anti_aliasing.enabled());
         assert!(proc_a.render.radiance_cascades);
 
         proc_a
@@ -1524,7 +1564,7 @@ mod tests {
         // Reloading config.json proves Process B's graphics settings AND Process A's recent + layout all survived!
         let reloaded = AppConfig::load_from(&path).expect("reload final config");
         assert_eq!(reloaded.render.preset, GraphicsPreset::Ultra);
-        assert!(reloaded.render.anti_aliasing);
+        assert!(reloaded.render.anti_aliasing.enabled());
         assert!(reloaded.render.radiance_cascades);
         assert!(!reloaded.render.fog_of_war);
         assert!(!reloaded.render.smooth_camera);
@@ -1627,29 +1667,29 @@ mod tests {
         assert!(!high_cfg.low_vram_auto_tuned_v5);
         assert!(!high_cfg.auto_tune_for_low_vram_v5(GpuMemoryTier::High));
         assert!(!high_cfg.auto_tune_for_low_vram_v5(GpuMemoryTier::Standard));
-        assert_eq!(high_cfg.render.preset, GraphicsPreset::CrispPixel);
+        assert_eq!(high_cfg.render.preset, GraphicsPreset::Original);
         assert!(!high_cfg.render.reduce_plane_filters);
 
         // First boot on a Low-VRAM GPU (e.g. GTX 960 2 GB or iGPU) auto-tunes cleanly once.
         let mut low_cfg = AppConfig::default();
         low_cfg.render.resolution_scale = 1.5;
-        low_cfg.render.anti_aliasing = true;
+        low_cfg.render.anti_aliasing = crate::render::AntiAliasing::XbrLite;
         low_cfg.render.radiance_cascades = true;
         assert!(low_cfg.auto_tune_for_low_vram_v5(GpuMemoryTier::Low));
         assert!(low_cfg.low_vram_auto_tuned_v5);
         assert_eq!(low_cfg.render.preset, GraphicsPreset::Performance);
         assert!(low_cfg.render.resolution_scale <= 1.0);
-        assert!(!low_cfg.render.anti_aliasing);
+        assert!(!low_cfg.render.anti_aliasing.enabled());
         assert!(!low_cfg.render.fog_of_war);
         assert!(!low_cfg.render.radiance_cascades);
         assert!(low_cfg.render.reduce_plane_filters);
         assert!(low_cfg.render.vsync);
 
         // Later manual user change is never clobbered on subsequent launches.
-        low_cfg.render.preset = GraphicsPreset::Balanced;
+        low_cfg.render.preset = GraphicsPreset::High;
         low_cfg.render.reduce_plane_filters = false;
         assert!(!low_cfg.auto_tune_for_low_vram_v5(GpuMemoryTier::Low));
-        assert_eq!(low_cfg.render.preset, GraphicsPreset::Balanced);
+        assert_eq!(low_cfg.render.preset, GraphicsPreset::High);
         assert!(!low_cfg.render.reduce_plane_filters);
     }
 
@@ -1769,4 +1809,20 @@ mod tests {
             Some("provider:my-community")
         );
     }
+}
+
+#[test]
+fn legacy_graphics_save_migrates_without_resetting_other_preferences() {
+    let cfg: AppConfig = serde_json::from_str(r#"{"player_name":"Engineer","render":{"preset":"balanced","anti_aliasing":true,"gpu_preference":"power_saving","gi_intensity":2.0}}"#).unwrap();
+    assert_eq!(cfg.player_name, "Engineer");
+    assert_eq!(
+        cfg.render.gpu_preference,
+        dmrun_client_core::GpuPreference::LowPower
+    );
+    assert_eq!(cfg.render.preset, dmrun_client_core::GraphicsPreset::High);
+    assert_eq!(
+        cfg.render.anti_aliasing,
+        dmrun_client_core::AntiAliasingMode::Smaa
+    );
+    assert_eq!(cfg.render.gi_intensity, 1.5);
 }

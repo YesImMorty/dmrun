@@ -1,5 +1,5 @@
 //! The resource bytes available when the world starts, independent of later
-//! filesystem writes. Keep one anonymous file per VM and only its index in RAM.
+//! filesystem writes. Share one immutable archive per game and only its index in RAM.
 use super::*;
 use crate::net::{open_regular, safe_join, CachedFile};
 use std::fs::File;
@@ -13,9 +13,10 @@ struct Entry {
     native_allowed: bool,
 }
 
-pub(super) struct CompiledResources {
+pub(crate) struct CompiledResources {
     archive: Arc<File>,
     entries: HashMap<String, Option<Entry>>,
+    pub(crate) asset_hash: String,
 }
 
 fn native_source(root: &Path, source: &Path) -> Option<PathBuf> {
@@ -34,13 +35,14 @@ fn native_source(root: &Path, source: &Path) -> Option<PathBuf> {
 impl Vm {
     pub(crate) fn snapshot_declared_resources(&mut self, maps: &[PathBuf]) -> anyhow::Result<()> {
         use anyhow::Context;
+        if self.compiled_resources.is_some(){return Ok(())}
         let mut map_names = Vec::new();
         for map in maps {
             let source = std::fs::read(map)?;
             if !source.contains(&b'\'') { continue; }
             // Map overrides are parsed outside the DM preprocessor. Include
             // their literals even if the first read occurs after world/New.
-            let lexer = dm::lexer::Lexer::new(self.ctx, self.ctx.register_file(map), &source[..]);
+            let lexer = dm::lexer::Lexer::new(&self.ctx, self.ctx.register_file(map), &source[..]);
             for token in lexer {
                 if let dm::lexer::Token::Resource(path) = token.token { map_names.push(path); }
             }
@@ -58,6 +60,7 @@ impl Vm {
             #[cfg(not(windows))]
             let declared = self.rsc_root.join(&path);
             let source = dm::fix_case(&declared);
+            crate::standby::opened(&source);
             let allowed = if path.split('/').any(|part| part == "..") {
                 None
             } else {
@@ -78,7 +81,19 @@ impl Vm {
             };
             entries.insert(path, entry);
         }
-        self.compiled_resources = Some(CompiledResources { archive: Arc::new(archive.into_inner()?), entries });
+        let mut archive = archive.into_inner()?;
+        // Hash the immutable archive once. A warm world keeps the same Arc.
+        let asset_hash = if crate::replay_visual::CONFIG.get().is_some_and(|c| c.enabled) {
+            use sha2::Digest;
+            use std::io::Seek;
+            archive.rewind()?;
+            let mut hash = sha2::Sha256::new();
+            io::copy(&mut archive, &mut hash)?;
+            format!("{:x}", hash.finalize())
+        } else {
+            String::new()
+        };
+        self.compiled_resources = Some(Arc::new(CompiledResources { archive: Arc::new(archive), entries, asset_hash }));
         Ok(())
     }
 
@@ -97,6 +112,7 @@ impl Vm {
         }
         let normalized = resource.normalized();
         let path = Path::new(normalized.as_ref());
+        crate::standby::opened(path);
         if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
             return Ok(bytes.to_vec());
         }
@@ -110,6 +126,7 @@ impl Vm {
         }
         let normalized = resource.normalized();
         let path = Path::new(normalized.as_ref());
+        crate::standby::opened(path);
         if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
             if bytes.len() > max {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds size limit"));
@@ -136,6 +153,7 @@ impl Vm {
             }
         }
         let path = Path::new(normalized.as_ref());
+        crate::standby::opened(path);
         if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
             return Some(bytes.len() as u64);
         }
@@ -171,7 +189,7 @@ mod tests {
         let tree = Box::leak(Box::new(ObjectTree::with_builtins()));
         let mut vm = Vm::new(ctx, tree, root.clone(), Default::default());
         let declare = |vm: &mut Vm, name: &str| {
-            let name = SharedName::from(name);
+            let name = ResourceName::from(name);
             vm.resource_refs.get_mut().intern(&name);
             ResourceFile::Cached(name)
         };

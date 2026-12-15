@@ -7,7 +7,7 @@
 //!   zero runtime overhead alongside `wgpu` rendering, `rodio` 3A spatial audio, and `wry` WebView.
 //! - **Web browser client (`client/`)**: compiles cleanly to `wasm32-unknown-unknown` with zero
 //!   OS, GUI, or networking dependencies, exposing JSON/primitive bridge entrypoints in
-//!   [`wasm_abi`] ready for thin `wasm-bindgen` bindings.
+//!   [`wasm_abi`] for direct use from JavaScript.
 //!
 //! ## Modules
 //!
@@ -22,14 +22,31 @@
 //!   `SOUND_STREAM = 4`, `SOUND_UPDATE = 16`), playback rate calculation, and 3-bus audio routing.
 //! - [`macro_rules`]: BYOND key normalization, `.dmf` macro lookup precedence
 //!   (`Alt+Ctrl+Shift+Key -> Key -> Any`, `+UP` release suffix), and `[[*]]` command substitution.
+//! - [`graphics_quality`]: Graphics presets and linear-light reference equations.
+//! - [`prediction`]: Tile walkability, movement replay and correction smoothing.
+//! - [`replay_player`]: DMRREC1 range reading, playback, and viewport slicing.
+//! - [`acoustics`]: Wall, vacuum, panning and reverb parameters.
+//! - [`acoustic_hud`]: Bounded directional sound cues.
+//! - [`interaction_lens`]: Cursor magnifier placement and sampling geometry.
+//! - [`scene_math`]: Color passes, affine transforms, depth ordering and fog.
+//! - [`view_delta`]: Compact order and pose updates.
 //! - [`wasm_abi`]: Zero-external-dependency C/WASM-friendly JSON and scalar bridge functions.
 
+pub mod acoustic_hud;
+pub mod acoustics;
 pub mod animate;
 pub mod audio_math;
 pub mod browse_rules;
 pub mod glide;
+pub mod graphics_quality;
+mod grid;
+pub mod interaction_lens;
 pub mod macro_rules;
+pub mod prediction;
+pub mod replay_player;
+pub mod scene_math;
 pub mod screen_loc;
+pub mod view_delta;
 pub mod wasm_abi;
 
 pub use animate::{
@@ -56,6 +73,7 @@ pub use browse_rules::{
 pub use glide::{
     MAX_BURST_GLIDE_TILES, MAX_STEP_INTERVAL_MS, MAX_THROW_GLIDE_TILES, StepGlide,
     compute_step_glide, compute_step_glide_with_authority, compute_trajectory_glide,
+    compute_trajectory_glide_with_authority,
 };
 pub use macro_rules::{
     byond_key_to_move_dir, lookup_macro_command, macro_lookup_candidates,
@@ -65,4 +83,31 @@ pub use macro_rules::{
 pub use screen_loc::{
     TILE_SIZE_PX, format_click_screen_loc, format_click_screen_loc_with_tile,
     is_secondary_map_screen_loc, parse_screen_loc, parse_screen_positions,
+};
+
+pub use acoustic_hud::{
+    AcousticCategory, AcousticHudMode, AcousticHudState, AcousticPulse, ActiveAcousticArc,
+};
+pub use acoustics::{AcousticGrid, AcousticSettings, SpatialAcoustics, compute_spatial_acoustics};
+pub use graphics_quality::{
+    AntiAliasingMode, BloomLevel, GpuPreference, GraphicsPreset, MapScalingMode, RenderSettings,
+    TonemapMode, VisibleLight, apply_emissive_protected_ao, carve_raytraced_shadow,
+    composite_radiance_pixel, cone_shadow_penumbra, extract_physical_emission, linear_to_srgb,
+    radiative_transfer_step, soft_shoulder_tonemap, srgb_to_linear, temporal_multibounce_emit,
+    VolumetricSettings, volumetric_beam_scatter, volumetric_dust_modulate,
+};
+pub use interaction_lens::{LensConfig, LensLayout, compute_lens_layout};
+pub use prediction::{
+    PendingMoveInput, PendingPixelMoveInput, PixelMoveConfig, PredictionEngine, PredictionStats,
+    TileWalkability, delta_to_dir, dir_to_delta,
+};
+pub use replay_player::{ReplayPlayer, ReplayTimeline, ReplayWorldState};
+pub use scene_math::{
+    Depth, FogGrid, Transform2D, apply_color_matrix_chain, apply_color_matrix_clamped,
+    build_fog_grid, compare_depth, compare_layers, infer_side_map, side_map_glide_row_delta,
+    side_map_offset_row, side_map_row, side_map_step_row, SIDE_MAP, BACKGROUND_LAYER, TOPDOWN_LAYER,
+    EFFECTS_LAYER, COLOR_IDENTITY,
+};
+pub use view_delta::{
+    OrderError, OrderRun, Pose, PoseDelta, apply_pose_delta, expand_order_rle, resolve_order,
 };

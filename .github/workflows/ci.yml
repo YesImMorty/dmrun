@@ -16,8 +16,28 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  NODE_OPTIONS: --max-old-space-size=2048
 
 jobs:
+  client-core:
+    name: Shared client core and Wasm ABI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: cargo test --locked -p dmrun-client-core
+      - run: cargo rustc --locked -p dmrun-client-core --target wasm32-unknown-unknown --lib --crate-type cdylib
+      - run: node crates/dmrun-client-core/tests/wasm-smoke.mjs target/wasm32-unknown-unknown/debug/dmrun_client_core.wasm
+
   rust-workspace:
     name: Full runtime, workspace and deployment checks
     runs-on: ubuntu-latest
@@ -37,14 +57,15 @@ jobs:
       - name: Run full local gate including cargo test --workspace --locked
         env:
           DMRUN_PROFILE: dev-fast
-        run: bash tests/check.sh --json="$RUNNER_TEMP/check.json"
+        # The nested client runner derives its worker count from CPU affinity.
+        run: taskset -c 0,1 bash tests/check.sh --json="$RUNNER_TEMP/check.json"
       - name: Record untested stock comparisons
         if: always()
         run: |
           if [[ -f "$RUNNER_TEMP/check.json" ]]; then
             cat "$RUNNER_TEMP/check.json"
             if grep -q '"byond_oracle":"not_run"' "$RUNNER_TEMP/check.json"; then
-              echo "::notice::BYOND oracle NOT RUN. Formal releases require the trusted 516.1689 runner."
+              echo "::notice::BYOND oracle NOT RUN. Stock comparisons require the trusted 516.1689 runner."
               echo 'BYOND comparisons **not run** on this runner.' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -78,8 +99,8 @@ jobs:
           sudo -n unshare --net -- bash -ec '
             ip link set lo up
             exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
-              env HOME="$1" PATH="$2" DMRUN_PROFILE="${DMRUN_PROFILE:-dev-fast}" bash tools/release-check.sh isolated
-          ' _ "$HOME" "$PATH"
+              env HOME="$1" PATH="$2" NODE_OPTIONS="$3" DMRUN_PROFILE="$4" bash tools/release-check.sh isolated
+          ' _ "$HOME" "$PATH" "$NODE_OPTIONS" "$DMRUN_PROFILE"
 
   native-client:
     name: Native library, protocol, live view and shader checks
@@ -94,6 +115,47 @@ jobs:
             .
             native-client
       - run: bash tools/release-check.sh native
+
+  windows-rust:
+    name: Windows MSVC runtime, Studio and native client
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RUST_TEST_THREADS: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-dev-fast
+          workspaces: |
+            .
+            native-client
+      - name: Test DM parser and streaming packer
+        run: cargo test --locked --profile dev-fast -p dmrun-lang -p dmrun-pack
+      - name: Test server and Studio libraries, managed reboot, snapshots and playtest
+        run: |
+          cargo test --locked --profile dev-fast -p dmrun -p dmrun-core -p dmrun-studio --lib
+          cargo test --locked --profile dev-fast -p dmrun --test studio_reboot --test world_snapshot --test atelier_preview -- --test-threads=1
+      - name: Test native library, prediction and live views against the Windows server
+        env:
+          DMRUN_BIN: ${{ github.workspace }}/target/dev-fast/dmrun.exe
+        run: |
+          cargo build --locked --profile dev-fast -p dmrun --bin dmrun
+          cargo test --locked --profile dev-fast --manifest-path native-client/Cargo.toml --no-default-features --lib --test protocol_prediction_suite
+      - name: Validate native WGSL and round-trip both delta codecs
+        env:
+          DMRUN_TEST_DELTA: ${{ github.workspace }}/native-client/target/dev-fast/dmrun-delta.exe
+        run: |
+          cargo test --locked --profile dev-fast --manifest-path native-client/Cargo.toml --no-default-features \
+            --test render_3a_suite -- --exact all_3a_wgsl_render_compute_and_gi_shaders_validate_via_naga --color never | tee shaders.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' shaders.log
+          cargo build --locked --profile dev-fast --manifest-path native-client/Cargo.toml --no-default-features --bin dmrun-delta
+          python -B tests/client-release.py RealDelta
 
   jit:
     name: Interpreter, bytecode and Cranelift parity
@@ -123,7 +185,46 @@ jobs:
           python3 -B tests/client-release.py Manifest Metadata Publication VerifyRun
       - name: Reproduce committed assets and test services and browser layouts
         run: |
-          bash tools/release-check.sh web
+          taskset -c 0,1 bash tools/release-check.sh web
           git diff --exit-code HEAD -- client/dist/launcher-web client/dist/native-shell studio/dist
           find client/dist/launcher-web client/dist/native-shell studio/dist -type f -print0 |
             xargs -0 git ls-files --error-unmatch --
+
+  windows-web:
+    name: Windows web client, shell and Studio
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      # Studio uses execFileSync. Let it find esbuild.exe on PATH instead of npm's shell shim.
+      - run: npm ci --prefix client --no-bin-links
+      - name: Locate esbuild and Chrome for Studio
+        run: |
+          $esbuild = Get-Item -LiteralPath 'client/node_modules/@esbuild/win32-x64/esbuild.exe'
+          $esbuild.DirectoryName >> $env:GITHUB_PATH
+          $chrome = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+            ForEach-Object { Join-Path $_ 'Google\Chrome\Application\chrome.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (!$chrome) { throw 'Chrome is required for the Studio browser tests' }
+          "DMRUN_CHROMIUM=$chrome" >> $env:GITHUB_ENV
+      - name: Compile the client and build both shell bundles
+        shell: bash
+        run: |
+          node client/node_modules/typescript/bin/tsc -p client
+          node client/build-entry.mjs
+          npm --prefix client run build:native-shell
+          npm --prefix client run build:launcher-web
+      - name: Run client tests with two workers
+        shell: bash
+        run: npm --prefix client test -- --concurrency 2
+      - name: Type-check, build and test Studio
+        shell: bash
+        run: |
+          node client/node_modules/typescript/bin/tsc -p studio --noEmit
+          node studio/build.mjs
+          node --test --test-concurrency=2 "studio/test/*.mjs"

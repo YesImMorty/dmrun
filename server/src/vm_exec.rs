@@ -654,6 +654,65 @@ impl Vm {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn vm_weighted_pick(stack: &mut Vec<Value>, count: usize) -> usize {
+        let start = stack.len() - count;
+        let weights = &stack[start..];
+        let mut roll = crate::natives::rand_unit()
+            * weights.iter().map(|v| v.as_num().unwrap_or(0.0)).sum::<f32>();
+        let choice = weights.iter().position(|v| {
+            roll -= v.as_num().unwrap_or(0.0);
+            roll < 0.0
+        }).unwrap_or(weights.len() - 1);
+        stack.truncate(start);
+        choice
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn vm_input(&mut self, f: &mut Frame, cp: &CProc, idx: usize,
+                stack: &mut Vec<Value>, lease: &mut BlockLease) -> RtResult<Value> {
+        let extra = lease.get();
+        let spec = &cp.inputs[idx];
+        let in_list_val = spec.has_in_list.then(|| stack.pop().unwrap());
+        let arg_pairs = take_named_args(&cp.named_calls[spec.arg_spec as usize], stack, &mut extra.arg_groups);
+        let vals: Vec<Value> = arg_pairs.into_iter().map(|(_, v)| v).collect();
+        let (target, rest) = match vals.first() {
+            Some(v @ Value::Ref(_)) if vals.len() >= 2 => (v.clone(), &vals[1..]),
+            _ => (f.usr.clone(), &vals[..]),
+        };
+        let msg = rest.first().cloned().unwrap_or(Value::Null);
+        let title = rest.get(1).cloned().unwrap_or(Value::Null);
+        let default = rest.get(2).filter(|v| !matches!(v, Value::Null)).map(|v| self.flat(v).to_string());
+        let cancelable = spec.input_type.is_some_and(|t| t.contains(dm::ast::InputType::NULL));
+        let out = match in_list_val {
+            Some(lval) => {
+                let options: Vec<Value> = match self.live(lval) {
+                    Value::List(l) => self.list_items_vec(&l),
+                    _ => Vec::new(),
+                };
+                let labels: Vec<String> = options.iter().map(|o| self.flat(o).to_string()).collect();
+                let pick = self.prompt(&target, "list", &msg, &title, &labels, default, cancelable)?;
+                if matches!(pick, Value::Null) {
+                    Value::Null
+                } else {
+                    let chosen = self.flat(&pick);
+                    options.into_iter().zip(labels).find(|(_, l)| **l == *chosen).map(|(o, _)| o).unwrap_or(Value::Null)
+                }
+            }
+            None => {
+                let kind = match spec.input_type {
+                    Some(t) if t.contains(dm::ast::InputType::NUM) => "num",
+                    Some(t) if t.contains(dm::ast::InputType::MESSAGE) => "message",
+                    _ => "text",
+                };
+                self.prompt(&target, kind, &msg, &title, &[], default, cancelable)?
+            }
+        };
+        Ok(out)
+    }
+
     fn exec_cblock_inner(
         &mut self,
         f: &mut Frame,
@@ -2056,20 +2115,7 @@ impl Vm {
                         stack.push(vtry!(self.unary(f, UnaryOp::Dereference, v, None)));
                     }
 
-                    Op::Jump(target) => {
-                        let t = target as usize;
-                        if t < pc {
-                            let h = cp.heat.get();
-                            if h < 1024 {
-                                let nh = h + 1;
-                                cp.heat.set(nh);
-                                if !hot && nh >= QUICKEN_HEAT_THRESHOLD {
-                                    hot = true;
-                                }
-                            }
-                        }
-                        pc = t;
-                    }
+                    Op::Jump(target) => pc = target as usize,
                     Op::JumpIfFalse(target) => {
                         let v = stack.pop().unwrap();
                         if !v.truthy() {
@@ -2855,59 +2901,14 @@ impl Vm {
                         pc += crate::natives::rand_below(count) as usize;
                     }
                     Op::PickWeighted(count) => {
-                        let start = stack.len() - count as usize;
-                        let weights = &stack[start..];
-                        let mut roll = crate::natives::rand_unit()
-                            * weights.iter().map(|v| v.as_num().unwrap_or(0.0)).sum::<f32>();
-                        let choice = weights.iter().position(|v| {
-                            roll -= v.as_num().unwrap_or(0.0);
-                            roll < 0.0
-                        }).unwrap_or(weights.len() - 1);
-                        stack.truncate(start);
-                        pc += choice;
+                        pc += Self::vm_weighted_pick(&mut stack, count as usize);
                     }
                     Op::PickOne => {
                         let value = stack.pop().unwrap();
                         stack.push(vtry!(self.vm_pick_one(value)));
                     }
                     Op::Input(idx) => {
-                        let extra = lease.get();
-                        let spec = &cp.inputs[idx as usize];
-                        let in_list_val = spec.has_in_list.then(|| stack.pop().unwrap());
-                        let arg_pairs = take_named_args(&cp.named_calls[spec.arg_spec as usize], &mut stack, &mut extra.arg_groups);
-                        let vals: Vec<Value> = arg_pairs.into_iter().map(|(_, v)| v).collect();
-                        let (target, rest) = match vals.first() {
-                            Some(v @ Value::Ref(_)) if vals.len() >= 2 => (v.clone(), &vals[1..]),
-                            _ => (f.usr.clone(), &vals[..]),
-                        };
-                        let msg = rest.first().cloned().unwrap_or(Value::Null);
-                        let title = rest.get(1).cloned().unwrap_or(Value::Null);
-                        let default = rest.get(2).filter(|v| !matches!(v, Value::Null)).map(|v| self.flat(v).to_string());
-                        let cancelable = spec.input_type.is_some_and(|t| t.contains(dm::ast::InputType::NULL));
-                        let out = match in_list_val {
-                            Some(lval) => {
-                                let options: Vec<Value> = match self.live(lval) {
-                                    Value::List(l) => self.list_items_vec(&l),
-                                    _ => Vec::new(),
-                                };
-                                let labels: Vec<String> = options.iter().map(|o| self.flat(o).to_string()).collect();
-                                let pick = vtry!(self.prompt(&target, "list", &msg, &title, &labels, default, cancelable));
-                                if matches!(pick, Value::Null) {
-                                    Value::Null
-                                } else {
-                                    let chosen = self.flat(&pick);
-                                    options.into_iter().zip(labels).find(|(_, l)| **l == *chosen).map(|(o, _)| o).unwrap_or(Value::Null)
-                                }
-                            }
-                            None => {
-                                let kind = match spec.input_type {
-                                    Some(t) if t.contains(dm::ast::InputType::NUM) => "num",
-                                    Some(t) if t.contains(dm::ast::InputType::MESSAGE) => "message",
-                                    _ => "text",
-                                };
-                                vtry!(self.prompt(&target, kind, &msg, &title, &[], default, cancelable))
-                            }
-                        };
+                        let out = vtry!(self.vm_input(f, cp, idx as usize, &mut stack, &mut lease));
                         stack.push(out);
                     }
                     Op::Locate(has_container) => {
@@ -3030,7 +3031,18 @@ impl Vm {
                     self.recycle_value_vec(stack);
                     return Ok(());
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    // Include conditional back edges and heat gained by nested calls.
+                    // JIT compilation has its own threshold, often higher than
+                    // the quickening threshold. Keep counting even after quickening.
+                    if pc <= op_pc && (cfg!(feature = "jit") || !hot) {
+                        let heat = cp.heat.get();
+                        if heat < 1024 {
+                            cp.heat.set(heat + 1);
+                        }
+                        hot = cp.heat.get() >= QUICKEN_HEAT_THRESHOLD;
+                    }
+                }
                 Err(mut e) => {
                     if e.loc.is_none() {
                         if let Some(li) = cur_loc_idx {

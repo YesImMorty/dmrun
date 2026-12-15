@@ -127,8 +127,8 @@ impl GpuBackendInfo {
 
 /// Query exact dedicated video memory in MiB via DXGI `IDXGIFactory1::EnumAdapters1` +
 /// `IDXGIAdapter1::GetDesc1()` matching `(vendor_id, device_id)` on Windows.
-#[cfg(all(target_os = "windows", feature = "webview"))]
-fn query_dxgi_dedicated_vram_mb(vendor_id: u32, device_id: u32) -> Option<u64> {
+#[cfg(target_os = "windows")]
+fn query_dedicated_vram_mb(vendor_id: u32, device_id: u32) -> Option<u64> {
     if vendor_id == 0 && device_id == 0 {
         return None;
     }
@@ -154,8 +154,43 @@ fn query_dxgi_dedicated_vram_mb(vendor_id: u32, device_id: u32) -> Option<u64> {
     None
 }
 
-#[cfg(not(all(target_os = "windows", feature = "webview")))]
-fn query_dxgi_dedicated_vram_mb(_vendor_id: u32, _device_id: u32) -> Option<u64> {
+#[cfg(target_os = "linux")]
+fn query_dedicated_vram_mb(vendor: u32, device: u32) -> Option<u64> {
+    if vendor == 0 || device == 0 {
+        return None;
+    }
+    std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .filter_map(|card| {
+            let name = card.file_name();
+            name.to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
+            let path = card.path().join("device");
+            let pci = |key: &str| {
+                u32::from_str_radix(
+                    std::fs::read_to_string(path.join(key))
+                        .ok()?
+                        .trim()
+                        .trim_start_matches("0x"),
+                    16,
+                )
+                .ok()
+            };
+            if pci("vendor") != Some(vendor) || pci("device") != Some(device) {
+                return None;
+            }
+            let bytes = std::fs::read_to_string(path.join("mem_info_vram_total"))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            Some(bytes / (1024 * 1024))
+        })
+        .max()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn query_dedicated_vram_mb(_vendor_id: u32, _device_id: u32) -> Option<u64> {
     None
 }
 
@@ -533,8 +568,7 @@ impl GpuContext {
     ) -> Result<Self, String> {
         let adapter_info = adapter.get_info();
         let mut info = GpuBackendInfo::from_adapter_info(&adapter_info);
-        info.dedicated_vram_mb =
-            query_dxgi_dedicated_vram_mb(adapter_info.vendor, adapter_info.device);
+        info.dedicated_vram_mb = query_dedicated_vram_mb(adapter_info.vendor, adapter_info.device);
         let mem_tier = info.memory_tier();
         let (device, queue) = Self::try_request_device(&adapter, mem_tier)?;
         let supports_view_formats = adapter

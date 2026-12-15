@@ -1,3 +1,4 @@
+import { parseColorMatrix } from "./color-matrix";
 import { BYOND_DIRS_4, BYOND_DIRS_8, dmiSlotIndex, dmiSlotRect } from "../pixel-core";
 import type { WorkbenchScript } from "../load-tools";
 import type { Sheet, State } from "../types";
@@ -30,6 +31,7 @@ export interface ResolvedVisual {
   state: string;
   dir: number;
   color: [number, number, number, number];
+  matrix?: number[];
   layer: number;
   plane: number;
   pixelX: number;
@@ -62,6 +64,9 @@ const HOST_API: AtlasApiClient | undefined =
     : undefined;
 
 const MAX_SHEETS = 512;
+const MAX_SHEET_PIXELS = 48 * 1024 * 1024;
+const MAX_GAGS_PIXELS = 8 * 1024 * 1024;
+const MAX_SPRITES_PER_SHEET = 2048;
 const MAX_GAGS_CACHE = 2048;
 const MAX_CONCURRENT_SHEETS = 6;
 const MAX_SHEET_DIMENSION = 16384;
@@ -398,7 +403,7 @@ function validateSheetMeta(meta: Sheet | undefined): meta is Sheet {
     return false;
   }
   if (width > MAX_SPRITE_DIMENSION || height > MAX_SPRITE_DIMENSION) return false;
-  if (sw > MAX_SHEET_DIMENSION || sh > MAX_SHEET_DIMENSION) return false;
+  if (sw > MAX_SHEET_DIMENSION || sh > MAX_SHEET_DIMENSION || sw * sh > MAX_SHEET_PIXELS) return false;
   if (cols * width > sw || rows * height > sh) return false;
   return true;
 }
@@ -426,9 +431,19 @@ export class AtlasManager {
   private readonly apiClient: AtlasApiClient | undefined;
 
   // LRU map of iconPath -> LoadedSheet (most-recently-used at end)
+  private spritesCached = 0;
+  private gagsCached = 0;
+  private sheetPixels = 0;
+  private gagsPixels = 0;
+  private lastSheet?: LoadedSheet;
   private sheets = new Map<string, LoadedSheet>();
   private failedSheets = new Set<string>();
   private queuedSheets = new Set<string>();
+  // If the visible working set exceeds the decoded-pixel budget, loading
+  // each victim on the next atlas notification would never reach idle.
+  private viewportKey = "";
+  private evictedSheets = new Set<string>();
+  private evictedGags = new Set<string>();
   private sheetQueue: string[] = [];
   private activeSheetLoads = 0;
   private bundleEndpointUnsupported = false;
@@ -450,7 +465,16 @@ export class AtlasManager {
 
   setIndex(index: ProjectIndexV2 | undefined): void {
     this.index = index;
+    this.evictedSheets.clear();
+    this.evictedGags.clear();
     this.scheduleNotify();
+  }
+
+  beginViewport(key: string): void {
+    if (this.viewportKey === key) return;
+    this.viewportKey = key;
+    this.evictedSheets.clear();
+    this.evictedGags.clear();
   }
 
   getIndex(): ProjectIndexV2 | undefined {
@@ -557,9 +581,21 @@ export class AtlasManager {
     const cleanGagsConfig = gagsConfig && gagsConfig.trim() && gagsConfig.trim() !== "null" ? gagsConfig.trim() : null;
     const cleanGagsColors = gagsColors && gagsColors.trim() && gagsColors.trim() !== "null" ? gagsColors.trim() : null;
 
+    const matrix = parseColorMatrix(colorRaw);
     const sheetFailed = Boolean(icon && !isBuiltinIcon(icon) && this.failedSheets.has(icon));
     if ((!icon || sheetFailed) && !cleanGagsConfig) {
-      return resolveBuiltinVisual(prefab);
+      const fallback = resolveBuiltinVisual(prefab);
+      if (!fallback) return;
+      // Retain project defaults while a missing sheet uses procedural art.
+      fallback.plane = plane;
+      if (meta?.layer != null) fallback.layer = layer;
+      fallback.pixelX = pixelX + pixelW;
+      fallback.pixelY = pixelY + pixelZ;
+      fallback.matrix = matrix;
+      const rgba = parseDmColor(colorRaw, alpha);
+      if (meta?.color && !prefab.vars?.some(v => v.key === "color")) fallback.color = rgba;
+      else fallback.color[3] = rgba[3];
+      return fallback;
     }
 
     return {
@@ -567,6 +603,7 @@ export class AtlasManager {
       state,
       dir,
       color: parseDmColor(colorRaw, alpha),
+      matrix,
       layer,
       plane,
       pixelX: pixelX + pixelW,
@@ -587,7 +624,7 @@ export class AtlasManager {
 
     // 1. GAGS live sprite path when greyscale_config is configured
     if (visual.gagsConfig) {
-      const gagsKey = `${visual.gagsConfig}\0${visual.gagsColors ?? ""}\0${visual.state}\0${visual.dir}`;
+      const gagsKey = `${visual.icon}\0${visual.gagsConfig}\0${visual.gagsColors ?? ""}\0${visual.state}\0${visual.dir}`;
       if (this.gagsCache.has(gagsKey)) {
         const hit = this.gagsCache.get(gagsKey);
         if (hit) {
@@ -617,9 +654,11 @@ export class AtlasManager {
       return undefined;
     }
 
-    // Touch LRU
-    this.sheets.delete(iconPath);
-    this.sheets.set(iconPath, sheet);
+    if (sheet !== this.lastSheet) {
+      this.sheets.delete(iconPath);
+      this.sheets.set(iconPath, sheet);
+      this.lastSheet = sheet;
+    }
 
     return this.extractSpriteFromSheet(sheet, visual.state, visual.dir);
   }
@@ -678,18 +717,10 @@ export class AtlasManager {
   }
 
   getStats(): { sheetsLoaded: number; spritesCached: number; gagsCached: number; pending: number } {
-    let spritesCached = 0;
-    for (const s of this.sheets.values()) {
-      spritesCached += s.sprites.size;
-    }
-    let gagsCached = 0;
-    for (const v of this.gagsCache.values()) {
-      if (v) gagsCached++;
-    }
     return {
       sheetsLoaded: this.sheets.size,
-      spritesCached,
-      gagsCached,
+      spritesCached: this.spritesCached,
+      gagsCached: this.gagsCached,
       pending: this.activeSheetLoads + this.sheetQueue.length + this.gagsQueued.size + this.gagsInFlight.size,
     };
   }
@@ -716,6 +747,8 @@ export class AtlasManager {
     }
     this.sheetQueue.length = 0;
     this.queuedSheets.clear();
+    this.evictedSheets.clear();
+    this.evictedGags.clear();
     this.failedSheets.clear();
     this.gagsQueued.clear();
     this.gagsInFlight.clear();
@@ -725,6 +758,8 @@ export class AtlasManager {
       closeSource(sheet.image);
     }
     this.sheets.clear();
+    this.lastSheet = undefined;
+    this.sheetPixels = this.gagsPixels = this.spritesCached = this.gagsCached = 0;
 
     for (const entry of this.gagsCache.values()) {
       if (entry) {
@@ -774,6 +809,11 @@ export class AtlasManager {
       return sheet.sprites.get(cacheKey) ?? undefined;
     }
 
+    if (sheet.sprites.size >= MAX_SPRITES_PER_SHEET) {
+      sheet.sprites.delete(sheet.sprites.keys().next().value!);
+      this.spritesCached--;
+    }
+    this.spritesCached++;
     let state = sheet.stateMap.get(requestedState);
     if (!state && requestedState) {
       // Fallback 1: TG smoothed base state -> `${state}-0`
@@ -832,6 +872,8 @@ export class AtlasManager {
     if (this.sheets.has(iconPath) || this.failedSheets.has(iconPath) || this.queuedSheets.has(iconPath)) {
       return;
     }
+    if (this.queuedSheets.size >= MAX_SHEETS || this.evictedSheets.size >= MAX_SHEETS ||
+        this.evictedSheets.has(iconPath)) return;
     this.queuedSheets.add(iconPath);
     if (this.activeSheetLoads < MAX_CONCURRENT_SHEETS) {
       void this.loadSheet(iconPath);
@@ -869,22 +911,30 @@ export class AtlasManager {
   }
 
   private insertSheetLru(sheet: LoadedSheet): void {
+    this.lastSheet = sheet;
+    const pixels = sheet.meta.sheet_width * sheet.meta.sheet_height;
     const existing = this.sheets.get(sheet.path);
     if (existing) {
       this.sheets.delete(sheet.path);
+      this.spritesCached -= existing.sprites.size;
+      this.sheetPixels -= existing.meta.sheet_width * existing.meta.sheet_height;
       this.notifyEvict(existing.image);
       closeSource(existing.image);
     }
-    while (this.sheets.size >= MAX_SHEETS) {
+    while (this.sheets.size >= MAX_SHEETS || this.sheetPixels + pixels > MAX_SHEET_PIXELS) {
       const oldestKey = this.sheets.keys().next().value;
       if (oldestKey === undefined) break;
       const oldest = this.sheets.get(oldestKey);
       this.sheets.delete(oldestKey);
+      this.evictedSheets.add(oldestKey);
       if (oldest) {
+        this.spritesCached -= oldest.sprites.size;
+        this.sheetPixels -= oldest.meta.sheet_width * oldest.meta.sheet_height;
         this.notifyEvict(oldest.image);
         closeSource(oldest.image);
       }
     }
+    this.sheetPixels += pixels;
     this.sheets.set(sheet.path, sheet);
   }
 
@@ -1032,22 +1082,38 @@ export class AtlasManager {
   }
 
   private insertGagsLru(key: string, value: SpriteEntry | null): void {
+    if (this.controller.signal.aborted) {
+      if (value) closeSource(value.source);
+      return;
+    }
+    if (value && (value.sw > MAX_SPRITE_DIMENSION || value.sh > MAX_SPRITE_DIMENSION)) {
+      closeSource(value.source);
+      value = null;
+    }
+    const pixels = value ? value.sw * value.sh : 0;
     const existing = this.gagsCache.get(key);
     if (existing) {
       this.gagsCache.delete(key);
+      this.gagsCached--;
+      this.gagsPixels -= existing.sw * existing.sh;
       this.notifyEvict(existing.source);
       closeSource(existing.source);
     }
-    while (this.gagsCache.size >= MAX_GAGS_CACHE) {
+    while (this.gagsCache.size >= MAX_GAGS_CACHE || this.gagsPixels + pixels > MAX_GAGS_PIXELS) {
       const oldestKey = this.gagsCache.keys().next().value;
       if (oldestKey === undefined) break;
       const oldest = this.gagsCache.get(oldestKey);
       this.gagsCache.delete(oldestKey);
+      this.evictedGags.add(oldestKey);
       if (oldest) {
+        this.gagsCached--;
+        this.gagsPixels -= oldest.sw * oldest.sh;
         this.notifyEvict(oldest.source);
         closeSource(oldest.source);
       }
     }
+    if (value) this.gagsCached++;
+    this.gagsPixels += pixels;
     this.gagsCache.set(key, value);
   }
 
@@ -1057,8 +1123,14 @@ export class AtlasManager {
     if (this.gagsCache.has(item.key) || this.gagsQueued.has(item.key) || this.gagsInFlight.has(item.key)) {
       return;
     }
+    if (this.gagsQueued.size >= MAX_GAGS_CACHE || this.evictedGags.size >= MAX_GAGS_CACHE ||
+        this.evictedGags.has(item.key)) return;
     this.gagsQueued.set(item.key, item);
-    if (this.gagsFlushTimer === undefined) {
+    this.scheduleGags();
+  }
+
+  private scheduleGags() {
+    if (!this.controller.signal.aborted && this.gagsQueued.size && !this.gagsInFlight.size && this.gagsFlushTimer === undefined) {
       this.gagsFlushTimer = setTimeout(() => {
         this.gagsFlushTimer = undefined;
         void this.flushGagsQueue();
@@ -1075,13 +1147,6 @@ export class AtlasManager {
       this.gagsQueued.delete(key);
       this.gagsInFlight.add(key);
       if (batch.length >= GAGS_BATCH_SIZE) break;
-    }
-
-    if (this.gagsQueued.size > 0 && this.gagsFlushTimer === undefined) {
-      this.gagsFlushTimer = setTimeout(() => {
-        this.gagsFlushTimer = undefined;
-        void this.flushGagsQueue();
-      }, GAGS_DEBOUNCE_MS);
     }
 
     const { signal } = this.controller;
@@ -1220,6 +1285,7 @@ export class AtlasManager {
       for (const item of batch) {
         this.gagsInFlight.delete(item.key);
       }
+      this.scheduleGags();
     }
   }
 }

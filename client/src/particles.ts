@@ -82,11 +82,13 @@ function number(value: ParticleValue | null | undefined, fallback: number, rando
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
-function vector(value: ParticleValue | null | undefined, fallback: number[], random: () => number): number[] {
+function vector(value: ParticleValue | null | undefined, fallback: number[], random: () => number, out: number[] = []): number[] {
   const v = sampleParticleValue(value, random);
-  if (typeof v === 'number' && Number.isFinite(v)) return fallback.map(() => v);
-  if (Array.isArray(v)) return fallback.map((n, i) => Number.isFinite(v[i]) ? v[i] : n);
-  return fallback.slice();
+  for (let i = 0; i < fallback.length; i++) {
+    out[i] = typeof v === 'number' && Number.isFinite(v) ? v :
+      Array.isArray(v) && Number.isFinite(v[i]) ? v[i] : fallback[i];
+  }
+  return out;
 }
 
 function choice(value: string | ParticleChoices | undefined, random: () => number): string {
@@ -195,7 +197,20 @@ function wrapCoordinate(value: number, min: number, span: number): number {
 }
 
 /** A particle set is independent for every atom, even when its datum is shared. */
+const MIN_BOUND = [-1000, -1000, -1000], MAX_BOUND = [1000, 1000, 1000];
+
 export class ParticleEmitter {
+  private vectors: number[][] = [[], [], [], []];
+  private sampleScratch: InterpolatedParticle = {
+      position: [0, 0, 0],
+      scale: [1, 1],
+      rotation: 0,
+      alpha: 1,
+      color: '#ffffff',
+      born: 0,
+      icon: '',
+      state: '',
+    };
   particles: Particle[] = [];
   private remainder = 0;
   private remainderError = 0;
@@ -364,9 +379,9 @@ export class ParticleEmitter {
   /** Advance one BYOND decisecond physics step, snapshotting previous state for interpolation. */
   private step(tickTime: number): boolean {
     let changed = false;
-    const gravity = vector(this.spec.gravity, [0, 0, 0], this.random);
-    const lo = vector(this.spec.bound1, [-1000, -1000, -1000], this.random);
-    const hi = vector(this.spec.bound2, [1000, 1000, 1000], this.random);
+    const gravity = vector(this.spec.gravity, NO_DRIFT, this.random, this.vectors[0]);
+    const lo = vector(this.spec.bound1, MIN_BOUND, this.random, this.vectors[1]);
+    const hi = vector(this.spec.bound2, MAX_BOUND, this.random, this.vectors[2]);
     const particles = this.particles;
     let alive = 0;
     for (const p of particles) {
@@ -396,7 +411,7 @@ export class ParticleEmitter {
 
       p.age++;
       if (p.age >= p.lifespan) { changed = true; continue; }
-      const drift = this.spec.drift == null ? NO_DRIFT : vector(this.spec.drift, NO_DRIFT, this.random);
+      const drift = this.spec.drift == null ? NO_DRIFT : vector(this.spec.drift, NO_DRIFT, this.random, this.vectors[3]);
       let inBounds = true;
       for (let i = 0; i < 3; i++) {
         p.velocity[i] = (p.velocity[i] + drift[i]) * (1 - p.friction) + gravity[i];
@@ -476,16 +491,7 @@ export class ParticleEmitter {
     visit: (sample: InterpolatedParticle, raw: Particle, index: number) => void,
   ): void {
     const t = this.frac(now);
-    const scratch: InterpolatedParticle = {
-      position: [0, 0, 0],
-      scale: [1, 1],
-      rotation: 0,
-      alpha: 1,
-      color: '#ffffff',
-      born: 0,
-      icon: '',
-      state: '',
-    };
+    const scratch = this.sampleScratch;
     const list = this.particles;
     for (let i = 0; i < list.length; i++) {
       const raw = list[i];
@@ -502,16 +508,7 @@ export class ParticleEmitter {
   ): ParticleRenderOp[] {
     const t = this.frac(now);
     const out: ParticleRenderOp[] = [];
-    const scratch: InterpolatedParticle = {
-      position: [0, 0, 0],
-      scale: [1, 1],
-      rotation: 0,
-      alpha: 1,
-      color: '#ffffff',
-      born: 0,
-      icon: '',
-      state: '',
-    };
+    const scratch = this.sampleScratch;
     const specTransform = this.spec.transform;
     const is4x4 = specTransform?.length === 16;
     for (const p of this.particles) {
@@ -774,23 +771,7 @@ export function transformParticleSprite(
   };
 }
 
-/** Resolve gradient stops. A number with no following color repeats the
- * previous color at that position; omitted positions are evenly interpolated. */
-export function particleColor(
-  p: Pick<Particle, 'color'> & { prevColor?: string | number; justSpawned?: boolean },
-  spec: ParticleSpec,
-  frac?: number,
-): string | undefined {
-  let rawColor = p.color;
-  if (frac !== undefined && !p.justSpawned && typeof p.color === 'number' && typeof p.prevColor === 'number') {
-    rawColor = p.prevColor + (p.color - p.prevColor) * clamp01(frac);
-  }
-  if (typeof rawColor === 'string') return particleColorString(rawColor);
-  if (!Number.isFinite(rawColor)) return undefined;
-  const gradient = spec.gradient;
-  const values = Array.isArray(gradient) ? gradient : gradient?.stops;
-  if (!values?.length) return undefined;
-  const space = gradient && !Array.isArray(gradient) ? gradient.space : 0;
+function parseGradient(values: (number | string)[]) {
   const stops: { at?: number; color: string }[] = [];
   let next: number | undefined, loop = false;
   // Leading positions repeat the first color, including in a loop.
@@ -827,6 +808,35 @@ export function particleColor(
   // alternating stripes example) still have a period over the default range.
   const lo = last > first ? first : Math.min(0, first);
   const period = last > first ? last - first : Math.max(1, last) - lo;
+  return { stops, first, loop, lo, period };
+}
+
+const gradients = new WeakMap<(number | string)[], ReturnType<typeof parseGradient>>();
+
+/** Resolve gradient stops. A number with no following color repeats the
+ * previous color at that position; omitted positions are evenly interpolated. */
+export function particleColor(
+  p: Pick<Particle, 'color'> & { prevColor?: string | number; justSpawned?: boolean },
+  spec: ParticleSpec,
+  frac?: number,
+): string | undefined {
+  let rawColor = p.color;
+  if (frac !== undefined && !p.justSpawned && typeof p.color === 'number' && typeof p.prevColor === 'number') {
+    rawColor = p.prevColor + (p.color - p.prevColor) * clamp01(frac);
+  }
+  if (typeof rawColor === 'string') return particleColorString(rawColor);
+  if (!Number.isFinite(rawColor)) return undefined;
+  const gradient = spec.gradient;
+  const values = Array.isArray(gradient) ? gradient : gradient?.stops;
+  if (!values?.length) return undefined;
+  const space = gradient && !Array.isArray(gradient) ? gradient.space : 0;
+  let gradientStops = gradients.get(values);
+  if (!gradientStops) {
+    gradientStops = parseGradient(values);
+    if (!gradientStops) return undefined;
+    gradients.set(values, gradientStops);
+  }
+  const { stops, first, loop, lo, period } = gradientStops;
   const value = loop ? lo + ((rawColor - lo) % period + period) % period : rawColor;
   if (value <= first) return particleColorString(stops[0].color);
   for (let i = 1; i < stops.length; i++) if (value <= stops[i].at!) {

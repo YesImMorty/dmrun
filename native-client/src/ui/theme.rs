@@ -103,6 +103,46 @@ pub fn semibold_font_id(size: f32) -> egui::FontId {
 }
 
 fn system_face(medium: bool) -> Option<(std::path::PathBuf, u32)> {
+    static FACES: [std::sync::OnceLock<Option<(std::path::PathBuf, u32)>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    FACES[medium as usize]
+        .get_or_init(|| probe_face(medium))
+        .clone()
+}
+
+pub(crate) fn system_font_data(path: &Path, index: u32) -> Option<std::sync::Arc<FontData>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock};
+    type Cache = HashMap<(std::path::PathBuf, u32), Arc<FontData>>;
+    static CACHE: LazyLock<parking_lot::Mutex<Cache>> = LazyLock::new(Default::default);
+    let key = (path.to_owned(), index);
+    let mut cache = CACHE.lock();
+    if let Some(fd) = cache.get(&key) {
+        return Some(fd.clone());
+    }
+    // A TTC may contain both requested weights at different indices. Share the
+    // immutable file across faces and egui contexts, without leaking arbitrary paths.
+    static FILES: [std::sync::OnceLock<Option<Vec<u8>>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    let mut data = if let Some(i) = [false, true]
+        .into_iter()
+        .position(|medium| system_face(medium).is_some_and(|(p, _)| p == path))
+    {
+        let bytes = FILES[i]
+            .get_or_init(|| std::fs::read(path).ok())
+            .as_deref()?;
+        FontData::from_static(bytes)
+    } else {
+        FontData::from_owned(std::fs::read(path).ok()?)
+    };
+
+    data.index = index;
+    let fd = Arc::new(data);
+    cache.insert(key, fd.clone());
+    Some(fd)
+}
+
+fn probe_face(medium: bool) -> Option<(std::path::PathBuf, u32)> {
     #[cfg(target_os = "linux")]
     {
         let patterns: &[&str] = if medium {
@@ -144,6 +184,26 @@ fn system_face(medium: bool) -> Option<(std::path::PathBuf, u32)> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    for (root, suffix) in [
+        ("WINDIR", "Fonts"),
+        ("LOCALAPPDATA", r"Microsoft\Windows\Fonts"),
+    ] {
+        if let Some(path) = std::env::var_os(root) {
+            let dir = std::path::PathBuf::from(path).join(suffix);
+            for file in [
+                if medium { "msyhbd.ttc" } else { "msyh.ttc" },
+                "NotoSansSC-Regular.ttf",
+                "simhei.ttf",
+                "simsun.ttc",
+            ] {
+                let p = dir.join(file);
+                if p.is_file() {
+                    return Some((p, 0));
+                }
+            }
+        }
+    }
     let candidates = if medium {
         [
             (r"C:\Windows\Fonts\msyhbd.ttc", 0),
@@ -171,50 +231,7 @@ pub fn discover_system_cjk_font() -> Option<(std::path::PathBuf, u32)> {
 /// for maptext fallback (including compact Linux fonts like WenQuanYi / Noto / system `:lang=zh`
 /// before giant 100+ MiB Super-OTCs).
 pub fn discover_system_cjk_fonts() -> Vec<(std::path::PathBuf, u32)> {
-    let mut out: Vec<(std::path::PathBuf, u32)> = Vec::new();
-    let mut push_unique = |path: std::path::PathBuf, idx: u32| {
-        if path.is_file() && !out.iter().any(|(p, i)| p == &path && *i == idx) {
-            out.push((path, idx));
-        }
-    };
-    #[cfg(target_os = "linux")]
-    {
-        for pattern in [
-            ":lang=zh-cn",
-            "WenQuanYi Zen Hei:lang=zh-cn",
-            "WenQuanYi Micro Hei:lang=zh-cn",
-            "Noto Sans CJK SC:style=Regular:lang=zh-cn",
-            "Source Han Sans SC:style=Regular:lang=zh-cn",
-            "sans-serif:style=Regular:lang=zh-cn",
-        ] {
-            let Ok(output) = std::process::Command::new("fc-match")
-                .args(["-f", "%{file}\t%{index}\n", pattern])
-                .output()
-            else {
-                continue;
-            };
-            let line = String::from_utf8_lossy(&output.stdout);
-            if let Some((path, index)) = line.trim().rsplit_once('\t') {
-                if let Ok(raw_index) = index.parse::<u32>() {
-                    // Fontconfig encodes VF named instances in the upper 16 bits; mask to SFNT face index.
-                    let face_idx = raw_index & 0xFFFF;
-                    let file = Path::new(path);
-                    if file
-                        .file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("SourceHanSans.ttc"))
-                        && face_idx != 17
-                    {
-                        continue;
-                    }
-                    push_unique(file.to_path_buf(), face_idx);
-                }
-            }
-        }
-    }
-    if let Some((path, idx)) = system_face(false) {
-        push_unique(path, idx);
-    }
-    out
+    system_face(false).into_iter().collect()
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -228,10 +245,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut headings = fonts.families[&FontFamily::Proportional].clone();
     for (medium, name) in [(false, "Station Regular"), (true, "Station Medium")] {
         if let Some((path, index)) = system_face(medium) {
-            if let Ok(bytes) = std::fs::read(path) {
-                let mut fd = FontData::from_owned(bytes);
-                fd.index = index;
-                fonts.font_data.insert(name.into(), fd.into());
+            if let Some(fd) = system_font_data(&path, index) {
+                fonts.font_data.insert(name.into(), fd);
                 headings.insert(0, name.into());
                 if !medium {
                     fonts

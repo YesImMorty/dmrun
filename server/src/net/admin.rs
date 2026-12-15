@@ -182,6 +182,60 @@ pub(super) fn serve(
     };
 
     match path.as_str() {
+        "/admin/incidents/capture" => {
+            if req.method() != &Method::Post {
+                return auth_response(req, 405, json!({"error":"POST required"}));
+            }
+            let ok = crate::flight_recorder::request();
+            return auth_response(req, if ok { 202 } else { 503 }, json!({"ok":ok}));
+        }
+        "/admin/incidents" => {
+            if req.method() != &Method::Get {
+                return auth_response(req, 405, json!({"error":"GET required"}));
+            }
+            return auth_response(req, 200, json!(crate::flight_recorder::list()));
+        }
+        p if p.starts_with("/admin/incidents/") => {
+            if req.method() != &Method::Get {
+                return auth_response(req, 405, json!({"error":"GET required"}));
+            }
+            return match crate::flight_recorder::detail(&p["/admin/incidents/".len()..]) {
+                Some(body) => auth_response(req, 200, body),
+                None => auth_response(req, 404, json!({"error":"incident not found"})),
+            };
+        }
+        "/admin/replay/status" if req.method()==&Method::Get=>return auth_response(req,200,crate::replay_visual::status()),
+        "/admin/replay/recover" => {
+            if req.method() != &Method::Post {
+                return auth_response(req, 405, json!({"error":"POST required"}));
+            }
+            return match crate::replay_visual::recover_pending() {
+                Ok(report) => auth_response(req, 200, report),
+                Err(e) => auth_response(req, 500, json!({"error":e.to_string()})),
+            };
+        }
+        "/admin/replay/start"|"/admin/replay/stop"|"/admin/replay/bookmark"=>{
+            use crate::replay_visual::{Command,enqueue};
+            if req.method()!=&Method::Post{return auth_response(req,405,json!({"error":"POST required"}))}
+            let command=match path.as_str(){
+                "/admin/replay/start"=>Command::Start,
+                "/admin/replay/stop"=>Command::Stop,
+                _=>{
+                    let label=read_limited_body(&mut req,4096).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .and_then(|v|v["label"].as_str().map(str::to_owned));
+                    let Some(label)=label.filter(|l|!l.is_empty()&&l.len()<=512) else{return auth_response(req,400,json!({"error":"missing or invalid label"}))};
+                    Command::Bookmark(label)
+                }
+            };
+            let ok=enqueue(command);
+            return auth_response(req,if ok{202}else{503},json!({"ok":ok}))
+        }
+        "/admin/prewarm-next-round" => {
+            if req.method()!=&Method::Post {auth_response(req,405,json!({"error":"POST required"}));return;}
+            if !crate::standby::enabled(){auth_response(req,409,json!({"error":"warm standby disabled"}));return;}
+            crate::standby::arm();
+            return auth_response(req,202,json!({"ok":true}));
+        }
         "/admin/profile/status" => {
             if req.method() != &Method::Get {
                 auth_response(req, 405, json!({"ok":false,"error":"GET required"}));

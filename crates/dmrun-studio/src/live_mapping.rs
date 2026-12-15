@@ -100,6 +100,8 @@ impl BootLogs {
 
 struct ManagedChild {
     child: Child,
+    #[cfg(windows)]
+    job: Option<crate::job::Job>,
     #[cfg(unix)]
     pid: u32,
     exit_code: Option<i32>,
@@ -117,6 +119,8 @@ impl ManagedChild {
             Ok(Some(status)) => {
                 self.exited = true;
                 self.exit_code = status.code();
+                #[cfg(windows)]
+                self.job.take();
                 Some(self.exit_code)
             }
             Ok(None) => None,
@@ -141,6 +145,8 @@ impl ManagedChild {
             }
             self.exited = true;
         }
+        #[cfg(windows)]
+        self.job.take();
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
         }
@@ -1302,11 +1308,8 @@ fn spawn_managed_dmrun(
     }
 
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
+    let (mut child, job) = crate::job::spawn(&mut cmd)?;
+    #[cfg(not(windows))]
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {}", dmrun_bin.display()))?;
@@ -1324,6 +1327,8 @@ fn spawn_managed_dmrun(
 
     Ok(ManagedChild {
         child,
+        #[cfg(windows)]
+        job: Some(job),
         #[cfg(unix)]
         pid,
         exit_code: None,

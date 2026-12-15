@@ -26,10 +26,10 @@ pub(crate) enum MoveRoute {
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct TraceMove {
-    seq: u32,
-    path: &'static str,
-    dx: i32,
-    dy: i32,
+    pub(super) seq: u32,
+    pub(super) path: &'static str,
+    pub(super) dx: i32,
+    pub(super) dy: i32,
 }
 
 struct Pending {

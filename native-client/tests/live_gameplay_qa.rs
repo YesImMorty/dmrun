@@ -974,13 +974,13 @@ fn live_end_to_end_native_client_gameplay_qa_suite() {
     let crate_atom = moved_view
         .atoms
         .iter()
-        .find(|a| a.name == "QA Supply Crate")
+        .find(|a| a.name.as_ref() == "QA Supply Crate")
         .expect("Stage 6: QA Supply Crate must be visible in view")
         .clone();
     let disposal_atom = moved_view
         .atoms
         .iter()
-        .find(|a| a.name == "QA Disposal Unit")
+        .find(|a| a.name.as_ref() == "QA Disposal Unit")
         .expect("Stage 6: QA Disposal Unit must be visible in view")
         .clone();
 
@@ -1165,7 +1165,7 @@ fn live_end_to_end_native_client_gameplay_qa_suite() {
     let orbiter_atom = view_for_gpu
         .atoms
         .iter()
-        .find(|a| a.name == "QA Orbiting Marker")
+        .find(|a| a.name.as_ref() == "QA Orbiting Marker")
         .expect("Stage 7: QA Orbiting Marker must be present in view.atoms");
     assert!(
         orbiter_atom
@@ -1178,7 +1178,7 @@ fn live_end_to_end_native_client_gameplay_qa_suite() {
     let hud_anim_scr = view_for_gpu
         .screen
         .iter()
-        .find(|s| s.name == "QA Animated HUD Pulse")
+        .find(|s| s.name.as_ref() == "QA Animated HUD Pulse")
         .expect("Stage 7: QA Animated HUD Pulse must be present in view.screen");
     assert!(
         hud_anim_scr

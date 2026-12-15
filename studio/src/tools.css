@@ -122,3 +122,66 @@
   height: 12px;
   border-radius: 2px;
 }
+
+.replay-list {
+  display: grid;
+  gap: 10px;
+  max-height: 18rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.bookmark {
+  flex: 1 1 19rem;
+  max-width: 26rem;
+}
+.bookmark input {
+  flex: 1 1 9rem;
+}
+.replay-list > .row {
+  background: var(--s2);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+.replay-list .muted {
+  margin-inline-end: auto;
+}
+.replay-list pre {
+  max-height: 10rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.dev-grid > .panel:has(.replay-list) {
+  grid-column: 1 / -1;
+}
+.incident {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px 14px;
+  padding: 9px 12px;
+  text-align: start;
+}
+.incident[aria-expanded=true] {
+  background: var(--as);
+  border-color: var(--ac);
+}
+.incident .muted {
+  margin: 0 0 0 auto;
+}
+.tick-history {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.tick-history input {
+  min-width: 0;
+  flex: 1;
+}
+.panel > .stack:empty {
+  display: none;
+}
+.hot-procs > .row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--bd);
+}

@@ -290,27 +290,19 @@ impl fmt::Display for Punctuation {
     }
 }
 
-/// Longest forms precede their prefixes.
+/// Group by first byte, with longest forms preceding their prefixes.
 const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
-    (b"...", Punctuation::Ellipsis),
-    (b"<<=", Punctuation::LShiftAssign),
-    (b">>=", Punctuation::RShiftAssign),
-    (b"&&=", Punctuation::AndAssign),
-    (b"||=", Punctuation::OrAssign),
-    (b"%%=", Punctuation::FloatModAssign),
-    (b"<=>", Punctuation::LessOrGreater),
-    (b"\t", Punctuation::Tab),
-    (b"\n", Punctuation::Newline),
     (b" ", Punctuation::Space),
     (b"!=", Punctuation::NotEq),
     (b"!", Punctuation::Not),
-    (b"\"", Punctuation::DoubleQuote),
     (b"###", Punctuation::TokenRepeat),
     (b"##", Punctuation::TokenPaste),
     (b"#", Punctuation::Hash),
+    (b"%%=", Punctuation::FloatModAssign),
     (b"%%", Punctuation::FloatMod),
     (b"%=", Punctuation::ModAssign),
     (b"%", Punctuation::Mod),
+    (b"&&=", Punctuation::AndAssign),
     (b"&&", Punctuation::And),
     (b"&=", Punctuation::BitAndAssign),
     (b"&", Punctuation::BitAnd),
@@ -327,6 +319,7 @@ const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
     (b"--", Punctuation::MinusMinus),
     (b"-=", Punctuation::SubAssign),
     (b"-", Punctuation::Sub),
+    (b"...", Punctuation::Ellipsis),
     (b"..", Punctuation::Super),
     (b".", Punctuation::Dot),
     (b"/*", Punctuation::BlockComment),
@@ -337,12 +330,15 @@ const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
     (b":=", Punctuation::AssignInto),
     (b":", Punctuation::Colon),
     (b";", Punctuation::Semicolon),
+    (b"<<=", Punctuation::LShiftAssign),
+    (b"<=>", Punctuation::LessOrGreater),
     (b"<<", Punctuation::LShift),
     (b"<=", Punctuation::LessEq),
     (b"<>", Punctuation::LessGreater),
     (b"<", Punctuation::Less),
     (b"==", Punctuation::Eq),
     (b"=", Punctuation::Assign),
+    (b">>=", Punctuation::RShiftAssign),
     (b">=", Punctuation::GreaterEq),
     (b">>", Punctuation::RShift),
     (b">", Punctuation::Greater),
@@ -351,11 +347,15 @@ const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
     (b"?[", Punctuation::SafeLBracket),
     (b"?", Punctuation::QuestionMark),
     (b"[", Punctuation::LBracket),
+    (b"\t", Punctuation::Tab),
+    (b"\n", Punctuation::Newline),
+    (b"\"", Punctuation::DoubleQuote),
     (b"]", Punctuation::RBracket),
     (b"^=", Punctuation::BitXorAssign),
     (b"^", Punctuation::BitXor),
     (b"{\"", Punctuation::BlockString),
     (b"{", Punctuation::LBrace),
+    (b"||=", Punctuation::OrAssign),
     (b"||", Punctuation::Or),
     (b"|=", Punctuation::BitOrAssign),
     (b"|", Punctuation::BitOr),
@@ -364,6 +364,21 @@ const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
     (b"~=", Punctuation::Equiv),
     (b"~", Punctuation::BitNot),
 ];
+
+// Empty ranges reject identifier bytes without walking the operator table.
+const PUNCTUATION_RANGES: [(usize, usize); 256] = {
+    let mut ranges = [(0, 0); 256];
+    let mut i = 0;
+    while i < PUNCTUATION_TABLE.len() {
+        let first = PUNCTUATION_TABLE[i].0[0] as usize;
+        let range = &mut ranges[first];
+        if range.1 == 0 { range.0 = i; }
+        else { assert!(range.1 == i); }
+        range.1 = i + 1;
+        i += 1;
+    }
+    ranges
+};
 
 /// A documentation comment's target item.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -869,8 +884,9 @@ impl<'ctx> Lexer<'ctx> {
     }
 
     fn read_punctuation(&mut self, first: u8) -> Option<Punctuation> {
-        for &(literal, punctuation) in PUNCTUATION_TABLE {
-            if literal[0] == first && self.input.remaining().starts_with(&literal[1..]) {
+        let (start, end) = PUNCTUATION_RANGES[first as usize];
+        for &(literal, punctuation) in &PUNCTUATION_TABLE[start..end] {
+            if self.input.remaining().starts_with(&literal[1..]) {
                 for _ in 1..literal.len() {
                     self.next_byte();
                 }
@@ -882,9 +898,12 @@ impl<'ctx> Lexer<'ctx> {
 
     fn read_identifier(&mut self) -> (Ident2, bool) {
         let start = self.input.offset - 1;
-        while self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            self.next_byte();
-        }
+        // The first byte already established line and directive state.
+        let len = self.remaining().iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_').count();
+        self.input.offset += len;
+        self.input.location.column = u16::try_from(self.input.location.column as usize + len)
+            .expect("per-line source column limit exceeded");
         let text = std::str::from_utf8(&self.input.inner[start..self.input.offset]).expect("ASCII identifier");
         let mut names = self.names.borrow_mut();
         let name = if let Some(shared) = names.get(text) {
@@ -899,20 +918,34 @@ impl<'ctx> Lexer<'ctx> {
 
     fn read_resource(&mut self, start: Location) -> Token {
         let mut bytes = Vec::new();
+        let mut segment = self.input.offset;
+        // Preserve the two leading separators of UNC and verbatim paths.
+        if self.remaining().starts_with(b"\\\\") && !self.remaining().starts_with(b"\\\\\\\\") {
+            self.next_byte();
+            self.next_byte();
+        }
         while let Some(byte) = self.next_byte() {
             match byte {
-                b'\'' => return Token::Resource(from_utf8_or_latin1(bytes)),
-                b'\\' => match self.next_byte() {
-                    Some(escaped) => bytes.push(escaped),
-                    None => {
-                        bytes.push(b'\\');
-                        break;
+                b'\'' => {
+                    let tail = &self.input.inner[segment..self.input.offset - 1];
+                    if bytes.is_empty() {
+                        return Token::Resource(from_utf8_or_latin1_borrowed(tail).into_owned());
                     }
-                },
-                other => bytes.push(other),
+                    bytes.extend_from_slice(tail);
+                    return Token::Resource(from_utf8_or_latin1(bytes));
+                }
+                // A single backslash between path components is a DM path
+                // separator. Keep escaped quotes and doubled slashes literal.
+                b'\\' if matches!(self.peek(), Some(b'\\' | b'\'')) => {
+                    bytes.extend_from_slice(&self.input.inner[segment..self.input.offset - 1]);
+                    segment = self.input.offset;
+                    self.next_byte();
+                }
+                _ => {}
             }
         }
         self.error(start, "unterminated resource literal");
+        bytes.extend_from_slice(&self.input.inner[segment..self.input.offset]);
         Token::Resource(from_utf8_or_latin1(bytes))
     }
 
@@ -962,61 +995,49 @@ impl<'ctx> Lexer<'ctx> {
         start: Location,
         end: StringEnd,
         closing_interpolation: bool,
-        first: Option<u8>,
     ) -> Token {
-        let mut bytes = Vec::new();
-        let mut escaped = false;
+        // Escapes remain source text. Only a physical line continuation
+        // requires joining noncontiguous pieces before decoding.
+        let mut joined = Vec::new();
+        let mut segment = self.input.offset;
         let mut opening_interpolation = false;
-        let mut next = first;
-
-        loop {
-            let byte = match next.take() {
-                Some(byte) => Some(byte),
-                None => self.next_byte(),
-            };
-            let Some(byte) = byte else {
-                if escaped {
-                    bytes.push(b'\\');
-                }
+        let stop = loop {
+            let Some(byte) = self.next_byte() else {
                 self.error(start, "unterminated string literal");
-                break;
+                break self.input.offset;
             };
-
-            if !escaped {
-                match end {
-                    StringEnd::Quote if byte == b'"' => break,
-                    StringEnd::Block if byte == b'"' && self.peek() == Some(b'}') => {
-                        self.next_byte();
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
             match byte {
-                b'\r' | b'\n' if escaped => {
-                    escaped = false;
-                    if byte == b'\r' && self.peek() == Some(b'\n') {
-                        self.next_byte();
-                    }
-                    self.skip_line_continuation_layout();
-                }
-                _ if escaped => {
-                    bytes.push(b'\\');
-                    bytes.push(byte);
-                    escaped = false;
+                b'"' if matches!(end, StringEnd::Quote) => break self.input.offset - 1,
+                b'"' if self.peek() == Some(b'}') => {
+                    self.next_byte();
+                    break self.input.offset - 2;
                 }
                 b'[' => {
                     self.interpolations.push(Interpolation { end, brackets: 1, parentheses: 0 });
                     opening_interpolation = true;
-                    break;
+                    break self.input.offset - 1;
                 }
-                b'\\' => escaped = true,
-                other => bytes.push(other),
+                b'\\' => {
+                    let escape = self.input.offset - 1;
+                    if let Some(byte @ (b'\r' | b'\n')) = self.next_byte() {
+                        joined.extend_from_slice(&self.input.inner[segment..escape]);
+                        if byte == b'\r' && self.peek() == Some(b'\n') {
+                            self.next_byte();
+                        }
+                        self.skip_line_continuation_layout();
+                        segment = self.input.offset;
+                    }
+                }
+                _ => {}
             }
-        }
-
-        let text = from_utf8_or_latin1(bytes);
+        };
+        let tail = &self.input.inner[segment..stop];
+        let text = if joined.is_empty() {
+            from_utf8_or_latin1_borrowed(tail).into_owned()
+        } else {
+            joined.extend_from_slice(tail);
+            from_utf8_or_latin1(joined)
+        };
         match (opening_interpolation, closing_interpolation) {
             (true, true) => Token::InterpStringPart(text),
             (true, false) => Token::InterpStringBegin(text),
@@ -1093,7 +1114,8 @@ impl<'ctx> Lexer<'ctx> {
     }
 
     fn read_number(&mut self, start: Location, first: u8) -> Token {
-        let mut text = String::from(first as char);
+        let begin = self.input.offset - 1;
+        let mut separators = false;
         let mut radix = 10u32;
         let mut prefixed = false;
         let mut integer = first != b'.';
@@ -1110,7 +1132,7 @@ impl<'ctx> Lexer<'ctx> {
             if let Some(selected) = selected {
                 radix = selected;
                 prefixed = true;
-                text.push(self.next_byte().unwrap() as char);
+                self.next_byte();
             }
         }
 
@@ -1119,51 +1141,45 @@ impl<'ctx> Lexer<'ctx> {
             let Some(byte) = self.peek() else { break };
             match byte {
                 b'_' => {
+                    separators = true;
                     self.next_byte();
                 }
                 b'.' if integer && radix != 16 && !prefixed => {
                     integer = false;
-                    text.push(self.next_byte().unwrap() as char);
+                    self.next_byte();
                 }
                 b'e' | b'E' if radix != 16 && !matches!(radix, 2) => {
                     integer = false;
                     exponent_marker = true;
-                    text.push(self.next_byte().unwrap() as char);
+                    self.next_byte();
                 }
                 b'+' | b'-' if exponent_marker => {
                     exponent_marker = false;
-                    text.push(self.next_byte().unwrap() as char);
-                }
-                b'#' if (text == "1" || text == "1.")
-                    && (self.input.remaining().starts_with(b"#INF")
-                        || self.input.remaining().starts_with(b"#IND")) =>
-                {
-                    text.push(self.next_byte().unwrap() as char);
-                    for _ in 0..3 {
-                        match self.next_byte() {
-                            Some(byte) => text.push(byte as char),
-                            None => break,
-                        }
-                    }
-                    return match text.as_str() {
-                        "1#INF" | "1.#INF" => Token::Float(f32::INFINITY),
-                        "1#IND" | "1.#IND" => Token::Float(f32::NAN),
-                        _ => {
-                            self.error(start, format!("bad float \"{text}\""));
-                            Token::Float(0.0)
-                        }
-                    };
+                    self.next_byte();
                 }
                 _ if byte.is_ascii_digit() || (radix == 16 && byte.is_ascii_hexdigit()) => {
                     exponent_marker = false;
-                    text.push(self.next_byte().unwrap() as char);
+                    self.next_byte();
                 }
                 _ => break,
             }
         }
 
+        let raw = std::str::from_utf8(&self.input.inner[begin..self.input.offset]).expect("ASCII number");
+        let stripped;
+        let text = if separators {
+            stripped = raw.replace('_', "");
+            stripped.as_str()
+        } else {
+            raw
+        };
+        if matches!(text, "1" | "1.") && (self.remaining().starts_with(b"#INF") || self.remaining().starts_with(b"#IND")) {
+            let infinity = self.remaining()[3] == b'F';
+            for _ in 0..4 { self.next_byte(); }
+            return Token::Float(if infinity { f32::INFINITY } else { f32::NAN });
+        }
         if integer {
-            let digits = if prefixed { &text[2..] } else { &text };
+            let digits = if prefixed { &text[2..] } else { text };
             match i32::from_str_radix(digits, radix) {
                 Ok(value) => Token::Int(value),
                 Err(error) if radix == 10 => match text.parse::<f32>() {
@@ -1211,13 +1227,12 @@ impl<'ctx> Lexer<'ctx> {
         }
 
         let mut depth = 1usize;
-        let mut bytes = Vec::new();
-        loop {
+        let begin = self.input.offset;
+        let end = loop {
             if self.input.remaining().starts_with(b"/*") {
                 self.next_byte();
                 self.next_byte();
                 depth += 1;
-                bytes.extend_from_slice(b"/*");
                 continue;
             }
             if self.input.remaining().starts_with(b"*/") {
@@ -1225,24 +1240,23 @@ impl<'ctx> Lexer<'ctx> {
                 self.next_byte();
                 depth -= 1;
                 if depth == 0 {
-                    break;
+                    break self.input.offset - 2;
                 }
-                bytes.extend_from_slice(b"*/");
                 continue;
             }
             match self.next_byte() {
-                Some(byte) => bytes.push(byte),
+                Some(_) => {}
                 None => {
                     self.error(start, "unterminated block comment");
-                    break;
+                    break self.input.offset;
                 }
             }
-        }
+        };
 
         Some(Token::DocComment(DocComment {
             kind: CommentKind::Block,
             target: target.unwrap_or(DocTarget::FollowingItem),
-            text: from_utf8_or_latin1(bytes).into_boxed_str(),
+            text: from_utf8_or_latin1_borrowed(&self.input.inner[begin..end]).into(),
         }))
     }
 
@@ -1273,7 +1287,7 @@ impl<'ctx> Lexer<'ctx> {
                     if byte == b'\r' {
                         continue;
                     }
-                    if byte != b'\n' {
+                    if target.is_some() && byte != b'\n' {
                         bytes.push(byte);
                     }
                     if backslash {
@@ -1374,8 +1388,8 @@ impl Iterator for Lexer<'_> {
                     None => continue,
                 },
                 Some(P::SingleQuote) => Some(locate(self.read_resource(location))),
-                Some(P::DoubleQuote) => Some(locate(self.read_cooked_string(location, StringEnd::Quote, false, None))),
-                Some(P::BlockString) => Some(locate(self.read_cooked_string(location, StringEnd::Block, false, None))),
+                Some(P::DoubleQuote) => Some(locate(self.read_cooked_string(location, StringEnd::Quote, false))),
+                Some(P::BlockString) => Some(locate(self.read_cooked_string(location, StringEnd::Block, false))),
                 Some(open @ (P::LBracket | P::SafeLBracket)) => {
                     if let Some(interpolation) = self.interpolations.last_mut() {
                         interpolation.brackets += 1;
@@ -1388,7 +1402,7 @@ impl Iterator for Lexer<'_> {
                     });
                     if resumes_string {
                         let end = self.interpolations.pop().unwrap().end;
-                        return Some(locate(self.read_cooked_string(location, end, true, None)));
+                        return Some(locate(self.read_cooked_string(location, end, true)));
                     }
                     if let Some(interpolation) = self.interpolations.last_mut() {
                         interpolation.brackets = interpolation.brackets.saturating_sub(1);
@@ -1460,5 +1474,41 @@ impl Iterator for Lexer<'_> {
                 },
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_byte_dispatch_keeps_longest_operator_and_exact_cursor() {
+        let ctx = Context::default();
+        let file = ctx.register_file(Path::new("operators.dm"));
+        for &(raw, expected) in PUNCTUATION_TABLE {
+            let mut lexer = Lexer::new(&ctx, file, raw);
+            let first = lexer.next_byte().unwrap();
+            assert_eq!(lexer.read_punctuation(first), Some(expected));
+            assert!(lexer.remaining().is_empty());
+        }
+    }
+
+    #[test]
+    fn source_slices_preserve_continuations_escapes_and_byte_columns() {
+        let ctx = Context::default();
+        let file = ctx.register_file(Path::new("slices.dm"));
+        let input = b"abc_123+1_024 /*one /*nest*/ two*/ \"a\\[b\\\r\n  c\" 1.#INF 1#IND 0xA_B // ignored\nnext";
+        let tokens: Vec<_> = Lexer::new(&ctx, file, &input[..])
+            .filter(|t| !matches!(t.token, Token::Punct(Punctuation::Space | Punctuation::Newline)))
+            .collect();
+        assert_eq!(tokens[1].location.column, 8);
+        assert_eq!(tokens[2].token, Token::Int(1024));
+        assert!(matches!(&tokens[3].token, Token::DocComment(c) if &*c.text == "one /*nest*/ two"));
+        assert!(matches!(&tokens[4].token, Token::String(s) if s.as_str() == r"a\[bc"));
+        assert_eq!(tokens[5].token, Token::Float(f32::INFINITY));
+        assert!(matches!(tokens[6].token, Token::Float(n) if n.is_nan()));
+        assert_eq!(tokens[7].token, Token::Int(171));
+        assert_eq!((tokens[8].location.line, tokens[8].location.column), (3, 1));
+        assert!(ctx.errors().is_empty());
     }
 }

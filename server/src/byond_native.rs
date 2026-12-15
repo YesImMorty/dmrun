@@ -635,7 +635,7 @@ fn phase_err(phase: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{phase}: {err}"))
 }
 
-fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<Vec<u8>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
+fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -741,6 +741,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         eprintln!("[native-cache] announced={} requested={requested_slots} ready=1", resources.len());
     }
     send_ready_state(&mut stream, key, tick_ms, icon_size).map_err(|e| phase_err("world_entry", e))?;
+    let initial_view=initial_view.read().unwrap().clone();
     write_frame(&mut stream, 62, &initial_view, key).map_err(|e| phase_err("world_entry", e))?;
     send_world_entry(&mut stream, key, &world_name, &skin).map_err(|e| phase_err("world_entry", e))?;
     if crate::settings::env_var_os("DMRUN_NATIVE_UI_STATS").is_some() {
@@ -750,7 +751,8 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     }
     eprintln!("[byond] native map: static DMI equipment layers, turf grids and movables");
 
-    let (out_tx, out_rx) = channel::<crate::net::WsPayload>();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<crate::net::WsPayload>(512);
+    let out_tx=crate::net::NativeSender::Socket(out_tx,Arc::new(stream.try_clone()?));
     let catalog = Arc::new(std::sync::Mutex::new(browser_resource::Catalog::new(resources.len())));
     let mut browser_resources = browser_resource::Session::new(catalog.clone());
     let reply_tx = out_tx.clone();
@@ -865,7 +867,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     result
 }
 
-pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<Vec<u8>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> anyhow::Result<()> {
+pub fn spawn(bind: std::net::SocketAddr, events: Sender<NetEvent>, next_conn: Arc<AtomicU64>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin_source: Option<String>, world_hub: String, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> anyhow::Result<()> {
     let skin = Arc::new(EntrySkin::new(skin_source, world_hub)?);
     let listener = TcpListener::bind(bind)?;
     thread::spawn(move || {

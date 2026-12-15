@@ -1183,3 +1183,278 @@ fn webhook_push_triggers_round_end_deploy_and_structured_config_entries_save() {
     assert_eq!(st, 200);
 }
 
+#[test]
+fn workspace_replay_discovery_and_verification_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(root.join("data/replays")).unwrap();
+    fs::write(root.join("data/replays/a.dmrec"), b"unfinished").unwrap();
+    let mut recording = b"DMRREC1\0\x01\0\0\0\x02\0\0\0".to_vec();
+    let header = br#"{"round_id":"R-3","map_name":"Delta","world_name":"Studio"}"#;
+    recording.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    recording.extend_from_slice(header);
+    let pending = root.join("data/replays/.pending");
+    let recovered = root.join("data/replays/.recovered");
+    fs::create_dir(&pending).unwrap();
+    fs::create_dir(&recovered).unwrap();
+    fs::write(pending.join("c.dmrec.partial"), &recording).unwrap();
+    fs::write(pending.join("broken.dmrec.partial"), b"DMR").unwrap();
+    fs::write(pending.join("ignore.dmrec"), &recording).unwrap();
+    fs::write(recovered.join("ignore.dmrec.partial"), &recording).unwrap();
+    let offset = recording.len() as u64;
+    let index = br#"{"total_ticks":80,"duration_ms":4000,"markers":[{}],"mobs":[]}"#;
+    recording.extend_from_slice(index);
+    recording.extend_from_slice(&offset.to_le_bytes());
+    recording.extend_from_slice(&(index.len() as u32).to_le_bytes());
+    recording.extend_from_slice(b"DMRIDX1\0");
+    recording.extend_from_slice(&[0; 32]);
+    fs::write(recovered.join("r.recovered.dmrec"), &recording).unwrap();
+    fs::write(root.join("data/replays/b.dmrec"), recording).unwrap();
+    fs::write(root.join("b.dmreplay"), b"DMRPLAY1\x01\0\0\0").unwrap();
+    fs::write(tmp.path().join("outside.dmreplay"), b"outside").unwrap();
+    fs::create_dir(root.join("dir.dmreplay")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(tmp.path(), root.join("link")).unwrap();
+        symlink(&pending, root.join(".pending")).unwrap();
+        symlink(tmp.path().join("outside.dmreplay"), pending.join("escape.dmrec.partial")).unwrap();
+        symlink(
+            tmp.path().join("outside.dmreplay"),
+            root.join("escape.dmreplay"),
+        )
+        .unwrap();
+    }
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("state"),
+        workspace_root: root.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let url = format!("{}/api/v1/dev/replays", handle.base_url());
+    let token = handle.token();
+    assert_eq!(http_json("GET", &url, None, &[], None).0, 401);
+    let (status, body) = http_json("GET", &url, token, &[], None);
+    assert_eq!(status, 200);
+    let items = body["replays"].as_array().unwrap();
+    assert_eq!(items.len(), 6, "{body}");
+    assert_eq!(items[0]["format"], "DMRPLAY1");
+    assert_eq!(items[0]["version"], 1);
+    assert_eq!(items[0]["status"], "final");
+    let item = |path: &str| items.iter().find(|r| r["path"] == path).unwrap();
+    let broken = item("data/replays/.pending/broken.dmrec.partial");
+    assert_eq!(broken["status"], "partial");
+    assert_eq!(broken["size_bytes"], 3);
+    assert!(broken["error"].is_string());
+    let partial = item("data/replays/.pending/c.dmrec.partial");
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["kind"], "visual");
+    assert_eq!(partial["size_bytes"], offset);
+    assert_eq!(partial["round_id"], "R-3");
+    assert_eq!(partial["map_name"], "Delta");
+    assert!(partial.get("error").is_none() && partial.get("duration_ms").is_none());
+    assert!(item("data/replays/a.dmrec")["error"].is_string());
+    for (name, status) in [
+        ("data/replays/b.dmrec", "final"),
+        ("data/replays/.recovered/r.recovered.dmrec", "recovered"),
+    ] {
+        let r = item(name);
+        assert_eq!(r["status"], status);
+        assert_eq!(r["format"], "DMRREC1");
+        assert_eq!(r["round_id"], "R-3");
+        assert_eq!(r["markers_count"], 1);
+        assert_eq!(r["duration_ms"], 4000);
+    }
+    for path in [
+        "../outside.dmreplay",
+        "data/../b.dmreplay",
+        "..\\outside.dmreplay",
+        root.join("b.dmreplay").to_str().unwrap(),
+        "data/replays/a.dmrec",
+        "data/replays/.pending/c.dmrec.partial",
+        "data/replays/.recovered/r.recovered.dmrec",
+        "dir.dmreplay",
+        "escape.dmreplay",
+        "link/outside.dmreplay",
+        "",
+    ] {
+        let (status, result) = http_json(
+            "POST",
+            &format!("{url}/verify"),
+            token,
+            &[],
+            Some(&json!({"path":path})),
+        );
+        assert_eq!(status, 400, "{path}: {result}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_uses_exact_argv_and_reports_both_outcomes() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("verifier");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = --replay ] && [ "$3" = --replay-verify ] || exit 9
+case "$2" in
+  "$PWD/pass file.dmreplay") echo verified ;;
+  "$PWD/fail.dmreplay") echo mismatch >&2; exit 2 ;;
+  *) exit 10 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("state"),
+        workspace_root: tmp.path().into(),
+        dmrun_bin: Some(bin),
+        ..Default::default()
+    })
+    .unwrap();
+    for (path, code) in [("pass file.dmreplay", 0), ("fail.dmreplay", 2)] {
+        fs::write(tmp.path().join(path), b"DMRPLAY1\x01\0\0\0").unwrap();
+        let (status, out) = http_json(
+            "POST",
+            &format!("{}/api/v1/dev/replays/verify", handle.base_url()),
+            handle.token(),
+            &[],
+            Some(&json!({"path":path})),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(out["exit_code"], code, "{out}");
+        assert_eq!(out["passed"], code == 0);
+        assert_eq!(out["timed_out"], false);
+        if code == 0 {
+            assert_eq!(out["stdout"], "verified\n");
+        } else {
+            assert_eq!(out["stderr"], "mismatch\n");
+        }
+    }
+}
+
+#[test]
+fn managed_round_proxy_routes_use_instance_auth_and_handle_legacy_servers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let admin = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = admin.server_addr().to_ip().unwrap().port();
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let base = format!("{}/api/v1/instances", handle.base_url());
+    let token = handle.token();
+    let (status, created) = http_json(
+        "POST",
+        &base,
+        token,
+        &[],
+        Some(&json!({
+            "id":"rounds", "name":"Rounds", "http_port":port, "bind_addr":"0.0.0.0", "admin_token":"secret",
+        })),
+    );
+    assert_eq!(status, 201, "{created}");
+    let routes = [
+        ("GET", "replay/status", "/admin/replay/status", 200),
+        ("POST", "replay/start", "/admin/replay/start", 200),
+        ("POST", "replay/bookmark", "/admin/replay/bookmark", 200),
+        ("POST", "replay/stop", "/admin/replay/stop", 200),
+        ("POST", "replay/recover", "/admin/replay/recover", 200),
+        ("GET", "incidents", "/admin/incidents", 200),
+        ("GET", "incidents/lag_1-42", "/admin/incidents/lag_1-42", 200),
+        ("POST", "incidents/capture", "/admin/incidents/capture", 202),
+        ("GET", "incidents", "/admin/incidents", 404),
+        ("POST", "incidents/capture", "/admin/incidents/capture", 404),
+        ("POST", "replay/recover", "/admin/replay/recover", 404),
+        ("GET", "replays", "/api/replays", 200),
+        (
+            "POST",
+            "prewarm-next-round",
+            "/admin/prewarm-next-round",
+            200,
+        ),
+        ("GET", "replay/status", "/admin/replay/status", 404),
+        (
+            "POST",
+            "prewarm-next-round",
+            "/admin/prewarm-next-round",
+            401,
+        ),
+    ];
+    let worker = thread::spawn(move || {
+        for (method, _, expected, code) in routes {
+            let mut req = admin.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(req.url(), expected);
+            assert_eq!(req.method().as_str(), method);
+            assert!(req
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer secret"));
+            if expected.ends_with("bookmark") {
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                assert_eq!(body, json!({"label":"Arrival"}));
+            }
+            let body = if code == 200 || code == 202 {
+                r#"{"ok":true,"forwarded":true}"#
+            } else {
+                "legacy"
+            };
+            req.respond(tiny_http::Response::from_string(body).with_status_code(code))
+                .unwrap();
+        }
+    });
+    for (method, route, _, code) in routes {
+        let body = route
+            .ends_with("bookmark")
+            .then(|| json!({"label":"Arrival"}));
+        let (status, out) = http_json(
+            method,
+            &format!("{base}/rounds/{route}?target=ignored"),
+            token,
+            &[],
+            body.as_ref(),
+        );
+        assert_eq!(
+            status,
+            if code == 401 { 403 } else { code },
+            "{route}: {out}"
+        );
+        match status {
+            404 => assert_eq!(out["unsupported"], true),
+            403 => assert!(out["error"].is_string()),
+            _ => assert_eq!(out["forwarded"], true),
+        }
+    }
+    worker.join().unwrap();
+    for (method, route, code) in [
+        ("GET", "incidents/capture", 405),
+        ("POST", "incidents", 405),
+        ("POST", "incidents/test", 405),
+        ("GET", "replay/recover", 405),
+        ("GET", "incidents/x%2Fy", 400),
+        ("GET", "incidents/%2e%2e%2fstatus", 400),
+        ("GET", "incidents/a..b", 400),
+        ("GET", "incidents/x/extra", 404),
+    ] {
+        let url = format!("{base}/rounds/{route}");
+        assert_eq!(http_json(method, &url, token, &[], None).0, code, "{route}");
+    }
+    assert_eq!(
+        http_json(
+            "GET",
+            &format!("{base}/rounds/replay/start"),
+            token,
+            &[],
+            None
+        )
+        .0,
+        405
+    );
+}

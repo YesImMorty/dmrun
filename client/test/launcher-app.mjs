@@ -106,13 +106,13 @@ test('Web, launcher and native shell share legible light and dark theme tokens',
   };
   for (const [theme, bg, accent] of [['dark', '#081421', '#66e6dc'], ['light', '#eef5f8', '#006c70']]) {
     const tokens = palette(tokensCss, theme);
-    const web = palette(indexHtml, theme);
+    const styles = readFileSync(resolve(clientDir, 'src/game-styles.ts'), 'utf8');
+    assert.match(styles, /import tokens from '.\/theme-tokens.css'/);
+    assert.match(readFileSync(resolve(clientDir, 'src/entry.ts'), 'utf8'), /game-styles/);
+    assert.doesNotMatch(indexHtml, /--(?:bg|panel|fg|accent|muted):/);
     assert.equal(tokens.bg, bg);
     assert.equal(tokens.accent, accent);
     assert.ok(Object.keys(tokens).length >= 25);
-    for (const [key, value] of Object.entries(tokens)) {
-      assert.equal(web[key], value, theme + ' mismatch for ' + key);
-    }
     const contrast = (a, b) => {
       const l1 = luminance(tokens[a] ?? a), l2 = luminance(tokens[b] ?? b);
       assert.ok((Math.max(l1, l2) + .05) / (Math.min(l1, l2) + .05) >= 4.5, theme + ' ' + a + ' on ' + b);
@@ -300,9 +300,9 @@ test('Native mode: 3-tab IA, frameless window buttons, Sites inline Direct Conne
     settings.dispose();
   });
 
-  // Exactly 3 clean nav tabs: home, sites, studio (Local Worlds & Operator Console live inside Workshop).
+  // Four nav tabs: home, sites, studio, replays (Local Worlds & Operator Console live inside Workshop).
   const navTabs = [...document.querySelectorAll('[data-launcher-tab]')].map((b) => b.dataset.launcherTab);
-  assert.deepEqual(navTabs, ['home', 'sites', 'studio']);
+  assert.deepEqual(navTabs, ['home', 'sites', 'studio', 'replays']);
 
   // Native mode exposes frameless window buttons + drag strip.
   sent.length = 0;
@@ -707,9 +707,9 @@ test('WebLauncherAdapter: sharpened 3-tab portal, dual server buttons, OS-aware 
   // Wait for async initialize, directory fallback, and releases fetch.
   await new Promise((r) => setTimeout(r, 40));
 
-  // Web mode has 3 sharp portal tabs (home/download/features) and NO native window controls.
+  // Web mode has four portal tabs (home/download/features/replays) and NO native window controls.
   const webTabs = [...document.querySelectorAll('[data-launcher-tab]')].map((b) => b.dataset.launcherTab);
-  assert.deepEqual(webTabs, ['home', 'download', 'features']);
+  assert.deepEqual(webTabs, ['home', 'download', 'features', 'replays']);
   assert.equal(document.getElementById('dm-win-close'), null);
   assert.equal(document.getElementById('dm-win-min'), null);
   assert.ok(document.getElementById('dm-lbar-account'), 'Web mode must expose topbar account pill');
@@ -930,7 +930,7 @@ test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame spark
   vsyncInputOff.dispatchEvent(new document.defaultView.Event('change'));
   assert.equal(overlay.getState().render.vsync, false);
   assert.equal(overlay.getState().render.maxFps, 165);
-  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 165 } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', vsync: false, maxFps: 165 } });
   assert.equal(document.getElementById('dm-opt-max-fps').value, '165');
 
   const vsyncInputOn = document.getElementById('dm-opt-vsync');
@@ -938,7 +938,7 @@ test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame spark
   vsyncInputOn.dispatchEvent(new document.defaultView.Event('change'));
   assert.equal(overlay.getState().render.vsync, true);
   assert.equal(overlay.getState().render.maxFps, 0);
-  assert.deepEqual(patches.at(-1), { render: { vsync: true, maxFps: 0 } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', vsync: true, maxFps: 0 } });
   assert.equal(document.getElementById('dm-opt-max-fps').value, 'vsync');
 
   const vsyncInput2 = document.getElementById('dm-opt-vsync');
@@ -946,7 +946,7 @@ test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame spark
   vsyncInput2.dispatchEvent(new document.defaultView.Event('change'));
   assert.equal(overlay.getState().render.vsync, false);
   assert.equal(overlay.getState().render.maxFps, 165);
-  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 165 } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', vsync: false, maxFps: 165 } });
   assert.equal(document.getElementById('dm-opt-max-fps').value, '165');
 
   // Non-standard monitor Hz (75 Hz) is automatically added in ascending order.
@@ -962,7 +962,7 @@ test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame spark
   fpsSel2.dispatchEvent(new document.defaultView.Event('change'));
   assert.equal(overlay.getState().render.vsync, false);
   assert.equal(overlay.getState().render.maxFps, 120);
-  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 120 } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', vsync: false, maxFps: 120 } });
 
   const fpsSel3 = document.getElementById('dm-opt-max-fps');
   fpsSel3.value = 'vsync';
@@ -970,7 +970,7 @@ test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame spark
   assert.equal(overlay.getState().render.vsync, true);
   assert.equal(overlay.getState().render.maxFps, 0);
   assert.equal(document.getElementById('dm-opt-vsync').checked, true);
-  assert.deepEqual(patches.at(-1), { render: { vsync: true, maxFps: 0 } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', vsync: true, maxFps: 0 } });
 
   const fpsSel4 = document.getElementById('dm-opt-max-fps');
   fpsSel4.value = '0';
@@ -978,7 +978,7 @@ test('SettingsOverlay updates render/audio/SSO/mirrors and draws 120-frame spark
   assert.equal(overlay.getState().render.vsync, false);
   assert.equal(overlay.getState().render.maxFps, 0);
   assert.equal(document.getElementById('dm-opt-vsync').checked, false);
-  assert.deepEqual(patches.at(-1), { render: { vsync: false, maxFps: 0 } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', vsync: false, maxFps: 0 } });
 
   // Inbound applySettingsState syncs camelCase & snake_case maxFps and sanitizes invalid values.
   overlay.applySettingsState({ render: { max_fps: 144 } });
@@ -2623,7 +2623,7 @@ test('SettingsOverlay Performance preset, Ultra -> Balanced GI reset, reducePlan
   const presetBtns = Array.from(document.querySelectorAll('[data-preset-option]'));
   assert.deepEqual(
     presetBtns.map((b) => b.dataset.presetOption),
-    ['performance', 'crisp_pixel', 'balanced', 'ultra'],
+    ['performance', 'original', 'high', 'ultra'],
   );
   assert.equal(presetBtns[0].textContent, '极速 / 低配');
   assert.doesNotMatch(presetBtns[0].textContent, /[()（）]/);
@@ -2633,7 +2633,7 @@ test('SettingsOverlay Performance preset, Ultra -> Balanced GI reset, reducePlan
   presetBtns[0].click();
   assert.equal(overlay.getState().render.preset, 'performance');
   assert.equal(overlay.getState().render.resolutionScale, 1.0);
-  assert.equal(overlay.getState().render.antiAliasing, false);
+  assert.equal(overlay.getState().render.antiAliasing, 'off');
   assert.equal(overlay.getState().render.fogOfWar, false);
   assert.equal(overlay.getState().render.radianceCascades, false);
   assert.equal(overlay.getState().render.reducePlaneFilters, true);
@@ -2644,22 +2644,22 @@ test('SettingsOverlay Performance preset, Ultra -> Balanced GI reset, reducePlan
   document.querySelector('[data-preset-option="ultra"]').click();
   assert.equal(overlay.getState().render.radianceCascades, true);
   assert.equal(overlay.getState().render.fogOfWar, true);
-  assert.equal(overlay.getState().render.antiAliasing, true);
+  assert.equal(overlay.getState().render.antiAliasing, 'smaa');
   assert.equal(overlay.getState().render.reducePlaneFilters, false);
 
-  document.querySelector('[data-preset-option="balanced"]').click();
-  assert.equal(overlay.getState().render.preset, 'balanced');
-  assert.equal(overlay.getState().render.antiAliasing, true);
+  document.querySelector('[data-preset-option="high"]').click();
+  assert.equal(overlay.getState().render.preset, 'high');
+  assert.equal(overlay.getState().render.antiAliasing, 'sharp-bilinear');
   assert.equal(overlay.getState().render.radianceCascades, false);
   assert.equal(overlay.getState().render.reducePlaneFilters, false);
   assert.equal(patches.at(-1)?.render?.radianceCascades, false);
 
   // Ultra -> Crisp Pixel also resets radianceCascades & antiAliasing & resolutionScale.
   document.querySelector('[data-preset-option="ultra"]').click();
-  document.querySelector('[data-preset-option="crisp_pixel"]').click();
-  assert.equal(overlay.getState().render.preset, 'crisp_pixel');
+  document.querySelector('[data-preset-option="original"]').click();
+  assert.equal(overlay.getState().render.preset, 'original');
   assert.equal(overlay.getState().render.resolutionScale, 1.0);
-  assert.equal(overlay.getState().render.antiAliasing, false);
+  assert.equal(overlay.getState().render.antiAliasing, 'off');
   assert.equal(overlay.getState().render.radianceCascades, false);
   assert.equal(overlay.getState().render.reducePlaneFilters, false);
 
@@ -2675,7 +2675,7 @@ test('SettingsOverlay Performance preset, Ultra -> Balanced GI reset, reducePlan
   patches.length = 0;
   filterChk.checked = false;
   filterChk.dispatchEvent(new window.Event('change'));
-  assert.deepEqual(patches.at(-1), { render: { reducePlaneFilters: false } });
+  assert.deepEqual(patches.at(-1), { render: { preset: 'custom', reducePlaneFilters: false } });
 
   patches.length = 0;
   gpuSel.value = 'high_performance';

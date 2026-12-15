@@ -36,6 +36,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  NODE_OPTIONS: --max-old-space-size=2048
 
 jobs:
   metadata:
@@ -167,7 +168,9 @@ jobs:
       - name: Verify frontend bundles extracted
         shell: pwsh
         run: |
-          foreach ($f in @('client\dist\entry.js', 'client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css', 'studio\dist\index.html')) {
+          foreach ($f in @('client\dist\entry.js', 'client\dist\atlas-inflate.js', 'client\dist\hero-station.webp',
+                           'client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css',
+                           'studio\dist\index.html', 'studio\dist\app.js', 'studio\dist\app.css')) {
             if (!(Test-Path -LiteralPath $f -PathType Leaf)) {
               throw "Missing extracted frontend bundle file: $f"
             }
@@ -261,6 +264,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --profile release -p dmrun --test studio_reboot --test world_snapshot --test atelier_preview -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --profile release -p dmrun-studio --lib -- preview:: path_tests::
 
       - name: Inspect built Windows binaries and stage release assets
@@ -305,6 +309,14 @@ jobs:
         with:
           name: frontend-assets
           path: .
+
+      - name: Verify frontend bundles extracted
+        run: |
+          for file in client/dist/{entry.js,atlas-inflate.js,hero-station.webp} \
+                      client/dist/native-shell/{index.html,app.js,style.css} \
+                      studio/dist/{index.html,app.js,app.css}; do
+            test -f "$file" || { echo "::error::Missing extracted frontend bundle file: $file"; exit 1; }
+          done
 
       - name: Install Linux build & packaging dependencies
         run: |

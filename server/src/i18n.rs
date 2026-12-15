@@ -21,6 +21,7 @@ pub fn display_name<'a>(catalog: Option<&'a Catalog>, path: &str, name: &'a str,
     cat.text.get(bare.as_ref()).map(|s| Cow::Borrowed(s.as_str())).unwrap_or(bare)
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     id: std::num::NonZeroU64,
     text: HashMap<String, String>,

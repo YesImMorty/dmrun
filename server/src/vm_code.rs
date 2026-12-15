@@ -7,7 +7,7 @@ use dm::Location;
 use crate::fast::HashMap;
 use crate::sym::Sym;
 use crate::text::{Template, Text};
-use crate::value::SharedName;
+use crate::value::ResourceName;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -50,7 +50,7 @@ pub enum NativeOp {
 #[derive(Clone, Debug)]
 pub enum ConstVal {
     Text(Text),
-    Resource(SharedName),
+    Resource(ResourceName),
     Path(NodeIndex),
     ProcRef(crate::value::Value),
     As(f32),

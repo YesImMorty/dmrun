@@ -224,7 +224,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
   const { win, get, storage, intervals, event, frameMessage } = page(t, skinResponse.promise);
   await import('../dist/main.js');
   const game = win.dmrun;
-  const ws = game.ws;
+  let ws = game.ws;
   ws.onopen();
   const key = (action, key, code, mods = {}) => event(win, 'key' + action, { key, code, ...mods });
   const press = (name, code, mods) => {
@@ -1459,9 +1459,9 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(cameraX(0), 344);
     update(11, 0);
     assert.equal(cameraX(0), 344);
-    assert.equal(cameraX(25), 348);
+    assert.equal(cameraX(25), 346.5); // 8px over 50ms + 30ms sub-tile reserve
     update(11, 4);
-    assert.equal(cameraX(25), 348);
+    assert.equal(cameraX(25), 346.5); // 8px over 50ms + 30ms sub-tile reserve
     assert.equal(cameraX(125), 356);
     assert.equal(game.gliding(125), false);
     update(11, 12, 2);
@@ -2921,6 +2921,21 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(layout.mock.callCount(), 2);
   });
 
+  await t.test('omitted screen plane remains 0 and explicit HUD plane 40 survives layout', st => {
+    const path = 'screen-plane.dmi';
+    icons.set(path, { img:{}, meta:{w:32,h:32,cols:1,states:{'':{o:0,d:1,f:1}}} });
+    st.after(() => icons.delete(path));
+    const view = {cx:1,cy:1,rx:1,ry:1,pipeline:true,atoms:[],screen:[
+      [777,'CENTER,CENTER','backdrop',{i:path}],
+      [778,'CENTER,CENTER','HUD',{i:path,p:40}],
+    ]};
+    st.mock.property(game, 'view', view);
+    st.mock.property(game, 'departingAtoms', []);
+    game.layout(view);
+    assert.equal(game.ops.find(op => op.id === 777).plane, 0);
+    assert.equal(game.ops.find(op => op.id === 778).plane, 40);
+  });
+
   await t.test('Original preserves native world text through relays and keeps HiDPI HUD text', async st => {
     const { qualityPreset } = await import('../dist/graphics-quality.js');
     const view = { cx: 1, cy: 1, rx: 1, ry: 1, pipeline: true,
@@ -2938,6 +2953,8 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual([...plan()], ['plane:7']);
     assert.deepEqual(game.maptexts.map(text => [text.plane, text.html]), [[5, '世界'], [7, '界面']]);
     game.settings.quality = qualityPreset('high');
+    assert.deepEqual([...plan()], ['plane:7'], 'sharp-bilinear reconstructs native world pixels');
+    game.settings.quality = { ...game.settings.quality, antiAliasing: 'off' };
     assert.deepEqual([...plan()].sort(), ['plane:5', 'plane:6', 'plane:7']);
   });
 
@@ -3986,6 +4003,28 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(rtt.mock.calls.at(-1).arguments[0], 18);
     assert.equal(game.lastPongAt, 4018);
     assert.equal(game.pendingPings.has(ping.id), false);
+  });
+
+  await t.test('warm round replaces only the socket after 40ms, rejecting late old-round traffic',async st=>{
+    st.mock.timers.enable({apis:['setTimeout','Date']});
+    st.mock.method(Math,'random',()=>0);
+    const old=ws, previous=game.prediction, gpu=game.gpu;
+    old.receive({t:'reboot',warm:true,previous_boot:7,retry_after_ms:40,jitter_ms:250});
+    assert.equal(game.view,null);
+    assert.notEqual(game.prediction,previous);
+    st.mock.timers.tick(39);
+    assert.equal(game.ws,old);
+    st.mock.timers.tick(1);
+    await new Promise(resolve=>setImmediate(resolve));
+    ws=game.ws;
+    assert.notEqual(ws,old);
+    assert.equal(new URL(ws.url).searchParams.get('rejoin_from'),'7');
+    assert.equal(game.gpu,gpu);
+    ws.onopen();
+    ws.receive({t:'verbs',list:['New']});
+    old.receive({t:'verbs',list:['Stale']});
+    await old.onclose();
+    assert.deepEqual(game.verbs,['New']);
   });
 
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {

@@ -5,6 +5,7 @@
 //   POST   /api/v1/mirrors/verify    (unauthenticated re-verification heartbeat)
 //   DELETE /api/v1/mirrors/:id       (community deregistration via manage_token or HEARTBEAT_SECRET)
 
+import { consumeWindow, readBoundedJson } from "./bounded.ts";
 import {
   base64UrlEncode,
   constantTimeEqualString,
@@ -64,11 +65,6 @@ interface PublicMirrorDbRow {
   last_verified_ms: number;
 }
 
-interface RateLimitRow {
-  count: number;
-  window_start_ms: number;
-}
-
 const DEFAULT_MIRROR_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MIRROR_PROBE_TIMEOUT_MS = 4_000;
 const MAX_ACTIVE_MIRRORS = 100;
@@ -113,56 +109,6 @@ function extractBearerToken(request: Request): string | null {
 function mirrorHostname(url: string): string | null {
   try {
     return new URL(url).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-async function readBoundedJsonStream(
-  body: ReadableStream<Uint8Array> | null,
-  contentLengthHeader: string | null,
-  maxBytes: number,
-): Promise<Record<string, unknown> | null> {
-  if (contentLengthHeader) {
-    const declared = Number.parseInt(contentLengthHeader, 10);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      return null;
-    }
-  }
-  const reader = body?.getReader();
-  if (!reader) return null;
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          return null;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(merged));
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
   } catch {
     return null;
   }
@@ -340,35 +286,7 @@ async function consumeIpRateLimit(
   const ipHash = await sha256Hex(ip);
   const key = `${bucket}:${ipHash}`;
 
-  const existing = await db
-    .prepare("SELECT count, window_start_ms FROM rate_limits WHERE key = ?1")
-    .bind(key)
-    .first<RateLimitRow>();
-
-  if (existing && nowMs - existing.window_start_ms < windowMs && existing.count >= maxPerWindow) {
-    const remainingMs = existing.window_start_ms + windowMs - nowMs;
-    const retryAfterSecs = Math.max(1, Math.ceil(remainingMs / 1000));
-    return { allowed: false, retryAfterSecs };
-  }
-
-  await db
-    .prepare(
-      `INSERT INTO rate_limits (key, count, window_start_ms)
-       VALUES (?1, 1, ?2)
-       ON CONFLICT(key) DO UPDATE SET
-         count = CASE
-           WHEN ?2 - rate_limits.window_start_ms >= ?3 THEN 1
-           ELSE rate_limits.count + 1
-         END,
-         window_start_ms = CASE
-           WHEN ?2 - rate_limits.window_start_ms >= ?3 THEN ?2
-           ELSE rate_limits.window_start_ms
-         END`,
-    )
-    .bind(key, nowMs, windowMs)
-    .run();
-
-  return { allowed: true };
+  return consumeWindow(db, key, nowMs, maxPerWindow, windowMs);
 }
 
 async function pruneExpiredRateLimits(db: D1DatabaseLike, nowMs: number): Promise<void> {
@@ -411,11 +329,7 @@ async function probeMirrorPubkey(
       await response.body?.cancel().catch(() => {});
       return { ok: false, reason: `unexpected_status_${response.status}` };
     }
-    const payload = await readBoundedJsonStream(
-      response.body,
-      response.headers.get("Content-Length"),
-      MAX_PROBE_BODY_BYTES,
-    );
+    const payload = await readBoundedJson(response, MAX_PROBE_BODY_BYTES);
     if (!payload || typeof payload["pubkey_hex"] !== "string") {
       return { ok: false, reason: "missing_pubkey_hex" };
     }
@@ -547,11 +461,7 @@ export async function handleRegisterMirror(
     return jsonResponse({ error: "signing_key_unconfigured" }, 503, "no-store");
   }
 
-  const payload = await readBoundedJsonStream(
-    request.body,
-    request.headers.get("Content-Length"),
-    MAX_MIRROR_BODY_BYTES,
-  );
+  const payload = await readBoundedJson(request, MAX_MIRROR_BODY_BYTES);
   if (!payload) {
     return jsonResponse({ error: "invalid_json" }, 400, "no-store");
   }
@@ -659,9 +569,9 @@ export async function handleRegisterMirror(
     // Enforce at most one active mirror per hostname so a single domain cannot flood
     // capacity with distinct subpaths (/m1../m100).
     const activeRows = await env.DB.prepare(
-      "SELECT url FROM mirrors WHERE status = 'verified' AND last_verified_ms >= ?1",
+      "SELECT url FROM mirrors WHERE status = 'verified' AND last_verified_ms >= ?1 LIMIT ?2",
     )
-      .bind(minLastVerifiedMs)
+      .bind(minLastVerifiedMs, MAX_ACTIVE_MIRRORS)
       .all<{ url: string }>();
     if (activeRows.results.length >= MAX_ACTIVE_MIRRORS) {
       return jsonResponse({ error: "mirror_capacity_reached" }, 409, "no-store");
@@ -767,11 +677,7 @@ export async function handleVerifyMirror(
     return jsonResponse({ error: "signing_key_unconfigured" }, 503, "no-store");
   }
 
-  const payload = await readBoundedJsonStream(
-    request.body,
-    request.headers.get("Content-Length"),
-    MAX_MIRROR_BODY_BYTES,
-  );
+  const payload = await readBoundedJson(request, MAX_MIRROR_BODY_BYTES);
   if (!payload) {
     return jsonResponse({ error: "invalid_json" }, 400, "no-store");
   }

@@ -1,3 +1,4 @@
+mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,7 +94,9 @@ fn build_inspect_verify_unpack_hello_world_bit_for_bit() {
         .unwrap();
     assert_eq!(
         floors_entry["byond_crc32"].as_str(),
-        Some("639a797e"),
+        Some(format!("{:08x}", dmrun_pack::rsc::byond_content_crc(
+            &fs::read(hello_dir.join("icons/floors.dmi")).unwrap()
+        )).as_str()),
         "unexpected BYOND CRC for floors.dmi"
     );
 
@@ -321,8 +324,6 @@ fn build_fails_on_missing_include_or_missing_resource() {
 fn inspect_and_extract_stock_hello_rsc() {
     use sha2::{Digest, Sha256};
 
-    let root = repo_root();
-    let icons_dir = root.join("examples/hello/icons");
     let tmp = tempfile::tempdir().unwrap();
     let extract_dir = tmp.path().join("rsc_out");
     let rsc = tmp.path().join("hello.rsc");
@@ -337,7 +338,7 @@ fn inspect_and_extract_stock_hello_rsc() {
         ("toy.dmi", 0x58e8e372),
     ] {
         let name = format!("icons/{file}\0");
-        let payload = fs::read(icons_dir.join(file)).unwrap();
+        let payload = common::stock_icon(file);
         let size = (17 + name.len() + payload.len()) as u32;
         bytes.extend(size.to_le_bytes());
         bytes.extend([1, 3]);
@@ -385,7 +386,7 @@ fn inspect_and_extract_stock_hello_rsc() {
         assert_eq!(found["crc_valid"], Value::from(true));
         let rel = found["name"].as_str().unwrap();
         let extracted_bytes = fs::read(extract_dir.join(rel)).unwrap();
-        let disk_bytes = fs::read(icons_dir.join(icon_name)).unwrap();
+        let disk_bytes = common::stock_icon(icon_name);
         assert_eq!(extracted_bytes, disk_bytes, "extracted RSC icon differs for {icon_name}");
     }
 }

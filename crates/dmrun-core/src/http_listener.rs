@@ -11,8 +11,8 @@ pub fn http_listener(bind: impl std::net::ToSocketAddrs) -> io::Result<TcpListen
     {
         use std::os::fd::AsRawFd;
 
-        // Linux inherits these options on accepted sockets. tiny-http's
-        // opaque upgrade halves cannot set timeouts or shut down each other.
+        // Linux inherits these options. On Windows the vendored tiny_http
+        // sets the same durations directly on each accepted TcpStream.
         for (option, timeout) in [
             (libc::SO_RCVTIMEO, HANDSHAKE_TIMEOUT),
             (libc::SO_SNDTIMEO, WRITE_TIMEOUT),

@@ -10,33 +10,6 @@
 <title>DMRun</title>
 <link rel="modulepreload" href="./dist/entry.js">
 <style>
-  :root, :root[data-theme="dark"] {
-    --bg: #081421; --bg-2: #0d1e30; --panel: #102437; --panel-2: #18334a; --card: #102437; --panel-glass: rgb(13 30 48 / .95);
-    --hover: #1b394f; --line: #264257; --line-2: #385970;
-    --fg: #edf7fc; --ink: #edf7fc; --ink-2: #cfe0ec; --muted: #acc2d2; --faint: #8ba5b9;
-    --accent: #66e6dc; --accent-rgb: 102 230 220; --accent-2: #007674; --accent-hover: #006364; --accent-strong: #006364;
-    --accent-warm: #ffc485; --accent-warm-rgb: 255 196 133; --accent-ink: #06282e; --cyan: #66e6dc;
-    --ok: #64dcab; --warn: #ffc485; --bad: #ff9aab;
-    --radius-sm: 6px; --radius: 10px; --radius-lg: 14px;
-    --shadow: 0 18px 48px rgb(0 0 0 / .55), 0 2px 8px rgb(0 0 0 / .4);
-    --shadow-sm: 0 6px 20px rgb(0 0 0 / .36);
-    --titlebar-h: 38px; --game-titlebar-h: 30px;
-    --font: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-    --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
-    --ui-scale: 1;
-    color-scheme: dark;
-  }
-  :root[data-theme="light"] {
-    --bg: #eef5f8; --bg-2: #f8fcff; --panel: #ffffff; --panel-2: #e4eef4; --card: #ffffff; --panel-glass: rgb(248 252 255 / .97);
-    --hover: #d9eaf0; --line: #c5d7e1; --line-2: #9ebac8;
-    --fg: #10283b; --ink: #10283b; --ink-2: #29465d; --muted: #436276; --faint: #526e80;
-    --accent: #006c70; --accent-rgb: 0 108 112; --accent-2: #007674; --accent-hover: #00555e; --accent-strong: #00555e;
-    --accent-warm: #954607; --accent-warm-rgb: 149 70 7; --accent-ink: #ffffff; --cyan: #006c70;
-    --ok: #087046; --warn: #855000; --bad: #b72849;
-    --shadow: 0 16px 40px rgb(39 40 32 / .14), 0 2px 6px rgb(39 40 32 / .08);
-    --shadow-sm: 0 4px 14px rgb(39 40 32 / .09);
-    color-scheme: light;
-  }
   * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
   *::-webkit-scrollbar { width: 7px; height: 7px; }
   *::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 999px; }
@@ -254,22 +227,7 @@
   #auth-account:not([hidden]) + #player-settings { margin-inline-start: 0; }
   #player-settings { margin-inline-start: auto; }
   #player-settings summary { display: flex; align-items: center; min-height: 24px; font-size: 12px; user-select: none; }
-  #player-settings:not([open]) #settings-panel { display: none; }
-  #player-settings[open] summary { border-color: var(--accent); color: var(--accent); }
-  #settings-panel { position: absolute; inset: 100% 0 auto; z-index: 4; max-height: min(62dvh, 420px);
-    min-width: 0; display: grid; gap: 9px; padding: 10px; overflow-x: hidden; overflow-y: auto; background: var(--panel);
-    border: 1px solid var(--line-2); border-radius: 0 0 10px 10px; box-shadow: 0 10px 28px rgb(0 0 0 / .5); }
-  .settings-footer { display: flex; justify-content: flex-end; padding-top: 4px; border-top: 1px solid var(--line); }
-  #side-head { position: relative; z-index: 6; }
   #side-head:has(#player-settings[open], #frameless-actions:not([hidden])) { z-index: 9999; }
-  #settings-panel fieldset { margin: 0; padding: 6px 8px 8px; border: 1px solid var(--line-2); border-radius: 7px; min-width: 0; }
-  #settings-panel legend { padding: 0 5px; font-weight: 650; color: var(--accent); }
-  #settings-panel label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; min-height: 27px; }
-  #settings-panel input[type="range"] { margin-inline-start: auto; width: min(46%, 150px); min-width: 0; }
-  #settings-panel input { accent-color: var(--accent); }
-  #settings-panel output { min-width: 4ch; text-align: end; font-size: 11px; font-variant-numeric: tabular-nums; }
-  #settings-panel select { margin-inline-start: auto; max-width: 100%; min-width: 0; }
-  #settings-panel small { display: block; padding-block: 3px; color: var(--muted); }
   #gpu-diagnostics { overflow-wrap: anywhere; }
   #gpu-diagnostics #active-gpu { font-weight: 650; }
   #gpu-diagnostics[data-tier="discrete"] #active-gpu { color: var(--ok); }
@@ -330,32 +288,6 @@
   .tel-bar > i { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, var(--ok), var(--accent)); transition: width .18s ease; }
   .tel-bar > i.warn { background: linear-gradient(90deg, #ffb86b, #ff6b6b); }
 
-  #inspector { position: absolute; right: 10px; top: 10px; bottom: 10px; z-index: 6; width: min(370px, calc(100% - 20px));
-    display: flex; flex-direction: column; border-radius: 12px; overflow: hidden;
-    background: rgb(14 18 27 / .92); border: 1px solid rgb(255 255 255 / .1); box-shadow: var(--shadow); backdrop-filter: blur(14px); }
-  #inspector[hidden] { display: none; }
-  .insp-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: rgb(22 27 37 / .88); }
-  .insp-title { font-weight: 650; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .insp-btn { height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--panel); color: var(--muted); font-size: 12px; cursor: pointer; }
-  .insp-btn:hover { color: var(--fg); border-color: var(--accent); }
-  .insp-btn.on { color: #fff; background: var(--accent-2); border-color: var(--accent); }
-  .insp-tabs { flex: none; display: flex; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: rgb(17 21 29 / .75); }
-  .insp-tabs button { flex: 1; height: 27px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; }
-  .insp-tabs button:hover { color: var(--fg); background: rgb(255 255 255 / .04); }
-  .insp-tabs button.on { color: var(--fg); border-color: var(--accent); background: rgb(var(--accent-rgb) / .14); }
-  .insp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; font-size: 12.5px; display: flex; flex-direction: column; gap: 10px; }
-  .insp-card { padding: 8px 10px; border-radius: 8px; background: rgb(255 255 255 / .03); border: 1px solid var(--line); }
-  .insp-kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-family: var(--mono); font-size: 11.5px; }
-  .insp-kv .k { color: var(--muted); }
-  .insp-kv .v { word-break: break-all; color: var(--fg); text-align: right; }
-  .insp-filter { width: 100%; height: 30px; padding: 0 10px; border-radius: 7px; background: var(--bg-2); border: 1px solid var(--line-2); font-size: 12px; }
-  .insp-filter:focus { border-color: var(--accent); }
-  .insp-tree details { margin-left: 10px; padding-left: 6px; border-left: 1px solid var(--line); }
-  .insp-tree > details { margin-left: 0; border-left: 0; padding-left: 0; }
-  .insp-tree summary { cursor: pointer; font-family: var(--mono); font-size: 11.5px; color: var(--accent); padding: 2px 0; }
-  .insp-pre { margin: 4px 0 0; font: 11px/1.4 var(--mono); color: var(--muted); white-space: pre-wrap; word-break: break-all; }
-  .insp-edge { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgb(255 255 255 / .05); font-family: var(--mono); font-size: 11.5px; }
-  .insp-edge:last-child { border-bottom: 0; }
   #side-panes { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   #stat-pane { flex: 0 0 38%; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
   #chat-pane { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
@@ -553,7 +485,6 @@
     #player-rtt { flex: none; min-width: 6.8ch; text-align: center; }
     #input-mode, #auth-account { flex: 0 1 auto; }
     #player-settings { flex: none; }
-    #settings-panel { max-height: min(62dvh, 420px); }
     #side-tabs { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 10px; border-bottom: 1px solid var(--line); }
     #side-tabs button { flex: 1 1 auto; min-height: 34px; font-size: 12px; }
     #side-tabs button[aria-pressed="true"] { background: rgb(var(--accent-rgb) / .12); }
@@ -607,8 +538,6 @@
     }
     @supports selector(details::details-content) {
       :root:not(.no-interface-motion) #player-settings::details-content { transition: content-visibility 120ms allow-discrete; }
-      :root:not(.no-interface-motion) #settings-panel { transition: opacity 120ms ease, scale 120ms ease; transform-origin: top center; }
-      :root:not(.no-interface-motion) #player-settings:not([open]) #settings-panel { display: grid; opacity: 0; scale: .98; pointer-events: none; }
     }
   }
   @keyframes shell-fade { from { opacity: 0; } }
@@ -731,7 +660,8 @@
         <button type="button" class="shell-btn" id="auth-account" hidden></button>
         <details id="player-settings">
           <summary class="shell-btn" data-i18n="playerSettings"></summary>
-          <div id="settings-panel">
+          <!-- Legacy preference bindings retained for saved profiles and automation. -->
+          <div id="settings-panel" hidden>
             <fieldset>
               <legend data-i18n="audioSettings"></legend>
               <label data-i18n-title="tipMasterVolume"><span data-i18n="masterVolume"></span><input id="volume-master" type="range" min="0" max="100" data-i18n-label="masterVolume"><output id="volume-master-value" for="volume-master" aria-hidden="true"></output></label>
@@ -798,10 +728,12 @@
               </select></label>
               <label data-i18n-title="tipResolutionScale"><span data-i18n="resolutionScale"></span><select id="quality-resolutionScale" class="select">
                 <option value="auto-integer" data-i18n="nativeResolution"></option>
+                <option value="50%">50%</option>
                 <option value="75%">75%</option>
                 <option value="100%" data-i18n="nativeScale"></option>
                 <option value="125%">125%</option>
                 <option value="150%">150%</option>
+                <option value="175%">175%</option>
                 <option value="200%">200%</option>
               </select></label>
             </fieldset>

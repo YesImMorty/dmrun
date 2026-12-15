@@ -25,18 +25,8 @@ pub(super) fn file_version(file: &File, offset: u64, length: u64) -> io::Result<
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileExt;
-        let mut hash = Sha256::new();
-        let mut pos = 0;
-        let mut buf = [0; 8192];
-        while pos < length {
-            let size = (length - pos).min(buf.len() as u64) as usize;
-            let n = file.seek_read(&mut buf[..size], offset + pos)?;
-            if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
-            hash.update(&buf[..n]);
-            pos += n as u64;
-        }
-        Ok(format!("{:x}", hash.finalize()))
+        let (volume, index, written, size) = dmrun_core::cached_file::win32::stamp(file)?;
+        Ok(format!("f-{volume:x}-{index:x}-{written:x}-{size:x}-{offset:x}-{length:x}"))
     }
 }
 
@@ -97,23 +87,20 @@ impl AssetCdn {
 }
 
 // File reads, encoding and writes never run on the HTTP routing thread.
-type AssetJob = (Request, Box<dyn FnOnce(Request) + Send>);
-
-pub(super) struct Workers(std::sync::mpsc::SyncSender<AssetJob>);
+// A dedicated work-stealing pool keeps disk and codec jobs away from view
+// workers. Bound waiting requests independently of the 16 running jobs.
+pub(super) struct Workers {
+    pool: rayon::ThreadPool,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl Workers {
     pub(super) fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<AssetJob>(256);
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..16 {
-            let rx = rx.clone();
-            std::thread::spawn(move || loop {
-                let next = rx.lock().unwrap().recv();
-                let Ok((req, serve)) = next else { break };
-                serve(req);
-            });
-        }
-        Self(tx)
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16)
+            .thread_name(|i| format!("dmrun-http-{i}"))
+            .panic_handler(|_| eprintln!("[net] HTTP worker dropped a panicking request"))
+            .build().expect("HTTP workers");
+        Self { pool, queued: Arc::default() }
     }
 
     pub(super) fn submit(&self, req: Request, serve: impl FnOnce(Request) + Send + 'static) {
@@ -124,10 +111,17 @@ impl Workers {
     }
 
     pub(super) fn try_submit(&self, req: Request, serve: impl FnOnce(Request) + Send + 'static) -> Option<Request> {
-        self.0.try_send((req, Box::new(serve))).err().map(|err| match err {
-            std::sync::mpsc::TrySendError::Full((req, _))
-            | std::sync::mpsc::TrySendError::Disconnected((req, _)) => req,
-        })
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.queued.fetch_add(1, Relaxed) >= 1024 {
+            self.queued.fetch_sub(1, Relaxed);
+            return Some(req);
+        }
+        let queued = self.queued.clone();
+        self.pool.spawn_fifo(move || {
+            queued.fetch_sub(1, Relaxed);
+            serve(req);
+        });
+        None
     }
 }
 
@@ -233,6 +227,30 @@ pub(super) fn accepts_gzip(req: &Request) -> bool {
     negotiate(req, true, false) == Some(Encoding::Gzip)
 }
 
+// Serialize only misses on the same key. Release the last caller's reference
+// under the map lock so two departing waiters cannot strand a stale entry.
+pub(super) fn singleflight<T>(key: &str, run: impl FnOnce() -> T) -> T {
+    type Flights = crate::fast::HashMap<String, Arc<Mutex<()>>>;
+    static FLIGHTS: LazyLock<Mutex<Flights>> = LazyLock::new(Default::default);
+    struct Ticket<'a>(&'a str, Option<Arc<Mutex<()>>>);
+    impl Drop for Ticket<'_> {
+        fn drop(&mut self) {
+            let mut map = FLIGHTS.lock().unwrap();
+            self.1.take();
+            if map.get_mut(self.0).and_then(Arc::get_mut).is_some() {
+                map.remove(self.0);
+            }
+        }
+    }
+    let ticket = {
+        let mut map = FLIGHTS.lock().unwrap();
+        let lock = map.entry(key.to_owned()).or_default().clone();
+        Ticket(key, Some(lock))
+    };
+    let _guard = ticket.1.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+    run()
+}
+
 pub(super) struct ByteCache {
     entries: lru::LruCache<String, Arc<[u8]>>,
     bytes: usize,
@@ -291,16 +309,15 @@ fn encoded_body(
         )
         .boxed());
     }
-    let hit = ENCODED.lock().unwrap().get(&etag);
-    let data = if let Some(data) = hit {
-        data
-    } else {
+    if let Some(hit) = ENCODED.lock().unwrap().get(&etag) { return Ok(shared_body(hit)); }
+    let data = singleflight(&format!("http:{etag}"), || -> io::Result<_> {
+        if let Some(hit) = ENCODED.lock().unwrap().get(&etag) { return Ok(hit); }
         let mut data = Vec::new();
         encoding.reader(body, quality).read_to_end(&mut data)?;
         let data: Arc<[u8]> = data.into();
         ENCODED.lock().unwrap().insert(etag, data.clone());
-        data
-    };
+        Ok(data)
+    })?;
     Ok(shared_body(data))
 }
 

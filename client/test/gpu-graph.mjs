@@ -80,7 +80,7 @@ test('GPU tiers prioritize software and fallback adapters over hardware names', 
     'Microsoft Basic Render Driver', 'WARP', 'Software Renderer', 'Canvas']) {
     assert.equal(classifyGpuTier(renderer), 'software', renderer);
   }
-  for (const renderer of ['NVIDIA GeForce RTX 4070', 'Radeon RX 7800 XT', 'Intel Arc A770 Graphics']) {
+  for (const renderer of ['NVIDIA GeForce RTX 4070', 'Radeon RX 7800 XT', 'Intel Arc A770 Graphics', 'Intel Arc B580 Graphics']) {
     assert.equal(classifyGpuTier(renderer), 'discrete', renderer);
   }
   for (const renderer of ['ANGLE (Intel UHD Graphics 770)', 'Mesa Intel(R) Graphics', 'AMD Radeon(TM) Graphics', 'Apple M4']) {
@@ -313,7 +313,7 @@ test('WebGL and WebGPU center the physical frame and bind its atlas origin in te
   assert.deepEqual(displacementRegion(region.image, region.uv), [0, 9, 4, 3]);
   const target = surface(9, 6), args = [target, region.image, target, -1.5, 2, 7, 1, region.uv];
   const uniforms = {};
-  const gl = { gl: { useProgram() {}, uniform4f: (key, ...values) => uniforms[key] = values },
+  const gl = { useComposite(kind) { assert.equal(kind, 1); }, gl: { useProgram() {}, uniform4f: (key, ...values) => uniforms[key] = values },
     uniforms: { maskBounds: 'placement', filterParams1: 'atlas', filterParams0: 'size' }, draw() {} };
   GLCompositor.prototype.displace.call(gl, ...args);
   assert.deepEqual(uniforms, { placement: [1, 3.5, 4, 3], atlas: [0, 9, 0, 0], size: [7, 0, 0, 0] });
@@ -328,7 +328,7 @@ test('both bloom extract passes receive exact byte thresholds', () => {
   const src = surface(1, 1), thresholds = [1, 127, 254];
   const args = [surface(1, 1), src, surface(1, 1), surface(1, 1), thresholds, 0, 0, 128];
   const glValues = [];
-  GLCompositor.prototype.bloom.call({ uniforms: { filterParams0: 'params', radius: 'radius' },
+  GLCompositor.prototype.bloom.call({ useComposite(kind) { assert.equal(kind, 1); }, uniforms: { filterParams0: 'params', radius: 'radius' },
     gl: { useProgram() {}, uniform4f(key, ...values) { glValues.push(values); }, uniform1i() {} },
     draw() {},
   }, ...args);
@@ -993,7 +993,7 @@ test('square outlines dispatch two axes only for radii of at least two', () => {
   for (const [radius, square, modes] of [[1,true,[1]],[2,true,[2,3]],[3,false,[0]]]) {
     const glModes = [], wgModes = [];
     const args = [dst, src, radius, square, [0,0,0,1], false, scratch];
-    GLCompositor.prototype.outline.call({
+    GLCompositor.prototype.outline.call({ useComposite(kind) { assert.equal(kind, 1); },
       gl:{useProgram(){},uniform1i(){},uniform4f(){}}, uniforms:{},
       draw(_out, _src, _aux, operation, mode) { assert.equal(operation,4); glModes.push(mode); },
     }, ...args);
@@ -1007,10 +1007,17 @@ test('square outlines dispatch two axes only for radii of at least two', () => {
   }
 });
 
-test('offline compilers validate the emitted GLSL and WGSL modules', {
-  skip: !process.env.GLSLANG_VALIDATOR || !process.env.NAGA ? 'set GLSLANG_VALIDATOR and NAGA for offline shader validation' : false,
-}, async t => {
-  const { execFileSync } = await import('node:child_process');
+test('validate emitted GLSL and WGSL with offline compilers or a local Chromium GPU', { timeout: 30000 }, async t => {
+  const { execFileSync, spawnSync } = await import('node:child_process');
+  if (!process.env.GLSLANG_VALIDATOR || !process.env.NAGA) {
+    const chromium = process.env.CHROME_PATH || spawnSync('which', ['chromium'], {encoding:'utf8'}).stdout?.trim();
+    if (!chromium) return t.skip('set GLSLANG_VALIDATOR and NAGA or CHROME_PATH for shader validation');
+    const { fileURLToPath } = await import('node:url');
+    execFileSync(process.execPath, ['scripts/check-gpu-shaders.mjs'], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)), timeout: 25000, env: {...process.env, CHROME_PATH: chromium},
+    });
+    return;
+  }
   const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -1031,7 +1038,7 @@ test('offline compilers validate the emitted GLSL and WGSL modules', {
   }, { get:(obj, key) => obj[key] ?? (() => ({})) });
   const old = globalThis.document;
   globalThis.document = {createElement:() => ({getContext:() => gl})};
-  try { new GLCompositor(); }
+  try { const gpu = new GLCompositor(); gpu.useComposite(1); gpu.useComposite(2); }
   finally { if (old) globalThis.document = old; else delete globalThis.document; }
   for (const entry of Object.values(ultraEntry)) validate(entry + '.frag', postFragmentGLSL(entry), process.env.GLSLANG_VALIDATOR);
   for (const [name, shader] of Object.entries({sprite:SPRITE_WGSL, composite:COMPOSITE_WGSL, compute:COMPUTE_WGSL, ultra:postModuleWGSL()}))
@@ -1063,7 +1070,7 @@ test('WebGL pairs shadow taps with a temporary sampler while WebGPU uses integer
     let glFlag, wgFlag;
     const sampler = {}, bound = [];
     const args = [dst,scratch,src,4,x,y,[1,0,0,.5]];
-    GLCompositor.prototype.shadow.call({
+    GLCompositor.prototype.shadow.call({ useComposite(kind) { assert.equal(kind, 1); },
       gl:{useProgram(){},uniform1f(){},uniform1i(){},uniform2f(){},uniform4f(){},
         bindSampler(unit, object) { bound.push([unit, object]); }}, uniforms:{}, linearSampler: sampler,
       draw(_out, _src, _aux, op, _mode, _space, flags) { if (op === 6) glFlag = flags; },
@@ -1264,4 +1271,61 @@ test('fogOfWar passes logical plane size even when physical backing is upscaled 
   assert.equal(fogCalls[0].fog.logicalWidth, 480);
   assert.equal(fogCalls[0].fog.logicalHeight, 480);
   graph.dispose();
+});
+
+test('lighting relay packs raw light and emissive alpha before smoothing and inverse mask on the first frame', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const gpu = backend(), events = [];
+  gpu.post = (out, src, aux, pass, flags) => events.push({out,src,aux,pass,flags});
+  gpu.mask = (out, mask, src) => events.push({out,src,mask,pass:'cut'});
+  const graph = new GLPlaneGraph(gpu, 96,32, undefined, undefined, qualityPreset('ultra'));
+  const grid = surface(3,1);
+  graph.walls = {grid, transform:[96,32,0,0], version:'v1'};
+  graph.render([
+    {id:0,target:'*world',world:true,operations:[]},
+    {id:1,target:'*RENDER_PLANE_EMISSIVE',operations:[]},
+    {id:2,target:'*lighting_plane',lighting:true,operations:[],filters:[{type:'mask',source:1,inverse:true}]},
+    {id:3,operations:[{type:'relay',source:0,lightSource:2,enhance:true}]},
+  ]);
+  const event = pass => events.find(e => e.pass === pass);
+  const pack = event(PostPass.PackLight), smooth = event(PostPass.Lighting), cut = event('cut');
+  assert.deepEqual(events.slice(0,3).map(e=>e.pass),[PostPass.PackLight, PostPass.Lighting, 'cut']);
+  assert.equal(pack.src, smooth.src);
+  assert.equal(pack.aux, cut.mask);
+  assert.equal(smooth.out, cut.src);
+  assert.equal(smooth.aux, grid);
+  assert.equal(event(PostPass.Plate).aux, pack.out);
+  assert.equal(event(PostPass.Occlude).aux, grid);
+  assert.equal(event(PostPass.Seed).src, event(PostPass.Occlude).out);
+  assert.equal(event(PostPass.Extract).aux, pack.out);
+  graph.dispose();
+});
+
+test('dust reuses the direct shadow texture and never retraces cached lighting',async()=>{
+  const {UltraWorld}=await import('../dist/ultra-pipeline.js');
+  const {PostPass}=await import('../dist/gpu-types.js');
+  const {qualityPreset}=await import('../dist/graphics-quality.js');
+  const gpu=backend(), ultra=new UltraWorld(gpu);
+  const passes=[];
+  gpu.post=(target,src,aux,pass,flags,scale,transform,time)=>passes.push({target,aux,pass,flags,scale,transform,time});
+  const world=surface(160,160), quality=qualityPreset('ultra');
+  const transform=[160,160,8,16];
+  ultra.walls={grid:surface(5,5),transform,version:'closed'};
+  ultra.lighting={origin:[320,640],transform,lights:[[360,704,180,5,255,64,0,0,25]]};
+  ultra.beginFrame(0);
+  ultra.cachedShade(world,undefined,quality,'fixed');
+  const direct=passes.filter(p=>p.pass===PostPass.Direct);
+  assert.equal(direct.length,1);
+  assert.equal(passes.at(-1).aux,direct[0].target);
+  passes.length=0;
+  ultra.beginFrame(1);
+  ultra.cachedShade(world,undefined,{...quality,dustDensity:.8},'fixed');
+  assert.equal(passes.length,1);
+  assert.equal(passes[0].pass,PostPass.Material);
+  assert.equal(passes[0].aux,direct[0].target);
+  assert.equal(passes[0].scale,.8);
+  assert.equal(passes[0].time,1);
+  assert.deepEqual(passes[0].transform,[160,160,312,624]);
+  ultra.dispose();
 });

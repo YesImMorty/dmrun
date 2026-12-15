@@ -487,6 +487,8 @@ unsafe impl Send for WireRef {}
 unsafe impl Sync for WireRef {}
 
 impl WireRef {
+    pub(super) fn from_row(row: &WireRow) -> Self { Self(row) }
+
     #[inline]
     pub(super) fn from_handle(h: &Handle) -> Self {
         Self(&h.wire as *const WireRow)
@@ -631,6 +633,24 @@ impl WireSeq {
         }
     }
 
+    /// Most deltas are smaller than the first few full rows. Stop once
+    /// those bytes suffice, retaining the exact full-frame cutoff on ties.
+    pub(super) unsafe fn delta_is_smaller(self, screen: Self, len: usize) -> bool {
+        let mut bytes = 96 + self.len().saturating_sub(1) + screen.len().saturating_sub(1);
+        for seq in [self, screen] {
+            match seq {
+                Self::Slice(rows) => {
+                    for i in 0..rows.len() {
+                        bytes += rows.wire_at(i).json.len();
+                        if bytes > len { return true; }
+                    }
+                }
+                Self::Patched { .. } => seq.for_each(|_, row| bytes += row.json.len()),
+            }
+        }
+        bytes > len
+    }
+
     pub(super) unsafe fn full_bytes(&self) -> usize {
         let mut total = 0usize;
         self.for_each(|_, r| total += r.json.len());
@@ -685,8 +705,10 @@ impl Rows {
             for (i, row) in patches.drain(..) {
                 let old = &self.order[i];
                 if old.json != row.json {
-                    if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.wire.pose_delta(&row.wire)) {
-                        poses_out.push(pose);
+                    if let Some((out, pose)) = poses.as_deref_mut().and_then(|out| {
+                        old.wire.pose_delta(&row.wire).map(|pose| (out, pose))
+                    }) {
+                        out.push(pose);
                     } else {
                         changed.push(row.clone());
                     }
@@ -696,20 +718,29 @@ impl Rows {
             return !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty());
         }
         let mut reordered = incoming.len() != self.order.len();
+        let unique = self.index.len() == self.order.len();
+        let mut cursor = 0;
         for (i, row) in incoming.iter().enumerate() {
-            let old = match self.order.get(i) {
-                Some(old) if old.id == row.id => Some(old),
-                _ => {
-                    reordered = true;
-                    self.index.get(&row.id).map(|&j| &self.order[j])
-                }
+            let previous = if unique && self.order.get(cursor).is_some_and(|old| old.id == row.id) {
+                Some(cursor)
+            } else if self.order.get(i).is_some_and(|old| old.id == row.id) {
+                Some(i)
+            } else {
+                self.index.get(&row.id).copied()
             };
+            reordered |= previous != Some(i);
+            let old = previous.map(|pos| {
+                cursor = pos + 1;
+                &self.order[pos]
+            });
             // A hit never reads the JSON. An independently rebuilt handle
             // (eviction, resync or equivalent DM write) may still be identical.
             if let Some(old) = old {
                 if !Rc::ptr_eq(old, row) && old.json != row.json {
-                    if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.wire.pose_delta(&row.wire)) {
-                        poses_out.push(pose);
+                    if let Some((out, pose)) = poses.as_deref_mut().and_then(|out| {
+                        old.wire.pose_delta(&row.wire).map(|pose| (out, pose))
+                    }) {
+                        out.push(pose);
                     } else {
                         changed.push(row.clone());
                     }
@@ -787,11 +818,13 @@ pub(super) unsafe fn update_wire(
             let old = old_order.wire_at(i);
             let row = row_ref.get();
             if old.json != row.json {
-                if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.pose_delta(row)) {
-                    poses_out.push(pose);
-                } else {
-                    changed.push(row_ref);
+                if let Some(out) = poses.as_deref_mut() {
+                    if let Some(pose) = old.pose_delta(row) {
+                        out.push(pose);
+                        continue;
+                    }
                 }
+                changed.push(row_ref);
             }
         }
         let any = !changed.is_empty() || poses.as_deref().is_some_and(|p| !p.is_empty());
@@ -800,27 +833,37 @@ pub(super) unsafe fn update_wire(
     let old_len = old_order.len();
     let new_len = incoming.len();
     let mut reordered = new_len != old_len;
+    // A camera step shifts whole runs. Following the previous match avoids
+    // a hash probe per row. Keep positional precedence for repeated IDs.
+    let unique = index.len() == old_len;
+    let mut cursor = 0;
     for i in 0..new_len {
         let row_ref = incoming.wire_ref_at(i);
         let row = row_ref.get();
-        let old_ref = if i < old_len && old_order.wire_at(i).id == row.id {
-            Some(old_order.wire_ref_at(i))
+        let previous = if unique && cursor < old_len && old_order.wire_at(cursor).id == row.id {
+            Some(cursor)
+        } else if i < old_len && old_order.wire_at(i).id == row.id {
+            Some(i)
         } else {
-            reordered = true;
-            index.get(&row.id).map(|&j| old_order.wire_ref_at(j))
+            index.get(&row.id).copied()
         };
-        if let Some(old_ref) = old_ref {
-            if !old_ref.ptr_eq(row_ref) {
-                let old = old_ref.get();
-                if old.json != row.json {
-                    if let (Some(poses_out), Some(pose)) = (poses.as_deref_mut(), old.pose_delta(row)) {
-                        poses_out.push(pose);
-                    } else {
-                        changed.push(row_ref);
-                    }
+        let Some(pos) = previous else {
+            reordered = true;
+            changed.push(row_ref);
+            continue;
+        };
+        cursor = pos + 1;
+        reordered |= pos != i;
+        let old_ref = old_order.wire_ref_at(pos);
+        if old_ref.ptr_eq(row_ref) { continue; }
+        let old = old_ref.get();
+        if old.json != row.json {
+            if let Some(out) = poses.as_deref_mut() {
+                if let Some(pose) = old.pose_delta(row) {
+                    out.push(pose);
+                    continue;
                 }
             }
-        } else {
             changed.push(row_ref);
         }
     }
@@ -894,6 +937,7 @@ impl<'a> Incoming<'a> {
     }
 
     fn materialize(&mut self) {
+        self.buf.reserve(self.old.len() + 16);
         self.buf.extend_from_slice(&self.old[..self.prefix]);
         for (i, row) in self.patches.drain(..) { self.buf[i] = row; }
     }
@@ -1712,6 +1756,15 @@ pub(super) unsafe fn encode_wire(
         out.push('}');
     }
     out
+}
+
+pub(super) fn delta_is_smaller(atoms: &[Handle], screen: &[Handle], len: usize) -> bool {
+    let mut bytes = 96 + atoms.len().saturating_sub(1) + screen.len().saturating_sub(1);
+    for row in atoms.iter().chain(screen) {
+        bytes += row.json.len();
+        if bytes > len { return true; }
+    }
+    bytes > len
 }
 
 pub(super) fn full_len(atoms: &[Handle], screen: &[Handle]) -> usize {

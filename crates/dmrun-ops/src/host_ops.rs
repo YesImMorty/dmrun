@@ -13,14 +13,14 @@ pub fn startup(root: &Path, args: &[String]) -> anyhow::Result<()> {
     if let Some(i) = args.iter().position(|s| s == "--prune-icons-days") {
         let days: u32 = args.get(i + 1).and_then(|n| n.parse().ok()).filter(|n| *n > 0)
             .ok_or_else(|| anyhow::anyhow!("--prune-icons-days requires a positive integer"))?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             use std::time::{SystemTime, UNIX_EPOCH};
             let cutoff = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64 - i64::from(days) * 86400;
             let removed = prune(root, cutoff)?;
             eprintln!("[rsc] pruned {removed} generated icons older than {days} days");
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         { let _ = (root, days); anyhow::bail!("--prune-icons-days requires Unix"); }
     }
     Ok(())
@@ -54,6 +54,42 @@ fn prune(root: &Path, cutoff: i64) -> std::io::Result<usize> {
                 Err(Errno::NOENT) => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(windows)]
+fn prune(root: &Path, cutoff: i64) -> std::io::Result<usize> {
+    use std::{fs, io, os::windows::fs::{MetadataExt, OpenOptionsExt}, time::UNIX_EPOCH};
+    let mut dir = root.to_owned();
+    let mut guards = Vec::new();
+    for component in ["data", "dmrun-rsc"] {
+        dir.push(component);
+        // Pin both directories without delete sharing and refuse junctions too.
+        let handle = match fs::File::options().read(true).share_mode(3)
+            .custom_flags(0x02000000 | 0x00200000).open(&dir) {
+            Ok(handle) => handle,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let meta = handle.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 { return Ok(0); }
+        guards.push(handle);
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(dmrun_core::media_path::generated_icon) { continue; }
+        let meta = entry.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 { continue; }
+        let modified = meta.modified()?;
+        let last = modified.max(meta.accessed().unwrap_or(modified));
+        if last.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 >= cutoff { continue; }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => count += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
     }
     Ok(count)

@@ -266,6 +266,7 @@ impl Runtime {
         })
     }
 
+    pub(crate) fn reset_round(&mut self){self.resumes.clear();}
     pub fn needs_reboot_pending(&self) -> bool {
         self.needs_reboot_pending
     }

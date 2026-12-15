@@ -1,0 +1,859 @@
+//! Exercise the production executable, including the coroutine unwind, thread
+//! handoff, file publication and the real HTTP listener.
+use dmrun_protocol::replay_archive::ReplayArchiveReader;
+use serde_json::Value;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn launch(dir: &Path, mode: &str, opts: &[&str]) -> Server {
+    let log = fs::File::create(dir.join("stderr")).unwrap();
+    Server(
+        Command::new(env!("CARGO_BIN_EXE_dmrun"))
+            .current_dir(dir)
+            .env_remove("DMRUN_ADMIN_TOKEN")
+            .env("DMRUN_VIEW_RESCUE", "1")
+            .args([
+                "run",
+                "game.dme",
+                "--warm-next-round",
+                mode,
+                "--no-cache",
+                "--no-fast-init",
+                "--no-hub",
+                "--replay-checkpoint-interval",
+                "0",
+            ])
+            .args(opts)
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    )
+}
+fn wait(dir: &Path, mut condition: impl FnMut(&str) -> bool) -> String {
+    let t = Instant::now();
+    loop {
+        let log = fs::read_to_string(dir.join("stderr")).unwrap_or_default();
+        if condition(&log) {
+            return log;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{log}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+fn rounds(mode: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let sleeper = if mode == "live" {
+        "    while(1)\n        sleep(5)"
+    } else {
+        ""
+    };
+    fs::write(
+        d.join("game.dme"),
+        format!(
+            r#"
+/world
+    maxx = 4
+    maxy = 4
+    maxz = 1
+    var/random_lobby
+/world/New()
+    random_lobby = rand(1,100000)
+    spawn(2)
+        world << "hello"
+        hearers(2, locate(2,2,1)) << "local"
+        world.Reboot()
+{sleeper}
+/world/Del()
+    world.Reboot()
+"#
+        ),
+    )
+    .unwrap();
+    let server = launch(d, mode, &["--headless", "--replay-dir", "record"]);
+    let log = wait(d, |s| s.matches("[standby] promoted").count() >= 2);
+    drop(server);
+    let mut last = 0;
+    for line in log.lines().filter(|s| s.contains("promoted")) {
+        let val = |key: &str| {
+            line.split_once(key)
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let boot = val("boot=");
+        assert!(boot > last);
+        last = boot;
+        println!("{mode} {line}");
+        assert!(val("swap_us=") < 100_000);
+    }
+    assert!(log.contains(&format!("{mode} ready")));
+    let mut seeds = std::collections::HashSet::new();
+    let mut visual = 0;
+    for f in fs::read_dir(d.join("record")).unwrap().flatten() {
+        let p = f.path();
+        if p.extension().is_some_and(|ext| ext == "dmreplay") {
+            let file = dmrun::replay::ReplayFile::load(&p).unwrap();
+            assert_eq!(file.header.checkpoint_interval, 0);
+            assert_eq!(
+                file.events
+                    .iter()
+                    .filter(|e| matches!(e.event, dmrun::replay::ReplayEvent::Checkpoint { .. }))
+                    .count(),
+                2
+            );
+            assert!(seeds.insert(file.header.random_seed));
+            let check = Command::new(env!("CARGO_BIN_EXE_dmrun"))
+                .current_dir(d)
+                .args(["run", "game.dme", "--headless", "--replay-verify", "--replay"])
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+        } else if p.extension().is_some_and(|ext| ext == "dmrec") {
+            let mut r = ReplayArchiveReader::new(fs::File::open(&p).unwrap()).unwrap();
+            r.verify().unwrap();
+            assert!(r.index["markers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["kind"] == "round_end"));
+            assert_eq!(
+                r.read_segment(0).unwrap()["ticks"][0]["chunks"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let n = r.index["segments"].as_array().unwrap().len() as u32;
+            assert!((0..n).any(|i| r.read_segment(i).unwrap()["ticks"][0]["chat"][0]["text"] == "hello"));
+            assert!((0..n).any(
+                |i| r.read_segment(i).unwrap()["ticks"][0]["chat"]
+                    .as_array()
+                    .is_some_and(|messages| messages
+                        .iter()
+                        .any(|msg| msg["text"] == "local" && msg["x"] == 2 && msg["vis"] == "public"))
+            ));
+            visual += 1;
+        }
+    }
+    assert!(seeds.len() >= 2 && visual >= 2);
+}
+#[test]
+fn snapshot_rounds() {
+    rounds("snapshot")
+}
+#[test]
+fn live_rounds_with_sleeping_controller() {
+    rounds("live")
+}
+
+#[test]
+fn edits_invalidate_boot_reads_and_dependencies() {
+    for name in [
+        "game.dme",
+        "options.dm",
+        "map.dmm",
+        "config/rules",
+        "dmrun.toml",
+        "data/next_map.txt",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::create_dir(d.join("config")).unwrap();
+        fs::create_dir(d.join("data")).unwrap();
+        fs::write(d.join("options.dm"), "// original\n").unwrap();
+        fs::write(d.join("config/rules"), "rules").unwrap();
+        fs::write(d.join("map.dmm"), "\"a\" = (/turf,/area)\n(1,1,1) = {\"\na\n\"}\n").unwrap();
+        fs::write(
+            d.join("game.dme"),
+            r#"#include "options.dm"
+#include "map.dmm"
+/world/New()
+    file2text("config/rules")
+    fexists("data/next_map.txt")
+    spawn(3)
+        world.Reboot()
+"#,
+        )
+        .unwrap();
+        let _server = launch(d, "snapshot", &["--headless"]);
+        wait(d, |l| l.contains("snapshot ready"));
+        fs::write(d.join(name), "// changed").unwrap();
+        let log = wait(d, |l| l.contains("invalidated") || l.contains("promoted"));
+        assert!(log.contains("invalidated"), "{name}: {log}");
+    }
+}
+fn http(port: u16, method: &str, path: &str, headers: &str, body: &str) -> (String, Vec<u8>) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut data = vec![];
+    s.read_to_end(&mut data).unwrap();
+    let i = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    (String::from_utf8_lossy(&data[..i]).into_owned(), data[i + 4..].to_vec())
+}
+#[test]
+fn post_round_only_bookmark_and_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("dmrun.toml"),
+        "[replay]\nenabled=true\ninclude_admin_track=true\npublish_after_round_end=true\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/world/New()
+    spawn(1)
+        while(!fexists("go"))
+            sleep(1)
+        world.Reboot()
+"#,
+    )
+    .unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _server = launch(d, "snapshot", &["--bind", "127.0.0.1", "--http", &port.to_string()]);
+    wait(d, |l| l.contains("snapshot ready"));
+    let post = |cmd: &str, body: &str| http(port, "POST", cmd, "", body).0;
+    let get = |path: &str| {
+        let (h, b) = http(port, "GET", path, "", "");
+        assert!(h.contains(" 200 "), "{h}");
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    assert!(http(
+        port,
+        "POST",
+        "/admin/replay/stop",
+        "Origin: https://example.com\r\n",
+        ""
+    )
+    .0
+    .contains("403"));
+    assert!(post("/admin/prewarm-next-round", "").contains("202"));
+    wait(d, |s| s.contains("live ready"));
+    assert!(post("/admin/replay/bookmark", r#"{"label":"landing"}"#).contains("202"));
+    assert!(post("/admin/replay/stop", "").contains("202"));
+    wait(d, |_| get("/admin/replay/status")["recording"] == false);
+    assert_eq!(get("/api/replays"), serde_json::json!([]));
+    assert!(post("/admin/replay/start", "").contains("202"));
+    wait(d, |_| get("/admin/replay/status")["recording"] == true);
+    fs::write(d.join("go"), "ready").unwrap();
+    wait(d, |l| l.contains("promoted"));
+    let list = get("/api/replays");
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            let id = item["id"].as_str().unwrap();
+            let index = get(&format!("/api/replays/{id}/index"));
+            index["index"]["markers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["label"] == "landing")
+        })
+        .expect("bookmark was not persisted");
+    let id = item["id"].as_str().unwrap();
+    let (h, b) = http(
+        port,
+        "GET",
+        &format!("/api/replays/{id}/file"),
+        "Range: bytes=0-7\r\n",
+        "",
+    );
+    assert!(
+        h.contains(" 206 ") && h.to_lowercase().contains("content-range: bytes 0-7/"),
+        "{h}"
+    );
+    assert_eq!(&b, b"DMRREC1\0");
+    assert!(http(port, "GET", &format!("/api/replays/{id}.admin/file"), "", "")
+        .0
+        .contains("404"));
+}
+
+#[test]
+fn negotiated_binary_and_json_movement_ack_and_lights() {
+    use tungstenite::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("game.dme"),
+        r##"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+    view = 3
+/obj/lamp
+    icon = 'lamp.dmi'
+    opacity = 1
+    density = 1
+    var/light_power = 2
+    var/light_range = 3
+    var/light_color = "#223344"
+    var/light_angle = 90
+/world/New()
+    new /obj/lamp(locate(6,5,1))
+/mob/Login()
+    ..()
+    loc = locate(5,5,1)
+"##,
+    )
+    .unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _server = launch(d, "snapshot", &["--bind", "127.0.0.1", "--http", &port.to_string()]);
+    wait(d, |l| l.contains("snapshot ready"));
+    for view in ["bin", "delta"] {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (mut ws, _) = tungstenite::client(
+            format!("ws://127.0.0.1:{port}/?key=Tester{view}&view={view}&ext2=1"),
+            stream,
+        )
+        .unwrap();
+        let mut read_view = |send: bool| {
+            if send {
+                ws.send(Message::Text(r#"{"t":"move","dir":4,"seq":4294967295}"#.into()))
+                    .unwrap();
+            }
+            loop {
+                let v = match ws.read().unwrap() {
+                    Message::Text(s) if view == "delta" => {
+                        let v: Value = serde_json::from_str(&s).unwrap();
+                        if v["t"] != "view" && v["t"] != "view_delta" {
+                            continue;
+                        }
+                        v
+                    }
+                    Message::Binary(b) if view == "bin" && b.starts_with(b"DMRB") => {
+                        let mut map = serde_json::Map::new();
+                        dmrun_protocol::binary_view::decode_view_frame(&b)
+                            .unwrap()
+                            .extras
+                            .ext2_json(&mut map);
+                        Value::Object(map)
+                    }
+                    _ => continue,
+                };
+                if !send || !v["ackSeq"].is_null() {
+                    break v;
+                }
+            }
+        };
+        let v = read_view(false);
+        assert_eq!(v["lights"][0][4], 34, "{v}");
+        assert_eq!(v["lights"][0][8], 45);
+        assert!(v["sightSolidOpaque"].as_str().unwrap().chars().any(|c| c != '0'));
+        assert_eq!(v["eyeStepFrac"], serde_json::json!([0, 0]));
+        assert_eq!(read_view(true)["ackSeq"], u32::MAX);
+        let _ = ws.close(None);
+    }
+}
+
+fn browser(port: u16, query: &str) -> tungstenite::WebSocket<TcpStream> {
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    tungstenite::client(format!("ws://127.0.0.1:{port}/?{query}"), s)
+        .unwrap()
+        .0
+}
+fn next_json(ws: &mut tungstenite::WebSocket<TcpStream>, kind: &str) -> Value {
+    loop {
+        if let tungstenite::Message::Text(text) = ws.read().unwrap() {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["t"] == kind {
+                return v;
+            }
+        }
+    }
+}
+
+fn join_and_recover(n: usize) {
+    use tungstenite::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/world
+    maxx = 64
+    maxy = 64
+    maxz = 1
+    view = 3
+    fps = 20
+/mob/Login()
+    ..()
+    loc = locate(rand(2,62),rand(2,62),1)
+"#,
+    )
+    .unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _server = launch(
+        d,
+        "snapshot",
+        &[
+            "--bind",
+            "127.0.0.1",
+            "--http",
+            &port.to_string(),
+            "--max-conns-per-ip",
+            "0",
+        ],
+    );
+    wait(d, |s| s.contains("snapshot ready"));
+    let start = Instant::now();
+    // Keep every socket open throughout the burst. The delayed reads and
+    // discarded primary frames below model application gaps, not TCP loss.
+    let sockets = thread::scope(|scope| {
+        let workers = n.min(16);
+        (0..workers)
+            .map(|i| {
+                scope.spawn(move || {
+                    (i..n)
+                        .step_by(workers)
+                        .map(|id| {
+                            let mut ws = browser(port, &format!("key=Burst{id}&view=bin&ext2=1&rescue=main"));
+                            let mut aux = None;
+                            if id % 20 == 0 {
+                                next_json(&mut ws, "rescue_capable");
+                                ws.send(Message::Text(r#"{"t":"rescue_open"}"#.into())).unwrap();
+                                let ticket = next_json(&mut ws, "rescue_offer")["ticket"].clone();
+                                let mut pair = browser(port, "rescue=aux");
+                                pair.send(Message::Text(
+                                    serde_json::json!({"t":"rescue_pair","ticket":ticket,"session":""}).to_string(),
+                                ))
+                                .unwrap();
+                                next_json(&mut pair, "rescue_ready");
+                                aux = Some(pair);
+                            }
+                            (id, ws, aux)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut sockets = sockets;
+    let mut last = Duration::ZERO;
+    for (_, ws, _) in &mut sockets {
+        loop {
+            if let Message::Binary(b) = ws.read().unwrap() {
+                dmrun_protocol::binary_view::decode_view_frame(&b).unwrap();
+                last = start.elapsed();
+                break;
+            }
+        }
+    }
+    println!("{n} concurrent WebSockets, all first views received in {last:?}");
+    for (id, ws, _) in &mut sockets {
+        ws.send(Message::Text(
+            serde_json::json!({"t":"move","seq":*id,"dir":4}).to_string(),
+        ))
+        .unwrap();
+    }
+    let moved = Instant::now();
+    sockets.sort_by_key(|(id, _, _)| match id % 4 {
+        0 => 400,
+        1 => 250,
+        _ => 0,
+    });
+    let mut recovered = 0;
+    for (id, ws, aux) in &mut sockets {
+        let delay = Duration::from_millis(match *id % 4 {
+            0 => 400,
+            1 => 250,
+            _ => 0,
+        });
+        thread::sleep(delay.saturating_sub(moved.elapsed()));
+        let seq = loop {
+            if let Message::Binary(b) = ws.read().unwrap() {
+                let frame = dmrun_protocol::binary_view::decode_view_frame(&b).unwrap();
+                if frame.extras.ack_seq == Some(*id as u32) {
+                    break frame.header.seq;
+                }
+            }
+        };
+        if let Some(pair) = aux {
+            pair.send(Message::Text(
+                serde_json::json!({"t":"rescue_get","from":seq,"grace":0}).to_string(),
+            ))
+            .unwrap();
+            let packet = next_json(pair, "rescue_packet");
+            assert_eq!(packet["seq"], seq);
+            assert!(packet["packet"]["dmrb_b64"].as_str().unwrap().starts_with("RE1SQ"));
+            recovered += 1;
+        }
+    }
+    assert_eq!(recovered, n.div_ceil(20));
+    println!(
+        "{n} movement ACKs, {recovered} delayed rescue replies in {:?}",
+        moved.elapsed()
+    );
+}
+#[test]
+fn binary_rescue_after_four_hundred_ms() {
+    join_and_recover(1)
+}
+#[test]
+#[ignore = "load test opens 210 sockets and hundreds of server threads"]
+fn loopback_join_storm() {
+    join_and_recover(200)
+}
+
+#[test]
+fn dirty_chunk_delta_and_next_independent_keyframe() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("dmrun.toml"),
+        "[replay]\nenabled=true\ndir='record'\nrecord_hz=10\nkeyframe_secs=1\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/world
+    maxx = 32
+    maxy = 1
+    maxz = 1
+    turf = /turf/floor
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "floor"
+/world/New()
+    spawn(3)
+        var/turf/T = locate(17,1,1)
+        T.name = "changed tile"
+"#,
+    )
+    .unwrap();
+    let mut server = launch(d, "off", &["--headless", "--ticks", "12"]);
+    wait(d, |l| l.contains("[replay] saved"));
+    assert!(server.0.wait().unwrap().success());
+    let path = fs::read_dir(d.join("record"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "dmrec"))
+        .unwrap();
+    let mut reader = ReplayArchiveReader::new(fs::File::open(path).unwrap()).unwrap();
+    reader.verify().unwrap();
+    let mut delta = false;
+    let mut second = false;
+    for i in 0..reader.index["segments"].as_array().unwrap().len() {
+        let body = reader.read_segment(i as u32).unwrap();
+        let chunks = body["ticks"][0]["chunks"].as_array().unwrap();
+        if body["keyframe"] == true {
+            assert_eq!(chunks.len(), 2);
+            if i > 0 {
+                assert!(chunks.iter().any(|c| c.to_string().contains("changed tile")));
+                second = true;
+            }
+        } else if !chunks.is_empty() {
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0]["cx"], 1);
+            assert!(chunks[0].to_string().contains("changed tile"));
+            delta = true;
+        }
+    }
+    assert!(delta && second);
+}
+
+fn get_json(port: u16, path: &str) -> Value {
+    let (head, body) = http(port, "GET", path, "", "");
+    assert!(head.contains(" 200 "), "{path}: {head}");
+    serde_json::from_slice(&body).unwrap()
+}
+fn metric(port: u16, name: &str) -> u64 {
+    let (head, body) = http(port, "GET", "/metrics", "", "");
+    assert!(head.contains(" 200 "), "{head}");
+    let body = String::from_utf8(body).unwrap();
+    body.lines()
+        .find_map(|l| l.strip_prefix(&format!("dmrun_{name} ")))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+fn test_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[test]
+fn reboot_notice_precedes_close_and_only_successful_matching_returns_count() {
+    for mode in ["snapshot", "live", "off"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(
+            d.join("game.dme"),
+            r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/mob/Login()
+    ..()
+    loc = locate(2,2,1)
+    spawn(1)
+        while(!fexists("go"))
+            sleep(1)
+        fdel("go")
+        world.Reboot()
+"#,
+        )
+        .unwrap();
+        let port = test_port();
+        let _server = launch(d, mode, &["--bind", "127.0.0.1", "--http", &port.to_string()]);
+        wait(d, |l| {
+            if mode == "off" {
+                TcpStream::connect(("127.0.0.1", port)).is_ok()
+            } else {
+                l.contains(&format!("{mode} ready"))
+            }
+        });
+        let boot = get_json(port, "/admin/replay/status")["boot"].as_u64().unwrap();
+        let mut ws = browser(port, "key=Player");
+        let scope = next_json(&mut ws, "world_cache_scope");
+        next_json(&mut ws, "view");
+        fs::write(d.join("go"), "").unwrap();
+        let notice = next_json(&mut ws, "reboot");
+        assert_eq!(notice["previous_boot"], boot);
+        assert_eq!(notice["warm"], mode != "off");
+        if mode == "off" {
+            assert!(notice.get("retry_after_ms").is_none() && notice.get("jitter_ms").is_none());
+            continue;
+        }
+        assert_eq!(notice["retry_after_ms"], 40);
+        assert_eq!(notice["jitter_ms"], 120);
+        wait(d, |l| l.contains("promoted"));
+        let mut other = browser(port, "key=Other&rejoin_from=1");
+        next_json(&mut other, "view");
+        assert_eq!(metric(port, "warm_rejoin_returns_total"), 0);
+        let mut ws = browser(port, &format!("key=Player&rejoin_from={boot}"));
+        assert_ne!(next_json(&mut ws, "world_cache_scope"), scope);
+        next_json(&mut ws, "view");
+        assert_eq!(metric(port, "warm_rejoin_returns_total"), 1);
+        assert!(metric(port, "warm_rejoin_last_ms") > 0);
+        assert_ne!(get_json(port, "/admin/replay/status")["boot"], boot);
+    }
+}
+
+#[test]
+fn killed_visual_writer_recovers_privately_and_skips_live_leases() {
+    use dmrun_protocol::replay_archive::FLAG_HAS_ADMIN_TRACK;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("game.dme"), "/world\n    fps = 20\n").unwrap();
+    fs::write(
+        d.join("dmrun.toml"),
+        "[replay]\nenabled=true\ninclude_admin_track=true\npublish_after_round_end=true\n",
+    )
+    .unwrap();
+    let port = test_port();
+    let server = launch(d, "snapshot", &["--bind", "127.0.0.1", "--http", &port.to_string()]);
+    let root = d.join("data/replays");
+    let pending = root.join(".pending");
+    wait(d, |l| {
+        l.contains("snapshot ready")
+            && fs::read_dir(&pending)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    e.path().extension().is_some_and(|ext| ext == "partial") && e.metadata().unwrap().len() > 400
+                })
+                .count()
+                == 2
+    });
+    let recover = |port| {
+        let (h, b) = http(port, "POST", "/admin/replay/recover", "", "");
+        assert!(h.contains(" 200 "), "{h}");
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    assert_eq!(recover(port)["skipped"], 2);
+    drop(server);
+    let src = fs::read_dir(&pending)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().unwrap() == "partial")
+        .unwrap();
+    fs::copy(src, pending.join("held.dmrec.partial")).unwrap();
+    let lock = pending.join("held.dmrec.partial.lock");
+    fs::write(&lock, std::process::id().to_string()).unwrap();
+    fs::write(d.join("dmrun.toml"), "[replay]\npublish_after_round_end=true\n").unwrap();
+    let port = test_port();
+    let _next = launch(d, "snapshot", &["--bind", "127.0.0.1", "--http", &port.to_string()]);
+    wait(d, |l| l.contains("snapshot ready"));
+    let status = get_json(port, "/admin/replay/status");
+    let files = status["recovered"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let mut admin = 0;
+    for item in files {
+        let name = item["name"].as_str().unwrap();
+        let mut r = ReplayArchiveReader::new(fs::File::open(root.join(".recovered").join(name)).unwrap()).unwrap();
+        r.verify().unwrap();
+        assert_eq!(r.read_segment(0).unwrap()["keyframe"], true);
+        admin += usize::from(r.flags & FLAG_HAS_ADMIN_TRACK != 0);
+        assert!(
+            http(port, "GET", &format!("/api/replays/.recovered/{name}/file"), "", "")
+                .0
+                .contains("404")
+        );
+    }
+    assert_eq!(admin, 1);
+    assert_eq!(get_json(port, "/api/replays"), serde_json::json!([]));
+    assert_eq!(recover(port)["skipped"], 1);
+    fs::remove_file(lock).unwrap();
+    assert_eq!(recover(port)["recovered"].as_array().unwrap().len(), 1);
+    assert_eq!(get_json(port, "/api/replays"), serde_json::json!([]));
+}
+
+#[test]
+fn flight_recorder_http_capture_cooldown_and_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("game.dme"),
+        "/world\n    fps = 20\n/world/New()\n    spawn(2)\n        while(1)\n            sleep(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("dmrun.toml"),
+        r#"
+[flight_recorder]
+dir = "reports"
+overrun_ratio = 0.0
+absolute_spike_ms = 0.0
+max_incidents = 2
+cooldown_secs = 60
+"#,
+    )
+    .unwrap();
+    let port = test_port();
+    let _server = launch(d, "snapshot", &["--bind", "127.0.0.1", "--http", &port.to_string()]);
+    wait(d, |l| l.contains("snapshot ready"));
+    let list = || get_json(port, "/admin/incidents");
+    let capture = "/admin/incidents/capture";
+    wait(d, |_| list().as_array().unwrap().len() == 1);
+    let first = list()[0].clone();
+    assert_eq!(first["trigger_reason"], "lag_spike");
+    assert!(first["spike_ms"].as_f64().unwrap() > 0.);
+    assert!(http(port, "POST", capture, "Origin: https://example.com\r\n", "")
+        .0
+        .contains("403"));
+    assert!(
+        http(port, "GET", "/admin/incidents", "Origin: https://example.com\r\n", "")
+            .0
+            .contains("403")
+    );
+    assert!(http(port, "GET", capture, "", "").0.contains("405"));
+    assert!(http(port, "GET", "/admin/incidents/../game.dme", "", "")
+        .0
+        .contains("404"));
+    for i in 2..=3 {
+        assert!(http(port, "POST", capture, "", "").0.contains("202"));
+        wait(d, |_| metric(port, "flight_recorder_incidents_total") == i);
+    }
+    let files = list();
+    assert_eq!(files.as_array().unwrap().len(), 2);
+    assert_eq!(files[0]["trigger_reason"], "manual");
+    assert_eq!(files[1]["trigger_reason"], "manual");
+    assert!(!d.join("reports").join(first["id"].as_str().unwrap()).exists());
+    let detail = get_json(port, &format!("/admin/incidents/{}", files[0]["id"].as_str().unwrap()));
+    assert_eq!(detail["manifest"], files[0]);
+    let ticks = detail["ticks"].as_array().unwrap();
+    assert!(ticks.len() >= 3);
+    assert_eq!(ticks.last().unwrap()["tick"], files[0]["tick"]);
+    assert!(detail["heap_summary"]["total_objs"].as_u64().unwrap() > 0);
+    assert!(detail["heap_summary"]["top_types"].as_array().unwrap().len() <= 20);
+    assert!(detail["stacks_folded"].is_string());
+    assert_eq!(metric(port, "flight_recorder_dropped_total"), 0);
+}
+
+#[test]
+fn headless_flight_override_and_injected_vm_work() {
+    for active in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(
+            d.join("game.dme"),
+            r#"
+/world
+    fps = 20
+/world/New()
+    spawn(2)
+        var/n = 0
+        for(var/i in 1 to 300000)
+            n += i
+        world.log << n
+"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join("dmrun.toml"),
+            format!(
+                "[flight_recorder]\nenabled={}\nabsolute_spike_ms=1.0\noverrun_ratio=0.0\n",
+                !active
+            ),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_dmrun"))
+            .current_dir(d)
+            .env("DMRUN_FLIGHT_RECORDER", if active { "1" } else { "0" })
+            .args([
+                "run",
+                "game.dme",
+                "--headless",
+                "--no-cache",
+                "--ticks",
+                "10",
+                "--warm-next-round",
+                "off",
+                "--no-fast-init",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let incidents = d.join("data/incidents");
+        if !active {
+            assert!(!incidents.exists());
+            continue;
+        }
+        let files = fs::read_dir(incidents).unwrap().flatten().collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(files[0].path().join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["trigger_reason"], "lag_spike");
+        assert!(manifest["spike_ms"].as_f64().unwrap() > 1.);
+    }
+}

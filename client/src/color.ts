@@ -51,7 +51,15 @@ export function colorMatrix(color: Color): Matrix | null {
   return m;
 }
 
-export function applyColorMatrix(data: Uint8ClampedArray, m: Matrix, space = 0): void {
+export function applyColorMatrix(data: Uint8ClampedArray, m: Matrix, space = 0, preserveTransparent = false): void {
+  transformPixels(data, m, space);
+  if (!preserveTransparent) {
+    for (let i = 0; i < data.length; i += 4)
+      if (!data[i + 3]) data[i] = data[i + 1] = data[i + 2] = 0;
+  }
+}
+
+function transformPixels(data: Uint8ClampedArray, m: Matrix, space: number): void {
   if (space) {
     applyColorMatrixSpace(data, m, space);
     return;
@@ -177,7 +185,33 @@ export function applyColorMatrixSpace(data: Uint8ClampedArray, m: Matrix, space:
   }
 }
 
-/** Each stage clamps before the next one, just as separate color filters do. */
-export function applyColorMatrices(data: Uint8ClampedArray, matrices: readonly Matrix[]): void {
-  for (const matrix of matrices) applyColorMatrix(data, matrix);
+const unit = (value: number) => Math.min(1, Math.max(0, value));
+
+/** Keep straight RGB available for emissive filters. Clamp after every pass,
+ * but quantize only when the final result is written to the RGBA8 canvas. */
+export function applyColorMatrixChain(pixel: number[], matrices: readonly Matrix[], preserveTransparent = false): number[] {
+  for (const m of matrices) {
+    const [r, g, b, a] = pixel;
+    for (let i = 0; i < 4; i++)
+      pixel[i] = unit(r * m[i] + g * m[i+4] + b * m[i+8] + a * m[i+12] + m[i+16]);
+    if (!preserveTransparent && pixel[3] < .5 / 255) pixel.fill(0);
+  }
+  return pixel;
+}
+
+export function applyColorMatrices(data: Uint8ClampedArray, matrices: readonly Matrix[], preserveTransparent = false): void {
+  if (!matrices.length) return;
+  if (matrices.length === 1) return applyColorMatrix(data, matrices[0], 0, preserveTransparent);
+  const pixel = [0, 0, 0, 0];
+  for (let i = 0; i < data.length; i += 4) {
+    for (let c = 0; c < 4; c++) pixel[c] = data[i + c] / 255;
+    applyColorMatrixChain(pixel, matrices, preserveTransparent);
+    for (let c = 0; c < 4; c++) data[i + c] = pixel[c] * 255;
+  }
+}
+
+/** Consecutive appearance tints can use invisible RGB to recover coverage. */
+export function applyAppearanceColors(data: Uint8ClampedArray, colors: readonly Color[]): void {
+  const matrices = colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
+  applyColorMatrices(data, matrices, true);
 }

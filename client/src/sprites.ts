@@ -1,7 +1,8 @@
+import { cacheKey } from './render-cache.js';
 import { TileAtlas } from './tile-atlas.js';
 import { readAtlasBatch, TILE_BATCH_TYPE, TILE_SINGLE } from './atlas-batch.js';
 import { resourceKey, serverPath } from './server-path.js';
-import { applyColorMatrix, colorMatrix, type Color } from './color.js';
+import { applyAppearanceColors, type Color } from './color.js';
 import { compose, type Transform } from './transform.js';
 import { sample } from './animate.js';
 import { sideMapGlideRowDelta, sideMapOffsetRow, sideMapStepRow } from './layer.js';
@@ -318,10 +319,7 @@ export function alphaAt(img: HTMLImageElement, x: number, y: number, colors: rea
     // RGB-only tints leave alpha unchanged. Other matrices can reveal or hide a pixel.
     if (!colors.some(c => typeof c !== 'string' || !/^#?(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c))) return data[offset + 3];
     const pixel = new Uint8ClampedArray(data.subarray(offset, offset + 4));
-    for (const color of colors) {
-      const matrix = colorMatrix(color);
-      if (matrix) applyColorMatrix(pixel, matrix);
-    }
+    applyAppearanceColors(pixel, colors);
     return pixel[3];
   };
   if (raw) return alpha(raw.data, (y * width + x) * 4);
@@ -401,7 +399,7 @@ export function requestRawPixels(img: HTMLImageElement) {
 export function tint(img: HTMLImageElement, sx: number, sy: number, w: number, h: number, colors: Color[]): HTMLCanvasElement {
   let version = tintVersions.get(img);
   if (!version) tintVersions.set(img, version = ++nextTintVersion);
-  const key = `${version}|${sx}|${sy}|${w}|${h}|${JSON.stringify(colors)}`;
+  const key = `${version}|${sx}|${sy}|${w}|${h}|${cacheKey(colors)}`;
   let c = tinted.get(key);
   if (c) {
     tinted.delete(key);
@@ -436,10 +434,7 @@ function colorFrame(g: CanvasRenderingContext2D, img: HTMLImageElement, sx: numb
     g.drawImage(img, sx, sy, w, h, 0, 0, w, h);
     pixels = g.getImageData(0, 0, w, h);
   }
-  for (const color of colors) {
-    const matrix = colorMatrix(color);
-    if (matrix) applyColorMatrix(pixels.data, matrix);
-  }
+  applyAppearanceColors(pixels.data, colors);
   g.putImageData(pixels, 0, 0);
 }
 
@@ -472,7 +467,7 @@ export class SpriteTimelines {
     const meta = icons.get(icon)?.meta.states;
     const declared = meta?.[state] ?? meta?.[''];
     if (icon && (!meta || (declared && declared.f > 1 && (declared.loop || flick)))) {
-      const key = JSON.stringify([id, top, icon, state]);
+      const key = `${id}/${+top}/${icon.length}:${icon}${state}`;
       this.seen.add(key);
       playback = this.active.get(key) ?? {};
       if (flick?.icon === icon && flick.state === state) playback.start = flick.playback?.start;

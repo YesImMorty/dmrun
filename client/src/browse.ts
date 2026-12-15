@@ -253,7 +253,17 @@ var dmrunSubMapTracker = (function () {
     }
     var dpr = window.devicePixelRatio || 1;
     var best = null, bestMarker = false, bestErr = Infinity, bestDepth = -1;
-    var divs = document.querySelectorAll('div');
+    var candidates = new Set();
+    for (var markerEl of document.querySelectorAll('div[style*="min-height"], div[class*="ByondUi"]')) {
+      if (isByondUiMarker(markerEl.parentElement)) candidates.add(markerEl.parentElement);
+      else candidates.add(markerEl);
+    }
+    if (document.elementsFromPoint) {
+      for (var hit of document.elementsFromPoint((px + sw / 2) / dpr, (py + sh / 2) / dpr)) {
+        for (var node = hit; node; node = node.parentElement) if (node.tagName === 'DIV') candidates.add(node);
+      }
+    }
+    var divs = Array.from(candidates);
     for (var i = 0; i < divs.length; i++) {
       var el = divs[i];
       if (claimed.has(el)) continue;
@@ -276,7 +286,7 @@ var dmrunSubMapTracker = (function () {
     }
     return null;
   }
-  function computeVisibleClip(el, r) {
+  function computeVisibleClip(el, r, ancestors) {
     var vw = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0;
     var vh = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || 0;
     var vl = vw > 0 ? Math.max(0, r.left) : r.left;
@@ -286,11 +296,13 @@ var dmrunSubMapTracker = (function () {
     if (typeof getComputedStyle === 'function') {
       var clipRe = /^(?:hidden|clip|scroll|auto)$/;
       for (var cur = el.parentElement; cur && cur !== document.documentElement; cur = cur.parentElement) {
-        var cs = getComputedStyle(cur);
+        var cached = ancestors.get(cur);
+        if (!cached) ancestors.set(cur, cached = { style: getComputedStyle(cur) });
+        var cs = cached.style;
         var ox = cs.overflowX || cs.overflow || '';
         var oy = cs.overflowY || cs.overflow || '';
         if (clipRe.test(ox) || clipRe.test(oy)) {
-          var cr = cur.getBoundingClientRect();
+          var cr = cached.rect || (cached.rect = cur.getBoundingClientRect());
           if (clipRe.test(ox)) {
             vl = Math.max(vl, cr.left);
             vr = Math.min(vr, cr.right);
@@ -313,6 +325,7 @@ var dmrunSubMapTracker = (function () {
   function syncAll() {
     rafId = 0;
     if (!tracked.size) return;
+    var ancestors = new Map();
     for (var [id, entry] of tracked) {
       if (!entry.el || !entry.el.isConnected) {
         entry.el = findPlaceholder(entry.initPos[0], entry.initPos[1], entry.initSize[0], entry.initSize[1], id);
@@ -323,7 +336,7 @@ var dmrunSubMapTracker = (function () {
       var dpr = window.devicePixelRatio || 1;
       var x = r.left * dpr, y = r.top * dpr;
       var w = (r.right - r.left) * dpr, h = (r.bottom - r.top) * dpr;
-      var vis = computeVisibleClip(entry.el, r);
+      var vis = computeVisibleClip(entry.el, r, ancestors);
       var clip = vis.clip ? vis.clip.map(function (v) { return Math.round(v * dpr); }) : null;
       var key = Math.round(x) + ',' + Math.round(y) + '|' + Math.round(w) + 'x' + Math.round(h) + '|' +
         (vis.visible ? '1' : '0') + '|' + (clip ? clip.join(',') : '');
@@ -412,7 +425,7 @@ var dmrunSubMapTracker = (function () {
       if (posParts.length < 2 || sizeParts.length < 2 ||
           !Number.isFinite(posParts[0]) || !Number.isFinite(posParts[1]) ||
           !Number.isFinite(sizeParts[0]) || !Number.isFinite(sizeParts[1])) return;
-      var el = findPlaceholder(posParts[0], posParts[1], sizeParts[0], sizeParts[1], id);
+      var el = null; // Resolve once per animation frame after layout settles.
       var initKey = Math.round(posParts[0]) + ',' + Math.round(posParts[1]) + '|' +
         Math.round(sizeParts[0]) + 'x' + Math.round(sizeParts[1]) + '|1|';
       var existing = tracked.get(id);

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
+    Replays,
     Discover,
     DirectConnect,
     Favorites,
@@ -53,6 +54,7 @@ pub struct LiveServerProbe {
 /// Actions emitted by the Launcher to the top-level application controller.
 #[derive(Debug, Clone)]
 pub enum LauncherAction {
+    Replay(&'static str,serde_json::Value),
     Connect {
         endpoint: ServerEndpoint,
         player_name: String,
@@ -184,6 +186,7 @@ impl<T> StudioRead<T> {
 /// Station selection, connection workflows, and the launcher presentation state.
 pub struct LauncherState {
     pub active_nav: NavSection,
+    pub replays: crate::replay::ui::Browser,
     inspector_open: bool,
     directory_only: bool,
     add_open: bool,
@@ -269,6 +272,7 @@ impl LauncherState {
         let (probe_tx, probe_rx) = mpsc::channel();
         Self {
             active_nav: NavSection::Discover,
+            replays: Default::default(),
             inspector_open: false,
             directory_only: false,
             add_open: false,
@@ -1171,6 +1175,7 @@ impl LauncherState {
                     NavSection::Settings => {
                         self.controls(ui, config, gpu_info, locale, &mut actions)
                     }
+                    NavSection::Replays => self.replays.browse(ui, &mut actions),
                     NavSection::Discover => {}
                 },
             );
@@ -1225,6 +1230,7 @@ impl LauncherState {
             (NavSection::Favorites, "站点", "Stations"),
             (NavSection::DirectConnect, "直连", "Direct"),
             (NavSection::Atelier, "工坊", "Workshop"),
+            (NavSection::Replays,"回放","Replays"),
         ];
         let right = rect.right() - inset;
         let step = if compact { 32. } else { 42. };
@@ -2679,18 +2685,17 @@ impl LauncherState {
         ui.small(format!("{}   /   {}", gpu.adapter_name, gpu.backend));
         ui.horizontal_wrapped(|ui| {
             for (preset, zh, en) in [
-                (GraphicsPreset::CrispPixel, "像素锐利", "Crisp pixel"),
-                (GraphicsPreset::Balanced, "均衡", "Balanced"),
-                (GraphicsPreset::Ultra, "极致 GI", "Ultra GI"),
+                (GraphicsPreset::Performance, "性能", "Performance"),
+                (GraphicsPreset::Original, "原版", "Original"),
+                (GraphicsPreset::High, "高画质", "High"),
+                (GraphicsPreset::Ultra, "极致 GI", "Ultra"),
+                (GraphicsPreset::Custom, "自定义", "Custom"),
             ] {
                 if ui
                     .selectable_value(&mut config.render.preset, preset, l.tr(zh, en))
                     .changed()
                 {
-                    config.render.anti_aliasing = preset != GraphicsPreset::CrispPixel;
-                    if preset == GraphicsPreset::Ultra {
-                        config.render.radiance_cascades = true;
-                    }
+                    config.render.apply_preset(preset);
                     changed = true;
                 }
             }
@@ -4221,6 +4226,7 @@ fn section_title(section: NavSection, l: UiLocale) -> &'static str {
         NavSection::LocalWorlds => l.tr("本地世界", "Local worlds"),
         NavSection::Atelier => l.tr("工坊", "Workshop"),
         NavSection::Operator => l.tr("服主台", "Operator"),
+        NavSection::Replays=>l.tr("回放","Replays"),
         NavSection::Settings => l.tr("快捷设置", "Quick settings"),
     }
 }

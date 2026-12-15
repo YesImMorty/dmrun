@@ -470,6 +470,10 @@ pub struct AnimTrack {
 /// DMRun appearance tree matching `client/src/protocol.ts` and `server/src/appearance.rs`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct App {
+    #[serde(default, deserialize_with="de_flag", skip_serializing_if="Option::is_none")]
+    pub density: Option<bool>,
+    #[serde(default, deserialize_with="de_flag", skip_serializing_if="Option::is_none")]
+    pub opacity: Option<bool>,
     /// Icon file path (`icons/...dmi`).
     #[serde(default)]
     pub i: Option<String>,
@@ -576,7 +580,7 @@ pub struct AtomRow {
     pub y: i32,
     /// `0 = turf`, `1 = obj/movable`, `2 = mob`.
     pub rank: u8,
-    pub name: String,
+    pub name: Arc<str>,
     pub app: Arc<App>,
     /// Pixels per tick (`0` = auto, `-1` = `NO_STEPS`).
     pub glide: Option<f32>,
@@ -589,24 +593,14 @@ pub struct AtomRow {
     pub loc_plane: Option<i32>,
 }
 
-/// Compact pose update `[id, x, y, step_x, step_y, dir, glide]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PoseDelta {
-    pub id: u64,
-    pub x: i32,
-    pub y: i32,
-    pub sx: f32,
-    pub sy: f32,
-    pub dir: u8,
-    pub glide: f32,
-}
+pub use dmrun_client_core::view_delta::PoseDelta;
 
 /// Decoded HUD screen object `[id, screen_loc, name, app]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScreenObjRow {
     pub id: u64,
-    pub screen_loc: String,
-    pub name: String,
+    pub screen_loc: Arc<str>,
+    pub name: Arc<str>,
     pub app: Arc<App>,
 }
 
@@ -621,6 +615,8 @@ pub enum OrderRun {
 /// Sound cue delivered by `{ t: "sound", ... }`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SoundCue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     #[serde(default)]
     pub file: Option<String>,
     #[serde(default, deserialize_with = "de_i32")]
@@ -673,7 +669,7 @@ pub struct PromptMsg {
     pub default: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlickMsg {
     pub id: u64,
     pub kind: String,
@@ -789,6 +785,7 @@ pub fn is_ui_bridge_packet_tag(tag: &str) -> bool {
             | "cache_scope"
             | "world_cache_scope"
             | "font_resource"
+            | "inspect_reply"
             | "statpanels"
             | "verbs"
             | "prompt"
@@ -1325,7 +1322,7 @@ pub enum ClientPacket {
         values: serde_json::Map<String, Value>,
     },
     #[serde(rename = "move")]
-    Move { dir: u8 },
+    Move { dir: u8, seq: u32 },
     #[serde(rename = "click")]
     Click {
         id: u64,
@@ -1437,6 +1434,10 @@ pub enum ClientPacket {
     PromptReply { id: u64, value: Option<String> },
     #[serde(rename = "statpanel")]
     StatPanel { name: String },
+    #[serde(rename = "inspect")]
+    Inspect { id: u64 },
+    #[serde(rename = "telemetry")]
+    Telemetry,
     #[serde(rename = "stat_click")]
     StatClick { id: u64 },
     #[serde(rename = "context_menu")]
@@ -1768,5 +1769,38 @@ mod tests {
 
         assert_eq!(filters[2].filter_type.as_deref(), Some("rays"));
         assert_eq!(filters[2].transform, None);
+    }
+}
+
+fn de_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+}
+
+/// World pixels, origin at the bottom left of tile (1,1). None vs an empty emitter
+/// list distinguishes legacy extraction from an explicitly dark scene.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VisibleLight {
+    #[serde(alias = "xPx", alias = "x")]
+    pub x_px: f32,
+    #[serde(alias = "yPx", alias = "y")]
+    pub y_px: f32,
+    #[serde(alias = "radiusPx", alias = "radius")]
+    pub radius_px: f32,
+    #[serde(alias = "bulbR", alias = "bulb", default)]
+    pub bulb_r: f32,
+    pub rgb: [u8; 3],
+    #[serde(alias = "dirDeg", alias = "dir", default)]
+    pub dir_deg: i16,
+    #[serde(alias = "coneHalfDeg", alias = "cone", default)]
+    pub cone_half_deg: u16,
+}
+impl VisibleLight {
+    pub fn valid(&self) -> bool {
+        self.x_px.is_finite()
+            && self.y_px.is_finite()
+            && self.radius_px.is_finite()
+            && self.radius_px > 0.
+            && self.bulb_r.is_finite()
     }
 }

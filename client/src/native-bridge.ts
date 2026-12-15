@@ -14,7 +14,8 @@ export interface SubmapBatch {
 }
 
 export type ThemeMode = 'dark' | 'light' | 'system';
-export type GraphicsPresetId = 'performance' | 'crisp_pixel' | 'balanced' | 'ultra';
+import type { GraphicsQuality, QualityPreset } from './graphics-quality.js';
+export type GraphicsPresetId = QualityPreset;
 export type GpuPreference = 'auto' | 'low_power' | 'high_performance';
 export type SsoProviderKind = 'server_handoff' | 'oauth2_pkce' | 'hub_passport';
 export type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
@@ -36,10 +37,22 @@ export interface NativeRenderSettings {
   preset: GraphicsPresetId;
   resolutionScale: number;
   smoothCamera: boolean;
-  antiAliasing: boolean;
+  antiAliasing: GraphicsQuality['antiAliasing'] | 'sharp_bilinear' | 'xbr_lite' | boolean;
+  smoothLighting?: boolean;
+  bloom?: GraphicsQuality['bloom'];
+  tonemap?: GraphicsQuality['tonemap'];
+  sharpening?: number;
+  hidpiMaptext?: boolean;
+  atmosphere?: boolean;
+  scalingMode?: GraphicsQuality['scalingMode'];
+  mapScaling?: GraphicsQuality['scalingMode'];
+  gi2d?: boolean;
   fogOfWar: boolean;
   radianceCascades: boolean;
   giIntensity: number;
+  volumetricBeams?: boolean;
+  volumetric_beams?: boolean;
+  dustDensity?: number;
   vsync: boolean;
   /** 0 = Unlimited (or Follow Display Refresh Rate when vsync=true), otherwise FPS cap (e.g. 30, 60, 90, 120, 144, 165, 240). */
   maxFps: number;
@@ -464,7 +477,21 @@ export interface NativeViewMetaMsg {
   pipeline?: boolean;
 }
 
+export interface InspectPlanesMsg {
+  t: 'inspect_planes';
+  id: number;
+  graph: { id: number; plane: number; target?: string | null; source?: string | null; blend: number;
+    filters?: import('./protocol.js').AppearanceFilter[] | null }[];
+}
+
 export type HostToShellMsg =
+  | ({t:'acoustic_pulse'} & import('./acoustic-hud.js').AcousticPulse)
+  | {t:'hover_target' | 'interaction_lens_target'; name?: string | null }
+  | { t:'replay_state'; enabled?:boolean; files?:string[]; message?:string;
+      state?:import('./replay-player.js').ReplayState | null;
+      player?:(Partial<import('./replay-player.js').ReplayState> & {camera?:number[]}) | null }
+  | {t:'local_replays' | 'server_replays'; replays:import('./replay-browser.js').ReplayListing[]}
+  | InspectPlanesMsg
   | NativeInitMsg
   | NativeStatusMsg
   | NativeModeMsg
@@ -525,8 +552,11 @@ export interface MapKeyMsg {
 }
 
 export type NativeActionKind =
+  | 'open_replay_file' | 'replay_control' | 'list_local_replays' | 'fetch_server_replays'
+  | 'save_pov_clip' | 'toggle_pov_recorder'
   | 'open_launcher'
   | 'open_launcher_window'
+  | 'interaction_lens'
   | 'reconnect'
   | 'fullscreen'
   | 'toggle_settings'
@@ -566,6 +596,8 @@ export type NativeActionKind =
   | 'install_update';
 
 export type ShellToHostMsg =
+  | { t: 'inspect'; id: number }
+  | { t: 'telemetry' }
   | { t: 'shell_ready' }
   | StageRectMsg
   | { t: 'stage_focus'; focused: boolean }

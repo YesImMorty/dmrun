@@ -1,0 +1,2835 @@
+use super::*;
+impl WgpuCompositor {
+    /// Execute the real SS13 multi-plane + `KEEP_TOGETHER` group + 14-filter composition DAG
+    /// (`PLANE_MASTER`, `BLEND_MULTIPLY`/`ADD`/`SUBTRACT`/`INSET`, `*` plane & sprite render targets,
+    /// positioned/transformed `render_source` relays, and all 14 BYOND filters on BOTH planes and
+    /// sprite groups) using cached BindGroups, hardware ROP blending, and disjoint depth-indexed
+    /// scratch pools!
+    ///
+    /// When Radiance Cascades 2D GI or GPU 2D DDA Fog-of-War is enabled, both passes execute
+    /// strictly on the **WORLD** plate (`*Game rendering plate` on tg/NovaSector, or all non-HUD
+    /// planes on custom worlds) BEFORE HUD / screen overlays are composited onto `output_target`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_multi_plane_ss13(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: Option<&DecodedView>,
+        camera: &CameraFollow,
+        assets: &AssetManager,
+        settings: &RenderSettings,
+        logical_size: [f32; 2],
+        now_ms: f64,
+        extras: Option<&SceneExtras>,
+        use_linear: bool,
+        gi_enabled: bool,
+        has_fog: bool,
+        gpu_particles_active: u32,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+        sprite_draw_calls: &mut usize,
+    ) -> (BgTexKey, bool, f32, bool) {
+        // 1. Reuse scratch maps/sets to construct the plane + sprite-target DAG.
+        let mut mp = std::mem::take(&mut self.mp_scratch);
+        // Plane names are populated once per view. Retire only the previous
+        // frame's sprite targets, which may come from animated appearances.
+        for name in &mp.sprite_target_names {
+            if !mp
+                .target_to_plane
+                .get(name)
+                .and_then(|id| self.cached_plane_masters.get(id))
+                .is_some_and(|m| m.render_target.as_ref() == Some(name))
+            {
+                mp.target_to_plane.remove(name);
+            }
+        }
+        mp.all_planes.clear();
+        for deps in mp.deps_of.values_mut() {
+            deps.clear();
+        }
+        mp.live.clear();
+        mp.bfs.clear();
+        mp.referenced_targets.clear();
+        mp.evaluated.clear();
+        mp.raw_light = None;
+        mp.in_deg.clear();
+        for adj in mp.rev_adj.values_mut() {
+            adj.clear();
+        }
+        mp.ready.clear();
+        mp.order.clear();
+        mp.placed.clear();
+        mp.target_slot_map.clear();
+        mp.rendered_nonempty.clear();
+        mp.named_target_slots.clear();
+        mp.named_target_origins.clear();
+        mp.sprite_target_names.clear();
+        mp.referenced_source_names.clear();
+        mp.sprite_target_slots.clear();
+        mp.rendered_sprite_targets.clear();
+
+        let mut max_depth = 0usize;
+        for (&pid, items) in &self.scratch_plane_items {
+            if !items.is_empty() {
+                mp.all_planes.insert(pid);
+                max_depth = max_depth.max(max_group_depth(items));
+                collect_sprite_targets_in_items(
+                    pid,
+                    items,
+                    &mut mp.target_to_plane,
+                    &mut mp.sprite_target_names,
+                );
+            }
+        }
+        mp.all_planes
+            .extend(self.cached_plane_masters.keys().copied());
+        mp.deps_of.retain(|pid, _| mp.all_planes.contains(pid));
+        mp.rev_adj.retain(|pid, _| mp.all_planes.contains(pid));
+
+        for &pid in &mp.all_planes {
+            let deps = mp.deps_of.entry(pid).or_default();
+            if let Some(items) = self.scratch_plane_items.get(&pid) {
+                collect_item_source_deps(pid, items, &mp.target_to_plane, deps);
+            }
+            if let Some(pm) = self.cached_plane_masters.get(&pid) {
+                for f in &pm.filters {
+                    if let Some(rs) = &f.render_source {
+                        if let Some(&src_pid) = mp.target_to_plane.get(rs) {
+                            if src_pid != pid && !deps.contains(&src_pid) {
+                                deps.push(src_pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Backward reachability BFS from non-empty visible non-star planes.
+        for &pid in &mp.all_planes {
+            let pm = self.cached_plane_masters.get(&pid);
+            let is_star = pm
+                .and_then(|m| m.render_target.as_deref())
+                .is_some_and(|rt| rt.starts_with('*'));
+            let alpha = pm.map_or(1.0, |m| m.alpha);
+            let has_items = self
+                .scratch_plane_items
+                .get(&pid)
+                .is_some_and(|v| !v.is_empty());
+            if !is_star && alpha > 0.0 && has_items && mp.live.insert(pid) {
+                mp.bfs.push_back(pid);
+            }
+        }
+        while let Some(pid) = mp.bfs.pop_front() {
+            if let Some(deps) = mp.deps_of.get(&pid) {
+                for &dep in deps {
+                    mp.referenced_targets.insert(dep);
+                    if mp.live.insert(dep) {
+                        mp.bfs.push_back(dep);
+                    }
+                }
+            }
+        }
+
+        // 2b. Identify the active Z-level's `*Game rendering plate`, lighting plane, and emissive plane.
+        let want_world_fx = gi_enabled || has_fog || settings.post_enabled();
+        let active_game_plate: Option<i32> = if want_world_fx && self.has_game_plate {
+            mp.relays.clear();
+            for (&pid, items) in &self.scratch_plane_items {
+                collect_plate_relay_ops(pid, items, &mut mp.relays);
+            }
+            select_active_game_color_plate(&mp.target_to_plane, &mp.relays, &mp.plate_masters)
+                .filter(|pid| mp.live.contains(pid))
+        } else {
+            None
+        };
+
+        let (lighting_plane_id, emissive_plane_id) = find_lighting_and_emissive_planes(
+            active_game_plate,
+            &mp,
+            &self.cached_plane_masters,
+            &self.scratch_plane_items,
+        );
+        if gi_enabled || settings.post_enabled() {
+            for pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
+                if Some(pid) != active_game_plate {
+                    mp.referenced_targets.insert(pid);
+                }
+            }
+        }
+
+        // 3. Topological sort (Kahn), scheduling ready `*`-star planes before visible scene planes
+        //    so consecutive simple visible planes coalesce into 1 render pass!
+        for &pid in &mp.live {
+            mp.in_deg.insert(pid, 0);
+        }
+        for &pid in &mp.live {
+            if let Some(deps) = mp.deps_of.get(&pid) {
+                for &dep in deps {
+                    if mp.live.contains(&dep) {
+                        *mp.in_deg.entry(pid).or_insert(0) += 1;
+                        mp.rev_adj.entry(dep).or_default().push(pid);
+                    }
+                }
+            }
+        }
+        let star_rank = |pid: i32, masters: &HashMap<i32, Arc<PlaneMasterInfo>>| -> u8 {
+            let is_star = masters
+                .get(&pid)
+                .and_then(|m| m.render_target.as_deref())
+                .is_some_and(|rt| rt.starts_with('*'));
+            if is_star { 0 } else { 1 }
+        };
+        for (&pid, &deg) in &mp.in_deg {
+            if deg == 0 {
+                mp.ready
+                    .insert((star_rank(pid, &self.cached_plane_masters), pid));
+            }
+        }
+        while let Some((_, pid)) = mp.ready.pop_first() {
+            mp.order.push(pid);
+            if let Some(consumers) = mp.rev_adj.get(&pid) {
+                for &c in consumers {
+                    if let Some(d) = mp.in_deg.get_mut(&c) {
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            mp.ready
+                                .insert((star_rank(c, &self.cached_plane_masters), c));
+                        }
+                    }
+                }
+            }
+        }
+        if mp.order.len() < mp.live.len() {
+            mp.placed.extend(mp.order.iter().copied());
+            for &pid in &mp.all_planes {
+                if mp.live.contains(&pid) && !mp.placed.contains(&pid) {
+                    mp.order.push(pid);
+                }
+            }
+        }
+
+        // 4. Partition execution order into world vs pure-HUD when no paired `*Game rendering plate` exists
+        //    BEFORE liveness slot assignment so lifetimes match actual execution order!
+        let use_world_hud_split = want_world_fx && active_game_plate.is_none();
+        // Resolve dependencies in DAG order. Visible targets are replayed at their
+        // numeric plane depth from the snapshot, without rerunning any filters.
+        let mut world_order = std::mem::take(&mut mp.world);
+        let mut hud_order = std::mem::take(&mut mp.hud);
+        world_order.clear();
+        hud_order.clear();
+        world_order.extend(
+            mp.order
+                .iter()
+                .copied()
+                .filter(|p| mp.referenced_targets.contains(p)),
+        );
+        for &pid in &mp.all_planes {
+            if !mp.live.contains(&pid) {
+                continue;
+            }
+            let pm = self.cached_plane_masters.get(&pid);
+            let blend = pm.map_or(0, |m| m.blend_mode);
+            if pm
+                .and_then(|m| m.render_target.as_deref())
+                .is_some_and(|rt| rt.starts_with('*'))
+            {
+                continue;
+            }
+            if Some(pid) == lighting_plane_id
+                && blend <= 1
+                && mp.referenced_targets.contains(&pid)
+                && mp.deps_of.values().any(|deps| deps.contains(&pid))
+            {
+                continue;
+            }
+            if use_world_hud_split
+                && blend <= 1
+                && self.scratch_plane_has_screen.contains(&pid)
+                && !self.scratch_plane_has_world.contains(&pid)
+            {
+                hud_order.push(pid);
+            } else {
+                world_order.push(pid);
+            }
+        }
+
+        // 5. Assign offscreen texture slots using liveness interval coloring (register allocation!)
+        //    so consumed plane targets immediately recycle their slots for later planes in the
+        //    same frame — cutting 20–30 dedicated full-res plane textures down to ~4–8 peak slots!
+        //
+        //    Layout:
+        //      0                    = world scene accumulator (non-tg multi-plane GI/Fog)
+        //      1..scratch_base      = live-aliased referenced plane targets + live sprite targets
+        //      scratch_base..+2     = 2 global non-recursive filter scratch slots (`s2`, `s3`)
+        //      scratch_base+2..     = 3 disjoint slots per recursion depth (`s0`, `s1`, `relay_cm`)
+        let total_exec = world_order.len() + hud_order.len();
+        let prod_pos = &mut mp.prod_pos;
+        prod_pos.clear();
+        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+            prod_pos.entry(pid).or_insert(pos);
+        }
+        let last_use = &mut mp.last_use;
+        last_use.clear();
+        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+            if prod_pos.get(&pid) != Some(&pos) {
+                last_use.insert(pid, pos);
+                continue;
+            }
+            if let Some(deps) = mp.deps_of.get(&pid) {
+                for &dep in deps {
+                    let e = last_use.entry(dep).or_insert(pos);
+                    if pos > *e {
+                        *e = pos;
+                    }
+                }
+            }
+        }
+        if gi_enabled || settings.post_enabled() {
+            let gi_end = if use_world_hud_split {
+                world_order.len()
+            } else if let Some(agp) = active_game_plate {
+                prod_pos.get(&agp).copied().unwrap_or(total_exec)
+            } else {
+                total_exec
+            };
+            for extra_pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
+                let e = last_use.entry(extra_pid).or_insert(gi_end);
+                if gi_end > *e {
+                    *e = gi_end;
+                }
+            }
+        }
+
+        let mut next_slot = 1usize;
+        let free_slots = &mut mp.free_slots;
+        free_slots.clear();
+        let live_slots = &mut mp.live_slots;
+        live_slots.clear();
+        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+            // Allocate producer slot BEFORE expiring dependencies read at `pos` so a plane
+            // never aliases the slot of any input dependency it consumes on the same step!
+            if mp.referenced_targets.contains(&pid) && prod_pos.get(&pid) == Some(&pos) {
+                let has_items = self
+                    .scratch_plane_items
+                    .get(&pid)
+                    .is_some_and(|v| !v.is_empty());
+                let alpha = self.cached_plane_masters.get(&pid).map_or(1.0, |m| m.alpha);
+                if has_items && alpha > 0.0 {
+                    let slot = free_slots.pop().unwrap_or_else(|| {
+                        let s = next_slot;
+                        next_slot += 1;
+                        s
+                    });
+                    mp.target_slot_map.insert(pid, slot);
+                    let end_pos = last_use
+                        .get(&pid)
+                        .copied()
+                        .filter(|&e| e >= pos)
+                        .unwrap_or(total_exec);
+                    live_slots.push((slot, end_pos));
+                }
+            }
+            // Return slots whose final consumer has now executed.
+            let mut k = 0;
+            while k < live_slots.len() {
+                if live_slots[k].1 <= pos {
+                    let (expired_slot, _) = live_slots.swap_remove(k);
+                    free_slots.push(expired_slot);
+                } else {
+                    k += 1;
+                }
+            }
+        }
+
+        // Collect all render_source target names actually referenced by LIVE planes so dead or
+        // unreferenced `*` sprite targets do not allocate idle full-screen offscreen textures.
+        for &pid in &mp.live {
+            if let Some(items) = self.scratch_plane_items.get(&pid) {
+                collect_referenced_source_names_in_items(items, &mut mp.referenced_source_names);
+            }
+            if let Some(pm) = self.cached_plane_masters.get(&pid) {
+                for f in &pm.filters {
+                    if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                        mp.referenced_source_names.insert(rs.to_string());
+                    }
+                }
+            }
+        }
+        let sprite_target_list: Vec<String> = mp
+            .sprite_target_names
+            .iter()
+            .filter(|tname| {
+                mp.referenced_source_names.contains(tname.as_str())
+                    && mp
+                        .target_to_plane
+                        .get(tname.as_str())
+                        .is_some_and(|pid| mp.live.contains(pid))
+            })
+            .cloned()
+            .collect();
+        for tname in sprite_target_list {
+            // Reserve deterministic per-target slots without publishing them until actually rendered
+            // in the current frame; prevents consumers from sampling stale previous-frame contents.
+            mp.sprite_target_slots.insert(tname, next_slot);
+            next_slot += 1;
+        }
+        let scratch_base = next_slot;
+        let depth_cap = max_depth.min(self.max_group_depth);
+        // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth!
+        let total_slots = scratch_base
+            + 2
+            + (depth_cap + 1) * 3
+            + usize::from(gi_enabled && lighting_plane_id.is_some());
+        self.ensure_plane_targets(device, total_slots.max(6));
+
+        let scene_target_key = if use_world_hud_split {
+            BgTexKey::PlaneTarget(0)
+        } else {
+            BgTexKey::Output
+        };
+        let mut scene_cleared = false;
+        let mut world_fx_applied = false;
+        let mut rc_encode_ms = 0.0f32;
+        let mut fog_active = false;
+
+        // 6. Execute world planes (and in tg `*Game rendering plate` mode, apply GI + DDA Fog
+        //    directly onto the active game plate before it is relayed beneath HUD planes!).
+        self.execute_plane_slice(
+            device,
+            queue,
+            encoder,
+            view,
+            camera,
+            assets,
+            settings,
+            &world_order,
+            scene_target_key,
+            &mut scene_cleared,
+            active_game_plate,
+            lighting_plane_id,
+            emissive_plane_id,
+            scratch_base,
+            depth_cap,
+            logical_size,
+            now_ms,
+            extras,
+            use_linear,
+            gi_enabled,
+            has_fog,
+            &mut mp,
+            post_slot_cursor,
+            color_slot_cursor,
+            draw_calls,
+            sprite_draw_calls,
+            &mut world_fx_applied,
+            &mut rc_encode_ms,
+            &mut fog_active,
+        );
+
+        // Ensure scene target is cleared to crisp black if zero visible planes drew anything.
+        if !scene_cleared {
+            let scene_view = self.resolve_bg_tex_view(scene_target_key);
+            let _clr = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_empty_scene_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+
+        // Draw any synthetic GPU compute particles (from `extras.extra_emitters`) onto the world.
+        if gpu_particles_active > 0 {
+            let scene_view = self.resolve_bg_tex_view(scene_target_key);
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_particles_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if self
+                .particles
+                .as_ref()
+                .is_some_and(|p| p.render_in_pass(&mut rpass))
+            {
+                *draw_calls += 1;
+            }
+        }
+
+        // 7. Non-tg multi-plane world-only GI & GPU 2D DDA Fog -> `BgTexKey::Output`,
+        //    followed by pure HUD planes composited cleanly ON TOP of `BgTexKey::Output`!
+        let mut final_key = scene_target_key;
+        if use_world_hud_split {
+            let mut cur_key = BgTexKey::PlaneTarget(0);
+            if gi_enabled {
+                let rc_t0 = Instant::now();
+                let grid = self.radiance_grid(view, camera, extras, now_ms, settings);
+                let dst_key = if has_fog || settings.post_enabled() {
+                    BgTexKey::PlaneTarget(scratch_base)
+                } else {
+                    BgTexKey::Output
+                };
+                let lighting_slot = mp.raw_light.or_else(|| {
+                    lighting_plane_id.and_then(|lp| mp.rendered_nonempty.get(&lp).copied())
+                });
+                let emissive_slot =
+                    emissive_plane_id.and_then(|ep| mp.rendered_nonempty.get(&ep).copied());
+                let src_view = resolve_view_from(
+                    &self.plane_targets,
+                    &self.transient_pool,
+                    &self.output_target,
+                    cur_key,
+                );
+                let dst_view = resolve_view_from(
+                    &self.plane_targets,
+                    &self.transient_pool,
+                    &self.output_target,
+                    dst_key,
+                );
+                let lighting_view = lighting_slot.map(|s| &self.plane_targets[s].view);
+                let emissive_view = emissive_slot.map(|s| &self.plane_targets[s].view);
+                let shader = &self.shader_module;
+                let rc_pass = self.radiance_cascades.get_or_insert_with(|| {
+                    RadianceCascadesPass::new(device, shader, TARGET_FORMAT)
+                });
+                self.reuse_static_gi = rc_pass.execute_with_scene(
+                    device,
+                    queue,
+                    encoder,
+                    &grid,
+                    src_view,
+                    dst_view,
+                    lighting_view,
+                    emissive_view,
+                    true,
+                    logical_size,
+                    settings.gi_intensity,
+                );
+                self.rc_grid.cached = Some(grid);
+                *draw_calls += 1;
+                cur_key = dst_key;
+                rc_encode_ms = rc_t0.elapsed().as_secs_f32() * 1000.0;
+                world_fx_applied = true;
+            }
+            if settings.post_enabled() {
+                let dst = if has_fog {
+                    BgTexKey::PlaneTarget(scratch_base + 1)
+                } else {
+                    BgTexKey::Output
+                };
+                self.world_post(
+                    device,
+                    encoder,
+                    settings,
+                    logical_size,
+                    cur_key,
+                    emissive_plane_id.and_then(|p| mp.rendered_nonempty.get(&p).copied()),
+                    dst,
+                    post_slot_cursor,
+                    draw_calls,
+                );
+                cur_key = dst;
+                world_fx_applied = true;
+            }
+            if has_fog && self.cached_fog_grid.is_some() {
+                let eye_tile = camera.eye_grid_pos(now_ms);
+                let q_cam = self
+                    .raster_motion(camera.camera_offset_at(now_ms, self.anim.world_time()))
+                    .camera;
+                if self.encode_two_pass_fog(
+                    device,
+                    queue,
+                    encoder,
+                    cur_key,
+                    BgTexKey::Output,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    logical_size,
+                    q_cam,
+                    eye_tile,
+                    post_slot_cursor,
+                    draw_calls,
+                ) {
+                    cur_key = BgTexKey::Output;
+                    fog_active = true;
+                    world_fx_applied = true;
+                }
+            }
+            if cur_key != BgTexKey::Output {
+                let offset = self.stage_post_slot(
+                    post_slot_cursor,
+                    PostUniformRaw {
+                        logical_size,
+                        offset_xy: [0.0, 0.0],
+                        p0: [COMPOSITE_MODE_DIRECT_COPY, 1.0, 0.0, 0.0],
+                        p1: [0.0; 4],
+                        color: [1.0; 4],
+                    },
+                );
+                self.ensure_post_bg(device, cur_key, cur_key);
+                let bg = &self.cached_post_bgs[&(cur_key, cur_key)];
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_ss13_world_to_output_copy"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.output_target.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rpass.set_pipeline(&self.composite_pipeline);
+                rpass.set_bind_group(0, bg, &[offset]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+            }
+            final_key = BgTexKey::Output;
+
+            if !hud_order.is_empty() {
+                let mut hud_cleared = true;
+                let mut unused_fx = false;
+                let mut unused_rc = 0.0;
+                let mut unused_fog = false;
+                self.execute_plane_slice(
+                    device,
+                    queue,
+                    encoder,
+                    view,
+                    camera,
+                    assets,
+                    settings,
+                    &hud_order,
+                    BgTexKey::Output,
+                    &mut hud_cleared,
+                    None,
+                    None,
+                    None,
+                    scratch_base,
+                    depth_cap,
+                    logical_size,
+                    now_ms,
+                    extras,
+                    use_linear,
+                    false,
+                    false,
+                    &mut mp,
+                    post_slot_cursor,
+                    color_slot_cursor,
+                    draw_calls,
+                    sprite_draw_calls,
+                    &mut unused_fx,
+                    &mut unused_rc,
+                    &mut unused_fog,
+                );
+            }
+        } else if active_game_plate.is_some() {
+            // Active game plate path writes directly into `BgTexKey::Output`; prevent fallback
+            // passes from running on top of HUD even if the plate had zero items this frame.
+            world_fx_applied = true;
+        }
+
+        mp.world = world_order;
+        mp.hud = hud_order;
+        self.mp_scratch = mp;
+        (final_key, world_fx_applied, rc_encode_ms, fog_active)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_plane_slice(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: Option<&DecodedView>,
+        camera: &CameraFollow,
+        assets: &AssetManager,
+        settings: &RenderSettings,
+        plane_slice: &[i32],
+        scene_target_key: BgTexKey,
+        scene_cleared: &mut bool,
+        active_game_plate: Option<i32>,
+        lighting_plane_id: Option<i32>,
+        emissive_plane_id: Option<i32>,
+        scratch_base: usize,
+        depth_cap: usize,
+        logical_size: [f32; 2],
+        now_ms: f64,
+        extras: Option<&SceneExtras>,
+        use_linear: bool,
+        gi_enabled: bool,
+        has_fog: bool,
+        mp: &mut MultiPlaneScratch,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+        sprite_draw_calls: &mut usize,
+        world_fx_applied: &mut bool,
+        rc_encode_ms: &mut f32,
+        fog_active: &mut bool,
+    ) {
+        let reduce_plane_filters =
+            settings.reduce_plane_filters || settings.preset == GraphicsPreset::Performance;
+        let order_len = plane_slice.len();
+        let mut idx = 0usize;
+        while idx < order_len {
+            let pid = plane_slice[idx];
+            let is_simple = |p: i32| -> bool {
+                if active_game_plate == Some(p)
+                    || mp.referenced_targets.contains(&p)
+                    || (settings.smooth_lighting && lighting_plane_id == Some(p))
+                {
+                    return false;
+                }
+                let pm = self.cached_plane_masters.get(&p);
+                if let Some(m) = pm {
+                    if m.render_target
+                        .as_deref()
+                        .is_some_and(|rt| rt.starts_with('*'))
+                        || m.blend_mode >= 2
+                        || m.alpha < 0.999
+                        || m.transform.is_some()
+                        || m.color.is_some()
+                        || plane_has_active_filters(&m.filters, reduce_plane_filters)
+                    {
+                        return false;
+                    }
+                }
+                self.scratch_plane_items.get(&p).is_some_and(|items| {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|it| matches!(it, PlaneDrawItem::Sprites { .. }))
+                })
+            };
+
+            if is_simple(pid) {
+                let start_idx = idx;
+                while idx < order_len && is_simple(plane_slice[idx]) {
+                    idx += 1;
+                }
+                let load_op = if *scene_cleared {
+                    wgpu::LoadOp::Load
+                } else {
+                    *scene_cleared = true;
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                };
+                let scene_view = self.resolve_bg_tex_view(scene_target_key);
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_ss13_coalesced_world_planes"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: load_op,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rpass.set_bind_group(0, &self.atlas_scene_bg, &[]);
+                let mut cur_linear: Option<bool> = None;
+
+                let mut pending_run: Option<(u8, Range<u32>)> = None;
+                for &spid in &plane_slice[start_idx..idx] {
+                    if let Some(items) = self.scratch_plane_items.get(&spid) {
+                        for item in items {
+                            if let PlaneDrawItem::Sprites {
+                                blend_bucket,
+                                range,
+                            } = item
+                            {
+                                match pending_run.as_mut() {
+                                    Some((pb, pr))
+                                        if *pb == *blend_bucket && pr.end == range.start =>
+                                    {
+                                        pr.end = range.end;
+                                    }
+                                    Some((pb, pr)) => {
+                                        let force_nearest = (*pb & BLEND_BUCKET_FORCE_NEAREST) != 0;
+                                        let pipe_idx = (*pb & !BLEND_BUCKET_FORCE_NEAREST) as usize;
+                                        let want_linear = use_linear && !force_nearest;
+                                        if cur_linear != Some(want_linear) {
+                                            rpass.set_bind_group(
+                                                1,
+                                                self.mega_atlas.bind_group(want_linear),
+                                                &[],
+                                            );
+                                            cur_linear = Some(want_linear);
+                                        }
+                                        rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
+                                        rpass.draw(0..6, pr.clone());
+                                        *draw_calls += 1;
+                                        *sprite_draw_calls += 1;
+                                        pending_run = Some((*blend_bucket, range.clone()));
+                                    }
+                                    None => {
+                                        pending_run = Some((*blend_bucket, range.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((pb, pr)) = pending_run {
+                    let force_nearest = (pb & BLEND_BUCKET_FORCE_NEAREST) != 0;
+                    let pipe_idx = (pb & !BLEND_BUCKET_FORCE_NEAREST) as usize;
+                    let want_linear = use_linear && !force_nearest;
+                    if cur_linear != Some(want_linear) {
+                        rpass.set_bind_group(1, self.mega_atlas.bind_group(want_linear), &[]);
+                    }
+                    rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
+                    rpass.draw(0..6, pr);
+                    *draw_calls += 1;
+                    *sprite_draw_calls += 1;
+                }
+                continue;
+            }
+
+            idx += 1;
+            let pm = self.cached_plane_masters.get(&pid).cloned();
+            let mut pm_alpha = pm.as_ref().map_or(1.0, |m| m.alpha);
+            if pm_alpha <= 0.0 {
+                continue;
+            }
+            let replay = mp.referenced_targets.contains(&pid) && !mp.evaluated.insert(pid);
+            let (plane_cur, pm_alpha) = if replay {
+                let Some(&slot) = mp.rendered_nonempty.get(&pid) else {
+                    continue;
+                };
+                (slot, 1.)
+            } else {
+                let plane_items = self
+                    .scratch_plane_items
+                    .get_mut(&pid)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                if plane_items.is_empty() {
+                    continue;
+                }
+
+                // Fast-cull check: if a plane has a non-inverse `alpha` filter referencing an unrendered
+                // `render_source` (and no `icon=` mask), skip rendering the plane completely!
+                let mut masked_empty = false;
+                if let Some(master) = &pm {
+                    for f in &master.filters {
+                        if f.filter_type.as_deref() == Some("alpha") && f.icon.is_none() {
+                            if let Some(rs) = f.render_source.as_deref() {
+                                let inverse = (f.flags.unwrap_or(0) & 1) != 0;
+                                let resolved = resolve_named_target_slot(mp, rs);
+                                if resolved.is_none() && !inverse {
+                                    masked_empty = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if masked_empty {
+                    self.scratch_plane_items.insert(pid, plane_items);
+                    continue;
+                }
+
+                let is_active_game_plate = active_game_plate == Some(pid);
+                let ded_slot = mp.target_slot_map.get(&pid).copied();
+                let has_post = pm.as_ref().is_some_and(|m| {
+                    plane_has_active_filters(&m.filters, reduce_plane_filters)
+                        || m.transform.is_some()
+                        || m.color.is_some()
+                });
+                let direct_to_ded = ded_slot.is_some()
+                    && pm_alpha >= 0.999
+                    && !(lighting_plane_id == Some(pid)
+                        && (settings.smooth_lighting || gi_enabled))
+                    && !has_post
+                    && !(is_active_game_plate
+                        && (gi_enabled || has_fog || settings.post_enabled()));
+
+                let depth_base = scratch_base + 2;
+                let initial_slot = if direct_to_ded {
+                    ded_slot.unwrap()
+                } else {
+                    depth_base
+                };
+
+                let rendered = self.execute_plane_items(
+                    device,
+                    queue,
+                    encoder,
+                    assets,
+                    &plane_items,
+                    initial_slot,
+                    0,
+                    scratch_base,
+                    depth_cap,
+                    logical_size,
+                    use_linear,
+                    None,
+                    mp,
+                    post_slot_cursor,
+                    color_slot_cursor,
+                    draw_calls,
+                    sprite_draw_calls,
+                );
+                // Put items back into scratch map to preserve Vec allocations across frames.
+                self.scratch_plane_items.insert(pid, plane_items);
+
+                if !rendered {
+                    continue;
+                }
+
+                let mut plane_cur = initial_slot;
+                if lighting_plane_id == Some(pid) && (settings.smooth_lighting || gi_enabled) {
+                    let raw = scratch_base + 2 + (depth_cap + 1) * 3;
+                    let src = BgTexKey::PlaneTarget(initial_slot);
+                    let mut u = PostUniformRaw {
+                        logical_size,
+                        offset_xy: [0.; 2],
+                        p0: [COMPOSITE_MODE_DIRECT_COPY, 1., 0., 0.],
+                        p1: [0.; 4],
+                        color: [1.; 4],
+                    };
+                    // Legacy GPU peak extraction needs the original unsmoothed
+                    // light field. Explicit EXT2 emitters still use it for GI.
+                    if gi_enabled {
+                        let pipe = self.composite_pipeline.clone();
+                        self.draw_fx(
+                            device,
+                            encoder,
+                            &pipe,
+                            src,
+                            src,
+                            BgTexKey::PlaneTarget(raw),
+                            u,
+                            false,
+                            post_slot_cursor,
+                            draw_calls,
+                        );
+                        mp.raw_light = Some(raw);
+                    }
+                    if settings.smooth_lighting {
+                        let walls = self.cached_fog_grid.is_some();
+                        if walls {
+                            self.sync_fog_texture(device, queue);
+                        }
+                        u.p0[0] = u8::from(walls) as f32;
+                        u.offset_xy = self
+                            .raster_motion(camera.camera_offset_at(now_ms, self.anim.world_time()))
+                            .camera;
+                        let dst = depth_base + 1;
+                        let pipe = self.world_pipe(device, "fs_smooth_light");
+                        self.draw_fx(
+                            device,
+                            encoder,
+                            &pipe,
+                            src,
+                            if walls { BgTexKey::Fog } else { src },
+                            BgTexKey::PlaneTarget(dst),
+                            u,
+                            true,
+                            post_slot_cursor,
+                            draw_calls,
+                        );
+                        plane_cur = dst;
+                    }
+                }
+                if let Some(master) = &pm {
+                    let plane_cm = master.color.map(|m| ColorMatrixGpu::from_byond_matrix(&m));
+                    if plane_has_active_filters(&master.filters, reduce_plane_filters)
+                        || plane_cm.is_some()
+                    {
+                        let Some(filtered_slot) = self.execute_filter_chain(
+                            device,
+                            queue,
+                            encoder,
+                            assets,
+                            plane_cur,
+                            depth_base,
+                            scratch_base,
+                            &master.filters,
+                            plane_cm,
+                            true,
+                            reduce_plane_filters,
+                            None,
+                            None,
+                            logical_size,
+                            mp,
+                            post_slot_cursor,
+                            color_slot_cursor,
+                            draw_calls,
+                        ) else {
+                            continue;
+                        };
+                        plane_cur = filtered_slot;
+                    }
+                }
+
+                if let Some(tr) = pm.as_ref().and_then(|m| m.transform) {
+                    let dst = if plane_cur == depth_base {
+                        depth_base + 1
+                    } else {
+                        depth_base
+                    };
+                    let u = build_transformed_relay_uniform_aa(
+                        logical_size,
+                        [0.; 2],
+                        logical_size.map(|v| v * 0.5),
+                        Some(tr),
+                        pm_alpha,
+                        use_linear,
+                    );
+                    self.ensure_transformed_relay_pipeline(device, 0);
+                    let pipe = self.transformed_relay_pipelines[0]
+                        .as_ref()
+                        .unwrap()
+                        .clone();
+                    let key = BgTexKey::PlaneTarget(plane_cur);
+                    self.draw_fx(
+                        device,
+                        encoder,
+                        &pipe,
+                        key,
+                        key,
+                        BgTexKey::PlaneTarget(dst),
+                        u,
+                        use_linear,
+                        post_slot_cursor,
+                        draw_calls,
+                    );
+                    plane_cur = dst;
+                    pm_alpha = 1.;
+                }
+
+                // World-only Radiance Cascades 2D GI & GPU 2D DDA Fog-of-War on tg's `*Game rendering plate`:
+                // Runs strictly BEFORE the game plate is snapshotted and relayed beneath HUD / screen planes!
+                if is_active_game_plate && (gi_enabled || has_fog || settings.post_enabled()) {
+                    if gi_enabled {
+                        let rc_t0 = Instant::now();
+                        let grid = self.radiance_grid(view, camera, extras, now_ms, settings);
+                        let alt_slot = if plane_cur == depth_base {
+                            depth_base + 1
+                        } else {
+                            depth_base
+                        };
+                        let lighting_slot = mp.raw_light.or_else(|| {
+                            lighting_plane_id.and_then(|lp| mp.rendered_nonempty.get(&lp).copied())
+                        });
+                        let emissive_slot =
+                            emissive_plane_id.and_then(|ep| mp.rendered_nonempty.get(&ep).copied());
+                        let src_view = &self.plane_targets[plane_cur].view;
+                        let dst_view = &self.plane_targets[alt_slot].view;
+                        let lighting_view = lighting_slot.map(|s| &self.plane_targets[s].view);
+                        let emissive_view = emissive_slot.map(|s| &self.plane_targets[s].view);
+                        let shader = &self.shader_module;
+                        let rc_pass = self.radiance_cascades.get_or_insert_with(|| {
+                            RadianceCascadesPass::new(device, shader, TARGET_FORMAT)
+                        });
+                        self.reuse_static_gi = rc_pass.execute_with_scene(
+                            device,
+                            queue,
+                            encoder,
+                            &grid,
+                            src_view,
+                            dst_view,
+                            lighting_view,
+                            emissive_view,
+                            true,
+                            logical_size,
+                            settings.gi_intensity,
+                        );
+                        self.rc_grid.cached = Some(grid);
+                        plane_cur = alt_slot;
+                        *draw_calls += 1;
+                        *rc_encode_ms = rc_t0.elapsed().as_secs_f32() * 1000.0;
+                        *world_fx_applied = true;
+                    }
+                    if settings.post_enabled() {
+                        let dst = if plane_cur == depth_base {
+                            depth_base + 1
+                        } else {
+                            depth_base
+                        };
+                        self.world_post(
+                            device,
+                            encoder,
+                            settings,
+                            logical_size,
+                            BgTexKey::PlaneTarget(plane_cur),
+                            emissive_plane_id.and_then(|p| mp.rendered_nonempty.get(&p).copied()),
+                            BgTexKey::PlaneTarget(dst),
+                            post_slot_cursor,
+                            draw_calls,
+                        );
+                        plane_cur = dst;
+                        *world_fx_applied = true;
+                    }
+                    if has_fog && self.cached_fog_grid.is_some() {
+                        let eye_tile = camera.eye_grid_pos(now_ms);
+                        let q_cam = self
+                            .raster_motion(camera.camera_offset_at(now_ms, self.anim.world_time()))
+                            .camera;
+                        let alt_slot = if plane_cur == depth_base {
+                            depth_base + 1
+                        } else {
+                            depth_base
+                        };
+                        if self.encode_two_pass_fog(
+                            device,
+                            queue,
+                            encoder,
+                            BgTexKey::PlaneTarget(plane_cur),
+                            BgTexKey::PlaneTarget(alt_slot),
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            logical_size,
+                            q_cam,
+                            eye_tile,
+                            post_slot_cursor,
+                            draw_calls,
+                        ) {
+                            plane_cur = alt_slot;
+                            *fog_active = true;
+                            *world_fx_applied = true;
+                        }
+                    }
+                }
+
+                // Snapshot into `ded_slot` if this plane is referenced as a `render_target`.
+                if let Some(ds) = ded_slot {
+                    if plane_cur != ds {
+                        let offset = self.stage_post_slot(
+                            post_slot_cursor,
+                            PostUniformRaw {
+                                logical_size,
+                                offset_xy: [0.0, 0.0],
+                                p0: [COMPOSITE_MODE_DIRECT_COPY, pm_alpha, 0.0, 0.0],
+                                p1: [0.0; 4],
+                                color: [1.0; 4],
+                            },
+                        );
+                        let src_key = BgTexKey::PlaneTarget(plane_cur);
+                        self.ensure_post_bg(device, src_key, src_key);
+                        let bg = &self.cached_post_bgs[&(src_key, src_key)];
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_ss13_target_snapshot"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[ds].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(&self.composite_pipeline);
+                        rpass.set_bind_group(0, bg, &[offset]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+                    mp.rendered_nonempty.insert(pid, ds);
+                    // Unambiguous plane names resolve via rendered_nonempty.
+                    if let Some(rt) = pm
+                        .as_ref()
+                        .and_then(|m| m.render_target.as_ref())
+                        .filter(|name| mp.sprite_target_names.contains(*name))
+                    {
+                        mp.named_target_slots.insert(rt.clone(), ds);
+                        mp.named_target_origins.insert(rt.clone(), [0.0, 0.0]);
+                    }
+                }
+
+                if mp.referenced_targets.contains(&pid) {
+                    continue;
+                }
+                (plane_cur, pm_alpha)
+            };
+            // Composite visible non-star plane onto `scene_target_key` using hardware ROP blending.
+            {
+                let blend_mode = pm.as_ref().map_or(0, |m| m.blend_mode);
+                let pipe_idx = blend_mode_pipeline_index(blend_mode) as usize;
+                let offset = self.stage_post_slot(
+                    post_slot_cursor,
+                    PostUniformRaw {
+                        logical_size,
+                        offset_xy: [0.0, 0.0],
+                        p0: [COMPOSITE_MODE_DIRECT_COPY, pm_alpha, 0.0, 0.0],
+                        p1: [0.0; 4],
+                        color: [1.0; 4],
+                    },
+                );
+                let src_key = BgTexKey::PlaneTarget(plane_cur);
+                self.ensure_post_bg(device, src_key, src_key);
+                let bg = &self.cached_post_bgs[&(src_key, src_key)];
+                let load_op = if *scene_cleared {
+                    wgpu::LoadOp::Load
+                } else {
+                    *scene_cleared = true;
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                };
+                let scene_view = self.resolve_bg_tex_view(scene_target_key);
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_ss13_plane_hw_composite"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: load_op,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
+                rpass.set_bind_group(0, bg, &[offset]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+            }
+        }
+    }
+
+    /// Recursively execute `PlaneDrawItem`s (`Sprites`, positioned/transformed `Relay`s, and nested
+    /// `KEEP_TOGETHER`/filtered/targeted `Group`s) into `dst_slot`. Returns `true` if anything drew.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_plane_items(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &AssetManager,
+        items: &[PlaneDrawItem],
+        dst_slot: usize,
+        depth: usize,
+        scratch_base: usize,
+        depth_cap: usize,
+        logical_size: [f32; 2],
+        use_linear: bool,
+        scissor: Option<[u32; 4]>,
+        mp: &mut MultiPlaneScratch,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+        sprite_draw_calls: &mut usize,
+    ) -> bool {
+        let mut dst_cleared = false;
+        let depth_base = scratch_base + 2;
+        let relay_cm_slot = depth_base + depth.min(depth_cap) * 3 + 2;
+
+        // Pass 0: Pre-render `*`-star sprite target producers on this plane (e.g. `GLOB.starlight_objects[1]`
+        // on `LIGHTING_PLANE` with `screen = true`, producing `*space_overlay_target0`) BEFORE same-plane
+        // consumers (`GLOB.starlight_overlays[1]` with `screen = false`) read from them. Eliminates
+        // same-plane read-before-write & previous-frame slot-churn flicker during smooth-camera glides.
+        for item in items {
+            if let PlaneDrawItem::Group(group) = item {
+                if group
+                    .target
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with('*') && !mp.rendered_sprite_targets.contains(t))
+                {
+                    self.execute_group_item(
+                        device,
+                        queue,
+                        encoder,
+                        assets,
+                        group,
+                        dst_slot,
+                        &mut dst_cleared,
+                        depth,
+                        scratch_base,
+                        depth_cap,
+                        logical_size,
+                        use_linear,
+                        mp,
+                        post_slot_cursor,
+                        color_slot_cursor,
+                        draw_calls,
+                        sprite_draw_calls,
+                    );
+                }
+            }
+        }
+
+        let item_count = items.len();
+        let mut i = 0usize;
+
+        while i < item_count {
+            match &items[i] {
+                PlaneDrawItem::Sprites { .. } => {
+                    let start = i;
+                    while i < item_count && matches!(items[i], PlaneDrawItem::Sprites { .. }) {
+                        i += 1;
+                    }
+                    let load_op = if dst_cleared {
+                        wgpu::LoadOp::Load
+                    } else {
+                        dst_cleared = true;
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    };
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_ss13_plane_sprites"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[dst_slot].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: load_op,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, &self.atlas_scene_bg, &[]);
+                    let mut cur_linear: Option<bool> = None;
+                    for item in &items[start..i] {
+                        if let PlaneDrawItem::Sprites {
+                            blend_bucket,
+                            range,
+                        } = item
+                        {
+                            let force_nearest = (*blend_bucket & BLEND_BUCKET_FORCE_NEAREST) != 0;
+                            let pipe_idx = (*blend_bucket & !BLEND_BUCKET_FORCE_NEAREST) as usize;
+                            let want_linear = use_linear && !force_nearest;
+                            if cur_linear != Some(want_linear) {
+                                rpass.set_bind_group(
+                                    1,
+                                    self.mega_atlas.bind_group(want_linear),
+                                    &[],
+                                );
+                                cur_linear = Some(want_linear);
+                            }
+                            rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
+                            rpass.draw(0..6, range.clone());
+                            *draw_calls += 1;
+                            *sprite_draw_calls += 1;
+                        }
+                    }
+                }
+                PlaneDrawItem::Relay {
+                    source_target,
+                    blend,
+                    alpha,
+                    composed_cm,
+                    offset_xy,
+                    pivot,
+                    transform,
+                    is_fullscreen,
+                } => {
+                    i += 1;
+                    let Some(src_slot) = resolve_named_target_slot(mp, source_target) else {
+                        continue;
+                    };
+                    let src_origin = mp
+                        .named_target_origins
+                        .get(source_target)
+                        .copied()
+                        .unwrap_or([0.0, 0.0]);
+
+                    let mut eff_src_slot = src_slot;
+                    if let Some(run) = composed_cm {
+                        for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
+                            let dst = if eff_src_slot == relay_cm_slot {
+                                scratch_base
+                            } else {
+                                relay_cm_slot
+                            };
+                            let cm_off = self.stage_plane_color_slot(
+                                color_slot_cursor,
+                                cm_gpu,
+                                idx != 0,
+                                idx + 1 < run.as_slice().len(),
+                            );
+                            let src_key = BgTexKey::PlaneTarget(eff_src_slot);
+                            self.ensure_plane_color_bg(device, src_key);
+                            let cm_bg = &self.cached_plane_color_bgs[&src_key];
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_ss13_relay_color_matrix"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &self.plane_targets[dst].view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            rpass.set_pipeline(&self.plane_color_pipeline);
+                            rpass.set_bind_group(0, cm_bg, &[cm_off]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                            eff_src_slot = dst;
+                        }
+                    }
+
+                    let delta = [offset_xy[0] - src_origin[0], offset_xy[1] - src_origin[1]];
+                    let direct_fullscreen = *is_fullscreen
+                        && delta[0].abs() < 0.01
+                        && delta[1].abs() < 0.01
+                        && transform.is_none();
+
+                    let src_key = BgTexKey::PlaneTarget(eff_src_slot);
+                    let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
+                    let load_op = if dst_cleared {
+                        wgpu::LoadOp::Load
+                    } else {
+                        dst_cleared = true;
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    };
+
+                    if direct_fullscreen {
+                        let offset = self.stage_post_slot(
+                            post_slot_cursor,
+                            PostUniformRaw {
+                                logical_size,
+                                offset_xy: [0.0, 0.0],
+                                p0: [COMPOSITE_MODE_DIRECT_COPY, *alpha, 0.0, 0.0],
+                                p1: [0.0; 4],
+                                color: [1.0; 4],
+                            },
+                        );
+                        self.ensure_post_bg(device, src_key, src_key);
+                        let bg = &self.cached_post_bgs[&(src_key, src_key)];
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_ss13_relay_hw_composite"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[dst_slot].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: load_op,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
+                        rpass.set_bind_group(0, bg, &[offset]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    } else {
+                        let eff_pivot = if mp.named_target_origins.contains_key(source_target)
+                            && !mp.target_to_plane.get(source_target).is_some_and(|pid| {
+                                self.cached_plane_masters
+                                    .get(pid)
+                                    .and_then(|m| m.render_target.as_deref())
+                                    == Some(source_target.as_str())
+                            }) {
+                            // Sprite target pivot around its source origin + 16px
+                            [src_origin[0] + 16.0, src_origin[1] + 16.0]
+                        } else {
+                            *pivot
+                        };
+                        let u = build_transformed_relay_uniform_aa(
+                            logical_size,
+                            delta,
+                            eff_pivot,
+                            *transform,
+                            *alpha,
+                            use_linear,
+                        );
+                        let offset = self.stage_post_slot(post_slot_cursor, u);
+                        self.ensure_transformed_relay_pipeline(device, pipe_idx);
+                        let bg = if use_linear {
+                            self.ensure_post_bg_linear(device, src_key, src_key);
+                            &self.cached_post_linear_bgs[&(src_key, src_key)]
+                        } else {
+                            self.ensure_post_bg(device, src_key, src_key);
+                            &self.cached_post_bgs[&(src_key, src_key)]
+                        };
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_ss13_relay_transformed_composite"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[dst_slot].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: load_op,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.transformed_relay_pipelines[pipe_idx]
+                                .as_ref()
+                                .expect("transformed_relay_pipeline ensured"),
+                        );
+                        rpass.set_bind_group(0, bg, &[offset]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+                }
+                PlaneDrawItem::Group(group) => {
+                    i += 1;
+                    if group.target.as_deref().is_some_and(|t| {
+                        t.starts_with('*') && mp.rendered_sprite_targets.contains(t)
+                    }) {
+                        continue;
+                    }
+                    self.execute_group_item(
+                        device,
+                        queue,
+                        encoder,
+                        assets,
+                        group,
+                        dst_slot,
+                        &mut dst_cleared,
+                        depth,
+                        scratch_base,
+                        depth_cap,
+                        logical_size,
+                        use_linear,
+                        mp,
+                        post_slot_cursor,
+                        color_slot_cursor,
+                        draw_calls,
+                        sprite_draw_calls,
+                    );
+                }
+            }
+        }
+        dst_cleared
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_group_item(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &AssetManager,
+        group: &PlaneGroupItem,
+        dst_slot: usize,
+        dst_cleared: &mut bool,
+        depth: usize,
+        scratch_base: usize,
+        depth_cap: usize,
+        logical_size: [f32; 2],
+        use_linear: bool,
+        mp: &mut MultiPlaneScratch,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+        sprite_draw_calls: &mut usize,
+    ) {
+        if group.alpha <= 0.0 {
+            return;
+        }
+        // Compute tight padded physical scissor rect for this `KEEP_TOGETHER` / filtered group:
+        // cuts per-sprite filtered group GPU fragment work by 50x-200x and culls offscreen groups!
+        let out_w = self.output_target.width.max(1);
+        let out_h = self.output_target.height.max(1);
+        let group_scissor: Option<[u32; 4]> =
+            compute_group_logical_aabb(group, &self.scratch_instances)
+                .map(|aabb| logical_aabb_to_scissor_rect(aabb, logical_size, out_w, out_h));
+        if let Some([_, _, sw, sh]) = group_scissor {
+            if (sw == 0 || sh == 0) && group.target.is_none() {
+                return;
+            }
+        }
+        let active_scissor = group_scissor.filter(|&[_, _, sw, sh]| sw > 0 && sh > 0);
+        let child_depth = (depth + 1).min(depth_cap);
+        let depth_base = scratch_base + 2;
+        let child_base = depth_base + child_depth * 3;
+        let rendered = self.execute_plane_items(
+            device,
+            queue,
+            encoder,
+            assets,
+            &group.items,
+            child_base,
+            child_depth,
+            scratch_base,
+            depth_cap,
+            logical_size,
+            use_linear,
+            active_scissor,
+            mp,
+            post_slot_cursor,
+            color_slot_cursor,
+            draw_calls,
+            sprite_draw_calls,
+        );
+        if !rendered && group.filters.is_empty() {
+            return;
+        }
+        // If a filter like `rays` / `layer` operates on an empty group, ensure cleared.
+        if !rendered {
+            let _clr = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_empty_group_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.plane_targets[child_base].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+
+        let mut grp_cur = child_base;
+        let grp_s0 = child_base;
+        let grp_s1 = child_base + 1;
+        let next_grp_alt = |c: usize| -> usize { if c == grp_s0 { grp_s1 } else { grp_s0 } };
+        let mut group_alpha_applied = false;
+        let mut group_transform_applied = false;
+
+        // BYOND & Web appearance evaluation order:
+        //   1. Render group items (already in `grp_cur = child_base`)
+        //   2. Apply appearance color matrix (`group.composed_cm`)
+        //   3. If `group.filters` is non-empty: apply `group.alpha` and `group.transform`
+        //      BEFORE filters so filters run in final transformed space, anchored at
+        //      `Some(filter_origin)` (`group.pivot`) instead of viewport center.
+        if let Some(run) = &group.composed_cm {
+            for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
+                let alt = next_grp_alt(grp_cur);
+                let offset = self.stage_plane_color_slot(
+                    color_slot_cursor,
+                    cm_gpu,
+                    idx != 0,
+                    idx + 1 < run.as_slice().len(),
+                );
+                let src_key = BgTexKey::PlaneTarget(grp_cur);
+                self.ensure_plane_color_bg(device, src_key);
+                let bg = &self.cached_plane_color_bgs[&src_key];
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_group_color_matrix"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.plane_targets[alt].view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rpass.set_pipeline(&self.plane_color_pipeline);
+                if let Some([sx, sy, sw, sh]) = active_scissor {
+                    rpass.set_scissor_rect(sx, sy, sw, sh);
+                }
+                rpass.set_bind_group(0, bg, &[offset]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+                grp_cur = alt;
+            }
+        }
+
+        if !group.filters.is_empty() {
+            if group.transform.is_some() || group.alpha < 0.999 {
+                let alt = next_grp_alt(grp_cur);
+                let src_key = BgTexKey::PlaneTarget(grp_cur);
+                let use_tr = group.transform.is_some();
+                let offset = if use_tr {
+                    self.stage_post_slot(
+                        post_slot_cursor,
+                        build_transformed_relay_uniform_aa(
+                            logical_size,
+                            [0.0, 0.0],
+                            group.pivot,
+                            group.transform,
+                            group.alpha,
+                            use_linear,
+                        ),
+                    )
+                } else {
+                    self.stage_post_slot(
+                        post_slot_cursor,
+                        PostUniformRaw {
+                            logical_size,
+                            offset_xy: [0.0, 0.0],
+                            p0: [COMPOSITE_MODE_DIRECT_COPY, group.alpha, 0.0, 0.0],
+                            p1: [0.0; 4],
+                            color: [1.0; 4],
+                        },
+                    )
+                };
+                if use_tr {
+                    self.ensure_transformed_relay_pipeline(device, 0);
+                }
+                let bg = if use_tr && use_linear {
+                    self.ensure_post_bg_linear(device, src_key, src_key);
+                    &self.cached_post_linear_bgs[&(src_key, src_key)]
+                } else {
+                    self.ensure_post_bg(device, src_key, src_key);
+                    &self.cached_post_bgs[&(src_key, src_key)]
+                };
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_group_pre_filter_transform"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.plane_targets[alt].view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                if use_tr {
+                    rpass.set_pipeline(
+                        self.transformed_relay_pipelines[0]
+                            .as_ref()
+                            .expect("transformed_relay_pipeline[0] ensured"),
+                    );
+                } else {
+                    rpass.set_pipeline(&self.composite_pipeline);
+                }
+                if let Some([sx, sy, sw, sh]) = active_scissor {
+                    rpass.set_scissor_rect(sx, sy, sw, sh);
+                }
+                rpass.set_bind_group(0, bg, &[offset]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+                grp_cur = alt;
+                group_alpha_applied = true;
+                group_transform_applied = true;
+            }
+
+            let filter_origin = match group.transform {
+                Some(tr) if group_transform_applied => {
+                    [group.pivot[0] + tr[2], group.pivot[1] + tr[5]]
+                }
+                _ => group.pivot,
+            };
+            let Some(filtered_slot) = self.execute_filter_chain(
+                device,
+                queue,
+                encoder,
+                assets,
+                grp_cur,
+                child_base,
+                scratch_base,
+                &group.filters,
+                None,
+                false,
+                false,
+                Some(filter_origin),
+                active_scissor,
+                logical_size,
+                mp,
+                post_slot_cursor,
+                color_slot_cursor,
+                draw_calls,
+            ) else {
+                return;
+            };
+            grp_cur = filtered_slot;
+        }
+
+        let final_alpha = if group_alpha_applied {
+            1.0
+        } else {
+            group.alpha
+        };
+        let final_transform = if group_transform_applied {
+            None
+        } else {
+            group.transform
+        };
+
+        // Publish to dedicated sprite render target slot if `render_target` is set!
+        let mut is_star_target = false;
+        if let Some(tname) = &group.target {
+            is_star_target = tname.starts_with('*');
+            if let Some(&tslot) = mp.sprite_target_slots.get(tname) {
+                let src_key = BgTexKey::PlaneTarget(grp_cur);
+                let use_tr = final_transform.is_some();
+                let offset = if use_tr {
+                    self.stage_post_slot(
+                        post_slot_cursor,
+                        build_transformed_relay_uniform_aa(
+                            logical_size,
+                            [0.0, 0.0],
+                            group.pivot,
+                            final_transform,
+                            final_alpha,
+                            use_linear,
+                        ),
+                    )
+                } else {
+                    self.stage_post_slot(
+                        post_slot_cursor,
+                        PostUniformRaw {
+                            logical_size,
+                            offset_xy: [0.0, 0.0],
+                            p0: [COMPOSITE_MODE_DIRECT_COPY, final_alpha, 0.0, 0.0],
+                            p1: [0.0; 4],
+                            color: [1.0; 4],
+                        },
+                    )
+                };
+                if use_tr {
+                    self.ensure_transformed_relay_pipeline(device, 0);
+                }
+                let bg = if use_tr && use_linear {
+                    self.ensure_post_bg_linear(device, src_key, src_key);
+                    &self.cached_post_linear_bgs[&(src_key, src_key)]
+                } else {
+                    self.ensure_post_bg(device, src_key, src_key);
+                    &self.cached_post_bgs[&(src_key, src_key)]
+                };
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_ss13_sprite_target_snapshot"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.plane_targets[tslot].view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                if use_tr {
+                    rpass.set_pipeline(
+                        self.transformed_relay_pipelines[0]
+                            .as_ref()
+                            .expect("transformed_relay_pipeline[0] ensured"),
+                    );
+                } else {
+                    rpass.set_pipeline(&self.composite_pipeline);
+                }
+                if let Some([sx, sy, sw, sh]) = active_scissor {
+                    rpass.set_scissor_rect(sx, sy, sw, sh);
+                }
+                rpass.set_bind_group(0, bg, &[offset]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+                mp.named_target_slots.insert(tname.clone(), tslot);
+                mp.named_target_origins
+                    .insert(tname.clone(), group.origin_xy);
+                if is_star_target {
+                    mp.rendered_sprite_targets.insert(tname.clone());
+                }
+            }
+        }
+
+        if is_star_target {
+            return;
+        }
+
+        // Composite the finished `KEEP_TOGETHER` / filtered group into `dst_slot`!
+        let src_key = BgTexKey::PlaneTarget(grp_cur);
+        let pipe_idx = blend_mode_pipeline_index(group.blend) as usize;
+        let load_op = if *dst_cleared {
+            wgpu::LoadOp::Load
+        } else {
+            *dst_cleared = true;
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+
+        if final_transform.is_some() {
+            let offset = self.stage_post_slot(
+                post_slot_cursor,
+                build_transformed_relay_uniform_aa(
+                    logical_size,
+                    [0.0, 0.0],
+                    group.pivot,
+                    final_transform,
+                    final_alpha,
+                    use_linear,
+                ),
+            );
+            self.ensure_transformed_relay_pipeline(device, pipe_idx);
+            let bg = if use_linear {
+                self.ensure_post_bg_linear(device, src_key, src_key);
+                &self.cached_post_linear_bgs[&(src_key, src_key)]
+            } else {
+                self.ensure_post_bg(device, src_key, src_key);
+                &self.cached_post_bgs[&(src_key, src_key)]
+            };
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_group_transformed_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.plane_targets[dst_slot].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(
+                self.transformed_relay_pipelines[pipe_idx]
+                    .as_ref()
+                    .expect("transformed_relay_pipeline ensured"),
+            );
+            if let Some([sx, sy, sw, sh]) = active_scissor {
+                rpass.set_scissor_rect(sx, sy, sw, sh);
+            }
+            rpass.set_bind_group(0, bg, &[offset]);
+            rpass.draw(0..4, 0..1);
+            *draw_calls += 1;
+        } else {
+            let offset = self.stage_post_slot(
+                post_slot_cursor,
+                PostUniformRaw {
+                    logical_size,
+                    offset_xy: [0.0, 0.0],
+                    p0: [COMPOSITE_MODE_DIRECT_COPY, final_alpha, 0.0, 0.0],
+                    p1: [0.0; 4],
+                    color: [1.0; 4],
+                },
+            );
+            self.ensure_post_bg(device, src_key, src_key);
+            let bg = &self.cached_post_bgs[&(src_key, src_key)];
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_ss13_group_hw_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.plane_targets[dst_slot].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
+            if let Some([sx, sy, sw, sh]) = active_scissor {
+                rpass.set_scissor_rect(sx, sy, sw, sh);
+            }
+            rpass.set_bind_group(0, bg, &[offset]);
+            rpass.draw(0..4, 0..1);
+            *draw_calls += 1;
+        }
+    }
+
+    /// Execute ALL 14 BYOND appearance filters + optional trailing 4×5 color matrix on a plane or
+    /// `KEEP_TOGETHER`/sprite surface using disjoint 2-slot ping-pong (`level_base..level_base+2`)
+    /// plus 2 shared non-recursive filter scratch slots (`filter_scratch_base..filter_scratch_base+2`).
+    /// `filter_origin` is `Some(group.pivot)` for sprite/group filters (anchoring spatial filters
+    /// on the sprite center instead of viewport center) and `None` for plane masters.
+    /// Returns `Some(final_slot)` or `None` if an `alpha` mask culled the surface to empty.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_filter_chain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &AssetManager,
+        initial_slot: usize,
+        level_base: usize,
+        filter_scratch_base: usize,
+        filters: &[AppearanceFilter],
+        leading_cm: Option<ColorMatrixGpu>,
+        is_plane: bool,
+        reduce_plane_filters: bool,
+        filter_origin: Option<[f32; 2]>,
+        scissor: Option<[u32; 4]>,
+        logical_size: [f32; 2],
+        mp: &MultiPlaneScratch,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+    ) -> Option<usize> {
+        let mut cur = initial_slot;
+        let s0 = level_base;
+        let s1 = level_base + 1;
+        let s2 = filter_scratch_base;
+        let s3 = filter_scratch_base + 1;
+        let next_alt = |c: usize| -> usize { if c == s0 { s1 } else { s0 } };
+        let origin_shift = filter_origin_shift(logical_size, filter_origin);
+
+        // Look ahead to the next effective pass. Skipped cosmetic passes and
+        // malformed colors must not discard a straight-RGBA intermediate.
+        let mut passes = filters
+            .iter()
+            .filter_map(|f| {
+                let kind = f.filter_type.as_deref()?;
+                if is_plane && should_skip_plane_filter(kind, reduce_plane_filters) {
+                    return None;
+                }
+                let color = if kind == "color" {
+                    Some(build_color_filter_uniform(f)?)
+                } else {
+                    None
+                };
+                Some((kind, f, color))
+            })
+            .peekable();
+        if let Some(cm_gpu) = leading_cm {
+            let alt = next_alt(cur);
+            let offset = self.stage_plane_color_slot(
+                color_slot_cursor,
+                cm_gpu,
+                false,
+                passes.peek().is_some_and(|(_, _, color)| color.is_some()),
+            );
+            let src_key = BgTexKey::PlaneTarget(cur);
+            self.ensure_plane_color_bg(device, src_key);
+            let bg = &self.cached_plane_color_bgs[&src_key];
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dmrun_filter_leading_cm"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.plane_targets[alt].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.plane_color_pipeline);
+            if let Some([sx, sy, sw, sh]) = scissor {
+                rpass.set_scissor_rect(sx, sy, sw, sh);
+            }
+            rpass.set_bind_group(0, bg, &[offset]);
+            rpass.draw(0..4, 0..1);
+            *draw_calls += 1;
+            cur = alt;
+        }
+
+        let mut straight = leading_cm.is_some();
+        while let Some((kind, f, color)) = passes.next() {
+            let straight_in = straight;
+            straight = false;
+            let alt = next_alt(cur);
+            match kind {
+                "alpha" => {
+                    let flags = f.flags.unwrap_or(0);
+                    let inverse = (flags & 1) != 0;
+                    let (mask_res, is_icon_source): (Option<(BgTexKey, [f32; 2])>, bool) =
+                        if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                            (
+                                resolve_named_target_slot(mp, rs)
+                                    .map(|slot| (BgTexKey::PlaneTarget(slot), logical_size)),
+                                false,
+                            )
+                        } else if let Some(icon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
+                            (
+                                self.ensure_filter_icon_texture(device, queue, assets, icon),
+                                true,
+                            )
+                        } else {
+                            continue;
+                        };
+                    let Some((mask_key, mask_size)) = mask_res else {
+                        if !inverse {
+                            return None;
+                        }
+                        continue;
+                    };
+                    let mask_shift = if is_icon_source {
+                        origin_shift
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_alpha_mask_uniform(logical_size, f, mask_size, mask_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_post_bg(device, src_key, mask_key);
+                    let bg = &self.cached_post_bgs[&(src_key, mask_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_alpha"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&self.alpha_mask_pipeline);
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "color" => {
+                    let Some(mut u) = color else {
+                        continue;
+                    };
+                    straight = passes.peek().is_some_and(|(_, _, color)| color.is_some());
+                    u.params[1] = u8::from(straight_in) as f32;
+                    u.params[2] = u8::from(straight) as f32;
+                    let offset = self.stage_color_filter_slot(color_slot_cursor, u);
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_color_filter_pipeline(device);
+                    self.ensure_color_filter_bg(device, src_key);
+                    let bg = &self.cached_color_filter_bgs[&src_key];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_color"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(
+                        self.color_filter_pipeline
+                            .as_ref()
+                            .expect("color_filter_pipeline ensured"),
+                    );
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "blur" => {
+                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0));
+                    if kernel.radius == 0 {
+                        continue;
+                    }
+                    self.ensure_blur_pipeline(device);
+                    // Pass 1: Horizontal (`cur` -> `s2`)
+                    let off_h = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_blur_uniform(logical_size, kernel, 0),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_post_bg(device, src_key, src_key);
+                    let bg_h = &self.cached_post_bgs[&(src_key, src_key)];
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_blur_h"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[s2].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
+                        );
+                        if let Some([sx, sy, sw, sh]) = scissor {
+                            rpass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                        rpass.set_bind_group(0, bg_h, &[off_h]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+                    // Pass 2: Vertical (`s2` -> `alt`)
+                    let off_v = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_blur_uniform(logical_size, kernel, 1),
+                    );
+                    let s2_key = BgTexKey::PlaneTarget(s2);
+                    self.ensure_post_bg(device, s2_key, s2_key);
+                    let bg_v = &self.cached_post_bgs[&(s2_key, s2_key)];
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_blur_v"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[alt].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
+                        );
+                        if let Some([sx, sy, sw, sh]) = scissor {
+                            rpass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                        rpass.set_bind_group(0, bg_v, &[off_v]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+                    cur = alt;
+                }
+                "drop_shadow" => {
+                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0));
+                    let dilate_r = f.offset.unwrap_or(0.0).max(0.0).round().min(12.0) as u32;
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_drop_shadow_pipeline(device);
+
+                    // Optional Pass 0: Circular alpha dilation (`cur` -> `s2`)
+                    let blur_in = if dilate_r > 0 {
+                        let off_d = self.stage_post_slot(
+                            post_slot_cursor,
+                            build_drop_shadow_uniform(logical_size, f, kernel, 0, Some(dilate_r)),
+                        );
+                        self.ensure_post_bg(device, src_key, src_key);
+                        let bg_d = &self.cached_post_bgs[&(src_key, src_key)];
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_shadow_dilate"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[s2].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.drop_shadow_pipeline
+                                .as_ref()
+                                .expect("drop_shadow_pipeline ensured"),
+                        );
+                        if let Some([sx, sy, sw, sh]) = scissor {
+                            rpass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                        rpass.set_bind_group(0, bg_d, &[off_d]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                        BgTexKey::PlaneTarget(s2)
+                    } else {
+                        src_key
+                    };
+
+                    // Pass 1: Horizontal alpha blur (`blur_in` -> `s3`)
+                    let off_h = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_drop_shadow_uniform(logical_size, f, kernel, 1, None),
+                    );
+                    self.ensure_post_bg(device, blur_in, src_key);
+                    let bg_h = &self.cached_post_bgs[&(blur_in, src_key)];
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_shadow_h"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[s3].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.drop_shadow_pipeline
+                                .as_ref()
+                                .expect("drop_shadow_pipeline ensured"),
+                        );
+                        if let Some([sx, sy, sw, sh]) = scissor {
+                            rpass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                        rpass.set_bind_group(0, bg_h, &[off_h]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+
+                    // Pass 2: Vertical alpha blur + offset + composite behind `aux = cur` (`s3`, `cur` -> `alt`)
+                    let off_v = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_drop_shadow_uniform(logical_size, f, kernel, 2, None),
+                    );
+                    let s3_key = BgTexKey::PlaneTarget(s3);
+                    self.ensure_post_bg(device, s3_key, src_key);
+                    let bg_v = &self.cached_post_bgs[&(s3_key, src_key)];
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_shadow_v_comp"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[alt].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.drop_shadow_pipeline
+                                .as_ref()
+                                .expect("drop_shadow_pipeline ensured"),
+                        );
+                        if let Some([sx, sy, sw, sh]) = scissor {
+                            rpass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                        rpass.set_bind_group(0, bg_v, &[off_v]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+                    cur = alt;
+                }
+                "outline" => {
+                    let offset = self
+                        .stage_post_slot(post_slot_cursor, build_outline_uniform(logical_size, f));
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_outline_pipeline(device);
+                    self.ensure_post_bg(device, src_key, src_key);
+                    let bg = &self.cached_post_bgs[&(src_key, src_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_outline"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(
+                        self.outline_pipeline
+                            .as_ref()
+                            .expect("outline_pipeline ensured"),
+                    );
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "bloom" => {
+                    if f.alpha.is_some_and(|a| a <= 0.) {
+                        continue;
+                    }
+                    let thresh = parse_bloom_threshold(f);
+                    let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
+                    let out_w = self.output_target.width.max(1);
+                    let out_h = self.output_target.height.max(1);
+                    let down_ratio = (hw as f32 / logical_size[0].max(1.0))
+                        .min(hh as f32 / logical_size[1].max(1.0))
+                        .clamp(0.15, 1.0);
+                    let extract_r = f.offset.unwrap_or(0.0).max(0.).round().min(12.0);
+                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0) * down_ratio);
+                    let glow_alpha = (f.alpha.unwrap_or(255.0) / 255.0).clamp(0.0, 1.0);
+                    let glow_only = (f.flags.unwrap_or(0) & 1) != 0;
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    let half0_key = BgTexKey::FilterHalf(0);
+                    let half1_key = BgTexKey::FilterHalf(1);
+                    let half_scissor = scissor.and_then(|[sx, sy, sw, sh]| {
+                        let rx = hw as f32 / out_w as f32;
+                        let ry = hh as f32 / out_h as f32;
+                        let hx0 = ((sx as f32) * rx).floor().max(0.0) as u32;
+                        let hy0 = ((sy as f32) * ry).floor().max(0.0) as u32;
+                        let hx1 = ((((sx + sw) as f32) * rx).ceil() as u32)
+                            .saturating_add(1)
+                            .min(hw);
+                        let hy1 = ((((sy + sh) as f32) * ry).ceil() as u32)
+                            .saturating_add(1)
+                            .min(hh);
+                        let hx0 = hx0.saturating_sub(1).min(hx1);
+                        let hy0 = hy0.saturating_sub(1).min(hy1);
+                        let hsw = hx1.saturating_sub(hx0);
+                        let hsh = hy1.saturating_sub(hy0);
+                        (hsw > 0 && hsh > 0).then_some([hx0, hy0, hsw, hsh])
+                    });
+                    self.ensure_bloom_extract_pipeline(device);
+                    self.ensure_bloom_composite_pipeline(device);
+                    if kernel.radius > 0 {
+                        self.ensure_blur_pipeline(device);
+                    }
+
+                    // Pass 0: Threshold + circular extract into half-res target (`cur` -> `half[0]`)
+                    let off_ext = self.stage_post_slot(
+                        post_slot_cursor,
+                        PostUniformRaw {
+                            logical_size,
+                            offset_xy: [0.0, 0.0],
+                            p0: [thresh[0], thresh[1], thresh[2], extract_r],
+                            p1: [0.0; 4],
+                            color: [1.0; 4],
+                        },
+                    );
+                    self.ensure_post_bg(device, src_key, src_key);
+                    let bg_ext = &self.cached_post_bgs[&(src_key, src_key)];
+                    {
+                        let half_view = &self
+                            .filter_half_targets
+                            .as_ref()
+                            .expect("filter_half_targets ensured")[0]
+                            .view;
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_bloom_extract"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: half_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.bloom_extract_pipeline
+                                .as_ref()
+                                .expect("bloom_extract_pipeline ensured"),
+                        );
+                        if let Some([hx, hy, hsw, hsh]) = half_scissor {
+                            rpass.set_scissor_rect(hx, hy, hsw, hsh);
+                        }
+                        rpass.set_bind_group(0, bg_ext, &[off_ext]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+
+                    // Pass 1 & 2: Separable Gaussian blur on compact half-res targets (`half[0]` -> `half[1]` -> `half[0]`)
+                    if kernel.radius > 0 {
+                        let off_h = self.stage_post_slot(
+                            post_slot_cursor,
+                            build_blur_uniform([hw as f32, hh as f32], kernel, 0),
+                        );
+                        self.ensure_post_bg(device, half0_key, half0_key);
+                        let bg_h = &self.cached_post_bgs[&(half0_key, half0_key)];
+                        {
+                            let half1_view = &self
+                                .filter_half_targets
+                                .as_ref()
+                                .expect("filter_half_targets ensured")[1]
+                                .view;
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_bloom_h"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: half1_view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            rpass.set_pipeline(
+                                self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
+                            );
+                            if let Some([hx, hy, hsw, hsh]) = half_scissor {
+                                rpass.set_scissor_rect(hx, hy, hsw, hsh);
+                            }
+                            rpass.set_bind_group(0, bg_h, &[off_h]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                        }
+                        let off_v = self.stage_post_slot(
+                            post_slot_cursor,
+                            build_blur_uniform([hw as f32, hh as f32], kernel, 1),
+                        );
+                        self.ensure_post_bg(device, half1_key, half1_key);
+                        let bg_v = &self.cached_post_bgs[&(half1_key, half1_key)];
+                        {
+                            let half0_view = &self
+                                .filter_half_targets
+                                .as_ref()
+                                .expect("filter_half_targets ensured")[0]
+                                .view;
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_bloom_v"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: half0_view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            rpass.set_pipeline(
+                                self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
+                            );
+                            if let Some([hx, hy, hsw, hsh]) = half_scissor {
+                                rpass.set_scissor_rect(hx, hy, hsw, hsh);
+                            }
+                            rpass.set_bind_group(0, bg_v, &[off_v]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                        }
+                    }
+
+                    // Pass 3: Additive bilinear-upsampled bloom composite (`half[0]` over `aux = cur` -> `alt`)
+                    let off_comp = self.stage_post_slot(
+                        post_slot_cursor,
+                        PostUniformRaw {
+                            logical_size,
+                            offset_xy: [0.0, 0.0],
+                            p0: [glow_alpha, if glow_only { 1.0 } else { 0.0 }, 0.0, 0.0],
+                            p1: [0.0; 4],
+                            color: [1.0; 4],
+                        },
+                    );
+                    self.ensure_post_bg_linear(device, half0_key, src_key);
+                    let bg_c = &self.cached_post_linear_bgs[&(half0_key, src_key)];
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_filter_bloom_comp"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[alt].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(
+                            self.bloom_composite_pipeline
+                                .as_ref()
+                                .expect("bloom_composite_pipeline ensured"),
+                        );
+                        if let Some([sx, sy, sw, sh]) = scissor {
+                            rpass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                        rpass.set_bind_group(0, bg_c, &[off_comp]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                    }
+                    cur = alt;
+                }
+                "displace" => {
+                    let (mask_res, is_icon_source): (Option<(BgTexKey, [f32; 2])>, bool) =
+                        if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                            (
+                                resolve_named_target_slot(mp, rs)
+                                    .map(|slot| (BgTexKey::PlaneTarget(slot), logical_size)),
+                                false,
+                            )
+                        } else if let Some(icon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
+                            (
+                                self.ensure_filter_icon_texture(device, queue, assets, icon),
+                                true,
+                            )
+                        } else {
+                            (None, false)
+                        };
+                    let Some((mask_key, mask_size)) = mask_res else {
+                        continue;
+                    };
+                    let mask_shift = if is_icon_source {
+                        origin_shift
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_displace_uniform(logical_size, f, mask_size, mask_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_displace_pipeline(device);
+                    self.ensure_post_bg_linear(device, src_key, mask_key);
+                    let bg = &self.cached_post_linear_bgs[&(src_key, mask_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_displace"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(
+                        self.displace_pipeline
+                            .as_ref()
+                            .expect("displace_pipeline ensured"),
+                    );
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "wave" => {
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_wave_uniform(logical_size, f, origin_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_wave_pipeline(device);
+                    self.ensure_post_bg_linear(device, src_key, src_key);
+                    let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_wave"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(self.wave_pipeline.as_ref().expect("wave_pipeline ensured"));
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "ripple" => {
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_ripple_uniform(logical_size, f, origin_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_ripple_pipeline(device);
+                    self.ensure_post_bg_linear(device, src_key, src_key);
+                    let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_ripple"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(
+                        self.ripple_pipeline
+                            .as_ref()
+                            .expect("ripple_pipeline ensured"),
+                    );
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "rays" => {
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_rays_uniform(logical_size, f, is_plane, origin_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_rays_pipeline(device);
+                    self.ensure_post_bg(device, src_key, src_key);
+                    let bg = &self.cached_post_bgs[&(src_key, src_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_rays"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(self.rays_pipeline.as_ref().expect("rays_pipeline ensured"));
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "layer" => {
+                    let (layer_res, is_icon_source): (Option<(BgTexKey, [f32; 2])>, bool) =
+                        if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                            (
+                                resolve_named_target_slot(mp, rs)
+                                    .map(|slot| (BgTexKey::PlaneTarget(slot), logical_size)),
+                                false,
+                            )
+                        } else if let Some(icon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
+                            (
+                                self.ensure_filter_icon_texture(device, queue, assets, icon),
+                                true,
+                            )
+                        } else {
+                            (None, false)
+                        };
+                    let Some((layer_key, layer_size)) = layer_res else {
+                        continue;
+                    };
+                    let layer_shift = if is_icon_source {
+                        origin_shift
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_layer_filter_uniform(logical_size, f, layer_size, layer_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_layer_filter_pipeline(device);
+                    self.ensure_post_bg_linear(device, src_key, layer_key);
+                    let bg = &self.cached_post_linear_bgs[&(src_key, layer_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_layer"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(
+                        self.layer_filter_pipeline
+                            .as_ref()
+                            .expect("layer_filter_pipeline ensured"),
+                    );
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                "angular_blur" | "radial_blur" | "motion_blur" => {
+                    let mode = match kind {
+                        "angular_blur" => 0,
+                        "radial_blur" => 1,
+                        _ => 2,
+                    };
+                    let offset = self.stage_post_slot(
+                        post_slot_cursor,
+                        build_directional_blur_uniform(logical_size, f, mode, origin_shift),
+                    );
+                    let src_key = BgTexKey::PlaneTarget(cur);
+                    self.ensure_directional_blur_pipeline(device);
+                    self.ensure_post_bg_linear(device, src_key, src_key);
+                    let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("dmrun_filter_dir_blur"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.plane_targets[alt].view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(
+                        self.directional_blur_pipeline
+                            .as_ref()
+                            .expect("directional_blur_pipeline ensured"),
+                    );
+                    if let Some([sx, sy, sw, sh]) = scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    }
+                    rpass.set_bind_group(0, bg, &[offset]);
+                    rpass.draw(0..4, 0..1);
+                    *draw_calls += 1;
+                    cur = alt;
+                }
+                _ => {}
+            }
+        }
+
+        Some(cur)
+    }
+}

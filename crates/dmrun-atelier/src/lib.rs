@@ -1,6 +1,7 @@
 //! Pure-Rust DMRun Atelier engines: lossless BYOND DMI codec, GAGS previewer, and DMM inspector.
 
 pub mod base64;
+mod cache;
 pub mod dmi_codec;
 mod dmm_edit;
 pub mod dmm_inspector;

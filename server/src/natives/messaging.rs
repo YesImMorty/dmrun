@@ -103,6 +103,7 @@ impl Vm {
 
     pub fn output(&mut self, target: &Value, msg: &Value) {
         let is_ui_directive = matches!(msg, Value::Text(t) if t.flat().starts_with(UI_MARK));
+        if self.standby_mode && matches!(target,Value::Resource(_)|Value::WorldLog){return}
         if let Value::Resource(path) = target {
             if is_ui_directive {
                 return;
@@ -128,6 +129,16 @@ impl Vm {
         }
         if matches!(msg, Value::Null) {
             return;
+        }
+        let origin=crate::replay_visual::origin(target);
+        let public=target.as_ref()==Some(self.world) || origin.is_some();
+        if crate::replay_visual::recording() && !is_ui_directive && matches!(msg,Value::Text(_)){
+            let text=text::strip_markers(&self.flat(msg)).to_string();
+            let mut item=serde_json::json!({"text":text,"vis":if public{"public"}else{"admin"}});
+            if let Some((x,y,z))=origin.or_else(||target.as_ref().and_then(|id|self.coords(id))){
+                item["x"]=x.into();item["y"]=y.into();item["z"]=z.into();
+            }
+            crate::replay_visual::event("chat",item);
         }
         let mut clients = Vec::new();
         self.collect_recipients(target, &mut clients, 0);
@@ -155,6 +166,15 @@ impl Vm {
                 // BYOND's /sound vars as the client plays them (see playSound in main.ts).
                 let cue = serde_json::to_string(&BrowserSound { file: &file, vars: &o.vars })
                     .expect("serializing a sound cue to a string");
+                if crate::replay_visual::recording(){
+                    if let Ok(mut s)=serde_json::from_str::<serde_json::Value>(&cue){
+                        s["vis"]=if public{"public"}else{"admin"}.into();
+                        if let Some((x,y,z))=origin{
+                            s["x"]=x.into();s["y"]=y.into();s["z"]=z.into();
+                        }
+                        crate::replay_visual::event("sounds",s);
+                    }
+                }
                 if let [c] = clients.as_slice() {
                     if let Some(cl) = self.clients.get(c).filter(|cl| cl.native.is_none()) {
                         let _ = cl.out.send(cue);

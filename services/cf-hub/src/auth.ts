@@ -12,6 +12,7 @@
 //   POST /api/v1/auth/byond/redeem
 //   POST /api/v1/auth/byond/bind-dmrun
 
+import { consumeWindow, readBoundedJson } from "./bounded.ts";
 import {
   bytesToHex,
   constantTimeEqualString,
@@ -83,11 +84,6 @@ interface ByondAuthTicketRow {
   expires_at_ms: number;
 }
 
-interface RateLimitRow {
-  count: number;
-  window_start_ms: number;
-}
-
 export interface AuthUserSummary {
   id: string;
   key: string;
@@ -155,76 +151,12 @@ export function extractBearerToken(request: Request): string | null {
   return token && token.length > 0 ? token : null;
 }
 
-async function readBoundedAuthBytes(request: Request): Promise<Uint8Array | null> {
-  const contentLength = request.headers.get("Content-Length");
-  if (contentLength) {
-    const declared = Number.parseInt(contentLength, 10);
-    if (Number.isFinite(declared) && declared > MAX_AUTH_BODY_BYTES) {
-      return null;
-    }
-  }
-  const reader = request.body?.getReader();
-  if (!reader) return new Uint8Array(0);
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > MAX_AUTH_BODY_BYTES) {
-          await reader.cancel();
-          return null;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
+export function readBoundedAuthJson(request: Request) {
+  return readBoundedJson(request, MAX_AUTH_BODY_BYTES);
 }
 
-export async function readBoundedAuthJson(request: Request): Promise<Record<string, unknown> | null> {
-  const merged = await readBoundedAuthBytes(request);
-  if (!merged || merged.byteLength === 0) return null;
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(merged));
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export async function readOptionalBoundedAuthJson(
-  request: Request,
-): Promise<Record<string, unknown> | null> {
-  const merged = await readBoundedAuthBytes(request);
-  if (!merged) return null;
-  if (merged.byteLength === 0) return {};
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(merged).trim();
-    if (text.length === 0) return {};
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+export function readOptionalBoundedAuthJson(request: Request) {
+  return readBoundedJson(request, MAX_AUTH_BODY_BYTES, true);
 }
 
 export function normalizeEmail(raw: unknown): string | null {
@@ -420,35 +352,7 @@ export async function consumeAuthRateLimit(
   windowMs: number,
 ): Promise<{ allowed: true } | { allowed: false; retryAfterSecs: number }> {
   const key = `${bucket}:${ipHash}`;
-  const existing = await env.DB.prepare(
-    "SELECT count, window_start_ms FROM rate_limits WHERE key = ?1",
-  )
-    .bind(key)
-    .first<RateLimitRow>();
-
-  if (existing && nowMs - existing.window_start_ms < windowMs && existing.count >= maxPerWindow) {
-    const remainingMs = existing.window_start_ms + windowMs - nowMs;
-    const retryAfterSecs = Math.max(1, Math.ceil(remainingMs / 1000));
-    return { allowed: false, retryAfterSecs };
-  }
-
-  await env.DB.prepare(
-    `INSERT INTO rate_limits (key, count, window_start_ms)
-     VALUES (?1, 1, ?2)
-     ON CONFLICT(key) DO UPDATE SET
-       count = CASE
-         WHEN ?2 - rate_limits.window_start_ms >= ?3 THEN 1
-         ELSE rate_limits.count + 1
-       END,
-       window_start_ms = CASE
-         WHEN ?2 - rate_limits.window_start_ms >= ?3 THEN ?2
-         ELSE rate_limits.window_start_ms
-       END`,
-  )
-    .bind(key, nowMs, windowMs)
-    .run();
-
-  return { allowed: true };
+  return consumeWindow(env.DB, key, nowMs, maxPerWindow, windowMs);
 }
 
 async function dispatchVerificationEmail(
@@ -485,15 +389,14 @@ async function dispatchVerificationEmail(
         text,
       }),
     });
+    await response.body?.cancel().catch(() => {});
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => "");
       console.error(
         JSON.stringify({
           message: "resend_dispatch_failed",
           status: response.status,
           purpose,
           from,
-          detail: errorBody.slice(0, 300),
         }),
       );
       return { delivered: false };
@@ -701,9 +604,13 @@ function isChinaMirrorRequest(request: Request | undefined, env?: HubEnv): boole
     }
   })();
   if (cnOriginHost) {
-    for (const h of ["X-Forwarded-Host", "Host", "Origin", "Referer"]) {
-      const v = (request.headers.get(h) ?? "").toLowerCase();
-      if (v.includes(cnOriginHost)) return true;
+    if (new URL(request.url).hostname === cnOriginHost) return true;
+    for (const h of ["Origin", "Referer"]) {
+      const value = request.headers.get(h);
+      if (!value) continue;
+      try {
+        if (new URL(value).hostname === cnOriginHost) return true;
+      } catch { /* Ignore malformed routing hints. */ }
     }
   }
   const cf = (request as Request & { cf?: { country?: string } }).cf;

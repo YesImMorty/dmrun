@@ -201,7 +201,7 @@ pub(super) fn collect(
                 invisibility: 0,
                 mouse_track: false,
                 mouse_flags: 0,
-                name: String::new(),
+                revision: 0,
                 dir: 2,
                 appearance: 0,
                 app_json,

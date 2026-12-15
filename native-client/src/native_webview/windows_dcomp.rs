@@ -1052,7 +1052,13 @@ fn finish_composition_setup(
     }));
     let mut nav_start_token = 0i64;
     unsafe {
-        let _ = webview.add_NavigationStarting(&nav_start_handler, &mut nav_start_token);
+        webview
+            .add_NavigationStarting(&nav_start_handler, &mut nav_start_token)
+            .map_err(|e| format!("Register NavigationStarting: {e}"))?;
+        let mut frame_token = 0i64;
+        webview
+            .add_FrameNavigationStarting(&nav_start_handler, &mut frame_token)
+            .map_err(|e| format!("Register FrameNavigationStarting: {e}"))?;
     }
 
     // Track WebView2 cursor changes so winit mirrors hand/text/resize cursors seamlessly.

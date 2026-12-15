@@ -88,12 +88,9 @@ pub fn parse_bloom_threshold(f: &AppearanceFilter) -> [f32; 3] {
             [rgba[0], rgba[1], rgba[2]]
         }
         ThresholdValue::Num(n) => {
-            let v = if *n > 1.0 {
-                (*n / 255.0).clamp(0.0, 1.0)
-            } else {
-                n.clamp(0.0, 1.0)
-            };
-            [v, v, v]
+            // Numeric thresholds are packed colors, even when the high bytes are zero.
+            let rgb = n.abs() as u32;
+            [16, 8, 0].map(|shift| ((rgb >> shift) & 255u32) as f32 / 255.)
         }
     }
 }
@@ -507,5 +504,20 @@ mod tests {
             build_directional_blur_uniform(logical, &f_xy, 2, shift).offset_xy,
             [4.0, -6.0]
         );
+    }
+}
+
+#[test]
+fn packed_bloom_threshold_preserves_leading_zeroes() {
+    for (n, expected) in [
+        (255., [0., 0., 1.]),
+        (-65535., [0., 1., 1.]),
+        (16711680., [1., 0., 0.]),
+    ] {
+        let f = AppearanceFilter {
+            threshold: Some(ThresholdValue::Num(n)),
+            ..Default::default()
+        };
+        assert_eq!(parse_bloom_threshold(&f), expected);
     }
 }

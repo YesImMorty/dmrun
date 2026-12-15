@@ -168,10 +168,29 @@ impl YieldCtx {
     }
 }
 
-const STACK_SIZE: usize = 64 << 20;
+fn stack_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let mb = crate::settings::env_var("DMRUN_FIBER_STACK_MB").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|n| (1..=256).contains(n))
+            .unwrap_or(4);
+        mb << 20
+    })
+}
+
+pub(crate) enum Entry {
+    Spawn(u64),
+    Task(Task),
+}
+
+#[derive(Default)]
+pub(crate) struct SchedulerScratch {
+    due: Vec<(f32, u64, Entry)>,
+    slots: crate::fast::HashMap<u64, usize>,
+}
 // Nested asynchronous DM calls commonly finish in the same input turn. Keep
 // a small number of unwound mappings so their committed pages can be reused.
-const SPARE_STACK_LIMIT: usize = 8;
+const SPARE_STACK_LIMIT: usize = 64;
 
 #[inline(never)]
 fn park(vm: &mut Vm, y: *const Yielder<TaskTurn, TaskDelay>, delay: TaskDelay) -> TaskTurn {
@@ -241,7 +260,7 @@ impl Vm {
         let task_id = self.task_count;
         let vm_ptr: *mut Vm = self;
         let stack = self.spare_stacks.pop()
-            .unwrap_or_else(|| DefaultStack::new(STACK_SIZE).expect("coroutine stack"));
+            .unwrap_or_else(|| DefaultStack::new(stack_size()).expect("coroutine stack"));
         let co: Co = Coroutine::with_stack(stack, move |y: &Yielder<TaskTurn, TaskDelay>, turn| {
             let vm = unsafe { &mut *vm_ptr };
             let base_depth = vm.depth;
@@ -283,7 +302,7 @@ impl Vm {
                     self.call_stack.truncate(frames);
                     self.depth = depth;
                     self.try_depth = try_depth;
-                    if p.is::<crate::WorldStopped>() {
+                    if p.is::<crate::WorldStopped>() || p.is::<crate::standby::WorldReboot>() {
                         std::panic::resume_unwind(p);
                     }
                     self.abort_savefile_task(task_id);
@@ -331,6 +350,7 @@ impl Vm {
                 if heartbeat {
                     let last = self.tasks.len() - 1;
                     self.tasks.swap(0, last);
+                    self.caches.sleeping_tasks = SleepingPrefix::default();
                 }
                 None
             }
@@ -412,7 +432,7 @@ impl Vm {
             }).collect();
             eprintln!("[sleep] tick={} delay_ds={delay_ds} stack={}", self.tick_count, stack.join(" <- "));
         }
-        self.parked.insert(ctx.id, (due, my_frames.clone()));
+        self.parked.insert(ctx.id, (due, my_frames));
         self.depth = ctx.base_depth;
         self.try_depth = ctx.base_try;
         // The frame is still alive on this task's stack while we read it.
@@ -423,17 +443,17 @@ impl Vm {
         if let Some(old) = std::mem::replace(&mut self.suspend_dot, dot) {
             self.gc_release(&old);
         }
-        let timing = (self.child_ns, self.profile.paused_ns, std::time::Instant::now());
+        let timing = (self.child_ns, self.profile.paused_ns, (self.profile.enabled || crate::interp::proc_stats_enabled()).then(Instant::now));
         let trace = crate::profiler::park_procs(ctx.id);
         let turn = park(self, ctx.y, delay);
         drop(trace);
         self.child_ns = timing.0;
-        self.profile.paused_ns = timing.1 + timing.2.elapsed().as_nanos() as u64;
+        self.profile.paused_ns = timing.1 + timing.2.map_or(0, |t| t.elapsed().as_nanos() as u64);
         if let Some(old) = self.suspend_dot.take() {
             self.gc_release(&old);
         }
         // Resumed, possibly by the scheduler at another depth.
-        self.parked.remove(&ctx.id);
+        let (_, my_frames) = self.parked.remove(&ctx.id).expect("parked task frames");
         let base = self.depth;
         let base_try = self.try_depth;
         self.depth = base + (my_depth - ctx.base_depth);
@@ -476,6 +496,14 @@ impl Vm {
     /// A signal stops the normal tick loop. Resume the world's finalizer
     /// across sleeps without running another ordinary Tick or accepting input.
     pub(crate) fn finish_world(&mut self) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_world_del())) {
+            if !payload.is::<crate::standby::WorldReboot>() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    fn run_world_del(&mut self) {
         let Some(ty) = self.find_type("/world") else { return };
         if self.find_proc(ty, "Del").is_none() { return; }
         let world = Value::Ref(self.world);
@@ -491,6 +519,7 @@ impl Vm {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_secs_f64(f64::from(delay) * 0.1));
+            self.caches.sleeping_tasks = SleepingPrefix::default();
             let task = self.tasks.swap_remove(pos);
             self.time = self.time.max(due);
             if let TimerDeadline::Tick(tick) = task.due {
@@ -516,15 +545,11 @@ impl Vm {
             return !self.continuing_pass();
         }
 
-        enum Entry {
-            Spawn(u64),
-            Task(Task),
-        }
         let now = self.time;
-        let mut due: Vec<(f32, u64, Entry)> = Vec::new();
+        let mut scratch = std::mem::take(&mut self.caches.scheduler);
+        let SchedulerScratch { due, slots } = &mut scratch;
         // Keep due spawn frames in self.spawns until their turn: an earlier
         // task can run the collector, and the detached frame is not a root.
-        let mut slots = crate::fast::HashMap::default();
         let mut sleeping = self.caches.sleeping_spawns;
         let start = sleeping.start(self.spawns.len(), self.clock_tick, self.time);
         for (index, spawn) in self.spawns.iter().enumerate().skip(start) {
@@ -538,22 +563,25 @@ impl Vm {
             }
         }
         self.caches.sleeping_spawns = sleeping;
-        let mut i = 0;
+        let mut sleepers = self.caches.sleeping_tasks;
+        let mut i = sleepers.start(self.tasks.len(), self.clock_tick, self.time);
         while i < self.tasks.len() {
             if let Some(deadline) = self.tasks[i].due.ready(self) {
                 let t = self.tasks.swap_remove(i);
                 due.push((deadline, t.seq, Entry::Task(t)));
             } else {
+                sleepers.extend(self.tasks[i].due);
                 i += 1;
             }
         }
-        due.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        self.caches.sleeping_tasks = sleepers;
+        due.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
         self.caches.timer_sample = TimerSample {
             ready: due.len(),
             skipped: start,
             late_ds: due.first().map_or(0.0, |(deadline, ..)| (now - deadline).max(0.0)),
         };
-        let mut entries = due.into_iter().peekable();
+        let mut entries = due.drain(..).peekable();
         while let Some((_, _, entry)) = entries.next() {
             let turn = TaskTurn {
                 start: self.tick_start,
@@ -585,6 +613,9 @@ impl Vm {
                 Entry::Task(t) => self.resume_sleeper(t, turn),
             }
         }
+        drop(entries);
+        debug_assert!(slots.is_empty());
+        self.caches.scheduler = scratch;
         !self.continuing_pass()
     }
 }

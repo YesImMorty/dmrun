@@ -107,10 +107,7 @@ where
         }
     }
 
-    fn consume(&mut self, token: Token) {
-        if !matches!(token, Token::DocComment(_) | Token::Punct(Punctuation::Newline | Punctuation::Tab | Punctuation::Space)) {
-            self.comment_layout = false;
-        }
+    fn consume(&mut self, token: Token) -> Option<LocatedToken> {
         match token {
             Token::Punct(Punctuation::Newline) => {
                 self.comment_layout = false;
@@ -120,24 +117,24 @@ where
                 if self.newline_location.is_none() {
                     self.newline_location = Some(self.last_location);
                 }
-                return;
+                return None;
             }
             Token::Punct(Punctuation::Tab | Punctuation::Space) => {
                 if self.comment_layout {
-                    return;
+                    return None;
                 }
                 if let Some(columns) = &mut self.line_columns {
                     *columns += 1;
                 }
-                return;
+                return None;
             }
             Token::DocComment(_) => {
                 // Preserve the pending line indentation, but do not count
                 // horizontal whitespace following the comment as indentation.
                 self.comment_layout = true;
-                return;
+                return None;
             }
-            _ => {}
+            _ => self.comment_layout = false,
         }
 
         // A physical brace controls its own line's block transition; applying
@@ -172,7 +169,13 @@ where
         }
 
         self.newline_location = None;
-        self.emit_at(self.last_location, token);
+        let token = LocatedToken::new(self.last_location, token);
+        if self.output.is_empty() {
+            Some(token)
+        } else {
+            self.output.push_back(token);
+            self.output.pop_front()
+        }
     }
 
     fn finish(&mut self) {
@@ -205,7 +208,7 @@ where
                 }
                 Some(located) => {
                     self.last_location = located.location;
-                    self.consume(located.token);
+                    if let Some(token) = self.consume(located.token) { return Some(token); }
                 }
                 None => self.finish(),
             }

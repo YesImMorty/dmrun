@@ -2,7 +2,7 @@
 
 [package]
 name = "dmrun-client"
-version = "0.1.29"
+version = "0.1.30"
 edition = "2024"
 description = "Cross-platform native Rust desktop client for DMRun / Space Station 13"
 license = "MIT"
@@ -27,7 +27,6 @@ webview = [
     "dep:gtk",
     "dep:webkit2gtk",
     "dep:webview2-com",
-    "dep:windows",
     "dep:windows-core",
 ]
 # Enable native audio playback via rodio + symphonia (requires ALSA/PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS)
@@ -79,7 +78,8 @@ webkit2gtk = { version = "2.0.1", features = ["v2_40"], optional = true }
 raw-window-handle = "0.6"
 webview2-com = { version = "0.37", optional = true }
 windows-core = { version = "0.61", optional = true }
-windows = { version = "0.61", optional = true, features = [
+windows = { version = "0.61", features = [
+    "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security",
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",

@@ -1,3 +1,4 @@
+import { studioPath } from "../paths.ts";
 import {
   action,
   api,
@@ -1767,7 +1768,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         if (
           ok &&
           multiZPreview &&
-          doc.z > 2 &&
+          doc.z === z1 + 1 && doc.z > 2 &&
           doc.zLevels.includes(z2) &&
           !doc.hasZLoaded(z2) &&
           doc.hasOpenspaceTurf(z1)
@@ -2491,7 +2492,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           const zl = Math.max(1, Math.min(16, Math.floor(zInp.valueAsNumber || 1)));
           const turf = turfInp.value.trim() || "/turf/open/space";
           const areaPath = areaInp.value.trim() || "/area/space";
-          const savePath = pathInp.value.trim();
+          const savePath = studioPath(pathInp.value);
 
           if (savePath && !api.demo) {
             await api.request("atelier/dmm/create", {
@@ -2578,7 +2579,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       const writeWsBtn = action(
         tr("saveMergedBtn"),
         async () => {
-          const rawPath = savePathInp.value.trim();
+          const rawPath = studioPath(savePathInp.value);
           if (!rawPath) {
             toast(tr("saveMergedPathHint"), true);
             return;
@@ -3651,7 +3652,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     const { hover, ghost } = buildHoverAndGhost();
     const activeSel = selection ?? (selectedTile ? { x: selectedTile.x, y: selectedTile.y, width: 1, height: 1 } : null);
 
-    renderer.render(doc, {
+    const viewport = renderer.render(doc, {
       camera,
       filter,
       grid: showGrid,
@@ -3662,9 +3663,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       ghost,
     });
 
-    if (!minimapCollapsed) {
-      const rect = canvas.getBoundingClientRect();
-      renderer.renderMinimap(minimapCanvas, doc, camera, rect.width || 640, rect.height || 480);
+    if (viewport && !minimapCollapsed) {
+      renderer.renderMinimap(minimapCanvas, doc, camera, viewport.cssW, viewport.cssH);
     }
 
     updateStatusBar();
@@ -3688,33 +3688,38 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     }
   }
 
+  function setLabel(node: HTMLElement, value: string) {
+    if (node.textContent !== value) node.textContent = value;
+  }
+
   function updateStatusBar(): void {
     const p = hoverTile ?? selectedTile;
-    coordStatus.textContent = p ? `X ${p.x}  Y ${p.y}  Z ${doc.z}` : `${doc.width}×${doc.height} Z${doc.z}`;
-    zoomLabel.textContent = `${Math.round((camera.zoom / 32) * 100)}%`;
-    backendStatus.textContent = renderer.backend.toUpperCase();
-    backendStatus.title = renderer.backend === "webgl2"
+    setLabel(coordStatus, p ? `X ${p.x}  Y ${p.y}  Z ${doc.z}` : `${doc.width}×${doc.height} Z${doc.z}`);
+    setLabel(zoomLabel, `${Math.round((camera.zoom / 32) * 100)}%`);
+    setLabel(backendStatus, renderer.backend.toUpperCase());
+    const tip = renderer.backend === "webgl2"
       ? tr("backendWebgl2Tip")
       : tr("backendCanvas2dTip");
+    if (backendStatus.title !== tip) backendStatus.title = tip;
 
     if (tool === "connect") {
       const cfg = getActiveSmartConfig();
       const layerTag = cfg.kind === "pipe" ? ` · L${cfg.pipingLayer}` : "";
-      brushStatus.textContent = `CONNECT(${cfg.kind.toUpperCase()}) · ${cfg.basePath}${layerTag}`;
+      setLabel(brushStatus, `CONNECT(${cfg.kind.toUpperCase()}) · ${cfg.basePath}${layerTag}`);
     } else if (activeStamp) {
-      brushStatus.textContent = `${tr("stamp")} (${activeStamp.length} atoms)`;
+      setLabel(brushStatus, `${tr("stamp")} (${activeStamp.length} atoms)`);
     } else {
       const d = parseNumericVar(activeBrush, "dir") ?? projectIndex?.types[activeBrush.path]?.dir ?? 2;
       const g = DIR_GLYPH[d] ?? "";
-      brushStatus.textContent = `${activeBrush.path}${g ? ` ${g}` : ""} · ${smartReplace ? "SMART" : "ADD"}`;
+      setLabel(brushStatus, `${activeBrush.path}${g ? ` ${g}` : ""} · ${smartReplace ? "SMART" : "ADD"}`);
     }
 
     const changedCount = doc.totalChangedTiles;
-    editsStatus.textContent = changedCount > 0 ? `${changedCount} Δ` : tr("editedBadge") + ": 0";
+    setLabel(editsStatus, changedCount > 0 ? `${changedCount} Δ` : tr("editedBadge") + ": 0");
     editsStatus.classList.toggle("has-edits", changedCount > 0);
 
     const st = atlas.getStats();
-    atlasStatus.textContent = `${st.sheetsLoaded} DMI · ${st.spritesCached} spr${st.pending ? ` · ${st.pending}…` : ""}`;
+    setLabel(atlasStatus, `${st.sheetsLoaded} DMI · ${st.spritesCached} spr${st.pending ? ` · ${st.pending}…` : ""}`);
   }
 
   function updateUI(): void {
@@ -3773,6 +3778,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   // --- Observers & Lifecycle ---
   const resizeObserver = new ResizeObserver(() => scheduleRender(true));
   resizeObserver.observe(canvas);
+  // Moving between displays can change DPR without changing CSS dimensions.
+  window.addEventListener("resize", () => scheduleRender(true), { signal });
+  canvas.addEventListener("webglcontextrestored", () => scheduleRender(true), { signal });
 
   const themeObserver = new MutationObserver(() => scheduleRender(false));
   themeObserver.observe(document.documentElement, {

@@ -761,6 +761,7 @@ pre {
   background: color-mix(in srgb,var(--red) 8%,transparent);
 }
 .log-output {
+  contain: layout paint;
   height: 300px;
 }
 .log-line {

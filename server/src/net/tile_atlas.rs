@@ -43,9 +43,10 @@ fn part(directory: &Path, png: &[u8]) -> Option<Part> {
     }
     let sha = http_asset::digest(png);
     let key = format!("{}:{sha}", directory.display());
-    let mut cache = PARTS.lock().unwrap();
+    let hit = PARTS.lock().unwrap().get(&key);
     // One bounded local read per source revision, including negative results.
-    let file = cache.get(&key).unwrap_or_else(|| {
+    let file = hit.unwrap_or_else(|| http_asset::singleflight(&format!("tile:{key}"), || {
+        if let Some(hit) = PARTS.lock().unwrap().get(&key) { return hit; }
         let file = super::open_regular(&directory.join(format!("{sha}.tile")))
             .ok()
             .flatten();
@@ -64,9 +65,9 @@ fn part(directory: &Path, png: &[u8]) -> Option<Part> {
             })
             .unwrap_or_default();
         let value: Arc<[u8]> = bytes.into();
-        cache.insert(key, value.clone());
+        PARTS.lock().unwrap().insert(key, value.clone());
         value
-    });
+    }));
     if !file.starts_with(b"DTP1") || !file.ends_with(&[0, 0, 255, 255]) {
         return None;
     }

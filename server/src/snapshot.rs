@@ -40,7 +40,7 @@ use crate::interp::{
 use crate::natives::{AnimStep, AnimTrack, Flick, Walk};
 use crate::tasks::TimerDeadline;
 use crate::value::{
-    DmList, EmptyListInitializer, Key, ListRef, ObjId, ProcRef, ResourceFile, SharedName, Value,
+    DmList, EmptyListInitializer, Key, ListRef, ObjId, ProcRef, ResourceFile, ResourceName, SharedName, Value,
 };
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSNAP1";
@@ -1695,7 +1695,7 @@ struct Restorer {
     strings: Vec<String>,
     sym_cache: Vec<Option<Sym>>,
     text_cache: Vec<Option<crate::text::Text>>,
-    shared_cache: Vec<Option<SharedName>>,
+    shared_cache: Vec<Option<ResourceName>>,
     lists: Vec<ListRef>,
     pointers: Vec<Option<Rc<PointerTarget>>>,
     proc_static_key_to_addr: HashMap<(u32, String, u32, u32), usize>,
@@ -1758,7 +1758,7 @@ impl Restorer {
         Ok(t)
     }
 
-    fn shared_name(&mut self, idx: u32) -> Result<SharedName> {
+    fn shared_name(&mut self, idx: u32) -> Result<ResourceName> {
         let i = idx as usize;
         if let Some(Some(s)) = self.shared_cache.get(i) {
             return Ok(s.clone());
@@ -1767,7 +1767,7 @@ impl Restorer {
             .strings
             .get(i)
             .with_context(|| format!("string pool index {idx} out of bounds"))?;
-        let sn = SharedName::from(s.as_str());
+        let sn = ResourceName::from(s.as_str());
         self.shared_cache[i] = Some(sn.clone());
         Ok(sn)
     }
@@ -1881,7 +1881,7 @@ impl Restorer {
                     Some(t) => Some(self.node_idx(vm.tree, *t)?),
                     None => None,
                 };
-                let name = self.shared_name(*name)?;
+                let name = SharedName::from(self.get_str(*name)?);
                 Value::ProcRef(Rc::new(ProcRef { ty, name, global: *global }))
             }
             SnapValue::External(a, b) => {
@@ -2001,7 +2001,7 @@ pub fn load_and_restore(
     drop(raw_payload);
     drop(bytes);
 
-    restore_heap_into_vm(vm, &header, heap, maps)
+    restore_heap_into_vm(vm, header.appearance_count, heap, Some(maps))
         .map_err(SnapshotLoadError::Invalid)?;
 
     let gc_verified = verify_restored_gc(vm)
@@ -2035,11 +2035,63 @@ pub fn load_and_restore(
     })
 }
 
+pub(crate) struct Golden {
+    pub bytes: Vec<u8>,
+    appearances: u32,
+    pub(crate) seed: Option<u64>,
+    cursor: Option<std::num::NonZeroU64>,
+}
+
+pub(crate) fn capture_in_memory(vm: &Vm) -> Result<Golden> {
+    validate_quiescent(vm)?;
+    let (heap, _, appearances) = Serializer::new(vm, HashSet::default()).capture()?;
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+    bincode::DefaultOptions::new()
+        .with_varint_encoding()
+        .with_limit(MAX_PAYLOAD_BYTES)
+        .serialize_into(&mut z, &heap)?;
+    let bytes = z.finish()?;
+    let max = crate::settings::env_var("DMRUN_WARM_STANDBY_MAX_MB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(128);
+    ensure!(
+        bytes.len() <= max.saturating_mul(1 << 20),
+        "standby image exceeds {max} MiB"
+    );
+    Ok(Golden {
+        bytes,
+        appearances,
+        seed: crate::replay::active_rng_seed(),
+        cursor: std::num::NonZeroU64::new(crate::natives::rng_cursor()),
+    })
+}
+pub(crate) fn restore_in_memory(
+    vm: &mut Vm,
+    snap: &Golden,
+    shared_resources: Option<std::sync::Arc<crate::interp::resources::CompiledResources>>,
+    fresh_rng: bool,
+) -> Result<()> {
+    let mut z = ZlibDecoder::new(snap.bytes.as_slice());
+    let heap = bincode::DefaultOptions::new()
+        .with_varint_encoding()
+        .with_limit(MAX_PAYLOAD_BYTES)
+        .deserialize_from(&mut z)?;
+    vm.compiled_resources = shared_resources;
+    restore_heap_into_vm(vm, snap.appearances, heap, None)?;
+    if fresh_rng {
+        crate::replay::seed_rng(crate::replay::generate_seed());
+    } else {
+        crate::replay::restore_snapshot_rng(snap.seed.unwrap_or(1), snap.seed.is_some(), snap.cursor);
+    }
+    Ok(())
+}
+
 fn restore_heap_into_vm(
     vm: &mut Vm,
-    header: &SnapshotHeader,
+    appearance_count:u32,
     heap: SnapshotHeapV1,
-    maps: &[PathBuf],
+    maps: Option<&[PathBuf]>,
 ) -> Result<()> {
     let mut restorer = Restorer::new(vm.tree, heap.strings, heap.lists.len(), heap.pointers.len());
     let mut visiting = vec![false; heap.pointers.len()];
@@ -2059,11 +2111,11 @@ fn restore_heap_into_vm(
                 Some(t) => Some(restorer.node_idx(vm.tree, t)?),
                 None => None,
             };
-            let name = restorer.shared_name(name_idx)?;
+            let name = SharedName::from(restorer.get_str(name_idx)?);
             prefs.intern(&Rc::new(ProcRef { ty, name, global }));
         }
     }
-    vm.snapshot_declared_resources(maps)?;
+    if let Some(maps)=maps {vm.snapshot_declared_resources(maps)?;}
 
     // 2. Restore list metadata flags first (pass 1), then items & assoc (pass 2).
     for (idx, snap_list) in heap.lists.iter().enumerate() {
@@ -2122,7 +2174,7 @@ fn restore_heap_into_vm(
                         Some(t) => Some(restorer.node_idx(vm.tree, *t)?),
                         None => None,
                     };
-                    let name = restorer.shared_name(*name)?;
+                    let name = SharedName::from(restorer.get_str(*name)?);
                     Key::Proc(Rc::new(ProcRef { ty, name, global: *global }))
                 }
                 SnapAssocKey::RawLog => Key::Log,
@@ -2174,12 +2226,15 @@ fn restore_heap_into_vm(
     // 4. Reconstruct all live Obj slots + TurfGrid.
     let total_slots = heap.total_slots as usize;
     ensure!(total_slots >= 1, "snapshot has 0 object slots");
+    if let Some(counts) = &mut vm.flight_counts {
+        *counts = Default::default();
+    }
     vm.objs.clear();
     vm.objs.resize_with(total_slots, || None);
     vm.grid = Default::default();
 
     let mut defaults_cache: HashMap<u32, Rc<TypeDefaults>> = HashMap::default();
-    let mut appearance_ids: Vec<ObjId> = Vec::with_capacity(header.appearance_count as usize);
+    let mut appearance_ids: Vec<ObjId> = Vec::with_capacity(appearance_count as usize);
 
     for snap_obj in &heap.objs {
         let id = ObjId(snap_obj.id);
@@ -2231,6 +2286,9 @@ fn restore_heap_into_vm(
         }
         if kind == Kind::Appearance {
             appearance_ids.push(id);
+        }
+        if let Some(counts) = &mut vm.flight_counts {
+            counts.add(obj.ty.index());
         }
         vm.objs[snap_obj.id as usize] = Some(Box::new(obj));
     }
@@ -2676,6 +2734,11 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
                 rebuilt.insert(key, id);
             }
         }
+        if let Some(counts) = &mut vm.flight_counts {
+            for obj in vm.objs[saved_objs_len..].iter().flatten() {
+                counts.remove(obj.ty.index());
+            }
+        }
         vm.objs.truncate(saved_objs_len);
     }
 
@@ -2883,7 +2946,7 @@ mod tests {
                 FastHashMap::default(),
             );
             for path in &declared {
-                let name = SharedName::from(path.as_str());
+                let name = ResourceName::from(path.as_str());
                 vm.resource_refs.get_mut().intern(&name);
             }
             vm.headless = true;

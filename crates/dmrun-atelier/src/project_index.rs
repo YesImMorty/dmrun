@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::cache::Cache;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
@@ -149,27 +149,16 @@ struct FileStamp {
 }
 
 struct CachedProject {
-    workspace_root: PathBuf,
     dme_rel: String,
     dme_rel_dir: String,
-    dme_stamp: Option<FileStamp>,
-    dmrun_json_stamp: Option<FileStamp>,
-    last_used: AtomicU64,
     tree: Arc<ObjectTree>,
     index_json: Arc<Vec<u8>>,
     snapshot: OnceLock<Arc<ProjectIndexSnapshot>>,
 }
 
-static PROJECT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedProject>>>> = OnceLock::new();
-static LRU_CLOCK: AtomicU64 = AtomicU64::new(1);
-
-fn project_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CachedProject>>> {
-    PROJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn next_lru_tick() -> u64 {
-    LRU_CLOCK.fetch_add(1, Ordering::Relaxed)
-}
+type ProjectStamp = (PathBuf, Option<FileStamp>, Option<FileStamp>);
+static PROJECT_CACHE: LazyLock<Cache<PathBuf, ProjectStamp, CachedProject>> =
+    LazyLock::new(|| Cache::new(MAX_CACHED_PROJECTS));
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -514,52 +503,12 @@ fn load_or_build_project(
     let dme_stamp = file_stamp(&canon_dme);
     let dmrun_json_stamp = dmrun_json.as_deref().and_then(file_stamp);
 
-    if !force_refresh {
-        let guard = project_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get(&canon_dme) {
-            if entry.workspace_root == canon_ws
-                && entry.dme_stamp == dme_stamp
-                && entry.dmrun_json_stamp == dmrun_json_stamp
-            {
-                entry.last_used.store(next_lru_tick(), Ordering::Relaxed);
-                return Ok(Arc::clone(entry));
-            }
-        }
-    }
-
-    let built = Arc::new(build_project(
-        workspace_root,
-        &canon_ws,
-        &canon_dme,
-        &dme_rel,
-        dme_dir,
-        dmrun_json.as_deref(),
-        dme_stamp,
-        dmrun_json_stamp,
-    )?);
-
-    {
-        let mut guard = project_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains_key(&canon_dme) && guard.len() >= MAX_CACHED_PROJECTS {
-            if let Some(victim) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&victim);
-            }
-        }
-        guard.insert(canon_dme, Arc::clone(&built));
-    }
-
-    Ok(built)
+    let stamp = (canon_ws.clone(), dme_stamp, dmrun_json_stamp);
+    PROJECT_CACHE.load(&canon_dme, stamp, force_refresh, || {
+        build_project(workspace_root, &canon_ws, &canon_dme, &dme_rel, dme_dir, dmrun_json.as_deref())
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_project(
     workspace_root: &Path,
     canon_ws: &Path,
@@ -567,8 +516,6 @@ fn build_project(
     dme_rel: &str,
     dme_dir: &Path,
     dmrun_json: Option<&Path>,
-    dme_stamp: Option<FileStamp>,
-    dmrun_json_stamp: Option<FileStamp>,
 ) -> Result<CachedProject> {
     let started = Instant::now();
     let mut warnings: Vec<String> = Vec::new();
@@ -635,12 +582,8 @@ fn build_project(
     let index_json = serde_json::to_vec(&index).context("failed to serialize project index")?;
 
     Ok(CachedProject {
-        workspace_root: canon_ws.to_path_buf(),
         dme_rel: dme_rel.to_owned(),
         dme_rel_dir,
-        dme_stamp,
-        dmrun_json_stamp,
-        last_used: AtomicU64::new(next_lru_tick()),
         tree: Arc::new(tree),
         index_json: Arc::new(index_json),
         snapshot: OnceLock::new(),
@@ -2232,7 +2175,6 @@ mod tests {
             let r = dispatch_http("GET", "/api/v1/atelier/project/index", "", b"", d.path()).unwrap();
             assert_eq!(r.status, 200);
         }
-        let guard = project_cache().lock().unwrap();
-        assert!(guard.len() <= MAX_CACHED_PROJECTS);
+        assert!(PROJECT_CACHE.len() <= MAX_CACHED_PROJECTS);
     }
 }

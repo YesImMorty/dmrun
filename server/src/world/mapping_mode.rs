@@ -547,7 +547,7 @@ fn handle_snapshot_restore(
 
     // Construct a completely fresh `Vm` first so a failed restore (missing,
     // corrupt, or stale snapshot) never mutates or corrupts the live world.
-    let mut fresh_vm = Vm::new(vm.ctx, vm.tree, vm.rsc_root.clone(), Default::default());
+    let mut fresh_vm = Vm::from_context(vm.ctx.clone(), vm.tree, vm.rsc_root.clone(), Default::default());
     fresh_vm.headless = vm.headless;
     fresh_vm.lenient = vm.lenient;
     fresh_vm.vm_enabled = vm.vm_enabled;
@@ -783,9 +783,10 @@ fn is_excluded_from_capture(vm: &Vm, id: ObjId) -> bool {
 fn mark_tile_dirty(vm: &mut Vm, xyz: Option<(i32, i32, i32)>, bump_opacity: bool) {
     if let Some(pos) = xyz {
         vm.grid.bump_chunk_rev(pos);
-    }
-    if bump_opacity {
-        vm.opacity_rev = vm.opacity_rev.wrapping_add(1);
+        if bump_opacity {
+            vm.opacity_rev = vm.opacity_rev.wrapping_add(1).max(1);
+            vm.grid.invalidate_opacity(pos, vm.opacity_rev);
+        }
     }
 }
 
@@ -1729,15 +1730,11 @@ fn handle_patch_tiles(vm: &mut Vm, edits: Vec<LiveTilePatch>) -> MappingReply {
             }
         }
 
-        vm.grid.bump_chunk_rev(pos);
+        mark_tile_dirty(vm, Some(pos), true);
         let (cx, _) = tile_to_chunk(edit.x);
         let (cy, _) = tile_to_chunk(edit.y);
         dirty_chunks.insert((edit.z, cx, cy));
         applied += 1;
-    }
-
-    if applied > 0 {
-        vm.opacity_rev = vm.opacity_rev.wrapping_add(1);
     }
 
     (

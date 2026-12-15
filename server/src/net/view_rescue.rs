@@ -15,15 +15,15 @@ static MAX_PEERS: LazyLock<usize> = LazyLock::new(|| {
     crate::settings::env_var("DMRUN_VIEW_RESCUE_MAX_PEERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(128)
+        .unwrap_or(512)
         .clamp(1, 1024)
 });
-const MAX_UNPAIRED: usize = 32;
-const MAX_PACKET: usize = 16 * 1024;
-const MAX_REPLY_BYTES: usize = 32 * 1024;
+const MAX_UNPAIRED: usize = 128;
+const MAX_PACKET: usize = 48 * 1024;
+const MAX_REPLY_BYTES: usize = 96 * 1024;
 const MAX_HISTORY_BYTES: usize = 64 * 1024;
-const HISTORY: usize = 10;
-const FRESH: Duration = Duration::from_millis(450);
+const HISTORY: usize = 24;
+const FRESH: Duration = Duration::from_millis(1000);
 const PAIR_TTL: Duration = Duration::from_secs(8);
 pub(super) const IDLE: Duration = Duration::from_secs(90);
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(35);
@@ -142,13 +142,34 @@ pub(super) struct Record {
     flushed: Instant,
 }
 
+pub(super) fn binary(bytes: &[u8], flushed: Instant, moving_view: bool) -> Option<Record> {
+    if !bytes.starts_with(b"DMRB") {
+        return None;
+    }
+    let seq = u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?);
+    let packet = (bytes.len() <= MAX_PACKET)
+        .then(|| {
+            format!(
+                r#"{{"t":"rescue_packet","seq":{seq},"packet":{{"t":"dmrb","dmrb_b64":"{}"}}}}"#,
+                crate::natives::encoding::base64(bytes)
+            )
+        })
+        .filter(|p| p.len() <= MAX_PACKET);
+    Some(Record {
+        seq,
+        packet,
+        moving_view,
+        flushed,
+    })
+}
+
 pub(super) fn wrap(seq: u32, mut packet: String, start: Instant, keep: bool, moving: bool) -> (String, Record) {
     let prefix = format!(r#"{{"t":"rescue_packet","seq":{seq},"packet":"#);
     // Only ordered views and read-only telemetry can be replayed. Events
     // with controls, side effects, or unknown types remain primary barriers.
     let kind = (keep && packet.len() + prefix.len() < MAX_PACKET).then(|| super::message_type(&packet)).flatten();
     let is_view = matches!(kind.as_deref(), Some("view" | "view_delta"));
-    let eligible = is_view || matches!(kind.as_deref(), Some("clock" | "stats"));
+    let eligible = is_view || matches!(kind.as_deref(), Some("clock" | "stats"|"server_stats"));
     packet.insert_str(0, &prefix);
     packet.push('}');
     let record = Record { seq, packet: eligible.then(|| packet.clone()), moving_view: is_view && moving, flushed: start };
@@ -419,7 +440,7 @@ mod tests {
         let now = Instant::now();
         let feed = feed(now);
         let view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(15 * 1024));
-        let long_view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(16 * 1024));
+        let long_view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(48 * 1024));
         feed.commit((1..=5).map(|seq| wrap(seq, view.clone(), now, true, true).1), now);
         assert_eq!(feed.lookup(1, now, Duration::ZERO), Lookup::Miss);
         assert!(matches!(feed.lookup(2, now, Duration::ZERO), Lookup::Ready(packets) if packets.len() == 1));
@@ -449,4 +470,23 @@ mod tests {
         assert_eq!(cursor, 4);
         assert!(*MAX_PEERS >= 1);
     }
+}
+
+#[test]
+fn binary_history_uses_dmrb_sequence() {
+    let now = Instant::now();
+    let mut packet = b"DMRB\x01\x01".to_vec();
+    packet.extend(4321u32.to_le_bytes());
+    let record = binary(&packet, now, true).unwrap();
+    let offer = Offer::new(binding("binary"), true).unwrap();
+    offer.feed.commit([record], now);
+    let Lookup::Ready(res) = offer
+        .feed
+        .lookup(4321, now + Duration::from_millis(800), Duration::ZERO)
+    else {
+        panic!()
+    };
+    let env: serde_json::Value = serde_json::from_str(&res[0]).unwrap();
+    assert_eq!(env["seq"], 4321);
+    assert_eq!(env["packet"]["dmrb_b64"], crate::natives::encoding::base64(&packet));
 }

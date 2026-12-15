@@ -32,6 +32,7 @@ export interface AppearanceFilter {
 
 /** An appearance: icon/state plus overlays (o) and underlays (u). See server/src/appearance.rs. */
 export interface App {
+  density?: boolean | number;
   i?: string; // icon
   s?: string; // icon_state
   d?: number; // Explicit direction. Omitted children inherit, roots default to SOUTH.
@@ -94,8 +95,16 @@ export interface TransportSample {
 
 interface TransportView {
   transportCapture?: number;
+  ackSeq?: number;
+  sightSolidOpaque?: string;
+  lights?: VisibleLight[];
+  eyeStepFrac?: [number, number];
+  stepSize?: number;
   transportSeq?: number;
 }
+
+export type VisibleLight = [x: number, y: number, radius: number, bulb: number,
+  r: number, g: number, b: number, direction: number, coneHalf: number];
 
 export interface ViewMsg extends TransportView {
   t: 'view';
@@ -122,6 +131,8 @@ export interface ViewMsg extends TransportView {
   sightOpaque?: string;
   /** Hex bits for solid turf-only sight-blocking opaque cells (walls only), bottom row first. */
   sightTurfOpaque?: string;
+  /** Optional bottom-up open-space mask for positional audio. */
+  vacuum?: string;
   /** BYOND mob.sight flags active on the viewer (SEE_MOBS=4, SEE_OBJS=8, SEE_TURFS=16, SEE_THRU=512). */
   sightFlags?: number;
   cz?: number;
@@ -161,6 +172,8 @@ export interface ViewDelta extends TransportView {
   sightOpaque?: string;
   /** Hex bits for solid turf-only sight-blocking opaque cells (walls only), bottom row first. */
   sightTurfOpaque?: string;
+  /** Optional bottom-up open-space mask for positional audio. */
+  vacuum?: string;
   /** BYOND mob.sight flags active on the viewer (SEE_MOBS=4, SEE_OBJS=8, SEE_TURFS=16, SEE_THRU=512). */
   sightFlags?: number;
   cz?: number;
@@ -228,6 +241,14 @@ export interface ContextItem {
   verbs: { holder: number; proc: string; name: string; cat: string }[];
 }
 
+export interface RebootMsg {
+  t: 'reboot';
+  warm?: boolean;
+  previous_boot?: number;
+  retry_after_ms?: number;
+  jitter_ms?: number;
+}
+
 export type ServerMsg =
   | { t: 'movement_transport'; capture: number; samples: TransportSample[] }
   | { t: 'popup_mode'; enabled: boolean }
@@ -244,7 +265,7 @@ export type ServerMsg =
   | { t: 'reload_assets'; paths: string[]; rev: number }
   | { t: 'reload_skin'; rev: number }
   | { t: 'reload_client'; rev: number; resume?: string }
-  | { t: 'reboot' }
+  | RebootMsg
   | { t: 'replaced' }
   | { t: 'msg'; text: string }
   | { t: 'verbs'; list: string[] }
@@ -567,10 +588,16 @@ export class DmrbDecoder {
 
   /** Synchronously decode an uncompressed `DMRB` v1 frame (used inside persistent
    * `?compress=deflate` WebSocket streams or small raw binary frames). */
-  decode(bytes: Uint8Array): ViewMsg | ViewDelta {
+  decode(bytes: Uint8Array, inflate?: (data: Uint8Array, size: number) => Uint8Array): ViewMsg | ViewDelta {
     const header = parseDmrbHeader(bytes);
     if ((header.flags & DMRB_FLAG_COMPRESSED_DEFLATE) !== 0) {
-      throw new Error('DMRB frame has FLAG_COMPRESSED_DEFLATE; use decodeAsync');
+      if (!inflate) throw new Error('DMRB frame has FLAG_COMPRESSED_DEFLATE; use decodeAsync');
+      if (bytes.length < DMRB_HEADER_LEN + 4) throw new Error('Truncated compressed DMRB header');
+      const size = new DataView(bytes.buffer, bytes.byteOffset + DMRB_HEADER_LEN, 4).getUint32(0, true);
+      if (size > DMRB_MAX_BODY_BYTES) throw new Error('Oversized DMRB body');
+      const body = inflate(bytes.subarray(DMRB_HEADER_LEN + 4), size);
+      if (body.length !== size) throw new Error('DMRB inflated length mismatch');
+      return this.decodeBody(header, body);
     }
     const body = bytes.subarray(DMRB_HEADER_LEN);
     if (body.byteLength > DMRB_MAX_BODY_BYTES) {
@@ -860,6 +887,31 @@ export class DmrbDecoder {
         if (blen > 8192) throw new Error(`DMRB sightTurfOpaque length ${blen} exceeds limit`);
         msg.sightTurfOpaque = bitmaskToHex(nibbles, cur.readSlice(blen));
       }
+    }
+
+    if (cur.pos < body.length && body[cur.pos] === 0xe2) {
+      cur.readU8();
+      const mask = cur.readU16();
+      if (mask & ~15) throw new Error('Unsupported DMRB EXT2 mask');
+      if (mask & 1) msg.ackSeq = cur.readVarU32();
+      if (mask & 2) {
+        const nibbles = cur.readVarU32(), bytes = cur.readVarU32();
+        if (bytes > 8192 || bytes !== Math.ceil(nibbles / 2)) throw new Error('Invalid DMRB solid grid');
+        msg.sightSolidOpaque = bitmaskToHex(nibbles, cur.readSlice(bytes));
+      }
+      if (mask & 4) {
+        const count = cur.readVarU32();
+        if (count > 64) throw new Error('Too many DMRB lights');
+        msg.lights = [];
+        for (let i = 0; i < count; i++) {
+          const x = cur.readF32(), y = cur.readF32(), radius = cur.readF32(), bulb = cur.readF32();
+          if (![x,y,radius,bulb].every(Number.isFinite)) throw new Error('Invalid DMRB light');
+          const r = cur.readU8(), g = cur.readU8(), b = cur.readU8();
+          cur.readU8(); // reserved
+          msg.lights.push([x,y,radius,bulb,r,g,b,cur.readI16(),cur.readU16()]);
+        }
+      }
+      if (mask & 8) msg.eyeStepFrac = [cur.readVarI32() / 16, cur.readVarI32() / 16];
     }
 
     if (cur.pos !== body.byteLength) {

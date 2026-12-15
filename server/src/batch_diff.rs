@@ -685,21 +685,31 @@ fn run_isolated_subprocess(
         fs::create_dir_all(diff_dir.join("out")).map_err(|e| e.to_string())?;
         fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
 
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::symlink;
+            #[cfg(unix)]
+            use std::os::unix::fs::symlink as stage_input;
+            // Windows symlinks may require elevated privileges. Copy into
+            // the isolated scratch directory so fixtures work unelevated.
+            #[cfg(not(unix))]
+            fn stage_input(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+                if src.as_ref().is_dir() {
+                    copy_dir_all(src.as_ref(), dst.as_ref())
+                } else {
+                    fs::copy(src, dst).map(|_| ())
+                }
+            }
             for src in shared_assets {
                 if let Some(name) = src.file_name() {
                     let dst = diff_dir.join(name);
                     if !dst.exists() {
-                        let _ = symlink(src, &dst);
+                        stage_input(src, &dst).map_err(|e| e.to_string())?;
                     }
                 }
             }
             let dme_src = fixture.join(format!("{}.dme", case.name));
             let dme_dst = diff_dir.join(format!("{}.dme", case.name));
             if !dme_dst.exists() {
-                symlink(&dme_src, &dme_dst).map_err(|e| e.to_string())?;
+                stage_input(&dme_src, &dme_dst).map_err(|e| e.to_string())?;
             }
             match case.name.as_str() {
                 "savefile_binary" => {
@@ -709,7 +719,7 @@ fn run_isolated_subprocess(
                 "sound_args" => {
                     let dst_dir = work.join("native/protocol-probe");
                     fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
-                    symlink(
+                    stage_input(
                         here.join("native/protocol-probe/beep.wav"),
                         dst_dir.join("beep.wav"),
                     )
@@ -731,7 +741,7 @@ fn run_isolated_subprocess(
                 }
                 "iconforge" | "extension_refs" => {
                     if let Some(ext) = extension_src {
-                        symlink(ext, diff_dir.join("out/librust_g.so"))
+                        stage_input(ext, diff_dir.join("out/librust_g.so"))
                             .map_err(|e| e.to_string())?;
                     }
                 }

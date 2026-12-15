@@ -26,7 +26,21 @@ fn format_desktop_exec_arg(exec_cmd: &str) -> String {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '"' | '`' | '$' | '\\' | '\'' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?' | '#' | '(' | ')'
+                    '"' | '`'
+                        | '$'
+                        | '\\'
+                        | '\''
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
                 )
         });
     if !needs_quote {
@@ -50,6 +64,13 @@ fn format_desktop_exec_arg(exec_cmd: &str) -> String {
 /// Build the exact `reg.exe` argument vectors used on Windows to register
 /// `dmrun://` and `dmruns://` under `HKCU\Software\Classes` (no admin required).
 pub fn windows_reg_commands(exe_path: &str) -> Vec<Vec<String>> {
+    let clean;
+    let exe_path = if let Some(unc) = exe_path.strip_prefix(r"\\?\UNC\") {
+        clean = format!(r"\\{unc}");
+        &clean
+    } else {
+        exe_path.strip_prefix(r"\\?\").unwrap_or(exe_path)
+    };
     let mut cmds = Vec::with_capacity(8);
     let quoted_exe = format!("\"{exe_path}\"");
     let open_cmd = format!("{quoted_exe} \"%1\"");
@@ -148,9 +169,8 @@ pub fn register_os_protocol_handler(exe_path: &Path) -> Result<String, String> {
 fn register_linux(exec_str: &str) -> Result<String, String> {
     use std::process::Command;
 
-    let data_dir = dirs::data_local_dir().ok_or_else(|| {
-        "Unable to resolve XDG local data directory (~/.local/share)".to_string()
-    })?;
+    let data_dir = dirs::data_local_dir()
+        .ok_or_else(|| "Unable to resolve XDG local data directory (~/.local/share)".to_string())?;
     let apps_dir = data_dir.join("applications");
     std::fs::create_dir_all(&apps_dir).map_err(|e| {
         format!(
@@ -219,4 +239,14 @@ fn register_windows(exec_str: &str) -> Result<String, String> {
     Ok(format!(
         "Registered HKCU\\Software\\Classes\\dmrun & dmruns -> {exec_str}"
     ))
+}
+
+#[test]
+fn registry_paths_strip_verbatim_prefixes() {
+    for (verbatim, normal) in [
+        (r"\\?\C:\Game Files\DM.exe", r"C:\Game Files\DM.exe"),
+        (r"\\?\UNC\host\share\DM.exe", r"\\host\share\DM.exe"),
+    ] {
+        assert_eq!(windows_reg_commands(verbatim), windows_reg_commands(normal));
+    }
 }

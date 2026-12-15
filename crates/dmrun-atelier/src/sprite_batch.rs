@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::cache::Cache;
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
 use anyhow::{anyhow, ensure, Result};
@@ -22,7 +22,6 @@ const MAX_REQUEST_BYTES: usize = 1 << 20;
 const MAX_CACHED_BUNDLES: usize = 128;
 const MAX_CACHED_SHEETS: usize = 32;
 const MAX_CACHED_FRAMES: usize = 4096;
-const FRAME_EVICT_BATCH: usize = 512;
 
 fn default_south_dir() -> i32 {
     2
@@ -125,15 +124,11 @@ struct FileStamp {
 }
 
 struct CachedBundle {
-    stamp: FileStamp,
-    last_used: AtomicU64,
     meta: DmiMetaResponse,
     png_base64: String,
 }
 
 struct CachedDecodedSheet {
-    stamp: FileStamp,
-    last_used: AtomicU64,
     bitmap: lodepng::Bitmap<RGBA>,
     meta: Metadata,
 }
@@ -153,29 +148,14 @@ struct CachedFrame {
     width: u32,
     height: u32,
     png_base64: String,
-    last_used: u64,
 }
 
-static BUNDLE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedBundle>>>> = OnceLock::new();
-static SHEET_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedDecodedSheet>>>> = OnceLock::new();
-static FRAME_CACHE: OnceLock<Mutex<HashMap<FrameCacheKey, CachedFrame>>> = OnceLock::new();
-static CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
-
-fn bundle_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CachedBundle>>> {
-    BUNDLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn sheet_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CachedDecodedSheet>>> {
-    SHEET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn frame_cache() -> &'static Mutex<HashMap<FrameCacheKey, CachedFrame>> {
-    FRAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn next_tick() -> u64 {
-    CACHE_CLOCK.fetch_add(1, Ordering::Relaxed)
-}
+static BUNDLE_CACHE: LazyLock<Cache<PathBuf, FileStamp, CachedBundle>> =
+    LazyLock::new(|| Cache::new(MAX_CACHED_BUNDLES));
+static SHEET_CACHE: LazyLock<Cache<PathBuf, FileStamp, CachedDecodedSheet>> =
+    LazyLock::new(|| Cache::new(MAX_CACHED_SHEETS));
+static FRAME_CACHE: LazyLock<Cache<FrameCacheKey, (), CachedFrame>> =
+    LazyLock::new(|| Cache::new(MAX_CACHED_FRAMES));
 
 fn file_stamp(path: &Path) -> Result<FileStamp> {
     let meta = std::fs::metadata(path)?;
@@ -288,132 +268,36 @@ pub fn load_dmi_bundle(workspace_root: &Path, rel_path: &str) -> Result<DmiBundl
     let stamp = file_stamp(&full)?;
     let canon = std::fs::canonicalize(&full)?;
 
-    {
-        let guard = bundle_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get(&canon) {
-            if entry.stamp == stamp {
-                entry.last_used.store(next_tick(), Ordering::Relaxed);
-                let mut meta = entry.meta.clone();
-                meta.path = rel_path.to_owned();
-                return Ok(DmiBundleResponse {
-                    path: rel_path.to_owned(),
-                    meta,
-                    png_base64: entry.png_base64.clone(),
-                });
-            }
-        }
-    }
-
-    let bytes = dm::dmi::read_png(&canon)?;
-    let meta = inspect_dmi_bytes(&bytes, rel_path)?;
-    let png_base64 = base64::encode(&bytes);
-
-    let entry = Arc::new(CachedBundle {
-        stamp,
-        last_used: AtomicU64::new(next_tick()),
-        meta: meta.clone(),
-        png_base64: png_base64.clone(),
-    });
-
-    {
-        let mut guard = bundle_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains_key(&canon) && guard.len() >= MAX_CACHED_BUNDLES {
-            if let Some(victim) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&victim);
-            }
-        }
-        guard.insert(canon, entry);
-    }
-
+    let entry = BUNDLE_CACHE.load(&canon, stamp, false, || {
+        let bytes = dm::dmi::read_png(&canon)?;
+        Ok(CachedBundle {
+            meta: inspect_dmi_bytes(&bytes, rel_path)?,
+            png_base64: base64::encode(&bytes),
+        })
+    })?;
+    let mut meta = entry.meta.clone();
+    meta.path = rel_path.to_owned();
     Ok(DmiBundleResponse {
         path: rel_path.to_owned(),
         meta,
-        png_base64,
+        png_base64: entry.png_base64.clone(),
     })
 }
 
-fn load_decoded_sheet(canon: &Path, stamp: FileStamp) -> Result<Arc<CachedDecodedSheet>> {
-    {
-        let guard = sheet_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get(canon) {
-            if entry.stamp == stamp {
-                entry.last_used.store(next_tick(), Ordering::Relaxed);
-                return Ok(Arc::clone(entry));
-            }
-        }
-    }
-
-    let bytes = dm::dmi::read_png(canon)?;
-    let (bitmap, meta) =
-        Metadata::from_bytes(&bytes).map_err(|e| anyhow!("invalid DMI/PNG data: {e}"))?;
-    let entry = Arc::new(CachedDecodedSheet {
-        stamp,
-        last_used: AtomicU64::new(next_tick()),
-        bitmap,
-        meta,
-    });
-
-    {
-        let mut guard = sheet_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains_key(canon) && guard.len() >= MAX_CACHED_SHEETS {
-            if let Some(victim) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&victim);
-            }
-        }
-        guard.insert(canon.to_path_buf(), Arc::clone(&entry));
-    }
-
-    Ok(entry)
+fn load_decoded_sheet(canon: &PathBuf, stamp: FileStamp) -> Result<Arc<CachedDecodedSheet>> {
+    SHEET_CACHE.load(canon, stamp, false, || {
+        let bytes = dm::dmi::read_png(canon)?;
+        let (bitmap, meta) =
+            Metadata::from_bytes(&bytes).map_err(|e| anyhow!("invalid DMI/PNG data: {e}"))?;
+        Ok(CachedDecodedSheet { bitmap, meta })
+    })
 }
 
-fn cache_get_frame(key: &FrameCacheKey) -> Option<(u32, u32, String)> {
-    let mut guard = frame_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = guard.get_mut(key)?;
-    entry.last_used = next_tick();
-    Some((entry.width, entry.height, entry.png_base64.clone()))
-}
-
-fn cache_put_frame(key: FrameCacheKey, width: u32, height: u32, png_base64: String) {
-    let mut guard = frame_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_FRAMES {
-        let mut by_age: Vec<(u64, FrameCacheKey)> = guard
-            .iter()
-            .map(|(k, v)| (v.last_used, k.clone()))
-            .collect();
-        by_age.sort_unstable_by_key(|(ts, _)| *ts);
-        for (_, victim) in by_age.into_iter().take(FRAME_EVICT_BATCH) {
-            guard.remove(&victim);
-        }
+fn cached_frame(key: &FrameCacheKey, build: impl FnOnce() -> Result<CachedFrame>) -> SpriteResolveItemResult {
+    match FRAME_CACHE.load(key, (), false, build) {
+        Ok(frame) => SpriteResolveItemResult::ok(frame.width, frame.height, frame.png_base64.clone()),
+        Err(err) => SpriteResolveItemResult::err(err.to_string()),
     }
-    guard.insert(
-        key,
-        CachedFrame {
-            width,
-            height,
-            png_base64,
-            last_used: next_tick(),
-        },
-    );
 }
 
 fn resolve_single_item(
@@ -478,37 +362,20 @@ fn resolve_dmi_frame_item(
         gags_colors: String::new(),
     };
 
-    if let Some((w, h, b64)) = cache_get_frame(&key) {
-        return SpriteResolveItemResult::ok(w, h, b64);
-    }
-
-    let sheet = match load_decoded_sheet(&canon, stamp) {
-        Ok(s) => s,
-        Err(err) => return SpriteResolveItemResult::err(err.to_string()),
-    };
-
-    let (pixels, width, height) = if sheet.meta.states.is_empty() && state.is_empty() {
-        let w = sheet.bitmap.width as u32;
-        let h = sheet.bitmap.height as u32;
-        (sheet.bitmap.buffer.clone(), w, h)
-    } else {
-        let Some(cropped) =
-            extract_sprite_frame(&sheet.bitmap, &sheet.meta, state, dir, item.frame)
-        else {
-            return SpriteResolveItemResult::err(format!(
-                "icon_state '{state}' not found in '{icon_rel}'"
-            ));
+    cached_frame(&key, || {
+        let sheet = load_decoded_sheet(&canon, stamp)?;
+        let (pixels, width, height) = if sheet.meta.states.is_empty() && state.is_empty() {
+            let w = sheet.bitmap.width as u32;
+            let h = sheet.bitmap.height as u32;
+            (sheet.bitmap.buffer.clone(), w, h)
+        } else {
+            let cropped = extract_sprite_frame(&sheet.bitmap, &sheet.meta, state, dir, item.frame)
+                .ok_or_else(|| anyhow!("icon_state '{state}' not found in '{icon_rel}'"))?;
+            (cropped, sheet.meta.width.max(1), sheet.meta.height.max(1))
         };
-        (cropped, sheet.meta.width.max(1), sheet.meta.height.max(1))
-    };
-
-    let png = match encode_rgba_png(&pixels, width, height) {
-        Ok(bytes) => bytes,
-        Err(err) => return SpriteResolveItemResult::err(err.to_string()),
-    };
-    let png_base64 = base64::encode(&png);
-    cache_put_frame(key, width, height, png_base64.clone());
-    SpriteResolveItemResult::ok(width, height, png_base64)
+        let png = encode_rgba_png(&pixels, width, height)?;
+        Ok(CachedFrame { width, height, png_base64: base64::encode(&png) })
+    })
 }
 
 fn resolve_gags_item(
@@ -578,26 +445,18 @@ fn resolve_gags_item(
         gags_colors: colors_key,
     };
 
-    if let Some((w, h, b64)) = cache_get_frame(&cache_key) {
-        return SpriteResolveItemResult::ok(w, h, b64);
-    }
-
-    let req = GagsRenderRequest {
-        config_path: config_rel,
-        icon_state: state_opt,
-        icon_path: effective_icon,
-        colors,
-        dir: dir.to_int(),
-        frame: item.frame,
-    };
-
-    match render_gags_preview(workspace_root, &req) {
-        Ok(res) => {
-            cache_put_frame(cache_key, res.width, res.height, res.png_base64.clone());
-            SpriteResolveItemResult::ok(res.width, res.height, res.png_base64)
-        }
-        Err(err) => SpriteResolveItemResult::err(err.to_string()),
-    }
+    cached_frame(&cache_key, || {
+        let req = GagsRenderRequest {
+            config_path: config_rel,
+            icon_state: state_opt,
+            icon_path: effective_icon,
+            colors,
+            dir: dir.to_int(),
+            frame: item.frame,
+        };
+        let res = render_gags_preview(workspace_root, &req)?;
+        Ok(CachedFrame { width: res.width, height: res.height, png_base64: res.png_base64 })
+    })
 }
 
 fn resolve_gags_config_path(

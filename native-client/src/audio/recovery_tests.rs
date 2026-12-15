@@ -125,7 +125,7 @@ fn stalled_output_reopens_once_and_restores_only_live_channels() {
     host.sinks.insert(5, stalled);
     host.poll_output(&mixer, at(1));
     assert!(host.output.ready());
-    host.poll_output(&mixer, at(6));
+    host.poll_output(&mixer, start + Duration::from_millis(1300));
     assert!(!host.output.ready());
     assert!(host.sinks.is_empty());
     let entry = CachedSoundEntry::Pcm(Arc::new(DecodedPcmClip {

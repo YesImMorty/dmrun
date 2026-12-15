@@ -1,3 +1,4 @@
+import { isDmrbFrame } from './protocol.js';
 // WebTransport exposes an ordered application control stream and independent
 // incoming payload streams. The rescue sequencer still decides what can apply.
 export interface ViewQuicOffer {
@@ -6,7 +7,7 @@ export interface ViewQuicOffer {
 }
 
 const MAX_CONTROL = 512;
-const MAX_PACKET = 16 * 1024;
+const MAX_PACKET = 48 * 1024;
 
 export function viewQuicOffer(url: string, pin: unknown): ViewQuicOffer | undefined {
   try {
@@ -25,7 +26,7 @@ export class ViewQuicSocket {
   onopen: ((event: Event) => void) | null = null;
   onclose: ((event: CloseEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onmessage: ((event: MessageEvent<string | ArrayBuffer>) => void) | null = null;
   ondatagram: ((bytes: Uint8Array<ArrayBuffer>) => void) | null = null;
   readonly stats = { payloadStreams: 0, datagrams: 0 };
   private transport?: WebTransport;
@@ -67,7 +68,7 @@ export class ViewQuicSocket {
 
   private emit(bytes: Uint8Array<ArrayBuffer>) {
     if (this.readyState === WebSocket.OPEN)
-      this.onmessage?.(new MessageEvent('message', { data: this.decoder.decode(bytes) }));
+      this.onmessage?.(new MessageEvent('message', { data: isDmrbFrame(bytes) ? bytes.slice().buffer : this.decoder.decode(bytes) }));
   }
 
   private async open(offer: ViewQuicOffer) {

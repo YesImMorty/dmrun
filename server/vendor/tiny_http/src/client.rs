@@ -15,6 +15,7 @@ use crate::Request;
 /// A ClientConnection is an object that will store a socket to a client
 /// and return Request objects.
 pub struct ClientConnection {
+    tcp: Option<std::sync::Arc<std::net::TcpStream>>,
     // address of the client
     remote_addr: IoResult<Option<SocketAddr>>,
 
@@ -62,6 +63,7 @@ impl ClientConnection {
         let first_header = source.next().unwrap();
 
         ClientConnection {
+            tcp: write_socket.tcp(),
             source,
             sink: SequentialWriterBuilder::new(BufWriter::with_capacity(1024, write_socket)),
             remote_addr,
@@ -190,7 +192,7 @@ impl Iterator for ClientConnection {
         }
 
         loop {
-            let rq = match self.read() {
+            let mut rq = match self.read() {
                 Err(ReadError::WrongRequestLine) => {
                     let writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(400));
@@ -264,7 +266,7 @@ impl Iterator for ClientConnection {
             self.no_more_requests = has_token("close") || has_token("upgrade")
                 || (*rq.http_version() == HTTPVersion(1, 0) && !has_token("keep-alive"));
 
-            // returning the request
+            if has_token("upgrade") { rq.upgrade_socket = self.tcp.take(); }
             return Some(rq);
         }
     }

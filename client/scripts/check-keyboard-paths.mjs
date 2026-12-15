@@ -75,8 +75,14 @@ async function webKeys(page, origin, width) {
   await expectFocus(page, '#view');
   await tabTo(page, '#player-settings summary');
   await key('Enter');
+  await expectFocus(page, '#dm-settings-close');
+  await key('Shift+Tab');
+  assert.ok(await focused(page, '#dm-settings-overlay :focus:not(#dm-settings-close)'));
   await key('Tab');
-  await expectFocus(page, '#volume-master');
+  await expectFocus(page, '#dm-settings-close');
+  await tabTo(page, '[data-settings-tab="audio"]');
+  await key('Enter');
+  await tabTo(page, '#dm-opt-vol-master');
   await capture(page, 'web-settings-' + width);
   await key('Escape');
   await expectFocus(page, '#player-settings summary');

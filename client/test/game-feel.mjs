@@ -45,13 +45,13 @@ test('walking follows the exact fractional glide in both camera modes', () => {
   assert.deepEqual(camera.sample(400, 0, 0, true), [0, 0]);
 });
 
-test('the camera snaps beyond three tiles and resets for a viewport discontinuity', () => {
+test('the camera snaps beyond four tiles and resets for a viewport discontinuity', () => {
   const camera = new CameraFollow();
   camera.setCenter(0, 0);
   camera.sample(0, 0, 0, true);
   assert.equal(camera.setCenter(3 * TILE, 0), false);
   assert.equal(camera.sample(10, 0, 0, true)[0] > 0, true);
-  assert.equal(camera.setCenter(-TILE, 0), true);
+  assert.equal(camera.setCenter(-TILE - 1, 0), true);
   assert.deepEqual(camera.sample(20, 0, 0, true), [0, 0]);
   camera.setCenter(-2 * TILE, 0);
   assert.equal(camera.sample(30, 0, 0, true)[0] < 0, true);

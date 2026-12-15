@@ -1,3 +1,4 @@
+import { studioPath } from "../src/paths.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -301,4 +302,14 @@ test("offline operator actions retain independent instance settings, PRs, revisi
   assert.equal(op("").runtime.state,"running");
   op("", "DELETE");
   assert.ok(!call("instances", {}).some((i) => i.id === id));
+});
+
+test("Studio handles drive, UNC, verbatim and project paths without changing Git URLs", () => {
+  assert.equal(studioPath(String.raw` C:\Game Files\第一站\maps//deck.dmm `), "C:/Game Files/第一站/maps/deck.dmm");
+  assert.equal(studioPath(String.raw`\\?\D:\code\game.dme`), "D:/code/game.dme");
+  assert.equal(studioPath(String.raw`\\?\UNC\host\share\maps`), "//host/share/maps");
+  assert.equal(studioPath(String.raw`\\host\share\file.dm`), "//host/share/file.dm");
+  assert.equal(studioPath("/home/me//server"), "/home/me/server");
+  assert.equal(studioPath("https://example.org/a//b.git"), "https://example.org/a//b.git");
+  assert.equal(buildAtelierImageUrl(String.raw`icons\wall.dmi`), "/api/v1/atelier/dmi/image?path=icons%2Fwall.dmi");
 });

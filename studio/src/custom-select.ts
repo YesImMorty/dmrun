@@ -491,7 +491,7 @@ function createBinding(selectEl: HTMLSelectElement): CustomSelectBinding {
     const vw = win?.innerWidth || doc.documentElement.clientWidth || 1024;
     const vh = win?.innerHeight || doc.documentElement.clientHeight || 768;
 
-    if (rect.width === 0 && rect.height === 0) {
+    if (rect.bottom < 0 || rect.top > vh || (rect.width === 0 && rect.height === 0)) {
       close(false);
       return;
     }
@@ -541,6 +541,7 @@ function createBinding(selectEl: HTMLSelectElement): CustomSelectBinding {
     menuEl.style.top = `${targetTop}px`;
 
     // Compensate if mountHost (e.g. a transformed <dialog>) establishes a fixed containing block
+    if (menuHost === doc.body) return;
     const placed = menuEl.getBoundingClientRect();
     if (
       Number.isFinite(placed.left) &&
@@ -618,6 +619,7 @@ function createBinding(selectEl: HTMLSelectElement): CustomSelectBinding {
     trigger.setAttribute("aria-controls", menuId);
 
     positionMenu();
+    if (!openState || !menuEl) return;
     menuEl.style.visibility = "";
 
     const curIdx = readSelectedIndex();
@@ -657,19 +659,24 @@ function createBinding(selectEl: HTMLSelectElement): CustomSelectBinding {
     );
 
     win?.addEventListener("blur", () => close(false), { signal });
-    win?.addEventListener("resize", () => positionMenu(), { passive: true, signal });
+    let frame: number | undefined;
+    const reposition = () => {
+      if (frame !== undefined || !win) return;
+      frame = win.requestAnimationFrame(() => {
+        frame = undefined;
+        positionMenu();
+      });
+    };
+    signal.addEventListener("abort", () => {
+      if (frame !== undefined) win?.cancelAnimationFrame(frame);
+    }, { once: true });
+    win?.addEventListener("resize", reposition, { passive: true, signal });
     doc.addEventListener(
       "scroll",
       (e) => {
         const target = e.target as Node | null;
         if (target && menuEl && (target === menuEl || menuEl.contains(target))) return;
-        const rect = trigger.getBoundingClientRect();
-        const vh = win?.innerHeight || doc.documentElement.clientHeight || 768;
-        if (rect.bottom < 0 || rect.top > vh || (rect.width === 0 && rect.height === 0)) {
-          close(false);
-        } else {
-          positionMenu();
-        }
+        reposition();
       },
       { capture: true, passive: true, signal },
     );

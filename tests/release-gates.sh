@@ -35,7 +35,7 @@ reject 'oracle cache present' bash "$scratch/tools/release-check.sh" stock-prefl
 # Copy only the launcher's committed output. A corrupt app.js must stop
 # validation before it even gets to the remaining bundles.
 mkdir -p "$scratch/client/dist"
-cp -R client/{src,brand,tsconfig.json,build-native-shell.mjs,build-launcher-web.mjs,package.json} "$scratch/client/"
+cp -R client/{src,brand,index.html,tsconfig.json,build-native-shell.mjs,build-launcher-web.mjs,package.json} "$scratch/client/"
 ln -s "$PWD/client/node_modules" "$scratch/client/node_modules"
 ln -s "$PWD/studio" "$scratch/studio"
 cp -R client/dist/launcher-web "$scratch/client/dist/"

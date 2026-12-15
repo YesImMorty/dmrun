@@ -191,6 +191,8 @@ pub struct CameraFollow {
     /// Static `client.pixel_x + pixel_w`, `client.pixel_y + pixel_z` camera offset (peering / camera shake).
     pub eye_pixel: [f32; 2],
     pub eye_glide: Option<StepGlide>,
+    pub prediction_px: [f32; 2],
+    mount: Option<u64>,
     pub smooth_camera: bool,
     initialized: bool,
     eye_id: Option<u64>,
@@ -226,6 +228,8 @@ impl CameraFollow {
             eye_step: [0.0, 0.0],
             eye_pixel: [0.0, 0.0],
             eye_glide: None,
+            prediction_px: [0.; 2],
+            mount: None,
             smooth_camera,
             initialized: false,
             eye_id: None,
@@ -266,7 +270,7 @@ impl CameraFollow {
         let tile = TILE_LOGICAL.get();
         let new_rx = view.rx.max(1);
         let new_ry = view.ry.max(1);
-        let new_eye_step = view.eye_step.unwrap_or([0.0, 0.0]);
+        let new_eye_step = view.eye_step_frac.or(view.eye_step).unwrap_or([0.0, 0.0]);
 
         let z_changed = self.cz.is_some() && view.cz.is_some() && self.cz != view.cz;
         let eye_changed =
@@ -324,6 +328,7 @@ impl CameraFollow {
             None
         };
 
+        self.mount = mount_id;
         let mut next_positions = HashMap::with_capacity(view.atoms.len());
         let mut eye_atom_present = false;
         self.has_steps = false;
@@ -335,7 +340,12 @@ impl CameraFollow {
             if target_eye_id == Some(atom.id) {
                 eye_atom_present = true;
             }
-            let step = atom.app.step.unwrap_or([0.0, 0.0]);
+            let step = if Some(atom.id) == target_eye_id {
+                view.eye_step_frac.or(atom.app.step)
+            } else {
+                atom.app.step
+            }
+            .unwrap_or_default();
             self.has_steps |= step != [0.0; 2];
             // `app.x` / `app.y` already include `step`; subtract `step` to isolate pure visual pixel offset.
             let vis_px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0) - step[0];
@@ -398,12 +408,39 @@ impl CameraFollow {
                     if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                         let prev = self.atom_glides.get(&atom.id).copied();
                         let next_glide = if use_trajectory {
-                            compute_trajectory_glide(prev, dx, dy, glide_size, tick_ms, now_ms).map(
-                                |mut g| {
-                                    g.pixel_only = !world_moved;
-                                    g
-                                },
-                            )
+                            {
+                                // Measure cadence on the server clock but sample the ongoing
+                                // curve on the local clock to preserve positional continuity.
+                                let mut live = compute_trajectory_glide(
+                                    prev, dx, dy, glide_size, tick_ms, now_ms,
+                                );
+                                if let (Some(g), Some(mut p), Some(wt)) =
+                                    (&mut live, prev, authority_time_ms)
+                                {
+                                    if let Some(last) = p.authority_time_ms {
+                                        p.t0_ms = now_ms - (wt - last);
+                                        if let Some(timed) = compute_trajectory_glide(
+                                            Some(p),
+                                            dx,
+                                            dy,
+                                            glide_size,
+                                            tick_ms,
+                                            now_ms,
+                                        ) {
+                                            g.cadence_ms = timed.cadence_ms;
+                                            if glide_size == 0. && dx.hypot(dy) <= 1.5 {
+                                                g.duration_ms = timed.duration_ms;
+                                            }
+                                        }
+                                    }
+                                }
+                                live
+                            }
+                            .map(|mut g| {
+                                g.authority_time_ms = authority_time_ms;
+                                g.pixel_only = !world_moved;
+                                g
+                            })
                         } else {
                             compute_step_glide_with_authority(
                                 prev,
@@ -646,11 +683,8 @@ impl CameraFollow {
     /// Eye movement glide + `eye_step` offset (excluding `client.pixel_x`/`pixel_y` peering shift).
     #[inline]
     pub fn eye_movement_offset(&self, now_ms: f64) -> LogicalVec2 {
-        if !self.smooth_camera {
-            return LogicalVec2::new(self.eye_step[0], self.eye_step[1]);
-        }
-        let [gx, gy] = self.eye_glide.map_or([0.0, 0.0], |g| g.sample(now_ms));
-        LogicalVec2::new(gx + self.eye_step[0], gy + self.eye_step[1])
+        let [gx,gy]=self.eye_glide.filter(|_|self.smooth_camera).map_or([0.;2],|g|g.sample(now_ms));
+        LogicalVec2::new(gx+self.eye_step[0]+self.prediction_px[0],gy+self.eye_step[1]+self.prediction_px[1])
     }
 
     /// Effective world camera offset in logical pixels at `(now_ms, time_ds)`:
@@ -679,12 +713,16 @@ impl CameraFollow {
     /// Current glide pixel offset for a given atom ID.
     #[inline]
     pub fn atom_offset(&self, id: u64, now_ms: f64) -> [f32; 2] {
-        if !self.smooth_camera || self.atom_glides.is_empty() {
-            return [0.0, 0.0];
-        }
-        self.atom_glides
+        let delta = self
+            .atom_glides
             .get(&id)
-            .map_or([0.0, 0.0], |g| g.sample(now_ms))
+            .filter(|_| self.smooth_camera)
+            .map_or([0.; 2], |g| g.sample(now_ms));
+        if self.eye_id.or(self.mob_id) == Some(id) || self.mount == Some(id) {
+            std::array::from_fn(|i| delta[i] + self.prediction_px[i])
+        } else {
+            delta
+        }
     }
 
     /// Returns `true` if `atom_glides` holds a vertical glide for `id`, meaning its
@@ -791,81 +829,7 @@ pub fn is_full_xray(flags: u32) -> bool {
         || (flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) == (SEE_MOBS | SEE_OBJS | SEE_TURFS)
 }
 
-/// Decoded sight-shade / opaque-cell grid for the GPU 2D DDA Fog-of-War shader.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FogGrid {
-    pub cols: u32,
-    pub rows: u32,
-    /// Bottom-up RGBA8 texture (`R = any_opaque`, `G = turf_opaque`, `B = sight_shade`, `A = 255`).
-    pub rgba: Vec<u8>,
-}
-
-/// Unpack DMRun's bottom-up hex-nibble `sightShade`, `sightOpaque`, and optional
-/// `sightTurfOpaque` strings into a `FogGrid`.
-///
-/// Channel layout (identical to WebGPU/WebGL2 FoW texture):
-/// - `R`: `any_opaque` (`sight_opaque` — solid walls + opaque movables such as smoke/airlocks)
-/// - `G`: `turf_opaque` (`sight_turf_opaque`, falling back to `sight_opaque` when absent)
-/// - `B`: `sight_shade` (server Bresenham unseen mask if present, else `0`)
-/// - `A`: `255`
-pub fn build_fog_grid(
-    sight_shade: Option<&str>,
-    sight_opaque: Option<&str>,
-    sight_turf_opaque: Option<&str>,
-    rx: i32,
-    ry: i32,
-) -> Option<FogGrid> {
-    let opaque = sight_opaque?;
-    let cols = (2 * rx + 1).max(1) as usize;
-    let rows = (2 * ry + 1).max(1) as usize;
-    let total = cols * rows;
-    let expected_hex = total.div_ceil(4);
-    if opaque.len() != expected_hex {
-        return None;
-    }
-    let shade_bytes = sight_shade
-        .filter(|s| s.len() == expected_hex)
-        .map(str::as_bytes);
-    if sight_shade.is_some() && shade_bytes.is_none() {
-        return None;
-    }
-
-    let opq_bytes = opaque.as_bytes();
-    let turf_bytes = sight_turf_opaque
-        .filter(|s| s.len() == expected_hex)
-        .map(str::as_bytes)
-        .unwrap_or(opq_bytes);
-    let mut rgba = vec![0u8; total * 4];
-
-    for i in 0..total {
-        let nib_idx = i >> 2;
-        let bit = 1u8 << (i & 3);
-        let o_nib = hex_nibble(opq_bytes[nib_idx]);
-        let t_nib = hex_nibble(turf_bytes[nib_idx]);
-        let s_nib = shade_bytes.map_or(0, |b| hex_nibble(b[nib_idx]));
-        let off = i * 4;
-        rgba[off] = if (o_nib & bit) != 0 { 255 } else { 0 };
-        rgba[off + 1] = if (t_nib & bit) != 0 { 255 } else { 0 };
-        rgba[off + 2] = if (s_nib & bit) != 0 { 255 } else { 0 };
-        rgba[off + 3] = 255;
-    }
-
-    Some(FogGrid {
-        cols: cols as u32,
-        rows: rows as u32,
-        rgba,
-    })
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
+pub use dmrun_client_core::scene_math::{FogGrid, build_fog_grid};
 
 /// Pixel-accurate hit-testing result.
 #[derive(Debug, Clone, PartialEq)]
@@ -1123,10 +1087,14 @@ impl HitTestCache {
         anim: &AnimationState,
         world_time: f64,
         now_sec: f64,
+        camera: Option<(&CameraFollow, f64)>,
     ) -> (i64, i64) {
         let wt_milli = (world_time * 1000.0).round() as i64;
         let now_milli = (now_sec * 1000.0).round() as i64;
-        let time_key = (wt_milli, now_milli);
+        let time_key = (
+            wt_milli,
+            camera.map_or(!now_milli, |(_, ms)| ms.round() as i64),
+        );
         if self.cached_dynamic_time_key == Some(time_key) {
             return time_key;
         }
@@ -1141,7 +1109,7 @@ impl HitTestCache {
         let mut maptext = Vec::new();
         for entry in &self.dynamic_entries {
             let mut seq = entry.base_seq;
-            flatten_atom_with_side_map(
+            crate::scene::flatten::flatten_atom_with_side_map_glide(
                 &entry.atom,
                 &mut dyn_ops,
                 &mut maptext,
@@ -1149,6 +1117,9 @@ impl HitTestCache {
                 entry.abs,
                 Some(anim_ctx),
                 side_map,
+                camera
+                    .filter(|_| side_map && entry.abs.is_none())
+                    .map_or(0., |(cam, t)| cam.atom_offset(entry.atom.id, t)[1]),
             );
         }
         if self.dynamic_plane_modes {
@@ -1206,7 +1177,7 @@ impl HitTestCache {
             .map(|(hit, _)| hit);
         }
 
-        self.ensure_dynamic(view, anim, world_time, now_sec);
+        self.ensure_dynamic(view, anim, world_time, now_sec, Some((camera, now_ms)));
         let static_plane_override = self
             .dynamic_plane_modes
             .then_some(&self.cached_dynamic_plane_modes);
@@ -1282,7 +1253,7 @@ impl HitTestCache {
             return &self.static_ops;
         }
 
-        let time_key = self.ensure_dynamic(view, anim, world_time, now_sec);
+        let time_key = self.ensure_dynamic(view, anim, world_time, now_sec, None);
         if self.cached_combined_time_key == Some(time_key) {
             return &self.ordered_ops;
         }
@@ -1323,7 +1294,8 @@ impl HitTestCache {
         const DYNAMIC_SEQ_STRIDE: u64 = 4096;
 
         for atom in &view.atoms {
-            let is_dynamic = app_has_any_tracks(&atom.app)
+            let is_dynamic = (side_map && atom.rank > 0)
+                || app_has_any_tracks(&atom.app)
                 || anim.has_flick_for(atom.id)
                 || anim.has_standalone_for(atom.id);
             if is_dynamic {
@@ -1489,7 +1461,7 @@ where
         for op in ops {
             if op.group_anchor {
                 if let Some(gid) = op.group {
-                    let pos = camera.sprite_logical_pos(op, now_ms);
+                    let pos = camera.sprite_logical_pos_at(op, now_ms, time_ds);
                     group_meta.insert(
                         gid,
                         GroupHitMeta {
@@ -1572,7 +1544,7 @@ where
             }
         }
 
-        let [sx, sy] = camera.sprite_logical_pos(op, now_ms);
+        let [sx, sy] = camera.sprite_logical_pos_at(op, now_ms, time_ds);
         // Fast exact pre-rejection for untransformed sprites before acquiring any sheet lookup:
         // sprite bottom-left is `(sx, sy)` with positive dimensions, so negative local coordinates
         // can never intersect regardless of icon dimensions.
@@ -1714,6 +1686,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx,
@@ -2281,7 +2257,7 @@ mod tests {
         let pm = |id: u64, plane: i32, m: Option<u8>, rt: Option<&str>| ScreenObjRow {
             id,
             screen_loc: "CENTER".into(),
-            name: format!("pm_{plane}"),
+            name: format!("pm_{plane}").into(),
             app: Arc::new(App {
                 f: Some(PLANE_MASTER),
                 p: Some(plane),
@@ -2293,7 +2269,7 @@ mod tests {
         let relay = |id: u64, dst_plane: i32, rs: &str, m: Option<u8>| ScreenObjRow {
             id,
             screen_loc: "1,1".into(),
-            name: format!("relay_{rs}"),
+            name: format!("relay_{rs}").into(),
             app: Arc::new(App {
                 f: Some(1024 | 32), // PASS_MOUSE | KEEP_TOGETHER
                 p: Some(dst_plane),
@@ -3084,7 +3060,7 @@ mod tests {
             x: 11,
             y: 10,
             rank: 2,
-            name: String::new(),
+            name: String::new().into(),
             app: Arc::new(App::default()),
             glide: None,
             loc: None,

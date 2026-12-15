@@ -759,7 +759,7 @@ test('legacy toggles migrate with explicit upscaler taking precedence', async ()
   assert.equal(load({sharp: false}).antiAliasing, 'off');
   assert.equal(load({sharp: true}).antiAliasing, 'sharp-bilinear');
   assert.equal(load({sharp: false, upscaler: 'xbr-lite'}).antiAliasing, 'xbr-lite');
-  assert.equal(load({upscaler: 'unknown'}).antiAliasing, 'off');
+  assert.equal(load({upscaler: 'unknown'}).antiAliasing, 'sharp-bilinear');
   assert.equal(load({lighting: false}).smoothLighting, false);
   assert.equal(load({filmic: false}).tonemap, 'off');
 });
@@ -847,7 +847,7 @@ test('display settings persist the HUD and effects, with live localized performa
   preset.value = 'ultra';
   preset.dispatchEvent(new window.Event('change', { bubbles: true }));
   assert.equal(preset.selectedOptions[0].textContent, '超级');
-  assert.equal(upscaler.value, 'off');
+  assert.equal(upscaler.value, 'smaa');
   const gi = get('quality-gi2d'), giQuality = get('quality-giQuality');
   assert.ok(gi.checked);
   assert.equal(gi.parentElement.textContent.trim(), '2D 全局光照');
@@ -871,7 +871,7 @@ test('display settings persist the HUD and effects, with live localized performa
   assert.deepEqual([...giQuality.options].map(o => o.textContent), ['Fast', 'High']);
   assert.equal(hud.textContent, 'WebGPU · 60 callbacks/s · 3 draws/s · Callback interval 16.7 ms · Draw 1.2 ms · RTT 37 ms · ↓ 12.3 KB/s');
   assert.equal(preset.selectedOptions[0].textContent, 'Ultra');
-  assert.equal(upscaler.selectedOptions[0].textContent, 'Off');
+  assert.equal(upscaler.selectedOptions[0].textContent, 'SMAA 1×');
   assert.match(upscaler.parentElement.title, /SMAA|xBR-Lite/);
   assert.match(get('quality-sharpening').parentElement.title, /CAS/);
   assert.match(get('quality-tonemap').parentElement.title, /ACES/);
@@ -1087,3 +1087,34 @@ async function gameShellPage(t, fixture) {
   shell.autologin('zh-Hans');
   return { window, shell, get: id => window.document.getElementById(id) };
 }
+
+test('Web in-game settings open the shared drawer and persist prediction and graphics changes', async t => {
+  const {window, shell, get} = await gameShellPage(t,'shared-game-drawer');
+  get('player-settings').querySelector('summary').click();
+  const overlay = get('dm-settings-overlay');
+  assert.ok(overlay?.classList.contains('open'));
+  assert.ok(overlay.contains(get('renderer-pref')));
+  assert.equal(get('dm-opt-gpu-pref'), null);
+  assert.equal(get('dm-opt-reverb'), null);
+  assert.ok(overlay.contains(get('game-diagnostics')));
+  overlay.querySelector('[data-settings-tab="input"]').click();
+  const prediction = get('dm-opt-prediction');
+  assert.equal(prediction.closest('section').hidden, false);
+  prediction.click();
+  assert.equal(shell.playerSettings().gameplay.movementPrediction, false);
+  overlay.querySelector('[data-settings-tab="display"]').click();
+  overlay.querySelector('[data-preset-option="ultra"]').click();
+  assert.equal(shell.playerSettings().quality.preset, 'ultra');
+  const beams = get('dm-opt-volumetricBeams');
+  assert.equal(beams.checked,true);
+  beams.click();
+  assert.equal(shell.playerSettings().quality.volumetric,false);
+  assert.equal(shell.playerSettings().quality.gi2d,true);
+  const aa = get('dm-opt-aa');
+  aa.value = 'xbr-lite';
+  aa.dispatchEvent(new window.Event('change'));
+  assert.equal(shell.playerSettings().quality.antiAliasing, 'xbr-lite');
+  assert.ok(overlay.contains(get('renderer-pref')));
+  get('dm-settings-close').click();
+  assert.equal(overlay.classList.contains('open'), false);
+});

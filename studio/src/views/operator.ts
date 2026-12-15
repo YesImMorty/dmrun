@@ -1,6 +1,8 @@
+import { studioPath } from "../paths.ts";
 import { api, HttpError } from "../api";
 import type { Context } from "../context";
 import type { Instance, Sync } from "../types";
+import { loadTools } from "../load-tools";
 import { t } from "../i18n";
 import {
   badge,
@@ -33,11 +35,11 @@ import { drawRelease, live, needsReview } from "./release";
 
 const recent = new Map<string, Sync>();
 let active = "git";
+
 function createWithBrowse(ctx: Context, preset?: string) {
   ctx.create(preset);
   const ins = document.querySelector("dialog.dialog[open]:last-of-type")?.querySelectorAll("input");
-  if (!ins || ins.length !== 5 || ins[2].type !== "url") return;
-  ins[2].type = "text";
+  if (!ins || ins.length !== 5 || ins[2].type !== "text") return;
   withBrowse(ctx, ins[2], "folder");
   withBrowse(ctx, ins[4], "file", ["dme"]);
 }
@@ -51,12 +53,11 @@ export function operator(ctx: Context) {
   rail.append(fleet);
   function redraw(items: Instance[]) {
     if (fleet.contains(document.activeElement)) return;
-    fleet.replaceChildren();
-    for (const i of items) {
-    const card = fleetCard(i, () => ctx.navigate("operator", i.id));
-    card.classList.toggle("current", i.id === ctx.selected);
-    fleet.append(card);
-    }
+    fleet.replaceChildren(...items.map((i) => {
+      const card = fleetCard(i, () => ctx.navigate("operator", i.id));
+      card.classList.toggle("current", i.id === ctx.selected);
+      return card;
+    }));
   }
   redraw(ctx.instances);
   const content = stack();
@@ -137,6 +138,8 @@ export function operator(ctx: Context) {
   const warning = el("div", "badge amber", t("noProbe"), btn("refresh", refreshStatus));
   warning.setAttribute("role", "alert");
   const tabs = el("div"), body = stack();
+  let latestFresh: ReturnType<typeof live>;
+  let controls: ReturnType<typeof import("./rounds").roundControls> | undefined;
   content.append(title, warning, actions, telemetry, tabs, body);
   function showStatus(current?: Instance) {
     suspended = !current;
@@ -146,11 +149,15 @@ export function operator(ctx: Context) {
     const rt = current?.runtime;
     const running = !!rt && ["starting", "running", "deploying", "stopping"].includes(rt.state);
     const fresh = rt && live(rt);
+    latestFresh = fresh;
     review = !!rt && needsReview(rt);
     prepared = rt?.deployment?.phase === "prepared_offline";
     switching = !!rt && (["starting","deploying","stopping"].includes(rt.state) ||
       ["draining","verifying","opening","switching","recovering"].includes(rt.deployment?.phase ?? ""));
     body.inert = suspended || (review || switching || prepared) && active !== "console";
+    if (active === "roundControls" && controls && rt?.state === "running" && !review && !switching) {
+      controls.update(fresh);
+    }
     state.className = "badge " + (rt?.state === "running" && fresh?.ready && !switching ? "ok" : "amber");
     state.textContent = t(rt && (rt.state !== "running" || fresh) ? rt.state : "outdated");
     if (!current || !rt) {
@@ -180,12 +187,27 @@ export function operator(ctx: Context) {
   function show(key: string) {
     zone.abort();
     zone = scoped(ctx.signal);
+    controls = undefined;
     active = key;
     body.inert = suspended || (review || switching || prepared) && key !== "console";
-    tabs.replaceChildren(segment(["git", "engine", "console"], key, show));
+    tabs.replaceChildren(segment(["git", "roundControls", "engine", "console"], key, show));
     body.replaceChildren();
     if (key === "git") git(ctx, i!, path, body, command);
-    else if (key === "engine") configuration(ctx, i!, path, body, zone.signal);
+    else if (key === "roundControls") {
+      const signal = zone.signal;
+      body.replaceChildren(muted(t("loading")));
+      run(async () => {
+        try {
+          const tools = await loadTools();
+          if (signal.aborted) return;
+          controls = tools.roundControls(path, game.href, signal);
+          body.replaceChildren(controls.card);
+          controls.update(latestFresh);
+        } catch (error) {
+          if (!signal.aborted) body.replaceChildren(muted(String(error)));
+        }
+      });
+    } else if (key === "engine") configuration(ctx, i!, path, body, zone.signal);
     else run(() => consoleView(i!, path, body, zone.signal));
   }
   show(active);
@@ -244,7 +266,7 @@ function git(
         await api.request(path, {
           method: "PUT",
           body: {
-            repo_url: repo.value,
+            repo_url: studioPath(repo.value),
             branch: branch.value,
             auto_pull_interval_mins: Number(interval.value),
             auto_deploy_mode: mode.value,

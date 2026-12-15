@@ -1,64 +1,104 @@
+import { hasBeams } from './ultra-pipeline.js';
+import { ClipAssets, restoreClip } from './replay-assets.js';
+import { decodeReplay, streamReplay, FLAG_POV_SINGLE_VIEW } from './replay-format.js';
+import { ReplayPlayer } from './replay-player.js';
+import { replayHUD } from './replay-ui.js';
+import { PovRecorder } from './replay-recorder.js';
+import { MovementPrediction, movementMacro, predictionTimeout } from './prediction.js';
 import type { MovementFrameDecision } from './movement-telemetry.js';
 import { reloadGamePage } from './exit-confirmation.js';
-import { ContextMenu } from './context-menu.js';
 import { installCustomSelectObserver } from './custom-select.js';
-import { buildPromptList } from './prompt-list.js';
 import { startAuth } from './auth.js';
-import { backingSize, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, type MapSize } from './graphics-quality.js';
+import {
+  backingSize, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, type MapSize,
+} from './graphics-quality.js';
 import { serverPath } from './server-path.js';
-import { inflateRawBytes, rawInflater, socketUrl, SocketDecoder } from './socket.js';
+import { binaryFallback, inflateFrame, rawInflater, socketUrl, SocketDecoder } from './socket.js';
 import { ViewRescue, type RescueWire } from './view-rescue.js';
 import { ViewQuicSocket, viewQuicOffer } from './view-quic.js';
 // dmrun browser client: renders the server's view of the map from DMI sprite
 // sheets and relays input. Protocol is JSON over WebSocket (see server/src/net.rs).
 
-import { applyColorMatrices, applyColorMatrix, colorMatrix, type Color, type Matrix } from './color.js';
+import { applyAppearanceColors, applyColorMatrices, applyColorMatrix, colorMatrix, type Color, type Matrix } from './color.js';
 import { compose, inversePoint, withTransform, type Transform } from './transform.js';
-import { RenderRevisions, RenderSurfaceCache, cacheKey, computeOverscanPlanes, drawOpKey, invalidateOpKey, sameItems, selectActiveGameColorPlate, filterSources, isGameColorPlate, planeContents, spriteBatchKey, type RenderNode } from './render-cache.js';
+import {
+  RenderRevisions, RenderSurfaceCache, cacheKey, computeOverscanPlanes, drawOpKey, invalidateOpKey, sameItems,
+  selectActiveGameColorPlate, filterSources, isGameColorPlate, planeContents, spriteBatchKey, type RenderNode,
+} from './render-cache.js';
 import { drawMultiply } from './blend.js';
-import { BACKGROUND_LAYER, compareDepth, compareDrawOps, orderGroupedDrawOps, SIDE_MAP, sideMapGlideRowDelta, sortDrawOps, TOPDOWN_LAYER } from './layer.js';
+import {
+  BACKGROUND_LAYER, compareDepth, compareDrawOps, orderGroupedDrawOps, SIDE_MAP, sideMapGlideRowDelta, sortDrawOps,
+  TOPDOWN_LAYER,
+} from './layer.js';
 import { drawTileGrid, tileGrid } from './tile-grid.js';
 import { alphaMaskOffset } from './mask.js';
-import { buildFogGrid, freezeSurface, isFullXray, ordinaryEye, SEE_MOBS, SEE_OBJS, SEE_TURFS, sightShadeAtlas, sightShadeBlocks, sightShadeCells, sightShadeFades, sightShadeLights, SurfaceMemory, SURFACE_PAGE_TILES, xrayRevealsOp, type RememberedSurface } from './sight-shade.js';
+import {
+  buildFogGrid, freezeSurface, isFullXray, ordinaryEye, SEE_MOBS, SEE_OBJS, SEE_TURFS, sightShadeAtlas,
+  sightShadeBlocks, sightShadeCells, sightShadeFades, sightShadeLights, SurfaceMemory, SURFACE_PAGE_TILES,
+  xrayRevealsOp, type RememberedSurface,
+} from './sight-shade.js';
 import { applyBloom, bloomOptions, hasAuthoredBloom } from './filter-bloom.js';
 import { applyPoses, applyRows, ViewAppearances } from './view-delta.js';
 import { displaceCanvas, GLCompositor, SoftwareWebGL } from './gl-compositor.js';
 import { WebGPUCompositor } from './wgpu-compositor.js';
 import { canvasGpuInfo, WebGPUUnavailable, type GpuInfo, type WebGPUStatus } from './gpu-info.js';
-import type { GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip } from './gpu-types.js';
+import type {
+  GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip,
+} from './gpu-types.js';
 import { compileGPUFilters, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
 import { GLTextures } from './gl-textures.js';
 import { SoundPlayer } from './sound.js';
 import { CameraFollow, FrameClock, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
-import { loadFonts, maptextDomPosition, maptextRasterPosition, maptextRevision, maptextStyle, maptextSurfaceNodes, MaptextLayer, setMaptextCss, skinFontFaces, tooltipFontFaces, decodeInlineImages, type MaptextItem } from './maptext.js';
+import {
+  loadFonts, maptextDomPosition, maptextRasterPosition, maptextRevision, maptextSurfaceNodes, MaptextLayer,
+  type MaptextItem,
+} from './maptext.js';
 import { appearanceEnd, sample } from './animate.js';
 import { bindAnimation, type AnimationBinding } from './scene-animation.js';
-import { SkinWindows } from './skin-windows.js';
 import { DevTools } from './devtools.js';
-import { ParticleEmitter, particleColor, projectParticle, projectParticleCorners, type InterpolatedParticle, type Particle, type ParticleSpec } from './particles.js';
+import {
+  ParticleEmitter, particleColor, projectParticle, projectParticleCorners, type InterpolatedParticle, type Particle,
+  type ParticleSpec,
+} from './particles.js';
 import { parseParticleCommand } from './particle-command.js';
 import {
-  autologin, computerId, connection, focusGameControl, labelControl, login, mapDisplaySize, nameRefused, nameToken,
-  onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient, replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel,
-  saveNameToken, serverRebooting, setGameInputMode, setLocale, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, showInitialStatusPanel, trackWorldEntry, translatedText, whenWorldOpens,
-  type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
+  autologin, computerId, connection, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
+  onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
+  replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel, saveNameToken, serverRebooting, setGameInputMode,
+  setLocale, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, trackWorldEntry,
+  whenWorldOpens, type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
 import { $ } from './dom.js';
-import { DmrbDecoder, dmrbNeedsInflate, isDmrbFrame, type App, type AppearanceFilter, type Atom, type ScreenObj, type ServerMsg, type ViewDelta, type ViewMsg } from './protocol.js';
-import { alphaAt, assetRevision, invalidateSprites, resourceQuery, blendMode, failedIcon, flatten, flattenState, flickDuration, frameIndex, icon, icons, opFrameIndex, PARTICLE_DOT, rawPixels, requestRawPixels, SceneAtlasPrefetch, SpriteTimelines, tint, TILE, type ClipAnchor, type DrawOp, type LoadedIcon, type MaptextOp, type SpritePlayback } from './sprites.js';
-import { computePlaneHitModes, departingViewEdge, glideAt, isSecondaryMapScreenLoc, screenPositions, subMapFitBox, subMapOps, type PlaneHitMode } from './view.js';
-import { cacheResourceUrl, safeStyle, sanitize } from './sanitize.js';
-import { activeSkinMacros, controlBox, dockedBrowserPanel, editSkinMacros, isDetachedParent, isMacroMainControl, isSkinActionPropertyUpdate, loadSkinMacros, mapOverlayControls, parseParams, parseWinsetParams, skinBrowserAliases, skinCommandLines, skinControlDefaults, skinFlag, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions, type MapControl, type Skin } from './skin.js';
-import { browserGeometry, createReplacementFrame, extractExternalIframe, extractExternalRedirect, floatingPosition, hiddenBrowserGeometry, isDockedBrowserReadyMessage, isDragZonePayload, isIframeDragMovePayload, isIframeDragStartPayload, isIframeHotkeyPayload, isIframeWalkMessage, TguiDirections, isSubMapSyncPayload, prepareDocument, startIframeMoveDrag, startParentWindowDrag, windowBox, type DragZoneRect, type IframeDragStartPayload, type IframeMoveDragHandle, type SubMap, type SubMapSyncPayload, type Win } from './browse.js';
-import { FloatingWindowManager, type WindowBounds } from './window-manager.js';
-import { nameRestoreButton, windowButton, windowRestoreButton } from './window-chrome.js';
-import { canvasSurfaceClip, clipFilteredSurface, drawSubmapFrame, particleSurfaceClip, placeParticleClip, shiftSurfaceClip, submapClip, withSurfaceClip } from './submap-renderer.js';
-import { MapCursor } from './map-cursor.js';
-import { MAX_STEP_INTERVAL_MS, MAX_THROW_GLIDE_TILES, stepGlide, throwGlide, trajectoryGlide, type StepGlide } from './movement-glide.js';
+import {
+  DmrbDecoder, isDmrbFrame, type App, type AppearanceFilter, type Atom, type ScreenObj, type ServerMsg, type ViewDelta,
+  type ViewMsg,
+} from './protocol.js';
+import {
+  alphaAt, assetRevision, invalidateSprites, resourceQuery, blendMode, failedIcon, flatten, flattenState,
+  flickDuration, icon, icons, opFrameIndex, PARTICLE_DOT, rawPixels, requestRawPixels, SceneAtlasPrefetch,
+  SpriteTimelines, tint, TILE, type ClipAnchor, type DrawOp, type LoadedIcon, type MaptextOp, type SpritePlayback,
+} from './sprites.js';
+import {
+  computePlaneHitModes, departingViewEdge, glideAt, isSecondaryMapScreenLoc, screenPositions, subMapOps,
+  type PlaneHitMode,
+} from './view.js';
+import { cacheResourceUrl } from './sanitize.js';
+import { parseWinsetParams, skinCommandLines, skinFlag, type Skin } from './skin.js';
+import {
+  floatingPosition, isDockedBrowserReadyMessage, isDragZonePayload, isIframeDragMovePayload, isIframeDragStartPayload,
+  isIframeHotkeyPayload, isIframeWalkMessage, isSubMapSyncPayload,
+} from './browse.js';
+import {
+  canvasSurfaceClip, clipFilteredSurface, drawSubmapFrame, particleSurfaceClip, placeParticleClip, shiftSurfaceClip,
+  submapClip, withSurfaceClip,
+} from './submap-renderer.js';
+import {
+  MAX_STEP_INTERVAL_MS, MAX_THROW_GLIDE_TILES, stepGlide, throwGlide, trajectoryGlide, type StepGlide,
+} from './movement-glide.js';
 import type { SlowFrameStages, SocketReceipt } from './movement-telemetry.js';
-import { MapFrameMotion } from './map-frame-motion.js';
-import { bindChatHistory, bindCommandBar, showCommands } from './command-panel.js';
-import { GameInput, compositionGuard, isCompositionKey, macroCommand, mouseButton, screenLoc } from './input.js';
+import { MapFrameMotion, snapTexel, relativeTexel } from './map-frame-motion.js';
+import { bindChatHistory, bindCommandBar } from './command-panel.js';
+import { GameInput, isCompositionKey, macroCommand, mouseButton, screenLoc } from './input.js';
 
 export { mapOverlayControls, controlBox } from './skin.js';
 
@@ -66,17 +106,7 @@ const NO_COLORS: readonly Color[] = [];
 const OVERSCAN_TILES = 2;
 const OVERSCAN = OVERSCAN_TILES * TILE;
 
-interface GameWindow extends Win {
-  id: string;
-  title?: string;
-  browseSize?: string;
-  restoreButton?: HTMLButtonElement;
-  minimizeButton?: HTMLButtonElement;
-  closeButton?: HTMLButtonElement;
-  canClose?: boolean;
-  disabled?: boolean;
-  providesInput?: boolean;
-}
+import { InGameShellController, WebGameHostAdapter } from './ingame-shell.js';
 
 type SurfaceScale = readonly [number, number];
 const UNIT_SCALE: SurfaceScale = [1, 1];
@@ -86,37 +116,6 @@ class ProtocolError extends Error {
     super(message);
     this.name = 'ProtocolError';
   }
-}
-
-type FrameOutput = { func: string; text: string; single?: true };
-type FrameState = {
-  gen: number; ready: boolean; dockReady: boolean; queue: FrameOutput[];
-  geometrySequence: number; geometryRevision: number; commitRaf?: number;
-};
-
-// Runs in the opaque-origin browse document. Preserve media the game muted itself.
-function installFrameMute(muted: boolean) {
-  const changed = new Set<HTMLMediaElement>();
-  function mute(media: HTMLMediaElement) {
-    if (muted && !media.muted) {
-      changed.add(media);
-      media.muted = true;
-    }
-  }
-  function update() {
-    if (muted) document.querySelectorAll<HTMLMediaElement>('audio,video').forEach(mute);
-    else {
-      for (const media of changed) media.muted = false;
-      changed.clear();
-    }
-  }
-  document.addEventListener('play', e => { if (e.target instanceof HTMLMediaElement) mute(e.target); }, true);
-  window.addEventListener('message', e => {
-    if (e.source !== parent || typeof e.data?.dmrunMuted !== 'boolean') return;
-    muted = e.data.dmrunMuted;
-    update();
-  });
-  update();
 }
 
 const WEBGPU_STARTUP_GRACE_MS = 500;
@@ -159,7 +158,56 @@ function spliceRange<T>(list: T[], start: number, deleteCount: number, items: re
 
 const ZERO_OFFSET = [0, 0] as const;
 
-class Game {
+class Game extends InGameShellController {
+  protected readonly mode = 'ingame';
+  protected get animatePrompts() { return this.settings.display.interfaceMotion && !reducedMotion(); }
+  protected get connected() { return this.ws?.readyState === WebSocket.OPEN; }
+  protected get muted() { return this.settings.audio.muted; }
+  protected get fullscreen() { return !!document.fullscreenElement; }
+  protected canSendLine() { return this.connected; }
+  protected releaseFrameWalk(frame:HTMLIFrameElement) { this.input?.setFrameWalk(frame,false); }
+  protected focusPanelControl(id:'view'|'cmd') { focusGameControl(id); }
+  focusMap() { focusGameControl('view'); }
+  setSidebarWidth(width:number) { setSkinSidebarWidth(width); this.fitCanvas(); }
+  setSidebarCollapsed(closed:boolean) { if (!closed) revealDockedPanel('chat'); }
+  protected submapMoving(id:number, now:number) { return this.isAtomMoving(id,now); }
+  protected paintSubmap: NonNullable<InGameShellController['paintSubmap']> = (ctx, ops, frames, subAnchors, x0, y1) => {
+        const frameOf = new Map(frames.map((frame) => [frame.op, frame]));
+        const place = (op: DrawOp, _sw: number, sh: number): [number, number] => [
+          (op.abs?.[0] ?? 0) + op.px - x0,
+          y1 - ((op.abs?.[1] ?? 0) + op.py) - sh,
+        ];
+        const imageFor = (op: DrawOp) => {
+          const frame = frameOf.get(op);
+          if (!frame) return null;
+          const { ic, sx, sy } = frame;
+          return { image: tint(ic.img, sx, sy, ic.meta.w, ic.meta.h, op.colors), sw: ic.meta.w, sh: ic.meta.h };
+        };
+        const subClip = (op: DrawOp, ox: number, oy: number) => submapClip(op, x0 + ox, y1 - oy);
+        for (let index = 0; index < ops.length;) {
+          const op = ops[index];
+          if (op.groupAnchor && op.group !== undefined) {
+            const run = this.groupRun(ops, index, subAnchors);
+            if (!op.target?.startsWith('*')) {
+              const rendered = this.renderGroupSurface(op, run.members, imageFor, place, subClip, subAnchors, []);
+              if (rendered) {
+                ctx.globalAlpha = rendered.alpha;
+                ctx.globalCompositeOperation = blendMode(rendered.blend);
+                ctx.drawImage(rendered.canvas, rendered.x, rendered.y);
+                ctx.globalAlpha = 1;
+                ctx.globalCompositeOperation = 'source-over';
+              }
+            }
+            index = run.end;
+            continue;
+          }
+          index++;
+          if (op.group !== undefined) continue; // Drawn with its anchor's composite.
+          const frame = frameOf.get(op);
+          if (frame) drawSubmapFrame(ctx, frame, x0, y1, (...args) => this.renderFilteredAt(...args));
+        }
+  };
+
   private flicks = new Map<number, { icon: string; state: string; playback: SpritePlayback; queued: number }>();
   private spriteTimelines = new SpriteTimelines();
   private lastAnimationSample: number | null = null;
@@ -168,7 +216,10 @@ class Game {
   private subMapEmitters = new Set<ParticleEmitter>();
   private dirtyParticleEmitters = new Set<ParticleEmitter>();
   private particleAssetRevision = -1;
-  ws: WebSocket;
+  replayMode = false;
+  replayRate = 0;
+  ws!: WebSocket;
+  private recorder?:PovRecorder;
   view: ViewMsg | null = null;
   private atlasPrefetch = new SceneAtlasPrefetch();
   private lastWalkingStep = -Infinity;
@@ -179,28 +230,22 @@ class Game {
   canvas = $<HTMLCanvasElement>('view');
   ctx = this.canvas.getContext('2d')!;
   out = $<HTMLDivElement>('out');
-  private readonly appendChat = bindChatHistory(this.out);
-  verbs: string[] = [];
-  windows = new Map<string, GameWindow>();
-  private frameOutput = new WeakMap<HTMLIFrameElement, FrameState>();
-  private activeIframeDrag?: IframeMoveDragHandle;
+  protected readonly appendChat = bindChatHistory(this.out);
   /** Sprites of the current view, in draw order. */
   ops: DrawOp[] = [];
   private mouseOps: DrawOp[] = [];
   private painted = false;
   private priorPick?: {
     ops: DrawOp[]; masters: Map<number, App>; planeHitModes: Map<number, PlaneHitMode>; groups: Map<number, DrawOp>; view: ViewMsg;
-    glides: Map<number, StepGlide>; camera: [number, number]; phase: [number, number]; now: number;
+    glides: Map<number, StepGlide>; predicted: [number,number]; camera: [number, number]; phase: [number, number]; now: number;
   };
   private pickGroups = new Map<number, DrawOp>();
   private planeHitModes = new Map<number, PlaneHitMode>();
-  sounds = new SoundPlayer((file) => serverPath(`/rsc/${file.split('/').map(encodeURIComponent).join('/')}${resourceQuery(file)}`));
+  readonly replayAudio = new Map<string,string>();
+  sounds = new SoundPlayer((file) => this.replayAudio.get(file) ?? serverPath(`/rsc/${file.split('/').map(encodeURIComponent).join('/')}${resourceQuery(file)}`),
+    {onAcousticPulse:p => this.acousticHud.pulse(p)});
   /** Secondary map controls (BYOND `type=map`, e.g. tgui's character preview), by id. */
-  subMaps = new Map<string, SubMap>();
   /** Sprites of screen objects placed on secondary maps ("id:x,y"), by lowercased map id. */
-  subOps = new Map<string, DrawOp[]>();
-  private subFrames = new WeakMap<SubMap, { ops?: DrawOp[]; assets: number; width: number; height: number }>();
-  private subOrders = new WeakMap<DrawOp[], { ops: DrawOp[]; subAnchors: Map<number, DrawOp> }>();
   masters = new Map<number, App>();
   planeCanvas = document.createElement('canvas');
   pipelineCanvases = new Map<number, HTMLCanvasElement>();
@@ -213,7 +258,6 @@ class Game {
   private lastAnimOps: DrawOp[] | null = null;
   private lastAnimAssetRev = -1;
   /** The legacy info panel tab the player picked. */
-  statTab: string | null = null;
   /** The server clock (world.time at `at`) and when the view's animations end. */
   clock: { wt: number; at: number } | null = null;
   animEnd = -Infinity;
@@ -245,6 +289,42 @@ class Game {
   maptextLayer = new MaptextLayer($<HTMLDivElement>('maptext'), (html) => this.sanitizeOutput(html));
   /** Atoms sliding to their new tile, by atom id, and the eye's own slide. */
   glides = new Map<number, StepGlide>();
+  private prediction = new MovementPrediction();
+  private predicted: [number, number] = [0,0];
+  private rasterScale: [number, number] = [1,1];
+  private snapPixel(value: number, axis: number) {
+    const scale = this.rasterScale[axis];
+    return snapTexel(value,scale);
+  }
+
+  private pose(id: number, now: number, scene?: Game['priorPick']): [number,number] {
+    const [x,y] = glideAt((scene?.glides ?? this.glides).get(id), now);
+    const view = scene?.view ?? this.view;
+    if (!view || id !== (view.eyeId ?? view.mobId)) return [x,y];
+    const [px,py] = scene?.predicted ?? this.predicted;
+    return [x + px, y + py];
+  }
+
+  private updateListener(v: ViewMsg | undefined, now: number) {
+    const options = this.settings.gameplay;
+    this.prediction.reconcile(options.movementPrediction && v?.mobId !== undefined &&
+      (v.eyeId === undefined || v.eyeId === v.mobId) && v.eyeMount === undefined && !this.replayMode ? v : undefined, now, v?.ackSeq);
+    this.sounds.setView(options.spatialAcoustics ? v : undefined, options.occlusionStrength);
+  }
+
+  private samplePrediction(now: number) {
+    const id = this.view?.mobId;
+    const offset = this.prediction.sample(now, id === undefined ? undefined : this.glides.get(id));
+    this.predicted = offset ? [offset[0] * TILE, offset[1] * TILE] : [0,0];
+  }
+
+  private predictInput(dir: number, macro=false) {
+    this.lastWalkingStep = performance.now();
+    const seq = this.prediction.allocateSeq();
+    this.prediction.predict(dir, this.lastWalkingStep, undefined, undefined, seq, macro);
+    return seq;
+  }
+
   /** Non-zero SIDE_MAP glide row deltas baked into the current `this.ops` layout. */
   private glideSideRows = new Map<number, number>();
   // Resolved views are immutable. Reuse the previous step's position index
@@ -289,7 +369,7 @@ class Game {
   private gpu: GPUBackend | null = null;
   private activeGpuInfo?: GpuInfo;
   private readonly search = new URLSearchParams(location.search);
-  private readonly localLighting = this.search.get('localLighting') === '1';
+  private readonly localLighting = this.search.get('localLighting') !== '0';
   private readonly stableSpriteCommands = this.search.get('stableSpriteCommands') !== '0';
   private settings = playerSettings();
   private gpuMode: RendererPreference = rendererPreference(this.search, this.settings.display.renderer);
@@ -326,19 +406,10 @@ class Game {
   private canvasLogicalSizes = new WeakMap<HTMLCanvasElement, MapSize>();
   private gpuSize = '';
   private gpuDisabled: false | 'software_webgl' | 'gpu_unavailable' | 'render_error' = false;
-  private macroState = loadSkinMacros();
   /** Active key bindings. GameInput retains this map across skin changes. */
-  readonly macros = activeSkinMacros(this.macroState);
-  private readonly panelKeys = new TguiDirections(this.macros, text => this.send({ t: 'command', text }));
   /** Mouse position over the map, in pixels (for [[map.mouse-pos]]). */
   mouse: [number, number] = [0, 0];
   private input!: GameInput;
-  private mapCursor = new MapCursor(css => { this.canvas.style.cursor = css; });
-  private floating = new FloatingWindowManager({ width: innerWidth, height: innerHeight }, 10,
-    id => {
-      this.updateCenterWindowsButton();
-      this.updateFramelessActions(id);
-    });
   private pendingPings = new Map<number, number>();
   private lastPongAt: number | null = null;
   mousePress: { button: 'left' | 'right' | 'middle'; x: number; y: number; dragging: boolean; pointerId: number; readonly source: ReturnType<Game['hit']> } | null = null;
@@ -347,49 +418,20 @@ class Game {
   suppressClick = false;
   suppressDblClick = false;
   /** Skin browser controls over the map, by id. */
-  mapControls = new Map<string, MapControl>();
   /** is-visible of skin controls, kept even before their window exists. */
-  controlVisible = new Map<string, boolean>();
   /** Messages wait until the skin is known: it decides where windows go. */
   private pending: ServerMsg[] | null = [];
-  private skinWindows: SkinWindows | null = null;
-  private skin: Skin | null = null;
-  private cacheScope = '';
-  private readonly verbMenu = new ContextMenu(this.canvas, (id, proc, holder) =>
-    this.send({ t: 'invoke_obj_verb', id, proc, holder }));
-  private mainMapId = 'map';
-  private mainMapQualifiedId = 'map';
   private bridge = false;
   private popupMenusEnabled = true;
-  private controlDefaults = skinControlDefaults({ windows: {} });
-  private controlOverrides = new Map<string, Record<string, string>>();
 
-  private isMainMap(control: string) {
-    const id = control.replace(/^:+/, '').toLowerCase();
-    return id === 'map' || id === this.mainMapId || id === this.mainMapQualifiedId || id.endsWith('.' + this.mainMapId);
-  }
 
-  private controlProps(id: string) {
-    const base = this.controlDefaults.get(id);
-    const live = this.controlOverrides.get(id);
-    return live ? { ...base, ...live } : base;
-  }
-
-  private visibleControl(id: string) {
-    const live = this.controlVisible.get(id);
-    if (live !== undefined) return live;
-    // SPLURT opens its initially hidden statbrowser via browse alone.
-    const value = id === 'statbrowser' ? undefined : this.controlDefaults.get(id)?.['is-visible'];
-    return value === undefined ? undefined : skinFlag(value, true);
-  }
-  private browserControlAliases = new Map<string, string>();
-  private inputCommand = '';
-  private lastSkinActionsKey = '';
   private readonly playerKey: string;
 
-  readonly viewRescue?: ViewRescue;
+  viewRescue?: ViewRescue;
 
-  constructor(key: string, locale: string, session?: string) {
+  constructor(key: string, locale: string, session?: string, replay=false) {
+    super(new WebGameHostAdapter(document, msg => this.send(msg)));
+    this.replayMode = replay;
     this.playerKey = key;
     const search = this.search;
     this.startWebGPU();
@@ -401,12 +443,14 @@ class Game {
     const port = search.get('viewQuicPort');
     const requestedPort = !!port || udpTrial;
     const explicitView = search.get('view');
-    const viewMode = explicitView === 'delta' || explicitView === 'full'
+    const endpoint = socketUrl(location.href, session ? location.port : wsPort, new URLSearchParams());
+    const viewMode = explicitView !== 'full' && binaryFallback(endpoint) ? 'delta' : explicitView === 'delta' || explicitView === 'full'
       ? explicitView
       : explicitView === 'bin' || explicitView === 'binary'
         ? 'bin'
-        : requestedPort ? 'delta' : (this.settings.display.preferBinaryView ? 'bin' : 'delta');
+        : (this.settings.display.preferBinaryView ? 'bin' : 'delta');
     const params = new URLSearchParams({ key, locale, token: nameToken(key), cid: computerId(), view: viewMode, appearances: 'cache', order: 'runs', layers: 'cache' });
+    params.set('ext2', '1');
     if (viewMode === 'bin') params.set('view_fallback', 'delta');
     if (search.get('edge') !== 'off') params.set('edge', 'guard');
     if (search.get('sight') !== 'off') {
@@ -414,7 +458,7 @@ class Game {
       params.set('sight_turf', '1');
     }
     if (search.get('poses') !== '0') params.set('poses', '1');
-    try {
+    if (!replay) try {
       const resume = sessionStorage.getItem('dmrun-resume');
       if (resume) { params.set('resume', resume); sessionStorage.removeItem('dmrun-resume'); }
     } catch { /* Session storage can be unavailable. */ }
@@ -423,8 +467,6 @@ class Game {
       params.delete('key');
       params.set('session', session);
     }
-    const inflate = search.get('compress') === 'off' ? undefined : rawInflater();
-    if (inflate) params.set('compress', 'deflate');
     const primaryPort = session ? location.port : wsPort;
     const explicitQuic = port && /^\d{1,5}$/.test(port) && +port > 0 && +port <= 65535
       ? viewQuicOffer(`https://${location.hostname}:${port}/dmrun-view-quic`, loopback ? search.get('viewQuicPin') : undefined)
@@ -433,213 +475,228 @@ class Game {
     const quicDisabled = search.get('quic') === '0' || search.get('viewQuic') === '0';
     const negotiatedQuic = supportsQuic && !quicDisabled;
     let quic = explicitQuic;
-    if (search.get('rescue') !== 'off' && (!requestedPort || (supportsQuic && !!explicitQuic))) {
-      params.set('rescue', 'main');
-      if (negotiatedQuic && !explicitQuic) params.set('viewQuic', '1');
-      const override = loopback ? search.get('rescueWs') : null;
-      const aux = socketUrl(location.href, override || primaryPort, new URLSearchParams({ rescue: 'aux' }));
-      this.viewRescue = new ViewRescue(aux, () => this.input?.movementDirection ?? 0, () => this.send({ t: 'rescue_open' }), {
-        openAuxiliary: url => quic ? new ViewQuicSocket(quic) : new WebSocket(url.href),
-        retryDelay: () => quic ? 60_000 : 0,
-        getIntentRevision: () => this.input?.movementRevision ?? 0,
-        failDelivery: () => this.ws.close(4002, 'Invalid rescued game message'),
-      });
-    }
-    this.mapFormat = undefined;
-    this.ws = new WebSocket(socketUrl(location.href, primaryPort, params).href);
-    this.ws.binaryType = 'arraybuffer';
-    const appearances = new ViewAppearances();
-    const dmrb = new DmrbDecoder();
-    const trackEntry = trackWorldEntry(key);
-    const handshakeTimeout = setTimeout(() => {
-      if (this.ws.readyState === WebSocket.CONNECTING) this.ws.close();
-    }, 30_000);
-    type Arrival = { at: number; trace?: SocketReceipt };
-    const deliver = (m: ServerMsg, bytes: number, receipt?: Arrival, textReadyAt = 0, rescued = false) => {
-      if (m.t === 'view' || m.t === 'view_delta') {
-        if (receipt?.trace) this.devtools.movement?.viewTextReady(m, receipt.trace, textReadyAt);
-        if (rescued) this.devtools.movement?.viewRescued(m);
-        appearances.decode(m);
-      }
-      trackEntry(m.t);
-      if (m.t === 'bridge_entered') { this.bridge = true; return; }
-      if (m.t === 'bridge_login') {
-        // The fragment stays on this device. Each tab keeps its own profile
-        // across world reboots and only presents it to this gateway.
-        const params = new URLSearchParams(location.hash.slice(1));
-        const supplied = params.get('bridge-ticket');
-        const storageKey = 'dmrun-bridge.' + new URL(this.ws.url).host;
-        let ticket = supplied ?? '';
-        try {
-          if (supplied !== null) {
-            sessionStorage.setItem(storageKey, ticket);
-            params.delete('bridge-ticket');
-            const rest = params.toString();
-            history.replaceState(history.state, '', location.pathname + location.search + (rest ? '#' + rest : ''));
-          } else ticket = sessionStorage.getItem(storageKey) ?? '';
-        } catch { /* Keep the fragment usable across reconnects if session storage is blocked. */ }
-        this.send({ t: 'bridge_login', ticket });
-        return;
-      }
-      // The name's token (first login under it), or a name that is someone else's.
-      if (m.t === 'token') { saveNameToken(key, m.token); return; }
-      if (m.t === 'denied' || m.t === 'reboot' || m.t === 'replaced') this.panelKeys.reset();
-      if (m.t === 'denied' && m.reason === 'session_expired' && session) { reloadGamePage(); return; }
-      if (m.t === 'denied') { nameRefused(key, m.reason, m.message); return; }
-      if (m.t === 'reboot') { serverRebooting(); return; }
-      if (m.t === 'replaced') { replacedElsewhere(key); return; }
-      this.devtools.recordPacket(bytes, m);
-      try {
-        if (m.t === 'pong') this.onMessage(m, undefined, receipt?.at);
-        else if (m.t === 'skin' && this.pending) {
-          this.installSkin(m.skin);
-          this.flushPending();
-        } else if (this.pending) this.pending.push(m);
-        else this.onMessage(m, undefined, receipt?.at);
-      } catch (err) {
-        if (err instanceof ProtocolError) throw err;
-        console.error(`[dmrun] error handling "${m.t}" message:`, err);
-      }
-    };
-    let decoder: SocketDecoder<Arrival> | undefined;
-    let pendingQueue: Promise<void> | null = null;
-    let socketClosed = false;
-    const failed = (err?: unknown) => {
-      if (err !== undefined) console.error('[dmrun] closing WebSocket on protocol error:', err);
-      this.ws.close(4002, 'Invalid game message');
-    };
-    const runOrdered = (fn: () => void | Promise<void>) => {
-      if (!pendingQueue) {
-        try {
-          const maybe = fn();
-          if (maybe) {
-            const p = maybe.then(
-              () => { if (pendingQueue === p) pendingQueue = null; },
-              (err) => { if (pendingQueue === p) pendingQueue = null; failed(err); },
-            );
-            pendingQueue = p;
-          }
-        } catch (err) { failed(err); }
-        return;
-      }
-      const p = pendingQueue.then(async () => {
-        if (socketClosed) return;
-        await fn();
-      }).then(
-        () => { if (pendingQueue === p) pendingQueue = null; },
-        (err) => { if (pendingQueue === p) pendingQueue = null; failed(err); },
-      );
-      pendingQueue = p;
-    };
-    const receive = (text: string, bytes: number, receipt?: Arrival) => {
-      const textReadyAt = receipt?.trace?.compressed ? performance.now() : 0;
-      const packet = JSON.parse(text) as RescueWire;
-      if (packet.t === 'rescue_capable') {
-        if (supportsQuic && !quicDisabled && packet.quic && typeof packet.quic.url === 'string') {
-          quic = explicitQuic ?? viewQuicOffer(packet.quic.url, packet.quic.pin);
-        }
-        if (this.viewRescue) {
-          this.viewRescue.capable = true;
-          this.viewRescue.proactive = !!quic;
-          if (quic) this.viewRescue.connectNow();
-        }
-        return;
-      }
-      if (packet.t === 'rescue_offer') {
-        this.viewRescue?.offer(packet.ticket, session ?? '', (m, bytes) => deliver(m, bytes, undefined, 0, true));
-        return;
-      }
-      if (packet.t === 'rescue_packet') {
-        const message = this.viewRescue?.primary(packet, performance.now());
-        if (message) deliver(message, bytes, receipt, textReadyAt);
-        return;
-      }
-      deliver(packet, bytes, receipt, textReadyAt);
-    };
-    const receiveBinary = (data: Uint8Array, bytes: number, receipt?: Arrival) => {
-      if (!dmrbNeedsInflate(data) && !pendingQueue) {
-        try {
-          const readyAt = receipt?.trace?.compressed ? performance.now() : 0;
-          deliver(dmrb.decode(data), bytes, receipt, readyAt);
-        } catch (err) { failed(err); }
-        return;
-      }
-      const owned = data.slice();
-      runOrdered(async () => {
-        const view = await dmrb.decodeAsync(owned, inflateRawBytes);
-        if (socketClosed) return;
-        const readyAt = receipt?.trace?.compressed ? performance.now() : 0;
-        deliver(view, bytes, receipt, readyAt);
-      });
-    };
-    this.ws.onmessage = e => {
-      const movement = this.devtools.movement;
-      // Capture the callback boundary even when tracing is off. Ordered
-      // decompression and preceding view layout are not part of ping RTT.
-      const at = performance.now();
-      const receipt: Arrival = { at, trace: movement && !document.hidden
-        ? movement.socketCallback(at, typeof e.data !== 'string') : undefined };
-      const bytes = wireBytes(e.data);
-      if (this.settings.display.performanceHud && !document.hidden) this.performanceMeter.receive(bytes);
-      if (typeof e.data === 'string') {
-        const text = e.data;
-        runOrdered(() => receive(text, bytes, receipt));
-        return;
-      }
-      const raw = new Uint8Array(e.data as ArrayBuffer);
-      if (isDmrbFrame(raw)) {
-        receiveBinary(raw, bytes, receipt);
-        return;
-      }
-      if (!inflate) { failed(new Error('Unexpected binary frame without deflate stream')); return; }
-      decoder ??= new SocketDecoder(
-        inflate,
-        (text, wire, r) => runOrdered(() => receive(text, wire, r)),
-        failed,
-        receiveBinary,
-      );
-      try { void decoder.write(e.data, receipt).catch(failed); } catch (err) { failed(err); }
-    };
     const unsubscribe = onPlayerSettingsChange(settings => this.applySettings(settings));
-    let pingTimer: number | undefined;
-    let pingId = 0;
-    this.ws.onclose = async () => {
-      this.panelKeys.reset();
-      this.viewRescue?.close();
-      for (const w of this.windows.values()) w.box.classList.remove('overlay-blur');
-      this.verbMenu.close();
-      if (decoder) await decoder.finish().catch(failed);
-      if (pendingQueue) await pendingQueue.catch(failed);
-      socketClosed = true;
-      clearTimeout(handshakeTimeout);
-      clearInterval(pingTimer);
-      this.pendingPings.clear();
-      this.pending = null;
-      this.sounds.play({ file: '' });
-      for (const w of this.windows.values()) w.frame.contentWindow?.postMessage({ dmrunMuted: true }, '*');
-      this.devtools.setNetworkRtt(null);
-      this.cancelMousePress();
-      this.input.dispose();
-      void this.mapCursor.set(null);
-      unsubscribe();
-      connection(key, 'disconnected');
-    };
-    this.ws.onopen = () => {
-      clearTimeout(handshakeTimeout);
-      connection(key, 'connecting');
-      pingTimer = window.setInterval(() => {
-        if (this.ws.readyState !== WebSocket.OPEN) return;
-        const ts = performance.now();
-        if (this.lastPongAt !== null && ts - this.lastPongAt >= 12_000) {
-          this.lastPongAt = null;
-          this.devtools.setNetworkRtt(null);
+    if (!replay) this.installRecorder();
+    const connect = (previous?: number) => {
+      if (previous !== undefined) {
+        params.delete('resume');
+        params.set('rejoin_from',String(previous));
+        params.set('locale',$<HTMLSelectElement>('live-locale').value || locale);
+        if (!session) params.set('token',nameToken(key));
+        this.input.resetRound();
+        this.pending = [];
+        this.skinRevision = 0;
+        quic = explicitQuic;
+      }
+      const inflate = search.get('compress') === 'off' ? undefined : rawInflater();
+      if (inflate) params.set('compress', 'deflate');
+      else params.delete('compress');
+      if (search.get('rescue') !== 'off' && (!requestedPort || (supportsQuic && !!explicitQuic))) {
+        params.set('rescue', 'main');
+        if (negotiatedQuic && !explicitQuic) params.set('viewQuic', '1');
+        const override = loopback ? search.get('rescueWs') : null;
+        const aux = socketUrl(location.href, override || primaryPort, new URLSearchParams({ rescue: 'aux' }));
+        this.viewRescue = new ViewRescue(aux, () => this.input?.movementDirection ?? 0, () => this.send({ t: 'rescue_open' }), {
+          openAuxiliary: url => quic ? new ViewQuicSocket(quic) : new WebSocket(url.href),
+          retryDelay: () => quic ? 60_000 : 0,
+          getIntentRevision: () => this.input?.movementRevision ?? 0,
+          failDelivery: () => this.ws.close(4002, 'Invalid rescued game message'),
+        });
+      }
+      const socket = this.ws = new WebSocket(socketUrl(location.href, primaryPort, params).href);
+      let retired = false;
+      if (previous !== undefined) void this.loadSkin();
+      this.ws.binaryType = 'arraybuffer';
+      const appearances = new ViewAppearances();
+      const dmrb = new DmrbDecoder();
+      const trackEntry = trackWorldEntry(key);
+      const handshakeTimeout = setTimeout(() => {
+        if (this.ws.readyState === WebSocket.CONNECTING) this.ws.close();
+      }, 30_000);
+      type Arrival = { at: number; trace?: SocketReceipt };
+      const deliver = (m: ServerMsg, bytes: number, receipt?: Arrival, textReadyAt = 0, rescued = false, binary = false) => {
+        if (retired) return;
+        if (m.t === 'view' || m.t === 'view_delta') {
+          if (receipt?.trace) this.devtools.movement?.viewTextReady(m, receipt.trace, textReadyAt);
+          if (rescued) this.devtools.movement?.viewRescued(m);
+          // The server serializes the Q4 pair unchanged in JSON. DMRB's
+          // cursor has already converted it to fractional map pixels.
+          if (!binary && m.eyeStepFrac) m.eyeStepFrac=[m.eyeStepFrac[0]/16,m.eyeStepFrac[1]/16];
+          appearances.decode(m);
         }
-        this.pendingPings.set(++pingId, ts);
-        this.pendingPings.delete(pingId - 10);
-        this.send({ t: 'ping', id: pingId, ts });
-      }, 3000);
+        trackEntry(m.t);
+        if (m.t === 'bridge_entered') { this.bridge = true; return; }
+        if (m.t === 'bridge_login') {
+          // The fragment stays on this device. Each tab keeps its own profile
+          // across world reboots and only presents it to this gateway.
+          const params = new URLSearchParams(location.hash.slice(1));
+          const supplied = params.get('bridge-ticket');
+          const storageKey = 'dmrun-bridge.' + new URL(this.ws.url).host;
+          let ticket = supplied ?? '';
+          try {
+            if (supplied !== null) {
+              sessionStorage.setItem(storageKey, ticket);
+              params.delete('bridge-ticket');
+              const rest = params.toString();
+              history.replaceState(history.state, '', location.pathname + location.search + (rest ? '#' + rest : ''));
+            } else ticket = sessionStorage.getItem(storageKey) ?? '';
+          } catch { /* Keep the fragment usable across reconnects if session storage is blocked. */ }
+          this.send({ t: 'bridge_login', ticket });
+          return;
+        }
+        // The name's token (first login under it), or a name that is someone else's.
+        if (m.t === 'token') { saveNameToken(key, m.token); return; }
+        if (m.t === 'denied' || m.t === 'reboot' || m.t === 'replaced') this.panelKeys.reset();
+        if (m.t === 'denied' && m.reason === 'session_expired' && session) { reloadGamePage(); return; }
+        if (m.t === 'denied') { nameRefused(key, m.reason, m.message); return; }
+        if (m.t === 'reboot') {
+          if (serverRebooting(m,connect)) {
+            retired = true;
+            clearInterval(pingTimer);
+            clearTimeout(handshakeTimeout);
+            this.viewRescue?.close();
+            socket.close();
+            this.discardRound();
+          }
+          return;
+        }
+        if (m.t === 'replaced') { replacedElsewhere(key); return; }
+        this.devtools.recordPacket(bytes, m);
+        try {
+          if (m.t === 'pong') this.onMessage(m, undefined, receipt?.at);
+          else if (m.t === 'skin' && this.pending) {
+            this.installSkin(m.skin);
+            this.flushPending();
+          } else if (this.pending) this.pending.push(m);
+          else this.onMessage(m, undefined, receipt?.at);
+        } catch (err) {
+          if (err instanceof ProtocolError) throw err;
+          console.error(`[dmrun] error handling "${m.t}" message:`, err);
+        }
+      };
+      let decoder: SocketDecoder<Arrival> | undefined;
+      let retryDelta = false;
+      const failed = (err?: unknown) => {
+        if (retired) return;
+        if (err !== undefined) console.error('[dmrun] closing WebSocket on protocol error:', err);
+        this.ws.close(4002, 'Invalid game message');
+      };
+      const runOrdered = (fn: () => void) => {
+        if (retired || retryDelta) return;
+        try { fn(); } catch (err) { failed(err); }
+      };
+      const receive = (text: string, bytes: number, receipt?: Arrival) => {
+        const textReadyAt = receipt?.trace?.compressed ? performance.now() : 0;
+        const packet = JSON.parse(text) as RescueWire;
+        if (packet.t === 'rescue_capable') {
+          if (supportsQuic && !quicDisabled && packet.quic && typeof packet.quic.url === 'string') {
+            quic = explicitQuic ?? viewQuicOffer(packet.quic.url, packet.quic.pin);
+          }
+          if (this.viewRescue) {
+            this.viewRescue.capable = true;
+            this.viewRescue.proactive = !!quic;
+            if (quic) this.viewRescue.pairOnJoin();
+          }
+          return;
+        }
+        if (packet.t === 'rescue_offer') {
+          this.viewRescue?.offer(packet.ticket, session ?? '', (m, bytes) => deliver(m.t === 'binary' ? dmrb.decode(m.data, inflateFrame) : m, bytes, undefined, 0, true, m.t==='binary'));
+          return;
+        }
+        if (packet.t === 'rescue_packet') {
+          const message = this.viewRescue?.primary(packet, performance.now());
+          if (message && message.t !== 'binary') deliver(message, bytes, receipt, textReadyAt);
+          return;
+        }
+        deliver(packet, bytes, receipt, textReadyAt);
+      };
+      const receiveBinary = (data: Uint8Array, bytes: number, receipt?: Arrival) => {
+        if (retired || retryDelta) return;
+        let view: ViewMsg | ViewDelta;
+        try {
+          if (this.viewRescue && !this.viewRescue.primaryBinary(data, performance.now())) return;
+          view = dmrb.decode(data, inflateFrame);
+        } catch (err) {
+          if (viewMode !== 'bin' || !binaryFallback(endpoint, true)) { failed(err); return; }
+          retryDelta = true;
+          console.warn('[dmrun] DMRB decode failed, reconnecting with delta views', err);
+          this.ws.close(4001, 'Retry delta views');
+          return;
+        }
+        try { deliver(view, bytes, receipt, receipt?.trace?.compressed ? performance.now() : 0, false, true); }
+        catch (err) { failed(err); }
+      };
+      this.ws.onmessage = e => {
+        if (retired) return;
+        const movement = this.devtools.movement;
+        // Capture the callback boundary even when tracing is off. Ordered
+        // decompression and preceding view layout are not part of ping RTT.
+        const at = performance.now();
+        const receipt: Arrival = { at, trace: movement && !document.hidden
+          ? movement.socketCallback(at, typeof e.data !== 'string') : undefined };
+        const bytes = wireBytes(e.data);
+        if ((this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden) this.performanceMeter.receive(bytes);
+        if (typeof e.data === 'string') {
+          const text = e.data;
+          runOrdered(() => receive(text, bytes, receipt));
+          return;
+        }
+        const raw = new Uint8Array(e.data as ArrayBuffer);
+        if (isDmrbFrame(raw)) {
+          receiveBinary(raw, bytes, receipt);
+          return;
+        }
+        if (!inflate) { failed(new Error('Unexpected binary frame without deflate stream')); return; }
+        decoder ??= new SocketDecoder(
+          inflate,
+          (text, wire, r) => runOrdered(() => receive(text, wire, r)),
+          failed,
+          receiveBinary,
+        );
+        try { void decoder.write(e.data, receipt).catch(failed); } catch (err) { failed(err); }
+      };
+      let pingTimer: number | undefined;
+      let pingId = 0;
+      this.ws.onclose = async () => {
+        if (decoder) await decoder.finish().catch(failed);
+        if (retired) return;
+        this.panelKeys.reset();
+        this.viewRescue?.close();
+        for (const w of this.windows.values()) w.box.classList.remove('overlay-blur');
+        this.verbMenu.close();
+        clearTimeout(handshakeTimeout);
+        clearInterval(pingTimer);
+        this.pendingPings.clear();
+        this.pending = null;
+        this.sounds.play({ file: '' });
+        for (const w of this.windows.values()) w.frame.contentWindow?.postMessage({ dmrunMuted: true }, '*');
+        this.devtools.setNetworkRtt(null);
+        this.cancelMousePress();
+        this.input.dispose();
+        void this.mapCursor.set(null);
+        unsubscribe();
+        if (retryDelta) reconnectGame(key);
+        else connection(key, 'disconnected');
+      };
+      this.ws.onopen = () => {
+        if (retired) return;
+        clearTimeout(handshakeTimeout);
+        connection(key, 'connecting');
+        pingTimer = window.setInterval(() => {
+          if (this.ws.readyState !== WebSocket.OPEN) return;
+          const ts = performance.now();
+          if (this.lastPongAt !== null && ts - this.lastPongAt >= 12_000) {
+            this.lastPongAt = null;
+            this.devtools.setNetworkRtt(null);
+          }
+          this.pendingPings.set(++pingId, ts);
+          this.pendingPings.delete(pingId - 10);
+          this.send({ t: 'ping', id: pingId, ts });
+        }, 3000);
+      };
     };
-    this.devtools = new DevTools((msg) => this.send(msg), () => ({
+    if (!replay) connect();
+    this.devtools = this.installInspector(() => ({
       ops: this.ops, masters: this.masters, map: this.canvas, preference: this.gpuMode, webgpu: this.webgpuStatus, gpuMs: this.gpu?.lastGpuMs,
       localLightingBytes: this.localLighting ? this.gpu?.localLightingBytes ?? 0 : undefined,
       output: this.canvas.dataset.renderer && this.canvas.dataset.renderer !== 'canvas' && this.gpu
@@ -664,11 +721,12 @@ class Game {
       requested: this.gpuMode,
       fallback: this.canvasFallback,
       audio: this.sounds.outputState,
+      quic: this.viewRescue ? 'QUIC ' + this.viewRescue.quicStatus().state + ' · ' + this.viewRescue.quicStatus().repairedViews : undefined,
     }));
     // Debugging from the console or automation: the running game.
     (window as unknown as { dmrun: Game }).dmrun = this;
     $<HTMLSelectElement>('live-locale').value = locale;
-    void this.loadSkin();
+    if (!replay) void this.loadSkin();
     new ResizeObserver(() => this.fitCanvas()).observe($('stage'));
     const observeToolbar = new ResizeObserver(() => this.fitWindows());
     observeToolbar.observe($('side-head'));
@@ -721,53 +779,30 @@ class Game {
       this.lastPipelineOps = null;
     }
     this.settings = settings;
+    this.updateListener(this.view ?? undefined, performance.now());
     if (rescale) this.fitCanvas();
   }
 
-  private skinRevision = 0;
-  private skinStyle?: HTMLStyleElement;
-  private skinClasses = new Set<string>();
-  private declaredFonts: ReturnType<typeof skinFontFaces> = [];
-  private skinFontsReady: Promise<unknown> = Promise.resolve();
-  private tooltipFontDefaults = '';
-  private tooltipFontFamily = '';
-
-  private tooltipFontCss(): string {
-    // The legacy tooltip's .content sets a font shorthand. Apply the DMF
-    // family on that container while preserving the tooltip's size and weight.
-    return `${tooltipFontFaces(location.origin)}\n:where(body){${this.tooltipFontDefaults}}\n:where(#wrap.wrap) > .content[id="content"]{${this.tooltipFontFamily}}`;
-  }
-
-  private syncTooltipFonts(w = this.findWindow('tooltip')) {
-    if (!w) return;
-    const state = this.frameOutput.get(w.frame);
-    if (state?.ready) {
-      w.frame.contentWindow?.postMessage({ dmrunTooltipFonts: this.tooltipFontCss(), generation: state.gen }, '*');
-    }
-  }
-
-  private fontsReady = () => {
+  protected fontsReady = () => {
     // The maptext revision redraws the scene even when there is no new view.
     this.hoverGeometryChanged = true;
     this.syncTooltipFonts();
   };
 
-  private sanitizeOutput(html: string, onTopic: (href: string) => void = () => {}) {
-    return sanitize(html, onTopic, { allowStyle: true, classes: this.skinClasses, cacheScope: this.cacheScope });
-  }
-
   async loadSkin(rev = 0) {
+    const socket = this.ws;
     if (rev < this.skinRevision) return;
     this.skinRevision = rev;
     try {
       const response = await fetch(serverPath(rev ? `/skin?v=${rev}` : '/skin'), { cache: 'no-cache' });
       if (!response.ok) throw new Error(`skin HTTP ${response.status}`);
       const skin = await response.json() as Skin;
+      if (this.ws !== socket) return;
       if (this.skinRevision === rev && (this.pending || rev)) this.installSkin(skin);
     } catch (error) {
       console.warn('skin unavailable', error);
     }
-    this.flushPending();
+    if (this.ws === socket) this.flushPending();
   }
 
   private flushPending() {
@@ -784,148 +819,9 @@ class Game {
   }
 
   /** The reverse gateway learns the upstream DMF during native login. */
-  private installSkin(skin: Skin) {
-    const firstSkin = this.skin === null;
-    this.skin = skin;
-    if (this.skinWindows) this.skinWindows.replace(skin);
-    else this.skinWindows = new SkinWindows(skin, (command) => this.runCommand(command), this.floating, () => this.updateCommandBar());
-    const maps = Object.entries(skin.windows).flatMap(([winName, w]) =>
-      w.elems.filter(e => e.type?.toUpperCase() === 'MAP').map(e => ({ winName, elem: e })));
-    const chosen = maps.find(({ elem }) => skinFlag(elem['is-default'], false))
-      ?? maps.find(({ elem }) => elem.style) ?? maps[0];
-    const map = chosen?.elem;
-    this.mainMapId = map?.id.toLowerCase() ?? 'map';
-    this.mainMapQualifiedId = chosen
-      ? (this.mainMapId.startsWith(chosen.winName.toLowerCase() + '.')
-        ? this.mainMapId
-        : `${chosen.winName.toLowerCase()}.${this.mainMapId}`)
-      : 'map';
-    const family = map?.['font-family'];
-    // A DMF family name is a literal, including dimension-like words such as "12px".
-    const familyCss = family && (/^[\w-]+$/.test(family) || family.includes(',') ? family : JSON.stringify(family));
-    this.tooltipFontFamily = familyCss ? safeStyle(`font-family:${familyCss}`) : '';
-    const defaults = safeStyle([
-      familyCss && `font-family:${familyCss}`,
-      map?.['font-size'] && `font-size:${/^\d+(?:\.\d+)?$/.test(map['font-size']) ? map['font-size'] + 'pt' : map['font-size']}`,
-    ].filter(Boolean).join(';'));
-    this.tooltipFontDefaults = defaults;
-    this.skinClasses = new Set();
-    const rules = map?.style ?? '';
-    const css = (defaults ? `#maptext{${defaults}}\n` : '') + maptextStyle(rules, '#maptext', this.skinClasses);
-    this.skinStyle?.remove();
-    this.skinStyle = undefined;
-    if (css) {
-      this.skinStyle = document.createElement('style');
-      this.skinStyle.textContent = `${css}\n${maptextStyle(rules, '#out')}`;
-      document.head.append(this.skinStyle);
-    }
-    setMaptextCss(css);
-
-    const resourceUrl = (path: string) => serverPath(`/rsc/${path.split('/').map(encodeURIComponent).join('/')}`);
-    const fonts = new Set(skin.fonts ?? []);
-    this.declaredFonts = skinFontFaces(rules);
-    const aliases = new Map<string, string[]>();
-    for (const { family, file } of this.declaredFonts) {
-      if (file.startsWith('browse/')) continue;
-      const path = fonts.has(file) ? file : [...fonts].find(path => path.endsWith('/' + file)) ?? file;
-      const families = aliases.get(path) ?? [];
-      families.push(family);
-      aliases.set(path, families);
-      fonts.add(path);
-    }
-    this.skinFontsReady = Promise.all([...fonts].map(path =>
-      loadFonts([path], resourceUrl, this.fontsReady, aliases.get(path))));
-    this.syncTooltipFonts();
-    this.mapControls.clear();
-    for (const c of mapOverlayControls(skin)) {
-      this.mapControls.set(c.id.toLowerCase(), c);
-    }
-    this.browserControlAliases = skinBrowserAliases(skin, this.mapControls);
-    this.controlDefaults = skinControlDefaults(skin, this.browserControlAliases);
-    if (firstSkin) {
-      const input = this.controlDefaults.get('inputwindow.input') ?? this.controlDefaults.get('input');
-      if (input) this.winset('input', input);
-    }
-    for (const [id,w] of this.windows) {
-      if (!w.overlay) continue;
-      const control = this.mapControls.get(id);
-      if (!control) { this.closeWindow(id); continue; }
-      w.overlay = control;
-      this.show(w, this.visibleControl(id) ?? control.visible);
-    }
-    this.layoutOverlays();
-    this.macroState = loadSkinMacros(skin);
-    this.refreshMacros();
-    this.renderSkinActionButtons();
-  }
-
-  private renderSkinActionButtons() {
-    const bar = document.getElementById('skin-actions');
-    if (!bar) return;
-    const buttons = skinTopActionButtons(this.skin, this.controlOverrides);
-    const key = JSON.stringify(buttons);
-    if (key === this.lastSkinActionsKey) return;
-    this.lastSkinActionsKey = key;
-    bar.replaceChildren(...buttons.map((btn) => {
-      const el = document.createElement('button');
-      el.type = 'button';
-      el.className = 'skin-action-btn';
-      el.textContent = btn.label;
-      el.dataset.skinActionId = btn.qualifiedId;
-      el.dataset.skinCommand = btn.command;
-      el.setAttribute('aria-pressed', btn.isChecked ? 'true' : 'false');
-      if (btn.tooltip) el.title = btn.tooltip;
-      if (btn.backgroundColor) el.style.backgroundColor = btn.backgroundColor;
-      if (btn.textColor) el.style.color = btn.textColor;
-      el.addEventListener('click', () => {
-        this.runCommand(btn.command);
-        if (document.activeElement === el) {
-          el.blur();
-          focusGameControl('view');
-        }
-      });
-      return el;
-    }));
-  }
-
-  createOverlay(id: string, control: MapControl): GameWindow {
-    const box = document.createElement('div');
-    box.className = 'overlay';
-    const frame = document.createElement('iframe');
-    frame.setAttribute('sandbox', 'allow-scripts allow-modals');
-    labelControl(frame, id === 'statbrowser' ? 'stat' : 'chat');
-    box.append(frame);
-    $('overlays').append(box);
-    const w: GameWindow = { id, box, frame, keep: true, overlay: control };
-    this.windows.set(id, w);
-    this.layoutOverlays();
-    return w;
-  }
-
-  layoutOverlays() {
-    const stage = $('stage');
-    for (const w of this.windows.values()) {
-      if (!w.overlay) continue;
-      const [x, y, width, height] = controlBox(w.overlay, stage.clientWidth, stage.clientHeight, this.controlOverrides.get(w.id));
-      Object.assign(w.box.style, floatingPosition(x, y), { width: `${width}px`, height: `${height}px` });
-      this.postBox(w);
-      this.syncSubMaps(w);
-      const covering = stage.clientWidth > 0 && stage.clientHeight > 0 &&
-        x <= 0 && y <= 0 && x + width >= stage.clientWidth && y + height >= stage.clientHeight;
-      w.box.classList.toggle('overlay-blur', covering && this.shown(w) &&
-        this.ws.readyState === WebSocket.OPEN && (w.id === 'escape_menu' || !!w.overlay.transparent));
-    }
-  }
 
   send(msg: object) {
-    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
-  }
-
-  print(text: string, muted = false) {
-    const div = document.createElement('div');
-    div.append(this.sanitizeOutput(text, href => this.send({ t: 'topic', href })));
-    if (muted) div.className = 'muted';
-    this.appendChat(div);
+    if (!this.replayMode && this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
   private noteAppliedMovement(previous: ViewMsg | null | undefined, next: ViewMsg, delta?: ViewDelta) {
@@ -941,10 +837,125 @@ class Game {
     if (a === b) return true;
     if (!a?.length && !b?.length) return true;
     if (!a?.length || !b?.length || a.length !== b.length) return false;
-    return JSON.stringify(a) === JSON.stringify(b);
+    return cacheKey(a) === cacheKey(b);
+  }
+
+  private installRecorder() {
+    let assets:ClipAssets | undefined;
+    let saving=false;
+    const configure=(enabled:boolean)=>{
+      // Split the 32 MiB ring between resolved frames and encoded audio.
+      assets=enabled ? new ClipAssets(4<<20) : undefined;
+      this.sounds.onResource=assets?.receive;
+      this.recorder=enabled ? new PovRecorder(28<<20) : undefined;
+    };
+    try { if (localStorage.getItem('dmrun-pov')==='1') configure(true); } catch {}
+    const save=async ()=>{
+      if (saving) return;
+      saving=true;
+      try {
+        if (!this.recorder) throw Error('Enable Record local POV in Gameplay settings first.');
+        const url=URL.createObjectURL(new Blob([await this.recorder.save(performance.now(),assets?.collect)],{type:'application/octet-stream'}));
+        const link=document.createElement('a');
+        link.href=url;link.download='dmrun-'+Date.now()+'.dmrec';
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),30000);
+      } catch (error) { this.print(String(error)); }
+      finally { saving=false; }
+    };
+    document.addEventListener('dmrun-pov',event=>{
+      const {action,enabled}=(event as CustomEvent).detail;
+      if (action==='save_pov_clip') void save();
+      else if (action==='toggle_pov_recorder') {
+        configure(enabled);
+        if (this.view) this.recorder?.record(this.view);
+      }
+    });
+    document.addEventListener('keydown',e=>{
+      if (e.altKey && e.code==='F9' && !e.repeat) {e.preventDefault();void save();}
+    },true);
+  }
+
+  /** Keep the device, texture atlas and decoded resources. No old IDs, deltas
+   * or movement intents may survive a round boundary. */
+  private discardRound() {
+    this.resetPlayback();
+    this.sounds.setView(undefined);
+    this.acousticHud.clear();
+    this.interactionLens.leave();
+    this.input.resetRound();
+    this.cancelMousePress();
+    this.verbMenu.close();
+    void this.mapCursor.set(null);
+    this.hovered = 0;
+    this.hoverPoint = this.priorPick = undefined;
+    this.pendingPings.clear();
+    this.lastPongAt = null;
+    this.devtools.setNetworkRtt(null);
+    this.pending = null;
+    this.bridge = false;
+    this.popupMenusEnabled = true;
+    this.prediction = new MovementPrediction();
+    this.predicted = [0,0];
+    this.lastWalkingStep = -Infinity;
+    this.camera = new CameraFollow();
+    this.cameraPhase = [0,0];
+    this.cameraOffset = [0,0];
+    this.followCameraOffset = [0,0];
+    this.phaseRelay = undefined;
+    this.feedback.clearPulses();
+    this.clock = this.lastAnimationSample = null;
+    this.animEnd = this.structuralAnimationEnd = -Infinity;
+    this.mapFormat = this.presentedSurfaces = this.gpuLayout = undefined;
+    this.painted = false;
+    this.ops = [];
+    this.mouseOps = [];
+    this.bindings = [];
+    this.pickGroups.clear();
+    this.planeHitModes.clear();
+    this.animatedOps = [];
+    this.lastAnimOps = null;
+    this.masters.clear();
+    this.departingAtoms = [];
+    this.emitters.clear();
+    this.particleSlots.clear();
+    this.dirtyParticleEmitters.clear();
+    this.subMapEmitters.clear();
+    this.maptexts = [];
+    this.maptextLayer.update([],false);
+    this.pipelineRendered.clear();
+    this.gpuGraph?.dispose();
+    this.gpuGraph = null;
+    this.gpuSize = '';
+    for (const id of [...this.windows.keys()]) this.closeWindow(id);
+    this.controlOverrides.clear();
+    this.controlVisible.clear();
+    this.skinWindows?.dispose();
+    this.skinWindows = this.skin = null;
+    this.verbs = [];
+    this.verbsEl.replaceChildren();
+    this.statTab = null;
+    this.maybeEl('stat-tabs')?.remove();
+    this.maybeEl('stat-body')?.remove();
+    this.inputCommand = this.cmdEl.value = '';
+    this.cacheScope = '';
+    this.shadeGeometry = this.shadeLights = undefined;
+    for (const prompt of this.doc.querySelectorAll('.modal')) prompt.remove();
+    if (this.recorder) this.recorder = new PovRecorder(28<<20);
+  }
+
+  resetPlayback() {
+    this.sounds.play({file:''});
+    this.clearGlides();
+    this.flicks.clear();
+    this.view=null;
+    this.lastPipelineOps=null;
+    this.surfaceMemory.clear();
   }
 
   onMessage(m: ServerMsg, delta?: ViewDelta, receivedAt?: number) {
+    // DMRB and JSON deltas both re-enter here as fully resolved views.
+    this.recorder?.record(m);
     switch (m.t) {
       case 'movement_transport':
         this.devtools.movement?.transportFlushed(performance.now(), m.capture, m.samples);
@@ -959,19 +970,22 @@ class Game {
         } catch (err) {
           throw new ProtocolError(err instanceof Error ? err.message : String(err));
         }
-        this.onMessage({ t: 'view', wt: m.wt, mobId: m.mobId, eyeId: m.eyeId, eyeStep: m.eyeStep,
+        this.onMessage({ t: 'view', wt: m.wt, ackSeq: m.ackSeq, lights: m.lights, stepSize: m.stepSize,
+          sightSolidOpaque: m.sightSolidOpaque, eyeStepFrac: m.eyeStepFrac, mobId: m.mobId, eyeId: m.eyeId, eyeStep: m.eyeStep,
           eyePixel: m.eyePixel, clientAnim: m.clientAnim,
           eyeGlide: m.eyeGlide, eyeMount: m.eyeMount, moveTrace: m.moveTrace,
           edgeGuard: m.edgeGuard, edgeForget: m.edgeForget, sightShade: m.sightShade,
-          sightOpaque: m.sightOpaque, sightTurfOpaque: m.sightTurfOpaque, sightFlags: m.sightFlags, cz: m.cz,
+          vacuum: m.vacuum, sightOpaque: m.sightOpaque, sightTurfOpaque: m.sightTurfOpaque, sightFlags: m.sightFlags, cz: m.cz,
           cx: m.cx, cy: m.cy, rx: m.rx, ry: m.ry, tl: m.tl, pipeline: m.pipeline, mf: m.mf,
           atoms, screen }, m, receivedAt);
         break;
       }
       case 'view': {
+        if (m.eyeStepFrac) m.eyeStep = m.eyeStepFrac;
         const now = performance.now();
         if (m.wt !== undefined) this.clock = { wt: m.wt, at: now };
         const previous = this.view;
+        this.updateListener(m, now);
         if (!previous && this.devtools.movement) this.send({ t: 'movement_trace', enabled: true, transportCapture: this.devtools.movement.transportCapture });
         this.rememberDepartingSurfaces(m);
         if (this.dragPreview && previous?.mobId !== m.mobId) this.clearDragPreview();
@@ -984,6 +998,7 @@ class Game {
             m.edgeGuard?.length === previous.edgeGuard?.length && (!m.edgeGuard || m.edgeGuard.every((id, i) => id === previous.edgeGuard?.[i])) &&
             m.rx === previous.rx && m.ry === previous.ry && m.pipeline === previous.pipeline) {
           if (m.sightShade !== previous.sightShade || m.sightOpaque !== previous.sightOpaque ||
+              m.sightSolidOpaque !== previous.sightSolidOpaque || m.lights !== previous.lights ||
               m.sightTurfOpaque !== previous.sightTurfOpaque || m.sightFlags !== previous.sightFlags) this.lastPipelineOps = null;
           this.view = m;
           this.noteAppliedMovement(previous, m, delta);
@@ -1002,7 +1017,7 @@ class Game {
         }
         if (this.painted && this.view && !this.priorPick) {
           this.priorPick = { ops: this.mouseOps, masters: this.masters, planeHitModes: this.planeHitModes, groups: this.pickGroups,
-            view: this.view, glides: new Map(this.glides), camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow };
+            view: this.view, glides: new Map(this.glides), predicted: this.predicted, camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow };
         }
         // Discount ordered decoding time without retargeting behind the last
         // displayed pose or replaying a suspended tab's entire backlog.
@@ -1041,7 +1056,10 @@ class Game {
       case 'pong':
         if (typeof m.ts === 'number' && this.pendingPings.get(m.id) === m.ts) {
           this.lastPongAt = receivedAt ?? performance.now();
-          this.devtools.setNetworkRtt(Math.max(0, this.lastPongAt - m.ts));
+          const rtt = Math.max(0, this.lastPongAt - m.ts);
+          this.devtools.setNetworkRtt(rtt);
+          this.prediction.timeout = predictionTimeout(rtt);
+          if (this.viewRescue) this.viewRescue.rtt = rtt;
           for (const id of this.pendingPings.keys()) if (id <= m.id) this.pendingPings.delete(id);
         }
         break;
@@ -1073,23 +1091,9 @@ class Game {
         if (this.view) this.layout(this.view);
         break;
       }
-      case 'measure': {
-        // Measure with the view's maptext styles in unscaled CSS pixels.
-        const box = document.createElement('div');
-        box.className = 'mt';
-        box.style.cssText = `visibility:hidden;left:-10000px;top:0;width:${m.width ? `${m.width}px` : 'max-content'};`;
-        const inner = document.createElement('div');
-        inner.setAttribute('style', safeStyle(m.style));
-        inner.append(this.sanitizeOutput(m.text));
-        box.append(inner);
-        $('maptext').append(box);
-        void Promise.all([this.skinFontsReady, decodeInlineImages(box)]).finally(() => {
-          const size = `${box.offsetWidth}x${box.offsetHeight}`;
-          box.remove();
-          this.send({ t: 'winget_reply', id: m.id, values: { size } });
-        });
+      case 'measure':
+        this.handleMeasure(m);
         break;
-      }
       case 'skin':
         this.installSkin(m.skin);
         break;
@@ -1176,7 +1180,7 @@ class Game {
         this.devtools.recordServerStats(m);
         break;
       case 'inspect_reply':
-        this.devtools.recordInspectReply(m);
+        this.host.onInspectReply(m);
         break;
       case 'popup_mode':
         this.popupMenusEnabled = m.enabled;
@@ -1191,884 +1195,42 @@ class Game {
           autoCmdSent = true;
           setTimeout(() => this.send({ t: 'cmd', verb: autoCmd, arg: '' }), 3000);
         }
-        showCommands(m.list);
+        this.renderVerbs(m.list);
         break;
       }
     }
   }
 
   /** browse(html, "window=id;size=WxH"): a floating window; empty html closes it. */
-  browse(options: string, html: string) {
-    const p = parseParams(options);
-    const id = this.browserControlId(p.window || 'browser');
-    if (!html) {
-      this.closeWindow(id);
-      return;
-    }
-    // asset_cache's "did the files arrive" probe: they did once we have them.
-    const probe = html.match(/byond:\/\/\?asset_cache_confirm_arrival=(\d+)/);
-    if (probe) {
-      this.send({ t: 'topic', href: `?asset_cache_confirm_arrival=${probe[1]}` });
-      return;
-    }
-    const dock = dockedBrowserPanel(id, this.skin);
-    if (dock) {
-      const w = this.windows.get(id) ?? this.createDocked(id, dock);
-      this.setWindowHtml(w, html);
-      return;
-    }
-    // Windows with a skin file (tgui windows, tgui-say, the escape menu) are
-    // drawn by their page (titlebar=0) and stay hidden until it winsets
-    // is-visible.
-    const control = this.mapControls.get(id);
-    if (control) {
-      const w = this.windows.get(id) ?? this.createOverlay(id, control);
-      w.wantFocus ??= skinFlag(this.controlProps(id)?.focus, false);
-      w.utility = hiddenBrowserGeometry({ size: control.size.join('x') }, innerWidth, innerHeight, false);
-      this.setWindowHtml(w, html);
-      this.show(w, this.visibleControl(id) ?? control.visible);
-      return;
-    }
-    const saved = this.controlProps(id);
-    const tgui = Boolean(p.file) || id.startsWith('tgui-window-');
-    const assetCache = id === 'asset_cache_browser';
-    if (!tgui && !assetCache && p.display !== '0') {
-      const redir = extractExternalRedirect(html);
-      if (redir) {
-        if (window.open(redir.url, '_blank', 'noopener')) {
-          this.closeWindow(id);
-          return;
-        }
-        const a = document.createElement('a');
-        a.href = redir.url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.textContent = redir.title ? `${redir.title} (${redir.url})` : redir.url;
-        this.print(a.outerHTML);
-        this.closeWindow(id);
-        return;
-      }
-    }
-    const size = p.size || saved?.size || (tgui ? '400x600' : '400x300');
-    const props: Record<string, string> = { ...saved, ...p, size };
-    const frameless = assetCache || tgui || !skinWindowOptions(props).titlebar || (saved?.type?.toLowerCase() === 'browser' && props.titlebar === undefined);
-    const utility = this.isUtilityBrowser(props, frameless && !tgui);
-    const visible = !assetCache && p.display !== '0' && skinFlag(p['is-visible'], this.visibleControl(id) ?? !tgui);
-    const existing = this.windows.get(id);
-    const wasShown = existing ? this.shown(existing) : false;
-    const w = existing ?? this.createWindow(id, p.title || id, !frameless && !utility, props, tgui, false);
-    w.utility = utility;
-    if (p.focus !== undefined) w.wantFocus = !w.utility && skinFlag(p.focus, false);
-    if (tgui && !w.selfManaged) {
-      this.floating.restore(id);
-      w.box.querySelector('.win-bar')?.remove();
-      w.box.classList.remove('framed');
-      w.minimizeButton = undefined;
-      w.closeButton = undefined;
-      w.selfManaged = true;
-      w.frame.allow = 'focus-without-user-activation *';
-      this.registerWindow(w, props);
-    }
-    if (tgui || frameless || !visible || utility) w.keep = true;
-    if (w.browseSize !== size) {
-      w.browseSize = size;
-      const [sw, sh] = size.split('x').map(Number);
-      this.resizeWindow(w, sw, sh);
-    }
-    if (p.title !== undefined) this.titleWindow(w, p.title);
-    if (props.pos && !w.placed && !utility) {
-      this.setBrowserBounds(w, { pos: props.pos }, props.parent);
-    } else if (!w.placed && visible && !utility) {
-      this.centerWindow(w);
-    }
-    this.setWindowHtml(w, html);
-    this.show(w, visible);
-    if (!wasShown && visible && !w.docked && !w.overlay && !w.utility && !w.box.inert && props.focus === undefined) {
-      w.wantFocus = true;
-      this.focusWindowIfRequested(w);
-    }
-  }
 
   /** Assign iframe srcdoc and buffer output() calls until the document's load
    * event confirms its window bridge and JS handlers are ready. */
-  private setWindowHtml(w: GameWindow, html: string) {
-    if (this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(false);
-    const oldFrame = w.frame;
-    this.panelKeys.release(this.frameOutput.get(oldFrame));
-    this.input?.setFrameWalk(oldFrame, false);
-    const prev = this.frameOutput.get(oldFrame);
-    if (prev?.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(prev.commitRaf);
-    }
-    const hadFocus = document.activeElement === oldFrame;
-    const geometry = this.browserBox(w);
-    const gen = (prev?.gen ?? 0) + 1;
-    const state: FrameState = {
-      gen, ready: false, dockReady: prev?.dockReady ?? false, queue: [], geometrySequence: 0, geometryRevision: 0,
-    };
-
-    const replacing = prev !== undefined || oldFrame.hasAttribute('srcdoc') || oldFrame.hasAttribute('src');
-    const frame = replacing
-      ? createReplacementFrame(
-          document,
-          oldFrame,
-          !w.docked && !w.overlay
-            ? () => { if (!w.box.inert) this.floating.focus(w.id); }
-            : undefined,
-        )
-      : oldFrame;
-    if (replacing) {
-      if (w.overlay) labelControl(frame, w.id === 'statbrowser' ? 'stat' : 'chat');
-      else if (w.docked) labelControl(frame, 'windowContentNamed', { name: w.id });
-      else if (w.title) labelControl(frame, 'windowContentNamed', { name: w.title });
-      else labelControl(frame, 'windowContent');
-      this.frameOutput.delete(oldFrame);
-      w.frame = frame;
-      if (w.dragStrip) w.dragStrip.style.display = 'none';
-      if (hadFocus) w.wantFocus = true;
-      for (const [mapId, m] of this.subMaps) {
-        if (m.parent === w.id) {
-          m.canvas.remove();
-          this.subMaps.delete(mapId);
-        }
-      }
-    }
-    this.frameOutput.set(frame, state);
-    // A hit on the iframe element while Chromium swaps surfaces can leave
-    // the host focused but route no keys to the panel's own document.
-    if (w.selfManaged) frame.addEventListener('click', e => {
-      if (e.isTrusted && document.hasFocus() && document.activeElement === frame &&
-          w.frame === frame && this.shown(w) && !w.box.inert && !frame.inert) {
-        frame.contentWindow?.focus();
-      }
-    });
-
-    const mountReplacement = () => {
-      if (!replacing) return;
-      if (oldFrame.parentNode) oldFrame.replaceWith(frame);
-      else w.box.append(frame);
-    };
-
-    const ext = !w.selfManaged && !w.docked && !w.overlay
-      ? extractExternalIframe(html, typeof location !== 'undefined' && location.protocol === 'https:')
-      : null;
-    const bar = w.box.querySelector('.win-bar');
-    bar?.querySelector('.dmrun-ext-link')?.remove();
-    if (ext) {
-      if (ext.title) this.titleWindow(w, ext.title);
-      const crossOrigin = typeof location === 'undefined' || new URL(ext.url).origin !== location.origin;
-      const sandbox = crossOrigin
-        ? 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox'
-        : 'allow-scripts allow-forms allow-popups';
-      if (frame.getAttribute('sandbox') !== sandbox) frame.setAttribute('sandbox', sandbox);
-      if (frame.hasAttribute('srcdoc')) frame.removeAttribute('srcdoc');
-      mountReplacement();
-      frame.src = ext.url;
-      if (bar) {
-        const openTab = document.createElement('button');
-        openTab.type = 'button';
-        openTab.className = 'dmrun-ext-link';
-        openTab.textContent = '↗';
-        openTab.title = ext.url;
-        openTab.setAttribute('aria-label', ext.url);
-        openTab.onclick = () => { window.open(ext.url, '_blank', 'noopener'); };
-        bar.append(openTab);
-      }
-      return;
-    }
-    const sandbox = 'allow-scripts allow-modals';
-    if (frame.getAttribute('sandbox') !== sandbox) frame.setAttribute('sandbox', sandbox);
-    if (frame.hasAttribute('src')) frame.removeAttribute('src');
-    const audio = `<script>(${installFrameMute.toString()})(${this.settings.audio.muted})</script>`;
-    const ids = w.selfManaged ? [w.id, `${w.id}.browser`, ...[...this.browserControlAliases]
-      .filter(([, id]) => id === w.id).map(([alias]) => alias)] : undefined;
-    const tooltipCss = w.id === 'tooltip' ? this.tooltipFontCss() : undefined;
-    // Attach the replacement iframe to the live DOM before assigning `srcdoc`
-    // so browsers never stall or abort a detached `about:srcdoc` navigation.
-    mountReplacement();
-    frame.srcdoc = prepareDocument(html + audio, w, gen, this.cacheScope, geometry, ids, tooltipCss);
-  }
 
   /** output(text, "control:func"): call func in that window, or print to chat. */
-  output(control: string, text: string, single?: true) {
-    const func = control.split(':')[1] ?? '';
-    const w = this.findWindow(control);
-    if (func) {
-      if (!w) return;
-      const item: FrameOutput = { func, text, ...(single && { single }) };
-      const state = this.frameOutput.get(w.frame);
-      if (state && !state.ready) {
-        state.queue.push(item);
-        return;
-      }
-      w.frame.contentWindow?.postMessage({ dmrunOutput: item, generation: state?.gen }, '*');
-    } else if (!w) this.print(text);
-  }
-
-  createWindow(id: string, title: string, titlebar: boolean, props: Record<string, string> = {}, selfManaged = false, visible = true): GameWindow {
-    const box = document.createElement('div');
-    box.className = titlebar ? 'win framed' : 'win';
-    const frame = document.createElement('iframe');
-    frame.setAttribute('sandbox', 'allow-scripts allow-modals');
-    if (selfManaged) frame.allow = 'focus-without-user-activation *';
-    const w: GameWindow = { id, box, frame, selfManaged, wantFocus: skinFlag(props.focus, false) };
-    if (props['is-disabled'] !== undefined) w.disabled = skinFlag(props['is-disabled'], false);
-    if (!visible) box.classList.add('win-hidden');
-    this.updateWindowInput(w, visible);
-    box.tabIndex = -1;
-    const options = skinWindowOptions(props);
-    w.canClose = options.canClose;
-    if (titlebar) {
-      const bar = document.createElement('div');
-      bar.className = 'win-bar';
-      bar.append(document.createElement('span'));
-      w.minimizeButton = windowButton('−', 'windowMinimize', () => this.floating.minimize(id));
-      w.closeButton = windowButton('×', 'windowClose', () => this.closeWindow(id, true));
-      w.minimizeButton.hidden = !options.canMinimize;
-      w.closeButton.hidden = !options.canClose;
-      bar.append(windowButton('+', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
-      box.append(bar);
-    }
-    this.titleWindow(w, title);
-    frame.addEventListener('focus', () => { if (!box.inert) this.floating.focus(id); });
-    box.append(frame);
-    document.body.append(box);
-    this.windows.set(id, w);
-    this.registerWindow(w, props);
-    if (options.minimized) this.floating.minimize(id);
-    return w;
-  }
-
-  private centerableFloatingWindows(): { game: GameWindow[]; skinIds: string[] } {
-    const game: GameWindow[] = [];
-    const skinIds: string[] = [];
-    for (const id of this.floating.visibleIds) {
-      const w = this.windows.get(id);
-      if (w) {
-        if (!w.docked && !w.overlay && !w.utility && !w.box.inert && this.shown(w)) game.push(w);
-      } else if (!this.floating.isInert(id)) {
-        skinIds.push(id);
-      }
-    }
-    return { game, skinIds };
-  }
-
-  private updateCenterWindowsButton() {
-    const button = document.getElementById('btn-center-windows') as HTMLButtonElement | null;
-    if (!button) return;
-    const { game, skinIds } = this.centerableFloatingWindows();
-    button.disabled = game.length === 0 && skinIds.length === 0;
-  }
-
-  private updateFramelessActions(id = this.floating.activeId) {
-    let w = id ? this.windows.get(id) : undefined;
-    if (w && (w.box.inert || w.docked || w.overlay || w.utility || !this.shown(w))) {
-      w = undefined;
-    }
-    if (!w) {
-      let top = -Infinity;
-      for (const candidate of this.windows.values()) {
-        const z = this.floating.getZIndex(candidate.id);
-        if (!candidate.box.inert && !candidate.docked && !candidate.overlay && !candidate.utility &&
-            this.shown(candidate) && z !== undefined && z > top) {
-          w = candidate;
-          top = z;
-        }
-      }
-    }
-    const bar = document.getElementById('frameless-actions');
-    const center = document.getElementById('frameless-center') as HTMLButtonElement | null;
-    const minimize = document.getElementById('frameless-minimize') as HTMLButtonElement | null;
-    const close = document.getElementById('frameless-close') as HTMLButtonElement | null;
-    if (!bar || !center || !minimize || !close) return;
-
-    bar.hidden = !w || !!w.minimizeButton;
-    if (bar.hidden || !w) {
-      center.onclick = minimize.onclick = close.onclick = null;
-      return;
-    }
-    const titleEl = document.getElementById('frameless-title');
-    if (titleEl) titleEl.textContent = w.title || w.id;
-    center.onclick = () => this.centerWindow(w!);
-    minimize.hidden = !this.floating.canMinimize(w.id, true);
-    minimize.onclick = () => {
-      const hadFocus = document.activeElement === minimize;
-      if (this.floating.minimize(w!.id, true) && hadFocus) w!.restoreButton?.focus({ preventScroll: true });
-    };
-    // TGUI's native close action returns its UI to the game's window pool.
-    close.hidden = !!w.selfManaged || !w.canClose;
-    close.onclick = close.hidden ? null : () => {
-      const hadFocus = document.activeElement === close;
-      this.closeWindow(w!.id, true);
-      if (hadFocus) focusGameControl('view');
-    };
-  }
 
   /** Recenter all open floating windows (including TGUI popups like tgui_say and tgui-window-*) onto the viewport. */
-  centerFloatingWindows() {
-    const { game, skinIds } = this.centerableFloatingWindows();
-    for (const w of game) this.centerWindow(w);
-    if (skinIds.length) {
-      const stage = $('stage').getBoundingClientRect();
-      const area = stage.width && stage.height
-        ? { x: stage.left, y: stage.top, width: stage.width, height: stage.height } : undefined;
-      for (const id of skinIds) this.floating.recenter(id, area);
-    }
-  }
-
-  private titleWindow(w: GameWindow, title: string) {
-    w.title = title;
-    const label = w.box.querySelector('.win-bar')?.querySelector('span');
-    if (label) label.textContent = title;
-    if (title) labelControl(w.frame, 'windowContentNamed', { name: title });
-    else labelControl(w.frame, 'windowContent');
-    if (w.restoreButton) nameRestoreButton(w.restoreButton, title || w.id);
-    if (this.floating.activeId === w.id) this.updateFramelessActions(w.id);
-  }
-
-  private registerWindow(w: GameWindow, props: Record<string, string>) {
-    const { id, box, frame } = w;
-    const titlebar = box.querySelector<HTMLElement>('.win-bar') ?? undefined;
-    const { canResize, canMinimize } = skinWindowOptions(props);
-    w.chrome = w.selfManaged ? undefined : { width: box.offsetWidth - frame.offsetWidth, height: box.offsetHeight - frame.offsetHeight };
-    const bounds = this.floating.getPreferredBounds(id) ??
-      { x: box.offsetLeft, y: box.offsetTop, width: box.offsetWidth, height: box.offsetHeight };
-    this.floating.register(id, bounds, {
-      box, titlebar, canResize, canMinimize, selfManaged: w.selfManaged, fitViewport: true, visible: this.shown(w),
-      applyBounds: bounds => this.applyWindowBounds(w, bounds),
-      onMinimizedChange: (minimized, hadFocus) => {
-        if (minimized) {
-          if (this.activeIframeDrag?.windowId === id) this.activeIframeDrag.stop(true);
-          w.restoreButton = windowRestoreButton(w.title || id, () => {
-            if (this.floating.restore(id) && this.frameOutput.has(w.frame)) w.frame.focus();
-          });
-          if (hadFocus) w.restoreButton.focus({ preventScroll: true });
-        } else {
-          w.restoreButton?.remove();
-          w.restoreButton = undefined;
-        }
-      },
-    });
-  }
-
-  private applyWindowBounds(w: GameWindow, bounds: WindowBounds) {
-    Object.assign(w.box.style, floatingPosition(bounds.x, bounds.y));
-    w.frame.style.width = Math.max(0, bounds.width - (w.chrome?.width ?? 0)) + 'px';
-    w.frame.style.height = Math.max(0, bounds.height - (w.chrome?.height ?? 0)) + 'px';
-    this.syncSubMaps(w);
-    if (this.activeIframeDrag?.windowId === w.id) return;
-    this.postBox(w);
-    if (w.selfManaged) {
-      const state = this.frameOutput.get(w.frame);
-      if (state && typeof requestAnimationFrame === 'function') {
-        if (state.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(state.commitRaf);
-        }
-        const gen = state.gen;
-        state.commitRaf = requestAnimationFrame(() => {
-          const cur = this.frameOutput.get(w.frame);
-          if (!cur || cur.gen !== gen) return;
-          cur.commitRaf = undefined;
-          w.frame.contentWindow?.postMessage({
-            dmrunBoxCommitted: this.browserBox(w),
-            generation: cur.gen,
-            geometrySequence: cur.geometrySequence,
-            geometryRevision: cur.geometryRevision,
-          }, '*');
-        });
-      }
-    }
-  }
-
-  private startIframeDrag(w: GameWindow, state: FrameState, payload: IframeDragStartPayload) {
-    this.activeIframeDrag?.stop(true);
-    if (state.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(state.commitRaf);
-      state.commitRaf = undefined;
-    }
-    this.floating.focus(w.id);
-    const initialBox = this.browserBox(w);
-    const bounds = this.floating.getBounds(w.id);
-    const gen = state.gen;
-    const frame = w.frame;
-    const drag = startIframeMoveDrag({
-      doc: document,
-      win: window,
-      windowId: w.id,
-      box: w.box,
-      frame,
-      generation: gen,
-      chromeHeight: w.chrome?.height ?? 0,
-      startX: initialBox.x,
-      startY: initialBox.y,
-      width: bounds?.width || w.box.offsetWidth || initialBox.width,
-      height: bounds?.height || w.box.offsetHeight || initialBox.height,
-      viewportTop: this.floating.viewportTop,
-      clamp: (x, y) => this.floating.clampPosition(w.id, x, y),
-      payload,
-      onMove: (x, y) => {
-        if (this.windows.get(w.id) !== w || w.frame !== frame || this.frameOutput.get(frame)?.gen !== gen) {
-          drag.stop(false);
-          return;
-        }
-        w.placed = true;
-        this.setWindowBounds(w, { x, y });
-      },
-      onEnd: (notifyFrame, offsetX, offsetY) => {
-        if (this.activeIframeDrag === drag) this.activeIframeDrag = undefined;
-        if (this.windows.get(w.id) !== w || w.frame !== frame) return;
-        this.syncSubMaps(w);
-        if (!notifyFrame) return;
-        const cur = this.frameOutput.get(frame);
-        if (!cur || cur.gen !== gen) return;
-        const finalBox = this.browserBox(w);
-        frame.contentWindow?.postMessage({
-          dmrunBox: finalBox,
-          dmrunBoxCommitted: finalBox,
-          dmrunDragEnd: { x: finalBox.x, y: finalBox.y, offsetX, offsetY },
-          generation: cur.gen,
-          geometrySequence: cur.geometrySequence,
-          geometryRevision: ++cur.geometryRevision,
-        }, '*');
-      },
-    });
-    this.activeIframeDrag = drag;
-    frame.contentWindow?.postMessage({ dmrunDragActive: true, generation: gen }, '*');
-  }
-
-  private updateWindowDragStrip(w: GameWindow, zone: DragZoneRect | null) {
-    if (!zone || !w.selfManaged || w.docked || w.overlay || w.utility) {
-      if (w.dragStrip) w.dragStrip.style.display = 'none';
-      return;
-    }
-    let strip = w.dragStrip;
-    if (!strip) {
-      strip = document.createElement('div');
-      strip.className = 'tgui-drag-strip';
-      strip.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 || e.pointerType !== 'mouse' || w.box.inert || !this.shown(w)) return;
-        const state = this.frameOutput.get(w.frame);
-        if (!state) return;
-        e.preventDefault();
-        e.stopPropagation();
-        this.activeIframeDrag?.stop(true);
-        if (state.commitRaf !== undefined && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(state.commitRaf);
-          state.commitRaf = undefined;
-        }
-        this.floating.focus(w.id);
-        const initialBox = this.browserBox(w);
-        const gen = state.gen;
-        const frame = w.frame;
-        const drag = startParentWindowDrag({
-          doc: document,
-          win: window,
-          windowId: w.id,
-          strip: strip!,
-          pointerEvent: e,
-          startX: initialBox.x,
-          startY: initialBox.y,
-          onMove: (x, y) => {
-            if (this.windows.get(w.id) !== w || w.frame !== frame || this.frameOutput.get(frame)?.gen !== gen) {
-              drag.stop(false);
-              return;
-            }
-            w.placed = true;
-            this.setWindowBounds(w, { x, y });
-          },
-          onEnd: (moved, offsetX, offsetY) => {
-            if (this.activeIframeDrag === drag) this.activeIframeDrag = undefined;
-            if (this.windows.get(w.id) !== w || w.frame !== frame) return;
-            if (!w.box.inert && this.shown(w)) {
-              try { frame.focus({ preventScroll: true }); } catch { /* ignore */ }
-            }
-            this.syncSubMaps(w);
-            if (!moved) return;
-            const cur = this.frameOutput.get(frame);
-            if (!cur || cur.gen !== gen) return;
-            const finalBox = this.browserBox(w);
-            frame.contentWindow?.postMessage({
-              dmrunBox: finalBox,
-              dmrunBoxCommitted: finalBox,
-              dmrunDragEnd: { x: finalBox.x, y: finalBox.y, offsetX, offsetY, fromParentStrip: true },
-              generation: cur.gen,
-              geometrySequence: cur.geometrySequence,
-              geometryRevision: ++cur.geometryRevision,
-            }, '*');
-          },
-        });
-        this.activeIframeDrag = drag;
-      });
-      w.box.append(strip);
-      w.dragStrip = strip;
-    }
-    strip.style.display = '';
-    strip.style.left = `${Math.round(w.frame.offsetLeft + zone.x)}px`;
-    strip.style.top = `${Math.round(w.frame.offsetTop + zone.y)}px`;
-    strip.style.width = `${Math.round(zone.width)}px`;
-    strip.style.height = `${Math.round(zone.height)}px`;
-  }
-
-  private setWindowBounds(w: GameWindow, change: Partial<WindowBounds>) {
-    const current = this.floating.getPreferredBounds(w.id);
-    if (!current) return;
-    const displayed = w.selfManaged && this.floating.getBounds(w.id);
-    if (displayed) ({ x: current.x, y: current.y } = displayed);
-    const bounds = { ...current, ...change };
-    this.floating.setBounds(w.id, bounds);
-  }
 
   /** winclone(): a copy of a skin window under a new name, hidden until shown. */
-  winclone(src: string, id: string) {
-    if (this.skinWindows?.clone(src, id)) return;
-    id = id.toLowerCase();
-    const def = this.skin?.windows[src] ?? Object.entries(this.skin?.windows ?? {}).find(([k]) => k.toLowerCase() === src.toLowerCase())?.[1];
-    const main = def?.elems.find((e) => e.type?.toUpperCase() === 'MAIN');
-    if (!main || this.windows.has(id)) return;
-    const w = this.createWindow(id, main.title ?? '', skinWindowOptions(main).titlebar, main, id.startsWith('tgui-window-'), false);
-    w.keep = true;
-    this.show(w, false);
-    const [x, y] = (main.size ?? '').split('x').map(Number);
-    if (Number.isFinite(x) && Number.isFinite(y)) this.resizeWindow(w, x, y);
-  }
 
   /**
    * The window a skin control name refers to: "id", "id.browser",
    * "mapwindow.escape_menu" (a control inside another window), "id:func".
    */
-  findWindow(control: string): GameWindow | undefined {
-    return this.windows.get(this.browserControlId(control.split(':')[0]));
-  }
-
-  private browserControlId(control: string): string {
-    const lower = control.toLowerCase();
-    const declared = this.browserControlAliases.get(lower);
-    if (declared) return declared;
-    if (this.windows.has(lower)) return lower;
-    const name = lower.replace(/\.browser$/, '');
-    const parent = this.browserControlAliases.get(name);
-    if (parent) return parent;
-    const leaf = name.split('.').at(-1)!;
-    if (this.windows.has(name)) return name;
-    if (this.windows.has(leaf) || this.mapControls.has(leaf) || dockedBrowserPanel(leaf, this.skin)) return leaf;
-    return name;
-  }
-
-  private isUtilityBrowser(props: Record<string, string>, frameless: boolean): boolean {
-    const inMap = props.parent?.toLowerCase() === 'mapwindow';
-    const stage = $('stage');
-    const width = inMap && stage.clientWidth || innerWidth;
-    const height = inMap && stage.clientHeight || innerHeight;
-    return hiddenBrowserGeometry(props, width, height, frameless);
-  }
 
   /** A browser control docked in the side column; shown once it is ready. */
-  createDocked(id: string, docked: 'stat' | 'chat'): GameWindow {
-    const box = document.createElement('div');
-    box.className = `docked docked-${docked}`;
-    box.style.display = 'none';
-    const frame = document.createElement('iframe');
-    frame.setAttribute('sandbox', 'allow-scripts allow-modals');
-    if (docked === 'chat') frame.allow = 'focus-without-user-activation *';
-    labelControl(frame, 'windowContentNamed', { name: id });
-    box.append(frame);
-    // The stat panel takes the verb bar's place; the chat panel the chat's.
-    (docked === 'stat' ? $('verbs') : this.out).before(box);
-    const w: GameWindow = { id, box, frame, docked, wantFocus: skinFlag(this.controlProps(id)?.focus, false) };
-    this.windows.set(id, w);
-    return w;
-  }
 
   /**
    * Show or hide a window. Windows that draw themselves stay rendered while
    * hidden (as in BYOND), so their page can focus an input before it shows.
    */
-  show(w: GameWindow, visible: boolean) {
-    visible &&= !w.utility;
-    if (!visible && this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(true);
-    w.box.classList.toggle('win-utility', !!w.utility);
-    this.updateWindowInput(w, visible);
-    this.floating.setVisible(w.id, visible);
-    if (w.restoreButton) w.restoreButton.hidden = !visible;
-    if (w.docked) {
-      const fallback = w.docked === 'stat' ? $('verbs') : this.out;
-      const dockVisible = visible || [...this.windows.values()].some(other => other !== w && other.docked === w.docked && this.shown(other));
-      fallback.style.display = dockVisible ? 'none' : '';
-    }
-    w.box.classList.toggle('win-hidden', !visible);
-    if (w.keep) {
-      w.box.style.display = '';
-    } else {
-      w.box.style.display = visible ? '' : 'none';
-    }
-    if (w.overlay) this.layoutOverlays();
-    if (w.docked === 'chat') this.updateCommandBar();
-    this.syncSubMaps(w);
-    this.updateCenterWindowsButton();
-    this.updateFramelessActions();
-    if (visible) {
-      const state = this.frameOutput.get(w.frame);
-      if (state) w.frame.contentWindow?.postMessage({ dmrunSyncSubmaps: true, generation: state.gen }, '*');
-      this.focusWindowIfRequested(w);
-    }
-  }
-
-  private updateCommandBar() {
-    const hasInput = this.skinWindows?.hasVisibleInput() ||
-      [...this.windows.values()].some(w => w.docked === 'chat' && w.providesInput && this.shown(w));
-    $('cmdbar').hidden = !!hasInput;
-    if (hasInput && document.activeElement === $('cmd')) focusGameControl('view');
-  }
-
-  private showDocked(w: GameWindow) {
-    const show = this.frameOutput.get(w.frame)?.dockReady && (this.visibleControl(w.id) ?? true);
-    this.show(w, !!show);
-    if (show && w.docked === 'stat') showInitialStatusPanel();
-  }
-
-  private updateWindowInput(w: GameWindow, visible: boolean) {
-    // The legacy tooltip is a passive popup. Watch the map underneath it
-    // even if the popup is resized or clamped over the pointer.
-    const hasDoc = this.frameOutput.has(w.frame);
-    const mapOnly = !hasDoc && [...this.subMaps.values()].some(m => m.parent === w.id);
-    if (mapOnly) w.box.dataset.mapOnly = '1';
-    else delete w.box.dataset.mapOnly;
-    const disabled = w.disabled ?? skinFlag(this.controlProps(w.id)?.['is-disabled'], w.id === 'tooltip');
-    const inert = !!w.utility || (!visible && !w.selfManaged) || disabled;
-    if (!visible || inert) {
-      this.panelKeys.release(this.frameOutput.get(w.frame));
-      this.input?.setFrameWalk(w.frame, false);
-    }
-    if ((!visible || inert) && w.box.contains(document.activeElement)) focusGameControl('view');
-    w.box.inert = inert;
-    w.box.style.pointerEvents = disabled ? 'none' : '';
-    w.frame.tabIndex = visible && !inert && !mapOnly ? 0 : -1;
-    w.frame.style.pointerEvents = mapOnly ? 'none' : '';
-  }
-
-  private focusWindowIfRequested(w: GameWindow) {
-    const state = this.frameOutput.get(w.frame);
-    // Never auto-focus an empty about:blank iframe that has no loaded document
-    // (e.g. map-only submap popups cloned from popupwindow like AI 1984 cameras).
-    if (!w.wantFocus || !this.shown(w) || !state || (!state.ready && !state.dockReady)) return;
-    w.wantFocus = false;
-    setTimeout(() => {
-      if (this.windows.get(w.id) !== w || !this.shown(w) || w.box.inert) return;
-      const cur = this.frameOutput.get(w.frame);
-      if (!cur || (!cur.ready && !cur.dockReady)) return;
-      if (w.docked) revealDockedPanel(w.docked);
-      this.floating.focus(w.id);
-      if (document.activeElement !== w.frame) w.frame.focus({ preventScroll: true });
-      w.frame.contentWindow?.postMessage({ dmrunRestoreFocus: true, generation: cur.gen }, '*');
-    });
-  }
-
-  shown(w: GameWindow): boolean {
-    return !w.utility && !this.floating.isMinimized(w.id) && w.box.style.display !== 'none' && !w.box.classList.contains('win-hidden');
-  }
 
   /** A new floating window opens centered over the map. */
-  centerWindow(w: GameWindow) {
-    const stage = $('stage').getBoundingClientRect();
-    this.floating.recenter(w.id, stage.width && stage.height
-      ? { x: stage.left, y: stage.top, width: stage.width, height: stage.height } : undefined);
-    w.placed = true;
-  }
 
   /** Tell a window where it now is (see BRIDGE). */
-  postBox(w: GameWindow) {
-    const state = this.frameOutput.get(w.frame);
-    if (!state) return;
-    w.frame.contentWindow?.postMessage({
-      dmrunBox: this.browserBox(w), generation: state.gen,
-      geometrySequence: state.geometrySequence, geometryRevision: ++state.geometryRevision,
-    }, '*');
-  }
-
-  private browserBox(w: GameWindow) {
-    return windowBox(w, this.floating.getBounds(w.id), this.floating.getPreferredBounds(w.id), this.floating.viewportTop);
-  }
-
-  resizeWindow(w: GameWindow, width: number, height: number) {
-    this.setWindowBounds(w, {
-      ...(Number.isFinite(width) && width > 0 && { width: width + (w.chrome?.width ?? 0) }),
-      ...(Number.isFinite(height) && height > 0 && { height: height + (w.chrome?.height ?? 0) }),
-    });
-  }
 
   /** Apply size and position together so there is only one viewport clamp. */
-  private setBrowserBounds(w: GameWindow, props: Record<string, string>, parent?: string) {
-    const change = browserGeometry(props);
-    if (change.width !== undefined) change.width += w.chrome?.width ?? 0;
-    if (change.height !== undefined) change.height += w.chrome?.height ?? 0;
-    if (change.x !== undefined && change.y !== undefined) {
-      const parentId = parent?.toLowerCase() ?? (w.id === 'tooltip' ? 'mapwindow' : undefined);
-      if (!w.selfManaged && parentId && (parentId === 'mapwindow' || this.mapControls.has(parentId))) {
-        const parentBox = this.windows.get(parentId)?.box ?? $('stage');
-        const rect = parentBox.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          change.x += rect.left;
-          change.y += rect.top;
-        }
-      }
-      w.placed = true;
-    }
-    this.setWindowBounds(w, change);
-  }
 
   /** winset(): the subset of window parameters browser windows use. */
-  winset(control: string, p: Record<string, string>) {
-    // winset(null, "command=..."): run a command as if typed. Commands on
-    // controls (macros, buttons) only fire on their event.
-    if (control === '') {
-      // winset(null, {"tgui_say.is-visible": true, "map.focus": true}): per-control keys.
-      const byControl = new Map<string, Record<string, string>>();
-      for (const [k, v] of Object.entries(p)) {
-        const dot = k.lastIndexOf('.');
-        if (dot < 0) continue;
-        const [c, prop] = [k.slice(0, dot), k.slice(dot + 1)];
-        byControl.set(c, { ...byControl.get(c), [prop]: v });
-      }
-      for (const [c, props] of byControl) this.winset(c, props);
-      if (p.command) this.runCommand(p.command);
-      return;
-    }
-    if (this.isMainMap(control) && p['right-click'] !== undefined) {
-      this.controlOverrides.set('map', { ...this.controlOverrides.get('map'), 'right-click': p['right-click'] });
-    }
-    const macros = editSkinMacros(this.macroState, control, p);
-    if (macros) {
-      if (macros !== this.macroState) {
-        this.macroState = macros;
-        this.refreshMacros();
-      }
-      if (p.macro === undefined || !isMacroMainControl(macros, control)) return;
-    }
-    control = control.toLowerCase();
-    const legacyInput = control === 'input' || control === 'inputwindow.input';
-    if (!legacyInput && this.skinWindows?.set(control, p)) {
-      this.controlOverrides.set(control, { ...this.controlOverrides.get(control), ...p });
-      if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
-      return;
-    }
-    if (legacyInput || control.endsWith('.input')) {
-      const cmd = $<HTMLInputElement>('cmd');
-      if (p.command !== undefined) {
-        if (p.command.startsWith('!')) { cmd.value = p.command.slice(1); this.inputCommand = ''; }
-        else this.inputCommand = p.command;
-      }
-      if (p.text !== undefined) cmd.value = p.text;
-      if (p.focus === 'true' || p.focus === '1') focusGameControl('cmd');
-      else if (p.focus === 'false' || p.focus === '0') {
-        if (document.activeElement === cmd) {
-          cmd.blur();
-          focusGameControl('view');
-        }
-      }
-      return;
-    }
-    if (p.type?.toLowerCase() === 'map' || this.subMaps.has(control)) {
-      this.subMap(control, p);
-      return;
-    }
-    const id = this.browserControlId(control);
-    // Dynamic browser controls created/removed via winset(id, "parent=...;type=browser;...").
-    if (isDetachedParent(p.parent)) {
-      const existing = this.windows.get(id);
-      if (existing && !existing.docked && !existing.overlay) {
-        this.closeWindow(id);
-        this.controlOverrides.delete(id);
-        this.controlVisible.delete(id);
-        return;
-      }
-    }
-    if ((control === 'map' || control.endsWith('.map')) && (p.focus === 'true' || p.focus === '1')) {
-      focusGameControl('view');
-      return;
-    }
-    const leaf = control.split('.').pop() ?? control;
-    if (leaf.includes('split') && p.splitter !== undefined) {
-      const pct = Number(p.splitter);
-      const gameW = $('game').getBoundingClientRect().width || innerWidth;
-      if (Number.isFinite(pct) && gameW > 0) {
-        setSkinSidebarWidth(gameW * (1 - pct / 100) - 6);
-        this.fitCanvas();
-      }
-      const lower = control.toLowerCase();
-      this.controlOverrides.set(lower, { ...this.controlOverrides.get(lower), ...p });
-      if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
-      return;
-    }
-    const props = { ...this.controlProps(id), ...p };
-    this.controlOverrides.set(id, { ...this.controlOverrides.get(id), ...p });
-    if (id !== leaf && !this.browserControlAliases.has(control) && !this.windows.has(id)) {
-      this.controlOverrides.set(leaf, { ...this.controlOverrides.get(leaf), ...p });
-    }
-    if (p['is-visible'] !== undefined) this.controlVisible.set(id, skinFlag(p['is-visible'], true));
-    if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
-    let w = this.windows.get(id);
-    if (!w && p.type?.toLowerCase() === 'browser' && props.parent && !isDetachedParent(props.parent) &&
-        !this.mapControls.has(id) && !dockedBrowserPanel(id, this.skin)) {
-      const framed = skinFlag(props.titlebar, false) && !this.isUtilityBrowser(props, false);
-      w = this.createWindow(id, props.title ?? '', framed, props, id.startsWith('tgui-window-'), false);
-      w.keep = true;
-    }
-    if (!w) return;
-    const wasShown = this.shown(w);
-    const wasUtility = w.utility;
-    if (!w.docked && !w.overlay && (p.type || p.size || p.pos || p.titlebar !== undefined)) {
-      w.utility = this.isUtilityBrowser({ size: w.browseSize ?? '', ...props }, !w.selfManaged && !w.box.classList.contains('framed'));
-    }
-    if (w.utility !== wasUtility) {
-      const state = this.frameOutput.get(w.frame);
-      if (state) w.frame.contentWindow?.postMessage({ dmrunUtility: w.utility, generation: state.gen }, '*');
-    }
-    const options = skinWindowOptions(p);
-    if (p['can-resize'] !== undefined || p.can_resize !== undefined) this.floating.setCanResize(w.id, options.canResize);
-    if (p['can-close'] !== undefined) {
-      w.canClose = options.canClose;
-      if (w.closeButton) w.closeButton.hidden = !options.canClose;
-      this.updateFramelessActions();
-    }
-    if (p['can-minimize'] !== undefined) {
-      if (w.minimizeButton) w.minimizeButton.hidden = !options.canMinimize;
-      this.floating.setCanMinimize(w.id, options.canMinimize);
-      this.updateFramelessActions();
-    }
-    if (p['is-disabled'] !== undefined) {
-      w.disabled = skinFlag(p['is-disabled'], false);
-      this.updateWindowInput(w, this.shown(w));
-      this.updateCenterWindowsButton();
-      this.updateFramelessActions();
-    }
-    if (p.title !== undefined) this.titleWindow(w, p.title);
-    if (p['on-close'] !== undefined) w.onClose = p['on-close'];
-    if (p.size || p.pos) {
-      if (w.overlay) this.layoutOverlays();
-      else if (!w.docked && (!w.utility || w.selfManaged)) this.setBrowserBounds(w, p, props.parent);
-    }
-    // Keyboard focus to that window (tgui-say's input after it opens). A
-    // hidden window takes it once it is shown.
-    if (p.focus !== undefined) w.wantFocus = !w.utility && skinFlag(p.focus, false);
-    if (w.docked) {
-      if (p['is-visible'] !== undefined) this.showDocked(w);
-      else this.focusWindowIfRequested(w);
-      return;
-    }
-    if (p['is-visible'] !== undefined || w.utility !== wasUtility) {
-      const visible = this.visibleControl(id) ?? (wasUtility ? !!this.frameOutput.get(w.frame) : this.shown(w));
-      this.show(w, visible);
-      if (visible && !w.utility && !w.placed && !w.overlay) this.centerWindow(w);
-      if (!wasShown && visible && !w.docked && !w.overlay && !w.utility && !w.box.inert && p.focus === undefined && this.frameOutput.has(w.frame)) {
-        w.wantFocus = true;
-      }
-    }
-    if (p['is-minimized'] !== undefined) {
-      if (options.minimized) this.floating.minimize(w.id);
-      else this.floating.restore(w.id);
-    }
-    this.focusWindowIfRequested(w);
-  }
 
   /**
    * A command line as BYOND's client runs it (macros, buttons, winset
@@ -2111,243 +1273,19 @@ class Game {
       } else if (['.configure', '.quit'].includes(line)) {
         // These client-side commands do not apply.
       } else {
+        const dir = movementMacro(line);
+        if (dir) this.predictInput(dir,true);
         this.send({ t: 'command', text: line });
       }
     }
   }
 
   /** .winset "a.b=c;d.e=f" or conditional clauses "a.b=x?a.b=y:a.b=z". */
-  clientWinset(spec: string) {
-    let i = 0;
-    const n = spec.length;
-    const skipSep = () => { while (i < n && (spec[i] === ';' || spec[i] === ' ' || spec[i] === '\t')) i++; };
-    const readVal = (stopAt: string): string => {
-      while (i < n && (spec[i] === ' ' || spec[i] === '\t')) i++;
-      if (i < n && spec[i] === '"') {
-        i++;
-        let out = '';
-        while (i < n) {
-          const ch = spec[i++];
-          if (ch === '\\' && i < n) out += spec[i++];
-          else if (ch === '"') break;
-          else out += ch;
-        }
-        return out;
-      }
-      let out = '';
-      while (i < n && !stopAt.includes(spec[i])) out += spec[i++];
-      return out.trim();
-    };
-    const readAssign = (stopAt: string): [string, string, string] | null => {
-      skipSep();
-      const start = i;
-      if (spec.slice(i, i + 5).toLowerCase() === ':map.') i++;
-      const lhsStart = i;
-      while (i < n && spec[i] !== '=' && !stopAt.includes(spec[i])) i++;
-      if (i >= n || spec[i] !== '=') { i = start; return null; }
-      const lhs = spec.slice(lhsStart, i).trim();
-      i++;
-      const val = readVal(stopAt);
-      const dot = lhs.lastIndexOf('.');
-      if (dot < 0) return null;
-      return [lhs.slice(0, dot), lhs.slice(dot + 1).toLowerCase(), val];
-    };
-    let target = '';
-    let properties: Record<string, string> = {};
-    const flush = () => {
-      if (!target) return;
-      this.winset(target, properties);
-      target = '';
-      properties = {};
-    };
-    const apply = ([control, prop, value]: [string, string, string]) => {
-      if (target !== control || Object.hasOwn(properties, prop)) flush();
-      target = control;
-      properties[prop] = value;
-    };
-    while (i < n) {
-      skipSep();
-      if (i >= n) break;
-      const first = readAssign('?;:');
-      if (!first) break;
-      while (i < n && (spec[i] === ' ' || spec[i] === '\t')) i++;
-      if (i < n && spec[i] === '?') {
-        flush();
-        i++;
-        const [c, prop, expected] = first;
-        const current = this.skinWinget(c, prop) || String(this.winget(c, [prop])[prop] ?? '');
-        const expectedValue = /^(?:true|false|0|1)$/i.test(expected) && /^(?:true|false)$/.test(current)
-          ? String(skinFlag(expected, false)) : expected;
-        const matched = current === expectedValue;
-        const applyBranch = (run: boolean, stopChars: string) => {
-          while (i < n) {
-            while (i < n && (spec[i] === ';' || spec[i] === ' ' || spec[i] === '\t')) i++;
-            if (i >= n || (stopChars.includes(spec[i]) && spec.slice(i, i + 5).toLowerCase() !== ':map.')) break;
-            if (/^[^\s;=?:"]+\.[^\s;=?:"]+=(?:"(?:\\.|[^"])*"|[^;?:]*)\s*\?/.test(spec.slice(i))) break;
-            const assign = readAssign(`${stopChars};`);
-            if (!assign) break;
-            if (run) apply(assign);
-          }
-          flush();
-        };
-        applyBranch(matched, ':');
-        if (i < n && spec[i] === ':') {
-          i++;
-          applyBranch(!matched, '');
-        }
-      } else {
-        apply(first);
-      }
-    }
-    flush();
-  }
 
   /** The game's winget(): skin controls as this page lays them out, in
    * BYOND's text form ("640x480", "true"). Unknown values are "". */
-  skinWinget(control: string, prop: string): string {
-    if (this.isMainMap(control) && prop === 'right-click') {
-      const value = this.controlOverrides.get('map')?.[prop]
-        ?? this.controlDefaults.get(this.mainMapQualifiedId)?.[prop]
-        ?? this.controlDefaults.get(this.mainMapId)?.[prop];
-      return String(skinFlag(value, false));
-    }
-    if (!control && prop === 'hwmode') return String(this.mapHardwareMode());
-    if (!control && prop === 'dpi') return '1';
-    const macroVal = skinMacroProperty(this.macroState, control, prop);
-    if (macroVal !== undefined) return macroVal;
-    const lower = control.toLowerCase();
-    const skinVal = lower === 'input' || lower === 'inputwindow.input' ? undefined : this.skinWindows?.get(control, prop);
-    if (skinVal !== undefined) return skinVal;
-    const leaf = lower.split('.').pop() ?? '';
-    const id = this.browserControlId(control);
-    const w = this.windows.get(id);
-    const size = (el: Element | null) => {
-      const r = el?.getBoundingClientRect();
-      return r ? `${Math.round(r.width)}x${Math.round(r.height)}` : '';
-    };
-    const pos = (el: Element | null) => {
-      const r = el?.getBoundingClientRect();
-      return r ? `${Math.round(r.left)},${Math.round(r.top)}` : '';
-    };
-    const known: Record<string, Element | null> = {
-      map: this.canvas, mapwindow: $('stage'), mainwindow: document.documentElement, split: $('game'),
-      mainwindow_split: $('game'), info: $('stat-pane'), statwindow: $('stat-pane'), output: $('chat-pane'), outputwindow: $('chat-pane'),
-      browseroutput: $('chat-pane'), input: $('cmd'),
-    };
-    const el = known[leaf];
-    switch (prop) {
-      case 'type': return (this.controlProps(lower)?.type ?? this.controlProps(id)?.type ?? this.controlProps(leaf)?.type ??
-        (this.findWindow(control) ? 'BROWSER' : '')).toUpperCase();
-      case 'inner-size':
-      case 'outer-size': {
-        if (leaf === 'mainwindow') return size(document.documentElement);
-        const box = w && this.browserBox(w);
-        const outer = w && prop === 'outer-size' && this.floating.getBounds(w.id);
-        return outer ? `${Math.round(outer.width)}x${Math.round(outer.height)}` : box ? `${box.width}x${box.height}` : '';
-      }
-      case 'size':
-      case 'pos': {
-        if (!w) return prop === 'size' ? size(el) : pos(el);
-        const box = this.browserBox(w);
-        return prop === 'size' ? `${box.width}x${box.height}` : `${box.x},${box.y}`;
-      }
-      case 'is-visible': return String(w ? this.shown(w) : this.visibleControl(id) ?? this.mapControls.get(id)?.visible ??
-        (leaf === 'input' ? !$('cmdbar').hidden : !!el));
-      case 'is-maximized': return 'true';
-      case 'is-minimized': return String(this.floating.isMinimized(this.findWindow(control)?.id ?? control));
-      case 'is-fullscreen': return document.fullscreenElement ? 'true' : 'false';
-      case 'zoom': return '0';
-      case 'icon-size': return '0';
-      case 'zoom-mode': return 'normal';
-      case 'focus': return String(document.activeElement === (w?.frame ?? el));
-      case 'text': return leaf === 'input' ? ($('cmd') as HTMLInputElement).value : (this.controlProps(lower)?.text ?? this.controlProps(leaf)?.text ?? '');
-      case 'command': return leaf === 'input' ? this.inputCommand : (this.controlProps(lower)?.command ?? this.controlProps(leaf)?.command ?? '');
-      case 'splitter': return leaf.includes('split') ? String(Math.round(100 * $('stage').getBoundingClientRect().width / Math.max(1, innerWidth))) : '';
-      default: return this.controlProps(id)?.[prop] ?? this.controlProps(leaf)?.[prop] ?? '';
-    }
-  }
 
   /** winget() from a browser window: answer with what we know of it. */
-  winget(control: string, props: string[]): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    const lower = control.toLowerCase();
-    if (lower !== 'input' && lower !== 'inputwindow.input' && this.skinWindows?.has(control)) {
-      for (const prop of props) {
-        const val = this.skinWindows.get(control, prop) ?? '';
-        if (prop === 'pos' || prop === 'size' || prop === 'inner-size' || prop === 'outer-size') {
-          const [x, y] = val.split(prop === 'pos' ? ',' : 'x').map(Number);
-          if (Number.isFinite(x) && Number.isFinite(y)) out[prop] = { x, y };
-        } else if (prop === 'is-visible' || prop === 'is-checked' || prop === 'is-disabled' || prop === 'focus') {
-          out[prop] = val === 'true';
-        } else {
-          out[prop] = val;
-        }
-      }
-      return out;
-    }
-    const w = this.findWindow(control);
-    const box = w && props.some(p => p === 'pos' || p === 'size') ? this.browserBox(w) : undefined;
-    const leaf = lower.split('.').pop() ?? '';
-    for (const prop of props) {
-      if (leaf === 'map' && (prop === 'size' || prop === 'view-size')) {
-        const bounds = (prop === 'size' ? $('stage') : this.canvas).getBoundingClientRect();
-        out[prop] = { x: Math.round(bounds.width), y: Math.round(bounds.height) };
-        continue;
-      }
-      if (prop === '*' && lower.endsWith('.*')) {
-        const expanded = skinMacroWildcardProperties(this.macroState, control);
-        if (expanded) {
-          Object.assign(out, expanded);
-          continue;
-        }
-      }
-      const macroVal = skinMacroProperty(this.macroState, control, prop);
-      if (macroVal !== undefined) {
-        out[prop] = prop === 'is-disabled' ? macroVal === 'true' : macroVal;
-        continue;
-      }
-      if (this.isMainMap(control) && prop === 'right-click') {
-        out[prop] = this.skinWinget(control, prop) === 'true';
-        continue;
-      }
-      if (!control && prop === 'hwmode') {
-        out[prop] = this.mapHardwareMode();
-        continue;
-      }
-      if (!control && prop === 'dpi') {
-        out[prop] = 1;
-        continue;
-      }
-      if (prop === 'inner-size' || prop === 'outer-size') {
-        const dims = this.skinWinget(control, prop);
-        if (dims) {
-          const [x, y] = dims.split('x').map(Number);
-          out[prop] = { x, y };
-        }
-        continue;
-      }
-      if (prop === 'is-visible') {
-        out[prop] = this.skinWinget(control, prop) === 'true';
-        continue;
-      }
-      if (leaf === 'input' && (prop === 'text' || prop === 'command' || prop === 'focus')) {
-        const value = this.skinWinget(control, prop);
-        out[prop] = prop === 'focus' ? value === 'true' : value;
-        continue;
-      }
-      if (w) {
-        if (prop === 'is-minimized') { out[prop] = this.floating.isMinimized(w.id); continue; }
-        if (prop === 'focus') { out[prop] = document.activeElement === w.frame; continue; }
-        if (prop === 'pos' && box) { out.pos = { x: box.x, y: box.y }; continue; }
-        if (prop === 'size' && box) { out.size = { x: box.width, y: box.height }; continue; }
-      }
-      const fallback = this.controlProps(this.browserControlId(control))?.[prop] ?? this.controlProps(leaf)?.[prop];
-      if (fallback !== undefined) {
-        out[prop] = (prop === 'is-visible' || prop === 'is-checked' || prop === 'is-disabled') ? (fallback === 'true' || fallback === '1') : fallback;
-      }
-    }
-    return out;
-  }
 
   /** Sanitize stored TGUI window geometry so corrupt localStorage never traps windows offscreen or jumping. */
   private sanitizeTguiStorageValue(raw: string): string {
@@ -2469,405 +1407,18 @@ class Game {
   }
 
   /** A byond:// call from a browser window: Topic(), winset or winget. */
-  windowCall(from: GameWindow, url: string, geometrySequence?: unknown) {
-    const rest = url.replace(/^byond:\/\//, '');
-    const q = rest.indexOf('?');
-    const path = q < 0 ? rest : rest.slice(0, q);
-    const query = q < 0 ? '' : rest.slice(q + 1);
-    if (path === '') {
-      this.send({ t: 'topic', href: `?${query}` });
-      return;
-    }
-    const p = parseParams(query);
-    if (path === 'winset') {
-      if (p.id === undefined && p.command === undefined) return;
-      const { id = '', ...props } = p;
-      const state = this.frameOutput.get(from.frame);
-      if (state && from.selfManaged && !id && props.command && Object.keys(props).length === 1 &&
-          !this.panelKeys.accept(state, props.command,
-            this.ws.readyState === WebSocket.OPEN && document.hasFocus() && document.activeElement === from.frame &&
-            !from.frame.inert && !from.box.inert && this.shown(from))) return;
-      if (this.activeIframeDrag?.windowId === from.id && this.findWindow(id) === from && props.pos !== undefined) {
-        delete props.pos;
-        if (!Object.keys(props).length) return;
-      }
-      if (state && from.selfManaged && this.findWindow(id) === from && typeof geometrySequence === 'number' &&
-          Number.isSafeInteger(geometrySequence) && (props.pos || props.size)) {
-        if (geometrySequence <= state.geometrySequence) return;
-        state.geometrySequence = geometrySequence;
-      }
-      this.winset(id, props);
-    } else if (path === 'winget' && p.callback) {
-      const control = p.id ?? '', props = (p.property ?? '').split(',');
-      const state = this.frameOutput.get(from.frame);
-      const generation = state?.gen;
-      this.whenWingetReady([control], props, () => {
-        if (this.frameOutput.get(from.frame)?.gen !== generation) return;
-        const value = this.winget(control, props);
-        const geometrySequence = from.selfManaged && this.findWindow(control) === from ? state?.geometrySequence : undefined;
-        from.frame.contentWindow?.postMessage({ dmrunCallback: { name: p.callback, value }, generation,
-          ...(geometrySequence !== undefined && { geometrySequence }) }, '*');
-      });
-    }
-  }
 
   /** alert()/input(): a modal; the server-side proc waits for the answer. */
-  prompt(m: Extract<ServerMsg, { t: 'prompt' }>) {
-    const back = document.createElement('div');
-    back.className = 'modal';
-    const box = document.createElement('div');
-    box.className = 'modal-box';
-    const title = document.createElement('div');
-    title.className = 'muted';
-    title.textContent = m.title;
-    const text = document.createElement('p');
-    text.textContent = m.message;
-    box.append(title, text);
-    const answer = (value: string | null) => {
-      if (!back.classList.contains('modal')) return;
-      this.send({ t: 'prompt_reply', id: m.id, value });
-      if (this.settings.display.interfaceMotion && !reducedMotion()) {
-        back.className = 'modal-closing';
-        back.inert = true;
-        setTimeout(() => back.remove(), 120);
-      } else back.remove();
-      if (!document.querySelector('.modal')) focusGameControl('view');
-      this.refreshInputMode();
-    };
-    const actions = document.createElement('div');
-    actions.className = 'modal-buttons modal-actions';
-    let initialFocus: HTMLElement | undefined;
-    if (m.kind === 'list' && m.choices.length > 20) {
-      const list = buildPromptList(m, answer);
-      box.append(...list.controls);
-      actions.append(list.confirm);
-      initialFocus = list.select;
-    } else if (m.kind === 'alert' || m.kind === 'list') {
-      const row = document.createElement('div');
-      row.className = 'modal-buttons modal-choices';
-      m.choices.forEach((c, i) => {
-        const b = document.createElement('button');
-        b.textContent = m.labels?.[i] ?? c; // shown localized, answered as the value
-        b.onclick = () => answer(c);
-        row.append(b);
-      });
-      box.append(row);
-      initialFocus = row.querySelector('button') ?? undefined;
-    } else {
-      const input = document.createElement(m.kind === 'message' ? 'textarea' : 'input');
-      if (m.kind === 'num') input.setAttribute('type', 'number');
-      input.value = m.default ?? '';
-      const ok = document.createElement('button');
-      translatedText(ok, 'confirm');
-      ok.onclick = () => answer(input.value);
-      const composing = compositionGuard(input);
-      input.addEventListener('keydown', (e) => {
-        if (!composing(e as KeyboardEvent) && (e as KeyboardEvent).key === 'Enter' && m.kind !== 'message') answer(input.value);
-      });
-      box.append(input);
-      actions.append(ok);
-      initialFocus = input;
-    }
-    if (m.cancelable) {
-      const cancel = document.createElement('button');
-      translatedText(cancel, 'promptCancel');
-      cancel.onclick = () => answer(null);
-      actions.append(cancel);
-    }
-    if (actions.childElementCount) box.append(actions);
-    box.setAttribute('role', 'dialog');
-    box.setAttribute('aria-modal', 'true');
-    if (m.title || m.message) box.setAttribute('aria-label', m.title || m.message);
-    box.addEventListener('keydown', e => {
-      if (isCompositionKey(e)) return;
-      if (e.key === 'Escape' && m.cancelable) {
-        e.preventDefault();
-        answer(null);
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const controls = Array.from(box.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('button, input, textarea, select'))
-        .filter(control => !control.disabled);
-      const first = controls[0], last = controls.at(-1);
-      if (!first || !last) return;
-      if (document.activeElement === (e.shiftKey ? first : last)) {
-        e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-      }
-    });
-    back.append(box);
-    document.body.append(back);
-    if (m.kind === 'alert' || m.kind === 'list') initialFocus?.focus();
-    else setTimeout(() => { if (back.matches('.modal') && back.isConnected) initialFocus?.focus(); });
-    this.refreshInputMode();
-  }
 
   /** byPlayer: the player closed it, so run its on-close command. */
-  closeWindow(id: string, byPlayer = false) {
-    if (this.activeIframeDrag?.windowId === id) this.activeIframeDrag.stop(false);
-    const w = this.windows.get(id);
-    if (w) {
-      this.panelKeys.release(this.frameOutput.get(w.frame));
-      this.input?.setFrameWalk(w.frame, false);
-    }
-    if (byPlayer && w?.onClose) this.send({ t: 'command', text: w.onClose });
-    if (w && (w.box.contains(document.activeElement) || w.restoreButton === document.activeElement)) focusGameControl('view');
-    if (w?.docked) this.show(w, false);
-    this.floating.unregister(id);
-    w?.restoreButton?.remove();
-    w?.box.remove();
-    this.windows.delete(id);
-    for (const [mapId, m] of this.subMaps) {
-      if (m.parent === id) {
-        m.canvas.remove();
-        this.subMaps.delete(mapId);
-      }
-    }
-    this.updateCenterWindowsButton();
-    this.updateFramelessActions();
-  }
-
-  private syncSubMaps(w: GameWindow) {
-    const ox = w.frame.offsetLeft;
-    const oy = w.frame.offsetTop;
-    for (const m of this.subMaps.values()) {
-      if (m.parent !== w.id) continue;
-      if (m.canvas.parentElement !== w.box) w.box.append(m.canvas);
-      const cssW = Math.max(0, Math.round(m.size[0]));
-      const cssH = Math.max(0, Math.round(m.size[1]));
-      Object.assign(m.canvas.style, {
-        left: `${Math.round(ox + m.pos[0])}px`,
-        top: `${Math.round(oy + m.pos[1])}px`,
-        width: `${cssW}px`,
-        height: `${cssH}px`,
-        clipPath: m.clip ? `inset(${Math.round(m.clip[0])}px ${Math.round(m.clip[1])}px ${Math.round(m.clip[2])}px ${Math.round(m.clip[3])}px)` : '',
-      });
-      const width = Math.max(1, cssW), height = Math.max(1, cssH);
-      if (m.canvas.width !== width) m.canvas.width = width;
-      if (m.canvas.height !== height) m.canvas.height = height;
-      m.canvas.hidden = !!m.hidden || cssW <= 0 || cssH <= 0;
-    }
-  }
-
-  private applySubMapSync(from: GameWindow, sync: SubMapSyncPayload) {
-    const m = this.subMaps.get(sync.id.toLowerCase());
-    if (!m || m.parent !== from.id) return;
-    m.pos = [sync.pos[0], sync.pos[1]];
-    m.size = [sync.size[0], sync.size[1]];
-    m.clip = Array.isArray(sync.clip) && sync.clip.length >= 4
-      ? [sync.clip[0], sync.clip[1], sync.clip[2], sync.clip[3]]
-      : undefined;
-    if (sync.visible !== undefined) m.hidden = !sync.visible;
-    this.syncSubMaps(from);
-  }
 
   /** winset of a secondary map control: created with type=map inside a window
    * (tgui's ByondUi), moved/resized by pos and size, removed by parent="". */
-  subMap(id: string, p: Record<string, string>) {
-    const key = id.toLowerCase();
-    let m = this.subMaps.get(key);
-    if (isDetachedParent(p.parent)) {
-      const prevParent = m?.parent ? this.windows.get(m.parent) : undefined;
-      m?.canvas.remove();
-      this.subMaps.delete(key);
-      if (prevParent) this.updateWindowInput(prevParent, this.shown(prevParent));
-      return;
-    }
-    const parent = p.parent ? this.browserControlId(p.parent) : m?.parent;
-    const w = parent ? this.windows.get(parent) : undefined;
-    if (!parent || !w) return;
-    if (!m) {
-      const canvas = document.createElement('canvas');
-      canvas.className = 'submap';
-      m = { parent, canvas, pos: [0, 0], size: [0, 0] };
-      this.subMaps.set(key, m);
-    }
-    m.parent = parent;
-    if (p.pos) {
-      const [x, y] = p.pos.split(',').map(Number);
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        m.pos = [x, y];
-        m.clip = undefined;
-      }
-    }
-    if (p.size) {
-      const [x, y] = p.size.split('x').map(Number);
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        m.size = [x, y];
-        m.clip = undefined;
-      }
-    }
-    if (p['background-color'] !== undefined) {
-      const bg = p['background-color'].trim();
-      m.background = bg && !/^(?:none|transparent)$/i.test(bg) ? bg : undefined;
-    }
-    if (p['is-visible'] !== undefined) m.hidden = p['is-visible'] === 'false';
-    // Positions are relative to the window's page (its iframe).
-    this.updateWindowInput(w, this.shown(w));
-    this.syncSubMaps(w);
-  }
 
   /** Draw each secondary map: its screen objects, scaled to fit the control
    * (BYOND's zoom=0) and centered. */
-  drawSubMaps(now: number, animationChanged = false) {
-    const assets = assetRevision();
-    for (const [id, m] of this.subMaps) {
-      if (m.canvas.hidden) continue;
-      const rawOps = this.subOps.get(id.toLowerCase());
-      const { width, height } = m.canvas;
-      const last = this.subFrames.get(m);
-      if (!animationChanged && last && last.ops === rawOps && last.assets === assets &&
-          last.width === width && last.height === height) continue;
-      this.subFrames.delete(m);
-      const ctx = m.canvas.getContext('2d')!;
-      ctx.clearRect?.(0, 0, width, height);
-      if (typeof ctx.fillRect === 'function') {
-        ctx.fillStyle = m.background || '#000';
-        ctx.fillRect(0, 0, width, height);
-      }
-      if (!rawOps?.length) {
-        this.subFrames.set(m, { ops: rawOps, assets, width, height });
-        continue;
-      }
-      let stable = true;
-      let order = this.subOrders.get(rawOps);
-      if (!order) {
-        // subMapOps drops render targets; members of a removed '*' group (and of
-        // removed nested groups) must stay hidden with their anchor.
-        const presentAnchors = new Map(rawOps.filter((op) => op.groupAnchor).map((op) => [op.group!, op]));
-        const groupVisible = (id: number | undefined): boolean => {
-          while (id !== undefined) {
-            const anchor = presentAnchors.get(id);
-            if (!anchor) return false;
-            id = anchor.parentGroup;
-          }
-          return true;
-        };
-        const ops = this.orderOps(rawOps.filter((op) => op.group === undefined || groupVisible(op.group)));
-        order = { ops, subAnchors: presentAnchors };
-        this.subOrders.set(rawOps, order);
-      }
-      const { ops, subAnchors } = order;
-      const frames: { op: DrawOp; ic: LoadedIcon; sx: number; sy: number; x: number; y: number }[] = [];
-      let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-      let [fx0, fy0, fx1, fy1] = [Infinity, Infinity, -Infinity, -Infinity];
-      for (const op of ops) {
-        if (op.filters?.length) stable = false;
-        if (op.groupAnchor) continue;
-        if (op.clip && (op.clip.w <= 0 || op.clip.h <= 0)) continue;
-        let w = 0, h = 0;
-        if (!op.particleSurface) {
-          const ic = icon(op.icon);
-          const st = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
-          if (!ic || !st) continue;
-          if (st.f > 1) stable = false;
-          const idx = opFrameIndex(st, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
-          const { cols } = ic.meta;
-          ({ w, h } = ic.meta);
-          const x = (op.abs?.[0] ?? 0) + op.px, y = (op.abs?.[1] ?? 0) + op.py;
-          frames.push({ op, ic, sx: (idx % cols) * w, sy: Math.floor(idx / cols) * h, x, y });
-          fx0 = Math.min(fx0, Math.floor(x / TILE) * TILE); fy0 = Math.min(fy0, Math.floor(y / TILE) * TILE);
-          fx1 = Math.max(fx1, Math.ceil((x + w) / TILE) * TILE); fy1 = Math.max(fy1, Math.ceil((y + h) / TILE) * TILE);
-        }
-        const fit = subMapFitBox(op, w, h);
-        if (!fit) continue;
-        const [x, y, fitW, fitH] = fit;
-        x0 = Math.min(x0, Math.floor(x / TILE) * TILE); y0 = Math.min(y0, Math.floor(y / TILE) * TILE);
-        x1 = Math.max(x1, Math.ceil((x + fitW) / TILE) * TILE); y1 = Math.max(y1, Math.ceil((y + fitH) / TILE) * TILE);
-      }
-      if (!(x1 > x0 && y1 > y0)) [x0, y0, x1, y1] = [fx0, fy0, fx1, fy1];
-      if (stable) this.subFrames.set(m, { ops: rawOps, assets, width, height });
-      if (!frames.length || !(x1 > x0 && y1 > y0)) continue;
-      const scale = Math.min(m.canvas.width / (x1 - x0), m.canvas.height / (y1 - y0));
-      const ox = (m.canvas.width - (x1 - x0) * scale) / 2, oy = (m.canvas.height - (y1 - y0) * scale) / 2;
-      ctx.imageSmoothingEnabled = false;
-      ctx.setTransform(scale, 0, 0, scale, ox, oy);
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, x1 - x0, y1 - y0);
-      ctx.clip();
-      try {
-        const frameOf = new Map(frames.map((frame) => [frame.op, frame]));
-        const place = (op: DrawOp, _sw: number, sh: number): [number, number] => [
-          (op.abs?.[0] ?? 0) + op.px - x0,
-          y1 - ((op.abs?.[1] ?? 0) + op.py) - sh,
-        ];
-        const imageFor = (op: DrawOp) => {
-          const frame = frameOf.get(op);
-          if (!frame) return null;
-          const { ic, sx, sy } = frame;
-          return { image: tint(ic.img, sx, sy, ic.meta.w, ic.meta.h, op.colors), sw: ic.meta.w, sh: ic.meta.h };
-        };
-        const subClip = (op: DrawOp, ox: number, oy: number) => submapClip(op, x0 + ox, y1 - oy);
-        for (let index = 0; index < ops.length;) {
-          const op = ops[index];
-          if (op.groupAnchor && op.group !== undefined) {
-            const run = this.groupRun(ops, index, subAnchors);
-            if (!op.target?.startsWith('*')) {
-              const rendered = this.renderGroupSurface(op, run.members, imageFor, place, subClip, subAnchors, []);
-              if (rendered) {
-                ctx.globalAlpha = rendered.alpha;
-                ctx.globalCompositeOperation = blendMode(rendered.blend);
-                ctx.drawImage(rendered.canvas, rendered.x, rendered.y);
-                ctx.globalAlpha = 1;
-                ctx.globalCompositeOperation = 'source-over';
-              }
-            }
-            index = run.end;
-            continue;
-          }
-          index++;
-          if (op.group !== undefined) continue; // Drawn with its anchor's composite.
-          const frame = frameOf.get(op);
-          if (frame) drawSubmapFrame(ctx, frame, x0, y1, (...args) => this.renderFilteredAt(...args));
-        }
-      } finally {
-        ctx.restore();
-        ctx.globalAlpha = 1;
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-      }
-    }
-  }
 
   /** client.RenderIcon(): one appearance with its overlays, as PNG base64. */
-  async renderIcon(app: App): Promise<string> {
-    const ops: DrawOp[] = [];
-    flatten([0, 0, 0, 3, '', app] as Atom, ops, { n: 0 }, [0, 0]);
-    ops.sort((a, b) => a.layer - b.layer || a.seq - b.seq);
-    // Wait (up to 5 s) for the icons to load.
-    for (let i = 0; i < 100 && ops.some((op) => op.icon && !icons.get(op.icon) && !failedIcon(op.icon)); i++) {
-      for (const op of ops) icon(op.icon);
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    const frames: { op: DrawOp; ic: LoadedIcon; sx: number; sy: number }[] = [];
-    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-    for (const op of ops) {
-      if (op.groupAnchor) continue;
-      const ic = icon(op.icon);
-      const st = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
-      if (!ic || !st) continue;
-      const idx = frameIndex(st, op.dir, 0);
-      const { w, h, cols } = ic.meta;
-      frames.push({ op, ic, sx: (idx % cols) * w, sy: Math.floor(idx / cols) * h });
-      x0 = Math.min(x0, op.px); y0 = Math.min(y0, op.py);
-      x1 = Math.max(x1, op.px + w); y1 = Math.max(y1, op.py + h);
-    }
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, frames.length ? x1 - x0 : 32);
-    canvas.height = Math.max(1, frames.length ? y1 - y0 : 32);
-    const ctx = canvas.getContext('2d')!;
-    for (const { op, ic, sx, sy } of frames) {
-      const { w, h } = ic.meta;
-      ctx.globalAlpha = op.alpha;
-      ctx.globalCompositeOperation = blendMode(op.blend);
-      withTransform(ctx, op.transform, op.px - x0, y1 - op.py - h, w, h, (tx, ty) => {
-        if (op.colors.length) ctx.drawImage(tint(ic.img, sx, sy, w, h, op.colors), tx, ty);
-        else ctx.drawImage(ic.img, sx, sy, w, h, tx, ty, w, h);
-      });
-    }
-    return canvas.toDataURL('image/png').split(',')[1] ?? '';
-  }
 
   private fitWindows() {
     let top = 0;
@@ -2937,10 +1488,10 @@ class Game {
   spriteBox(op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, scene?: Game['priorPick']): [number, number] {
     const v = scene?.view ?? this.view!;
     if (op.abs) return [op.abs[0] + op.px, op.abs[1] + op.py];
-    const glide = (scene?.glides ?? this.glides).get(op.id);
     const [cx, cy] = scene?.camera ?? this.cameraOffset;
-    const [gx, gy] = glide ? glideAt(glide, scene?.now ?? this.frameNow) : ZERO_OFFSET;
-    return [(op.tx - v.cx + v.rx) * TILE + op.px + Math.round(gx + cx), (op.ty - v.cy + v.ry) * TILE + op.py + Math.round(gy + cy)];
+    const [gx, gy] = this.pose(op.id, scene?.now ?? this.frameNow, scene);
+    return [(op.tx - v.cx + v.rx) * TILE + op.px + relativeTexel(v,op.id,gx,cx,0,this.rasterScale[0]),
+      (op.ty - v.cy + v.ry) * TILE + op.py + relativeTexel(v,op.id,gy,cy,1,this.rasterScale[1])];
   }
 
   private setGlide(id: number, glide: StepGlide) {
@@ -2980,11 +1531,10 @@ class Game {
   worldBox(op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, pad: number): [number, number] {
     const v = this.view!;
     if (op.abs) return [op.abs[0] + op.px + pad, op.abs[1] + op.py + pad];
-    const glide = this.glides.get(op.id);
-    const [gx, gy] = glide ? glideAt(glide, this.frameNow) : ZERO_OFFSET;
+    const [gx, gy] = this.pose(op.id, this.frameNow);
     const [cx, cy] = this.cameraOffset;
-    const dx = Math.round(gx + cx) - Math.round(cx);
-    const dy = Math.round(gy + cy) - Math.round(cy);
+    const dx = relativeTexel(v,op.id,gx,cx,0,this.rasterScale[0]) - this.snapPixel(cx,0);
+    const dy = relativeTexel(v,op.id,gy,cy,1,this.rasterScale[1]) - this.snapPixel(cy,1);
     return [(op.tx - v.cx + v.rx) * TILE + pad + op.px + dx, (op.ty - v.cy + v.ry) * TILE + pad + op.py + dy];
   }
 
@@ -2999,16 +1549,16 @@ class Game {
   private positionKey(ops: readonly Pick<DrawOp, 'id' | 'abs'>[], texts: readonly MaptextOp[] = [], panAnchored = false): number[] {
     const view = this.view!;
     const [cx, cy] = this.cameraOffset;
-    const ix = Math.round(cx), iy = Math.round(cy);
+    const ix = this.snapPixel(cx,0), iy = this.snapPixel(cy,1);
     let key: number[] | undefined;
     const append = (op: Pick<DrawOp, 'id' | 'abs'>) => {
       if (op.abs) return;
       key ??= panAnchored ? [view.cx, view.cy, view.rx, view.ry] : [view.cx, view.cy, view.rx, view.ry, ix, iy];
       const glide = this.glides.get(op.id);
-      if (glide) {
-        const [x, y] = glideAt(glide, this.frameNow);
-        const dx = Math.round(x + cx) - ix;
-        const dy = Math.round(y + cy) - iy;
+      if (glide || op.id === view.mobId) {
+        const [x, y] = this.pose(op.id, this.frameNow);
+        const dx = relativeTexel(view,op.id,x,cx,0,this.rasterScale[0]) - ix;
+        const dy = relativeTexel(view,op.id,y,cy,1,this.rasterScale[1]) - iy;
         if (dx || dy) key.push(op.id, dx, dy);
       }
     };
@@ -3064,10 +1614,10 @@ class Game {
   private sampleCamera(now: number) {
     const eyeId = this.view?.eyeId ?? this.view?.mobId;
     const eye = eyeId === undefined ? undefined : this.glides.get(eyeId);
-    const [x, y] = glideAt(eye, now);
+    const [x, y] = eyeId === undefined ? ZERO_OFFSET : this.pose(eyeId, now);
     const [sx, sy] = this.view?.eyeStep ?? [0, 0];
     const [cpx, cpy] = this.clientCameraPixel(now);
-    const follow = this.camera.sample(now, -sx - x, -sy - y, this.settings.display.cameraSmoothing, !!eye);
+    const follow = this.camera.sample(now, -sx - x, -sy - y, this.settings.display.cameraSmoothing, !!eye || this.predicted.some(Boolean));
     this.followCameraOffset = follow;
     this.cameraOffset = [follow[0] - cpx, follow[1] - cpy];
   }
@@ -3085,7 +1635,7 @@ class Game {
     // omitted from its own scene. The eye's physical position still arrives.
     if (synthesizeEye) {
       const eye = rows.get(eyeId);
-      if (!eye || eye[7] !== undefined) {
+      if (!eye || eye[7] !== undefined || view.eyeStepFrac) {
         rows.set(eyeId, [eyeId, view.cx, view.cy, 1, '', { step: view.eyeStep }, view.eyeGlide ?? eye?.[6]]);
       }
     }
@@ -3099,7 +1649,7 @@ class Game {
     let snap = this.camera.setCenter(next.cx * TILE, next.cy * TILE,
       !old || old.rx !== next.rx || old.ry !== next.ry || old.eyeId !== next.eyeId || old.mobId !== next.mobId || old.cz !== next.cz ||
       !old.atoms.length || !next.atoms.length ||
-      Math.max(Math.abs(next.cx - old.cx), Math.abs(next.cy - old.cy)) > 3);
+      Math.max(Math.abs(next.cx - old.cx), Math.abs(next.cy - old.cy)) > 4);
     const [sx, sy] = next.eyeStep ?? [0, 0];
     if (!snap && this.settings.display.pixelMovement) {
       const pixelEye = old?.eyeStep !== undefined || next.eyeStep !== undefined;
@@ -3152,9 +1702,9 @@ class Game {
           continue;
         }
         const tileMs = TILE / (speed > 0 ? speed : 4) * tickMs;
-        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
-          if (speed > 0 && Math.max(Math.abs(dx), Math.abs(dy)) <= MAX_THROW_GLIDE_TILES) {
-            this.setGlide(id, throwGlide(this.glides.get(id), dx, dy, tileMs, tickMs, now, stamp));
+        if (Math.max(Math.abs(dx), Math.abs(dy)) > 1.5) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) <= (speed > 0 ? MAX_THROW_GLIDE_TILES : 4)) {
+            this.setGlide(id, throwGlide(this.glides.get(id), dx, dy, tileMs, tickMs, now, stamp, speed === 0));
           } else {
             this.deleteGlide(id);
           }
@@ -3557,7 +2107,7 @@ class Game {
         const positions = screenPositions(loc, m.rx * 2 + 1, m.ry * 2 + 1);
         const grid = m.pipeline && app.i && !app.an && !app.particles && app.m === 0 && !app.tr && !app.rs && !app.rt && !(app.o?.length || app.u?.length) && (!app.b || app.b === 1)
           ? tileGrid(positions, TILE) : null;
-        const top = { p: 40, ...app };
+        const top = { p: 0, ...app };
         const slots = grid ? positions.slice(0, 1) : positions;
         placement = { rx: m.rx, ry: m.ry, pipeline: m.pipeline, positions: slots, grid,
           rows: slots.map(() => [id, 0, 0, 3, name, top]) };
@@ -3687,48 +2237,11 @@ class Game {
   /** world.time now, from the last 'clock' message (null before one came). */
   serverTime(now = performance.now()): number | null {
     if (!this.clock) return null;
-    return this.clock.wt + Math.max(0, now - this.clock.at) / 100;
+    return this.clock.wt + Math.max(0, now - this.clock.at) / 100 * (this.replayMode ? this.replayRate : 1);
   }
 
   /** BYOND's legacy info panels (Stat(), stat(), statpanel()): one tab per
    * panel above the verb list; the shown tab is client.statpanel. */
-  renderStatPanels(panels: { name: string; lines: [string, string, number?][] }[], active: string | null) {
-    const pane = $('stat-pane');
-    let tabs = document.getElementById('stat-tabs');
-    let body = document.getElementById('stat-body');
-    if (!tabs || !body) {
-      tabs = document.createElement('div');
-      tabs.id = 'stat-tabs';
-      body = document.createElement('div');
-      body.id = 'stat-body';
-      pane.prepend(body);
-      pane.prepend(tabs);
-    }
-    const current = panels.find((p) => p.name === (this.statTab ?? active)) ?? panels[0];
-    tabs.replaceChildren(...panels.map((p) => {
-      const b = document.createElement('button');
-      b.textContent = p.name;
-      b.className = p === current ? 'on' : '';
-      b.onclick = () => {
-        this.statTab = p.name;
-        this.send({ t: 'statpanel', name: p.name });
-        this.renderStatPanels(panels, p.name);
-      };
-      return b;
-    }));
-    const rows = (current?.lines ?? []).map(([label, value, id]) => {
-      const row = document.createElement('div');
-      row.className = 'stat-line';
-      const l = document.createElement('span');
-      l.textContent = label;
-      const v = document.createElement(id ? 'a' : 'span');
-      v.textContent = value;
-      if (id) v.addEventListener('click', () => this.send({ t: 'stat_click', id }));
-      row.append(l, v);
-      return row;
-    });
-    body.replaceChildren(...rows);
-  }
 
   /** Place each maptext box like its sprite: (maptext_x, maptext_y) from the
    * atom's pixel position in BYOND's bottom-up coordinates.
@@ -3776,7 +2289,7 @@ class Game {
     const view = scene?.view ?? this.view;
     const sightFlags = view.sightFlags ?? 0;
     let shaded = false;
-    if (this.settings.display.sightShade && view.pipeline && !isFullXray(sightFlags) && sightShadeBlocks(view, mx - Math.round(cx) - phaseX, my - Math.round(cy) - phaseY)) {
+    if (this.settings.display.sightShade && view.pipeline && !isFullXray(sightFlags) && sightShadeBlocks(view, mx - this.snapPixel(cx,0) - phaseX, my - this.snapPixel(cy,1) - phaseY)) {
       const targets = new Set<string>();
       for (const master of (scene?.masters ?? this.masters).values()) if (master.rt) targets.add(master.rt);
       for (const target of targets) if (isGameColorPlate(target, targets)) { shaded = true; break; }
@@ -3875,6 +2388,12 @@ class Game {
     return null;
   }
 
+  private updateLensName(id: number) {
+    const v = this.view;
+    this.interactionLens.setName(id && v ? v.screen.find(row=>row[0]===id)?.[2] ??
+      v.atoms.find(row=>row[0]===id)?.[4] ?? '' : '');
+  }
+
   private updateHover() {
     const point = this.hoverPoint;
     if (!point) return;
@@ -3884,6 +2403,7 @@ class Game {
     const inside = mx >= 0 && my >= 0 && mx < this.canvas.width && my < this.canvas.height;
     const h = inside ? this.hit(point, canvasPoint) : null;
     const id = h?.id ?? 0;
+    if (this.interactionLens.active && (this.hovered !== id || this.hoverGeometryChanged)) this.updateLensName(id);
     if (id === this.hovered) return;
     const base = { ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1,
       shift: point.shiftKey, ctrl: point.ctrlKey, alt: point.altKey, sl: screenLoc(mx, my) };
@@ -3898,7 +2418,7 @@ class Game {
     if (!h || !this.view) return;
     const [mx, my] = this.canvasPoint(ev);
     const sl = screenLoc(mx, my);
-    if (!double && this.settings.display.clickRipples && this.ws.readyState === WebSocket.OPEN) {
+    if (!double && this.settings.display.clickRipples && this.ws?.readyState === WebSocket.OPEN) {
       const [wx, wy] = this.viewOrigin();
       this.feedback.pulse(performance.now(), () => {
         const [x, y] = this.viewOrigin();
@@ -3914,7 +2434,7 @@ class Game {
 
   private rasterViewOrigin(): [number, number] {
     const { cx, cy, rx, ry } = this.view!;
-    return [(cx - rx) * TILE - Math.round(this.cameraOffset[0]), (cy - ry) * TILE - Math.round(this.cameraOffset[1])];
+    return [(cx - rx) * TILE - this.snapPixel(this.cameraOffset[0],0), (cy - ry) * TILE - this.snapPixel(this.cameraOffset[1],1)];
   }
 
   private viewOrigin(): [number, number] {
@@ -3990,13 +2510,7 @@ class Game {
     this.send({ t: 'mouse_up', id: 0, button: press.button });
   }
 
-  private refreshMacros() {
-    this.macros.clear();
-    for (const [name, macro] of activeSkinMacros(this.macroState)) this.macros.set(name, macro);
-    this.refreshInputMode();
-  }
-
-  private refreshInputMode() {
+  protected refreshInputMode() {
     this.input.refresh();
     setGameInputMode(this.input.gameMode);
   }
@@ -4013,10 +2527,7 @@ class Game {
     this.input = new GameInput({
       onWalk: active => walk.setAttribute('aria-pressed', String(active)),
       stage: $('stage'), macros: this.macros,
-      move: dir => {
-        this.lastWalkingStep = performance.now();
-        this.send({ t: 'move', dir });
-      }, tickLag: () => this.view?.tl,
+      move: dir => this.send({ t: 'move', dir, seq: this.predictInput(dir) }), tickLag: () => this.view?.tl,
       tickPhase: () => this.clock?.at,
       runMacro: (command, key) => {
         if (key === 'Escape' && this.macros.has('ESCAPE') && $('game').dataset.panel !== 'map' && innerWidth <= 900) {
@@ -4029,13 +2540,13 @@ class Game {
         if (e.shiftKey && (e.altKey || e.code === 'F3')) return false;
         if (!e.altKey && !e.shiftKey && (this.macros.has(e.code) || this.macros.has('ANY'))) return false;
         if (e.code === 'F3') this.devtools.toggleTelemetry();
-        else this.devtools.toggleInspector();
+        else this.toggleInspector();
         return true;
       },
     });
     this.refreshInputMode();
     bindCommandBar(cmd, line => {
-      if (this.ws.readyState !== WebSocket.OPEN) return false;
+      if (this.ws?.readyState !== WebSocket.OPEN) return false;
       if (this.inputCommand) {
         const sep = this.inputCommand.endsWith(' ') || this.inputCommand.endsWith('"') ? '' : ' ';
         this.runCommand(`${this.inputCommand}${sep}${line}`);
@@ -4055,7 +2566,7 @@ class Game {
       const v = scene?.view ?? this.view;
       const camera = scene?.camera ?? this.cameraOffset;
       const phase = scene?.phase ?? this.cameraPhase;
-      const x = mx - Math.round(camera[0]) - phase[0], y = my - Math.round(camera[1]) - phase[1];
+      const x = mx - this.snapPixel(camera[0],0) - phase[0], y = my - this.snapPixel(camera[1],1) - phase[1];
       const hit = this.hit(e);
       if (this.settings.display.sightShade && !hit?.op.screen && !hit && !isFullXray(v.sightFlags ?? 0) && sightShadeBlocks(v, x, y)) return;
       const tile = [v.cx - v.rx + Math.floor(x / TILE), v.cy - v.ry + Math.floor(y / TILE)];
@@ -4169,6 +2680,7 @@ class Game {
     this.canvas.addEventListener('mousemove', (e) => {
       const previous = this.hoverPoint;
       this.hoverPoint = e;
+      this.interactionLens.move(e.clientX,e.clientY);
       if (previous?.clientX === e.clientX && previous.clientY === e.clientY) return;
       this.updateHover();
     });
@@ -4176,6 +2688,7 @@ class Game {
       if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ix: 16, iy: 16 });
       this.hovered = 0;
       this.hoverPoint = undefined;
+      this.interactionLens.leave();
     });
     this.canvas.addEventListener('wheel', (e) => {
       if (!this.view) return;
@@ -4237,7 +2750,7 @@ class Game {
       }
       if (e.data?.generation !== undefined && e.data.generation !== state?.gen) return;
       if (e.data.dmrunEscape === true && state && e.data.generation === state.gen && from.overlay && this.shown(from) &&
-          !document.querySelector('.modal, dialog[open], #player-settings[open]')) {
+          !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open')) {
         const macro = this.macros.get('ESCAPE');
         if (macro) {
           this.cancelMousePress();
@@ -4245,7 +2758,7 @@ class Game {
         }
       }
       if (isIframeHotkeyPayload(e.data.dmrunHotkey) && state && e.data.generation === state.gen &&
-          !document.hidden && !document.querySelector('.modal, dialog[open], #player-settings[open]')) {
+          !document.hidden && !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open')) {
         const hk = e.data.dmrunHotkey;
         const synth = {
           code: hk.code,
@@ -4377,17 +2890,22 @@ class Game {
   }
 
   private recordFrame(now: number, backend: string, drawMs?: number) {
+    if (drawMs !== undefined && this.interactionLens.active && this.hoverPoint) {
+      if (this.interactionLens.dirty) this.updateLensName(this.hovered);
+      this.interactionLens.draw(backend !== 'canvas' && this.gpu ? this.gpu.canvas :
+        this.canvasPresentation?.style.display === 'block' ? this.canvasPresentation : this.canvas);
+    }
     if (drawMs !== undefined) this.reportGpuInfo(backend === 'canvas' ? canvasGpuInfo : this.gpu?.gpuInfo);
     const movement = this.devtools.movement;
     const v = this.view;
     if (movement && !document.hidden && v) {
       const at = performance.now();
       if (drawMs === undefined) movement.skipSubmit(at, this.frameDecision);
-      else movement.submit(at, v.cx * TILE - Math.round(this.cameraOffset[0]) - this.cameraPhase[0],
-        v.cy * TILE - Math.round(this.cameraOffset[1]) - this.cameraPhase[1]);
+      else movement.submit(at, v.cx * TILE - this.snapPixel(this.cameraOffset[0],0) - this.cameraPhase[0],
+        v.cy * TILE - this.snapPixel(this.cameraOffset[1],1) - this.cameraPhase[1]);
     }
     this.devtools.recordFrame(now, drawMs ?? 0, drawMs !== undefined, backend, this.ops.length, this.emitters.size, this.maptexts.length);
-    if (this.settings.display.performanceHud && !document.hidden) {
+    if ((this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden) {
       const sample = this.performanceMeter.frame(now, drawMs);
       if (sample) setPerformanceSample(sample);
     }
@@ -4440,6 +2958,7 @@ class Game {
     this.priorPick = undefined;
     this.painted = true;
     this.frameNow = now;
+    this.samplePrediction(now);
     this.sampleCamera(now);
     const flicksChanged = this.updateFlicks(now);
     const maxLive = this.particleMaxLive(v);
@@ -4487,15 +3006,19 @@ class Game {
       (!this.canvas.dataset.renderer || this.canvas.dataset.renderer === this.gpu.kind)
       ? this.physicalCameraRelay() : undefined;
     this.cameraPhase = this.phaseRelay ? this.sampleCameraPhase() : [0, 0];
-    const moved = this.frameMotion.sample(v, this.cameraOffset, this.glides, now, this.cameraPhase);
+    // A visible eye must be rasterized separately from the camera, even on
+    // reconstructed world planes. Detached observers can reuse the relay.
+    this.rasterScale = this.physicalCamera && !this.phaseRelay && this.gpu && v.pipeline && this.gpuMode !== 'canvas'
+      ? [Math.max(1,this.presentationSize.width / this.canvas.width), Math.max(1,this.presentationSize.height / this.canvas.height)] : [1,1];
+    const moved = this.frameMotion.sample(v, this.cameraOffset, this.glides, now, this.cameraPhase, this.rasterScale, this.predicted);
     const cameraAt = movement && !document.hidden ? performance.now() : undefined;
     if (movement && cameraAt !== undefined) {
       const detailGlide = movement.samplingViewDetail && v.eyeId !== undefined ? this.glides.get(v.eyeId) : undefined;
       const glideSample = !detailGlide ? 'none' : now < detailGlide.t0 && 'before' in detailGlide && detailGlide.before
         ? 'prior' : now <= detailGlide.t0 ? 'anchor' : now < detailGlide.t0 + detailGlide.ms ? 'slide' : 'settled';
       const active = glideSample !== 'none' && glideSample !== 'settled';
-      movement.sampleCamera(cameraAt, v.cx * TILE - Math.round(this.cameraOffset[0]) - this.cameraPhase[0],
-        v.cy * TILE - Math.round(this.cameraOffset[1]) - this.cameraPhase[1], now, active,
+      movement.sampleCamera(cameraAt, v.cx * TILE - this.snapPixel(this.cameraOffset[0],0) - this.cameraPhase[0],
+        v.cy * TILE - this.snapPixel(this.cameraOffset[1],1) - this.cameraPhase[1], now, active,
         this.phaseRelay ? this.cameraPhase : undefined, glideSample);
     }
     // Both renderers can keep the last pixels until a view, resource,
@@ -4529,7 +3052,8 @@ class Game {
     if (spritesChanged || this.hoverGeometryChanged) this.updateHover();
     this.hoverGeometryChanged = false;
     if (timing) timing.hoverMs = performance.now() - stageAt;
-    if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged) {
+    const driftingDust = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality,v.lights);
+    if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust && !this.interactionLens.dirty) {
       this.frameDecision = this.gliding(now) ? 'between-pixels' :
         this.input?.directionHeld ? 'awaiting-step' : 'stationary';
       this.recordFrame(now, activeBackend);
@@ -4560,8 +3084,8 @@ class Game {
       if (timing) timing.maptextMs = performance.now() - stageAt;
       if (ordinaryEye(v) && !this.surfaceFov) {
         this.presentedSurfaces = { view: v, now, offset: [
-          Math.round(this.cameraOffset[0]) + this.cameraPhase[0],
-          Math.round(this.cameraOffset[1]) + this.cameraPhase[1],
+          this.snapPixel(this.cameraOffset[0],0) + this.cameraPhase[0],
+          this.snapPixel(this.cameraOffset[1],1) + this.cameraPhase[1],
         ], lighting: this.surfaceLighting, webgpu: inGpu && this.gpu?.kind === 'webgpu' };
       } else this.presentedSurfaces = undefined;
       const usedBackend = inGpu ? (this.gpu?.kind ?? 'webgl') : 'canvas';
@@ -4649,7 +3173,7 @@ class Game {
     this.recordFrame(now, 'canvas', done - drawStart);
   };
 
-  private whenWingetReady(controls: string[], props: string[], reply: () => void): void {
+  protected whenWingetReady(controls: string[], props: string[], reply: () => void): void {
     if (!this.webgpuStartup || this.webgpuGrace === undefined || this.gpu || !controls.includes('') || !props.includes('hwmode')) {
       reply();
       return;
@@ -4667,7 +3191,7 @@ class Game {
     void this.webgpuStartup.then(ready);
   }
 
-  private mapHardwareMode(): boolean {
+  protected mapHardwareMode(): boolean {
     if (this.canvas.dataset.renderer === 'canvas' || (this.view && !this.view.pipeline)) return false;
     // Login can ask before the first map arrives. Initialize the compositor
     // the map will use, retaining its context for the first draw.
@@ -4684,6 +3208,7 @@ class Game {
   }
 
   private disposeGpu() {
+    this.rasterScale=[1,1];
     this.cancelWebGPURequest();
     if (this.fogGridSurface) {
       this.gpu?.destroy(this.fogGridSurface);
@@ -4810,8 +3335,9 @@ class Game {
   }
 
   private attachGpu(backend: GPUBackend): void {
+    this.gpuPlan = undefined;
     if (this.localLighting) backend.enableLocalLighting?.();
-    backend.efficientPostFX = this.search.get('postFX') === 'batched';
+    backend.efficientPostFX = this.search.get('postFX') !== 'off';
     if (backend.surfaceWrite) {
       const mode = this.search.get('regionLighting');
       backend.worldShadowReuse = !!backend.supportsWorldShadow && (mode === null || mode === 'world-shadow');
@@ -4939,7 +3465,7 @@ class Game {
         for (let i = 0; i < ops.length; i++) {
           const op = ops[i];
           if (spriteFrame(op) !== null) animated.push(i);
-          if (!op.abs && (!hasWorld || this.glides.has(op.id))) positioned.push(op);
+          if (!op.abs && (!hasWorld || this.glides.has(op.id) || op.id === this.view?.mobId)) positioned.push(op);
           hasWorld ||= !op.abs;
           if (op.source) sources.push(sourceId(op.source));
           if (op.filters) sources.push(...filterSources(op.filters, iconNodes, sourceId, assetRevision));
@@ -5216,10 +3742,21 @@ class Game {
     const { cells } = this.shadeGeometry;
     if (!cells.length) return;
     const os = !!overscanPlanes?.has(id);
-    const x = os ? OVERSCAN : Math.round(this.cameraOffset[0]), y = os ? OVERSCAN : Math.round(this.cameraOffset[1]);
+    const x = os ? OVERSCAN : this.snapPixel(this.cameraOffset[0],0), y = os ? OVERSCAN : this.snapPixel(this.cameraOffset[1],1);
     node.local += os ? `|sightShade=${key}|os` : `|sightShade=${key}/${x}/${y}`;
     return { id, cells, x, y };
   }
+
+  // Scene identity covers the plane graph, filter sources, and screen anchors.
+  // Resource changes can make previously unavailable icon masks valid.
+  private gpuPlan?: {
+    scene: ReturnType<Game['indexScene']>; assets: number; reduced: boolean;
+    synthIds: Map<string,number>; iconMasks: Map<string,number>;
+    compiled: Map<readonly AppearanceFilter[], GPUPlaneFilter[]>;
+    sanitized: Map<readonly AppearanceFilter[], readonly AppearanceFilter[]>;
+    reducedFilters: Map<readonly AppearanceFilter[], AppearanceFilter[]>;
+    overscan?: { key:string; planes:Set<number> };
+  };
 
   private drawGPUPipeline(now: number, timing?: SlowFrameStages): boolean {
     if (this.gpuDisabled) return this.setFallback(this.gpuDisabled);
@@ -5244,9 +3781,14 @@ class Game {
       planeFor(id).empty = ops.length === 0 && !master?.c && !hasKeptFilters
         && !scene.planeTexts.has(id);
     }
-    const synthIds = new Map<string, number>();
-    const iconMasks = new Map<string, number>();
-    let nextSynth = -1000000;
+    const assets = assetRevision();
+    if (this.gpuPlan?.scene !== scene || this.gpuPlan.assets !== assets || this.gpuPlan.reduced !== reduceFilters) {
+      this.gpuPlan = {scene, assets, reduced:reduceFilters, synthIds:new Map(), iconMasks:new Map(),
+        compiled:new Map(), sanitized:new Map(), reducedFilters:new Map()};
+    }
+    const plan = this.gpuPlan;
+    const {synthIds, iconMasks, sanitized: sanitizedFilters} = plan;
+    let nextSynth = -1000000 - synthIds.size - iconMasks.size;
     const synthFor = (name: string): number | undefined => {
       const planeId = targets.get(name);
       if (planeId !== undefined) return planeId;
@@ -5270,8 +3812,7 @@ class Game {
     };
 
     // Validate full render graph before initializing GPU or uploading resources.
-    const compiled = new Map<readonly AppearanceFilter[], GPUPlaneFilter[]>();
-    const sanitizedFilters = new Map<readonly AppearanceFilter[], readonly AppearanceFilter[]>();
+    let compiled = plan.compiled;
     const clampNum = (v: unknown, min: number, max: number, fallback: number) =>
       typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
     const sanitizeOpFilters = (filters: readonly AppearanceFilter[]): AppearanceFilter[] => {
@@ -5328,9 +3869,15 @@ class Game {
       return null;
     };
     for (const [id, master] of this.masters) {
-      const masterFilters = reduceFilters && master.filters?.length
-        ? master.filters.filter(f => !isCosmeticPlaneFilter(f.type))
-        : master.filters;
+      let masterFilters = master.filters;
+      if (reduceFilters && masterFilters?.length) {
+        let kept = plan.reducedFilters.get(masterFilters);
+        if (!kept) {
+          kept = masterFilters.filter(f => !isCosmeticPlaneFilter(f.type));
+          plan.reducedFilters.set(masterFilters, kept);
+        }
+        masterFilters = kept;
+      }
       const reason = validate(master.b, masterFilters);
       if (reason) return this.failedGPUFrame({ ...reason, plane: id });
       const plane = planeFor(id);
@@ -5358,8 +3905,8 @@ class Game {
     const phaseX = this.phaseRelay ? this.cameraPhase[0] : 0;
     const phaseY = this.phaseRelay ? this.cameraPhase[1] : 0;
     if (this.settings.display.cameraSmoothing &&
-        Math.abs(Math.round(this.cameraOffset[0]) + phaseX) <= OVERSCAN &&
-        Math.abs(Math.round(this.cameraOffset[1]) + phaseY) <= OVERSCAN) {
+        Math.abs(this.snapPixel(this.cameraOffset[0],0) + phaseX) <= OVERSCAN &&
+        Math.abs(this.snapPixel(this.cameraOffset[1],1) + phaseY) <= OVERSCAN) {
       const nativeWorld = hasNativeWorldSurfaces(this.settings.quality);
       const textPlane = (id: number) => !!scene.planeTexts.get(id)?.some(t => !nativeWorld || t.screen);
       // Screen-anchored art (such as space/planet parallax) must remain locked
@@ -5371,7 +3918,11 @@ class Game {
           op.grid[0] * TILE >= w - 4 && op.grid[1] * TILE >= h - 4 && !op.clip;
         return !isFullGrid;
       });
-      overscanPlanes = computeOverscanPlanes(targets, planeOps, checks, this.masters, activeGamePlateId, textPlane, hasScreenAnchoredArt);
+      const key = `${w}/${h}/${nativeWorld}/${activeGamePlateId}`;
+      if (plan.overscan?.key !== key) plan.overscan = {
+        key, planes:computeOverscanPlanes(targets, planeOps, checks, this.masters, activeGamePlateId, textPlane, hasScreenAnchoredArt),
+      };
+      overscanPlanes = plan.overscan.planes;
       for (const id of overscanPlanes) {
         const p = planeFor(id);
         p.width = w + 2 * OVERSCAN;
@@ -5456,7 +4007,7 @@ class Game {
     if (curView && fogEnabled && (gpuFogActive || (curView.sightShade && !isFullXray(sightFlags) && (sightFlags & (SEE_MOBS | SEE_OBJS | SEE_TURFS))))) {
       const eyeId = curView.eyeId ?? curView.mobId;
       const eyeGlide = eyeId === undefined ? undefined : this.glides.get(eyeId);
-      const [egx, egy] = glideAt(eyeGlide, now);
+      const [egx, egy] = eyeId === undefined ? ZERO_OFFSET : this.pose(eyeId, now);
       const [esx, esy] = curView.eyeStep ?? [0, 0];
       fogEyeX = curView.rx + 0.5 + (esx + egx) / TILE;
       fogEyeY = curView.ry + 0.5 + (esy + egy) / TILE;
@@ -5493,8 +4044,29 @@ class Game {
         }
       }
     }
+    if (quality.smoothLighting || quality.gi2d || quality.volumetric) {
+      const wallKey = (curView?.sightSolidOpaque ?? curView?.sightTurfOpaque ?? '') + JSON.stringify(curView?.lights ?? []);
+      const cameraKey = this.snapPixel(this.cameraOffset[0],0) + ',' + this.snapPixel(this.cameraOffset[1],1);
+      // Only the relay consuming the graded world moves with the dust.
+      // Mask and lighting inputs can themselves be classified as overlays.
+      const dustRelays = new Set<number>();
+      if (quality.dustDensity > 0 && hasBeams(quality,curView?.lights)) {
+        for (const op of checks) {
+          const key = `plane:${op.plane}`;
+          if (op.source && planes.get(targets.get(op.source)!)?.world && planes.get(op.plane)?.overlay &&
+              !dataInputs.has(key) && !gameColorInputs.has(key) &&
+              (!visibleGameRelay || mastersWithGameRelay.has(op.plane))) dustRelays.add(op.plane);
+        }
+      }
+      for (const [id, plane] of planes) {
+        if (!plane.lighting && !plane.overlay) continue;
+        const node = nodes.get(`plane:${id}`);
+        if (node && dustRelays.has(id)) node.local += `|dust=${now}`;
+        if (node) node.local += `|walls=${wallKey}/${overscanPlanes.has(id) ? 'os' : cameraKey}`;
+      }
+    }
     if (overscanPlanes.size || (fogPlateId !== undefined && (gpuFogActive || xrayRootOps.length > 0))) {
-      const cx = Math.round(this.cameraOffset[0]), cy = Math.round(this.cameraOffset[1]);
+      const cx = this.snapPixel(this.cameraOffset[0],0), cy = this.snapPixel(this.cameraOffset[1],1);
       for (const op of checks) {
         if (!op.source) continue;
         const srcId = targets.get(op.source);
@@ -5511,7 +4083,7 @@ class Game {
         if (curView && srcId === fogPlateId && !overscanPlanes.has(op.plane)) {
           if (gpuFogActive) {
             const padKey = overscanPlanes.has(srcId) ? 'os' : `${cx},${cy}`;
-            node.local += `|fog=${fogMode}:${fogEyeX.toFixed(3)},${fogEyeY.toFixed(3)}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightTurfOpaque ?? ''}:${padKey}`;
+            node.local += `|fog=${fogMode}:${fogEyeX.toFixed(3)},${fogEyeY.toFixed(3)}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}:${padKey}`;
           }
           if (xrayRootOps.length) {
             const xrPhase = op === this.phaseRelay ? this.cameraPhase : undefined;
@@ -5893,8 +4465,8 @@ class Game {
           if (op.source && (targets.has(op.source) || (synthIds.has(op.source) && planes.has(synthIds.get(op.source)!)))) {
             const srcId = targets.get(op.source) ?? synthIds.get(op.source)!;
             const colors = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
-            const unpanX = !overscanPlanes.has(srcId) && os ? OVERSCAN - Math.round(this.cameraOffset[0]) - phaseX : 0;
-            const unpanY = !overscanPlanes.has(srcId) && os ? OVERSCAN - Math.round(this.cameraOffset[1]) - phaseY : 0;
+            const unpanX = !overscanPlanes.has(srcId) && os ? OVERSCAN - this.snapPixel(this.cameraOffset[0],0) - phaseX : 0;
+            const unpanY = !overscanPlanes.has(srcId) && os ? OVERSCAN - this.snapPixel(this.cameraOffset[1],1) - phaseY : 0;
             innerOps.push({
               type: 'relay',
               source: srcId,
@@ -5943,7 +4515,7 @@ class Game {
               && !!srcPlane.world && !srcPlane.empty && srcPlane.alpha !== 0 && op.alpha !== 0
               && ((!visibleGameRelay && !mastersWithGameRelay.has(op.plane)) || isGameColorPlate(op.source, targets))
               && op.blend <= 1 && !dataInputs.has(`plane:${op.plane}`) && !gameColorInputs.has(`plane:${op.plane}`);
-            const light = enhance && (quality.gi2d || quality.reliefSpecular || quality.volumetric)
+            const light = enhance && (quality.gi2d || quality.bloom !== 'off')
               ? planeOps.get(srcId)?.find(input => input.blend === 4 && input.source && planes.get(targets.get(input.source)!)?.lighting)
               : undefined;
             const phase = op === this.phaseRelay ? this.cameraPhase : undefined;
@@ -5954,15 +4526,15 @@ class Game {
               relayX = -ox; relayY = -oy;
               relayW = w + 2 * OVERSCAN; relayH = h + 2 * OVERSCAN;
             } else if (srcOs && !os) {
-              const panX = Math.round(this.cameraOffset[0]) + (phase?.[0] ?? 0);
-              const panY = Math.round(this.cameraOffset[1]) + (phase?.[1] ?? 0);
+              const panX = this.snapPixel(this.cameraOffset[0],0) + (phase?.[0] ?? 0);
+              const panY = this.snapPixel(this.cameraOffset[1],1) + (phase?.[1] ?? 0);
               const osW = w + 2 * OVERSCAN, osH = h + 2 * OVERSCAN;
               relayX = -ox; relayY = -oy;
               relayW = w; relayH = h;
               uv = [(OVERSCAN - panX) / osW, (OVERSCAN - panY) / osH, (OVERSCAN - panX + w) / osW, (OVERSCAN - panY + h) / osH];
             } else if (!srcOs && os) {
-              const panX = Math.round(this.cameraOffset[0]) + phaseX;
-              const panY = Math.round(this.cameraOffset[1]) + phaseY;
+              const panX = this.snapPixel(this.cameraOffset[0],0) + phaseX;
+              const panY = this.snapPixel(this.cameraOffset[1],1) + phaseY;
               relayX = (op.abs ? op.abs[0] + op.px : 0) + OVERSCAN - panX - ox + offX;
               relayY = (op.abs ? op.abs[1] + op.py : 0) + OVERSCAN - panY - oy + offY;
               relayW = srcPlane.width ?? w;
@@ -5977,8 +4549,8 @@ class Game {
                 grid: this.fogGridSurface,
                 eyeX: fogEyeX,
                 eyeY: fogEyeY,
-                padPx: srcOs ? OVERSCAN : Math.round(this.cameraOffset[0]),
-                padY: srcOs ? OVERSCAN : Math.round(this.cameraOffset[1]),
+                padPx: srcOs ? OVERSCAN : this.snapPixel(this.cameraOffset[0],0),
+                padY: srcOs ? OVERSCAN : this.snapPixel(this.cameraOffset[1],1),
                 cols: 2 * curView.rx + 1,
                 rows: 2 * curView.ry + 1,
                 mode: fogMode,
@@ -6225,20 +4797,31 @@ class Game {
       };
 
       gpu.beginFrame?.(this.devtools?.isTelemetryOpen);
-      if (gpuFogActive && curView) {
+      this.gpuGraph!.walls = undefined;
+      this.gpuGraph!.lighting = curView ? {
+        lights: curView.lights, origin: [(curView.cx-curView.rx-1)*TILE, (curView.cy-curView.ry-1)*TILE],
+        z: curView.cz, solid: curView.sightSolidOpaque ?? curView.sightTurfOpaque,
+        transform: [w,h,this.snapPixel(this.cameraOffset[0],0),this.snapPixel(this.cameraOffset[1],1)]
+      } : undefined;
+      this.gpuGraph!.physicalMotion = this.rasterScale.some(s => s > 1);
+      if ((gpuFogActive || quality.smoothLighting || quality.gi2d || quality.volumetric) && curView) {
         const cols = 2 * curView.rx + 1, rows = 2 * curView.ry + 1;
-        const nextFogKey = `${cols}x${rows}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightTurfOpaque ?? ''}`;
+        const nextFogKey = `${cols}x${rows}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}`;
         if (!this.fogGridSurface || this.fogGridSurface.width !== cols || this.fogGridSurface.height !== rows) {
           if (this.fogGridSurface) gpu.destroy(this.fogGridSurface);
           this.fogGridSurface = gpu.create(cols, rows);
           this.fogGridKey = '';
         }
         if (this.fogGridKey !== nextFogKey) {
-          const gridPixels = buildFogGrid(curView);
+          const gridPixels = buildFogGrid(curView.sightOpaque ? curView : {...curView, sightOpaque:curView.sightSolidOpaque ?? curView.sightTurfOpaque});
           if (gridPixels) {
             gpu.upload(this.fogGridSurface, gridPixels);
             this.fogGridKey = nextFogKey;
           }
+        }
+        if ((curView.sightSolidOpaque || curView.sightTurfOpaque) && this.fogGridKey === nextFogKey) {
+          const transform = [w,h,this.snapPixel(this.cameraOffset[0],0),this.snapPixel(this.cameraOffset[1],1)] as const;
+          this.gpuGraph!.walls = {grid:this.fogGridSurface, transform, version: nextFogKey + transform.join()};
         }
       }
       try {
@@ -6262,7 +4845,13 @@ class Game {
             revision: revisions.get(`icon:${iconPath}`),
           });
         }
-        for (const filters of compiled.values()) {
+        for (const [input, original] of compiled) {
+          // Deferred uploads are frame-local. Never splice a cached descriptor.
+          if (!original.some(f => (f.type === 'displace' && f.icon) || ('source' in f && deferredMasks.has(f.source!)))) continue;
+          if (compiled === plan.compiled) compiled = new Map(compiled);
+          const filters = original.slice();
+          compiled.set(input, filters);
+          for (const plane of planes.values()) if (plane.filters === original) plane.filters = filters;
           for (let i = filters.length - 1; i >= 0; i--) {
             const filter = filters[i];
             if (filter.type === 'displace' && filter.icon && icons.get(filter.icon)) {
@@ -6824,7 +5413,7 @@ class Game {
     if (colors.length) {
       try {
         const data = contentCtx.getImageData(0, 0, content.width, content.height);
-        applyColorMatrices(data.data, colors);
+        applyColorMatrices(data.data, colors, true);
         contentCtx.putImageData(data, 0, 0);
       } catch (error) {
         this.warnTaintedGroup(error);
@@ -6993,10 +5582,7 @@ class Game {
       context.globalAlpha = 1;
       if (op.colors.length && !colorsApplied) {
         const data = context.getImageData(0, 0, canvas.width, canvas.height);
-        for (const color of op.colors) {
-          const matrix = colorMatrix(color);
-          if (matrix) applyColorMatrix(data.data, matrix);
-        }
+        applyAppearanceColors(data.data, op.colors);
         context.putImageData(data, 0, 0);
       }
       // A sprite render target exposes its filtered pixels to relays. Padding
@@ -7035,10 +5621,7 @@ class Game {
           const t = tinted.getContext('2d', { willReadFrequently: true })!;
           t.drawImage(sourceImage, 0, 0);
           const data = t.getImageData(0, 0, tinted.width, tinted.height);
-          for (const color of op.colors) {
-            const matrix = colorMatrix(color);
-            if (matrix) applyColorMatrix(data.data, matrix);
-          }
+          applyAppearanceColors(data.data, op.colors);
           t.putImageData(data, 0, 0);
           if (key !== null) this.pipelineTinted.set(key, tinted, tinted.width * tinted.height * 4);
         }
@@ -7070,7 +5653,7 @@ class Game {
       active.add(plane);
       const planeOps = planes.get(plane) ?? [];
       const batchable = (op: DrawOp) => (!op.blend || op.blend === 1) && !op.source && !op.target && !op.transform && !op.grid && !op.clip && !op.filters?.length && op.group === undefined;
-      const panX = Math.round(this.cameraOffset[0]), panY = Math.round(this.cameraOffset[1]);
+      const panX = this.snapPixel(this.cameraOffset[0],0), panY = this.snapPixel(this.cameraOffset[1],1);
       const drawBatch = (ops: DrawOp[]): void => {
         // A camera pixel should translate a cached world batch, not allocate
         // and repaint a canvas. Keep offscreen edges for the full pan range.
@@ -7201,7 +5784,7 @@ class Game {
         if (!colors.length) return;
         try {
           const data = ctx.getImageData(0, 0, pw, ph);
-          applyColorMatrices(data.data, colors);
+          applyColorMatrices(data.data, colors, true);
           ctx.putImageData(data, 0, 0);
         } catch (error) {
           this.warnTaintedGroup(error);
@@ -7289,7 +5872,53 @@ let autoCmdSent = false;
 
 installCustomSelectObserver(document);
 
-await startAuth(() => {
+async function openPlayback(source:File|string) {
+  const close=()=>window.parent.postMessage('replay-close',location.origin);
+  const fail=(error:unknown)=>{
+    const notice=document.createElement('button');
+    notice.style.cssText='position:fixed;inset:30%;z-index:2147483647;background:#17202c;color:white';
+    notice.textContent=String(error)+' · Return to launcher';
+    notice.onclick=close;
+    document.body.append(notice);
+  };
+  try {
+    const archive=typeof source==='string' ? await streamReplay(source) : await decodeReplay(new Uint8Array(await source.arrayBuffer()));
+    autologin(navigator.language.startsWith('zh')?'zh-Hans':'en');
+    const game=new Game('Replay','en',undefined,true);
+    if (archive.flags & FLAG_POV_SINGLE_VIEW) {
+      const {assets}=await archive.segment(0);
+      if (assets) await restoreClip(assets,game.replayAudio);
+    }
+    const hud=replayHUD(document,command=>{
+      if (command.action==='close') {hud.dispose();close();}
+      void player.control(command).catch(fail);
+    });
+    const player=new ReplayPlayer(archive,m=>game.onMessage(m),state=>{
+      game.replayRate=state.playing ? state.speed : 0;
+      hud.update(state);
+    },()=>game.resetPlayback());
+    await player.seek(player.state.first);
+    let previous=performance.now();
+    const frame=(now:number)=>{
+      void player.advance(now-previous).catch(error=>{player.state.playing=false;fail(error);});
+      previous=now;
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  } catch (error) { fail(error); }
+}
+
+if (qs.get('replay')==='1' && window.parent!==window) {
+  const receive=(e:MessageEvent)=>{
+    if (e.origin!==location.origin || e.source!==window.parent) return;
+    const source=e.data?.source;
+    if (!(source instanceof File) && !(typeof source==='string' && /^\/api\/replays\/[^/]+\/file$/.test(source))) return;
+    window.removeEventListener('message',receive);
+    void openPlayback(source);
+  };
+  window.addEventListener('message',receive);
+  window.parent.postMessage('replay-ready',location.origin);
+} else await startAuth(() => {
   const rejoin = pendingRejoin();
   if (rejoin) {
     // Back after a server restart or a dropped connection.

@@ -58,7 +58,7 @@ const NAME_TAG = 0x6e616d65;
 
 /** Extract only the part of a decompression stream containing the name table. */
 async function compressedFontNames(data: ArrayBuffer, format: 'deflate' | 'brotli', start: number, size: number): Promise<string[]> {
-  if (!size || size > 1024 * 1024 || start + size > 64 * 1024 * 1024) return [];
+  if (format === 'brotli' || !size || size > 1024 * 1024 || start + size > 64 * 1024 * 1024) return [];
   try {
     const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream(format as CompressionFormat));
     const reader = stream.getReader(), table = new Uint8Array(size);
@@ -531,7 +531,7 @@ export function expandInlineFontShorthand(html: string): string {
 
 // BYOND uses inline alignment for the whole maptext box. Text normally
 // grows upward from maptext_y, including HUD screentips and Runechat.
-export function maptextAlignment(el: HTMLElement): { align: string; vertical: string } {
+function readAlignment(el: HTMLElement): { align: string; vertical: string } {
   let align = '', vertical = '';
   for (const child of el.querySelectorAll('*')) {
     // Align inline images within their line without moving the maptext box.
@@ -552,7 +552,11 @@ export function maptextAlignment(el: HTMLElement): { align: string; vertical: st
     }
     if (align && vertical) break;
   }
-  vertical ||= 'end';
+  return { align, vertical: vertical || 'end' };
+}
+
+export function maptextAlignment(el: HTMLElement) {
+  const { align, vertical } = readAlignment(el);
   el.style.textAlign = align;
   el.style.alignContent = vertical;
   return { align, vertical };
@@ -743,6 +747,8 @@ export class MaptextLayer {
   }>();
   private warnedTaint = false;
   private displayScale = 2;
+  private metrics = new Map<string, TextMetrics>();
+  private styles = new Map<string, { align: string; vertical: string; pixelated?: boolean }>();
   private rasterFontRevision = fontRevision;
   private rasters = new RasterCache(MAX_RASTERS, MAX_RASTER_BYTES);
   private colored = new RasterCache(MAX_COLORED, MAX_COLORED_BYTES);
@@ -756,6 +762,8 @@ export class MaptextLayer {
 
   update(list: MaptextItem[], rasterizePixels = false) {
     const seen = new Set<string>();
+    const changed: MaptextItem[] = [];
+    const pixels = rasterizePixels && pixelFamilies.size > 0;
     for (const it of list) {
       seen.add(it.key);
       let entry = this.items.get(it.key);
@@ -773,16 +781,39 @@ export class MaptextLayer {
         entry.painted = undefined;
         entry.el.replaceChildren(this.sanitize(expandInlineFontShorthand(it.html)));
         entry.html = it.html;
-        maptextAlignment(entry.el);
+        entry.el.style.textAlign = '';
+        changed.push(it);
+      } else if (pixels && entry.pixelated === undefined) {
+        changed.push(it);
       }
       const box = `${it.x},${it.y},${it.w},${it.h},${it.alpha}`;
       if (entry.box !== box) {
         Object.assign(entry.el.style, { left: `${it.x}px`, top: `${it.y}px`, width: `${it.w}px`, height: `${it.h}px`, opacity: String(it.alpha) });
         entry.box = box;
       }
-      if (rasterizePixels && pixelFamilies.size) {
-        entry.pixelated ??= [entry.el, ...entry.el.querySelectorAll('*')].some(el =>
-          hasText(el) && hasPixelFont(getComputedStyle(el).fontFamily));
+    }
+    // Batch computed-style reads after all DOM writes, before painting any canvases.
+    const reads = changed.map(it => {
+      const entry = this.items.get(it.key)!;
+      const key = [cssRevision, fontRevision, it.w, it.h, it.html].join('|');
+      let style = this.styles.get(key);
+      if (!style) {
+        style = readAlignment(entry.el);
+        if (this.styles.size >= 512) this.styles.clear();
+        this.styles.set(key, style);
+      }
+      if (pixels) style.pixelated ??= [entry.el, ...entry.el.querySelectorAll('*')].some(el =>
+        hasText(el) && hasPixelFont(getComputedStyle(el).fontFamily));
+      return { entry, style };
+    });
+    for (const { entry, style } of reads) {
+      entry.el.style.textAlign = style.align;
+      entry.el.style.alignContent = style.vertical;
+      entry.pixelated = style.pixelated;
+    }
+    for (const it of list) {
+      const entry = this.items.get(it.key)!;
+      if (pixels) {
         if (entry.pixelated) {
           const raster = this.raster(it);
           if (raster?.pixelated && raster !== entry.painted) {
@@ -860,7 +891,7 @@ export class MaptextLayer {
       const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
       ctx.drawImage(base.canvas, 0, 0);
       const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      applyColorMatrices(data.data, matrices);
+      applyColorMatrices(data.data, matrices, true);
       ctx.putImageData(data, 0, 0);
       const tinted = { ...base, canvas };
       this.colored.set(colorKey, { raster: tinted });
@@ -1013,7 +1044,12 @@ export class MaptextLayer {
           let drawText = seg.text;
           if (st.textTransform === 'uppercase') drawText = drawText.toUpperCase();
           else if (st.textTransform === 'lowercase') drawText = drawText.toLowerCase();
-          const m = ctx.measureText(drawText);
+          const metricKey = [fontRevision, ctx.font, ctx.letterSpacing, ctx.direction, drawText].join('|');
+          let m = this.metrics.get(metricKey);
+          if (!m) {
+            if (this.metrics.size >= 2048) this.metrics.clear();
+            this.metrics.set(metricKey, m = ctx.measureText(drawText));
+          }
           const asc = m.fontBoundingBoxAscent || m.actualBoundingBoxAscent || fontSizePx * 0.8;
           const desc = m.fontBoundingBoxDescent || m.actualBoundingBoxDescent || fontSizePx * 0.2;
           let bx = (seg.rect.left - probeRect.left) * sx + pad;

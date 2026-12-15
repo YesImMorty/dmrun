@@ -14,6 +14,7 @@
 // - Streams `/releases/*` and `/dl/*` binaries without buffering in memory.
 // - Serves Web Launcher static assets on `/` and `/assets/*` with regional `/launcher-presets.json`.
 
+import { readBoundedJson, RELEASE_JSON_LIMIT } from "./bounded.ts";
 import type {
   AssetsFetcherLike,
   R2BucketLike,
@@ -191,6 +192,11 @@ function handleMirrorPresets(request: Request, env: MirrorWorkerEnv): Response {
   );
 }
 
+function allowsSharedCache(response: Response): boolean {
+  return response.status === 200 && !response.headers.has("Set-Cookie") &&
+    !/\b(private|no-store|no-cache)\b/i.test(response.headers.get("Cache-Control") ?? "");
+}
+
 async function proxyReadonlyHubEndpoint(
   request: Request,
   env: MirrorWorkerEnv,
@@ -212,14 +218,13 @@ async function proxyReadonlyHubEndpoint(
   }
 
   const fetchFn = env.fetchUpstream ?? fetch;
-  const init: RequestInit & { cf?: { cacheEverything: boolean; cacheTtl: number } } = {
+  const init: RequestInit = {
     method: "GET",
     headers: {
       Accept: "application/json",
       "User-Agent": "DMRun-CN-Mirror/1.0",
     },
     redirect: "error",
-    cf: { cacheEverything: true, cacheTtl: ttl.maxAge },
   };
 
   let upstreamResp: Response;
@@ -236,6 +241,7 @@ async function proxyReadonlyHubEndpoint(
     return jsonResponse({ error: "upstream_unavailable" }, 502, "no-store");
   }
 
+  const cacheable = allowsSharedCache(upstreamResp);
   const headers = new Headers();
   headers.set(
     "Content-Type",
@@ -245,17 +251,17 @@ async function proxyReadonlyHubEndpoint(
   headers.set("X-DMRun-Mirror", env.MIRROR_REGION?.trim().toLowerCase() || "cn");
   headers.set(
     "Cache-Control",
-    upstreamResp.status === 200
+    cacheable
       ? `public, max-age=${ttl.maxAge}, stale-while-revalidate=${ttl.swr}`
       : "no-store",
   );
 
-  const response = new Response(request.method === "HEAD" ? null : upstreamResp.body, {
+  const response = new Response(upstreamResp.body, {
     status: upstreamResp.status,
     headers,
   });
 
-  if (edgeCache && request.method === "GET" && upstreamResp.status === 200) {
+  if (edgeCache && request.method === "GET" && cacheable) {
     ctx.waitUntil(edgeCache.put(cacheKey, response.clone()));
   }
   return response;
@@ -295,6 +301,7 @@ async function handleMirrorReleasesManifest(
   };
 
   let rawUpstream: unknown = null;
+  let cacheable = false;
   const fetchFn = env.fetchUpstream ?? fetch;
   try {
     const resp = await fetchFn(upstreamUrl, {
@@ -302,7 +309,8 @@ async function handleMirrorReleasesManifest(
       headers: { Accept: "application/json", "User-Agent": "DMRun-CN-Mirror/1.0" },
     });
     if (resp.status === 200) {
-      rawUpstream = await resp.json();
+      cacheable = allowsSharedCache(resp);
+      rawUpstream = await readBoundedJson(resp, RELEASE_JSON_LIMIT);
     } else {
       await resp.body?.cancel().catch(() => {});
     }
@@ -318,7 +326,7 @@ async function handleMirrorReleasesManifest(
       status: 200,
       headers: {
         "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "public, max-age=300, stale-while-revalidate=600",
+        "Cache-Control": cacheable ? "public, max-age=300, stale-while-revalidate=600" : "no-store",
         "Access-Control-Allow-Origin": "*",
         "X-DMRun-Mirror": mirrorRegion,
       },
@@ -327,13 +335,13 @@ async function handleMirrorReleasesManifest(
     const fallbackResp = await handleListReleases(request, mirrorReleaseEnv, ctx);
     const headers = new Headers(fallbackResp.headers);
     headers.set("X-DMRun-Mirror", mirrorRegion);
-    response = new Response(request.method === "HEAD" ? null : fallbackResp.body, {
+    response = new Response(fallbackResp.body, {
       status: fallbackResp.status,
       headers,
     });
   }
 
-  if (edgeCache && request.method === "GET" && response.status === 200) {
+  if (edgeCache && request.method === "GET" && allowsSharedCache(response)) {
     ctx.waitUntil(edgeCache.put(cacheKey, response.clone()));
   }
   return response;
@@ -352,21 +360,14 @@ async function proxyUncachedWriteEndpoint(
     "Authorization",
     "Content-Type",
     "Accept",
-    "CF-Connecting-IP",
-    "X-Forwarded-For",
-    "X-Real-IP",
-    "X-DMRun-Mirror-Secret",
-    "X-DMRun-Client-IP",
   ]) {
     const val = request.headers.get(h);
     if (val) fwdHeaders.set(h, val);
   }
   const mirrorForwardSecret = env.MIRROR_FORWARD_SECRET?.trim();
   if (mirrorForwardSecret) {
-    const clientIp =
-      request.headers.get("CF-Connecting-IP")?.trim() ||
-      request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
-      request.headers.get("X-Real-IP")?.trim();
+    // Only attest the edge-supplied IP, never caller forwarding headers.
+    const clientIp = request.headers.get("CF-Connecting-IP")?.trim();
     fwdHeaders.set("X-DMRun-Mirror-Secret", mirrorForwardSecret);
     if (clientIp) {
       fwdHeaders.set("X-DMRun-Client-IP", clientIp);
@@ -519,7 +520,7 @@ async function routeMirrorRequest(
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
     const manifestResp = await handleMirrorReleasesManifest(request, env, ctx, url.search);
-    if (!manifestResp.ok) return manifestResp;
+    if (!manifestResp.ok || method === "HEAD") return manifestResp;
     const manifest = (await manifestResp.json()) as {
       version: string;
       tag?: string;
@@ -624,6 +625,7 @@ const mirrorWorker = {
     try {
       const response = await routeMirrorRequest(request, env, ctx);
       if (request.method === "HEAD") {
+        await response.body?.cancel().catch(() => {});
         return new Response(null, { status: response.status, headers: response.headers });
       }
       return response;

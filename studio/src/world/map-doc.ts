@@ -1,4 +1,4 @@
-import { parseAllDmmZLevels } from "./dmm-client-parse";
+import { checkMapSize, MAX_MAP_TILES, parseAllDmmZLevels } from "./dmm-client-parse";
 import { classifyPrefabCategory, extractPipingLayer, isPrefabLocked, isPrefabVisible } from "./layers";
 import type {
   AtomKind,
@@ -563,15 +563,11 @@ export class MapDocument implements MapRenderSource {
     const doc = new MapDocument(width, height, 1, zLevels);
     const baseStack: PrefabDto[] = [makePrefab(turfPath), makePrefab(areaPath)];
     const size = doc.width * doc.height;
+    checkMapSize(doc.width, doc.height, zLevels.length);
+    const tiles = new Array<PrefabDto[] | null>(size).fill(baseStack);
     for (const zl of zLevels) {
-      const tiles: (PrefabDto[] | null)[] = new Array(size);
-      const orig: (PrefabDto[] | null)[] = new Array(size);
-      for (let i = 0; i < size; i++) {
-        tiles[i] = baseStack;
-        orig[i] = baseStack;
-      }
       doc.layers.set(zl, tiles);
-      doc.originals.set(zl, orig);
+      doc.originals.set(zl, tiles);
       doc.diffByZ.set(zl, new Set<number>());
     }
     doc.diffTiles = doc.diffByZ.get(1)!;
@@ -816,7 +812,7 @@ export class MapDocument implements MapRenderSource {
     prepend(26, 10, makePrefab("/obj/machinery/atmospherics/components/unary/vent_scrubber/on/layer2", [{ key: "dir", value: "1" }]));
 
     doc.layers.set(1, tiles);
-    doc.originals.set(1, tiles.slice());
+    doc.originals.set(1, tiles);
     doc.diffByZ.set(1, new Set<number>());
     doc.diffTiles = doc.diffByZ.get(1)!;
     doc.savedRevision = doc.revision;
@@ -889,11 +885,14 @@ export class MapDocument implements MapRenderSource {
     const parsedLayers: FullMapResponse[] = [];
     let maxW = 1;
     let maxH = 1;
+    let remaining = MAX_MAP_TILES;
     for (const item of maps) {
-      const layers = parseAllDmmZLevels(item.text, item.name);
+      const layers = parseAllDmmZLevels(item.text, item.name, remaining);
       for (const layer of layers) {
         maxW = Math.max(maxW, layer.width);
         maxH = Math.max(maxH, layer.height);
+        checkMapSize(maxW, maxH, parsedLayers.length + 1);
+        remaining -= layer.keys.length;
         parsedLayers.push(layer);
       }
     }
@@ -941,108 +940,40 @@ export class MapDocument implements MapRenderSource {
       this.zLevels = [...resp.z_levels];
     }
 
-    const dictStacks = new Map<string, PrefabDto[]>();
-    for (const [k, rawStack] of Object.entries(resp.dictionary)) {
-      const normalized = rawStack.map((p) => ({
-        kind: p.kind || inferAtomKind(p.path),
-        path: p.path,
-        vars: p.vars ? p.vars.map((v) => ({ key: v.key, value: v.value })) : [],
-      }));
-      dictStacks.set(k, normalized);
-    }
-
-    const size = this.width * this.height;
-    const tiles: (PrefabDto[] | null)[] = new Array(size).fill(null);
-    const orig: (PrefabDto[] | null)[] = new Array(size).fill(null);
-    const keys = resp.keys;
-    if (resp.width === this.width && resp.height === this.height) {
-      for (let i = 0; i < size; i++) {
-        const k = keys[i];
-        const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? null) : null;
-        tiles[i] = stack;
-        orig[i] = stack;
-      }
-    } else {
-      const copyW = Math.min(resp.width, this.width);
-      const copyH = Math.min(resp.height, this.height);
-      for (let ty = 1; ty <= copyH; ty++) {
-        const srcRow = (ty - 1) * resp.width;
-        const dstRow = (ty - 1) * this.width;
-        for (let tx = 1; tx <= copyW; tx++) {
-          const k = keys[srcRow + (tx - 1)];
-          const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? null) : null;
-          tiles[dstRow + (tx - 1)] = stack;
-          orig[dstRow + (tx - 1)] = stack;
-        }
-      }
-    }
-
-    this.layers.set(zl, tiles);
-    this.originals.set(zl, orig);
-    if (!this.zLevels.includes(zl)) {
-      this.zLevels = [...this.zLevels, zl].sort((a, b) => a - b);
-    }
-    const diffSet = new Set<number>();
-    this.diffByZ.set(zl, diffSet);
-    if (switchTo) {
-      this.z = zl;
-      this.diffTiles = diffSet;
-    }
-    this.dirtyAll = true;
-    this.dirtyIndices.clear();
-    this.revision++;
+    this.installLayer(resp, zl, switchTo, null);
   }
 
-  /**
-   * Load a Z-level into the document's unified `(width, height)` frame, padding any
-   * out-of-bounds or missing tiles with `/turf/open/space` + `/area/space`.
-   */
+  /** Pad missing tiles and the margins of smaller merged maps with space. */
   loadZLevelPadded(resp: FullMapResponse, targetZ: number, switchTo = true): void {
-    const dictStacks = new Map<string, PrefabDto[]>();
-    for (const [k, rawStack] of Object.entries(resp.dictionary)) {
-      const normalized = rawStack.map((p) => ({
+    this.installLayer(resp, targetZ, switchTo, [makePrefab("/turf/open/space"), makePrefab("/area/space")]);
+  }
+
+  private installLayer(resp: FullMapResponse, zl: number, switchTo: boolean, padding: PrefabDto[] | null): void {
+    checkMapSize(this.width, this.height, this.layers.size + Number(!this.layers.has(zl)));
+    const dict = new Map<string, PrefabDto[]>();
+    for (const [key, stack] of Object.entries(resp.dictionary)) {
+      dict.set(key, stack.map(p => ({
         kind: p.kind || inferAtomKind(p.path),
         path: p.path,
-        vars: p.vars ? p.vars.map((v) => ({ key: v.key, value: v.value })) : [],
-      }));
-      dictStacks.set(k, normalized);
+        vars: p.vars?.map(v => ({ key: v.key, value: v.value })) ?? [],
+      })));
     }
-
-    const spaceStack: PrefabDto[] = [
-      makePrefab("/turf/open/space"),
-      makePrefab("/area/space"),
-    ];
-    const size = this.width * this.height;
-    const tiles: (PrefabDto[] | null)[] = new Array(size).fill(spaceStack);
-    const orig: (PrefabDto[] | null)[] = new Array(size).fill(spaceStack);
-
-    const copyW = Math.min(resp.width, this.width);
-    const copyH = Math.min(resp.height, this.height);
-    const keys = resp.keys;
-    for (let ty = 1; ty <= copyH; ty++) {
-      const srcRow = (ty - 1) * resp.width;
-      const dstRow = (ty - 1) * this.width;
-      for (let tx = 1; tx <= copyW; tx++) {
-        const k = keys[srcRow + (tx - 1)];
-        const stack = k !== null && k !== undefined ? (dictStacks.get(k) ?? spaceStack) : spaceStack;
-        tiles[dstRow + (tx - 1)] = stack;
-        orig[dstRow + (tx - 1)] = stack;
+    const tiles = new Array<PrefabDto[] | null>(this.width * this.height).fill(padding);
+    const w = Math.min(this.width, resp.width), h = Math.min(this.height, resp.height);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const key = resp.keys[y * resp.width + x];
+        if (key != null) tiles[y * this.width + x] = dict.get(key) ?? padding;
       }
     }
-
-    this.layers.set(targetZ, tiles);
-    this.originals.set(targetZ, orig);
-    if (!this.zLevels.includes(targetZ)) {
-      this.zLevels = [...this.zLevels, targetZ].sort((a, b) => a - b);
-    }
-    const diffSet = new Set<number>();
-    this.diffByZ.set(targetZ, diffSet);
-    if (switchTo) {
-      this.z = targetZ;
-      this.diffTiles = diffSet;
-    }
-    this.dirtyAll = true;
-    this.dirtyIndices.clear();
+    this.layers.set(zl, tiles);
+    this.originals.set(zl, tiles);
+    if (!this.zLevels.includes(zl)) this.zLevels = [...this.zLevels, zl].sort((a, b) => a - b);
+    const diff = new Set<number>();
+    this.diffByZ.set(zl, diff);
+    if (switchTo) this.z = zl;
+    if (this.z === zl) this.diffTiles = diff;
+    this.markAllDirty();
     this.revision++;
   }
 
@@ -1193,8 +1124,14 @@ export class MapDocument implements MapRenderSource {
   }
 
   private applyDirect(z: number, idx: number, stack: PrefabDto[] | null): void {
-    const layer = this.layers.get(z);
+    let layer = this.layers.get(z);
     if (!layer) return;
+    // All edits, including undo and redo, replace stacks here. Share the
+    // saved array until the first write to this Z level.
+    if (layer === this.originals.get(z)) {
+      layer = layer.slice();
+      this.layers.set(z, layer);
+    }
     layer[idx] = stack;
     const orig = this.originals.get(z)?.[idx] ?? null;
     let diff = this.diffByZ.get(z);
@@ -1853,12 +1790,7 @@ export class MapDocument implements MapRenderSource {
     if (newSha256) this.sha256 = newSha256;
     for (const [zl, diffSet] of this.diffByZ.entries()) {
       const layer = this.layers.get(zl);
-      const orig = this.originals.get(zl);
-      if (layer && orig) {
-        for (const idx of diffSet) {
-          orig[idx] = cloneStack(layer[idx]);
-        }
-      }
+      if (layer) this.originals.set(zl, layer);
       diffSet.clear();
     }
     this.savedRevision = this.revision;

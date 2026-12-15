@@ -1,4 +1,5 @@
-import { bandCanvas } from './tile-atlas.js';
+import { cacheKey } from './render-cache.js';
+import { bandCanvas, cropCanvas } from './tile-atlas.js';
 import { trySurfaceUploadPixels, type SurfacePixels } from './sight-shade.js';
 import { colorMatrix, type Color } from './color.js';
 import { icon, rawPixels, invalidateSpriteFrame } from './sprites.js';
@@ -13,6 +14,7 @@ export type GLTextureRegion = GPUTextureRegion;
 const UPLOAD_PIXEL_BUDGET = 512 * 512;
 
 interface TextureEntry {
+  key: string;
   surface: GPUSurface;
   bytes: number;
   epoch: number;
@@ -69,7 +71,7 @@ export class GLTextures {
     for (const path of this.deferred) invalidateSpriteFrame(path);
     this.deferred.clear();
     if (this.bytes <= this.limit) return;
-    for (const [key, entry] of [...this.entries].sort((a, b) => a[1].epoch - b[1].epoch)) {
+    for (const [key, entry] of this.entries) {
       if (this.bytes <= this.limit) break;
       if (entry.epoch === this.epoch) break;
       if (entry.cell === undefined) entry.cells?.clear();
@@ -83,22 +85,27 @@ export class GLTextures {
     this.decoded = new WeakMap();
     this.entries.clear(); this.bySurface = new WeakMap(); this.surfaceTiles = new WeakMap(); this.bytes = 0;
   }
+  private touch(entry: TextureEntry) {
+    this.entries.delete(entry.key);
+    this.entries.set(entry.key, entry);
+    entry.epoch = this.epoch;
+  }
   pin(surface: GPUSurface): boolean {
     const entry = this.bySurface.get(surface);
     if (!entry) return false;
-    entry.epoch = this.epoch;
+    this.touch(entry);
     return true;
   }
 
   private get(key: string): GPUSurface | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
-    entry.epoch = this.epoch;
+    this.touch(entry);
     return entry.surface;
   }
   private put(key: string, surface: GPUSurface): void {
     const bytes = surface.width * surface.height * 4;
-    const entry = { surface, bytes, epoch: this.epoch };
+    const entry = { key, surface, bytes, epoch: this.epoch };
     this.entries.set(key, entry);
     this.bySurface.set(surface, entry);
     this.bytes += bytes;
@@ -106,7 +113,7 @@ export class GLTextures {
 
   /** Rasterize a single-sprite render target once per distinct appearance. */
   slate(region: GLTextureRegion, width: number, height: number, alpha: number, transform?: GPUSprite['transform']): GPUSurface {
-    const key = JSON.stringify(['slate', this.id(region.image), region.uv, width, height, alpha, transform]);
+    const key = cacheKey(['slate', this.id(region.image), region.uv, width, height, alpha, transform]);
     let surface = this.get(key);
     if (surface) return surface;
     const premultiplied = this.gpu.create(width, height);
@@ -176,7 +183,7 @@ export class GLTextures {
   /** Cache colors applied to a completed render target, after its alpha and transform. */
   tintSurface(source: GPUSurface, matrices: readonly (readonly number[])[]): GPUSurface {
     if (!matrices.length) return source;
-    const key = JSON.stringify(['target-colors', this.id(source), matrices]);
+    const key = cacheKey(['target-colors', this.id(source), matrices]);
     let surface = this.get(key);
     if (surface) return surface;
     let input = source;
@@ -218,7 +225,7 @@ export class GLTextures {
       }
       const hit = decoded.cells.get(cell);
       if (hit) {
-        hit.owner.epoch = this.epoch;
+        this.touch(hit.owner);
         return hit.region;
       }
     }
@@ -248,8 +255,7 @@ export class GLTextures {
         } else if (region) {
           let crop = bandCanvas(image, ax, ay, aw, ah);
           if (!crop) {
-            crop = document.createElement('canvas');
-            crop.width = aw; crop.height = ah;
+            crop = cropCanvas(aw, ah);
             // A GPU-backed temporary would synchronously drain the render queue.
             crop.getContext('2d', { willReadFrequently: true })!.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
           }
@@ -295,7 +301,7 @@ export class GLTextures {
       if (m) matrices.push(m);
     }
     if (!matrices.length) return { image: atlas, uv };
-    const frameKey = JSON.stringify([key, sx, sy, width, height, matrices]);
+    const frameKey = cacheKey([key, sx, sy, width, height, matrices]);
     let frame = this.get(frameKey);
     if (!frame) {
       let input = atlas;

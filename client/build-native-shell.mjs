@@ -13,6 +13,7 @@ const cssParts = await Promise.all([
   readFile(resolve(clientDir, 'src/theme-tokens.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/launcher-app.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/settings-overlay.css'), 'utf8'),
+  readFile(resolve(clientDir, 'src/inspector.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/native-shell.css'), 'utf8'),
   readFile(resolve(clientDir, 'src/custom-select.css'), 'utf8'),
 ]);

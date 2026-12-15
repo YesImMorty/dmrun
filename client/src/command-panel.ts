@@ -160,12 +160,23 @@ export function bindChatHistory(out: HTMLElement, { signal, focus = focusGameCon
     update();
     focus('cmd');
   }, { signal });
-  const append = (item: HTMLElement) => {
+  let queued = false;
+  const flush = () => {
+    queued = false;
+    if (signal?.aborted) return;
     const shown = visible();
-    if (shown) following = atEnd();
-    out.append(item);
     if (following && shown) out.scrollTop = out.scrollHeight;
     jump.hidden = following || !shown;
+  };
+  const append = (item: HTMLElement) => {
+    out.append(item);
+    while (out.childElementCount > 1500) out.children[0].remove();
+    if (queued) return;
+    queued = true;
+    const win = out.ownerDocument.defaultView;
+    // A host can deliver its initial history before the first paint.
+    if (win?.requestAnimationFrame && out.ownerDocument.readyState !== 'loading') win.requestAnimationFrame(flush);
+    else flush();
   };
   return Object.assign(append, { resize });
 }

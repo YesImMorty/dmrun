@@ -185,6 +185,9 @@ pub struct RasterizedMaptext {
     pub pixelated: bool,
 }
 
+static COVERAGE: std::sync::LazyLock<[f32; 256]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|i| (i as f32 / 255.).powf(0.85)));
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     html_hash: u64,
@@ -193,6 +196,7 @@ struct CacheKey {
     h_px: u32,
     font_rev: u64,
     scale_milli: u16,
+    pixel_scale: u8,
 }
 
 struct CachedEntry {
@@ -215,8 +219,9 @@ pub struct MaptextEngine {
     /// Dynamic composite fallback chains built for multi-family CSS lists.
     registered_chains: HashMap<String, Vec<String>>,
     cjk_fallback: Option<(String, Arc<FontData>)>,
-    fonts: Option<Fonts>,
-    fonts_scale_milli: u16,
+    fonts: LruCache<u16, Fonts>,
+    #[cfg(test)]
+    parse_count: usize,
     font_rev: u64,
     glyph_atlas_size: usize,
     max_cache_bytes: usize,
@@ -241,11 +246,9 @@ impl MaptextEngine {
     /// Construct a `MaptextEngine` with explicit glyph atlas side length (e.g. `2048` on
     /// `GpuMemoryTier::Low`) and raster RGBA cache byte cap (e.g. `16 MiB` on Low VRAM).
     pub fn with_memory_budget(glyph_atlas_size: usize, max_cache_bytes: usize) -> Self {
-        let cjk_fallback = probe_system_cjk_ttf().map(|(n, b, idx)| {
-            let mut fd = FontData::from_owned(b);
-            fd.index = idx;
-            (n, Arc::new(fd))
-        });
+        static CJK: std::sync::OnceLock<Option<(String, Arc<FontData>)>> =
+            std::sync::OnceLock::new();
+        let cjk_fallback = CJK.get_or_init(probe_system_cjk_ttf).clone();
         Self {
             base_style: MaptextStyle::default(),
             skin_classes: HashMap::new(),
@@ -254,8 +257,9 @@ impl MaptextEngine {
             pixel_families: HashSet::new(),
             registered_chains: HashMap::new(),
             cjk_fallback,
-            fonts: None,
-            fonts_scale_milli: 1000,
+            fonts: LruCache::new(NonZeroUsize::new(3).unwrap()),
+            #[cfg(test)]
+            parse_count: 0,
             font_rev: 1,
             glyph_atlas_size: glyph_atlas_size.clamp(512, 4096),
             max_cache_bytes: max_cache_bytes.max(1024 * 1024),
@@ -390,7 +394,7 @@ impl MaptextEngine {
         }
 
         if changed {
-            self.fonts = None;
+            self.fonts.clear();
             self.registered_chains.clear();
             self.cache.clear();
             self.cache_bytes = 0;
@@ -499,7 +503,7 @@ impl MaptextEngine {
             self.registered_chains
                 .insert(chain_name.clone(), matched_keys);
             // Force `ensure_fonts` to rebuild definitions with this composite chain.
-            self.fonts = None;
+            self.fonts.clear();
         }
         (FontFamily::Name(Arc::from(chain_name.as_str())), is_pixel)
     }
@@ -507,7 +511,7 @@ impl MaptextEngine {
     fn ensure_fonts(&mut self, scale: f32) -> &Fonts {
         let scale_clamped = scale.clamp(1.0, 4.0);
         let scale_milli = (scale_clamped * 1000.0).round() as u16;
-        if self.fonts.is_none() || self.fonts_scale_milli != scale_milli {
+        if !self.fonts.contains(&scale_milli) {
             let mut defs = FontDefinitions::default();
 
             let mut cjk_key: Option<String> = None;
@@ -591,10 +595,12 @@ impl MaptextEngine {
                     .insert(FontFamily::Name(Arc::from(chain_name.as_str())), chain);
             }
 
-            self.fonts = Some(Fonts::new(scale_clamped, self.glyph_atlas_size, defs));
-            self.fonts_scale_milli = scale_milli;
+            self.fonts.put(
+                scale_milli,
+                Fonts::new(scale_clamped, self.glyph_atlas_size, defs),
+            );
         }
-        self.fonts.as_ref().expect("fonts initialized")
+        self.fonts.get(&scale_milli).expect("fonts initialized")
     }
 
     /// Rasterize a BYOND `maptext` HTML snippet into a cached straight-alpha RGBA8 bitmap.
@@ -613,9 +619,26 @@ impl MaptextEngine {
         let lh = logical_h.clamp(1.0, MAX_MAPTEXT_DIM as f32);
         let html_hash = hash_str64(html);
 
-        // Quick cache probe at common quantized scale before full parse?
-        // We parse first only on miss — parse_maptext_html is ~2us for typical maptext, and
-        // knowing whether this snippet uses a pixel font determines exact integer scaling!
+        // font_rev also advances on CSS or default style changes. Preserve fractional
+        // layout sizes and the exact DPR rounding boundary for outline/pixel fonts.
+        let key = CacheKey {
+            html_hash,
+            html_len: html.len(),
+            w_px: lw.to_bits(),
+            h_px: lh.to_bits(),
+            font_rev: self.font_rev,
+            scale_milli: (dpr.clamp(1., 4.) * 1000.).ceil() as u16,
+            pixel_scale: dpr.round().clamp(1., 4.) as u8,
+        };
+        if let Some(hit) = self.cache.get(&key) {
+            if hit.html == html {
+                return Some(Arc::clone(&hit.raster));
+            }
+        }
+        #[cfg(test)]
+        {
+            self.parse_count += 1;
+        }
         let parsed = parse_maptext_html_with_classes(html, &self.base_style, &self.skin_classes);
         if parsed.runs.iter().all(|r| r.text.is_empty()) {
             return None;
@@ -629,13 +652,7 @@ impl MaptextEngine {
             if run.text.is_empty() {
                 continue;
             }
-            let fams: Vec<String> = run
-                .style
-                .effective_font_families()
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-            let fam_refs: Vec<&str> = fams.iter().map(String::as_str).collect();
+            let fam_refs = run.style.effective_font_families();
             let (family, is_pix) = self.resolve_chain_for(&fam_refs);
             if is_pix {
                 any_pixelated = true;
@@ -670,20 +687,6 @@ impl MaptextEngine {
         let w_px = (lw * scale).ceil().clamp(1.0, MAX_MAPTEXT_DIM as f32) as u32;
         let h_px = (lh * scale).ceil().clamp(1.0, MAX_MAPTEXT_DIM as f32) as u32;
         let scale_milli = (scale * 1000.0).round() as u16;
-
-        let key = CacheKey {
-            html_hash,
-            html_len: html.len(),
-            w_px,
-            h_px,
-            font_rev: self.font_rev,
-            scale_milli,
-        };
-        if let Some(hit) = self.cache.get(&key) {
-            if hit.html == html {
-                return Some(Arc::clone(&hit.raster));
-            }
-        }
 
         let mut job = LayoutJob::default();
         job.wrap.max_width = lw;
@@ -766,6 +769,53 @@ impl MaptextEngine {
         let bold_step = (scale.round() as i32).max(1);
         let line_thick = (scale.round() as i32).max(1);
 
+        // Bound the raster surface before allocating, including decorations and
+        // fractional glyph bearings. Retain the original pivot for the final quad.
+        let (box_w, box_h) = (w_px, h_px);
+        let mut x0 = 0;
+        let mut y0 = 0;
+        let (mut w_px, mut h_px) = (box_w, box_h);
+        if box_w as usize * box_h as usize > MAPTEXT_CROP_PIXEL_THRESHOLD {
+            let mut lo = [box_w as i32, box_h as i32];
+            let mut hi = [0; 2];
+            for glyph in galley.rows.iter().flat_map(|r| &r.glyphs) {
+                let x = x_base_px + glyph.pos.x * scale;
+                let y = y_base_px + glyph.pos.y * scale;
+                let uv = glyph.uv_rect;
+                let gx = x + uv.offset.x * scale;
+                let gy = y + uv.offset.y * scale;
+                let height = f32::from(uv.max[1].saturating_sub(uv.min[1]));
+                let width = f32::from(uv.max[0].saturating_sub(uv.min[0]));
+                let top = y - glyph.font_ascent * scale;
+                lo[0] = lo[0].min(x.min(gx).floor() as i32 - 10);
+                lo[1] = lo[1].min(top.min(gy).floor() as i32 - 10);
+                hi[0] = hi[0].max(
+                    (x + glyph.advance_width * scale)
+                        .max(gx + width + height * 0.22)
+                        .ceil() as i32
+                        + 10
+                        + bold_step,
+                );
+                hi[1] = hi[1].max(
+                    (top + glyph.line_height * scale)
+                        .max(gy + height)
+                        .max(y + scale)
+                        .ceil() as i32
+                        + 10
+                        + line_thick,
+                );
+            }
+            x0 = lo[0].clamp(0, box_w as i32 - 1) as u32;
+            y0 = lo[1].clamp(0, box_h as i32 - 1) as u32;
+            w_px = hi[0].clamp(x0 as i32 + 1, box_w as i32) as u32 - x0;
+            h_px = hi[1].clamp(y0 as i32 + 1, box_h as i32) as u32 - y0;
+        }
+        let x_base_px = x_base_px - x0 as f32;
+        let y_base_px = y_base_px - y0 as f32;
+        let inv_x = lw / box_w as f32;
+        let inv_y = lh / box_h as f32;
+        let (orig_w, orig_h) = (lw, lh);
+        let (lw, lh) = (w_px as f32 * inv_x, h_px as f32 * inv_y);
         let mut fg = vec![0u8; (w_px as usize) * (h_px as usize) * 4];
         let mut any_visible = false;
         let mut dirty_min_x = i32::MAX;
@@ -870,7 +920,7 @@ impl MaptextEngine {
                                 if cov >= 0.45 { 1.0 } else { 0.0 }
                             } else {
                                 // Mild sRGB-friendly contrast without the old `powf(0.55)` bloat.
-                                cov.powf(0.85)
+                                COVERAGE[(cov * 255.).round().clamp(0., 255.) as usize]
                             };
                             if shaped_cov <= 0.0 {
                                 continue;
@@ -1035,10 +1085,10 @@ impl MaptextEngine {
             height: out_h,
             logical_w: out_lw,
             logical_h: out_lh,
-            logical_offset_x,
-            logical_offset_y,
-            orig_logical_w: lw,
-            orig_logical_h: lh,
+            logical_offset_x: logical_offset_x + x0 as f32 * inv_x,
+            logical_offset_y: logical_offset_y + (box_h - y0 - h_px) as f32 * inv_y,
+            orig_logical_w: orig_w,
+            orig_logical_h: orig_h,
             rgba,
             pixelated: any_pixelated,
         });
@@ -2729,33 +2779,41 @@ fn load_valid_cjk_font(
     path: &std::path::Path,
     face_index: u32,
     max_bytes: u64,
-) -> Option<(String, Vec<u8>, u32)> {
+) -> Option<(String, Arc<FontData>)> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() > max_bytes {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let resolved_idx =
-        if is_parseable_sfnt_face(&bytes, face_index) && sfnt_face_has_cjk_glyphs(&bytes, face_index)
-        {
-            face_index
-        } else if face_index != 0
-            && is_parseable_sfnt_face(&bytes, 0)
-            && sfnt_face_has_cjk_glyphs(&bytes, 0)
-        {
-            0
-        } else {
-            return None;
-        };
+    let data = crate::ui::theme::system_font_data(path, face_index)?;
+    let bytes = &data.font;
+    let resolved_idx = if is_parseable_sfnt_face(&bytes, face_index)
+        && sfnt_face_has_cjk_glyphs(&bytes, face_index)
+    {
+        face_index
+    } else if face_index != 0
+        && is_parseable_sfnt_face(&bytes, 0)
+        && sfnt_face_has_cjk_glyphs(&bytes, 0)
+    {
+        0
+    } else {
+        return None;
+    };
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("cjk")
         .to_string();
-    Some((name, bytes, resolved_idx))
+    Some((
+        name,
+        if resolved_idx == face_index {
+            data
+        } else {
+            crate::ui::theme::system_font_data(path, resolved_idx)?
+        },
+    ))
 }
 
-fn probe_system_cjk_ttf() -> Option<(String, Vec<u8>, u32)> {
+fn probe_system_cjk_ttf() -> Option<(String, Arc<FontData>)> {
     // Prefer dynamic OS discovery (`fc-match` on Linux/NixOS, plus Windows/macOS system CJK faces
     // with exact `.ttc` face indices). Pass 1 prefers compact fonts (`<= MAX_FONT_FILE_BYTES`) so
     // we don't map a 112 MiB Super-OTC when a 17 MiB CJK font is installed; Pass 2 accepts local
@@ -3229,6 +3287,20 @@ mod tests {
         assert_eq!(cjk.height, 64);
     }
 
+    #[test]
+    fn lru_skips_parse_and_keeps_multiple_atlases() {
+        let mut e = MaptextEngine::new();
+        let first = e.rasterize("abc", 100., 32., 1.).unwrap();
+        e.rasterize("abc", 100., 32., 2.).unwrap();
+        assert_eq!(e.fonts.len(), 2);
+        assert!(Arc::ptr_eq(
+            &first,
+            &e.rasterize("abc", 100., 32., 1.).unwrap()
+        ));
+        assert_eq!(e.parse_count, 2);
+        e.rasterize("xyz", 100., 32., 1.).unwrap();
+        assert_eq!(e.fonts.len(), 2);
+    }
     #[test]
     fn rasterize_produces_visible_outlined_pixels_and_hits_cache() {
         let mut engine = MaptextEngine::new();

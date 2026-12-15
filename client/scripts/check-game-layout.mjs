@@ -126,11 +126,20 @@ try {
         assert.equal(await log.getByText(/StudioProof/).count(), 1);
         await page.evaluate(() => {
           for (let i = 0; i < 82; i++) window.dmrun.print('Session ' + i);
-          document.getElementById('out').scrollTop = 0;
         });
+        // History appends coalesce their scroll write into the next frame.
+        // Verify the initial follow before simulating a reader scrolling away.
+        await page.waitForFunction(() => {
+          const el = document.getElementById('out');
+          return el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop < 4;
+        });
+        await log.evaluate(el => el.scrollTop = 0);
         const jump = page.locator('#jump-latest');
         await jump.waitFor();
-        await page.evaluate(() => window.dmrun.print('Latest message'));
+        await page.evaluate(() => {
+          window.dmrun.print('Latest message');
+          return new Promise(resolve => requestAnimationFrame(() => resolve()));
+        });
         assert.ok(await log.evaluate((el) => el.scrollTop < 4));
         await reachable(page, '#jump-latest');
         await capture(page, 'history-' + label);

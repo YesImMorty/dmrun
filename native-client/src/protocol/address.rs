@@ -37,6 +37,7 @@ pub struct WsConnectOptions {
     pub edge_guard: bool,
     pub sight_shade: bool,
     pub poses: bool,
+    pub rejoin_from: Option<u64>,
 }
 
 impl Default for WsConnectOptions {
@@ -52,6 +53,7 @@ impl Default for WsConnectOptions {
             edge_guard: true,
             sight_shade: true,
             poses: true,
+            rejoin_from: None,
         }
     }
 }
@@ -73,6 +75,7 @@ impl ServerEndpoint {
         }
         {
             let mut q = url.query_pairs_mut();
+            q.append_pair("ext2", "1");
             if let Some(session) = opts.session.as_deref().filter(|s| !s.is_empty()) {
                 q.append_pair("session", session);
             } else {

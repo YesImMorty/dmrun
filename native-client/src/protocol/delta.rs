@@ -53,6 +53,10 @@ impl std::error::Error for DeltaError {}
 #[derive(Debug, Clone)]
 pub struct DecodedView {
     pub is_delta: bool,
+    pub ack_seq: Option<u32>,
+    pub sight_solid_opaque: Option<String>,
+    pub visible_lights: Option<Vec<super::VisibleLight>>,
+    pub eye_step_frac: Option<[f32; 2]>,
     pub mob_id: Option<u64>,
     pub eye_id: Option<u64>,
     pub eye_step: Option<[f32; 2]>,
@@ -76,6 +80,49 @@ pub struct DecodedView {
     pub pipeline: bool,
     pub atoms: Vec<AtomRow>,
     pub screen: Vec<ScreenObjRow>,
+}
+
+impl DecodedView {
+    /// World sprites include the integral step in their pixel offsets. Replace
+    /// just that contribution on the output copy so delta slots stay intact.
+    pub(super) fn with_fractional_eye(mut self) -> Self {
+        if let (Some(id), Some(step)) = (self.eye_id.or(self.mob_id), self.eye_step_frac) {
+            if let Some(row) = self.atoms.iter_mut().find(|a| a.id == id) {
+                let old = row.app.step.unwrap_or_default();
+                if old != step {
+                    let app = Arc::make_mut(&mut row.app);
+                    app.x = Some(app.x.unwrap_or_default() + (step[0] - old[0]));
+                    app.y = Some(app.y.unwrap_or_default() + (step[1] - old[1]));
+                    app.step = Some(step);
+                }
+            }
+        }
+        self
+    }
+
+    /// Older masks may only contain turf or movable bits. Merge both
+    /// without confusing the independent visibility mask (e.g. smoke).
+    pub fn solid_mask(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let solid = self.sight_solid_opaque.as_deref().filter(|s| !s.is_empty());
+        let turf = self.sight_turf_opaque.as_deref();
+        if let (Some(s), Some(t)) = (solid, turf) {
+            if s != t && s.len() == t.len() {
+                return Some(std::borrow::Cow::Owned(
+                    s.chars()
+                        .zip(t.chars())
+                        .map(|(a, b)| {
+                            char::from_digit(
+                                a.to_digit(16).unwrap_or(0) | b.to_digit(16).unwrap_or(0),
+                                16,
+                            )
+                            .unwrap()
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        solid.or(turf).map(std::borrow::Cow::Borrowed)
+    }
 }
 
 /// Stateful wire dictionary & view reconstructor matching `client/src/view-delta.ts`.
@@ -203,9 +250,11 @@ impl ViewAppearances {
     ) -> Result<(), DeltaError> {
         self.atom_ids = expand_order(&self.atom_ids, atom_runs, atom_order)?;
         self.screen_ids = expand_order(&self.screen_ids, screen_runs, screen_order)?;
-        let merged_atoms = apply_rows(&self.current_atoms, changed_atoms, &self.atom_ids)?;
+        let merged_atoms =
+            apply_owned_rows(&mut self.current_atoms, changed_atoms, &self.atom_ids)?;
         self.current_atoms = apply_poses(merged_atoms, poses);
-        self.current_screen = apply_rows(&self.current_screen, changed_screen, &self.screen_ids)?;
+        self.current_screen =
+            apply_owned_rows(&mut self.current_screen, changed_screen, &self.screen_ids)?;
         Ok(())
     }
 
@@ -273,26 +322,41 @@ impl ViewAppearances {
             self.current_atoms = decoded_atoms;
             self.current_screen = decoded_screen;
         } else {
-            let merged_atoms = apply_rows(&self.current_atoms, decoded_atoms, &self.atom_ids)?;
+            let merged_atoms =
+                apply_owned_rows(&mut self.current_atoms, decoded_atoms, &self.atom_ids)?;
             let poses = parse_poses(msg.get("poses"))?;
             self.current_atoms = apply_poses(merged_atoms, &poses);
             self.current_screen =
-                apply_rows(&self.current_screen, decoded_screen, &self.screen_ids)?;
+                apply_owned_rows(&mut self.current_screen, decoded_screen, &self.screen_ids)?;
         }
 
         let edge_guard = parse_u64_array(msg.get("edgeGuard"));
         let edge_forget = parse_edge_forget(msg.get("edgeForget"));
         self.set_edge_updates(edge_guard, edge_forget);
 
+        let eye_step_frac = msg
+            .get("eyeStepFrac")
+            .and_then(|v| serde_json::from_value::<[f32; 2]>(v.clone()).ok())
+            .filter(|p| p.iter().all(|x| x.is_finite()))
+            .map(|p| p.map(|x| x / 16.));
+        let visible_lights = msg.get("lights").and_then(Value::as_array).map(|ls| {
+            ls.iter()
+                .take(64)
+                .filter_map(|v| {
+                    let value = if let Some(a) = v.as_array().filter(|a| a.len() == 9) {
+                        serde_json::json!([a[0], a[1], a[2], a[3], &a[4..7], a[7], a[8]])
+                    } else {
+                        v.clone()
+                    };
+                    serde_json::from_value::<super::VisibleLight>(value).ok()
+                })
+                .filter(super::VisibleLight::valid)
+                .collect()
+        });
         let eye_step = msg
             .get("eyeStep")
             .and_then(Value::as_array)
-            .and_then(|arr| {
-                Some([
-                    arr.first()?.as_f64()? as f32,
-                    arr.get(1)?.as_f64()? as f32,
-                ])
-            });
+            .and_then(|arr| Some([arr.first()?.as_f64()? as f32, arr.get(1)?.as_f64()? as f32]));
         let eye_pixel = msg
             .get("eyePixel")
             .and_then(Value::as_array)
@@ -312,10 +376,24 @@ impl ViewAppearances {
             is_delta,
             mob_id: msg.get("mobId").and_then(json_as_u64),
             eye_id: msg.get("eyeId").and_then(json_as_u64),
-            eye_step,
+            ack_seq: msg
+                .get("ackSeq")
+                .and_then(json_as_u64)
+                .and_then(|x| u32::try_from(x).ok()),
+            sight_solid_opaque: msg
+                .get("sightSolidOpaque")
+                .and_then(Value::as_str)
+                .filter(|s| s.len() <= 16384 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                .map(str::to_owned),
+            visible_lights,
+            eye_step_frac,
+            eye_step: eye_step_frac.or(eye_step),
             eye_pixel,
             client_anim,
-            eye_glide: msg.get("eyeGlide").and_then(Value::as_f64).map(|v| v as f32),
+            eye_glide: msg
+                .get("eyeGlide")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32),
             eye_mount: msg.get("eyeMount").and_then(json_as_u64),
             sight_shade: msg
                 .get("sightShade")
@@ -343,7 +421,8 @@ impl ViewAppearances {
             pipeline: msg.get("pipeline").and_then(Value::as_bool).unwrap_or(true),
             atoms: self.current_atoms.clone(),
             screen: self.current_screen.clone(),
-        })
+        }
+        .with_fractional_eye())
     }
 
     fn decode_atom_row(&mut self, row: &Value, ac: bool) -> Result<AtomRow, DeltaError> {
@@ -353,17 +432,22 @@ impl ViewAppearances {
         if arr.len() < 6 {
             return Err(DeltaError::InvalidMessage("atom row shorter than 6 fields"));
         }
-        let id = json_as_u64(&arr[0])
-            .ok_or(DeltaError::InvalidMessage("atom row missing id"))?;
+        let id = json_as_u64(&arr[0]).ok_or(DeltaError::InvalidMessage("atom row missing id"))?;
         let x = json_as_i64(&arr[1]).unwrap_or(0) as i32;
         let y = json_as_i64(&arr[2]).unwrap_or(0) as i32;
         let rank = json_as_u64(&arr[3]).unwrap_or(0) as u8;
-        let name = arr[4].as_str().unwrap_or("").to_string();
-        let app = if ac {
+        let name = arr[4].as_str().unwrap_or("").into();
+        let mut app = if ac {
             self.resolve_appearance(&arr[5])?
         } else {
             Arc::new(parse_app_value(&arr[5])?)
         };
+        if let Some(d) = arr
+            .get(12)
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+        {
+            Arc::make_mut(&mut app).density = Some(d);
+        }
         let glide = arr.get(6).and_then(Value::as_f64).map(|v| v as f32);
         let loc = arr.get(7).and_then(json_as_u64);
         let anchor_x = arr.get(8).and_then(Value::as_f64).map(|v| v as f32);
@@ -395,10 +479,9 @@ impl ViewAppearances {
         if arr.len() < 4 {
             return Err(DeltaError::InvalidMessage("screen row shorter than 4 fields"));
         }
-        let id = json_as_u64(&arr[0])
-            .ok_or(DeltaError::InvalidMessage("screen row missing id"))?;
-        let screen_loc = arr[1].as_str().unwrap_or("").to_string();
-        let name = arr[2].as_str().unwrap_or("").to_string();
+        let id = json_as_u64(&arr[0]).ok_or(DeltaError::InvalidMessage("screen row missing id"))?;
+        let screen_loc = arr[1].as_str().unwrap_or("").into();
+        let name = arr[2].as_str().unwrap_or("").into();
         let app = if ac {
             self.resolve_appearance(&arr[3])?
         } else {
@@ -442,8 +525,7 @@ impl ViewAppearances {
         let layered = arr.get(2).and_then(json_as_u64) == Some(1);
 
         let app = if layered {
-            let resolved_obj = self.resolve_layered_app_object(raw_app)?;
-            Arc::new(parse_app_value(&resolved_obj)?)
+            Arc::new(self.resolve_layered_app_object(raw_app)?)
         } else {
             Arc::new(parse_app_value(raw_app)?)
         };
@@ -452,30 +534,38 @@ impl ViewAppearances {
         Ok(app)
     }
 
-    fn resolve_layered_app_object(&mut self, raw_app: &Value) -> Result<Value, DeltaError> {
-        let obj = raw_app
-            .as_object()
-            .ok_or(DeltaError::InvalidMessage("layered appearance must be object"))?;
+    fn resolve_layered_app_object(&mut self, raw_app: &Value) -> Result<App, DeltaError> {
+        let obj = raw_app.as_object().ok_or(DeltaError::InvalidMessage(
+            "layered appearance must be object",
+        ))?;
         // Preserve wire key order (`serde_json` `preserve_order` feature) so layer
         // slot redefinitions in `"o"` / `"u"` resolve identically to JS `Object.keys(app)`.
-        let mut out = serde_json::Map::with_capacity(obj.len());
-        for (k, v) in obj {
-            if (k == "o" || k == "u") && v.is_array() {
-                let items = v.as_array().expect("checked is_array");
-                let mut resolved_items = Vec::with_capacity(items.len());
-                for item in items {
-                    let layer_app = self.resolve_layer(item)?;
-                    resolved_items.push(
-                        serde_json::to_value(layer_app.as_ref())
-                            .map_err(|e| DeltaError::ParseApp(e.to_string()))?,
-                    );
+        let mut fields = serde_json::Map::with_capacity(obj.len());
+        let (mut overlays, mut underlays) = (None, None);
+        for (key, val) in obj {
+            if matches!(key.as_str(), "o" | "u") && val.is_array() {
+                let mut layers = Vec::new();
+                for item in val.as_array().unwrap() {
+                    layers.push((*self.resolve_layer(item)?).clone());
                 }
-                out.insert(k.clone(), Value::Array(resolved_items));
+                if key == "o" {
+                    overlays = Some(layers);
+                } else {
+                    underlays = Some(layers);
+                }
             } else {
-                out.insert(k.clone(), v.clone());
+                fields.insert(key.clone(), val.clone());
             }
         }
-        Ok(Value::Object(out))
+        let mut app: App = serde_json::from_value(Value::Object(fields))
+            .map_err(|e| DeltaError::ParseApp(e.to_string()))?;
+        if overlays.is_some() {
+            app.o = overlays;
+        }
+        if underlays.is_some() {
+            app.u = underlays;
+        }
+        Ok(app)
     }
 
     fn resolve_layer(&mut self, val: &Value) -> Result<Arc<App>, DeltaError> {
@@ -520,30 +610,30 @@ pub fn expand_order(
     runs: Option<&Option<Vec<OrderRun>>>,
     legacy: &[u64],
 ) -> Result<Vec<u64>, DeltaError> {
-    let Some(runs_opt) = runs else {
-        return Ok(legacy.to_vec());
-    };
-    let Some(runs_slice) = runs_opt else {
-        return Ok(previous.to_vec());
-    };
-
-    let mut next = Vec::with_capacity(previous.len());
-    for run in runs_slice {
-        match *run {
-            OrderRun::Id(id) => next.push(id),
-            OrderRun::Range { start, len } => {
-                if len == 0 || start.checked_add(len).is_none_or(|end| end > previous.len()) {
-                    return Err(DeltaError::InvalidOrderRange {
-                        start,
-                        len,
-                        previous_len: previous.len(),
-                    });
-                }
-                next.extend_from_slice(&previous[start..start + len]);
-            }
-        }
-    }
-    Ok(next)
+    use dmrun_client_core::view_delta::{self, OrderError};
+    // Keep Native's named Range fields at the wire boundary.
+    let converted = runs.and_then(Option::as_ref).map(|runs| {
+        runs.iter()
+            .map(|run| match *run {
+                OrderRun::Id(id) => view_delta::OrderRun::Id(id),
+                OrderRun::Range { start, len } => view_delta::OrderRun::Range(start, len),
+            })
+            .collect::<Vec<_>>()
+    });
+    view_delta::resolve_order(previous, runs.map(|_| converted.as_deref()), legacy).map_err(
+        |error| match error {
+            OrderError::InvalidRange {
+                start,
+                len,
+                previous_len,
+            } => DeltaError::InvalidOrderRange {
+                start,
+                len,
+                previous_len,
+            },
+            OrderError::TooLarge => DeltaError::InvalidMessage("view order too large"),
+        },
+    )
 }
 
 pub trait HasObjectId {
@@ -568,17 +658,61 @@ pub fn apply_rows<T: HasObjectId + Clone>(
     changes: Vec<T>,
     order: &[u64],
 ) -> Result<Vec<T>, DeltaError> {
-    let mut map: HashMap<u64, T> = HashMap::with_capacity(previous.len() + changes.len());
-    for row in previous {
-        map.insert(row.object_id(), row.clone());
+    // Compatibility path for callers that retain their previous slice. Clone
+    // only rows present in the requested output, never dropped or replaced rows.
+    let by_id: HashMap<_, _> = previous
+        .iter()
+        .chain(&changes)
+        .map(|r| (r.object_id(), r))
+        .collect();
+    order
+        .iter()
+        .map(|id| {
+            by_id
+                .get(id)
+                .copied()
+                .cloned()
+                .ok_or(DeltaError::UnknownObjectId(*id))
+        })
+        .collect()
+}
+
+fn apply_owned_rows<T: HasObjectId + Clone>(
+    previous: &mut Vec<T>,
+    changes: Vec<T>,
+    order: &[u64],
+) -> Result<Vec<T>, DeltaError> {
+    // Most pose-only deltas preserve order. Move the vector wholesale.
+    if changes.is_empty()
+        && previous.len() == order.len()
+        && previous
+            .iter()
+            .zip(order)
+            .all(|(r, &id)| r.object_id() == id)
+    {
+        return Ok(std::mem::take(previous));
     }
-    for row in changes {
-        map.insert(row.object_id(), row);
+    // Index before draining so malformed frames leave the previous rows intact.
+    let mut indices = HashMap::with_capacity(previous.len() + changes.len());
+    for (i, row) in previous.iter().chain(&changes).enumerate() {
+        indices.insert(row.object_id(), i);
     }
-    let mut next = Vec::with_capacity(order.len());
-    for &id in order {
-        let row = map.get(&id).ok_or(DeltaError::UnknownObjectId(id))?;
-        next.push(row.clone());
+    for id in order {
+        if !indices.contains_key(id) {
+            return Err(DeltaError::UnknownObjectId(*id));
+        }
+    }
+    let mut next: Vec<T> = Vec::with_capacity(order.len());
+    let mut rows: Vec<_> = previous.drain(..).chain(changes).map(Some).collect();
+    for id in order {
+        let i = indices.get_mut(id).unwrap();
+        let row = if *i >= rows.len() {
+            next[*i - rows.len()].clone()
+        } else {
+            rows[*i].take().unwrap()
+        };
+        *i = rows.len() + next.len();
+        next.push(row);
     }
     Ok(next)
 }
@@ -595,26 +729,23 @@ pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow>
         let Some(p) = by_id.get(&row.id) else {
             continue;
         };
-        let old_step = row.app.step.unwrap_or([0.0, 0.0]);
-        let base_px = row.app.x.unwrap_or(0.0) - old_step[0];
-        let base_py = row.app.y.unwrap_or(0.0) - old_step[1];
-
-        let mut updated_app = (*row.app).clone();
-        updated_app.d = Some(p.dir);
-        if p.sx != 0.0 || p.sy != 0.0 {
-            updated_app.step = Some([p.sx, p.sy]);
-        } else {
-            updated_app.step = None;
-        }
-        let nx = base_px + p.sx;
-        updated_app.x = if nx != 0.0 { Some(nx) } else { None };
-        let ny = base_py + p.sy;
-        updated_app.y = if ny != 0.0 { Some(ny) } else { None };
-
-        row.x = p.x;
-        row.y = p.y;
-        row.app = Arc::new(updated_app);
-        row.glide = if p.glide != 0.0 { Some(p.glide) } else { None };
+        let pose = dmrun_client_core::view_delta::apply_pose_delta(
+            dmrun_client_core::Pose {
+                pixel_x: row.app.x,
+                pixel_y: row.app.y,
+                step: row.app.step,
+                ..Default::default()
+            },
+            *p,
+        );
+        let app = Arc::make_mut(&mut row.app);
+        app.d = Some(pose.dir);
+        app.step = pose.step;
+        app.x = pose.pixel_x;
+        app.y = pose.pixel_y;
+        row.x = pose.x;
+        row.y = pose.y;
+        row.glide = pose.glide;
     }
     atoms
 }

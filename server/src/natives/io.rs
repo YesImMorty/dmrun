@@ -22,6 +22,7 @@ impl Vm {
             other => {
                 let p = path_of(self, other);
                 let path = std::path::Path::new(&p);
+                crate::standby::opened(path);
                 if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
                     return Ok(bytes.to_vec());
                 }
@@ -32,6 +33,7 @@ impl Vm {
     }
 
     pub(crate) fn ext_io(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        if self.standby_mode && matches!(name,"fdel"|"fcopy"|"text2file"){crate::standby::request_reboot()}
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
             "file" => match arg(a, 0) {
@@ -43,6 +45,7 @@ impl Vm {
                 Some(value @ (Value::Text(_) | Value::Resource(ResourceFile::Filesystem(_)))) => {
                     let p = path_of(self, value);
                     let path = std::path::Path::new(&p);
+                    crate::standby::opened(path);
                     Value::bool(self.ext.sf.io_path_pending_exists(path) || path.exists())
                 }
                 _ => Value::Null,
@@ -95,6 +98,7 @@ impl Vm {
                 };
                 let (dir, prefix) = path.rsplit_once('/').unwrap_or((".", &path));
                 let dir = if dir.is_empty() { "/" } else { dir };
+                crate::standby::opened(std::path::Path::new(dir));
                 self.ext.sf.io_flush_dir(std::path::Path::new(dir));
                 // BYOND returns the native directory enumeration in that order.
                 let names = std::fs::read_dir(dir).into_iter().flatten().flatten()
@@ -147,16 +151,18 @@ impl Vm {
             v @ Value::Icon(_) => self.icon_var_value(v),
             v @ (Value::Resource(_) | Value::Text(_)) => {
                 let from = path_of(self, &v);
+                crate::standby::opened(std::path::Path::new(&from));
                 self.ext.sf.io_flush_path(std::path::Path::new(&from));
                 match std::fs::read(&from) {
                     Ok(bytes) => {
                         // Under the game directory (the cwd), so the client
                         // can fetch it from /rsc/ like any other icon.
                         let dir = std::path::Path::new(RSC_COPY_DIR);
-                        let _ = std::fs::create_dir_all(dir);
+                        if !self.standby_mode { let _ = std::fs::create_dir_all(dir); }
                         let digest = hash("md5", &bytes).unwrap_or_default();
                         let base = std::path::Path::new(&from).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         let to = format!("{RSC_COPY_DIR}/{digest}-{base}");
+                        if self.standby_mode && !std::path::Path::new(&to).exists() { crate::standby::request_reboot() }
                         if std::path::Path::new(&to).exists() || std::fs::write(&to, &bytes).is_ok() {
                             Value::cached_resource(to)
                         } else {

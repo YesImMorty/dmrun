@@ -8,12 +8,13 @@ use std::fmt::Write;
 use super::CLOSE;
 
 pub(super) const MAX_PENDING_VIEW_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_PENDING_VIEWS: usize = 16;
+pub(super) const MAX_PENDING_VIEWS: usize = 6;
 pub(super) const MAX_PENDING_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_EVENTS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
+    Telemetry,
     Event,
     Full,
     Delta,
@@ -89,6 +90,7 @@ impl ViewStamp {
 
 pub(super) enum Payload {
     Text(String),
+    Shared(std::sync::Arc<str>),
     Binary(Vec<u8>),
 }
 
@@ -97,6 +99,7 @@ impl Payload {
     pub(super) fn capacity(&self) -> usize {
         match self {
             Self::Text(text) => text.capacity(),
+            Self::Shared(text) => text.len(),
             Self::Binary(bytes) => bytes.capacity(),
         }
     }
@@ -105,14 +108,15 @@ impl Payload {
     pub(super) fn as_text(&self) -> &str {
         match self {
             Self::Text(text) => text.as_str(),
+            Self::Shared(text) => text,
             Self::Binary(_) => panic!("expected text payload, got binary"),
         }
     }
 
-    #[cfg(test)]
     pub(super) fn into_text(self) -> String {
         match self {
             Self::Text(text) => text,
+            Self::Shared(text) => text.to_string(),
             Self::Binary(_) => panic!("expected text payload, got binary"),
         }
     }
@@ -146,6 +150,7 @@ pub(super) enum Next {
 }
 
 pub(super) struct BrowserOut {
+    pub(super) rejoin_from: Option<u64>,
     pub(super) resume: Option<uuid::Uuid>,
     pub(super) compact_views: bool,
     pub(super) order_runs: bool,
@@ -155,6 +160,10 @@ pub(super) struct BrowserOut {
     pub(super) pose_deltas: bool,
     pub(super) view_binary: bool,
     pub(super) ws_deflate: bool,
+    pub(super) ext2: bool,
+    views: AtomicUsize,
+    waiting: AtomicBool,
+    flight: AtomicUsize,
     pending: Mutex<Pending>,
     capture: AtomicU32,
     thread: Thread,
@@ -168,6 +177,7 @@ pub(super) struct BrowserOut {
 impl BrowserOut {
     pub(super) fn new(compact_views: bool, order_runs: bool, layer_cache: bool) -> Self {
         Self {
+            rejoin_from: None,
             resume: None,
             compact_views,
             order_runs,
@@ -177,6 +187,10 @@ impl BrowserOut {
             pose_deltas: false,
             view_binary: false,
             ws_deflate: false,
+            ext2: false,
+            views: Default::default(),
+            waiting: Default::default(),
+            flight: Default::default(),
             pending: Mutex::default(),
             capture: Default::default(),
             thread: thread::current(),
@@ -212,7 +226,29 @@ impl BrowserOut {
         Some(ViewStart { capture: queue.capture, origin: queue.origin?, generated: Instant::now() })
     }
 
+    pub(super) fn send_event(&self, kind:Kind, payload: Payload) -> Result<(), Payload> {
+        let mut queue = self.pending.lock().unwrap();
+        if queue.state != State::Open { return Err(payload); }
+        if queue.messages.len() - queue.views >= MAX_PENDING_EVENTS
+            || payload.capacity() > MAX_PENDING_EVENT_BYTES - queue.event_bytes {
+            queue.state = State::Overloaded;
+            drop(queue);
+            self.thread.unpark();
+            return Err(payload);
+        }
+        let wake = queue.messages.is_empty();
+        queue.event_bytes += payload.capacity();
+        queue.messages.push_back((kind, Message { payload, view: None, moving: false }));
+        self.update_bytes(&queue);
+        drop(queue);
+        if wake { self.thread.unpark(); }
+        Ok(())
+    }
+
     pub(super) fn send_view(&self, kind: Kind, mut text: String, start: Option<ViewStart>, moving: bool) -> Result<(), SendError<String>> {
+        if matches!(kind,Kind::Event|Kind::Telemetry) && text != CLOSE {
+            return self.send_event(kind,Payload::Text(text)).map_err(|p| SendError(p.into_text()));
+        }
         let mut queue = self.pending.lock().unwrap();
         if queue.state != State::Open {
             return Err(SendError(text));
@@ -220,19 +256,6 @@ impl BrowserOut {
         let wake = queue.messages.is_empty();
         if text == CLOSE {
             queue.state = State::Closing;
-        } else if kind == Kind::Event {
-            if queue.messages.len() - queue.views >= MAX_PENDING_EVENTS
-                || text.capacity() > MAX_PENDING_EVENT_BYTES - queue.event_bytes
-            {
-                // The VM cannot wait for this peer and an event cannot be
-                // coalesced. Reject the send and drain the accepted FIFO.
-                queue.state = State::Overloaded;
-                drop(queue);
-                self.thread.unpark();
-                return Err(SendError(text));
-            }
-            queue.event_bytes += text.capacity();
-            queue.messages.push_back((kind, Message { payload: Payload::Text(text), view: None, moving: false }));
         } else {
             let view = start.filter(|start| start.capture == queue.capture)
                 .and_then(|start| {
@@ -252,13 +275,17 @@ impl BrowserOut {
         Ok(())
     }
 
-    pub(super) fn send_view_binary(&self, kind: Kind, bytes: Vec<u8>, _start: Option<ViewStart>, moving: bool) -> Result<(), SendError<Vec<u8>>> {
+    pub(super) fn send_view_binary(&self, kind: Kind, bytes: Vec<u8>, start: Option<ViewStart>, moving: bool) -> Result<(), SendError<Vec<u8>>> {
         let mut queue = self.pending.lock().unwrap();
         if queue.state != State::Open {
             return Err(SendError(bytes));
         }
         let wake = queue.messages.is_empty();
-        self.push_view(&mut queue, kind, Message { payload: Payload::Binary(bytes), view: None, moving });
+        let view = start.filter(|s| s.capture==queue.capture).and_then(|start| {
+            let seq = u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?);
+            Some(Box::new(ViewStamp { seq, start, enqueued: Instant::now() }))
+        });
+        self.push_view(&mut queue, kind, Message { payload: Payload::Binary(bytes), view, moving });
         self.update_bytes(&queue);
         drop(queue);
         if wake { self.thread.unpark(); }
@@ -270,7 +297,7 @@ impl BrowserOut {
             self.dropped_stale_views.fetch_add(1, Relaxed);
             return;
         }
-        if kind == Kind::Full && matches!(queue.messages.back(), Some((Kind::Full, _))) {
+        if kind == Kind::Full && Self::tail(queue).is_some_and(|i|queue.messages[i].0==Kind::Full) {
             self.drop_tail_view(queue);
         }
         let fits = |queue: &Pending| {
@@ -280,7 +307,7 @@ impl BrowserOut {
         if !fits(queue) {
             // The FIFO prefix remains decodable. Never remove a view on the
             // far side of an event, which may depend on that view (e.g. flick).
-            while matches!(queue.messages.back(), Some((Kind::Full | Kind::Delta, _))) {
+            while Self::tail(queue).is_some() {
                 self.drop_tail_view(queue);
             }
             if kind == Kind::Delta || !fits(queue) {
@@ -299,8 +326,12 @@ impl BrowserOut {
         queue.messages.push_back((kind, message));
     }
 
+    fn tail(q:&Pending)->Option<usize>{
+        q.messages.iter().rposition(|(k,_)| *k!=Kind::Telemetry).filter(|&i|q.messages[i].0!=Kind::Event)
+    }
+
     fn drop_tail_view(&self, queue: &mut Pending) {
-        let (_, message) = queue.messages.pop_back().unwrap();
+        let (_, message) = queue.messages.remove(Self::tail(queue).unwrap()).unwrap();
         queue.view_bytes -= message.payload.capacity();
         queue.views -= 1;
         self.dropped_stale_views.fetch_add(1, Relaxed);
@@ -312,7 +343,7 @@ impl BrowserOut {
         }
         let queue = self.pending.lock().unwrap();
         queue.state == State::Open
-            && queue.messages.is_empty()
+            && queue.views == 0
             && queue.in_flight_bytes == 0
             && self.needs_full_resync.swap(false, Relaxed)
     }
@@ -333,7 +364,7 @@ impl BrowserOut {
             if !batch.is_empty() && queue.in_flight_bytes + next.payload.capacity() > 128 * 1024 { break; }
             let (kind, message) = queue.messages.pop_front().unwrap();
             let bytes = message.payload.capacity();
-            if kind == Kind::Event {
+            if matches!(kind,Kind::Event|Kind::Telemetry) {
                 queue.event_bytes -= bytes;
             } else {
                 queue.view_bytes -= bytes;
@@ -342,10 +373,18 @@ impl BrowserOut {
             queue.in_flight_bytes += bytes;
             batch.push(message);
         }
+        self.update_bytes(&queue);
         Next::Ready
     }
 
+    pub(super) fn pending_views(&self)->usize { self.views.load(Relaxed) }
+    pub(super) fn waiting_for_full(&self)->bool { self.waiting.load(Relaxed) }
+    pub(super) fn in_flight_bytes(&self)->usize { self.flight.load(Relaxed) }
+
     fn update_bytes(&self, queue: &Pending) {
+        self.views.store(queue.views,Relaxed);
+        self.waiting.store(queue.waiting_for_full,Relaxed);
+        self.flight.store(queue.in_flight_bytes,Relaxed);
         self.queued_bytes.store(
             queue.view_bytes + queue.event_bytes + queue.in_flight_bytes,
             Relaxed,

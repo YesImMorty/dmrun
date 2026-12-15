@@ -84,3 +84,5 @@ impl Vm {
         }
     }
 }
+
+pub(crate) fn reset_round(){OFFERS.with_borrow_mut(|x|x.clear());}

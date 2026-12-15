@@ -3,100 +3,13 @@ use crate::scene::flatten::DrawOp;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-/// `BACKGROUND_LAYER` puts an atom behind ordinary layers on the same plane
-/// despite its larger numeric value (tg's black lighting backdrop relies on this).
-pub const BACKGROUND_LAYER: f32 = 20_000.0;
-pub const TOPDOWN_LAYER: f32 = 10_000.0;
-pub const EFFECTS_LAYER: f32 = 5_000.0;
-pub const SIDE_MAP: i32 = 2;
+pub use dmrun_client_core::scene_math::{
+    BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, TOPDOWN_LAYER, compare_layers,
+    side_map_glide_row_delta, side_map_offset_row, side_map_row, side_map_step_row,
+};
 
-/// Physical tile row for a pixel-stepped atom (`step_y`) under BYOND `SIDE_MAP`.
-///
-/// Matches both DMRun's centered step range (`[-16, +15]` staying on tile `ty`)
-/// and BYOND pixel movement (`[0, 15]` on `ty`, `[16, 31]` advancing to `ty + 1`),
-/// keeping world-Y row transitions continuous across tile boundaries.
-#[inline]
-pub fn side_map_step_row(ty: i32, step_y: f32) -> i32 {
-    ty + ((step_y + 16.0) / 32.0).floor() as i32
-}
-
-/// Apply BYOND `SIDE_MAP`'s half-tile `pixel_y` rounding to a base tile row.
-///
-/// Per BYOND's `SIDE_MAP` rules, `pixel_y` only shifts depth row after strictly
-/// crossing half a tile (`|pixel_y| > 16px`), so both table-top items (`[-16, +16]`)
-/// and south-shifted / centered large sprites (`pixel_y = -16`) stay on their own row,
-/// while wall mounts (`±24..32`) and status-display text (`-32`) move to adjacent rows.
-#[inline]
-pub fn side_map_offset_row(base_row: i32, pixel_y: f32) -> i32 {
-    let abs = pixel_y.abs();
-    if abs <= 16.0 {
-        return base_row;
-    }
-    let delta = ((abs - 16.0) / 32.0).ceil() as i32;
-    if pixel_y > 0.0 {
-        base_row + delta
-    } else {
-        base_row - delta
-    }
-}
-
-/// Row shift for a live vertical glide (`glide_y` in pixels) under BYOND `SIDE_MAP`.
-///
-/// Per BYOND's `SIDE_MAP` rules, when gliding places an atom across multiple turfs,
-/// it sorts on the nearer (southernmost) occupied turf: `glide_y < 0` (gliding north
-/// from `ty - 1` into `ty`) stays on row `ty - 1` until `glide_y.round() == 0.0`,
-/// while `0.0 <= glide_y.round() < 32.0` (gliding south into `ty`) sorts on row `ty`.
-#[inline]
-pub fn side_map_glide_row_delta(glide_y: f32) -> i32 {
-    let rgy = glide_y.round();
-    if rgy == 0.0 {
-        0
-    } else {
-        (rgy / 32.0).floor() as i32
-    }
-}
-
-/// Fallback physical tile row from combined `side_y` when an explicit `side_row`
-/// is not provided. Rounds half-up so `-16px` stays on its tile row.
-#[inline]
-pub fn side_map_row(side_y: f32) -> i32 {
-    ((side_y + 16.0) / 32.0).floor() as i32
-}
-
-/// Infer BYOND `SIDE_MAP` when connected to a server that has not sent `t: "map_format"`.
-/// In BYOND, `TOPDOWN_LAYER` (`10000..19999`) is only used on non-topdown worlds (`SIDE_MAP`).
-#[inline]
 pub fn infer_side_map(view: &DecodedView) -> bool {
-    view.atoms.iter().any(|atom| {
-        atom.app
-            .l
-            .is_some_and(|l| l >= TOPDOWN_LAYER && l < BACKGROUND_LAYER)
-    })
-}
-
-/// Compare two BYOND layers, matching `client/src/layer.ts::compareLayers`.
-///
-/// Screen objects normally draw above map objects on the same plane, while
-/// `BACKGROUND_LAYER` and `EFFECTS_LAYER` bands take precedence.
-pub fn compare_layers(a: f32, b: f32, screen_a: bool, screen_b: bool) -> Ordering {
-    let bg_a = a >= BACKGROUND_LAYER;
-    let bg_b = b >= BACKGROUND_LAYER;
-    if bg_a != bg_b {
-        return if bg_a { Ordering::Less } else { Ordering::Greater };
-    }
-    let band_a = ((a - if bg_a { BACKGROUND_LAYER } else { 0.0 }) / EFFECTS_LAYER).floor() as i64;
-    let band_b = ((b - if bg_b { BACKGROUND_LAYER } else { 0.0 }) / EFFECTS_LAYER).floor() as i64;
-    if band_a != band_b {
-        return band_a.cmp(&band_b);
-    }
-    if screen_a != screen_b {
-        return if screen_a {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    a.total_cmp(&b)
+    dmrun_client_core::scene_math::infer_side_map(view.atoms.iter().filter_map(|atom| atom.app.l))
 }
 
 /// Compare two sprites/maptexts by BYOND plane, layer band, optional `SIDE_MAP` depth, sub, and seq.
@@ -121,61 +34,36 @@ pub fn compare_depth(
     seq_b: u64,
     ignore_side: bool,
 ) -> Ordering {
-    let ord = plane_a.cmp(&plane_b);
-    if ord != Ordering::Equal {
-        return ord;
-    }
-    let bg_a = layer_a >= BACKGROUND_LAYER;
-    let bg_b = layer_b >= BACKGROUND_LAYER;
-    if bg_a != bg_b {
-        return if bg_a { Ordering::Less } else { Ordering::Greater };
-    }
-    let band_a = ((layer_a - if bg_a { BACKGROUND_LAYER } else { 0.0 }) / EFFECTS_LAYER).floor() as i64;
-    let band_b = ((layer_b - if bg_b { BACKGROUND_LAYER } else { 0.0 }) / EFFECTS_LAYER).floor() as i64;
-    if band_a != band_b {
-        return band_a.cmp(&band_b);
-    }
-    if screen_a != screen_b {
-        return if screen_a {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    if !ignore_side && !screen_a && !bg_a && band_a <= 0 {
-        if let (Some(sy_a), Some(sy_b)) = (side_y_a, side_y_b) {
-            let row_a = side_row_a.unwrap_or_else(|| side_map_row(sy_a));
-            let row_b = side_row_b.unwrap_or_else(|| side_map_row(sy_b));
-            let row_ord = row_b.cmp(&row_a);
-            if row_ord != Ordering::Equal {
-                return row_ord;
-            }
-            let layer_ord = layer_a.total_cmp(&layer_b);
-            if layer_ord != Ordering::Equal {
-                return layer_ord;
-            }
-            let y_ord = sy_b.total_cmp(&sy_a);
-            if y_ord != Ordering::Equal {
-                return y_ord;
-            }
-            return sub_a
-                .total_cmp(&sub_b)
-                .then_with(|| seq_a.cmp(&seq_b));
-        }
-    }
-    layer_a
-        .total_cmp(&layer_b)
-        .then_with(|| sub_a.total_cmp(&sub_b))
-        .then_with(|| seq_a.cmp(&seq_b))
+    use dmrun_client_core::scene_math::{self, Depth};
+    scene_math::compare_depth(
+        &Depth {
+            plane: plane_a,
+            layer: layer_a,
+            sub: sub_a,
+            screen: screen_a,
+            side_y: side_y_a,
+            side_row: side_row_a,
+            seq: seq_a,
+        },
+        &Depth {
+            plane: plane_b,
+            layer: layer_b,
+            sub: sub_b,
+            screen: screen_b,
+            side_y: side_y_b,
+            side_row: side_row_b,
+            seq: seq_b,
+        },
+        ignore_side,
+    )
 }
 
 /// Depth comparator for `DrawOp`: `plane -> band -> screen -> [SIDE_MAP row] -> layer -> [SIDE_MAP y] -> sub -> seq`.
 #[inline]
 pub fn compare_draw_ops(a: &DrawOp, b: &DrawOp) -> Ordering {
     compare_depth(
-        a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq,
-        b.plane, b.layer, b.sub, b.screen, b.side_y, b.side_row, b.seq,
-        false,
+        a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq, b.plane, b.layer, b.sub,
+        b.screen, b.side_y, b.side_row, b.seq, false,
     )
 }
 
@@ -353,7 +241,7 @@ mod tests {
             x,
             y,
             rank,
-            name: format!("atom_{id}"),
+            name: format!("atom_{id}").into(),
             app: Arc::new(app),
             glide: None,
             loc: None,
@@ -751,7 +639,7 @@ mod tests {
             pipeline: true,
             sight_flags: 0,
             sight_opaque: None,
-            sight_turf_opaque: None,
+            ack_seq:None, visible_lights:None, sight_solid_opaque:None, eye_step_frac:None, sight_turf_opaque: None,
             sight_shade: None,
             atoms: vec![table],
             screen: vec![],

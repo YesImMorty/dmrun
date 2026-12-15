@@ -39,9 +39,9 @@ test('trackers and known music channels route to music, looped effects to SFX', 
     assert.equal(classifySound({ file: `music.v2/track.${ext}?v=123#fragment`, channel: 8 }), 'music');
   }
   for (const channel of [1, 1024]) assert.equal(classifySound({ file: 'lobby.ogg', channel }), 'music');
-  assert.equal(classifySound({ file: 'music.mod/ambient.ogg', repeat: 1 }), 'sfx');
+  assert.equal(classifySound({ file: 'music.mod/ambient.ogg', repeat: 1 }), 'music');
   assert.equal(classifySound({ file: 'ambient.ogg', channel: 12 }, new Set([12])), 'music');
-  assert.equal(classifySound({ file: 'ambient.ogg', channel: 1 }, new Set([12])), 'sfx');
+  assert.equal(classifySound({ file: 'ambient.ogg', channel: 1 }, new Set([12])), 'ambience');
 });
 
 class Node {
@@ -558,4 +558,56 @@ test('an expired one-shot is never restarted when a closed device is replaced', 
   await until(() => player.query()[0]?.file === 'queued.wav');
   assert.equal(Context.last.sources.length, 1);
   assert.deepEqual(player.query().map(p => p.channel), [7]);
+});
+
+test('live wall occlusion applies core gain once and restores browser rolloff on disable', async t => {
+  fakeAudio(t);
+  const player = new SoundPlayer(file => file);
+  const view = {cx:10,cy:10,rx:1,ry:1,atoms:[],sightTurfOpaque:'020'};
+  player.setView(view);
+  player.play({file:'step.wav',channel:7,x:2});
+  await until(() => player.query().length === 1);
+  const voice = Context.last.sources[0].output, panner = voice.output;
+  assert.equal(panner.rolloffFactor, 0);
+  assert.equal(panner.output.frequency.value, 900);
+  const distance = 1 / (1 + (2/3)**1.35);
+  assert.ok(Math.abs(voice.gain.value - distance * .42) < 1e-6);
+  player.setView({...view,sightTurfOpaque:'000'});
+  assert.ok(Math.abs(voice.gain.value - distance) < 1e-6);
+  player.setView(undefined);
+  assert.equal(panner.rolloffFactor, 1);
+  assert.equal(voice.gain.value, 1);
+});
+
+test('only audible positional effects pulse on playback, with no raw cue data',async t=>{
+  fakeAudio(t);
+  const pulses=[];
+  const player=new SoundPlayer(f=>f,{onAcousticPulse:p=>pulses.push(p)});
+  player.setMixer({master:1,sfx:1});
+  for (const cue of [{file:'music.ogg',x:1},{file:'sound/ui/beep.wav',x:1},{file:'door.wav'},
+    {file:'mute.wav',status:1,z:1},{file:'quiet.wav',volume:2,z:1},{file:'impact.wav',x:2}]) player.play(cue);
+  assert.equal(pulses.length,0);
+  await until(()=>player.query().length===6);
+  assert.deepEqual(pulses,[{category:'impact',intensity:.5,diffusion:0,duration_ms:600,sector:2}]);
+  player.setMixer({muted:true});
+  player.play({file:'alarm.wav',x:1});
+  await until(()=>player.query().length===7);
+  assert.equal(pulses.length,1);
+});
+
+test('a suspended voice pulses once on context activation using live wall diffusion',async t=>{
+  class Suspended extends Context { state='suspended'; }
+  fakeAudio(t,Suspended);
+  const pulses=[];
+  const player=new SoundPlayer(f=>f,{onAcousticPulse:p=>pulses.push(p)});
+  player.setView({cx:10,cy:10,rx:1,ry:1,atoms:[],sightTurfOpaque:'020'});
+  player.play({file:'sound/footsteps/step.wav',channel:3,x:2});
+  await until(()=>player.query().length===1);
+  assert.equal(pulses.length,0);
+  Context.last.state='running';
+  Context.last.onstatechange();
+  Context.last.onstatechange();
+  assert.equal(pulses.length,1);
+  assert.equal(pulses[0].category,'footstep');
+  assert.ok(pulses[0].diffusion>=.5);
 });

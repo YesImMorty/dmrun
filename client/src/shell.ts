@@ -1,12 +1,13 @@
+import { isSettingsShortcut, SettingsOverlay, type SettingsOverlayState, type SettingsSectionFilter } from './settings-overlay.js';
 import { protectGameExit, reloadGamePage } from './exit-confirmation.js';
 import { bindDiagnosticSummary } from './diagnostic-summary.js';
-import { namedPreset, overrideQuality, selectKeys, toggles, loadQuality, qualityPreset, saveQuality, type GraphicsQuality } from './graphics-quality.js';
+import { applyQualityPreset, namedPreset, overrideQuality, selectKeys, toggles, loadQuality, qualityPreset, saveQuality, type GraphicsQuality } from './graphics-quality.js';
 import { serverPath } from './server-path.js';
 // The page around the game: login screen, layout splitters, connection banner.
 // UI text follows the language picked at login (the game's own text comes
 // from the server in the player's locale).
 
-import type { ServerMsg } from './protocol.js';
+import type { RebootMsg, ServerMsg } from './protocol.js';
 import { $, guardShellInput } from './dom.js';
 import { compositionGuard, isCompositionKey } from './input.js';
 import { loadMixerSettings, saveMixerSettings, type BackgroundAudio, type MixerSettings } from './sound.js';
@@ -2896,6 +2897,43 @@ export async function probeStatus({
   }
 }
 
+export function warmRejoinPlan(msg: RebootMsg, joined: number | null) {
+  const previous = msg.previous_boot ?? joined;
+  if (msg.warm !== true || !previous || !Number.isSafeInteger(previous) || previous < 0) return;
+  const bounded = (n: number | undefined, fallback: number) =>
+    typeof n === 'number' && Number.isFinite(n) ? Math.max(0,Math.min(1500,n)) : fallback;
+  return {previous, delay:bounded(msg.retry_after_ms,40) + Math.random()*bounded(msg.jitter_ms,250)};
+}
+
+/** One cancellable probe at a time. The hard deadline applies even during a slow fetch. */
+export function watchWarmRound(doc: Document, plan: {previous:number; delay:number}, ready: () => void, cold: () => void) {
+  const note = doc.createElement('div');
+  note.id = 'round-transition';
+  note.setAttribute('role','status');
+  note.textContent = locale.startsWith('zh') ? '正在切换到下一局…' : 'Switching to Next Round…';
+  note.style.cssText = 'position:absolute;top:5%;left:50%;transform:translateX(-50%);pointer-events:none;z-index:12;padding:9px 18px;border:1px solid #70ddff70;border-radius:20px;background:#091923ed;color:#d8f6ff;font:600 14px system-ui;white-space:nowrap;box-shadow:0 4px 16px #0006';
+  doc.getElementById('stage')?.append(note);
+  const controller = new AbortController();
+  const {signal} = controller;
+  const stop = () => {
+    clearTimeout(timer);
+    clearTimeout(deadline);
+    controller.abort();
+    note.remove();
+  };
+  const poll = async () => {
+    const status = await probeStatus({signal,timeoutMs:350}).catch(()=>null);
+    if (signal.aborted) return;
+    if (status && status.admissionOpen !== false && status.boot !== null && status.boot !== plan.previous) {
+      stop();
+      ready();
+    } else timer = setTimeout(poll,100);
+  };
+  let timer = setTimeout(poll,plan.delay);
+  const deadline = setTimeout(()=>{ stop(); cold(); },3000);
+  return stop;
+}
+
 type RecoveryReason = 'reconnecting' | 'rebooting' | 'bridge_busy' | 'gateway_reboot';
 export interface RecoverySnapshot {
   deadline: number;
@@ -3032,6 +3070,7 @@ let socketClosed = false;
 let joinedBoot: number | null = null;
 let bootProbe: AbortController | undefined;
 const RECOVERY_ATTEMPT_KEY = 'dmrun-recoveryAttempt';
+let stopWarm: (()=>void) | undefined;
 let recovery: Recovery | undefined;
 let countdown: ReturnType<typeof setInterval> | undefined;
 let entryNotice: ReturnType<typeof setTimeout> | undefined;
@@ -3049,6 +3088,8 @@ function rememberBoot() {
 }
 
 function cancelRecovery() {
+  stopWarm?.();
+  stopWarm = undefined;
   recovery?.cancel();
   recovery = undefined;
   recoveryStatus = undefined;
@@ -3167,14 +3208,31 @@ export function nameRefused(name: string, reason: string, message?: string) {
   }
 }
 
-export function serverRebooting() {
-  if (ending === 'reboot') return;
+export function serverRebooting(msg: RebootMsg = {t:'reboot'}, reconnect?: (previous: number)=>void) {
+  if (ending === 'reboot') return false;
   ending = 'reboot';
   clearTimeout(entryNotice);
   bootProbe?.abort();
   state = 'rebooting';
   protectGameExit(false);
-  beginRecovery(gateway ? 'gateway_reboot' : 'rebooting', 'rebooting');
+  const cold = () => beginRecovery(gateway ? 'gateway_reboot' : 'rebooting', 'rebooting');
+  const plan = warmRejoinPlan(msg,joinedBoot);
+  if (!plan) { cold(); return false; }
+  cancelRecovery();
+  bootProbe = undefined;
+  joinedBoot = plan.previous;
+  banner = undefined;
+  renderConnection();
+  stopWarm = watchWarmRound(document,plan,()=>{
+    stopWarm = undefined;
+    ending = null;
+    socketClosed = false;
+    gateway = false;
+    updateConnection('connecting_ws');
+    if (reconnect) reconnect(plan.previous);
+    else rejoin(player);
+  },cold);
+  return true;
 }
 
 export function replacedElsewhere(name: string) {
@@ -3314,7 +3372,15 @@ export interface DisplaySettings {
   pixelMovement: boolean; cameraSmoothing: boolean; clickRipples: boolean; interfaceMotion: boolean; performanceHud: boolean;
   developerMode: boolean;
 }
-export interface PlayerSettings { display: DisplaySettings; audio: MixerSettings; quality: GraphicsQuality }
+export interface GameplaySettings { movementPrediction: boolean; spatialAcoustics: boolean; occlusionStrength: number }
+function gameplaySettings(): GameplaySettings {
+  let saved: Partial<GameplaySettings> | undefined;
+  try { saved = JSON.parse(localStorage.getItem('dmrun-settings.gameplay') ?? '{}'); } catch { /* storage unavailable */ }
+  return { movementPrediction: saved?.movementPrediction !== false, spatialAcoustics: saved?.spatialAcoustics !== false,
+    occlusionStrength: Number.isFinite(saved?.occlusionStrength) ? Math.max(0, Math.min(1, saved!.occlusionStrength!)) : 1 };
+}
+
+export interface PlayerSettings { gameplay: GameplaySettings; display: DisplaySettings; audio: MixerSettings; quality: GraphicsQuality }
 
 const renderers: readonly RendererPreference[] = ['auto', 'webgpu', 'webgl', 'canvas'];
 const scalingModes: readonly MapScaling[] = ['fit', 'integer', 'pixel', 'stretch'];
@@ -3397,7 +3463,7 @@ export function playerSettings(): PlayerSettings {
   const profile = namedPreset(new URLSearchParams(globalThis.location?.search).get('graphics'));
   const display = loadDisplaySettings();
   const quality = profile ? qualityPreset(profile) : loadQuality(undefined, display.scaling);
-  return { display: { ...display, scaling: quality.scalingMode }, audio: loadMixerSettings(), quality };
+  return { display: { ...display, scaling: quality.scalingMode }, audio: loadMixerSettings(), gameplay: gameplaySettings(), quality };
 }
 
 const settingsListeners = new Set<(settings: PlayerSettings) => void>();
@@ -3455,7 +3521,7 @@ function refreshInputMode() {
   const active = document.activeElement;
   const mapOnlyPopup = !!active?.closest?.('.win[data-map-only="1"]') &&
     !active.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), iframe');
-  const inputMode: InputMode = document.querySelector('.modal, dialog[open], #player-settings[open]') ? 'window'
+  const inputMode: InputMode = document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open') ? 'window'
     : active?.closest('#cmd, #chat-pane iframe') ? 'chat'
     : !mapOnlyPopup && active?.closest('iframe, .win, .modal, [data-shell-control]') ? 'window' : mapInputMode;
   const pill = $('input-mode');
@@ -3482,6 +3548,7 @@ let performanceSample: PerformanceSample | undefined;
 
 export function setPerformanceSample(sample?: PerformanceSample) {
   performanceSample = sample;
+  updateDiagnostics();
   if (shellReady) renderPerformanceHud();
 }
 
@@ -3586,6 +3653,15 @@ function renderMetrics() {
 }
 
 let currentSettings: PlayerSettings;
+let gameOverlay: SettingsOverlay | undefined;
+let diagnostics: HTMLElement | undefined;
+export function gameSettingsOpen() { return gameOverlay?.isOpen === true; }
+function updateDiagnostics() {
+  if (!gameOverlay?.isOpen || !diagnostics) return;
+  const live = readSummary();
+  const fps = performanceSample ? Math.round(performanceSample.fps) + ' FPS' : '';
+  diagnostics.textContent = [live.renderer, fps, live.fallback, live.quic, live.audio].filter(Boolean).join(' · ');
+}
 let shellReady = false;
 let loginStatus: StatusProbe | null | undefined;
 let loginPoll: AbortController | undefined;
@@ -4350,7 +4426,18 @@ function renderSettings() {
   $<HTMLSelectElement>('renderer-pref').value = display.renderer;
   const quality = currentSettings.quality;
   $<HTMLSelectElement>('quality-preset').value = quality.preset;
-  for (const key of selectKeys) $<HTMLSelectElement>(key === 'scalingMode' ? 'map-scaling' : `quality-${key}`).value = quality[key];
+  for (const key of selectKeys) {
+    const select = $<HTMLSelectElement>(key === 'scalingMode' ? 'map-scaling' : `quality-${key}`);
+    if (key === 'resolutionScale' || key === 'fpsLimit') {
+      const value = quality[key];
+      if (select.options && !Array.from(select.options).some(option => option.value === value)) {
+        const option = document.createElement('option');
+        option.value = option.textContent = value;
+        select.append(option);
+      }
+    }
+    select.value = quality[key];
+  }
   for (const key of toggles) $<HTMLInputElement>(`quality-${key}`).checked = quality[key];
   $('renderer-note').hidden = display.renderer === activeRenderer;
   $<HTMLButtonElement>('apply-renderer').hidden = display.renderer === activeRenderer;
@@ -4429,6 +4516,7 @@ function setupPlayerControls() {
     if (input) input.onchange = () => setDisplay({ ...currentSettings.display, [key]: input.checked });
   }
   const setQuality = (quality: GraphicsQuality) => {
+    if (quality === currentSettings.quality) return;
     const url = new URL(location.href);
     if (url.searchParams.has('graphics')) {
       url.searchParams.delete('graphics');
@@ -4443,7 +4531,7 @@ function setupPlayerControls() {
   const preset = $<HTMLSelectElement>('quality-preset');
   preset.onchange = () => {
     const name = namedPreset(preset.value);
-    setQuality(name ? qualityPreset(name) : { ...currentSettings.quality, preset: 'custom' });
+    setQuality(name ? applyQualityPreset(currentSettings.quality, name) : { ...currentSettings.quality, preset: 'custom' });
   };
   for (const key of selectKeys) {
     const input = $<HTMLSelectElement>(key === 'scalingMode' ? 'map-scaling' : `quality-${key}`);
@@ -4458,7 +4546,7 @@ function setupPlayerControls() {
   document.addEventListener('keydown', e => {
     if (e.key !== 'Tab' || !banner?.action || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
         e.defaultPrevented || isCompositionKey(e) || (e.target !== $('view') && e.target !== document.body) ||
-        document.querySelector('.modal, dialog[open], #player-settings[open]')) return;
+        document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open')) return;
     e.preventDefault();
     $('toast-action').focus();
   });
@@ -4479,6 +4567,114 @@ function setupPlayerControls() {
     else void document.documentElement.requestFullscreen().catch(() => {});
   };
   const settings = $<HTMLDetailsElement>('player-settings');
+  const openSettings = () => {
+    if (!gameOverlay) {
+      const sections: Partial<Record<SettingsSectionFilter, HTMLElement[]>> = {};
+      const add = (tab: SettingsSectionFilter, ...ids: string[]) => {
+        sections[tab] = ids.map(id => {
+          const element = $(id);
+          const row = element.closest('label');
+          if (!row) return element;
+          row.className = element.getAttribute('type') === 'checkbox' ? 'dm-setting-check' : 'dm-setting-row';
+          return row;
+        });
+      };
+      add('display', 'renderer-pref', 'renderer-note', 'apply-renderer', 'quality-resolutionScale', 'quality-giQuality');
+      add('general', 'settings-session');
+      add('audio', 'air-absorption', 'smooth-gain');
+      add('input', 'pixel-movement', 'click-ripples');
+      add('gameplay', 'interface-motion');
+      add('telemetry', 'performance-hud-pref', 'gpu-diagnostics');
+      diagnostics = document.createElement('p');
+      diagnostics.id = 'game-diagnostics';
+      sections.telemetry!.push(diagnostics);
+      gameOverlay = new SettingsOverlay({
+        mount: document.body, isNative: false, locale,
+        webGame(section, card) {
+          const rows = sections[section];
+          if (!rows || !rows.length || rows[0].parentElement === card) return;
+          if (section === 'display') card.prepend(...rows);
+          else card.append(...rows);
+        },
+        callbacks: {
+          onSaveSsoProviders() {}, onSaveDirectoryMirrors() {}, onSetTelemetryStream() {},
+          onThemeChange: setShellTheme,
+          onLocaleChange(next) {
+            const live = $<HTMLSelectElement>('live-locale');
+            live.value = next;
+            live.dispatchEvent(new window.Event('change'));
+          },
+          onUpdateSettings(patch) {
+            const p = patch as Partial<SettingsOverlayState>;
+            const audio = p.audio;
+            const r = p.render;
+            const gameplay = { ...currentSettings.gameplay };
+            if (p.movementPrediction !== undefined) gameplay.movementPrediction = p.movementPrediction;
+            if (audio?.spatialAcoustics !== undefined) gameplay.spatialAcoustics = audio.spatialAcoustics;
+            if (audio?.occlusionStrength !== undefined) gameplay.occlusionStrength = audio.occlusionStrength;
+            if (audio || p.movementPrediction !== undefined) {
+              try { localStorage.setItem('dmrun-settings.gameplay', JSON.stringify(gameplay)); } catch { /* storage unavailable */ }
+              currentSettings = { ...currentSettings, gameplay };
+              if (!audio) notifySettings();
+            }
+            if (audio) {
+              const next = { ...currentSettings.audio };
+              for (const bus of ['master', 'music', 'sfx', 'ambience'] as const)
+                if (audio[bus] !== undefined) next[bus] = audio[bus];
+              next.background = audio.backgroundAudio ?? next.background;
+              next.muted = audio.muted ?? next.muted;
+              setAudio(next);
+            }
+            if (p.uiScale !== undefined || p.developerMode !== undefined || p.preferBinaryView !== undefined ||
+                r?.smoothCamera !== undefined || r?.fogOfWar !== undefined) {
+              const d = currentSettings.display;
+              setDisplay({ ...d, uiScale: p.uiScale === undefined ? d.uiScale : normalizeUiScale(Math.round(p.uiScale * 100)),
+                developerMode: p.developerMode ?? d.developerMode, preferBinaryView: p.preferBinaryView ?? d.preferBinaryView,
+                cameraSmoothing: r?.smoothCamera ?? d.cameraSmoothing, sightShade: r?.fogOfWar ?? d.sightShade });
+            }
+            if (r) {
+              const name = namedPreset(r.preset);
+              let q = name ? applyQualityPreset(currentSettings.quality, name) : currentSettings.quality;
+              if (!name) {
+                for (const key of ['antiAliasing', 'sharpening', 'bloom', 'tonemap', 'smoothLighting', 'giIntensity', 'dustDensity',
+                  'hidpiMaptext', 'atmosphere', 'reducePlaneFilters'] as const) q = overrideQuality(q, key, r[key]);
+                q = overrideQuality(q, 'scalingMode', r.mapScaling);
+                q = overrideQuality(q, 'gi2d', r.radianceCascades);
+                q = overrideQuality(q, 'volumetric', r.volumetricBeams ?? r.volumetric_beams);
+                if (r.vsync !== undefined || r.maxFps !== undefined)
+                  q = overrideQuality(q, 'fpsLimit', r.vsync ? 'vsync' : r.maxFps ? String(r.maxFps) : 'uncapped');
+              }
+              setQuality(q);
+            }
+          },
+          onClose: refreshInputMode,
+        },
+      });
+    }
+    const { display: d, audio, gameplay, quality: q } = currentSettings;
+    gameOverlay.applySettingsState({
+      locale, themeMode: activeShellThemeMode, uiScale: d.uiScale / 100, developerMode: d.developerMode,
+      movementPrediction: gameplay.movementPrediction, preferBinaryView: d.preferBinaryView,
+      render: { ...q, resolutionScale: parseFloat(q.resolutionScale) / 100 || 1, smoothCamera: d.cameraSmoothing,
+        fogOfWar: d.sightShade, radianceCascades: q.gi2d, vsync: q.fpsLimit === 'vsync', maxFps: Number(q.fpsLimit) || 0 },
+      audio: { ...audio, backgroundAudio: audio.background, spatialAcoustics: gameplay.spatialAcoustics,
+        occlusionStrength: gameplay.occlusionStrength },
+    });
+    gameOverlay.open();
+    updateDiagnostics();
+    refreshInputMode();
+  };
+  settings.querySelector('summary')?.addEventListener('click', event => {
+    event.preventDefault();
+    openSettings();
+  });
+  document.addEventListener('keydown', e => {
+    if (!isSettingsShortcut(e) || document.querySelector('.modal, dialog[open], .dm-cselect-menu')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (gameOverlay?.isOpen) gameOverlay.close();
+    else openSettings();
+  }, true);
   const composing = compositionGuard(settings);
   settings.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || composing(e) || !settings.open) return;
@@ -4505,7 +4701,7 @@ function setupPlayerControls() {
   renderSettings();
 }
 
-type SummaryReader = () => { renderer?: string; requested?: string; fallback?: string; audio?: string };
+type SummaryReader = () => { renderer?: string; requested?: string; fallback?: string; audio?: string; quic?: string };
 let readSummary: SummaryReader = () => ({});
 export function setSummaryReader(reader: SummaryReader) { readSummary = reader; }
 

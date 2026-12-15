@@ -45,7 +45,7 @@ impl Parser<'_> {
             self.advance();
             let mut vars = self.parse_var_list(true);
             if vars.len() == 1 {
-                Statement::Var(Box::new(vars.remove(0)))
+                Statement::Var(Box::new(vars.pop().unwrap()))
             } else {
                 Statement::Vars(vars.into_boxed_slice())
             }
@@ -285,7 +285,7 @@ impl Parser<'_> {
             if vars.is_empty() {
                 None
             } else if vars.len() == 1 {
-                Some(Box::new(Statement::Var(Box::new(vars.remove(0)))))
+                Some(Box::new(Statement::Var(Box::new(vars.pop().unwrap()))))
             } else {
                 Some(Box::new(Statement::Vars(vars.into_boxed_slice())))
             }
@@ -485,7 +485,7 @@ impl Parser<'_> {
         // `break` exiting this switch, and `continue` targeting enclosing loops).
         self.c_switch_counter += 1;
         let switch_label = format!("__cswitch_{}", self.c_switch_counter);
-        let mut dispatch_cases = Vec::new();
+        let mut dispatch_cases = Vec::with_capacity(arms.len());
         let mut dispatch_default = None;
         let mut outer_stmts = Vec::with_capacity(arms.len() * 2 + 1);
         let mut arm_sections = Vec::with_capacity(arms.len());

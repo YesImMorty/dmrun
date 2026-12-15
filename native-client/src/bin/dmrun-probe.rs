@@ -1039,7 +1039,7 @@ fn run_probe(args: CliArgs) -> Result<ProbeReport, String> {
                     log(&format!("Session denied: {detail}"));
                     denied_reason = Some(detail);
                 }
-                SessionEvent::Reboot => {
+                SessionEvent::Reboot(_) => {
                     log("Server sent reboot event");
                 }
                 SessionEvent::Replaced => {
@@ -1064,6 +1064,7 @@ fn run_probe(args: CliArgs) -> Result<ProbeReport, String> {
                 | SessionEvent::Winget(_)
                 | SessionEvent::ViewEdge { .. }
                 | SessionEvent::MapFormat(_)
+                | SessionEvent::PovKeyframe(_)
                 | SessionEvent::RawUiPacket(_) => {}
             }
         }
@@ -1225,8 +1226,8 @@ fn run_probe(args: CliArgs) -> Result<ProbeReport, String> {
                 }
             }
 
-            let _ = prediction.predict_move(chosen_dir, now_ms);
-            ws.send(ClientPacket::Move { dir: chosen_dir });
+            let seq = prediction.issue_move(chosen_dir, now_ms);
+            ws.send(ClientPacket::Move { dir: chosen_dir, seq });
             prediction_moves_sent += 1;
             movement_dirs_nesw[chosen_idx] += 1;
             last_move_at = Some(now);

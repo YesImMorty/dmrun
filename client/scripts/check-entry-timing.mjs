@@ -404,18 +404,14 @@ async function checkGame(page, native, zoom, firstMap) {
   await capture(page, label + '-chat');
   await page.keyboard.press('Escape');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'view');
-  if (native) {
-    await page.locator('#gtb-settings').press('Enter');
-    await visibleControls(page, label + '-settings', { '#dm-settings-close': 'button' });
-    await page.keyboard.press('Escape');
-    assert.equal(await page.evaluate(() => document.activeElement.id), 'gtb-settings');
-  } else {
-    const toggle = page.locator('#player-settings summary');
-    await toggle.press('Enter');
-    await visibleControls(page, label + '-settings', { '#volume-master': 'slider', '#mute-all': 'checkbox' });
-    await toggle.press('Enter');
-    assert.equal(await page.locator('#player-settings').evaluate((el) => el.open), false);
-  }
+  const toggle = page.locator(native ? '#gtb-settings' : '#player-settings summary');
+  await toggle.press('Enter');
+  await visibleControls(page, label + '-settings', { '#dm-settings-close': 'button' });
+  await page.locator('[data-settings-tab="audio"]').press('Enter');
+  await visibleControls(page, label + '-audio', { '#dm-opt-vol-master': 'slider', '#dm-opt-mute': 'checkbox' });
+  await page.keyboard.press('Escape');
+  assert.ok(await toggle.evaluate(el => el === document.activeElement));
+  await page.locator('#dm-settings-overlay').waitFor({ state:'hidden' });
 }
 
 async function inspect(browser) {

@@ -1,3 +1,4 @@
+import { replayBrowser } from './replay-browser.js';
 // Unified DMRun Launcher UI — powers BOTH:
 //   1. Native Desktop Launcher inside native-client's transparent WebView (via NativeLauncherAdapter)
 //   2. Standalone Web Launcher deployed to Cloudflare Workers on dmrun.org
@@ -619,7 +620,7 @@ export class LauncherApp {
 
   selectTab(tab: LauncherTab): void {
     const isHostAlias = tab === 'host';
-    const resolved: LauncherTab = this.adapter.mode === 'web'
+    const resolved: LauncherTab = tab === 'replays' ? tab : this.adapter.mode === 'web'
       ? (tab === 'download' ? 'download' : (tab === 'features' || tab === 'studio' || isHostAlias) ? 'features' : 'home')
       : (tab === 'download' ? 'home' : (tab === 'features' || tab === 'studio' || isHostAlias) ? 'studio' : tab);
     const nextSubView: 'hub' | 'local' | 'host' = isHostAlias
@@ -1547,7 +1548,7 @@ export class LauncherApp {
   }
 
   private isHomeTab(): boolean {
-    if (this.embeddedStudio) return false;
+    if (this.embeddedStudio || this.tab === 'replays') return false;
     return this.adapter.mode === 'web'
       ? (this.tab !== 'download' && this.tab !== 'features')
       : this.tab === 'home';
@@ -1887,6 +1888,7 @@ export class LauncherApp {
           { id: 'sites', label: 'tabSites', icon: ICONS.sites },
           { id: 'studio', label: 'tabStudio', icon: ICONS.studio },
         ];
+    tabs.push({id:'replays',label:'tabReplays',icon:ICONS.play});
     for (const item of tabs) {
       const btn = this.doc.createElement('button');
       btn.type = 'button';
@@ -2268,7 +2270,8 @@ export class LauncherApp {
 
     const wrap = this.doc.createElement('div');
     wrap.className = 'dm-lwrap';
-    if (this.adapter.mode === 'web') {
+    if (this.tab === 'replays') replayBrowser(wrap,this.adapter);
+    else if (this.adapter.mode === 'web') {
       if (this.tab === 'download') this.renderWebDownloadTab(wrap);
       else this.renderWebFeaturesTab(wrap);
     } else {
@@ -2727,6 +2730,8 @@ export class LauncherApp {
       case 'linux-deb': return this.t('osLinuxDeb');
       case 'linux-rpm': return this.t('osLinuxRpm');
       case 'linux': return this.t('osLinux');
+      case 'macos': return 'macOS';
+      case 'unknown': return '—';
       default: return this.t('osWindows');
     }
   }

@@ -213,23 +213,23 @@ impl Vm {
 
         if !custom_bounds {
             if let Some(old) = old {
-                if !self.call_proc(Value::Ref(old), "Exit", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?.truthy() {
+                if !self.call_proc_pos(Value::Ref(old), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
                     return Ok(Value::bool(false));
                 }
             }
         } else if let Some(old_id) = old.filter(|_| !old_is_turf) {
-            if !self.call_proc(Value::Ref(old_id), "Exit", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?.truthy() {
+            if !self.call_proc_pos(Value::Ref(old_id), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
                 return Ok(Value::bool(false));
             }
         } else {
             for &t in &left_turfs {
-                if !self.call_proc(Value::Ref(t), "Exit", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?.truthy() {
+                if !self.call_proc_pos(Value::Ref(t), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
                     return Ok(Value::bool(false));
                 }
             }
         }
         if let (true, Some(a)) = (area_change, old_area) {
-            if !self.call_proc(Value::Ref(a), "Exit", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?.truthy() {
+            if !self.call_proc_pos(Value::Ref(a), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
                 return Ok(Value::bool(false));
             }
         }
@@ -243,7 +243,7 @@ impl Vm {
         let mut fallback_obstacles: Vec<ObjId> = Vec::new();
         let mut checked_overlaps: Vec<ObjId> = Vec::new();
         if !new_is_turf {
-            enter_ok = self.call_proc(Value::Ref(new), "Enter", vec![(None, me.clone()), (None, old_v.clone())], usr.clone())?.truthy();
+            enter_ok = self.call_proc_pos(Value::Ref(new), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
             let prev = self.last_obstacle.take();
             if !enter_ok {
                 if let Some(b) = prev {
@@ -260,7 +260,7 @@ impl Vm {
             let target_slice: &[ObjId] = if custom_bounds { &entered_turfs } else { std::slice::from_ref(&new) };
             let custom_cross = if has_multi { self.overridden("Cross") } else { false };
             for &t in target_slice {
-                let t_ok = self.call_proc(Value::Ref(t), "Enter", vec![(None, me.clone()), (None, old_v.clone())], usr.clone())?.truthy();
+                let t_ok = self.call_proc_pos(Value::Ref(t), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
                 let prev = self.last_obstacle.take();
                 if !t_ok {
                     enter_ok = false;
@@ -300,7 +300,7 @@ impl Vm {
                             continue;
                         }
                         let ok = if custom_cross {
-                            self.call_proc(Value::Ref(o), "Cross", vec![(None, me.clone())], usr.clone())?.truthy()
+                            self.call_proc_pos(Value::Ref(o), sym::CROSS_PROC, "Cross", std::slice::from_ref(&me), usr.clone())?.truthy()
                         } else {
                             !(self.is_dense(o) && self.is_dense(id))
                         };
@@ -313,7 +313,7 @@ impl Vm {
             }
             if enter_ok {
                 if let (true, Some(a)) = (area_change, new_area) {
-                    enter_ok = self.call_proc(Value::Ref(a), "Enter", vec![(None, me.clone()), (None, old_v.clone())], usr.clone())?.truthy();
+                    enter_ok = self.call_proc_pos(Value::Ref(a), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
                     if let Some(prev) = self.last_obstacle.take() {
                         if !enter_ok {
                             self.push_bumped_unique(&mut obstacles, prev);
@@ -325,10 +325,10 @@ impl Vm {
         }
         if !enter_ok {
             for b in obstacles {
-                self.call_proc(me.clone(), "Bump", vec![(None, Value::Ref(b))], usr.clone())?;
+                self.call_proc_pos(me.clone(), sym::BUMP_PROC, "Bump", &[Value::Ref(b)], usr.clone())?;
             }
             for b in fallback_obstacles {
-                self.call_proc(me.clone(), "Bump", vec![(None, Value::Ref(b))], usr.clone())?;
+                self.call_proc_pos(me.clone(), sym::BUMP_PROC, "Bump", &[Value::Ref(b)], usr.clone())?;
             }
             return Ok(Value::bool(false));
         }
@@ -342,7 +342,9 @@ impl Vm {
             _ => false,
         };
         let has_multi = !self.ext.bound_locs.is_empty();
-        let left: Vec<ObjId> = if !custom_bounds {
+        let left: Vec<ObjId> = if !self.overridden("Uncrossed") {
+            Vec::new()
+        } else if !custom_bounds {
             old.filter(|o| turf_xyz(self, Some(*o)).is_some())
                 .map(|o| {
                     let mut list = self.movables_in(o, id);
@@ -391,40 +393,38 @@ impl Vm {
         }
         if !custom_bounds {
             if let Some(old) = old {
-                self.call_proc(Value::Ref(old), "Exited", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?;
+                self.call_proc_pos(Value::Ref(old), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
             }
         } else if let Some(old_id) = old.filter(|_| !old_is_turf) {
-            self.call_proc(Value::Ref(old_id), "Exited", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?;
+            self.call_proc_pos(Value::Ref(old_id), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
         } else {
             for &t in &left_turfs {
-                self.call_proc(Value::Ref(t), "Exited", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?;
+                self.call_proc_pos(Value::Ref(t), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
             }
         }
         if let (true, Some(a)) = (area_change && old_area != Some(new), old_area) {
-            self.call_proc(Value::Ref(a), "Exited", vec![(None, me.clone()), (None, Value::Ref(new))], usr.clone())?;
+            self.call_proc_pos(Value::Ref(a), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
         }
-        if self.overridden("Uncrossed") {
-            for o in left {
-                self.call_proc(Value::Ref(o), "Uncrossed", vec![(None, me.clone())], usr.clone())?;
-            }
+        for o in left {
+            self.call_proc_pos(Value::Ref(o), sym::UNCROSSED_PROC, "Uncrossed", std::slice::from_ref(&me), usr.clone())?;
         }
         if !custom_bounds || !new_is_turf {
-            self.call_proc(Value::Ref(new), "Entered", vec![(None, me.clone()), (None, old_v.clone())], usr.clone())?;
+            self.call_proc_pos(Value::Ref(new), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v.clone()], usr.clone())?;
         } else {
             for &t in &entered_turfs {
-                self.call_proc(Value::Ref(t), "Entered", vec![(None, me.clone()), (None, old_v.clone())], usr.clone())?;
+                self.call_proc_pos(Value::Ref(t), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v.clone()], usr.clone())?;
             }
         }
         if let (true, Some(a)) = (area_change, new_area) {
-            self.call_proc(Value::Ref(a), "Entered", vec![(None, me.clone()), (None, old_v)], usr.clone())?;
+            self.call_proc_pos(Value::Ref(a), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v], usr.clone())?;
         }
         if let Some(list) = crossed_list {
             for o in list {
-                self.call_proc(Value::Ref(o), "Crossed", vec![(None, me.clone())], usr.clone())?;
+                self.call_proc_pos(Value::Ref(o), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
             }
         } else if self.overridden("Crossed") && new_is_turf {
             for o in self.movables_in(new, id) {
-                self.call_proc(Value::Ref(o), "Crossed", vec![(None, me.clone())], usr.clone())?;
+                self.call_proc_pos(Value::Ref(o), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
             }
         }
         Ok(Value::Num(pixel_move.map_or_else(

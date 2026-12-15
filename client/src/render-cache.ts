@@ -38,23 +38,32 @@ const opKeyCache = new WeakMap<object, string>();
 /** Numeric timeline slots retain their identity between samples. */
 export function invalidateOpKey(op: object): void { opKeyCache.delete(op); }
 
-/** Native serialization walks each DrawOp shape once. Sequence is reflected in
+/** The cache walks each DrawOp shape once. Sequence is reflected in
  * the ordered plane slots and is independent of the appearance itself. */
 export function drawOpKey(op: object): string {
   let key = opKeyCache.get(op);
   if (key === undefined) {
-    key = JSON.stringify({ ...op, seq: undefined });
+    const out: string[] = [];
+    appendObjectKey(op as Record<string,unknown>, out);
+    key = out.join('');
     opKeyCache.set(op, key);
   }
   return key;
 }
 
+const escapes: Record<string, string> = {
+  '"': '\\"', '\\': '\\\\', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t',
+};
+function escapeChar(ch: string): string {
+  return escapes[ch] ?? '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0');
+}
+
 function encodePrimitiveString(s: string): string {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c === 34 || c === 92 || c < 32) return JSON.stringify(s);
+  // Unicode mode leaves valid pairs intact and escapes lone surrogates.
+  if (/["\\\x00-\x1f\ud800-\udfff]/u.test(s)) {
+    s = s.replace(/["\\\x00-\x1f\ud800-\udfff]/gu, escapeChar);
   }
-  return `"${s}"`;
+  return '"' + s + '"';
 }
 
 function appendKey(value: unknown, out: string[]): void {
@@ -159,7 +168,7 @@ export class RenderRevisions {
       for (let i = 0; i < srcLen; i++) (srcRevs as number[])[i] = visit(node.sources[i]);
       active.delete(id);
       const isStr = typeof node.local === 'string';
-      const local = isStr ? (node.local as string) : JSON.stringify(node.local);
+      const local = isStr ? (node.local as string) : cacheKey(node.local);
       let entry = this.entries.get(id);
       let same = !!entry && entry.isStr === isStr && entry.local === local && entry.sourceIds.length === srcLen;
       if (same && entry) {

@@ -3,10 +3,13 @@
 //!
 //! Ready for `?view=bin` over WebSocket binary frames and `view-quic` datagrams/streams.
 //! Uses lazy per-`WireRow` `OnceLock<Box<CachedWireBinary>>` + zero-copy `BorrowedViewFrame`
-//! so repeated viewers and ticks perform zero JSON parsing and zero `String`/`BinaryApp` clones.
-#![allow(dead_code)]
+//! so viewers share parsed appearances and only slot collisions require private layer copies.
+#[cfg(test)]
+use dmrun_protocol::binary_view::{encode_chunk_rows, AppRef, BinaryAtomRow};
 
 use std::sync::{atomic::{AtomicU64, Ordering}, LazyLock, OnceLock};
+
+mod appearance;
 
 static EMPTY_BINARY_APP: LazyLock<BinaryApp> = LazyLock::new(BinaryApp::default);
 static DMRB_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -20,7 +23,7 @@ fn dmrb_warn(kind: &str, id: ObjId, detail: &str) {
 }
 
 use dmrun_protocol::binary_view::{
-    self, app_from_json, encode_chunk_rows, encode_view_frame_borrowed, AppRef, BinaryApp, BinaryAtomRow,
+    self, encode_view_frame_borrowed, BinaryApp,
     BinaryMoveTrace, BinaryPoseDelta, BitMask, BorrowedAppRef, BorrowedAppTableDef, BorrowedAtomRow,
     BorrowedScreenRow, BorrowedViewFrame, EncodeOptions, ImageAttachment, LayerRef, OrderOp, OrderUpdate,
     ViewExtras, ViewHeader, APP_SLOTS, LAYER_SLOTS,
@@ -34,6 +37,7 @@ use super::*;
 pub(super) struct CachedWireBinary {
     kind: CachedRowKind,
     app: OnceLock<Option<BinaryApp>>,
+    layers: OnceLock<Option<Box<LayerTemplate>>>,
 }
 
 enum CachedRowKind {
@@ -65,7 +69,7 @@ impl CachedWireBinary {
             },
             None => CachedRowKind::Invalid,
         };
-        Self { kind, app: OnceLock::new() }
+        Self { kind, app: OnceLock::new(), layers: OnceLock::new() }
     }
 
     fn from_screen_row(row: &WireRow) -> Self {
@@ -76,7 +80,7 @@ impl CachedWireBinary {
             },
             None => CachedRowKind::Invalid,
         };
-        Self { kind, app: OnceLock::new() }
+        Self { kind, app: OnceLock::new(), layers: OnceLock::new() }
     }
 
     #[inline]
@@ -84,8 +88,7 @@ impl CachedWireBinary {
         self.app
             .get_or_init(|| {
                 let appearance = row.json.get(row.appearance.clone())?;
-                let val: serde_json::Value = serde_json::from_str(appearance).ok()?;
-                app_from_json(&val).ok()
+                appearance::parse(appearance)
             })
             .as_ref()
     }
@@ -109,6 +112,7 @@ impl BinaryClientState {
 
 /// Per-eye and fog-of-war metadata attached to a binary view frame.
 pub(super) struct BinaryViewExtras<'a> {
+    pub ext2: Option<&'a ViewExtras>,
     pub eye: Eye,
     pub time: Option<f32>,
     pub edge_guard: &'a crate::fast::HashSet<ObjId>,
@@ -317,69 +321,45 @@ fn parse_screen_row_envelope(row: &WireRow) -> Option<(String, String)> {
     parse_screen_row_envelope_fast(row).or_else(|| parse_screen_row_envelope_fallback(row))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compress_layers_for_client(
-    base: &BinaryApp,
-    dict: &dictionary::Dictionary,
-    known_l: &mut Vec<dictionary::Tag>,
-    layer_slot_touched: &mut [bool; LAYER_SLOTS],
-    inline_layer_dirty: &[bool; LAYER_SLOTS],
-    deferred_layer_defs: &mut Vec<(u16, BinaryApp)>,
-    collided_layers: &mut Vec<u16>,
-) -> (Option<BinaryApp>, bool) {
-    if base.overlays.is_none() && base.underlays.is_none() {
-        return (None, false);
-    }
-    if known_l.is_empty() {
-        known_l.resize(LAYER_SLOTS, [0, 0]);
-    }
-    let mut app = base.clone();
-    let mut any_compressed = false;
-    let mut touched_dirty_layer = false;
-    let mut compress_list = |list: &mut [LayerRef]| {
-        for item in list.iter_mut() {
-            if let LayerRef::Inline(inner) = item {
-                let s = binary_view::app_to_json(inner).to_string();
-                if (24..=2048).contains(&s.len()) {
-                    let st = dict.layer_slot_tag(&s);
-                    let lslot = usize::from(st.slot);
-                    debug_assert!(lslot < LAYER_SLOTS);
-                    any_compressed = true;
-                    if inline_layer_dirty[lslot] {
-                        touched_dirty_layer = true;
-                    }
-                    if known_l[lslot] == st.tag {
-                        layer_slot_touched[lslot] = true;
-                        *item = LayerRef::Slot(lslot as u16);
-                    } else {
-                        known_l[lslot] = st.tag;
-                        let owned = std::mem::take(inner);
-                        if !layer_slot_touched[lslot] {
-                            layer_slot_touched[lslot] = true;
-                            deferred_layer_defs.push((lslot as u16, *owned));
-                            *item = LayerRef::Slot(lslot as u16);
-                        } else {
-                            collided_layers.push(lslot as u16);
-                            *item = LayerRef::Define(lslot as u16, owned);
-                        }
-                    }
+/// The typical viewer either knows a layer or can receive its definition
+/// before any rows. In both cases the same slot-only template can be borrowed.
+struct LayerTemplate {
+    app: BinaryApp,
+    bindings: Vec<(bool, usize, dictionary::SlotTag)>,
+}
+
+impl LayerTemplate {
+    fn build(base: &BinaryApp, dict: &dictionary::Dictionary) -> Option<Box<Self>> {
+        let mut bindings = Vec::new();
+        let mut lists = [(false, &base.overlays), (true, &base.underlays)];
+        if base.underlays_before_overlays { lists.reverse(); }
+        for (underlay, list) in lists {
+            for (index, layer) in list.iter().flatten().enumerate() {
+                let LayerRef::Inline(inner) = layer else { continue };
+                // Keep the canonical JSON tag used by the shared collision protocol.
+                let key = binary_view::app_to_json(inner).to_string();
+                if (24..=2048).contains(&key.len()) {
+                    bindings.push((underlay, index, dict.layer_slot_tag(&key)));
                 }
             }
         }
-    };
-    if app.underlays_before_overlays {
-        if let Some(u) = app.underlays.as_mut() { compress_list(u); }
-        if let Some(o) = app.overlays.as_mut() { compress_list(o); }
-    } else {
-        if let Some(o) = app.overlays.as_mut() { compress_list(o); }
-        if let Some(u) = app.underlays.as_mut() { compress_list(u); }
+        if bindings.is_empty() { return None; }
+        let mut app = base.clone();
+        for &(underlay, index, tag) in &bindings {
+            Self::list(&mut app, underlay)[index] = LayerRef::Slot(tag.slot);
+        }
+        Some(Box::new(Self { app, bindings }))
     }
-    (any_compressed.then_some(app), touched_dirty_layer)
+
+    fn list(app: &mut BinaryApp, underlay: bool) -> &mut [LayerRef] {
+        if underlay { app.underlays.as_mut().unwrap() } else { app.overlays.as_mut().unwrap() }
+    }
 }
 
 /// Pre-encode a 16×16 spatial chunk's immutable `Handle`s into compact standalone `DMRB` chunk bytes
 /// (relative to chunk origin `(origin_x, origin_y)`, referencing deterministic `u16` appearance slots).
-pub(super) fn encode_chunk_handles(
+#[cfg(test)]
+fn encode_chunk_handles(
     origin_x: i32,
     origin_y: i32,
     handles: &[Handle],
@@ -421,12 +401,6 @@ enum DeferredRef<'a> {
     DefineCached(u16, &'a BinaryApp),
     DefineOwned(u16, usize),
     InlineCached(&'a BinaryApp),
-    InlineOwned(usize),
-}
-
-enum DeferredDef<'a> {
-    Cached(u16, &'a BinaryApp),
-    Owned(u16, usize),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,8 +412,8 @@ fn resolve_deferred<'a>(
     slot_touched: &mut [bool; APP_SLOTS],
     layer_slot_touched: &mut [bool; LAYER_SLOTS],
     inline_layer_dirty: &mut [bool; LAYER_SLOTS],
-    deferred_layer_defs: &mut Vec<(u16, BinaryApp)>,
-    deferred_defs: &mut Vec<DeferredDef<'a>>,
+    layer_defs: &mut Vec<BorrowedAppTableDef<'a>>,
+    app_defs: &mut Vec<BorrowedAppTableDef<'a>>,
     owned_apps: &mut Vec<BinaryApp>,
     use_dict: bool,
 ) -> Option<DeferredRef<'a>> {
@@ -456,45 +430,44 @@ fn resolve_deferred<'a>(
     }
     let base_app = cached.parsed_app(row)?;
     state.known_appearances[slot] = st.tag;
-    let mut collided_layers = Vec::new();
-    let (custom_idx, touched_dirty_layer) = if appearance.len() >= 256 {
-        let (custom, dirty) = compress_layers_for_client(
-            base_app,
-            dict,
-            &mut state.known_layers,
-            layer_slot_touched,
-            inline_layer_dirty,
-            deferred_layer_defs,
-            &mut collided_layers,
-        );
-        let idx = custom.map(|a| {
-            let idx = owned_apps.len();
-            owned_apps.push(a);
-            idx
-        });
-        (idx, dirty)
-    } else {
-        (None, false)
-    };
-    // Section 3 (`app_defs`) executes before Section 4 (`atoms`) and Section 6 (`screen`).
-    // Never hoist an appearance that carries inline `LayerRef::Define` mutations (`!collided_layers.is_empty()`),
-    // otherwise its layer writes would clobber `layerSlots[lslot]` before earlier inline atom rows read it.
-    if !slot_touched[slot] && !touched_dirty_layer && collided_layers.is_empty() {
-        slot_touched[slot] = true;
-        match custom_idx {
-            Some(idx) => deferred_defs.push(DeferredDef::Owned(st.slot, idx)),
-            None => deferred_defs.push(DeferredDef::Cached(st.slot, base_app)),
+    let mut app = base_app;
+    let mut inline = std::mem::replace(&mut slot_touched[slot], true);
+    let mut private = None;
+    if appearance.len() >= 256 && (base_app.overlays.is_some() || base_app.underlays.is_some()) {
+        if let Some(template) = cached.layers.get_or_init(|| LayerTemplate::build(base_app, dict)) {
+            app = &template.app;
+            if state.known_layers.is_empty() {
+                state.known_layers.resize(LAYER_SLOTS, [0, 0]);
+            }
+            for &(underlay, index, tag) in &template.bindings {
+                let i = usize::from(tag.slot);
+                inline |= inline_layer_dirty[i];
+                let touched = std::mem::replace(&mut layer_slot_touched[i], true);
+                if state.known_layers[i] == tag.tag { continue; }
+                state.known_layers[i] = tag.tag;
+                let list = if underlay { &base_app.underlays } else { &base_app.overlays };
+                let LayerRef::Inline(inner) = &list.as_ref().unwrap()[index] else { unreachable!() };
+                if !touched {
+                    layer_defs.push(BorrowedAppTableDef { slot: tag.slot, app: inner });
+                } else {
+                    // Hoisting an overwrite would change earlier rows. Keep the
+                    // definition in wire order and pin subsequent users inline.
+                    inline_layer_dirty[i] = true;
+                    let copy = private.get_or_insert_with(|| app.clone());
+                    LayerTemplate::list(copy, underlay)[index] = LayerRef::Define(tag.slot, inner.clone());
+                }
+            }
         }
+    }
+    if let Some(copy) = private {
+        let idx = owned_apps.len();
+        owned_apps.push(copy);
+        Some(DeferredRef::DefineOwned(st.slot, idx))
+    } else if inline {
+        Some(DeferredRef::DefineCached(st.slot, app))
+    } else {
+        app_defs.push(BorrowedAppTableDef { slot: st.slot, app });
         Some(DeferredRef::Slot(st.slot))
-    } else {
-        slot_touched[slot] = true;
-        for lslot in collided_layers {
-            inline_layer_dirty[usize::from(lslot)] = true;
-        }
-        match custom_idx {
-            Some(idx) => Some(DeferredRef::DefineOwned(st.slot, idx)),
-            None => Some(DeferredRef::DefineCached(st.slot, base_app)),
-        }
     }
 }
 
@@ -505,41 +478,53 @@ fn to_app_ref<'a>(d: DeferredRef<'a>, owned: &'a [BinaryApp]) -> BorrowedAppRef<
         DeferredRef::DefineCached(s, a) => BorrowedAppRef::Define(s, a),
         DeferredRef::DefineOwned(s, i) => BorrowedAppRef::Define(s, &owned[i]),
         DeferredRef::InlineCached(a) => BorrowedAppRef::Inline(a),
-        DeferredRef::InlineOwned(i) => BorrowedAppRef::Inline(&owned[i]),
     }
 }
 
-/// Parallel-safe, zero-allocation server encoder translating `WireSeq`/`WireRef` directly into a `DMRB` v1 packet.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(super) unsafe fn encode_wire_binary(
-    header: Header,
-    icon_size: (u16, u16),
-    atoms: WireSeq,
-    screen: WireSeq,
-    delta: Option<(&[WireRef], &[WireRef])>,
-    atom_order: OrderUpdate,
-    screen_order: OrderUpdate,
-    poses: &[PoseDelta],
-    extras_in: BinaryViewExtras<'_>,
-    dict: &dictionary::Dictionary,
-    state: &mut BinaryClientState,
-    opts: EncodeOptions,
-) -> Vec<u8> {
-    encode_wire_binary_with_anim(
-        header,
-        icon_size,
-        atoms,
-        screen,
-        delta,
-        atom_order,
-        screen_order,
-        poses,
-        extras_in,
-        None,
-        dict,
-        state,
-        opts,
-    )
+type RawRow<'a> = (&'a WireRow, &'a CachedWireBinary, DeferredRef<'a>);
+
+#[derive(Default)]
+struct WireScratch<'a> {
+    owned: Vec<BinaryApp>,
+    worlds: Vec<RawRow<'a>>,
+    screens: Vec<RawRow<'a>>,
+    layer_defs: Vec<BorrowedAppTableDef<'a>>,
+    app_defs: Vec<BorrowedAppTableDef<'a>>,
+    atoms: Vec<BorrowedAtomRow<'a>>,
+    screen: Vec<BorrowedScreenRow<'a>>,
+    poses: Vec<BinaryPoseDelta>,
+    guard: Vec<u32>,
+}
+
+thread_local! {
+    static WIRE_SCRATCH: std::cell::RefCell<WireScratch<'static>> = Default::default();
+}
+
+impl WireScratch<'_> {
+    fn into_empty(mut self) -> WireScratch<'static> {
+        self.poses.clear();
+        self.guard.clear();
+        // Only the allocation crosses frames. Empty each borrowed vector
+        // before widening its lifetime. A panic simply drops the local buffers.
+        macro_rules! empty {
+            ($field:ident, $ty:ident) => {{
+                self.$field.clear();
+                // SAFETY: identical element type and layout, no live references.
+                unsafe { std::mem::transmute::<Vec<$ty<'_>>, Vec<$ty<'static>>>(self.$field) }
+            }};
+        }
+        WireScratch {
+            poses: self.poses,
+            guard: self.guard,
+            worlds: empty!(worlds, RawRow),
+            screens: empty!(screens, RawRow),
+            layer_defs: empty!(layer_defs, BorrowedAppTableDef),
+            app_defs: empty!(app_defs, BorrowedAppTableDef),
+            atoms: empty!(atoms, BorrowedAtomRow),
+            screen: empty!(screen, BorrowedScreenRow),
+            ..Default::default()
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,148 +557,43 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
         state.known_appearances.resize(APP_SLOTS, [0, 0]);
     }
 
-    // Store any client-customized layered definitions in a local bump vec so `BorrowedViewFrame`
-    // can reference both cached `&WireRow` appearances and custom layered appearances without cloning
-    // normal appearances or strings.
-    let mut owned_apps: Vec<BinaryApp> = Vec::new();
-    let mut deferred_layer_defs: Vec<(u16, BinaryApp)> = Vec::new();
-    let mut deferred_defs: Vec<DeferredDef<'_>> = Vec::new();
-    let mut raw_atoms: Vec<(&WireRow, &CachedWireBinary, DeferredRef<'_>)> =
-        Vec::with_capacity(delta.map_or_else(|| atoms.len(), |(ca, _)| ca.len()));
-    let mut raw_screen: Vec<(&WireRow, &CachedWireBinary, DeferredRef<'_>)> =
-        Vec::with_capacity(delta.map_or_else(|| screen.len(), |(_, cs)| cs.len()));
+    let WireScratch {
+        owned: mut owned_apps,
+        worlds: mut raw_atoms, screens: mut raw_screen, mut layer_defs, mut app_defs,
+        atoms: mut bin_atoms, screen: mut bin_screen, poses: mut bin_poses, guard: mut edge_guard,
+    } = WIRE_SCRATCH.with(std::cell::RefCell::take);
 
-    if let Some((changed_atoms, changed_screen)) = delta {
-        for &r in changed_atoms {
+    for (seq, changed, is_screen, raw) in [
+        (atoms, delta.map(|p| p.0), false, &mut raw_atoms),
+        (screen, delta.map(|p| p.1), true, &mut raw_screen),
+    ] {
+        raw.reserve(changed.map_or_else(|| seq.len(), <[WireRef]>::len));
+        let mut visit = |r: WireRef| {
             let row = r.get();
-            let cached = row.binary_cache.get_or_init(|| Box::new(CachedWireBinary::from_world_row(row)));
-            let dref = if matches!(cached.kind, CachedRowKind::World { .. }) {
-                resolve_deferred(
-                    row,
-                    cached,
-                    dict,
-                    state,
-                    &mut slot_touched,
-                    &mut layer_slot_touched,
-                    &mut inline_layer_dirty,
-                    &mut deferred_layer_defs,
-                    &mut deferred_defs,
-                    &mut owned_apps,
-                    use_dict,
-                )
-                .unwrap_or_else(|| {
-                    dmrb_warn("delta_atom_app_fallback", row.id, "parsed_app returned None; emitting empty inline BinaryApp");
-                    DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-                })
+            let cached = row.binary_cache.get_or_init(|| Box::new(if is_screen {
+                CachedWireBinary::from_screen_row(row)
             } else {
-                dmrb_warn("delta_atom_envelope_fallback", row.id, "invalid world row envelope; emitting empty inline BinaryApp");
-                DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-            };
-            raw_atoms.push((row, cached, dref));
-        }
-        for &r in changed_screen {
-            let row = r.get();
-            let cached = row.binary_cache.get_or_init(|| Box::new(CachedWireBinary::from_screen_row(row)));
-            let dref = if matches!(cached.kind, CachedRowKind::Screen { .. }) {
-                resolve_deferred(
-                    row,
-                    cached,
-                    dict,
-                    state,
-                    &mut slot_touched,
-                    &mut layer_slot_touched,
-                    &mut inline_layer_dirty,
-                    &mut deferred_layer_defs,
-                    &mut deferred_defs,
-                    &mut owned_apps,
-                    use_dict,
-                )
-                .unwrap_or_else(|| {
-                    dmrb_warn("delta_screen_app_fallback", row.id, "parsed_app returned None; emitting empty inline BinaryApp");
-                    DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-                })
-            } else {
-                dmrb_warn("delta_screen_envelope_fallback", row.id, "invalid screen row envelope; emitting empty inline BinaryApp");
-                DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-            };
-            raw_screen.push((row, cached, dref));
-        }
-    } else {
-        let mut atom_ptrs: Vec<*const WireRow> = Vec::with_capacity(atoms.len());
-        atoms.for_each(|_, row| atom_ptrs.push(row as *const WireRow));
-        for ptr in atom_ptrs {
-            let row = &*ptr;
-            let cached = row.binary_cache.get_or_init(|| Box::new(CachedWireBinary::from_world_row(row)));
-            let dref = if matches!(cached.kind, CachedRowKind::World { .. }) {
-                resolve_deferred(
-                    row,
-                    cached,
-                    dict,
-                    state,
-                    &mut slot_touched,
-                    &mut layer_slot_touched,
-                    &mut inline_layer_dirty,
-                    &mut deferred_layer_defs,
-                    &mut deferred_defs,
-                    &mut owned_apps,
-                    use_dict,
-                )
-                .unwrap_or_else(|| {
-                    dmrb_warn("full_atom_app_fallback", row.id, "parsed_app returned None; emitting empty inline BinaryApp");
-                    DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-                })
-            } else {
-                dmrb_warn("full_atom_envelope_fallback", row.id, "invalid world row envelope; emitting empty inline BinaryApp");
-                DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-            };
-            raw_atoms.push((row, cached, dref));
-        }
-        let mut screen_ptrs: Vec<*const WireRow> = Vec::with_capacity(screen.len());
-        screen.for_each(|_, row| screen_ptrs.push(row as *const WireRow));
-        for ptr in screen_ptrs {
-            let row = &*ptr;
-            let cached = row.binary_cache.get_or_init(|| Box::new(CachedWireBinary::from_screen_row(row)));
-            let dref = if matches!(cached.kind, CachedRowKind::Screen { .. }) {
-                resolve_deferred(
-                    row,
-                    cached,
-                    dict,
-                    state,
-                    &mut slot_touched,
-                    &mut layer_slot_touched,
-                    &mut inline_layer_dirty,
-                    &mut deferred_layer_defs,
-                    &mut deferred_defs,
-                    &mut owned_apps,
-                    use_dict,
-                )
-                .unwrap_or_else(|| {
-                    dmrb_warn("full_screen_app_fallback", row.id, "parsed_app returned None; emitting empty inline BinaryApp");
-                    DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-                })
-            } else {
-                dmrb_warn("full_screen_envelope_fallback", row.id, "invalid screen row envelope; emitting empty inline BinaryApp");
-                DeferredRef::InlineCached(&*EMPTY_BINARY_APP)
-            };
-            raw_screen.push((row, cached, dref));
+                CachedWireBinary::from_world_row(row)
+            }));
+            let valid = matches!((&cached.kind, is_screen),
+                (CachedRowKind::World { .. }, false) | (CachedRowKind::Screen { .. }, true));
+            let dref = valid.then(|| resolve_deferred(row, cached, dict, state, &mut slot_touched,
+                &mut layer_slot_touched, &mut inline_layer_dirty, &mut layer_defs,
+                &mut app_defs, &mut owned_apps, use_dict)).flatten().unwrap_or_else(|| {
+                dmrb_warn("row_fallback", row.id, "invalid envelope or appearance");
+                DeferredRef::InlineCached(&EMPTY_BINARY_APP)
+            });
+            raw.push((row, &**cached, dref));
+        };
+        if let Some(changed) = changed {
+            changed.iter().copied().for_each(visit);
+        } else {
+            seq.for_each(|_, row| visit(WireRef::from_row(row)));
         }
     }
 
-    let layer_defs: Vec<BorrowedAppTableDef<'_>> = deferred_layer_defs
-        .iter()
-        .map(|(slot, app)| BorrowedAppTableDef { slot: *slot, app })
-        .collect();
-
-    let app_defs: Vec<BorrowedAppTableDef<'_>> = deferred_defs
-        .into_iter()
-        .map(|d| match d {
-            DeferredDef::Cached(slot, app) => BorrowedAppTableDef { slot, app },
-            DeferredDef::Owned(slot, idx) => BorrowedAppTableDef { slot, app: &owned_apps[idx] },
-        })
-        .collect();
-
-    let bin_atoms: Vec<BorrowedAtomRow<'_>> = raw_atoms
-        .into_iter()
+    bin_atoms.extend(raw_atoms
+        .drain(..)
         .map(|(row, cached, dref)| match &cached.kind {
             CachedRowKind::World { x, y, rank, name, glide, image } => BorrowedAtomRow {
                 id: row.id.0,
@@ -731,15 +611,14 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
                 y: header.cy,
                 rank: 1,
                 name: "",
-                app: BorrowedAppRef::Inline(&*EMPTY_BINARY_APP),
+                app: BorrowedAppRef::Inline(&EMPTY_BINARY_APP),
                 glide: None,
                 image: None,
             },
-        })
-        .collect();
+        }));
 
-    let bin_screen: Vec<BorrowedScreenRow<'_>> = raw_screen
-        .into_iter()
+    bin_screen.extend(raw_screen
+        .drain(..)
         .map(|(row, cached, dref)| match &cached.kind {
             CachedRowKind::Screen { screen_loc, name } => BorrowedScreenRow {
                 id: row.id.0,
@@ -751,12 +630,11 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
                 id: row.id.0,
                 screen_loc: "",
                 name: "",
-                app: BorrowedAppRef::Inline(&*EMPTY_BINARY_APP),
+                app: BorrowedAppRef::Inline(&EMPTY_BINARY_APP),
             },
-        })
-        .collect();
+        }));
 
-    let bin_poses: Vec<BinaryPoseDelta> = poses
+    bin_poses.extend(poses
         .iter()
         .map(|p| BinaryPoseDelta {
             id: p.id.0,
@@ -766,10 +644,9 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
             sy: p.sy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             dir: p.dir,
             glide: f32::from_bits(p.glide),
-        })
-        .collect();
+        }));
 
-    let mut edge_guard: Vec<u32> = extras_in.edge_guard.iter().map(|id| id.0).collect();
+    edge_guard.extend(extras_in.edge_guard.iter().map(|id| id.0));
     edge_guard.sort_unstable();
     let eye_glide = {
         let g = f32::from_bits(extras_in.eye.glide);
@@ -781,6 +658,10 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
         (px.is_finite() && py.is_finite() && (px != 0.0 || py != 0.0)).then_some([px, py])
     };
     let extras = ViewExtras {
+        ack_seq:extras_in.ext2.and_then(|x|x.ack_seq),
+        eye_step_frac:extras_in.ext2.and_then(|x|x.eye_step_frac),
+        visible_lights:extras_in.ext2.map(|x|x.visible_lights.clone()).unwrap_or_default(),
+        sight_solid_opaque:extras_in.ext2.and_then(|x|x.sight_solid_opaque.clone()),
         mob_id: Some(extras_in.eye.mob.0),
         eye_id: Some(extras_in.eye.id.0),
         eye_mount: extras_in.eye.mount.map(|m| m.0),
@@ -792,14 +673,8 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
         sight_turf_opaque: extras_in.sight_turf_opaque.map(|bits| BitMask::from_bools(bits, false)),
         edge_guard,
         edge_forget: extras_in.edge_forget.to_vec(),
-        move_trace: extras_in.trace_move.and_then(|m| {
-            let v = serde_json::to_value(m).ok()?;
-            Some(BinaryMoveTrace {
-                seq: v.get("seq")?.as_u64()? as u32,
-                path: v.get("path")?.as_str()?.to_owned(),
-                dx: v.get("dx")?.as_i64()? as i32,
-                dy: v.get("dy")?.as_i64()? as i32,
-            })
+        move_trace: extras_in.trace_move.map(|m| BinaryMoveTrace {
+            seq: m.seq, path: m.path.to_owned(), dx: m.dx, dy: m.dy,
         }),
         cz_present: true,
         ac_present: use_dict,
@@ -831,11 +706,26 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
         screen_order: if is_delta { &screen_order } else { &empty_order },
         extras: &extras,
     };
-    encode_view_frame_borrowed(&frame, opts)
+    let packet = encode_view_frame_borrowed(&frame, opts);
+    // Recycle borrowed buffers before moving their backing appearance vectors.
+    let mut scratch = WireScratch {
+        worlds: raw_atoms, screens: raw_screen, layer_defs, app_defs,
+        atoms: bin_atoms, screen: bin_screen, poses: bin_poses, guard: extras.edge_guard,
+        ..Default::default()
+    }.into_empty();
+    if scratch.atoms.capacity() <= 65536 && scratch.screen.capacity() <= 16384
+        && owned_apps.capacity() <= 16384 && scratch.layer_defs.capacity() <= 16384
+    {
+        owned_apps.clear();
+        scratch.owned = owned_apps;
+        WIRE_SCRATCH.with(|slot| slot.replace(scratch));
+    }
+    packet
 }
 
 /// Safe single-threaded convenience wrapper over `encode_wire_binary`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn encode_view_binary(
     header: Header,
     icon_size: (u16, u16),
@@ -1087,6 +977,7 @@ mod tests {
                 screen_order,
                 &poses,
                 BinaryViewExtras {
+                    ext2:None,
                     eye: snap.eye.unwrap(),
                     time: None,
                     edge_guard: &snap.edge_guard,
@@ -1305,6 +1196,7 @@ mod tests {
             OrderUpdate::Unchanged,
             &[],
             BinaryViewExtras {
+                ext2:None,
                 eye: snap.eye.unwrap(),
                 time: None,
                 edge_guard: &snap.edge_guard,
@@ -1445,6 +1337,7 @@ mod tests {
             OrderUpdate::Unchanged,
             &[],
             BinaryViewExtras {
+                ext2:None,
                 eye: snap.eye.unwrap(),
                 time: None,
                 edge_guard: &snap.edge_guard,
@@ -1503,6 +1396,7 @@ mod tests {
             OrderUpdate::Unchanged,
             &[],
             BinaryViewExtras {
+                ext2:None,
                 eye: snap.eye.unwrap(),
                 time: None,
                 edge_guard: &snap.edge_guard,

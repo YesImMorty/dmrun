@@ -36,6 +36,7 @@ mod compiled_cache;
 mod coverage;
 mod database;
 mod gags;
+pub mod flight_recorder;
 mod gc;
 mod generator;
 mod hot_reload;
@@ -47,6 +48,8 @@ mod net;
 mod perf_census;
 pub mod profiler;
 pub mod replay;
+pub mod replay_visual;
+mod standby;
 mod pixloc;
 mod rollout;
 mod readiness;
@@ -268,14 +271,20 @@ impl InputSlice {
 }
 
 impl InputQueue {
+    fn clear_for_new_round(&mut self){
+        for lane in self.lanes.values(){if let Some(out)=&lane.out{let _=out.send(net::CLOSE.to_owned());}}
+        *self=Self::default();
+    }
     fn receive(incoming: Receiver<net::NetEvent>) -> std::io::Result<Arc<Mutex<Self>>> {
         let queue = Arc::new(Mutex::new(Self::default()));
         let receiver_queue = Arc::downgrade(&queue);
         std::thread::Builder::new().name("dmrun-input".into()).spawn(move || {
-            for event in incoming {
+            while let Ok(event) = incoming.recv() {
                 let queued = Instant::now();
                 let Some(queue) = receiver_queue.upgrade() else { break };
-                queue.lock().unwrap().push(queued, event);
+                let mut pending = queue.lock().unwrap();
+                pending.push(queued, event);
+                for event in incoming.try_iter().take(31) { pending.push(queued, event); }
             }
         })?;
         Ok(queue)
@@ -394,6 +403,28 @@ fn thread_usage() -> Option<libc::rusage> {
         (libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) == 0)
             .then(|| usage.assume_init())
     }
+}
+
+#[cfg(windows)]
+fn thread_usage() -> Option<(u64, u64)> {
+    use std::os::windows::io::RawHandle;
+    type FileTime = [u32; 2];
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> RawHandle;
+        fn GetThreadTimes(
+            thread: RawHandle,
+            created: *mut FileTime,
+            exited: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let [mut created, mut exited, mut kernel, mut user] = [[0; 2]; 4];
+    // SAFETY: borrowed pseudo-handle and four distinct writable FILETIMEs.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let micros = |[lo, hi]: FileTime| ((u64::from(hi) << 32) | u64::from(lo)) / 10;
+    (ok != 0).then(|| (micros(user), micros(kernel)))
 }
 
 fn build_predefines(config_defines: &[String], extra: &[String]) -> Vec<(String, String)> {
@@ -622,7 +653,7 @@ pub fn run_parsed_headless_case(
     vm.log_sink = Some(std::cell::RefCell::new(Vec::new()));
     vm.gc_verify_override = config.gc_verify.then_some((1, true));
     for path in &parsed.declared_resources {
-        let name = value::SharedName::from(path.as_str());
+        let name = value::ResourceName::from(path.as_str());
         vm.resource_refs.get_mut().intern(&name);
     }
     if !parsed.skin_controls.is_empty() {
@@ -654,7 +685,9 @@ pub fn run_parsed_headless_case(
             error: Some(err.to_string()),
         }),
         Err(payload) => {
-            if let Some(stopped) = payload.downcast_ref::<WorldStopped>() {
+            if payload.is::<standby::WorldReboot>() {
+                Ok(HeadlessResult { exit_code: 0, world_log, error: None })
+            } else if let Some(stopped) = payload.downcast_ref::<WorldStopped>() {
                 Ok(HeadlessResult {
                     exit_code: stopped.code,
                     world_log,
@@ -704,6 +737,7 @@ fn load_with_history(
     if let Some(cache) = cache.as_ref() {
         match cache.read(ctx) {
             Ok(hit) => {
+                standby::remember(hit.dependencies);
                 if let Some(history) = history { *history = hit.history; }
                 if let Some(resources) = resources { resources.extend(hit.resources); }
                 let errors = ctx.errors().iter().filter(|e| e.severity() == dm::Severity::Error).count();
@@ -717,7 +751,7 @@ fn load_with_history(
             Err(_) => {}
         }
     }
-    let mut pp = dm::preprocessor::Preprocessor::with_dependencies(ctx, dme.to_path_buf(), cache.is_some())
+    let mut pp = dm::preprocessor::Preprocessor::with_dependencies(ctx, dme.to_path_buf(), cache.is_some() || history.is_some())
         .with_context(|| format!("open {}", dme.display()))?;
     if history.is_some() { pp.record_history(); }
     for (k, v) in defines { pp.define(k, v); }
@@ -749,6 +783,8 @@ fn load_with_history(
     tree.compact_runtime_initializers();
     compiled_cache::strip_unused_tree_metadata(&mut tree);
     let mut cached_journal = None;
+    let dependencies=dependencies.map(Arc::new);
+    if let Some(deps)=&dependencies {standby::remember(deps.clone());}
     if let (Some(cache), Some(deps)) = (cache, dependencies) {
         match cache.write(&deps, ctx, &tree, &outputs, &declared, journal.as_ref()) {
             Ok(saved) => { cached_journal = saved; eprintln!("[cache] stored"); }
@@ -783,9 +819,11 @@ fn local_ipv4_address() -> Option<std::net::Ipv4Addr> {
 /// Declarative server configuration loaded from `dmrun.toml` or `config.toml`.
 /// Works in parallel with CLI flags and environment variables:
 /// Precedence: CLI flags > Environment variables > `dmrun.toml`/`config.toml` > defaults.
-#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct DmrunTomlConfig {
+    pub flight_recorder: flight_recorder::Config,
+    pub replay:replay_visual::Config,
     pub server: ServerTomlSection,
     pub hub: HubTomlSection,
     pub sso: SsoTomlSection,
@@ -919,6 +957,8 @@ fn is_run_value_flag(flag: &str) -> bool {
             | "--max-players"
             | "--max-conns-per-ip"
             | "--prune-icons-days"
+            | "--warm-next-round"
+            | "--replay-dir"
             | "--record-replay"
             | "--replay"
             | "--replay-checkpoint-interval"
@@ -1537,1063 +1577,8 @@ fn same_world_file(a: &Path, b: &Path) -> anyhow::Result<bool> {
     Ok(a == b)
 }
 
-fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
-    let _world_lease = rollout::acquire_world_lease()?;
-    use metrics::{RoundPhase, RoundTick, Startup};
-    let args: Vec<_> = std::env::args().collect();
-    let dme = settings.dme.as_path();
-    let http_port = settings.http_port;
-    let ws_port = settings.ws_port;
-    let byond_topic_port = settings.byond_topic_port;
-    let byond_native_port = settings.byond_native_port;
-    if let Some(cfg_path) = settings.toml.path.as_deref() {
-        eprintln!("[config] loaded {}", cfg_path.display());
-    }
-    // Snapshot DMRUN_HUB_URL before applying [sso] defaults so legacy Hub SSO URLs
-    // never accidentally enable Hub directory heartbeats.
-    let env_hub_url_snapshot = crate::settings::env_var("DMRUN_HUB_URL").ok();
-    apply_sso_env_defaults(&settings.toml.config.sso);
-    net::set_toml_server_branding(toml_server_branding(&settings.toml.config.server));
-
-    let mut admission_args = args.clone();
-    if settings.behind_proxy
-        && !admission_args
-            .iter()
-            .any(|s| matches!(s.as_str(), "--behind-proxy" | "--no-localhost-trust"))
-    {
-        admission_args.push("--behind-proxy".into());
-    }
-    if let Some(max_p) = settings.max_players {
-        if !admission_args.iter().any(|s| s == "--max-players") {
-            admission_args.push("--max-players".into());
-            admission_args.push(max_p.to_string());
-        }
-    }
-    net::admission::configure(&admission_args)?;
-    let asset_cdn = args.iter().position(|arg| arg == "--asset-cdn-url")
-        .map(|i| net::AssetCdn::parse(args.get(i + 1).context("--asset-cdn-url requires a URL")?))
-        .transpose()?;
-    let opt_path = |flag: &str| -> anyhow::Result<Option<PathBuf>> {
-        let prefix = format!("{flag}=");
-        anyhow::ensure!(
-            args.iter().filter(|arg| *arg == flag || arg.starts_with(&prefix)).count() <= 1,
-            "{flag} specified more than once",
-        );
-        let Some(path) = parse_cli_flag_str(&args, flag)? else { return Ok(None) };
-        anyhow::ensure!(!path.trim().is_empty(), "{flag} requires a file path");
-        Ok(Some(PathBuf::from(path)))
-    };
-    if let Some(inspect_path) = opt_path("--replay-inspect")? {
-        println!("{}", replay::inspect_file_json(&inspect_path)?);
-        return Ok(());
-    }
-    if let Some(inspect_path) = opt_path("--snapshot-inspect")? {
-        println!("{}", snapshot::inspect_file_json(&inspect_path)?);
-        return Ok(());
-    }
-    let record_replay_path = opt_path("--record-replay")?
-        .map(std::path::absolute)
-        .transpose()?;
-    let replay_path = opt_path("--replay")?
-        .map(std::path::absolute)
-        .transpose()?;
-    let replay_verify = args.iter().any(|a| a == "--replay-verify");
-    let max_ticks = parse_cli_flag_str(&args, "--ticks")?
-        .map(|value| value.parse::<u64>().context("--ticks requires a non-negative integer"))
-        .transpose()?;
-    let replay_checkpoint_interval = parse_cli_flag_str(&args, "--replay-checkpoint-interval")?
-        .map(|value| {
-            value.parse::<u64>().ok()
-                .filter(|&n| n > 0)
-                .context("--replay-checkpoint-interval requires a positive integer")
-        })
-        .transpose()?
-        .unwrap_or(replay::DEFAULT_CHECKPOINT_INTERVAL);
-    let save_snapshot_path = opt_path("--save-snapshot")?
-        .map(std::path::absolute)
-        .transpose()?;
-    let load_snapshot_path = opt_path("--load-snapshot")?
-        .map(std::path::absolute)
-        .transpose()?;
-    // An explicit restore is a request for a specific world. Do not boot and
-    // overwrite that world merely because restoration or verification failed.
-    let allow_snapshot_fallback = args.iter().any(|a| a == "--allow-snapshot-fallback");
-    if allow_snapshot_fallback {
-        anyhow::ensure!(load_snapshot_path.is_some(), "--allow-snapshot-fallback requires --load-snapshot");
-        anyhow::ensure!(save_snapshot_path.is_none() && record_replay_path.is_none(),
-            "--allow-snapshot-fallback cannot be used with --save-snapshot or --record-replay");
-        anyhow::ensure!(_world_lease.is_none() && std::env::var_os("DMRUN_DEPLOY_CHANNEL").is_none()
-            && std::env::var_os("DMRUN_DEPLOY_HOLD").is_none(),
-            "--allow-snapshot-fallback is only available for standalone worlds");
-    }
-    anyhow::ensure!(
-        replay_path.is_none() || (load_snapshot_path.is_none() && save_snapshot_path.is_none()),
-        "snapshot paths cannot be used with --replay",
-    );
-    let check_world_outputs = || -> anyhow::Result<()> {
-        if let Some(record) = &record_replay_path {
-            for snap in load_snapshot_path.iter().chain(&save_snapshot_path) {
-                anyhow::ensure!(!same_world_file(snap, record)?,
-                    "snapshot and replay output paths must be distinct");
-            }
-            // DMRPLAY1 reconstructs its starting state from world/New and
-            // the seed. It cannot embed an arbitrary restored heap.
-            anyhow::ensure!(load_snapshot_path.is_none(),
-                "--record-replay cannot start from --load-snapshot; record a fresh world");
-        }
-        Ok(())
-    };
-    check_world_outputs()?;
-    if replay_path.is_some() && record_replay_path.is_some() {
-        anyhow::bail!("--replay and --record-replay cannot be used together");
-    }
-    anyhow::ensure!(!replay_verify || replay_path.is_some(), "--replay-verify requires --replay");
-    let replay_file = replay_path
-        .as_deref()
-        .map(replay::ReplayFile::load)
-        .transpose()?;
-
-    shutdown::install().context("install shutdown signal handlers")?;
-    net::probe().set_booting();
-    let mut profile_out = profiler::init_from_env();
-    let t0 = Instant::now();
-    let round = &metrics::global().round;
-    let effective_seed = if let Some(ref rf) = replay_file {
-        replay::seed_rng(rf.header.random_seed);
-        Some(rf.header.random_seed)
-    } else if let Some(raw) = crate::settings::env_var_os("DMRUN_RANDOM_SEED") {
-        let n = raw.to_str().and_then(|s| s.parse::<u64>().ok())
-            .context("DMRUN_RANDOM_SEED must be an unsigned integer")?;
-        replay::seed_rng(n);
-        Some(n)
-    } else if record_replay_path.is_some() {
-        let n = replay::generate_seed();
-        replay::seed_rng(n);
-        Some(n)
-    } else {
-        None
-    };
-    let boot = std::time::SystemTime::now();
-    let watch = args.iter().any(|a| matches!(a.as_str(), "--watch" | "--hot-reload"));
-    let interval = args.iter().position(|a| a == "--hot-reload-interval")
-        .map(|i| args.get(i+1).and_then(|s| s.parse::<u64>().ok()).context("--hot-reload-interval requires milliseconds"))
-        .transpose()?.unwrap_or(1000).clamp(250,10000);
-    let auto_reboot_idle_secs = parse_auto_reboot_idle_secs(
-        &args,
-        crate::settings::env_var("DMRUN_AUTO_REBOOT_IDLE_SECS").ok().as_deref(),
-    )?;
-    // Keep the supplied DME's directory when the file itself is a symlink.
-    // Resolving the file would send game writes to the target's directory.
-    let parent = dme.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dme_dir = parent.canonicalize()?;
-    let cwd = std::env::current_dir()?;
-    let cli_map_args = parse_cli_flag_list(&args, "--map")?;
-    let cli_maps = resolve_cli_map_overrides(&cli_map_args, &cwd, &dme_dir)?;
-    let config = compat::load_config(&dme_dir)?;
-    let defines = build_predefines(&config.defines, &settings.extra_defines);
-    let lenient = settings.lenient;
-
-    let mut history = None;
-    let mut declared_resources = Vec::new();
-    eprintln!("[boot] compiling {} ...", dme.display());
-    let (ctx, tree, outputs) = load_with_history(
-        dme,
-        &defines,
-        args.iter().any(|arg| arg == "--allow-parse-errors"),
-        lenient,
-        Some(&mut declared_resources),
-        Some(&mut history),
-    )?;
-    round.mark(Startup::Parsed, t0.elapsed());
-    let headless = std::env::args().any(|a| a == "--headless") || replay_file.is_some();
-    let deployment = if headless { None } else { rollout::configure()? };
-    let held_at_start = !headless && net::admission::verifying();
-    if held_at_start { require_includes(&outputs)?; }
-    let skins = outputs.skins.iter().map(std::path::absolute).collect::<std::io::Result<Vec<_>>>()?;
-    let maps = if !cli_maps.is_empty() {
-        eprintln!(
-            "[boot] overriding startup maps with {} --map argument(s)",
-            cli_maps.len()
-        );
-        cli_maps
-    } else {
-        outputs.maps
-    };
-    let skin_source = if skins.is_empty() { None } else {
-        skin::read_interfaces(&skins).map_err(|e| eprintln!("[skin] {e:#}")).ok()
-    };
-    host_ops::startup(&dme_dir, &args)?;
-    let dme = dme_dir.join(dme.file_name().context("DME has no filename")?);
-    let _ = START_DME.set(dme.to_string_lossy().into_owned());
-    // BYOND runs with the .dmb's directory as the working directory.
-    let gags_cache = compiled_cache::enabled().then(|| compiled_cache::directory(&dme_dir))
-        .and_then(|dir| std::path::absolute(dir.join("gags")).ok());
-    std::env::set_current_dir(&dme_dir)?;
-    eprintln!("[parse] {} in {:.2?}", dme.display(), t0.elapsed());
-    let catalogs = i18n::load_dir(&dme_dir.join("i18n"));
-    let skin_fonts = serde_json::json!(skin::fonts(&declared_resources));
-    let skin_json = skin_source.as_deref().and_then(|text| {
-        let mut skin = skin::parse(text).map_err(|e| eprintln!("[skin] {e}")).ok()?;
-        skin["fonts"] = skin_fonts.clone();
-        Some(skin)
-    });
-    anyhow::ensure!(!held_at_start || skins.is_empty() || skin_json.is_some(), "invalid startup interface");
-    let skin_source = skin_source.filter(|_| skin_json.is_some());
-    let mut vm = interp::Vm::new(ctx, tree, dme_dir.clone(), catalogs);
-    let bind = if headless {
-        None
-    } else {
-        parse_cli_flag_str(&args, "--bind")?
-            .or_else(|| crate::settings::env_var("DMRUN_BIND").ok())
-    };
-    let bind_ip = game_bind_ip(bind.as_deref())?;
-    let game_ready = if headless { None } else { readiness::Signal::configured(&vm)? };
-    let mut awaiting_startup = game_ready.is_some() || held_at_start;
-    if awaiting_startup {
-        // Install before the first listener can reserve a slot, including the
-        // legacy WebSocket port and native BYOND connections.
-        net::admission::set_initializing(true);
-    }
-    let start_paused = args.iter().any(|a| a == "--start-paused");
-    let need_fingerprint = record_replay_path.is_some()
-        || replay_file.is_some()
-        || save_snapshot_path.is_some()
-        || load_snapshot_path.is_some();
-    let mut world_fingerprint: Option<[u8; 32]> = need_fingerprint
-        .then(|| replay::compute_world_fingerprint(&dme, ctx, tree, &defines, &maps));
-    // Verification must fail before running world/New or any recorded input.
-    if let Some(rf) = replay_file.as_ref() {
-        let fp = world_fingerprint.unwrap();
-        if rf.header.dme_fingerprint != fp {
-            anyhow::ensure!(!replay_verify, "replay world fingerprint differs from recording");
-            eprintln!(
-                "[replay] warning: world fingerprint differs from recording (recorded={}.., current={}..)",
-                &replay::hex32(&rf.header.dme_fingerprint)[..16],
-                &replay::hex32(&fp)[..16],
-            );
-        }
-        if replay_verify { rf.require_checkpoints(max_ticks)?; }
-    }
-    if save_snapshot_path.is_some() || load_snapshot_path.is_some() || start_paused || !headless {
-        // Capture proc-static AST addresses before `vm.boot` prunes compiled proc bodies.
-        snapshot::capture_proc_static_index(tree);
-    }
-    let declared_resources_copy = if allow_snapshot_fallback {
-        declared_resources.clone()
-    } else {
-        Vec::new()
-    };
-    let mut icons = Vec::new();
-    let mut web_icons = fast::HashMap::default();
-    let mut init_vm_shell = |vm: &mut interp::Vm, resources_list: &[String], collect_icons: bool| -> anyhow::Result<()> {
-        vm.ext.gags.cache_dir = gags_cache.clone().map(Into::into);
-        vm.headless = headless;
-        for path in resources_list {
-            let name = value::SharedName::from(path.as_str());
-            if !headless && Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dmi")) {
-                let reference = vm.resource_ref_string(&name);
-                if collect_icons {
-                    if byond_native_port.is_some() { icons.push(path.clone()); }
-                    web_icons.insert(reference, path.clone());
-                }
-            } else {
-                if collect_icons
-                    && !headless
-                    && byond_native_port.is_some()
-                    && byond_resources::resource_kind_for_path(path) == Some(byond_resources::RESOURCE_SOUND)
-                {
-                    icons.push(path.clone());
-                }
-                vm.resource_refs.get_mut().intern(&name);
-            }
-        }
-        if let Some(skin) = &skin_json {
-            vm.ext.skin_controls = skin::collect_controls(skin);
-        }
-        vm.lenient = lenient;
-        vm.install_config(&config)?;
-        if !headless {
-            vm.ext.world_port = byond_native_port.unwrap_or(http_port);
-            if byond_native_port.is_some() {
-                vm.ext.world_address = local_ipv4_address().map(|ip| text::Text::plain(&ip.to_string()));
-            }
-        }
-        if record_replay_path.is_some() || replay_file.is_some() {
-            vm.log_sink = Some(std::cell::RefCell::new(Vec::new()));
-        }
-        Ok(())
-    };
-    init_vm_shell(&mut vm, &declared_resources, true)?;
-    let auth_mode_fallback = settings
-        .toml
-        .config
-        .server
-        .auth_mode
-        .clone()
-        .or_else(|| config.auth_mode.clone());
-    let auth_mode = auth::mode(&args, auth_mode_fallback)?;
-    if !headless { auth::configure(&dme_dir.join("data"), &auth_mode, byond_native_port)?; }
-    let dme_stem = dme
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("dmrun");
-    let mut hub_heartbeat_cfgs = if headless {
-        Vec::new()
-    } else {
-        let auth_cfg = auth::config(auth::http_service());
-        net::HubHeartbeatConfig::from_args_env_and_toml_all(
-            &args,
-            http_port,
-            &dme_dir,
-            dme_stem,
-            &auth_cfg,
-            &settings.toml.config,
-            env_hub_url_snapshot,
-        )?
-    };
-    let mut reload = if headless {
-        None
-    } else {
-        Some(hot_reload::Runtime::start(
-            &dme, &vm, history.context("missing boot directive journal")?, skins, skin_json.as_ref(),
-            watch.then_some(Duration::from_millis(interval)), boot,
-        )?)
-    };
-    round.mark(Startup::VmPrepared, t0.elapsed());
-    let mut loaded_from_snapshot = false;
-    if let Some(snap_path) = load_snapshot_path.as_deref() {
-        // A matching snapshot may have been made by an unmanaged world
-        // that tolerated a malformed DMM. Restore bypasses Vm::boot.
-        if held_at_start { world::check_startup_maps(&maps)?; }
-        let fp = world_fingerprint.unwrap();
-        match snapshot::load_and_restore(&mut vm, snap_path, &fp, &maps) {
-            Ok(summary) => {
-                loaded_from_snapshot = true;
-                eprintln!(
-                    "[snapshot] restored {} ({} objs, {} lists, {} bytes, {:.1} ms, hash={}..)",
-                    summary.path.display(),
-                    summary.live_objs,
-                    summary.list_count,
-                    summary.file_bytes,
-                    summary.elapsed.as_secs_f64() * 1000.0,
-                    &replay::hex32(&summary.state_hash)[..16],
-                );
-            }
-            Err(err) if !allow_snapshot_fallback => {
-                return Err(anyhow::Error::new(err))
-                    .with_context(|| format!("snapshot restore failed for {}", snap_path.display()));
-            }
-            Err(err) => {
-                eprintln!("[snapshot] {err}; falling back to normal boot by explicit request");
-                let fresh_catalogs = i18n::load_dir(&dme_dir.join("i18n"));
-                vm = interp::Vm::new(ctx, tree, dme_dir.clone(), fresh_catalogs);
-                init_vm_shell(&mut vm, &declared_resources_copy, false)?;
-                eprintln!("[boot] initializing world ({} maps) ...", maps.len());
-                vm.boot(&maps)?;
-            }
-        }
-    } else {
-        eprintln!("[boot] initializing world ({} maps) ...", maps.len());
-        vm.boot(&maps)?;
-    }
-
-    round.mark(Startup::WorldBoot, t0.elapsed());
-    if let Some(rf) = replay_file {
-        let player = replay::ReplayPlayer::new(rf, replay_verify, true);
-        let report = player.run(&mut vm, max_ticks)?;
-        let check = if replay_verify {
-            format!("{} checkpoints verified", report.checkpoints_verified)
-        } else {
-            format!("{} checkpoints observed, verification disabled", report.checkpoint_hashes.len())
-        };
-        eprintln!(
-            "[replay] completed {} ticks ({} input events, {}, {:.2?}, final_hash={})",
-            report.ticks_executed,
-            report.input_events_replayed,
-            check,
-            report.elapsed,
-            replay::hex32(&report.final_hash),
-        );
-        vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
-        return Ok(());
-    }
-
-    let recording = record_replay_path.as_ref().map(|rec_path| {
-        let seed = effective_seed.unwrap_or_else(replay::generate_seed);
-        let mut recorder = replay::ReplayRecorder::new(
-            rec_path.clone(),
-            dme.to_string_lossy().into_owned(),
-            world_fingerprint.unwrap(),
-            seed,
-            vm.tick_lag(),
-            defines.clone(),
-            replay_checkpoint_interval,
-            true,
-        );
-        // Record tick-0 checkpoint so replay verifies boot determinism as well.
-        recorder.record_checkpoint(&vm);
-        recorder
-    });
-
-    let finish_recording = |recorder: Option<replay::ReplayRecorder>, vm: &interp::Vm| -> anyhow::Result<()> {
-        if let Some(recorder) = recorder {
-            // Files and directories can also be created by the running world.
-            check_world_outputs()?;
-            let summary = recorder.finish(vm)?;
-            eprintln!(
-                "[replay] saved {} ({} ticks, {} events, {} checkpoints, {} bytes, final_hash={})",
-                summary.path.display(),
-                summary.total_ticks,
-                summary.total_events,
-                summary.checkpoints,
-                summary.bytes_written,
-                replay::hex32(&summary.final_hash),
-            );
-        }
-        Ok(())
-    };
-
-    // Immediate post-boot snapshot save (when --ticks is omitted or 0).
-    let mut deferred_save_snapshot = save_snapshot_path.clone();
-    if let Some(snap_path) = save_snapshot_path.as_deref() {
-        if max_ticks.is_none_or(|m| m == 0) {
-            check_world_outputs()?;
-            let unchanged = match load_snapshot_path.as_deref() {
-                Some(input) if loaded_from_snapshot => same_world_file(input, snap_path)?,
-                _ => false,
-            };
-            if !unchanged {
-                let summary = snapshot::save_snapshot(
-                    &mut vm,
-                    snap_path,
-                    &dme.to_string_lossy(),
-                    world_fingerprint.unwrap(),
-                    defines.clone(),
-                )?;
-                eprintln!(
-                    "[snapshot] saved {} ({} bytes from {} raw, {} objs, {} lists, {:.1} ms, hash={}..)",
-                    summary.path.display(),
-                    summary.bytes_written,
-                    summary.uncompressed_bytes,
-                    summary.live_objs,
-                    summary.list_count,
-                    summary.elapsed.as_secs_f64() * 1000.0,
-                    &replay::hex32(&summary.state_hash)[..16],
-                );
-            }
-            deferred_save_snapshot = None;
-            if headless || max_ticks == Some(0) {
-                vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
-                return finish_recording(recording, &vm);
-            }
-        }
-    }
-
-    if let Some(recorder) = recording {
-        replay::install_recorder(recorder);
-    }
-
-    // --fast: no clients to serve, so ticks run back to back (tests).
-    let fast = std::env::args().any(|a| a == "--fast");
-    let fast_init_env = crate::settings::env_var("DMRUN_FAST_INIT").ok();
-    let fast_init_max_env = crate::settings::env_var("DMRUN_FAST_INIT_MAX_SECS").ok();
-    let has_pending_startup_maps = start_paused && vm.startup_maps.pending()?;
-    let subsystems_initializing = world::mapping_mode::world_subsystems_initializing(&vm);
-    let wait_for_start_paused_init = start_paused
-        && (has_pending_startup_maps || awaiting_startup || subsystems_initializing);
-    let fast_init_enabled = !headless
-        && !fast
-        && (wait_for_start_paused_init || !start_paused)
-        && parse_fast_init_enabled(&args, fast_init_env.as_deref());
-    let fast_init_max_duration = parse_fast_init_max_duration(fast_init_max_env.as_deref());
-    let mut accounts = if headless || auth::get().is_some() { None } else {
-        Some(accounts::Accounts::open(&dme_dir.join("data")).context("load account database")?)
-    };
-    let (tx, rx) = channel();
-    let input = if headless { None } else { Some(InputQueue::receive(rx)?) };
-    let status: net::ServerStatus = Default::default();
-    let mut hub_heartbeat: Option<net::HubHeartbeatHandle> = None;
-    if !headless && !shutdown::requested() {
-        if let Some(port) = byond_topic_port.filter(|p| Some(*p) != byond_native_port) {
-            net::spawn_byond_topic((bind_ip, port).into(), tx.clone())?;
-            eprintln!("[net] BYOND world.Topic listening on port {port}");
-        }
-        *status.lock().unwrap() = vm.server_status().to_string();
-        let client_dir = net::client_dir();
-        let skin = skin_json
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| serde_json::json!({ "windows": {}, "fonts": skin_fonts }).to_string());
-        let next_conn = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
-        if let Some(port) = byond_native_port {
-            let world_name = vm.server_status()["name"].as_str().unwrap_or("").to_string();
-            let args: Vec<_> = std::env::args_os().collect();
-            let archive = args.iter().position(|a| a == "--byond-rsc")
-                .map(|i| args.get(i + 1).map(PathBuf::from).context("--byond-rsc needs a file")).transpose()?;
-            let required = archive.is_some();
-            let archive = archive.unwrap_or_else(|| dme.with_extension("rsc"));
-            let resources = byond_resources::Resources::load(&dme_dir, icons, &archive, required)?;
-            let resources = resources.bind_vm_slots(vm.resource_refs.borrow().values_by_id().map(AsRef::as_ref));
-            let resources = std::sync::Arc::new(resources);
-            vm.ext.native_resources = Some(resources.clone());
-            let (rx, ry) = vm.world_view_extent();
-            let dimensions = [vm.maxx, vm.maxy, rx, ry].map(|v| v.clamp(0, i32::from(u16::MAX)) as u16);
-            let [mx, my, rx, ry] = dimensions;
-            let view = world::native_view::encode_view_resize(mx, my, rx, ry, 1);
-            let world_hub = match vm.get_var(&value::Value::Ref(vm.world), "hub") {
-                Ok(value::Value::Text(text)) => text.flat().to_string(),
-                _ => String::new(),
-            };
-            let icon_size = match vm.get_var(&value::Value::Ref(vm.world), "icon_size") {
-                Ok(value::Value::Num(n)) if n >= 1.0 => n.round().clamp(1.0, f32::from(u16::MAX)) as u16,
-                _ => 32,
-            };
-            let tick_ms = (vm.tick_lag() * 100.0).round().clamp(1.0, u32::MAX as f32) as u32;
-            let caps = vm.native_client_caps();
-            byond_native::spawn((bind_ip, port).into(), tx.clone(), next_conn.clone(), world_name,
-                std::sync::Arc::new(view), resources, skin_source, world_hub,
-                byond_topic_port == Some(port), tick_ms, icon_size, caps)?;
-            if byond_topic_port == Some(port) {
-                eprintln!("[net] BYOND world.Topic shares native port {port}");
-            }
-            eprintln!("[net] BYOND native sessions on port {port}");
-        }
-        net::spawn_http((bind_ip, http_port).into(), client_dir, dme_dir.clone(), net::CacheFiles::World(vm.ext.rsc_cache.clone(), web_icons), skin, status.clone(), tx.clone(), next_conn.clone(), byond_topic_port.is_some(), asset_cdn, reload.as_ref().map(|r| r.admin.clone()))?;
-        if ws_port != http_port { net::spawn_ws((bind_ip, ws_port).into(), tx.clone(), next_conn)?; }
-        SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
-        metrics::global().set_up(true);
-        round.mark(Startup::Listening, t0.elapsed());
-        if awaiting_startup {
-            eprintln!("[boot] waiting for gameplay readiness (signal={}, supervised={held_at_start})", game_ready.is_some());
-        } else {
-            net::probe().set_ready(0, 0, f64::from(vm.tick_lag()) * 100.0);
-        }
-        if !awaiting_startup && !hub_heartbeat_cfgs.is_empty() && !net::admission::verifying() {
-            let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
-            hub_heartbeat = Some(net::spawn_world_heartbeats(cfgs, status.clone()));
-        }
-        let host = if bind_ip.is_unspecified() { "localhost".to_owned() }
-            else if bind_ip.is_ipv6() { format!("[{bind_ip}]") } else { bind_ip.to_string() };
-        eprintln!("[net] open http://{host}:{http_port}/");
-    }
-    let mut ticks = 0u64;
-    let mut loop_iters = 0u64;
-    const START_PAUSED_INIT_MAX_DURATION: Duration = Duration::from_secs(90);
-    let mut mapping = world::mapping_mode::MappingState::default();
-    let mut pause_after_init = false;
-    let mut pause_init_started_at: Option<Instant> = None;
-    if start_paused {
-        if wait_for_start_paused_init {
-            pause_after_init = true;
-            pause_init_started_at = Some(Instant::now());
-            mapping.initializing = true;
-            eprintln!("[mapping] waiting for world initialization before pausing (--start-paused)");
-        } else {
-            mapping.paused = true;
-            eprintln!("[mapping] started paused (--start-paused)");
-        }
-    } else {
-        mapping.initializing =
-            vm.startup_maps.pending()? || awaiting_startup || subsystems_initializing;
-    }
-
-    let mut pending = HashMap::default();
-    let mut conns: HashMap<u64, value::ObjId> = HashMap::default();
-    let mut fast_init = FastInitBurst::new(
-        fast_init_enabled,
-        !conns.is_empty(),
-        Instant::now(),
-        fast_init_max_duration,
-    );
-    if fast_init.is_active() {
-        vm.set_fast_init_tick_budget_scale(FAST_INIT_TICK_BUDGET_SCALE);
-    }
-    let mut normal_since = (!fast_init.is_active()).then(Instant::now);
-    if normal_since.is_some() {
-        round.mark(Startup::Normal, t0.elapsed());
-    }
-    let mut waiting_for_view = true;
-    let mut tick_times = Vec::with_capacity(600);
-    let mut overruns = 0u64;
-    let mut stats_start = Instant::now();
-    const STAGED_BIN_CHECK_INTERVAL: Duration = Duration::from_secs(10);
-    let mut staged_bin_pending = if headless { false } else { staged_binary_pending() };
-    let mut last_staged_bin_check = Instant::now();
-    let mut idle_since: Option<Instant> = None;
-    let mut idle_serial = 0;
-    let mut drained = None;
-    let trace_ticks = crate::settings::env_var_os("DMRUN_TRACE_TICKS").is_some();
-    let trace_phases = crate::settings::env_var_os("DMRUN_TRACE_PHASES").is_some();
-    let heap_stats = crate::settings::env_var_os("DMRUN_HEAP_STATS").is_some();
-    while !shutdown::requested() {
-        loop_iters += 1;
-        let start = Instant::now();
-        vm.tick_start = start;
-        let prof_active = profiler::is_active();
-        let reload_start = prof_active.then(Instant::now);
-        if let Some(reload) = reload.as_mut() { reload.tick(&mut vm, &conns); }
-        let reload_dur = reload_start.map_or(Duration::ZERO, |t| t.elapsed());
-        let input_start = (!headless || prof_active).then(Instant::now);
-        #[cfg(target_os = "linux")]
-        let usage_start = trace_ticks.then(thread_usage).flatten();
-        let tick_budget = Duration::from_secs_f32(vm.tick_lag() / 10.0);
-        let (mut slice, oldest_input) = {
-            let queue = input.as_ref().map(|queue| queue.lock().unwrap());
-            let turns = queue.as_ref().map_or(0, |queue| queue.ready.len());
-            let oldest = queue.filter(|_| trace_phases)
-                .map_or(Duration::ZERO, |queue| queue.oldest_input(start));
-            (InputSlice::new(start, tick_budget, conns.len(), turns), oldest)
-        };
-        while let Some(queue) = input.as_ref().filter(|_| !shutdown::requested()) {
-            let Some(ev) = queue.lock().unwrap().pop(&mut slice, Instant::now()) else { break };
-            match ev {
-                net::NetEvent::Connect { conn, mut login, out } => {
-                    let verified = out.auth_verified();
-                    if accounts.is_some() && !verified { login.key = world::clean_key(&login.key); }
-                    let ckey = world::ckey(&login.key);
-                    if !verified && !accounts::valid_token(&login.token) {
-                        let _ = out.send(serde_json::json!({"t":"denied","reason":"invalid_login"}).to_string());
-                        let _ = out.send(net::CLOSE.to_owned());
-                        continue;
-                    }
-                    // The server's own machine is trusted (it is tg's localhost admin anyway).
-                    let local = login.address.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-                    if !verified && !local && (accounts.as_ref().and_then(|a| a.matches_existing(&ckey, &login.token)) == Some(false)
-                        || auth::http_service().is_some_and(|a| a.owns_ckey(&ckey)))
-                    {
-                        let _ = out.send(serde_json::json!({"t":"denied","reason":"taken"}).to_string());
-                        let _ = out.send(net::CLOSE.to_owned());
-                        continue;
-                    }
-                    login.prepare_identity();
-                    pending.insert(conn, (login, out, ckey, local));
-                    vm.check_admission(conn, &pending[&conn].0, tx.clone());
-                }
-                net::NetEvent::CheckNativeLogin { conn, key, cid, peer, version, reply } => {
-                    vm.check_native_login(conn, key, cid, peer, version, reply);
-                }
-                net::NetEvent::NativeReady { guest, out } => {
-                    if let Some((conn, client, replaced)) = guest.enter(&mut vm, out.clone()) {
-                        queue.lock().unwrap().register_native(conn, out);
-                        if let Some(old) = replaced {
-                            conns.retain(|_, c| *c != old);
-                        }
-                        if replay::is_recording() {
-                            replay::record_native_connect(&vm, client);
-                        }
-                        conns.insert(conn, client);
-                    }
-                }
-                net::NetEvent::Admission { conn, denial } => {
-                    // A sleeping IsBanned can finish after the socket has closed.
-                    let Some((login, out, ckey, local)) = pending.remove(&conn) else { continue };
-                    if let Some(message) = denial {
-                        let _ = out.send(serde_json::json!({"t":"denied","reason":"world_ban","message":message}).to_string());
-                        let _ = out.send(net::CLOSE.to_owned());
-                        continue;
-                    }
-                    if !out.auth_verified() {
-                        if let Some(accounts) = accounts.as_mut().filter(|_| !ckey.is_empty()) {
-                            match accounts.claim(&ckey, &login.token) {
-                                Err(error) => {
-                                    eprintln!("[accounts] cannot save {}: {error}", accounts.path().display());
-                                    let _ = out.send(serde_json::json!({ "t": "denied", "reason": "storage" }).to_string());
-                                    let _ = out.send(net::CLOSE.to_string());
-                                    continue;
-                                }
-                                Ok(accounts::Claim::Taken) if local => {}
-                                Ok(accounts::Claim::Taken) => {
-                                    let _ = out.send(serde_json::json!({ "t": "denied", "reason": "taken" }).to_string());
-                                    let _ = out.send(net::CLOSE.to_string());
-                                    continue;
-                                }
-                                Ok(accounts::Claim::New(token)) => {
-                                    let _ = out.send(serde_json::json!({ "t": "token", "key": login.key, "token": token }).to_string());
-                                }
-                                Ok(accounts::Claim::Known) => {}
-                            }
-                        }
-                    }
-                    if let Some(id) = reload.as_mut().and_then(|r| r.resume(&mut vm, &login, &out)) {
-                        conns.retain(|_,c| *c != id);
-                        conns.insert(conn,id);
-                        continue;
-                    }
-                    // Logging in again (a page reload) replaces the old connection, as in BYOND.
-                    if let Some(old) = vm.client_by_key(&login.key) {
-                        if login.key.starts_with("Guest-") {
-                            let _ = out.send(net::CLOSE.to_owned());
-                            continue;
-                        }
-                        vm.send(old, serde_json::json!({ "t": "replaced" }));
-                        vm.send_raw(old, net::CLOSE);
-                        conns.retain(|_, c| *c != old);
-                        if replay::is_recording() { replay::record_disconnect(&vm, old); }
-                        vm.disconnect(old);
-                    }
-                    if replay::is_recording() { replay::record_connect(&vm, &login); }
-                    let c = vm.connect(&login, out);
-                    if let Some(reload) = reload.as_ref() { reload.sync_assets(&vm, c); }
-                    conns.insert(conn, c);
-                }
-                net::NetEvent::Input { conn, text } => {
-                    if let Some(c) = conns.get(&conn) {
-                        vm.handle_input(*c, &text);
-                    }
-                }
-                net::NetEvent::Disconnect { conn } => {
-                    pending.remove(&conn);
-                    if let Some(c) = conns.remove(&conn) {
-                        if reload.as_ref().is_some_and(|r| r.held(c)) { vm.clear_move_trace(c); }
-                        else {
-                            if replay::is_recording() { replay::record_disconnect(&vm, c); }
-                            vm.disconnect(c);
-                        }
-                    }
-                }
-                net::NetEvent::Topic { query, address, reply } => {
-                    if replay::is_recording() { replay::record_world_topic(&vm, &query.query, &address); }
-                    vm.world_topic(query, address, reply);
-                }
-                net::NetEvent::Mapping { cmd, reply } => {
-                    let fp = if cmd.needs_fingerprint() {
-                        *world_fingerprint.get_or_insert_with(|| {
-                            replay::compute_world_fingerprint(&dme, ctx, tree, &defines, &maps)
-                        })
-                    } else {
-                        world_fingerprint.unwrap_or([0u8; 32])
-                    };
-                    let mctx = world::mapping_mode::MappingContext {
-                        dme_path: &dme,
-                        dme_dir: &dme_dir,
-                        maps: &maps,
-                        defines: &defines,
-                        world_fingerprint: fp,
-                    };
-                    let resp = world::mapping_mode::handle_mapping_cmd(
-                        &mut vm,
-                        &mut mapping,
-                        &mut conns,
-                        &mctx,
-                        cmd,
-                    );
-                    let _ = reply.send(resp);
-                }
-            }
-        }
-        if shutdown::requested() {
-            break;
-        }
-        if let Some(summary) = fast_init.on_clients_connected(Instant::now(), !conns.is_empty()) {
-            vm.set_fast_init_tick_budget_scale(1.0);
-            log_fast_init_complete(summary);
-            normal_since = Some(start);
-            round.mark(Startup::Normal, t0.elapsed());
-        }
-        let input_done = (!headless || trace_ticks || trace_phases).then(Instant::now);
-        if prof_active {
-            let input_dur = input_start.map_or(Duration::ZERO, |t| t.elapsed());
-            profiler::set_pending_host_phases(reload_dur, input_dur);
-        }
-        let paused_idle = mapping.is_paused();
-        let views = if paused_idle {
-            vm.flush_views()
-        } else {
-            if mapping.step_budget > 0 {
-                mapping.step_budget -= 1;
-            }
-            vm.tick()
-        };
-        let loading_maps = held_at_start && awaiting_startup && vm.startup_maps.pending()?;
-        let tick_done = (!headless || trace_phases).then(Instant::now);
-        vm.flush_extension_audit();
-        if !paused_idle {
-            ticks += 1;
-        }
-        let dm_needs_reboot = reload.as_ref().is_some_and(|r| r.needs_reboot_pending());
-        if !headless && last_staged_bin_check.elapsed() >= STAGED_BIN_CHECK_INTERVAL {
-            staged_bin_pending = staged_binary_pending();
-            last_staged_bin_check = Instant::now();
-        }
-        if !headless && (if paused_idle { loop_iters % 20 == 1 } else { ticks % 10 == 1 }) {
-            let mut status_val = vm.server_status();
-            apply_pending_reboot_status(&mut status_val, staged_bin_pending, dm_needs_reboot);
-            *status.lock().unwrap() = status_val.to_string();
-        }
-        let work_done = (!headless || trace_ticks || trace_phases).then(Instant::now);
-        if trace_ticks {
-            let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let work = work_done.unwrap() - start;
-            #[cfg(target_os = "linux")]
-            if work >= tick_budget {
-                if let Some((a, b)) = usage_start.zip(thread_usage()) {
-                    let micros = |t: libc::timeval| t.tv_sec as i64 * 1_000_000 + t.tv_usec as i64;
-                    eprintln!("[tick-resource] tick={} user_us={} system_us={} voluntary={} involuntary={} minor_faults={} major_faults={}",
-                        ticks, micros(b.ru_utime) - micros(a.ru_utime), micros(b.ru_stime) - micros(a.ru_stime),
-                        b.ru_nvcsw - a.ru_nvcsw, b.ru_nivcsw - a.ru_nivcsw, b.ru_minflt - a.ru_minflt, b.ru_majflt - a.ru_majflt);
-                }
-            }
-            eprintln!("[tick-trace] end_us={} tick={} clients={} input_us={} work_us={}",
-                end.as_micros(), ticks, conns.len(), (input_done.unwrap() - start).as_micros(), work.as_micros());
-        }
-        if let Some(tick_done) = tick_done.filter(|_| trace_phases) {
-            let input_done = input_done.unwrap();
-            let tick_work = tick_done - input_done;
-            let views = views.min(tick_work);
-            let timers = &vm.caches.timer_sample;
-            eprintln!("[tick-phases] tick={} clients={} input_us={} tick_us={} views_us={} periodic_us={} oldest_input_ms={} input_events={} timers_pending={} timers_ready={} earliest_late_ds={} spawns_skipped={}",
-                ticks, conns.len(), (input_done - start).as_micros(), (tick_work - views).as_micros(),
-                views.as_micros(), (work_done.unwrap() - tick_done).as_micros(), oldest_input.as_millis(), slice.processed,
-                vm.tasks.len() + vm.spawns.len(), timers.ready, timers.late_ds, timers.skipped);
-        }
-        if max_ticks.is_some_and(|m| ticks >= m) {
-            if std::env::args().any(|a| a == "--dump-tasks") {
-                vm.dump_parked();
-            }
-            if interp::native_stats_enabled() {
-                vm.dump_native_stats();
-            }
-            if interp::proc_stats_enabled() {
-                vm.dump_proc_stats();
-            }
-            if vm_code::vm_stats_enabled() {
-                vm.dump_vm_stats();
-            }
-            let recorded = finish_recording(replay::take_recorder(), &vm);
-            if let Some(snap_path) = deferred_save_snapshot.as_deref() {
-                let summary = snapshot::save_snapshot(
-                    &mut vm,
-                    snap_path,
-                    &dme.to_string_lossy(),
-                    world_fingerprint.unwrap(),
-                    defines.clone(),
-                )?;
-                eprintln!(
-                    "[snapshot] saved {} ({} bytes from {} raw, {} objs, {} lists, {:.1} ms, hash={}..)",
-                    summary.path.display(),
-                    summary.bytes_written,
-                    summary.uncompressed_bytes,
-                    summary.live_objs,
-                    summary.list_count,
-                    summary.elapsed.as_secs_f64() * 1000.0,
-                    &replay::hex32(&summary.state_hash)[..16],
-                );
-            }
-            profiler::finish_env_session(&mut profile_out, &mut vm);
-            vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
-            return recorded;
-        }
-        let mut fast_init_async_yield = false;
-        if !headless {
-            let now = work_done.unwrap();
-            let tick_work = now - start;
-            let phase = RoundPhase::at(normal_since.map(|t| start.saturating_duration_since(t)));
-            if ticks == 1 {
-                round.mark(Startup::FirstTick, now - t0);
-            }
-            // A server-side snapshot is not an acknowledgement of receipt.
-            if waiting_for_view && vm.clients.values().any(|c| {
-                c.last_snapshot.is_some() || c.native.as_ref().is_some_and(|v| v.has_view())
-            }) {
-                waiting_for_view = false;
-                round.mark(Startup::FirstView, now - t0);
-            }
-            let vm_work = tick_done.unwrap() - input_done.unwrap();
-            if !paused_idle {
-                round.record(phase, RoundTick {
-                    work: tick_work,
-                    budget: tick_budget,
-                    input: input_done.unwrap() - input_start.unwrap(),
-                    vm: vm_work.saturating_sub(views),
-                    views: views.min(vm_work),
-                    max_input_wait: slice.max_input_wait,
-                });
-            }
-            let continuing = vm.continuing_pass();
-            let has_async_jobs = !vm.ext.jobs.is_empty();
-            let keep_fast_init_for_subsystems = !held_at_start
-                && pause_after_init
-                && world::mapping_mode::world_subsystems_initializing(&vm);
-            if !paused_idle {
-                if let Some(summary) = fast_init.on_tick(
-                    now,
-                    tick_work,
-                    continuing || keep_fast_init_for_subsystems,
-                    !conns.is_empty(),
-                    !vm.tasks.is_empty() || !vm.spawns.is_empty(),
-                    has_async_jobs,
-                ) {
-                    vm.set_fast_init_tick_budget_scale(1.0);
-                    log_fast_init_complete(summary);
-                    normal_since = Some(now);
-                    round.mark(Startup::Normal, now - t0);
-                }
-            }
-            fast_init_async_yield = !paused_idle
-                && fast_init.is_active()
-                && has_async_jobs
-                && !continuing
-                && tick_work < FAST_INIT_IDLE_WORK_THRESHOLD;
-            let busy = loading_maps || mapping.paused || !conns.is_empty() || !pending.is_empty() || !vm.clients.is_empty()
-                || fast_init.is_active() || continuing || has_async_jobs;
-            // Latch once at a tick boundary. A later controller restart or
-            // stage change must never eject players or close an active round.
-            if awaiting_startup && (!held_at_start || !busy) && !shutdown::requested()
-                && game_ready.as_ref().is_none_or(|condition| condition.satisfied(&vm)) {
-                awaiting_startup = false;
-                net::admission::set_initializing(false);
-                net::probe().set_ready(0, ticks, f64::from(vm.tick_lag()) * 100.0);
-                eprintln!("[boot] gameplay ready after {:.2?} ({ticks} ticks)", t0.elapsed());
-            }
-            let queue_empty = || input.as_ref().is_none_or(|q| q.lock().unwrap().ready.is_empty());
-            if let Some(channel) = &deployment {
-                drained = channel.poll(ticks, busy, || {
-                    queue_empty() && vm.flush_savefiles_at_exit().is_ok() && queue_empty()
-                });
-                if drained.is_some() {
-                    break;
-                }
-            }
-            if !awaiting_startup && !hub_heartbeat_cfgs.is_empty() && !net::admission::verifying() && !shutdown::requested() {
-                let cfgs = std::mem::take(&mut hub_heartbeat_cfgs);
-                hub_heartbeat = Some(net::spawn_world_heartbeats(cfgs, status.clone()));
-            }
-            if busy || awaiting_startup || auto_reboot_idle_secs == 0 || !(staged_bin_pending || dm_needs_reboot) {
-                idle_since = None;
-            } else {
-                let (serial, idle, verifying) = net::admission::snapshot();
-                if serial != idle_serial || !idle || verifying || !queue_empty() {
-                    idle_since = None;
-                    idle_serial = serial;
-                }
-                let since = *idle_since.get_or_insert_with(Instant::now);
-                if idle && !verifying && !shutdown::requested()
-                    && since.elapsed() >= Duration::from_secs(auto_reboot_idle_secs)
-                {
-                    if metrics::global().binary_savefile_warnings() > 0 {
-                        idle_since = None;
-                        eprintln!("[dmrun] idle reboot deferred: memory-only binary savefile changes");
-                    } else if vm.flush_savefiles_at_exit().is_err() {
-                        // An idle update is optional. Keep the pending writes alive
-                        // and wait another full idle interval before retrying.
-                        idle_since = Some(Instant::now());
-                        eprintln!("[dmrun] idle reboot deferred: savefile flush failed");
-                    } else if shutdown::requested() || !queue_empty() || !net::admission::close_if_idle(serial) {
-                        idle_since = None;
-                    } else {
-                        // close_if_idle already fenced admission atomically.
-                        net::probe().set_shutting_down();
-                        eprintln!(
-                            "[dmrun] idle server ({auto_reboot_idle_secs}s with 0 players) has pending update (staged_binary={staged_bin_pending}, hot_reload_needs_reboot={dm_needs_reboot}): rebooting cleanly"
-                        );
-                        reboot();
-                    }
-                }
-            }
-            let native_sessions = vm.clients.values().filter(|c| c.out.is_native()).count() as u64;
-            if !paused_idle {
-                metrics::global().record_tick(tick_work, tick_budget);
-                tick_times.push(tick_work.as_secs_f64() * 1000.0);
-                overruns += u64::from(tick_work > tick_budget);
-            }
-            metrics::global().set_sessions(vm.clients.len() as u64, native_sessions);
-            net::probe().update_tick(vm.clients.len() as u64, ticks, f64::from(vm.tick_lag()) * 100.0);
-            if !tick_times.is_empty() && stats_start.elapsed() >= Duration::from_secs(60) {
-                tick_times.sort_unstable_by(|a, b| a.total_cmp(b));
-                let n = tick_times.len();
-                let mean = tick_times.iter().sum::<f64>() / n as f64;
-                eprintln!("[tick] samples={n} clients={} mean_ms={mean:.2} p95_ms={:.2} max_ms={:.2} overruns={overruns}",
-                    conns.len(), tick_times[(n - 1) * 95 / 100], tick_times[n - 1]);
-                tick_times.clear();
-                overruns = 0;
-                if heap_stats {
-                    perf_census::dump(&vm);
-                }
-                stats_start = Instant::now();
-            }
-        }
-        let startup_maps_pending = vm.startup_maps.pending()?;
-        let subsystems_still_init = world::mapping_mode::world_subsystems_initializing(&vm);
-        let still_initializing = startup_maps_pending || awaiting_startup || subsystems_still_init;
-        if pause_after_init {
-            let timed_out = pause_init_started_at
-                .is_some_and(|started| started.elapsed() >= START_PAUSED_INIT_MAX_DURATION);
-            if !still_initializing || timed_out {
-                pause_after_init = false;
-                mapping.initializing = false;
-                mapping.paused = true;
-                mapping.step_budget = 0;
-                if fast_init.is_active() {
-                    let now = Instant::now();
-                    let reason = if timed_out {
-                        FastInitExitReason::Timeout
-                    } else {
-                        FastInitExitReason::Idle
-                    };
-                    let summary = fast_init.finish(now, reason);
-                    vm.set_fast_init_tick_budget_scale(1.0);
-                    log_fast_init_complete(summary);
-                    normal_since = Some(now);
-                    round.mark(Startup::Normal, t0.elapsed());
-                }
-                if timed_out {
-                    eprintln!(
-                        "[mapping] world initialization safety cap ({}s) reached; entering paused mode (--start-paused)",
-                        START_PAUSED_INIT_MAX_DURATION.as_secs()
-                    );
-                } else {
-                    eprintln!("[mapping] world initialization finished; entering paused mode (--start-paused)");
-                }
-            } else {
-                mapping.initializing = true;
-            }
-        } else {
-            mapping.initializing = still_initializing;
-        }
-        let now_paused_idle = paused_idle || mapping.is_paused();
-        if (fast || fast_init.is_active()) && conns.is_empty() && !now_paused_idle {
-            if !fast && fast_init_async_yield {
-                shutdown::sleep_until(start + FAST_INIT_ASYNC_POLL_SLEEP);
-            }
-            continue;
-        }
-        // One tick every world.tick_lag (tg runs at 20 fps: 50 ms).
-        // When paused in mapping mode, poll faster for low-latency live edits and VV.
-        let tick = if now_paused_idle {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_secs_f32(vm.tick_lag() / 10.0)
-        };
-        shutdown::sleep_until(start + tick);
-    }
-
-    net::probe().set_shutting_down();
-    if let Some(mut hb) = hub_heartbeat.take() {
-        hb.shutdown();
-    }
-    SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
-    metrics::global().set_up(false);
-    let recorded = finish_recording(replay::take_recorder(), &vm);
-    profiler::finish_env_session(&mut profile_out, &mut vm);
-    net::admission::stop();
-    if let Some(plan) = drained {
-        eprintln!("[dmrun] stopping drained world for plan {plan}");
-    } else {
-        eprintln!("[dmrun] stopping world after shutdown signal");
-    }
-    for client in conns.into_values() {
-        vm.disconnect(client);
-    }
-    vm.finish_world();
-    vm.flush_extension_audit();
-    vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
-    net::admission::drain(Duration::from_secs(1));
-    recorded.context("save replay on shutdown")?;
-    if drained.is_some() && !shutdown::requested() && metrics::global().binary_savefile_warnings() == 0 {
-        // Only a successful final flush and teardown permit activation.
-        DRAINED.store(true, std::sync::atomic::Ordering::Release);
-    }
-    Ok(())
-}
+mod runtime;
+use runtime::run;
 
 static START_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static DRAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2606,8 +1591,22 @@ static START_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 pub static START_DME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Set when serving players: world.Reboot() then restarts the process.
 static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// When this process started (unix seconds): clients notice a restarted server by it.
-pub static BOOT_TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Round identity in Unix milliseconds. Strictly advances on warm promotion.
+pub static BOOT_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn advance_boot_time() -> u64 {
+    use std::sync::atomic::Ordering::*;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let prev = BOOT_TIME
+        .try_update(AcqRel, Acquire, |v| Some(now.max(v.saturating_add(1))))
+        .unwrap();
+    let boot = now.max(prev.saturating_add(1));
+    metrics::init_boot(boot);
+    boot
+}
+
 /// `--trusted`: like DreamDaemon's -trusted, the game may run shell() and startup().
 pub fn trusted() -> bool {
     if let Some(v) = TRUSTED_OVERRIDE.with(|c| c.get()) {
@@ -2806,7 +1805,7 @@ pub fn cli_main() -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|time| time.as_millis() as u64)
         .unwrap_or(0);
-    let _ = BOOT_TIME.set(boot_time);
+    BOOT_TIME.store(boot_time,std::sync::atomic::Ordering::Release);
     metrics::init_boot(boot_time);
     let args: Vec<String> = std::env::args().collect();
     #[cfg(feature = "view-quic")]
@@ -2949,7 +1948,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }

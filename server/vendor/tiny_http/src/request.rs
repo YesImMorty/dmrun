@@ -48,6 +48,7 @@ use crate::{HTTPVersion, Header, Method, Response, StatusCode};
 ///
 /// If you want to build fake requests to test your server, use [`TestRequest`](crate::test::TestRequest).
 pub struct Request {
+    pub(crate) upgrade_socket: Option<std::sync::Arc<std::net::TcpStream>>,
     // where to read the body from
     data_reader: Option<Box<dyn Read + Send + 'static>>,
     discard_body: Option<Arc<AtomicBool>>,
@@ -340,6 +341,7 @@ where
     };
 
     Ok(Request {
+        upgrade_socket: None,
         data_reader: Some(reader),
         discard_body,
         response_writer: Some(Box::new(writer) as Box<dyn Write + Send + 'static>),
@@ -445,6 +447,11 @@ impl Request {
         } else {
             Box::new(stream) as Box<dyn ReadWrite + Send>
         }
+    }
+
+    /// A cancellation handle for plaintext TCP upgrades. Shutdown wakes both halves.
+    pub fn upgrade_socket(&self) -> Option<std::sync::Arc<std::net::TcpStream>> {
+        self.upgrade_socket.clone()
     }
 
     /// Upgrade and return independent read and write halves.

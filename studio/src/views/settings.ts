@@ -1,3 +1,4 @@
+import { studioPath } from "../paths.ts";
 import type { Context } from "../context";
 import type { ConfigFile, Instance } from "../types";
 import { api } from "../api";
@@ -74,7 +75,7 @@ export function withBrowse(
         in_workspace?: boolean;
       }>("system/pick-path", { method: "POST", body: { kind, extensions } });
       if (!r.cancelled && r.path) {
-        n.value = kind === "file" && r.in_workspace && r.relative_path ? r.relative_path : r.path;
+        n.value = studioPath(kind === "file" && r.in_workspace && r.relative_path ? r.relative_path : r.path);
       }
     } catch (e) {
       const s = (e as { status?: number }).status;
@@ -100,9 +101,10 @@ export function configuration(
   const getters: Record<string, () => unknown> = {};
   function text(key: keyof Instance, type = "text") {
     const port = key.endsWith("_port"), value = String(i[key] ?? "");
-    const n = port ? numeric(value, 1, 65535) : input(value, type);
+    const filePath = key === "dme_path" || key === "worktree_dir";
+    const n = port ? numeric(value, 1, 65535) : input(filePath ? studioPath(value) : value, type);
     n.required = ["name", "http_port", "dme_path", "bind_addr"].includes(key);
-    getters[key] = () => port ? (n.value ? n.valueAsNumber : null) : n.value;
+    getters[key] = () => port ? (n.value ? n.valueAsNumber : null) : filePath ? studioPath(n.value) : n.value;
     return field(
       key,
       key === "dme_path"

@@ -13,6 +13,7 @@
 use crate::scene::transform::{Affine2D, compose_transform};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Synthetic Mega-Atlas key for icon-less particles (a crisp 16×16 soft radial dot).
 pub const FALLBACK_PARTICLE_DOT_KEY: &str = "__dmrun_particle_dot__";
@@ -22,14 +23,14 @@ pub const DEFAULT_MAX_LIVE_PARTICLES: usize = 2000;
 
 #[derive(Debug, Clone)]
 pub enum ParticleChoice {
-    Single(String),
-    Weighted(Vec<(String, f32)>),
+    Single(Arc<str>),
+    Weighted(Vec<(Arc<str>, f32)>),
 }
 
 impl ParticleChoice {
     fn from_json(v: Option<&Value>) -> Self {
         match v {
-            Some(Value::String(s)) => Self::Single(s.clone()),
+            Some(Value::String(s)) => Self::Single(s.as_str().into()),
             Some(Value::Object(map)) => {
                 let mut choices = Vec::new();
                 if let Some(arr) = map.get("choices").and_then(Value::as_array) {
@@ -39,24 +40,24 @@ impl ParticleChoice {
                                 pair.first().and_then(Value::as_str),
                                 pair.get(1).and_then(Value::as_f64),
                             ) {
-                                choices.push((text.to_string(), (w as f32).max(0.0)));
+                                choices.push((text.into(), (w as f32).max(0.0)));
                             }
                         }
                     }
                 }
                 Self::Weighted(choices)
             }
-            _ => Self::Single(String::new()),
+            _ => Self::Single(Arc::default()),
         }
     }
 
-    fn pick(&self, rng: &mut XorShift64) -> String {
+    fn pick(&self, rng: &mut XorShift64) -> Arc<str> {
         match self {
             Self::Single(s) => s.clone(),
             Self::Weighted(list) => {
                 let total: f32 = list.iter().map(|(_, w)| (*w).max(0.0)).sum();
                 if total <= 0.0 {
-                    return String::new();
+                    return Arc::default();
                 }
                 let mut target = rng.next_f32() * total;
                 for (text, w) in list {
@@ -65,7 +66,7 @@ impl ParticleChoice {
                         return text.clone();
                     }
                 }
-                list.last().map_or_else(String::new, |(t, _)| t.clone())
+                list.last().map_or_else(Arc::default, |(t, _)| t.clone())
             }
         }
     }
@@ -277,8 +278,8 @@ pub struct LiveParticle {
     color: ParticleColorState,
     prev_color: ParticleColorState,
     pub color_change: f32,
-    pub icon: String,
-    pub state: String,
+    pub icon: std::sync::Arc<str>,
+    pub state: std::sync::Arc<str>,
     pub just_spawned: bool,
 }
 
@@ -321,8 +322,8 @@ impl LiveParticle {
 /// exact plane, layer, and group.
 #[derive(Debug, Clone)]
 pub struct EmittedParticleQuad {
-    pub icon: String,
-    pub state: String,
+    pub icon: std::sync::Arc<str>,
+    pub state: std::sync::Arc<str>,
     /// Center position relative to the owner atom's center (`+Y` up, logical pixels).
     pub rel_x: f32,
     pub rel_y: f32,
@@ -446,6 +447,7 @@ fn world_delta_to_emitter_local(
 
 pub struct SpriteParticleEmitter {
     pub spec: ParticleSpecParsed,
+    source: Value,
     pub particles: Vec<LiveParticle>,
     pub max_live: usize,
     remainder: f64,
@@ -458,6 +460,7 @@ impl SpriteParticleEmitter {
     pub fn new(spec: ParticleSpecParsed, now_ms: f64, seed: u64) -> Self {
         Self {
             spec,
+            source: Value::Null,
             particles: Vec::new(),
             max_live: DEFAULT_MAX_LIVE_PARTICLES,
             remainder: 0.0,
@@ -704,7 +707,11 @@ impl SpriteParticleEmitter {
             color,
             prev_color: color,
             color_change,
-            icon,
+            icon: if icon.is_empty() {
+                FALLBACK_PARTICLE_DOT_KEY.into()
+            } else {
+                icon
+            },
             state,
             just_spawned: true,
         };
@@ -761,11 +768,7 @@ impl SpriteParticleEmitter {
             let transform = compose_transform(local, proj_axes);
             let color_rgba = p.resolved_color_interpolated(&self.spec.gradient, frac);
             out.push(EmittedParticleQuad {
-                icon: if p.icon.is_empty() {
-                    FALLBACK_PARTICLE_DOT_KEY.to_string()
-                } else {
-                    p.icon.clone()
-                },
+                icon: p.icon.clone(),
                 state: p.state.clone(),
                 rel_x: proj_pos[0],
                 rel_y: proj_pos[1],
@@ -822,18 +825,32 @@ impl SpriteParticleManager {
         owner_transform: Option<Affine2D>,
         world_cam: Option<([f32; 2], Option<i32>)>,
     ) -> Option<([f32; 2], Vec<EmittedParticleQuad>)> {
-        let parsed = ParticleSpecParsed::from_json(spec_json)?;
-        let key = (atom_id, parsed.id);
+        let id = spec_json.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let key = (atom_id, id);
+        let emitter = match self.emitters.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let emitter = e.into_mut();
+                if emitter.source != *spec_json {
+                    emitter.update_spec(ParticleSpecParsed::from_json(spec_json)?);
+                    emitter.source.clone_from(spec_json);
+                }
+                emitter
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let seed = atom_id
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(id ^ 0x517C_C1B7_2722_0A95);
+                let mut emitter = SpriteParticleEmitter::new(
+                    ParticleSpecParsed::from_json(spec_json)?,
+                    now_ms - 100.,
+                    seed,
+                );
+                emitter.source = spec_json.clone();
+                e.insert(emitter)
+            }
+        };
+        let dims = [emitter.spec.width, emitter.spec.height];
         self.seen_this_frame.insert(key);
-        let dims = [parsed.width, parsed.height];
-        let emitter = self.emitters.entry(key).or_insert_with(|| {
-            let seed = atom_id
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(parsed.id ^ 0x517C_C1B7_2722_0A95);
-            // Seed back by 100ms so the very first frame immediately spawns initial particles.
-            SpriteParticleEmitter::new(parsed.clone(), now_ms - 100.0, seed)
-        });
-        emitter.update_spec(parsed);
         emitter.sync_world_camera(world_cam, owner_transform);
         emitter.advance(now_ms);
         let quads = emitter.emit_quads(now_ms, owner_transform);
@@ -1318,9 +1335,18 @@ mod tests {
         let (_, quads1) = mgr
             .step_and_emit(42, &spec, 1300.0, None)
             .expect("advanced particles");
-        assert!(quads1.len() >= 10, "expected >=10 visible particles after fadein, got {}", quads1.len());
-        assert!(quads1.iter().all(|q| q.icon == "icons/effects/smoke.dmi" || q.icon == "icons/effects/spark.dmi"));
-        assert!(quads1.iter().all(|q| q.state == "puff"));
+        assert!(
+            quads1.len() >= 10,
+            "expected >=10 visible particles after fadein, got {}",
+            quads1.len()
+        );
+        assert!(
+            quads1
+                .iter()
+                .all(|q| q.icon.as_ref() == "icons/effects/smoke.dmi"
+                    || q.icon.as_ref() == "icons/effects/spark.dmi")
+        );
+        assert!(quads1.iter().all(|q| q.state.as_ref() == "puff"));
     }
 
     #[test]

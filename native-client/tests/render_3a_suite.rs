@@ -1,4 +1,6 @@
-use dmrun_client::app::{CliCommand, LaunchOptions, build_synthetic_station_scene, summarize_latencies};
+use dmrun_client::app::{
+    CliCommand, LaunchOptions, build_synthetic_station_scene, summarize_latencies,
+};
 use dmrun_client::protocol::{App, AtomRow, DecodedView, ScreenObjRow};
 use dmrun_client::render::{
     ATLAS_GUTTER_PX, ColorMatrixGpu, GpuBackendInfo, GpuParticle, GpuParticleEmitter,
@@ -45,11 +47,29 @@ fn all_3a_wgsl_render_compute_and_gi_shaders_validate_via_naga() {
         ("fs_fog_of_war", naga::ShaderStage::Fragment, None),
         ("fs_fog_vis_mask", naga::ShaderStage::Fragment, None),
         ("fs_fog_composite", naga::ShaderStage::Fragment, None),
-        ("cs_simulate_particles", naga::ShaderStage::Compute, Some([64, 1, 1])),
+        (
+            "cs_simulate_particles",
+            naga::ShaderStage::Compute,
+            Some([64, 1, 1]),
+        ),
         ("vs_particle", naga::ShaderStage::Vertex, None),
         ("fs_particle", naga::ShaderStage::Fragment, None),
+        (
+            "cs_extract_rc_scene",
+            naga::ShaderStage::Compute,
+            Some([8, 8, 1]),
+        ),
+        ("fs_smooth_light", naga::ShaderStage::Fragment, None),
+        ("fs_down_emission", naga::ShaderStage::Fragment, None),
+        ("fs_up_resolve", naga::ShaderStage::Fragment, None),
+        ("fs_color_filter", naga::ShaderStage::Fragment, None),
+        ("fs_present_stage", naga::ShaderStage::Fragment, None),
         ("cs_build_sdf", naga::ShaderStage::Compute, Some([8, 8, 1])),
-        ("cs_radiance_cascade", naga::ShaderStage::Compute, Some([8, 8, 1])),
+        (
+            "cs_radiance_cascade",
+            naga::ShaderStage::Compute,
+            Some([8, 8, 1]),
+        ),
         ("fs_radiance_composite", naga::ShaderStage::Fragment, None),
     ];
 
@@ -359,6 +379,10 @@ fn gpu_particle_emitter_extraction_and_slot_packing() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 10,
@@ -437,6 +461,10 @@ fn radiance_cascades_intervals_and_scene_grid_extraction() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 5,
@@ -707,6 +735,10 @@ fn ss13_dmi_missing_state_and_screen_loc_ranges_swapped_axes_and_submaps() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 5,
@@ -955,6 +987,10 @@ fn bug1_and_bug5_srgb_egui_view_ss13_lighting_contrast_and_vsync_present_mode() 
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 1,
@@ -1098,7 +1134,7 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
         let pid = -100 - z;
         screen.push(ScreenObjRow {
             id: next_id,
-            name: format!("empty_plane_master_{pid}"),
+            name: format!("empty_plane_master_{pid}").into(),
             screen_loc: "CENTER".into(),
             app: Arc::new(App {
                 p: Some(pid),
@@ -1118,7 +1154,7 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
     for pid in -10..=9i32 {
         screen.push(ScreenObjRow {
             id: next_id,
-            name: format!("world_plane_master_{pid}"),
+            name: format!("world_plane_master_{pid}").into(),
             screen_loc: "CENTER".into(),
             app: Arc::new(App {
                 p: Some(pid),
@@ -1193,7 +1229,7 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
         let pid = 20 + h;
         screen.push(ScreenObjRow {
             id: next_id,
-            name: format!("hud_plane_master_{pid}"),
+            name: format!("hud_plane_master_{pid}").into(),
             screen_loc: "CENTER".into(),
             app: Arc::new(App {
                 p: Some(pid),
@@ -1274,7 +1310,7 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
             x: tx,
             y: ty,
             rank: (i % 3) as u8,
-            name: format!("caf_atom_{i}"),
+            name: format!("caf_atom_{i}").into(),
             app: Arc::new(App {
                 i: Some(sheet.clone()),
                 s: Some("base".into()),
@@ -1322,8 +1358,8 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
         };
         screen.push(ScreenObjRow {
             id: next_id,
-            name: format!("hud_btn_{h}"),
-            screen_loc: format!("{},{}", (h % 15) + 1, 1 + (h / 15)),
+            name: format!("hud_btn_{h}").into(),
+            screen_loc: format!("{},{}", (h % 15) + 1, 1 + (h / 15)).into(),
             app: Arc::new(App {
                 i: Some(sheet_paths[h % TEXTURE_COUNT].clone()),
                 s: Some("base".into()),
@@ -1346,6 +1382,10 @@ fn cafeteria_stress_307_textures_82_planes_3915_sprites_rtx4070() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 10,
@@ -1588,6 +1628,10 @@ fn ghost_orbit_polar_rotation_animate_gpu_verification() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 1,
@@ -1749,6 +1793,10 @@ fn hud_screen_animate_pixel_y_alpha_color_gpu_verification() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 1,
@@ -1928,6 +1976,10 @@ fn flick_temporary_state_override_and_restore_gpu_verification() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 1,
@@ -2070,6 +2122,10 @@ fn bug4_offcenter_sprite_rays_anchor_on_group_pivot_not_viewport_center() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 10,
@@ -2330,6 +2386,10 @@ fn bug7_offcenter_canister_alpha_mask_and_inset_overlay_do_not_bleed() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 10,
@@ -2444,6 +2504,10 @@ fn bug6_keep_together_parallax_offscreen_child_translated_onscreen_not_white() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 8,
@@ -2564,6 +2628,10 @@ fn bug3_unloaded_fetching_sprite_emits_zero_opaque_black_pixels() {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx: 1,
@@ -2730,6 +2798,10 @@ fn bug5_same_plane_star_target_prerendered_before_world_relay() {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx: 1,
@@ -2880,6 +2952,10 @@ fn bug8_nonexistent_state_flick_keeps_base_sprite_visible() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 1,
@@ -3040,6 +3116,10 @@ fn two_pass_fog_of_war_hi_dpi_performance_and_visibility_rtx4070() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: Some(opaque_hex),
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 9,
@@ -3213,6 +3293,10 @@ fn async_readback_ring_matches_sync_readback_handles_resize_and_backpressure() {
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx: 1,
@@ -3341,4 +3425,1018 @@ fn async_readback_ring_matches_sync_readback_handles_resize_and_backpressure() {
     assert_eq!(final_dims, (160, 112));
     assert!(comp.has_idle_readback_slot());
     assert!(!comp.has_pending_readback());
+}
+
+mod lighting_readback {
+    use super::*;
+    use dmrun_client::protocol::{AppearanceFilter, WireColor, WireColorEntry};
+    use dmrun_client::render::{GpuContext, GraphicsPreset, RenderSettings, WgpuCompositor};
+    use dmrun_client::scene::{DecodedSpriteSheet, DpiScale, PLANE_MASTER};
+    use dmrun_client_core::graphics_quality as reference;
+
+    const PRESETS: [GraphicsPreset; 4] = [
+        GraphicsPreset::Performance,
+        GraphicsPreset::Original,
+        GraphicsPreset::High,
+        GraphicsPreset::Ultra,
+    ];
+    const MASK: &str = "*RENDER_PLANE_EMISSIVE";
+
+    // A 3x3 room, a multiply lightmap and an inverse emissive cutout.
+    // Keep the real sprite atlas, plane allocator and frame cache in the loop.
+    struct Room {
+        gpu: GpuContext,
+        comp: WgpuCompositor,
+        assets: AssetManager,
+        rev: u64,
+    }
+
+    impl Room {
+        fn new() -> Self {
+            let gpu =
+                GpuContext::initialize_headless().expect("GPU required for lighting readback");
+            eprintln!(
+                "Lighting readback on {} ({})",
+                gpu.info.adapter_name, gpu.info.backend
+            );
+            let comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+            let assets = AssetManager::new(32);
+            for (name, rgb) in [
+                ("black", [0; 3]),
+                ("gray", [128; 3]),
+                ("white", [255; 3]),
+                ("dim", [64; 3]),
+                ("red", [192, 0, 0]),
+                ("blue", [0, 0, 192]),
+                ("dark", [10, 24, 64]),
+            ] {
+                let [r, g, b] = rgb;
+                assets.insert_sheet(DecodedSpriteSheet {
+                    path: format!("{name}.dmi"),
+                    width: 32,
+                    height: 32,
+                    rgba: [r, g, b, 255].repeat(1024),
+                    meta: DmiMetadata {
+                        width: 32,
+                        height: 32,
+                        ..Default::default()
+                    },
+                });
+            }
+            Self {
+                gpu,
+                comp,
+                assets,
+                rev: 0,
+            }
+        }
+        fn render(&mut self, view: &DecodedView, settings: &RenderSettings) -> Vec<u8> {
+            self.render_at(view, settings, 0.)
+        }
+        fn render_at(&mut self, view: &DecodedView, settings: &RenderSettings, ms: f64) -> Vec<u8> {
+            let mut camera = CameraFollow::new(false);
+            camera.on_view(view, 0.);
+            self.rev += 1;
+            self.comp.notify_view_revision(self.rev);
+            let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+            let mut enc = device.create_command_encoder(&Default::default());
+            self.comp.render_scene(
+                device,
+                queue,
+                &mut enc,
+                Some(view),
+                &camera,
+                &self.assets,
+                settings,
+                DpiScale::new(1.),
+                ms,
+                ms / 100.,
+            );
+            queue.submit(Some(enc.finish()));
+            let (w, h, rgba) = self.comp.readback_output_rgba(device, queue).unwrap();
+            assert_eq!((w, h), (96, 96));
+            rgba
+        }
+    }
+
+    fn master(plane: i32, app: App) -> ScreenObjRow {
+        ScreenObjRow {
+            id: 500 + plane as u64,
+            screen_loc: "CENTER".into(),
+            name: "master".into(),
+            app: Arc::new(App {
+                f: Some(PLANE_MASTER),
+                p: Some(plane),
+                ..app
+            }),
+        }
+    }
+
+    fn room(floor: [&str; 3], light: [&str; 3], mask: Option<&str>) -> DecodedView {
+        let mut atoms = Vec::new();
+        for y in 0..3 {
+            for x in 0..3 {
+                let mut tile = |p, icon: &str| {
+                    atoms.push(AtomRow {
+                        id: 1 + atoms.len() as u64,
+                        x: x as i32,
+                        y,
+                        rank: 0,
+                        name: "plating".into(),
+                        app: Arc::new(App {
+                            i: Some(format!("{icon}.dmi")),
+                            p: Some(p),
+                            l: Some(2.),
+                            ..Default::default()
+                        }),
+                        glide: None,
+                        loc: None,
+                        anchor_x: None,
+                        anchor_y: None,
+                        loc_mouse: None,
+                        loc_plane: None,
+                    })
+                };
+                tile(0, floor[x]);
+                tile(15, light[x]);
+                if x == 1 && y == 1 {
+                    if let Some(icon) = mask {
+                        tile(14, icon);
+                    }
+                }
+            }
+        }
+        DecodedView {
+            is_delta: false,
+            mob_id: None,
+            eye_id: None,
+            eye_step: None,
+            eye_pixel: [0.; 2],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: Some("000".into()),
+            sight_flags: 0,
+            cx: 1,
+            cy: 1,
+            cz: Some(1),
+            rx: 1,
+            ry: 1,
+            wt: Some(0.),
+            tl: 0.5,
+            pipeline: true,
+            atoms,
+            screen: vec![
+                master(
+                    14,
+                    App {
+                        rt: Some(MASK.into()),
+                        ..Default::default()
+                    },
+                ),
+                master(
+                    15,
+                    App {
+                        rt: Some("lighting_plane".into()),
+                        b: Some(4),
+                        filters: Some(vec![AppearanceFilter {
+                            filter_type: Some("alpha".into()),
+                            flags: Some(1),
+                            render_source: Some(MASK.into()),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        }
+    }
+
+    fn pixel(buf: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let i = (y * 96 + x) * 4;
+        buf[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn additive_turf_decals_are_not_a_grid_of_white_emitters() {
+        let mut v = room(["gray"; 3], ["white"; 3], None);
+        v.screen.clear();
+        v.atoms.retain(|a| a.app.p == Some(0));
+        let mut camera = CameraFollow::new(false);
+        camera.on_view(&v, 0.);
+        let baseline = build_radiance_scene_grid(Some(&v), &camera, &[], &[], 0.);
+        for tile in &mut v.atoms {
+            let app = Arc::make_mut(&mut tile.app);
+            app.c = Some(WireColor::Hex("#ffffff".into()));
+            app.b = Some(2);
+        }
+        let grid = build_radiance_scene_grid(Some(&v), &camera, &[], &[], 0.);
+        assert_eq!(grid.light_count, baseline.light_count);
+        assert!(grid.rgba == baseline.rgba);
+    }
+
+    #[test]
+    fn temporal_colored_irradiance_reprojects_and_resets_across_z() {
+        let mut r = Room::new();
+        let mut s = ray_settings();
+        s.gi_intensity = 1.5;
+        let mut v = room(["gray", "white", "gray"], ["white"; 3], Some("white"));
+        // Saturated red center, neutral receiver, fixed physical emitter.
+        for a in &mut v.atoms {
+            if a.x == 1 && a.y == 1 && a.app.p == Some(0) {
+                Arc::make_mut(&mut a.app).i = Some("red.dmi".into());
+            }
+        }
+        v.visible_lights = Some(vec![]);
+        let first = r.render_at(&v, &s, 10.);
+        let bounced = r.render_at(&v, &s, 30.);
+        let max_gain = first
+            .chunks_exact(4)
+            .zip(bounced.chunks_exact(4))
+            .map(|(a, b)| b[0].saturating_sub(a[0]))
+            .max()
+            .unwrap();
+        eprintln!("Temporal red bounce gain {max_gain}");
+        assert!(max_gain > 0);
+        v.cz = Some(2);
+        let reset = r.render_at(&v, &s, 50.);
+        assert_eq!(first, reset);
+    }
+
+    fn ray_settings() -> RenderSettings {
+        let mut s = RenderSettings::default_for_preset(GraphicsPreset::Ultra);
+        s.bloom = dmrun_client::render::Bloom::Off;
+        s.fog_of_war = false;
+        s
+    }
+
+    fn bulb() -> dmrun_client::protocol::VisibleLight {
+        dmrun_client::protocol::VisibleLight {
+            x_px: -28.,
+            y_px: 16.,
+            radius_px: 180.,
+            bulb_r: 9.,
+            rgb: [255; 3],
+            dir_deg: 0,
+            cone_half_deg: 0,
+        }
+    }
+
+    #[test]
+    fn native_volumetric_corridor_airlock_and_drifting_dust() {
+        let mut r = Room::new();
+        let mut s = ray_settings();
+        assert!(s.volumetric_beams);
+        s.gi_intensity = 0.;
+        let mut v = room(["black"; 3], ["white"; 3], None);
+        v.visible_lights = Some(vec![dmrun_client::protocol::VisibleLight {
+            cone_half_deg: 15,
+            rgb: [255, 128, 32],
+            ..bulb()
+        }]);
+        s.volumetric_beams = false;
+        let baseline = r.render(&v, &s);
+        assert!(baseline.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        s.volumetric_beams = true;
+        s.dust_density = 0.;
+        let shaft = r.render(&v, &s);
+        s.dust_density = 1.;
+        let open = r.render(&v, &s);
+        let a = pixel(&shaft, 80, 48);
+        assert!(a[0] > 30 && a[0] > a[1] && a[1] > a[2]);
+        assert_eq!(pixel(&open, 80, 4), [0, 0, 0, 255]);
+        // Same view revision: dust must move even when the GI textures are reused.
+        r.rev -= 1;
+        let later = r.render_at(&v, &s, 750.);
+        assert!(r.comp.telemetry.radiance_cache_hit);
+        let mut gain = 0;
+        let mut changed = 0;
+        for y in 32..64 {
+            for x in 64..96 {
+                let c = pixel(&open, x, y);
+                gain = gain.max(c[0].saturating_sub(pixel(&shaft, x, y)[0]));
+                changed += usize::from(c != pixel(&later, x, y));
+            }
+        }
+        assert!(gain > 10 && changed > 10, "gain {gain}, changed {changed}");
+        v.sight_solid_opaque = Some("010".into());
+        let closed = r.render_at(&v, &s, 766.);
+        assert!(!r.comp.telemetry.radiance_cache_hit);
+        eprintln!(
+            "beam RGB {a:?}, dust max +{gain} R, changed {changed}/1024, closed {:?}",
+            pixel(&closed, 80, 48)
+        );
+        for y in 32..64 {
+            for x in 64..96 {
+                assert_eq!(pixel(&closed, x, y), [0, 0, 0, 255], "{x},{y}");
+            }
+        }
+        assert!(pixel(&closed, 16, 48)[0] > 30);
+        v.sight_solid_opaque = None;
+        s.volumetric_beams = false;
+        assert_eq!(baseline, r.render_at(&v, &s, 800.));
+        // Compare non-black output with the independently rendered unscattered scene.
+        let mut gray = room(["gray"; 3], ["white"; 3], None);
+        gray.visible_lights = v.visible_lights;
+        let expected = r.render(&gray, &s);
+        s.volumetric_beams = true;
+        assert_ne!(expected, r.render(&gray, &s));
+        s.volumetric_beams = false;
+        assert_eq!(expected, r.render(&gray, &s));
+    }
+
+    #[test]
+    fn native_warm_round_keeps_atlas_without_reupload() {
+        let mut r = Room::new();
+        let scene = room(["red", "blue", "gray"], ["white"; 3], None);
+        let settings = ray_settings();
+        let before = r.render(&scene, &settings);
+        let atlas = r.comp.telemetry.mega_atlas.clone();
+        assert!(atlas.entries > 0);
+        r.comp.reset_round();
+        let after = r.render(&scene, &settings);
+        assert_eq!(atlas, r.comp.telemetry.mega_atlas);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn native_lens_replicates_exact_three_by_three_texels() {
+        use dmrun_client::render::InteractionLens;
+        let mut r = Room::new();
+        r.assets.insert_sheet(DecodedSpriteSheet {
+            path: "pattern.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: (0..1024)
+                .flat_map(|i| [((i % 32) * 7) as u8, ((i / 32) * 7) as u8, 100, 255])
+                .collect(),
+            meta: DmiMetadata {
+                width: 32,
+                height: 32,
+                ..Default::default()
+            },
+        });
+        let v = room(["pattern"; 3], ["white"; 3], None);
+        let mut s = RenderSettings::default();
+        s.fog_of_war = false;
+        let src = r.render(&v, &s);
+        assert_ne!(pixel(&src, 32, 32), pixel(&src, 33, 32));
+        assert_ne!(pixel(&src, 32, 32), pixel(&src, 32, 33));
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let target = texture(
+            &r.gpu,
+            384,
+            fmt,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let lens = InteractionLens {
+            active: true,
+            cursor_x: 128,
+            cursor_y: 128,
+            ..Default::default()
+        };
+        r.comp.interaction_lens = lens;
+        let gpu = &r.gpu;
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r.comp.present_to_surface_view(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &target.create_view(&Default::default()),
+            fmt,
+            [384; 2],
+            wgpu::Color::BLACK,
+            &s,
+        );
+        gpu.queue.submit(Some(enc.finish()));
+        let out = read(gpu, &target, 4);
+        let [x, y, n] = lens.placement([0, 0, 384, 384]).unwrap();
+        assert_eq!(n, 160);
+        for dy in -25i32..=25 {
+            for dx in -25i32..=25 {
+                for j in -1..=1 {
+                    for i in -1..=1 {
+                        let (u, v) = (dx * 3 + i, dy * 3 + j);
+                        if (u == 0 || v == 0) && (3..=9).contains(&u.abs().max(v.abs())) {
+                            continue;
+                        }
+                        let index = (((y as i32 + 80 + v) * 384 + x as i32 + 80 + u) * 4) as usize;
+                        assert_eq!(
+                            out[index..index + 4],
+                            pixel(&src, (32 + dx) as usize, (32 + dy) as usize),
+                            "{dx},{dy} + {i},{j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raytraced_airlock_and_emissive_console() {
+        let mut r = Room::new();
+        let s = ray_settings();
+        let mut v = room(["gray"; 3], ["white"; 3], None);
+        v.visible_lights = Some(vec![bulb()]);
+        let open = r.render(&v, &s);
+        v.sight_solid_opaque = Some("290".into());
+        let closed = r.render(&v, &s);
+        let a = pixel(&open, 80, 48);
+        let b = pixel(&closed, 80, 48);
+        eprintln!("door open {a:?}, closed {b:?}");
+        assert_eq!(a, [128, 128, 128, 255]);
+        assert!(b[0] < 55 && pixel(&closed, 16, 48)[0] > 110);
+        v.sight_solid_opaque = None;
+        v.atoms[8].rank = 1;
+        v.atoms[8].name = "closed airlock".into();
+        assert!(pixel(&r.render(&v, &s), 80, 48)[0] < 55);
+        let mut console = room(["gray"; 3], ["dim"; 3], Some("white"));
+        console.sight_solid_opaque = Some("290".into());
+        console.visible_lights = v.visible_lights;
+        let on = r.render(&console, &s);
+        eprintln!("console {:?}", pixel(&on, 48, 48));
+        assert_eq!(pixel(&on, 48, 48), [128, 128, 128, 255]);
+    }
+    #[test]
+    fn raytraced_pillar_penumbra_and_flashlight() {
+        let mut r = Room::new();
+        let mut s = ray_settings();
+        s.gi_intensity = 0.;
+        let mut v = room(["gray"; 3], ["white"; 3], None);
+        v.sight_solid_opaque = Some("010".into());
+        v.visible_lights = Some(vec![dmrun_client::protocol::VisibleLight {
+            x_px: -80.,
+            ..bulb()
+        }]);
+        let p = r.render(&v, &s);
+        let ramp = |x| {
+            (0..48)
+                .filter(|&y| (55..120).contains(&pixel(&p, x, y)[0]))
+                .count()
+        };
+        eprintln!(
+            "pillar penumbra near {} far {}, {:?}",
+            ramp(65),
+            ramp(94),
+            (0..48)
+                .step_by(4)
+                .map(|y| pixel(&p, 94, y)[0])
+                .collect::<Vec<_>>()
+        );
+        assert!(pixel(&p, 65, 48)[0] < 55 && pixel(&p, 94, 48)[0] < 55);
+        assert!(ramp(94) > ramp(65));
+        assert!(p.chunks_exact(4).all(|c| c[0] <= 128));
+        v.sight_solid_opaque = None;
+        v.visible_lights.as_mut().unwrap()[0].cone_half_deg = 15;
+        s.volumetric_beams = false; // Isolate legacy scalar cone visibility.
+        let beam = r.render(&v, &s);
+        assert_eq!(pixel(&beam, 80, 48)[0], 128);
+        assert!(pixel(&beam, 80, 4)[0] < 55);
+    }
+    #[test]
+    fn sixteen_ray_diagonal_bounce_and_solid_corridor() {
+        let mut r = Room::new();
+        let mut s = ray_settings();
+        s.gi_intensity = 1.5;
+        let mut v = room(["gray", "red", "gray"], ["dim"; 3], Some("white"));
+        v.visible_lights = Some(vec![]);
+        let p = r.render(&v, &s);
+        for (x, y) in [(29, 29), (66, 29), (29, 66), (66, 66)] {
+            let c = pixel(&p, x, y);
+            eprintln!("off-axis {x},{y}: {c:?}");
+            assert!(c[0] > c[1]);
+        }
+        let mut v = room(["gray"; 3], ["red", "dim", "dim"], None);
+        v.sight_solid_opaque = Some("290".into());
+        v.visible_lights = Some(vec![]);
+        let p = r.render(&v, &s);
+        for y in 0..96 {
+            for x in 64..96 {
+                let c = pixel(&p, x, y);
+                assert_eq!(c[0], c[1], "leak {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn anti_whiteout_neutral_floor_black_neighbors_and_mask_hue() {
+        let mut r = Room::new();
+        for preset in PRESETS {
+            let mut settings = RenderSettings::default_for_preset(preset);
+            settings.gi_intensity = 1.5;
+            for (tile, byte) in [("black", 0), ("gray", 128), ("white", 255)] {
+                let v = room([tile; 3], ["white"; 3], None);
+                let pixels = r.render(&v, &settings);
+                let linear = reference::srgb_to_linear(byte as f32 / 255.);
+                let expected = if settings.tonemap == dmrun_client::render::Tonemap::Aces {
+                    (255.
+                        * reference::linear_to_srgb(
+                            reference::soft_shoulder_tonemap([linear; 3])[0],
+                        ))
+                    .round() as u8
+                } else {
+                    byte
+                };
+                for (i, p) in pixels.chunks_exact(4).enumerate() {
+                    assert_eq!(
+                        p,
+                        [expected, expected, expected, 255],
+                        "{preset:?} {tile} at {},{}",
+                        i % 96,
+                        i / 96
+                    );
+                }
+                eprintln!(
+                    "{preset:?} {tile} (9216 pixels) {:?}",
+                    pixel(&pixels, 48, 48)
+                );
+            }
+            let mut render_mask = |icon| {
+                r.render(
+                    &room(["black", "red", "gray"], ["dim"; 3], Some(icon)),
+                    &settings,
+                )
+            };
+            let white = render_mask("white");
+            let blue = render_mask("blue");
+            assert!(white == blue, "mask RGB leaked into {preset:?}");
+            for y in 0..96 {
+                for x in 0..32 {
+                    assert_eq!(
+                        pixel(&white, x, y),
+                        [0, 0, 0, 255],
+                        "{preset:?} black edge {x},{y}"
+                    );
+                }
+            }
+            let lamp = pixel(&white, 48, 48);
+            let next = pixel(&white, 64, 48);
+            eprintln!("{preset:?} white mask over red {lamp:?}, adjacent {next:?}");
+            assert!(lamp[0] >= 192 && lamp[1..] == [0, 0, 255]);
+            assert_eq!(next[1..], [32, 32, 255]);
+            if preset == GraphicsPreset::Ultra {
+                assert!(next[0] > next[1], "missing red bounce");
+            }
+        }
+    }
+
+    #[test]
+    fn anti_whiteout_wall_and_emissive_cutout_order() {
+        let mut r = Room::new();
+        // Full-strength GI with a one-tile bulkhead separating a red lamp
+        // from a neutral receiver. Compare with the lamp switched off.
+        let mut settings = RenderSettings::default_for_preset(GraphicsPreset::Ultra);
+        settings.gi_intensity = 1.5;
+        settings.fog_of_war = false;
+        let mut lit = room(["gray"; 3], ["red", "dim", "dim"], None);
+        let mut unlit = room(["gray"; 3], ["dim"; 3], None);
+        lit.sight_turf_opaque = Some("290".into());
+        unlit.sight_turf_opaque = lit.sight_turf_opaque.clone();
+        let on = r.render(&lit, &settings);
+        let off = r.render(&unlit, &settings);
+        assert_ne!(pixel(&on, 16, 48), pixel(&off, 16, 48));
+        for y in 0..96 {
+            for x in 64..96 {
+                assert_eq!(pixel(&on, x, y), pixel(&off, x, y), "GI leak at {x},{y}");
+            }
+        }
+        for preset in PRESETS {
+            let mut settings = RenderSettings::default_for_preset(preset);
+            // Isolate smoothing from contact AO, bloom and line-of-sight darkening.
+            settings.fog_of_war = false;
+            settings.gi_intensity = 0.;
+            settings.bloom = dmrun_client::render::Bloom::Off;
+            let mut v = room(["gray"; 3], ["dim", "white", "black"], None);
+            v.sight_opaque = Some("290".into()); // all three middle cells, including the eye
+            let smoke = r.render(&v, &settings);
+            v.sight_turf_opaque = Some("290".into());
+            let wall = r.render(&v, &settings);
+            for x in 0..96 {
+                let c = [32, 128, 0][x / 32];
+                for y in 0..96 {
+                    assert_eq!(pixel(&wall, x, y), [c, c, c, 255], "{preset:?} at {x},{y}");
+                }
+            }
+            let open = pixel(&smoke, 31, 48)[0];
+            eprintln!(
+                "{preset:?} side of smoke {open}, side of wall {}",
+                pixel(&wall, 31, 48)[0]
+            );
+            assert_eq!(open > 32, settings.smooth_lighting);
+            let cutout = r.render(&room(["gray"; 3], ["dim"; 3], Some("white")), &settings);
+            for x in 0..96 {
+                let c = if (32..64).contains(&x) { 128 } else { 32 };
+                assert_eq!(
+                    pixel(&cutout, x, 48),
+                    [c, c, c, 255],
+                    "{preset:?} cutout at {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anti_whiteout_master_then_two_clamped_transparent_color_passes() {
+        let mut r = Room::new();
+        let matrix =
+            |m: [f32; 20]| WireColor::Matrix(m.into_iter().map(WireColorEntry::Num).collect());
+        let mut a = [0.; 20];
+        a[0] = 2.; // clamp to red=1, alpha=0
+        let mut b = [0.; 20];
+        b[1] = 0.4; // invisible green
+        let mut c = [0.; 20];
+        c[6] = 1.;
+        c[7] = 2.5; // blue, alpha restored from green
+        let color = |m| AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(matrix(m)),
+            ..Default::default()
+        };
+        for preset in PRESETS {
+            let mut v = room(["red"; 3], ["white"; 3], None);
+            let mut filters = vec![color(b), color(c)];
+            if preset == GraphicsPreset::Performance {
+                filters.insert(
+                    1,
+                    AppearanceFilter {
+                        filter_type: Some("blur".into()),
+                        size: Some(3.),
+                        ..Default::default()
+                    },
+                );
+            }
+            v.screen.push(master(
+                0,
+                App {
+                    c: Some(matrix(a)),
+                    filters: Some(filters),
+                    ..Default::default()
+                },
+            ));
+            let mut settings = RenderSettings::default_for_preset(preset);
+            settings.gi_intensity = 0.;
+            let px = r.render(&v, &settings);
+            assert_eq!(pixel(&px, 48, 48), [0, 0, 102, 255], "{preset:?}");
+        }
+    }
+
+    fn texture(
+        gpu: &GpuContext,
+        n: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lighting probe"),
+            size: wgpu::Extent3d {
+                width: n,
+                height: n,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    }
+
+    // Probe real render/storage attachments, including float formats before the display transform.
+    fn read(gpu: &GpuContext, t: &wgpu::Texture, bpp: u32) -> Vec<u8> {
+        let stride = t.width() * bpp;
+        assert_eq!(stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride * t.height()),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: t,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            t.size(),
+        );
+        gpu.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        gpu.device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().to_vec();
+        buf.unmap();
+        data
+    }
+
+    #[test]
+    fn anti_whiteout_downlevel_srgb_matches_hardware_before_interpolation() {
+        let mut r = Room::new();
+        assert!(r.gpu.supports_view_formats);
+        let mut fallback =
+            WgpuCompositor::new_with_capabilities(&r.gpu.device, &r.gpu.queue, 96, 96, false);
+        let v = room(["dark", "white", "black"], ["white"; 3], None);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = texture(
+            &r.gpu,
+            128,
+            fmt,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let view = target.create_view(&Default::default());
+        for preset in PRESETS {
+            let settings = RenderSettings::default_for_preset(preset);
+            let present = |room: &mut Room| {
+                room.render(&v, &settings);
+                let gpu = &room.gpu;
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                room.comp.present_to_surface_view(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut enc,
+                    &view,
+                    fmt,
+                    [128; 2],
+                    wgpu::Color::BLACK,
+                    &settings,
+                );
+                gpu.queue.submit(Some(enc.finish()));
+                read(gpu, &target, 4)
+            };
+            let hardware = present(&mut r);
+            std::mem::swap(&mut r.comp, &mut fallback);
+            let manual = present(&mut r);
+            std::mem::swap(&mut r.comp, &mut fallback);
+            // Fixed-point hardware filtering and IEC pow() can differ by a byte.
+            let delta = manual
+                .iter()
+                .zip(&hardware)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            eprintln!("{preset:?} hardware/manual sRGB maximum byte delta {delta}");
+            assert!(delta <= 1, "{preset:?} max delta {delta}");
+            assert_eq!(&manual[..4], &[10, 24, 64, 255]);
+            assert_eq!(&manual[124 * 4..125 * 4], &[0, 0, 0, 255]);
+        }
+    }
+
+    // Use the production entry points and bindings without modifying the WGSL.
+    fn dispatch(
+        gpu: &GpuContext,
+        shader: &wgpu::ShaderModule,
+        entry: &str,
+        resources: &[wgpu::BindingResource<'_>],
+    ) {
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let entries: Vec<_> = resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: r.clone(),
+            })
+            .collect();
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(8, 8, 1);
+        }
+        gpu.queue.submit(Some(enc.finish()));
+    }
+
+    // These fixtures only produce zero and positive normal half-floats.
+    fn rgba16(data: &[u8], x: usize, y: usize) -> [f32; 4] {
+        std::array::from_fn(|channel| {
+            let off = (64 * y + x) * 8 + 2 * channel;
+            let h = u16::from_le_bytes([data[off], data[off + 1]]);
+            if h == 0 {
+                return 0.;
+            }
+            assert!((0x0400..0x7c00).contains(&h));
+            f32::from_bits((u32::from(h) << 13) + (112 << 23))
+        })
+    }
+
+    #[test]
+    fn anti_whiteout_emission_wall_sdf_and_beer_lambert_segments() {
+        use dmrun_client::render::{
+            RadianceCascadeUniform, radiance_cascades::RadianceExtractUniform,
+        };
+        use wgpu::{
+            BindingResource::TextureView as Tex, TextureFormat as Format, TextureUsages as Usage,
+            util::DeviceExt,
+        };
+        let gpu = GpuContext::initialize_headless().expect("GPU required for radiance readback");
+        let shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("radiance probe"),
+                source: wgpu::ShaderSource::Wgsl(SHADERS_WGSL.into()),
+            });
+        let upload = |pixels: &[u8]| {
+            let tex = texture(
+                &gpu,
+                64,
+                Format::Rgba8Unorm,
+                Usage::COPY_DST | Usage::TEXTURE_BINDING,
+            );
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+                tex.size(),
+            );
+            tex.create_view(&Default::default())
+        };
+        let uniform = |contents: &[u8]| {
+            gpu.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+        };
+        let output = |format| {
+            texture(
+                &gpu,
+                64,
+                format,
+                Usage::STORAGE_BINDING | Usage::COPY_SRC | Usage::TEXTURE_BINDING,
+            )
+        };
+        let hdr = output(Format::Rgba16Float);
+        let hdr_view = hdr.create_view(&Default::default());
+        let mut cells = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            cells[(64 * y + 32) * 4 + 3] = 255;
+            cells[(64 * y + 40) * 4 + 3] = 89; // 0.349
+            cells[(64 * y + 48) * 4 + 3] = 90; // 0.353
+        }
+        let walls = upload(&cells);
+        let mut surfaces = [128, 64, 0, 255].repeat(4096);
+        // Full luminance over half the grid must not seed the SDF.
+        surfaces[4096 * 2..].fill(255);
+        let world = upload(&surfaces);
+        let white = upload(&[255; 4096 * 4]);
+        let dark = upload(&[0, 0, 0, 255].repeat(4096));
+        let sampler = gpu.device.create_sampler(&Default::default());
+        let extract = uniform(bytemuck::bytes_of(&RadianceExtractUniform {
+            has_lighting: 1,
+            has_emissive: 1,
+            use_scene_bounce: 1,
+            bounce_strength: 1.,
+            reproj: [0.; 4],
+        }));
+        dispatch(
+            &gpu,
+            &shader,
+            "cs_extract_rc_scene",
+            &[
+                extract.as_entire_binding(),
+                Tex(&walls),
+                Tex(&world),
+                Tex(&dark),
+                Tex(&white),
+                wgpu::BindingResource::Sampler(&sampler),
+                Tex(&hdr_view),
+                Tex(&dark),
+            ],
+        );
+        let emission = read(&gpu, &hdr, 8);
+        let expected = reference::extract_physical_emission(
+            [128. / 255., 64. / 255., 0.],
+            [0.; 3],
+            [0.; 3],
+            1.,
+            0.,
+        );
+        let sample = rgba16(&emission, 16, 48);
+        assert_eq!(rgba16(&emission, 16, 16), [1., 1., 1., 0.]);
+        for i in 0..3 {
+            assert!(
+                (sample[i] - expected[i]).abs() < 0.00025,
+                "{sample:?} vs {expected:?}"
+            );
+        }
+        assert_eq!(rgba16(&emission, 32, 32), [0., 0., 0., 1.]);
+
+        let sdf = output(Format::Rgba16Float);
+        let tmp = output(Format::Rgba16Float);
+        let out = sdf.create_view(&Default::default());
+        let temp = tmp.create_view(&Default::default());
+        for i in 0..6 {
+            let input = if i == 0 {
+                &hdr_view
+            } else if i % 2 == 0 {
+                &out
+            } else {
+                &temp
+            };
+            dispatch(
+                &gpu,
+                &shader,
+                "cs_build_sdf",
+                &[
+                    Tex(input),
+                    Tex(if i % 2 == 0 { &temp } else { &out }),
+                    uniform(bytemuck::bytes_of(&(32u32 >> i))).as_entire_binding(),
+                ],
+            );
+        }
+        let dist = read(&gpu, &sdf, 8);
+        for i in 0usize..4096 {
+            let expected = (i % 64).abs_diff(32).min((i % 64).abs_diff(48)) as f32 / 64.;
+            assert_eq!(rgba16(&dist, i % 64, i / 64)[0], expected, "SDF at {i}");
+        }
+        // Nonzero cascade index stores transmittance in A. A flat open field
+        // takes four 2-cell steps at 8 cells/tile. No child cascade is merged.
+        let params = uniform(bytemuck::bytes_of(&RadianceCascadeUniform {
+            cascade_index: 1,
+            cascade_count: 2,
+            atlas_size: 64,
+            scene_size: 64,
+            t_start: 0.,
+            t_end: 1.,
+            tile_uv: [0.125; 2],
+        }));
+        let field = upload(&[64, 32, 0, 0].repeat(4096));
+        dispatch(
+            &gpu,
+            &shader,
+            "cs_radiance_cascade",
+            &[
+                params.as_entire_binding(),
+                Tex(&field),
+                Tex(&white),
+                Tex(&dark),
+                Tex(&hdr_view),
+            ],
+        );
+        let actual = rgba16(&read(&gpu, &hdr, 8), 8, 8);
+        let (mut radiance, mut t) = ([0.; 3], 1.);
+        let rgb = [64. / 255., 32. / 255., 0.];
+        for i in 0..4 {
+            (radiance, t) = reference::radiative_transfer_step(
+                radiance,
+                t,
+                rgb,
+                4. * rgb[0],
+                0.25,
+                i as f32 * 0.25,
+            );
+        }
+        eprintln!(
+            "Linear masked emission {sample:?}, SDF 4096 exact, transfer {actual:?} reference {radiance:?} T={t}"
+        );
+        for (a, b) in actual
+            .into_iter()
+            .zip([radiance[0], radiance[1], radiance[2], t])
+        {
+            assert!((a - b).abs() < 0.0003, "{a} vs {b}");
+        }
+    }
 }

@@ -70,6 +70,8 @@ pub fn open_regular(path: &Path) -> io::Result<Option<(File, u64)>> {
     #[cfg(target_os = "linux")]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
     let file = options.open(path)?;
+    #[cfg(windows)]
+    if !win32::is_disk(&file) { return Ok(None); }
     let meta = file.metadata()?;
     Ok(meta.is_file().then_some((file, meta.len())))
 }
@@ -165,5 +167,51 @@ impl ResourcePool {
             }
         }
         *slot = Arc::downgrade(bytes);
+    }
+}
+
+#[cfg(windows)]
+pub mod win32 {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    const _: () = assert!(size_of::<FileInfo>() == 52);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileType(handle: RawHandle) -> u32;
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInfo) -> i32;
+    }
+
+    pub(super) fn is_disk(file: &File) -> bool {
+        // SAFETY: the borrowed file stays open throughout the call.
+        unsafe { GetFileType(file.as_raw_handle()) == 1 } // FILE_TYPE_DISK
+    }
+
+    /// Volume, file index, last write FILETIME and size of the opened object.
+    pub fn stamp(file: &File) -> io::Result<(u32, u64, u64, u64)> {
+        let mut info = FileInfo::default();
+        // SAFETY: FileInfo matches BY_HANDLE_FILE_INFORMATION, including FILETIME alignment.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
+        Ok((info.volume, pair(info.index_high, info.index_low),
+            pair(info.written[1], info.written[0]), pair(info.size_high, info.size_low)))
     }
 }

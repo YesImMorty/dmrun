@@ -12,10 +12,11 @@
 //! - `[22..]`  NUL-terminated C string path, immediately followed by `payload_len` bytes
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use crate::output::{extraction_path, validate_path, PendingFile, IO_SIZE};
+use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -45,7 +46,10 @@ static CRC_TABLE: [u32; 256] = {
 
 /// Compute DreamMaker's content ID CRC-32 (`init = u32::MAX`, poly `0xaf`, no final XOR).
 pub fn byond_content_crc(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
+    update_crc(u32::MAX, bytes)
+}
+
+pub(crate) fn update_crc(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
         crc = (crc << 8) ^ CRC_TABLE[((crc >> 24) as u8 ^ b) as usize];
     }
@@ -97,8 +101,12 @@ pub fn inspect_rsc(path: &Path) -> Result<RscSummary> {
 
 /// Inspect and safely extract all active records from a stock BYOND `.rsc` archive into `out_dir`.
 pub fn extract_rsc(path: &Path, out_dir: &Path) -> Result<RscSummary> {
-    fs::create_dir_all(out_dir)
-        .with_context(|| format!("failed to create extraction directory {}", out_dir.display()))?;
+    fs::create_dir_all(out_dir).with_context(|| {
+        format!(
+            "failed to create extraction directory {}",
+            out_dir.display()
+        )
+    })?;
     parse_rsc_impl(path, Some(out_dir))
 }
 
@@ -106,7 +114,9 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
     let file = File::open(path)
         .with_context(|| format!("failed to open RSC archive {}", path.display()))?;
     let file_size = file.metadata()?.len();
-    let mut stream = BufReader::new(file);
+    let mut stream = BufReader::with_capacity(IO_SIZE, file);
+    let mut raw_name = Vec::new();
+    let mut names = std::collections::HashSet::new();
 
     let mut offset = 0u64;
     let mut entries = Vec::new();
@@ -133,6 +143,7 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
             "invalid RSC record size at offset {offset}: next={next}, file_size={file_size}"
         );
 
+        ensure!(header[4] <= 1, "invalid RSC active flag at offset {offset}");
         let active = header[4] == 1;
         let rtype = header[5];
         let stored_crc = word(6);
@@ -141,7 +152,7 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
 
         if !active {
             deleted_records += 1;
-            stream.seek(SeekFrom::Start(next))?;
+            stream.seek_relative((record_span - 17) as i64)?;
             offset = next;
             continue;
         }
@@ -154,7 +165,7 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
             .checked_sub(payload_len as u64)
             .ok_or_else(|| anyhow::anyhow!("invalid RSC payload length at offset {offset}"))?;
 
-        let mut raw_name = Vec::new();
+        raw_name.clear();
         (&mut stream)
             .take(available_for_name.min(MAX_RECORD_NAME_LEN))
             .read_until(0, &mut raw_name)?;
@@ -164,25 +175,44 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
         let name = String::from_utf8_lossy(name_bytes).replace('\\', "/");
         let payload_offset = offset + 22 + raw_name.len() as u64;
 
-        let mut payload = vec![0u8; payload_len];
-        stream.read_exact(&mut payload)?;
+        let mut output = if let Some(dir) = extract_to {
+            std::str::from_utf8(name_bytes).context("invalid UTF-8 RSC extraction path")?;
+            ensure!(
+                names.insert(name.to_lowercase()),
+                "duplicate RSC path: {name}"
+            );
+            let dest = extraction_path(dir, &name)?;
+            let (pending, file) = PendingFile::create(&dest)?;
+            Some((dest, pending, file))
+        } else {
+            None
+        };
 
-        let computed_crc = byond_content_crc(&payload);
-        let crc_valid = computed_crc == stored_crc;
-        if crc_valid {
-            valid_crc_records += 1;
-        }
-        let sha256 = hex_lower(&Sha256::digest(&payload));
-
-        if let Some(dir) = extract_to {
-            let safe_rel = sanitize_relative_path(&name)?;
-            let dest = dir.join(&safe_rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
+        // Borrow payload slices directly, including when a record spans buffers.
+        let mut digest = Sha256::new();
+        let mut computed_crc = u32::MAX;
+        let mut remaining = payload_len;
+        while remaining > 0 {
+            let buf = stream.fill_buf()?;
+            ensure!(!buf.is_empty(), "truncated RSC payload at offset {offset}");
+            let n = remaining.min(buf.len());
+            let chunk = &buf[..n];
+            digest.update(chunk);
+            computed_crc = update_crc(computed_crc, chunk);
+            if let Some((_, _, file)) = &mut output {
+                file.write_all(chunk)?;
             }
-            fs::write(&dest, &payload)
-                .with_context(|| format!("failed to extract RSC entry {}", dest.display()))?;
+            stream.consume(n);
+            remaining -= n;
         }
+        let crc_valid = computed_crc == stored_crc;
+        if let Some((dest, pending, file)) = output {
+            ensure!(crc_valid, "RSC CRC mismatch for {name}");
+            drop(file);
+            pending.publish(&dest)?;
+        }
+        valid_crc_records += usize::from(crc_valid);
+        let sha256 = hex_lower(&digest.finalize());
 
         let index = entries.len();
         entries.push(RscEntry {
@@ -203,7 +233,10 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
         active_records += 1;
         total_payload_bytes += payload_len as u64;
 
-        stream.seek(SeekFrom::Start(next))?;
+        let padding = next - payload_offset - payload_len as u64;
+        if padding > 0 {
+            stream.seek_relative(padding as i64)?;
+        }
         offset = next;
     }
 
@@ -221,37 +254,23 @@ fn parse_rsc_impl(path: &Path, extract_to: Option<&Path>) -> Result<RscSummary> 
 
 /// Ensure an archive path is strictly relative and cannot traverse outside its root.
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
-    let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "empty archive entry path");
-    ensure!(
-        !trimmed.contains('\0') && !trimmed.contains('\\'),
-        "invalid characters in archive entry path: {raw:?}"
-    );
-    let mut clean = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Normal(part) => clean.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("unsafe path traversal in archive entry: {raw:?}");
-            }
-        }
-    }
-    ensure!(
-        !clean.as_os_str().is_empty(),
-        "archive entry resolves to empty path: {raw:?}"
-    );
-    Ok(clean)
+    validate_path(raw)?;
+    Ok(PathBuf::from(raw))
 }
 
 pub fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
     }
     out
 }
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 #[cfg(test)]
 mod tests {
@@ -259,7 +278,6 @@ mod tests {
 
     #[test]
     fn content_crc_matches_stock_hello_icons() {
-        let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello/icons");
         let expected = [
             ("floors.dmi", 0x639a797e_u32),
             ("pets.dmi", 0x2744b2d7_u32),
@@ -267,7 +285,7 @@ mod tests {
             ("walls.dmi", 0x045d028a_u32),
         ];
         for (name, id) in expected {
-            let bytes = fs::read(icons_dir.join(name)).unwrap();
+            let bytes = common::stock_icon(name);
             assert_eq!(byond_content_crc(&bytes), id, "CRC mismatch for {name}");
         }
     }

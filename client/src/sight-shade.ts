@@ -1,3 +1,4 @@
+import { MAX_GRID_CELLS } from './sight-grid.js';
 import { sortDrawOps } from './layer.js';
 import type { App, Atom, ViewMsg } from './protocol.js';
 import { flatten, TILE, type DrawOp } from './sprites.js';
@@ -46,14 +47,15 @@ export function xrayRevealsOp(rank: number, loc: number | undefined, flags = 0, 
 }
 
 /** Pack (2*rx+1) x (2*ry+1) bottom-up RGBA8 grid:
- * R = anyOpaque (turf | movable), G = turfOpaque (solid walls only; falls back to R), B = sightShade, A = 255. */
+ * R = anyOpaque (turf | movable), G = solid occlusion (legacy turf mask or R), B = sightShade, A = 255. */
 export function buildFogGrid(view: ViewMsg): Uint8Array | null {
   if (!view.sightOpaque) return null;
   const cols = 2 * view.rx + 1, rows = 2 * view.ry + 1;
+  if (cols <= 0 || rows <= 0 || cols * rows > MAX_GRID_CELLS) return null;
   const expected = Math.ceil((cols * rows) / 4);
   if (view.sightOpaque.length !== expected) return null;
   if (view.sightShade !== undefined && view.sightShade.length !== expected) return null;
-  const turfOpaque = view.sightTurfOpaque && view.sightTurfOpaque.length === expected
+  const turfOpaque = view.sightSolidOpaque?.length === expected ? view.sightSolidOpaque : view.sightTurfOpaque && view.sightTurfOpaque.length === expected
     ? view.sightTurfOpaque
     : view.sightOpaque;
   const out = new Uint8Array(cols * rows * 4);

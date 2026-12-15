@@ -28,15 +28,16 @@ export function throwGlide(
   tickMs: number,
   now: number,
   authorityTime?: number,
+  burst = false,
 ): StepGlide {
-  const maxSpan = MAX_THROW_GLIDE_TILES * TILE;
+  const maxSpan = (burst ? 4 : MAX_THROW_GLIDE_TILES) * TILE;
   const elapsed = previous ? Math.max(0, now - previous.t0) : Infinity;
   const remaining = previous ? Math.max(0, 1 - elapsed / previous.ms) : 0;
   const clamp = (v: number) => Math.max(-maxSpan, Math.min(maxSpan, v));
   const ox = clamp(dx * TILE + (previous?.ox ?? 0) * remaining);
   const oy = clamp(dy * TILE + (previous?.oy ?? 0) * remaining);
   const dist = Math.max(Math.abs(ox), Math.abs(oy)) / TILE;
-  const ms = Math.max(tickMs * 0.85, Math.min(tickMs * 2.5, dist * tileMs));
+  const ms = Math.max(tickMs * 0.85, Math.min(burst ? Math.min(1000, tickMs * 4) : tickMs * 2.5, dist * tileMs));
   return { ox, oy, ms, t0: now, dx, dy, interval: ms, authorityTime };
 }
 
@@ -45,27 +46,21 @@ export function throwGlide(
 export function stepGlide(previous: StepGlide | undefined, dx: number, dy: number,
   tileMs: number, tickMs: number, now: number, authorityTime?: number): StepGlide {
   const distance = Math.max(Math.abs(dx), Math.abs(dy)) * TILE;
-  const base = Math.min(MAX_STEP_INTERVAL_MS, Math.max(distance < TILE ? tickMs : 1, tileMs * distance / TILE));
+  const base = Math.min(MAX_STEP_INTERVAL_MS, Math.max(tickMs, tileMs * distance / TILE));
   const elapsed = previous ? Math.max(0, now - previous.t0) : Infinity;
   const remaining = previous ? Math.max(0, 1 - elapsed / previous.ms) : 0;
-  // A burst after a suspended tab must not accumulate tiles of visual lag.
-  const offset = (delta: number, prior: number) => Math.max(-1.5 * TILE, Math.min(1.5 * TILE, delta * TILE + prior * remaining));
-  // Integer pixel steps can alternate 8/9 on one diagonal axis without a
-  // turn. Only a change of heading should discard the old residual.
-  const sameHeading = !!previous && Math.sign(previous.dx) === Math.sign(dx) && Math.sign(previous.dy) === Math.sign(dy);
-  const turned = authorityTime !== undefined && previous && !sameHeading && previous.dx * dy !== previous.dy * dx;
-  // Do not interpolate a diagonal shortcut across two confirmed legs of a turn.
-  // The previous authoritative position is the starting point of the new leg.
-  const ox = offset(dx, turned ? 0 : previous?.ox ?? 0);
-  const oy = offset(dy, turned ? 0 : previous?.oy ?? 0);
-  const priorDist = turned ? 0 : Math.max(Math.abs(previous?.ox ?? 0), Math.abs(previous?.oy ?? 0)) * remaining;
+  const limit = (tileMs <= tickMs * 1.25 ? 2 : 1.5) * TILE;
+  const [rx, ry] = glideAt(previous, now);
+  const offset = (d: number, prior: number) => Math.max(-limit, Math.min(limit, d * TILE + prior));
+  const ox = offset(dx, dx ? rx : 0), oy = offset(dy, dy ? ry : 0);
+  const priorDist = Math.max(dx ? Math.abs(rx) : 0, dy ? Math.abs(ry) : 0);
+  const sameHeading = previous && Math.sign(previous.dx) === Math.sign(dx) && Math.sign(previous.dy) === Math.sign(dy);
   const totalDist = Math.max(Math.abs(ox), Math.abs(oy));
   const nominalSpeed = TILE / Math.max(1, tileMs);
   const prevDist = previous ? Math.max(Math.abs(previous.dx), Math.abs(previous.dy)) * TILE : 0;
   const sameDirection = sameHeading
     && prevDist > 0 && Math.abs(distance - prevDist) <= Math.max(2.5, prevDist * 0.35);
   const avgStepPx = sameDirection && previous?.avgStepPx !== undefined ? previous.avgStepPx * 0.8 + distance * 0.2 : distance;
-  const continuous = sameDirection && Math.abs(elapsed - base) <= Math.min(base * .65, tickMs * 1.5);
   // Keep only the immediately preceding leg. The callback can be several
   // milliseconds newer than the display timestamp, especially after decoding.
   const before = previous && !previous.curved && sameDirection && previous.ms > 0 && elapsed < previous.ms + tickMs
@@ -77,11 +72,6 @@ export function stepGlide(previous: StepGlide | undefined, dx: number, dy: numbe
   // arrival jitter never causes speed-up / slow-down micro-jitter.
   const cushion = Math.min(tickMs, base / 3);
   const tickBoundary = Math.ceil(base / tickMs - 1e-6) * tickMs;
-  // For multi-tick full-tile walking steps, keep the second-step jitter reserve
-  // aligned with the steady-state 0.25-tick reserve so step 2 does not slow down
-  // by 33% and cause a speed surge on step 3.
-  const firstReserve = distance >= TILE && base >= tickMs * 2 ? Math.min(cushion, tickMs * 0.25) : cushion;
-  const paced = priorDist < 0.5 ? base + firstReserve : Math.min(base + cushion, totalDist / nominalSpeed);
   const delta = authorityTime !== undefined && previous?.authorityTime !== undefined && sameDirection
     ? authorityTime - previous.authorityTime : undefined;
   const authorityInterval = delta !== undefined && delta >= tickMs - 1 && delta <= MAX_STEP_INTERVAL_MS
@@ -100,23 +90,24 @@ export function stepGlide(previous: StepGlide | undefined, dx: number, dy: numbe
   // Trust two compatible server intervals. Arrival jitter only changes the
   // room allowed for carrying residual distance, never the learned velocity.
   const prior = previous?.authorityInterval;
-  let interval = base;
-  let ms = continuous ? paced : Math.min(base + cushion, tickBoundary * totalDist / Math.max(1, distance));
-  let learned = authorityInterval;
-  if (authorityInterval !== undefined && prior !== undefined &&
-      Math.abs(authorityInterval - prior) <= Math.max(1, Math.min(tickMs, Math.max(authorityInterval, prior) * 0.35))) {
-    interval = learned = prior + (authorityInterval - prior) * 0.5;
-    const confirmedSpeed = avgStepPx / interval;
-    // Whole tiles have no pixel-stride rounding. Even a small persistent
-    // speed mismatch drains the reserve and causes a stop every few steps.
-    const stableTiles = distance === TILE && prevDist === TILE && Math.abs(authorityInterval - prior) <= 1;
-    const pxPerMs = stableTiles || Math.abs(confirmedSpeed - nominalSpeed) > nominalSpeed * 0.15 ? confirmedSpeed : nominalSpeed;
-    const everyTick = interval <= tickMs + 1;
-    const reserve = tickMs * (everyTick ? 0.35 : interval > base + cushion ? 0.125 : 0.25);
-    const extra = everyTick ? tickMs * 0.65
-      : Math.abs(interval - base) > cushion ? reserve : Math.min(tickMs, interval * 0.5, reserve + early);
-    ms = Math.min(interval + extra, priorDist < 0.5 ? interval + reserve : totalDist / pxPerMs);
-  }
+  const learnedCadence = authorityInterval !== undefined && prior !== undefined &&
+    Math.abs(authorityInterval - prior) <= Math.max(1, Math.min(tickMs, Math.max(authorityInterval, prior) * .35))
+    ? (prior + authorityInterval) / 2 : undefined;
+  const interval = learnedCadence ?? base;
+  const learned = learnedCadence ?? authorityInterval;
+  const confirmed = avgStepPx / interval;
+  const stable = distance === TILE && prevDist === TILE && Math.abs(interval - (authorityInterval ?? 0)) <= .5;
+  const speed = learnedCadence && (stable || Math.abs(confirmed - nominalSpeed) > nominalSpeed * .15) ? confirmed : nominalSpeed;
+  const everyTick = interval <= tickMs + 1;
+  const pixel = distance < .95 * TILE && everyTick;
+  const reserve = tickMs * (pixel ? .6 : everyTick ? .35 : interval > base + cushion ? .125 : .25);
+  const extra = pixel ? tickMs * .75 : everyTick ? tickMs * .65 : !learnedCadence ? cushion
+    : Math.abs(interval - base) > cushion ? reserve : Math.min(tickMs, interval * .5, reserve + early);
+  const late = previous ? Math.max(0, elapsed - interval) : 0;
+  const refill = priorDist < .5 || (pixel && priorDist < late * speed);
+  const start = !learnedCadence && !everyTick ? Math.max(tickBoundary, base + reserve) : interval + reserve;
+  const ms = Math.min(interval + extra, refill && totalDist >= distance - .5 ? start : Math.max(totalDist / speed, tickMs * .85));
+  if (authorityTime !== undefined) phaseMax ??= now - authorityTime;
   return { ox, oy, ms: Math.max(1, Math.min(MAX_STEP_INTERVAL_MS, ms)), t0: now,
     dx, dy, interval, avgStepPx, authorityTime, authorityInterval: learned, phaseMin, phaseMax, before };
 }
@@ -173,10 +164,11 @@ export function trajectoryGlide(
   const spanPx = Math.hypot(ox, oy);
   if (spanPx < 1e-3) return undefined;
 
-  const observedDt = previous ? now - previous.t0 : NaN;
+  const serverDt = authorityTime !== undefined && previous?.authorityTime !== undefined ? authorityTime - previous.authorityTime : NaN;
+  const observedDt = authorityTime !== undefined ? serverDt : previous ? now - previous.t0 : NaN;
   const recent = Number.isFinite(observedDt) && observedDt >= 0 && observedDt <= 550;
   const validDt = recent && observedDt >= tickMs * 0.6 ? observedDt : undefined;
-  const prevCadence = recent && previous?.cadenceMs && previous.cadenceMs > 0 ? previous.cadenceMs : undefined;
+  const prevCadence = recent && (authorityTime === undefined || previous?.authorityInterval !== undefined) && previous?.cadenceMs && previous.cadenceMs > 0 ? previous.cadenceMs : undefined;
   const cadenceMs = prevCadence !== undefined && validDt !== undefined
     ? prevCadence * 0.6 + validDt * 0.4
     : (validDt ?? prevCadence ?? 0);
@@ -242,6 +234,7 @@ export function trajectoryGlide(
     interval: durationMs,
     authorityTime,
     cadenceMs,
+    authorityInterval: authorityTime !== undefined ? validDt : undefined,
     pixelOnly,
   };
 }

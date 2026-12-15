@@ -649,6 +649,7 @@ pub struct GpuMegaAtlas {
     bind_group_linear: wgpu::BindGroup,
     fallback_region: AtlasRegion,
     revision: u64,
+    cell_scratch: Vec<u8>,
     gutter_scratch: Vec<u8>,
 }
 
@@ -721,6 +722,7 @@ impl GpuMegaAtlas {
                 v1: 3.0 / page_size as f32,
             },
             revision: 1,
+            cell_scratch: Vec::new(),
             gutter_scratch: Vec::new(),
         };
 
@@ -860,7 +862,8 @@ impl GpuMegaAtlas {
                 frame_id,
             );
         }
-        let mut cell_rgba = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        let mut cell_rgba = std::mem::take(&mut self.cell_scratch);
+        cell_rgba.resize(cw as usize * ch as usize * 4, 0);
         let src_stride = (sheet_w as usize) * 4;
         let dst_stride = (cw as usize) * 4;
         for row in 0..ch as usize {
@@ -869,9 +872,11 @@ impl GpuMegaAtlas {
             if s_off + dst_stride <= sheet_rgba.len() {
                 cell_rgba[d_off..d_off + dst_stride]
                     .copy_from_slice(&sheet_rgba[s_off..s_off + dst_stride]);
+            } else {
+                cell_rgba[d_off..d_off + dst_stride].fill(0);
             }
         }
-        self.ensure_uploaded(
+        let result = self.ensure_uploaded(
             device,
             queue,
             bgl,
@@ -882,7 +887,9 @@ impl GpuMegaAtlas {
             ch,
             &cell_rgba,
             frame_id,
-        )
+        );
+        self.cell_scratch = cell_rgba;
+        result
     }
 
     /// Maximum single-sprite dimension supported natively on one atlas page (page_size - 2*gutter).

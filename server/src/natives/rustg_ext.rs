@@ -346,7 +346,11 @@ pub fn noise_get_at_coordinates(seed: &str, x_arg: &str, y_arg: &str) -> String 
     let nx0 = n00 + u * (n10 - n00);
     let nx1 = n01 + u * (n11 - n01);
     let val = nx0 + v * (nx1 - nx0);
-    let norm = ((val * 0.70710678 + 1.0) * 0.5).clamp(0.0, 1.0);
+    // Preserve the existing eight decimal places. Full precision changes
+    // the rounded string at some coordinates in seeded worlds.
+    #[expect(clippy::approx_constant)]
+    const NOISE_SCALE: f64 = 0.70710678;
+    let norm = ((val * NOISE_SCALE + 1.0) * 0.5).clamp(0.0, 1.0);
     format!("{norm:.6}")
 }
 

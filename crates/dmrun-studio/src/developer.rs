@@ -1,5 +1,5 @@
 //! Developer Studio backend APIs:
-//! - Workspace & toolchain discovery (`dmrun`, `dmrun-lsp`, `dmrun-dap`, `dmrun-pack`, `./dm`, Stock BYOND, `.dme`, `.dmreplay`)
+//! - Workspace & toolchain discovery, visual round archives and deterministic replay verification
 //! - Live hot-reload & profiler HTTP proxy forwarding instance `admin_token`
 //! - Isolated inline DM & Stock BYOND differential repro runner with strict 10s timeout
 
@@ -16,6 +16,8 @@ use crate::operator::config_files::unified_diff_summary;
 use crate::operator::store::Store;
 use crate::operator::supervisor::instance_http_base;
 use crate::{detect_dmrun_bin, find_on_path, is_executable_file, platform_bin_name, StudioResponse};
+
+pub(crate) mod replays;
 
 const REPRO_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,7 +90,7 @@ pub struct ReproResponse {
     pub timed_out: bool,
 }
 
-/// Detect available DMRun developer tools, Stock BYOND binaries, `.dme` worlds, and `.dmreplay` files.
+/// Detect available DMRun developer tools, Stock BYOND binaries, worlds and replay files.
 pub fn detect_toolchain(workspace_root: &Path, configured_dmrun: Option<&Path>) -> ToolchainReport {
     let root = crate::canonicalize_clean(workspace_root);
     let dmrun_path = detect_dmrun_bin(configured_dmrun, &root);
@@ -248,10 +250,16 @@ fn scan_workspace_files(root: &Path) -> (Vec<String>, Vec<String>) {
 
     let mut dmes = Vec::new();
     let mut replays = Vec::new();
+    let mut archives = Vec::new();
+    let mut partial = Vec::new();
+    let mut recovered = Vec::new();
+    let archive_dir = root.join("data/replays");
     let mut stack = vec![(root.to_path_buf(), 0usize)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_DEPTH || (dmes.len() >= MAX_FILES && replays.len() >= MAX_FILES) {
+        if depth > MAX_DEPTH || [&dmes, &replays, &archives, &partial, &recovered]
+            .iter().all(|files| files.len() >= MAX_FILES)
+        {
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -263,7 +271,19 @@ fn scan_workspace_files(root: &Path) -> (Vec<String>, Vec<String>) {
                 continue;
             };
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                // Only inspect direct archive children of these hidden directories.
+                // Reserve separate slots so a full archive never masks an interruption.
+                match name_s {
+                    ".pending" => replays::collect_archives(
+                        root, &path, ".dmrec.partial", &mut partial, MAX_FILES,
+                    ),
+                    ".recovered" => replays::collect_archives(
+                        root, &path, ".recovered.dmrec", &mut recovered, MAX_FILES,
+                    ),
+                    _ => {}
+                }
                 if SKIP_DIRS.contains(&name_s) || name_s.starts_with('.') {
                     continue;
                 }
@@ -271,23 +291,32 @@ fn scan_workspace_files(root: &Path) -> (Vec<String>, Vec<String>) {
                 if name_s == "diff" && dir.file_name().and_then(|s| s.to_str()) == Some("tests") {
                     continue;
                 }
-                stack.push((path, depth + 1));
-            } else if path.is_file() {
-                let rel = path
+                // Give dated archives the same search depth as the workspace.
+                let archive = path == archive_dir;
+                stack.push((path, if archive { 0 } else { depth + 1 }));
+            } else if kind.is_file() {
+                let rel = || path
                     .strip_prefix(root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
                 if name_s.ends_with(".dme") && dmes.len() < MAX_FILES {
-                    dmes.push(rel);
-                } else if name_s.ends_with(".dmreplay") && replays.len() < MAX_FILES {
-                    replays.push(rel);
+                    dmes.push(rel());
+                } else if name_s.ends_with(".dmreplay") || name_s.ends_with(".dmrec") {
+                    // A full archive directory must not crowd out workspace repros.
+                    let files = if path.starts_with(&archive_dir) { &mut archives } else { &mut replays };
+                    if files.len() < MAX_FILES {
+                        files.push(rel());
+                    }
                 }
             }
         }
     }
 
     dmes.sort();
+    replays.extend(archives);
+    replays.extend(partial);
+    replays.extend(recovered);
     replays.sort();
     (dmes, replays)
 }
@@ -355,14 +384,23 @@ pub fn proxy_admin_request(
         Ok(v) => v,
         Err(e) => return StudioResponse::error(400, e.to_string()),
     };
-    let url = format!("{base}{admin_path_and_query}");
-    let agent = ureq::AgentBuilder::new().timeout(PROXY_TIMEOUT).build();
-    let mut req = agent.request(method, &url);
     let token = override_admin_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(instance_token);
+        .or(instance_token.as_deref());
+    proxy_request(&base, method, admin_path_and_query, json_body, token)
+}
+
+pub(crate) fn proxy_request(
+    base: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<&serde_json::Value>,
+    token: Option<&str>,
+) -> StudioResponse {
+    let url = format!("{base}{path}");
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(PROXY_TIMEOUT).build();
+    let mut req = agent.request(method, &url);
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -382,7 +420,17 @@ pub fn proxy_admin_request(
                 .unwrap_or("application/json; charset=utf-8")
                 .to_string();
             let mut bytes = Vec::new();
-            let _ = resp.into_reader().take(16 * 1024 * 1024).read_to_end(&mut bytes);
+            // An incident can contain 32 MiB of ticks plus its manifest, heap and stacks.
+            let limit = if method == "GET" && path.starts_with("/admin/incidents/") {
+                36 << 20
+            } else {
+                16 << 20
+            };
+            if resp.into_reader().take(limit + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > limit
+            {
+                return StudioResponse::error(502, "incomplete or oversized dmrun response");
+            }
             StudioResponse::bytes(status, ctype, bytes)
         }
         Err(e) => StudioResponse::error(502, format!("failed to reach target {url}: {e}")),
@@ -548,22 +596,14 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Res
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates child into its own process group.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+        cmd.process_group(0);
     }
 
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
+    let (mut child, job) = crate::job::spawn(&mut cmd)?;
+    #[cfg(not(windows))]
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
     let pid = child.id();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -591,19 +631,26 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Res
                 Ok(None) => {
                     if t0.elapsed() >= timeout {
                         timed_out = true;
-                        #[cfg(unix)]
-                        unsafe {
-                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                        }
                         let _ = child.kill();
                         break child.wait().ok();
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => break None,
+                Err(_) => {
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
             }
         };
 
+        // Descendants can hold the capture pipes open after a launcher exits.
+        #[cfg(unix)]
+        if !out_h.is_finished() || !err_h.is_finished() || timed_out {
+            // SAFETY: the command was launched in its own process group.
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
+        }
+        #[cfg(windows)]
+        drop(job); // Descendants may still own stdout/stderr.
         let out = out_h.join().unwrap_or_default();
         let err = err_h.join().unwrap_or_default();
         (out, err, status, timed_out)

@@ -30,8 +30,22 @@ impl StartupMaps {
     }
 }
 
-fn read_map(path: &Path, strict: bool) -> anyhow::Result<Dmm> {
-    parse_dmm(&std::fs::read_to_string(path)?, strict)
+fn read_map(path: &Path, strict: bool) -> anyhow::Result<std::sync::Arc<Dmm>> {
+    use std::sync::{Arc, LazyLock, Mutex};
+    type Maps = HashMap<(PathBuf, bool), (dm::dependencies::FileStamp, Arc<Dmm>)>;
+    static MAPS: LazyLock<Mutex<Maps>> = LazyLock::new(Default::default);
+    let path = std::path::absolute(path)?;
+    crate::standby::opened(&path);
+    let stamp = crate::standby::stamp(&path);
+    let key = (path.clone(), strict);
+    if let Some((_, map)) = MAPS.lock().unwrap().get(&key).filter(|(s, _)| Some(*s) == stamp) {
+        return Ok(map.clone());
+    }
+    let map = Arc::new(parse_dmm(&std::fs::read_to_string(path)?, strict)?);
+    if let Some(s) = stamp.filter(|_| crate::standby::enabled()) {
+        MAPS.lock().unwrap().insert(key, (s, map.clone()));
+    }
+    Ok(map)
 }
 
 /// Parser-only prewarm must not run world/New or instantiate any objects.
@@ -124,6 +138,7 @@ impl Vm {
     }
 
     pub fn boot(&mut self, maps: &[std::path::PathBuf]) -> anyhow::Result<()> {
+        for map in maps{crate::standby::opened(map);}
         self.snapshot_declared_resources(maps)?;
         let world_ty = self.find_type("/world").expect("/world");
         self.world = self.instantiate(world_ty).map_err(|e| anyhow::anyhow!(e.msg))?;
@@ -147,7 +162,7 @@ impl Vm {
         // Boot is one task: world/New may sleep (tg's does), and the server
         // starts accepting clients as soon as it does, like BYOND.
         let maps = maps.to_vec();
-        let held = crate::net::admission::verifying();
+        let held = self.standby_mode || crate::net::admission::verifying();
         self.startup_maps = if held { StartupMaps::Loading } else { StartupMaps::Ready };
         self.top_level(move |vm| {
             let mut pending = PendingMap::default();
@@ -234,7 +249,7 @@ impl Vm {
         Ok(())
     }
 
-    fn load_map(&mut self, path: &Path, dmm: Dmm, pending: &mut PendingMap) -> anyhow::Result<()> {
+    fn load_map(&mut self, path: &Path, dmm: std::sync::Arc<Dmm>, pending: &mut PendingMap) -> anyhow::Result<()> {
         let z_base = self.maxz;
         let mut modified_areas = HashMap::default();
         let mut unknown = std::collections::BTreeSet::new();
@@ -442,6 +457,9 @@ impl Vm {
         }
         let Some(mut new_obj) = self.objs[fresh.0 as usize].take() else { return };
         let Some(old_obj) = self.objs[old.0 as usize].take() else { return };
+        if let Some(counts) = &mut self.flight_counts {
+            counts.remove(old_obj.ty.index());
+        }
         if old_obj.kind.is_atom() {
             // Both slots are turfs. The replacement adopts the old ID and its iteration position.
             self.world_by_kind[new_obj.kind as usize].remove(fresh);
@@ -453,6 +471,7 @@ impl Vm {
         self.atom_app_cache.remove(&fresh);
         self.atom_app_cache.remove(&old);
         self.opacity_rev = self.opacity_rev.wrapping_add(1);
+        self.grid.invalidate_opacity(old_obj.xyz, self.opacity_rev);
         new_obj.xyz = old_obj.xyz;
         new_obj.loc = old_obj.loc;
         new_obj.contents = old_obj.contents;

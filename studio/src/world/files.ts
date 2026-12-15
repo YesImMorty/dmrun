@@ -1,3 +1,4 @@
+import { studioPath } from "../paths.ts";
 import {
   action,
   api,
@@ -238,6 +239,7 @@ export function files(
     };
     const picker = cropPicker((z) => show(() => update(z)), () => change(true));
     const update = async (level = 0, restore?: Crop): Promise<void> => {
+      path.value = studioPath(path.value);
       const name = path.value, n = ++infoVersion;
       change(false);
       picker.busy(!level);
@@ -310,13 +312,13 @@ export function files(
       const version = selection;
       const current = () => d.open && version === selection;
       openButton.disabled = true;
-      await show(() => openCrop(picker.values(path.value.trim()), d, current));
+      await show(() => openCrop(picker.values(studioPath(path.value)), d, current));
       if (current()) openButton.disabled = false;
     };
     path.oninput = () => {
       cancelList();
       searched = undefined;
-      options.value = path.value.trim();
+      options.value = studioPath(path.value);
       change(false);
       picker.busy(true);
       infoVersion++;

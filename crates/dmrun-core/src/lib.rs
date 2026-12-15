@@ -11,3 +11,7 @@ pub mod persistence;
 pub mod settings;
 pub mod shutdown;
 pub mod sym;
+#[cfg(windows)]
+pub mod windows_threads;
+#[cfg(target_os = "linux")]
+pub mod xdg_portal;

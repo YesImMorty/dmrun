@@ -19,6 +19,7 @@ pub(crate) struct Cache {
 }
 
 pub(crate) struct Hit {
+    pub dependencies:std::sync::Arc<Dependencies>,
     pub tree: ObjectTree,
     pub outputs: Outputs,
     pub resources: Vec<String>,
@@ -125,15 +126,15 @@ impl Cache {
             drop(bytes);
             ensure!(files.len() < u16::MAX as usize, "invalid file registry");
             let changes = deps.validate_cache().map_err(|reason| anyhow::anyhow!("inputs changed: {reason}"))?;
-            drop(deps);
-            Ok::<_, anyhow::Error>((files, diagnostics, outputs, resources, changes, start.elapsed()))
+
+            Ok::<_, anyhow::Error>((files, diagnostics, outputs, resources, changes, start.elapsed(),std::sync::Arc::new(deps)))
         };
         let mut image = || {
             let since = std::time::Instant::now();
             let (bytes, _) = read_section(&mut file, file_len, MAX_TREE, &world_key)?;
             Ok::<_, anyhow::Error>((bytes, since.elapsed()))
         };
-        let ((files, diagnostics, outputs, resources, changes, validated), (bytes, hash_time)) = if overlap {
+        let ((files, diagnostics, outputs, resources, changes, validated,dependencies), (bytes, hash_time)) = if overlap {
             let (tree, manifest) = rayon::join(image, validate);
             (manifest?, tree?)
         } else {
@@ -164,7 +165,7 @@ impl Cache {
             eprintln!("[cache-profile] manifest={validated:.2?} read_hash={hash_time:.2?} restore={:.2?} overlap={overlap} before_restore={read:.2?}",
                 start.elapsed() - read);
         }
-        Ok(Hit { tree, outputs, resources, history })
+        Ok(Hit { dependencies,tree, outputs, resources, history })
     }
 
     pub fn write(&self, deps: &Dependencies, ctx: &dm::Context, tree: &ObjectTree,
@@ -273,7 +274,7 @@ pub(crate) fn ast_pruning_enabled() -> bool {
         let vm_off = crate::settings::env_var_os("DMRUN_VM")
             .is_some_and(|v| v == "off" || v == "0");
         let hot_reload = std::env::args().any(|a| matches!(a.as_str(), "--watch" | "--hot-reload"));
-        !keep_ast && !vm_off && !hot_reload
+        !crate::standby::enabled() && !keep_ast && !vm_off && !hot_reload
     })
 }
 

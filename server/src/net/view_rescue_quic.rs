@@ -19,7 +19,10 @@ use super::view_rescue::{self, AuxSlot, Control, Feed, Lookup, IDLE, POLL_INTERV
 
 const PATH: &str = "/dmrun-view-quic";
 const MAX_CONTROL: usize = 512;
-const TRANSFER_LIMIT: Duration = Duration::from_millis(220);
+const TRANSFER_LIMIT: Duration = Duration::from_millis(300);
+fn transfer_limit(rtt: Duration) -> Duration {
+    TRANSFER_LIMIT.max(rtt.saturating_mul(2))
+}
 const MAX_STREAMS: usize = 12;
 static OFFER: OnceLock<Value> = OnceLock::new();
 
@@ -63,7 +66,9 @@ fn listen(upstream: Option<SocketAddr>) -> Result<()> {
                 && url.host().is_some(),
             "Invalid WebTransport URL"
         );
-        let pin = crate::settings::env_var("DMRUN_VIEW_QUIC_CERT_SHA256").ok().filter(|p| !p.is_empty());
+        let pin = crate::settings::env_var("DMRUN_VIEW_QUIC_CERT_SHA256")
+            .ok()
+            .filter(|p| !p.is_empty());
         ensure!(
             pin.as_ref()
                 .is_none_or(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -72,17 +77,19 @@ fn listen(upstream: Option<SocketAddr>) -> Result<()> {
         Ok((url, pin))
     };
     let Ok(bind) = crate::settings::env_var("DMRUN_VIEW_QUIC_BIND") else {
-        if upstream.is_none() && view_rescue::enabled() && crate::settings::env_var("DMRUN_VIEW_QUIC_URL").ok().is_some_and(|s| !s.is_empty()) {
+        if upstream.is_none()
+            && view_rescue::enabled()
+            && crate::settings::env_var("DMRUN_VIEW_QUIC_URL")
+                .ok()
+                .is_some_and(|s| !s.is_empty())
+        {
             let (url, pin) = parse_url_and_pin()?;
             let _ = OFFER.set(json!({"url":url.as_str(),"pin":pin}));
             eprintln!("[net] advertising external WebTransport lane at {}", url.as_str());
         }
         return Ok(());
     };
-    ensure!(
-        view_rescue::enabled(),
-        "WebTransport requires DMRUN_VIEW_RESCUE=1"
-    );
+    ensure!(view_rescue::enabled(), "WebTransport requires DMRUN_VIEW_RESCUE=1");
     let bind: SocketAddr = bind.parse().context("WebTransport bind address")?;
     let (url, pin) = parse_url_and_pin()?;
     let origin = url::Url::parse(&read("DMRUN_VIEW_QUIC_ORIGIN")?)?;
@@ -98,9 +105,9 @@ fn listen(upstream: Option<SocketAddr>) -> Result<()> {
     let datagrams = crate::settings::env_var("DMRUN_VIEW_QUIC_DATAGRAMS").as_deref() == Ok("1");
     let cert = read("DMRUN_VIEW_QUIC_CERT")?;
     let key = read("DMRUN_VIEW_QUIC_KEY")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    // The locked server enables Tokio rt, without rt-multi-thread. Shard
+    // sessions across independent reactors and keep acceptance on the first.
     let endpoint = runtime.block_on(async {
         let identity = Identity::load_pemfiles(cert, key).await?;
         let config = ServerConfig::builder()
@@ -109,6 +116,16 @@ fn listen(upstream: Option<SocketAddr>) -> Result<()> {
             .build();
         Ok::<_, anyhow::Error>(Endpoint::server(config)?)
     })?;
+    let count = std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4);
+    let mut workers = vec![runtime.handle().clone()];
+    for i in 1..count {
+        let worker = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        workers.push(worker.handle().clone());
+        std::thread::Builder::new()
+            .name(format!("dmrun-view-quic-{i}"))
+            .spawn(move || worker.block_on(std::future::pending::<()>()))?;
+    }
+    let mut next = workers.into_iter().cycle();
     eprintln!("[net] WebTransport listening on {}", endpoint.local_addr()?);
     std::thread::Builder::new()
         .name("dmrun-view-quic".into())
@@ -118,9 +135,8 @@ fn listen(upstream: Option<SocketAddr>) -> Result<()> {
                     let incoming = endpoint.accept().await;
                     if let Some(slot) = AuxSlot::reserve() {
                         let origin = origin.clone();
-                        tokio::spawn(async move {
-                            let _ =
-                                accept(incoming, &origin, slot, upstream, source, datagrams).await;
+                        next.next().unwrap().spawn(async move {
+                            let _ = accept(incoming, &origin, slot, upstream, source, datagrams).await;
                         });
                     }
                 }
@@ -176,10 +192,7 @@ impl IncomingControls {
         loop {
             if let [hi, lo, ..] = self.bytes.as_slice() {
                 let len = u16::from_be_bytes([*hi, *lo]) as usize;
-                ensure!(
-                    (1..=MAX_CONTROL).contains(&len),
-                    "Invalid view control length"
-                );
+                ensure!((1..=MAX_CONTROL).contains(&len), "Invalid view control length");
                 if self.bytes.len() >= len + 2 {
                     let message = serde_json::from_slice(&self.bytes[2..len + 2])?;
                     self.bytes.drain(..len + 2);
@@ -196,9 +209,9 @@ impl IncomingControls {
     }
 }
 
-async fn write_control(writer: &mut SendStream, text: &str) -> Result<()> {
+async fn write_control(connection: &Connection, writer: &mut SendStream, text: &str) -> Result<()> {
     let len = u16::try_from(text.len())?;
-    timeout(TRANSFER_LIMIT, async {
+    timeout(transfer_limit(connection.rtt()), async {
         writer.write_all(&len.to_be_bytes()).await?;
         writer.write_all(text.as_bytes()).await
     })
@@ -217,24 +230,21 @@ async fn session(
         reader,
         bytes: Vec::new(),
     };
-    let Control::RescuePair { ticket, session } =
-        timeout(Duration::from_secs(3), controls.next()).await??
-    else {
+    let Control::RescuePair { ticket, session } = timeout(Duration::from_secs(3), controls.next()).await?? else {
         bail!("Unpaired WebTransport session");
     };
     let ticket = ticket.parse()?;
-    let feed = tokio::task::spawn_blocking(move || {
-        view_rescue::preflight(ticket, &session, address, true).map(Attached)
-    })
-    .await?
-    .context("Invalid view pairing")?;
+    let feed =
+        tokio::task::spawn_blocking(move || view_rescue::preflight(ticket, &session, address, true).map(Attached))
+            .await?
+            .context("Invalid view pairing")?;
     ensure!(slot.pair(), "No auxiliary slot");
     let generation = datagrams.then(|| rand::random::<u32>().max(1));
     let mut ready = json!({"t":"rescue_ready"});
     if let Some(generation) = generation {
         ready["generation"] = json!(generation);
     }
-    write_control(&mut writer, &ready.to_string()).await?;
+    write_control(connection, &mut writer, &ready.to_string()).await?;
     feed.0.paired.store(true, Ordering::Release);
     feed.0.push_enabled.store(true, Ordering::Release);
     let _ = connection.send_datagram(b"dmrun-view-quic-v1");
@@ -299,6 +309,7 @@ async fn session(
                     pending = None;
                     let barrier = matches!(result, Lookup::Barrier);
                     write_control(
+                        connection,
                         &mut writer,
                         &format!(r#"{{"t":"rescue_miss","from":{seq},"barrier":{barrier}}}"#),
                     )
@@ -314,7 +325,9 @@ async fn session(
                     pending = None;
                 }
                 for packet in packets {
-                    if active.len() >= MAX_STREAMS { break; }
+                    if active.len() >= MAX_STREAMS {
+                        break;
+                    }
                     let conn = connection.clone();
                     active.spawn(async move {
                         let _ = send_packet(&conn, packet, generation).await;
@@ -326,37 +339,24 @@ async fn session(
     Ok(())
 }
 
-async fn send_packet(
-    connection: &Connection,
-    packet: String,
-    generation: Option<u32>,
-) -> Result<()> {
+async fn send_packet(connection: &Connection, packet: String, generation: Option<u32>) -> Result<()> {
     let shards = generation
         .zip(connection.max_datagram_size())
         .and_then(|(generation, budget)| {
             let prefix = r#"{"t":"rescue_packet","seq":"#;
             let (seq, _) = packet.strip_prefix(prefix)?.split_once(',')?;
-            super::view_rescue_datagram::encode(
-                generation,
-                seq.parse().ok()?,
-                &packet,
-                budget,
-                true,
-            )
+            super::view_rescue_datagram::encode(generation, seq.parse().ok()?, &packet, budget, true)
         });
-    if shards.is_some_and(|items| {
-        items
-            .into_iter()
-            .all(|shard| connection.send_datagram(shard).is_ok())
-    }) {
+    if shards.is_some_and(|items| items.into_iter().all(|shard| connection.send_datagram(shard).is_ok())) {
         return Ok(());
     }
-    let mut stream = timeout(TRANSFER_LIMIT, async {
+    let limit = transfer_limit(connection.rtt());
+    let mut stream = timeout(limit, async {
         Ok::<_, anyhow::Error>(connection.open_uni().await?.await?)
     })
     .await??;
     if !matches!(
-        timeout(TRANSFER_LIMIT, async {
+        timeout(limit, async {
             stream.write_all(packet.as_bytes()).await?;
             stream.finish().await
         })
@@ -388,14 +388,10 @@ async fn bridge(
         matches!(&pair, Control::RescuePair { session, .. } if !session.is_empty() || upstream.ip() == address && address.is_loopback()),
         "Unpaired WebTransport session"
     );
-    let socket = timeout(
-        Duration::from_secs(3),
-        tokio::net::TcpStream::connect(upstream),
-    )
-    .await??;
+    let socket = timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(upstream)).await??;
     let config = WebSocketConfig {
-        max_message_size: Some(16 * 1024),
-        max_frame_size: Some(16 * 1024),
+        max_message_size: Some(48 * 1024),
+        max_frame_size: Some(48 * 1024),
         ..Default::default()
     };
     let mut request = format!("ws://{upstream}/ws?rescue=aux&quic=1").into_client_request()?;
@@ -408,7 +404,7 @@ async fn bridge(
     )
     .await??;
     timeout(
-        TRANSFER_LIMIT,
+        transfer_limit(connection.rtt()),
         ws.send(Message::Text(serde_json::to_string(&pair)?)),
     )
     .await??;
@@ -426,10 +422,10 @@ async fn bridge(
     if let Some(generation) = generation {
         ready["generation"] = json!(generation);
     }
-    write_control(&mut writer, &ready.to_string()).await?;
+    write_control(connection, &mut writer, &ready.to_string()).await?;
     let _ = connection.send_datagram(b"dmrun-view-quic-v1");
     timeout(
-        TRANSFER_LIMIT,
+        transfer_limit(connection.rtt()),
         ws.send(Message::Text(r#"{"t":"rescue_push","enable":true}"#.into())),
     )
     .await??;
@@ -449,7 +445,7 @@ async fn bridge(
                     Control::RescueCancel { .. } | Control::RescueKeepalive => {}
                     _ => bail!("Invalid post-pair control"),
                 }
-                timeout(TRANSFER_LIMIT, ws.send(Message::Text(serde_json::to_string(&command)?))).await??;
+                timeout(transfer_limit(connection.rtt()), ws.send(Message::Text(serde_json::to_string(&command)?))).await??;
             },
             response = ws.next() => match response {
                 Some(Ok(Message::Text(packet))) => match super::message_type(&packet).as_deref() {
@@ -458,7 +454,7 @@ async fn bridge(
                         active.spawn(async move { let _ = send_packet(&conn, packet, generation).await; });
                     }
                     Some("rescue_packet") => {}
-                    Some("rescue_miss") => write_control(&mut writer, &packet).await?,
+                    Some("rescue_miss") => write_control(connection,&mut writer, &packet).await?,
                     _ => bail!("Invalid loopback response"),
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => ws.flush().await?,
@@ -469,4 +465,10 @@ async fn bridge(
         }
     }
     Ok(())
+}
+
+#[test]
+fn overseas_round_trip_timeout() {
+    assert_eq!(transfer_limit(Duration::from_millis(12)), Duration::from_millis(300));
+    assert_eq!(transfer_limit(Duration::from_millis(400)), Duration::from_millis(800));
 }

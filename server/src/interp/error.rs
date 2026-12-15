@@ -26,7 +26,7 @@ impl Vm {
     pub fn runtime_error(&mut self, e: &RtError, ty: NodeIndex, name: &str, src: &Value, usr: &Value) {
         // The caller already excluded DM try/catch. Count once before world/Error
         // can consume the exception or emit a multi-line diagnostic.
-        crate::metrics::global().inc_runtime_errors();
+        if !self.standby_mode {crate::metrics::global().inc_runtime_errors();}
         let tree: &'static ObjectTree = self.tree;
         let world_ty = self.find_type("/world");
         let user_handler = world_ty

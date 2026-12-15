@@ -2,6 +2,9 @@ use super::*;
 
 impl Vm {
     pub fn new(ctx: &'static dm::Context, tree: &'static ObjectTree, rsc_root: PathBuf, catalogs: HashMap<String, Catalog>) -> Vm {
+        Self::from_context(VmContext::Boot(ctx),tree,rsc_root,catalogs)
+    }
+    pub(crate) fn from_context(ctx:VmContext,tree:&'static ObjectTree,rsc_root:PathBuf,catalogs:HashMap<String,Catalog>)->Vm{
         let find = |p: &str| tree.find(p).map(|t| t.index()).unwrap_or(NodeIndex::end());
         let mut syms = SymTable::new();
         let sym_anchored = syms.intern("anchored");
@@ -35,6 +38,7 @@ impl Vm {
             ty_database: None,
             ty_regex: None,
             objs: Vec::new(),
+            flight_counts: crate::flight_recorder::enabled().then(Default::default),
             empty_name: Text::plain(""),
             deleted_count: 0,
             interned_appearance_changes: 0,
@@ -86,6 +90,7 @@ impl Vm {
             str_cache: HashMap::default(),
             res_cache: HashMap::default(),
             compiled_resources: None,
+            standby_mode:false,
             file_refs: std::cell::RefCell::default(),
             resource_refs: std::cell::RefCell::default(),
             proc_refs: std::cell::RefCell::default(),
@@ -367,11 +372,11 @@ impl Vm {
     }
 
     #[inline]
-    pub fn res_name(&mut self, s: &'static str) -> SharedName {
+    pub fn res_name(&mut self, s: &'static str) -> ResourceName {
         if let Some(cached) = self.res_cache.get(s) {
             cached.clone()
         } else {
-            let name = SharedName::from(s);
+            let name = ResourceName::from(s);
             self.res_cache.insert(s, name.clone());
             name
         }

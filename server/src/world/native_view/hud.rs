@@ -45,7 +45,7 @@ pub(super) fn collect(
         indices.insert(id, rows.len());
         rows.push(DrawRow {
             id, kind, x: 0, y: 0, z: 0, visual_only: false, invisibility: 0, rank: 1, flags, mouse_track: false, mouse_flags: 0,
-            name: String::new(), dir: 2, appearance: 0, app_json, hud,
+            revision: 0, dir: 2, appearance: 0, app_json, hud,
         });
     }
     omitted

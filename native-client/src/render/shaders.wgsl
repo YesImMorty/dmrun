@@ -1,3 +1,12 @@
+// IEC 61966-2-1. BYOND targets store gamma-encoded bytes.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = max(c, vec3<f32>(0.0));
+    return select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308));
+}
+
 // DMRun Native Rust Client — 3A WGSL GPU Compositor, Compute Particles & Radiance Cascades GI
 //
 // Invariants baked into shader uniforms:
@@ -265,10 +274,14 @@ fn fs_sprite_atlas(in: AtlasSpriteVertOut) -> @location(0) vec4<f32> {
     }
 
     if (in.cm_index > 0u) {
-        let cm = color_matrices[in.cm_index - 1u];
-        let mat = mat4x4<f32>(cm.cm0, cm.cm1, cm.cm2, cm.cm3);
-        let mapped = clamp(mat * c + cm.cm_offset, vec4<f32>(0.0), vec4<f32>(1.0));
-        c = floor(mapped * 255.0 + 0.5) / 255.0;
+        let start = (in.cm_index & 0xfffffu) - 1u;
+        // Each BYOND stage writes a clamped straight RGBA8 value.
+        for (var k = 0u; k <= (in.cm_index >> 20u); k++) {
+            let cm = color_matrices[start + k];
+            let mat = mat4x4<f32>(cm.cm0, cm.cm1, cm.cm2, cm.cm3);
+            let mapped = clamp(mat * c + cm.cm_offset, vec4<f32>(0.0), vec4<f32>(1.0));
+            c = floor(mapped * 255.0 + 0.5) / 255.0;
+        }
     } else {
         let tint = unpack4x8unorm(in.tint_rgba);
         c = c * tint;
@@ -363,14 +376,15 @@ fn fs_composite(in: QuadOut) -> @location(0) vec4<f32> {
 
 @group(0) @binding(0) var cm_src_tex: texture_2d<f32>;
 @group(0) @binding(1) var cm_samp: sampler;
-@group(0) @binding(2) var<uniform> cm_u: ColorMatrixGpu;
+@group(0) @binding(2) var<uniform> cm_u: ColorFilterUniform;
 
 @fragment
 fn fs_plane_color(in: QuadOut) -> @location(0) vec4<f32> {
     let raw = textureSample(cm_src_tex, cm_samp, in.uv);
-    let c = unpremul(raw);
+    let c = select(unpremul(raw),raw,cm_u.params.y > 0.5);
     let mat = mat4x4<f32>(cm_u.cm0, cm_u.cm1, cm_u.cm2, cm_u.cm3);
     let mapped = clamp(mat * c + cm_u.cm_offset, vec4<f32>(0.0), vec4<f32>(1.0));
+    if (cm_u.params.z > 0.5) {return mapped;}
     return vec4<f32>(mapped.rgb * mapped.a, mapped.a);
 }
 
@@ -464,7 +478,7 @@ fn color_space_to_rgb(hsv: vec3<f32>, sp: i32) -> vec3<f32> {
 @fragment
 fn fs_color_filter(in: QuadOut) -> @location(0) vec4<f32> {
     let raw = textureSample(cm_src_tex, cm_samp, in.uv);
-    let c = unpremul(raw);
+    let c = select(unpremul(raw),raw,cf_u.params.y > 0.5);
     let mat = mat4x4<f32>(cf_u.cm0, cf_u.cm1, cf_u.cm2, cf_u.cm3);
     let sp = i32(cf_u.params.x + 0.5);
     var mapped: vec4<f32>;
@@ -478,6 +492,7 @@ fn fs_color_filter(in: QuadOut) -> @location(0) vec4<f32> {
             clamp(res.a, 0.0, 1.0),
         );
     }
+    if (cf_u.params.z > 0.5) { return mapped; }
     return vec4<f32>(mapped.rgb * mapped.a, mapped.a);
 }
 
@@ -733,8 +748,8 @@ fn fs_bloom_extract(in: QuadOut) -> @location(0) vec4<f32> {
             if (raw.a <= 1e-5) {
                 continue;
             }
-            let s = unpremul(raw);
-            if (s.r > thresh.r || s.g > thresh.g || s.b > thresh.b) {
+            let s = round(unpremul(raw).rgb * 255.0);
+            if (any(s > round(thresh * 255.0))) {
                 best = max(best, raw);
             }
         }
@@ -951,11 +966,32 @@ fn pixel_color_dist(a: vec4<f32>, b: vec4<f32>) -> f32 {
     return dot(abs(a.rgb - b.rgb), luma_w) + abs(a.a - b.a);
 }
 
-@fragment
-fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
+// A hardware sRGB view decodes each texel before filtering and edge detection.
+fn present_load(p: vec2<i32>) -> vec4<f32> {
+    let c = textureLoad(src_tex, p, 0);
+    if (post.p0.w > 0.5) { return vec4<f32>(srgb_to_linear(c.rgb), c.a); }
+    return c;
+}
+
+fn present_sample(uv: vec2<f32>) -> vec4<f32> {
+    if (post.p0.w < 0.5 || post.p1.y < 0.5) {
+        let c = textureSampleLevel(src_tex, post_samp, uv, 0.);
+        if (post.p0.w > 0.5) { return vec4<f32>(srgb_to_linear(c.rgb), c.a); }
+        return c;
+    }
+    let dims = vec2<i32>(textureDimensions(src_tex));
+    let p = clamp(uv * vec2<f32>(dims) - 0.5, vec2<f32>(0.), vec2<f32>(dims - 1));
+    let lo = vec2<i32>(p);
+    let hi = min(lo + 1, dims - 1);
+    let f = fract(p);
+    return mix(mix(present_load(lo), present_load(vec2<i32>(hi.x, lo.y)), f.x),
+               mix(present_load(vec2<i32>(lo.x, hi.y)), present_load(hi), f.x), f.y);
+}
+
+fn upscale(in: QuadOut) -> vec4<f32> {
     let mode = i32(post.p0.z + 0.5);
     if (mode <= 0) {
-        return textureSampleLevel(src_tex, post_samp, in.uv, 0.0);
+        return present_sample(in.uv);
     }
     let idims = vec2<i32>(textureDimensions(src_tex, 0));
     let dims = max(vec2<f32>(idims), vec2<f32>(1.0));
@@ -964,8 +1000,8 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
     let edge = floor(p + vec2<f32>(0.5));
     let coverage = clamp((p - edge) * scale, vec2<f32>(-0.5), vec2<f32>(0.5));
     let suv = (edge + coverage) / dims;
-    let sharp = textureSampleLevel(src_tex, post_samp, suv, 0.0);
-    if (mode < 2 || min(scale.x, scale.y) <= 1.05) {
+    let sharp = present_sample(suv);
+    if (mode != 2 || min(scale.x, scale.y) <= 1.05) {
         return sharp;
     }
 
@@ -977,12 +1013,12 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
     let sx = select(-1, 1, local.x >= 0.0);
     let sy = select(-1, 1, local.y >= 0.0);
 
-    let center = textureLoad(src_tex, cell, 0);
-    let nx = textureLoad(src_tex, clamp(cell + vec2<i32>(sx, 0), vec2<i32>(0, 0), hi), 0);
-    let ny = textureLoad(src_tex, clamp(cell + vec2<i32>(0, sy), vec2<i32>(0, 0), hi), 0);
-    let diag = textureLoad(src_tex, clamp(cell + vec2<i32>(sx, sy), vec2<i32>(0, 0), hi), 0);
-    let ox = textureLoad(src_tex, clamp(cell + vec2<i32>(-sx, 0), vec2<i32>(0, 0), hi), 0);
-    let oy = textureLoad(src_tex, clamp(cell + vec2<i32>(0, -sy), vec2<i32>(0, 0), hi), 0);
+    let center = present_load(cell);
+    let nx = present_load(clamp(cell + vec2<i32>(sx, 0), vec2<i32>(0, 0), hi));
+    let ny = present_load(clamp(cell + vec2<i32>(0, sy), vec2<i32>(0, 0), hi));
+    let diag = present_load(clamp(cell + vec2<i32>(sx, sy), vec2<i32>(0, 0), hi));
+    let ox = present_load(clamp(cell + vec2<i32>(-sx, 0), vec2<i32>(0, 0), hi));
+    let oy = present_load(clamp(cell + vec2<i32>(0, -sy), vec2<i32>(0, 0), hi));
 
     let delta = min(pixel_color_dist(center, nx), pixel_color_dist(center, ny));
     let coherence = max(
@@ -997,6 +1033,52 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
     let aa_half = clamp(0.65 / max(min(scale.x, scale.y), 1.0), 0.08, 0.45);
     let amount = smoothstep(0.5 - aa_half, 0.5 + aa_half, corner_dist);
     return mix(sharp, (nx + ny) * 0.5, support * amount);
+}
+
+@fragment
+fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
+    // Lens reads the finished scene directly, bypassing presentation filters.
+    let n = i32(post.color.z);
+    if (n > 0) {
+        let p = vec2<i32>(in.pos.xy) - vec2<i32>(post.color.xy);
+        if (all(p >= vec2<i32>(0)) && all(p < vec2<i32>(n))) {
+            let delta = p - n/2;
+            let arm = max(abs(delta.x),abs(delta.y));
+            if (any(p == vec2<i32>(0)) || any(p == vec2<i32>(n-1)) ||
+                (any(delta == vec2<i32>(0)) && arm >= 3 && arm <= 9)) {
+                return vec4<f32>(0.48,0.90,1.,1.);
+            }
+            let z = i32(post.color.w);
+            let tap = vec2<i32>(post.offset_xy) + vec2<i32>(floor(vec2<f32>(delta+z/2)/f32(z)));
+            return present_load(clamp(tap,vec2<i32>(0),vec2<i32>(textureDimensions(src_tex))-1));
+        }
+    }
+    var c = upscale(in);
+    let strength = post.p1.x;
+    if (post.p0.z > 2.5 || strength > 0.0) {
+        let d = 1.0 / vec2<f32>(textureDimensions(src_tex));
+        let dx = vec2<f32>(d.x,0.);
+        let dy = vec2<f32>(0.,d.y);
+        let n = present_sample(in.uv-dy);
+        let s = present_sample(in.uv+dy);
+        let e = present_sample(in.uv+dx);
+        let w = present_sample(in.uv-dx);
+        if (post.p0.z > 2.5) {
+            // SMAA-lite: reject isolated strokes and blend across supported staircase edges.
+            let edges = vec4<f32>(pixel_color_dist(c,n),pixel_color_dist(c,s),pixel_color_dist(c,w),pixel_color_dist(c,e));
+            let a = smoothstep(vec4<f32>(0.05),vec4<f32>(0.25),edges);
+            let one = a * (1.0 - a.yxwz);
+            let corner = max(one.x,one.y) * max(one.z,one.w);
+            c = mix(c, (n*one.x+s*one.y+w*one.z+e*one.w)/max(dot(one,vec4<f32>(1.)),0.001),0.32*corner);
+        }
+        // CAS with local headroom and a bounded negative cross kernel.
+        let lo = min(c.rgb,min(min(n.rgb,s.rgb),min(w.rgb,e.rgb)));
+        let hi = max(c.rgb,max(max(n.rgb,s.rgb),max(w.rgb,e.rgb)));
+        let gain = sqrt(saturate(min(lo,1.0-hi)/max(hi,vec3<f32>(0.001))));
+        let weight = -0.18 * strength * gain;
+        c = vec4<f32>(clamp((c.rgb+weight*(n+s+e+w).rgb)/(1.0+4.0*weight),lo,hi),c.a);
+    }
+    return c;
 }
 
 fn fog_ign_world(world_px: vec2<f32>) -> f32 {
@@ -1559,6 +1641,7 @@ struct RadianceExtractUniform {
     has_emissive: u32,
     use_scene_bounce: u32,
     bounce_strength: f32,
+    reproj: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> rc_ext_u: RadianceExtractUniform;
@@ -1567,7 +1650,13 @@ struct RadianceExtractUniform {
 @group(0) @binding(3) var rc_ext_light: texture_2d<f32>;
 @group(0) @binding(4) var rc_ext_emissive: texture_2d<f32>;
 @group(0) @binding(5) var rc_ext_samp: sampler;
+@group(0) @binding(7) var rc_history: texture_2d<f32>;
 @group(0) @binding(6) var rc_ext_out: texture_storage_2d<rgba16float, write>;
+
+fn rc_light_at(uv: vec2<f32>) -> vec3<f32> {
+    let l = unpremul(textureSampleLevel(rc_ext_light, rc_ext_samp, uv, 0.0));
+    return srgb_to_linear(l.rgb) * l.a;
+}
 
 @compute @workgroup_size(8, 8)
 fn cs_extract_rc_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1587,98 +1676,186 @@ fn cs_extract_rc_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         let screen_uv = vec2<f32>(world_uv.x, 1.0 - world_uv.y);
         let duv = vec2<f32>(0.35) / fdims;
 
-        // 4-tap supersampled box filter over smoothly-gliding GPU world plate (zero tile-snapping!).
-        var world_lin = vec3<f32>(0.0);
-        for (var i: i32 = 0; i < 4; i = i + 1) {
-            let d = vec2<f32>(
-                select(-duv.x, duv.x, (i & 1) != 0),
-                select(-duv.y, duv.y, (i >> 1) != 0),
-            );
-            let q = clamp(screen_uv + d, vec2<f32>(0.0), vec2<f32>(1.0));
-            let ws = unpremul(textureSampleLevel(rc_ext_world, rc_ext_samp, q, 0.0));
-            world_lin = world_lin + (ws.rgb * ws.rgb) * ws.a * 0.25;
-        }
-
-        // 1. Authoritative SS13 Emissive Plane (glowing consoles, sparks, fires, neon lamps ONLY!).
-        if (rc_ext_u.has_emissive != 0u) {
-            var em_lin = vec3<f32>(0.0);
-            for (var i: i32 = 0; i < 4; i = i + 1) {
-                let d = vec2<f32>(
-                    select(-duv.x, duv.x, (i & 1) != 0),
-                    select(-duv.y, duv.y, (i >> 1) != 0),
-                );
-                let q = clamp(screen_uv + d, vec2<f32>(0.0), vec2<f32>(1.0));
-                let es = unpremul(textureSampleLevel(rc_ext_emissive, rc_ext_samp, q, 0.0));
-                em_lin = em_lin + (es.rgb * es.rgb) * es.a * 0.25;
+        // Integrate mask and albedo at the same locations. Mask RGB is meaningless.
+        var surface = vec3<f32>(0.0);
+        var direct = vec3<f32>(0.0);
+        for (var i = 0; i < 4; i++) {
+            let sign_xy = vec2<f32>(select(-1., 1., (i & 1) != 0), select(-1., 1., i >= 2));
+            let q = screen_uv + sign_xy * duv;
+            let world = unpremul(textureSampleLevel(rc_ext_world, rc_ext_samp, q, 0.0));
+            let lin = srgb_to_linear(world.rgb) * world.a * 0.25;
+            surface += lin;
+            if (rc_ext_u.has_emissive != 0u) {
+                direct += lin * textureSampleLevel(rc_ext_emissive, rc_ext_samp, q, 0.0).a;
             }
-            emit = emit + em_lin * 0.85 * rc_ext_u.bounce_strength;
         }
-
-        // 2. Authoritative SS13 Lighting Plane (real colored lamps + 1-bounce diffuse surface bleed!).
+        var light = vec3<f32>(1.0);
         if (rc_ext_u.has_lighting != 0u) {
-            var light_lin = vec3<f32>(0.0);
-            for (var i: i32 = 0; i < 4; i = i + 1) {
-                let d = vec2<f32>(
-                    select(-duv.x, duv.x, (i & 1) != 0),
-                    select(-duv.y, duv.y, (i >> 1) != 0),
-                );
-                let q = clamp(screen_uv + d, vec2<f32>(0.0), vec2<f32>(1.0));
-                let ls = unpremul(textureSampleLevel(rc_ext_light, rc_ext_samp, q, 0.0));
-                light_lin = light_lin + (ls.rgb * ls.rgb) * ls.a * 0.25;
-            }
-            let l_peak = max(light_lin.r, max(light_lin.g, light_lin.b));
-            let l_min = min(light_lin.r, min(light_lin.g, light_lin.b));
-            let l_chroma = l_peak - l_min;
-            let lamp_weight = smoothstep(0.28, 0.95, l_peak) * (0.14 + 0.42 * smoothstep(0.04, 0.30, l_chroma));
-            emit = emit + (light_lin * lamp_weight + world_lin * light_lin * 0.24) * rc_ext_u.bounce_strength;
-        } else {
-            // Simple worlds without a dedicated lighting plane: subtle diffuse color bounce only.
-            emit = emit + world_lin * 0.10 * rc_ext_u.bounce_strength;
+            light = rc_light_at(screen_uv);
+            let dx = vec2<f32>(3.0 / fdims.x, 0.0);
+            let dy = vec2<f32>(0.0, 3.0 / fdims.y);
+            let avg = (rc_light_at(screen_uv + dx) + rc_light_at(screen_uv - dx)
+                     + rc_light_at(screen_uv + dy) + rc_light_at(screen_uv - dy)) * 0.25;
+            let peak = max(light.r, max(light.g, light.b));
+            let chroma = peak - min(light.r, min(light.g, light.b));
+            let colored = smoothstep(0.10, 0.35, chroma) * smoothstep(0.45, 1.0, peak);
+            let contrast = max(light - avg - 0.08, vec3<f32>(0.0));
+            direct += max(contrast, light * colored * 0.7);
         }
+        let bleed = (surface - min(surface.r, min(surface.g, surface.b))) * light * 0.06;
+        // B still holds the last frame until the cascade dispatches below.
+        let prev_uv = world_uv + rc_ext_u.reproj.xy;
+        if (rc_ext_u.reproj.z > 0. && occ <= 0.35 && all(prev_uv>=vec2<f32>(0.)) && all(prev_uv<vec2<f32>(1.))) {
+            let n = i32(textureDimensions(rc_history).x / 4u);
+            let pos = vec2<i32>(prev_uv*f32(n));
+            var irradiance = vec3<f32>(0.);
+            for(var i=0;i<16;i++){
+                irradiance += textureLoad(rc_history,pos+vec2<i32>(i%4,i/4)*n,0).rgb;
+            }
+            emit += saturate(irradiance/16.) * surface * 0.40;
+        }
+        emit += (direct + bleed) * rc_ext_u.bounce_strength;
     }
-
-    // Suppress emission deep inside opaque walls so walls don't leak glow across rooms.
-    emit = min(emit, vec3<f32>(2.5)) * (1.0 - smoothstep(0.60, 0.95, occ));
+    emit = saturate(emit) * (1.0 - smoothstep(0.4, 0.9, occ));
     textureStore(rc_ext_out, cell_i, vec4<f32>(emit, occ));
 }
 
+// JFA ping-pong. The first jump seeds directly from occupancy. Subsequent
+// jumps propagate exact integer site coordinates, never rounded distances.
 @group(0) @binding(0) var rc_sdf_scene_tex: texture_2d<f32>;
-@group(0) @binding(1) var rc_sdf_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(1) var rc_sdf_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> jump: u32;
 
-@compute @workgroup_size(8, 8)
-fn cs_build_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dims = textureDimensions(rc_sdf_scene_tex);
-    if (gid.x >= dims.x || gid.y >= dims.y) {
-        return;
-    }
-    let center = vec2<i32>(i32(gid.x), i32(gid.y));
-    let max_r: i32 = 8;
-    var best_d2: f32 = f32(max_r * max_r);
-
-    for (var dy: i32 = -max_r; dy <= max_r; dy = dy + 1) {
-        let ny = center.y + dy;
-        if (ny < 0 || ny >= i32(dims.y)) {
-            continue;
-        }
-        for (var dx: i32 = -max_r; dx <= max_r; dx = dx + 1) {
-            let nx = center.x + dx;
-            if (nx < 0 || nx >= i32(dims.x)) {
-                continue;
-            }
-            let d2 = f32(dx * dx + dy * dy);
-            if (d2 >= best_d2) {
-                continue;
-            }
-            let cell = textureLoad(rc_sdf_scene_tex, vec2<i32>(nx, ny), 0);
-            let lum = max(cell.r, max(cell.g, cell.b));
-            if (cell.a > 0.35 || lum > 0.08) {
-                best_d2 = d2;
-            }
+@compute @workgroup_size(8,8)
+fn cs_build_sdf(@builtin(global_invocation_id) gid:vec3<u32>){
+    let n=i32(textureDimensions(rc_sdf_scene_tex).x);
+    let p=vec2<i32>(gid.xy);
+    var best=vec2<f32>(-1.);
+    var d2=1e8;
+    for(var j=-1;j<=1;j++){
+        for(var i=-1;i<=1;i++){
+            let q=p+vec2<i32>(i,j)*i32(jump);
+            if(any(q<vec2<i32>(0))||any(q>=vec2<i32>(n))){continue;}
+            let v=textureLoad(rc_sdf_scene_tex,q,0);
+            if(v.a<=0.35){continue;}
+            let site=select(v.gb,vec2<f32>(q),i32(jump)*2==n);
+            let r=site-vec2<f32>(p);
+            if(dot(r,r)<d2){best=site;d2=dot(r,r);}
         }
     }
+    textureStore(rc_sdf_out,p,vec4<f32>(min(2.,sqrt(d2)/f32(n)),best,select(0.,1.,best.x>=0.)));
+}
 
-    let dist_uv = sqrt(best_d2) / f32(max(dims.x, dims.y));
-    textureStore(rc_sdf_out, center, vec4<f32>(dist_uv, 0.0, 0.0, 1.0));
+struct Bulb { geometry:vec4<f32>, color:vec4<f32>, beam:vec4<f32> }
+struct Sources { info:vec4<f32>, lights:array<Bulb,64> }
+@group(0) @binding(0) var<uniform> sources:Sources;
+@group(0) @binding(1) var peaks_light:texture_2d<f32>;
+@group(0) @binding(2) var peaks_mask:texture_2d<f32>;
+@group(0) @binding(3) var peaks_sampler:sampler;
+@group(0) @binding(4) var<storage,read_write> peaks:array<Bulb,64>;
+
+fn peak_luma(uv:vec2<f32>)->f32{
+    return dot(textureSampleLevel(peaks_light,peaks_sampler,uv,0.).rgb,vec3<f32>(0.2126,0.7152,0.0722));
+}
+// One work item per region. Average positive residuals and masked
+// emissive samples to keep legacy light positions stable under scrolling.
+@compute @workgroup_size(8,8)
+fn cs_light_peaks(@builtin(global_invocation_id) gid:vec3<u32>){
+    var center=vec2<f32>(0.);
+    var weight=0.;
+    for(var i=0;i<64;i++){
+        let uv=(vec2<f32>(gid.xy)*8.+vec2<f32>(f32(i%8),f32(i/8))+0.5)/64.;
+        let q=vec2<f32>(uv.x,1.-uv.y);
+        let dx=vec2<f32>(48./sources.info.x,0.);
+        let dy=vec2<f32>(0.,48./sources.info.y);
+        let wide=(peak_luma(q+dx)+peak_luma(q-dx)+peak_luma(q+dy)+peak_luma(q-dy))*0.25;
+        let w=max(peak_luma(q)-wide-0.12,0.)+textureSampleLevel(peaks_mask,peaks_sampler,q,0.).a;
+        center+=w*uv;
+        weight+=w;
+    }
+    let xy=center/max(weight,0.001)*sources.info.xy;
+    peaks[gid.y*8u+gid.x]=Bulb(vec4<f32>(xy,select(0.,192.,weight>0.65),7.),vec4<f32>(saturate(weight*0.25)),vec4<f32>(0.));
+}
+
+@group(0) @binding(1) var shadow_field:texture_2d<f32>;
+@group(0) @binding(2) var<storage,read> legacy_lights:array<Bulb,64>;
+@group(0) @binding(3) var shadows:texture_storage_2d<rgba16float,write>;
+
+fn distance_px(p:vec2<i32>)->f32{
+    return textureLoad(shadow_field,clamp(p,vec2<i32>(0),vec2<i32>(255)),0).r*256.;
+}
+fn trace_bulb(p:vec2<i32>,end:vec2<f32>,bulb_r:f32)->f32{
+    let start=vec2<f32>(p)+0.5;
+    let delta=end-start;
+    let len=length(delta);
+    if(len<1.){return 1.;}
+    let dir=delta/len;
+    var t=0.5;
+    if(distance_px(p)==0.){
+        let dx=vec2<i32>(1,0);
+        let dy=vec2<i32>(0,1);
+        let normal=vec2<f32>(distance_px(p+dx)-distance_px(p-dx),distance_px(p+dy)-distance_px(p-dy));
+        if(dot(normal,dir)<=0.){return 0.;}
+        t=1.5;
+    }
+    var vis=1.;
+    for(var i=0;i<64;i++){
+        if(t>=len-0.5){break;}
+        let pos=start+t*dir;
+        if(any(pos<vec2<f32>(0.))||any(pos>=vec2<f32>(256.))){break;}
+        let d=distance_px(vec2<i32>(pos));
+        if(d<0.5){return 0.;}
+        vis=min(vis,saturate(len*max(0.,d-0.65)/(t*max(0.1,bulb_r))));
+        t+=max(0.65,d-1.25);
+    }
+    return vis;
+}
+@compute @workgroup_size(8,8)
+fn cs_raytraced_shadows(@builtin(global_invocation_id) gid:vec3<u32>){
+    let size=sources.info.xy;
+    let px=(vec2<f32>(gid.xy)+0.5)*size/256.;
+    var sum=0.;
+    var total=0.;
+    var beam_rgb=vec3<f32>(0.);
+    for(var i=0;i<i32(sources.info.z);i++){
+        var light=sources.lights[i];
+        if(sources.info.w>0.){light=legacy_lights[i];}
+        if(sources.info.w>0. && distance_px(vec2<i32>(light.geometry.xy*256./size))==0.){continue;}
+        let v=px-light.geometry.xy;
+        let r=light.geometry.z;
+        if(r<=0. || dot(v,v)>=r*r){continue;}
+        let radial=pow(1.-length(v)/r,2.);
+        let w=max(light.color.r,max(light.color.g,light.color.b))*radial;
+        var cone=1.;
+        if(light.beam.w>0. && length(v)>0.1){
+            cone=smoothstep(light.beam.z-0.008,light.beam.z+0.005,dot(normalize(v),light.beam.xy));
+        }
+        total+=w;
+        if(cone>0.){
+            let ray_vis=trace_bulb(vec2<i32>(gid.xy),light.geometry.xy*256./size,light.geometry.w*256./min(size.x,size.y));
+            sum+=w*cone*ray_vis;
+            if(light.beam.w>0.) {
+                beam_rgb+=light.color.rgb*(cone*radial*ray_vis*0.32);
+            }
+        }
+    }
+    // Largest binary16 below 0.35. Preserve visibility in R for all consumers.
+    let vis=select(1.,sum/max(total,1e-8),total>0.);
+    textureStore(shadows,vec2<i32>(gid.xy),vec4<f32>(vis,min(beam_rgb,vec3<f32>(0.349853515625))));
+}
+
+fn gate(tex:texture_2d<f32>,a:vec2<f32>,b:vec2<f32>)->f32{
+    let dim=vec2<f32>(textureDimensions(tex));
+    if(textureLoad(tex,vec2<i32>(b*dim),0).a>0.35 ||
+       textureLoad(tex,vec2<i32>((a+b)*0.5*dim),0).a>0.35){return 0.;}
+    return 1.;
+}
+fn gated_weights(tex:texture_2d<f32>,uv:vec2<f32>,n:f32,p0:vec2<i32>,p1:vec2<i32>,f:vec2<f32>)->vec4<f32>{
+    let lo=(vec2<f32>(p0)+0.5)/n;
+    let hi=(vec2<f32>(p1)+0.5)/n;
+    let w=vec4<f32>((1.-f.x)*(1.-f.y),f.x*(1.-f.y),(1.-f.x)*f.y,f.x*f.y)
+        *vec4<f32>(gate(tex,uv,lo),gate(tex,uv,vec2<f32>(hi.x,lo.y)),gate(tex,uv,vec2<f32>(lo.x,hi.y)),gate(tex,uv,hi));
+    return w/max(dot(w,vec4<f32>(1.)),0.00001);
 }
 
 struct RadianceCascadeUniform {
@@ -1688,8 +1865,7 @@ struct RadianceCascadeUniform {
     scene_size: u32,
     t_start: f32,
     t_end: f32,
-    base_interval: f32,
-    gi_boost: f32,
+    tile_uv: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> rc_u: RadianceCascadeUniform;
@@ -1706,9 +1882,9 @@ fn cs_radiance_cascade(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Direction-major cascade layout:
-    // ang_dim = 2 << c, probe_dim = atlas_sz / ang_dim
+    // ang_dim = 4 << c, probe_dim = atlas_sz / ang_dim
     let c = rc_u.cascade_index;
-    let ang_dim = 2u << c;
+    let ang_dim = 4u << c;
     let probe_dim = max(atlas_sz / ang_dim, 1u);
     let dir_tile = gid.xy / vec2<u32>(probe_dim, probe_dim);
     let probe_coord = gid.xy % vec2<u32>(probe_dim, probe_dim);
@@ -1721,49 +1897,41 @@ fn cs_radiance_cascade(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let scene_sz_f = f32(rc_u.scene_size);
     let scene_max = vec2<i32>(i32(rc_u.scene_size) - 1, i32(rc_u.scene_size) - 1);
-    let min_step = 0.75 / scene_sz_f;
-
+    // Distances are in tiles. Correct for non-square viewports.
+    let ray_uv = ray_dir * rc_u.tile_uv;
+    let uv_per_tile = length(ray_uv);
+    let cells_per_tile = scene_sz_f * uv_per_tile;
     var radiance = vec3<f32>(0.0);
     var transmittance = 1.0;
-    // Start slightly outside self-probe on cascade 0 so light radiates outward onto
-    // surrounding floors/walls rather than self-blowing-out the emitting object!
-    var t = select(rc_u.t_start, min_step * 1.15, c == 0u);
-
-    for (var step: i32 = 0; step < 32; step = step + 1) {
-        if (t > rc_u.t_end || transmittance <= 0.01) {
+    var wall_vis = 1.0;
+    var t = rc_u.t_start;
+    for (var step = 0; step < 96; step++) {
+        if (t >= rc_u.t_end || transmittance <= 0.001) { break; }
+        let uv = probe_uv + ray_uv * t;
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+            transmittance = 0.0;
             break;
         }
-        let sample_uv = probe_uv + ray_dir * t;
-        if (sample_uv.x < 0.0 || sample_uv.x >= 1.0 || sample_uv.y < 0.0 || sample_uv.y >= 1.0) {
-            break;
-        }
-        let texel = clamp(vec2<i32>(floor(sample_uv * scene_sz_f)), vec2<i32>(0), scene_max);
+        let texel = clamp(vec2<i32>(uv * scene_sz_f), vec2<i32>(0), scene_max);
         let cell = textureLoad(rc_scene_tex, texel, 0);
         let sdf = textureLoad(rc_sdf_tex, texel, 0).r;
-        let adv = max(sdf * 0.88, min_step);
-
-        // Step-length-invariant Beer-Lambert optical integration (linear HDR `rc_extract_out`).
-        let emissive = cell.rgb * rc_u.gi_boost;
-        let emit_lum = max(emissive.r, max(emissive.g, emissive.b));
-        if (emit_lum > 0.008) {
-            let step_cells = adv * scene_sz_f;
-            let atten = 1.0 / (1.0 + t * 3.8 + t * t * 20.0);
-            let seg_alpha = 1.0 - exp(-emit_lum * step_cells * 0.50);
-            radiance = radiance + transmittance * (emissive / max(emit_lum, 1e-4)) * seg_alpha * atten;
-            transmittance = transmittance * (1.0 - seg_alpha * 0.45);
-        }
-
-        // Sub-pixel smooth wall occlusion blocks light bleed cleanly across walls.
-        if (cell.a > 0.25 && t > min_step * 1.2) {
-            let wall_block = smoothstep(0.25, 0.80, cell.a);
-            transmittance = transmittance * (1.0 - wall_block);
-            if (transmittance <= 0.01) {
-                transmittance = 0.0;
-                break;
+        // Bound empty-space steps so small lights are still sampled.
+        let step_cells = clamp(sdf * scene_sz_f - 1.0, 0.75, select(2.0, 1.0, c == 0u));
+        let adv = min(step_cells / cells_per_tile, rc_u.t_end - t);
+        let wall = select(0.,1.,cell.a>0.35);
+        if (wall > 0.0) {
+            if (c == 0u) {
+                wall_vis *= 1.0 - wall * (1.0 - smoothstep(0.0, 1.35, t));
             }
+            transmittance *= 1.0 - wall;
         }
-
-        t = t + adv;
+        let emissive = cell.rgb;
+        let density = max(emissive.r, max(emissive.g, emissive.b));
+        let seg_alpha = 1.0 - exp(-density * adv * 4.0);
+        let attenuation = 1.0 / (1.0 + t * 0.28 + t * t * 0.06);
+        radiance += transmittance * emissive * seg_alpha * attenuation;
+        transmittance *= 1.0 - seg_alpha;
+        t += adv;
     }
 
     // Top-down bilinear cascade merge with cascade `c + 1` (4 child angular rays per parent ray).
@@ -1774,9 +1942,10 @@ fn cs_radiance_cascade(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let up_pos = probe_uv * f32(up_probe_dim) - vec2<f32>(0.5, 0.5);
         let p0 = clamp(vec2<i32>(floor(up_pos)), vec2<i32>(0), up_max);
-        let p1 = min(p0 + vec2<i32>(1, 1), up_max);
+        let p1 = clamp(vec2<i32>(floor(up_pos)) + 1, vec2<i32>(0), up_max);
         let frac = clamp(up_pos - floor(up_pos), vec2<f32>(0.0), vec2<f32>(1.0));
 
+        let weights=gated_weights(rc_scene_tex,probe_uv,f32(up_probe_dim),p0,p1,frac);
         var far_accum = vec4<f32>(0.0);
         for (var sub: u32 = 0u; sub < 4u; sub = sub + 1u) {
             let child_ray = ray_idx * 4u + sub;
@@ -1788,16 +1957,14 @@ fn cs_radiance_cascade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let s01 = textureLoad(rc_prev_cascade, origin + vec2<i32>(p0.x, p1.y), 0);
             let s11 = textureLoad(rc_prev_cascade, origin + vec2<i32>(p1.x, p1.y), 0);
 
-            let bx0 = mix(s00, s10, frac.x);
-            let bx1 = mix(s01, s11, frac.x);
-            far_accum = far_accum + mix(bx0, bx1, frac.y) * 0.25;
+            far_accum += (weights.x*s00+weights.y*s10+weights.z*s01+weights.w*s11)*0.25;
         }
 
         radiance = radiance + transmittance * far_accum.rgb;
         transmittance = transmittance * far_accum.a;
     }
 
-    textureStore(rc_out_cascade, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(radiance, transmittance));
+    textureStore(rc_out_cascade, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(radiance, select(transmittance, wall_vis, c == 0u)));
 }
 
 struct RadianceCompositeUniform {
@@ -1805,9 +1972,11 @@ struct RadianceCompositeUniform {
     atlas_size: f32,
     gi_intensity: f32,
     ambient_floor: f32,
-    exposure: f32,
-    pad0: f32,
-    pad1: f32,
+    dust_density: f32,
+    camera_px: vec2<f32>,
+    time_s: f32,
+    beams: u32,
+    pad: vec2<f32>,
 }
 
 @group(0) @binding(0) var rc_comp_scene: texture_2d<f32>;
@@ -1815,59 +1984,146 @@ struct RadianceCompositeUniform {
 @group(0) @binding(2) var rc_comp_samp: sampler;
 @group(0) @binding(3) var<uniform> rc_comp_u: RadianceCompositeUniform;
 
+@group(0) @binding(4) var rc_occupancy:texture_2d<f32>;
+@group(0) @binding(5) var shadow_tex:texture_2d<f32>;
+@group(0) @binding(6) var emissive_tex:texture_2d<f32>;
+
 fn sample_cascade0_gi_ao(world_uv: vec2<f32>) -> vec4<f32> {
-    let probe_dim = max(i32(rc_comp_u.atlas_size * 0.5), 1);
+    let probe_dim = max(i32(rc_comp_u.atlas_size * 0.25), 1);
     let p_max = vec2<i32>(probe_dim - 1, probe_dim - 1);
     let pos = world_uv * f32(probe_dim) - vec2<f32>(0.5, 0.5);
     let p0 = clamp(vec2<i32>(floor(pos)), vec2<i32>(0), p_max);
-    let p1 = min(p0 + vec2<i32>(1, 1), p_max);
+    let p1 = clamp(vec2<i32>(floor(pos)) + 1, vec2<i32>(0), p_max);
     let frac = clamp(pos - floor(pos), vec2<f32>(0.0), vec2<f32>(1.0));
 
+    let weights=gated_weights(rc_occupancy,world_uv,f32(probe_dim),p0,p1,frac);
     var accum = vec4<f32>(0.0);
-    for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-        for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+    for (var dy: i32 = 0; dy < 4; dy = dy + 1) {
+        for (var dx: i32 = 0; dx < 4; dx = dx + 1) {
             let origin = vec2<i32>(dx * probe_dim, dy * probe_dim);
             let s00 = textureLoad(rc_comp_c0, origin + vec2<i32>(p0.x, p0.y), 0);
             let s10 = textureLoad(rc_comp_c0, origin + vec2<i32>(p1.x, p0.y), 0);
             let s01 = textureLoad(rc_comp_c0, origin + vec2<i32>(p0.x, p1.y), 0);
             let s11 = textureLoad(rc_comp_c0, origin + vec2<i32>(p1.x, p1.y), 0);
-            let bx0 = mix(s00, s10, frac.x);
-            let bx1 = mix(s01, s11, frac.x);
-            accum = accum + mix(bx0, bx1, frac.y) * 0.25;
+            accum += (weights.x*s00+weights.y*s10+weights.z*s01+weights.w*s11)/16.;
         }
     }
     return accum;
+}
+
+// One drifting, softly edged mote per world-space cell.
+fn dust_octave(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let h = fract(vec3<f32>(cell.xyx) * vec3<f32>(0.1031,0.1030,0.0973));
+    let q = h + dot(h,h.yzx + 33.33);
+    let center = 0.16 + 0.68 * fract((q.xx+q.yz)*q.zy);
+    let d = fract(p) - center;
+    return 1. - smoothstep(0.001,0.024,dot(d,d));
 }
 
 @fragment
 fn fs_radiance_composite(in: QuadOut) -> @location(0) vec4<f32> {
     let base = textureSample(rc_comp_scene, rc_comp_samp, in.uv);
     let straight = unpremul(base);
-    let base_lin = straight.rgb * straight.rgb;
-    // Map top-down quad UV to bottom-up world UV matching BYOND +Y up.
-    let world_uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
-    let gi_ao = sample_cascade0_gi_ao(world_uv);
-    let gi = gi_ao.rgb * rc_comp_u.gi_intensity;
-    let ao = clamp(gi_ao.a, 0.0, 1.0);
+    let base_lin = srgb_to_linear(straight.rgb);
+    let gi_ao = sample_cascade0_gi_ao(vec2<f32>(in.uv.x, 1.0 - in.uv.y));
+    let intensity = clamp(rc_comp_u.gi_intensity, 0., 1.5);
+    let ao_strength = saturate(intensity);
+    let local_ao = mix(1.0, mix(0.76, 1.0, smoothstep(0.15, 0.85, gi_ao.a)), ao_strength);
+    let headroom = saturate(vec3<f32>(1.0) - base_lin);
+    let bounce = base_lin * max(gi_ao.rgb, vec3<f32>(0.)) * intensity * (0.25 + 0.75 * headroom);
+    let emissive_alpha=textureSampleLevel(emissive_tex,rc_comp_samp,in.uv,0.).a;
+    let ao=mix(local_ao,1.,emissive_alpha);
+    let uv = vec2<f32>(in.uv.x,1.-in.uv.y);
+    let vis=textureSampleLevel(shadow_tex,rc_comp_samp,uv,0.).r;
+    let carved=mix(base_lin*rc_comp_u.ambient_floor,base_lin,mix(saturate(vis),1.,emissive_alpha));
+    var lit=carved*ao+min(bounce,headroom)*(1.-emissive_alpha);
+    if (rc_comp_u.beams != 0u) {
+        // Nearest load prevents penumbra filtering from leaking into a blocked cell.
+        let cell = vec2<i32>(uv * vec2<f32>(textureDimensions(shadow_tex)));
+        let beam_rgb = textureLoad(shadow_tex,cell,0).gba;
+        if (any(beam_rgb > vec3<f32>(0.))) {
+            let world = rc_comp_u.camera_px + (uv - 0.5) * rc_comp_u.logical_size;
+            let t = rc_comp_u.time_s;
+            let dust = saturate(dust_octave((world - t*vec2<f32>(2.1,1.2))/12.)
+                + 0.65*dust_octave((world - t*vec2<f32>(-1.3,0.8))/6.));
+            let volumetric = beam_rgb * (0.28 + 0.72 * dust * rc_comp_u.dust_density);
+            lit += min(volumetric*headroom, saturate(1.-lit));
+        }
+    }
+    return vec4<f32>(linear_to_srgb(lit) * base.a, base.a);
+}
 
-    // Energy-preserving, glare-free indirect bounce GI + subtle wall-corner Ambient Occlusion:
-    // Preserves SS13's authored direct lighting (never crushes rooms dark or blows out items),
-    // while bouncing soft colored light into shadows & grounding wall-floor junctions!
-    let ao_strength = clamp(rc_comp_u.gi_intensity * 0.45, 0.0, 0.65);
-    let ao_factor = mix(1.0, mix(0.84, 1.0, smoothstep(0.05, 0.72, ao)), ao_strength);
+// Tap only within the same open region. A diagonal may not cut a wall corner.
+fn wall_at(uv: vec2<f32>) -> bool {
+    let xy = (vec2<f32>(uv.x,1.0-uv.y)*post.logical_size+post.offset_xy)/32.0;
+    let hi = vec2<i32>(textureDimensions(aux_tex))-1;
+    return textureLoad(aux_tex,clamp(vec2<i32>(floor(xy)),vec2<i32>(0),hi),0).g > 0.5;
+}
 
-    let base_lum = dot(base_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
-    // Protect already-lit sprites (uniforms, plants, consoles, machines) from neon self-glow.
-    let highlight_protect = 1.0 - smoothstep(0.16, 0.82, base_lum) * 0.82;
-    let shadow_weight = 1.0 - smoothstep(0.04, 0.50, base_lum);
+@fragment
+fn fs_smooth_light(in: QuadOut) -> @location(0) vec4<f32> {
+    // Round the radius once in physical pixels. A fractional bilinear tap
+    // would otherwise include a wall texel even when its center is open.
+    let dims = vec2<f32>(textureDimensions(src_tex));
+    let radius = max(round(5. * dims / post.logical_size), vec2<f32>(1.)) / dims;
+    let c = textureSampleLevel(src_tex,post_samp,in.uv,0.);
+    if (post.p0.x > 0.5 && wall_at(in.uv)) { return c; }
+    var total = c * 4.;
+    var weight = 4.;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) {continue;}
+            let q = in.uv + vec2<f32>(f32(x),f32(y))*radius;
+            if (post.p0.x > 0.5 && (wall_at(q) || wall_at(vec2<f32>(q.x,in.uv.y)) || wall_at(vec2<f32>(in.uv.x,q.y)))) {continue;}
+            let tap = textureSampleLevel(src_tex,post_samp,q,0.);
+            let delta = tap - c;
+            let w = select(1.,2.,x*y==0)/(1.+12.*dot(delta,delta));
+            total += w*tap;
+            weight += w;
+        }
+    }
+    return total / weight;
+}
 
-    let bounce_diffuse = base_lin * gi * 0.72 * highlight_protect;
-    let shadow_fill = gi * 0.068 * shadow_weight;
+fn emission_at(uv: vec2<f32>) -> vec3<f32> {
+    let world = unpremul(textureSampleLevel(src_tex,post_samp,uv,0.));
+    let c = srgb_to_linear(world.rgb);
+    let peak = max(c.r,max(c.g,c.b));
+    let chroma = peak-min(c.r,min(c.g,c.b));
+    let mask = textureSampleLevel(aux_tex,post_samp,uv,0.).a*post.p0.y;
+    return c*world.a*max(mask,smoothstep(0.92,1.,peak)*smoothstep(0.1,0.35,chroma));
+}
 
-    let lit_lin = base_lin * ao_factor + bounce_diffuse + shadow_fill;
-    let exposed = lit_lin * rc_comp_u.exposure;
-    // Soft highlight shoulder only above 0.78 linear so normal midtones stay 100% faithful.
-    let mapped = exposed / (vec3<f32>(1.0) + max(exposed - vec3<f32>(0.78), vec3<f32>(0.0)) * 0.45);
-    let out_srgb = sqrt(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return vec4<f32>(out_srgb * base.a, base.a);
+// Dual Kawase downsample and eight-tap upsample operate on linear emission alone.
+@fragment
+fn fs_down_emission(in: QuadOut) -> @location(0) vec4<f32> {
+    let d = 0.75/vec2<f32>(textureDimensions(src_tex));
+    let v = vec2<f32>(d.x,-d.y);
+    let p = in.uv;
+    return vec4<f32>((4.*emission_at(p)+emission_at(p+d)+emission_at(p-d)+emission_at(p+v)+emission_at(p-v))/8.,1.);
+}
+
+@fragment
+fn fs_up_resolve(in: QuadOut) -> @location(0) vec4<f32> {
+    let base = textureSampleLevel(src_tex,post_samp,in.uv,0.);
+    var c = srgb_to_linear(unpremul(base).rgb);
+    if (post.p0.x > 0.) {
+        let d = 1./vec2<f32>(textureDimensions(aux_tex));
+        var glow = vec3<f32>(0.);
+        for(var i=0; i<4; i++) {
+            let sign_xy = vec2<f32>(select(-1.,1.,(i&1)!=0),select(-1.,1.,i>=2));
+            let axis = select(vec2<f32>(sign_xy.x,0.),vec2<f32>(0.,sign_xy.x),i>=2);
+            glow += 2.*textureSampleLevel(aux_tex,post_samp,in.uv+d*sign_xy,0.).rgb;
+            glow += textureSampleLevel(aux_tex,post_samp,in.uv+2.*d*axis,0.).rgb;
+        }
+        // A bounce needs a reflecting surface. Keep black channels black even
+        // at the edge of a bright mask and retain headroom for the shoulder.
+        c += c * (1. - c) * glow * (post.p0.x / 12.);
+    }
+    if (post.p0.z > 0.5) {
+        let over = max(c-0.85,vec3<f32>(0.));
+        c = min(c,vec3<f32>(0.85)) + over / (1. + over/0.15);
+    }
+    return vec4<f32>(linear_to_srgb(saturate(c))*base.a,base.a);
 }

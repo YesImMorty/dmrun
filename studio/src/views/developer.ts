@@ -20,23 +20,14 @@ import {
   toast,
 } from "../tools-host";
 import type { Context } from "../context";
-import type { Hot, Profile, ProfileRow, Repro } from "../types";
+import type { Hot, LocalReplay, Profile, RecoveryReport, Repro, Verification } from "../types";
+import { blackbox, phaseChart, roundError } from "./blackbox";
+import { byteSize, replayBadge, replaySummary } from "../replays";
 import { computeLineDiff } from "../pixel-core";
 import { snippets } from "../samples";
 
 function profileReport(p: Profile) {
-  const phases = Object.entries(p.phases_ms ?? {}),
-    total = phases.reduce((n, [, v]) => n + (typeof v === "number" ? v : v.total_ms), 0);
-  const bar = el("div", "phase-bar"), labels = row();
-  phases.forEach(([key, value], i) => {
-    const ms = typeof value === "number" ? value : value.total_ms,
-      part = el("i", "phase-" + i),
-      label = key + " " + ms + " ms";
-    part.style.flex = String(ms);
-    part.title = label;
-    bar.append(part);
-    labels.append(el("span", "phase-label phase-" + i, label));
-  });
+  const { total, bar, labels } = phaseChart(p.phases_ms);
   const ticks = typeof p.ticks === "object" ? p.ticks.count : p.ticks;
   const report = stack(mono((ticks ?? 0) + " ticks · " + total.toFixed(2) + " ms"), bar, labels);
   for (
@@ -130,7 +121,6 @@ async function toolchain(root: HTMLElement, signal: AbortSignal) {
       ["dmrun-pack", "dmrun_pack"],
       ["./dm", "dm_cli"],
       ["BYOND 516", "byond"],
-      [".dmreplay", "replay_files"],
     ]
   ) {
     const data = tools[key] ?? tools[label],
@@ -141,12 +131,85 @@ async function toolchain(root: HTMLElement, signal: AbortSignal) {
     line.title = Array.isArray(data) ? data.join("\n") : data?.path ?? data?.version ?? "";
   }
 }
+function replayPanel(signal: AbortSignal, path: string, target?: string) {
+  const list = el("div", "replay-list"), report = stack();
+  report.setAttribute("role", "status");
+  const recover = btn("recoverPartial", async () => {
+    report.replaceChildren(muted(t("loading")));
+    try {
+      // The managed server owns the recording directory and skips active writers.
+      const result = await api.request<RecoveryReport>(path + "/replay/recover", { method: "POST", signal });
+      const { recovered, skipped, errors } = result;
+      report.replaceChildren(
+        badge(t("recoveryResult", { n: recovered.length, skip: skipped, errors: errors.length }),
+          errors.length || skipped ? "amber" : "ok"),
+        ...recovered.map(r => row(mono(r.name), r.incomplete &&
+          muted(t("lostTail", { size: byteSize(r.discarded_tail_bytes) })))),
+        ...errors.map(r => el("span", "bad mono", r.name + " · " + r.error)),
+      );
+      await refresh();
+    } catch (e) {
+      if (!signal.aborted) report.replaceChildren(el("span", "bad", roundError(e)));
+    }
+  }, "primary");
+  const recovery = target ? row(recover, muted(t("recoverTarget", { name: target }))) :
+    muted(t("recoverOffline"));
+  recovery.hidden = true;
+  function render(item: LocalReplay) {
+    const visual = item.kind === "visual";
+    const details = [visual ? replaySummary(item) : byteSize(item.size_bytes)];
+    if (item.markers_count != null) {
+      details.push(t(item.markers_count === 1 ? "oneMarker" : "markers", { n: item.markers_count }));
+    }
+    const [label, tone] = replayBadge(item);
+    const summary = row(badge(label, tone), mono(item.path), muted(details.join(" · ")));
+    const output = stack();
+    output.setAttribute("role", "status");
+    if (item.error) output.append(muted(item.error));
+    if (!visual) {
+      summary.append(btn("verifyReplay", async () => {
+        output.replaceChildren(badge(t("verifyingReplay"), "amber"));
+        try {
+          const result = await api.request<Verification>("dev/replays/verify", {
+            method: "POST", body: { path: item.path }, signal, allowFailure: true,
+          });
+          const state = result.timed_out ? "verifyTimeout" : result.passed ? "verifyPass" : "verifyFail";
+          output.replaceChildren(row(badge(t(state), result.passed ? "ok" : "bad"),
+            mono(result.elapsed_ms + " ms · " + t("exitCode", { n: result.exit_code }))));
+          const text = [result.stdout, result.stderr].filter(Boolean).join("\n");
+          if (text) output.append(el("pre", "", text));
+        } catch (e) {
+          if (!signal.aborted) output.replaceChildren(el("span", "bad", String(e)));
+        }
+      }));
+    }
+    return el("div", "detail", summary, output);
+  }
+  let version = 0;
+  async function refresh() {
+    const request = ++version;
+    recovery.hidden = true;
+    list.replaceChildren(muted(t("loading")));
+    try {
+      const items = await api.request<LocalReplay[]>("dev/replays", { signal, wrap: "replays" });
+      if (request !== version) return;
+      recovery.hidden = !items.some(item => item.status === "partial");
+      list.replaceChildren(...items.map(render));
+      if (!items.length) list.append(muted(t("none")));
+    } catch (e) {
+      if (!signal.aborted && request === version) list.replaceChildren(muted(String(e)));
+    }
+  }
+  run(refresh);
+  return panel("replays", recovery, report, list, btn("refresh", refresh));
+}
 export function developer(ctx: Context) {
   const { signal } = ctx, target = select(ctx.instances.map((i) => [i.id, i.name]), ctx.selected);
   target.onchange = () => ctx.navigate("developer", target.value);
   if (ctx.embedded) ctx.root.append(row(field("selectInstance", target)));
   else ctx.root.append(row(el("h1", "", t("developer")), field("selectInstance", target)));
   const columns = el("div", "dev-grid"), tools = stack();
+  const path = "instances/" + encodeURIComponent(ctx.selected);
   ctx.root.append(columns);
   if (!ctx.selected) columns.append(panel("newInstance", muted(t("emptyFleet")), imports(ctx)));
   else {
@@ -273,7 +336,10 @@ export function developer(ctx: Context) {
     run(update);
     poll(signal, 5000, update);
   }
+  const running = ctx.instances.find(i => i.id === ctx.selected && i.runtime.state === "running");
+  if (running) columns.append(blackbox(path, signal));
   columns.append(
+    replayPanel(signal, path, running?.name),
     lab(signal),
     panel(
       "tools",

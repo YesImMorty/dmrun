@@ -1,4 +1,5 @@
 //! Filesystem observations that can change the preprocessed program.
+use crate::paths::{extension_is, CaseCache};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use sha2::{Digest, Sha256};
@@ -53,7 +54,7 @@ struct Stamp {
 }
 
 fn direct_resource(path: &Path) -> bool {
-    matches!(path.extension().and_then(|s| s.to_str()), Some("dmm" | "dmf" | "dms"))
+    ["dmm", "dmf", "dms"].iter().any(|ext| extension_is(path, ext))
 }
 
 fn file_digest(path: &Path, now: &Stamp) -> Option<[u8; 32]> {
@@ -74,15 +75,12 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some(Stamp { target, file: FileStamp::from_metadata(&stat)?, digest: None })
 }
 
-pub(crate) fn resolve_resource(path: &Path) -> Option<PathBuf> {
-    let resolved = crate::fix_case(path);
-    resolved.is_file().then(|| resolved.into_owned())
-}
-
 impl Dependencies {
     pub(crate) fn include(&mut self, path: &Path) {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        self.parents.entry(parent.into()).or_insert_with(|| parent.canonicalize().ok());
+        if !self.parents.contains_key(parent) {
+            self.parents.insert(parent.into(), parent.canonicalize().ok());
+        }
         if self.probes.remove(path) == Some(false) { self.unstable = true; }
         self.files.entry(path.into()).or_insert_with(|| {
             let mut observed = stamp(path)?;
@@ -121,9 +119,14 @@ impl Dependencies {
         }
     }
 
-    pub(crate) fn resource(&mut self, path: PathBuf) -> Option<PathBuf> {
+    pub(crate) fn record_resolution(&mut self, path: PathBuf, found: &Path) {
+        let resolved = self.resources.entry(path.into_os_string()).or_insert_with(|| Some(found.to_owned()));
+        self.unstable |= resolved.as_deref() != Some(found);
+    }
+
+    pub(crate) fn resource(&mut self, path: PathBuf, cache: &CaseCache) -> Option<PathBuf> {
         if let Some(resolved) = self.resources.get(path.as_os_str()) { return resolved.clone(); }
-        let resolved = resolve_resource(&path);
+        let resolved = cache.file(&path).map(|p| p.into_owned());
         self.resources.insert(path.into_os_string(), resolved.clone());
         resolved
     }
@@ -200,17 +203,18 @@ impl Dependencies {
         } else {
             self.files.iter().try_for_each(still_current)?;
         }
+        let cache = CaseCache::default();
         let valid_resource = |(raw, found): (&OsString, &Option<PathBuf>)| {
             let path = Path::new(raw);
             let expected = found.as_deref().map(Path::as_os_str);
             if expected == Some(raw.as_os_str()) {
                 path.is_file()
             } else {
-                resolve_resource(path).as_deref().map(Path::as_os_str) == expected
+                cache.file(path).as_deref().map(Path::as_os_str) == expected
             }
         };
         let valid_parent = |(p, old): (&PathBuf, &Option<PathBuf>)| old.is_some() && p.canonicalize().ok() == *old;
-        let valid_probe = |(p, found): (&PathBuf, &bool)| p.is_file() == *found;
+        let valid_probe = |(p, found): (&PathBuf, &bool)| cache.file(p).is_some() == *found;
         let valid = if parallel {
             self.parents.par_iter().all(valid_parent) && self.resources.par_iter().all(valid_resource)
                 && self.probes.par_iter().all(valid_probe)
@@ -219,12 +223,12 @@ impl Dependencies {
                 && self.probes.iter().all(valid_probe)
         };
         if !valid {
-            return Err(self.other_change().unwrap_or_else(|| "unstable dependency".into()));
+            return Err(self.other_change(&cache).unwrap_or_else(|| "unstable dependency".into()));
         }
         Ok(changes)
     }
 
-    fn other_change(&self) -> Option<String> {
+    fn other_change(&self, cache: &CaseCache) -> Option<String> {
         for (p, old) in &self.parents {
             let now = p.canonicalize().ok();
             if old.is_none() || now != *old {
@@ -242,7 +246,7 @@ impl Dependencies {
                     return Some(format!("resource {:?} missing", path));
                 }
             } else {
-                let actual = resolve_resource(path);
+                let actual = cache.file(path);
                 if actual.as_deref().map(Path::as_os_str) != expected {
                     return Some(format!(
                         "resource {:?} changed (cached={:?}, current={:?})",
@@ -252,7 +256,7 @@ impl Dependencies {
             }
         }
         for (p, found) in &self.probes {
-            let now = p.is_file();
+            let now = cache.file(p).is_some();
             if now != *found {
                 return Some(format!(
                     "probe {:?} changed (cached={}, current={})",
@@ -322,7 +326,7 @@ mod tests {
         let mut deps = Dependencies::default();
         for raw in ["src/ast.rs", "src//ast.rs", "src/./ast.rs"] {
             let path = root.join(raw);
-            assert_eq!(deps.resource(path.clone()).unwrap().as_os_str(), path.as_os_str());
+            assert_eq!(deps.resource(path.clone(), &CaseCache::default()).unwrap().as_os_str(), path.as_os_str());
         }
         assert!(deps.current());
         assert_eq!(deps.resources.len(), 3);

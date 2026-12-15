@@ -1527,7 +1527,7 @@ pub fn build_state_snapshot(
             );
             visible_atoms.push(AgentAtomInfo {
                 id: atom.id,
-                name: atom.name.clone(),
+                name: atom.name.to_string(),
                 rank: atom.rank,
                 x: atom.x,
                 y: atom.y,
@@ -1554,8 +1554,8 @@ pub fn build_state_snapshot(
             };
             hud_objects.push(AgentHudInfo {
                 id: scr.id,
-                name: scr.name.clone(),
-                screen_loc: scr.screen_loc.clone(),
+                name: scr.name.to_string(),
+                screen_loc: scr.screen_loc.to_string(),
                 screen_x: pos.map(|p| p[0]),
                 screen_y: pos.map(|p| p[1]),
                 icon: scr.app.i.clone().unwrap_or_default(),
@@ -1980,6 +1980,10 @@ mod tests {
             eye_mount: None,
             sight_shade: None,
             sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
             sight_turf_opaque: None,
             sight_flags: 0,
             cx: 10,

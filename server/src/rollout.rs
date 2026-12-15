@@ -79,6 +79,11 @@ pub(crate) fn configure() -> anyhow::Result<Option<Channel>> {
             if stdin.by_ref().take(256).read_line(&mut line).is_err() || !line.ends_with('\n') {
                 break;
             }
+            #[cfg(windows)]
+            if line == "stop\n" && studio_logs() {
+                crate::shutdown::request();
+                break;
+            }
             if let Some(request) = Request::parse(&line) {
                 if tx.send(request).is_err() { break; }
             }

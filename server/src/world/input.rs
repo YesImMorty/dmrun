@@ -318,6 +318,9 @@ impl Vm {
                     return;
                 }
                 if self.coords(mob).is_none() { return; }
+                if let Some(seq)=msg["seq"].as_u64().and_then(|n|u32::try_from(n).ok()) {
+                    if let Some(c)=self.clients.get_mut(&client){c.last_input_seq=Some(seq);}
+                }
                 let target = self.player_step_target(mob, dir);
                 self.top_level(move |vm| {
                     vm.call_proc_pos(Value::Ref(client), sym::MOVE, "Move", &[target, Value::Num(dir as f32)], usr)

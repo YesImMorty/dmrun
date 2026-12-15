@@ -443,9 +443,68 @@ pub struct BinaryMoveTrace {
     pub dy: i32,
 }
 
+pub const EXT2_ACK_SEQ: u16 = 1;
+pub const EXT2_SIGHT_SOLID_OPAQUE: u16 = 2;
+pub const EXT2_VISIBLE_LIGHTS: u16 = 4;
+pub const EXT2_EYE_STEP_FRAC: u16 = 8;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisibleLight {
+    pub x_px: f32,
+    pub y_px: f32,
+    pub radius_px: f32,
+    pub bulb_r: f32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub flags: u8,
+    pub dir_deg: i16,
+    pub cone_half_deg: u16,
+}
+impl VisibleLight {
+    pub fn to_json(&self) -> Json {
+        serde_json::json!([
+            self.x_px,
+            self.y_px,
+            self.radius_px,
+            self.bulb_r,
+            self.r,
+            self.g,
+            self.b,
+            self.dir_deg,
+            self.cone_half_deg
+        ])
+    }
+    fn parse(v: &Json) -> Result<Self> {
+        ensure!(v.as_array().is_some_and(|a| a.len() == 9), "invalid light");
+        let num = |i: usize| json_finite_f32(&v[i]).context("invalid light coordinate");
+        let byte = |i: usize| {
+            v[i].as_u64()
+                .and_then(|x| u8::try_from(x).ok())
+                .context("invalid light color")
+        };
+        Ok(Self {
+            x_px: num(0)?,
+            y_px: num(1)?,
+            radius_px: num(2)?,
+            bulb_r: num(3)?,
+            r: byte(4)?,
+            g: byte(5)?,
+            b: byte(6)?,
+            flags: 0,
+            dir_deg: v[7].as_i64().context("direction")?.try_into()?,
+            cone_half_deg: v[8].as_u64().context("cone")?.try_into()?,
+        })
+    }
+}
+
 /// Optional per-eye and fog-of-war fields.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewExtras {
+    pub ack_seq: Option<u32>,
+    pub sight_solid_opaque: Option<BitMask>,
+    pub visible_lights: Vec<VisibleLight>,
+    pub eye_step_frac: Option<[i32; 2]>,
     pub mob_id: Option<u32>,
     pub eye_id: Option<u32>,
     pub eye_mount: Option<u32>,
@@ -465,6 +524,108 @@ pub struct ViewExtras {
 }
 
 impl ViewExtras {
+    fn encode_ext2(&self, out: &mut Vec<u8>) {
+        let solid = self
+            .sight_solid_opaque
+            .as_ref()
+            .filter(|m| m.bytes.len() <= 8192 && m.nibbles.div_ceil(2) as usize == m.bytes.len());
+        let mask = u16::from(self.ack_seq.is_some())
+            | u16::from(solid.is_some()) << 1
+            | u16::from(!self.visible_lights.is_empty()) << 2
+            | u16::from(self.eye_step_frac.is_some()) << 3;
+        if mask == 0 {
+            return;
+        }
+        out.push(0xe2);
+        out.extend(mask.to_le_bytes());
+        if let Some(seq) = self.ack_seq {
+            write_var_u32(out, seq);
+        }
+        if let Some(m) = solid {
+            write_var_u32(out, m.nibbles);
+            write_var_u32(out, m.bytes.len() as u32);
+            out.extend(&m.bytes);
+        }
+        if !self.visible_lights.is_empty() {
+            write_var_u32(out, self.visible_lights.len().min(64) as u32);
+            for l in self.visible_lights.iter().take(64) {
+                for n in [l.x_px, l.y_px, l.radius_px, l.bulb_r] {
+                    out.extend(n.to_le_bytes());
+                }
+                out.extend([l.r, l.g, l.b, l.flags]);
+                out.extend(l.dir_deg.to_le_bytes());
+                out.extend(l.cone_half_deg.to_le_bytes());
+            }
+        }
+        if let Some([x, y]) = self.eye_step_frac {
+            write_var_i32(out, x);
+            write_var_i32(out, y);
+        }
+    }
+    fn decode_ext2(&mut self, b: &[u8], p: &mut usize) -> Result<()> {
+        ensure!(read_u8(b, p)? == 0xe2, "invalid DMRB tail");
+        let mask = read_u16(b, p)?;
+        ensure!((1..16).contains(&mask), "invalid EXT2 mask");
+        if mask & EXT2_ACK_SEQ != 0 {
+            self.ack_seq = Some(read_var_u32(b, p)?);
+        }
+        if mask & EXT2_SIGHT_SOLID_OPAQUE != 0 {
+            let nibbles = read_var_u32(b, p)?;
+            let size = read_var_u32(b, p)? as usize;
+            ensure!(
+                size <= 8192 && size == nibbles.div_ceil(2) as usize,
+                "invalid solid opacity mask"
+            );
+            let bytes = b.get(*p..*p + size).context("truncated opacity mask")?.to_vec();
+            *p += size;
+            self.sight_solid_opaque = Some(BitMask { nibbles, bytes });
+        }
+        if mask & EXT2_VISIBLE_LIGHTS != 0 {
+            let count = read_var_u32(b, p)?;
+            ensure!(count <= 64, "too many lights");
+            for _ in 0..count {
+                let l = VisibleLight {
+                    x_px: read_f32(b, p)?,
+                    y_px: read_f32(b, p)?,
+                    radius_px: read_f32(b, p)?,
+                    bulb_r: read_f32(b, p)?,
+                    r: read_u8(b, p)?,
+                    g: read_u8(b, p)?,
+                    b: read_u8(b, p)?,
+                    flags: read_u8(b, p)?,
+                    dir_deg: read_u16(b, p)? as i16,
+                    cone_half_deg: read_u16(b, p)?,
+                };
+                ensure!(
+                    [l.x_px, l.y_px, l.radius_px, l.bulb_r].iter().all(|v| v.is_finite()),
+                    "nonfinite light"
+                );
+                self.visible_lights.push(l);
+            }
+        }
+        if mask & EXT2_EYE_STEP_FRAC != 0 {
+            self.eye_step_frac = Some([read_var_i32(b, p)?, read_var_i32(b, p)?]);
+        }
+        Ok(())
+    }
+    pub fn ext2_json(&self, map: &mut serde_json::Map<String, Json>) {
+        if let Some(seq) = self.ack_seq {
+            map.insert("ackSeq".into(), seq.into());
+        }
+        if let Some(m) = &self.sight_solid_opaque {
+            map.insert("sightSolidOpaque".into(), m.to_hex().into());
+        }
+        if !self.visible_lights.is_empty() {
+            map.insert(
+                "lights".into(),
+                Json::Array(self.visible_lights.iter().take(64).map(VisibleLight::to_json).collect()),
+            );
+        }
+        if let Some(step) = self.eye_step_frac {
+            map.insert("eyeStepFrac".into(), serde_json::json!(step));
+        }
+    }
+
     #[inline]
     fn normalized_eye_pixel(&self) -> Option<[f32; 2]> {
         self.eye_pixel
@@ -480,22 +641,54 @@ impl ViewExtras {
 
     fn mask(&self) -> u16 {
         let mut m = 0u16;
-        if self.mob_id.is_some() { m |= EXTRA_MOB_ID; }
-        if self.eye_id.is_some() { m |= EXTRA_EYE_ID; }
-        if self.eye_mount.is_some() { m |= EXTRA_EYE_MOUNT; }
-        if self.eye_step.is_some() { m |= EXTRA_EYE_STEP; }
-        if self.eye_glide.is_some() { m |= EXTRA_EYE_GLIDE; }
-        if self.sight_flags != 0 { m |= EXTRA_SIGHT_FLAGS; }
-        if self.sight_shade.is_some() { m |= EXTRA_SIGHT_SHADE; }
-        if self.sight_opaque.is_some() { m |= EXTRA_SIGHT_OPAQUE; }
-        if !self.edge_guard.is_empty() { m |= EXTRA_EDGE_GUARD; }
-        if !self.edge_forget.is_empty() { m |= EXTRA_EDGE_FORGET; }
-        if self.move_trace.is_some() { m |= EXTRA_MOVE_TRACE; }
-        if self.cz_present { m |= EXTRA_CZ_PRESENT; }
-        if self.ac_present { m |= EXTRA_AC_PRESENT; }
-        if self.normalized_eye_pixel().is_some() { m |= EXTRA_EYE_PIXEL; }
-        if self.normalized_client_anim().is_some() { m |= EXTRA_CLIENT_ANIM; }
-        if self.sight_turf_opaque.is_some() { m |= EXTRA_SIGHT_TURF_OPAQUE; }
+        if self.mob_id.is_some() {
+            m |= EXTRA_MOB_ID;
+        }
+        if self.eye_id.is_some() {
+            m |= EXTRA_EYE_ID;
+        }
+        if self.eye_mount.is_some() {
+            m |= EXTRA_EYE_MOUNT;
+        }
+        if self.eye_step.is_some() {
+            m |= EXTRA_EYE_STEP;
+        }
+        if self.eye_glide.is_some() {
+            m |= EXTRA_EYE_GLIDE;
+        }
+        if self.sight_flags != 0 {
+            m |= EXTRA_SIGHT_FLAGS;
+        }
+        if self.sight_shade.is_some() {
+            m |= EXTRA_SIGHT_SHADE;
+        }
+        if self.sight_opaque.is_some() {
+            m |= EXTRA_SIGHT_OPAQUE;
+        }
+        if !self.edge_guard.is_empty() {
+            m |= EXTRA_EDGE_GUARD;
+        }
+        if !self.edge_forget.is_empty() {
+            m |= EXTRA_EDGE_FORGET;
+        }
+        if self.move_trace.is_some() {
+            m |= EXTRA_MOVE_TRACE;
+        }
+        if self.cz_present {
+            m |= EXTRA_CZ_PRESENT;
+        }
+        if self.ac_present {
+            m |= EXTRA_AC_PRESENT;
+        }
+        if self.normalized_eye_pixel().is_some() {
+            m |= EXTRA_EYE_PIXEL;
+        }
+        if self.normalized_client_anim().is_some() {
+            m |= EXTRA_CLIENT_ANIM;
+        }
+        if self.sight_turf_opaque.is_some() {
+            m |= EXTRA_SIGHT_TURF_OPAQUE;
+        }
         m
     }
 }
@@ -644,34 +837,63 @@ fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]
 // ---------------------------------------------------------------------------
 // Frame-local deduplicated string pool
 
+// Offsets into the wire-format pool let workers retain the table and byte
+// storage between frames without extending the lifetime of borrowed strings.
 #[derive(Default)]
-struct StringPool<'a> {
-    strings: Vec<&'a str>,
-    index: HashMap<&'a str, u32>,
+struct StringPool {
+    bytes: Vec<u8>,
+    index: HashMap<u64, (usize, usize, u32)>,
+    resolved: Vec<u32>,
+    cursor: usize,
 }
 
-impl<'a> StringPool<'a> {
+impl StringPool {
     #[inline]
-    fn intern(&mut self, s: &'a str) -> u32 {
-        if s.is_empty() {
-            return 0;
-        }
-        if let Some(&id) = self.index.get(s) {
-            return id;
-        }
-        let id = (self.strings.len() + 1) as u32;
-        self.strings.push(s);
-        self.index.insert(s, id);
+    fn intern(&mut self, s: &str) {
+        use std::hash::BuildHasher;
+        if s.is_empty() { return; }
+        let mut key = self.index.hasher().hash_one(s);
+        let id = loop {
+            if let Some(&(start, len, id)) = self.index.get(&key) {
+                if &self.bytes[start..start+len] == s.as_bytes() { break id; }
+                key = key.wrapping_add(1);
+                continue;
+            }
+            let id = self.index.len() as u32 + 1;
+            write_var_u32(&mut self.bytes, s.len() as u32);
+            self.index.insert(key, (self.bytes.len(), s.len(), id));
+            self.bytes.extend_from_slice(s.as_bytes());
+            break id;
+        };
+        self.resolved.push(id);
+    }
+
+    #[inline]
+    fn next_id(&mut self, s: &str) -> u32 {
+        if s.is_empty() { return 0; }
+        let id = self.resolved[self.cursor];
+        self.cursor += 1;
         id
     }
 
     fn write(&self, out: &mut Vec<u8>) {
-        write_var_u32(out, self.strings.len() as u32);
-        for s in &self.strings {
-            write_var_u32(out, s.len() as u32);
-            out.extend_from_slice(s.as_bytes());
-        }
+        write_var_u32(out, self.index.len() as u32);
+        out.extend_from_slice(&self.bytes);
     }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.index.clear();
+        self.resolved.clear();
+        self.cursor = 0;
+    }
+}
+
+thread_local! {
+    static POOL: std::cell::RefCell<StringPool> = Default::default();
+    static RAW_BODY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DEFLATER: std::cell::RefCell<DeflateEncoder<Vec<u8>>> =
+        std::cell::RefCell::new(DeflateEncoder::new(Vec::new(), Compression::fast()));
 }
 
 fn read_string_pool(buf: &[u8], pos: &mut usize) -> Result<Vec<String>> {
@@ -718,10 +940,11 @@ fn fits_u8_exact(v: f32) -> Option<u8> {
     }
 }
 
-fn collect_app_strings<'a>(app: &'a BinaryApp, pool: &mut StringPool<'a>) {
+fn collect_app_strings(app: &BinaryApp, pool: &mut StringPool) {
     if let Some(s) = app.icon.as_deref() { pool.intern(s); }
     if let Some(s) = app.icon_state.as_deref() { pool.intern(s); }
     if let Some(ColorSpec::Text(s)) = app.color.as_ref() { pool.intern(s); }
+    let ext_start = pool.resolved.len();
     if let Some(s) = app.render_source.as_deref() { pool.intern(s); }
     if let Some(s) = app.render_target.as_deref() { pool.intern(s); }
     if let Some(s) = app.maptext.as_deref() { pool.intern(s); }
@@ -730,17 +953,28 @@ fn collect_app_strings<'a>(app: &'a BinaryApp, pool: &mut StringPool<'a>) {
     if let Some(s) = app.anim_slice_json.as_deref() { pool.intern(s); }
     if let Some(s) = app.particles_json.as_deref() { pool.intern(s); }
     if let Some(s) = app.extra_json.as_deref() { pool.intern(s); }
-    for layers in [app.overlays.as_deref(), app.underlays.as_deref()].into_iter().flatten() {
-        for layer in layers {
+    // Preserve canonical pool order (extensions, overlays, underlays),
+    // while replaying IDs in wire order (layers first, then extensions).
+    let layers_start = pool.resolved.len();
+    let mut overlays_end = layers_start;
+    for (i, layers) in [&app.overlays, &app.underlays].into_iter().enumerate() {
+        for layer in layers.iter().flatten() {
             match layer {
                 LayerRef::Slot(_) => {}
                 LayerRef::Define(_, inner) | LayerRef::Inline(inner) => collect_app_strings(inner, pool),
             }
         }
+        if i == 0 { overlays_end = pool.resolved.len(); }
+    }
+    if app.underlays_before_overlays {
+        pool.resolved[layers_start..].rotate_left(overlays_end - layers_start);
+    }
+    if pool.resolved.len() > layers_start {
+        pool.resolved[ext_start..].rotate_left(layers_start - ext_start);
     }
 }
 
-fn write_app<'a>(out: &mut Vec<u8>, app: &'a BinaryApp, pool: &mut StringPool<'a>) {
+fn write_app(out: &mut Vec<u8>, app: &BinaryApp, pool: &mut StringPool) {
     let mut core = 0u16;
     let mut ext = 0u16;
 
@@ -795,8 +1029,8 @@ fn write_app<'a>(out: &mut Vec<u8>, app: &'a BinaryApp, pool: &mut StringPool<'a
     if ext != 0 { core |= APP_HAS_EXT; }
 
     out.extend_from_slice(&core.to_le_bytes());
-    if let Some(s) = app.icon.as_deref() { write_var_u32(out, pool.intern(s)); }
-    if let Some(s) = app.icon_state.as_deref() { write_var_u32(out, pool.intern(s)); }
+    if let Some(s) = app.icon.as_deref() { write_var_u32(out, pool.next_id(s)); }
+    if let Some(s) = app.icon_state.as_deref() { write_var_u32(out, pool.next_id(s)); }
     if let Some(d) = app.dir { write_var_i32(out, d); }
     if let Some(l) = app.layer { out.extend_from_slice(&l.to_bits().to_le_bytes()); }
     if let Some(p) = app.plane { out.extend_from_slice(&p.to_bits().to_le_bytes()); }
@@ -811,7 +1045,7 @@ fn write_app<'a>(out: &mut Vec<u8>, app: &'a BinaryApp, pool: &mut StringPool<'a
             }
             ColorSpec::Text(t) => {
                 out.push(1);
-                write_var_u32(out, pool.intern(t));
+                write_var_u32(out, pool.next_id(t));
             }
             ColorSpec::Matrix(m) => {
                 out.push(2);
@@ -829,7 +1063,7 @@ fn write_app<'a>(out: &mut Vec<u8>, app: &'a BinaryApp, pool: &mut StringPool<'a
             | (u8::from(app.underlays.is_some()) << 1)
             | (u8::from(app.underlays_before_overlays) << 2);
         out.push(sub);
-        let mut write_list = |list: &'a [LayerRef]| {
+        let mut write_list = |list: &[LayerRef]| {
             write_var_u32(out, list.len() as u32);
             for item in list {
                 match item {
@@ -875,15 +1109,15 @@ fn write_app<'a>(out: &mut Vec<u8>, app: &'a BinaryApp, pool: &mut StringPool<'a
         if (ext & EXT_ALPHA_F32) != 0 {
             out.extend_from_slice(&app.alpha.unwrap().to_bits().to_le_bytes());
         }
-        if let Some(rs) = app.render_source.as_deref() { write_var_u32(out, pool.intern(rs)); }
-        if let Some(rt) = app.render_target.as_deref() { write_var_u32(out, pool.intern(rt)); }
+        if let Some(rs) = app.render_source.as_deref() { write_var_u32(out, pool.next_id(rs)); }
+        if let Some(rt) = app.render_target.as_deref() { write_var_u32(out, pool.next_id(rt)); }
         if let Some(tr) = app.transform {
             for v in tr {
                 out.extend_from_slice(&v.to_bits().to_le_bytes());
             }
         }
         if let Some(m) = app.mouse_opacity { out.extend_from_slice(&m.to_bits().to_le_bytes()); }
-        if let Some(mt) = app.maptext.as_deref() { write_var_u32(out, pool.intern(mt)); }
+        if let Some(mt) = app.maptext.as_deref() { write_var_u32(out, pool.next_id(mt)); }
         if (ext & EXT_MAPTEXT_BOX) != 0 {
             let bmask = u8::from(app.maptext_w.is_some())
                 | (u8::from(app.maptext_h.is_some()) << 1)
@@ -899,11 +1133,11 @@ fn write_app<'a>(out: &mut Vec<u8>, app: &'a BinaryApp, pool: &mut StringPool<'a
         if let Some(vi) = app.vi { write_var_u32(out, vi); }
         if complex_mask != 0 {
             out.push(complex_mask);
-            if let Some(s) = app.filters_json.as_deref() { write_var_u32(out, pool.intern(s)); }
-            if let Some(s) = app.anim_tracks_json.as_deref() { write_var_u32(out, pool.intern(s)); }
-            if let Some(s) = app.anim_slice_json.as_deref() { write_var_u32(out, pool.intern(s)); }
-            if let Some(s) = app.particles_json.as_deref() { write_var_u32(out, pool.intern(s)); }
-            if let Some(s) = app.extra_json.as_deref() { write_var_u32(out, pool.intern(s)); }
+            if let Some(s) = app.filters_json.as_deref() { write_var_u32(out, pool.next_id(s)); }
+            if let Some(s) = app.anim_tracks_json.as_deref() { write_var_u32(out, pool.next_id(s)); }
+            if let Some(s) = app.anim_slice_json.as_deref() { write_var_u32(out, pool.next_id(s)); }
+            if let Some(s) = app.particles_json.as_deref() { write_var_u32(out, pool.next_id(s)); }
+            if let Some(s) = app.extra_json.as_deref() { write_var_u32(out, pool.next_id(s)); }
         }
     }
 }
@@ -1117,7 +1351,7 @@ fn read_order(buf: &[u8], pos: &mut usize, use_runs: bool) -> Result<OrderUpdate
     }
 }
 
-fn write_atom_row<'a>(out: &mut Vec<u8>, row: &'a BinaryAtomRow, eye_x: i32, eye_y: i32, pool: &mut StringPool<'a>) {
+fn write_atom_row(out: &mut Vec<u8>, row: &BinaryAtomRow, eye_x: i32, eye_y: i32, pool: &mut StringPool) {
     let dx = row.x.checked_sub(eye_x);
     let dy = row.y.checked_sub(eye_y);
     let narrow_coord = dx.and_then(|v| i8::try_from(v).ok()).zip(dy.and_then(|v| i8::try_from(v).ok()));
@@ -1142,7 +1376,7 @@ fn write_atom_row<'a>(out: &mut Vec<u8>, row: &'a BinaryAtomRow, eye_x: i32, eye
         write_var_i32(out, row.y);
     }
     if !row.name.is_empty() {
-        write_var_u32(out, pool.intern(&row.name));
+        write_var_u32(out, pool.next_id(&row.name));
     }
     match &row.app {
         AppRef::Slot(slot) => out.extend_from_slice(&slot.to_le_bytes()),
@@ -1327,22 +1561,56 @@ pub struct BorrowedViewFrame<'a> {
 /// Encode a zero-copy `BorrowedViewFrame` into a `DMRB` v1 byte packet
 /// (byte-for-byte identical to `encode_view_frame` without intermediate `String`/`BinaryApp` clones).
 pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOptions) -> Vec<u8> {
-    let mut flags = if frame.header.is_delta { FLAG_DELTA } else { FLAG_FULL };
-    if frame.header.pipeline { flags |= FLAG_PIPELINE; }
-    if !frame.poses.is_empty() { flags |= FLAG_HAS_POSES; }
-    let use_order_runs = frame.header.is_delta
-        && (!matches!(frame.atom_order, OrderUpdate::Full(_)) || !matches!(frame.screen_order, OrderUpdate::Full(_)));
+    encode_parts(&frame.header, frame.layer_defs.iter().copied(), frame.app_defs.iter().copied(),
+        frame.atoms.iter().copied(), frame.poses, frame.atom_order, frame.screen.iter().copied(),
+        frame.screen_order, frame.extras, opts)
+}
+
+/// Encode owned rows through the same iterator-based writer without copying the tables.
+pub fn encode_view_frame(frame: &BinaryViewFrame, opts: EncodeOptions) -> Vec<u8> {
+    fn reference(app: &AppRef) -> BorrowedAppRef<'_> {
+        match app {
+            AppRef::Slot(s) => BorrowedAppRef::Slot(*s),
+            AppRef::Define(s, a) => BorrowedAppRef::Define(*s, a),
+            AppRef::Inline(a) => BorrowedAppRef::Inline(a),
+        }
+    }
+    fn def(d: &AppTableDef) -> BorrowedAppTableDef<'_> { BorrowedAppTableDef { slot: d.slot, app: &d.app } }
+    encode_parts(&frame.header, frame.layer_defs.iter().map(def), frame.app_defs.iter().map(def),
+        frame.atoms.iter().map(|r| BorrowedAtomRow {
+            id:r.id, x:r.x, y:r.y, rank:r.rank, name:&r.name,
+            app:reference(&r.app), glide:r.glide, image:r.image.as_ref(),
+        }), &frame.poses, &frame.atom_order, frame.screen.iter().map(|r| BorrowedScreenRow {
+            id:r.id, screen_loc:&r.screen_loc, name:&r.name, app:reference(&r.app),
+        }), &frame.screen_order, &frame.extras, opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_parts<'a>(
+    header: &ViewHeader,
+    layer_defs: impl ExactSizeIterator<Item=BorrowedAppTableDef<'a>> + Clone,
+    app_defs: impl ExactSizeIterator<Item=BorrowedAppTableDef<'a>> + Clone,
+    atoms: impl ExactSizeIterator<Item=BorrowedAtomRow<'a>> + Clone,
+    poses: &[BinaryPoseDelta], atom_order: &OrderUpdate,
+    screen: impl ExactSizeIterator<Item=BorrowedScreenRow<'a>> + Clone,
+    screen_order: &OrderUpdate, extras: &ViewExtras, opts: EncodeOptions,
+) -> Vec<u8> {
+    let mut flags = if header.is_delta { FLAG_DELTA } else { FLAG_FULL };
+    if header.pipeline { flags |= FLAG_PIPELINE; }
+    if !poses.is_empty() { flags |= FLAG_HAS_POSES; }
+    let use_order_runs = header.is_delta
+        && (!matches!(atom_order, OrderUpdate::Full(_)) || !matches!(screen_order, OrderUpdate::Full(_)));
     if use_order_runs { flags |= FLAG_HAS_ORDER_RUNS; }
-    let has_screen = !frame.screen.is_empty()
-        || (frame.header.is_delta && !matches!(frame.screen_order, OrderUpdate::Unchanged));
+    let has_screen = screen.len() != 0
+        || (header.is_delta && !matches!(screen_order, OrderUpdate::Unchanged));
     if has_screen { flags |= FLAG_HAS_SCREEN; }
-    let extras_mask = frame.extras.mask();
+    let extras_mask = extras.mask();
     if extras_mask != 0 { flags |= FLAG_HAS_EXTRAS; }
 
-    let mut pool = StringPool::default();
-    for def in frame.layer_defs { collect_app_strings(def.app, &mut pool); }
-    for def in frame.app_defs { collect_app_strings(def.app, &mut pool); }
-    for row in frame.atoms {
+    let mut pool = POOL.with(std::cell::RefCell::take);
+    for def in layer_defs.clone() { collect_app_strings(def.app, &mut pool); }
+    for def in app_defs.clone() { collect_app_strings(def.app, &mut pool); }
+    for row in atoms.clone() {
         pool.intern(row.name);
         match row.app {
             BorrowedAppRef::Slot(_) => {}
@@ -1350,7 +1618,7 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
         }
     }
     if has_screen {
-        for row in frame.screen {
+        for row in screen.clone() {
             pool.intern(row.screen_loc);
             pool.intern(row.name);
             match row.app {
@@ -1360,25 +1628,32 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
         }
     }
 
-    let est = 64 + frame.atoms.len() * 12 + frame.app_defs.len() * 24 + frame.poses.len() * 10;
-    let mut body = Vec::with_capacity(est);
+    let est = 64 + atoms.len() * 12 + screen.len() * 8
+        + (app_defs.len() + layer_defs.len()) * 24 + poses.len() * 10;
+    let mut body = if opts.compress_deflate {
+        RAW_BODY.with(std::cell::RefCell::take)
+    } else {
+        Vec::new()
+    };
+    body.reserve(HEADER_LEN + est + pool.bytes.len());
+    write_header(&mut body, header, flags);
     pool.write(&mut body);
 
-    write_var_u32(&mut body, frame.layer_defs.len() as u32);
-    for def in frame.layer_defs {
+    write_var_u32(&mut body, layer_defs.len() as u32);
+    for def in layer_defs {
         body.extend_from_slice(&def.slot.to_le_bytes());
         write_app(&mut body, def.app, &mut pool);
     }
-    write_var_u32(&mut body, frame.app_defs.len() as u32);
-    for def in frame.app_defs {
+    write_var_u32(&mut body, app_defs.len() as u32);
+    for def in app_defs {
         body.extend_from_slice(&def.slot.to_le_bytes());
         write_app(&mut body, def.app, &mut pool);
     }
 
-    write_var_u32(&mut body, frame.atoms.len() as u32);
-    for row in frame.atoms {
-        let dx = row.x.checked_sub(frame.header.eye_x);
-        let dy = row.y.checked_sub(frame.header.eye_y);
+    write_var_u32(&mut body, atoms.len() as u32);
+    for row in atoms {
+        let dx = row.x.checked_sub(header.eye_x);
+        let dy = row.y.checked_sub(header.eye_y);
         let narrow_coord = dx.and_then(|v| i8::try_from(v).ok()).zip(dy.and_then(|v| i8::try_from(v).ok()));
         let app_mode: u8 = match row.app {
             BorrowedAppRef::Slot(_) => 0,
@@ -1401,7 +1676,7 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
             write_var_i32(&mut body, row.y);
         }
         if !row.name.is_empty() {
-            write_var_u32(&mut body, pool.intern(row.name));
+            write_var_u32(&mut body, pool.next_id(row.name));
         }
         match row.app {
             BorrowedAppRef::Slot(slot) => body.extend_from_slice(&slot.to_le_bytes()),
@@ -1427,10 +1702,10 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
     }
 
     if (flags & FLAG_HAS_POSES) != 0 {
-        write_var_u32(&mut body, frame.poses.len() as u32);
-        for p in frame.poses {
-            let dx = p.x.checked_sub(frame.header.eye_x);
-            let dy = p.y.checked_sub(frame.header.eye_y);
+        write_var_u32(&mut body, poses.len() as u32);
+        for p in poses {
+            let dx = p.x.checked_sub(header.eye_x);
+            let dy = p.y.checked_sub(header.eye_y);
             let narrow = dx.and_then(|v| i8::try_from(v).ok()).zip(dy.and_then(|v| i8::try_from(v).ok()));
             let wide_dir = !(0..=15).contains(&p.dir);
             let mut pf = if wide_dir { POSE_DIR_WIDE } else { (p.dir as u8) & POSE_DIR_MASK };
@@ -1459,13 +1734,13 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
         }
     }
 
-    if frame.header.is_delta {
-        write_order(&mut body, frame.atom_order, use_order_runs);
+    if header.is_delta {
+        write_order(&mut body, atom_order, use_order_runs);
     }
 
     if has_screen {
-        write_var_u32(&mut body, frame.screen.len() as u32);
-        for row in frame.screen {
+        write_var_u32(&mut body, screen.len() as u32);
+        for row in screen {
             let app_mode: u8 = match row.app {
                 BorrowedAppRef::Slot(_) => 0,
                 BorrowedAppRef::Define(_, _) => 1,
@@ -1476,8 +1751,8 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
             if !row.name.is_empty() { sm |= SCREEN_HAS_NAME; }
             body.push(sm);
             write_var_u32(&mut body, row.id);
-            if !row.screen_loc.is_empty() { write_var_u32(&mut body, pool.intern(row.screen_loc)); }
-            if !row.name.is_empty() { write_var_u32(&mut body, pool.intern(row.name)); }
+            if !row.screen_loc.is_empty() { write_var_u32(&mut body, pool.next_id(row.screen_loc)); }
+            if !row.name.is_empty() { write_var_u32(&mut body, pool.next_id(row.name)); }
             match row.app {
                 BorrowedAppRef::Slot(slot) => body.extend_from_slice(&slot.to_le_bytes()),
                 BorrowedAppRef::Define(slot, app) => {
@@ -1487,46 +1762,46 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
                 BorrowedAppRef::Inline(app) => write_app(&mut body, app, &mut pool),
             }
         }
-        if frame.header.is_delta {
-            write_order(&mut body, frame.screen_order, use_order_runs);
+        if header.is_delta {
+            write_order(&mut body, screen_order, use_order_runs);
         }
     }
 
     if extras_mask != 0 {
         body.extend_from_slice(&extras_mask.to_le_bytes());
-        if let Some(id) = frame.extras.mob_id { write_var_u32(&mut body, id); }
-        if let Some(id) = frame.extras.eye_id { write_var_u32(&mut body, id); }
-        if let Some(id) = frame.extras.eye_mount { write_var_u32(&mut body, id); }
-        if let Some([sx, sy]) = frame.extras.eye_step {
+        if let Some(id) = extras.mob_id { write_var_u32(&mut body, id); }
+        if let Some(id) = extras.eye_id { write_var_u32(&mut body, id); }
+        if let Some(id) = extras.eye_mount { write_var_u32(&mut body, id); }
+        if let Some([sx, sy]) = extras.eye_step {
             write_var_i32(&mut body, sx);
             write_var_i32(&mut body, sy);
         }
-        if let Some(g) = frame.extras.eye_glide { body.extend_from_slice(&g.to_bits().to_le_bytes()); }
-        if frame.extras.sight_flags != 0 { write_var_i32(&mut body, frame.extras.sight_flags); }
-        if let Some(mask) = &frame.extras.sight_shade {
+        if let Some(g) = extras.eye_glide { body.extend_from_slice(&g.to_bits().to_le_bytes()); }
+        if extras.sight_flags != 0 { write_var_i32(&mut body, extras.sight_flags); }
+        if let Some(mask) = &extras.sight_shade {
             write_var_u32(&mut body, mask.nibbles);
             write_var_u32(&mut body, mask.bytes.len() as u32);
             body.extend_from_slice(&mask.bytes);
         }
-        if let Some(mask) = &frame.extras.sight_opaque {
+        if let Some(mask) = &extras.sight_opaque {
             write_var_u32(&mut body, mask.nibbles);
             write_var_u32(&mut body, mask.bytes.len() as u32);
             body.extend_from_slice(&mask.bytes);
         }
-        if !frame.extras.edge_guard.is_empty() {
-            write_var_u32(&mut body, frame.extras.edge_guard.len() as u32);
-            for &id in &frame.extras.edge_guard {
+        if !extras.edge_guard.is_empty() {
+            write_var_u32(&mut body, extras.edge_guard.len() as u32);
+            for &id in &extras.edge_guard {
                 write_var_u32(&mut body, id);
             }
         }
-        if !frame.extras.edge_forget.is_empty() {
-            write_var_u32(&mut body, frame.extras.edge_forget.len() as u32);
-            for &(x, y) in &frame.extras.edge_forget {
+        if !extras.edge_forget.is_empty() {
+            write_var_u32(&mut body, extras.edge_forget.len() as u32);
+            for &(x, y) in &extras.edge_forget {
                 write_var_i32(&mut body, x);
                 write_var_i32(&mut body, y);
             }
         }
-        if let Some(mt) = &frame.extras.move_trace {
+        if let Some(mt) = &extras.move_trace {
             write_var_u32(&mut body, mt.seq);
             let path_tag = match mt.path.as_str() {
                 "pixel-in-cell" => 0u8,
@@ -1543,253 +1818,47 @@ pub fn encode_view_frame_borrowed(frame: &BorrowedViewFrame<'_>, opts: EncodeOpt
             write_var_i32(&mut body, mt.dx);
             write_var_i32(&mut body, mt.dy);
         }
-        if let Some([px, py]) = frame.extras.normalized_eye_pixel() {
+        if let Some([px, py]) = extras.normalized_eye_pixel() {
             body.extend_from_slice(&px.to_le_bytes());
             body.extend_from_slice(&py.to_le_bytes());
         }
-        if let Some(anim) = frame.extras.normalized_client_anim() {
+        if let Some(anim) = extras.normalized_client_anim() {
             write_var_u32(&mut body, anim.len() as u32);
             body.extend_from_slice(anim.as_bytes());
         }
-        if let Some(mask) = &frame.extras.sight_turf_opaque {
+        if let Some(mask) = &extras.sight_turf_opaque {
             write_var_u32(&mut body, mask.nibbles);
             write_var_u32(&mut body, mask.bytes.len() as u32);
             body.extend_from_slice(&mask.bytes);
         }
     }
 
-    if opts.compress_deflate && body.len() >= opts.deflate_min_bytes {
-        let mut encoder = DeflateEncoder::new(Vec::with_capacity(body.len() / 2), Compression::fast());
-        if encoder.write_all(&body).is_ok() {
-            if let Ok(compressed) = encoder.finish() {
-                if compressed.len() + 4 < body.len() {
-                    flags |= FLAG_COMPRESSED_DEFLATE;
-                    let mut packet = Vec::with_capacity(HEADER_LEN + 4 + compressed.len());
-                    write_header(&mut packet, &frame.header, flags);
-                    packet.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                    packet.extend_from_slice(&compressed);
-                    return packet;
-                }
-            }
-        }
+    extras.encode_ext2(&mut body);
+    debug_assert_eq!(pool.cursor, pool.resolved.len());
+    if pool.bytes.capacity() <= 4 << 20 && pool.resolved.capacity() <= 1 << 20 {
+        pool.clear();
+        POOL.with(|cell| cell.replace(pool));
     }
 
-    let mut packet = Vec::with_capacity(HEADER_LEN + body.len());
-    write_header(&mut packet, &frame.header, flags);
-    packet.extend_from_slice(&body);
-    packet
-}
-
-/// Encode a `BinaryViewFrame` into a self-describing `DMRB` v1 byte packet.
-pub fn encode_view_frame(frame: &BinaryViewFrame, opts: EncodeOptions) -> Vec<u8> {
-    let mut flags = if frame.header.is_delta { FLAG_DELTA } else { FLAG_FULL };
-    if frame.header.pipeline { flags |= FLAG_PIPELINE; }
-    if !frame.poses.is_empty() { flags |= FLAG_HAS_POSES; }
-    let use_order_runs = frame.header.is_delta
-        && (!matches!(frame.atom_order, OrderUpdate::Full(_)) || !matches!(frame.screen_order, OrderUpdate::Full(_)));
-    if use_order_runs { flags |= FLAG_HAS_ORDER_RUNS; }
-    let has_screen = !frame.screen.is_empty()
-        || (frame.header.is_delta && !matches!(frame.screen_order, OrderUpdate::Unchanged));
-    if has_screen { flags |= FLAG_HAS_SCREEN; }
-    let extras_mask = frame.extras.mask();
-    if extras_mask != 0 { flags |= FLAG_HAS_EXTRAS; }
-
-    // Pass 1: build deduplicated frame-local string pool so all string indices are known upfront.
-    let mut pool = StringPool::default();
-    for def in &frame.layer_defs { collect_app_strings(&def.app, &mut pool); }
-    for def in &frame.app_defs { collect_app_strings(&def.app, &mut pool); }
-    for row in &frame.atoms {
-        pool.intern(&row.name);
-        match &row.app {
-            AppRef::Slot(_) => {}
-            AppRef::Define(_, app) | AppRef::Inline(app) => collect_app_strings(app, &mut pool),
+    let size = body.len() - HEADER_LEN;
+    if opts.compress_deflate && size >= opts.deflate_min_bytes {
+        let compressed = DEFLATER.with_borrow_mut(|encoder| {
+            let out = encoder.get_mut();
+            out.reserve(HEADER_LEN + 4 + size / 2);
+            write_header(out, header, flags | FLAG_COMPRESSED_DEFLATE);
+            out.extend_from_slice(&(size as u32).to_le_bytes());
+            encoder.write_all(&body[HEADER_LEN..]).ok()?;
+            encoder.reset(Vec::new()).ok()
+        });
+        if let Some(packet) = compressed.filter(|p| p.len() < body.len()) {
+            if body.capacity() <= 4 << 20 {
+                body.clear();
+                RAW_BODY.with(|slot| slot.replace(body));
+            }
+            return packet;
         }
     }
-    if has_screen {
-        for row in &frame.screen {
-            pool.intern(&row.screen_loc);
-            pool.intern(&row.name);
-            match &row.app {
-                AppRef::Slot(_) => {}
-                AppRef::Define(_, app) | AppRef::Inline(app) => collect_app_strings(app, &mut pool),
-            }
-        }
-    }
-
-    // Pass 2: serialize body sections.
-    let est = 64 + frame.atoms.len() * 12 + frame.app_defs.len() * 24 + frame.poses.len() * 10;
-    let mut body = Vec::with_capacity(est);
-    pool.write(&mut body);
-
-    write_var_u32(&mut body, frame.layer_defs.len() as u32);
-    for def in &frame.layer_defs {
-        body.extend_from_slice(&def.slot.to_le_bytes());
-        write_app(&mut body, &def.app, &mut pool);
-    }
-    write_var_u32(&mut body, frame.app_defs.len() as u32);
-    for def in &frame.app_defs {
-        body.extend_from_slice(&def.slot.to_le_bytes());
-        write_app(&mut body, &def.app, &mut pool);
-    }
-
-    write_var_u32(&mut body, frame.atoms.len() as u32);
-    for row in &frame.atoms {
-        write_atom_row(&mut body, row, frame.header.eye_x, frame.header.eye_y, &mut pool);
-    }
-
-    if (flags & FLAG_HAS_POSES) != 0 {
-        write_var_u32(&mut body, frame.poses.len() as u32);
-        for p in &frame.poses {
-            let dx = p.x.checked_sub(frame.header.eye_x);
-            let dy = p.y.checked_sub(frame.header.eye_y);
-            let narrow = dx.and_then(|v| i8::try_from(v).ok()).zip(dy.and_then(|v| i8::try_from(v).ok()));
-            let wide_dir = !(0..=15).contains(&p.dir);
-            let mut pf = if wide_dir { POSE_DIR_WIDE } else { (p.dir as u8) & POSE_DIR_MASK };
-            if p.sx != 0 || p.sy != 0 { pf |= POSE_HAS_STEP; }
-            if p.glide != 0.0 { pf |= POSE_HAS_GLIDE; }
-            if narrow.is_none() { pf |= POSE_COORD_WIDE; }
-            body.push(pf);
-            write_var_u32(&mut body, p.id);
-            if let Some((rx, ry)) = narrow {
-                body.push(rx as u8);
-                body.push(ry as u8);
-            } else {
-                write_var_i32(&mut body, p.x);
-                write_var_i32(&mut body, p.y);
-            }
-            if (pf & POSE_HAS_STEP) != 0 {
-                body.extend_from_slice(&p.sx.to_le_bytes());
-                body.extend_from_slice(&p.sy.to_le_bytes());
-            }
-            if (pf & POSE_HAS_GLIDE) != 0 {
-                body.extend_from_slice(&p.glide.to_bits().to_le_bytes());
-            }
-            if wide_dir {
-                write_var_i32(&mut body, p.dir);
-            }
-        }
-    }
-
-    if frame.header.is_delta {
-        write_order(&mut body, &frame.atom_order, use_order_runs);
-    }
-
-    if has_screen {
-        write_var_u32(&mut body, frame.screen.len() as u32);
-        for row in &frame.screen {
-            let app_mode: u8 = match &row.app {
-                AppRef::Slot(_) => 0,
-                AppRef::Define(_, _) => 1,
-                AppRef::Inline(_) => 2,
-            };
-            let mut sm = app_mode << SCREEN_APP_MODE_SHIFT;
-            if !row.screen_loc.is_empty() { sm |= SCREEN_HAS_LOC; }
-            if !row.name.is_empty() { sm |= SCREEN_HAS_NAME; }
-            body.push(sm);
-            write_var_u32(&mut body, row.id);
-            if !row.screen_loc.is_empty() { write_var_u32(&mut body, pool.intern(&row.screen_loc)); }
-            if !row.name.is_empty() { write_var_u32(&mut body, pool.intern(&row.name)); }
-            match &row.app {
-                AppRef::Slot(slot) => body.extend_from_slice(&slot.to_le_bytes()),
-                AppRef::Define(slot, app) => {
-                    body.extend_from_slice(&slot.to_le_bytes());
-                    write_app(&mut body, app, &mut pool);
-                }
-                AppRef::Inline(app) => write_app(&mut body, app, &mut pool),
-            }
-        }
-        if frame.header.is_delta {
-            write_order(&mut body, &frame.screen_order, use_order_runs);
-        }
-    }
-
-    if extras_mask != 0 {
-        body.extend_from_slice(&extras_mask.to_le_bytes());
-        if let Some(id) = frame.extras.mob_id { write_var_u32(&mut body, id); }
-        if let Some(id) = frame.extras.eye_id { write_var_u32(&mut body, id); }
-        if let Some(id) = frame.extras.eye_mount { write_var_u32(&mut body, id); }
-        if let Some([sx, sy]) = frame.extras.eye_step {
-            write_var_i32(&mut body, sx);
-            write_var_i32(&mut body, sy);
-        }
-        if let Some(g) = frame.extras.eye_glide { body.extend_from_slice(&g.to_bits().to_le_bytes()); }
-        if frame.extras.sight_flags != 0 { write_var_i32(&mut body, frame.extras.sight_flags); }
-        if let Some(mask) = &frame.extras.sight_shade {
-            write_var_u32(&mut body, mask.nibbles);
-            write_var_u32(&mut body, mask.bytes.len() as u32);
-            body.extend_from_slice(&mask.bytes);
-        }
-        if let Some(mask) = &frame.extras.sight_opaque {
-            write_var_u32(&mut body, mask.nibbles);
-            write_var_u32(&mut body, mask.bytes.len() as u32);
-            body.extend_from_slice(&mask.bytes);
-        }
-        if !frame.extras.edge_guard.is_empty() {
-            write_var_u32(&mut body, frame.extras.edge_guard.len() as u32);
-            for &id in &frame.extras.edge_guard {
-                write_var_u32(&mut body, id);
-            }
-        }
-        if !frame.extras.edge_forget.is_empty() {
-            write_var_u32(&mut body, frame.extras.edge_forget.len() as u32);
-            for &(x, y) in &frame.extras.edge_forget {
-                write_var_i32(&mut body, x);
-                write_var_i32(&mut body, y);
-            }
-        }
-        if let Some(mt) = &frame.extras.move_trace {
-            write_var_u32(&mut body, mt.seq);
-            let path_tag = match mt.path.as_str() {
-                "pixel-in-cell" => 0u8,
-                "pixel-cross" => 1,
-                "grid" => 2,
-                "other" => 3,
-                _ => 4,
-            };
-            body.push(path_tag);
-            if path_tag == 4 {
-                write_var_u32(&mut body, mt.path.len() as u32);
-                body.extend_from_slice(mt.path.as_bytes());
-            }
-            write_var_i32(&mut body, mt.dx);
-            write_var_i32(&mut body, mt.dy);
-        }
-        if let Some([px, py]) = frame.extras.normalized_eye_pixel() {
-            body.extend_from_slice(&px.to_le_bytes());
-            body.extend_from_slice(&py.to_le_bytes());
-        }
-        if let Some(anim) = frame.extras.normalized_client_anim() {
-            write_var_u32(&mut body, anim.len() as u32);
-            body.extend_from_slice(anim.as_bytes());
-        }
-        if let Some(mask) = &frame.extras.sight_turf_opaque {
-            write_var_u32(&mut body, mask.nibbles);
-            write_var_u32(&mut body, mask.bytes.len() as u32);
-            body.extend_from_slice(&mask.bytes);
-        }
-    }
-
-    // Optional raw DEFLATE compression of the body.
-    if opts.compress_deflate && body.len() >= opts.deflate_min_bytes {
-        let mut encoder = DeflateEncoder::new(Vec::with_capacity(body.len() / 2), Compression::fast());
-        if encoder.write_all(&body).is_ok() {
-            if let Ok(compressed) = encoder.finish() {
-                if compressed.len() + 4 < body.len() {
-                    flags |= FLAG_COMPRESSED_DEFLATE;
-                    let mut packet = Vec::with_capacity(HEADER_LEN + 4 + compressed.len());
-                    write_header(&mut packet, &frame.header, flags);
-                    packet.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                    packet.extend_from_slice(&compressed);
-                    return packet;
-                }
-            }
-        }
-    }
-
-    let mut packet = Vec::with_capacity(HEADER_LEN + body.len());
-    write_header(&mut packet, &frame.header, flags);
-    packet.extend_from_slice(&body);
-    packet
+    body
 }
 
 /// Decode a `DMRB` v1 binary packet with full bounds, depth, and zip-bomb validation.
@@ -2026,6 +2095,7 @@ pub fn decode_view_frame(bytes: &[u8]) -> Result<BinaryViewFrame> {
         }
     }
 
+    if pos<body.len(){extras.decode_ext2(body,&mut pos)?;}
     ensure!(pos == body.len(), "trailing {} unread bytes in DMRB packet", body.len() - pos);
 
     Ok(BinaryViewFrame {
@@ -2202,55 +2272,66 @@ fn json_u32(v: &Json) -> Option<u32> {
 
 pub fn app_from_json(val: &Json) -> Result<BinaryApp> {
     let obj = val.as_object().ok_or_else(|| anyhow!("expected JSON object for appearance"))?;
-    let mut app = BinaryApp::default();
-    let mut extra = Map::new();
-    let mut saw_o = false;
-    let mut saw_u_before_o = false;
+    let mut builder = AppBuilder::default();
+    for (key, value) in obj {
+        builder.field(key, value);
+    }
+    Ok(builder.finish())
+}
 
-    for (k, v) in obj {
-        if v.is_null() {
-            continue;
-        }
-        match k.as_str() {
+/// Shared conversion for object-based callers and streaming row decoders.
+/// Only unrecognized or unrepresentable fields need an auxiliary JSON map.
+#[derive(Default)]
+pub struct AppBuilder {
+    pub app: BinaryApp,
+    extra: Map<String, Json>,
+}
+
+impl AppBuilder {
+    pub fn field(&mut self, k: &str, v: &Json) {
+        if v.is_null() { return; }
+        let app = &mut self.app;
+        let extra = &mut self.extra;
+        match k {
             "i" => {
                 if let Some(s) = v.as_str() { app.icon = Some(s.to_owned()); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "s" => {
                 if let Some(s) = v.as_str() { app.icon_state = Some(s.to_owned()); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "d" => {
                 if let Some(n) = json_i32(v) { app.dir = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "l" => {
                 if let Some(n) = json_finite_f32(v) { app.layer = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "p" => {
                 if let Some(n) = json_finite_f32(v) { app.plane = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "x" => {
                 if let Some(n) = json_finite_f32(v) { app.pixel_x = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "y" => {
                 if let Some(n) = json_finite_f32(v) { app.pixel_y = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "w" => {
                 if let Some(n) = json_finite_f32(v) { app.pixel_w = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "z" => {
                 if let Some(n) = json_finite_f32(v) { app.pixel_z = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "a" => {
                 if let Some(n) = json_finite_f32(v) { app.alpha = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "c" => {
                 if let Some(s) = v.as_str() {
@@ -2262,19 +2343,19 @@ pub fn app_from_json(val: &Json) -> Result<BinaryApp> {
                     if let Some(m) = parse_color_array(arr) {
                         app.color = Some(ColorSpec::Matrix(m));
                     } else {
-                        extra.insert(k.clone(), v.clone());
+                        extra.insert(k.to_owned(), v.clone());
                     }
                 } else {
-                    extra.insert(k.clone(), v.clone());
+                    extra.insert(k.to_owned(), v.clone());
                 }
             }
             "f" => {
                 if let Some(n) = json_u32(v) { app.appearance_flags = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "b" => {
                 if let Some(n) = json_u32(v) { app.blend_mode = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "step" => {
                 if let Some(arr) = v.as_array().filter(|a| a.len() == 2) {
@@ -2283,16 +2364,16 @@ pub fn app_from_json(val: &Json) -> Result<BinaryApp> {
                         json_i32(&arr[1]).unwrap_or(0),
                     ]);
                 } else {
-                    extra.insert(k.clone(), v.clone());
+                    extra.insert(k.to_owned(), v.clone());
                 }
             }
             "rs" => {
                 if let Some(s) = v.as_str() { app.render_source = Some(s.to_owned()); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "rt" => {
                 if let Some(s) = v.as_str() { app.render_target = Some(s.to_owned()); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "tr" => {
                 if let Some(arr) = v.as_array().filter(|a| a.len() == 6) {
@@ -2311,44 +2392,44 @@ pub fn app_from_json(val: &Json) -> Result<BinaryApp> {
                     if ok {
                         app.transform = Some(tr);
                     } else {
-                        extra.insert(k.clone(), v.clone());
+                        extra.insert(k.to_owned(), v.clone());
                     }
                 } else {
-                    extra.insert(k.clone(), v.clone());
+                    extra.insert(k.to_owned(), v.clone());
                 }
             }
             "m" => {
                 if let Some(n) = json_finite_f32(v) { app.mouse_opacity = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "mt" => {
                 if let Some(s) = v.as_str() { app.maptext = Some(s.to_owned()); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "mw" => {
                 if let Some(n) = json_finite_f32(v) { app.maptext_w = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "mh" => {
                 if let Some(n) = json_finite_f32(v) { app.maptext_h = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "mx" => {
                 if let Some(n) = json_finite_f32(v) { app.maptext_x = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "my" => {
                 if let Some(n) = json_finite_f32(v) { app.maptext_y = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "surface" => app.surface = v.as_bool().unwrap_or(false),
             "oid" => {
                 if let Some(n) = json_u32(v) { app.oid = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "vi" => {
                 if let Some(n) = json_u32(v) { app.vi = Some(n); }
-                else { extra.insert(k.clone(), v.clone()); }
+                else { extra.insert(k.to_owned(), v.clone()); }
             }
             "filters" => app.filters_json = Some(v.to_string()),
             "an" => app.anim_tracks_json = Some(v.to_string()),
@@ -2356,32 +2437,31 @@ pub fn app_from_json(val: &Json) -> Result<BinaryApp> {
             "particles" => app.particles_json = Some(v.to_string()),
             "o" => {
                 if let Ok(layers) = layer_list_from_json(v) {
-                    saw_o = true;
+                    app.underlays_before_overlays = app.underlays.is_some();
                     app.overlays = Some(layers);
                 } else {
-                    extra.insert(k.clone(), v.clone());
+                    extra.insert(k.to_owned(), v.clone());
                 }
             }
             "u" => {
                 if let Ok(layers) = layer_list_from_json(v) {
-                    if !saw_o { saw_u_before_o = true; }
                     app.underlays = Some(layers);
                 } else {
-                    extra.insert(k.clone(), v.clone());
+                    extra.insert(k.to_owned(), v.clone());
                 }
             }
             _ => {
-                extra.insert(k.clone(), v.clone());
+                extra.insert(k.to_owned(), v.clone());
             }
         }
     }
-    if app.overlays.is_some() && app.underlays.is_some() {
-        app.underlays_before_overlays = saw_u_before_o;
+
+    pub fn finish(mut self) -> BinaryApp {
+        if !self.extra.is_empty() {
+            self.app.extra_json = Some(Json::Object(self.extra).to_string());
+        }
+        self.app
     }
-    if !extra.is_empty() {
-        app.extra_json = Some(Json::Object(extra).to_string());
-    }
-    Ok(app)
 }
 
 fn layer_list_from_json(v: &Json) -> Result<Vec<LayerRef>> {
@@ -2647,6 +2727,10 @@ pub fn frame_from_json(msg: &Json, seq: u32, icon_size: (u16, u16)) -> Result<Bi
     };
 
     let mut extras = ViewExtras {
+        ack_seq:obj.get("ackSeq").map(|v|serde_json::from_value(v.clone())).transpose()?,
+        eye_step_frac:obj.get("eyeStepFrac").map(|v|serde_json::from_value(v.clone())).transpose()?,
+        sight_solid_opaque:obj.get("sightSolidOpaque").map(|v|{let s=v.as_str().context("expected hex mask")?;ensure!(s.len()<=16384,"oversize mask");BitMask::from_hex(s)}).transpose()?,
+        visible_lights:if let Some(v)=obj.get("lights"){let a=v.as_array().context("expected lights array")?;ensure!(a.len()<=64,"too many lights");a.iter().map(VisibleLight::parse).collect::<Result<Vec<_>>>()?}else{vec![]},
         mob_id: obj.get("mobId").and_then(Json::as_u64).map(|v| v as u32),
         eye_id: obj.get("eyeId").and_then(Json::as_u64).map(|v| v as u32),
         eye_mount: obj.get("eyeMount").and_then(Json::as_u64).map(|v| v as u32),
@@ -2852,6 +2936,7 @@ pub fn frame_to_json(frame: &BinaryViewFrame) -> Json {
             ),
         );
     }
+    frame.extras.ext2_json(&mut map);
     if let Some(mask) = &frame.extras.sight_shade { map.insert("sightShade".into(), Json::String(mask.to_hex())); }
     if let Some(mask) = &frame.extras.sight_opaque { map.insert("sightOpaque".into(), Json::String(mask.to_hex())); }
     if let Some(mask) = &frame.extras.sight_turf_opaque { map.insert("sightTurfOpaque".into(), Json::String(mask.to_hex())); }
@@ -3382,7 +3467,19 @@ mod tests {
                 LayerRef::Slot(9),
                 LayerRef::Define(9, Box::new(BinaryApp { icon_state: Some("override_layer".into()), ..Default::default() })),
             ]),
-            overlays: Some(vec![LayerRef::Slot(9)]),
+            overlays: Some(vec![
+                LayerRef::Slot(9),
+                LayerRef::Inline(Box::new(BinaryApp {
+                    icon_state: Some("nested".into()),
+                    maptext: Some("nested text".repeat(100)),
+                    overlays: Some(vec![LayerRef::Inline(Box::new(BinaryApp {
+                        icon: Some("icons/layers.dmi".into()),
+                        icon_state: Some("child".into()),
+                        ..Default::default()
+                    }))]),
+                    ..Default::default()
+                })),
+            ]),
             oid: Some(4242),
             vi: Some(77),
             particles_json: Some(r#"{"count":10,"lifespan":5}"#.into()),
@@ -3741,4 +3838,44 @@ mod tests {
         bad_pkt.extend_from_slice(&bad_body);
         assert!(decode_view_frame(&bad_pkt).is_err());
     }
+}
+
+#[test]
+fn ext2_is_a_strict_optional_tail() {
+    let j = serde_json::json!({"t":"view","cx":1,"cy":2,"rx":3,"ry":4,"atoms":[],"screen":[]});
+    let mut frame = frame_from_json(&j, 123, (32, 32)).unwrap();
+    let old = encode_view_frame(&frame, EncodeOptions::raw());
+    frame.extras.ack_seq = Some(u32::MAX);
+    frame.extras.sight_solid_opaque = Some(BitMask::from_hex("abcd1").unwrap());
+    frame.extras.eye_step_frac = Some([-101, 17]);
+    frame.extras.visible_lights = vec![VisibleLight {
+        x_px: 20.,
+        y_px: 30.,
+        radius_px: 96.,
+        bulb_r: 1.5,
+        r: 255,
+        g: 128,
+        b: 5,
+        flags: 9,
+        dir_deg: -30,
+        cone_half_deg: 55,
+    }];
+    let bytes = encode_view_frame(&frame, EncodeOptions::raw());
+    assert_eq!(bytes[..old.len()], old);
+    assert_eq!(&bytes[old.len()..old.len() + 3], &[0xe2, 15, 0]);
+    for opts in [EncodeOptions::raw(), EncodeOptions::auto_deflate(1)] {
+        let decoded = decode_view_frame(&encode_view_frame(&frame, opts)).unwrap();
+        assert_eq!(decoded.extras, frame.extras);
+        let json = frame_to_json(&decoded);
+        assert_eq!(json["lights"][0][7], -30);
+        assert_eq!(json["ackSeq"], u32::MAX);
+    }
+    assert!(decode_view_frame(&bytes[..bytes.len() - 1]).is_err());
+    let mut invalid = old.clone();
+    invalid.extend([0xe2, 4, 0, 65]);
+    assert!(decode_view_frame(&invalid).is_err());
+    assert_eq!(
+        encode_view_frame(&decode_view_frame(&old).unwrap(), EncodeOptions::raw()),
+        old
+    );
 }

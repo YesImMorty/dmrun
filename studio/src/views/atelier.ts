@@ -1,3 +1,4 @@
+import { studioPath } from "../paths.ts";
 import {
   api,
   btn,
@@ -59,11 +60,12 @@ export function atelier(ctx: Context) {
       const seq = ++sequence;
       const route = key === "dmi" ? "dmi/tree" : key + "/list",
         files = await api.request<{ name: string; path: string }[]>("atelier/" + route, {
-          query: { q: q.value, limit: 500 },
+          query: { q: studioPath(q.value), limit: 500 },
           wrap: key === "gags" ? "configs" : "files",
           signal,
         });
       if (seq !== sequence || signal.aborted) return;
+      for (const file of files) file.path = studioPath(file.path);
       tree.replaceChildren(...files.map((f) => {
         const b = btn(f.name, () => open(f.path), "file-choice");
         b.title = f.path;

@@ -57,9 +57,9 @@ test('generation, decode length, merge window, and fragment expiry block stale c
   const frames = shards(text, 7, 41);
   const receiver = new RescueDatagrams(7, () => 41);
   assert.equal(receiver.push(shards(text, 6, 41)[0], 7), undefined);
-  assert.equal(receiver.push(shards(text, 7, 44)[0], 7), undefined);
+  assert.equal(receiver.push(shards(text, 7, 49)[0], 7), undefined);
   assert.equal(receiver.push(frames[0], 7), undefined);
-  for (const frame of frames.slice(1)) assert.equal(receiver.push(frame, 128), undefined);
+  for (const frame of frames.slice(1)) assert.equal(receiver.push(frame, 158), undefined);
 
   const malformed = shards(text, 7, 41);
   for (const bytes of malformed) new DataView(bytes.buffer).setUint16(16, 16);

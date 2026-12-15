@@ -2,7 +2,7 @@
 
 use dmrun_client::app::{CliCommand, DmrunApp, LaunchOptions};
 
-#[cfg(all(target_os = "windows", feature = "webview"))]
+#[cfg(target_os = "windows")]
 fn attach_parent_console_if_present() {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
@@ -36,7 +36,7 @@ fn attach_parent_console_if_present() {
     }
 }
 
-#[cfg(not(all(target_os = "windows", feature = "webview")))]
+#[cfg(not(target_os = "windows"))]
 fn attach_parent_console_if_present() {}
 
 fn main() {

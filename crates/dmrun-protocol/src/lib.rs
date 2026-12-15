@@ -8,3 +8,4 @@ pub mod byond_media;
 pub mod byond_resources;
 pub mod byond_ui;
 pub mod skin;
+pub mod replay_archive;

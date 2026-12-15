@@ -3,7 +3,7 @@
 //! failed writes keep the same guard until a successful fdel.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{self, Read};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -12,12 +12,13 @@ pub(super) struct Stamp {
     modified: std::time::SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
-    #[cfg(not(unix))]
-    created: Option<std::time::SystemTime>,
+    #[cfg(windows)]
+    identity: (u32, u64, u64, u64),
 }
 
 impl Stamp {
-    fn new(meta: &Metadata) -> io::Result<Self> {
+    fn new(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         if !meta.is_file() {
@@ -28,8 +29,8 @@ impl Stamp {
             modified: meta.modified()?,
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-            #[cfg(not(unix))]
-            created: meta.created().ok(),
+            #[cfg(windows)]
+            identity: dmrun_core::cached_file::win32::stamp(file)?,
         })
     }
 }
@@ -44,10 +45,10 @@ pub(super) fn read(path: &Path) -> io::Result<(Vec<u8>, Option<Stamp>)> {
     if len > MAX_SAVE_BYTES as u64 {
         return Err(io::Error::other("savefile exceeds size limit"));
     }
-    let start = Stamp::new(&file.metadata()?)?;
+    let start = Stamp::new(&file)?;
     let mut data = vec![0; len as usize];
     file.read_exact(&mut data)?;
-    if start.size != len || Stamp::new(&file.metadata()?)? != start {
+    if start.size != len || Stamp::new(&file)? != start {
         return Err(io::Error::other("savefile changed while reading"));
     }
     Ok((data, Some(start)))
@@ -73,7 +74,7 @@ fn changed(path: &Path) -> io::Error {
 
 impl Generation {
     fn verify(&mut self, file: &mut File, path: &Path) -> io::Result<()> {
-        let stamp = Stamp::new(&file.metadata()?)?;
+        let stamp = Stamp::new(file)?;
         // A normal tick never reads the old contents. An editor changing
         // timestamps or a byte-for-byte restore need not block a valid save.
         if self.stamp != Some(stamp) {
@@ -88,7 +89,16 @@ impl Generation {
             }
             self.stamp = Some(stamp);
         }
-        if Stamp::new(&path.symlink_metadata()?)? != stamp {
+        let named = path.symlink_metadata()?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            (named.dev(), named.ino(), named.ctime(), named.ctime_nsec()) == stamp.identity
+                && named.len() == stamp.size && named.modified()? == stamp.modified
+        };
+        #[cfg(windows)]
+        let same = Stamp::new(&File::open(path)?)? == stamp;
+        if !named.is_file() || !same {
             return Err(changed(path));
         }
         Ok(())
@@ -178,7 +188,7 @@ impl Guard {
         // Stamp the published descriptor, not a possibly swapped path.
         *generation = Some(Generation {
             digest,
-            stamp: file.metadata().and_then(|m| Stamp::new(&m)).ok(),
+            stamp: Stamp::new(&file).ok(),
         });
         if durable {
             sync_dir(dir)?;

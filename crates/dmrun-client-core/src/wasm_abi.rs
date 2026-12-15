@@ -1,10 +1,18 @@
-//! Pure-Rust C/WASM-friendly JSON and scalar bridge functions.
+//! Pure-Rust bridges and direct wasm32-unknown-unknown exports.
 //!
-//! All functions in this module take borrowed strings or scalar primitives and return owned
-//! JSON strings or scalars with zero OS dependencies and zero external `wasm-bindgen` fetch.
-//! This allows `dmrun-client-core` to compile offline today for both native targets and
-//! `wasm32-unknown-unknown`, and to be exposed to JavaScript via a 10-line `#[wasm_bindgen]`
-//! wrapper crate whenever the Web client migrates to WASM.
+//! Build a standalone module with Cargo's `rustc --crate-type cdylib` option.
+//! One instance owns one prediction engine, one acoustic grid and one reusable
+//! buffer. Call `dmrun_input(byte_count)`, write UTF-8 JSON at the returned
+//! offset, then call the desired operation. Read its returned offset and
+//! `dmrun_output_len()` bytes before the next operation. Reacquire memory.buffer
+//! after calls that can grow memory. A null offset indicates invalid input.
+//! Fog returns raw bottom-up RGBA8. Other buffer outputs are UTF-8 JSON.
+//! See the export functions for scalar exceptions and the WASM smoke test for usage.
+
+#[cfg(target_arch = "wasm32")]
+mod exports;
+#[cfg(target_arch = "wasm32")]
+pub use exports::*;
 
 use crate::audio_math::{AudioBus, classify_sound_bus_from_meta, playback_rate_of};
 use crate::browse_rules::{

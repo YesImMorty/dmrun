@@ -85,7 +85,7 @@ fn load_world(root: &Path, binary: &Path, relayed: bool) -> (DecodedView, AssetM
                     let count = view
                         .atoms
                         .iter()
-                        .filter(|a| ROWS.iter().any(|(name, _)| a.name == *name))
+                        .filter(|a| ROWS.iter().any(|(name, _)| a.name.as_ref() == *name))
                         .count();
                     if count == 16 {
                         ready = Some(*view);
@@ -227,7 +227,7 @@ fn check_path(gpu: &GpuContext, view: &DecodedView, assets: &AssetManager, relay
     let at = |name: &str, x, y| {
         view.atoms
             .iter()
-            .find(|a| a.x == x && a.y == y && a.name == name)
+            .find(|a| a.x == x && a.y == y && a.name.as_ref() == name)
             .unwrap_or_else(|| panic!("missing {name} at {x},{y}"))
     };
     for (name, ty) in ROWS {

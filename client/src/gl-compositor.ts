@@ -1,23 +1,15 @@
 import { spatialDamage, type SurfaceWrite } from './plane-damage.js';
-import { expandSpriteBounds, finishSpriteBounds, isEmptyBounds, isEmptyScaledRelay, relayContentBounds, relayBoundsClip, type SurfaceBounds } from './gpu-sprite-bounds.js';
+import {
+  expandSpriteBounds, finishSpriteBounds, isEmptyBounds, isEmptyScaledRelay, relayContentBounds, relayBoundsClip,
+  type SurfaceBounds,
+} from './gpu-sprite-bounds.js';
 import { postFragmentGLSL, POST_SAMPLE_GLSL } from './ultra-glsl.js';
 import { sharpScale, type MapSize } from './graphics-quality.js';
-import { colorMatrix } from './color.js';
 import { classifyGpuTier, type GpuInfo } from './gpu-info.js';
 import {
-  blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry,
-  IDENTITY_COLOR,
-  SPRITE_STRIDE,
-  hardwareAdapter,
-  displacementRegion,
-  type GPUTextureRegion,
-  packSpriteVertices,
-  sameSpriteClip,
-  spriteScissor,
-  type GPUBackend,
-  type GPUPlaneFilter,
-  type GPUSprite,
-  type GPUSurface,
+  blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry, IDENTITY_COLOR, SPRITE_STRIDE, hardwareAdapter,
+  displacementRegion, type GPUTextureRegion, packSpriteVertices, sameSpriteClip, spriteScissor, type GPUBackend,
+  type GPUPlaneFilter, type GPUSprite, type GPUSurface,
 } from './gpu-types.js';
 
 /** A GPU surface records whether its RGB channels are premultiplied by alpha.
@@ -55,7 +47,11 @@ export class GLCompositor implements GPUBackend {
   private gl: WebGL2RenderingContext;
   private scratchPool: GLSurface[] = [];
   private fogVisSurface?: GLSurface;
-  private program: WebGLProgram;
+  private programs = new Map<number,{program:WebGLProgram; uniforms:Record<string,Uniform>}>();
+  private useComposite: (kind:number) => void;
+  private runs: { start:number; count:number; blend:number; clip:GPUSprite['clip'];
+    textures:WebGLTexture[]; smoothing:boolean[] }[] = [];
+  private damageBounds: [number,number,number,number] = [0,0,0,0];
   private readonly floatTargets: boolean;
   private qualityProgram: WebGLProgram;
   private ultraPrograms = new Map<number, { program: WebGLProgram; uniforms: Record<string, Uniform> }>();
@@ -65,7 +61,6 @@ export class GLCompositor implements GPUBackend {
   private linearSampler: WebGLSampler;
   private buffer: WebGLBuffer;
   private quadVao: WebGLVertexArrayObject;
-  private position: number;
   private spriteProgram: WebGLProgram;
   private spriteVao: WebGLVertexArrayObject;
   private spriteIndexBuffer: WebGLBuffer;
@@ -122,7 +117,7 @@ export class GLCompositor implements GPUBackend {
       out vec2 uv;
       void main() { uv = (position + 1.0) * 0.5; gl_Position = vec4(position, 0.0, 1.0); }
     `);
-    const fragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
+    const header = `#version 300 es
       precision highp float;
       precision highp sampler2D;
       precision highp int;
@@ -155,7 +150,9 @@ export class GLCompositor implements GPUBackend {
         return vec4(c.a > 0.0 ? floor(clamp(c.rgb / c.a, 0.0, 1.0) * 255.0 + 0.5) / 255.0 : vec3(0.0), c.a);
       }
 
-      vec3 hueToRgb(float hNorm) {
+`;
+    const programs = [
+      `      vec3 hueToRgb(float hNorm) {
         float h = (hNorm - floor(hNorm)) * 6.0;
         return vec3(
           clamp(abs(h - 3.0) - 1.0, 0.0, 1.0),
@@ -216,7 +213,57 @@ export class GLCompositor implements GPUBackend {
         return (hue - py) * c + v;
       }
 
-      vec4 sampleBilinearTexel(sampler2D tex, vec2 fc, ivec2 lo, ivec2 hi, bool premul) {
+      void main() {
+        if (operation == 0) {
+          vec4 s = unprem(texture(src, sourceBounds.xy + uv * sourceBounds.zw), srcPremultiplied);
+          if (space == 0) {
+            result = clamp(matrix * s + offset, 0.0, 1.0);
+          } else {
+            vec4 cv = vec4(rgbToSpace(s.rgb, space), s.a);
+            vec4 res = matrix * cv + offset;
+            result = vec4(clamp(spaceToRgb(res.rgb, space), 0.0, 1.0), clamp(res.a, 0.0, 1.0));
+          }
+        } else if (operation == 1) {
+          vec4 s = unprem(texture(src, uv), srcPremultiplied);
+          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
+          float sa = s.a * filterParams0.x;
+          float a;
+          vec3 p;
+          if (mode == 2) {
+            a = min(1.0, sa + d.a);
+            p = min(vec3(1.0), s.rgb * sa + d.rgb * d.a);
+          } else if (mode == 3) {
+            a = d.a;
+            p = max(vec3(0.0), d.rgb * d.a - s.rgb * sa);
+          } else if (mode == 4) {
+            a = d.a;
+            p = d.rgb * d.a * (vec3(1.0 - sa) + s.rgb * sa);
+          } else if (mode == 5) {
+            a = d.a;
+            p = d.a * (s.rgb * sa + d.rgb * (1.0 - sa));
+          } else {
+            a = sa + d.a * (1.0 - sa);
+            p = s.rgb * sa + d.rgb * d.a * (1.0 - sa);
+          }
+          result = vec4(a > 0.0 ? clamp(p / a, 0.0, 1.0) : vec3(0.0), a);
+        } else if (operation == 2) {
+          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
+          vec2 m = (uv - maskBounds.xy) / maskBounds.zw;
+          bool inside = m.x >= 0.0 && m.y >= 0.0 && m.x <= 1.0 && m.y <= 1.0;
+          vec4 ms = inside ? unprem(texture(src, m), srcPremultiplied) : vec4(0.0);
+          float a = ms.a;
+          if ((flags & 1) != 0 || mode == 1) a = 1.0 - a;
+          result = vec4((flags & 2) != 0 ? ms.rgb : d.rgb, d.a * a);
+        } else if (operation == 3) {
+          vec4 s = texture(src, uv);
+          result = vec4(s.a > 0.0 ? s.rgb / s.a : vec3(0.0), s.a);
+        } else if (operation == 7) {
+          vec4 s = texture(src, uv);
+          result = srcPremultiplied ? s : vec4(s.rgb * s.a, s.a);
+        }
+        if (result.a < (0.5 / 255.0) && preserveTransparent == 0) result = vec4(0.0);
+      }`,
+      `      vec4 sampleBilinearTexel(sampler2D tex, vec2 fc, ivec2 lo, ivec2 hi, bool premul) {
         ivec2 p0 = ivec2(floor(fc));
         vec2 f = fc - vec2(p0);
         vec4 c00 = unprem(texelFetch(tex, clamp(p0, lo, hi), 0), premul);
@@ -267,150 +314,8 @@ export class GLCompositor implements GPUBackend {
         vec2 point = mix(vec2(a), vec2(b), wb / weight) + 0.5;
         return textureLod(src, point / vec2(dims), 0.0).a * weight;
       }
-      float fogIgnWorld(vec2 worldPx) {
-        return fract(52.9829189 * fract(dot(worldPx, vec2(0.06711056, 0.00583715))));
-      }
-      float traceFogRay(vec2 eyeCenter, vec2 dest, ivec2 fogDims, bool turfOnly, bool softMovable) {
-        vec2 boxMin = vec2(0.001);
-        vec2 boxMax = vec2(fogDims) - vec2(0.001);
-        vec2 orig = clamp(eyeCenter, boxMin, boxMax);
-        vec2 seg = dest - orig;
-        float tx = abs(seg.x) > 1e-5 ? (seg.x > 0.0 ? (boxMax.x - orig.x) / seg.x : (boxMin.x - orig.x) / seg.x) : 1.0;
-        float ty = abs(seg.y) > 1e-5 ? (seg.y > 0.0 ? (boxMax.y - orig.y) / seg.y : (boxMin.y - orig.y) / seg.y) : 1.0;
-        float tExit = clamp(min(1.0, min(tx, ty)), 0.0, 1.0);
-        vec2 clippedDest = clamp(orig + seg * tExit, boxMin, boxMax);
-        ivec2 stopCell = clamp(ivec2(floor(clippedDest)), ivec2(0), fogDims - ivec2(1));
-        ivec2 c = ivec2(floor(orig));
-        vec2 d = clippedDest - orig;
-        ivec2 stepDir = ivec2(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1);
-        vec2 invD = vec2(abs(d.x) > 1e-5 ? 1.0 / d.x : 1e6, abs(d.y) > 1e-5 ? 1.0 / d.y : 1e6);
-        vec2 tDelta = abs(invD);
-        vec2 nextEdge = vec2(d.x >= 0.0 ? float(c.x + 1) : float(c.x), d.y >= 0.0 ? float(c.y + 1) : float(c.y));
-        vec2 tMax = abs((nextEdge - orig) * invD);
-        int movableState = 0;
-        float movableExitT = 0.0;
-        for (int s = 0; s < 64; s++) {
-          if (c.x == stopCell.x && c.y == stopCell.y) break;
-          if (c.x < 0 || c.y < 0 || c.x >= fogDims.x || c.y >= fogDims.y) break;
-          if (s > 0) {
-            vec4 cell = texelFetch(dst, c, 0);
-            if (cell.g > 0.5) {
-              return 0.0;
-            }
-            if (!turfOnly) {
-              if (cell.r > 0.5) {
-                if (!softMovable) {
-                  return 0.0;
-                }
-                if (movableState < 2) {
-                  movableState = 1;
-                  movableExitT = min(1.0, min(tMax.x, tMax.y));
-                }
-              } else if (movableState == 1) {
-                movableState = 2;
-              }
-            }
-          }
-          if (tMax.x >= 1.0 && tMax.y >= 1.0) break;
-          if (tMax.x < tMax.y) { tMax.x += tDelta.x; c.x += stepDir.x; }
-          else { tMax.y += tDelta.y; c.y += stepDir.y; }
-        }
-        if (movableState > 0) {
-          vec2 hitPos = orig + d * movableExitT;
-          float distBehind = length(dest - hitPos);
-          return 1.0 - smoothstep(0.0, 0.95, distBehind);
-        }
-        return 1.0;
-      }
-      vec2 eyeApertureOrigin(vec2 eyeCenter, ivec2 eyeCell, ivec2 fogDims, vec2 offset, bool turfOnly) {
-        vec2 boxMin = vec2(0.001);
-        vec2 boxMax = vec2(fogDims) - vec2(0.001);
-        vec2 p = clamp(eyeCenter + offset, boxMin, boxMax);
-        ivec2 c = clamp(ivec2(floor(p)), ivec2(0), fogDims - ivec2(1));
-        vec4 cData = texelFetch(dst, c, 0);
-        if ((turfOnly ? cData.g : cData.r) > 0.5) return eyeCenter;
-        if (c.x != eyeCell.x) {
-          vec4 cxData = texelFetch(dst, ivec2(c.x, eyeCell.y), 0);
-          if ((turfOnly ? cxData.g : cxData.r) > 0.5) return eyeCenter;
-        }
-        if (c.y != eyeCell.y) {
-          vec4 cyData = texelFetch(dst, ivec2(eyeCell.x, c.y), 0);
-          if ((turfOnly ? cyData.g : cyData.r) > 0.5) return eyeCenter;
-        }
-        return p;
-      }
-      float sampleSoftFogVis(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, float angleOffset, int samples, bool turfOnly, bool softMovable) {
-        float apR = 0.34;
-        // Fast 4-probe outer-aperture test: ~90% of pixels are completely lit or completely
-        // occluded and can return immediately without tracing the full Vogel disk.
-        float p0 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
-        float p1 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2(-apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
-        float p2 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0,  apR), turfOnly), dest, fogDims, turfOnly, softMovable);
-        float p3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0, -apR), turfOnly), dest, fogDims, turfOnly, softMovable);
-        if (p0 >= 0.999 && p1 >= 0.999 && p2 >= 0.999 && p3 >= 0.999) return 1.0;
-        if (p0 <= 0.001 && p1 <= 0.001 && p2 <= 0.001 && p3 <= 0.001) return 0.0;
-        float visSum = 0.0;
-        float wSum = 0.0;
-        float fSamples = float(samples);
-        for (int i = 0; i < 16; i++) {
-          if (i >= samples) break;
-          float rNorm = sqrt((float(i) + 0.5) / fSamples);
-          float theta = float(i) * 2.39996323 + angleOffset;
-          vec2 off = vec2(cos(theta), sin(theta)) * (apR * rNorm);
-          vec2 orig = eyeApertureOrigin(eyeCenter, eyeCell, fogDims, off, turfOnly);
-          float w = exp(-2.25 * rNorm * rNorm);
-          visSum += traceFogRay(orig, dest, fogDims, turfOnly, softMovable) * w;
-          wSum += w;
-        }
-        return visSum / max(wSum, 1e-4);
-      }
       void main() {
-        // Full-plane filters run independently. Fetch and decode their inputs
-        // only in the branches that actually consume them.
-        if (operation == 0) {
-          vec4 s = unprem(texture(src, sourceBounds.xy + uv * sourceBounds.zw), srcPremultiplied);
-          if (space == 0) {
-            result = clamp(matrix * s + offset, 0.0, 1.0);
-          } else {
-            vec4 cv = vec4(rgbToSpace(s.rgb, space), s.a);
-            vec4 res = matrix * cv + offset;
-            result = vec4(clamp(spaceToRgb(res.rgb, space), 0.0, 1.0), clamp(res.a, 0.0, 1.0));
-          }
-        } else if (operation == 1) {
-          vec4 s = unprem(texture(src, uv), srcPremultiplied);
-          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
-          float sa = s.a * filterParams0.x;
-          float a;
-          vec3 p;
-          if (mode == 2) {
-            a = min(1.0, sa + d.a);
-            p = min(vec3(1.0), s.rgb * sa + d.rgb * d.a);
-          } else if (mode == 3) {
-            a = d.a;
-            p = max(vec3(0.0), d.rgb * d.a - s.rgb * sa);
-          } else if (mode == 4) {
-            a = d.a;
-            p = d.rgb * d.a * (vec3(1.0 - sa) + s.rgb * sa);
-          } else if (mode == 5) {
-            a = d.a;
-            p = d.a * (s.rgb * sa + d.rgb * (1.0 - sa));
-          } else {
-            a = sa + d.a * (1.0 - sa);
-            p = s.rgb * sa + d.rgb * d.a * (1.0 - sa);
-          }
-          result = vec4(a > 0.0 ? clamp(p / a, 0.0, 1.0) : vec3(0.0), a);
-        } else if (operation == 2) {
-          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
-          vec2 m = (uv - maskBounds.xy) / maskBounds.zw;
-          bool inside = m.x >= 0.0 && m.y >= 0.0 && m.x <= 1.0 && m.y <= 1.0;
-          vec4 ms = inside ? unprem(texture(src, m), srcPremultiplied) : vec4(0.0);
-          float a = ms.a;
-          if ((flags & 1) != 0 || mode == 1) a = 1.0 - a;
-          result = vec4((flags & 2) != 0 ? ms.rgb : d.rgb, d.a * a);
-        } else if (operation == 3) {
-          vec4 s = texture(src, uv);
-          result = vec4(s.a > 0.0 ? s.rgb / s.a : vec3(0.0), s.a);
-        } else if (operation == 4) {
+        if (operation == 4) {
           ivec2 pos = ivec2(gl_FragCoord.xy), dimensions = textureSize(src, 0);
           float remaining = 1.0;
           float maxA = 0.0;
@@ -448,9 +353,6 @@ export class GLCompositor implements GPUBackend {
           float a = s.a + outlineAlpha * (1.0 - s.a);
           vec3 premultiplied = s.rgb * s.a + effectColor.rgb * outlineAlpha * (1.0 - s.a);
           result = vec4(a > 0.0 ? premultiplied / a : vec3(0.0), a);
-        } else if (operation == 7) {
-          vec4 s = texture(src, uv);
-          result = srcPremultiplied ? s : vec4(s.rgb * s.a, s.a);
         } else if (operation == 8) {
           // Bloom extract + circular offset grow
           ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
@@ -608,7 +510,146 @@ export class GLCompositor implements GPUBackend {
           } else {
             result = disp;
           }
-        } else if (operation == 19) {
+        } else {
+          ivec2 dimensions = textureSize(src, 0);
+          vec2 basePos = gl_FragCoord.xy - (operation == 6 ? shadowOffset : vec2(0.0)) - 0.5;
+          ivec2 p0 = ivec2(floor(basePos));
+          vec2 f = operation == 6 ? basePos - vec2(p0) : vec2(0.0);
+          float sum = shadowTap(p0, dimensions, f), weightSum = 1.0;
+          float ratio = gaussianRatio;
+          float stepRatio = ratio * ratio, weight = 1.0;
+          ivec2 axis = operation == 5 ? ivec2(1,0) : ivec2(0,1);
+          int i = 1;
+          if (flags != 0) {
+            for (; i < radius; i += 2) {
+              float wa = weight * ratio;
+              ratio *= stepRatio;
+              weight = wa * ratio;
+              ratio *= stepRatio;
+              ivec2 a = axis * i, b = a + axis;
+              sum += shadowPair(p0 + a, p0 + b, dimensions, wa, weight);
+              sum += shadowPair(p0 - a, p0 - b, dimensions, wa, weight);
+              weightSum += 2.0 * (wa + weight);
+            }
+          }
+          for (; i <= radius; i++) {
+            weight *= ratio;
+            ratio *= stepRatio;
+            ivec2 delta = axis * i;
+            sum += weight * (shadowTap(p0 + delta, dimensions, f) + shadowTap(p0 - delta, dimensions, f));
+            weightSum += 2.0 * weight;
+          }
+          float blurred = sum / max(1e-6, weightSum);
+          if (operation == 5) result = vec4(0.0, 0.0, 0.0, blurred);
+          else {
+            vec4 d = mode == 1 ? vec4(0) : unprem(texture(dst, uv), dstPremultiplied);
+            float shadowAlpha = blurred * effectColor.a;
+            float a = d.a + shadowAlpha * (1.0 - d.a);
+            vec3 premultiplied = d.rgb * d.a + effectColor.rgb * shadowAlpha * (1.0 - d.a);
+            result = vec4(a > 0.0 ? premultiplied / a : vec3(0.0), a);
+          }
+        }
+
+        if (result.a < (0.5 / 255.0) && preserveTransparent == 0) result = vec4(0.0);
+      }`,
+      `      float fogIgnWorld(vec2 worldPx) {
+        return fract(52.9829189 * fract(dot(worldPx, vec2(0.06711056, 0.00583715))));
+      }
+      float traceFogRay(vec2 eyeCenter, vec2 dest, ivec2 fogDims, bool turfOnly, bool softMovable) {
+        vec2 boxMin = vec2(0.001);
+        vec2 boxMax = vec2(fogDims) - vec2(0.001);
+        vec2 orig = clamp(eyeCenter, boxMin, boxMax);
+        vec2 seg = dest - orig;
+        float tx = abs(seg.x) > 1e-5 ? (seg.x > 0.0 ? (boxMax.x - orig.x) / seg.x : (boxMin.x - orig.x) / seg.x) : 1.0;
+        float ty = abs(seg.y) > 1e-5 ? (seg.y > 0.0 ? (boxMax.y - orig.y) / seg.y : (boxMin.y - orig.y) / seg.y) : 1.0;
+        float tExit = clamp(min(1.0, min(tx, ty)), 0.0, 1.0);
+        vec2 clippedDest = clamp(orig + seg * tExit, boxMin, boxMax);
+        ivec2 stopCell = clamp(ivec2(floor(clippedDest)), ivec2(0), fogDims - ivec2(1));
+        ivec2 c = ivec2(floor(orig));
+        vec2 d = clippedDest - orig;
+        ivec2 stepDir = ivec2(d.x >= 0.0 ? 1 : -1, d.y >= 0.0 ? 1 : -1);
+        vec2 invD = vec2(abs(d.x) > 1e-5 ? 1.0 / d.x : 1e6, abs(d.y) > 1e-5 ? 1.0 / d.y : 1e6);
+        vec2 tDelta = abs(invD);
+        vec2 nextEdge = vec2(d.x >= 0.0 ? float(c.x + 1) : float(c.x), d.y >= 0.0 ? float(c.y + 1) : float(c.y));
+        vec2 tMax = abs((nextEdge - orig) * invD);
+        int movableState = 0;
+        float movableExitT = 0.0;
+        for (int s = 0; s < 64; s++) {
+          if (c.x == stopCell.x && c.y == stopCell.y) break;
+          if (c.x < 0 || c.y < 0 || c.x >= fogDims.x || c.y >= fogDims.y) break;
+          if (s > 0) {
+            vec4 cell = texelFetch(dst, c, 0);
+            if (cell.g > 0.5) {
+              return 0.0;
+            }
+            if (!turfOnly) {
+              if (cell.r > 0.5) {
+                if (!softMovable) {
+                  return 0.0;
+                }
+                if (movableState < 2) {
+                  movableState = 1;
+                  movableExitT = min(1.0, min(tMax.x, tMax.y));
+                }
+              } else if (movableState == 1) {
+                movableState = 2;
+              }
+            }
+          }
+          if (tMax.x >= 1.0 && tMax.y >= 1.0) break;
+          if (tMax.x < tMax.y) { tMax.x += tDelta.x; c.x += stepDir.x; }
+          else { tMax.y += tDelta.y; c.y += stepDir.y; }
+        }
+        if (movableState > 0) {
+          vec2 hitPos = orig + d * movableExitT;
+          float distBehind = length(dest - hitPos);
+          return 1.0 - smoothstep(0.0, 0.95, distBehind);
+        }
+        return 1.0;
+      }
+      vec2 eyeApertureOrigin(vec2 eyeCenter, ivec2 eyeCell, ivec2 fogDims, vec2 offset, bool turfOnly) {
+        vec2 boxMin = vec2(0.001);
+        vec2 boxMax = vec2(fogDims) - vec2(0.001);
+        vec2 p = clamp(eyeCenter + offset, boxMin, boxMax);
+        ivec2 c = clamp(ivec2(floor(p)), ivec2(0), fogDims - ivec2(1));
+        vec4 cData = texelFetch(dst, c, 0);
+        if ((turfOnly ? cData.g : cData.r) > 0.5) return eyeCenter;
+        if (c.x != eyeCell.x) {
+          vec4 cxData = texelFetch(dst, ivec2(c.x, eyeCell.y), 0);
+          if ((turfOnly ? cxData.g : cxData.r) > 0.5) return eyeCenter;
+        }
+        if (c.y != eyeCell.y) {
+          vec4 cyData = texelFetch(dst, ivec2(eyeCell.x, c.y), 0);
+          if ((turfOnly ? cyData.g : cyData.r) > 0.5) return eyeCenter;
+        }
+        return p;
+      }
+      float sampleSoftFogVis(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, float angleOffset, int samples, bool turfOnly, bool softMovable) {
+        float apR = 0.34;
+        // Fast 4-probe outer-aperture test: ~90% of pixels are completely lit or completely
+        // occluded and can return immediately without tracing the full Vogel disk.
+        float p0 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
+        float p1 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2(-apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
+        float p2 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0,  apR), turfOnly), dest, fogDims, turfOnly, softMovable);
+        float p3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0, -apR), turfOnly), dest, fogDims, turfOnly, softMovable);
+        if (p0 >= 0.999 && p1 >= 0.999 && p2 >= 0.999 && p3 >= 0.999) return 1.0;
+        if (p0 <= 0.001 && p1 <= 0.001 && p2 <= 0.001 && p3 <= 0.001) return 0.0;
+        float visSum = 0.0;
+        float wSum = 0.0;
+        float fSamples = float(samples);
+        for (int i = 0; i < 16; i++) {
+          if (i >= samples) break;
+          float rNorm = sqrt((float(i) + 0.5) / fSamples);
+          float theta = float(i) * 2.39996323 + angleOffset;
+          vec2 off = vec2(cos(theta), sin(theta)) * (apR * rNorm);
+          vec2 orig = eyeApertureOrigin(eyeCenter, eyeCell, fogDims, off, turfOnly);
+          float w = exp(-2.25 * rNorm * rNorm);
+          visSum += traceFogRay(orig, dest, fogDims, turfOnly, softMovable) * w;
+          wSum += w;
+        }
+        return visSum / max(wSum, 1e-4);
+      }
+      void main() {
           int fogMode = int(filterParams1.z);
           if (mode == 1) {
             vec4 col = unprem(texture(src, uv), srcPremultiplied);
@@ -673,55 +714,34 @@ export class GLCompositor implements GPUBackend {
             float vis = mix(rawVis, smoothstep(0.0, 1.0, rawVis), 0.35);
             result = vec4(vis, vis, vis, 1.0);
           }
-        } else {
-          ivec2 dimensions = textureSize(src, 0);
-          vec2 basePos = gl_FragCoord.xy - (operation == 6 ? shadowOffset : vec2(0.0)) - 0.5;
-          ivec2 p0 = ivec2(floor(basePos));
-          vec2 f = operation == 6 ? basePos - vec2(p0) : vec2(0.0);
-          float sum = shadowTap(p0, dimensions, f), weightSum = 1.0;
-          float ratio = gaussianRatio;
-          float stepRatio = ratio * ratio, weight = 1.0;
-          ivec2 axis = operation == 5 ? ivec2(1,0) : ivec2(0,1);
-          int i = 1;
-          if (flags != 0) {
-            for (; i < radius; i += 2) {
-              float wa = weight * ratio;
-              ratio *= stepRatio;
-              weight = wa * ratio;
-              ratio *= stepRatio;
-              ivec2 a = axis * i, b = a + axis;
-              sum += shadowPair(p0 + a, p0 + b, dimensions, wa, weight);
-              sum += shadowPair(p0 - a, p0 - b, dimensions, wa, weight);
-              weightSum += 2.0 * (wa + weight);
-            }
-          }
-          for (; i <= radius; i++) {
-            weight *= ratio;
-            ratio *= stepRatio;
-            ivec2 delta = axis * i;
-            sum += weight * (shadowTap(p0 + delta, dimensions, f) + shadowTap(p0 - delta, dimensions, f));
-            weightSum += 2.0 * weight;
-          }
-          float blurred = sum / max(1e-6, weightSum);
-          if (operation == 5) result = vec4(0.0, 0.0, 0.0, blurred);
-          else {
-            vec4 d = mode == 1 ? vec4(0) : unprem(texture(dst, uv), dstPremultiplied);
-            float shadowAlpha = blurred * effectColor.a;
-            float a = d.a + shadowAlpha * (1.0 - d.a);
-            vec3 premultiplied = d.rgb * d.a + effectColor.rgb * shadowAlpha * (1.0 - d.a);
-            result = vec4(a > 0.0 ? premultiplied / a : vec3(0.0), a);
-          }
-        }
+
         if (result.a < (0.5 / 255.0) && preserveTransparent == 0) result = vec4(0.0);
+      }`,
+
+    ];
+    this.useComposite = kind => {
+      let pass = this.programs.get(kind);
+      if (!pass) {
+        const fragment = compile(gl.FRAGMENT_SHADER, header + programs[kind]);
+        const program = gl.createProgram()!;
+        gl.attachShader(program, vertex);
+        gl.attachShader(program, fragment);
+        gl.bindAttribLocation(program, 0, 'position');
+        gl.linkProgram(program);
+        gl.deleteShader(fragment);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'Shader link failed');
+        const uniforms: Record<string,Uniform> = {};
+        for (const name of ['src', 'dst', 'operation', 'mode', 'matrix', 'offset', 'maskBounds', 'sourceBounds', 'preserveTransparent', 'space', 'flags', 'isPlane', 'effectColor', 'filterParams0', 'filterParams1', 'radius', 'gaussianRatio', 'totalWeight', 'shadowOffset', 'srcPremultiplied', 'dstPremultiplied']) uniforms[name] = gl.getUniformLocation(program,name);
+        gl.useProgram(program);
+        gl.uniform1i(uniforms.src,0);
+        gl.uniform1i(uniforms.dst,1);
+        this.programs.set(kind, pass = {program, uniforms});
       }
-    `);
-    const program = gl.createProgram();
-    if (!program) throw new Error('Cannot allocate program');
-    gl.attachShader(program, vertex); gl.attachShader(program, fragment); gl.linkProgram(program);
-    gl.deleteShader(fragment);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'Shader link failed');
-    this.program = program;
-    gl.useProgram(program);
+      this.uniforms = pass.uniforms;
+      gl.useProgram(pass.program);
+    };
+    this.useComposite(0);
+    const program = this.programs.get(0)!.program;
     const buffer = gl.createBuffer();
     if (!buffer) throw new Error('Cannot allocate buffer');
     this.buffer = buffer;
@@ -732,7 +752,6 @@ export class GLCompositor implements GPUBackend {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
     const position = gl.getAttribLocation(program, 'position');
-    this.position = position;
     const qualityFragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
       precision highp float;
       precision highp sampler2D;
@@ -741,45 +760,53 @@ export class GLCompositor implements GPUBackend {
       uniform int operation, mode;
       uniform int premultiplied;
       uniform vec2 pixelScale;
+      uniform vec4 wallTransform;
       out vec4 result;
       ${POST_SAMPLE_GLSL}
       void main() {
         if (operation >= 21) {
           vec2 stepUV = 1.0 / vec2(textureSize(src, 0));
           if (operation == 21 || operation == 22 || operation == 24) {
-            float radius = operation == 24 ? 1.5 : 0.5;
             vec4 sum = vec4(0);
+            float weight = 0.0;
+            if (operation == 24) {
+              // Integer taps keep the bilinear footprint from crossing a wall.
+              float wall = mode != 0 ? wallAt(uv) : 0.0;
+              for (int y=-1; y<=1; y++) for (int x=-1; x<=1; x++) {
+                vec2 q = uv + vec2(x,y) * stepUV * 2.0;
+                if (mode != 0 && (wallAt(q) != wall || wallAt(vec2(q.x,uv.y)) != wall || wallAt(vec2(uv.x,q.y)) != wall)) continue;
+                vec4 c = sampleStraight(src,q,premultiplied);
+                float w = float((2-abs(x))*(2-abs(y)));
+                sum += vec4(srgbToLinear(c.rgb)*c.a,c.a)*w;
+                weight += w;
+              }
+              result = vec4(linearToSrgb(sum.rgb/max(sum.a,0.00001)),sum.a/weight);
+              return;
+            }
             for (int i = 0; i < 4; i++) {
-              vec2 delta = vec2((i & 1) * 2 - 1, (i >> 1) * 2 - 1);
-              vec2 q = uv + delta * radius * stepUV;
-              vec4 c = operation == 22 || (operation == 24 && premultiplied == 1)
-                ? texture(src, q) : sampleStraight(src, q, premultiplied);
+              vec2 q = uv + (vec2(i & 1,i >> 1)-0.5) * stepUV;
+              vec4 c = sampleStraight(src,q,premultiplied);
               if (operation == 21) {
-                float peak = max(c.r, max(c.g, c.b));
-                float chroma = peak - min(c.r, min(c.g, c.b));
-                c = vec4(c.rgb * c.rgb * smoothstep(0.92, 1.05, peak) * smoothstep(0.06, 0.32, chroma) * c.a, 0);
-              } else if (operation == 24 && premultiplied != 1) {
-                c.rgb *= c.a;
+                vec3 lin = srgbToLinear(c.rgb);
+                float peak = max(lin.r,max(lin.g,lin.b));
+                float chroma = peak-min(lin.r,min(lin.g,lin.b));
+                float mask = mode != 0 ? texture(dst,q).a : 0.0;
+                float hot = max(mask,smoothstep(0.92,1.0,peak)*smoothstep(0.1,0.35,chroma));
+                c = vec4(lin*hot*c.a,0.0);
               }
               sum += c * 0.25;
-            }
-            if (operation == 24) {
-              float noise = (float((int(gl_FragCoord.x) & 1) * 2 + (int(gl_FragCoord.y) & 1)) - 1.5) / 1020.0;
-              sum.rgb = sum.a > 0.0 ? sum.rgb / sum.a + noise : vec3(0);
             }
             result = sum;
           } else {
             vec4 base = sampleStraight(src, uv, premultiplied);
-            float gain = ((mode & 4) != 0 ? 0.055 : 0.03) * ((mode & 8) != 0 ? 0.15 : 1.0);
+            float gain = ((mode & 4) != 0 ? 0.25 : 0.12) * ((mode & 8) != 0 ? 0.15 : 1.0);
             vec3 glow = (mode & 1) != 0 ? texture(dst, uv).rgb * gain : vec3(0);
-            float a = max(base.a, max(glow.r, max(glow.g, glow.b)));
-            vec3 rgb = (base.rgb * base.a + glow) / max(a, 0.00001);
+            vec3 rgb = srgbToLinear(base.rgb) + glow;
             if ((mode & 2) != 0) {
-              float y = dot(rgb * rgb, vec3(0.2126, 0.7152, 0.0722));
-              float film = y * (2.51*y + 0.03) / (y*(2.43*y + 0.59) + 0.14);
-              rgb *= mix(1.0, sqrt(film / max(y, 0.00001)), 0.12);
+              vec3 over = max(rgb - 0.85, vec3(0.0));
+              rgb = min(rgb, vec3(0.85)) + over / (1.0 + over / 0.15);
             }
-            result = vec4(rgb, a);
+            result = vec4(linearToSrgb(rgb), base.a);
           }
           return;
         }
@@ -819,15 +846,13 @@ export class GLCompositor implements GPUBackend {
     if (!gl.getProgramParameter(qualityProgram, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(qualityProgram) ?? 'Post shader link failed');
     this.qualityProgram = qualityProgram;
     gl.useProgram(qualityProgram);
-    for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'pixelScale']) this.qualityUniforms[name] = gl.getUniformLocation(qualityProgram, name);
+    for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'pixelScale', 'wallTransform']) this.qualityUniforms[name] = gl.getUniformLocation(qualityProgram, name);
     gl.uniform1i(this.qualityUniforms.src, 0);
     gl.uniform1i(this.qualityUniforms.dst, 1);
     gl.useProgram(program);
 
     gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
-    for (const name of ['src', 'dst', 'operation', 'mode', 'matrix', 'offset', 'maskBounds', 'sourceBounds', 'preserveTransparent', 'space', 'flags', 'isPlane', 'effectColor', 'filterParams0', 'filterParams1', 'radius', 'gaussianRatio', 'totalWeight', 'shadowOffset', 'srcPremultiplied', 'dstPremultiplied']) this.uniforms[name] = gl.getUniformLocation(program, name);
-    gl.uniform1i(this.uniforms.src, 0); gl.uniform1i(this.uniforms.dst, 1);
     this.textureSlots = Math.min(16, gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS));
     const spriteVertex = compile(gl.VERTEX_SHADER, `#version 300 es
       in float a_texSlot; flat out highp int texSlot;
@@ -1002,7 +1027,7 @@ export class GLCompositor implements GPUBackend {
     this.gl.deleteShader(this.postVertex);
     this.gl.deleteProgram(this.qualityProgram);
     this.gl.deleteSampler(this.linearSampler);
-    this.gl.deleteVertexArray(this.quadVao); this.gl.deleteBuffer(this.buffer); this.gl.deleteProgram(this.program);
+    this.gl.deleteVertexArray(this.quadVao); this.gl.deleteBuffer(this.buffer); for (const pass of this.programs.values()) this.gl.deleteProgram(pass.program);
     this.gl.deleteVertexArray(this.spriteVao);
     this.gl.deleteBuffer(this.spriteBuffer); this.gl.deleteBuffer(this.spriteIndexBuffer);
     this.gl.deleteProgram(this.spriteProgram);
@@ -1131,12 +1156,15 @@ export class GLCompositor implements GPUBackend {
     let emittedBlend = -1;
     let curClip: GPUSprite['clip'];
     let hasClip = false;
-    const runs: { start: number; count: number; blend: number; clip: GPUSprite['clip'];
-      textures: WebGLTexture[]; smoothing: boolean[] }[] = [];
+    let runCount = 0;
     const flush = (end: number) => {
       if (end === runStart) return;
-      runs.push({ start: runStart, count: end - runStart, blend, clip: curClip,
-        textures: textures.slice(0, slots), smoothing: smoothing.slice(0, slots) });
+      const run = this.runs[runCount++] ??= {start:0,count:0,blend,clip:curClip,textures:[],smoothing:[]};
+      run.start = runStart; run.count = end - runStart; run.blend = blend; run.clip = curClip;
+      for (let i=0; i<slots; i++) {
+        run.textures[i] = textures[i];
+        run.smoothing[i] = smoothing[i];
+      }
       runStart = end;
       slots = 0;
     };
@@ -1148,8 +1176,13 @@ export class GLCompositor implements GPUBackend {
       const bounds = bounded?.[i].bounds;
       if (trackBounds) trackBounds = expandSpriteBounds(content, original, sx, sy, bounds);
       if (damage && !original.transform && !original.corners && original.width >= 0 && original.height >= 0) {
-        const coverage = bounds ?? [Math.floor(original.x * sx) - 1, Math.floor(original.y * sy) - 1,
-          Math.ceil((original.x + original.width) * sx) + 1, Math.ceil((original.y + original.height) * sy) + 1];
+        const coverage = bounds ?? this.damageBounds;
+        if (!bounds) {
+          this.damageBounds[0] = Math.floor(original.x*sx)-1;
+          this.damageBounds[1] = Math.floor(original.y*sy)-1;
+          this.damageBounds[2] = Math.ceil((original.x+original.width)*sx)+1;
+          this.damageBounds[3] = Math.ceil((original.y+original.height)*sy)+1;
+        }
         if (coverage[2] <= damage[0] || coverage[3] <= damage[1] ||
             coverage[0] >= damage[2] || coverage[1] >= damage[3]) continue;
       }
@@ -1181,7 +1214,8 @@ export class GLCompositor implements GPUBackend {
     }
     flush(drawn);
     if (floatPos) gl.bufferSubData(gl.ARRAY_BUFFER, baseOffset * GL_SPRITE_FLOATS * 4, this.spriteVertices, 0, floatPos);
-    for (const run of runs) {
+    for (let i=0; i<runCount; i++) {
+      const run = this.runs[i];
       const slots = run.textures.length;
       if (this.activeSlots !== slots) {
         gl.uniform1iv(this.samplerUnits, this.samplerMaps[slots]);
@@ -1192,6 +1226,7 @@ export class GLCompositor implements GPUBackend {
         gl.bindTexture(gl.TEXTURE_2D, run.textures[slot]);
         gl.bindSampler(slot, run.smoothing[slot] ? this.linearSampler : null);
       }
+      run.textures.length = 0;
       setClip(run.clip);
       blend = run.blend;
       if (blend !== emittedBlend) {
@@ -1232,13 +1267,14 @@ export class GLCompositor implements GPUBackend {
 
   private releaseScratch(surface: GLSurface): void {
     this.scratchPool.push(surface);
+    if (this.scratchPool.length > 20) this.destroy(this.scratchPool.shift()!);
   }
 
   private draw(target: GLSurface, source: GLSurface, destination: GLSurface, operation: number, mode: number, space = 0, flags = 0, isPlane = 0, damage = this.filterRegions?.shift()): void {
     if (target.texture === source.texture || target.texture === destination.texture) throw new Error('Cannot sample the render target');
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost');
-    gl.disable(gl.BLEND); gl.useProgram(this.program); gl.bindVertexArray(this.quadVao);
+    gl.disable(gl.BLEND); this.useComposite(operation <= 3 || operation === 7 ? 0 : operation === 19 ? 2 : 1); gl.bindVertexArray(this.quadVao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer); gl.viewport(0, 0, target.width, target.height);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, source.texture);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, destination.texture);
@@ -1263,7 +1299,7 @@ export class GLCompositor implements GPUBackend {
   color(target: GPUSurface, source: GPUSurface, values: readonly number[], bounds: [number, number, number, number] = [0, 0, 1, 1], preserveTransparent = false, space = 0, damage?: SurfaceBounds): void {
     if (values.length !== 20) throw new Error('Invalid color matrix');
     const gl = this.gl;
-    gl.useProgram(this.program);
+    this.useComposite(0);
     for (let i = 0; i < 16; i++) this.tmpMat4[i] = values[i];
     for (let i = 0; i < 4; i++) this.tmpVec4[i] = values[16 + i];
     gl.uniformMatrix4fv(this.uniforms.matrix, false, this.tmpMat4);
@@ -1275,7 +1311,7 @@ export class GLCompositor implements GPUBackend {
 
   blend(target: GPUSurface, source: GPUSurface, destination: GPUSurface, mode: number, alpha = 1): void {
     const gl = this.gl;
-    gl.useProgram(this.program);
+    this.useComposite(0);
     gl.uniform4f(this.uniforms.filterParams0, alpha, 0, 0, 0);
     this.draw(target as GLSurface, source as GLSurface, destination as GLSurface, 1, mode);
   }
@@ -1302,7 +1338,7 @@ export class GLCompositor implements GPUBackend {
   outline(target: GPUSurface, source: GPUSurface, radius: number, square: boolean, color: readonly number[], sharp = false, intermediate?: GPUSurface): void {
     if (!Number.isInteger(radius) || radius < 1 || radius > 16 || color.length !== 4 || target.width !== source.width || target.height !== source.height) throw new Error('Invalid outline');
     const gl = this.gl;
-    gl.useProgram(this.program);
+    this.useComposite(1);
     gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
     gl.uniform1i(this.uniforms.radius, radius);
     if (square && radius >= 2) {
@@ -1327,12 +1363,12 @@ export class GLCompositor implements GPUBackend {
     let temp: GLSurface | null = null;
     if (growOffset > 0) {
       temp = (scratch2 as GLSurface | undefined) ?? this.takeScratch(gs.width, gs.height);
-      gl.useProgram(this.program);
+      this.useComposite(1);
       gl.uniform1i(this.uniforms.radius, growOffset);
       this.draw(temp, gs, gs, 11, 0);
       alphaSrc = temp;
     }
-    gl.useProgram(this.program); gl.uniform1f(this.uniforms.gaussianRatio, gaussianRatio(sigma)); gl.uniform1i(this.uniforms.radius, sigma > 0 ? Math.min(Math.ceil(sigma * 3), Math.max(gs.width, gs.height)) : 0);
+    this.useComposite(1); gl.uniform1f(this.uniforms.gaussianRatio, gaussianRatio(sigma)); gl.uniform1i(this.uniforms.radius, sigma > 0 ? Math.min(Math.ceil(sigma * 3), Math.max(gs.width, gs.height)) : 0);
     gl.uniform2f(this.uniforms.shadowOffset, x, y); gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
     const integerOffset = Number.isInteger(x) && Number.isInteger(y);
     gl.bindSampler(0, this.linearSampler);
@@ -1353,7 +1389,7 @@ export class GLCompositor implements GPUBackend {
       return;
     }
     const gl = this.gl;
-    gl.useProgram(this.program);
+    this.useComposite(1);
     gl.uniform1f(this.uniforms.gaussianRatio, ratio);
     gl.uniform1f(this.uniforms.totalWeight, total);
     gl.uniform1i(this.uniforms.radius, radius);
@@ -1365,7 +1401,7 @@ export class GLCompositor implements GPUBackend {
     const gt = target as GLSurface, gs = source as GLSurface, gA = scratchA as GLSurface, gB = scratchB as GLSurface;
     const gl = this.gl;
     const grow = Math.min(32, Math.max(0, Math.ceil(offset)));
-    gl.useProgram(this.program);
+    this.useComposite(1);
     gl.uniform4f(this.uniforms.filterParams0, threshold[0], threshold[1], threshold[2], 0);
     gl.uniform1i(this.uniforms.radius, grow);
     this.draw(gA, gs, gs, 8, 0);
@@ -1374,7 +1410,7 @@ export class GLCompositor implements GPUBackend {
     let glow = gA;
     if (size > 0) {
       glow = this.regionBloomGlow ?? gA;
-      gl.useProgram(this.program);
+      this.useComposite(1);
       gl.uniform1f(this.uniforms.gaussianRatio, ratio);
       gl.uniform1f(this.uniforms.totalWeight, total);
       gl.uniform1i(this.uniforms.radius, radius);
@@ -1382,7 +1418,7 @@ export class GLCompositor implements GPUBackend {
       this.draw(glow, gB, gB, 9, 1);
     }
 
-    gl.useProgram(this.program);
+    this.useComposite(1);
     gl.uniform4f(this.uniforms.filterParams0, 0, 0, 0, Math.max(0, Math.min(255, alpha)) / 255);
     this.draw(gt, glow, gs, 10, Number(fieldOnly));
   }
@@ -1411,7 +1447,7 @@ export class GLCompositor implements GPUBackend {
   effect(target: GPUSurface, source: GPUSurface, filter: GPUPlaneFilter, isPlane = true): void {
     const gt = target as GLSurface, gs = source as GLSurface;
     const gl = this.gl;
-    gl.useProgram(this.program);
+    this.useComposite(1);
     if (filter.type === 'wave') {
       gl.uniform4f(this.uniforms.filterParams0, filter.x, filter.y, filter.size, filter.offset);
       this.draw(gt, gs, gs, 12, 0, 0, filter.flags, isPlane ? 1 : 0);
@@ -1431,7 +1467,7 @@ export class GLCompositor implements GPUBackend {
     }
   }
 
-  private drawPost(target: WebGLFramebuffer | null, size: MapSize, source: GLSurface, auxiliary: GLSurface, operation: number, flags: number, giScale?: number): void {
+  private drawPost(target: WebGLFramebuffer | null, size: MapSize, source: GLSurface, auxiliary: GLSurface, operation: number, flags: number, giScale?: number, walls?: import('./gpu-types.js').WallTransform, elapsedSeconds?: number): void {
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost');
     gl.disable(gl.BLEND);
@@ -1442,7 +1478,7 @@ export class GLCompositor implements GPUBackend {
       if (!post) {
         program = this.makeUltraProgram(entry);
         uniforms = {};
-        for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'auxPremultiplied', 'pixelScale']) uniforms[name] = gl.getUniformLocation(program, name);
+        for (const name of ['src', 'dst', 'mode', 'operation', 'premultiplied', 'auxPremultiplied', 'pixelScale', 'wallTransform']) uniforms[name] = gl.getUniformLocation(program, name);
         gl.useProgram(program);
         gl.uniform1i(uniforms.src, 0);
         gl.uniform1i(uniforms.dst, 1);
@@ -1461,10 +1497,11 @@ export class GLCompositor implements GPUBackend {
     gl.uniform1i(uniforms.mode, flags);
     gl.uniform1i(uniforms.premultiplied, postEncoding(source));
     if (entry) gl.uniform1i(uniforms.auxPremultiplied, postEncoding(auxiliary));
-    if (operation === PostPass.Transport || operation === PostPass.Plate) {
+    if (giScale !== undefined || operation === PostPass.Transport || operation === PostPass.Plate) {
       const scale = giScale ?? (operation === PostPass.Transport ? (flags & 4 ? .5 : 1) : (flags & 2 ? 2 : 1));
-      gl.uniform2f(uniforms.pixelScale, scale, scale);
+      gl.uniform2f(uniforms.pixelScale, scale, elapsedSeconds ?? scale);
     }
+    if (walls) gl.uniform4f(uniforms.wallTransform, ...walls);
     if (operation === 20 || operation === PostPass.Upscale) gl.uniform2f(uniforms.pixelScale,
       sharpScale(source.width, size.width), sharpScale(source.height, size.height));
     gl.bindSampler(0, operation ? this.linearSampler : null);
@@ -1473,9 +1510,9 @@ export class GLCompositor implements GPUBackend {
     gl.bindSampler(0, null); gl.bindSampler(1, null);
   }
 
-  post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags = 0, giScale?: number): void {
+  post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags = 0, giScale?: number, walls?: import('./gpu-types.js').WallTransform, elapsedSeconds?: number): void {
     const surface = target as GLSurface;
-    this.drawPost(surface.framebuffer, target, source as GLSurface, auxiliary as GLSurface, pass, flags, giScale);
+    this.drawPost(surface.framebuffer, target, source as GLSurface, auxiliary as GLSurface, pass, flags, giScale, walls, elapsedSeconds);
     this.markWritten(surface);
     surface.contentBounds = undefined;
     target.premultiplied = false;
@@ -1491,7 +1528,7 @@ export class GLCompositor implements GPUBackend {
       if (this.fogVisSurface) this.destroy(this.fogVisSurface);
       this.fogVisSurface = this.create(maskW, maskH);
     }
-    gl.useProgram(this.program);
+    this.useComposite(2);
     gl.uniform4f(this.uniforms.sourceBounds, logicalW, logicalH, 0, 0);
     gl.uniform4f(this.uniforms.filterParams0, fog.eyeX, fog.eyeY, fog.padPx, fog.padY ?? fog.padPx);
     gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 0);
@@ -1517,7 +1554,7 @@ export class GLCompositor implements GPUBackend {
   /** x/y are BYOND offsets from the centered mask, in pixels. */
   mask(target: GPUSurface, mask: GPUSurface, destination: GPUSurface, x = 0, y = 0, inverse = false, swap = false, damage?: SurfaceBounds): void {
     const gl = this.gl;
-    gl.useProgram(this.program);
+    this.useComposite(0);
     gl.uniform4f(this.uniforms.maskBounds, ((target.width - mask.width) / 2 + x) / target.width,
       ((target.height - mask.height) / 2 + y) / target.height, mask.width / target.width, mask.height / target.height);
     const flags = (inverse ? 1 : 0) | (swap ? 2 : 0);
@@ -1528,7 +1565,7 @@ export class GLCompositor implements GPUBackend {
   displace(target: GPUSurface, map: GPUSurface, destination: GPUSurface, x: number, y: number, size: number, flags = 0, mapUV?: GPUTextureRegion['uv']): void {
     const gl = this.gl;
     const [sx, sy, w, h] = displacementRegion(map, mapUV);
-    gl.useProgram(this.program);
+    this.useComposite(1);
     gl.uniform4f(this.uniforms.maskBounds, (target.width - w) / 2 + x, (target.height - h) / 2 + y, w, h);
     gl.uniform4f(this.uniforms.filterParams1, sx, sy, 0, 0);
     gl.uniform4f(this.uniforms.filterParams0, size, 0, 0, 0);

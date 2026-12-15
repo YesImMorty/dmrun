@@ -94,6 +94,18 @@ impl Vm {
     }
 
     pub fn obj_mut(&mut self, id: ObjId) -> Option<&mut Obj> {
+        // Fast field writes and overlay list edits can bypass set_var_sym.
+        // Mark the same spatial revision used by the visual recorder.
+        if crate::replay_visual::recording() {
+            if let Some(o) = self.obj(id).filter(|o| o.kind.is_atom()) {
+                if o.kind == Kind::Area {
+                    let tiles: Vec<_> = o.contents.iter().filter_map(|id| self.coords(id)).collect();
+                    for pos in tiles { self.grid.bump_chunk_rev(pos); }
+                } else if let Some(pos) = self.coords(id) {
+                    self.grid.bump_chunk_rev(pos);
+                }
+            }
+        }
         let obj = self.objs.get_mut(id.0 as usize)?.as_deref_mut()?;
         if obj.kind == Kind::Appearance {
             self.interned_appearance_changes = self.interned_appearance_changes.saturating_add(1);
@@ -151,6 +163,9 @@ impl Vm {
             }
         }
         // Ids are never reused: a stale reference must not reach a new object.
+        if let Some(counts) = &mut self.flight_counts {
+            counts.add(obj.ty.index());
+        }
         self.objs.push(Some(Box::new(obj)));
         ObjId(self.objs.len() as u32 - 1)
     }
@@ -605,14 +620,18 @@ impl Vm {
     }
 
     pub fn delete(&mut self, id: ObjId) -> RtResult<()> {
+        if let Some(o) = self.obj(id) { o.vars.invalidate_huds(); }
+        if crate::replay_visual::recording(){if let Some(pos)=self.coords(id){self.grid.bump_chunk_rev(pos);}}
         if self.obj(id).is_none() {
             return Ok(());
         }
         if id == self.world {
+            if self.standby_mode {crate::standby::request_reboot()}
             // del(world) shuts the server down.
             if self.defer_savefile_exit(false) { return Ok(()); }
             self.flush_extension_audit();
             self.flush_savefiles_at_exit()?;
+            self.finalize_recordings()?;
             crate::exit_world(0, None);
         }
         // Del() edits and the relocation/value releases below update the
@@ -678,11 +697,14 @@ impl Vm {
         self.vis_locs_lists.remove(&id);
         self.contents_lists.remove(&id);
         if self.obj(id).is_some_and(|o| o.kind.is_atom() && o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy)) {
-            self.opacity_rev = self.opacity_rev.wrapping_add(1);
+            self.invalidate_atom_opacity(id);
         }
         if let Some(kind) = self.obj(id).map(|o| o.kind).filter(|k| k.is_atom()) {
             self.world_by_kind[kind as usize].remove(id);
             self.world_atom_count = self.world_atom_count.saturating_sub(1);
+        }
+        if let (Some(counts), Some(obj)) = (&mut self.flight_counts, &self.objs[id.0 as usize]) {
+            counts.remove(obj.ty.index());
         }
         self.objs[id.0 as usize] = None;
         // Outgoing variables and containment edges are released below. Keep
@@ -1218,6 +1240,10 @@ impl Vm {
             }
             return;
         }
+        if self.obj(id).is_some_and(|o| o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy)) {
+            self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
+            for &tile in old.iter().chain(&extra) { self.dirty_opacity_tile(tile); }
+        }
         let mut removed_any = false;
         for &t in &old {
             if !extra.contains(&t) {
@@ -1317,10 +1343,39 @@ impl Vm {
         Ok(())
     }
 
+    fn dirty_opacity_tile(&mut self, tile: ObjId) {
+        // Record nullspace edits too, without invalidating any map chunk.
+        let pos = self.coords(tile).unwrap_or_default();
+        self.grid.invalidate_opacity(pos, self.opacity_rev);
+    }
+
+    pub(super) fn invalidate_atom_opacity(&mut self, id: ObjId) {
+        self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
+        self.dirty_opacity_tile(id);
+        if let Some(extra) = self.ext.bound_locs.get(&id) {
+            for &tile in extra {
+                if let Some(pos) = self.coords(tile) {
+                    self.grid.invalidate_opacity(pos, self.opacity_rev);
+                }
+            }
+        }
+    }
+
     pub fn relocate(&mut self, id: ObjId, new: Option<ObjId>) {
         // New() may receive a client or another datum as its first argument.
         // Constructors still see that argument, but only atoms can be a loc.
         let new = new.filter(|&dest| self.obj(dest).is_some_and(|o| o.kind.is_atom()));
+        let old = self.obj(id).and_then(|o| o.loc);
+        if crate::replay_visual::recording(){
+            for turf in [old,new].into_iter().flatten(){
+                if let Some(pos)=self.coords(turf){self.grid.bump_chunk_rev(pos);}
+            }
+        }
+        if (old != new || self.ext.bound_locs.contains_key(&id))
+            && self.obj(id).is_some_and(|o| o.kind.is_atom() && o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy)) {
+            self.invalidate_atom_opacity(id);
+            if let Some(dest) = new { self.dirty_opacity_tile(dest); }
+        }
         if let Some(old_extra) = self.ext.bound_locs.remove(&id) {
             for t in old_extra {
                 if let Some(to) = self.obj_mut(t) {
@@ -1330,13 +1385,7 @@ impl Vm {
                 }
             }
         }
-        let old = self.obj(id).and_then(|o| o.loc);
-        if old != new {
-            self.clear_player_step(id);
-        }
-        if old != new && self.obj(id).is_some_and(|o| o.kind.is_atom() && o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy)) {
-            self.opacity_rev = self.opacity_rev.wrapping_add(1);
-        }
+        if old != new { self.clear_player_step(id); }
         if let Some(old) = old {
             if let Some(o) = self.obj_mut(old) {
                 o.contents.remove(id);

@@ -4,8 +4,7 @@ use super::*;
 use crate::appearance::{AppearanceDir, APPEARANCE_VAR_SYMS, FILTER_FIELDS, MAX_DEPTH, MAX_LAYERS};
 
 fn appearance_field(k: Sym) -> bool {
-    (k.0 >= sym::ICON.0
-        && k.0 <= sym::UNDERLAYS.0
+    ((sym::ICON.0..=sym::UNDERLAYS.0).contains(&k.0)
         && !matches!(k, sym::NAME | sym::DESC | sym::SCREEN_LOC | sym::GENDER | sym::SUFFIX))
         || matches!(k, sym::STEP_X | sym::STEP_Y | sym::FILTERS | sym::PARTICLES | sym::VIS_CONTENTS)
 }

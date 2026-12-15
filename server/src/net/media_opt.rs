@@ -27,6 +27,14 @@ use tiny_http::Request;
 
 use super::http_asset::{self, ByteCache};
 
+fn media_command(bin: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+    cmd
+}
+
 const MIN_OPTIMIZE_BYTES: usize = 4 * 1024;
 const MAX_OPTIMIZE_BYTES: usize = 40 * 1024 * 1024;
 const LARGE_BANNER_THRESHOLD: usize = 512 * 1024;
@@ -71,7 +79,39 @@ fn try_acquire_transcode_slot() -> Option<TranscodeGuard> {
     None
 }
 
+type SourceCache = lru::LruCache<String, String>;
+static SOURCES: LazyLock<Mutex<SourceCache>> = LazyLock::new(||
+    Mutex::new(SourceCache::new(std::num::NonZeroUsize::new(4096).unwrap())));
+
+/// The opened descriptor's volume/inode and change stamp also identify aliases.
+/// Never reopen a pathname between validation, hashing and the raw fallback.
+fn optimize_file(
+    file: &mut File, len: u64, prefix: &str, cache: &Mutex<ByteCache>,
+    encode: impl FnOnce(&[u8], String) -> Option<Arc<[u8]>>,
+) -> Option<Arc<[u8]>> {
+    use std::io::Seek;
+    let stamp = http_asset::file_version(file, 0, len).ok()?;
+    let lookup = || {
+        let sha = SOURCES.lock().unwrap().get(&stamp).cloned()?;
+        cache.lock().unwrap().get(&format!("{prefix}:{sha}"))
+    };
+    if let Some(hit) = lookup() { return (!hit.is_empty()).then_some(hit); }
+    http_asset::singleflight(&format!("source:{stamp}"), || {
+        if let Some(hit) = lookup() { return (!hit.is_empty()).then_some(hit); }
+        let mut raw = Vec::with_capacity(len as usize);
+        let read = file.take(len).read_to_end(&mut raw);
+        file.rewind().ok()?;
+        if read.ok()? as u64 != len || http_asset::file_version(file, 0, len).ok()? != stamp {
+            return None;
+        }
+        let sha = http_asset::digest(&raw);
+        SOURCES.lock().unwrap().put(stamp.clone(), sha.clone());
+        encode(&raw, sha)
+    })
+}
+
 pub(super) fn invalidate() {
+    SOURCES.lock().unwrap().clear();
     WEBP_CACHE.lock().unwrap().clear();
     AUDIO_CACHE.lock().unwrap().clear();
 }
@@ -97,7 +137,7 @@ pub(super) fn audio_enabled() -> bool {
 }
 
 fn tool_available(bin: &str, flag: &str) -> bool {
-    Command::new(bin)
+    media_command(bin)
         .arg(flag)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -269,89 +309,71 @@ pub(super) fn optimize_audio_file(
     {
         return None;
     }
-    use std::io::Seek;
-    let mut raw = Vec::with_capacity(len as usize);
-    if file.take(len).read_to_end(&mut raw).is_err() {
-        let _ = file.rewind();
-        return None;
-    }
-    let _ = file.rewind();
-    optimize_audio_bytes(rsc_root, &raw, ext, target)
+    optimize_file(file, len, &format!("a:{}", target.suffix()), &AUDIO_CACHE, |raw, sha| {
+        optimize_audio_digest(rsc_root, raw, ext, target, sha)
+    })
 }
 
-pub(super) fn optimize_audio_bytes(
-    rsc_root: &Path,
-    raw_audio: &[u8],
-    ext: &str,
-    target: AudioTarget,
-) -> Option<Arc<[u8]>> {
-    let min_bytes = if ext.eq_ignore_ascii_case("wav") {
-        MIN_AUDIO_WAV_BYTES
-    } else {
-        MIN_AUDIO_OGG_BYTES
-    };
-    if !audio_enabled()
-        || raw_audio.len() < min_bytes
-        || raw_audio.len() > MAX_AUDIO_BYTES
-    {
-        return None;
-    }
-
-    let sha = http_asset::digest(raw_audio);
+fn optimize_audio_digest(rsc_root: &Path, raw_audio: &[u8], ext: &str, target: AudioTarget, sha: String) -> Option<Arc<[u8]>> {
     let tag = target.suffix();
     let mem_key = format!("a:{tag}:{sha}");
 
     if let Some(hit) = AUDIO_CACHE.lock().unwrap().get(&mem_key) {
         return (!hit.is_empty()).then_some(hit);
     }
+    http_asset::singleflight(&format!("media:{mem_key}"), || {
+        if let Some(hit) = AUDIO_CACHE.lock().unwrap().get(&mem_key) {
+            return (!hit.is_empty()).then_some(hit);
+        }
 
-    let disk_dir = cache_dir_for(rsc_root);
-    let disk_stem = format!("{sha}.{tag}");
-    if let Some(dir) = &disk_dir {
-        let opt_path = dir.join(format!("{disk_stem}.ogg"));
-        if let Ok(bytes) = std::fs::read(&opt_path) {
-            if bytes.starts_with(b"OggS") {
-                let arc: Arc<[u8]> = bytes.into();
-                AUDIO_CACHE.lock().unwrap().insert(mem_key, arc.clone());
-                return Some(arc);
+        let disk_dir = cache_dir_for(rsc_root);
+        let disk_stem = format!("{sha}.{tag}");
+        if let Some(dir) = &disk_dir {
+            let opt_path = dir.join(format!("{disk_stem}.ogg"));
+            if let Ok(bytes) = std::fs::read(&opt_path) {
+                if bytes.starts_with(b"OggS") {
+                    let arc: Arc<[u8]> = bytes.into();
+                    AUDIO_CACHE.lock().unwrap().insert(mem_key, arc.clone());
+                    return Some(arc);
+                }
+            }
+            if dir.join(format!("{disk_stem}.skip")).exists() {
+                AUDIO_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
+                return None;
             }
         }
-        if dir.join(format!("{disk_stem}.skip")).exists() {
-            AUDIO_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
+
+        if !can_transcode_audio(ext, target) {
             return None;
         }
-    }
 
-    if !can_transcode_audio(ext, target) {
-        return None;
-    }
+        let _guard = try_acquire_transcode_slot()?;
+        let encoded = transcode_audio_bytes(raw_audio, ext, target);
 
-    let _guard = try_acquire_transcode_slot()?;
-    let encoded = transcode_audio_bytes(raw_audio, ext, target);
-
-    if let Some(bytes) = encoded {
-        if let Some(dir) = &disk_dir {
-            if std::fs::create_dir_all(dir).is_ok() {
-                if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
-                    use std::io::Write;
-                    if tmp.write_all(&bytes).is_ok() {
-                        let _ = tmp.persist(dir.join(format!("{disk_stem}.ogg")));
+        if let Some(bytes) = encoded {
+            if let Some(dir) = &disk_dir {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+                        use std::io::Write;
+                        if tmp.write_all(&bytes).is_ok() {
+                            let _ = tmp.persist(dir.join(format!("{disk_stem}.ogg")));
+                        }
                     }
                 }
             }
-        }
-        let arc: Arc<[u8]> = bytes.into();
-        AUDIO_CACHE.lock().unwrap().insert(mem_key, arc.clone());
-        Some(arc)
-    } else {
-        if let Some(dir) = &disk_dir {
-            if std::fs::create_dir_all(dir).is_ok() {
-                let _ = std::fs::write(dir.join(format!("{disk_stem}.skip")), b"");
+            let arc: Arc<[u8]> = bytes.into();
+            AUDIO_CACHE.lock().unwrap().insert(mem_key, arc.clone());
+            Some(arc)
+        } else {
+            if let Some(dir) = &disk_dir {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    let _ = std::fs::write(dir.join(format!("{disk_stem}.skip")), b"");
+                }
             }
+            AUDIO_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
+            None
         }
-        AUDIO_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
-        None
-    }
+    })
 }
 
 pub(crate) fn transcode_audio_bytes(
@@ -396,7 +418,7 @@ pub(crate) fn transcode_audio_bytes(
     };
 
     let ok = if let Some(bin) = ffmpeg_path() {
-        let mut cmd = Command::new(bin);
+        let mut cmd = media_command(bin);
         cmd.args(["-y", "-loglevel", "error", "-i"])
             .arg(in_file.path())
             .arg("-vn");
@@ -430,7 +452,7 @@ pub(crate) fn transcode_audio_bytes(
                 .suffix(".wav")
                 .tempfile_in(&tmp_dir)
                 .ok()?;
-            let dec_ok = Command::new("oggdec")
+            let dec_ok = media_command("oggdec")
                 .args(["-Q", "-o"])
                 .arg(wav.path())
                 .arg(in_file.path())
@@ -447,7 +469,7 @@ pub(crate) fn transcode_audio_bytes(
         };
         let wav_src = wav_tmp.as_ref().map_or(in_file.path(), |w| w.path());
         match target {
-            AudioTarget::Opus => Command::new("opusenc")
+            AudioTarget::Opus => media_command("opusenc")
                 .args(["--quiet", "--bitrate", &opus_kbps.to_string(), "--vbr"])
                 .arg(wav_src)
                 .arg(out_file.path())
@@ -455,7 +477,7 @@ pub(crate) fn transcode_audio_bytes(
                 .stderr(Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success()),
-            AudioTarget::Vorbis => Command::new("oggenc")
+            AudioTarget::Vorbis => media_command("oggenc")
                 .args(["-Q", "-q", "2", "-o"])
                 .arg(out_file.path())
                 .arg(wav_src)
@@ -485,7 +507,7 @@ fn cwebp_path() -> Option<&'static Path> {
         {
             return None;
         }
-        let ok = Command::new("cwebp")
+        let ok = media_command("cwebp")
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -548,14 +570,10 @@ pub(super) fn optimize_atlas_file(
     if !enabled() || (len as usize) < MIN_OPTIMIZE_BYTES || (len as usize) > MAX_OPTIMIZE_BYTES {
         return None;
     }
-    use std::io::Seek;
-    let mut raw = Vec::with_capacity(len as usize);
-    if file.take(len).read_to_end(&mut raw).is_err() {
-        let _ = file.rewind();
-        return None;
-    }
-    let _ = file.rewind();
-    optimize_atlas_bytes(rsc_root, &raw, is_dmi)
+    optimize_file(file, len, if is_dmi { "d" } else { "p" }, &WEBP_CACHE, |raw, sha| {
+        if !raw.starts_with(b"\x89PNG\r\n\x1a\n") { return None; }
+        optimize_atlas_digest(rsc_root, raw, is_dmi, sha)
+    })
 }
 
 /// Optimize raw PNG/DMI bytes into cached WebP. Returns `None` if original PNG
@@ -573,60 +591,68 @@ pub(super) fn optimize_atlas_bytes(
         return None;
     }
 
-    let sha = http_asset::digest(raw_png);
+    optimize_atlas_digest(rsc_root, raw_png, is_dmi, http_asset::digest(raw_png))
+}
+
+fn optimize_atlas_digest(rsc_root: &Path, raw_png: &[u8], is_dmi: bool, sha: String) -> Option<Arc<[u8]>> {
     let mem_key = if is_dmi { format!("d:{sha}") } else { format!("p:{sha}") };
 
     // 1. Hot RAM LRU check (including negative sentinel b"").
     if let Some(hit) = WEBP_CACHE.lock().unwrap().get(&mem_key) {
         return (!hit.is_empty()).then_some(hit);
     }
+    http_asset::singleflight(&format!("media:{mem_key}"), || {
+        if let Some(hit) = WEBP_CACHE.lock().unwrap().get(&mem_key) {
+            return (!hit.is_empty()).then_some(hit);
+        }
 
-    // 2. Persistent on-disk cache check.
-    let disk_dir = cache_dir_for(rsc_root);
-    let disk_stem = if is_dmi { format!("{sha}.dmi") } else { sha.clone() };
-    if let Some(dir) = &disk_dir {
-        let webp_path = dir.join(format!("{disk_stem}.webp"));
-        if let Ok(bytes) = std::fs::read(&webp_path) {
-            if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
-                let arc: Arc<[u8]> = bytes.into();
-                WEBP_CACHE.lock().unwrap().insert(mem_key, arc.clone());
-                return Some(arc);
+        // 2. Persistent on-disk cache check.
+        let disk_dir = cache_dir_for(rsc_root);
+        let disk_stem = if is_dmi { format!("{sha}.dmi") } else { sha.clone() };
+        if let Some(dir) = &disk_dir {
+            let webp_path = dir.join(format!("{disk_stem}.webp"));
+            if let Ok(bytes) = std::fs::read(&webp_path) {
+                if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
+                    let arc: Arc<[u8]> = bytes.into();
+                    WEBP_CACHE.lock().unwrap().insert(mem_key, arc.clone());
+                    return Some(arc);
+                }
+            }
+            let skip_path = dir.join(format!("{disk_stem}.skip"));
+            if skip_path.exists() {
+                WEBP_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
+                return None;
             }
         }
-        let skip_path = dir.join(format!("{disk_stem}.skip"));
-        if skip_path.exists() {
-            WEBP_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
-            return None;
-        }
-    }
 
-    // 3. Cold lazy transcode (bounded concurrency so cold spikes never block workers).
-    let _guard = try_acquire_transcode_slot()?;
-    let encoded = transcode_png_to_webp(raw_png, is_dmi);
+        // 3. Cold lazy transcode (bounded concurrency so cold spikes never block workers).
+        let _guard = try_acquire_transcode_slot()?;
+        let encoded = transcode_png_to_webp(raw_png, is_dmi);
 
-    if let Some(bytes) = encoded {
-        if let Some(dir) = &disk_dir {
-            if std::fs::create_dir_all(dir).is_ok() {
-                if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
-                    use std::io::Write;
-                    if tmp.write_all(&bytes).is_ok() {
-                        let _ = tmp.persist(dir.join(format!("{disk_stem}.webp")));
+        if let Some(bytes) = encoded {
+            if let Some(dir) = &disk_dir {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+                        use std::io::Write;
+                        if tmp.write_all(&bytes).is_ok() {
+                            let _ = tmp.persist(dir.join(format!("{disk_stem}.webp")));
+                        }
                     }
                 }
             }
-        }
-        let arc: Arc<[u8]> = bytes.into();
-        WEBP_CACHE.lock().unwrap().insert(mem_key, arc.clone());
-        Some(arc)
-    } else {
-        if let Some(dir) = &disk_dir {
-            if std::fs::create_dir_all(dir).is_ok() {
-                let _ = std::fs::write(dir.join(format!("{disk_stem}.skip")), b"");
+            let arc: Arc<[u8]> = bytes.into();
+            WEBP_CACHE.lock().unwrap().insert(mem_key, arc.clone());
+            Some(arc)
+        } else {
+            if let Some(dir) = &disk_dir {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    let _ = std::fs::write(dir.join(format!("{disk_stem}.skip")), b"");
+                }
             }
+            WEBP_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
+            None
         }
-        WEBP_CACHE.lock().unwrap().insert(mem_key, Arc::from(&b""[..]));
-        None
-    }
+    })
 }
 
 /// Extract BYOND DMI `"Description"` payload from raw PNG bytes.
@@ -685,7 +711,7 @@ fn encode_with_cwebp(raw_png: &[u8], lossless: bool) -> Option<Vec<u8>> {
         in_file.write_all(raw_png).ok()?;
         in_file.flush().ok()?;
     }
-    let mut cmd = Command::new(bin);
+    let mut cmd = media_command(bin);
     cmd.arg("-quiet");
     if lossless {
         cmd.args(["-lossless", "-z", "6"]);
@@ -822,6 +848,44 @@ mod tests {
     use super::*;
     use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
+
+    #[test]
+    fn file_cache_coalesces_misses_skips_reads_and_tracks_replacements() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        std::fs::write(&path, b"first").unwrap();
+        let cache = Mutex::new(ByteCache::new(8, 1024));
+        let calls = AtomicUsize::new(0);
+        let load = |file: &mut File| {
+            optimize_file(file, 5, "test", &cache, |raw, sha| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let data: Arc<[u8]> = raw.into();
+                cache.lock().unwrap().insert(format!("test:{sha}"), data.clone());
+                Some(data)
+            }).unwrap()
+        };
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut file = File::open(&path).unwrap();
+                    barrier.wait();
+                    assert_eq!(&*load(&mut file), b"first");
+                });
+            }
+        });
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(&*load(&mut file), b"first");
+        assert_eq!(file.stream_position().unwrap(), 5);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"other").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_eq!(&*load(&mut File::open(&path).unwrap()), b"other");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 
     fn make_synthetic_dmi_png(w: usize, h: usize, description: &str) -> Vec<u8> {
         // Multi-tone 2D gradient + alpha sprite pattern: lossless WebP predictor beats

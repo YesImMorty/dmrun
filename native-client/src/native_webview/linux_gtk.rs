@@ -58,7 +58,11 @@ impl LinuxFrameTiming {
         // Translate the difference only. Neither clock's epoch is portable.
         let delta = frame_us.saturating_sub(clock_us);
         let offset = Duration::from_micros(delta.unsigned_abs()).min(refresh);
-        let edge = if delta >= 0 { now + offset } else { now - offset };
+        let edge = if delta >= 0 {
+            now + offset
+        } else {
+            now - offset
+        };
         Self { edge, refresh }
     }
 }
@@ -135,6 +139,20 @@ pub fn apply_webkit_hw_accel_settings(webview: &WebView, transparent: bool) {
     }
 }
 
+fn copy_bgra_rows(w: u32, h: u32, padded: u32, src: &[u8], stride: usize, dst: &mut [u8]) {
+    let bytes = w as usize * 4;
+    if bytes == 0 || stride < bytes || (padded as usize) < bytes {
+        return;
+    }
+    for (from, to) in src
+        .chunks_exact(padded as usize)
+        .zip(dst.chunks_exact_mut(stride))
+        .take(h as usize)
+    {
+        to[..bytes].copy_from_slice(&from[..bytes]);
+    }
+}
+
 /// Single-pass RGBA8 -> Cairo Rgb24 (little-endian BGRX8) row copy handling arbitrary
 /// GPU staging row padding (`src_padded_bpr`) and Cairo surface row stride (`dst_stride`).
 ///
@@ -176,7 +194,11 @@ pub(crate) fn copy_rgba_rows_to_bgra_stride(
                 dc[off..off + 4].copy_from_slice(&out);
             }
         }
-        for (sp, dp) in s16.remainder().chunks_exact(4).zip(d16.into_remainder().chunks_exact_mut(4)) {
+        for (sp, dp) in s16
+            .remainder()
+            .chunks_exact(4)
+            .zip(d16.into_remainder().chunks_exact_mut(4))
+        {
             let px = u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]);
             dp.copy_from_slice(&swizzle_rgba_to_bgra_le(px).to_le_bytes());
         }
@@ -215,7 +237,8 @@ pub(crate) fn stage_rect_to_gtk_area_for_allocation(
     alloc_w: f64,
     alloc_h: f64,
 ) -> Option<(i32, i32, i32, i32)> {
-    let (lx, ly, lw, lh) = stage_rect.logical_rect_for_allocation(fallback_scale, alloc_w, alloc_h)?;
+    let (lx, ly, lw, lh) =
+        stage_rect.logical_rect_for_allocation(fallback_scale, alloc_w, alloc_h)?;
     let x = lx.floor().max(0.0) as i32;
     let y = ly.floor().max(0.0) as i32;
     let x2 = (lx + lw).ceil().max((x as f64) + 1.0) as i32;
@@ -265,9 +288,7 @@ fn ensure_writable_surface(
     width: u32,
     height: u32,
 ) -> Option<&mut gtk::cairo::ImageSurface> {
-    let needs_new = frame.width != width
-        || frame.height != height
-        || frame.surface.is_none();
+    let needs_new = frame.width != width || frame.height != height || frame.surface.is_none();
     if needs_new {
         let surf = gtk::cairo::ImageSurface::create(
             gtk::cairo::Format::Rgb24,
@@ -292,6 +313,7 @@ struct LinuxGtkInner {
     events: VecDeque<NativeWebViewEvent>,
     visible: bool,
     ready: bool,
+    close_requested: bool,
     quit_requested: bool,
     fullscreen: bool,
     maximized: bool,
@@ -307,17 +329,26 @@ pub struct LinuxGtkHostHandle {
 }
 
 impl LinuxGtkHostHandle {
-    /// Upload a mapped `WgpuCompositor` RGBA8 staging slice directly into the persistent
-    /// Cairo Rgb24 surface (single-pass RGBA->BGRX swizzle, zero intermediate `Vec` allocation)
-    /// and invalidate only the `#stage` sub-rectangle so the sidebar/chat WebKitGTK overlay
-    /// avoids full-window re-compositing on every game frame.
-    pub fn present_rgba_mapped(
+    /// Compatibility entry point for RGBA-only callers.
+    pub fn present_rgba_mapped(&self, width: u32, height: u32, padded_bpr: u32, rgba: &[u8]) {
+        self.present_mapped(width, height, padded_bpr, rgba, false);
+    }
+
+    /// Copy BGRA directly to Cairo RGB24 on little-endian hosts. Only adapters
+    /// without a BGRA render target need the RGBA conversion path.
+    pub fn present_mapped(
         &self,
         width: u32,
         height: u32,
         padded_bpr: u32,
         rgba: &[u8],
+        bgra: bool,
     ) {
+        let copy_rows = if bgra {
+            copy_bgra_rows
+        } else {
+            copy_rgba_rows_to_bgra_stride
+        };
         if width == 0 || height == 0 || (padded_bpr as usize) < (width as usize) * 4 {
             return;
         }
@@ -328,7 +359,7 @@ impl LinuxGtkHostHandle {
                 surface.flush();
                 let stride = surface.stride() as usize;
                 let wrote = if let Ok(mut dst) = surface.data() {
-                    copy_rgba_rows_to_bgra_stride(width, height, padded_bpr, rgba, stride, &mut dst);
+                    copy_rows(width, height, padded_bpr, rgba, stride, &mut dst);
                     true
                 } else {
                     false
@@ -347,9 +378,7 @@ impl LinuxGtkHostHandle {
                 ) {
                     let stride = surf.stride() as usize;
                     let wrote = if let Ok(mut dst) = surf.data() {
-                        copy_rgba_rows_to_bgra_stride(
-                            width, height, padded_bpr, rgba, stride, &mut dst,
-                        );
+                        copy_rows(width, height, padded_bpr, rgba, stride, &mut dst);
                         true
                     } else {
                         false
@@ -580,6 +609,10 @@ impl LinuxGtkHostHandle {
         (w.max(1), h.max(1), scale)
     }
 
+    pub fn take_close_request(&self) -> bool {
+        std::mem::take(&mut self.inner.borrow_mut().close_requested)
+    }
+
     /// Drain pending WebView lifecycle events.
     pub fn poll_events(&self) -> Vec<NativeWebViewEvent> {
         self.inner.borrow_mut().events.drain(..).collect()
@@ -703,6 +736,7 @@ impl LinuxGtkOverlayHost {
             events: VecDeque::from([NativeWebViewEvent::Ready]),
             visible: config.initial_visible,
             ready: true,
+            close_requested: false,
             quit_requested: false,
             fullscreen: false,
             maximized: false,
@@ -724,7 +758,11 @@ impl LinuxGtkOverlayHost {
                 .frame
                 .stage_rect
                 .and_then(|r| {
-                    r.logical_rect_for_allocation(scale, alloc.width() as f64, alloc.height() as f64)
+                    r.logical_rect_for_allocation(
+                        scale,
+                        alloc.width() as f64,
+                        alloc.height() as f64,
+                    )
                 })
                 .unwrap_or_else(|| {
                     (
@@ -844,10 +882,7 @@ impl LinuxGtkOverlayHost {
                         .request()
                         .and_then(|req| req.uri())
                         .map(|u| u.to_string());
-                    let resp_uri = resp
-                        .response()
-                        .and_then(|r| r.uri())
-                        .map(|u| u.to_string());
+                    let resp_uri = resp.response().and_then(|r| r.uri()).map(|u| u.to_string());
                     for uri in req_uri.into_iter().chain(resp_uri) {
                         if !is_allowed_response_uri(&uri, allowed_origin.as_deref(), is_main_frame)
                         {
@@ -903,11 +938,13 @@ impl LinuxGtkOverlayHost {
                 guard.maximized = maximized;
                 guard.fullscreen = fullscreen;
                 let focused = guard.focused;
-                guard.events.push_back(NativeWebViewEvent::WindowStateChanged {
-                    maximized,
-                    fullscreen,
-                    focused,
-                });
+                guard
+                    .events
+                    .push_back(NativeWebViewEvent::WindowStateChanged {
+                        maximized,
+                        fullscreen,
+                        focused,
+                    });
             }
             gtk::glib::Propagation::Proceed
         });
@@ -918,11 +955,13 @@ impl LinuxGtkOverlayHost {
             if !guard.focused {
                 guard.focused = true;
                 let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
-                guard.events.push_back(NativeWebViewEvent::WindowStateChanged {
-                    maximized,
-                    fullscreen,
-                    focused: true,
-                });
+                guard
+                    .events
+                    .push_back(NativeWebViewEvent::WindowStateChanged {
+                        maximized,
+                        fullscreen,
+                        focused: true,
+                    });
             }
             gtk::glib::Propagation::Proceed
         });
@@ -933,20 +972,21 @@ impl LinuxGtkOverlayHost {
             if guard.focused {
                 guard.focused = false;
                 let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
-                guard.events.push_back(NativeWebViewEvent::WindowStateChanged {
-                    maximized,
-                    fullscreen,
-                    focused: false,
-                });
+                guard
+                    .events
+                    .push_back(NativeWebViewEvent::WindowStateChanged {
+                        maximized,
+                        fullscreen,
+                        focused: false,
+                    });
             }
             gtk::glib::Propagation::Proceed
         });
 
         let inner_close = Rc::clone(&inner);
         window.connect_delete_event(move |_, _| {
-            inner_close.borrow_mut().quit_requested = true;
-            gtk::main_quit();
-            gtk::glib::Propagation::Proceed
+            inner_close.borrow_mut().close_requested = true;
+            gtk::glib::Propagation::Stop
         });
 
         window.show_all();
@@ -1027,9 +1067,8 @@ impl LinuxGtkOverlayHost {
                 let frame_us = clock.frame_time();
                 let (refresh_us, _) = clock.refresh_info(frame_us);
                 let now = Instant::now();
-                let timing = LinuxFrameTiming::new(
-                    now, gtk::glib::monotonic_time(), frame_us, refresh_us,
-                );
+                let timing =
+                    LinuxFrameTiming::new(now, gtk::glib::monotonic_time(), frame_us, refresh_us);
                 d.last_vsync = Some(now);
                 let ctrl = (d.on_tick)(&handle_vsync, Some(timing));
                 d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
@@ -1045,36 +1084,32 @@ impl LinuxGtkOverlayHost {
 
         let handle_timer = self.handle.clone();
         let driver_timer = Rc::clone(&driver);
-        gtk::glib::timeout_add_local_full(
-            poll_interval,
-            gtk::glib::Priority::LOW,
-            move || {
-                if handle_timer.is_quit_requested() {
-                    if let Ok(mut d) = driver_timer.try_borrow_mut() {
-                        d.stopped = true;
-                    }
-                    return gtk::glib::ControlFlow::Break;
-                }
-                let Ok(mut d) = driver_timer.try_borrow_mut() else {
-                    return gtk::glib::ControlFlow::Continue;
-                };
-                if d.stopped {
-                    return gtk::glib::ControlFlow::Break;
-                }
-                if !d.wants_high_rate_poll && !fallback_due(d.last_vsync, Instant::now()) {
-                    return gtk::glib::ControlFlow::Continue;
-                }
-                let ctrl = (d.on_tick)(&handle_timer, None);
-                d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
-                if !ctrl.keep_running {
+        gtk::glib::timeout_add_local_full(poll_interval, gtk::glib::Priority::LOW, move || {
+            if handle_timer.is_quit_requested() {
+                if let Ok(mut d) = driver_timer.try_borrow_mut() {
                     d.stopped = true;
-                    drop(d);
-                    handle_timer.request_quit();
-                    return gtk::glib::ControlFlow::Break;
                 }
-                gtk::glib::ControlFlow::Continue
-            },
-        );
+                return gtk::glib::ControlFlow::Break;
+            }
+            let Ok(mut d) = driver_timer.try_borrow_mut() else {
+                return gtk::glib::ControlFlow::Continue;
+            };
+            if d.stopped {
+                return gtk::glib::ControlFlow::Break;
+            }
+            if !d.wants_high_rate_poll && !fallback_due(d.last_vsync, Instant::now()) {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            let ctrl = (d.on_tick)(&handle_timer, None);
+            d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
+            if !ctrl.keep_running {
+                d.stopped = true;
+                drop(d);
+                handle_timer.request_quit();
+                return gtk::glib::ControlFlow::Break;
+            }
+            gtk::glib::ControlFlow::Continue
+        });
 
         gtk::main();
     }
@@ -1147,14 +1182,6 @@ pub fn harden_webkit_webview(webview: &WebView, enable_devtools: bool) {
     // Block native print dialog and popup WebView creation.
     webview.connect_print(|_, _| true);
     webview.connect_create(|_, _| None);
-
-    // Block mouse Back (8) / Forward (9) history buttons.
-    webview.connect_button_press_event(|_wv, ev| {
-        if matches!(ev.button(), 8 | 9) {
-            return gtk::glib::Propagation::Stop;
-        }
-        gtk::glib::Propagation::Proceed
-    });
 
     // Block Ctrl+scroll wheel browser zoom.
     webview.connect_scroll_event(|_wv, ev| {
@@ -1336,7 +1363,10 @@ mod tests {
         }
         let resumed = t + Duration::from_millis(64);
         assert!(fallback_due(Some(t), resumed));
-        assert!(!fallback_due(Some(resumed), resumed + Duration::from_millis(16)));
+        assert!(!fallback_due(
+            Some(resumed),
+            resumed + Duration::from_millis(16)
+        ));
     }
 
     #[test]
@@ -1345,12 +1375,21 @@ mod tests {
         for period in [6_944, 8_333, 16_667] {
             for late in [0, 300, 4_000] {
                 let tick = LinuxFrameTiming::new(
-                    origin + Duration::from_micros(late), 900_000 + late as i64, 900_000, period,
+                    origin + Duration::from_micros(late),
+                    900_000 + late as i64,
+                    900_000,
+                    period,
                 );
-                assert_eq!(tick.edge + tick.refresh, origin + Duration::from_micros(period as u64));
+                assert_eq!(
+                    tick.edge + tick.refresh,
+                    origin + Duration::from_micros(period as u64)
+                );
             }
         }
-        assert_eq!(LinuxFrameTiming::new(origin, 0, 0, 0).refresh, Duration::from_secs_f64(1.0 / 60.0));
+        assert_eq!(
+            LinuxFrameTiming::new(origin, 0, 0, 0).refresh,
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
     }
 
     #[test]
@@ -1397,14 +1436,13 @@ mod tests {
             (false, true),
             (true, false),
         ]);
-        assert_eq!(mask, vec![false, false, false, true, true, false, true, false]);
+        assert_eq!(
+            mask,
+            vec![false, false, false, true, true, false, true, false]
+        );
 
         // All disallowed + separators -> empty
-        let empty = compute_context_menu_keep_mask(&[
-            (true, false),
-            (false, false),
-            (true, false),
-        ]);
+        let empty = compute_context_menu_keep_mask(&[(true, false), (false, false), (true, false)]);
         assert_eq!(empty, vec![false, false, false]);
     }
 
@@ -1543,6 +1581,19 @@ mod tests {
     }
 
     #[test]
+    fn native_bgra_with_padded_rows_preserves_order_and_stride() {
+        let mut src = [0u8; 512];
+        src[..4].copy_from_slice(&[20, 40, 90, 255]);
+        src[256..260].copy_from_slice(&[45, 17, 12, 255]);
+        let mut dst = [0u8; 16];
+        copy_bgra_rows(1, 2, 256, &src, 8, &mut dst);
+        assert_eq!(
+            dst,
+            [20, 40, 90, 255, 0, 0, 0, 0, 45, 17, 12, 255, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
     fn rgba_to_bgra_stride_swizzle_handles_gpu_row_padding() {
         // 3x2 image with GPU copy padding (256 bytes/row) -> Cairo stride 16 bytes/row.
         let mut src = vec![0u8; 256 * 2];
@@ -1576,7 +1627,8 @@ mod tests {
     }
 
     #[test]
-    fn webkit_hw_accel_policy_splits_transparent_overlay_and_opaque_launcher_and_honors_overrides() {
+    fn webkit_hw_accel_policy_splits_transparent_overlay_and_opaque_launcher_and_honors_overrides()
+    {
         // Transparent Game Window overlay defaults to Always (avoids WebKitGTK 2.54
         // BackingStoreCairo transparent-overlay sidebar erasure & restores GPU UI compositing).
         assert_eq!(
@@ -1651,8 +1703,14 @@ mod tests {
 
         // Unset DPR (0.0) cleanly falls back to GTK integer scale_factor().
         let fallback = StageViewportRect::from_physical_and_dpr(200, 72, 1200, 1200, 0.0);
-        assert_eq!(fallback.logical_rect(2.0), Some((100.0, 36.0, 600.0, 600.0)));
-        assert_eq!(stage_rect_to_gtk_area(fallback, 2.0), Some((100, 36, 600, 600)));
+        assert_eq!(
+            fallback.logical_rect(2.0),
+            Some((100.0, 36.0, 600.0, 600.0))
+        );
+        assert_eq!(
+            stage_rect_to_gtk_area(fallback, 2.0),
+            Some((100, 36, 600, 600))
+        );
 
         // Union of old & new stage rects bounds only the stage delta, keeping `#side` untouched.
         let old_area = stage_rect_to_gtk_area(rect, 2.0).unwrap(); // (100, 36, 600, 600)

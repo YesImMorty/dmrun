@@ -144,9 +144,36 @@ fn build_studio_availability(engine: Option<PathBuf>, web: Option<PathBuf>) -> S
     }
 }
 
+#[cfg(windows)]
+type StudioJob = std::os::windows::io::OwnedHandle;
+#[cfg(not(windows))]
+type StudioJob = ();
+
+#[cfg(windows)]
+fn studio_job(child: &Child) -> windows::core::Result<StudioJob> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+    // OwnedHandle closes the last job handle on stop, startup failure or client exit.
+    unsafe {
+        let handle = CreateJobObjectW(None, windows::core::PCWSTR::null())?;
+        let owned = StudioJob::from_raw_handle(handle.0);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )?;
+        AssignProcessToJobObject(handle, HANDLE(child.as_raw_handle()))?;
+        Ok(owned)
+    }
+}
+
 /// Manages an automatic background local `dmrun studio` child process and reaps it on `Drop`.
 pub struct StudioBridge {
     child: Option<Child>,
+    job: Option<StudioJob>,
     endpoint: Option<StudioEndpoint>,
     active_workspace: Option<PathBuf>,
     data_dir: PathBuf,
@@ -169,6 +196,7 @@ impl StudioBridge {
     pub fn new() -> Self {
         Self {
             child: None,
+            job: None,
             endpoint: None,
             active_workspace: None,
             data_dir: Self::default_data_dir(),
@@ -179,6 +207,7 @@ impl StudioBridge {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self {
             child: None,
+            job: None,
             endpoint: None,
             active_workspace: None,
             data_dir,
@@ -211,6 +240,7 @@ impl StudioBridge {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => {
                 self.child = None;
+                self.job = None;
                 self.endpoint = None;
                 self.active_workspace = None;
                 false
@@ -220,6 +250,7 @@ impl StudioBridge {
 
     /// Terminate and reap any managed local `dmrun studio` child process (zero orphans).
     pub fn stop(&mut self) {
+        self.job = None;
         let managed_pid = self.child.as_ref().map(|c| c.id());
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -297,11 +328,12 @@ impl StudioBridge {
             }
 
             match spawn_and_wait_local_studio(&dmrun_bin, &ws_path, &attempt_data_dir, &web_dir) {
-                Ok((child, ep)) => {
+                Ok((child, ep, job)) => {
                     if !using_ephemeral {
                         write_launcher_studio_meta(&self.data_dir, child.id(), &ep.base_url);
                     }
                     self.child = Some(child);
+                    self.job = job;
                     self.endpoint = Some(ep.clone());
                     self.active_workspace = Some(ws_path);
                     self.ephemeral_data_dir = if using_ephemeral {
@@ -410,7 +442,7 @@ fn spawn_and_wait_local_studio(
     ws_path: &Path,
     data_dir: &Path,
     web_dir: &Path,
-) -> Result<(Child, StudioEndpoint), StudioBootError> {
+) -> Result<(Child, StudioEndpoint, Option<StudioJob>), StudioBootError> {
     let port = pick_free_loopback_port().map_err(StudioBootError::Spawn)?;
     let token = generate_hex_token_32().map_err(StudioBootError::Spawn)?;
     let base_url = format!("http://127.0.0.1:{port}");
@@ -449,6 +481,12 @@ fn spawn_and_wait_local_studio(
         .spawn()
         .map_err(|e| StudioBootError::Spawn(format!("Failed to spawn {}: {e}", dmrun_bin.display())))?;
 
+    #[cfg(windows)]
+    let job = studio_job(&child)
+        .map_err(|e| tracing::warn!("Could not assign Studio job: {e}"))
+        .ok();
+    #[cfg(not(windows))]
+    let job = None;
     // Drain stderr continuously in the background so the pipe never blocks while still
     // preserving the latest diagnostic lines if `dmrun studio` exits during startup.
     let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -532,7 +570,7 @@ fn spawn_and_wait_local_studio(
         token,
         is_local: true,
     };
-    Ok((child, ep))
+    Ok((child, ep, job))
 }
 
 const LAUNCHER_STUDIO_META_FILE: &str = ".launcher-studio.json";
@@ -1637,13 +1675,13 @@ fn pick_native_path_windows_powershell(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let script = if kind == "folder" {
-        "Add-Type -AssemblyName System.Windows.Forms; \
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
          if ($env:DMRUN_PICK_TITLE) { $d.Description = $env:DMRUN_PICK_TITLE }; \
          if ($env:DMRUN_PICK_INIT -and (Test-Path $env:DMRUN_PICK_INIT)) { $d.SelectedPath = $env:DMRUN_PICK_INIT }; \
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
     } else {
-        "Add-Type -AssemblyName System.Windows.Forms; \
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
          $d = New-Object System.Windows.Forms.OpenFileDialog; \
          if ($env:DMRUN_PICK_TITLE) { $d.Title = $env:DMRUN_PICK_TITLE }; \
          if ($env:DMRUN_PICK_INIT -and (Test-Path $env:DMRUN_PICK_INIT)) { $d.InitialDirectory = $env:DMRUN_PICK_INIT }; \

@@ -7,6 +7,7 @@
 //
 // Strictly streams large installer binaries without ever buffering payloads in Worker memory.
 
+import { readBoundedBytes, RELEASE_JSON_LIMIT } from "./bounded.ts";
 import {
   constantTimeEqualString,
   loadSigningKeyMaterial,
@@ -750,33 +751,8 @@ function parseChecksumsText(text: string, fallbackTargetFilename?: string): Map<
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
-  const reader = response.body?.getReader();
-  if (!reader) return null;
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          return null;
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8").decode(merged);
+  const bytes = await readBoundedBytes(response, maxBytes);
+  return bytes ? new TextDecoder().decode(bytes) : null;
 }
 
 async function fetchGitHubAssetResponse(
@@ -1082,7 +1058,9 @@ async function fetchGitHubRelease(
 
   let data: unknown;
   try {
-    data = await resp.json();
+    const text = await readBoundedText(resp, RELEASE_JSON_LIMIT);
+    if (!text) return { ok: false, status: 502 };
+    data = JSON.parse(text);
   } catch {
     return { ok: false, status: 502 };
   }
@@ -1170,7 +1148,9 @@ async function fetchGitHubRecentReleases(
 
   let data: unknown;
   try {
-    data = await resp.json();
+    const text = await readBoundedText(resp, RELEASE_JSON_LIMIT);
+    if (!text) return { ok: false, status: 502 };
+    data = JSON.parse(text);
   } catch {
     return { ok: false, status: 502 };
   }
@@ -1682,6 +1662,10 @@ export async function handleListReleases(
       try {
         const obj = await env.RELEASES_BUCKET.get(key);
         if (obj) {
+          if (obj.size > RELEASE_JSON_LIMIT) {
+            await obj.body?.cancel().catch(() => {});
+            continue;
+          }
           rawManifest = JSON.parse(await obj.text());
           break;
         }

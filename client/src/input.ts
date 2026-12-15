@@ -203,7 +203,7 @@ export function macroCommand(
 const chatFocus = '#cmd, #chat-pane iframe';
 const editableFocus = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 const windowFocus = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
-const blockingWindow = '.modal, dialog[open], #player-settings[open]';
+const blockingWindow = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open';
 
 function isMapOnlyPopup(el: Element | null): boolean {
   return !!el?.closest?.('.win[data-map-only="1"]') && !el.closest(editableFocus) && !el.closest('iframe');
@@ -390,6 +390,12 @@ export class GameInput {
       this.heldMacros.delete('Alt');
       if (up) this.options.runMacro(...up);
     }
+  }
+
+  /** Forget old-round bindings without running their key-up commands. */
+  resetRound() {
+    this.heldMacros.clear();
+    this.releaseAll();
   }
 
   private releaseAll() {

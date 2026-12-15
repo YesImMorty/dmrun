@@ -7,12 +7,15 @@ export const EFFECTS_LAYER = 5000;
 export const TOPDOWN_LAYER = 10000;
 export const SIDE_MAP = 2;
 
+// Core rows use saturating i32 arithmetic, even for off-map pixel offsets.
+const clampRow = (row: number) => Math.max(-2147483648, Math.min(2147483647, row));
+
 /** Physical tile row for a pixel-stepped atom (`step_y`) under BYOND SIDE_MAP.
  * Matches both DMRun's centered step range (`[-16, +15]` staying on tile `ty`)
  * and BYOND pixel movement (`[0, 15]` on `ty`, `[16, 31]` advancing to `ty + 1`),
  * keeping world-Y row transitions continuous across tile boundaries. */
 export function sideMapStepRow(ty: number, stepY: number): number {
-  return ty + Math.floor((stepY + 16) / 32);
+  return clampRow(ty + sideMapRow(stepY));
 }
 
 /** Apply BYOND SIDE_MAP's half-tile `pixel_y` rounding to a base tile row.
@@ -23,7 +26,7 @@ export function sideMapStepRow(ty: number, stepY: number): number {
 export function sideMapOffsetRow(baseRow: number, pixelY: number): number {
   const abs = Math.abs(pixelY);
   if (abs <= 16) return baseRow;
-  return baseRow + Math.sign(pixelY) * Math.ceil((abs - 16) / 32);
+  return clampRow(baseRow + clampRow(Math.sign(pixelY) * Math.ceil((abs - 16) / 32)));
 }
 
 /** Row shift for a live vertical glide (`glideY` in pixels) under BYOND SIDE_MAP.
@@ -33,13 +36,13 @@ export function sideMapOffsetRow(baseRow: number, pixelY: number): number {
  * while `0 <= Math.round(glideY) < 32` (gliding south into `ty`) sorts on row `ty`. */
 export function sideMapGlideRowDelta(glideY: number): number {
   const rgy = Math.round(glideY);
-  return rgy === 0 ? 0 : Math.floor(rgy / 32);
+  return rgy === 0 ? 0 : clampRow(Math.floor(rgy / 32));
 }
 
 /** Fallback physical tile row from combined `sideY` when an explicit `sideRow`
  * is not provided. Rounds half-up so `-16px` stays on its tile row. */
 export function sideMapRow(sideY: number): number {
-  return Math.floor((sideY + 16) / 32);
+  return clampRow(Math.floor((sideY + 16) / 32));
 }
 
 /** Screen objects normally draw above map objects on the same plane.

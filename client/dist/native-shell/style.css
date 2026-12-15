@@ -3,7 +3,7 @@
  * palette from native-client/src/ui/theme.rs, shared across:
  *   1. Native Launcher & In-Game WebView Shell (`client/dist/native-shell/`)
  *   2. Standalone Web Launcher (`client/dist/launcher-web/`, dmrun.org)
- *   3. Web Game Client (`client/index.html`, mirrored inline for single-file bootstrap)
+ *   3. Web Game Client (`client/index.html`, bundled into entry.js)
  */
 
 :root,
@@ -3175,6 +3175,16 @@ button.dm-lbar-ver:hover {
   }
 }
 
+.dm-replay-drop,.dm-replay-row,.dm-replay-refresh {
+  display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap;
+  width:100%; padding:18px; margin:8px 0; border:1px solid var(--line-2); color:var(--fg);
+  border-radius:12px; background:var(--panel); cursor:pointer; font:inherit;
+}
+.dm-replay-drop {justify-content:center; min-height:132px; border-style:dashed; color:var(--accent)}
+.dm-replay-refresh {width:auto; margin:20px 0; padding:9px 14px}
+.dm-replay-row span {color:var(--muted);font-variant-numeric:tabular-nums}
+:is(.dm-replay-drop,.dm-replay-row,.dm-replay-refresh):hover {border-color:var(--accent)}
+
 
 /* Full WebView Slide-Over Settings & Hardware Telemetry Drawer.
  * Renders cleanly above both the Launcher and the transparent In-Game WebView
@@ -3910,6 +3920,36 @@ button.dm-lbar-ver:hover {
     transition: none !important;
   }
 }
+
+
+  #inspector { position: absolute; right: 10px; top: 10px; bottom: 10px; z-index: 6; width: min(370px, calc(100% - 20px));
+    display: flex; flex-direction: column; border-radius: 12px; overflow: hidden;
+    background: rgb(14 18 27 / .92); border: 1px solid rgb(255 255 255 / .1); box-shadow: var(--shadow); backdrop-filter: blur(14px); }
+  #inspector[hidden] { display: none; }
+  .insp-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: rgb(22 27 37 / .88); }
+  .insp-title { font-weight: 650; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .insp-btn { height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--panel); color: var(--muted); font-size: 12px; cursor: pointer; }
+  .insp-btn:hover { color: var(--fg); border-color: var(--accent); }
+  .insp-btn.on { color: #fff; background: var(--accent-2); border-color: var(--accent); }
+  .insp-tabs { flex: none; display: flex; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: rgb(17 21 29 / .75); }
+  .insp-tabs button { flex: 1; height: 27px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; }
+  .insp-tabs button:hover { color: var(--fg); background: rgb(255 255 255 / .04); }
+  .insp-tabs button.on { color: var(--fg); border-color: var(--accent); background: rgb(var(--accent-rgb) / .14); }
+  .insp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; font-size: 12.5px; display: flex; flex-direction: column; gap: 10px; }
+  .insp-card { padding: 8px 10px; border-radius: 8px; background: rgb(255 255 255 / .03); border: 1px solid var(--line); }
+  .insp-kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-family: var(--mono); font-size: 11.5px; }
+  .insp-kv .k { color: var(--muted); }
+  .insp-kv .v { word-break: break-all; color: var(--fg); text-align: right; }
+  .insp-filter { width: 100%; height: 30px; padding: 0 10px; border-radius: 7px; background: var(--bg-2); border: 1px solid var(--line-2); font-size: 12px; }
+  .insp-filter:focus { border-color: var(--accent); }
+  .insp-tree details { margin-left: 10px; padding-left: 6px; border-left: 1px solid var(--line); }
+  .insp-tree > details { margin-left: 0; border-left: 0; padding-left: 0; }
+  .insp-tree summary { cursor: pointer; font-family: var(--mono); font-size: 11.5px; color: var(--accent); padding: 2px 0; }
+  .insp-pre { margin: 4px 0 0; font: 11px/1.4 var(--mono); color: var(--muted); white-space: pre-wrap; word-break: break-all; }
+  .insp-edge { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgb(255 255 255 / .05); font-family: var(--mono); font-size: 11.5px; }
+  .insp-edge:last-child { border-bottom: 0; }
+  #inspector { pointer-events: auto; }
+  .insp-id { width: 84px; color: var(--fg); background: var(--bg-2); border: 1px solid var(--line-2); padding: 4px; }
 
 
 /* Unified Native UI Shell stylesheet.

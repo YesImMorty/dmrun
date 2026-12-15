@@ -3,70 +3,63 @@ import { BLOOM_COVERAGE_WGSL } from './wgpu-local-filters.js';
 // Offscreen textures store row 0 at the bottom (+Y up, matching BYOND & WebGL).
 
 export const SPRITE_WGSL = /* wgsl */ `
-struct VertexIn {
-  @location(0) pos: vec3<f32>,
-  @location(1) uv: vec2<f32>,
-  @location(2) opacity: f32,
-  @location(3) colored: f32,
-  @location(4) m0: vec4<f32>,
-  @location(5) m1: vec4<f32>,
-  @location(6) m2: vec4<f32>,
-  @location(7) m3: vec4<f32>,
-  @location(8) mo: vec4<f32>,
-  @location(9) clipUV: vec3<f32>,
+struct Instance {
+  corners: array<f32,12>,
+  uv: vec4f,
+  params: vec4f,
 }
-
+struct Record { matrix: mat4x4f, offset: vec4f }
 struct VertexOut {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) opacity: f32,
-  @location(2) @interpolate(flat) colored: f32,
-  @location(3) @interpolate(flat) m0: vec4<f32>,
-  @location(4) @interpolate(flat) m1: vec4<f32>,
-  @location(5) @interpolate(flat) m2: vec4<f32>,
-  @location(6) @interpolate(flat) m3: vec4<f32>,
-  @location(7) @interpolate(flat) mo: vec4<f32>,
-  @location(8) clipUV: vec3<f32>,
+  @builtin(position) position: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) @interpolate(flat) params: vec4f,
 }
-
-@group(0) @binding(0) var spriteTex: texture_2d<f32>;
-@group(0) @binding(1) var spriteSamp: sampler;
+@group(0) @binding(0) var<storage,read> instances: array<Instance>;
+@group(0) @binding(1) var<storage,read> records: array<Record>;
+@group(0) @binding(2) var spriteSamp: sampler;
+${Array.from({length:8}, (_,i) => `@group(0) @binding(${3+i}) var tex${i}: texture_2d<f32>;`).join('\n')}
 
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) idx: u32) -> VertexOut {
+  let corner = array<u32,6>(0,1,2,2,1,3)[vertex];
+  let i = corner*3u;
+  let p = instances[idx];
+  let rect = p.uv;
   var out: VertexOut;
-  // Negate clip Y so clipY = -1 (BYOND bottom row y=0) maps to texel row 0.
-  out.position = vec4<f32>(in.pos.x, -in.pos.y, 0.0, in.pos.z);
-  out.uv = in.uv;
-  out.opacity = in.opacity;
-  out.colored = in.colored;
-  out.m0 = in.m0;
-  out.m1 = in.m1;
-  out.m2 = in.m2;
-  out.m3 = in.m3;
-  out.mo = in.mo;
-  out.clipUV = in.clipUV;
+  out.position = vec4f(p.corners[i], -p.corners[i+1u], 0.0, p.corners[i+2u]);
+  out.uv = vec2f(select(rect.x,rect.z,(corner & 1u)!=0u),select(rect.y,rect.w,corner>=2u));
+  out.params = p.params;
   return out;
 }
 
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-  var c = textureSample(spriteTex, spriteSamp, in.uv);
-  if (in.clipUV.z > 0.0 && (any(in.clipUV.xy < vec2<f32>(0.0)) || any(in.clipUV.xy > in.clipUV.zz))) { discard; }
-  let premul = in.colored >= 2.0;
-  let hasMatrix = (in.colored - select(0.0, 2.0, premul)) >= 1.0;
+fn fs_main(in: VertexOut) -> @location(0) vec4f {
+  if (in.params.w >= 0.0) {
+    let clip = records[u32(in.params.w)].matrix;
+    let point = in.position.xy - clip[0].xy;
+    let q = vec2f(dot(point,clip[1].xy),dot(point,clip[1].zw));
+    if (any(q < vec2f(0)) || any(q > vec2f(1))) { discard; }
+  }
+  let flags = u32(in.params.y);
+  var c: vec4f;
+  switch (flags >> 2u) {
+    ${Array.from({length:8}, (_,i) => `case ${i}u: { c = textureSampleLevel(tex${i}, spriteSamp, in.uv, 0.0); }`).join('\n')}
+    default: { discard; }
+  }
+  let premul = (flags & 2u) != 0u;
+  let hasMatrix = in.params.z >= 0.0;
   if (premul && !hasMatrix) {
-    return vec4<f32>(c.rgb * in.opacity, c.a * in.opacity);
+    return vec4<f32>(c.rgb * in.params.x, c.a * in.params.x);
   }
   if (premul) {
     let rgb = select(vec3<f32>(0.0), floor(clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5) / 255.0, c.a > 0.0);
     c = vec4<f32>(rgb, c.a);
   }
   if (hasMatrix) {
-    let mat = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
-    c = floor(clamp(mat * c + in.mo, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
+    let rec = records[u32(in.params.z)];
+    c = floor(clamp(rec.matrix * c + rec.offset, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
   }
-  let a = c.a * in.opacity;
+  let a = c.a * in.params.x;
   return vec4<f32>(c.rgb * a, a);
 }
 `;
@@ -135,6 +128,16 @@ fn vs_present(@builtin(vertex_index) idx: u32) -> VsOut {
 `;
 
 export const POST_SAMPLE_WGSL = /* wgsl */ `
+fn srgbToLinear(c: vec3f) -> vec3f {
+  return select(pow(max((c + 0.055) / 1.055, vec3f(0.0)), vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+fn linearToSrgb(c: vec3f) -> vec3f {
+  return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+}
+fn wallAt(q: vec2f) -> f32 {
+  let cell: vec2i = vec2i(floor((q * u.f1.xy - u.f1.zw) / 32.0));
+  return textureLoad(dstTex, clamp(cell, vec2i(0), vec2i(textureDimensions(dstTex))-1), 0).g;
+}
 fn straightTexel(c: vec4f, encoding: i32) -> vec4f {
   if (encoding == 0) { return c; }
   var rgb = select(vec3f(0), clamp(c.rgb / c.a, vec3f(0), vec3f(1)), c.a > 0.0);
@@ -277,41 +280,47 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
   if (op >= 21) {
     if (op == 21 || op == 22 || op == 24) {
       let stepUV = 1.0 / vec2<f32>(textureDimensions(srcTex));
-      let radius = select(0.5, 1.5, op == 24);
-      var sum = vec4<f32>(0.0);
-      for (var i = 0; i < 4; i++) {
-        let delta = vec2<f32>(f32((i & 1) * 2 - 1), f32((i >> 1) * 2 - 1));
-        let q = in.uv + delta * radius * stepUV;
-        var c: vec4f;
-        if (op == 22 || (op == 24 && u.i0.z == 1)) { c = textureSampleLevel(srcTex, linSamp, q, 0.0); }
-        else { c = sampleStraight(srcTex, q, u.i0.z); }
-        if (op == 21) {
-          let peak = max(c.r, max(c.g, c.b));
-          let chroma = peak - min(c.r, min(c.g, c.b));
-          c = vec4<f32>(c.rgb * c.rgb * smoothstep(0.92, 1.05, peak) * smoothstep(0.06, 0.32, chroma) * c.a, 0.0);
-        } else if (op == 24 && u.i0.z != 1) {
-          c = vec4<f32>(c.rgb * c.a, c.a);
-        }
-        sum += c * 0.25;
-      }
+      var sum = vec4f(0.0);
       if (op == 24) {
-        let noise = (f32((i32(in.pos.x) & 1) * 2 + (i32(in.pos.y) & 1)) - 1.5) / 1020.0;
-        return vec4<f32>(select(vec3<f32>(0), sum.rgb / max(sum.a, 0.00001) + noise, sum.a > 0.0), sum.a);
+        var weight = 0.0;
+        let wall = wallAt(in.uv);
+        for (var y=-1; y<=1; y++) {
+          for (var x=-1; x<=1; x++) {
+            let q = in.uv + vec2f(f32(x),f32(y))*stepUV*2.0;
+            if (mode != 0 && (wallAt(q) != wall || wallAt(vec2f(q.x,in.uv.y)) != wall || wallAt(vec2f(in.uv.x,q.y)) != wall)) { continue; }
+            let c = sampleStraight(srcTex,q,u.i0.z);
+            let w = f32((2-abs(x))*(2-abs(y)));
+            sum += vec4f(srgbToLinear(c.rgb)*c.a,c.a)*w;
+            weight += w;
+          }
+        }
+        return vec4f(linearToSrgb(sum.rgb/max(sum.a,0.00001)),sum.a/weight);
+      }
+      for (var i=0; i<4; i++) {
+        let q = in.uv + (vec2f(f32(i & 1),f32(i >> 1))-0.5)*stepUV;
+        var c = sampleStraight(srcTex,q,u.i0.z);
+        if (op == 21) {
+          let lin = srgbToLinear(c.rgb);
+          let peak = max(lin.r,max(lin.g,lin.b));
+          let chroma = peak-min(lin.r,min(lin.g,lin.b));
+          let mask = select(0.0,textureSampleLevel(dstTex,linSamp,q,0.0).a,mode != 0);
+          let hot = max(mask,smoothstep(0.92,1.0,peak)*smoothstep(0.1,0.35,chroma));
+          c = vec4f(lin*hot*c.a,0.0);
+        }
+        sum += c*0.25;
       }
       return sum;
     }
     let base = straightTexel(textureSampleLevel(srcTex, samp, in.uv, 0.0), u.i0.z);
-    let gain = select(0.03, 0.055, (mode & 4) != 0) * select(1.0, 0.15, (mode & 8) != 0);
+    let gain = select(0.12, 0.25, (mode & 4) != 0) * select(1.0, 0.15, (mode & 8) != 0);
     var glow = vec3f(0.0);
     if ((mode & 1) != 0) { glow = textureSampleLevel(dstTex, linSamp, in.uv, 0.0).rgb * gain; }
-    let a = max(base.a, max(glow.r, max(glow.g, glow.b)));
-    var rgb = (base.rgb * base.a + glow) / max(a, 0.00001);
+    var rgb = srgbToLinear(base.rgb) + glow;
     if ((mode & 2) != 0) {
-      let y = dot(rgb * rgb, vec3f(0.2126, 0.7152, 0.0722));
-      let film = y * (2.51*y + 0.03) / (y*(2.43*y + 0.59) + 0.14);
-      rgb *= mix(1.0, sqrt(film / max(y, 0.00001)), 0.12);
+      let over = max(rgb - 0.85, vec3f(0.0));
+      rgb = min(rgb, vec3f(0.85)) + over / (1.0 + over / 0.15);
     }
-    return vec4<f32>(rgb, a);
+    return vec4f(linearToSrgb(rgb), base.a);
   }
   if (op == 20) {
     let dims = vec2<f32>(textureDimensions(srcTex));
@@ -1202,7 +1211,7 @@ fn shadow_compare(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_
   }
   workgroupBarrier();
   if (lane == 0u) {
-    shadowDirty[group.y * u32(dims.x / 16 + 1) + group.x] = atomicLoad(&shadowChanged);
+    shadowDirty[group.y * u32((dims.x + 15) / 16 + 1) + group.x] = atomicLoad(&shadowChanged);
   }
 }
 
@@ -1216,7 +1225,7 @@ fn needsShadow(group: vec2i, dims: vec2i, halo: vec2i) -> bool {
   let parity = u.shadowHistory.xy & vec2i(1);
   let low = (max(first, vec2i(0)) + parity) / 16;
   let high = (min(last, dims - 1) + parity) / 16;
-  let columns = dims.x / 16 + 1;
+  let columns = (dims.x + 15) / 16 + 1;
   for (var y = low.y; y <= high.y; y++) {
     for (var x = low.x; x <= high.x; x++) {
       if (shadowDirty[y * columns + x] != 0u) { return true; }
@@ -1240,7 +1249,7 @@ fn shadowHalo() -> vec2i {
 @compute @workgroup_size(64)
 fn shadow_classify(@builtin(global_invocation_id) gid: vec3u) {
   let dims = vec2i(textureDimensions(srcTex));
-  let grid = vec2u(dims) / 16u;
+  let grid = (vec2u(dims) + 15u) / 16u;
   if (gid.x >= grid.x * grid.y) { return; }
   let group = vec2u(gid.x % grid.x, gid.x / grid.x);
   let extra = vec2i(0, abs(i32(u.offset.y)) + u.i0.x + 15);

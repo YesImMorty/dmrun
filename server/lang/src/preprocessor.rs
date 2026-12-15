@@ -3,11 +3,13 @@
 //! All state belongs to one environment compilation. In particular, collected
 //! maps and the `FILE_DIR` search stack are not process-global.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::paths::{self, CaseCache};
 use crate::lexer::{CommentKind, Lexer, LocatedToken, Punctuation, StrLit, Token};
 use crate::{Context, DMError, FileId, Location, MathMode, PragmaState, Severity, SyntaxMode, WarningLevel};
 
@@ -101,7 +103,7 @@ impl DefineMap {
 
     /// Push a definition and return the previous definition's location.
     pub fn insert(&mut self, name: String, definition: (Location, Define)) -> Option<Location> {
-        let definitions = self.inner.entry(name).or_default();
+        let definitions = self.inner.entry(name).or_insert_with(|| Vec::with_capacity(1));
         let previous = definitions.last().map(|(location, _)| *location);
         definitions.push(definition);
         previous
@@ -272,6 +274,7 @@ struct Conditional {
 /// An infallible token iterator. Diagnostics are registered with its Context.
 pub struct Preprocessor<'ctx> {
     context: &'ctx Context,
+    case_cache: CaseCache,
     lexer_names: crate::lexer::LexerNames,
     env_file: PathBuf,
     inputs: Vec<Input<'ctx>>,
@@ -311,6 +314,7 @@ impl<'ctx> Preprocessor<'ctx> {
         track: bool,
         overlays: HashMap<PathBuf, Vec<u8>>,
     ) -> Result<Self, DMError> {
+        let env_file = crate::fix_case(&env_file).into_owned();
         let normalized_overlays: HashMap<PathBuf, Vec<u8>> = overlays
             .into_iter()
             .map(|(path, bytes)| (identity_path(&path), bytes))
@@ -346,6 +350,7 @@ impl<'ctx> Preprocessor<'ctx> {
         Self {
             context,
             env_file,
+            case_cache: CaseCache::default(),
             lexer_names: lexer.names.clone(),
             inputs: vec![Input::File { lexer, path: source, key, id }],
             history: None, fragment: None,
@@ -419,11 +424,25 @@ impl<'ctx> Preprocessor<'ctx> {
         self.dependencies.get_mut().take()
     }
 
-    fn is_file(&self, path: &Path) -> bool {
-        let present = (!self.overlays.is_empty() && self.overlays.contains_key(&identity_path(path)))
-            || path.is_file();
-        if let Some(d) = &mut *self.dependencies.borrow_mut() { d.probe(path, present); }
-        present
+    fn find_file(&self, path: PathBuf) -> Option<PathBuf> {
+        let found = if !self.overlays.is_empty() && self.overlays.contains_key(&identity_path(&path)) {
+            Some(Cow::Borrowed(path.as_path()))
+        } else {
+            self.case_cache.file(&path)
+        };
+        if let Some(d) = &mut *self.dependencies.borrow_mut() {
+            // A case-corrected include can be shadowed by a new exact match
+            // even while the old target and all its stamps remain unchanged.
+            if let Some(Cow::Owned(actual)) = &found {
+                d.record_resolution(path.clone(), actual);
+            } else {
+                d.probe(&path, found.is_some());
+            }
+        }
+        match found? {
+            Cow::Borrowed(_) => Some(path),
+            Cow::Owned(actual) => Some(actual),
+        }
     }
 
     pub fn take_outputs(self) -> Outputs { self.outputs }
@@ -461,7 +480,7 @@ impl<'ctx> Preprocessor<'ctx> {
         })
     }
 
-    fn next_input_with_raw(&mut self) -> Option<(LocatedToken, Option<String>)> {
+    fn next_input_with_raw(&mut self, capture: bool) -> Option<(LocatedToken, Option<String>)> {
         if let Some(token) = self.pushback.pop_front() {
             return Some((token, None));
         }
@@ -469,7 +488,7 @@ impl<'ctx> Preprocessor<'ctx> {
             match self.inputs.last_mut()? {
                 Input::File { lexer, .. } => {
                     if let Some(token) = lexer.next() {
-                        let raw = if matches!(&token.token, Token::DocComment(_)) {
+                        let raw = if !capture || matches!(&token.token, Token::DocComment(_)) {
                             None
                         } else {
                             Some(lexer.last_token_raw().into_owned())
@@ -504,18 +523,16 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn next_input(&mut self) -> Option<LocatedToken> {
-        self.next_input_with_raw().map(|(token, _)| token)
+        self.next_input_with_raw(false).map(|(token, _)| token)
+    }
+
+    fn line_tokens(&mut self) -> impl Iterator<Item = LocatedToken> + use<'_, 'ctx> {
+        std::iter::from_fn(|| self.next_input())
+            .take_while(|token| token.token != Token::Punct(Punctuation::Newline))
     }
 
     fn read_line(&mut self) -> Vec<LocatedToken> {
-        let mut tokens = Vec::new();
-        while let Some(token) = self.next_input() {
-            if token.token == Token::Punct(Punctuation::Newline) {
-                break;
-            }
-            tokens.push(token);
-        }
-        tokens
+        self.line_tokens().collect()
     }
 
     fn push_token(&mut self, location: Location, token: Token) {
@@ -527,7 +544,7 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn active(&self) -> bool {
-        self.conditionals.iter().all(|conditional| conditional.active)
+        self.conditionals.last().is_none_or(|c| c.active)
     }
 
     fn expansion_depth(&self) -> usize {
@@ -535,7 +552,7 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn parent_active(&self) -> bool {
-        self.conditionals.iter().take(self.conditionals.len().saturating_sub(1)).all(|c| c.active)
+        self.conditionals.iter().rev().nth(1).is_none_or(|c| c.active)
     }
 
     fn process(&mut self, token: Token, location: Location, inside_condition: bool, line_start: bool) {
@@ -550,7 +567,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     self.push_token(location, Token::Ident(name, whitespace));
                 } else if name == "__FILE__" {
                     let path = self.fragment.as_ref().and_then(|h| h.source_paths.get(&location.file)).map(PathBuf::as_path)
-                        .or_else(|| self.current_source_path()).map(|p| p.display().to_string()).unwrap_or_default();
+                        .or_else(|| self.current_source_path()).map(|p| paths::normalize(&p.to_string_lossy()).into_owned()).unwrap_or_default();
                     self.push_token(location, Token::String(StrLit::Cooked(path.into_boxed_str())));
                 } else if name == "__LINE__" {
                     self.push_token(location, Token::Int(location.line as i32));
@@ -563,7 +580,7 @@ impl<'ctx> Preprocessor<'ctx> {
                 }
             }
             Token::Resource(resource) if !inside_condition => {
-                let resolved = self.resolve_resource(&resource);
+                let resolved = self.resolve_resource(resource);
                 self.push_token(location, Token::Resource(resolved));
             }
             token => self.push_token(location, token),
@@ -579,16 +596,18 @@ impl<'ctx> Preprocessor<'ctx> {
         matches!(tokens.next().map(|token| &token.token), Some(Token::Ident(name, _)) if name == "defined")
     }
 
-    fn expansion_tokens(tokens: VecDeque<Token>) -> VecDeque<Token> {
-        tokens.into_iter().filter_map(|token| match token {
-            Token::DocComment(_) | Token::Punct(Punctuation::Space | Punctuation::Tab) => None,
-            Token::Punct(Punctuation::Newline) => Some(Token::Punct(Punctuation::Semicolon)),
-            other => Some(other),
-        }).collect()
+    fn expansion_tokens(mut tokens: VecDeque<Token>) -> VecDeque<Token> {
+        tokens.retain_mut(|token| {
+            if *token == Token::Punct(Punctuation::Newline) {
+                *token = Token::Punct(Punctuation::Semicolon);
+            }
+            !is_horizontal_space(token)
+        });
+        tokens
     }
 
     fn expand_or_emit(&mut self, name: crate::ast::Ident2, whitespace: bool, location: Location) {
-        let Some((_, definition)) = self.defines.get(&name).cloned() else {
+        let Some((_, definition)) = self.defines.get(&name) else {
             self.push_token(location, Token::Ident(name, whitespace));
             return;
         };
@@ -598,10 +617,17 @@ impl<'ctx> Preprocessor<'ctx> {
             return;
         }
         match definition {
-            Define::Constant { subst } => self.inputs.push(Input::Expansion {
-                tokens: Self::expansion_tokens(subst.into()), location,
-            }),
-            Define::Function { params, subst, variadic } => {
+            Define::Constant { subst } => {
+                let tokens = subst.iter().filter(|t| !is_horizontal_space(t)).map(|token| {
+                    match token {
+                        Token::Punct(Punctuation::Newline) => Token::Punct(Punctuation::Semicolon),
+                        _ => token.clone(),
+                    }
+                }).collect();
+                self.inputs.push(Input::Expansion { tokens, location });
+            }
+            Define::Function { subst, .. } => {
+                let stringify = subst.contains(&Token::Punct(Punctuation::Hash));
                 // Whitespace separates a macro name from its parameters in
                 // a definition, but a call may have spaces before its '('.
                 let mut skipped = Vec::new();
@@ -618,14 +644,25 @@ impl<'ctx> Preprocessor<'ctx> {
                     }
                     return;
                 }
-                let Some(arguments) = self.macro_arguments(location) else { return };
-                let Some(expansion) = self.substitute(&params, &subst, variadic, &arguments, location) else { return };
+                let mut saved = None;
+                let Some(arguments) = self.macro_arguments(location, stringify, &name, &mut saved) else { return };
+                let definition = saved.as_ref().unwrap_or_else(|| {
+                    &self.defines.get(&name).expect("unchanged macro definition").1
+                });
+                let Define::Function { params, subst, variadic } = definition else { unreachable!() };
+                let Some(expansion) = self.substitute(params, subst, *variadic, arguments, location) else { return };
                 self.inputs.push(Input::Expansion { tokens: Self::expansion_tokens(expansion), location });
             }
         }
     }
 
-    fn macro_arguments(&mut self, location: Location) -> Option<Vec<Vec<(Token, Option<String>)>>> {
+    fn macro_arguments(
+        &mut self,
+        location: Location,
+        stringify: bool,
+        name: &str,
+        saved: &mut Option<Define>,
+    ) -> Option<Vec<Vec<(Token, Option<String>)>>> {
         let mut arguments = Vec::new();
         let mut current = Vec::new();
         let mut parens = 0usize;
@@ -633,7 +670,7 @@ impl<'ctx> Preprocessor<'ctx> {
         let mut braces = 0usize;
         let mut last_location = location;
         loop {
-            let Some((token, raw)) = self.next_input_with_raw() else {
+            let Some((token, raw)) = self.next_input_with_raw(stringify) else {
                 self.report(location, "unexpected EOF in macro argument list");
                 return None;
             };
@@ -642,6 +679,9 @@ impl<'ctx> Preprocessor<'ctx> {
                 last_location = token.location;
             }
             if new_line && token.token == Token::Punct(Punctuation::Hash) {
+                // Only a directive can redefine the macro during argument
+                // collection. Preserve its call-site definition in that case.
+                saved.get_or_insert_with(|| self.defines.get(name).unwrap().1.clone());
                 // Directive layout belongs to the argument list, not the
                 // declaration containing the macro invocation.
                 let outer = std::mem::take(&mut self.output);
@@ -678,10 +718,9 @@ impl<'ctx> Preprocessor<'ctx> {
         params: &[String],
         subst: &[Token],
         variadic: bool,
-        arguments: &[Vec<(Token, Option<String>)>],
+        mut arguments: Vec<Vec<(Token, Option<String>)>>,
         location: Location,
     ) -> Option<VecDeque<Token>> {
-        let mut arguments = arguments.to_vec();
         if params.is_empty() && !variadic && arguments.len() == 1
             && arguments[0].iter().all(|(t, _)| is_horizontal_space(t))
         {
@@ -690,12 +729,10 @@ impl<'ctx> Preprocessor<'ctx> {
         if variadic {
             let variadic_index = params.len() - 1;
             if arguments.len() > params.len() {
-                let trailing = arguments.split_off(variadic_index);
-                let mut joined = Vec::new();
-                for (index, argument) in trailing.into_iter().enumerate() {
-                    if index != 0 {
-                        joined.push((Token::Punct(Punctuation::Comma), Some(",".to_owned())));
-                    }
+                let mut trailing = arguments.drain(variadic_index..);
+                let mut joined = trailing.next().unwrap();
+                for argument in trailing {
+                    joined.push((Token::Punct(Punctuation::Comma), None));
                     joined.extend(argument);
                 }
                 arguments.push(joined);
@@ -714,7 +751,7 @@ impl<'ctx> Preprocessor<'ctx> {
             })
         };
         let variadic_param_index = variadic.then(|| params.len() - 1);
-        let mut result = VecDeque::new();
+        let mut result = VecDeque::with_capacity(subst.len());
         let mut index = 0usize;
         let mut last_was_empty_param = false;
         while index < subst.len() {
@@ -788,15 +825,15 @@ impl<'ctx> Preprocessor<'ctx> {
                         _ => None,
                     };
                     let is_variadic_rhs = variadic_param_index.is_some() && right_param == variadic_param_index;
-                    let mut right: Vec<Token> = match right_param {
+                    let mut right: VecDeque<Token> = match right_param {
                         Some(idx) => arguments[idx].iter().map(|(t, _)| t.clone()).collect(),
-                        None => vec![subst[index].clone()],
+                        None => VecDeque::from([subst[index].clone()]),
                     };
-                    while right.first().is_some_and(is_horizontal_space) {
-                        right.remove(0);
+                    while right.front().is_some_and(is_horizontal_space) {
+                        right.pop_front();
                     }
-                    while right.last().is_some_and(is_horizontal_space) {
-                        right.pop();
+                    while right.back().is_some_and(is_horizontal_space) {
+                        right.pop_back();
                     }
                     if is_variadic_rhs && right.is_empty() {
                         // BYOND/GCC variadic ##: if the variadic argument is empty,
@@ -824,11 +861,11 @@ impl<'ctx> Preprocessor<'ctx> {
                         }
                         result.pop_back()
                     };
-                    match (left, right.first().cloned()) {
+                    match (left, right.front()) {
                         (Some(left), Some(first)) => {
-                            if let Some(pasted) = paste_tokens(&left, &first) {
+                            if let Some(pasted) = paste_tokens(&left, first) {
                                 result.push_back(pasted);
-                                right.remove(0);
+                                right.pop_front();
                             } else {
                                 result.push_back(left);
                             }
@@ -881,7 +918,7 @@ impl<'ctx> Preprocessor<'ctx> {
             }
             Some(other) => {
                 self.report(other.location, "expected a directive name after #");
-                self.read_line();
+                self.line_tokens().for_each(drop);
                 self.push_token(hash_location, Token::Punct(Punctuation::Newline));
                 return;
             }
@@ -896,7 +933,7 @@ impl<'ctx> Preprocessor<'ctx> {
             if matches!(directive.as_str(), "warn" | "error") {
                 self.read_message_line();
             } else {
-                self.read_line();
+                self.line_tokens().for_each(drop);
             }
             self.push_token(hash_location, Token::Punct(Punctuation::Newline));
             return;
@@ -908,37 +945,41 @@ impl<'ctx> Preprocessor<'ctx> {
                 let enabled = if parent {
                     self.evaluate_condition(hash_location)
                 } else {
-                    self.read_line();
+                    self.line_tokens().for_each(drop);
                     false
                 };
                 self.conditionals.push(Conditional { location: hash_location, active: enabled, taken: enabled, saw_else: false });
             }
             "ifdef" | "ifndef" => {
-                let line = self.read_line();
+                let ident = {
+                    let mut tokens = self.line_tokens().filter(|t| !t.token.is_whitespace());
+                    let first = tokens.next();
+                    if tokens.count() == 0 { first } else { None }
+                };
                 let parent = self.active();
-                let enabled = match one_identifier(&line) {
-                    Some(name) => self.is_defined(name) ^ (directive == "ifndef"),
-                    None => {
+                let enabled = match ident {
+                    Some(LocatedToken { token: Token::Ident(name, _), .. }) =>
+                        parent && (self.is_defined(&name) ^ (directive == "ifndef")),
+                    _ => {
                         self.report(hash_location, format!("#{directive} expects one identifier"));
                         false
                     }
                 };
-                let enabled = parent && enabled;
                 self.conditionals.push(Conditional { location: hash_location, active: enabled, taken: enabled, saw_else: false });
             }
             "elif" => {
                 if self.conditionals.is_empty() {
                     self.report(hash_location, "unmatched #elif");
-                    self.read_line();
+                    self.line_tokens().for_each(drop);
                 } else if self.conditionals.last().is_some_and(|conditional| conditional.saw_else) {
                     self.report(hash_location, "#elif after #else");
-                    self.read_line();
+                    self.line_tokens().for_each(drop);
                 } else {
                     let parent = self.parent_active();
                     let condition = if parent {
                         self.evaluate_condition(hash_location)
                     } else {
-                        self.read_line();
+                        self.line_tokens().for_each(drop);
                         false
                     };
                     let previous = self.conditionals.last().unwrap();
@@ -983,7 +1024,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     Some(candidate) => format!("unknown directive: #{other}, did you mean #{candidate}"),
                     None => format!("unknown directive: #{other}"),
                 });
-                self.read_line();
+                self.line_tokens().for_each(drop);
             }
         }
         self.push_token(hash_location, Token::Punct(Punctuation::Newline));
@@ -1015,27 +1056,34 @@ impl<'ctx> Preprocessor<'ctx> {
             self.report(path_token.location, "unexpected tokens after #include filename");
             return;
         }
-        let relative = PathBuf::from(path_text.replace('\\', "/"));
-        let Some(source) = self.current_source_path().map(Path::to_owned) else {
+        let relative = paths::normalize(path_text);
+        let Some(source) = self.current_source_path() else {
             self.report(location, "#include outside a source file");
             return;
         };
         let source_dir = source.parent().unwrap_or(Path::new("."));
-        let candidates = [source_dir.join(&relative), self.env_dir().join(&relative)];
-        let Some(path) = candidates.into_iter().find(|candidate| self.is_file(candidate)) else {
+        let path = self.find_file(paths::join(source_dir, &relative)).or_else(|| {
+            if source_dir == self.env_dir() || Path::new(relative.as_ref()).is_absolute()
+                || paths::drive_absolute(&relative) {
+                None
+            } else {
+                self.find_file(paths::join(self.env_dir(), &relative))
+            }
+        });
+        let Some(path) = path else {
             self.report(path_token.location, format!("failed to find #include {:?}", relative));
-            self.outputs.missing_includes.push(relative);
+            self.outputs.missing_includes.push(relative.as_ref().into());
             return;
         };
         if let Some(d) = self.dependencies.get_mut() { d.include(&path); }
         match path.extension().and_then(|extension| extension.to_str()) {
-            Some("dmm") => {
+            Some(ext) if ext.eq_ignore_ascii_case("dmm") => {
                 let map = path.canonicalize().unwrap_or(path);
                 if !self.outputs.maps.contains(&map) { self.outputs.maps.push(map); }
             }
-            Some("dmf") => self.outputs.skins.push(path),
-            Some("dms") => self.outputs.scripts.push(path),
-            Some("dm" | "dme") => {
+            Some(ext) if ext.eq_ignore_ascii_case("dmf") => self.outputs.skins.push(path),
+            Some(ext) if ext.eq_ignore_ascii_case("dms") => self.outputs.scripts.push(path),
+            Some(ext) if ext.eq_ignore_ascii_case("dm") || ext.eq_ignore_ascii_case("dme") => {
                 if let Some(h) = self.fragment.clone() {
                     let id = self.context.get_file(path.strip_prefix(self.env_dir()).unwrap_or(&path));
                     if let Some((id,r)) = id.and_then(|id| h.ranges.get(&id).map(|r| (id,r))).filter(|(_,r)| r.len() == 1) {
@@ -1160,7 +1208,7 @@ impl<'ctx> Preprocessor<'ctx> {
                 }
             }
         }
-        let subst: Vec<Token> = line[cursor..].iter().map(|token| token.token.clone()).collect();
+        let subst = line.into_iter().skip(cursor).map(|token| token.token).collect();
         let define = if function {
             Define::Function { params, subst, variadic }
         } else {
@@ -1387,9 +1435,12 @@ impl<'ctx> Preprocessor<'ctx> {
             self.last_input_loc = token.location;
             self.process(token.token, token.location, true, false);
         }
-        let tokens: Vec<LocatedToken> = self.output.drain(..).collect();
-        match ConditionParser::new(self, &tokens, location).parse() {
-            Ok(value) => value.truthy(),
+        self.output.make_contiguous();
+        let result = ConditionParser::new(self, self.output.as_slices().0, location).parse()
+            .map(|value| value.truthy());
+        self.output.clear();
+        match result {
+            Ok(value) => value,
             Err(error) => {
                 error.register(self.context);
                 false
@@ -1398,59 +1449,56 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn file_dir_path(env_file: &Path, source_file: &Path, subst: &[Token]) -> PathBuf {
+        let rendered;
         let path = match subst {
-            [Token::String(text)] => text.as_str().to_owned(),
-            [Token::Resource(path)] => path.clone(),
-            _ => subst.iter().map(ToString::to_string).collect::<Vec<_>>().join(""),
+            [Token::String(text)] => text.as_str(),
+            [Token::Resource(path)] => path.as_str(),
+            _ => {
+                rendered = subst.iter().map(ToString::to_string).collect::<String>();
+                &rendered
+            }
         };
-        let path = path.trim().trim_matches(|c| c == '\'' || c == '"');
-        let path = PathBuf::from(path.replace('\\', "/"));
-        if path.is_absolute() {
-            path
-        } else {
-            source_file.parent().or_else(|| env_file.parent()).unwrap_or(Path::new(".")).join(path)
-        }
+        let path = paths::normalize(path.trim().trim_matches(['\'', '"']));
+        let base = source_file.parent().or_else(|| env_file.parent()).unwrap_or(Path::new("."));
+        paths::join(base, &path)
     }
 
-    fn resolve_resource(&self, resource: &str) -> String {
-        let normalized = resource.replace('\\', "/");
-        let resource_path = Path::new(&normalized);
-        let locate = |candidate: PathBuf| {
+    fn resolve_resource(&self, resource: String) -> String {
+        let normalized = paths::normalize(&resource);
+        let locate = |directory: &Path| {
+            let candidate = paths::join(directory, &normalized);
             let candidate = match &mut *self.dependencies.borrow_mut() {
-                Some(d) => d.resource(candidate),
-                None => crate::dependencies::resolve_resource(&candidate),
+                Some(d) => d.resource(candidate, &self.case_cache).map(Cow::Owned),
+                None => self.case_cache.file(&candidate),
             }?;
             let relative = candidate.strip_prefix(self.env_dir()).unwrap_or(&candidate);
-            Some(relative.to_string_lossy().replace('\\', "/"))
+            Some(paths::normalize(&relative.to_string_lossy()).into_owned())
         };
-        if resource_path.is_absolute() {
-            if let Some(found) = locate(resource_path.to_owned()) {
+        if let Some(found) = locate(self.env_dir()) {
+            return found;
+        }
+        if !Path::new(normalized.as_ref()).is_absolute() && !paths::drive_absolute(&normalized) {
+            if let Some(found) = self.file_dirs.iter().rev().find_map(|dir| locate(dir)) {
                 return found;
-            }
-        } else {
-            if let Some(found) = locate(self.env_dir().join(resource_path)) {
-                return found;
-            }
-            for directory in self.file_dirs.iter().rev() {
-                if let Some(found) = locate(directory.join(resource_path)) {
-                    return found;
-                }
             }
         }
-        normalized
+        match normalized {
+            Cow::Borrowed(_) => resource,
+            Cow::Owned(path) => path,
+        }
     }
 
     fn file_exists(&self, location: Location, path: &str) -> Result<bool, DMError> {
-        let source = self.source_path_for_id(location.file).map(Path::to_owned).or_else(|| {
-            let registered = self.context.file_path(location.file);
-            if registered.is_absolute() {
-                Some(registered.to_owned())
-            } else {
-                Some(self.env_dir().join(&*registered))
+        let fallback;
+        let source = match self.source_path_for_id(location.file) {
+            Some(path) => path,
+            None => {
+                fallback = self.env_dir().join(&*self.context.file_path(location.file));
+                &fallback
             }
-        }).ok_or_else(|| DMError::new(location, "fexists() cannot determine the current source file"))?;
+        };
         let current = source.parent().ok_or_else(|| DMError::new(location, format!("fexists() file has no parent: {source:?}")))?;
-        Ok(self.is_file(&current.join(path.replace('\\', "/"))))
+        Ok(self.find_file(paths::join(current, &paths::normalize(path))).is_some())
     }
 }
 
@@ -1617,13 +1665,13 @@ fn command_line_tokens(value: &str) -> Vec<Token> {
 }
 
 #[derive(Debug, Clone)]
-enum ConditionValue {
+enum ConditionValue<'a> {
     Null,
     Number(f32),
-    Text(String),
+    Text(&'a str),
 }
 
-impl ConditionValue {
+impl ConditionValue<'_> {
     fn truthy(&self) -> bool {
         match self {
             Self::Null => false,
@@ -1653,7 +1701,7 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
         Self { preprocessor, tokens, cursor: 0, location }
     }
 
-    fn parse(mut self) -> Result<ConditionValue, DMError> {
+    fn parse(mut self) -> Result<ConditionValue<'a>, DMError> {
         if self.tokens.iter().all(|token| token.token.is_whitespace()) {
             return Err(DMError::new(self.location, "empty #if expression"));
         }
@@ -1699,7 +1747,7 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
         }
     }
 
-    fn ternary(&mut self, eval: bool) -> Result<ConditionValue, DMError> {
+    fn ternary(&mut self, eval: bool) -> Result<ConditionValue<'a>, DMError> {
         let condition = self.binary(0, eval)?;
         if self.punct(Punctuation::QuestionMark) {
             let cond_truthy = condition.truthy();
@@ -1714,7 +1762,7 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
         }
     }
 
-    fn binary(&mut self, minimum_precedence: u8, eval: bool) -> Result<ConditionValue, DMError> {
+    fn binary(&mut self, minimum_precedence: u8, eval: bool) -> Result<ConditionValue<'a>, DMError> {
         let mut left = self.unary(eval)?;
         loop {
             let Some((operator, precedence)) = self.peek_binary() else { break };
@@ -1756,8 +1804,8 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
         Some((*operator, precedence))
     }
 
-    fn unary(&mut self, eval: bool) -> Result<ConditionValue, DMError> {
-        let Some(token) = self.peek().cloned() else {
+    fn unary(&mut self, eval: bool) -> Result<ConditionValue<'a>, DMError> {
+        let Some(token) = self.peek() else {
             return Err(DMError::new(self.location, "expected a preprocessor expression"));
         };
         let Token::Punct(operator) = token.token else { return self.primary(eval) };
@@ -1780,12 +1828,12 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
         }
     }
 
-    fn primary(&mut self, eval: bool) -> Result<ConditionValue, DMError> {
-        let token = self.take().ok_or_else(|| DMError::new(self.location, "expected a preprocessor expression"))?.clone();
-        match token.token {
-            Token::Int(number) => Ok(ConditionValue::Number(number as f32)),
-            Token::Float(number) => Ok(ConditionValue::Number(number as f32)),
-            Token::String(text) => Ok(ConditionValue::Text(text.into_string())),
+    fn primary(&mut self, eval: bool) -> Result<ConditionValue<'a>, DMError> {
+        let token = self.take().ok_or_else(|| DMError::new(self.location, "expected a preprocessor expression"))?;
+        match &token.token {
+            Token::Int(number) => Ok(ConditionValue::Number(*number as f32)),
+            Token::Float(number) => Ok(ConditionValue::Number(*number as f32)),
+            Token::String(text) => Ok(ConditionValue::Text(text.as_str())),
             Token::Resource(text) => Ok(ConditionValue::Text(text)),
             Token::Punct(Punctuation::LParen) => {
                 let value = self.ternary(eval)?;
@@ -1813,7 +1861,7 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
                 let ConditionValue::Text(path) = argument else {
                     return Err(DMError::new(token.location, "fexists() expects a string path"));
                 };
-                Ok(ConditionValue::Number(self.preprocessor.file_exists(token.location, &path)? as u8 as f32))
+                Ok(ConditionValue::Number(self.preprocessor.file_exists(token.location, path)? as u8 as f32))
             }
             Token::Ident(name, _) => {
                 if !eval {
@@ -1827,12 +1875,12 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
     }
 }
 
-fn apply_binary(
+fn apply_binary<'a>(
     operator: Punctuation,
-    left: ConditionValue,
-    right: ConditionValue,
+    left: ConditionValue<'a>,
+    right: ConditionValue<'a>,
     location: Location,
-) -> Result<ConditionValue, DMError> {
+) -> Result<ConditionValue<'a>, DMError> {
     use ConditionValue::{Null, Number, Text};
     match operator {
         Punctuation::And => return Ok(Number((left.truthy() && right.truthy()) as u8 as f32)),

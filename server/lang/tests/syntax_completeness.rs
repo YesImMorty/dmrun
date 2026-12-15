@@ -368,3 +368,153 @@ fn pragma_syntax_c_switch_and_for_desugaring() {
         other => panic!("expected C-style ForLoop, got {other:?}"),
     }
 }
+
+#[test]
+fn mixed_case_includes_resources_and_probes_use_the_same_search_order() {
+    let dir = temp_dir("mixed_case");
+    fs::create_dir_all(dir.join("Code")).unwrap();
+    fs::create_dir_all(dir.join("Icons")).unwrap();
+    let main = dir.join("main.dme");
+    fs::write(&main, r#"
+#include "code\nested.dm"
+#include "map.dmm"
+"#).unwrap();
+    fs::write(dir.join("Code/Nested.DM"), r#"
+#include "LOCAL.dm"
+#include "root.dm"
+#if fexists("..\icons\ship.dmi")
+var/const/sprite = 'Icons\Ship.dmi'
+#endif
+"#).unwrap();
+    fs::write(dir.join("Code/local.dm"), "var/const/selected = 1\n").unwrap();
+    fs::write(dir.join("LOCAL.dm"), "var/const/selected = 2\n").unwrap();
+    fs::write(dir.join("ROOT.DM"), "var/const/from_root = 3\n").unwrap();
+    fs::write(dir.join("Icons/Ship.dmi"), "icon").unwrap();
+    fs::write(dir.join("Map.DMM"), "map").unwrap();
+    let ctx = Context::default();
+    let mut pp = Preprocessor::with_dependencies(&ctx, main, true).unwrap();
+    let tree = Parser::new(&ctx, IndentProcessor::new(&ctx, pp.by_ref())).parse_object_tree();
+    assert_eq!(error_count(&ctx), 0, "{:?}", ctx.errors());
+    assert_eq!(tree.root().get_value("selected").unwrap().constant, Some(Constant::Float(1.)));
+    assert_eq!(tree.root().get_value("from_root").unwrap().constant, Some(Constant::Float(3.)));
+    assert_eq!(tree.root().get_value("sprite").unwrap().constant, Some(Constant::Resource("Icons/Ship.dmi".into())));
+    assert_eq!(pp.outputs().maps.len(), 1);
+    let deps = pp.take_dependencies().unwrap();
+    assert!(deps.current(), "{:?}", deps.first_changed_reason());
+    fs::write(dir.join("Code/Root.dm"), "var/const/from_root = 4\n").unwrap();
+    assert!(!deps.current(), "new local candidate shadows the environment fallback");
+    #[cfg(target_os = "linux")]
+    {
+        fs::remove_file(dir.join("Code/Root.dm")).unwrap();
+        assert!(deps.current());
+        fs::write(dir.join("Code/LOCAL.dm"), "var/const/selected = 5\n").unwrap();
+        assert!(!deps.current(), "exact filename now shadows a case-corrected include");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn macro_raw_spelling_paste_variadic_and_nested_inactive_conditions() {
+    let (ctx, tree, _, _) = compile_files("macro_fast_paths", &[("main.dme", r#"
+#define JOIN(a,b) a ## b
+#define STR(x) #x
+#define ADD(a,b) ((a) + (b))
+#define ARGS(x,...) list(x, ## __VA_ARGS__)
+#ifdef MISSING
+#ifndef OTHER
+#error inactive
+#else
+#error also inactive
+#endif
+#elif defined(ADD) && "abc" == "abc"
+var/const/JOIN(val,   ue) = ADD(0x1_0, 2)
+var/const/spelling = STR(0x1_0 +  02)
+var/const/one = ARGS(1)
+var/const/many = ARGS(1, 2, 3)
+#endif
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "{:?}", ctx.errors());
+    assert_eq!(tree.root().get_value("value").unwrap().constant, Some(Constant::Float(18.)));
+    assert_eq!(tree.root().get_value("spelling").unwrap().constant, Some(Constant::String("0x1_0 +  02".into())));
+    for (name, n) in [("one", 1), ("many", 3)] {
+        assert!(matches!(&tree.root().get_value(name).unwrap().constant, Some(Constant::List(items)) if items.len() == n));
+    }
+}
+
+#[test]
+fn indexed_members_relative_procs_and_inheritance_survive_image_reload() {
+    use std::fmt::Write;
+    let mut source = String::from("/datum/Base\n/datum/Base/Sub\n/datum/Base/Sub/Leaf\n");
+    for i in 0..96 {
+        writeln!(source, "/datum/Base/var/const/v{i} = {i}\n/datum/Base/proc/p{i}()\n    return v{i}").unwrap();
+    }
+    source.push_str(r#"
+/datum/Base/proc/relative(arg = /datum/Base:Leaf)
+    var/local = /datum/Base:Leaf
+    local = /datum/Base:Leaf
+    return /datum/Base:Leaf
+/datum/Other
+    parent_type = /datum/Base
+    var/const/derived = v95 + 1
+"#);
+    let (ctx, tree, _, _) = compile_files("indexed_members", &[("main.dme", &source)]);
+    assert_eq!(error_count(&ctx), 0, "{:?}", ctx.errors());
+    let image = tree.compiled_image().unwrap();
+    let restored = ObjectTree::from_compiled_image(&image).unwrap();
+    assert_eq!(image, restored.compiled_image().unwrap());
+    for t in [&tree, &restored] {
+        let other = t.expect("/datum/Other");
+        assert_eq!(other.get_value("derived").unwrap().constant, Some(Constant::Float(96.)));
+        assert_eq!(other.get_value("v95").unwrap().constant, Some(Constant::Float(95.)));
+        assert!(other.get_proc("p95").is_some());
+        assert!(other.get_proc("missing").is_none());
+        assert_eq!(t.expect("/datum/Base").vars.keys().nth(12).unwrap(), "v12");
+        let relative = other.get_proc("relative").unwrap();
+        let code = relative.code.as_ref().unwrap();
+        let Statement::Return(Some(expr)) = &code[2].elem else { panic!("missing return") };
+        for expr in [relative.parameters[0].default.as_ref().unwrap(), &**expr] {
+            let Some(Term::Prefab(prefab)) = expr.as_term() else { panic!("missing prefab") };
+            assert_eq!(prefab.path[2], (PathOp::Slash, "Sub".to_owned()));
+        }
+    }
+}
+
+#[test]
+fn directive_in_argument_keeps_call_site_definition() {
+    let (ctx, tree, _, _) = compile_files("macro_redefined", &[("main.dme", r#"
+#define SHIFT(x) ((x) + 1)
+var/const/first = SHIFT(
+#undef SHIFT
+#define SHIFT(x) ((x) + 2)
+4)
+var/const/second = SHIFT(4)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "{:?}", ctx.errors());
+    assert_eq!(tree.root().get_value("first").unwrap().constant, Some(Constant::Float(5.)));
+    assert_eq!(tree.root().get_value("second").unwrap().constant, Some(Constant::Float(6.)));
+}
+
+#[test]
+fn declaration_groups_preserve_depth_first_order_and_parent_cycles_terminate() {
+    let (ctx, tree, _, _) = compile_files("groups_cycles", &[("main.dme", r#"
+/datum/Parent
+    var/first = 1
+    var/second = 2
+/datum/Other/var/third = 3
+/datum/Parent/var/fourth = 4
+/datum/A
+    parent_type = /datum/B
+/datum/B
+    parent_type = /datum/A
+"#)]);
+    let parent = tree.expect("/datum/Parent");
+    let first = parent.get_value("first").unwrap().declaration_order;
+    let second = parent.get_value("second").unwrap().declaration_order;
+    let fourth = parent.get_value("fourth").unwrap().declaration_order;
+    let third = tree.expect("/datum/Other").get_value("third").unwrap().declaration_order;
+    assert!(first < second && second < fourth && fourth <= parent.declaration_end);
+    assert!(parent.declaration_end < third);
+    assert_eq!(error_count(&ctx), 1, "{:?}", ctx.errors());
+    assert!(ctx.errors().iter().any(|e| e.description().contains("parent_type cycle")));
+    assert!(tree.expect("/datum/B").get_proc("absent").is_none());
+}

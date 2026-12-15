@@ -24,7 +24,7 @@ build_engine() {
 # particular build-launcher-web otherwise reuses the old icon in dist/.
 assets() {
     mkdir "$scratch/client" "$scratch/studio"
-    cp -R client/{src,brand,tsconfig.json,build-native-shell.mjs,build-launcher-web.mjs,package.json} "$scratch/client/"
+    cp -R client/{src,brand,index.html,tsconfig.json,build-native-shell.mjs,build-launcher-web.mjs,package.json} "$scratch/client/"
     ln -s "$root/client/node_modules" "$scratch/client/node_modules"
     cp -R studio/{src,assets,build.mjs,index.html,tsconfig.json} "$scratch/studio/"
     (

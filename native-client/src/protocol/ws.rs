@@ -86,7 +86,7 @@ impl Drop for AbortOnDrop {
 fn spawn_skin_fetch_task(
     endpoint: ServerEndpoint,
     skin_tree: Arc<RwLock<ClientSkinTree>>,
-    ev_tx: mpsc::UnboundedSender<SessionEvent>,
+    ev_tx: mpsc::Sender<SessionEvent>,
     ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> AbortOnDrop {
     let handle = tokio::spawn(async move {
@@ -110,8 +110,8 @@ fn spawn_skin_fetch_task(
                         let _ = ev_tx.send(SessionEvent::RawUiPacket(serde_json::json!({
                             "t": "skin",
                             "skin": skin,
-                        })));
-                        let _ = ev_tx.send(SessionEvent::Skin(skin));
+                        }))).await;
+                        let _ = ev_tx.send(SessionEvent::Skin(skin)).await;
                     }
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(());
@@ -183,6 +183,32 @@ impl Default for ViewportMetrics {
     }
 }
 
+/// A bare legacy reboot is cold and stays on the shell's normal recovery path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebootNotice {
+    pub warm: bool,
+    pub previous_boot: Option<u64>,
+    pub retry_after_ms: u64,
+    pub jitter_ms: u64,
+}
+impl RebootNotice {
+    fn parse(packet: &Value) -> Self {
+        Self {
+            warm: packet["warm"].as_bool().unwrap_or(false),
+            previous_boot: packet["previous_boot"].as_u64(),
+            retry_after_ms: packet["retry_after_ms"].as_u64().unwrap_or(40),
+            jitter_ms: packet["jitter_ms"].as_u64().unwrap_or(0),
+        }
+    }
+
+    pub fn delay(self, seed: u64) -> Duration {
+        // Bound untrusted scheduling hints without altering the forwarded packet.
+        Duration::from_millis(
+            self.retry_after_ms.min(30_000) + seed % (self.jitter_ms.min(30_000) + 1),
+        )
+    }
+}
+
 /// High-level events pushed from the WebSocket task to the UI/render thread.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -190,6 +216,9 @@ pub enum SessionEvent {
     Connected { url: String, compressed: bool },
     Disconnected(String),
     View(Box<DecodedView>),
+    /// Optional full frame immediately preceding its resolved View. Deltas
+    /// are recorded after reconstruction to remain seekable after eviction.
+    PovKeyframe(Arc<[u8]>),
     ChatOutput { control: Option<String>, text: String },
     Browse { options: String, html: String },
     BrowseRsc { name: String, url: Option<String>, data: Option<String> },
@@ -232,7 +261,7 @@ pub enum SessionEvent {
     RawUiPacket(Value),
     LatencyMs(f32),
     TrafficBytes { wire_bytes: usize, inflated_bytes: usize },
-    Reboot,
+    Reboot(RebootNotice),
     Replaced,
 }
 
@@ -245,8 +274,9 @@ pub enum SessionCommand {
 
 /// Handle held by the UI thread to send commands and drain events without blocking.
 pub struct WsHandle {
-    tx: mpsc::UnboundedSender<SessionCommand>,
-    rx: mpsc::UnboundedReceiver<SessionEvent>,
+    tx: mpsc::Sender<SessionCommand>,
+    capture: Arc<AtomicBool>,
+    rx: mpsc::Receiver<SessionEvent>,
     viewport: Arc<RwLock<ViewportMetrics>>,
     skin_tree: Arc<RwLock<ClientSkinTree>>,
     binary_view_active: Arc<AtomicBool>,
@@ -257,12 +287,19 @@ pub struct WsHandle {
 }
 
 impl WsHandle {
+    pub fn capture_pov(&self, enabled: bool) {
+        self.capture.store(enabled, Ordering::Relaxed);
+    }
     pub fn send(&self, packet: ClientPacket) {
-        let _ = self.tx.send(SessionCommand::Send(packet));
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.tx.try_send(SessionCommand::Send(packet))
+        {
+            tracing::warn!("WebSocket outbound queue full");
+        }
     }
 
     pub fn disconnect(&self) {
-        let _ = self.tx.send(SessionCommand::Disconnect);
+        let _ = self.tx.try_send(SessionCommand::Disconnect);
     }
 
     pub fn update_viewport(&self, metrics: ViewportMetrics) {
@@ -357,6 +394,9 @@ pub fn build_ws_url(
             }
             q.append_pair("view_fallback", "delta");
         }
+    }
+    if let Some(boot) = opts.rejoin_from {
+        url.query_pairs_mut().append_pair("rejoin_from", &boot.to_string());
     }
     Ok(url)
 }
@@ -517,8 +557,10 @@ pub fn spawn_session_with_binary_opt_in(
         prefer_binary_view
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let capture = Arc::new(AtomicBool::new(false));
+    let capture_flag = capture.clone();
+    let (cmd_tx, cmd_rx) = mpsc::channel(256);
+    let (ev_tx, ev_rx) = mpsc::channel(256);
     let viewport = Arc::new(RwLock::new(ViewportMetrics::default()));
     let vp_clone = Arc::clone(&viewport);
     let skin_tree = Arc::new(RwLock::new(ClientSkinTree::new()));
@@ -546,12 +588,14 @@ pub fn spawn_session_with_binary_opt_in(
             fallback_flag,
             delegate_winget_clone,
             last_edges_clone,
+            capture_flag,
         )
         .await;
     });
 
     WsHandle {
         tx: cmd_tx,
+        capture,
         rx: ev_rx,
         viewport,
         skin_tree,
@@ -568,24 +612,25 @@ async fn run_ws_loop(
     endpoint: ServerEndpoint,
     opts: WsConnectOptions,
     prefer_binary_view: bool,
-    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
-    ev_tx: mpsc::UnboundedSender<SessionEvent>,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    ev_tx: mpsc::Sender<SessionEvent>,
     viewport: Arc<RwLock<ViewportMetrics>>,
     skin_tree: Arc<RwLock<ClientSkinTree>>,
     binary_view_active: Arc<AtomicBool>,
     dmrb_fallback_triggered: Arc<AtomicBool>,
     delegate_winget_to_ui: Arc<AtomicBool>,
     last_edges: Arc<RwLock<(Vec<u64>, Vec<[i32; 2]>)>>,
+    capture:Arc<AtomicBool>,
 ) {
     let url = match build_ws_url(&endpoint, &opts, prefer_binary_view) {
         Ok(u) => u,
         Err(e) => {
-            let _ = ev_tx.send(SessionEvent::Disconnected(format!("Invalid WS URL: {e}")));
+            let _ = ev_tx.send(SessionEvent::Disconnected(format!("Invalid WS URL: {e}"))).await;
             return;
         }
     };
     let url_str = url.to_string();
-    let _ = ev_tx.send(SessionEvent::Connecting(url_str.clone()));
+    let _ = ev_tx.send(SessionEvent::Connecting(url_str.clone())).await;
 
     // Direct `dmrun` servers serve parsed `.dmf` skins over HTTP `GET /skin` (matching
     // `client/src/main.ts`) rather than pushing `{"t":"skin"}` on WebSocket connect.
@@ -615,13 +660,13 @@ async fn run_ws_loop(
         Ok(Err(e)) => {
             let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                 "WebSocket connect failed: {e}"
-            )));
+            ))).await;
             return;
         }
         Err(_) => {
             let _ = ev_tx.send(SessionEvent::Disconnected(
                 "WebSocket handshake timed out (15s)".to_string(),
-            ));
+            )).await;
             return;
         }
     };
@@ -629,7 +674,7 @@ async fn run_ws_loop(
     let _ = ev_tx.send(SessionEvent::Connected {
         url: url_str,
         compressed: opts.compress_deflate,
-    });
+    }).await;
 
     // Allow a brief grace window for the already-in-flight `/skin` prefetch to beat initial
     // `browse()`/`winget` messages, then immediately enter the WS event loop regardless.
@@ -641,49 +686,64 @@ async fn run_ws_loop(
     let mut inflater = SyncDeflateDecoder::new();
     let mut appearances = ViewAppearances::new();
     let start_epoch = Instant::now();
+    let mut last_rx = tokio::time::Instant::now();
     let mut ping_seq: u64 = 1;
     let mut ping_interval = tokio::time::interval(Duration::from_secs(3));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Bound every write, including replies while the peer stops reading.
+    macro_rules! send_or_disconnect {
+        ($msg:expr) => {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(4), sink.send($msg)).await,
+                Ok(Ok(_))
+            ) {
+                let _ = ev_tx
+                    .send(SessionEvent::Disconnected("Socket write closed".into()))
+                    .await;
+                break;
+            }
+        };
+    }
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
+                if last_rx.elapsed()>=Duration::from_secs(12){
+                    let _=ev_tx.send(SessionEvent::Disconnected("Ping timeout".into())).await;
+                    break;
+                }
                 let ts = start_epoch.elapsed().as_secs_f64() * 1000.0;
                 let pkt = ClientPacket::Ping { id: ping_seq, ts };
                 ping_seq += 1;
                 if let Ok(json) = serde_json::to_string(&pkt) {
-                    if sink.send(Message::Text(json.into())).await.is_err() {
-                        let _ = ev_tx.send(SessionEvent::Disconnected("Write error on ping".into()));
-                        break;
-                    }
+                    send_or_disconnect!(Message::Text(json.into()));
                 }
             }
-            Some(cmd) = cmd_rx.recv() => {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd)=cmd else {break};
                 match cmd {
                     SessionCommand::Disconnect => {
-                        let _ = sink.send(Message::Close(None)).await;
-                        let _ = ev_tx.send(SessionEvent::Disconnected("Disconnected".into()));
+                        let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
+                        let _ = ev_tx.send(SessionEvent::Disconnected("Disconnected".into())).await;
                         break;
                     }
                     SessionCommand::Send(pkt) => {
                         if let Ok(json) = serde_json::to_string(&pkt) {
-                            if sink.send(Message::Text(json.into())).await.is_err() {
-                                let _ = ev_tx.send(SessionEvent::Disconnected("Socket write closed".into()));
-                                break;
-                            }
+                            send_or_disconnect!(Message::Text(json.into()));
                         }
                     }
                 }
             }
             maybe_msg = stream.next() => {
+                last_rx=tokio::time::Instant::now();
                 let Some(msg_res) = maybe_msg else {
-                    let _ = ev_tx.send(SessionEvent::Disconnected("Server closed connection".into()));
+                    let _ = ev_tx.send(SessionEvent::Disconnected("Server closed connection".into())).await;
                     break;
                 };
                 let msg = match msg_res {
                     Ok(m) => m,
                     Err(e) => {
-                        let _ = ev_tx.send(SessionEvent::Disconnected(format!("Socket error: {e}")));
+                        let _ = ev_tx.send(SessionEvent::Disconnected(format!("Socket error: {e}"))).await;
                         break;
                     }
                 };
@@ -704,9 +764,12 @@ async fn run_ws_loop(
                                     let _ = ev_tx.send(SessionEvent::TrafficBytes {
                                         wire_bytes: wire_len,
                                         inflated_bytes: dmrb_inflated_len(&bin),
-                                    });
-                                    let _ = ev_tx.send(SessionEvent::View(Box::new(view)));
-                                    publish_view_edges(&appearances, &last_edges, &ev_tx);
+                                    }).await;
+                                    if !view.is_delta && capture.load(Ordering::Relaxed){
+                                        let _=ev_tx.send(SessionEvent::PovKeyframe(Arc::from(bin.as_ref()))).await;
+                                    }
+                                    let _ = ev_tx.send(SessionEvent::View(Box::new(view))).await;
+                                    publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                                     continue;
                                 }
                                 Err(e) => {
@@ -714,16 +777,13 @@ async fn run_ws_loop(
                                     mark_dmrb_fallback_for(&endpoint);
                                     dmrb_fallback_triggered.store(true, Ordering::Relaxed);
                                     let reason = truncate_close_reason(&format!("dmrb_decode: {e}"));
-                                    let _ = sink
-                                        .send(Message::Close(Some(CloseFrame {
+                                    send_or_disconnect!(Message::Close(Some(CloseFrame {
                                             code: CloseCode::Policy,
                                             reason: reason.into(),
-                                        })))
-                                        .await;
-                                    let _ = sink.flush().await;
+                                        })));
                                     let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                                         "Binary view state desync: {e}"
-                                    )));
+                                    ))).await;
                                     break;
                                 }
                             }
@@ -739,9 +799,12 @@ async fn run_ws_loop(
                                             let _ = ev_tx.send(SessionEvent::TrafficBytes {
                                                 wire_bytes: wire_len,
                                                 inflated_bytes: bytes.len(),
-                                            });
-                                            let _ = ev_tx.send(SessionEvent::View(Box::new(view)));
-                                            publish_view_edges(&appearances, &last_edges, &ev_tx);
+                                            }).await;
+                                            if !view.is_delta && capture.load(Ordering::Relaxed){
+                                                let _=ev_tx.send(SessionEvent::PovKeyframe(Arc::from(&bytes[..]))).await;
+                                            }
+                                            let _ = ev_tx.send(SessionEvent::View(Box::new(view))).await;
+                                            publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                                             continue;
                                         }
                                         Err(e) => {
@@ -750,16 +813,13 @@ async fn run_ws_loop(
                                             dmrb_fallback_triggered.store(true, Ordering::Relaxed);
                                             let reason =
                                                 truncate_close_reason(&format!("dmrb_decode: {e}"));
-                                            let _ = sink
-                                                .send(Message::Close(Some(CloseFrame {
+                                            send_or_disconnect!(Message::Close(Some(CloseFrame {
                                                     code: CloseCode::Policy,
                                                     reason: reason.into(),
-                                                })))
-                                                .await;
-                                            let _ = sink.flush().await;
+                                                })));
                                             let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                                                 "Deflated DMRB decode error: {e}"
-                                            )));
+                                            ))).await;
                                             break;
                                         }
                                     }
@@ -769,7 +829,7 @@ async fn run_ws_loop(
                                     Err(e) => {
                                         let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                                             "Invalid UTF-8 in DEFLATE frame: {e}"
-                                        )));
+                                        ))).await;
                                         break;
                                     }
                                 }
@@ -777,13 +837,13 @@ async fn run_ws_loop(
                             Err(e) => {
                                 let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                                     "DEFLATE decode error: {e}"
-                                )));
+                                ))).await;
                                 break;
                             }
                         }
                     }
                     Message::Ping(payload) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
+                        send_or_disconnect!(Message::Pong(payload));
                         continue;
                     }
                     Message::Pong(_) => continue,
@@ -792,7 +852,7 @@ async fn run_ws_loop(
                             .map(|f| f.reason.to_string())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "Connection closed by server".to_string());
-                        let _ = ev_tx.send(SessionEvent::Disconnected(reason));
+                        let _ = ev_tx.send(SessionEvent::Disconnected(reason)).await;
                         break;
                     }
                     Message::Frame(_) => continue,
@@ -801,7 +861,7 @@ async fn run_ws_loop(
                 let _ = ev_tx.send(SessionEvent::TrafficBytes {
                     wire_bytes,
                     inflated_bytes: text.len(),
-                });
+                }).await;
 
                 let raw_val: Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
@@ -814,28 +874,29 @@ async fn run_ws_loop(
                 let tag = raw_val.get("t").and_then(Value::as_str).unwrap_or("");
                 let delegate_winget = delegate_winget_to_ui.load(Ordering::Relaxed);
                 if is_ui_bridge_packet(&raw_val) && (tag != "winget" || delegate_winget) {
-                    let _ = ev_tx.send(SessionEvent::RawUiPacket(raw_val.clone()));
+                    let _ = ev_tx.send(SessionEvent::RawUiPacket(raw_val.clone())).await;
                 }
 
+                let reboot = (tag == "reboot").then(|| RebootNotice::parse(&raw_val));
                 let packet = ServerPacket::from_value(raw_val);
 
                 match packet {
                     ServerPacket::RawView(raw) => match appearances.decode_view_json(&raw) {
                         Ok(view) => {
-                            let _ = ev_tx.send(SessionEvent::View(Box::new(view)));
-                            publish_view_edges(&appearances, &last_edges, &ev_tx);
+                            let _ = ev_tx.send(SessionEvent::View(Box::new(view))).await;
+                            publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                         }
                         Err(e) => {
                             tracing::error!("View delta decode error: {e}");
                             let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                                 "View state desync: {e}"
-                            )));
+                            ))).await;
                             break;
                         }
                     },
                     ServerPacket::Winget(req) => {
                         if delegate_winget {
-                            let _ = ev_tx.send(SessionEvent::Winget(req));
+                            let _ = ev_tx.send(SessionEvent::Winget(req)).await;
                         } else {
                             let vp = *viewport.read();
                             let values = {
@@ -844,39 +905,39 @@ async fn run_ws_loop(
                             };
                             let reply = ClientPacket::WingetReply { id: req.id, values };
                             if let Ok(json) = serde_json::to_string(&reply) {
-                                let _ = sink.send(Message::Text(json.into())).await;
+                                send_or_disconnect!(Message::Text(json.into()));
                             }
                         }
                     }
                     ServerPacket::Ping { id, ts } => {
                         let reply = ClientPacket::Pong { id, ts };
                         if let Ok(json) = serde_json::to_string(&reply) {
-                            let _ = sink.send(Message::Text(json.into())).await;
+                            send_or_disconnect!(Message::Text(json.into()));
                         }
                     }
                     ServerPacket::Pong { ts, .. } => {
                         let now_ms = start_epoch.elapsed().as_secs_f64() * 1000.0;
                         let rtt = (now_ms - ts).max(0.0) as f32;
-                        let _ = ev_tx.send(SessionEvent::LatencyMs(rtt));
+                        let _ = ev_tx.send(SessionEvent::LatencyMs(rtt)).await;
                     }
                     ServerPacket::ChatOutput { control, text } => {
-                        let _ = ev_tx.send(SessionEvent::ChatOutput { control, text });
+                        let _ = ev_tx.send(SessionEvent::ChatOutput { control, text }).await;
                     }
                     ServerPacket::Browse { options, html } => {
-                        let _ = ev_tx.send(SessionEvent::Browse { options, html });
+                        let _ = ev_tx.send(SessionEvent::Browse { options, html }).await;
                     }
                     ServerPacket::BrowseRsc { name, url, data } => {
-                        let _ = ev_tx.send(SessionEvent::BrowseRsc { name, url, data });
+                        let _ = ev_tx.send(SessionEvent::BrowseRsc { name, url, data }).await;
                     }
                     ServerPacket::CacheScope { id, world } => {
-                        let _ = ev_tx.send(SessionEvent::CacheScope { id, world });
+                        let _ = ev_tx.send(SessionEvent::CacheScope { id, world }).await;
                     }
                     ServerPacket::FontResource { file, name } => {
-                        let _ = ev_tx.send(SessionEvent::FontResource { file, name });
+                        let _ = ev_tx.send(SessionEvent::FontResource { file, name }).await;
                     }
                     ServerPacket::Winset { control, params } => {
                         skin_tree.write().winset(&control, &params);
-                        let _ = ev_tx.send(SessionEvent::Winset { control, params });
+                        let _ = ev_tx.send(SessionEvent::Winset { control, params }).await;
                     }
                     ServerPacket::Winclone { src, id } => {
                         skin_tree.write().winclone(&src, &id);
@@ -884,68 +945,68 @@ async fn run_ws_loop(
                             "t": "winclone",
                             "src": src,
                             "id": id
-                        })));
+                        }))).await;
                     }
                     ServerPacket::Verbs(v) => {
-                        let _ = ev_tx.send(SessionEvent::Verbs(v));
+                        let _ = ev_tx.send(SessionEvent::Verbs(v)).await;
                     }
                     ServerPacket::StatPanels { active, panels } => {
-                        let _ = ev_tx.send(SessionEvent::StatPanels { active, panels });
+                        let _ = ev_tx.send(SessionEvent::StatPanels { active, panels }).await;
                     }
                     ServerPacket::Sound(s) => {
-                        let _ = ev_tx.send(SessionEvent::Sound(s));
+                        let _ = ev_tx.send(SessionEvent::Sound(s)).await;
                     }
                     ServerPacket::Skin(s) => {
                         skin_tree.write().load_skin_json(&s);
-                        let _ = ev_tx.send(SessionEvent::Skin(s));
+                        let _ = ev_tx.send(SessionEvent::Skin(s)).await;
                     }
                     ServerPacket::Prompt(p) => {
-                        let _ = ev_tx.send(SessionEvent::Prompt(p));
+                        let _ = ev_tx.send(SessionEvent::Prompt(p)).await;
                     }
                     ServerPacket::Flick(f) => {
-                        let _ = ev_tx.send(SessionEvent::Flick(f));
+                        let _ = ev_tx.send(SessionEvent::Flick(f)).await;
                     }
                     ServerPacket::Animate(a) => {
-                        let _ = ev_tx.send(SessionEvent::Animate(a));
+                        let _ = ev_tx.send(SessionEvent::Animate(a)).await;
                     }
                     ServerPacket::Token { key, token } => {
-                        let _ = ev_tx.send(SessionEvent::Token { key, token });
+                        let _ = ev_tx.send(SessionEvent::Token { key, token }).await;
                     }
                     ServerPacket::Denied { reason, message } => {
-                        let _ = ev_tx.send(SessionEvent::Denied { reason, message });
+                        let _ = ev_tx.send(SessionEvent::Denied { reason, message }).await;
                     }
                     ServerPacket::Clock { wt, tl } => {
-                        let _ = ev_tx.send(SessionEvent::Clock { wt, tl });
+                        let _ = ev_tx.send(SessionEvent::Clock { wt, tl }).await;
                     }
                     ServerPacket::MapFormat { format } => {
-                        let _ = ev_tx.send(SessionEvent::MapFormat(format));
+                        let _ = ev_tx.send(SessionEvent::MapFormat(format)).await;
                     }
                     ServerPacket::Link(u) => {
-                        let _ = ev_tx.send(SessionEvent::Link(u));
+                        let _ = ev_tx.send(SessionEvent::Link(u)).await;
                     }
                     ServerPacket::MapCursor(spec) => {
-                        let _ = ev_tx.send(SessionEvent::MapCursor(spec));
+                        let _ = ev_tx.send(SessionEvent::MapCursor(spec)).await;
                     }
                     ServerPacket::ContextMenu(cm) => {
-                        let _ = ev_tx.send(SessionEvent::ContextMenu(cm));
+                        let _ = ev_tx.send(SessionEvent::ContextMenu(cm)).await;
                     }
                     ServerPacket::PopupMode { enabled } => {
-                        let _ = ev_tx.send(SessionEvent::PopupMode { enabled });
+                        let _ = ev_tx.send(SessionEvent::PopupMode { enabled }).await;
                     }
                     ServerPacket::Measure(m) => {
-                        let _ = ev_tx.send(SessionEvent::Measure(m));
+                        let _ = ev_tx.send(SessionEvent::Measure(m)).await;
                     }
                     ServerPacket::SoundQuery { id } => {
-                        let _ = ev_tx.send(SessionEvent::SoundQuery { id });
+                        let _ = ev_tx.send(SessionEvent::SoundQuery { id }).await;
                     }
                     ServerPacket::RenderIcon(ri) => {
-                        let _ = ev_tx.send(SessionEvent::RenderIcon(ri));
+                        let _ = ev_tx.send(SessionEvent::RenderIcon(ri)).await;
                     }
                     ServerPacket::ReloadAssets { paths, rev } => {
-                        let _ = ev_tx.send(SessionEvent::ReloadAssets { paths, rev });
+                        let _ = ev_tx.send(SessionEvent::ReloadAssets { paths, rev }).await;
                     }
                     ServerPacket::ReloadSkin { rev } => {
-                        let _ = ev_tx.send(SessionEvent::ReloadSkin { rev });
+                        let _ = ev_tx.send(SessionEvent::ReloadSkin { rev }).await;
                         _reload_skin_guard = Some(spawn_skin_fetch_task(
                             endpoint.clone(),
                             Arc::clone(&skin_tree),
@@ -954,20 +1015,20 @@ async fn run_ws_loop(
                         ));
                     }
                     ServerPacket::Ftp { url, name } => {
-                        let _ = ev_tx.send(SessionEvent::Ftp { url, name });
+                        let _ = ev_tx.send(SessionEvent::Ftp { url, name }).await;
                     }
                     ServerPacket::Run { url, name } => {
-                        let _ = ev_tx.send(SessionEvent::Run { url, name });
+                        let _ = ev_tx.send(SessionEvent::Run { url, name }).await;
                     }
                     ServerPacket::Reboot => {
-                        let _ = ev_tx.send(SessionEvent::Reboot);
+                        let _ = ev_tx.send(SessionEvent::Reboot(reboot.unwrap_or_default())).await;
                     }
                     ServerPacket::Replaced => {
-                        let _ = ev_tx.send(SessionEvent::Replaced);
+                        let _ = ev_tx.send(SessionEvent::Replaced).await;
                         break;
                     }
+                    ServerPacket::Stats(stats)=>{let _=ev_tx.send(SessionEvent::RawUiPacket(stats)).await;}
                     ServerPacket::Locale(_)
-                    | ServerPacket::Stats(_)
                     | ServerPacket::Unknown(_, _) => {}
                 }
             }
@@ -975,10 +1036,10 @@ async fn run_ws_loop(
     }
 }
 
-fn publish_view_edges(
+async fn publish_view_edges(
     appearances: &ViewAppearances,
     last_edges: &Arc<RwLock<(Vec<u64>, Vec<[i32; 2]>)>>,
-    ev_tx: &mpsc::UnboundedSender<SessionEvent>,
+    ev_tx: &mpsc::Sender<SessionEvent>,
 ) {
     let eg = appearances.last_edge_guard().to_vec();
     let ef = appearances.last_edge_forget().to_vec();
@@ -991,13 +1052,54 @@ fn publish_view_edges(
         let _ = ev_tx.send(SessionEvent::ViewEdge {
             edge_guard: eg,
             edge_forget: ef,
-        });
+        }).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reboot_legacy_cold_and_warm_query() {
+        use serde_json::json;
+        let legacy = RebootNotice::parse(&json!({"t":"reboot"}));
+        assert!(!legacy.warm && legacy.previous_boot.is_none());
+        let cold = RebootNotice::parse(&json!({"t":"reboot","warm":false,"previous_boot":12}));
+        assert!(!cold.warm);
+        let notice =
+            RebootNotice::parse(&json!({"t":"reboot","warm":true,"previous_boot":u64::MAX,
+            "retry_after_ms":40, "jitter_ms":250}));
+        assert!(notice.warm);
+        assert_eq!(notice.previous_boot, Some(u64::MAX));
+        assert_eq!(notice.delay(0), Duration::from_millis(40));
+        assert_eq!(notice.delay(250), Duration::from_millis(290));
+        assert_eq!(
+            notice.delay(u64::MAX).as_millis(),
+            40 + (u64::MAX % 251) as u128
+        );
+        let crate::protocol::ParsedAddress::Dmrun(ep) =
+            crate::protocol::parse_address("ws://localhost:7777/play/").unwrap()
+        else {
+            panic!()
+        };
+        for binary in [true, false] {
+            let mut opts = WsConnectOptions::default();
+            assert!(
+                !build_ws_url(&ep, &opts, binary)
+                    .unwrap()
+                    .as_str()
+                    .contains("rejoin_from")
+            );
+            opts.rejoin_from = notice.previous_boot;
+            let url = build_ws_url(&ep, &opts, binary).unwrap();
+            assert!(url.as_str().ends_with("&rejoin_from=18446744073709551615"));
+            assert!(
+                url.as_str()
+                    .contains(if binary { "view=bin" } else { "view=delta" })
+            );
+        }
+    }
 
     #[test]
     fn ws_session_surfaces_extended_packets_raw_ui_and_view_edges() {
@@ -1023,6 +1125,7 @@ mod tests {
                 r#"{"t":"reload_skin","rev":5}"#,
                 r#"{"t":"ftp","url":"/cache/s/a.txt","name":"a.txt"}"#,
                 r#"{"t":"run","url":"/cache/s/b.html","name":"b.html"}"#,
+                r#"{"t":"reboot","warm":true,"previous_boot":123,"retry_after_ms":40,"jitter_ms":250}"#,
                 r#"{"t":"winget","id":24,"controls":["map"],"props":["size"]}"#,
             ];
             for m in server_msgs {
@@ -1081,6 +1184,17 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Run { name, .. } if name == "b.html")));
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Winget(w) if w.id == 24)));
 
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Reboot(RebootNotice {
+                warm: true,
+                previous_boot: Some(123),
+                retry_after_ms: 40,
+                jitter_ms: 250
+            })
+        )));
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::RawUiPacket(raw)
+            if raw == &serde_json::json!({"t":"reboot","warm":true,"previous_boot":123,"retry_after_ms":40,"jitter_ms":250}))));
         let raw_tags: Vec<&str> = events
             .iter()
             .filter_map(|e| match e {
@@ -1566,4 +1680,45 @@ mod tests {
         );
         handle.disconnect();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn silent_websocket_times_out_with_live_tcp() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    rt.spawn(async move {
+        let tcp = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (stream, _) = tcp.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Keep TCP alive and read pings without answering.
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+    let mut handle = spawn_session_with_binary_opt_in(
+        rt.handle(),
+        ServerEndpoint {
+            http_base: "http://127.0.0.1:1/".into(),
+            ws_base: format!("ws://{address}/"),
+            display_host: address.to_string(),
+            secure: false,
+            ws_port_override: None,
+        },
+        WsConnectOptions::default(),
+        false,
+    );
+    rt.block_on(async {
+        let result = tokio::time::timeout(Duration::from_secs(18), async {
+            while let Some(e) = handle.rx.recv().await {
+                if let SessionEvent::Disconnected(reason) = e {
+                    return reason;
+                }
+            }
+            String::new()
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, "Ping timeout");
+    });
 }

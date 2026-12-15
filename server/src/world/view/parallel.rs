@@ -14,7 +14,7 @@
 //!     and `with_eye` JSON assembly across `N` dedicated workers.
 //!   - Phase 3 (main thread): commits snapshot state and enqueues finished wire
 //!     buffers to each client's outbound sink in deterministic order.
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -58,13 +58,13 @@ fn parse_view_threads_env() -> usize {
     }
     let raw = crate::settings::env_var("DMRUN_VIEW_THREADS").ok();
     match raw.as_deref().map(str::trim) {
-        None | Some("") => cpus.min(4),
-        Some(v) if v.eq_ignore_ascii_case("auto") => cpus.min(4),
+        None | Some("") => cpus.min(16),
+        Some(v) if v.eq_ignore_ascii_case("auto") => cpus.min(16),
         Some("0" | "1") => 1,
         Some(v) => match v.parse::<usize>() {
             Ok(n) if n >= 2 => n.min(32),
             Ok(_) => 1,
-            Err(_) => cpus.min(4),
+            Err(_) => cpus.min(16),
         },
     }
 }
@@ -81,28 +81,18 @@ pub(super) fn view_threads() -> usize {
     *THREADS.get_or_init(parse_view_threads_env)
 }
 
-static VIEW_POOL: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
-
-/// Lazily obtain a dedicated Rayon pool of `threads` workers. Never called when
-/// `threads <= 1`, so single-core processes spawn zero extra threads.
-pub(super) fn pool(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
-    if threads <= 1 {
-        return None;
-    }
-    let mut guard = VIEW_POOL.lock().ok()?;
-    if let Some((n, ref p)) = *guard {
-        if n == threads {
-            return Some(Arc::clone(p));
-        }
-    }
-    let built = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("dmrun-view-{i}"))
-        .build()
-        .ok()?;
-    let arc = Arc::new(built);
-    *guard = Some((threads, Arc::clone(&arc)));
-    Some(arc)
+// Production selects one size per process. Tests can request different
+// sizes concurrently without tearing down another pass's pool.
+pub(super) fn pool(threads: usize) -> Option<&'static rayon::ThreadPool> {
+    static POOLS: [OnceLock<Option<rayon::ThreadPool>>; 33] = [const { OnceLock::new() }; 33];
+    if threads <= 1 { return None; }
+    POOLS.get(threads)?.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("dmrun-view-{i}"))
+            .build()
+            .ok()
+    }).as_ref()
 }
 
 /// One distinct LOS visibility computation that missed `LOS_CACHE`.
@@ -180,9 +170,9 @@ impl LosJob {
 }
 
 pub(super) fn run_los_jobs(pool: &rayon::ThreadPool, jobs: &mut [LosJob]) {
-    if jobs.len() >= 2 {
+    if jobs.len() >= 8 {
         pool.install(|| {
-            jobs.par_iter_mut().for_each(LosJob::compute);
+            jobs.par_chunks_mut(4).for_each(|chunk| chunk.iter_mut().for_each(LosJob::compute));
         });
     } else {
         for job in jobs {
@@ -236,7 +226,29 @@ pub(super) enum Phase2Output {
     Binary(bool, Vec<u8>),
 }
 
+#[derive(Default)]
+struct EncodeScratch {
+    changed_atoms: Vec<WireRef>,
+    changed_screen: Vec<WireRef>,
+    pose_deltas: Vec<PoseDelta>,
+    atom_runs: String,
+    screen_runs: String,
+}
+
+thread_local! {
+    static ENCODE_SCRATCH: std::cell::RefCell<EncodeScratch> = Default::default();
+}
+
+#[derive(Default)]
+pub(super) struct RowBuffers {
+    pub atoms: Vec<Handle>,
+    pub atom_patches: Vec<(usize, Handle)>,
+    pub screen: Vec<Handle>,
+    pub screen_patches: Vec<(usize, Handle)>,
+}
+
 /// Self-contained per-client encoding job executed in parallel on Phase 2 workers.
+#[repr(align(64))]
 pub(super) struct Phase2Job {
     // Read-only borrowed slices pointing into `MainCommit` (pinned on main thread).
     pub old_atoms: HandleSlice,
@@ -258,6 +270,7 @@ pub(super) struct Phase2Job {
     pub edge_guard: crate::fast::HashSet<ObjId>,
     pub edge_forget: Vec<(i32, i32)>,
     pub trace_move: Option<crate::world::move_trace::TraceMove>,
+    pub ext2:Option<Box<dmrun_protocol::binary_view::ViewExtras>>,
     pub client_anim: Option<String>,
 
     // Flags & parameters.
@@ -281,16 +294,8 @@ pub(super) struct Phase2Job {
     pub time: Option<f32>,
     pub sight_flags: i32,
 
-    // Worker-local scratch & outputs.
-    pub changed_atoms: Vec<WireRef>,
-    pub changed_screen: Vec<WireRef>,
-    pub pose_deltas: Vec<PoseDelta>,
-    pub atom_runs: String,
-    pub screen_runs: String,
     pub atom_order: dmrun_protocol::binary_view::OrderUpdate,
     pub screen_order: dmrun_protocol::binary_view::OrderUpdate,
-    pub atoms_reordered: bool,
-    pub screen_reordered: bool,
     pub output: Option<Phase2Output>,
 }
 
@@ -301,9 +306,12 @@ impl Phase2Job {
     /// SAFETY: All borrowed `HandleSlice`/`PatchSlice`/`BoolSlice` pointers must
     /// remain live and immutable for the duration of this call (guaranteed by
     /// `MainCommit` remaining untouched on the main thread during `pool.install`).
-    pub(super) unsafe fn execute(&mut self, dict: &dictionary::Dictionary) {
+    unsafe fn execute(&mut self, dict: &dictionary::Dictionary, scratch: &mut EncodeScratch) {
+        scratch.atom_runs.clear();
+        scratch.screen_runs.clear();
+        scratch.pose_deltas.clear();
         let compact_delta = self.runs && !self.first && self.delta_enabled;
-        let (atoms_changed, atoms_reordered, atoms_seq) = if self.same_atoms {
+        let (atoms_changed, _, atoms_seq) = if self.same_atoms {
             self.atom_order = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
             (false, false, WireSeq::Slice(self.old_atoms))
         } else {
@@ -312,15 +320,14 @@ impl Phase2Job {
                 &mut self.atom_index,
                 self.incoming_atoms,
                 self.atom_patches,
-                &mut self.changed_atoms,
-                (!self.view_binary && compact_delta).then_some(&mut self.atom_runs),
+                &mut scratch.changed_atoms,
+                (!self.view_binary && compact_delta).then_some(&mut scratch.atom_runs),
                 (self.view_binary && compact_delta).then_some(&mut self.atom_order),
-                self.send_poses.then_some(&mut self.pose_deltas),
+                self.send_poses.then_some(&mut scratch.pose_deltas),
             )
         };
-        self.atoms_reordered = atoms_reordered;
 
-        let (screen_changed, screen_reordered, screen_seq) = if self.same_screen {
+        let (screen_changed, _, screen_seq) = if self.same_screen {
             self.screen_order = dmrun_protocol::binary_view::OrderUpdate::Unchanged;
             (false, false, WireSeq::Slice(self.old_screen))
         } else {
@@ -329,13 +336,12 @@ impl Phase2Job {
                 &mut self.screen_index,
                 self.incoming_screen,
                 self.screen_patches,
-                &mut self.changed_screen,
-                (!self.view_binary && compact_delta).then_some(&mut self.screen_runs),
+                &mut scratch.changed_screen,
+                (!self.view_binary && compact_delta).then_some(&mut scratch.screen_runs),
                 (self.view_binary && compact_delta).then_some(&mut self.screen_order),
                 None,
             )
         };
-        self.screen_reordered = screen_reordered;
 
         if !self.same_atoms {
             self.eye_state.mount = self
@@ -350,7 +356,7 @@ impl Phase2Job {
         }
 
         let changes = (self.delta_enabled && !self.first)
-            .then_some((self.changed_atoms.as_slice(), self.changed_screen.as_slice()));
+            .then_some((scratch.changed_atoms.as_slice(), scratch.changed_screen.as_slice()));
         let shade = self.sight_shade.map(|s| s.as_slice());
         let opaque = self.sight_opaque.map(|s| s.as_slice());
         let turf_opaque = self.sight_turf_opaque.map(|s| s.as_slice());
@@ -376,8 +382,9 @@ impl Phase2Job {
                 changes,
                 std::mem::take(&mut self.atom_order),
                 std::mem::take(&mut self.screen_order),
-                if self.send_poses { &self.pose_deltas } else { &[] },
+                if self.send_poses { &scratch.pose_deltas } else { &[] },
                 binary_wire::BinaryViewExtras {
+                    ext2:self.ext2.as_deref(),
                     eye: self.eye_state,
                     time: self.time,
                     edge_guard: &self.edge_guard,
@@ -413,16 +420,16 @@ impl Phase2Job {
                         table: dict,
                         known: &mut self.known_appearances,
                         layers: self.layer_cache.then_some(&mut self.known_layers),
-                        runs: self.runs.then_some((&self.atom_runs, &self.screen_runs)),
-                        poses: (self.send_poses && !self.pose_deltas.is_empty())
-                            .then_some(self.pose_deltas.as_slice()),
+                        runs: self.runs.then_some((&scratch.atom_runs, &scratch.screen_runs)),
+                        poses: (self.send_poses && !scratch.pose_deltas.is_empty())
+                            .then_some(scratch.pose_deltas.as_slice()),
                     }),
                 ),
             )
         } else {
             let delta = changes
                 .map(|ch| rows::encode_wire(self.header, atoms_seq, screen_seq, Some(ch), None))
-                .filter(|d| d.len() < 96 + atoms_seq.full_bytes() + screen_seq.full_bytes());
+                .filter(|d| atoms_seq.delta_is_smaller(screen_seq, d.len()));
             match delta {
                 Some(delta) => (true, delta),
                 None => (false, rows::encode_wire(self.header, atoms_seq, screen_seq, None, None)),
@@ -442,7 +449,7 @@ impl Phase2Job {
             self.trace_move.take(),
             self.client_anim.as_deref(),
         );
-        self.output = Some(Phase2Output::Text(is_delta, packet));
+        self.output = Some(Phase2Output::Text(is_delta, super::append_ext2(packet,self.ext2.as_deref())));
     }
 }
 
@@ -451,13 +458,20 @@ pub(super) unsafe fn run_encode_jobs(
     dict: &dictionary::Dictionary,
     jobs: &mut [Phase2Job],
 ) {
-    if jobs.len() >= 2 {
-        pool.install(|| {
-            jobs.par_iter_mut().for_each(|job| job.execute(dict));
+    let encode = |chunk: &mut [Phase2Job]| {
+        ENCODE_SCRATCH.with_borrow_mut(|scratch| {
+            for job in chunk {
+                job.execute(dict, scratch);
+                // WireRefs may only live within this synchronous batch.
+                scratch.changed_atoms.clear();
+                scratch.changed_screen.clear();
+            }
         });
+    };
+    if jobs.len() < 4 {
+        encode(jobs);
     } else {
-        for job in jobs {
-            job.execute(dict);
-        }
+        let batch = jobs.len().div_ceil(pool.current_num_threads() * 4).clamp(1, 16);
+        pool.install(|| jobs.par_chunks_mut(batch).for_each(encode));
     }
 }

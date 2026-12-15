@@ -12,6 +12,7 @@ await build({
     resolve(clientDir, 'src/atlas-inflate.ts'),
   ],
   bundle: true,
+  loader: { '.css': 'text' },
   format: 'esm',
   target: 'es2022',
   outdir,

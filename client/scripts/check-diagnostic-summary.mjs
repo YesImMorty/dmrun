@@ -93,7 +93,7 @@ async function check(browser, origin, host, [width, height, locale, theme]) {
     if (native) {
       assert.match(snapshot, /renderer=DX12/);
       assert.match(snapshot, /audio-backend=rodio\nmuted=yes background=duck/);
-      assert.match(snapshot, /ui-scale~115% map=integer\nresolution~125% quality=balanced/);
+      assert.match(snapshot, /ui-scale~115% map=integer\nresolution~125% quality=high/);
     } else {
       assert.match(snapshot, /renderer=canvas requested=canvas/);
       assert.match(snapshot, /audio-context=(idle|running|suspended)/);

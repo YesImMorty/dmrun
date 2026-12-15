@@ -77,6 +77,7 @@ pub struct NativeView {
     hash: Option<u64>,
     grid_hash: Option<u64>,
     palette: AppearanceTable,
+    cached_rows: HashMap<(ObjId, bool), CachedNativeRow>,
     movables: HashMap<ObjId, (u16, [u16; 3], u8, bool, u32)>,
     screen: Vec<hud::Member>,
     images: images::Membership,
@@ -110,36 +111,53 @@ impl NativeView {
 /// current view pinned until the client has received every changed binding.
 #[derive(Default)]
 struct AppearanceTable {
-    entries: HashMap<Vec<u8>, (u32, bool)>,
+    entries: HashMap<Vec<u8>, u32>,
+    used: Vec<bool>,
+    recording: Option<smallvec::SmallVec<[u32; 2]>>,
     free: Vec<u32>,
     next: u32,
 }
 
 impl AppearanceTable {
     fn intern(&mut self, mut body: Vec<u8>, frames: &mut Vec<(u16, Vec<u8>)>) -> u32 {
-        if let Some((id, used)) = self.entries.get_mut(&body) {
-            *used = true;
-            return *id;
-        }
-        let id = self.free.pop().unwrap_or_else(|| {
-            self.next += 1; // zero is the blank turf
-            if self.next == 0xffff { self.next += 1; } // null appearance in type 216 and animate
-            self.next
-        });
-        self.entries.insert(body.clone(), (id, true));
-        body[..4].copy_from_slice(&id.to_le_bytes());
-        frames.push((T_APPEARANCE, body));
+        let id = if let Some(&id) = self.entries.get(&body) {
+            id
+        } else {
+            let id = self.free.pop().unwrap_or_else(|| {
+                self.next += 1;
+                if self.next == 0xffff { self.next += 1; }
+                self.used.resize(self.next as usize + 1, false);
+                self.next
+            });
+            self.entries.insert(body.clone(), id);
+            body[..4].copy_from_slice(&id.to_le_bytes());
+            frames.push((T_APPEARANCE, body));
+            id
+        };
+        self.used[id as usize] = true;
+        if let Some(ids) = &mut self.recording { ids.push(id); }
         id
     }
 
     fn finish_view(&mut self) {
-        self.entries.retain(|_, (id, used)| {
-            if std::mem::take(used) { true } else {
+        self.entries.retain(|_, id| {
+            if self.used[*id as usize] { true } else {
                 self.free.push(*id);
                 false
             }
         });
+        self.used.fill(false);
     }
+}
+
+struct CachedNativeRow {
+    revision: u64,
+    dir: u8,
+    appearance: u32,
+    // All descendants must stay pinned while the parent uses their IDs.
+    pins: smallvec::SmallVec<[u32; 2]>,
+    unsupported: u32,
+    used: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -391,8 +409,13 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
         }
         Some(serde_json::Value::Number(n)) => {
             let f = n.as_f64().unwrap_or(0.0) as f32;
-            let b = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
-            ([b, b, b], f)
+            if raw.kind == "bloom" && f.fract() == 0.0 {
+                let [_, r, g, b] = (f.clamp(0.0, 16777215.0) as u32).to_be_bytes();
+                ([r, g, b], f)
+            } else {
+                let b = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
+                ([b, b, b], f)
+            }
         }
         _ => ([0, 0, 0], if is_rays { 0.5 } else { 0.0 }),
     };
@@ -402,7 +425,6 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
         "rays" => 16.0,
         _ => 0.0,
     };
-    let default_alpha = if raw.kind == "bloom" { 0.0 } else { 255.0 };
     let transform = raw.transform.and_then(|tr| (tr.len() == 6).then(|| tr.try_into().unwrap()));
     Some(NativeFilter {
         kind: raw.kind,
@@ -416,7 +438,7 @@ fn parse_filter(raw: RawFilter) -> Option<NativeFilter> {
         color_rgba,
         color_matrix,
         threshold_rgb,
-        alpha: raw.alpha.unwrap_or(default_alpha).clamp(0.0, 255.0) as u8,
+        alpha: raw.alpha.unwrap_or(255.0).clamp(0.0, 255.0) as u8,
         density: raw.density.unwrap_or(if is_rays { 20.0 } else { 10.0 }),
         factor: raw.factor.unwrap_or(if is_rays { 0.5 } else { 0.0 }),
         repeat: raw.repeat.unwrap_or(2.0),
@@ -1101,7 +1123,7 @@ struct DrawRow {
     flags: u8,
     mouse_track: bool,
     mouse_flags: u8,
-    name: String,
+    revision: u64,
     dir: u8,
     appearance: u32,
     /// Hash the VM appearance before parsing or encoding a changed view.
@@ -1231,7 +1253,7 @@ impl Vm {
                 Kind::Obj => 1,
                 _ => 2,
             };
-            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, name: String::new(), dir: 2, appearance: 0, app_json, hud: None });
+            rows.push(DrawRow { id, kind, x, y, z, visual_only: false, invisibility: 0, rank, flags, mouse_track: false, mouse_flags: 0, revision: 0, dir: 2, appearance: 0, app_json, hud: None });
         }
 
         unsupported |= hud::collect(self, client, appearances, &mut rows);
@@ -1241,7 +1263,6 @@ impl Vm {
         let cat = self.catalog_for(client);
         for row in &mut rows {
             row.invisibility = native_visibility(self, row.id, sym::INVISIBILITY);
-            row.name = self.view_name(row.id, cat).into_owned();
             if let Some(ty) = self.obj(row.id).map(|o| o.ty) {
                 let (mt, mf) = self.type_mouse_tracking(ty, &mut mouse_cache);
                 row.mouse_track = mt;
@@ -1286,18 +1307,23 @@ impl Vm {
         (perspective, see_invisible).hash(&mut h);
         (&mob_verbs, &client_verbs, client_mouse, tick_ms).hash(&mut h);
         (geometry, camera, mob.0, rows.len()).hash(&mut h);
-        for row in &rows {
+        let icon_size = self.world_icon_size();
+        icon_size.hash(&mut h);
+        for row in &mut rows {
             if row.kind == Kind::Turf {
                 self.obj(row.id).and_then(|o| o.loc).hash(&mut h);
-            } else if row.kind == Kind::Area {
-                self.obj(row.id).and_then(|o| o.vars.get_sym(light)).and_then(Value::as_num)
-                    .map(f32::to_bits).hash(&mut h);
             }
-            self.obj(row.id).and_then(|o| o.vars.get_sym(sym::VIS_FLAGS)).and_then(Value::as_num)
-                .map(f32::to_bits).hash(&mut h);
-            (row.id.0, row.x, row.y, row.z, row.visual_only, row.invisibility, row.rank, row.flags, row.name.as_str()).hash(&mut h);
-            row.hud.hash(&mut h);
-            row.app_json.as_bytes().hash(&mut h);
+            let obj = self.obj(row.id);
+            let vis = obj.and_then(|o| o.vars.get_sym(sym::VIS_FLAGS)).and_then(Value::as_num).map(f32::to_bits);
+            let luminosity = obj.filter(|_| row.kind == Kind::Area)
+                .and_then(|o| o.vars.get_sym(light)).and_then(Value::as_num).map(f32::to_bits);
+            let name = self.view_name(row.id, cat);
+            row.revision = foldhash::fast::FixedState::default().hash_one((
+                row.app_json.as_bytes(), name.as_ref(), row.mouse_track, row.mouse_flags,
+                row.invisibility, row.flags, &row.hud, vis, luminosity, icon_size,
+                row.kind == Kind::Area, row.id == mob,
+            ));
+            (row.id.0, row.x, row.y, row.z, row.visual_only, row.rank, row.revision).hash(&mut h);
             if let Some(tracks) = self.ext.animations.get(&row.id) {
                 animation_fingerprint(tracks).hash(&mut h);
             }
@@ -1311,6 +1337,7 @@ impl Vm {
             }
             return;
         }
+        let mut cached_rows = std::mem::take(&mut native.cached_rows);
         let mut palette = std::mem::take(&mut native.palette);
         let mut membership = std::mem::take(&mut native.images);
         let mut registered_verbs = std::mem::take(&mut native.verbs);
@@ -1351,7 +1378,7 @@ impl Vm {
             resources: self.ext.native_resources.as_deref(), palette: &mut palette,
             frames: &mut frames, layer_count: 0, unsupported: 0,
         };
-        let icon_size = self.world_icon_size();
+        let cat = self.catalog_for(client);
         let mut client_app = parse_appearance_with_defaults("{}", false, icon_size);
         client_app.layer = 0.0;
         client_app.mouse_track = client_mouse.0;
@@ -1386,79 +1413,104 @@ impl Vm {
         let mut attachments = particles::Attachments::default();
         let mut area_apps = std::collections::BTreeMap::new();
         for row in &mut rows {
-            let mut app = parse_appearance_with_defaults(&row.app_json, false, icon_size);
-            app.invisibility = row.invisibility;
-            app.vis_flags = self
-                .obj(row.id)
-                .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
-                .and_then(Value::as_num)
-                .unwrap_or(0.) as u16;
-            if let Some(hud) = &row.hud {
-                app.screen_loc.clone_from(&hud.screen_loc);
-                app.in_screen = true;
-            }
-            if row.kind == Kind::Area {
-                row.flags = 12;
-                app.luminosity = self
-                    .obj(row.id)
-                    .and_then(|o| o.vars.get_sym(light))
-                    .and_then(Value::as_num)
-                    .unwrap_or(1.0) as u8;
-            }
-            if row.invisibility != 0 {
-                row.flags &= !4;
-            }
-            app.mouse_track = row.mouse_track;
-            app.mouse_flags = row.mouse_flags;
-            row.dir = app.dir;
+            let key = (row.id, row.hud.is_some());
             let verbs: &[u16] = if row.id == mob { &mob_verb_ids } else { &[] };
-            row.appearance = encoder.appearance(&app, &row.name, row.flags, verbs);
-            let target = match row.kind {
-                Kind::Turf => visual::turf_reference(self, (row.x, row.y, row.z)).map(|id| (1, id)),
-                Kind::Mob => Some((3, row.id.0)),
-                Kind::Area => Some((4, row.id.0)),
-                k if k.is_movable() => Some((2, row.id.0)),
-                _ => None,
-            };
-            if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
-                let dir = if row.kind.is_movable() {
-                    u16::from(app.dir)
+            let revision = foldhash::fast::FixedState::default().hash_one((row.revision, verbs));
+            let animated = self.ext.animations.contains_key(&row.id);
+            if let Some(hit) = cached_rows.get_mut(&key).filter(|r| !animated && r.revision == revision) {
+                hit.used = true;
+                row.dir = hit.dir;
+                row.appearance = hit.appearance;
+                encoder.unsupported |= hit.unsupported;
+                for &id in &hit.pins { encoder.palette.used[id as usize] = true; }
+            } else {
+                let name = self.view_name(row.id, cat);
+                let mut app = parse_appearance_with_defaults(&row.app_json, false, icon_size);
+                app.invisibility = row.invisibility;
+                app.vis_flags = self
+                    .obj(row.id)
+                    .and_then(|o| o.vars.get_sym(sym::VIS_FLAGS))
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.) as u16;
+                if let Some(hud) = &row.hud {
+                    app.screen_loc.clone_from(&hud.screen_loc);
+                    app.in_screen = true;
+                }
+                if row.kind == Kind::Area {
+                    row.flags = 12;
+                    app.luminosity = self
+                        .obj(row.id)
+                        .and_then(|o| o.vars.get_sym(light))
+                        .and_then(Value::as_num)
+                        .unwrap_or(1.0) as u8;
+                }
+                if row.invisibility != 0 {
+                    row.flags &= !4;
+                }
+                app.mouse_track = row.mouse_track;
+                app.mouse_flags = row.mouse_flags;
+                row.dir = app.dir;
+                let previous = std::mem::take(&mut encoder.unsupported);
+                encoder.palette.recording = Some(Default::default());
+                row.appearance = encoder.appearance(&app, &name, row.flags, verbs);
+                let pins = encoder.palette.recording.take().unwrap();
+                // Dynamic particle and animation bindings still need per-view work.
+                if app.particles.is_none() && !animated && encoder.unsupported & OMIT_RESOURCES == 0 {
+                    cached_rows.insert(key, CachedNativeRow {
+                        revision, dir: row.dir, appearance: row.appearance, pins,
+                        unsupported: encoder.unsupported, used: true,
+                    });
                 } else {
-                    0
+                    cached_rows.remove(&key);
+                }
+                encoder.unsupported |= previous;
+                let target = match row.kind {
+                    Kind::Turf => visual::turf_reference(self, (row.x, row.y, row.z)).map(|id| (1, id)),
+                    Kind::Mob => Some((3, row.id.0)),
+                    Kind::Area => Some((4, row.id.0)),
+                    k if k.is_movable() => Some((2, row.id.0)),
+                    _ => None,
                 };
-                animations.track(
-                    &mut encoder,
-                    row.id,
-                    target,
-                    dir,
-                    tracks,
-                    &app,
-                    &row.name,
-                    row.flags,
-                    verbs,
-                );
-            }
-            if row.kind.is_movable() {
-                if let Some(p) = &app.particles {
-                    if let Some((body, partial)) =
-                        particles::definition(p, |path| encoder.slot(path))
-                    {
-                        if partial {
+                if let (Some(target), Some(tracks)) = (target, self.ext.animations.get(&row.id)) {
+                    let dir = if row.kind.is_movable() {
+                        u16::from(app.dir)
+                    } else {
+                        0
+                    };
+                    animations.track(
+                        &mut encoder,
+                        row.id,
+                        target,
+                        dir,
+                        tracks,
+                        &app,
+                        &name,
+                        row.flags,
+                        verbs,
+                    );
+                }
+                if row.kind.is_movable() {
+                    if let Some(p) = &app.particles {
+                        if let Some((body, partial)) =
+                            particles::definition(p, |path| encoder.slot(path))
+                        {
+                            if partial {
+                                encoder.unsupported |= OMIT_PARTICLES;
+                            }
+                            attachments.insert(
+                                (
+                                    if row.kind == Kind::Mob {
+                                        T_MOB_POSITION
+                                    } else {
+                                        T_OBJ_POSITION
+                                    },
+                                    row.id,
+                                ),
+                                body,
+                            );
+                        } else {
                             encoder.unsupported |= OMIT_PARTICLES;
                         }
-                        attachments.insert(
-                            (
-                                if row.kind == Kind::Mob {
-                                    T_MOB_POSITION
-                                } else {
-                                    T_OBJ_POSITION
-                                },
-                                row.id,
-                            ),
-                            body,
-                        );
-                    } else {
-                        encoder.unsupported |= OMIT_PARTICLES;
                     }
                 }
             }
@@ -1640,6 +1692,8 @@ impl Vm {
             nv.client_app_id = Some(client_app_id);
             nv.tick_ms = Some(tick_ms);
             palette.finish_view();
+            cached_rows.retain(|_, entry| std::mem::take(&mut entry.used));
+            nv.cached_rows = cached_rows;
             nv.palette = palette;
             nv.movables = current_movables;
             nv.screen = screen;
@@ -1706,6 +1760,15 @@ mod tests {
         assert_eq!(&same_tile[9..15], &[0,2, 42,0,0,0]);
         let home = frame(Camera { center: [5, 6, 1], reference: None, ..camera }, Some(camera)).unwrap();
         assert_eq!(&home[..10], &[0x0f, 4,0, 4,0, 5,0, 5,0, 1]);
+    }
+
+    #[test]
+    fn bloom_rgb_defaults_and_explicit_alpha() {
+        let app = parse_appearance(r#"{"filters":[{"type":"bloom","threshold":1193046},{"type":"bloom","threshold":1,"alpha":0}]}"#);
+        assert_eq!(app.filters[0].threshold_rgb, [0x12, 0x34, 0x56]);
+        assert_eq!(app.filters[0].alpha, 255);
+        assert_eq!(app.filters[1].threshold_rgb, [0, 0, 1]);
+        assert_eq!(app.filters[1].alpha, 0);
     }
 
     #[test]

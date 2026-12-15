@@ -1101,7 +1101,7 @@ mod tests {
         (
             "floors.dmi",
             0x639a797e,
-            include_bytes!("../../../examples/hello/icons/floors.dmi"),
+            include_bytes!("../../../crates/dmrun-protocol/tests/fixtures/stock-floor.dmi"),
         ),
         (
             "walls.dmi",

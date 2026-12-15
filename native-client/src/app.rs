@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::render::MapScalingMode;
 use crate::audio::{AudioEngine, AudioHost, BackgroundAudio};
 use crate::config::{
     AppConfig, FavoriteServer, SsoDomainSession, SsoProviderConfig, canonical_sso_domain_key,
@@ -21,11 +23,11 @@ use crate::protocol::{
     fetch_directory_with_fallback, normalize_directory_mirror_url, parse_address,
     probe_byond_status, spawn_session_with_binary_opt_in,
 };
-use crate::render::compositor::sanitize_gpu_preference;
+use crate::render::settings::{AntiAliasingExt, MapScalingExt, gpu_name, sanitize_gpu_preference};
 use crate::render::pipeline::GpuMemoryTier;
 use crate::render::{
     DISCRETE_GPU_MAX_OUTPUT_DIM, GpuBackendInfo, GpuContext, GraphicsPreset,
-    IGPU_MAX_OUTPUT_DIM, MapScalingMode, MegaAtlasStats, OccluderRect2D, ParticleEmitterDesc,
+    IGPU_MAX_OUTPUT_DIM, MegaAtlasStats, OccluderRect2D, ParticleEmitterDesc,
     PlaneSpec, PointLight2D, RenderGraphStats, RenderTelemetry, SceneExtras, WgpuCompositor,
 };
 use crate::scene::assets::{DEFAULT_ASSET_RAM_BYTES, LOW_VRAM_ASSET_RAM_BYTES};
@@ -682,315 +684,16 @@ impl WebLauncherState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CliCommand {
-    Help,
-    Version,
-    Run(LaunchOptions),
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LaunchOptions {
-    pub theme: Option<ThemeMode>,
-    pub initial_address: Option<String>,
-    /// Optional Studio persona requested via `dmrun://studio?tool=...` or `dmrun://studio/<tool>`.
-    pub initial_studio_persona: Option<String>,
-    pub initial_player: Option<String>,
-    /// Launch directly in dedicated Game Window mode (spawned by Launcher on Connect).
-    pub game_window: bool,
-    /// Optional explicit station display title for `--game-window`.
-    pub initial_title: Option<String>,
-    /// Read one JSON line with ephemeral `{session_token, player_name, title}` from stdin at startup.
-    pub session_stdin: bool,
-    /// True offscreen headless GPU mode: skips `winit::EventLoop` and creates ZERO OS windows.
-    pub headless_gpu: bool,
-    /// Fail immediately with an explicit error if the selected wgpu adapter is not a hardware `DiscreteGpu`.
-    pub require_discrete_gpu: bool,
-    /// Enable optional 2D Radiance Cascades Global Illumination at startup (`F8` toggles at runtime).
-    pub radiance_cascades: bool,
-    /// Run `N` real GPU-rendered frames, write telemetry JSON / optional PNG screenshot, and exit 0.
-    pub benchmark_frames: Option<u32>,
-    /// Output path for structured benchmark JSON telemetry report.
-    pub report_json: Option<PathBuf>,
-    /// Output path for GPU framebuffer PNG capture on the final benchmark frame.
-    pub screenshot_path: Option<PathBuf>,
-    /// Populate a high-density synthetic SS13 station scene (default 2,000 sprites + GPU particles + GI).
-    pub synthetic_scene: bool,
-    /// Sprite count for `--synthetic-scene` (default 2000).
-    pub synthetic_sprites: Option<usize>,
-    /// Active GPU compute particle slots for `--synthetic-scene` (default 2048).
-    pub synthetic_particles: Option<u32>,
-    /// Optional explicit offscreen viewport size `[width, height]` in headless/benchmark mode.
-    pub viewport_size: Option<[u32; 2]>,
-    /// Optional settle wait in milliseconds after receiving the first live view before measuring.
-    pub live_settle_ms: Option<u64>,
-    /// Optional verb/command strings sent once after connecting in automated headless/benchmark runs.
-    pub startup_commands: Vec<String>,
-    /// Automatically click any `observe=1` lobby link and confirm observe prompts (for headless SS13 station testing).
-    pub auto_observe: bool,
-    /// Render the AAA Launcher UI offscreen via `--headless-gpu` and save PNG to this path (zero OS windows).
-    pub launcher_screenshot: Option<PathBuf>,
-    /// Render the redesigned In-Game Workspace UI offscreen via `--headless-gpu` and save PNG to this path (zero OS windows).
-    pub workspace_screenshot: Option<PathBuf>,
-    /// Open the Account Sign-In modal automatically when rendering `--launcher-screenshot`.
-    pub open_auth_preview: bool,
-    /// Start the loopback HTTP/JSON Agent Control API (`127.0.0.1:<port>`) in headless GPU mode.
-    pub agent_api_port: Option<u16>,
-    /// Register OS `dmrun://` & `dmruns://` protocol handlers for the current user and exit 0.
-    pub register_protocol: bool,
-    /// Force legacy `winit` + `egui` interactive window host on Linux instead of `LinuxGtkOverlayHost`.
-    pub legacy_winit: bool,
-}
-
-/// Parse a `dmrun://studio` or `dmruns://studio` URI into a Studio persona string
-/// (`"atelier"`, `"atelier-dmi"`, `"atelier-gags"`, `"atelier-dmm"`, `"atelier-world"`, `"developer"`, `"operator"`,
-/// or `"overview"`). Returns `None` for normal server URLs (including `dmrun://studio:8380` or
-/// `dmrun://studio.example.com`).
-pub fn parse_studio_deep_link(input: &str) -> Option<String> {
-    let raw = input.trim();
-    if raw.len() < "dmrun://studio".len() {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if !(lower.starts_with("dmrun://") || lower.starts_with("dmruns://")) {
-        return None;
-    }
-    let parsed = url::Url::parse(raw).ok()?;
-    let host = parsed.host_str()?;
-    if !host.eq_ignore_ascii_case("studio") || parsed.port().is_some() {
-        return None;
-    }
-
-    let query_tool = parsed.query_pairs().find_map(|(k, v)| {
-        let key = k.trim();
-        if key.eq_ignore_ascii_case("tool") || key.eq_ignore_ascii_case("persona") {
-            let val = v.trim();
-            (!val.is_empty()).then(|| val.to_string())
-        } else {
-            None
-        }
-    });
-    let path_tool = parsed
-        .path_segments()
-        .and_then(|mut segs| segs.find(|s| !s.trim().is_empty()))
-        .map(|s| s.trim().to_string());
-
-    let raw_tool = query_tool.or(path_tool).unwrap_or_default();
-    Some(normalize_studio_deep_link_persona(&raw_tool).to_string())
-}
-
-fn normalize_studio_deep_link_persona(raw: &str) -> &'static str {
-    match raw
-        .trim()
-        .trim_start_matches('#')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "dmi" | "atelier-dmi" | "sprite" | "sprites" => "atelier-dmi",
-        "gags" | "atelier-gags" | "palette" => "atelier-gags",
-        "world" | "atelier-world" => "atelier-world",
-        "dmm" | "atelier-dmm" | "map" | "maps" => "atelier-dmm",
-        "dev" | "developer" | "code" => "developer",
-        "operator" | "tgs" | "fleet" | "server" => "operator",
-        "overview" | "home" => "overview",
-        "atelier" | "" => "atelier",
-        _ => "atelier",
-    }
-}
-
-impl LaunchOptions {
-    /// Returns true when this process should boot directly into a dedicated Game Window
-    /// rather than the standalone Launcher window.
-    pub fn is_game_window_mode(&self) -> bool {
-        self.game_window || self.initial_address.is_some() || self.synthetic_scene
-    }
-
-    pub fn parse_args<I, S>(args: I) -> Result<CliCommand, String>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut iter = args.into_iter().map(Into::into);
-        let mut opts = LaunchOptions::default();
-
-        while let Some(arg) = iter.next() {
-            match arg.as_str() {
-                "-h" | "--help" => return Ok(CliCommand::Help),
-                "-V" | "--version" => return Ok(CliCommand::Version),
-                "--connect" | "-c" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --connect".to_string())?;
-                    if let Some(persona) = parse_studio_deep_link(&val) {
-                        opts.initial_studio_persona = Some(persona);
-                    } else {
-                        opts.initial_address = Some(val);
-                    }
-                }
-                "--game-window" => {
-                    opts.game_window = true;
-                }
-                "--title" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --title".to_string())?;
-                    opts.initial_title = Some(val);
-                }
-                "--session-stdin" => {
-                    opts.session_stdin = true;
-                }
-                "--key" | "--name" | "-k" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --key".to_string())?;
-                    opts.initial_player = Some(val);
-                }
-                "--theme" => {
-                    opts.theme = Some(match iter.next().as_deref() {
-                        Some("dark") => ThemeMode::Dark,
-                        Some("light") => ThemeMode::Light,
-                        _ => return Err("--theme requires dark or light".into()),
-                    });
-                }
-                "--headless-gpu" => {
-                    opts.headless_gpu = true;
-                }
-                "--require-discrete-gpu" => {
-                    opts.require_discrete_gpu = true;
-                }
-                "--radiance-cascades" => {
-                    opts.radiance_cascades = true;
-                }
-                "--synthetic-scene" => {
-                    opts.synthetic_scene = true;
-                }
-                "--benchmark-frames" => {
-                    let raw = iter.next().unwrap_or_default();
-                    match raw.parse::<u32>() {
-                        Ok(n) if n > 0 => opts.benchmark_frames = Some(n),
-                        _ => {
-                            return Err(format!(
-                                "Invalid value for --benchmark-frames: '{raw}' (expected positive integer)"
-                            ));
-                        }
-                    }
-                }
-                "--synthetic-sprites" => {
-                    let raw = iter.next().unwrap_or_default();
-                    match raw.parse::<usize>() {
-                        Ok(n) if n > 0 => opts.synthetic_sprites = Some(n),
-                        _ => {
-                            return Err(format!("Invalid value for --synthetic-sprites: '{raw}'"));
-                        }
-                    }
-                }
-                "--synthetic-particles" => {
-                    let raw = iter.next().unwrap_or_default();
-                    match raw.parse::<u32>() {
-                        Ok(n) => opts.synthetic_particles = Some(n),
-                        _ => {
-                            return Err(format!(
-                                "Invalid value for --synthetic-particles: '{raw}'"
-                            ));
-                        }
-                    }
-                }
-                "--report-json" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --report-json".to_string())?;
-                    opts.report_json = Some(PathBuf::from(val));
-                }
-                "--screenshot" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --screenshot".to_string())?;
-                    opts.screenshot_path = Some(PathBuf::from(val));
-                }
-                "--viewport" => {
-                    let raw = iter.next().unwrap_or_default();
-                    if let Some((w, h)) = raw.split_once('x').or_else(|| raw.split_once('X')) {
-                        if let (Ok(wi), Ok(hi)) = (w.parse::<u32>(), h.parse::<u32>()) {
-                            if wi >= 64 && hi >= 64 {
-                                opts.viewport_size = Some([wi, hi]);
-                                continue;
-                            }
-                        }
-                    }
-                    return Err(format!(
-                        "Invalid value for --viewport: '{raw}' (expected WxH, e.g. 1280x800)"
-                    ));
-                }
-                "--wait-ms" => {
-                    let raw = iter.next().unwrap_or_default();
-                    match raw.parse::<u64>() {
-                        Ok(ms) => opts.live_settle_ms = Some(ms),
-                        Err(_) => {
-                            return Err(format!("Invalid value for --wait-ms: '{raw}'"));
-                        }
-                    }
-                }
-                "--command" => {
-                    let cmd = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --command".to_string())?;
-                    opts.startup_commands.push(cmd);
-                }
-                "--auto-observe" => {
-                    opts.auto_observe = true;
-                }
-                "--launcher-screenshot" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --launcher-screenshot".to_string())?;
-                    opts.launcher_screenshot = Some(PathBuf::from(val));
-                }
-                "--workspace-screenshot" => {
-                    let val = iter
-                        .next()
-                        .ok_or_else(|| "Missing value for --workspace-screenshot".to_string())?;
-                    opts.workspace_screenshot = Some(PathBuf::from(val));
-                }
-                "--open-auth-preview" => {
-                    opts.open_auth_preview = true;
-                }
-                "--agent-api" => {
-                    let raw = iter.next().unwrap_or_default();
-                    match raw.parse::<u16>() {
-                        Ok(port) => opts.agent_api_port = Some(port),
-                        Err(_) => {
-                            return Err(format!(
-                                "Invalid value for --agent-api: '{raw}' (expected TCP port 0..=65535)"
-                            ));
-                        }
-                    }
-                }
-                "--register-protocol" => {
-                    opts.register_protocol = true;
-                }
-                "--legacy-winit" => {
-                    opts.legacy_winit = true;
-                }
-                other
-                    if !other.starts_with('-')
-                        && opts.initial_address.is_none()
-                        && opts.initial_studio_persona.is_none() =>
-                {
-                    if let Some(persona) = parse_studio_deep_link(other) {
-                        opts.initial_studio_persona = Some(persona);
-                    } else {
-                        opts.initial_address = Some(other.to_string());
-                    }
-                }
-                other => {
-                    return Err(format!("Unknown argument: {other}"));
-                }
-            }
-        }
-
-        Ok(CliCommand::Run(opts))
-    }
-}
+mod cli;
+pub use cli::{CliCommand, LaunchOptions, parse_studio_deep_link};
+mod launcher_actions;
+mod replays;
+mod launcher_service;
+mod launcher_session;
+mod settings_bridge;
+mod inspector;
+#[cfg(all(target_os="linux",feature="webview"))]
+mod linux_gtk;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencySummary {
@@ -1065,262 +768,8 @@ impl BenchmarkDriver {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
-struct StageRectInfo {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    dpr: f64,
-    vw: f64,
-    vh: f64,
-    phys_x: i32,
-    phys_y: i32,
-    phys_w: u32,
-    phys_h: u32,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveStageButton {
-    button_num: i32,
-    button_name: &'static str,
-    start_x: f64,
-    start_y: f64,
-    start_logical: [f32; 2],
-    dragging: bool,
-    last_drag_ms: f64,
-    last_target: (u64, i32, i32, String),
-}
-
-#[derive(Debug, Clone)]
-struct StagePointerState {
-    hover_id: u64,
-    last_move_send_ms: f64,
-    last_move_sent: Option<(u64, i32, i32)>,
-    active_button: Option<ActiveStageButton>,
-    drag_ghost: Option<crate::scene::flatten::DragGhostState>,
-    popup_press: bool,
-    popup_menus_enabled: bool,
-    next_context_menu_req: u64,
-    last_click_ms: f64,
-    last_click_id: u64,
-    last_click_btn: i32,
-}
-
-impl StagePointerState {
-    /// Decide whether a `ClientPacket::MouseMove` should be emitted for `(id, ix, iy)`.
-    ///
-    /// Deduplicates identical `(id, ix, iy)` samples and paces HUD screen objects at 20 Hz
-    /// (`50.0 ms`) vs world atoms at 10 Hz (`100.0 ms`) so cursor motion never floods the
-    /// upstream TCP window on high-RTT links.
-    fn should_send_mouse_move(
-        &mut self,
-        id: u64,
-        ix: i32,
-        iy: i32,
-        is_hud: bool,
-        now_ms: f64,
-    ) -> bool {
-        if id == 0 {
-            return false;
-        }
-        let pos = (id, ix, iy);
-        if self.last_move_sent == Some(pos) {
-            return false;
-        }
-        let min_interval_ms = if is_hud { 50.0 } else { 100.0 };
-        if now_ms - self.last_move_send_ms < min_interval_ms {
-            return false;
-        }
-        self.last_move_send_ms = now_ms;
-        self.last_move_sent = Some(pos);
-        true
-    }
-
-    /// Record a non-drag click and emit BYOND-accurate `Click` (always) plus optional `DblClick`.
-    ///
-    /// In BYOND (and browsers), the second click of a double-click fires normal `Click` first
-    /// followed by `DblClick`. SS13's `/mob/proc/DblClickOn()` is a no-op that relies on `Click`
-    /// firing on every press, and double-click pairs reset after the second click so rapid 3rd/4th
-    /// clicks (e.g. syringe injections / drinking) are never swallowed.
-    #[allow(clippy::too_many_arguments)]
-    fn push_click_packets(
-        &mut self,
-        id: u64,
-        ix: i32,
-        iy: i32,
-        button_num: i32,
-        button_name: &'static str,
-        shift: bool,
-        ctrl: bool,
-        alt: bool,
-        sl: &str,
-        now_ms: f64,
-        actions: &mut Vec<WorkspaceAction>,
-    ) {
-        let is_double = id != 0
-            && id == self.last_click_id
-            && button_num == self.last_click_btn
-            && (now_ms - self.last_click_ms) <= 400.0;
-        if is_double {
-            self.last_click_ms = f64::NEG_INFINITY;
-            self.last_click_id = 0;
-            self.last_click_btn = -1;
-        } else {
-            self.last_click_ms = now_ms;
-            self.last_click_id = id;
-            self.last_click_btn = button_num;
-        }
-        actions.push(WorkspaceAction::SendPacket(ClientPacket::Click {
-            id,
-            ix,
-            iy,
-            button: button_name,
-            shift,
-            ctrl,
-            alt,
-            sl: sl.to_string(),
-            double: false,
-        }));
-        if is_double {
-            actions.push(WorkspaceAction::SendPacket(ClientPacket::Click {
-                id,
-                ix,
-                iy,
-                button: button_name,
-                shift,
-                ctrl,
-                alt,
-                sl: sl.to_string(),
-                double: true,
-            }));
-        }
-    }
-
-    /// Cancel any active pointer press (focus loss, Escape, `pointercancel`) by emitting a clean
-    /// `MouseUp` without synthesizing `Click` or `MouseDrop`.
-    fn cancel_active_button(&mut self, actions: &mut Vec<WorkspaceAction>) {
-        self.drag_ghost = None;
-        if let Some(active) = self.active_button.take() {
-            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
-                id: 0,
-                ix: 16,
-                iy: 16,
-                button: active.button_name,
-                shift: false,
-                ctrl: false,
-                alt: false,
-                sl: String::new(),
-            }));
-        }
-    }
-
-    /// Returns `true` when pointer travel exceeds the drag start threshold in BOTH CSS pixels and
-    /// BYOND logical pixels (`>= 5 px` at 1×, `>= 10 px` at 2×, `>= 15 px` at 3×), preventing tiny
-    /// high-DPI hand twitches during rapid shooting/clicking from swallowing `Click` into `MouseDrop`.
-    fn exceeds_drag_threshold(active: &ActiveStageButton, x: f64, y: f64, logical: [f32; 2]) -> bool {
-        let dist_css = (x - active.start_x).hypot(y - active.start_y);
-        let dist_logical =
-            f64::from((logical[0] - active.start_logical[0]).hypot(logical[1] - active.start_logical[1]));
-        dist_css > crate::scene::flatten::DRAG_START_THRESHOLD_PX
-            && dist_logical > crate::scene::flatten::DRAG_START_THRESHOLD_PX
-    }
-
-    /// Complete a matching button release with BYOND/Web-accurate packet ordering:
-    /// - Drag release: `MouseDrop` -> `MouseUp` (server looks up `mouse_down` during `MouseDrop`).
-    /// - Click release: `MouseUp` -> `Click` [-> `DblClick`] so SS13's `/client/MouseUp`
-    ///   `COMPONENT_CLIENT_MOUSEUP_INTERCEPT` (`automatic_fire`) cancels THIS click rather than
-    ///   leaving `click_intercept_time` dangling to swallow the next rapid click.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_button_up(
-        &mut self,
-        button: i32,
-        id: u64,
-        ix: i32,
-        iy: i32,
-        shift: bool,
-        ctrl: bool,
-        alt: bool,
-        sl: String,
-        now_ms: f64,
-        actions: &mut Vec<WorkspaceAction>,
-    ) {
-        if !self
-            .active_button
-            .as_ref()
-            .is_some_and(|active| active.button_num == button)
-        {
-            return;
-        }
-        self.drag_ghost = None;
-        let active = self.active_button.take().unwrap();
-        if active.dragging {
-            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseDrop {
-                id,
-                ix,
-                iy,
-                button: active.button_name,
-                shift,
-                ctrl,
-                alt,
-                sl: sl.clone(),
-            }));
-            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
-                id,
-                ix,
-                iy,
-                button: active.button_name,
-                shift,
-                ctrl,
-                alt,
-                sl,
-            }));
-        } else {
-            actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
-                id,
-                ix,
-                iy,
-                button: active.button_name,
-                shift,
-                ctrl,
-                alt,
-                sl: sl.clone(),
-            }));
-            self.push_click_packets(
-                id,
-                ix,
-                iy,
-                active.button_num,
-                active.button_name,
-                shift,
-                ctrl,
-                alt,
-                &sl,
-                now_ms,
-                actions,
-            );
-        }
-    }
-}
-
-impl Default for StagePointerState {
-    fn default() -> Self {
-        Self {
-            hover_id: 0,
-            last_move_send_ms: f64::NEG_INFINITY,
-            last_move_sent: None,
-            active_button: None,
-            drag_ghost: None,
-            popup_press: false,
-            popup_menus_enabled: true,
-            next_context_menu_req: 1,
-            last_click_ms: f64::NEG_INFINITY,
-            last_click_id: 0,
-            last_click_btn: -1,
-        }
-    }
-}
+mod stage_input;
+use stage_input::{ActiveStageButton, StagePointerState, StageRectInfo};
 
 /// Ensure a DMRun Studio URL carries `embed=1` in its query string while preserving `#hash`.
 fn ensure_embed_query_param(raw_url: &str) -> String {
@@ -1404,7 +853,7 @@ fn compute_hidpi_output_dims(
 
 /// Compute optimal offscreen `output_target` / `plane_targets` dimensions for a live viewport:
 /// - Renders at `1.0×` native logical resolution (`608×480` on 19×15) by default for
-///   `GraphicsPreset::Performance`, `GraphicsPreset::CrispPixel`, and `GpuMemoryTier::Low`
+///   `GraphicsPreset::Performance`, `GraphicsPreset::Original`, and `GpuMemoryTier::Low`
 ///   when `resolution_scale <= 1.0`, letting `fs_present_stage` upscale ONCE to the physical
 ///   swapchain with crisp Nearest / Sharp-Bilinear / Edge-Directed Pixel-Art AA.
 /// - Caps `Balanced` at `<= 1.5×` logical (`<= 960px` on 19×15) and `Ultra` at `<= 2.0×` logical
@@ -1441,10 +890,10 @@ pub fn compute_optimal_output_dims(
     };
 
     let base_mult = match (preset, memory_tier) {
-        (GraphicsPreset::Performance | GraphicsPreset::CrispPixel, _) | (_, GpuMemoryTier::Low) => {
+        (GraphicsPreset::Performance | GraphicsPreset::Original, _) | (_, GpuMemoryTier::Low) => {
             1.0
         }
-        (GraphicsPreset::Balanced, _) => 1.5_f32.min(stage_mult),
+        (GraphicsPreset::High | GraphicsPreset::Custom, _) => 1.5_f32.min(stage_mult),
         (GraphicsPreset::Ultra, _) => 2.0_f32.min(stage_mult),
     };
 
@@ -1943,7 +1392,12 @@ pub struct DmrunApp {
     pending_initial_reveal: Option<Instant>,
     initial_dark_frame_presented: bool,
     initial_webview_nav_completed: bool,
+    replay: crate::replay::Runtime,
     pending_reconnect: bool,
+    warm_rejoin: Option<crate::protocol::ws::RebootNotice>,
+    pending_round_reset: bool,
+    retry_at: Option<Instant>,
+    retry_count: u32,
     pending_open_launcher: bool,
     swapchain_dirty: bool,
     static_present_count: u8,
@@ -2178,7 +1632,12 @@ impl DmrunApp {
             pending_initial_reveal: None,
             initial_dark_frame_presented: false,
             initial_webview_nav_completed: false,
+            replay: Default::default(),
             pending_reconnect: false,
+            warm_rejoin: None,
+            pending_round_reset: false,
+            retry_at: None,
+            retry_count: 0,
             pending_open_launcher: false,
             swapchain_dirty: true,
             static_present_count: 0,
@@ -2712,6 +2171,17 @@ impl DmrunApp {
     /// monotonic wall clock `now_ms`, avoiding double-counting `server_wt + now_s * 10.0`.
     #[inline]
     fn current_time_ds(&self, now_ms: f64, now_s: f64) -> f64 {
+        if !self.replay.status.is_null() {
+            return self.server_wt
+                + if self.replay.status["playing"] == true {
+                    self.server_wt_anchor.map_or(0., |(_, ms)| {
+                        (now_ms - ms).max(0.) / 100.
+                            * self.replay.status["speed"].as_f64().unwrap_or(1.)
+                    })
+                } else {
+                    0.
+                };
+        }
         if let Some((wt, anchor_ms)) = self.server_wt_anchor {
             wt + (now_ms - anchor_ms).max(0.0) / 100.0
         } else {
@@ -2725,6 +2195,15 @@ impl DmrunApp {
         dt_sec: f64,
         now_s: f64,
     ) {
+        if std::mem::take(&mut self.pending_round_reset) {
+            compositor.reset_round();
+        }
+        if !self.replay.status.is_null() {
+            self.pending_clock_sync = None;
+            compositor
+                .anim_mut()
+                .sync_clock(self.current_time_ds(now_s * 1000., now_s), self.server_tl);
+        }
         if let Some((wt, tl, anchored_ms)) = self.pending_clock_sync.take() {
             compositor.sync_clock_at(wt, tl, anchored_ms);
         }
@@ -2739,7 +2218,7 @@ impl DmrunApp {
         for anim_pkt in self.pending_animates.drain(..) {
             compositor.anim_mut().apply_animate_packet(&anim_pkt);
         }
-        if !compositor.anim().is_wall_clock_anchored() {
+        if self.replay.status.is_null() && !compositor.anim().is_wall_clock_anchored() {
             compositor.advance_animation_clock(dt_sec);
         }
     }
@@ -3346,6 +2825,7 @@ impl DmrunApp {
                 },
             )
             .map_err(|e| format!("Failed starting loopback UiBridgeServer: {e}"))?;
+            bridge.set_acoustic_hud(self.config.audio.acoustic_hud);
             if let Some(ep) = self.active_endpoint.as_ref() {
                 let player = self
                     .last_connect_params
@@ -3429,6 +2909,16 @@ impl DmrunApp {
         title: String,
     ) {
         self.disconnect_inner(false);
+        self.start_session(endpoint, player_name, session_token, title);
+    }
+
+    fn start_session(
+        &mut self,
+        endpoint: ServerEndpoint,
+        player_name: String,
+        session_token: Option<String>,
+        title: String,
+    ) {
         self.last_disconnect_intentional = false;
         self.last_disconnect_suppressed = false;
         self.exit_confirm_pending = false;
@@ -3451,6 +2941,7 @@ impl DmrunApp {
             key: player_name.clone(),
             token: saved_name_token,
             session: session_token,
+            rejoin_from: self.warm_rejoin.and_then(|n| n.previous_boot),
             locale: self.config.locale.clone(),
             ..WsConnectOptions::default()
         };
@@ -3460,8 +2951,12 @@ impl DmrunApp {
             .set_http_origin(Some(endpoint.http_base.clone()));
         self.webview
             .set_http_origin(Some(endpoint.http_base.clone()));
-        self.assets
-            .attach_endpoint(self.rt.handle(), endpoint.clone());
+        if self.warm_rejoin.is_none() {
+            self.assets
+                .attach_endpoint(self.rt.handle(), endpoint.clone());
+        } else if let Some(bridge) = self.ui_bridge.as_ref() {
+            bridge.send_session_reset();
+        }
         self.audio
             .attach_endpoint(self.rt.handle(), endpoint.clone());
         let prefer_bin = match std::env::var("DMRUN_VIEW_BIN") {
@@ -4046,103 +3541,6 @@ impl DmrunApp {
         );
     }
 
-    fn graphics_preset_str(preset: GraphicsPreset) -> &'static str {
-        match preset {
-            GraphicsPreset::Performance => "performance",
-            GraphicsPreset::CrispPixel => "crisp_pixel",
-            GraphicsPreset::Balanced => "balanced",
-            GraphicsPreset::Ultra => "ultra",
-        }
-    }
-
-    fn current_display_refresh_hz(&self) -> Option<u32> {
-        let state = self.gpu_state.as_ref()?;
-        let monitor = state
-            .window
-            .current_monitor()
-            .or_else(|| state.window.primary_monitor())?;
-        let mhz = monitor.refresh_rate_millihertz()?;
-        let hz = (mhz + 500) / 1000;
-        (24..=1000).contains(&hz).then_some(hz)
-    }
-
-    fn push_settings_state(&self) {
-        let Some(bridge) = self.ui_bridge.as_ref() else {
-            return;
-        };
-        let gpu_adapter = if self.cached_gpu_info.adapter_name.is_empty() {
-            "Unknown GPU".to_string()
-        } else {
-            self.cached_gpu_info.adapter_name.clone()
-        };
-        let gpu_backend = if self.cached_gpu_info.backend.is_empty() {
-            "wgpu".to_string()
-        } else {
-            self.cached_gpu_info.backend.clone()
-        };
-        let gpu_device_type = if self.cached_gpu_info.device_type.is_empty() {
-            "Unknown".to_string()
-        } else {
-            self.cached_gpu_info.device_type.clone()
-        };
-        let system_theme = match self
-            .last_os_theme
-            .or_else(|| self.gpu_state.as_ref().and_then(|s| s.window.theme()))
-        {
-            Some(winit::window::Theme::Light) => "light",
-            _ => "dark",
-        };
-        let display_refresh_hz = self.current_display_refresh_hz();
-        let payload = serde_json::json!({
-            "t": "native_settings_state",
-            "themeMode": self.config.theme_mode.as_str(),
-            "systemTheme": system_theme,
-            "uiScale": self.config.ui_scale,
-            "locale": self.config.locale,
-            "playerName": self.config.player_name,
-            "preferBinaryView": self.config.prefer_binary_view,
-            "movementPrediction": self.config.movement_prediction,
-            "developerMode": self.config.developer_mode,
-            "render": {
-                "preset": Self::graphics_preset_str(self.config.render.preset),
-                "resolutionScale": self.config.render.resolution_scale,
-                "smoothCamera": self.config.render.smooth_camera,
-                "antiAliasing": self.config.render.anti_aliasing,
-                "fogOfWar": self.config.render.fog_of_war,
-                "radianceCascades": self.config.render.radiance_cascades,
-                "giIntensity": self.config.render.gi_intensity,
-                "vsync": self.config.render.vsync,
-                "maxFps": self.config.render.max_fps,
-                "mapScaling": self.config.render.map_scaling.as_str(),
-                "displayRefreshHz": display_refresh_hz,
-                "reducePlaneFilters": self.config.render.reduce_plane_filters,
-                "gpuPreference": sanitize_gpu_preference(&self.config.render.gpu_preference),
-            },
-            "audio": {
-                "muted": self.config.audio.muted,
-                "master": self.config.audio.master,
-                "music": self.config.audio.music,
-                "sfx": self.config.audio.sfx,
-                "ambience": self.config.audio.ambience,
-                "backgroundAudio": self.config.audio.background_audio.as_str(),
-                "spatialAcoustics": self.config.audio.spatial_acoustics,
-                "occlusionStrength": self.config.audio.occlusion_strength,
-                "reverbAmount": self.config.audio.reverb_amount,
-            },
-            "directoryMirrors": self.config.directory_mirrors,
-            "ssoProviders": self.config.sso_providers,
-            "backends": {
-                "audio": self.audio.backend_name(),
-                "webview": self.cached_webview_backend,
-                "gpu": gpu_adapter,
-                "gpuAdapter": gpu_adapter,
-                "gpuBackend": gpu_backend,
-                "gpuDeviceType": gpu_device_type,
-            },
-        });
-        bridge.send_settings_state(&payload);
-    }
-
     fn push_telemetry_if_enabled(
         &mut self,
         gpu_info: &GpuBackendInfo,
@@ -4224,4409 +3622,10 @@ impl DmrunApp {
         bridge.send_telemetry(&payload);
     }
 
-    fn init_web_launcher_if_needed(&mut self) {
-        if self.web_launcher.initialized {
-            return;
-        }
-        self.web_launcher.initialized = true;
-        let _ = self.web_launcher.ensure_local_identity(self.is_automated_run());
-        let dir = self.web_launcher.local_dir.clone();
-        self.web_launcher.scan_dir(dir);
-        self.web_launcher.detected_workspaces = detect_local_workspaces();
-        if self.config.studio_workspace.trim().is_empty() {
-            if let Some(first) = self.web_launcher.detected_workspaces.first() {
-                self.config.studio_workspace = first.path.clone();
-            }
-        }
-        if !self.is_automated_run() {
-            self.refresh_directory_async(None);
-            self.refresh_hub_auth_config_async();
-            self.refresh_studio_async(false);
-            if !self.updater_auto_checked && !self.launch_opts.is_game_window_mode() {
-                self.trigger_update_check(true);
-            }
-        }
-        self.web_launcher.dirty = true;
-    }
-
-    fn refresh_hub_auth_config_async(&mut self) {
-        let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-        let tx = self.web_launcher.bg_tx.clone();
-        self.rt.spawn_blocking(move || {
-            let result = HttpClient::new().hub_auth_config(&origins);
-            let _ = tx.send(WebLauncherBgMsg::HubAuthConfigLoaded { result });
-        });
-    }
-
-    fn refresh_directory_async(&mut self, preferred: Option<&str>) {
-        let (request, mirrors) = self.web_launcher.begin_directory_refresh(
-            &self.config.directory_mirrors,
-            preferred,
-        );
-        let tx = self.web_launcher.bg_tx.clone();
-        self.rt.spawn_blocking(move || {
-            let result = fetch_directory_with_fallback(&mirrors);
-            let _ = tx.send(WebLauncherBgMsg::Directory { request, result });
-        });
-    }
-
-    fn probe_server_async(&mut self, address: String) {
-        let trimmed = address.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        let request = self.web_launcher.begin_probe(&trimmed);
-        match parse_address(&trimmed) {
-            Ok(ParsedAddress::Dmrun(ep)) => {
-                let tx = self.web_launcher.bg_tx.clone();
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let status_res = http.fetch_status(&ep);
-                    let auth_cfg = http.fetch_auth_config(&ep).ok();
-                    let byond = auth_cfg
-                        .as_ref()
-                        .filter(|a| a.byond_native_enabled)
-                        .and_then(|a| a.byond_port)
-                        .and_then(|port| {
-                            let host = url::Url::parse(&ep.http_base)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_string))?;
-                            probe_byond_status(&host, port, Duration::from_secs(3)).ok()
-                        });
-                    let probe = match status_res {
-                        Ok((status, rtt)) => WebServerProbe {
-                            online: true,
-                            rtt_ms: Some(rtt.as_secs_f32() * 1000.0),
-                            error: None,
-                            status: Some(status),
-                            auth_config: auth_cfg,
-                            byond,
-                        },
-                        Err(err) => WebServerProbe {
-                            online: false,
-                            rtt_ms: None,
-                            error: Some(err),
-                            status: None,
-                            auth_config: auth_cfg,
-                            byond,
-                        },
-                    };
-                    let _ = tx.send(WebLauncherBgMsg::ServerProbe {
-                        request,
-                        address: trimmed,
-                        probe,
-                    });
-                });
-            }
-            Ok(ParsedAddress::Byond { host, port, .. }) => {
-                let tx = self.web_launcher.bg_tx.clone();
-                self.rt.spawn_blocking(move || {
-                    let probe = match probe_byond_status(&host, port, Duration::from_secs(3)) {
-                        Ok(info) => WebServerProbe {
-                            online: true,
-                            rtt_ms: Some(info.rtt_ms as f32),
-                            error: None,
-                            status: None,
-                            auth_config: None,
-                            byond: Some(info),
-                        },
-                        Err(err) => WebServerProbe {
-                            online: false,
-                            rtt_ms: None,
-                            error: Some(err),
-                            status: None,
-                            auth_config: None,
-                            byond: None,
-                        },
-                    };
-                    let _ = tx.send(WebLauncherBgMsg::ServerProbe {
-                        request,
-                        address: trimmed,
-                        probe,
-                    });
-                });
-            }
-            Err(err) => {
-                self.web_launcher.finish_probe(
-                    trimmed,
-                    request,
-                    WebServerProbe {
-                        online: false,
-                        rtt_ms: None,
-                        error: Some(err),
-                        status: None,
-                        auth_config: None,
-                        byond: None,
-                    },
-                );
-            }
-        }
-    }
-
-    fn refresh_studio_async(&mut self, remote: bool) {
-        self.web_launcher.detected_workspaces = detect_local_workspaces();
-        let ws = self.resolve_studio_workspace("");
-        let tx = self.web_launcher.bg_tx.clone();
-        self.rt.spawn_blocking(move || {
-            let counts = scan_workspace_assets(&ws);
-            let _ = tx.send(WebLauncherBgMsg::WorkspaceAssets(counts));
-        });
-
-        self.web_launcher.studio_remote_mode = remote;
-        let target = if remote {
-            let url = self.config.studio_remote_url.trim().to_string();
-            if url.is_empty() {
-                None
-            } else {
-                Some((url, self.config.studio_remote_token.trim().to_string()))
-            }
-        } else {
-            self.studio_bridge
-                .lock()
-                .endpoint()
-                .map(|ep| (ep.base_url.clone(), ep.token.clone()))
-        };
-
-        if let Some((base_url, token)) = target {
-            self.web_launcher.studio_fleet_loading = true;
-            self.web_launcher.studio_fleet_error = None;
-            let tx2 = self.web_launcher.bg_tx.clone();
-            self.rt.spawn_blocking(move || {
-                let result = probe_studio_instances(&base_url, &token);
-                let _ = tx2.send(WebLauncherBgMsg::StudioInstances { remote, result });
-            });
-        } else {
-            self.web_launcher.studio_fleet_loading = false;
-            self.web_launcher.studio_fleet_error = None;
-            self.web_launcher.studio_instances.clear();
-        }
-        self.web_launcher.dirty = true;
-    }
-
-    fn push_launcher_state(&mut self) {
-        let Some(bridge) = self.ui_bridge.as_ref() else {
-            return;
-        };
-        let is_zh = UiLocale::from_code(&self.config.locale).is_zh();
-        let servers_json = self.web_launcher.directory_servers_json();
-        let mirrors_json: Vec<serde_json::Value> = self
-            .web_launcher
-            .discovered_mirrors
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "url": m.url,
-                    "operator": m.operator,
-                    "region": m.region,
-                    "lastVerifiedMs": m.last_verified_ms,
-                })
-            })
-            .collect();
-
-        let mut probes_map = serde_json::Map::new();
-        for (addr, probe) in &self.web_launcher.probes {
-            let auth_cfg = probe.auth_config.as_ref().map(|a| {
-                let sso = a.sso.as_ref().map(|s| {
-                    serde_json::json!({
-                        "enabled": s.enabled,
-                        "providerId": s.provider_id,
-                        "domain": s.domain,
-                        "entryUrl": s.entry_url,
-                        "loginUrl": s.login_url,
-                        "label": s.label,
-                        "labelEn": s.label_en,
-                    })
-                });
-                let passport_hub = a.passport_hub.as_ref().map(|p| {
-                    serde_json::json!({
-                        "enabled": p.enabled,
-                        "issuer": p.issuer,
-                        "url": p.url,
-                    })
-                });
-                serde_json::json!({
-                    "mode": a.mode,
-                    "pubkeyAuth": a.pubkey_auth,
-                    "allowGuest": a.allow_guest,
-                    "mailEnabled": a.mail_enabled,
-                    "mailAvailable": a.mail_available,
-                    "byondNativeEnabled": a.byond_native_enabled,
-                    "byondPort": a.byond_port,
-                    "sso": sso,
-                    "passportHub": passport_hub,
-                })
-            });
-            let byond = probe.byond.as_ref().map(|b| {
-                serde_json::json!({
-                    "version": b.version,
-                    "players": b.players,
-                    "mode": b.mode,
-                    "rttMs": b.rtt_ms,
-                })
-            });
-            let mut obj = serde_json::json!({
-                "online": probe.online,
-                "rttMs": probe.rtt_ms,
-                "error": probe.error,
-                "authConfig": auth_cfg,
-                "byond": byond,
-            });
-            probe.append_status(&mut obj);
-            let trimmed = addr.trim_end_matches('/');
-            if !trimmed.is_empty() && trimmed != addr.as_str() {
-                probes_map.insert(trimmed.to_string(), obj.clone());
-            }
-            probes_map.insert(addr.clone(), obj);
-        }
-
-        let mut sessions_map = serde_json::Map::new();
-        for (base, tok) in &self.config.session_tokens {
-            if !tok.trim().is_empty() {
-                sessions_map.insert(base.clone(), serde_json::Value::Bool(true));
-                let trimmed = base.trim_end_matches('/');
-                if !trimmed.is_empty() && trimmed != base.as_str() {
-                    sessions_map.insert(trimmed.to_string(), serde_json::Value::Bool(true));
-                }
-            }
-        }
-
-        let sso_pending = self
-            .web_launcher
-            .sso
-            .as_ref()
-            .map(|(addr, provider_id, _)| {
-                serde_json::json!({
-                    "address": addr,
-                    "providerId": provider_id,
-                })
-            });
-
-        let hub_account = self
-            .config
-            .hub_passport
-            .as_deref()
-            .and_then(decode_hub_passport_summary)
-            .map(|s| {
-                serde_json::json!({
-                    "sub": s.sub,
-                    "key": s.key,
-                    "ckey": s.ckey,
-                    "email": s.email,
-                    "emailVerified": s.email_verified,
-                    "byondCkey": s.byond_ckey,
-                    "byondDisplayKey": s.byond_display_key,
-                    "byondVerified": s.byond_verified,
-                    "hasDmrunAccount": s.has_dmrun_account,
-                    "exp": s.exp,
-                })
-            });
-
-        let hub_byond_pending = self.web_launcher.hub_byond_pending.as_ref().map(|p| {
-            serde_json::json!({
-                "sessionId": p.session_id,
-                "mode": p.mode,
-                "byondUrl": p.byond_url,
-                "hubOrigin": p.hub_origin,
-                "address": p.target_address,
-            })
-        });
-
-        let hub_external_providers: Vec<serde_json::Value> = self
-            .web_launcher
-            .hub_external_providers
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "id": p.id,
-                    "label": p.label,
-                    "labelEn": p.label_en,
-                    "protocol": p.protocol,
-                    "iconUrl": p.icon_url,
-                })
-            })
-            .collect();
-
-        let hub_external_pending = self.web_launcher.hub_external_pending.as_ref().map(|p| {
-            serde_json::json!({
-                "sessionId": p.session_id,
-                "providerId": p.provider_id,
-                "mode": p.mode,
-                "authorizeUrl": p.authorize_url,
-                "hubOrigin": p.hub_origin,
-                "address": p.target_address,
-            })
-        });
-
-        let sso_domains: Vec<serde_json::Value> = self
-            .config
-            .sso_domain_sessions
-            .values()
-            .map(|d| {
-                serde_json::json!({
-                    "domainKey": d.domain_key,
-                    "providerId": d.provider_id,
-                    "label": d.label,
-                    "labelEn": d.label_en,
-                    "key": d.key,
-                    "ckey": d.ckey,
-                    "lastVerifiedAt": d.last_verified_at,
-                    "stations": d.stations,
-                })
-            })
-            .collect();
-
-        let local_entries: Vec<serde_json::Value> = self
-            .web_launcher
-            .local_entries
-            .iter()
-            .map(|(name, path, is_dir)| {
-                serde_json::json!({
-                    "name": name,
-                    "path": path,
-                    "isDir": is_dir,
-                })
-            })
-            .collect();
-        let running_dme = self.web_launcher.running_dme.as_ref().map(|r| {
-            serde_json::json!({
-                "path": r.path,
-                "httpUrl": r.http_url,
-                "pid": r.pid,
-            })
-        });
-
-        let studio_avail = probe_studio_availability();
-        let detected_ws: Vec<serde_json::Value> = self
-            .web_launcher
-            .detected_workspaces
-            .iter()
-            .map(|w| {
-                serde_json::json!({
-                    "label": w.label,
-                    "path": w.path,
-                    "hasDme": w.has_dme,
-                })
-            })
-            .collect();
-        let instances_json: Vec<serde_json::Value> = self
-            .web_launcher
-            .studio_instances
-            .iter()
-            .map(|i| {
-                serde_json::json!({
-                    "id": i.id,
-                    "name": i.name,
-                    "state": i.state,
-                    "online": i.online,
-                    "branch": i.branch,
-                    "commit": i.commit,
-                    "players": i.players,
-                    "httpPort": i.http_port,
-                    "connectUrl": i.connect_url,
-                    "pendingDeploy": i.pending_deploy,
-                    "activeTestMerges": i.active_test_merges,
-                })
-            })
-            .collect();
-
-        let mut payload = serde_json::json!({
-            "t": "launcher_state",
-            "version": env!("CARGO_PKG_VERSION"),
-            "presetBrand": {
-                "name": self.config.preset_brand.name,
-                "tagline": self.config.preset_brand.tagline,
-                "heroBanner": self.config.preset_brand.hero_banner,
-            },
-            "favorites": self.config.favorites,
-            "recentAddresses": self.config.recent_addresses,
-            "directory": {
-                "loading": self.web_launcher.directory_loading,
-                "activeMirror": self.web_launcher.directory_active_mirror,
-                "error": self.web_launcher.directory_error,
-                "servers": servers_json,
-                "discoveredMirrors": mirrors_json,
-            },
-            "probes": probes_map,
-            "sessions": sessions_map,
-            "ssoPending": sso_pending,
-            "ssoDomains": sso_domains,
-            "hubAccount": hub_account,
-            "hubByondPending": hub_byond_pending,
-            "hubExternalProviders": hub_external_providers,
-            "hubExternalPending": hub_external_pending,
-            "localIdentityFingerprint": self.web_launcher.local_identity.as_ref().map(|id| id.fingerprint()),
-            "local": {
-                "dir": self.web_launcher.local_dir.display().to_string(),
-                "entries": local_entries,
-                "error": self.web_launcher.local_error,
-                "runningDme": running_dme,
-            },
-            "studio": {
-                "workspace": self.config.studio_workspace,
-                "remoteUrl": self.config.studio_remote_url,
-                "remoteTokenSet": !self.config.studio_remote_token.trim().is_empty(),
-                "detectedWorkspaces": detected_ws,
-                "assetCounts": {
-                    "dmi": self.web_launcher.workspace_assets.dmi_files,
-                    "dmm": self.web_launcher.workspace_assets.dmm_files,
-                    "dme": self.web_launcher.workspace_assets.dme_files,
-                    "gags": self.web_launcher.workspace_assets.gags_json_files,
-                    "truncated": self.web_launcher.workspace_assets.truncated,
-                },
-                "ready": studio_avail.ready,
-                "engineAvailable": studio_avail.engine_ready,
-                "enginePath": studio_avail.engine_path,
-                "studioDistAvailable": studio_avail.web_ready,
-                "webDir": studio_avail.web_dir,
-                "availabilityMessage": studio_avail.friendly_error(is_zh),
-                "vscodeExtPath": discover_vscode_extension_path().map(|p| p.display().to_string()),
-                "fleet": {
-                    "remote": self.web_launcher.studio_remote_mode,
-                    "loading": self.web_launcher.studio_fleet_loading,
-                    "error": self.web_launcher.studio_fleet_error,
-                    "instances": instances_json,
-                },
-            },
-        });
-        if let Some((target, path, seq)) = self.web_launcher.last_picked_path.as_ref() {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "pickedPath".to_string(),
-                    serde_json::json!({
-                        "target": target,
-                        "path": path,
-                        "seq": seq,
-                    }),
-                );
-            }
-        }
-        if let Some(tab) = self.initial_launcher_tab.clone() {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("initialTab".to_string(), serde_json::Value::String(tab));
-            }
-            if bridge.is_shell_ready() {
-                self.initial_launcher_tab = None;
-            }
-        }
-        bridge.send_launcher_state(&payload);
-        self.web_launcher.dirty = false;
-    }
-
-    fn poll_web_launcher_bg(&mut self) {
-        self.web_launcher.poll_running_dme();
-
-        if let Some(quit_at) = self.updater_quit_at {
-            if Instant::now() >= quit_at {
-                self.updater_quit_at = None;
-                self.updater_exiting = true;
-                self.pending_quit = true;
-            }
-        }
-
-        // Fallback trigger for `dmrun://studio` deep links in legacy winit mode without UiBridge.
-        if self.ui_bridge.is_none() && !self.is_automated_run() {
-            if let Some(persona) = self.pending_studio_deep_link.take() {
-                let ws = self.config.studio_workspace.clone();
-                self.handle_open_studio(persona, ws, String::new(), String::new(), true);
-            }
-        }
-
-        // Poll pending desktop SSO callback listener.
-        let sso_callback = if let Some((_, _, listener)) = self.web_launcher.sso.as_ref() {
-            match listener.receiver.try_recv() {
-                Ok(cb) => Some(Ok(cb)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            }
-        } else {
-            None
-        };
-        if let Some(res) = sso_callback {
-            let (addr, provider_id, _) = self.web_launcher.sso.take().expect("sso checked");
-            let locale = UiLocale::from_code(&self.config.locale);
-            match res {
-                Ok(cb) => {
-                    // Plan A: Hub External Community SSO callback delivering a global `dmrp1.*` Passport!
-                    let passport_candidate = cb
-                        .passport
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| s.starts_with("dmrp1."))
-                        .or_else(|| {
-                            (cb.kind.as_deref() == Some("hub_passport"))
-                                .then_some(cb.token.trim())
-                                .filter(|s| s.starts_with("dmrp1."))
-                        })
-                        .map(str::to_string);
-                    if let Some(passport_trimmed) = passport_candidate {
-                        self.web_launcher.cancel_hub_external_pending();
-                        let decoded = decode_hub_passport_summary(&passport_trimmed);
-                        let key_trimmed = decoded
-                            .as_ref()
-                            .map(|d| d.key.clone())
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| cb.key.trim().to_string());
-                        let _ = self.mutate_config_persisted(|cfg| {
-                            cfg.hub_passport = Some(passport_trimmed.clone());
-                            if !key_trimmed.is_empty()
-                                && (cfg.player_name.trim().is_empty()
-                                    || cfg.player_name.trim().eq_ignore_ascii_case("Spaceman"))
-                            {
-                                cfg.player_name = key_trimmed.clone();
-                            }
-                        });
-                        let ok_msg = format!(
-                            "{} {}",
-                            locale.tr("DMRun 全局通行证登录成功：", "Signed in to DMRun Passport as:"),
-                            if !key_trimmed.is_empty() {
-                                key_trimmed.as_str()
-                            } else {
-                                self.config.player_name.as_str()
-                            }
-                        );
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&addr, &ok_msg, false, None);
-                        }
-                        self.emit_toast(ok_msg, ToastSeverity::Success, 4.0);
-                        self.push_settings_state();
-                        self.web_launcher.dirty = true;
-                        self.push_launcher_state();
-
-                        let exchange_target = if !addr.trim().is_empty() {
-                            addr.trim().to_string()
-                        } else if let Some(pending) = self.pending_launch.as_ref() {
-                            pending.http_base.clone()
-                        } else {
-                            String::new()
-                        };
-                        if !exchange_target.is_empty() {
-                            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&exchange_target) {
-                                let explicitly_disabled = self
-                                    .lookup_server_probe(&exchange_target, &ep.http_base)
-                                    .and_then(|p| p.auth_config.as_ref())
-                                    .is_some_and(|a| {
-                                        !a.passport_hub.as_ref().is_some_and(|ph| ph.enabled)
-                                    });
-                                if !explicitly_disabled {
-                                    let tx = self.web_launcher.bg_tx.clone();
-                                    let addr_clone = exchange_target;
-                                    let passport_clone = passport_trimmed.clone();
-                                    self.rt.spawn_blocking(move || {
-                                        let http = HttpClient::new();
-                                        let res = http
-                                            .auth_passport_exchange(&ep, &passport_clone)
-                                            .map(|s| (s.key, s.session_token));
-                                        let _ = tx.send(WebLauncherBgMsg::HubPassportExchanged {
-                                            address: addr_clone,
-                                            result: res,
-                                        });
-                                    });
-                                }
-                            }
-                        }
-                        self.web_launcher.dirty = true;
-                    } else {
-                        let raw_base = if !cb.server_address.trim().is_empty() {
-                        cb.server_address.trim()
-                    } else {
-                        addr.trim()
-                    };
-                    let base = match parse_address(raw_base) {
-                        Ok(ParsedAddress::Dmrun(ep)) => ep.http_base,
-                        _ => raw_base.to_string(),
-                    };
-                    let token = cb.token.trim().to_string();
-                    let key = cb.key.trim().to_string();
-                    let ckey = cb.ckey.trim().to_string();
-                    // Plan B: Record verified Community SSO domain session so sibling servers
-                    // under the same SSO provider/origin can auto-reuse without popping up login.
-                    let domain_meta =
-                        self.resolve_sso_domain_for_server(&addr, &base, &provider_id);
-                    let norm_station = normalize_http_base_key(&base);
-                    let verified_now = now_unix_secs();
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        if !token.is_empty() {
-                            cfg.session_tokens.insert(base.clone(), token.clone());
-                        }
-                        if !key.is_empty() {
-                            cfg.player_name = key.clone();
-                        }
-                        if !token.is_empty() {
-                            if let Some((domain_key, pid, label, label_en)) = domain_meta {
-                                let entry = cfg
-                                    .sso_domain_sessions
-                                    .entry(domain_key.clone())
-                                    .or_insert_with(|| SsoDomainSession {
-                                        domain_key: domain_key.clone(),
-                                        provider_id: pid.clone(),
-                                        label: label.clone(),
-                                        label_en: label_en.clone(),
-                                        key: String::new(),
-                                        ckey: String::new(),
-                                        last_verified_at: verified_now,
-                                        stations: Vec::new(),
-                                    });
-                                entry.provider_id = pid;
-                                if !label.is_empty() {
-                                    entry.label = label;
-                                }
-                                if label_en.is_some() {
-                                    entry.label_en = label_en;
-                                }
-                                if !key.is_empty() {
-                                    entry.key = key.clone();
-                                }
-                                if !ckey.is_empty() {
-                                    entry.ckey = ckey.clone();
-                                }
-                                entry.last_verified_at = verified_now;
-                                if !norm_station.is_empty()
-                                    && !entry
-                                        .stations
-                                        .iter()
-                                        .any(|s| s.eq_ignore_ascii_case(&norm_station))
-                                {
-                                    entry.stations.push(norm_station.clone());
-                                }
-                            }
-                        }
-                    });
-                    let msg = format!(
-                        "{} {}",
-                        locale.tr("登录成功：", "Signed in as:"),
-                        self.config.player_name
-                    );
-                    self.push_settings_state();
-                    self.web_launcher.dirty = true;
-                    self.push_launcher_state();
-                    let effective_player = if !key.is_empty() {
-                        key.clone()
-                    } else {
-                        self.config.player_name.clone()
-                    };
-                    let resumed = !token.is_empty()
-                        && self.complete_pending_launch_if_matching(
-                            &base,
-                            &effective_player,
-                            &token,
-                            &msg,
-                        );
-                    if !resumed {
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            if !token.is_empty() {
-                                bridge.send_launcher_auth_success_close(&addr, &msg);
-                            } else {
-                                bridge.send_launcher_auth_feedback(&addr, &msg, false, None);
-                            }
-                        }
-                        self.toasts.push(msg, ToastSeverity::Success, 4.0);
-                    }
-                    }
-                }
-                Err(()) => {
-                    let msg = locale
-                        .tr(
-                            "浏览器登录回调已超时或取消。",
-                            "Browser sign-in timed out or was cancelled.",
-                        )
-                        .to_string();
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(&addr, &msg, true, None);
-                    }
-                }
-            }
-            self.web_launcher.dirty = true;
-        }
-
-        while let Ok(msg) = self.web_launcher.bg_rx.try_recv() {
-            let locale = UiLocale::from_code(&self.config.locale);
-            match msg {
-                WebLauncherBgMsg::Directory { request, result } => {
-                    self.web_launcher.finish_directory_refresh(request, result);
-                }
-                WebLauncherBgMsg::ServerProbe {
-                    request,
-                    address,
-                    probe,
-                } => self.web_launcher.finish_probe(address, request, probe),
-                WebLauncherBgMsg::LaunchPreflight {
-                    address,
-                    http_base,
-                    player_name,
-                    title,
-                    auth_config,
-                    reachable,
-                } => {
-                    let norm_key = normalize_http_base_key(&http_base);
-                    if self
-                        .launch_preflight_in_flight
-                        .as_ref()
-                        .is_some_and(|(k, _)| k == &norm_key)
-                    {
-                        self.launch_preflight_in_flight = None;
-                    }
-                    let is_loopback_probe = is_loopback_http_url(&http_base);
-                    if let Some(existing) = self.web_launcher.probes.get_mut(&http_base) {
-                        if is_loopback_probe {
-                            existing.online = reachable;
-                            existing.auth_config = auth_config;
-                            self.web_launcher.dirty = true;
-                        } else if existing.auth_config.is_none() && auth_config.is_some() {
-                            existing.auth_config = auth_config;
-                            self.web_launcher.dirty = true;
-                        }
-                    } else {
-                        self.web_launcher.probes.insert(
-                            http_base.clone(),
-                            WebServerProbe {
-                                online: reachable,
-                                rtt_ms: None,
-                                error: None,
-                                status: None,
-                                auth_config,
-                                byond: None,
-                            },
-                        );
-                        self.web_launcher.dirty = true;
-                    }
-                    if self.web_launcher.dirty {
-                        self.push_launcher_state();
-                    }
-                    self.launch_game_with_hub_passport_inner(
-                        &address,
-                        player_name.as_deref(),
-                        None,
-                        title.as_deref(),
-                        false,
-                    );
-                }
-                WebLauncherBgMsg::PathPicked {
-                    target,
-                    port,
-                    lenient,
-                    result,
-                } => match result {
-                    Ok(None) => {}
-                    Err(err) => {
-                        self.emit_toast(err, ToastSeverity::Warning, 5.0);
-                    }
-                    Ok(Some(picked_path)) => {
-                        let picked_str = picked_path.display().to_string();
-                        self.web_launcher.picked_path_seq =
-                            self.web_launcher.picked_path_seq.wrapping_add(1).max(1);
-                        let seq = self.web_launcher.picked_path_seq;
-                        match target.as_str() {
-                            "studio_workspace" => {
-                                let ws_clone = picked_str.clone();
-                                let _ = self.mutate_config_persisted(|cfg| {
-                                    cfg.studio_workspace = ws_clone;
-                                });
-                                self.web_launcher.last_picked_path =
-                                    Some((target, picked_str, seq));
-                                self.refresh_studio_async(false);
-                                self.push_launcher_state();
-                            }
-                            "local_dir" => {
-                                self.web_launcher.scan_dir(picked_path);
-                                self.web_launcher.last_picked_path =
-                                    Some((target, picked_str, seq));
-                                self.push_launcher_state();
-                            }
-                            "local_dme" => {
-                                if let Some(parent) = picked_path.parent() {
-                                    self.web_launcher.scan_dir(parent.to_path_buf());
-                                }
-                                self.web_launcher.last_picked_path =
-                                    Some((target, picked_str.clone(), seq));
-                                self.start_local_dme(&picked_str, port, lenient, &[]);
-                                self.push_launcher_state();
-                            }
-                            _ => {}
-                        }
-                    }
-                },
-                WebLauncherBgMsg::AuthDone { address, result } => match result {
-                    Ok((key, token)) => {
-                        let ep_base = parse_address(&address).ok().and_then(|p| match p {
-                            ParsedAddress::Dmrun(ep) => Some(ep.http_base),
-                            _ => None,
-                        });
-                        let token_trimmed = token.trim().to_string();
-                        let key_trimmed = key.trim().to_string();
-                        let _ = self.mutate_config_persisted(|cfg| {
-                            if let Some(base) = ep_base.as_ref() {
-                                if !token_trimmed.is_empty() {
-                                    cfg.session_tokens
-                                        .insert(base.clone(), token_trimmed.clone());
-                                }
-                            }
-                            if !key_trimmed.is_empty() {
-                                cfg.player_name = key_trimmed.clone();
-                            }
-                        });
-                        let ok_msg = format!(
-                            "{} {}",
-                            locale.tr("认证成功：", "Authenticated as:"),
-                            self.config.player_name
-                        );
-                        self.push_settings_state();
-                        self.web_launcher.dirty = true;
-                        self.push_launcher_state();
-                        let auth_base = ep_base.as_deref().unwrap_or(&address);
-                        let effective_player = if !key_trimmed.is_empty() {
-                            key_trimmed.clone()
-                        } else {
-                            self.config.player_name.clone()
-                        };
-                        let resumed = !token_trimmed.is_empty()
-                            && self.complete_pending_launch_if_matching(
-                                auth_base,
-                                &effective_player,
-                                &token_trimmed,
-                                &ok_msg,
-                            );
-                        if !resumed {
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                if !token_trimmed.is_empty() {
-                                    bridge.send_launcher_auth_success_close(&address, &ok_msg);
-                                } else {
-                                    bridge.send_launcher_auth_feedback(
-                                        &address, &ok_msg, false, None,
-                                    );
-                                }
-                            }
-                            self.toasts.push(ok_msg, ToastSeverity::Success, 4.0);
-                        }
-                    }
-                    Err(err) => {
-                        let nice = crate::ui::launcher::localize_launcher_auth_error(locale, &err);
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &nice, true, None);
-                        }
-                        self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                    }
-                },
-                WebLauncherBgMsg::CodeSent { address, result } => match result {
-                    Ok(()) => {
-                        let msg = locale
-                            .tr("验证码已发送至邮箱。", "Verification code sent to your email.")
-                            .to_string();
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &msg, false, Some(60));
-                        }
-                        self.emit_toast(msg, ToastSeverity::Success, 4.0);
-                    }
-                    Err(err) => {
-                        let nice = crate::ui::launcher::localize_launcher_auth_error(locale, &err);
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &nice, true, None);
-                        }
-                        self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                    }
-                },
-                WebLauncherBgMsg::PasswordReset { address, result } => match result {
-                    Ok(()) => {
-                        let msg = locale
-                            .tr("密码已重置，请使用新密码登录。", "Password reset; you can sign in now.")
-                            .to_string();
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &msg, false, None);
-                        }
-                        self.emit_toast(msg, ToastSeverity::Success, 4.0);
-                    }
-                    Err(err) => {
-                        let nice = crate::ui::launcher::localize_launcher_auth_error(locale, &err);
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &nice, true, None);
-                        }
-                        self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                    }
-                },
-                WebLauncherBgMsg::HubByondStarted {
-                    target_address,
-                    cancel,
-                    result,
-                } => {
-                    if cancel.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if self
-                        .web_launcher
-                        .hub_byond_starting_cancel
-                        .as_ref()
-                        .is_some_and(|c| Arc::ptr_eq(c, &cancel))
-                    {
-                        self.web_launcher.hub_byond_starting_cancel = None;
-                    }
-                    match result {
-                        Ok(started) => {
-                            if !self.is_automated_run() {
-                                if let Err(err) = Self::open_external_url(&started.byond_url) {
-                                    tracing::warn!(
-                                        "open_external_url({}) failed: {err}",
-                                        started.byond_url
-                                    );
-                                }
-                            }
-                            self.web_launcher.hub_byond_pending = Some(HubByondPendingState {
-                                hub_origin: started.hub_origin,
-                                session_id: started.session_id,
-                                mode: started.mode,
-                                byond_url: started.byond_url,
-                                target_address: target_address.clone(),
-                                cancel,
-                            });
-                            let msg = locale
-                                .tr(
-                                    "已唤起 BYOND DreamSeeker，请在客户端中完成验证…",
-                                    "Launched BYOND DreamSeeker; waiting for verification...",
-                                )
-                                .to_string();
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(
-                                    &target_address,
-                                    &msg,
-                                    false,
-                                    None,
-                                );
-                            }
-                            self.emit_toast(msg, ToastSeverity::Info, 5.0);
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-                        }
-                        Err(err) => {
-                            let nice = localize_auth_error(locale, &err);
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(
-                                    &target_address,
-                                    &nice,
-                                    true,
-                                    None,
-                                );
-                            }
-                            self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-                        }
-                    }
-                }
-                WebLauncherBgMsg::HubAuthConfigLoaded { result } => {
-                    if let Ok(cfg) = result {
-                        if self.web_launcher.hub_external_providers != cfg.external_providers {
-                            self.web_launcher.hub_external_providers = cfg.external_providers;
-                            self.web_launcher.dirty = true;
-                        }
-                    }
-                }
-                WebLauncherBgMsg::HubExternalStarted {
-                    target_address,
-                    provider_id,
-                    cancel,
-                    result,
-                } => {
-                    if cancel.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if self
-                        .web_launcher
-                        .hub_external_starting_cancel
-                        .as_ref()
-                        .is_some_and(|c| Arc::ptr_eq(c, &cancel))
-                    {
-                        self.web_launcher.hub_external_starting_cancel = None;
-                    }
-                    match result {
-                        Ok(started) => {
-                            if !self.is_automated_run() {
-                                Self::open_url_in_os_browser(&started.authorize_url);
-                            }
-                            self.web_launcher.hub_external_pending = Some(HubExternalPendingState {
-                                hub_origin: started.hub_origin,
-                                session_id: started.session_id,
-                                provider_id: started.provider_id,
-                                mode: started.mode,
-                                authorize_url: started.authorize_url,
-                                target_address: target_address.clone(),
-                                cancel,
-                            });
-                            let msg = locale
-                                .tr(
-                                    "已在浏览器打开社区通行证认证页，完成后将自动签发 DMRun 全局通行证…",
-                                    "Opened community sign-in page in browser; waiting for DMRun Passport...",
-                                )
-                                .to_string();
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(
-                                    &target_address,
-                                    &msg,
-                                    false,
-                                    None,
-                                );
-                            }
-                            self.emit_toast(msg, ToastSeverity::Info, 5.0);
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-                        }
-                        Err(err) => {
-                            if let Some((_, pid, mut listener)) = self.web_launcher.sso.take() {
-                                if pid == format!("hub_ext:{provider_id}") {
-                                    listener.cancel();
-                                } else {
-                                    self.web_launcher.sso = Some((target_address.clone(), pid, listener));
-                                }
-                            }
-                            let nice = localize_auth_error(locale, &err);
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(
-                                    &target_address,
-                                    &nice,
-                                    true,
-                                    None,
-                                );
-                            }
-                            self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-                        }
-                    }
-                }
-                WebLauncherBgMsg::PassportSilentReauth {
-                    ep,
-                    address,
-                    player_name,
-                    title,
-                    friendly_err,
-                    result,
-                } => match result {
-                    Ok((key, token)) if !token.trim().is_empty() => {
-                        let tok = token.trim().to_string();
-                        let k = key.trim().to_string();
-                        let base_key = ep.http_base.clone();
-                        let _ = self.mutate_config_persisted(|cfg| {
-                            cfg.session_tokens.insert(base_key.clone(), tok.clone());
-                            if !k.is_empty() {
-                                cfg.player_name = k.clone();
-                            }
-                        });
-                        let effective_player = if !k.is_empty() {
-                            k
-                        } else {
-                            player_name
-                                .filter(|p| !p.trim().is_empty())
-                                .unwrap_or_else(|| self.config.player_name.clone())
-                        };
-                        let resolved_title = title
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| ep.display_host.clone());
-                        let msg = locale.tr(
-                            "已使用 DMRun 全局通行证自动续期会话，正在重连…",
-                            "Session renewed automatically via DMRun Passport — reconnecting...",
-                        );
-                        self.toasts.push(msg.to_string(), ToastSeverity::Success, 3.5);
-                        self.connect(ep, effective_player, Some(tok), resolved_title);
-                    }
-                    _ => {
-                        let station_label = title
-                            .clone()
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| ep.display_host.clone());
-                        self.pending_launch = Some(PendingLaunch {
-                            address,
-                            http_base: ep.http_base.clone(),
-                            player_name,
-                            title: Some(station_label.clone()),
-                            in_place: true,
-                        });
-                        self.disconnect();
-                        if self.lookup_server_probe(&ep.http_base, &ep.http_base).is_none() {
-                            self.probe_server_async(ep.http_base.clone());
-                        }
-                        self.prompt_launcher_login(
-                            &ep.http_base,
-                            &station_label,
-                            &friendly_err,
-                            true,
-                        );
-                    }
-                },
-                WebLauncherBgMsg::HubPassportDone {
-                    action,
-                    target_address,
-                    session_id,
-                    result,
-                } => {
-                    if let Some(sid) = session_id.as_deref() {
-                        let matches_byond = self
-                            .web_launcher
-                            .hub_byond_pending
-                            .as_ref()
-                            .is_some_and(|p| p.session_id == sid);
-                        let matches_external = self
-                            .web_launcher
-                            .hub_external_pending
-                            .as_ref()
-                            .is_some_and(|p| p.session_id == sid);
-                        if !matches_byond && !matches_external {
-                            continue;
-                        }
-                        if matches_byond {
-                            self.web_launcher.hub_byond_pending = None;
-                        }
-                        if matches_external {
-                            self.web_launcher.hub_external_pending = None;
-                            if let Some((_, pid, mut listener)) = self.web_launcher.sso.take() {
-                                if pid.starts_with("hub_ext:") {
-                                    listener.cancel();
-                                } else {
-                                    self.web_launcher.sso = Some((target_address.clone(), pid, listener));
-                                }
-                            }
-                        }
-                    } else if result.is_ok() {
-                        self.web_launcher.cancel_hub_byond_pending();
-                        self.web_launcher.cancel_hub_external_pending();
-                    }
-                    match result {
-                        Ok(res) => {
-                            let passport_trimmed = res.passport.trim().to_string();
-                            let key_trimmed = res.key.trim().to_string();
-                            let _ = self.mutate_config_persisted(|cfg| {
-                                if !passport_trimmed.is_empty() {
-                                    cfg.hub_passport = Some(passport_trimmed.clone());
-                                }
-                                if !key_trimmed.is_empty()
-                                    && (cfg.player_name.trim().is_empty()
-                                        || cfg.player_name.trim().eq_ignore_ascii_case("Spaceman"))
-                                {
-                                    cfg.player_name = key_trimmed.clone();
-                                }
-                            });
-                            let label_identity = if action == "hub_bind_dmrun" {
-                                res.email
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(key_trimmed.as_str())
-                            } else if action == "hub_byond_link" {
-                                res.byond_ckey
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(key_trimmed.as_str())
-                            } else if !key_trimmed.is_empty() {
-                                key_trimmed.as_str()
-                            } else {
-                                self.config.player_name.as_str()
-                            };
-                            let ok_msg = match action.as_str() {
-                                "hub_bind_dmrun" => format!(
-                                    "{} {label_identity}",
-                                    locale.tr("已绑定 DMRun 账号：", "Bound DMRun account:")
-                                ),
-                                "hub_byond_link" => format!(
-                                    "{} {label_identity}",
-                                    locale.tr("已绑定 BYOND 账号：", "Linked BYOND account:")
-                                ),
-                                _ => format!(
-                                    "{} {label_identity}",
-                                    locale.tr(
-                                        "DMRun Hub 登录成功：",
-                                        "Signed in to DMRun Hub as:",
-                                    )
-                                ),
-                            };
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(
-                                    &target_address,
-                                    &ok_msg,
-                                    false,
-                                    None,
-                                );
-                            }
-                            self.emit_toast(ok_msg, ToastSeverity::Success, 4.0);
-                            self.push_settings_state();
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-
-                            // Best-effort automatic exchange against `target_address` (or active `pending_launch`)
-                            // so BYOND One-Click / Hub Email sign-in flows straight into the pending game launch!
-                            let exchange_target = if !target_address.trim().is_empty() {
-                                target_address.trim().to_string()
-                            } else if let Some(pending) = self.pending_launch.as_ref() {
-                                pending.http_base.clone()
-                            } else {
-                                String::new()
-                            };
-                            if !exchange_target.is_empty() && !passport_trimmed.is_empty() {
-                                if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&exchange_target)
-                                {
-                                    let explicitly_disabled = self
-                                        .lookup_server_probe(&exchange_target, &ep.http_base)
-                                        .and_then(|p| p.auth_config.as_ref())
-                                        .is_some_and(|a| {
-                                            !a.passport_hub.as_ref().is_some_and(|ph| ph.enabled)
-                                        });
-                                    if !explicitly_disabled {
-                                        let tx = self.web_launcher.bg_tx.clone();
-                                        let addr_clone = exchange_target;
-                                        let passport_clone = passport_trimmed.clone();
-                                        self.rt.spawn_blocking(move || {
-                                            let http = HttpClient::new();
-                                            let res = http
-                                                .auth_passport_exchange(&ep, &passport_clone)
-                                                .map(|s| (s.key, s.session_token));
-                                            let _ = tx.send(
-                                                WebLauncherBgMsg::HubPassportExchanged {
-                                                    address: addr_clone,
-                                                    result: res,
-                                                },
-                                            );
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let nice = if err == "byond_session_expired" {
-                                locale
-                                    .tr(
-                                        "BYOND 验证会话已过期，请重新发起或改用 8 位验证码。",
-                                        "BYOND verification session expired. Please retry or use the 8-character code.",
-                                    )
-                                    .to_string()
-                            } else {
-                                localize_auth_error(locale, &err)
-                            };
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(
-                                    &target_address,
-                                    &nice,
-                                    true,
-                                    None,
-                                );
-                            }
-                            self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-                        }
-                    }
-                }
-                WebLauncherBgMsg::HubCodeSent {
-                    target_address,
-                    result,
-                } => match result {
-                    Ok(cooldown) => {
-                        let msg = locale
-                            .tr("验证码已发送至邮箱。", "Verification code sent to your email.")
-                            .to_string();
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(
-                                &target_address,
-                                &msg,
-                                false,
-                                Some(cooldown),
-                            );
-                        }
-                        self.emit_toast(msg, ToastSeverity::Success, 4.0);
-                    }
-                    Err(err) => {
-                        let nice = localize_auth_error(locale, &err);
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(
-                                &target_address,
-                                &nice,
-                                true,
-                                None,
-                            );
-                        }
-                        self.emit_toast(nice, ToastSeverity::Error, 5.0);
-                    }
-                },
-                WebLauncherBgMsg::HubPassportExchanged { address, result } => match result {
-                    Ok((key, token)) => {
-                        let ep_base = parse_address(&address).ok().and_then(|p| match p {
-                            ParsedAddress::Dmrun(ep) => Some(ep.http_base),
-                            _ => None,
-                        });
-                        let token_trimmed = token.trim().to_string();
-                        let key_trimmed = key.trim().to_string();
-                        if !token_trimmed.is_empty() {
-                            let _ = self.mutate_config_persisted(|cfg| {
-                                if let Some(base) = ep_base.as_ref() {
-                                    cfg.session_tokens
-                                        .insert(base.clone(), token_trimmed.clone());
-                                }
-                                if !key_trimmed.is_empty()
-                                    && (cfg.player_name.trim().is_empty()
-                                        || cfg.player_name.trim().eq_ignore_ascii_case("Spaceman"))
-                                {
-                                    cfg.player_name = key_trimmed.clone();
-                                }
-                            });
-                            self.push_settings_state();
-                            self.web_launcher.dirty = true;
-                            self.push_launcher_state();
-                            let auth_base = ep_base.as_deref().unwrap_or(&address);
-                            let effective_player = if !key_trimmed.is_empty() {
-                                key_trimmed.clone()
-                            } else {
-                                self.config.player_name.clone()
-                            };
-                            let ok_msg = format!(
-                                "{} {}",
-                                locale.tr("登录成功：", "Signed in as:"),
-                                effective_player
-                            );
-                            self.complete_pending_launch_if_matching(
-                                auth_base,
-                                &effective_player,
-                                &token_trimmed,
-                                &ok_msg,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        let matches_pending = self.pending_launch.as_ref().is_some_and(|p| {
-                            let a = normalize_http_base_key(&address);
-                            let b = normalize_http_base_key(&p.http_base);
-                            !a.is_empty() && a == b
-                        });
-                        if matches_pending {
-                            let nice = localize_auth_error(locale, &err);
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.send_launcher_auth_feedback(&address, &nice, true, None);
-                            }
-                        } else {
-                            tracing::debug!(
-                                "Best-effort Hub Passport exchange for {address} skipped/failed: {err}"
-                            );
-                        }
-                    }
-                },
-                WebLauncherBgMsg::HubLaunchReady {
-                    address,
-                    player_name,
-                    title,
-                    result,
-                } => match result {
-                    Ok((key, token)) => {
-                        let token_trimmed = token.trim();
-                        let key_trimmed = key.trim();
-                        let parsed_ep = parse_address(address.trim()).ok().and_then(|p| match p {
-                            ParsedAddress::Dmrun(ep) => Some(ep),
-                            _ => None,
-                        });
-                        if !token_trimmed.is_empty() {
-                            if let Some(ep) = parsed_ep.as_ref() {
-                                let base_key = ep.http_base.clone();
-                                let tok_owned = token_trimmed.to_string();
-                                let key_owned = key_trimmed.to_string();
-                                let _ = self.mutate_config_persisted(|cfg| {
-                                    cfg.session_tokens.insert(base_key.clone(), tok_owned);
-                                    if !key_owned.is_empty() {
-                                        cfg.player_name = key_owned;
-                                    }
-                                });
-                                self.web_launcher.dirty = true;
-                            }
-                        }
-                        if self.pending_launch.as_ref().is_some_and(|p| {
-                            let a = normalize_http_base_key(&address);
-                            let b = normalize_http_base_key(&p.http_base);
-                            !a.is_empty() && a == b
-                        }) {
-                            self.pending_launch = None;
-                        }
-                        let effective_player = player_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Spaceman"))
-                            .or_else(|| (!key_trimmed.is_empty()).then_some(key_trimmed))
-                            .or(player_name.as_deref());
-                        if self.launch_opts.is_game_window_mode()
-                            && self.screen == AppScreen::Launcher
-                        {
-                            if let Some(ep) = parsed_ep {
-                                self.connect_in_place_from_launcher(
-                                    ep,
-                                    &address,
-                                    effective_player,
-                                    (!token_trimmed.is_empty()).then_some(token_trimmed),
-                                    title.as_deref(),
-                                );
-                                continue;
-                            }
-                        }
-                        self.spawn_game_window(
-                            &address,
-                            effective_player,
-                            (!token_trimmed.is_empty()).then_some(token_trimmed),
-                            title.as_deref(),
-                        );
-                    }
-                    Err(err) => {
-                        if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
-                            if self.server_requires_login(&address, &ep.http_base) {
-                                tracing::warn!(
-                                    "Auto Hub Passport exchange before launching {address} failed: {err}; opening in-launcher login modal"
-                                );
-                                self.pending_launch = Some(PendingLaunch {
-                                    address: address.clone(),
-                                    http_base: ep.http_base.clone(),
-                                    player_name: player_name.clone(),
-                                    title: title.clone(),
-                                    in_place: self.launch_opts.is_game_window_mode(),
-                                });
-                                let msg = format!(
-                                    "{} ({err})",
-                                    locale.tr(
-                                        "通行证自动登录失败，请先登录账号后再进入空间站。",
-                                        "Automatic passport sign-in failed. Please sign in before entering this station.",
-                                    )
-                                );
-                                self.prompt_launcher_login(
-                                    &ep.http_base,
-                                    title.as_deref().unwrap_or(&ep.display_host),
-                                    &msg,
-                                    true,
-                                );
-                                continue;
-                            }
-                        }
-                        tracing::warn!(
-                            "Auto Hub Passport exchange before launching {address} failed: {err}; continuing standard launch"
-                        );
-                        self.spawn_game_window(
-                            &address,
-                            player_name.as_deref(),
-                            None,
-                            title.as_deref(),
-                        );
-                    }
-                },
-                WebLauncherBgMsg::WorkspaceAssets(counts) => {
-                    self.web_launcher.workspace_assets = counts;
-                    self.web_launcher.dirty = true;
-                }
-                WebLauncherBgMsg::StudioInstances { remote, result } => {
-                    self.web_launcher.studio_remote_mode = remote;
-                    self.web_launcher.studio_fleet_loading = false;
-                    match result {
-                        Ok(list) => {
-                            self.web_launcher.studio_instances = list;
-                            self.web_launcher.studio_fleet_error = None;
-                        }
-                        Err(err) => {
-                            self.web_launcher.studio_fleet_error = Some(err);
-                        }
-                    }
-                    self.web_launcher.dirty = true;
-                }
-                WebLauncherBgMsg::StudioOpenReady {
-                    persona,
-                    in_webview,
-                    result,
-                } => match result {
-                    Ok((base_url, token, raw_url, title)) => {
-                        let win_id = format!("dmrun_studio_{}", persona.replace('-', "_"));
-                        if self.is_automated_run() {
-                            if let Some(bridge) = self.ui_bridge.as_ref() {
-                                bridge.set_studio_upstream(
-                                    Some(base_url.clone()),
-                                    Some(token.clone()),
-                                );
-                            }
-                            self.emit_toast(
-                                format!("Studio ready ({persona}): {base_url}"),
-                                ToastSeverity::Success,
-                                4.0,
-                            );
-                        } else if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.set_studio_upstream(Some(base_url.clone()), Some(token.clone()));
-                            let proxy_url = bridge.studio_proxy_url(&persona);
-                            bridge.send_studio_embed_open(&proxy_url, &persona, &title, &raw_url);
-                        } else {
-                            let embed_url = ensure_embed_query_param(&raw_url);
-                            if in_webview
-                                && self
-                                    .webview
-                                    .open_studio_url(&win_id, &title, &embed_url, 1380, 880)
-                            {
-                                self.emit_toast(
-                                    format!(
-                                        "{} {title}",
-                                        locale.tr("已在原生窗口打开", "Opened native window:")
-                                    ),
-                                    ToastSeverity::Success,
-                                    3.5,
-                                );
-                            } else {
-                                self.emit_toast(
-                                    format!(
-                                        "{} ({embed_url})",
-                                        locale.tr(
-                                            "无法在应用内打开创作者工坊（内嵌 WebView 不可用）。",
-                                            "Unable to open Creator Studio in-app (embedded WebView unavailable).",
-                                        )
-                                    ),
-                                    ToastSeverity::Error,
-                                    7.0,
-                                );
-                            }
-                        }
-                        self.web_launcher.dirty = true;
-                    }
-                    Err(err) => {
-                        self.emit_toast(
-                            format!(
-                                "{} {err}",
-                                locale.tr("无法启动 DMRun Studio：", "Failed to start DMRun Studio:")
-                            ),
-                            ToastSeverity::Error,
-                            7.0,
-                        );
-                        self.web_launcher.dirty = true;
-                    }
-                },
-                WebLauncherBgMsg::UpdaterState {
-                    state,
-                    candidate,
-                    toast_error,
-                } => {
-                    if let Some(cand) = candidate {
-                        self.updater_candidate = Some(cand);
-                    }
-                    self.updater_state = state;
-                    self.push_updater_state();
-                    if let Some(err) = toast_error {
-                        self.emit_toast(
-                            format!(
-                                "{} {err}",
-                                locale.tr("自动更新失败：", "Auto-update error:")
-                            ),
-                            ToastSeverity::Error,
-                            6.0,
-                        );
-                    }
-                }
-                WebLauncherBgMsg::UpdaterInstallLaunched => {
-                    self.emit_toast(
-                        locale.tr(
-                            "正在安装新版本，客户端即将自动重启…",
-                            "Installing update — restarting DMRun Client…",
-                        ),
-                        ToastSeverity::Info,
-                        4.0,
-                    );
-                    // Allow ~300ms for the WebView to render the `installing` state before clean exit.
-                    self.updater_quit_at = Some(Instant::now() + Duration::from_millis(300));
-                }
-            }
-        }
-
-        if self.web_launcher.dirty && self.ui_bridge.is_some() {
-            self.push_launcher_state();
-        }
-    }
-
-    fn lookup_server_probe(&self, address: &str, http_base: &str) -> Option<&WebServerProbe> {
-        let trimmed = address.trim();
-        let no_slash = trimmed.trim_end_matches('/');
-        let base_no_slash = http_base.trim_end_matches('/');
-        self.web_launcher
-            .probes
-            .get(trimmed)
-            .or_else(|| self.web_launcher.probes.get(no_slash))
-            .or_else(|| self.web_launcher.probes.get(http_base))
-            .or_else(|| self.web_launcher.probes.get(base_no_slash))
-            .or_else(|| {
-                self.web_launcher.probes.iter().find_map(|(k, v)| {
-                    let kn = k.trim().trim_end_matches('/');
-                    (!kn.is_empty()
-                        && (kn.eq_ignore_ascii_case(no_slash)
-                            || kn.eq_ignore_ascii_case(base_no_slash)))
-                        .then_some(v)
-                })
-            })
-    }
-
-    fn cached_session_token_for(&self, address: &str, http_base: &str) -> Option<String> {
-        let trimmed = address.trim();
-        let no_slash = trimmed.trim_end_matches('/');
-        let base_no_slash = http_base.trim_end_matches('/');
-        [http_base, base_no_slash, trimmed, no_slash]
-            .into_iter()
-            .filter(|k| !k.is_empty())
-            .find_map(|k| {
-                self.config
-                    .session_tokens
-                    .get(k)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-    }
-
-    fn resolve_sso_domain_for_server(
-        &self,
-        address: &str,
-        http_base: &str,
-        explicit_provider_id: &str,
-    ) -> Option<(String, String, String, Option<String>)> {
-        let probed_sso = self
-            .lookup_server_probe(address, http_base)
-            .and_then(|p| p.auth_config.as_ref())
-            .and_then(|a| a.sso.as_ref())
-            .filter(|s| s.enabled);
-        let matched_provider = if !explicit_provider_id.trim().is_empty() {
-            self.config
-                .sso_providers
-                .iter()
-                .find(|p| p.id.eq_ignore_ascii_case(explicit_provider_id.trim()))
-        } else {
-            self.config
-                .sso_providers
-                .iter()
-                .find(|p| p.matches_server(address) || p.matches_server(http_base))
-        };
-        if probed_sso.is_none() && matched_provider.is_none() {
-            return None;
-        }
-        let sso_pid = probed_sso
-            .and_then(|s| s.provider_id.as_deref())
-            .or_else(|| {
-                let p = explicit_provider_id.trim();
-                (!p.is_empty()).then_some(p)
-            });
-        let sso_domain = probed_sso.and_then(|s| s.domain.as_deref());
-        let sso_login_url = probed_sso.map(|s| s.login_url.as_str());
-        let domain_key = canonical_sso_domain_key(
-            http_base,
-            sso_pid,
-            sso_domain,
-            sso_login_url,
-            matched_provider,
-        )?;
-        let provider_id = matched_provider
-            .map(|p| p.id.clone())
-            .or_else(|| sso_pid.map(str::to_string))
-            .unwrap_or_else(|| "community-sso".to_string());
-        let label = probed_sso
-            .map(|s| s.label.trim())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                matched_provider
-                    .map(|p| p.label.trim())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("SSO")
-            .to_string();
-        let label_en = probed_sso
-            .and_then(|s| s.label_en.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                matched_provider
-                    .and_then(|p| p.label_en.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(str::to_string);
-        Some((domain_key, provider_id, label, label_en))
-    }
-
-    /// Plan B: Look up a fresh (< 30 days) Community SSO domain session matching this server's
-    /// advertised SSO provider/origin so sibling servers auto-reuse login state without popping up
-    /// the manual login modal again.
-    fn find_reusable_sso_domain_session(
-        &self,
-        address: &str,
-        http_base: &str,
-    ) -> Option<SsoDomainSession> {
-        const MAX_AGE_SECS: i64 = 30 * 86_400;
-        let (domain_key, _, _, _) = self.resolve_sso_domain_for_server(address, http_base, "")?;
-        let session = self.config.sso_domain_sessions.get(&domain_key)?;
-        if session.key.trim().is_empty() && session.ckey.trim().is_empty() {
-            return None;
-        }
-        let age = now_unix_secs().saturating_sub(session.last_verified_at);
-        if session.last_verified_at > 0 && age > MAX_AGE_SECS {
-            return None;
-        }
-        Some(session.clone())
-    }
-
-    fn start_desktop_sso_handoff(
-        &mut self,
-        ep: &ServerEndpoint,
-        addr: &str,
-        provider_id: &str,
-        sso_action: &str,
-        auto_reused_label: Option<&str>,
-    ) -> bool {
-        let locale = UiLocale::from_code(&self.config.locale);
-        let provider = if !provider_id.trim().is_empty() {
-            self.config
-                .sso_providers
-                .iter()
-                .find(|p| p.id == provider_id.trim())
-                .cloned()
-        } else {
-            self.config
-                .sso_providers
-                .iter()
-                .find(|p| p.matches_server(addr) || p.matches_server(&ep.http_base))
-                .cloned()
-        };
-        let mut origins = vec![ep.http_base.clone()];
-        if let Some(p) = &provider {
-            origins.extend(p.allowed_origins.clone());
-            if !p.entry_url.trim().is_empty() {
-                origins.push(p.entry_url.clone());
-            }
-            if let Some(login) = p.login_url.as_ref().filter(|s| !s.trim().is_empty()) {
-                origins.push(login.clone());
-            }
-        }
-        if let Some(probed_sso) = self
-            .lookup_server_probe(addr, &ep.http_base)
-            .and_then(|p| p.auth_config.as_ref())
-            .and_then(|a| a.sso.as_ref())
-        {
-            if !probed_sso.entry_url.trim().is_empty() {
-                origins.push(probed_sso.entry_url.clone());
-            }
-            if !probed_sso.login_url.trim().is_empty() {
-                origins.push(probed_sso.login_url.clone());
-            }
-        }
-        match DesktopSsoListener::start_with_origins(self.rt.handle(), &ep.http_base, &origins) {
-            Ok(listener) => {
-                let url = if let Some(p) = &provider {
-                    listener.build_provider_url(p, &ep.http_base, sso_action)
-                } else {
-                    listener.build_browser_url(&ep.http_base, sso_action)
-                };
-                let active_provider_id = provider
-                    .as_ref()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| provider_id.trim().to_string());
-                if let Some((_, _, mut prev_listener)) = self.web_launcher.sso.take() {
-                    prev_listener.cancel();
-                }
-                if !self.is_automated_run() {
-                    Self::open_url_in_os_browser(&url);
-                }
-                self.web_launcher.sso =
-                    Some((addr.to_string(), active_provider_id, listener));
-                let toast_msg = if let Some(reused) = auto_reused_label {
-                    if locale.is_zh() {
-                        format!("正在复用「{reused}」登录态自动认证，完成后将直接进入空间站…")
-                    } else {
-                        format!("Reusing '{reused}' SSO session — launching automatically once verified...")
-                    }
-                } else {
-                    locale
-                        .tr(
-                            "已在浏览器打开登录页面，完成后将自动返回。",
-                            "Opened sign-in page in browser; waiting for callback...",
-                        )
-                        .to_string()
-                };
-                self.emit_toast(toast_msg, ToastSeverity::Info, 5.0);
-                self.web_launcher.dirty = true;
-                self.push_launcher_state();
-                true
-            }
-            Err(err) => {
-                self.emit_toast(
-                    format!(
-                        "{} {err}",
-                        locale.tr("无法启动本地回调监听：", "Failed to start SSO listener:")
-                    ),
-                    ToastSeverity::Error,
-                    5.0,
-                );
-                false
-            }
-        }
-    }
-
-    fn server_requires_login(&self, address: &str, http_base: &str) -> bool {
-        if let Some(auth_cfg) = self
-            .lookup_server_probe(address, http_base)
-            .and_then(|p| p.auth_config.as_ref())
-        {
-            return !auth_cfg.mode.eq_ignore_ascii_case("legacy") && !auth_cfg.allow_guest;
-        }
-        let no_slash = address.trim().trim_end_matches('/');
-        let base_no_slash = http_base.trim().trim_end_matches('/');
-        if let Some(dir) = self.web_launcher.directory_servers.iter().find(|d| {
-            let da = d.address.trim().trim_end_matches('/');
-            !da.is_empty()
-                && (da.eq_ignore_ascii_case(no_slash) || da.eq_ignore_ascii_case(base_no_slash))
-        }) {
-            let mode = dir.auth_mode.trim();
-            return !mode.is_empty() && !mode.eq_ignore_ascii_case("legacy");
-        }
-        false
-    }
-
-    fn prompt_launcher_login(
-        &mut self,
-        http_base: &str,
-        station_name: &str,
-        message: &str,
-        is_error: bool,
-    ) {
-        if let Some(bridge) = self.ui_bridge.as_ref() {
-            bridge.send_launcher_auth_open(http_base, message, is_error);
-        } else {
-            self.launcher.open_auth_modal_with_notice(
-                self.rt.handle(),
-                http_base.to_string(),
-                station_name.to_string(),
-                message.to_string(),
-                is_error,
-            );
-        }
-    }
-
-    fn connect_in_place_from_launcher(
-        &mut self,
-        ep: ServerEndpoint,
-        address: &str,
-        player_name: Option<&str>,
-        session_token: Option<&str>,
-        title: Option<&str>,
-    ) {
-        let trimmed = address.trim();
-        let name_override = player_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let token_override = session_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let mut resolved_token: Option<String> = None;
-        let _ = self.mutate_config_persisted(|cfg| {
-            if let Some(name) = name_override.as_ref() {
-                cfg.player_name = name.clone();
-            }
-            if !trimmed.is_empty() {
-                cfg.recent_addresses
-                    .retain(|a| !a.eq_ignore_ascii_case(trimmed));
-                cfg.recent_addresses.insert(0, trimmed.to_string());
-                cfg.recent_addresses.truncate(12);
-            }
-            if let Some(tok) = token_override.as_ref() {
-                cfg.session_tokens.insert(ep.http_base.clone(), tok.clone());
-                resolved_token = Some(tok.clone());
-            } else {
-                resolved_token = cfg
-                    .session_tokens
-                    .get(&ep.http_base)
-                    .or_else(|| cfg.session_tokens.get(ep.http_base.trim_end_matches('/')))
-                    .cloned();
-            }
-        });
-        self.push_settings_state();
-        let effective_player = name_override.unwrap_or_else(|| self.config.player_name.clone());
-        let resolved_title = title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| ep.display_host.clone());
-        self.connect(ep, effective_player, resolved_token, resolved_title);
-    }
-
-    /// If a server launch was paused waiting for authentication against `auth_http_base`,
-    /// auto-close the Auth modal and immediately resume entering the game (reconnecting IN-PLACE
-    /// when bounced from `--game-window`, or spawning a game window from the Launcher).
-    fn complete_pending_launch_if_matching(
-        &mut self,
-        auth_http_base: &str,
-        player_name: &str,
-        session_token: &str,
-        close_toast_msg: &str,
-    ) -> bool {
-        let Some(pending) = self.pending_launch.as_ref() else {
-            return false;
-        };
-        let auth_norm = normalize_http_base_key(auth_http_base);
-        let pending_norm = normalize_http_base_key(&pending.http_base);
-        if auth_norm.is_empty() || pending_norm.is_empty() || auth_norm != pending_norm {
-            return false;
-        }
-        let pending = self.pending_launch.take().expect("pending_launch checked");
-        if let Some(bridge) = self.ui_bridge.as_ref() {
-            bridge.send_launcher_auth_success_close(&pending.http_base, close_toast_msg);
-        }
-        self.toasts
-            .push(close_toast_msg.to_string(), ToastSeverity::Success, 4.0);
-
-        let effective_player = {
-            let trimmed = player_name.trim();
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else if let Some(p) = pending
-                .player_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                p.to_string()
-            } else {
-                self.config.player_name.trim().to_string()
-            }
-        };
-        let token_opt = {
-            let t = session_token.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        };
-
-        if pending.in_place {
-            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(pending.address.trim())
-                .or_else(|_| parse_address(pending.http_base.trim()))
-            {
-                self.connect_in_place_from_launcher(
-                    ep,
-                    &pending.address,
-                    (!effective_player.is_empty()).then_some(effective_player.as_str()),
-                    token_opt.as_deref(),
-                    pending.title.as_deref(),
-                );
-                return true;
-            }
-        }
-        self.spawn_game_window(
-            &pending.address,
-            (!effective_player.is_empty()).then_some(effective_player.as_str()),
-            token_opt.as_deref(),
-            pending.title.as_deref(),
-        );
-        true
-    }
-
-    fn launch_game_with_hub_passport(
-        &mut self,
-        address: &str,
-        player_name: Option<&str>,
-        session_token: Option<&str>,
-        title: Option<&str>,
-    ) {
-        self.launch_game_with_hub_passport_inner(address, player_name, session_token, title, true);
-    }
-
-    fn launch_game_with_hub_passport_inner(
-        &mut self,
-        address: &str,
-        player_name: Option<&str>,
-        session_token: Option<&str>,
-        title: Option<&str>,
-        allow_preflight: bool,
-    ) {
-        if !self.is_automated_run() {
-            self.config.refresh_all_from_default();
-        }
-        let has_override_token = session_token.is_some_and(|s| !s.trim().is_empty());
-        if !has_override_token {
-            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
-                let is_loopback_http = is_loopback_http_url(&ep.http_base);
-                let has_cached_session = self
-                    .cached_session_token_for(address, &ep.http_base)
-                    .is_some();
-                // Preflight unprobed servers (and loopback HTTP endpoints, whose ephemeral
-                // ports may switch between legacy/auth runs) via fast GET /auth/config (3s
-                // timeout) BEFORE spawning `--game-window` so we never bounce on stale probes.
-                if allow_preflight
-                    && !self.is_automated_run()
-                    && (is_loopback_http
-                        || (!has_cached_session
-                            && self.lookup_server_probe(address, &ep.http_base).is_none()))
-                {
-                    let norm_key = normalize_http_base_key(&ep.http_base);
-                    let duplicate = self
-                        .launch_preflight_in_flight
-                        .as_ref()
-                        .is_some_and(|(k, at)| {
-                            k == &norm_key && at.elapsed() < Duration::from_secs(4)
-                        });
-                    if duplicate {
-                        return;
-                    }
-                    self.launch_preflight_in_flight = Some((norm_key, Instant::now()));
-                    let tx = self.web_launcher.bg_tx.clone();
-                    let addr_owned = address.to_string();
-                    let http_base_owned = ep.http_base.clone();
-                    let player_owned = player_name.map(str::to_string);
-                    let title_owned = title.map(str::to_string);
-                    let ep_clone = ep.clone();
-                    self.rt.spawn_blocking(move || {
-                        let (auth_config, reachable) =
-                            fetch_auth_config_fast(&ep_clone, Duration::from_secs(3));
-                        let _ = tx.send(WebLauncherBgMsg::LaunchPreflight {
-                            address: addr_owned,
-                            http_base: http_base_owned,
-                            player_name: player_owned,
-                            title: title_owned,
-                            auth_config,
-                            reachable,
-                        });
-                    });
-                    return;
-                }
-
-                if !has_cached_session {
-                    let probe_auth = self
-                        .lookup_server_probe(address, &ep.http_base)
-                        .and_then(|p| p.auth_config.as_ref());
-                    let known_legacy =
-                        probe_auth.is_some_and(|a| a.mode.eq_ignore_ascii_case("legacy"));
-                    let auth_required = self.server_requires_login(address, &ep.http_base);
-                    let passport_hub_enabled = !known_legacy
-                        && !(is_loopback_http && !auth_required)
-                        && probe_auth
-                            .and_then(|a| a.passport_hub.as_ref())
-                            .is_some_and(|ph| ph.enabled);
-                    if passport_hub_enabled {
-                        if let Some(passport) = self
-                            .config
-                            .hub_passport
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
-                            .map(str::to_string)
-                        {
-                            let tx = self.web_launcher.bg_tx.clone();
-                            let addr_owned = address.to_string();
-                            let player_owned = player_name.map(str::to_string);
-                            let title_owned = title.map(str::to_string);
-                            self.rt.spawn_blocking(move || {
-                                let http = HttpClient::new();
-                                let res = http
-                                    .auth_passport_exchange(&ep, &passport)
-                                    .map(|s| (s.key, s.session_token));
-                                let _ = tx.send(WebLauncherBgMsg::HubLaunchReady {
-                                    address: addr_owned,
-                                    player_name: player_owned,
-                                    title: title_owned,
-                                    result: res,
-                                });
-                            });
-                            return;
-                        }
-                    }
-                    if auth_required {
-                        // Plan B: If the user already authenticated on a sibling station sharing
-                        // the exact same Community SSO domain/provider, auto-initiate silent SSO
-                        // handoff (`action=entry`) directly without popping up the login modal!
-                        if let Some(domain_session) =
-                            self.find_reusable_sso_domain_session(address, &ep.http_base)
-                        {
-                            self.pending_launch = Some(PendingLaunch {
-                                address: address.to_string(),
-                                http_base: ep.http_base.clone(),
-                                player_name: player_name.map(str::to_string),
-                                title: title.map(str::to_string),
-                                in_place: self.launch_opts.is_game_window_mode(),
-                            });
-                            let locale = UiLocale::from_code(&self.config.locale);
-                            let reused_label = if locale.is_zh() {
-                                domain_session.label.as_str()
-                            } else {
-                                domain_session
-                                    .label_en
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or(domain_session.label.as_str())
-                            };
-                            if self.start_desktop_sso_handoff(
-                                &ep,
-                                address,
-                                &domain_session.provider_id,
-                                "entry",
-                                Some(reused_label),
-                            ) {
-                                return;
-                            }
-                        }
-
-                        // Do NOT spawn a second `--game-window` process that will only bounce
-                        // back to a duplicate Launcher on `session_expired`: remember PendingLaunch
-                        // and open the Sign-In modal directly inside the existing window!
-                        self.pending_launch = Some(PendingLaunch {
-                            address: address.to_string(),
-                            http_base: ep.http_base.clone(),
-                            player_name: player_name.map(str::to_string),
-                            title: title.map(str::to_string),
-                            in_place: self.launch_opts.is_game_window_mode(),
-                        });
-                        let locale = UiLocale::from_code(&self.config.locale);
-                        let notice = locale.tr(
-                            "请先登录账号（支持 DMRun 通行证、社区 SSO 或邮箱）后再进入该空间站。",
-                            "Please sign in first (DMRun Passport, Community SSO, or Email) before entering this station.",
-                        );
-                        self.prompt_launcher_login(
-                            &ep.http_base,
-                            title.unwrap_or(&ep.display_host),
-                            notice,
-                            false,
-                        );
-                        return;
-                    }
-                }
-            }
-        }
-        if self.launch_opts.is_game_window_mode() && self.screen == AppScreen::Launcher {
-            if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
-                self.connect_in_place_from_launcher(ep, address, player_name, session_token, title);
-                return;
-            }
-        }
-        self.spawn_game_window(address, player_name, session_token, title);
-    }
-
-    fn spawn_game_window(
-        &mut self,
-        address: &str,
-        player_name: Option<&str>,
-        session_token: Option<&str>,
-        title: Option<&str>,
-    ) {
-        if !self.is_automated_run() {
-            self.config.refresh_all_from_default();
-        }
-        let locale = UiLocale::from_code(&self.config.locale);
-        let trimmed = address.trim();
-        if trimmed.is_empty() {
-            self.emit_toast(
-                locale.tr("请输入有效的服务器地址。", "Please enter a valid server address."),
-                ToastSeverity::Warning,
-                4.0,
-            );
-            return;
-        }
-        if let Some(persona) = parse_studio_deep_link(trimmed) {
-            let ws = self.config.studio_workspace.clone();
-            self.handle_open_studio(persona, ws, String::new(), String::new(), false);
-            return;
-        }
-        match parse_address(trimmed) {
-            Ok(ParsedAddress::Dmrun(ep)) => {
-                let is_loopback_http = is_loopback_http_url(&ep.http_base);
-                let known_legacy = self
-                    .lookup_server_probe(trimmed, &ep.http_base)
-                    .and_then(|p| p.auth_config.as_ref())
-                    .is_some_and(|a| a.mode.eq_ignore_ascii_case("legacy"));
-                let skip_cached_session = known_legacy
-                    || (is_loopback_http && !self.server_requires_login(trimmed, &ep.http_base));
-                let name_override = player_name
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let token_override = session_token
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let mut resolved_token: Option<String> = None;
-                let save_res = self.mutate_config_persisted(|cfg| {
-                    if let Some(name) = name_override.as_ref() {
-                        // Do not clobber a user's saved multiplayer name when launching an
-                        // ephemeral loopback Live Mapping window with e.g. `Mapper`.
-                        if !is_loopback_http || cfg.player_name.trim().is_empty() {
-                            cfg.player_name = name.clone();
-                        }
-                    }
-                    cfg.recent_addresses
-                        .retain(|a| !a.eq_ignore_ascii_case(trimmed));
-                    cfg.recent_addresses.insert(0, trimmed.to_string());
-                    cfg.recent_addresses.truncate(12);
-                    if let Some(tok) = token_override.as_ref() {
-                        cfg.session_tokens.insert(ep.http_base.clone(), tok.clone());
-                        resolved_token = Some(tok.clone());
-                    } else if !skip_cached_session {
-                        resolved_token = cfg
-                            .session_tokens
-                            .get(&ep.http_base)
-                            .or_else(|| cfg.session_tokens.get(ep.http_base.trim_end_matches('/')))
-                            .cloned();
-                    }
-                });
-                if let Err(err) = save_res {
-                    tracing::warn!("Atomic config save before spawning game window failed: {err}");
-                }
-                self.push_settings_state();
-                let effective_player = name_override
-                    .as_deref()
-                    .unwrap_or_else(|| self.config.player_name.trim())
-                    .to_string();
-                let resolved_title = title
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| ep.display_host.clone());
-
-                let exe = match std::env::current_exe() {
-                    Ok(p) => p,
-                    Err(err) => {
-                        self.emit_toast(
-                            format!("Failed to locate client binary: {err}"),
-                            ToastSeverity::Error,
-                            5.0,
-                        );
-                        return;
-                    }
-                };
-                // Pass any session token strictly over stdin pipe (NEVER via CLI args).
-                let pass_stdin = resolved_token.is_some();
-                let args = build_game_window_args(
-                    trimmed,
-                    &resolved_title,
-                    &effective_player,
-                    &self.launch_opts,
-                    pass_stdin,
-                );
-                let mut cmd = std::process::Command::new(&exe);
-                cmd.args(&args);
-                if pass_stdin {
-                    cmd.stdin(std::process::Stdio::piped());
-                } else {
-                    cmd.stdin(std::process::Stdio::null());
-                }
-                cmd.stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        if pass_stdin {
-                            if let Some(mut stdin) = child.stdin.take() {
-                                use std::io::Write;
-                                let payload = SessionStdinPayload {
-                                    session_token: resolved_token,
-                                    player_name: Some(effective_player.clone()),
-                                    title: Some(resolved_title.clone()),
-                                };
-                                if let Ok(line) = serde_json::to_string(&payload) {
-                                    let _ = writeln!(stdin, "{line}");
-                                }
-                                // Dropping `stdin` closes the pipe so the child finishes reading immediately.
-                            }
-                        }
-                        self.emit_toast(
-                            format!(
-                                "{} {resolved_title}",
-                                locale.tr("已启动独立游戏窗口：", "Launched game window:")
-                            ),
-                            ToastSeverity::Success,
-                            3.5,
-                        );
-                        self.web_launcher.dirty = true;
-                    }
-                    Err(err) => {
-                        self.emit_toast(
-                            format!(
-                                "{} {err}",
-                                locale.tr("无法启动游戏窗口：", "Failed to launch game window:")
-                            ),
-                            ToastSeverity::Error,
-                            5.0,
-                        );
-                    }
-                }
-            }
-            Ok(ParsedAddress::Byond { raw, host, port }) => {
-                self.emit_toast(
-                    format!(
-                        "byond://{host}:{port} ({raw}) — {}",
-                        locale.tr(
-                            "请先启动 `dmrun bridge` 桥接进程后再连接。",
-                            "Start `dmrun bridge` to join BYOND servers via DMRun.",
-                        )
-                    ),
-                    ToastSeverity::Warning,
-                    6.0,
-                );
-            }
-            Err(err) => {
-                self.emit_toast(err, ToastSeverity::Error, 5.0);
-            }
-        }
-    }
-
-    fn spawn_launcher_window(&mut self) {
-        let locale = UiLocale::from_code(&self.config.locale);
-        if !self.is_automated_run() {
-            let _ = self.config.save_window_layout_default();
-        }
-        let exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(err) => {
-                self.emit_toast(
-                    format!("Failed to locate client binary: {err}"),
-                    ToastSeverity::Error,
-                    5.0,
-                );
-                return;
-            }
-        };
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(launcher_reexec_args(&self.launch_opts))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if let Err(err) = cmd.spawn() {
-            self.emit_toast(
-                format!(
-                    "{} {err}",
-                    locale.tr("无法打开启动器窗口：", "Failed to open Launcher window:")
-                ),
-                ToastSeverity::Error,
-                5.0,
-            );
-        }
-    }
-
-    fn apply_settings_patch(
-        &mut self,
-        payload: &serde_json::Value,
-        ws_actions: &mut Vec<WorkspaceAction>,
-    ) {
-        let mut launcher_dirty = false;
-        let prev_vsync = self.config.render.vsync;
-        let prev_effective_vsync =
-            effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
-        let prev_prefer_binary = self.config.prefer_binary_view;
-        let prev_locale = self.config.locale.clone();
-        let prev_dev_mode = self.config.developer_mode;
-        let local_window_size = self.config.window_size;
-        let local_side_pane_width = self.config.side_pane_width;
-
-        // Reload fresh on-disk config BEFORE applying patch fields so concurrent Launcher
-        // and `--game-window` processes never clobber each other's render/audio/favorites/SSO edits.
-        if !self.is_automated_run() {
-            self.config.refresh_all_from_default();
-        }
-
-        if let Some(theme_str) = payload
-            .get("themeMode")
-            .or_else(|| payload.get("theme_mode"))
-            .and_then(serde_json::Value::as_str)
-        {
-            if let Some(mode) = ThemeMode::parse_str(theme_str) {
-                self.config.theme_mode = mode;
-            }
-        }
-        if let Some(scale) = payload
-            .get("uiScale")
-            .or_else(|| payload.get("ui_scale"))
-            .and_then(serde_json::Value::as_f64)
-        {
-            self.config.ui_scale = (scale as f32).clamp(0.85, 1.60);
-        }
-        if let Some(loc) = payload.get("locale").and_then(serde_json::Value::as_str) {
-            let trimmed = loc.trim();
-            if !trimmed.is_empty() {
-                let parsed = UiLocale::from_code(trimmed);
-                let canonical = parsed.as_code();
-                if canonical != self.config.locale || canonical != prev_locale {
-                    self.config.locale = canonical.to_string();
-                    self.workspace.locale = parsed;
-                    ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::Locale {
-                        locale: canonical.to_string(),
-                    }));
-                    launcher_dirty = true;
-                }
-            }
-        }
-        if let Some(name) = payload
-            .get("playerName")
-            .or_else(|| payload.get("player_name"))
-            .and_then(serde_json::Value::as_str)
-        {
-            self.config.player_name = name.trim().to_string();
-        }
-        let mut binary_view_toggled = false;
-        if let Some(bin) = payload
-            .get("preferBinaryView")
-            .or_else(|| payload.get("prefer_binary_view"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            self.config.prefer_binary_view = bin;
-            if bin {
-                crate::protocol::clear_all_dmrb_fallbacks();
-            }
-            if bin != prev_prefer_binary {
-                binary_view_toggled = true;
-            }
-        }
-        if let Some(pred) = payload
-            .get("movementPrediction")
-            .or_else(|| payload.get("movement_prediction"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            self.config.movement_prediction = pred;
-            self.workspace.prediction.enabled = pred;
-        }
-        if let Some(dev) = payload
-            .get("developerMode")
-            .or_else(|| payload.get("developer_mode"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            if (prev_dev_mode || self.config.developer_mode) && !dev {
-                self.workspace.show_perf_hud = false;
-            }
-            self.config.developer_mode = dev;
-            self.workspace.developer_mode = dev;
-        }
-        if let Some(ws_dir) = payload
-            .get("studioWorkspace")
-            .or_else(|| payload.get("studio_workspace"))
-            .and_then(serde_json::Value::as_str)
-        {
-            self.config.studio_workspace = ws_dir.trim().to_string();
-            launcher_dirty = true;
-        }
-        if let Some(url) = payload
-            .get("studioRemoteUrl")
-            .or_else(|| payload.get("studio_remote_url"))
-            .and_then(serde_json::Value::as_str)
-        {
-            self.config.studio_remote_url = url.trim().to_string();
-            launcher_dirty = true;
-        }
-        if let Some(tok) = payload
-            .get("studioRemoteToken")
-            .or_else(|| payload.get("studio_remote_token"))
-            .and_then(serde_json::Value::as_str)
-        {
-            self.config.studio_remote_token = tok.trim().to_string();
-            launcher_dirty = true;
-        }
-
-        if let Some(mirrors_val) = payload
-            .get("directoryMirrors")
-            .or_else(|| payload.get("directory_mirrors"))
-            .and_then(serde_json::Value::as_array)
-        {
-            let mut normalized = Vec::new();
-            for item in mirrors_val {
-                if let Some(raw) = item.as_str() {
-                    if let Ok(url) = normalize_directory_mirror_url(raw) {
-                        if !normalized.contains(&url) {
-                            normalized.push(url);
-                        }
-                    }
-                }
-            }
-            self.config.directory_mirrors = if normalized.is_empty() {
-                default_directory_mirrors()
-            } else {
-                normalized
-            };
-            launcher_dirty = true;
-        }
-
-        if let Some(sso_val) = payload
-            .get("ssoProviders")
-            .or_else(|| payload.get("sso_providers"))
-        {
-            if let Ok(providers) = serde_json::from_value::<Vec<SsoProviderConfig>>(sso_val.clone())
-            {
-                self.config.sso_providers = providers;
-                launcher_dirty = true;
-            }
-        }
-
-        if let Some(render) = payload.get("render").and_then(serde_json::Value::as_object) {
-            if let Some(p) = render.get("preset").and_then(serde_json::Value::as_str) {
-                match p.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
-                    "performance" | "low" | "fast" | "low_end" => {
-                        self.config.render.preset = GraphicsPreset::Performance;
-                        self.config.render.resolution_scale =
-                            self.config.render.resolution_scale.min(1.0);
-                        self.config.render.anti_aliasing = false;
-                        self.config.render.fog_of_war = false;
-                        self.config.render.radiance_cascades = false;
-                        self.config.render.reduce_plane_filters = true;
-                    }
-                    "crisp_pixel" | "crisp" => {
-                        self.config.render.preset = GraphicsPreset::CrispPixel;
-                        self.config.render.anti_aliasing = false;
-                        self.config.render.radiance_cascades = false;
-                        self.config.render.reduce_plane_filters = false;
-                    }
-                    "balanced" | "medium" | "high" => {
-                        self.config.render.preset = GraphicsPreset::Balanced;
-                        self.config.render.anti_aliasing = true;
-                        self.config.render.radiance_cascades = false;
-                        self.config.render.reduce_plane_filters = false;
-                    }
-                    "ultra" | "ultragi" => {
-                        self.config.render.preset = GraphicsPreset::Ultra;
-                        self.config.render.anti_aliasing = true;
-                        self.config.render.fog_of_war = true;
-                        self.config.render.radiance_cascades = true;
-                        self.config.render.reduce_plane_filters = false;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(v) = render
-                .get("resolutionScale")
-                .or_else(|| render.get("resolution_scale"))
-                .and_then(serde_json::Value::as_f64)
-            {
-                self.config.render.resolution_scale = (v as f32).clamp(0.5, 2.0);
-            }
-            if let Some(v) = render
-                .get("smoothCamera")
-                .or_else(|| render.get("smooth_camera"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                self.config.render.smooth_camera = v;
-                self.camera.smooth_camera = v;
-            }
-            if let Some(v) = render
-                .get("antiAliasing")
-                .or_else(|| render.get("anti_aliasing"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                self.config.render.anti_aliasing = v;
-            }
-            if let Some(v) = render
-                .get("fogOfWar")
-                .or_else(|| render.get("fog_of_war"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                self.config.render.fog_of_war = v;
-            }
-            if let Some(v) = render
-                .get("radianceCascades")
-                .or_else(|| render.get("radiance_cascades"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                self.config.render.radiance_cascades = v;
-            }
-            if let Some(v) = render
-                .get("reducePlaneFilters")
-                .or_else(|| render.get("reduce_plane_filters"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                self.config.render.reduce_plane_filters = v;
-            }
-            if let Some(v) = render
-                .get("gpuPreference")
-                .or_else(|| render.get("gpu_preference"))
-                .and_then(serde_json::Value::as_str)
-            {
-                self.config.render.gpu_preference = sanitize_gpu_preference(v).to_string();
-            }
-            if let Some(v) = render
-                .get("giIntensity")
-                .or_else(|| render.get("gi_intensity"))
-                .and_then(serde_json::Value::as_f64)
-            {
-                self.config.render.gi_intensity = (v as f32).clamp(0.25, 2.0);
-            }
-            if let Some(v) = render
-                .get("mapScaling")
-                .or_else(|| render.get("map_scaling"))
-                .and_then(serde_json::Value::as_str)
-            {
-                if let Some(mode) = MapScalingMode::parse_str(v) {
-                    self.config.render.map_scaling = mode;
-                    self.pending_viewport_config = Some(self.effective_viewport_config());
-                }
-            }
-            let patched_vsync = render.get("vsync").and_then(serde_json::Value::as_bool);
-            let patched_max_fps = render
-                .get("maxFps")
-                .or_else(|| render.get("max_fps"))
-                .and_then(serde_json::Value::as_u64)
-                .map(|v| sanitize_max_fps(v.min(u64::from(u32::MAX)) as u32));
-            if let Some(v) = patched_vsync {
-                self.config.render.vsync = v;
-                if v && patched_max_fps.is_none() {
-                    self.config.render.max_fps = 0;
-                }
-            }
-            if let Some(fps) = patched_max_fps {
-                self.config.render.max_fps = fps;
-                if fps > 0 {
-                    self.config.render.vsync = false;
-                }
-                self.last_rendered_at = None;
-                self.frame_deadline = None;
-            }
-            self.swapchain_dirty = true;
-            self.static_present_count = 0;
-            self.next_redraw_at = None;
-            self.frame_deadline = None;
-        }
-
-        if let Some(audio) = payload.get("audio").and_then(serde_json::Value::as_object) {
-            if let Some(v) = audio.get("muted").and_then(serde_json::Value::as_bool) {
-                self.config.audio.muted = v;
-            }
-            if let Some(v) = audio.get("master").and_then(serde_json::Value::as_f64) {
-                self.config.audio.master = (v as f32).clamp(0.0, 1.0);
-            }
-            if let Some(v) = audio.get("music").and_then(serde_json::Value::as_f64) {
-                self.config.audio.music = (v as f32).clamp(0.0, 1.0);
-            }
-            if let Some(v) = audio.get("sfx").and_then(serde_json::Value::as_f64) {
-                self.config.audio.sfx = (v as f32).clamp(0.0, 1.0);
-            }
-            if let Some(v) = audio.get("ambience").and_then(serde_json::Value::as_f64) {
-                self.config.audio.ambience = (v as f32).clamp(0.0, 1.0);
-            }
-            if let Some(v) = audio
-                .get("backgroundAudio")
-                .or_else(|| audio.get("background_audio"))
-                .or_else(|| audio.get("background"))
-                .and_then(serde_json::Value::as_str)
-            {
-                if let Some(policy) = BackgroundAudio::parse_str(v) {
-                    self.config.audio.background_audio = policy;
-                }
-            }
-            if let Some(v) = audio
-                .get("spatialAcoustics")
-                .or_else(|| audio.get("spatial_acoustics"))
-                .and_then(serde_json::Value::as_bool)
-            {
-                self.config.audio.spatial_acoustics = v;
-            }
-            if let Some(v) = audio
-                .get("occlusionStrength")
-                .or_else(|| audio.get("occlusion_strength"))
-                .and_then(serde_json::Value::as_f64)
-            {
-                self.config.audio.occlusion_strength = (v as f32).clamp(0.0, 1.0);
-            }
-            if let Some(v) = audio
-                .get("reverbAmount")
-                .or_else(|| audio.get("reverb_amount"))
-                .and_then(serde_json::Value::as_f64)
-            {
-                self.config.audio.reverb_amount = (v as f32).clamp(0.0, 1.0);
-            }
-            self.audio.update_mixer(&self.config.audio);
-        }
-
-        self.workspace.locale = UiLocale::from_code(&self.config.locale);
-        self.workspace.prediction.enabled = self.config.movement_prediction;
-        self.workspace.developer_mode = self.config.developer_mode;
-        self.camera.smooth_camera = self.config.render.smooth_camera;
-        if self.config.render.vsync != prev_vsync
-            || effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps)
-                != prev_effective_vsync
-        {
-            self.pending_vsync_reconfigure = true;
-        }
-        if !self.is_automated_run() {
-            let _ = self.config.save_default();
-            self.config.window_size = local_window_size;
-            self.config.side_pane_width = local_side_pane_width;
-        }
-        self.push_settings_state();
-        if binary_view_toggled
-            && matches!(self.screen, AppScreen::Workspace)
-            && self.ws.is_some()
-        {
-            let loc = UiLocale::from_code(&self.config.locale);
-            let (msg, action_lbl) = match loc {
-                UiLocale::ZhHans => ("已切换二进制视野协议，重连后生效。", "重连"),
-                UiLocale::ZhHant => ("已切換二進位視野協定，重連後生效。", "重連"),
-                UiLocale::En => ("Binary view protocol updated. Reconnect to apply.", "Reconnect"),
-                UiLocale::Ja => ("バイナリ視野プロトコルを変更しました。再接続後に反映されます。", "再接続"),
-                UiLocale::Ko => ("바이너리 시야 프로토콜이 변경되었습니다. 재연결 후 적용됩니다.", "재연결"),
-                UiLocale::Ru => ("Бинарный протокол обзора изменён. Переподключитесь для применения.", "Переподключиться"),
-                UiLocale::Es => ("Protocolo de vista binario actualizado. Reconecta para aplicarlo.", "Reconectar"),
-            };
-            if let Some(bridge) = self.ui_bridge.as_ref() {
-                bridge.send_launcher_toast_with_action(
-                    msg,
-                    "info",
-                    Some("reconnect"),
-                    Some(action_lbl),
-                    Some(8000),
-                );
-            } else {
-                self.emit_toast(msg, ToastSeverity::Info, 5.0);
-            }
-        }
-        if launcher_dirty {
-            self.web_launcher.dirty = true;
-        }
-    }
-
-    fn handle_launcher_auth_action(&mut self, kind: &str, payload: &serde_json::Value) {
-        let locale = UiLocale::from_code(&self.config.locale);
-        let address = payload
-            .get("address")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let tx = self.web_launcher.bg_tx.clone();
-
-        // Global DMRun Hub Passport actions work even when `address` is empty.
-        match kind {
-            "hub_byond_start" => {
-                let mode = payload
-                    .get("mode")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        if s.eq_ignore_ascii_case("link") {
-                            "link".to_string()
-                        } else {
-                            "login".to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| "login".to_string());
-                let bearer = if mode == "link" {
-                    let valid_passport = self
-                        .config
-                        .hub_passport
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
-                        .map(str::to_string);
-                    if valid_passport.is_none() {
-                        let msg = locale
-                            .tr(
-                                "请先登录 DMRun Hub 账号后再绑定 BYOND。",
-                                "Please sign in to your DMRun Hub account before linking BYOND.",
-                            )
-                            .to_string();
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                        }
-                        self.emit_toast(msg, ToastSeverity::Error, 4.0);
-                        return;
-                    }
-                    valid_passport
-                } else {
-                    None
-                };
-
-                self.web_launcher.cancel_hub_byond_pending();
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.web_launcher.hub_byond_starting_cancel = Some(Arc::clone(&cancel));
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let start_res = http.hub_byond_start(&origins, &mode, bearer.as_deref());
-                    if cancel.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    match start_res {
-                        Err(err) => {
-                            let _ = tx.send(WebLauncherBgMsg::HubByondStarted {
-                                target_address: address,
-                                cancel,
-                                result: Err(err),
-                            });
-                        }
-                        Ok(started) => {
-                            let hub_origin = started.hub_origin.clone();
-                            let session_id = started.session_id.clone();
-                            let action = if started.mode == "link" {
-                                "hub_byond_link".to_string()
-                            } else {
-                                "hub_byond_login".to_string()
-                            };
-                            let max_secs = started.expires_in.clamp(30, 300);
-                            let _ = tx.send(WebLauncherBgMsg::HubByondStarted {
-                                target_address: address.clone(),
-                                cancel: Arc::clone(&cancel),
-                                result: Ok(started),
-                            });
-
-                            let deadline = Instant::now() + Duration::from_secs(max_secs);
-                            let mut consecutive_errors = 0u32;
-                            while Instant::now() < deadline {
-                                for _ in 0..10 {
-                                    if cancel.load(Ordering::SeqCst) {
-                                        return;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(150));
-                                }
-                                if cancel.load(Ordering::SeqCst) {
-                                    return;
-                                }
-                                match http.hub_byond_poll(&hub_origin, &session_id) {
-                                    Ok(HubByondPollResult::Pending) => {
-                                        consecutive_errors = 0;
-                                    }
-                                    Ok(HubByondPollResult::Verified(passport_res)) => {
-                                        if !cancel.load(Ordering::SeqCst) {
-                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                action,
-                                                target_address: address,
-                                                session_id: Some(session_id),
-                                                result: Ok(passport_res),
-                                            });
-                                        }
-                                        return;
-                                    }
-                                    Ok(HubByondPollResult::Expired) => {
-                                        if !cancel.load(Ordering::SeqCst) {
-                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                action,
-                                                target_address: address,
-                                                session_id: Some(session_id),
-                                                result: Err("byond_session_expired".to_string()),
-                                            });
-                                        }
-                                        return;
-                                    }
-                                    Ok(HubByondPollResult::Error(err)) => {
-                                        if !cancel.load(Ordering::SeqCst) {
-                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                action,
-                                                target_address: address,
-                                                session_id: Some(session_id),
-                                                result: Err(err),
-                                            });
-                                        }
-                                        return;
-                                    }
-                                    Err(err) => {
-                                        consecutive_errors += 1;
-                                        if consecutive_errors >= 10 {
-                                            if !cancel.load(Ordering::SeqCst) {
-                                                let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                    action,
-                                                    target_address: address,
-                                                    session_id: Some(session_id),
-                                                    result: Err(err),
-                                                });
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                            if !cancel.load(Ordering::SeqCst) {
-                                let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                    action,
-                                    target_address: address,
-                                    session_id: Some(session_id),
-                                    result: Err("byond_session_expired".to_string()),
-                                });
-                            }
-                        }
-                    }
-                });
-                return;
-            }
-            "hub_byond_cancel" => {
-                let prev = self.web_launcher.cancel_hub_byond_pending();
-                let feedback_addr = prev
-                    .as_ref()
-                    .map(|p| p.target_address.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(address);
-                let msg = locale
-                    .tr("已取消 BYOND 验证。", "BYOND verification cancelled.")
-                    .to_string();
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_launcher_auth_feedback(&feedback_addr, &msg, false, None);
-                }
-                self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                self.web_launcher.dirty = true;
-                self.push_launcher_state();
-                return;
-            }
-            "hub_byond_redeem" => {
-                let code = payload
-                    .get("code")
-                    .or_else(|| payload.get("value"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if code.is_empty() {
-                    let msg = locale
-                        .tr(
-                            "请输入 8 位 BYOND 验证码。",
-                            "Please enter the 8-character BYOND verification code.",
-                        )
-                        .to_string();
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                    }
-                    return;
-                }
-                let mode = payload
-                    .get("mode")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        if s.eq_ignore_ascii_case("link") {
-                            "link".to_string()
-                        } else {
-                            "login".to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| "login".to_string());
-                let bearer = if mode == "link" {
-                    let valid_passport = self
-                        .config
-                        .hub_passport
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
-                        .map(str::to_string);
-                    if valid_passport.is_none() {
-                        let msg = locale
-                            .tr(
-                                "请先登录 DMRun Hub 账号后再绑定 BYOND。",
-                                "Please sign in to your DMRun Hub account before linking BYOND.",
-                            )
-                            .to_string();
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                        }
-                        return;
-                    }
-                    valid_passport
-                } else {
-                    None
-                };
-                let mut origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                if let Some(pref) = self
-                    .web_launcher
-                    .hub_byond_pending
-                    .as_ref()
-                    .map(|p| p.hub_origin.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some(pos) = origins.iter().position(|o| o.eq_ignore_ascii_case(pref)) {
-                        origins.remove(pos);
-                    }
-                    origins.insert(0, pref.to_string());
-                }
-                let action = if mode == "link" {
-                    "hub_byond_link".to_string()
-                } else {
-                    "hub_byond_redeem".to_string()
-                };
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.hub_byond_redeem(&origins, &code, &mode, bearer.as_deref());
-                    let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                        action,
-                        target_address: address,
-                        session_id: None,
-                        result: res,
-                    });
-                });
-                return;
-            }
-            "hub_send_code" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let purpose = payload
-                    .get("purpose")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("register")
-                    .to_string();
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.hub_send_code(&origins, &email, &purpose);
-                    let _ = tx.send(WebLauncherBgMsg::HubCodeSent {
-                        target_address: address,
-                        result: res,
-                    });
-                });
-                return;
-            }
-            "hub_bind_dmrun" => {
-                let Some(bearer) = self
-                    .config
-                    .hub_passport
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
-                    .map(str::to_string)
-                else {
-                    let msg = locale
-                        .tr(
-                            "请先登录 BYOND 获取通行证后再绑定 DMRun 账号。",
-                            "Please sign in with BYOND first before binding a DMRun account.",
-                        )
-                        .to_string();
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                    }
-                    self.emit_toast(msg, ToastSeverity::Error, 4.0);
-                    return;
-                };
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let code = payload
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let key = payload
-                    .get("key")
-                    .or_else(|| payload.get("playerName"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.hub_bind_dmrun(
-                        &origins,
-                        &bearer,
-                        &email,
-                        &code,
-                        &password,
-                        key.as_deref(),
-                    );
-                    let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                        action: "hub_bind_dmrun".to_string(),
-                        target_address: address,
-                        session_id: None,
-                        result: res,
-                    });
-                });
-                return;
-            }
-            "hub_email_login" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.hub_email_login(&origins, &email, &password);
-                    let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                        action: "hub_email_login".to_string(),
-                        target_address: address,
-                        session_id: None,
-                        result: res,
-                    });
-                });
-                return;
-            }
-            "hub_email_register" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let code = payload
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let key = payload
-                    .get("key")
-                    .or_else(|| payload.get("playerName"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.hub_email_register(&origins, &email, &code, &key, &password);
-                    let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                        action: "hub_email_register".to_string(),
-                        target_address: address,
-                        session_id: None,
-                        result: res,
-                    });
-                });
-                return;
-            }
-            "hub_reset_password" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let code = payload
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .or_else(|| payload.get("new_password"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.hub_reset_password(&origins, &email, &code, &password);
-                    let _ = tx.send(WebLauncherBgMsg::PasswordReset {
-                        address,
-                        result: res,
-                    });
-                });
-                return;
-            }
-            "hub_external_start" => {
-                let provider_id = payload
-                    .get("providerId")
-                    .or_else(|| payload.get("provider_id"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if provider_id.is_empty() {
-                    let msg = locale
-                        .tr("未指定社区通行证认证源。", "Missing external SSO provider.")
-                        .to_string();
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                    }
-                    return;
-                }
-                let mode = payload
-                    .get("mode")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| s.eq_ignore_ascii_case("link"))
-                    .map(|_| "link".to_string())
-                    .unwrap_or_else(|| "login".to_string());
-                let bearer = if mode == "link" {
-                    let valid_passport = self
-                        .config
-                        .hub_passport
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
-                        .map(str::to_string);
-                    if valid_passport.is_none() {
-                        let msg = locale
-                            .tr(
-                                "请先登录 DMRun 全局通行证后再绑定社区账号。",
-                                "Please sign in to DMRun Passport before linking a community account.",
-                            )
-                            .to_string();
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                        }
-                        self.emit_toast(msg, ToastSeverity::Error, 4.0);
-                        return;
-                    }
-                    valid_passport
-                } else {
-                    None
-                };
-
-                self.web_launcher.cancel_hub_external_pending();
-                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
-                let mut cb_origins = origins.clone();
-                cb_origins.push("http://127.0.0.1".to_string());
-                let listener = match DesktopSsoListener::start_with_origins(
-                    self.rt.handle(),
-                    &address,
-                    &cb_origins,
-                ) {
-                    Ok(l) => l,
-                    Err(err) => {
-                        let msg = format!(
-                            "{} {err}",
-                            locale.tr("无法启动本地回调监听：", "Failed to start SSO listener:")
-                        );
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                        }
-                        self.emit_toast(msg, ToastSeverity::Error, 5.0);
-                        return;
-                    }
-                };
-                let desktop_port = listener.port;
-                let desktop_state = listener.state.clone();
-                if let Some((_, _, mut prev)) = self.web_launcher.sso.take() {
-                    prev.cancel();
-                }
-                self.web_launcher.sso = Some((
-                    address.clone(),
-                    format!("hub_ext:{provider_id}"),
-                    listener,
-                ));
-
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.web_launcher.hub_external_starting_cancel = Some(Arc::clone(&cancel));
-                let pid_clone = provider_id.clone();
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let start_res = http.hub_external_start(
-                        &origins,
-                        &pid_clone,
-                        &mode,
-                        bearer.as_deref(),
-                        desktop_port,
-                        &desktop_state,
-                    );
-                    if cancel.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    match start_res {
-                        Err(err) => {
-                            let _ = tx.send(WebLauncherBgMsg::HubExternalStarted {
-                                target_address: address,
-                                provider_id: pid_clone,
-                                cancel,
-                                result: Err(err),
-                            });
-                        }
-                        Ok(started) => {
-                            let hub_origin = started.hub_origin.clone();
-                            let session_id = started.session_id.clone();
-                            let action = if started.mode == "link" {
-                                "hub_external_link".to_string()
-                            } else {
-                                "hub_external_login".to_string()
-                            };
-                            let max_secs = started.expires_in.clamp(30, 600);
-                            let _ = tx.send(WebLauncherBgMsg::HubExternalStarted {
-                                target_address: address.clone(),
-                                provider_id: pid_clone,
-                                cancel: Arc::clone(&cancel),
-                                result: Ok(started),
-                            });
-
-                            // Resilient fallback poll in case the OS browser blocks localhost redirect.
-                            let deadline = Instant::now() + Duration::from_secs(max_secs);
-                            let mut consecutive_errors = 0u32;
-                            while Instant::now() < deadline {
-                                for _ in 0..10 {
-                                    if cancel.load(Ordering::SeqCst) {
-                                        return;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(200));
-                                }
-                                if cancel.load(Ordering::SeqCst) {
-                                    return;
-                                }
-                                match http.hub_external_poll(&hub_origin, &session_id) {
-                                    Ok(HubExternalPollResult::Pending) => {
-                                        consecutive_errors = 0;
-                                    }
-                                    Ok(HubExternalPollResult::Verified(passport_res)) => {
-                                        if !cancel.load(Ordering::SeqCst) {
-                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                action,
-                                                target_address: address,
-                                                session_id: Some(session_id),
-                                                result: Ok(passport_res),
-                                            });
-                                        }
-                                        return;
-                                    }
-                                    Ok(HubExternalPollResult::Expired) => {
-                                        return;
-                                    }
-                                    Ok(HubExternalPollResult::Error(err)) => {
-                                        if !cancel.load(Ordering::SeqCst) {
-                                            let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                action,
-                                                target_address: address,
-                                                session_id: Some(session_id),
-                                                result: Err(err),
-                                            });
-                                        }
-                                        return;
-                                    }
-                                    Err(err) => {
-                                        consecutive_errors += 1;
-                                        if consecutive_errors >= 10 {
-                                            if !cancel.load(Ordering::SeqCst) {
-                                                let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
-                                                    action,
-                                                    target_address: address,
-                                                    session_id: Some(session_id),
-                                                    result: Err(err),
-                                                });
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                return;
-            }
-            "hub_external_cancel" => {
-                let prev = self.web_launcher.cancel_hub_external_pending();
-                if let Some((addr, pid, mut listener)) = self.web_launcher.sso.take() {
-                    if pid.starts_with("hub_ext:") {
-                        listener.cancel();
-                    } else {
-                        self.web_launcher.sso = Some((addr, pid, listener));
-                    }
-                }
-                let feedback_addr = prev
-                    .as_ref()
-                    .map(|p| p.target_address.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(address);
-                let msg = locale
-                    .tr("已取消社区通行证登录。", "External SSO sign-in cancelled.")
-                    .to_string();
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_launcher_auth_feedback(&feedback_addr, &msg, false, None);
-                }
-                self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                self.web_launcher.dirty = true;
-                self.push_launcher_state();
-                return;
-            }
-            "hub_logout" => {
-                self.web_launcher.cancel_hub_byond_pending();
-                self.web_launcher.cancel_hub_external_pending();
-                let _ = self.mutate_config_persisted(|cfg| {
-                    cfg.hub_passport = None;
-                });
-                let msg = locale
-                    .tr("已退出 DMRun Hub 全局账号。", "Signed out of DMRun Hub account.")
-                    .to_string();
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_launcher_auth_feedback(&address, &msg, false, None);
-                }
-                self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                self.push_settings_state();
-                self.web_launcher.dirty = true;
-                self.push_launcher_state();
-                return;
-            }
-            _ => {}
-        }
-
-        let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&address) else {
-            let msg = locale
-                .tr("服务器地址无效。", "Invalid server address.")
-                .to_string();
-            if let Some(bridge) = self.ui_bridge.as_ref() {
-                bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-            }
-            return;
-        };
-        match kind {
-            "login" | "email_login" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http
-                        .auth_login(&ep, &email, &password)
-                        .map(|s| (s.key, s.session_token));
-                    let _ = tx.send(WebLauncherBgMsg::AuthDone {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            "send_code" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let purpose = payload
-                    .get("purpose")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("register")
-                    .to_string();
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.auth_send_code(&ep, &email, &purpose);
-                    let _ = tx.send(WebLauncherBgMsg::CodeSent {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            "register" | "email_register" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let key = payload
-                    .get("key")
-                    .or_else(|| payload.get("playerName"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let code = payload
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http
-                        .auth_register(&ep, &email, &password, &key, code.as_deref())
-                        .map(|s| (s.key, s.session_token));
-                    let _ = tx.send(WebLauncherBgMsg::AuthDone {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            "reset_password" => {
-                let email = payload
-                    .get("email")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let code = payload
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let password = payload
-                    .get("password")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http.auth_reset_password(&ep, &email, &code, &password);
-                    let _ = tx.send(WebLauncherBgMsg::PasswordReset {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            "pubkey" => {
-                let cached_auth_cfg = self
-                    .lookup_server_probe(&address, &ep.http_base)
-                    .and_then(|p| p.auth_config.as_ref());
-                if cached_auth_cfg
-                    .is_some_and(|cfg| !crate::ui::launcher::auth_config_allows_pubkey(cfg))
-                {
-                    let msg = crate::ui::launcher::localize_launcher_auth_error(
-                        locale,
-                        "pubkey_disabled",
-                    );
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                    }
-                    self.emit_toast(msg, ToastSeverity::Warning, 5.0);
-                    return;
-                }
-                let check_cfg = cached_auth_cfg.is_none();
-                let key = payload
-                    .get("key")
-                    .or_else(|| payload.get("playerName"))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(self.config.player_name.as_str())
-                    .to_string();
-                let id = match self.web_launcher.ensure_local_identity(self.is_automated_run()) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_launcher_auth_feedback(&address, &err, true, None);
-                        }
-                        return;
-                    }
-                };
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = if check_cfg
-                        && http
-                            .fetch_auth_config(&ep)
-                            .ok()
-                            .is_some_and(|cfg| !crate::ui::launcher::auth_config_allows_pubkey(&cfg))
-                    {
-                        Err("pubkey_disabled".to_string())
-                    } else {
-                        http.auth_pubkey_tofu_login(&ep, &key, &id)
-                            .map(|s| (s.key, s.session_token))
-                            .map_err(crate::ui::launcher::map_pubkey_auth_error)
-                    };
-                    let _ = tx.send(WebLauncherBgMsg::AuthDone {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            "token" | "paste_token" => {
-                let token = payload
-                    .get("token")
-                    .or_else(|| payload.get("value"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http
-                        .auth_me(&ep, &token)
-                        .map(|s| (s.key, s.session_token));
-                    let _ = tx.send(WebLauncherBgMsg::AuthDone {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            "passport" | "paste_passport" => {
-                let mut passport = payload
-                    .get("passport")
-                    .or_else(|| payload.get("value"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if passport.is_empty()
-                    && payload
-                        .get("useHubPassport")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                {
-                    if let Some(saved) = self.config.hub_passport.as_deref() {
-                        passport = saved.trim().to_string();
-                    }
-                }
-                self.rt.spawn_blocking(move || {
-                    let http = HttpClient::new();
-                    let res = http
-                        .auth_passport_exchange(&ep, &passport)
-                        .map(|s| (s.key, s.session_token));
-                    let _ = tx.send(WebLauncherBgMsg::AuthDone {
-                        address,
-                        result: res,
-                    });
-                });
-            }
-            other => {
-                let msg = format!(
-                    "{} ({other})",
-                    locale.tr("不支持的认证操作类型。", "Unsupported authentication action.")
-                );
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_launcher_auth_feedback(&address, &msg, true, None);
-                }
-            }
-        }
-    }
-
-    fn start_local_dme(
-        &mut self,
-        dme_path: &str,
-        port_override: Option<u16>,
-        lenient: bool,
-        defines: &[String],
-    ) {
-        let locale = UiLocale::from_code(&self.config.locale);
-        let trimmed = dme_path.trim();
-        if trimmed.is_empty() {
-            self.emit_toast(
-                locale.tr("请先选择 .dme 工程文件。", "Select a .dme project file first."),
-                ToastSeverity::Warning,
-                4.0,
-            );
-            return;
-        }
-        let Some(dmrun_bin) = discover_dmrun_binary() else {
-            let avail = probe_studio_availability();
-            let is_zh = locale.is_zh();
-            self.emit_toast(avail.friendly_error(is_zh), ToastSeverity::Error, 6.0);
-            return;
-        };
-        let port = port_override.filter(|&p| p > 0).unwrap_or_else(|| {
-            std::net::TcpListener::bind(("127.0.0.1", 0))
-                .and_then(|l| l.local_addr())
-                .map(|a| a.port())
-                .unwrap_or(8380)
-        });
-        self.web_launcher.running_dme = None;
-        let mut cmd = std::process::Command::new(&dmrun_bin);
-        cmd.arg("run")
-            .arg(trimmed)
-            .arg("--http")
-            .arg(port.to_string());
-        if lenient {
-            cmd.arg("--lenient");
-        }
-        for d in defines {
-            let s = d.trim();
-            if !s.is_empty() {
-                cmd.arg("-D").arg(s);
-            }
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                let http_url = format!("http://127.0.0.1:{port}");
-                self.web_launcher.running_dme = Some(RunningLocalDme {
-                    path: trimmed.to_string(),
-                    http_url: http_url.clone(),
-                    pid,
-                    child,
-                });
-                self.emit_toast(
-                    format!(
-                        "{} {http_url}",
-                        locale.tr("本地世界已启动：", "Local world started at:")
-                    ),
-                    ToastSeverity::Success,
-                    4.0,
-                );
-                self.web_launcher.dirty = true;
-            }
-            Err(err) => {
-                self.emit_toast(
-                    format!(
-                        "{} {err}",
-                        locale.tr("无法启动本地世界：", "Failed to start local world:")
-                    ),
-                    ToastSeverity::Error,
-                    5.0,
-                );
-            }
-        }
-    }
-
-    fn handle_launcher_native_action(&mut self, action: &str, payload: &serde_json::Value) -> bool {
-        let locale = UiLocale::from_code(&self.config.locale);
-        match action {
-            "launcher_refresh_directory" => {
-                self.refresh_directory_async(payload.get("mirror").and_then(|m| m.as_str()));
-                true
-            }
-            "launcher_probe_server" => {
-                if let Some(addr) = payload.get("address").and_then(serde_json::Value::as_str) {
-                    self.probe_server_async(addr.to_string());
-                }
-                true
-            }
-            "launcher_launch_game" => {
-                let addr = payload
-                    .get("address")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let player = payload
-                    .get("playerName")
-                    .or_else(|| payload.get("player_name"))
-                    .and_then(serde_json::Value::as_str);
-                let token = payload
-                    .get("sessionToken")
-                    .or_else(|| payload.get("session_token"))
-                    .and_then(serde_json::Value::as_str);
-                let title = payload.get("title").and_then(serde_json::Value::as_str);
-                self.launch_game_with_hub_passport(addr, player, token, title);
-                true
-            }
-            "launcher_save_favorite" => {
-                let addr = payload
-                    .get("address")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !addr.is_empty() {
-                    let name = payload
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(addr);
-                    let desc = payload
-                        .get("description")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let featured = payload
-                        .get("featured")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    let addr_s = addr.to_string();
-                    let name_s = name.to_string();
-                    let desc_s = desc.to_string();
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        if let Some(existing) = cfg
-                            .favorites
-                            .iter_mut()
-                            .find(|f| f.address.eq_ignore_ascii_case(&addr_s))
-                        {
-                            existing.name = name_s;
-                            existing.description = desc_s;
-                            existing.featured = featured;
-                        } else {
-                            cfg.favorites.push(FavoriteServer {
-                                name: name_s,
-                                address: addr_s,
-                                description: desc_s,
-                                featured,
-                            });
-                        }
-                    });
-                    self.emit_toast(
-                        locale.tr("已保存至收藏站点。", "Saved to favorites."),
-                        ToastSeverity::Success,
-                        3.0,
-                    );
-                    self.web_launcher.dirty = true;
-                }
-                true
-            }
-            "launcher_remove_favorite" => {
-                if let Some(addr) = payload
-                    .get("address")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                {
-                    let addr_s = addr.to_string();
-                    let mut removed = false;
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        let before = cfg.favorites.len();
-                        cfg.favorites
-                            .retain(|f| !f.address.eq_ignore_ascii_case(&addr_s));
-                        removed = cfg.favorites.len() != before;
-                    });
-                    if removed {
-                        self.emit_toast(
-                            locale.tr("已移除收藏站点。", "Removed favorite server."),
-                            ToastSeverity::Info,
-                            3.0,
-                        );
-                        self.web_launcher.dirty = true;
-                    }
-                }
-                true
-            }
-            "launcher_start_sso" => {
-                let addr = payload
-                    .get("address")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string();
-                let provider_id = payload
-                    .get("providerId")
-                    .or_else(|| payload.get("provider_id"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string();
-                let sso_action = payload
-                    .get("action")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("login");
-                let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&addr) else {
-                    self.emit_toast(
-                        locale.tr("服务器地址无效。", "Invalid server address."),
-                        ToastSeverity::Error,
-                        4.0,
-                    );
-                    return true;
-                };
-                let _ = self.start_desktop_sso_handoff(&ep, &addr, &provider_id, sso_action, None);
-                true
-            }
-            "launcher_cancel_sso" => {
-                self.pending_launch = None;
-                let payload_addr = payload
-                    .get("address")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string();
-                let cancelled_addr =
-                    if let Some((addr, _, mut listener)) = self.web_launcher.sso.take() {
-                        listener.cancel();
-                        addr
-                    } else {
-                        payload_addr
-                    };
-                let msg = locale
-                    .tr("已取消浏览器登录。", "Browser sign-in cancelled.")
-                    .to_string();
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_launcher_auth_feedback(&cancelled_addr, &msg, false, None);
-                }
-                self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                self.web_launcher.dirty = true;
-                self.push_launcher_state();
-                true
-            }
-            "launcher_close_auth_modal" => {
-                self.pending_launch = None;
-                true
-            }
-            "launcher_pick_path" => {
-                if self.is_automated_run() {
-                    return true;
-                }
-                let target = payload
-                    .get("target")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("studio_workspace")
-                    .to_string();
-                let kind = payload
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if target == "local_dme" { "dme" } else { "folder" })
-                    .to_string();
-                let initial_dir = payload
-                    .get("initialDir")
-                    .or_else(|| payload.get("initial_dir"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| match target.as_str() {
-                        "studio_workspace" => {
-                            let ws = self.config.studio_workspace.trim();
-                            (!ws.is_empty()).then(|| PathBuf::from(ws))
-                        }
-                        "local_dir" | "local_dme" => Some(self.web_launcher.local_dir.clone()),
-                        _ => None,
-                    });
-                let port = payload
-                    .get("port")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|p| p as u16)
-                    .filter(|&p| p > 0);
-                let lenient = payload
-                    .get("lenient")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(true);
-                let title = match target.as_str() {
-                    "studio_workspace" => locale
-                        .tr("选择工坊工作区文件夹", "Select Studio Workspace Folder")
-                        .to_string(),
-                    "local_dir" => locale
-                        .tr("选择本地世界文件夹", "Select Local Worlds Folder")
-                        .to_string(),
-                    "local_dme" => locale
-                        .tr("选择 .dme 项目文件", "Select .dme Project File")
-                        .to_string(),
-                    _ => locale.tr("选择路径", "Select Path").to_string(),
-                };
-                let tx = self.web_launcher.bg_tx.clone();
-                self.rt.spawn_blocking(move || {
-                    let result =
-                        pick_native_path(&kind, initial_dir.as_deref(), Some(&title));
-                    let _ = tx.send(WebLauncherBgMsg::PathPicked {
-                        target,
-                        port,
-                        lenient,
-                        result,
-                    });
-                });
-                true
-            }
-            "launcher_logout_sso" => {
-                let raw_addr = payload
-                    .get("address")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let domain_key = payload
-                    .get("domainKey")
-                    .or_else(|| payload.get("domain_key"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let logout_all = payload
-                    .get("all")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                    || (domain_key.is_empty()
-                        && (raw_addr.is_empty()
-                            || raw_addr.eq_ignore_ascii_case("all")
-                            || raw_addr == "*"));
-                if !domain_key.is_empty() {
-                    let mut revoked_tokens: Vec<(String, String)> = Vec::new();
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        if let Some(removed) = cfg.sso_domain_sessions.remove(domain_key) {
-                            for st in &removed.stations {
-                                let norm = normalize_http_base_key(st);
-                                let keys_to_drop: Vec<String> = cfg
-                                    .session_tokens
-                                    .keys()
-                                    .filter(|k| normalize_http_base_key(k) == norm)
-                                    .cloned()
-                                    .collect();
-                                for k in keys_to_drop {
-                                    if let Some(tok) = cfg.session_tokens.remove(&k) {
-                                        if !tok.trim().is_empty() {
-                                            revoked_tokens.push((k, tok));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    for (addr_key, token) in revoked_tokens {
-                        if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&addr_key) {
-                            self.rt.spawn_blocking(move || {
-                                let _ = HttpClient::new().auth_logout(&ep, &token);
-                            });
-                        }
-                    }
-                    let msg = locale.tr("已退出该社区 SSO 登录态。", "Signed out of community SSO domain.");
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(raw_addr, msg, false, None);
-                    }
-                    self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                    self.web_launcher.dirty = true;
-                    self.push_launcher_state();
-                } else if logout_all {
-                    let mut drained = std::collections::HashMap::new();
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        drained = std::mem::take(&mut cfg.session_tokens);
-                        cfg.sso_domain_sessions.clear();
-                    });
-                    let mut revoked_any = false;
-                    for (addr_key, token) in drained {
-                        if token.trim().is_empty() {
-                            continue;
-                        }
-                        revoked_any = true;
-                        if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&addr_key) {
-                            self.rt.spawn_blocking(move || {
-                                let _ = HttpClient::new().auth_logout(&ep, &token);
-                            });
-                        }
-                    }
-                    let msg = if revoked_any {
-                        locale.tr("已退出全部站点登录。", "Signed out of all stations.")
-                    } else {
-                        locale.tr("当前没有已保存的登录会话。", "No saved sessions to sign out.")
-                    };
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback("", msg, false, None);
-                    }
-                    self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                    self.web_launcher.dirty = true;
-                    self.push_launcher_state();
-                } else {
-                    let (base, ep_opt) = match parse_address(raw_addr) {
-                        Ok(ParsedAddress::Dmrun(ep)) => (ep.http_base.clone(), Some(ep)),
-                        _ => (raw_addr.to_string(), None),
-                    };
-                    let stripped = base.trim_end_matches('/').to_string();
-                    let with_slash = if stripped.is_empty() {
-                        base.clone()
-                    } else {
-                        format!("{stripped}/")
-                    };
-                    let norm_station = normalize_http_base_key(&base);
-                    let keys = [raw_addr.to_string(), base, stripped, with_slash];
-                    let mut tokens_to_revoke: Vec<String> = Vec::new();
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        for key in &keys {
-                            if let Some(tok) = cfg.session_tokens.remove(key) {
-                                if !tok.trim().is_empty() && !tokens_to_revoke.contains(&tok) {
-                                    tokens_to_revoke.push(tok);
-                                }
-                            }
-                        }
-                        cfg.sso_domain_sessions.retain(|_, dom| {
-                            dom.stations
-                                .retain(|s| !s.eq_ignore_ascii_case(&norm_station));
-                            !dom.stations.is_empty()
-                        });
-                    });
-                    if let Some(ep) = ep_opt {
-                        for token in tokens_to_revoke {
-                            let ep_clone = ep.clone();
-                            self.rt.spawn_blocking(move || {
-                                let _ = HttpClient::new().auth_logout(&ep_clone, &token);
-                            });
-                        }
-                    }
-                    let msg = locale.tr("已退出当前站点登录。", "Signed out of station.");
-                    if let Some(bridge) = self.ui_bridge.as_ref() {
-                        bridge.send_launcher_auth_feedback(raw_addr, msg, false, None);
-                    }
-                    self.emit_toast(msg, ToastSeverity::Info, 3.0);
-                    self.web_launcher.dirty = true;
-                    self.push_launcher_state();
-                }
-                true
-            }
-            "launcher_auth_submit" => {
-                if let Some(kind) = payload.get("kind").and_then(serde_json::Value::as_str) {
-                    self.handle_launcher_auth_action(kind, payload);
-                }
-                true
-            }
-            "launcher_auth_login" => {
-                self.handle_launcher_auth_action("login", payload);
-                true
-            }
-            "launcher_auth_send_code" => {
-                self.handle_launcher_auth_action("send_code", payload);
-                true
-            }
-            "launcher_auth_register" => {
-                self.handle_launcher_auth_action("register", payload);
-                true
-            }
-            "launcher_auth_reset_password" => {
-                self.handle_launcher_auth_action("reset_password", payload);
-                true
-            }
-            "launcher_auth_pubkey" => {
-                self.handle_launcher_auth_action("pubkey", payload);
-                true
-            }
-            "launcher_auth_token" => {
-                self.handle_launcher_auth_action("token", payload);
-                true
-            }
-            "launcher_auth_passport" => {
-                self.handle_launcher_auth_action("passport", payload);
-                true
-            }
-            "launcher_scan_local" => {
-                let req = payload
-                    .get("dir")
-                    .or_else(|| payload.get("path"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let go_parent = payload
-                    .get("parent")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let base_dir = if req.is_empty() {
-                    self.web_launcher.local_dir.clone()
-                } else {
-                    PathBuf::from(req)
-                };
-                let target = if go_parent || req == ".." {
-                    base_dir
-                        .parent()
-                        .map(PathBuf::from)
-                        .unwrap_or(base_dir)
-                } else {
-                    base_dir
-                };
-                self.web_launcher.scan_dir(target);
-                true
-            }
-            "launcher_run_local_dme" => {
-                let dme_path = payload
-                    .get("dmePath")
-                    .or_else(|| payload.get("path"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let port = payload
-                    .get("port")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|p| p as u16)
-                    .filter(|&p| p > 0);
-                let lenient = payload
-                    .get("lenient")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(true);
-                let defines: Vec<String> = payload
-                    .get("defines")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|d| d.as_str().map(str::trim))
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.start_local_dme(dme_path, port, lenient, &defines);
-                true
-            }
-            "launcher_stop_local_dme" => {
-                if self.web_launcher.running_dme.take().is_some() {
-                    self.emit_toast(
-                        locale.tr("已停止本地世界进程。", "Stopped local world server."),
-                        ToastSeverity::Info,
-                        3.0,
-                    );
-                    self.web_launcher.dirty = true;
-                }
-                true
-            }
-            "launcher_open_studio" => {
-                let persona = payload
-                    .get("persona")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("atelier")
-                    .to_string();
-                let workspace = payload
-                    .get("workspace")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| self.config.studio_workspace.clone());
-                let force_local = payload
-                    .get("remote")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
-                let remote_url = if force_local {
-                    String::new()
-                } else {
-                    payload
-                        .get("remoteUrl")
-                        .or_else(|| payload.get("remote_url"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| self.config.studio_remote_url.clone())
-                };
-                let remote_token = if force_local {
-                    String::new()
-                } else {
-                    payload
-                        .get("remoteToken")
-                        .or_else(|| payload.get("remote_token"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| self.config.studio_remote_token.clone())
-                };
-                let in_webview = payload
-                    .get("inWebview")
-                    .or_else(|| payload.get("in_webview"))
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(true);
-                let save_ws = !workspace.trim().is_empty();
-                let save_remote_url = !force_local
-                    && (payload.get("remoteUrl").is_some() || payload.get("remote_url").is_some());
-                let save_remote_token = !force_local
-                    && (payload.get("remoteToken").is_some()
-                        || payload.get("remote_token").is_some());
-                if save_ws || save_remote_url || save_remote_token {
-                    let ws_clone = workspace.clone();
-                    let url_clone = remote_url.clone();
-                    let tok_clone = remote_token.clone();
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        if save_ws {
-                            cfg.studio_workspace = ws_clone;
-                        }
-                        if save_remote_url {
-                            cfg.studio_remote_url = url_clone;
-                        }
-                        if save_remote_token {
-                            cfg.studio_remote_token = tok_clone;
-                        }
-                    });
-                }
-                self.handle_open_studio(persona, workspace, remote_url, remote_token, in_webview);
-                self.web_launcher.dirty = true;
-                true
-            }
-            "launcher_close_studio" => {
-                if let Some(bridge) = self.ui_bridge.as_ref() {
-                    bridge.send_studio_embed_close();
-                }
-                true
-            }
-            "launcher_refresh_studio" => {
-                if let Some(ws) = payload
-                    .get("workspace")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.config.studio_workspace = ws.to_string();
-                }
-                if let Some(url) = payload
-                    .get("remoteUrl")
-                    .or_else(|| payload.get("remote_url"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    self.config.studio_remote_url = url.trim().to_string();
-                }
-                if let Some(tok) = payload
-                    .get("remoteToken")
-                    .or_else(|| payload.get("remote_token"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    self.config.studio_remote_token = tok.trim().to_string();
-                }
-                let remote = payload
-                    .get("remote")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(!self.config.studio_remote_url.trim().is_empty());
-                self.refresh_studio_async(remote);
-                true
-            }
-            "save_sso_providers" => {
-                if let Some(val) = payload
-                    .get("providers")
-                    .or_else(|| payload.get("ssoProviders"))
-                {
-                    match serde_json::from_value::<Vec<SsoProviderConfig>>(val.clone()) {
-                        Ok(list) => {
-                            let _ = self.mutate_config_persisted(|cfg| {
-                                cfg.sso_providers = list;
-                            });
-                            self.push_settings_state();
-                            self.web_launcher.dirty = true;
-                            self.emit_toast(
-                                locale.tr("已更新 SSO 登录配置。", "Saved SSO providers."),
-                                ToastSeverity::Success,
-                                4.0,
-                            );
-                        }
-                        Err(err) => {
-                            self.emit_toast(
-                                format!("Invalid SSO providers payload: {err}"),
-                                ToastSeverity::Error,
-                                5.0,
-                            );
-                        }
-                    }
-                }
-                true
-            }
-            "save_directory_mirrors" => {
-                if let Some(arr) = payload
-                    .get("mirrors")
-                    .or_else(|| payload.get("directoryMirrors"))
-                    .and_then(serde_json::Value::as_array)
-                {
-                    let mut out = Vec::new();
-                    for item in arr {
-                        if let Some(raw) = item.as_str() {
-                            if let Ok(u) = normalize_directory_mirror_url(raw) {
-                                if !out.contains(&u) {
-                                    out.push(u);
-                                }
-                            }
-                        }
-                    }
-                    let next_mirrors = if out.is_empty() {
-                        default_directory_mirrors()
-                    } else {
-                        out
-                    };
-                    let _ = self.mutate_config_persisted(|cfg| {
-                        cfg.directory_mirrors = next_mirrors;
-                    });
-                    self.push_settings_state();
-                    self.refresh_directory_async(None);
-                    self.emit_toast(
-                        locale.tr("已更新站点目录镜像源。", "Updated directory mirrors."),
-                        ToastSeverity::Success,
-                        4.0,
-                    );
-                }
-                true
-            }
-            "register_protocol" => {
-                if !self.is_automated_run() {
-                    match std::env::current_exe()
-                        .map_err(|e| format!("Failed to locate executable: {e}"))
-                        .and_then(|exe| crate::protocol::register_os_protocol_handler(&exe))
-                    {
-                        Ok(detail) => {
-                            self.emit_toast(
-                                format!(
-                                    "{} {detail}",
-                                    locale.tr(
-                                        "已注册 dmrun:// 与 dmruns:// 协议：",
-                                        "Registered dmrun:// & dmruns:// handlers:",
-                                    )
-                                ),
-                                ToastSeverity::Success,
-                                5.0,
-                            );
-                        }
-                        Err(err) => {
-                            self.emit_toast(
-                                format!(
-                                    "{} {err}",
-                                    locale.tr("协议注册失败：", "Protocol registration failed:")
-                                ),
-                                ToastSeverity::Error,
-                                6.0,
-                            );
-                        }
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn effective_viewport_config(&self) -> ViewportConfig {
         self.config
             .render
-            .map_scaling
+            .scaling_mode
             .apply_to_viewport(self.workspace.map_viewport_config())
     }
 
@@ -8652,22 +3651,27 @@ impl DmrunApp {
         self.disconnect_inner(true);
     }
 
-    fn disconnect_inner(&mut self, send_launcher_mode: bool) {
-        self.last_disconnect_intentional = true;
-        self.exit_confirm_pending = false;
-        if let Some(ws) = self.ws.take() {
-            ws.disconnect();
+    fn reset_round_state(&mut self) {
+        if self.replay.recording() {
+            self.replay.record(false);
+            self.replay.record(true);
         }
-        self.active_endpoint = None;
+        self.pending_round_reset = true;
+        self.pending_reconnect = false;
+        self.pointer_mods = Default::default();
+        self.key_mods_alt = false;
+        self.camera = CameraFollow::new(self.config.render.smooth_camera);
+        self.server_wt = 0.;
+        self.server_tl = 0.5;
+        self.auto_observe_topic_sent = false;
+        self.pending_skin_maptext_style = None;
+        self.webview.set_cache_scope(None);
         self.current_view = None;
         self.hit_test_cache.clear();
         self.view_rev = self.view_rev.wrapping_add(1);
-        self.assets.detach();
         self.audio.detach();
         self.webview.clear();
         self.known_webview_ids.clear();
-        self.workspace.set_http_origin(None);
-        self.workspace.set_cache_scope(None);
         self.pending_clock_sync = None;
         self.server_wt_anchor = None;
         self.pending_flicks.clear();
@@ -8679,6 +3683,37 @@ impl DmrunApp {
         self.cache_scope = None;
         self.map_format = None;
         self.hit_test_cache.set_map_format(None);
+    }
+
+    fn schedule_warm_rejoin(&mut self, notice: crate::protocol::ws::RebootNotice) {
+        if let Some(ws) = self.ws.take() {
+            ws.disconnect();
+        }
+        self.reset_round_state();
+        self.workspace
+            .reset_for_connection(self.workspace.server_title.clone());
+        self.pending_release_gpu_caches = false;
+        self.warm_rejoin = Some(notice);
+        let seed = self.start_instant.elapsed().subsec_nanos() as u64;
+        self.retry_at = Some(Instant::now() + notice.delay(seed));
+        self.next_redraw_at = self.retry_at;
+    }
+
+    fn disconnect_inner(&mut self, send_launcher_mode: bool) {
+        self.replay.playback = None;
+        self.replay.status = serde_json::Value::Null;
+        self.retry_at = None;
+        self.last_disconnect_intentional = true;
+        self.exit_confirm_pending = false;
+        if let Some(ws) = self.ws.take() {
+            ws.disconnect();
+        }
+        self.active_endpoint = None;
+        self.warm_rejoin = None;
+        self.assets.detach();
+        self.reset_round_state();
+        self.workspace.set_http_origin(None);
+        self.workspace.set_cache_scope(None);
         if let Some(bridge) = self.ui_bridge.as_ref() {
             bridge.set_remote_server(None);
             bridge.send_session_reset();
@@ -8880,11 +3915,41 @@ impl DmrunApp {
         self.exit_confirm_pending = false;
     }
 
+    fn poll_audio(&mut self) {
+        self.audio.poll_playback(&self.config.audio);
+        let bridge = self.ui_bridge.as_ref();
+        self.audio
+            .drain_acoustic_pulses(&self.config.audio, |pulse| {
+                if let Some(bridge) = bridge {
+                    bridge.send_acoustic_pulse(pulse);
+                }
+            });
+    }
+
     fn drain_network_events(&mut self, now_ms: f64) {
-        let Some(ws) = self.ws.as_mut() else {
+        if self.retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.retry_at = None;
+            if let Some((ep, name, token, title)) = self.last_connect_params.clone() {
+                if self.warm_rejoin.is_some() {
+                    self.start_session(ep, name, token, title);
+                } else {
+                    self.connect(ep, name, token, title);
+                }
+            }
+        }
+        self.camera.prediction_px = self.workspace.prediction_offset_px();
+        let mut events = self.poll_replay();
+        if let Some(ws) = self.ws.as_mut() {
+            ws.capture_pov(self.replay.recording());
+            let live = ws.poll_events();
+            for e in &live {
+                self.replay.tap(now_ms as u64, e);
+            }
+            events.extend(live);
+        }
+        if events.is_empty() {
             return;
-        };
-        let events = ws.poll_events();
+        }
         let last_view_idx = events
             .iter()
             .rposition(|ev| matches!(ev, SessionEvent::View(_)));
@@ -8914,6 +3979,7 @@ impl DmrunApp {
                     self.workspace.connection_status = format!("Connecting to {url}...");
                 }
                 SessionEvent::Connected { compressed, .. } => {
+                    self.warm_rejoin = None;
                     let locale = UiLocale::from_code(&self.config.locale);
                     self.workspace.connected = true;
                     self.workspace.compressed = compressed;
@@ -8950,6 +4016,22 @@ impl DmrunApp {
                     }
                 }
                 SessionEvent::Disconnected(reason) => {
+                    if !self.last_disconnect_intentional
+                        && !self.last_disconnect_suppressed
+                        && (reason == "Ping timeout"
+                            || reason.starts_with("Socket ")
+                            || reason == "Write error on ping"
+                            || reason == "Server closed connection"
+                            || reason.starts_with("WebSocket connect")
+                            || reason.starts_with("WebSocket handshake timed out"))
+                    {
+                        let jitter = self.start_instant.elapsed().subsec_nanos() as u64 % 650;
+                        self.retry_at = Some(
+                            Instant::now()
+                                + Duration::from_millis((500 << self.retry_count.min(5)) + jitter),
+                        );
+                        self.retry_count = self.retry_count.saturating_add(1);
+                    }
                     self.workspace.connected = false;
                     self.exit_confirm_pending = false;
                     self.workspace.connection_status = reason.clone();
@@ -8968,6 +4050,7 @@ impl DmrunApp {
                     }
                 }
                 SessionEvent::View(view) => {
+                    self.retry_count = 0;
                     if self
                         .stage_pointer
                         .drag_ghost
@@ -8987,11 +4070,7 @@ impl DmrunApp {
                     self.camera
                         .on_view_with_edge_forget(&view, now_ms, &next_edge_forget);
                     self.workspace.set_server_tl(view.tl);
-                    if self.config.movement_prediction
-                        && (self.workspace.show_perf_hud
-                            || self.telemetry_stream_enabled
-                            || self.workspace.prediction.stats().pending_inputs > 0)
-                    {
+                    if self.config.movement_prediction && self.replay.status.is_null() {
                         self.workspace.on_authoritative_view(&view, now_ms);
                     }
                     self.audio.update_acoustic_grid(&view);
@@ -9019,6 +4098,11 @@ impl DmrunApp {
                     self.next_redraw_at = None;
                 }
                 SessionEvent::ChatOutput { control, text } => {
+                    if !self.replay.status.is_null() {
+                        if let Some(bridge) = &self.ui_bridge {
+                            bridge.send_server_packet(&serde_json::json!({"t":"chat","text":text}));
+                        }
+                    }
                     let dispatched_to_webview = control
                         .as_deref()
                         .is_some_and(|ctrl| self.webview.dispatch_window_js(ctrl, &text));
@@ -9272,8 +4356,13 @@ impl DmrunApp {
                     self.workspace.total_wire_bytes += wire_bytes as u64;
                     self.workspace.total_inflated_bytes += inflated_bytes as u64;
                 }
-                SessionEvent::Reboot => {
+                SessionEvent::Reboot(notice) => {
                     self.mark_server_session_ended();
+                    if notice.warm && self.last_connect_params.is_some() {
+                        self.schedule_warm_rejoin(notice);
+                        // Discard stale views, inputs and socket closure events in this batch.
+                        break;
+                    }
                     self.toasts
                         .push("Server is rebooting...", ToastSeverity::Warning, 5.0);
                     self.workspace
@@ -9375,6 +4464,7 @@ impl DmrunApp {
                 | SessionEvent::Ftp { .. }
                 | SessionEvent::Run { .. }
                 | SessionEvent::Winget(_)
+                | SessionEvent::PovKeyframe(_)
                 | SessionEvent::ViewEdge { .. } => {}
             }
         }
@@ -9566,8 +4656,25 @@ impl DmrunApp {
                         });
                     }
                 }
+                UiBridgeEvent::InteractionLens {
+                    active,
+                    cursor_x,
+                    cursor_y,
+                    zoom,
+                    size_px,
+                } => {
+                    let dpr = self.stage_rect.map_or(1., |stage| stage.dpr);
+                    self.stage_pointer.interaction_lens = crate::render::InteractionLens {
+                        active,
+                        cursor_x: (cursor_x * dpr) as u32,
+                        cursor_y: (cursor_y * dpr) as u32,
+                        zoom,
+                        size_px,
+                    };
+                }
                 UiBridgeEvent::StageFocus { focused } => {
                     if !focused {
+                        self.stage_pointer.lens_key_down = false;
                         self.workspace.release_all_keys(&mut ws_actions);
                         self.stage_pointer.cancel_active_button(&mut ws_actions);
                     }
@@ -9612,7 +4719,18 @@ impl DmrunApp {
                     alt,
                     repeat,
                 } => {
+                    if (code == "KeyZ" || key.eq_ignore_ascii_case("z"))
+                        && self.stage_pointer.lens_shortcut(&kind, alt && !ctrl, repeat)
+                    {
+                        continue;
+                    }
                     let byond_key = normalize_byond_key_name(&key, Some(&code));
+                    if !self.replay.status.is_null() {
+                        if kind == "down" {
+                            self.replay_camera_key(&byond_key);
+                        }
+                        continue;
+                    }
                     if kind == "down" {
                         if !repeat
                             && (byond_key.eq_ignore_ascii_case("Escape")
@@ -9659,6 +4777,7 @@ impl DmrunApp {
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::topic(href)));
                 }
                 UiBridgeEvent::Command { text } => {
+                    self.workspace.predict_macro(&text, "", now_ms);
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::command(text)));
                 }
                 UiBridgeEvent::WinsetSync { control, params } => {
@@ -9705,6 +4824,12 @@ impl DmrunApp {
                 UiBridgeEvent::StatPanel { name } => {
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::StatPanel { name }));
                 }
+                UiBridgeEvent::InspectorTelemetry => {
+                    if self.config.developer_mode {
+                        ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::Telemetry));
+                    }
+                }
+                UiBridgeEvent::Inspect { id } => self.inspect_atom(id, &mut ws_actions),
                 UiBridgeEvent::StatClick { id } => {
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::StatClick { id }));
                 }
@@ -9720,6 +4845,12 @@ impl DmrunApp {
                     }
                 }
                 UiBridgeEvent::NativeAction { action, payload } => match action.as_str() {
+                    "list_local_replays"
+                    | "open_replay_file"
+                    | "fetch_server_replays"
+                    | "replay_control"
+                    | "save_pov_clip"
+                    | "toggle_pov_recorder" => self.replay_action(&action, &payload),
                     "studio_draft_dirty" => {
                         if let Some(dirty) = payload.get("dirty").and_then(serde_json::Value::as_bool) {
                             self.studio_draft_dirty = dirty;
@@ -9782,7 +4913,11 @@ impl DmrunApp {
                         }
                     }
                     "reconnect" => {
-                        self.pending_reconnect = true;
+                        // The native timer owns warm retries, including when the shell
+                        // finishes its parallel status probe after the new socket opens.
+                        if self.warm_rejoin.is_none() && payload.get("rejoin_from").is_none() {
+                            self.pending_reconnect = true;
+                        }
                     }
                     "fullscreen" => {
                         self.pending_fullscreen_toggle = true;
@@ -9940,6 +5075,8 @@ impl DmrunApp {
             compute_stage_present_rect([0, 0, stage.phys_w.max(1), stage.phys_h.max(1)], [lw, lh], &cfg);
         let phys_cursor_x = (x * stage.dpr) as f32;
         let phys_cursor_y = (y * stage.dpr) as f32;
+        self.stage_pointer.interaction_lens.cursor_x = phys_cursor_x as u32;
+        self.stage_pointer.interaction_lens.cursor_y = phys_cursor_y as u32;
         let rel_x = (phys_cursor_x - px as f32) / (pw.max(1) as f32);
         let rel_y = ((py + ph) as f32 - phys_cursor_y) / (ph.max(1) as f32);
         let inside = (0.0..=1.0).contains(&rel_x) && (0.0..=1.0).contains(&rel_y);
@@ -10280,390 +5417,6 @@ impl DmrunApp {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "webview"))]
-    fn run_linux_gtk_overlay(launch_opts: LaunchOptions) -> Result<(), String> {
-        use crate::native_webview::StageViewportRect;
-        use crate::native_webview::linux_gtk::{LinuxGtkOverlayHost, LinuxTickControl};
-
-        let mut app = Self::new(launch_opts.clone())?;
-        app.frameless_active = true;
-        app.cached_webview_backend = "linux-gtk-webkit".to_string();
-        let initial_mode = if launch_opts.is_game_window_mode() {
-            NativeMode::InGame
-        } else {
-            NativeMode::Launcher
-        };
-        let bridge_url = app.start_ui_bridge_if_needed()?.url_for_mode(initial_mode);
-        if !launch_opts.is_game_window_mode() {
-            app.init_web_launcher_if_needed();
-        }
-
-        let mut gpu_and_comp = if launch_opts.is_game_window_mode() {
-            let gpu = GpuContext::initialize_headless_with_preference(
-                app.config.render.gpu_preference.as_str(),
-            )?;
-            if launch_opts.require_discrete_gpu {
-                gpu.require_discrete_gpu()?;
-            }
-            app.assets.set_ram_budget_bytes(if gpu.info.is_low_vram() {
-                LOW_VRAM_ASSET_RAM_BYTES
-            } else {
-                DEFAULT_ASSET_RAM_BYTES
-            });
-            if !app.is_automated_run()
-                && app.config.auto_tune_for_low_vram_v5(gpu.info.memory_tier())
-            {
-                app.camera.smooth_camera = app.config.render.smooth_camera;
-                let _ = app.config.save_default();
-            }
-            let comp = WgpuCompositor::new_for_gpu(&gpu, 480, 480);
-            app.cached_gpu_info = gpu.info.clone();
-            Some((gpu, comp))
-        } else {
-            // Launcher mode renders strictly via WebKitGTK; skip eager 3A WGSL shader compilation at startup.
-            None
-        };
-
-        let init_w = launch_opts
-            .viewport_size
-            .map_or(app.config.window_size[0] as u32, |s| s[0])
-            .max(640);
-        let init_h = launch_opts
-            .viewport_size
-            .map_or(app.config.window_size[1] as u32, |s| s[1])
-            .max(480);
-
-        let window_title = if launch_opts.is_game_window_mode() {
-            let t = app.workspace.server_title.trim();
-            if t.is_empty() {
-                "DMRun — Game Window".to_string()
-            } else {
-                format!("{t} — DMRun")
-            }
-        } else {
-            let brand = app.config.preset_brand.name.trim();
-            if brand.is_empty() || brand.eq_ignore_ascii_case("DMRun") {
-                "DMRun Launcher".to_string()
-            } else {
-                format!("{brand} — DMRun")
-            }
-        };
-
-        let profile_subdir = if launch_opts.is_game_window_mode() {
-            "game"
-        } else {
-            "launcher"
-        };
-        let user_data_dir = default_user_data_dir("webkit").join(profile_subdir);
-
-        let is_game_window = launch_opts.is_game_window_mode();
-        let host = LinuxGtkOverlayHost::new(
-            &window_title,
-            NativeWebViewConfig {
-                initial_url: Some(bridge_url),
-                initial_visible: true,
-                width: init_w,
-                height: init_h,
-                scale_factor: 1.0,
-                user_data_dir: Some(user_data_dir),
-                transparent: is_game_window,
-                ..Default::default()
-            },
-        )?;
-
-        let gpu_info = app.cached_gpu_info.clone();
-        tracing::info!(
-            "Linux GTK Frameless Overlay + WebKitGTK 4.1 active (mode={}, gpu={} [{} / {}])",
-            if launch_opts.is_game_window_mode() {
-                "game-window"
-            } else {
-                "launcher"
-            },
-            gpu_info.adapter_name,
-            gpu_info.backend,
-            gpu_info.device_type
-        );
-
-        let mut last_stage: Option<StageViewportRect> = None;
-        let mut stage_changed_since_present = true;
-        let mut presented_size: Option<(u32, u32)> = None;
-        let mut last_render = Instant::now() - Duration::from_millis(20);
-        let mut last_fps_sample = Instant::now();
-        let mut next_present_at: Option<Instant> = None;
-
-        host.run_with_frame_timing(is_game_window, Duration::from_millis(16), move |gtk_handle, timing| {
-            let from_vsync = timing.is_some();
-            let now = Instant::now();
-            let dt = (now - app.last_frame).as_secs_f32().clamp(0.0005, 0.1);
-            app.last_frame = now;
-            let now_s = (now - app.start_instant).as_secs_f64();
-            let now_ms = now_s * 1000.0;
-            let time_ds = app.current_time_ds(now_ms, now_s);
-
-            // Drain any finished non-blocking GPU->CPU readback slot first (zero GTK stall!).
-            let mut presented_async = false;
-            if let Some((gpu, compositor)) = gpu_and_comp.as_mut() {
-                presented_async = compositor.poll_async_readback_with(
-                    &gpu.device,
-                    |w, h, padded_bpr, rgba| {
-                        gtk_handle.present_rgba_mapped(w, h, padded_bpr, rgba);
-                    },
-                );
-            }
-            if presented_async {
-                let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
-                last_fps_sample = now;
-                if sample_ms > 0.25 {
-                    app.record_frame_sample(sample_ms);
-                }
-            }
-
-            for ev in gtk_handle.poll_events() {
-                match ev {
-                    NativeWebViewEvent::WindowStateChanged {
-                        maximized,
-                        fullscreen,
-                        focused,
-                    } => {
-                        app.window_maximized = maximized;
-                        app.window_fullscreen = fullscreen;
-                        app.window_focused = focused;
-                        app.audio.set_window_focused(focused, &app.config.audio);
-                        app.push_window_state();
-                    }
-                    NativeWebViewEvent::Error(err) => {
-                        tracing::warn!("Linux WebKitGTK event error: {err}");
-                    }
-                    _ => {}
-                }
-            }
-
-            app.drain_network_events(now_ms);
-            app.poll_web_launcher_bg();
-            app.drain_ui_bridge_events(
-                gpu_and_comp.as_mut().map(|(_, c)| c),
-                now_ms,
-                now_s,
-                time_ds,
-            );
-            app.audio.poll_playback(&app.config.audio);
-            if app.current_view.is_some() {
-                if let Some(rtt) = app.workspace.rtt_ms {
-                    app.workspace.prediction.set_rtt_ms(rtt);
-                }
-                app.workspace.prediction.tick_smoothing(dt);
-            }
-            if let Some((_, compositor)) = gpu_and_comp.as_mut() {
-                app.flush_pending_animations(compositor, dt as f64, now_s);
-                app.flush_compositor_updates(compositor, now_s, time_ds);
-            }
-            app.push_status_telemetry(&gpu_info, dt);
-            let render_tel = gpu_and_comp.as_ref().map(|(_, c)| c.telemetry.clone());
-            app.push_telemetry_if_enabled(&gpu_info, render_tel.as_ref());
-
-            if app.pending_window_drag {
-                app.pending_window_drag = false;
-                gtk_handle.begin_drag();
-            }
-            if let Some(edge) = app.pending_window_resize.take() {
-                gtk_handle.begin_resize(edge);
-            }
-            if app.pending_window_minimize {
-                app.pending_window_minimize = false;
-                gtk_handle.minimize();
-            }
-            if app.pending_window_toggle_maximize {
-                app.pending_window_toggle_maximize = false;
-                gtk_handle.toggle_maximize();
-            }
-            if app.pending_fullscreen_toggle {
-                app.pending_fullscreen_toggle = false;
-                gtk_handle.set_fullscreen(!gtk_handle.is_fullscreen());
-            }
-            if app.pending_open_launcher {
-                app.pending_open_launcher = false;
-                // Keep active Game Window connected and open Launcher in its own process!
-                app.spawn_launcher_window();
-            }
-            if app.pending_quit {
-                app.pending_quit = false;
-                if !app.is_automated_run() {
-                    let _ = app.config.save_window_layout_default();
-                }
-                app.studio_bridge.lock().stop();
-                app.disconnect_inner(false);
-                if let Some(bridge) = app.ui_bridge.take() {
-                    bridge.shutdown();
-                }
-                app.rt.shutdown_bounded();
-                return LinuxTickControl {
-                    keep_running: false,
-                    wants_high_rate_poll: false,
-                };
-            }
-
-            if let Some((gpu, compositor)) = gpu_and_comp.as_mut() {
-                if let Some(sr) = app.stage_rect {
-                    let logical = app.camera.logical_view_size();
-                    let cfg = compositor.viewport_config();
-                    let [px, py, pw, ph] = compute_stage_present_rect(
-                        [
-                            sr.phys_x.max(0) as u32,
-                            sr.phys_y.max(0) as u32,
-                            sr.phys_w.max(1),
-                            sr.phys_h.max(1),
-                        ],
-                        [logical.x.get().max(1.0), logical.y.get().max(1.0)],
-                        &cfg,
-                    );
-                    let rect = StageViewportRect::from_physical_dpr_and_viewport(
-                        px as i32,
-                        py as i32,
-                        pw,
-                        ph,
-                        sr.dpr,
-                        sr.vw,
-                        sr.vh,
-                    );
-                    if last_stage != Some(rect) {
-                        last_stage = Some(rect);
-                        stage_changed_since_present = true;
-                        gtk_handle.set_stage_rect(Some(rect));
-                    }
-                }
-
-                // Phase-locked pacing aligned to Wayland/X11 VSync frame clock + user `max_fps`.
-                let memory_tier = gpu.info.memory_tier();
-                let is_low_vram = gpu.info.is_low_vram();
-                let effective_vsync = effective_swapchain_vsync(
-                    app.config.render.vsync,
-                    app.config.render.max_fps,
-                );
-                let target_interval = compute_target_frame_interval(
-                    app.config.render.max_fps,
-                    effective_vsync,
-                    is_low_vram,
-                    app.window_focused,
-                );
-                // GDK owns the cadence even with an explicit cap. Timer callbacks
-                // only reach here when the frame clock has stopped.
-                let edge = timing.map_or(now, |tick| tick.edge);
-                let should_draw = app.current_view.is_some()
-                    && compositor.has_idle_readback_slot()
-                    && should_render_linux_gtk_frame(
-                        edge,
-                        from_vsync,
-                        effective_vsync,
-                        target_interval,
-                        last_render,
-                        &mut next_present_at,
-                    );
-
-                if should_draw {
-                    // This submission is eligible for Cairo at the NEXT tick. Sample
-                    // the confirmed trajectory there, including the final settled pose.
-                    let sample = timing.map_or(now, |tick| tick.edge + tick.refresh);
-                    let sample_s = sample.saturating_duration_since(app.start_instant).as_secs_f64();
-                    let sample_ms = sample_s * 1000.0;
-                    let sample_ds = app.current_time_ds(sample_ms, sample_s);
-                    let dt = edge.saturating_duration_since(last_render).as_secs_f32().min(0.1);
-                    last_render = edge;
-                    let logical = app.camera.logical_view_size();
-                    let stage_bounds = app.stage_rect.map(|sr| {
-                        [
-                            sr.phys_x.max(0) as u32,
-                            sr.phys_y.max(0) as u32,
-                            sr.phys_w.max(1),
-                            sr.phys_h.max(1),
-                        ]
-                    });
-                    let cfg = compositor.viewport_config();
-                    let (target_w, target_h) = compute_optimal_output_dims(
-                        stage_bounds,
-                        [logical.x.get(), logical.y.get()],
-                        &cfg,
-                        app.config.render.resolution_scale,
-                        app.config.render.preset,
-                        memory_tier,
-                    );
-                    compositor.resize_output(&gpu.device, target_w, target_h);
-
-                    let mut live_extras = app
-                        .bench
-                        .as_ref()
-                        .and_then(|b| b.synthetic_extras.clone())
-                        .map(|mut ex| {
-                            ex.dt = dt;
-                            ex
-                        })
-                        .unwrap_or(SceneExtras {
-                            dt,
-                            ..SceneExtras::default()
-                        });
-                    if let Some(ghost) = app
-                        .stage_pointer
-                        .drag_ghost
-                        .as_ref()
-                        .filter(|g| g.is_active())
-                    {
-                        let use_group = app.current_view.as_ref().map_or(true, |v| v.pipeline);
-                        live_extras.extra_overlay_ops = ghost.build_draw_ops(use_group);
-                    }
-
-                    let mut encoder =
-                        gpu.device
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("dmrun_linux_gtk_frame"),
-                            });
-                    compositor.notify_view_revision(app.view_rev);
-                    compositor.render_scene_with_extras(
-                        &gpu.device,
-                        &gpu.queue,
-                        &mut encoder,
-                        app.current_view.as_ref(),
-                        &app.camera,
-                        &app.assets,
-                        &app.config.render,
-                        DpiScale::new(1.0),
-                        sample_ms,
-                        sample_ds,
-                        Some(&live_extras),
-                    );
-
-                    // Skip GPU copy, queue submit, and Cairo repaint entirely when the
-                    // offscreen output was reused statically at the same size & stage rect.
-                    let need_present = !compositor.telemetry.frame_cache_hit
-                        || presented_size != Some((target_w, target_h))
-                        || stage_changed_since_present;
-
-                    if need_present {
-                        let slot = compositor.encode_async_readback(&gpu.device, &mut encoder);
-                        gpu.queue.submit(Some(encoder.finish()));
-                        if let Some(slot_idx) = slot {
-                            compositor.begin_async_readback_map(slot_idx);
-                            presented_size = Some((target_w, target_h));
-                            stage_changed_since_present = false;
-                            // Never overwrite the surface queued at tick entry with a
-                            // faster same-tick map. Poll once before the next submission.
-                        }
-                    } else if from_vsync && !presented_async {
-                        // Static frame reused cleanly on VSync; keep FPS readout steady.
-                        let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
-                        last_fps_sample = now;
-                        if sample_ms > 0.25 {
-                            app.record_frame_sample(sample_ms);
-                        }
-                    }
-                }
-            }
-            LinuxTickControl {
-                keep_running: true,
-                wants_high_rate_poll: false,
-            }
-        });
-        Ok(())
-    }
-
     fn live_view_assets_stats(&self) -> (usize, usize, usize) {
         let Some(view) = self.current_view.as_ref() else {
             return (0, 0, 0);
@@ -10717,7 +5470,7 @@ impl DmrunApp {
         self.drain_network_events(now_ms);
         let time_ds = self.current_time_ds(now_ms, now_s);
         self.poll_web_launcher_bg();
-        self.audio.poll_playback(&self.config.audio);
+        self.poll_audio();
         self.toasts.step(dt);
 
         // Automated benchmark mode check
@@ -10913,7 +5666,7 @@ impl DmrunApp {
                 .set_zoom_factor(self.config.ui_scale.clamp(0.85, 1.60));
         }
         let dpi_scale = DpiScale::new(state.window.scale_factor() as f32 * self.config.ui_scale);
-        let gpu_info: GpuBackendInfo = state.gpu.info.clone();
+
         let audio_backend = self.audio.backend_name();
         let webview_backend = state
             .native_webview
@@ -11001,7 +5754,17 @@ impl DmrunApp {
             && state.pending_gpu_frames.load(Ordering::Acquire) >= max_in_flight
         {
             self.maybe_reveal_initial_window(state);
-            self.next_redraw_at = Some(Instant::now() + Duration::from_millis(1));
+            let pacing = compute_target_frame_interval(
+                self.config.render.max_fps,
+                self.config.render.vsync,
+                state.gpu.info.is_low_vram(),
+                self.window_focused,
+            );
+            self.next_redraw_at = Some(
+                Instant::now()
+                    + (pacing.unwrap_or(Duration::from_millis(12)) / 2)
+                        .clamp(Duration::from_millis(4), Duration::from_millis(16)),
+            );
             return;
         }
 
@@ -11186,6 +5949,7 @@ impl DmrunApp {
                 self.workspace.prediction.set_rtt_ms(rtt);
             }
             self.workspace.prediction.tick_smoothing(sim_dt);
+            self.camera.prediction_px = self.workspace.prediction_offset_px();
             let mut freshly_created_compositor = false;
             let comp = state.compositor.get_or_insert_with(|| {
                 freshly_created_compositor = true;
@@ -11233,6 +5997,61 @@ impl DmrunApp {
                 self.static_present_count = 0;
             }
             comp.notify_view_revision(self.view_rev);
+            let client_anim_active = self.camera.has_active_client_anim(comp.anim().world_time());
+            // When the SS13 scene is completely static and both swapchain buffers already hold
+            // this frame, skip swapchain acquire/submit/present completely so idle GPU 3D drops to ~0%.
+            if comp.interaction_lens != self.stage_pointer.interaction_lens {
+                if comp.interaction_lens.active || self.stage_pointer.interaction_lens.active {
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
+                }
+                comp.interaction_lens = self.stage_pointer.interaction_lens;
+            }
+            if comp.can_skip_present(
+                &self.camera,
+                &self.assets,
+                &self.config.render,
+                &live_extras,
+                now_ms,
+                DpiScale::new(state.window.scale_factor() as f32),
+            ) && !client_anim_active
+                && !self.swapchain_dirty
+                && self.static_present_count >= 2
+            {
+                self.maybe_reveal_initial_window(state);
+
+                state.gpu.device.poll(wgpu::Maintain::Poll);
+                self.last_rendered_at = Some(frame_start);
+                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                return;
+            }
+            let surface_texture = match state.surface.get_current_texture() {
+                Ok(tex) => tex,
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    state
+                        .surface
+                        .configure(&state.gpu.device, &state.surface_config);
+                    if let Some(host) = state.native_webview.as_ref() {
+                        host.commit();
+                    }
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
+                    self.maybe_reveal_initial_window_ex(state, true);
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                    return;
+                }
+                Err(wgpu::SurfaceError::Timeout) => {
+                    self.maybe_reveal_initial_window_ex(state, true);
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!("Surface acquire error: {e}");
+                    self.maybe_reveal_initial_window_ex(state, true);
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                    return;
+                }
+            };
             let mut encoder =
                 state
                     .gpu
@@ -11254,47 +6073,6 @@ impl DmrunApp {
                 Some(&live_extras),
             );
             let cache_hit = comp.telemetry.frame_cache_hit;
-            let client_anim_active = self.camera.has_active_client_anim(comp.anim().world_time());
-            // When the SS13 scene is completely static and both swapchain buffers already hold
-            // this frame, skip swapchain acquire/submit/present completely so idle GPU 3D drops to ~0%.
-            if cache_hit && !client_anim_active && !self.swapchain_dirty && self.static_present_count >= 2 {
-                self.maybe_reveal_initial_window(state);
-                drop(encoder);
-                state.gpu.device.poll(wgpu::Maintain::Poll);
-                self.last_rendered_at = Some(frame_start);
-                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
-                return;
-            }
-            let surface_texture = match state.surface.get_current_texture() {
-                Ok(tex) => tex,
-                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                    drop(encoder);
-                    state
-                        .surface
-                        .configure(&state.gpu.device, &state.surface_config);
-                    if let Some(host) = state.native_webview.as_ref() {
-                        host.commit();
-                    }
-                    self.swapchain_dirty = true;
-                    self.static_present_count = 0;
-                    self.maybe_reveal_initial_window_ex(state, true);
-                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
-                    return;
-                }
-                Err(wgpu::SurfaceError::Timeout) => {
-                    drop(encoder);
-                    self.maybe_reveal_initial_window_ex(state, true);
-                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
-                    return;
-                }
-                Err(e) => {
-                    drop(encoder);
-                    tracing::error!("Surface acquire error: {e}");
-                    self.maybe_reveal_initial_window_ex(state, true);
-                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
-                    return;
-                }
-            };
             let swapchain_view = surface_texture
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -11404,7 +6182,7 @@ impl DmrunApp {
             let logical = self.camera.logical_view_size();
             let scale = DpiScale::new(dpi_scale.get() * self.config.render.resolution_scale);
             let phys = logical.to_physical(scale);
-            let linear_present = self.config.render.anti_aliasing;
+            let linear_present = self.config.render.anti_aliasing.enabled();
             let tex_id = comp.ensure_viewport_texture(
                 &state.gpu.device,
                 &mut egui_state.renderer,
@@ -11430,6 +6208,7 @@ impl DmrunApp {
             None
         };
 
+        let gpu_info = &state.gpu.info;
         let telemetry = state
             .compositor
             .as_ref()
@@ -11477,6 +6256,12 @@ impl DmrunApp {
                         time_ds,
                     );
                     workspace_actions = acts;
+                    self.launcher.replays.overlay(
+                        ctx,
+                        self.workspace.last_map_rect(),
+                        &self.replay,
+                        &mut launcher_actions,
+                    );
                 }
             }
 
@@ -11639,6 +6424,7 @@ impl DmrunApp {
         }
         for act in launcher_actions {
             match act {
+                LauncherAction::Replay(a, v) => self.replay_action(a, &v),
                 LauncherAction::Connect {
                     endpoint,
                     player_name,
@@ -12154,7 +6940,8 @@ impl ApplicationHandler for DmrunApp {
         let size = winit::dpi::PhysicalSize::new(init_w.max(1), init_h.max(1));
         let scale_factor = window.scale_factor();
 
-        let native_webview = if use_win_dcomp {
+        #[allow(unused_mut)]
+        let mut native_webview = if use_win_dcomp {
             let initial_mode = if self.launch_opts.is_game_window_mode() {
                 NativeMode::InGame
             } else {
@@ -12199,67 +6986,58 @@ impl ApplicationHandler for DmrunApp {
             None
         };
 
-        let gpu_pref = sanitize_gpu_preference(&self.config.render.gpu_preference).to_string();
+        let gpu_pref = gpu_name(self.config.render.gpu_preference).to_string();
 
         #[cfg(all(target_os = "windows", feature = "webview"))]
-        let (gpu, surface) = if let Some(visual_ptr) = native_webview
+        let dcomp_result = native_webview
             .as_ref()
             .and_then(|h| h.map_composition_visual_ptr())
-        {
-            let instance = GpuContext::create_instance_for_backends(wgpu::Backends::DX12);
-            let surface = match unsafe {
-                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                    visual_ptr,
-                ))
-            } {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!("Failed to create DirectComposition wgpu surface: {e}");
-                    self.bench_error =
-                        Some(format!("Failed to create DirectComposition wgpu surface: {e}"));
-                    event_loop.exit();
-                    return;
+            .map(|visual_ptr| {
+                let instance = GpuContext::create_instance_for_backends(wgpu::Backends::DX12);
+                let surface = unsafe {
+                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                        visual_ptr,
+                    ))
                 }
-            };
-            let gpu = match GpuContext::initialize_from_instance_with_preference(
-                instance,
-                Some(&surface),
-                &gpu_pref,
-            ) {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::error!("GPU initialization failed: {e}");
-                    self.bench_error = Some(format!("GPU initialization failed: {e}"));
-                    event_loop.exit();
-                    return;
+                .map_err(|e| e.to_string())?;
+                let gpu = GpuContext::initialize_from_instance_with_preference(
+                    instance,
+                    Some(&surface),
+                    &gpu_pref,
+                )?;
+                Ok::<_, String>((gpu, surface))
+            });
+        #[cfg(not(all(target_os = "windows", feature = "webview")))]
+        let dcomp_result: Option<Result<(GpuContext, wgpu::Surface<'static>), String>> = None;
+        let (gpu, surface) = match dcomp_result {
+            Some(Ok(pair)) => pair,
+            fallback => {
+                if use_win_dcomp {
+                    let reason = fallback.and_then(Result::err)
+                        .unwrap_or_else(|| "WebView2 host or composition visual missing".into());
+                    tracing::warn!(
+                        "DirectComposition unavailable ({reason}), using a standard window surface"
+                    );
+                    drop(native_webview.take());
+                    self.frameless_active = false;
+                    window.set_decorations(true);
+                    if let Some(bridge) = self.ui_bridge.take() {
+                        bridge.shutdown();
+                    }
                 }
-            };
-            (gpu, surface)
-        } else {
-            match GpuContext::initialize_for_window_with_preference(Arc::clone(&window), &gpu_pref)
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::error!("GPU initialization failed: {e}");
-                    self.bench_error = Some(format!("GPU initialization failed: {e}"));
-                    event_loop.exit();
-                    return;
+                match GpuContext::initialize_for_window_with_preference(
+                    Arc::clone(&window),
+                    &gpu_pref,
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.bench_error = Some(format!("GPU initialization failed: {e}"));
+                        event_loop.exit();
+                        return;
+                    }
                 }
             }
         };
-
-        #[cfg(not(all(target_os = "windows", feature = "webview")))]
-        let (gpu, surface) =
-            match GpuContext::initialize_for_window_with_preference(Arc::clone(&window), &gpu_pref)
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::error!("GPU initialization failed: {e}");
-                    self.bench_error = Some(format!("GPU initialization failed: {e}"));
-                    event_loop.exit();
-                    return;
-                }
-            };
         if self.launch_opts.require_discrete_gpu {
             if let Err(err) = gpu.require_discrete_gpu() {
                 eprintln!("WARNING/ERROR: {err}");
@@ -12482,7 +7260,7 @@ impl ApplicationHandler for DmrunApp {
                                 position.y as f32,
                                 size.width,
                                 size.height,
-                                state.window.scale_factor() as f32,
+                                6.0 * state.window.scale_factor() as f32,
                             )
                         } else {
                             None
@@ -13038,7 +7816,7 @@ pub fn build_synthetic_station_scene(
                 x: wx,
                 y: wy,
                 rank: 0,
-                name: name.to_string(),
+                name: name.into(),
                 app: Arc::new(App {
                     i: Some(icon.to_string()),
                     s: Some(format!("tile_{}", (gx * 3 + gy * 5) % 16)),
@@ -13097,7 +7875,7 @@ pub fn build_synthetic_station_scene(
             x: wx,
             y: wy,
             rank: if layer_pass > 2 { 2 } else { 1 },
-            name: format!("prop_{i}"),
+            name: format!("prop_{i}").into(),
             app: Arc::new(App {
                 i: Some(icon.to_string()),
                 s: Some(format!("tile_{}", i % 16)),
@@ -13286,6 +8064,10 @@ pub fn build_synthetic_station_scene(
         eye_mount: None,
         sight_shade: None,
         sight_opaque: None,
+        ack_seq: None,
+        eye_step_frac: None,
+        sight_solid_opaque: None,
+        visible_lights: None,
         sight_turf_opaque: None,
         sight_flags: 0,
         cx,
@@ -13602,7 +8384,7 @@ impl HeadlessAgentRuntime {
         let time_ds = self.app.server_wt + now_s * 10.0;
 
         self.app.drain_network_events(now_ms);
-        self.app.audio.poll_playback(&self.app.config.audio);
+        self.app.poll_audio();
         self.app.toasts.step(dt);
         self.app.sync_recent_toasts();
 
@@ -13613,7 +8395,7 @@ impl HeadlessAgentRuntime {
         let ui_scale = self.app.config.ui_scale.clamp(0.85, 1.60);
         self.egui_ctx.set_zoom_factor(ui_scale);
         let dpi_scale = DpiScale::new(ui_scale);
-        let gpu_info = self.gpu.info.clone();
+        let gpu_info = &self.gpu.info;
         let audio_backend = self.app.audio.backend_name();
         let webview_backend = self.app.webview.backend_name();
 
@@ -13662,7 +8444,7 @@ impl HeadlessAgentRuntime {
             let logical = self.app.camera.logical_view_size();
             let scale = DpiScale::new(dpi_scale.get() * self.app.config.render.resolution_scale);
             let phys = logical.to_physical(scale);
-            let linear_present = self.app.config.render.anti_aliasing;
+            let linear_present = self.app.config.render.anti_aliasing.enabled();
             let tex_id = self.compositor.ensure_viewport_texture(
                 &self.gpu.device,
                 &mut self.egui_renderer,
@@ -13838,6 +8620,7 @@ impl HeadlessAgentRuntime {
         }
         for act in launcher_actions {
             match act {
+                LauncherAction::Replay(a, v) => self.app.replay_action(a, &v),
                 LauncherAction::Connect {
                     endpoint,
                     player_name,
@@ -14220,7 +9003,7 @@ impl HeadlessAgentRuntime {
             AgentCommand::GetState => {
                 let now_ms = self.sim_time_s * 1000.0;
                 self.app.drain_network_events(now_ms);
-                self.app.audio.poll_playback(&self.app.config.audio);
+                self.app.poll_audio();
                 self.app.sync_recent_toasts();
                 let snapshot = build_state_snapshot(
                     matches!(self.app.screen, AppScreen::Workspace),
@@ -15269,6 +10052,8 @@ mod tests {
                     "resolutionScale": 1.5,
                     "smoothCamera": false,
                     "giIntensity": 1.4,
+                    "volumetricBeams": false,
+                    "dustDensity": 0.75,
                     "vsync": true,
                 },
                 "audio": {
@@ -15280,6 +10065,7 @@ mod tests {
                     "spatialAcoustics": false,
                     "occlusionStrength": 0.5,
                     "reverbAmount": 0.25,
+                    "acousticHud": "accessibility",
                 },
                 "directoryMirrors": ["https://hub.example.org"],
                 "ssoProviders": [{
@@ -15301,8 +10087,11 @@ mod tests {
         assert!(!app.workspace.prediction.enabled);
         assert!(app.config.developer_mode);
         assert_eq!(app.config.render.preset, GraphicsPreset::Ultra);
+        assert!(!app.config.render.volumetric_beams);
+        assert_eq!(app.config.render.dust_density,0.75);
+        assert_eq!(app.config.audio.acoustic_hud,crate::audio::AcousticHud::Accessibility);
         assert!(app.config.render.radiance_cascades);
-        assert!(app.config.render.anti_aliasing);
+        assert!(app.config.render.anti_aliasing.enabled());
         assert!(app.config.render.vsync);
         assert!(app.pending_vsync_reconfigure);
         assert!(!app.camera.smooth_camera);
@@ -15447,7 +10236,7 @@ mod tests {
             [608.0, 480.0],
             &cfg,
             1.0,
-            GraphicsPreset::CrispPixel,
+            GraphicsPreset::Original,
             GpuMemoryTier::High,
         );
         assert_eq!((w_crisp, h_crisp), (608, 480));
@@ -15465,7 +10254,7 @@ mod tests {
             [608.0, 480.0],
             &cfg,
             1.0,
-            GraphicsPreset::Balanced,
+            GraphicsPreset::High,
             GpuMemoryTier::High,
         );
         assert_eq!((w_bal, h_bal), (912, 720));
@@ -15485,7 +10274,7 @@ mod tests {
             [608.0, 480.0],
             &cfg,
             1.5,
-            GraphicsPreset::Balanced,
+            GraphicsPreset::High,
             GpuMemoryTier::High,
         );
         assert!(w_hi > w_bal && h_hi > h_bal);
@@ -16035,11 +10824,14 @@ mod tests {
         assert_eq!(app.config.render.preset, GraphicsPreset::Performance);
         assert!(app.config.render.reduce_plane_filters);
         assert!(!app.config.render.radiance_cascades);
-        assert!(!app.config.render.anti_aliasing);
+        assert!(!app.config.render.anti_aliasing.enabled());
         assert!(!app.config.render.fog_of_war);
-        assert_eq!(app.config.render.gpu_preference, "low_power");
         assert_eq!(
-            DmrunApp::graphics_preset_str(app.config.render.preset),
+            app.config.render.gpu_preference,
+            dmrun_client_core::GpuPreference::LowPower
+        );
+        assert_eq!(
+            serde_json::to_value(app.config.render.preset).unwrap(),
             "performance"
         );
 
@@ -16053,7 +10845,7 @@ mod tests {
             &serde_json::json!({ "render": { "preset": "balanced" } }),
             &mut ws_actions,
         );
-        assert_eq!(app.config.render.preset, GraphicsPreset::Balanced);
+        assert_eq!(app.config.render.preset, GraphicsPreset::High);
         assert!(!app.config.render.radiance_cascades);
         assert!(!app.config.render.reduce_plane_filters);
     }
@@ -16147,7 +10939,7 @@ mod tests {
         app.config = AppConfig::default();
         assert!(app.config.render.vsync);
         assert_eq!(app.config.render.max_fps, 0);
-        assert_eq!(app.config.render.map_scaling, MapScalingMode::Fit);
+        assert_eq!(app.config.render.scaling_mode, MapScalingMode::Fit);
         assert_eq!(app.config.audio.background_audio, BackgroundAudio::Duck);
 
         let mut ws_actions = Vec::new();
@@ -16158,6 +10950,8 @@ mod tests {
                     "maxFps": 120,
                     "mapScaling": "integer",
                     "giIntensity": 1.65,
+                    "antiAliasing": true,
+                    "resolutionScale": "125%",
                 },
                 "audio": {
                     "backgroundAudio": "mute",
@@ -16167,8 +10961,10 @@ mod tests {
         );
         assert!(!app.config.render.vsync);
         assert_eq!(app.config.render.max_fps, 120);
-        assert_eq!(app.config.render.map_scaling, MapScalingMode::Integer);
-        assert!((app.config.render.gi_intensity - 1.65).abs() < 1e-4);
+        assert_eq!(app.config.render.scaling_mode, MapScalingMode::Integer);
+        assert_eq!(app.config.render.gi_intensity, 1.5);
+        assert_eq!(app.config.render.resolution_scale, 1.25);
+        assert_eq!(app.config.render.anti_aliasing, crate::render::AntiAliasing::Smaa);
         assert_eq!(app.config.audio.background_audio, BackgroundAudio::Mute);
         assert!(
             app.effective_viewport_config().integer_crisp,
@@ -16190,7 +10986,7 @@ mod tests {
         );
         assert!(app.config.render.vsync);
         assert_eq!(app.config.render.max_fps, 0);
-        assert_eq!(app.config.render.map_scaling, MapScalingMode::Pixel);
+        assert_eq!(app.config.render.scaling_mode, MapScalingMode::Pixel);
         assert_eq!(app.effective_viewport_config().zoom, 1.0);
         assert_eq!(app.config.audio.background_audio, BackgroundAudio::Off);
     }
@@ -16212,6 +11008,81 @@ mod tests {
         assert!(!app.exit_needs_confirmation(true));
         app.exit_confirm_pending = false;
         assert!(app.exit_needs_confirmation(true));
+    }
+
+    #[test]
+    fn warm_rejoin_resets_round_and_preserves_sheets_and_connection_identity() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let mut app = DmrunApp::new(LaunchOptions::default()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let ParsedAddress::Dmrun(mut ep) = parse_address(&format!("ws://{address}/play/")).unwrap()
+        else {
+            panic!()
+        };
+        ep.http_base = "http://127.0.0.1:1/".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.rt.handle().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ws =
+                tokio_tungstenite::accept_hdr_async(socket, |req: &Request, resp: Response| {
+                    tx.send(req.uri().to_string()).unwrap();
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+        });
+        app.screen = AppScreen::Workspace;
+        app.active_endpoint = Some(ep.clone());
+        app.last_connect_params = Some((
+            ep,
+            "Player".into(),
+            Some("session123".into()),
+            "Station".into(),
+        ));
+        let (view, _) = build_synthetic_station_scene(&app.assets, 500, 0);
+        app.camera.on_view(&view, 0.);
+        app.workspace.on_authoritative_view(&view, 0.);
+        app.workspace
+            .handle_key_down("W", false, false, false, 1., &mut Vec::new());
+        app.current_view = Some(view);
+        app.camera.prediction_px = [5., 6.];
+        app.stage_pointer.hover_id = 99;
+        app.stage_pointer.interaction_lens.active = true;
+        app.pending_animates.push(serde_json::json!({"id":1}));
+        let count = app.assets.loaded_count();
+        assert!(count > 0);
+        app.schedule_warm_rejoin(crate::protocol::ws::RebootNotice {
+            warm: true,
+            previous_boot: Some(123),
+            retry_after_ms: 40,
+            jitter_ms: 250,
+        });
+        assert!(app.current_view.is_none() && app.pending_animates.is_empty());
+        assert_eq!(app.camera.prediction_px, [0., 0.]);
+        assert!(app.workspace.prediction.pending_inputs().is_empty());
+        let mut actions = Vec::new();
+        app.workspace.tick_held_movement(2000., &mut actions);
+        assert!(actions.is_empty());
+        assert!(!app.stage_pointer.interaction_lens.active);
+        assert_eq!(app.stage_pointer.hover_id, 0);
+        assert!(app.pending_round_reset && !app.pending_release_gpu_caches);
+        assert!(app.retry_at.is_some());
+        app.retry_at = Some(Instant::now());
+        app.drain_network_events(2000.);
+        let uri = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            uri.starts_with("/play/")
+                && uri.contains("session=session123")
+                && uri.ends_with("&rejoin_from=123"),
+            "{uri}"
+        );
+        assert_eq!(app.assets.loaded_count(), count);
+        assert!(!app.pending_release_gpu_caches);
+        app.disconnect_inner(false);
+        assert!(app.retry_at.is_none() && app.warm_rejoin.is_none());
     }
 
     #[test]

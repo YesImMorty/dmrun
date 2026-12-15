@@ -1,3 +1,5 @@
+pub mod settings;
+pub use settings::{AntiAliasing, Bloom, InteractionLens, Tonemap};
 pub mod atlas;
 pub mod compositor;
 pub mod compute_particles;

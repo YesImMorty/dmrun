@@ -563,7 +563,7 @@ test('a straight glide carries unfinished travel across early steps and settles 
   const { glideAt } = await import('../dist/view.js');
   const a = stepGlide(undefined, 1, 0, 150, 50, 0);
   assert.deepEqual(glideAt(a, 0), [32, 0]);
-  assert.equal(a.ms, 150);
+  assert.equal(a.ms, 162.5); // quarter-tick initial reserve
   const b = stepGlide(a, 1, 0, 150, 50, 130);
   assert.ok(Math.abs(glideAt(b, 130)[0] - 32 - glideAt(a, 130)[0]) < 1e-10);
   assert(b.ms > 150);
