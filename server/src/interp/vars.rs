@@ -1191,6 +1191,7 @@ impl Vm {
             return err(format!("undefined var {}", self.sym_str(sym)));
         }
         let appearance_color = sym == sym::COLOR && (atom || self.has_type_flag(ty, tflags::IMAGE));
+        let anchored_truthy = k.is_movable() && sym == self.sym_anchored && v.truthy();
         let (v, alpha) = if appearance_color { crate::appearance::normalize_color(&v) } else { (v, None) };
         self.gc_assign_own_sym(id, sym, v);
         if let Some(alpha) = alpha {
@@ -1200,6 +1201,9 @@ impl Vm {
         }
         if k.is_atom() && sym == sym::OPACITY {
             self.opacity_rev = self.opacity_rev.wrapping_add(1);
+        }
+        if anchored_truthy {
+            self.clear_player_step(id);
         }
         if k.is_movable() && matches!(sym, sym::STEP_X | sym::STEP_Y | sym::BOUND_X | sym::BOUND_Y | sym::BOUND_WIDTH | sym::BOUND_HEIGHT) {
             if matches!(sym, sym::STEP_X | sym::STEP_Y) {

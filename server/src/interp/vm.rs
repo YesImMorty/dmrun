@@ -4,6 +4,7 @@ impl Vm {
     pub fn new(ctx: &'static dm::Context, tree: &'static ObjectTree, rsc_root: PathBuf, catalogs: HashMap<String, Catalog>) -> Vm {
         let find = |p: &str| tree.find(p).map(|t| t.index()).unwrap_or(NodeIndex::end());
         let mut syms = SymTable::new();
+        let sym_anchored = syms.intern("anchored");
         let global_decl_names = tree[tree.root().index()].vars.keys().map(|name| syms.intern(name.as_str())).collect();
         let mut static_member_names = HashSet::default();
         for ty in tree.iter_types() {
@@ -18,6 +19,7 @@ impl Vm {
             ctx,
             tree,
             syms,
+            sym_anchored,
             type_flags: Vec::new(),
             ty_image: None,
             ty_turf: None,
@@ -250,6 +252,7 @@ impl Vm {
         vm.ty_database = vm.find_type("/database");
         vm.ty_regex = vm.find_type("/regex");
         let ty_exception = vm.find_type("/exception");
+        let ty_datum = vm.find_type("/datum");
         let mut mark_subtree = |root: Option<NodeIndex>, flag: u16| {
             let Some(root) = root else { return };
             let mut stack = vec![root];
@@ -271,6 +274,7 @@ impl Vm {
         mark_subtree(vm.ty_savefile, tflags::SAVEFILE);
         mark_subtree(vm.ty_generator, tflags::GENERATOR);
         mark_subtree(ty_exception, tflags::EXCEPTION);
+        mark_subtree(ty_datum, tflags::DATUM);
         vm.objs.push(None); // ObjId(0) is never valid
         vm
     }

@@ -299,11 +299,13 @@ if ($PresetsFile -and ($SkipPackage -or $StageDir)) {
 }
 
 $hasEngineBundled = ($EngineExe -and ($SkipPackage -or $StageDir)) -or (Test-Path -LiteralPath (Join-Path $resolvedStage 'dmrun.exe') -PathType Leaf)
+$hasWebClientBundled = (Test-Path -LiteralPath (Join-Path $resolvedStage 'client\index.html') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $resolvedStage 'client\dist\entry.js') -PathType Leaf)
+$hasStarterBundled = Test-Path -LiteralPath (Join-Path $resolvedStage 'examples\station-starter\station.dme') -PathType Leaf
 $hasStudioBundled = ($extraNsiArgs -like '-DSTUDIO_DIST_DIR=*').Count -gt 0 -or (Test-Path -LiteralPath (Join-Path $resolvedStage 'studio\dist\index.html') -PathType Leaf)
 $hasPresetsBundled = ($PresetsFile -and ($SkipPackage -or $StageDir)) -or (Test-Path -LiteralPath (Join-Path $resolvedStage 'launcher-presets.json') -PathType Leaf)
 
 try {
-    Write-Output "[build-installer-windows] Compiling NSIS installer via $makensisExe (v$appVersion, engine=$hasEngineBundled, studio=$hasStudioBundled, presets=$hasPresetsBundled)..."
+    Write-Output "[build-installer-windows] Compiling NSIS installer via $makensisExe (v$appVersion, engine=$hasEngineBundled, web_client=$hasWebClientBundled, starter=$hasStarterBundled, studio=$hasStudioBundled, presets=$hasPresetsBundled)..."
     $makensisArgs = @(
         '-INPUTCHARSET', 'UTF8',
         '-V3',

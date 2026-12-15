@@ -20,7 +20,7 @@ static STUDIO_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SCAN_DURATION: Duration = Duration::from_millis(400);
 const MAX_SCAN_ENTRIES: usize = 8_000;
-const LOCAL_BOOT_TIMEOUT: Duration = Duration::from_secs(4);
+const LOCAL_BOOT_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Active local or remote `dmrun studio` endpoint details.
@@ -415,18 +415,23 @@ fn spawn_and_wait_local_studio(
     let token = generate_hex_token_32().map_err(StudioBootError::Spawn)?;
     let base_url = format!("http://127.0.0.1:{port}");
 
-    let mut cmd = Command::new(dmrun_bin);
+    let clean_bin = strip_windows_verbatim_prefix(dmrun_bin.to_path_buf());
+    let clean_ws = strip_windows_verbatim_prefix(ws_path.to_path_buf());
+    let clean_data = strip_windows_verbatim_prefix(data_dir.to_path_buf());
+    let clean_web = strip_windows_verbatim_prefix(web_dir.to_path_buf());
+
+    let mut cmd = Command::new(&clean_bin);
     cmd.arg("studio")
         .arg("--bind")
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
         .arg("--workspace")
-        .arg(ws_path)
+        .arg(&clean_ws)
         .arg("--data")
-        .arg(data_dir)
+        .arg(&clean_data)
         .arg("--web")
-        .arg(web_dir)
+        .arg(&clean_web)
         .arg("--token")
         .arg(&token)
         .stdin(Stdio::null())
@@ -1287,7 +1292,7 @@ fn discover_starter_workspace_with(
         ] {
             let candidate = root.join(&rel);
             if candidate.is_dir() {
-                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+                return Some(canonicalize_clean(&candidate));
             }
         }
     }
@@ -1322,7 +1327,7 @@ fn detect_local_workspaces_with(
 ) -> Vec<DetectedWorkspace> {
     let mut out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let home_canon = home_dir.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let home_canon = home_dir.map(canonicalize_clean);
 
     let search_roots = collect_workspace_search_roots(
         env_lookup,
@@ -1374,7 +1379,7 @@ fn detect_local_workspaces_with(
         if !raw_path.is_dir() {
             continue;
         }
-        let canon = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        let canon = canonicalize_clean(&raw_path);
         // Never suggest the user's entire home directory as a Studio workspace chip unless it actually contains a .dme.
         let has_dme = dir_has_top_level_dme(&canon);
         if !has_dme && home_canon.as_ref().is_some_and(|h| h == &canon) {
@@ -2206,6 +2211,85 @@ fn resolve_persona_route(persona: &str) -> (&'static str, Option<&'static str>) 
     }
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        if rest.is_empty() {
+            return path;
+        }
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || (bytes[2] != b'\\' && bytes[2] != b'/')
+        {
+            return path;
+        }
+        rest.to_owned()
+    } else {
+        return path;
+    };
+    if stripped.len() > 248 {
+        return path;
+    }
+    let tail: Vec<&str> = if let Some(unc) = stripped.strip_prefix(r"\\") {
+        let mut parts = unc.split(['\\', '/']);
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty() || share.is_empty() {
+            return path;
+        }
+        parts.collect()
+    } else {
+        stripped[3..].split(['\\', '/']).collect()
+    };
+    for seg in tail {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.ends_with(' ') || seg.ends_with('.') {
+            return path;
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return path;
+        }
+    }
+    PathBuf::from(stripped)
+}
+
+fn canonicalize_clean(path: &Path) -> PathBuf {
+    strip_windows_verbatim_prefix(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 fn normalize_workspace_path(workspace: &str) -> PathBuf {
     let trimmed = workspace.trim();
     let raw = if trimmed.is_empty() {
@@ -2213,7 +2297,7 @@ fn normalize_workspace_path(workspace: &str) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     };
-    std::fs::canonicalize(&raw).unwrap_or(raw)
+    canonicalize_clean(&raw)
 }
 
 fn normalize_http_base(raw: &str) -> Result<String, String> {
@@ -2775,9 +2859,9 @@ mod tests {
             Some(&home_dir),
         );
 
-        let canon_starter = std::fs::canonicalize(&starter_dir).unwrap();
-        let canon_hello = std::fs::canonicalize(&hello_dir).unwrap();
-        let canon_home = std::fs::canonicalize(&home_dir).unwrap();
+        let canon_starter = canonicalize_clean(&starter_dir);
+        let canon_hello = canonicalize_clean(&hello_dir);
+        let canon_home = canonicalize_clean(&home_dir);
 
         assert_eq!(starter_found.as_deref(), Some(canon_starter.as_path()));
         assert!(
@@ -2837,5 +2921,28 @@ mod tests {
             "/home/u/.local/share/dmrun-client/studio-data",
             "/home/u/.local/share/dmrun-client/studio-data"
         ));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_cleans_standard_paths_and_preserves_long_or_reserved() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\C:\Users\Player\AppData\Local\DMRunClient\examples\station-starter"
+            )),
+            PathBuf::from(r"C:\Users\Player\AppData\Local\DMRunClient\examples\station-starter")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\studio")),
+            PathBuf::from(r"\\srv\share\studio")
+        );
+        let too_long = format!(r"\\?\C:\{}\ws", "x".repeat(250));
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(&too_long)),
+            PathBuf::from(&too_long)
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/home/user/station")),
+            PathBuf::from("/home/user/station")
+        );
     }
 }

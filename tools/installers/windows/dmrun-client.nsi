@@ -515,6 +515,18 @@ Section "$(STR_SEC_ENGINE)" SecEngine
     !endif
   !endif
 
+  ; Minimal Web Client bundle (client\index.html + client\dist\*) for local Live Mapping playtests
+  !if /FileExists "${STAGE_DIR}${HOST_SEP}client${HOST_SEP}index.html"
+    SetOutPath "$INSTDIR\client"
+    File /r "${STAGE_DIR}${HOST_SEP}client${HOST_SEP}*"
+  !endif
+
+  ; Bundled starter station workspace (examples\station-starter\*) for out-of-the-box Studio & Live Mapping
+  !if /FileExists "${STAGE_DIR}${HOST_SEP}examples${HOST_SEP}station-starter${HOST_SEP}station.dme"
+    SetOutPath "$INSTDIR\examples\station-starter"
+    File /r "${STAGE_DIR}${HOST_SEP}examples${HOST_SEP}station-starter${HOST_SEP}*"
+  !endif
+
   SetOutPath "$INSTDIR"
 SectionEnd
 
@@ -657,6 +669,10 @@ Section "Uninstall"
 
   RMDir /r "$INSTDIR\studio\dist"
   RMDir "$INSTDIR\studio"
+
+  RMDir /r "$INSTDIR\client"
+  RMDir /r "$INSTDIR\examples\station-starter"
+  RMDir "$INSTDIR\examples"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\dmrun.exe"

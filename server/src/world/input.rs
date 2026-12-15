@@ -1158,6 +1158,76 @@ mod tests {
     }
 
     #[test]
+    fn anchoring_movable_clears_active_cell_step() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/canister
+    var/anchored = 0
+/obj/canister/proc/lock_self()
+    anchored = 1
+/obj/canister/proc/unlock_self()
+    anchored = 0
+/obj/canister/proc/lock_via_vars()
+    vars["anchored"] = 1
+/proc/lock_external(obj/canister/C)
+    C.anchored = 1
+"#);
+        let origin = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let can_ty = vm.find_type("/obj/canister").unwrap();
+
+        // 1. Anchoring via self-field write, external field write, vars[] write,
+        //    and direct VM set_var all snap an active cell_step back to (0, 0).
+        for mode in ["self", "external", "vars", "direct"] {
+            let can = vm.instantiate(can_ty).unwrap();
+            vm.relocate(can, Some(origin));
+            let base_box = vm.pixel_box(can).unwrap();
+            assert!(vm.set_cell_step(can, -16.0, 9.0), "{mode}");
+            assert!(vm.obj(can).unwrap().cell_step, "{mode}");
+            let shifted = vm.pixel_box(can).unwrap();
+            assert_eq!((shifted.0 - base_box.0, shifted.1 - base_box.1), (-16, 9), "{mode}");
+
+            // Setting anchored = 0 must not clear an active cell_step.
+            vm.call_proc(Value::Ref(can), "unlock_self", vec![], Value::Null).unwrap();
+            assert!(vm.obj(can).unwrap().cell_step, "{mode}: unlock should preserve cell_step");
+
+            match mode {
+                "self" => {
+                    vm.call_proc(Value::Ref(can), "lock_self", vec![], Value::Null).unwrap();
+                }
+                "external" => {
+                    let mut f = Frame::new(Value::Null, Value::Null);
+                    vm.call_global_pub(&mut f, "lock_external", vec![(None, Value::Ref(can))]).unwrap();
+                }
+                "vars" => {
+                    vm.call_proc(Value::Ref(can), "lock_via_vars", vec![], Value::Null).unwrap();
+                }
+                _ => {
+                    vm.set_var(&Value::Ref(can), "anchored", Value::Num(1.0)).unwrap();
+                }
+            }
+
+            assert!(!vm.obj(can).unwrap().cell_step, "{mode}: anchoring must clear cell_step");
+            let (sx, sy, ..) = vm.atom_bounds_i32(vm.obj(can).unwrap());
+            assert_eq!((sx, sy), (0, 0), "{mode}: anchoring must zero step_x/step_y");
+            assert_eq!(vm.pixel_box(can).unwrap(), base_box, "{mode}: pixel_box must snap to tile");
+            assert!(!vm.set_cell_step(can, -16.0, 9.0), "{mode}: cell_step rejected while anchored");
+        }
+
+        // 2. Anchoring must not zero ordinary (non-cell_step) BYOND step_x/step_y.
+        let regular = vm.instantiate(can_ty).unwrap();
+        vm.relocate(regular, Some(origin));
+        vm.set_var(&Value::Ref(regular), "step_x", Value::Num(6.0)).unwrap();
+        vm.set_var(&Value::Ref(regular), "step_y", Value::Num(4.0)).unwrap();
+        assert!(!vm.obj(regular).unwrap().cell_step);
+        vm.call_proc(Value::Ref(regular), "lock_self", vec![], Value::Null).unwrap();
+        let (sx, sy, ..) = vm.atom_bounds_i32(vm.obj(regular).unwrap());
+        assert_eq!((sx, sy), (6, 4));
+    }
+
+    #[test]
     fn inspect_authorizes_visible_and_rejects_out_of_view_atoms() {
         let mut vm = test_vm(
             "world/maxx = 40\nworld/maxy = 40\nworld/maxz = 1\n\

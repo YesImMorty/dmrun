@@ -111,8 +111,7 @@ pub(crate) fn start_server(
     enable_background_loops: bool,
 ) -> anyhow::Result<RunningServer> {
     let auth = AuthGuard::from_config(config.bind, config.token, config.no_auth)?;
-    let workspace_root = fs::canonicalize(&config.workspace_root)
-        .unwrap_or_else(|_| config.workspace_root.clone());
+    let workspace_root = crate::canonicalize_clean(&config.workspace_root);
     let web_dir = resolve_web_dir(&config.web_dir, &workspace_root);
     let dmrun_bin = detect_dmrun_bin(config.dmrun_bin.as_deref(), &workspace_root);
 
@@ -459,7 +458,14 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             StudioResponse::error(405, "POST required")
         } else {
             match read_body_limited(&mut req, crate::preview::MAX_BODY) {
-                Ok(body) => state.worlds.request(state.dmrun_bin.as_deref(), &body),
+                Ok(body) => {
+                    let ws = state.workspace_root();
+                    let bin = state
+                        .dmrun_bin
+                        .clone()
+                        .or_else(|| detect_dmrun_bin(None, &ws));
+                    state.worlds.request(bin.as_deref(), &body)
+                }
                 Err(resp) => resp,
             }
         };

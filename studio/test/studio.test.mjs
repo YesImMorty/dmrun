@@ -187,6 +187,21 @@ test("transport uses Bearer authentication, unwraps records and reports a 401 be
   mock.mock.mockImplementation(async () => new Response("Unauthorized", { status: 401 }));
   await assert.rejects(api.request("instances"), (e) => e instanceof HttpError && e.status === 401);
   assert.equal(unauthorized, 1);
+  mock.mock.mockImplementation(async () =>
+    Response.json(
+      { ok: false, error: "preview_unavailable", detail: "atelier-preview exited (code 5): access denied" },
+      { status: 503 },
+    )
+  );
+  await assert.rejects(
+    api.request("atelier/world", { method: "POST", body: { op: "load" } }),
+    (e) =>
+      e instanceof HttpError
+      && e.status === 503
+      && e.detail === "atelier-preview exited (code 5): access denied"
+      && e.message.includes("preview_unavailable")
+      && e.message.includes("access denied"),
+  );
 });
 test("embedded UI bridge token propagates via X-DMRun-Token header and dmrun_tok query without colliding with Bearer", async (t) => {
   t.after(() => {

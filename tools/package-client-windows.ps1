@@ -224,6 +224,16 @@ foreach ($sf in $nativeShellFiles) {
     }
 }
 
+# Optional built Web Client bundle (client/index.html + client/dist/entry.js) for local `dmrun.exe` Live Mapping playtests.
+$webClientRoot = Join-Path $root 'client'
+$webClientIndex = Join-Path $webClientRoot 'index.html'
+$webClientEntry = Join-Path $webClientRoot 'dist\entry.js'
+$hasWebClient = (Test-Path -LiteralPath $webClientIndex -PathType Leaf) -and (Test-Path -LiteralPath $webClientEntry -PathType Leaf)
+
+# Optional bundled starter station workspace (examples/station-starter/) for out-of-the-box Studio & Live Mapping.
+$starterWorkspaceDir = Join-Path $root 'examples\station-starter'
+$hasStarterWorkspace = Test-Path -LiteralPath (Join-Path $starterWorkspaceDir 'station.dme') -PathType Leaf
+
 # Optional Studio web UI bundle (studio/dist/).
 $resolvedStudioDist = if ($StudioDistDir) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StudioDistDir)
@@ -393,6 +403,8 @@ try {
         Copy-Item -Path (Join-Path $nativeShellDist '*') -Destination $shellStageDir -Recurse -Force
     }
 
+    $stagedWebClient = $false
+    $stagedStarterWorkspace = $false
     if ($resolvedEngineExe) {
         $stagedEngine = Join-Path $stage 'dmrun.exe'
         Copy-Item -LiteralPath $resolvedEngineExe -Destination $stagedEngine
@@ -407,6 +419,44 @@ try {
                     break
                 }
             }
+        }
+
+        if ($hasWebClient) {
+            $clientStageDir = Join-Path $stage 'client'
+            $clientDistStageDir = Join-Path $clientStageDir 'dist'
+            [void][IO.Directory]::CreateDirectory($clientDistStageDir)
+            Copy-Item -LiteralPath $webClientIndex -Destination (Join-Path $clientStageDir 'index.html')
+            Copy-Item -LiteralPath $webClientEntry -Destination (Join-Path $clientDistStageDir 'entry.js')
+            foreach ($optDist in @('atlas-inflate.js', 'hero-station.webp')) {
+                $srcOpt = Join-Path $webClientRoot "dist\$optDist"
+                if (Test-Path -LiteralPath $srcOpt -PathType Leaf) {
+                    Copy-Item -LiteralPath $srcOpt -Destination (Join-Path $clientDistStageDir $optDist)
+                }
+            }
+            foreach ($optSub in @('brand', 'tracker')) {
+                $srcSub = Join-Path $webClientRoot $optSub
+                if (Test-Path -LiteralPath $srcSub -PathType Container) {
+                    $dstSub = Join-Path $clientStageDir $optSub
+                    [void][IO.Directory]::CreateDirectory($dstSub)
+                    Copy-Item -Path (Join-Path $srcSub '*') -Destination $dstSub -Recurse -Force
+                }
+            }
+            $stagedWebClient = $true
+        }
+
+        if ($hasStarterWorkspace) {
+            $starterStageDir = Join-Path $stage 'examples\station-starter'
+            [void][IO.Directory]::CreateDirectory($starterStageDir)
+            foreach ($item in (Get-ChildItem -LiteralPath $starterWorkspaceDir -Force)) {
+                if ($item.PSIsContainer -and ($item.Name -ieq 'data' -or $item.Name -ieq '.dmrun-cache')) {
+                    continue
+                }
+                if (!$item.PSIsContainer -and $item.Extension -imatch '^\.(dmb|rsc|log|int|lk|sav)$') {
+                    continue
+                }
+                Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $starterStageDir $item.Name) -Recurse -Force
+            }
+            $stagedStarterWorkspace = $true
         }
     }
 
@@ -571,6 +621,8 @@ try {
         native_shell_bundled = $hasNativeShell
         engine_bundled = [bool]$resolvedEngineExe
         engine_size_bytes = $engineSize
+        web_client_bundled = $stagedWebClient
+        starter_workspace_bundled = $stagedStarterWorkspace
         studio_dist_bundled = $hasStudioDist
         presets_bundled = [bool]$resolvedPresetsFile
         icon_bundled = $hasIcon
@@ -622,7 +674,7 @@ try {
     $zipInfo = Get-Item -LiteralPath $zipPath
     $zipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
     Write-Output "[package-client-windows] portable_dir=$portableDir"
-    Write-Output "[package-client-windows] webview2_loader=$(if ($resolvedLoaderDll) { $resolvedLoaderDll } else { '<static/none>' }) native_shell=$hasNativeShell engine=$(if ($resolvedEngineExe) { "$engineSize B" } else { 'false' }) studio_dist=$hasStudioDist presets=$([bool]$resolvedPresetsFile) icon=$hasIcon"
+    Write-Output "[package-client-windows] webview2_loader=$(if ($resolvedLoaderDll) { $resolvedLoaderDll } else { '<static/none>' }) native_shell=$hasNativeShell engine=$(if ($resolvedEngineExe) { "$engineSize B" } else { 'false' }) web_client=$stagedWebClient starter=$stagedStarterWorkspace studio_dist=$hasStudioDist presets=$([bool]$resolvedPresetsFile) icon=$hasIcon"
     Write-Output "[package-client-windows] zip=$zipPath ($($zipInfo.Length) bytes, sha256=$zipSha)"
 
     if ($BuildInstaller) {

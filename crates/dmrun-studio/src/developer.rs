@@ -90,7 +90,7 @@ pub struct ReproResponse {
 
 /// Detect available DMRun developer tools, Stock BYOND binaries, `.dme` worlds, and `.dmreplay` files.
 pub fn detect_toolchain(workspace_root: &Path, configured_dmrun: Option<&Path>) -> ToolchainReport {
-    let root = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root = crate::canonicalize_clean(workspace_root);
     let dmrun_path = detect_dmrun_bin(configured_dmrun, &root);
     let lsp_path = detect_workspace_binary(&root, "dmrun-lsp");
     let dap_path = detect_workspace_binary(&root, "dmrun-dap");
@@ -152,7 +152,7 @@ fn detect_workspace_binary(workspace_root: &Path, name: &str) -> Option<PathBuf>
         if let Some(dir) = exe.parent() {
             for cand in [dir.join(&bin_name), dir.join("bin").join(&bin_name)] {
                 if is_executable_file(&cand) {
-                    return Some(fs::canonicalize(&cand).unwrap_or(cand));
+                    return Some(crate::canonicalize_clean(&cand));
                 }
             }
         }
@@ -161,7 +161,7 @@ fn detect_workspace_binary(workspace_root: &Path, name: &str) -> Option<PathBuf>
         let base = PathBuf::from(client_home.trim());
         for cand in [base.join(&bin_name), base.join("bin").join(&bin_name)] {
             if is_executable_file(&cand) {
-                return Some(fs::canonicalize(&cand).unwrap_or(cand));
+                return Some(crate::canonicalize_clean(&cand));
             }
         }
     }
@@ -177,7 +177,7 @@ fn detect_workspace_binary(workspace_root: &Path, name: &str) -> Option<PathBuf>
     ];
     for cand in candidates {
         if is_executable_file(&cand) {
-            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+            return Some(crate::canonicalize_clean(&cand));
         }
     }
     find_on_path(&bin_name).or_else(|| find_on_path(name))
@@ -555,6 +555,12 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Res
                 Ok(())
             });
         }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
 
     let mut child = cmd.spawn()?;

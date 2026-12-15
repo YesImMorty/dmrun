@@ -125,6 +125,9 @@ jobs:
         with:
           name: frontend-assets
           path: |
+            client/dist/entry.js
+            client/dist/atlas-inflate.js
+            client/dist/hero-station.webp
             client/dist/native-shell
             studio/dist
           if-no-files-found: error
@@ -148,7 +151,7 @@ jobs:
       - name: Verify frontend bundles extracted
         shell: pwsh
         run: |
-          foreach ($f in @('client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css', 'studio\dist\index.html')) {
+          foreach ($f in @('client\dist\entry.js', 'client\dist\native-shell\index.html', 'client\dist\native-shell\app.js', 'client\dist\native-shell\style.css', 'studio\dist\index.html')) {
             if (!(Test-Path -LiteralPath $f -PathType Leaf)) {
               throw "Missing extracted frontend bundle file: $f"
             }
@@ -237,9 +240,12 @@ jobs:
           }
           & .\tools\package-client-windows.ps1 @pkgArgs
 
-      - name: Verify managed reboot and world restores on Windows
+      - name: Verify managed reboot, world restores, and Atelier playtest on Windows
         shell: pwsh
-        run: cargo test --locked --profile release -p dmrun --test studio_reboot --test world_snapshot -- --test-threads=1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --profile release -p dmrun --test studio_reboot --test world_snapshot --test atelier_preview -- --test-threads=1
+          cargo test --locked --profile release -p dmrun-studio --lib -- preview:: path_tests::
 
       - name: Inspect built Windows binaries and stage release assets
         shell: pwsh

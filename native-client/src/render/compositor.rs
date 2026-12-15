@@ -416,6 +416,7 @@ struct ReadyMaptextQuad {
     pos_size: [f32; 4],
     uv_rect: [f32; 4],
     atlas_layer: u32,
+    atlas_gen: u64,
     affine_abcd: [f32; 4],
     tint_rgba: u32,
     color_matrix: Option<ColorMatrixGpu>,
@@ -430,6 +431,7 @@ struct ReadyParticleQuad {
     pos_size: [f32; 4],
     uv_rect: [f32; 4],
     atlas_layer: u32,
+    atlas_gen: u64,
     affine_abcd: [f32; 4],
     clip_rect: [f32; 4],
     tint_rgba: u32,
@@ -582,6 +584,7 @@ enum PreparedStaticKind {
         tint_rgba: u32,
         color_matrix: Option<ColorMatrixGpu>,
         atlas_layer: u32,
+        atlas_gen: u64,
         static_uv: [f32; 4],
         size: [f32; 2],
         alpha_bits: u32,
@@ -693,6 +696,8 @@ struct ResolvedSheet {
     height: u32,
     meta: crate::scene::dmi::DmiMetadata,
     region: AtlasRegion,
+    /// Mega-Atlas page generation when `region` was uploaded/verified (`0` for sliced sheets).
+    region_gen: u64,
     sliced: bool,
 }
 
@@ -899,6 +904,7 @@ pub struct WgpuCompositor {
 
     // Reusable CPU staging buffers (zero per-frame heap reallocations!)
     scratch_instances: Vec<SpriteInstanceCompact>,
+    scratch_instance_gens: Vec<u64>,
     scratch_cms: Vec<ColorMatrixGpu>,
     scratch_blend_runs: Vec<(u8, Range<u32>)>,
     scratch_hud_blend_runs: Vec<(u8, Range<u32>)>,
@@ -940,6 +946,7 @@ pub struct WgpuCompositor {
     prepared_static_ops: Vec<PreparedStaticOp>,
     prepared_dmi_anim_indices: Vec<usize>,
     prepared_used_layers: Vec<u32>,
+    last_frame_used_layers_mask: u64,
     resolved_sheets: Vec<ResolvedSheet>,
     icon_to_sheet: HashMap<String, usize>,
     last_assets_rev: u64,
@@ -1832,6 +1839,7 @@ impl WgpuCompositor {
             frame_id: 0,
             anim: AnimationState::new(),
             scratch_instances: Vec::with_capacity(4096),
+            scratch_instance_gens: Vec::with_capacity(4096),
             scratch_cms: Vec::with_capacity(128),
             scratch_blend_runs: Vec::with_capacity(32),
             scratch_hud_blend_runs: Vec::with_capacity(16),
@@ -1869,6 +1877,7 @@ impl WgpuCompositor {
             prepared_static_ops: Vec::new(),
             prepared_dmi_anim_indices: Vec::new(),
             prepared_used_layers: Vec::new(),
+            last_frame_used_layers_mask: 0,
             resolved_sheets: Vec::new(),
             icon_to_sheet: HashMap::with_capacity(512),
             last_assets_rev: 0,
@@ -1947,8 +1956,11 @@ impl WgpuCompositor {
 
     /// Clear cached GPU icon/filter textures (called on `ServerPacket::ReloadAssets`).
     pub fn invalidate_assets(&mut self) {
+        self.mega_atlas.invalidate_all();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
+        self.prepared_used_layers.clear();
+        self.last_frame_used_layers_mask = 0;
         self.filter_icon_textures.clear();
         self.filter_icon_map.clear();
         self.cached_post_bgs.clear();
@@ -1991,6 +2003,7 @@ impl WgpuCompositor {
         self.prepared_static_ops.clear();
         self.prepared_dmi_anim_indices.clear();
         self.prepared_used_layers.clear();
+        self.last_frame_used_layers_mask = 0;
         self.cached_compiled_graph = None;
         self.cached_graph_key = None;
         self.last_transient_sig = (0, 0, 0);
@@ -2465,6 +2478,11 @@ impl WgpuCompositor {
         }
 
         // 3. Rebuild pre-resolved static sprite table ONLY when view/assets/atlas evictions changed!
+        //    When the view itself did not change (e.g. streaming asset download), pre-touch live
+        //    atlas layers BEFORE uploading so active visible sheets are never LRU-evicted.
+        if !need_rebuild_ops {
+            self.touch_active_atlas_layers();
+        }
         let assets_rev = assets.revision();
         let atlas_evictions_before = self.mega_atlas.evictions();
         if self.prepared_static_dirty
@@ -2473,6 +2491,8 @@ impl WgpuCompositor {
         {
             self.rebuild_prepared_static(device, queue, assets, assets_rev);
         }
+        let evictions_after_static = self.mega_atlas.evictions();
+        let eph_evictions_after_static = self.mega_atlas.ephemeral_evictions();
 
         // 4. Static-Frame GPU Skip Cache: if view, assets, atlas, flicks, maptext, camera, settings,
         //    and all DMI/animate() states are unchanged, reuse `output_target` with 0 GPU passes!
@@ -2514,6 +2534,7 @@ impl WgpuCompositor {
         };
 
         if self.incoming_view_rev != 0
+            && !self.prepared_static_dirty
             && !has_dynamic_work
             && !self.cached_has_view_particles
             && !self.sprite_particles.has_live_particles()
@@ -2524,9 +2545,7 @@ impl WgpuCompositor {
             && self.last_dmi_frame_hash == dmi_frame_hash
         {
             // Keep resident atlas layers warm in LRU without doing any GPU work.
-            for &layer in &self.prepared_used_layers {
-                self.mega_atlas.touch_layer(layer, self.frame_id);
-            }
+            self.touch_active_atlas_layers();
             let atlas_stats = self.mega_atlas.stats();
             self.telemetry.draw_calls = 0;
             self.telemetry.sprite_draw_calls = 0;
@@ -2551,10 +2570,9 @@ impl WgpuCompositor {
             }),
         );
 
-        // Touch resident static atlas layers in O(active_layers <= 64).
-        for &layer in &self.prepared_used_layers {
-            self.mega_atlas.touch_layer(layer, self.frame_id);
-        }
+        // Touch resident static + previous-frame dynamic/sliced/particle atlas layers in O(<= 64)
+        // BEFORE dynamic/maptext/particle uploads run so active visible sheets stay hot in LRU.
+        self.touch_active_atlas_layers();
 
         // 6. Update animated `PLANE_MASTER`s (if any) at `world_time`.
         self.refresh_active_plane_masters(world_time);
@@ -2640,7 +2658,7 @@ impl WgpuCompositor {
         self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr);
 
         // 7c. Step BYOND sprite-based particle emitters & upload referenced particle sprites.
-        let sprite_particles_active =
+        let mut sprite_particles_active =
             self.prepare_frame_sprite_particles(device, queue, camera, assets, now_ms, time_ds);
 
         // 8. Gather optional synthetic GPU compute particle emitters (`extras.extra_emitters`).
@@ -2768,6 +2786,43 @@ impl WgpuCompositor {
             needs_plane_pipeline,
             split_world_hud,
         );
+
+        // 11b. Mid-frame Mega-Atlas eviction consistency guard:
+        //      `queue.write_texture` flushes before this frame's render passes, so if a dynamic/sliced/
+        //      maptext/particle upload evicted an atlas layer referenced by an earlier instance in
+        //      `scratch_instances`, rebuild & re-pack once so the GPU NEVER samples overwritten pixels!
+        let frame_evicted = self.mega_atlas.evictions() != evictions_after_static
+            || self.mega_atlas.ephemeral_evictions() != eph_evictions_after_static;
+        if frame_evicted {
+            if self.has_stale_packed_instance() {
+                self.prepared_static_dirty = true;
+                self.rebuild_prepared_static(device, queue, assets, assets_rev);
+                self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr);
+                sprite_particles_active = self.prepare_frame_sprite_particles(
+                    device, queue, camera, assets, now_ms, time_ds,
+                );
+                self.pack_frame_sprites(
+                    device,
+                    queue,
+                    camera,
+                    assets,
+                    logical.raw(),
+                    now_ms,
+                    time_ds,
+                    needs_plane_pipeline,
+                    split_world_hud,
+                );
+                // Hard safety net: if a single pathological frame's working set exceeded `max_layers`
+                // even after retry, neutralize any evicted instance to the transparent fallback tile
+                // rather than letting the GPU sample unrelated sprite texels from a reused layer.
+                if self.neutralize_stale_packed_instances() {
+                    self.prepared_static_dirty = true;
+                }
+            }
+            if self.mega_atlas.evictions() != self.last_atlas_evictions {
+                self.prepared_static_dirty = true;
+            }
+        }
 
         // Grow persistent GPU storage buffers only if needed (zero per-frame allocations!).
         self.ensure_storage_capacities(
@@ -3073,6 +3128,8 @@ impl WgpuCompositor {
 
         // 14. Update static-frame skip cache signature & telemetry!
         if self.incoming_view_rev != 0
+            && !frame_evicted
+            && !self.prepared_static_dirty
             && !has_dynamic_work
             && !self.cached_has_view_particles
             && !self.sprite_particles.has_live_particles()
@@ -3442,6 +3499,53 @@ impl WgpuCompositor {
         self.last_frame_sig = None;
     }
 
+    /// Touch every active static & previous-frame atlas layer in O(<= 64) so visible sprites,
+    /// sliced mega-DMI cells, particles, and maptext stay warm in Mega-Atlas LRU.
+    #[inline]
+    fn touch_active_atlas_layers(&mut self) {
+        for &layer in &self.prepared_used_layers {
+            self.mega_atlas.touch_layer(layer, self.frame_id);
+        }
+        let mut mask = self.last_frame_used_layers_mask;
+        while mask != 0 {
+            let layer = mask.trailing_zeros();
+            self.mega_atlas.touch_layer(layer, self.frame_id);
+            mask &= mask - 1;
+        }
+    }
+
+    /// Returns `true` if any packed `SpriteInstanceCompact` references an atlas layer whose page
+    /// generation changed (evicted/reused) after that instance's UV region was resolved.
+    fn has_stale_packed_instance(&self) -> bool {
+        debug_assert_eq!(self.scratch_instances.len(), self.scratch_instance_gens.len());
+        self.scratch_instances
+            .iter()
+            .zip(self.scratch_instance_gens.iter())
+            .any(|(inst, &page_gen)| page_gen != self.mega_atlas.layer_generation(inst.atlas_layer))
+    }
+
+    /// Last-resort safety net: replace any packed instance pointing at an evicted layer with the
+    /// transparent layer-0 fallback tile so the GPU can never sample unrelated sprite texels.
+    fn neutralize_stale_packed_instances(&mut self) -> bool {
+        let fb = self.mega_atlas.fallback_region();
+        let fb_uv = [fb.u0, fb.v0, fb.u1, fb.v1];
+        let fb_gen = self.mega_atlas.layer_generation(fb.layer);
+        let mut neutralized = false;
+        for (inst, page_gen) in self
+            .scratch_instances
+            .iter_mut()
+            .zip(self.scratch_instance_gens.iter_mut())
+        {
+            if *page_gen != self.mega_atlas.layer_generation(inst.atlas_layer) {
+                inst.atlas_layer = fb.layer;
+                inst.uv_rect = fb_uv;
+                *page_gen = fb_gen;
+                neutralized = true;
+            }
+        }
+        neutralized
+    }
+
     /// Resolve an icon path into `self.resolved_sheets`.
     /// Sheets exceeding the Mega-Atlas max sprite dim (`>2046px`) OR large sparse multi-state
     /// mega-DMIs (`>512px`, `>=12` states, `>=64` frames, cell `<=128px`) are marked `sliced = true`
@@ -3454,6 +3558,39 @@ impl WgpuCompositor {
         icon: &str,
     ) -> Option<usize> {
         if let Some(&idx) = self.icon_to_sheet.get(icon) {
+            if !self.resolved_sheets[idx].sliced {
+                let cached_region = self.resolved_sheets[idx].region;
+                let cached_gen = self.resolved_sheets[idx].region_gen;
+                match self.mega_atlas.get_region(icon, self.frame_id) {
+                    Some(live_region) => {
+                        let live_gen = self.mega_atlas.layer_generation(live_region.layer);
+                        if live_region != cached_region || live_gen != cached_gen {
+                            self.resolved_sheets[idx].region = live_region;
+                            self.resolved_sheets[idx].region_gen = live_gen;
+                            self.prepared_static_dirty = true;
+                        }
+                    }
+                    None => {
+                        let sheet = assets.get_or_request(icon)?;
+                        let new_region = self.mega_atlas.ensure_uploaded(
+                            device,
+                            queue,
+                            &self.atlas_tex_bgl,
+                            &self.nearest_sampler,
+                            &self.linear_sampler,
+                            icon,
+                            sheet.width,
+                            sheet.height,
+                            &sheet.rgba,
+                            self.frame_id,
+                        );
+                        let new_gen = self.mega_atlas.layer_generation(new_region.layer);
+                        self.resolved_sheets[idx].region = new_region;
+                        self.resolved_sheets[idx].region_gen = new_gen;
+                        self.prepared_static_dirty = true;
+                    }
+                }
+            }
             return Some(idx);
         }
         let sheet = assets.get_or_request(icon)?;
@@ -3480,10 +3617,10 @@ impl WgpuCompositor {
                 && sheet.meta.height <= 128
         };
         let sliced = oversized || sparse_mega_dmi;
-        let region = if sliced {
-            self.mega_atlas.fallback_region()
+        let (region, region_gen) = if sliced {
+            (self.mega_atlas.fallback_region(), 0)
         } else {
-            self.mega_atlas.ensure_uploaded(
+            let r = self.mega_atlas.ensure_uploaded(
                 device,
                 queue,
                 &self.atlas_tex_bgl,
@@ -3494,7 +3631,9 @@ impl WgpuCompositor {
                 sheet.height,
                 &sheet.rgba,
                 self.frame_id,
-            )
+            );
+            let g = self.mega_atlas.layer_generation(r.layer);
+            (r, g)
         };
         let idx = self.resolved_sheets.len();
         self.resolved_sheets.push(ResolvedSheet {
@@ -3502,6 +3641,7 @@ impl WgpuCompositor {
             height: sheet.height,
             meta: sheet.meta.clone(),
             region,
+            region_gen,
             sliced,
         });
         self.icon_to_sheet.insert(icon.to_string(), idx);
@@ -3521,8 +3661,8 @@ impl WgpuCompositor {
         }
     }
 
-    /// Resolve a sprite's `(atlas_uv, atlas_layer, size)` handling oversized DMI cell slicing,
-    /// `movement=1` states, finite `loop` timelines, and `flick()` one-shot animations.
+    /// Resolve a sprite's `(atlas_uv, atlas_layer, atlas_gen, size)` handling oversized DMI cell
+    /// slicing, `movement=1` states, finite `loop` timelines, and `flick()` one-shot animations.
     #[allow(clippy::too_many_arguments)]
     fn resolve_sprite_cell(
         &mut self,
@@ -3536,14 +3676,15 @@ impl WgpuCompositor {
         elapsed_ds: Option<f64>,
         flick_ds: Option<f64>,
         moving: bool,
-    ) -> Option<([f32; 4], u32, [f32; 2])> {
+    ) -> Option<([f32; 4], u32, u64, [f32; 2])> {
         let sheet_idx = self.resolve_sheet_index(device, queue, assets, icon)?;
-        let (sw, sh, region, sliced) = {
+        let (sw, sh, region, region_gen, sliced) = {
             let entry = &self.resolved_sheets[sheet_idx];
             (
                 entry.width.max(1),
                 entry.height.max(1),
                 entry.region,
+                entry.region_gen,
                 entry.sliced,
             )
         };
@@ -3552,6 +3693,7 @@ impl WgpuCompositor {
             return Some((
                 [region.u0, region.v0, region.u1, region.v1],
                 region.layer,
+                region_gen,
                 [sw as f32, sh as f32],
             ));
         }
@@ -3601,9 +3743,11 @@ impl WgpuCompositor {
                     self.frame_id,
                 )
             };
+            let sub_gen = self.mega_atlas.layer_generation(sub_reg.layer);
             Some((
                 [sub_reg.u0, sub_reg.v0, sub_reg.u1, sub_reg.v1],
                 sub_reg.layer,
+                sub_gen,
                 [icon_w as f32, icon_h as f32],
             ))
         } else {
@@ -3618,6 +3762,7 @@ impl WgpuCompositor {
             Some((
                 region.sub_uv(local),
                 region.layer,
+                region_gen,
                 [icon_w as f32, icon_h as f32],
             ))
         }
@@ -3682,6 +3827,7 @@ impl WgpuCompositor {
                 &raster.rgba,
                 self.frame_id,
             );
+            let atlas_gen = self.mega_atlas.layer_generation(region.layer);
             let [sx, sy] = if let Some([ax, ay]) = mt.abs {
                 [ax + mt.px + mt.mx, ay + mt.py + mt.my]
             } else {
@@ -3734,6 +3880,7 @@ impl WgpuCompositor {
                 pos_size: [qx, qy, raster.logical_w, raster.logical_h],
                 uv_rect: [region.u0, region.v0, region.u1, region.v1],
                 atlas_layer: region.layer,
+                atlas_gen,
                 affine_abcd: [a, b, d, e],
                 tint_rgba,
                 color_matrix,
@@ -3871,7 +4018,9 @@ impl WgpuCompositor {
 
             for q in quads {
                 let resolved = if q.icon == FALLBACK_PARTICLE_DOT_KEY {
-                    if !self.fallback_particle_dot_uploaded {
+                    if !self.fallback_particle_dot_uploaded
+                        || self.mega_atlas.peek(FALLBACK_PARTICLE_DOT_KEY).is_none()
+                    {
                         let (dw, dh, rgba) = generate_fallback_particle_dot_rgba();
                         self.mega_atlas.ensure_uploaded(
                             device,
@@ -3889,7 +4038,10 @@ impl WgpuCompositor {
                     }
                     self.mega_atlas
                         .get_region(FALLBACK_PARTICLE_DOT_KEY, self.frame_id)
-                        .map(|r| ([r.u0, r.v0, r.u1, r.v1], r.layer, [8.0f32, 8.0f32]))
+                        .map(|r| {
+                            let g = self.mega_atlas.layer_generation(r.layer);
+                            ([r.u0, r.v0, r.u1, r.v1], r.layer, g, [8.0f32, 8.0f32])
+                        })
                 } else {
                     self.resolve_sprite_cell(
                         device,
@@ -3904,7 +4056,7 @@ impl WgpuCompositor {
                         false,
                     )
                 };
-                let Some((uv_rect, atlas_layer, size)) = resolved else {
+                let Some((uv_rect, atlas_layer, atlas_gen, size)) = resolved else {
                     continue;
                 };
                 let eff_alpha = (q.alpha * q.color_rgba[3] * alpha).clamp(0.0, 1.0);
@@ -3926,6 +4078,7 @@ impl WgpuCompositor {
                     ],
                     uv_rect,
                     atlas_layer,
+                    atlas_gen,
                     affine_abcd: [a, b, d, e],
                     clip_rect,
                     tint_rgba,
@@ -3947,249 +4100,328 @@ impl WgpuCompositor {
         assets: &AssetManager,
         assets_rev: u64,
     ) {
-        let cur_evictions = self.mega_atlas.evictions();
+        use std::fmt::Write as _;
+
         // Only Mega-Atlas LRU layer evictions invalidate existing `AtlasRegion` indices.
         // Normal `assets_rev` increments during streaming HTTP downloads ONLY add new sheets;
         // explicit hot-reload invalidations go through `invalidate_assets()`, which already
-        // clears `filter_icon_textures` and `cached_post_bgs`. Avoiding wholesale clears on
-        // every streaming download eliminates 300+ redundant DX12 texture/bind-group rebuilds!
-        if cur_evictions != self.last_atlas_evictions {
+        // clears `mega_atlas`, `filter_icon_textures`, and `cached_post_bgs`. Avoiding wholesale
+        // clears on every streaming download eliminates 300+ redundant DX12 rebuilds!
+        if self.mega_atlas.evictions() != self.last_atlas_evictions {
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
             self.fallback_particle_dot_uploaded = false;
         }
 
-        // First upload/resolve all unique icons referenced by static ops (including `*` sprite targets,
-        // group anchors for exact pivot sizing, and filter `icon=` masks!).
         let ops_len = self.cached_static_ops.len();
+        // Prefetch any filter `icon=` masks once before sheet uploads.
         for i in 0..ops_len {
-            let need = {
-                let op = &self.cached_static_ops[i];
-                if let Some(filters) = &op.filters {
-                    for f in filters {
-                        if let Some(ficon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
-                            let _ = assets.get_or_request(ficon);
-                        }
+            if let Some(filters) = &self.cached_static_ops[i].filters {
+                for f in filters {
+                    if let Some(ficon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
+                        let _ = assets.get_or_request(ficon);
                     }
-                }
-                (op.group_anchor || op.alpha > 0.0)
-                    && !op.icon.is_empty()
-                    && op.source.is_none()
-                    && !self.icon_to_sheet.contains_key(&op.icon)
-            };
-            if need {
-                let icon = self.cached_static_ops[i].icon.clone();
-                self.resolve_sheet_index(device, queue, assets, &icon);
-            }
-        }
-
-        let post_evictions = self.mega_atlas.evictions();
-        if post_evictions != cur_evictions {
-            self.icon_to_sheet.clear();
-            self.resolved_sheets.clear();
-            for i in 0..ops_len {
-                let need = {
-                    let op = &self.cached_static_ops[i];
-                    (op.group_anchor || op.alpha > 0.0)
-                        && !op.icon.is_empty()
-                        && op.source.is_none()
-                        && !self.icon_to_sheet.contains_key(&op.icon)
-                };
-                if need {
-                    let icon = self.cached_static_ops[i].icon.clone();
-                    self.resolve_sheet_index(device, queue, assets, &icon);
                 }
             }
         }
 
         let mut static_keys = Vec::with_capacity(ops_len);
         compute_root_sort_keys(&self.cached_static_ops, &mut static_keys);
+        let mut cell_key_buf = String::with_capacity(96);
 
-        self.prepared_static_ops.clear();
-        self.prepared_static_ops.reserve(ops_len);
-        self.prepared_dmi_anim_indices.clear();
+        let mut finalized_cleanly = false;
         let mut layers_seen: u64 = 0;
-        let fallback_region = self.mega_atlas.fallback_region();
 
-        for (i, op) in self.cached_static_ops.iter().enumerate() {
-            if op.alpha <= 0.0 && !op.group_anchor {
-                continue;
+        for attempt in 0..3u8 {
+            // Phase A: Pre-touch all already-resident non-sliced sheets referenced by the NEW view
+            // BEFORE any new upload runs, so visible layers have `last_used_frame == self.frame_id`
+            // and off-screen layers from older frames are evicted first.
+            for op in &self.cached_static_ops {
+                if (op.alpha <= 0.0 && !op.group_anchor)
+                    || op.icon.is_empty()
+                    || op.source.is_some()
+                {
+                    continue;
+                }
+                let _ = self.mega_atlas.get_region(&op.icon, self.frame_id);
             }
-            let sort_key = static_keys[i];
-            if op.group_anchor {
-                let Some(gid) = op.group else {
+            for entry in &self.cached_dynamic_atoms {
+                if let Some(icon) = entry.atom.app.i.as_deref() {
+                    if !icon.is_empty() {
+                        let _ = self.mega_atlas.get_region(icon, self.frame_id);
+                    }
+                }
+            }
+
+            let evictions_before_pass = self.mega_atlas.evictions();
+
+            // Phase B: Resolve/verify every unique icon referenced by static ops (including `*`
+            // sprite targets and group anchors for exact pivot sizing).
+            let mut checked_sheets: Vec<bool> = vec![false; self.resolved_sheets.len()];
+            for i in 0..ops_len {
+                let (need, icon_opt) = {
+                    let op = &self.cached_static_ops[i];
+                    if !(op.group_anchor || op.alpha > 0.0)
+                        || op.icon.is_empty()
+                        || op.source.is_some()
+                    {
+                        (false, None)
+                    } else if let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) {
+                        if checked_sheets.get(sheet_idx).copied().unwrap_or(false) {
+                            (false, None)
+                        } else {
+                            (true, Some(op.icon.clone()))
+                        }
+                    } else {
+                        (true, Some(op.icon.clone()))
+                    }
+                };
+                if need {
+                    if let Some(icon) = icon_opt {
+                        if let Some(idx) = self.resolve_sheet_index(device, queue, assets, &icon) {
+                            if idx >= checked_sheets.len() {
+                                checked_sheets.resize(idx + 1, false);
+                            }
+                            checked_sheets[idx] = true;
+                        }
+                    }
+                }
+            }
+
+            // Phase C: Pre-touch all already-resident single-frame static sliced cells BEFORE
+            // `ensure_uploaded_subrect` uploads any missing cells in Phase D!
+            for op in &self.cached_static_ops {
+                if op.alpha <= 0.0 || op.group_anchor || op.source.is_some() || op.icon.is_empty() {
+                    continue;
+                }
+                let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) else {
                     continue;
                 };
-                let composed_cm = if op.colors.is_empty() {
-                    None
-                } else {
-                    let parsed: Vec<ColorMatrix> =
-                        op.colors.iter().filter_map(parse_color).collect();
-                    (!parsed.is_empty()).then(|| {
-                        ColorMatrixGpu::from_byond_matrix(&compose_color_matrices(&parsed))
-                    })
-                };
-                let icon_size = if !op.icon.is_empty() {
-                    self.lookup_icon_cell_size(&op.icon)
-                } else {
-                    None
-                };
-                self.prepared_static_ops.push(PreparedStaticOp {
-                    plane: op.plane,
-                    sort_key,
-                    kind: PreparedStaticKind::GroupAnchor {
-                        gid,
-                        parent_group: op.parent_group,
-                        id: op.id,
-                        tx: op.tx,
-                        ty: op.ty,
-                        px: op.px,
-                        py: op.py,
-                        abs: op.abs,
-                        alpha: op.alpha,
-                        blend: op.blend,
-                        composed_cm,
-                        transform: op.transform,
-                        filters: op.filters.clone().unwrap_or_default(),
-                        target: op.target.clone(),
-                        icon_size,
-                    },
-                });
-                continue;
-            }
-            if let Some(rs) = &op.source {
-                let composed_cm = if op.colors.is_empty() {
-                    None
-                } else {
-                    let parsed: Vec<ColorMatrix> =
-                        op.colors.iter().filter_map(parse_color).collect();
-                    (!parsed.is_empty()).then(|| {
-                        ColorMatrixGpu::from_byond_matrix(&compose_color_matrices(&parsed))
-                    })
-                };
-                self.prepared_static_ops.push(PreparedStaticOp {
-                    plane: op.plane,
-                    sort_key,
-                    kind: PreparedStaticKind::Relay {
-                        id: op.id,
-                        tx: op.tx,
-                        ty: op.ty,
-                        px: op.px,
-                        py: op.py,
-                        abs: op.abs,
-                        source_target: rs.clone(),
-                        blend: op.blend,
-                        alpha: op.alpha,
-                        composed_cm,
-                        transform: op.transform,
-                        group: op.group,
-                    },
-                });
-                continue;
-            }
-            if op.icon.is_empty() {
-                continue;
+                let entry = &self.resolved_sheets[sheet_idx];
+                if !entry.sliced || entry.meta.states.is_empty() {
+                    continue;
+                }
+                if let Some(st) = lookup_state(&entry.meta, &op.state, false) {
+                    if st.frames <= 1 && st.loop_count == 0 {
+                        let slot = st.first_frame + dir_to_slot(op.dir, st.dirs);
+                        cell_key_buf.clear();
+                        let _ = write!(&mut cell_key_buf, "{}#cell:{slot}", op.icon);
+                        let _ = self.mega_atlas.get_region(&cell_key_buf, self.frame_id);
+                    }
+                }
             }
 
-            let mut has_movement_state = false;
-            let mut has_finite_loop = false;
-            let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) else {
-                // Icon is either failed or still being fetched over HTTP (the prefetch loop
-                // above already called `resolve_sheet_index` -> `assets.get_or_request`).
-                // Skip drawing until loaded (`assets.revision()` triggers rebuild) instead of
-                // painting an opaque placeholder square over live tiles.
-                continue;
-            };
-            let (sw, sh, region, sliced_sheet, has_states, icon_w, icon_h, st_opt) = {
-                let entry = &self.resolved_sheets[sheet_idx];
-                if entry.meta.states.is_empty() {
+            // Phase D: Bake static ops into `prepared_static_ops`, recording each op's exact
+            // `atlas_gen` captured at region-resolution time.
+            self.prepared_static_ops.clear();
+            self.prepared_static_ops.reserve(ops_len);
+            self.prepared_dmi_anim_indices.clear();
+            layers_seen = 0;
+            let fallback_region = self.mega_atlas.fallback_region();
+            let fallback_gen = self.mega_atlas.layer_generation(fallback_region.layer);
+
+            for (i, op) in self.cached_static_ops.iter().enumerate() {
+                if op.alpha <= 0.0 && !op.group_anchor {
+                    continue;
+                }
+                let sort_key = static_keys[i];
+                if op.group_anchor {
+                    let Some(gid) = op.group else {
+                        continue;
+                    };
+                    let composed_cm = if op.colors.is_empty() {
+                        None
+                    } else {
+                        let parsed: Vec<ColorMatrix> =
+                            op.colors.iter().filter_map(parse_color).collect();
+                        (!parsed.is_empty()).then(|| {
+                            ColorMatrixGpu::from_byond_matrix(&compose_color_matrices(&parsed))
+                        })
+                    };
+                    let icon_size = if !op.icon.is_empty() {
+                        self.lookup_icon_cell_size(&op.icon)
+                    } else {
+                        None
+                    };
+                    self.prepared_static_ops.push(PreparedStaticOp {
+                        plane: op.plane,
+                        sort_key,
+                        kind: PreparedStaticKind::GroupAnchor {
+                            gid,
+                            parent_group: op.parent_group,
+                            id: op.id,
+                            tx: op.tx,
+                            ty: op.ty,
+                            px: op.px,
+                            py: op.py,
+                            abs: op.abs,
+                            alpha: op.alpha,
+                            blend: op.blend,
+                            composed_cm,
+                            transform: op.transform,
+                            filters: op.filters.clone().unwrap_or_default(),
+                            target: op.target.clone(),
+                            icon_size,
+                        },
+                    });
+                    continue;
+                }
+                if let Some(rs) = &op.source {
+                    let composed_cm = if op.colors.is_empty() {
+                        None
+                    } else {
+                        let parsed: Vec<ColorMatrix> =
+                            op.colors.iter().filter_map(parse_color).collect();
+                        (!parsed.is_empty()).then(|| {
+                            ColorMatrixGpu::from_byond_matrix(&compose_color_matrices(&parsed))
+                        })
+                    };
+                    self.prepared_static_ops.push(PreparedStaticOp {
+                        plane: op.plane,
+                        sort_key,
+                        kind: PreparedStaticKind::Relay {
+                            id: op.id,
+                            tx: op.tx,
+                            ty: op.ty,
+                            px: op.px,
+                            py: op.py,
+                            abs: op.abs,
+                            source_target: rs.clone(),
+                            blend: op.blend,
+                            alpha: op.alpha,
+                            composed_cm,
+                            transform: op.transform,
+                            group: op.group,
+                        },
+                    });
+                    continue;
+                }
+                if op.icon.is_empty() {
+                    continue;
+                }
+
+                let mut has_movement_state = false;
+                let mut has_finite_loop = false;
+                let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) else {
+                    // Icon is either failed or still being fetched over HTTP (the prefetch loop
+                    // above already called `resolve_sheet_index` -> `assets.get_or_request`).
+                    // Skip drawing until loaded (`assets.revision()` triggers rebuild) instead of
+                    // painting an opaque placeholder square over live tiles.
+                    continue;
+                };
+                let (sw, sh, region, region_gen, sliced_sheet, has_states, icon_w, icon_h, st_opt) = {
+                    let entry = &self.resolved_sheets[sheet_idx];
+                    if entry.meta.states.is_empty() {
+                        (
+                            entry.width.max(1),
+                            entry.height.max(1),
+                            entry.region,
+                            entry.region_gen,
+                            entry.sliced,
+                            false,
+                            entry.width.max(1),
+                            entry.height.max(1),
+                            None,
+                        )
+                    } else {
+                        has_movement_state = entry
+                            .meta
+                            .states
+                            .contains_key(&format!("\0move\0{}", op.state));
+                        let Some(st) = lookup_state(&entry.meta, &op.state, false) else {
+                            // BYOND missing icon_state on a DMI with declared states draws nothing!
+                            continue;
+                        };
+                        (
+                            entry.width.max(1),
+                            entry.height.max(1),
+                            entry.region,
+                            entry.region_gen,
+                            entry.sliced,
+                            true,
+                            entry.meta.width.max(1),
+                            entry.meta.height.max(1),
+                            Some(st.clone()),
+                        )
+                    }
+                };
+                let mut oversized_sheet = false;
+                let (atlas_layer, atlas_gen, static_uv, size, dmi_anim) = if !has_states {
                     (
-                        entry.width.max(1),
-                        entry.height.max(1),
-                        entry.region,
-                        entry.sliced,
-                        false,
-                        entry.width.max(1),
-                        entry.height.max(1),
+                        region.layer,
+                        region_gen,
+                        [region.u0, region.v0, region.u1, region.v1],
+                        [sw as f32, sh as f32],
                         None,
                     )
                 } else {
-                    has_movement_state = entry
-                        .meta
-                        .states
-                        .contains_key(&format!("\0move\0{}", op.state));
-                    let Some(st) = lookup_state(&entry.meta, &op.state, false) else {
-                        // BYOND missing icon_state on a DMI with declared states draws nothing!
-                        continue;
-                    };
-                    (
-                        entry.width.max(1),
-                        entry.height.max(1),
-                        entry.region,
-                        entry.sliced,
-                        true,
-                        entry.meta.width.max(1),
-                        entry.meta.height.max(1),
-                        Some(st.clone()),
-                    )
-                }
-            };
-            let mut oversized_sheet = false;
-            let (atlas_layer, static_uv, size, dmi_anim) = if !has_states {
-                (
-                    region.layer,
-                    [region.u0, region.v0, region.u1, region.v1],
-                    [sw as f32, sh as f32],
-                    None,
-                )
-            } else {
-                let st = st_opt.unwrap();
-                has_finite_loop = st.loop_count > 0;
-                let cols = (sw / icon_w).max(1) as usize;
-                let dir_slot = dir_to_slot(op.dir, st.dirs);
-                if sliced_sheet {
-                    if st.frames <= 1 && !has_movement_state && !has_finite_loop {
-                        // Bake single-frame static cell from huge/sparse DMI sheet directly into
-                        // Mega-Atlas once per view revision — zero per-frame lookup overhead!
-                        let slot = st.first_frame + dir_slot;
-                        let col = (slot % cols) as u32;
-                        let row = (slot / cols) as u32;
-                        let cell_key = format!("{}#cell:{slot}", op.icon);
-                        let baked = if let Some(hit) =
-                            self.mega_atlas.get_region(&cell_key, self.frame_id)
-                        {
-                            Some(hit)
-                        } else if let Some(sheet) = assets.get_or_request(&op.icon) {
-                            Some(self.mega_atlas.ensure_uploaded_subrect(
-                                device,
-                                queue,
-                                &self.atlas_tex_bgl,
-                                &self.nearest_sampler,
-                                &self.linear_sampler,
-                                &cell_key,
-                                sheet.width,
-                                sheet.height,
-                                &sheet.rgba,
-                                col * icon_w,
-                                row * icon_h,
-                                icon_w,
-                                icon_h,
-                                self.frame_id,
-                            ))
+                    let st = st_opt.unwrap();
+                    has_finite_loop = st.loop_count > 0;
+                    let cols = (sw / icon_w).max(1) as usize;
+                    let dir_slot = dir_to_slot(op.dir, st.dirs);
+                    if sliced_sheet {
+                        if st.frames <= 1 && !has_movement_state && !has_finite_loop {
+                            // Bake single-frame static cell from huge/sparse DMI sheet directly into
+                            // Mega-Atlas once per view revision — zero per-frame lookup overhead!
+                            let slot = st.first_frame + dir_slot;
+                            let col = (slot % cols) as u32;
+                            let row = (slot / cols) as u32;
+                            cell_key_buf.clear();
+                            let _ = write!(&mut cell_key_buf, "{}#cell:{slot}", op.icon);
+                            let baked = if let Some(hit) =
+                                self.mega_atlas.get_region(&cell_key_buf, self.frame_id)
+                            {
+                                Some(hit)
+                            } else if let Some(sheet) = assets.get_or_request(&op.icon) {
+                                Some(self.mega_atlas.ensure_uploaded_subrect(
+                                    device,
+                                    queue,
+                                    &self.atlas_tex_bgl,
+                                    &self.nearest_sampler,
+                                    &self.linear_sampler,
+                                    &cell_key_buf,
+                                    sheet.width,
+                                    sheet.height,
+                                    &sheet.rgba,
+                                    col * icon_w,
+                                    row * icon_h,
+                                    icon_w,
+                                    icon_h,
+                                    self.frame_id,
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some(sub_reg) = baked {
+                                let sub_gen = self.mega_atlas.layer_generation(sub_reg.layer);
+                                (
+                                    sub_reg.layer,
+                                    sub_gen,
+                                    [sub_reg.u0, sub_reg.v0, sub_reg.u1, sub_reg.v1],
+                                    [icon_w as f32, icon_h as f32],
+                                    None,
+                                )
+                            } else {
+                                oversized_sheet = true;
+                                (
+                                    fallback_region.layer,
+                                    fallback_gen,
+                                    [
+                                        fallback_region.u0,
+                                        fallback_region.v0,
+                                        fallback_region.u1,
+                                        fallback_region.v1,
+                                    ],
+                                    [icon_w as f32, icon_h as f32],
+                                    None,
+                                )
+                            }
                         } else {
-                            None
-                        };
-                        if let Some(sub_reg) = baked {
-                            (
-                                sub_reg.layer,
-                                [sub_reg.u0, sub_reg.v0, sub_reg.u1, sub_reg.v1],
-                                [icon_w as f32, icon_h as f32],
-                                None,
-                            )
-                        } else {
+                            // Animated/movement cell from huge sheet resolved per-frame via `ensure_uploaded_subrect`.
                             oversized_sheet = true;
                             (
                                 fallback_region.layer,
+                                fallback_gen,
                                 [
                                     fallback_region.u0,
                                     fallback_region.v0,
@@ -4200,114 +4432,161 @@ impl WgpuCompositor {
                                 None,
                             )
                         }
-                    } else {
-                        // Animated/movement cell from huge sheet resolved per-frame via `ensure_uploaded_subrect`.
-                        oversized_sheet = true;
+                    } else if st.frames <= 1 {
+                        let slot = st.first_frame + dir_slot;
+                        let col = (slot % cols) as u32;
+                        let row = (slot / cols) as u32;
+                        let x0 = (col * icon_w) as f32;
+                        let y0 = (row * icon_h) as f32;
+                        let local = [
+                            x0 / sw as f32,
+                            y0 / sh as f32,
+                            (x0 + icon_w as f32) / sw as f32,
+                            (y0 + icon_h as f32) / sh as f32,
+                        ];
                         (
-                            fallback_region.layer,
-                            [
-                                fallback_region.u0,
-                                fallback_region.v0,
-                                fallback_region.u1,
-                                fallback_region.v1,
-                            ],
+                            region.layer,
+                            region_gen,
+                            region.sub_uv(local),
                             [icon_w as f32, icon_h as f32],
                             None,
                         )
+                    } else {
+                        let n = st.frames;
+                        let seq_len = if st.rewind && n > 2 { 2 * n - 2 } else { n };
+                        let mut total_delay = 0.0f64;
+                        for k in 0..seq_len {
+                            let fi = if k < n { k } else { 2 * n - 2 - k };
+                            total_delay += f64::from(
+                                st.delays.get(fi).copied().unwrap_or(1.0).max(0.1),
+                            );
+                        }
+                        let anim = PreparedDmiAnim {
+                            sheet_w: sw as f32,
+                            sheet_h: sh as f32,
+                            icon_w,
+                            icon_h,
+                            cols,
+                            first_frame: st.first_frame,
+                            dirs: st.dirs,
+                            dir_slot,
+                            frames: st.frames,
+                            rewind: st.rewind,
+                            loop_count: st.loop_count,
+                            delays: st.delays.clone(),
+                            total_delay,
+                            region,
+                        };
+                        let uv0 = anim.uv_at(0.0, None);
+                        (
+                            region.layer,
+                            region_gen,
+                            uv0,
+                            [icon_w as f32, icon_h as f32],
+                            Some(Box::new(anim)),
+                        )
                     }
-                } else if st.frames <= 1 {
-                    let slot = st.first_frame + dir_slot;
-                    let col = (slot % cols) as u32;
-                    let row = (slot / cols) as u32;
-                    let x0 = (col * icon_w) as f32;
-                    let y0 = (row * icon_h) as f32;
-                    let local = [
-                        x0 / sw as f32,
-                        y0 / sh as f32,
-                        (x0 + icon_w as f32) / sw as f32,
-                        (y0 + icon_h as f32) / sh as f32,
-                    ];
-                    (
-                        region.layer,
-                        region.sub_uv(local),
-                        [icon_w as f32, icon_h as f32],
-                        None,
-                    )
-                } else {
-                    let n = st.frames;
-                    let seq_len = if st.rewind && n > 2 { 2 * n - 2 } else { n };
-                    let mut total_delay = 0.0f64;
-                    for k in 0..seq_len {
-                        let fi = if k < n { k } else { 2 * n - 2 - k };
-                        total_delay += f64::from(
-                            st.delays.get(fi).copied().unwrap_or(1.0).max(0.1),
-                        );
-                    }
-                    let anim = PreparedDmiAnim {
-                        sheet_w: sw as f32,
-                        sheet_h: sh as f32,
-                        icon_w,
-                        icon_h,
-                        cols,
-                        first_frame: st.first_frame,
-                        dirs: st.dirs,
-                        dir_slot,
-                        frames: st.frames,
-                        rewind: st.rewind,
-                        loop_count: st.loop_count,
-                        delays: st.delays.clone(),
-                        total_delay,
-                        region,
-                    };
-                    let uv0 = anim.uv_at(0.0, None);
-                    (
-                        region.layer,
-                        uv0,
-                        [icon_w as f32, icon_h as f32],
-                        Some(Box::new(anim)),
-                    )
-                }
-            };
+                };
 
-            if atlas_layer < 64 && !oversized_sheet {
-                layers_seen |= 1u64 << atlas_layer;
+                if atlas_layer < 64 && !oversized_sheet {
+                    layers_seen |= 1u64 << atlas_layer;
+                }
+                let [a, b, c, d, e, f] = op.transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+                let (tint_rgba, color_matrix) = prebake_sprite_color(&op.colors);
+                let out_idx = self.prepared_static_ops.len();
+                if dmi_anim.is_some() || oversized_sheet || has_movement_state || has_finite_loop {
+                    self.prepared_dmi_anim_indices.push(out_idx);
+                }
+                self.prepared_static_ops.push(PreparedStaticOp {
+                    plane: op.plane,
+                    sort_key,
+                    kind: PreparedStaticKind::Sprite {
+                        id: op.id,
+                        icon: op.icon.clone(),
+                        state: op.state.clone(),
+                        dir: op.dir,
+                        tx: op.tx,
+                        ty: op.ty,
+                        px: op.px,
+                        py: op.py,
+                        abs: op.abs,
+                        affine_abcd: [a, b, d, e],
+                        affine_cf: [c, f],
+                        tint_rgba,
+                        color_matrix,
+                        atlas_layer,
+                        atlas_gen,
+                        static_uv,
+                        size,
+                        alpha_bits: op.alpha.clamp(0.0, 1.0).to_bits(),
+                        blend_bucket: blend_mode_pipeline_index(op.blend),
+                        group: op.group,
+                        target: op.target.clone(),
+                        dmi_anim,
+                        has_movement_state,
+                        has_finite_loop,
+                        oversized_sheet,
+                    },
+                });
             }
-            let [a, b, c, d, e, f] = op.transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-            let (tint_rgba, color_matrix) = prebake_sprite_color(&op.colors);
-            let out_idx = self.prepared_static_ops.len();
-            if dmi_anim.is_some() || oversized_sheet || has_movement_state || has_finite_loop {
-                self.prepared_dmi_anim_indices.push(out_idx);
+
+            // Phase E: Verify NO baked static op points to a layer evicted during Phase B or Phase D
+            // (e.g., an `ensure_uploaded_subrect` eviction invalidating an earlier base sheet or cell!).
+            let evictions_after_pass = self.mega_atlas.evictions();
+            if evictions_after_pass != evictions_before_pass {
+                if self.fallback_particle_dot_uploaded
+                    && self.mega_atlas.peek(FALLBACK_PARTICLE_DOT_KEY).is_none()
+                {
+                    self.fallback_particle_dot_uploaded = false;
+                }
+                let any_stale = self.prepared_static_ops.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        PreparedStaticKind::Sprite {
+                            atlas_layer,
+                            atlas_gen,
+                            oversized_sheet: false,
+                            ..
+                        } if *atlas_gen != self.mega_atlas.layer_generation(*atlas_layer)
+                    )
+                });
+                if any_stale {
+                    if attempt < 2 {
+                        self.icon_to_sheet.clear();
+                        self.resolved_sheets.clear();
+                        self.fallback_particle_dot_uploaded = false;
+                        continue;
+                    }
+                    // Pathological single-view overflow (> max_layers): neutralize stale entries to
+                    // transparent fallback and keep `prepared_static_dirty = true` without swallowing
+                    // `last_atlas_evictions`.
+                    let fb = self.mega_atlas.fallback_region();
+                    let fb_uv = [fb.u0, fb.v0, fb.u1, fb.v1];
+                    let fb_gen = self.mega_atlas.layer_generation(fb.layer);
+                    for op in &mut self.prepared_static_ops {
+                        if let PreparedStaticKind::Sprite {
+                            atlas_layer,
+                            atlas_gen,
+                            static_uv,
+                            dmi_anim,
+                            oversized_sheet: false,
+                            ..
+                        } = &mut op.kind
+                        {
+                            if *atlas_gen != self.mega_atlas.layer_generation(*atlas_layer) {
+                                *atlas_layer = fb.layer;
+                                *atlas_gen = fb_gen;
+                                *static_uv = fb_uv;
+                                *dmi_anim = None;
+                            }
+                        }
+                    }
+                    break;
+                }
             }
-            self.prepared_static_ops.push(PreparedStaticOp {
-                plane: op.plane,
-                sort_key,
-                kind: PreparedStaticKind::Sprite {
-                    id: op.id,
-                    icon: op.icon.clone(),
-                    state: op.state.clone(),
-                    dir: op.dir,
-                    tx: op.tx,
-                    ty: op.ty,
-                    px: op.px,
-                    py: op.py,
-                    abs: op.abs,
-                    affine_abcd: [a, b, d, e],
-                    affine_cf: [c, f],
-                    tint_rgba,
-                    color_matrix,
-                    atlas_layer,
-                    static_uv,
-                    size,
-                    alpha_bits: op.alpha.clamp(0.0, 1.0).to_bits(),
-                    blend_bucket: blend_mode_pipeline_index(op.blend),
-                    group: op.group,
-                    target: op.target.clone(),
-                    dmi_anim,
-                    has_movement_state,
-                    has_finite_loop,
-                    oversized_sheet,
-                },
-            });
+
+            finalized_cleanly = true;
+            break;
         }
 
         self.prepared_used_layers.clear();
@@ -4317,9 +4596,13 @@ impl WgpuCompositor {
             }
         }
 
-        self.prepared_static_dirty = false;
         self.last_assets_rev = assets_rev;
-        self.last_atlas_evictions = self.mega_atlas.evictions();
+        if finalized_cleanly {
+            self.prepared_static_dirty = false;
+            self.last_atlas_evictions = self.mega_atlas.evictions();
+        } else {
+            self.prepared_static_dirty = true;
+        }
     }
 
     #[inline]
@@ -4381,6 +4664,7 @@ impl WgpuCompositor {
         split_world_hud: bool,
     ) {
         self.scratch_instances.clear();
+        self.scratch_instance_gens.clear();
         self.scratch_cms.clear();
         self.scratch_cms.push(ColorMatrixGpu::identity()); // slot 0 dummy
         self.scratch_blend_runs.clear();
@@ -4392,6 +4676,7 @@ impl WgpuCompositor {
             items.clear();
         }
         self.dmi_timelines.begin_frame();
+        let mut frame_layers_mask: u64 = 0;
 
         let tile = crate::scene::TILE_LOGICAL.get();
         let cam_off = camera.camera_offset_at(now_ms, self.anim.world_time());
@@ -4482,6 +4767,8 @@ impl WgpuCompositor {
                                  grouped_mt: &mut HashMap<u64, Vec<ReadyMaptextQuad>>,
                                  grouped_pt: &mut HashMap<u64, Vec<ReadyParticleQuad>>,
                                  instances: &mut Vec<SpriteInstanceCompact>,
+                                 instance_gens: &mut Vec<u64>,
+                                 layers_mask: &mut u64,
                                  cms: &mut Vec<ColorMatrixGpu>,
                                  plane_items: &mut HashMap<i32, Vec<PlaneDrawItem>>,
                                  planes_seen: &mut HashSet<i32>| {
@@ -4519,6 +4806,10 @@ impl WgpuCompositor {
                             cm_index,
                             alpha_bits: mt.alpha_bits,
                         });
+                        instance_gens.push(mt.atlas_gen);
+                        if mt.atlas_layer < 64 {
+                            *layers_mask |= 1u64 << mt.atlas_layer;
+                        }
                         let mt_bucket = if mt.pixelated {
                             BLEND_BUCKET_FORCE_NEAREST
                         } else {
@@ -4555,6 +4846,10 @@ impl WgpuCompositor {
                             cm_index: 0,
                             alpha_bits: pt.alpha_bits,
                         });
+                        instance_gens.push(pt.atlas_gen);
+                        if pt.atlas_layer < 64 {
+                            *layers_mask |= 1u64 << pt.atlas_layer;
+                        }
                         push_sprite_item(&mut frame.group.items, pt.blend_bucket, idx);
                     }
                 }
@@ -4767,6 +5062,8 @@ impl WgpuCompositor {
                                         &mut grouped_mt,
                                         &mut grouped_pt,
                                         &mut self.scratch_instances,
+                                        &mut self.scratch_instance_gens,
+                                        &mut frame_layers_mask,
                                         &mut self.scratch_cms,
                                         &mut self.scratch_plane_items,
                                         &mut self.scratch_planes_seen,
@@ -4842,6 +5139,8 @@ impl WgpuCompositor {
                                         &mut grouped_mt,
                                         &mut grouped_pt,
                                         &mut self.scratch_instances,
+                                        &mut self.scratch_instance_gens,
+                                        &mut frame_layers_mask,
                                         &mut self.scratch_cms,
                                         &mut self.scratch_plane_items,
                                         &mut self.scratch_planes_seen,
@@ -4948,6 +5247,8 @@ impl WgpuCompositor {
                                     &mut grouped_mt,
                                     &mut grouped_pt,
                                     &mut self.scratch_instances,
+                                    &mut self.scratch_instance_gens,
+                                    &mut frame_layers_mask,
                                     &mut self.scratch_cms,
                                     &mut self.scratch_plane_items,
                                     &mut self.scratch_planes_seen,
@@ -4980,6 +5281,7 @@ impl WgpuCompositor {
                                 match &self.prepared_static_ops[si].kind {
                                     PreparedStaticKind::Sprite {
                                         atlas_layer,
+                                        atlas_gen,
                                         static_uv,
                                         size,
                                         dmi_anim,
@@ -4989,13 +5291,13 @@ impl WgpuCompositor {
                                             Some(anim) => anim.uv_at(time_ds, None),
                                             None => *static_uv,
                                         };
-                                        Some((uv_rect, *atlas_layer, *size))
+                                        Some((uv_rect, *atlas_layer, *atlas_gen, *size))
                                     }
                                     _ => unreachable!(),
                                 }
                             };
 
-                            if let Some((uv_rect, atlas_layer, size)) = resolved {
+                            if let Some((uv_rect, atlas_layer, atlas_gen, size)) = resolved {
                                 // Skip standalone `*` sprite targets when plane pipeline is off.
                                 let is_star_standalone = target_opt
                                     .as_deref()
@@ -5039,6 +5341,10 @@ impl WgpuCompositor {
                                     cm_index,
                                     alpha_bits,
                                 });
+                                self.scratch_instance_gens.push(atlas_gen);
+                                if atlas_layer < 64 {
+                                    frame_layers_mask |= 1u64 << atlas_layer;
+                                }
                                 push_packed_sprite!(
                                     plane,
                                     blend_bucket,
@@ -5067,6 +5373,8 @@ impl WgpuCompositor {
                                     &mut grouped_mt,
                                     &mut grouped_pt,
                                     &mut self.scratch_instances,
+                                    &mut self.scratch_instance_gens,
+                                    &mut frame_layers_mask,
                                     &mut self.scratch_cms,
                                     &mut self.scratch_plane_items,
                                     &mut self.scratch_planes_seen,
@@ -5141,6 +5449,8 @@ impl WgpuCompositor {
                                 &mut grouped_mt,
                                 &mut grouped_pt,
                                 &mut self.scratch_instances,
+                                &mut self.scratch_instance_gens,
+                                &mut frame_layers_mask,
                                 &mut self.scratch_cms,
                                 &mut self.scratch_plane_items,
                                 &mut self.scratch_planes_seen,
@@ -5239,7 +5549,7 @@ impl WgpuCompositor {
                                             moving,
                                         )
                                     });
-                                if let Some((atlas_uv, atlas_layer, size)) = resolved {
+                                if let Some((atlas_uv, atlas_layer, atlas_gen, size)) = resolved {
                                     let raw_pos =
                                         compute_pos(op.id, op.tx, op.ty, op.px, op.py, op.abs);
                                     let (shift, translate) = if is_star_standalone {
@@ -5268,6 +5578,10 @@ impl WgpuCompositor {
                                         cm_index,
                                         alpha_bits: op.alpha.clamp(0.0, 1.0).to_bits(),
                                     });
+                                    self.scratch_instance_gens.push(atlas_gen);
+                                    if atlas_layer < 64 {
+                                        frame_layers_mask |= 1u64 << atlas_layer;
+                                    }
                                     let blend_bucket = blend_mode_pipeline_index(op.blend);
                                     push_packed_sprite!(
                                         op.plane,
@@ -5292,6 +5606,8 @@ impl WgpuCompositor {
                             &mut grouped_mt,
                             &mut grouped_pt,
                             &mut self.scratch_instances,
+                            &mut self.scratch_instance_gens,
+                            &mut frame_layers_mask,
                             &mut self.scratch_cms,
                             &mut self.scratch_plane_items,
                             &mut self.scratch_planes_seen,
@@ -5317,6 +5633,10 @@ impl WgpuCompositor {
                                 cm_index,
                                 alpha_bits: mt.alpha_bits,
                             });
+                            self.scratch_instance_gens.push(mt.atlas_gen);
+                            if mt.atlas_layer < 64 {
+                                frame_layers_mask |= 1u64 << mt.atlas_layer;
+                            }
                             let mt_bucket = if mt.pixelated {
                                 BLEND_BUCKET_FORCE_NEAREST
                             } else {
@@ -5344,6 +5664,10 @@ impl WgpuCompositor {
                                 cm_index: 0,
                                 alpha_bits: pt.alpha_bits,
                             });
+                            self.scratch_instance_gens.push(pt.atlas_gen);
+                            if pt.atlas_layer < 64 {
+                                frame_layers_mask |= 1u64 << pt.atlas_layer;
+                            }
                             push_packed_sprite!(
                                 pt.plane,
                                 pt.blend_bucket,
@@ -5367,6 +5691,8 @@ impl WgpuCompositor {
             &mut grouped_mt,
             &mut grouped_pt,
             &mut self.scratch_instances,
+            &mut self.scratch_instance_gens,
+            &mut frame_layers_mask,
             &mut self.scratch_cms,
             &mut self.scratch_plane_items,
             &mut self.scratch_planes_seen,
@@ -5391,6 +5717,10 @@ impl WgpuCompositor {
                     cm_index,
                     alpha_bits: mt.alpha_bits,
                 });
+                self.scratch_instance_gens.push(mt.atlas_gen);
+                if mt.atlas_layer < 64 {
+                    frame_layers_mask |= 1u64 << mt.atlas_layer;
+                }
                 let mt_bucket = if mt.pixelated {
                     BLEND_BUCKET_FORCE_NEAREST
                 } else {
@@ -5420,6 +5750,10 @@ impl WgpuCompositor {
                     cm_index: 0,
                     alpha_bits: pt.alpha_bits,
                 });
+                self.scratch_instance_gens.push(pt.atlas_gen);
+                if pt.atlas_layer < 64 {
+                    frame_layers_mask |= 1u64 << pt.atlas_layer;
+                }
                 push_packed_sprite!(
                     pt.plane,
                     pt.blend_bucket,
@@ -5432,6 +5766,7 @@ impl WgpuCompositor {
             }
         }
         let _ = fallback_region;
+        self.last_frame_used_layers_mask = frame_layers_mask;
         self.scratch_dynamic_ops = dyn_ops_vec;
         self.scratch_dynamic_keys = dyn_keys_vec;
         self.dmi_timelines.end_frame_prune();
@@ -11047,6 +11382,7 @@ mod tests {
                 tint_rgba: 0xFFFF_FFFF,
                 color_matrix: None,
                 atlas_layer: 0,
+                atlas_gen: 1,
                 static_uv: [0.0, 0.0, 1.0, 1.0],
                 size: [96.0, 96.0],
                 alpha_bits: 1.0f32.to_bits(),
@@ -11086,6 +11422,7 @@ mod tests {
                 total_frames: 10,
             },
             region: dummy_region,
+            region_gen: 0,
             sliced: true,
         };
         let mut icon_to_sheet = HashMap::new();
@@ -11187,6 +11524,7 @@ mod tests {
                 total_frames: 12,
             },
             region: dummy_region,
+            region_gen: 1,
             sliced: false,
         });
         let mover = AtomRow {
@@ -11279,6 +11617,7 @@ mod tests {
                 total_frames: 3,
             },
             region: dummy_region,
+            region_gen: 1,
             sliced: false,
         });
         let finite_anim = PreparedDmiAnim {
@@ -11350,5 +11689,583 @@ mod tests {
         assert_ne!(hf0, hf1, "finite-loop sprite must advance from frame 0 -> 1 via elapsed_ds");
         assert_ne!(hf1, hf2, "finite-loop sprite must advance from frame 1 -> 2 via elapsed_ds");
         assert_eq!(hf2, hf_done, "finite-loop sprite must stabilize on final frame once completed");
+    }
+
+    impl WgpuCompositor {
+        fn replace_mega_atlas_for_test(
+            &mut self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            page_size: u32,
+            max_layers: u32,
+        ) {
+            self.mega_atlas = GpuMegaAtlas::new_with_budget(
+                device,
+                queue,
+                &self.atlas_tex_bgl,
+                &self.nearest_sampler,
+                &self.linear_sampler,
+                page_size,
+                max_layers,
+                true,
+            );
+            self.icon_to_sheet.clear();
+            self.resolved_sheets.clear();
+            self.prepared_static_ops.clear();
+            self.prepared_used_layers.clear();
+            self.last_frame_used_layers_mask = 0;
+            self.prepared_static_dirty = true;
+            self.last_atlas_evictions = self.mega_atlas.evictions();
+            self.last_frame_sig = None;
+        }
+    }
+
+    fn make_solid_sheet(
+        path: &str,
+        width: u32,
+        height: u32,
+        rgba_pixel: [u8; 4],
+    ) -> crate::scene::DecodedSpriteSheet {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            rgba.extend_from_slice(&rgba_pixel);
+        }
+        crate::scene::DecodedSpriteSheet {
+            path: path.to_string(),
+            width,
+            height,
+            rgba,
+            meta: crate::scene::dmi::DmiMetadata {
+                width,
+                height,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn make_two_state_floor_sheet(
+        path: &str,
+        grass_rgba: [u8; 4],
+        stone_rgba: [u8; 4],
+    ) -> crate::scene::DecodedSpriteSheet {
+        let width = 64u32;
+        let height = 32u32;
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let px = if x < 32 { grass_rgba } else { stone_rgba };
+                let off = ((y * width + x) * 4) as usize;
+                rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let mut states = HashMap::new();
+        states.insert(
+            "grass".to_string(),
+            crate::scene::dmi::DmiState {
+                name: "grass".to_string(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 0,
+            },
+        );
+        states.insert(
+            "stone".to_string(),
+            crate::scene::dmi::DmiState {
+                name: "stone".to_string(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 1,
+            },
+        );
+        crate::scene::DecodedSpriteSheet {
+            path: path.to_string(),
+            width,
+            height,
+            rgba,
+            meta: crate::scene::dmi::DmiMetadata {
+                version: "4.0".to_string(),
+                width: 32,
+                height: 32,
+                states,
+                total_frames: 2,
+            },
+        }
+    }
+
+    fn make_oversized_black_mega_dmi(path: &str) -> crate::scene::DecodedSpriteSheet {
+        // 256x256 exceeds `max_sprite_dim = 254` on a 256px test atlas, forcing `sliced = true`
+        // so individual 32x32 cells upload as 34x34 padded subrects via `ensure_uploaded_subrect`.
+        let width = 256u32;
+        let height = 256u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            rgba.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        let mut states = HashMap::new();
+        for i in 0..60usize {
+            states.insert(
+                format!("blk_{i}"),
+                crate::scene::dmi::DmiState {
+                    name: format!("blk_{i}"),
+                    dirs: 1,
+                    frames: 1,
+                    delays: vec![1.0],
+                    rewind: false,
+                    movement: false,
+                    loop_count: 0,
+                    first_frame: i,
+                },
+            );
+        }
+        states.insert(
+            "blk_anim".to_string(),
+            crate::scene::dmi::DmiState {
+                name: "blk_anim".to_string(),
+                dirs: 1,
+                frames: 2,
+                delays: vec![1.0, 1.0],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 60,
+            },
+        );
+        crate::scene::DecodedSpriteSheet {
+            path: path.to_string(),
+            width,
+            height,
+            rgba,
+            meta: crate::scene::dmi::DmiMetadata {
+                version: "4.0".to_string(),
+                width: 32,
+                height: 32,
+                states,
+                total_frames: 64,
+            },
+        }
+    }
+
+    fn make_tile_atom(id: u64, x: i32, y: i32, icon: &str, state: Option<&str>) -> AtomRow {
+        AtomRow {
+            id,
+            x,
+            y,
+            rank: 0,
+            name: format!("tile_{id}"),
+            app: Arc::new(App {
+                i: Some(icon.to_string()),
+                s: state.map(str::to_string),
+                p: Some(0),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        }
+    }
+
+    fn make_offscreen_pad_atom(id: u64, icon: &str) -> AtomRow {
+        AtomRow {
+            id,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: format!("pad_{id}"),
+            app: Arc::new(App {
+                i: Some(icon.to_string()),
+                p: Some(0),
+                l: Some(1.0),
+                x: Some(500.0),
+                y: Some(500.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        }
+    }
+
+    fn make_3x3_view(atoms: Vec<AtomRow>) -> DecodedView {
+        let mut v = make_test_view(1, 1, atoms, Vec::new());
+        v.rx = 1;
+        v.ry = 1;
+        v.pipeline = false;
+        v
+    }
+
+    fn render_and_readback_rgba(
+        gpu: &crate::render::GpuContext,
+        comp: &mut WgpuCompositor,
+        view: &DecodedView,
+        view_rev: u64,
+        cam: &mut CameraFollow,
+        assets: &AssetManager,
+        settings: &RenderSettings,
+        now_ms: f64,
+        time_ds: f64,
+    ) -> (u32, u32, Vec<u8>) {
+        cam.on_view(view, now_ms);
+        comp.notify_view_revision(view_rev);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test_atlas_eviction_enc"),
+            });
+        comp.render_scene(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            Some(view),
+            cam,
+            assets,
+            settings,
+            DpiScale::new(1.0),
+            now_ms,
+            time_ds,
+        );
+        gpu.queue.submit(Some(encoder.finish()));
+        comp.readback_output_rgba(&gpu.device, &gpu.queue)
+            .expect("readback must succeed")
+    }
+
+    fn assert_tile_rect_rgba(
+        rgba: &[u8],
+        img_w: u32,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        expected: [u8; 4],
+        label: &str,
+    ) {
+        for y in y0..(y0 + h) {
+            for x in x0..(x0 + w) {
+                let off = ((y * img_w + x) * 4) as usize;
+                let px = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
+                assert_eq!(
+                    px, expected,
+                    "{label}: corrupted pixel at ({x}, {y}) — expected {expected:?}, got {px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mega_atlas_eviction_during_static_subrect_rebuild_never_corrupts_floor_tiles() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 96, 96);
+        // 3-layer 256px atlas: layer 0 pinned fallback + 2 usable layers (1 & 2).
+        comp.replace_mega_atlas_for_test(&gpu.device, &gpu.queue, 256, 3);
+
+        let grass = [40u8, 200, 50, 255];
+        let stone = [40u8, 100, 220, 255];
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_two_state_floor_sheet(
+            "icons/turf/floors.dmi",
+            grass,
+            stone,
+        ));
+        // Fills remaining height of pinned layer 0 (4 + 250 = 254 -> leaves only 2px).
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/layer0_pad.dmi",
+            254,
+            248,
+            [90, 90, 90, 255],
+        ));
+        // Fills remaining width on shelf 0 of layer 1 alongside 64x32 `floors.dmi` (66 + 190 = 256).
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/layer1_shelf0_pad.dmi",
+            188,
+            32,
+            [180, 180, 40, 255],
+        ));
+        // Fills remaining height of layer 1 below shelf 0 (34 + 212 = 246 -> leaves only 10px).
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/layer1_pad.dmi",
+            254,
+            210,
+            [200, 200, 40, 255],
+        ));
+        // Fills layer 2 completely (256x256 padded).
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/old_room.dmi",
+            254,
+            254,
+            [200, 40, 200, 255],
+        ));
+        // Oversized 256x256 pure-black sliced mega-DMI (> max_sprite_dim = 254).
+        assets.insert_sheet(make_oversized_black_mega_dmi("icons/obj/black_mega.dmi"));
+
+        let mut cam = CameraFollow::new(false);
+        let settings = RenderSettings {
+            preset: GraphicsPreset::Ultra,
+            anti_aliasing: false,
+            fog_of_war: false,
+            smooth_camera: false,
+            ..Default::default()
+        };
+
+        // Frame 1: fill pinned layer 0, fill layer 1 (`floors.dmi` + shelf0/height pads), and fill layer 2 (`old_room.dmi`).
+        let v1 = make_3x3_view(vec![
+            make_offscreen_pad_atom(10, "icons/turf/layer0_pad.dmi"),
+            make_tile_atom(1, 0, 1, "icons/turf/floors.dmi", Some("grass")),
+            make_tile_atom(2, 1, 1, "icons/turf/floors.dmi", Some("stone")),
+            make_offscreen_pad_atom(11, "icons/turf/layer1_shelf0_pad.dmi"),
+            make_offscreen_pad_atom(3, "icons/turf/layer1_pad.dmi"),
+            make_offscreen_pad_atom(4, "icons/turf/old_room.dmi"),
+        ]);
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &v1, 1, &mut cam, &assets, &settings, 0.0, 0.0);
+        assert_eq!(
+            comp.mega_atlas.peek("icons/turf/floors.dmi").map(|r| r.layer),
+            Some(1)
+        );
+        assert_eq!(
+            comp.mega_atlas.peek("icons/turf/old_room.dmi").map(|r| r.layer),
+            Some(2)
+        );
+
+        // Frame 2: only `old_room.dmi` is visible -> layer 2 gets `last_used_frame = 2` while
+        // `floors.dmi` on layer 1 remains older (`last_used_frame = 1`), yet still cached in `icon_to_sheet`.
+        let v2 = make_3x3_view(vec![make_tile_atom(
+            4,
+            2,
+            1,
+            "icons/turf/old_room.dmi",
+            None,
+        )]);
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &v2, 2, &mut cam, &assets, &settings, 16.0, 0.2);
+
+        // Frame 3: `floors.dmi` (grass + stone) returns alongside sliced `black_mega.dmi#blk_0`.
+        // Previously, `rebuild_prepared_static` did not touch `floors.dmi`, so `ensure_uploaded_subrect`
+        // evicted layer 1 and wrote a 34x34 black cell directly over `grass` and the left 1px column of
+        // `stone`, then swallowed `last_atlas_evictions` permanently until reconnect!
+        let v3 = make_3x3_view(vec![
+            make_tile_atom(1, 0, 1, "icons/turf/floors.dmi", Some("grass")),
+            make_tile_atom(2, 1, 1, "icons/turf/floors.dmi", Some("stone")),
+            make_tile_atom(5, 2, 1, "icons/obj/black_mega.dmi", Some("blk_0")),
+        ]);
+        let (w, h, rgba3) =
+            render_and_readback_rgba(&gpu, &mut comp, &v3, 3, &mut cam, &assets, &settings, 32.0, 0.4);
+        assert_eq!((w, h), (96, 96));
+        assert!(
+            comp.mega_atlas.evictions() >= 1,
+            "test must exercise a real Mega-Atlas LRU eviction"
+        );
+        assert_eq!(
+            comp.last_atlas_evictions,
+            comp.mega_atlas.evictions(),
+            "eviction counter must stay synchronized after clean rebuild"
+        );
+        assert_tile_rect_rgba(&rgba3, w, 0, 32, 32, 32, grass, "Frame 3 grass tile");
+        assert_tile_rect_rgba(
+            &rgba3,
+            w,
+            32,
+            32,
+            32,
+            32,
+            stone,
+            "Frame 3 stone tile (must have zero 1px left-edge black seam)",
+        );
+        assert_tile_rect_rgba(
+            &rgba3,
+            w,
+            64,
+            32,
+            32,
+            32,
+            [0, 0, 0, 255],
+            "Frame 3 sliced black_mega cell",
+        );
+
+        // Frame 4: steady-state follow-up frame must remain 100% clean.
+        let (w4, _, rgba4) =
+            render_and_readback_rgba(&gpu, &mut comp, &v3, 3, &mut cam, &assets, &settings, 48.0, 0.6);
+        assert_tile_rect_rgba(&rgba4, w4, 0, 32, 32, 32, grass, "Frame 4 grass tile");
+        assert_tile_rect_rgba(&rgba4, w4, 32, 32, 32, 32, stone, "Frame 4 stone tile");
+    }
+
+    #[test]
+    fn mega_atlas_mid_frame_eviction_during_pack_never_corrupts_rendered_sprites() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 96, 96);
+        comp.replace_mega_atlas_for_test(&gpu.device, &gpu.queue, 256, 3);
+
+        let grass = [40u8, 200, 50, 255];
+        let stone = [40u8, 100, 220, 255];
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_two_state_floor_sheet(
+            "icons/turf/floors.dmi",
+            grass,
+            stone,
+        ));
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/layer0_pad.dmi",
+            254,
+            248,
+            [90, 90, 90, 255],
+        ));
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/layer1_shelf0_pad.dmi",
+            188,
+            32,
+            [180, 180, 40, 255],
+        ));
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/layer1_pad.dmi",
+            254,
+            210,
+            [200, 200, 40, 255],
+        ));
+        assets.insert_sheet(make_solid_sheet(
+            "icons/turf/old_room.dmi",
+            254,
+            254,
+            [200, 40, 200, 255],
+        ));
+        assets.insert_sheet(make_oversized_black_mega_dmi("icons/obj/black_mega.dmi"));
+
+        let mut cam = CameraFollow::new(false);
+        let settings = RenderSettings {
+            preset: GraphicsPreset::Ultra,
+            anti_aliasing: false,
+            fog_of_war: false,
+            smooth_camera: false,
+            ..Default::default()
+        };
+
+        // Case A: Non-overflow mid-pack eviction triggered by animated sliced `blk_anim` inside
+        // `pack_frame_sprites` -> `resolve_sprite_cell`.
+        let v1 = make_3x3_view(vec![
+            make_offscreen_pad_atom(10, "icons/turf/layer0_pad.dmi"),
+            make_tile_atom(1, 0, 1, "icons/turf/floors.dmi", Some("grass")),
+            make_tile_atom(2, 1, 1, "icons/turf/floors.dmi", Some("stone")),
+            make_offscreen_pad_atom(11, "icons/turf/layer1_shelf0_pad.dmi"),
+            make_offscreen_pad_atom(3, "icons/turf/layer1_pad.dmi"),
+            make_offscreen_pad_atom(4, "icons/turf/old_room.dmi"),
+        ]);
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &v1, 1, &mut cam, &assets, &settings, 0.0, 0.0);
+
+        let v2 = make_3x3_view(vec![
+            make_tile_atom(1, 0, 1, "icons/turf/floors.dmi", Some("grass")),
+            make_tile_atom(2, 1, 1, "icons/turf/floors.dmi", Some("stone")),
+            // 2-frame oversized sliced state uploads inside `pack_frame_sprites`, NOT `rebuild_prepared_static`!
+            make_tile_atom(6, 2, 1, "icons/obj/black_mega.dmi", Some("blk_anim")),
+        ]);
+        let (w, _, rgba2) =
+            render_and_readback_rgba(&gpu, &mut comp, &v2, 2, &mut cam, &assets, &settings, 16.0, 0.0);
+        assert!(comp.mega_atlas.evictions() >= 1);
+        assert_tile_rect_rgba(&rgba2, w, 0, 32, 32, 32, grass, "Mid-pack grass tile");
+        assert_tile_rect_rgba(&rgba2, w, 32, 32, 32, 32, stone, "Mid-pack stone tile");
+        assert_tile_rect_rgba(
+            &rgba2,
+            w,
+            64,
+            32,
+            32,
+            32,
+            [0, 0, 0, 255],
+            "Mid-pack animated black_mega cell",
+        );
+
+        // Case B: Pathological single-frame overflow (> max_layers full pages simultaneously) where
+        // layer 1 MUST be evicted mid-pack after `floors.dmi` instances were already pushed.
+        // The hard generation safety net must never allow black texels from `blk_anim` to bleed
+        // onto `grass` or `stone` tiles!
+        comp.replace_mega_atlas_for_test(&gpu.device, &gpu.queue, 256, 3);
+        let v_overflow = make_3x3_view(vec![
+            make_offscreen_pad_atom(10, "icons/turf/layer0_pad.dmi"),
+            make_tile_atom(1, 0, 1, "icons/turf/floors.dmi", Some("grass")),
+            make_tile_atom(2, 1, 1, "icons/turf/floors.dmi", Some("stone")),
+            make_offscreen_pad_atom(11, "icons/turf/layer1_shelf0_pad.dmi"),
+            make_offscreen_pad_atom(3, "icons/turf/layer1_pad.dmi"),
+            make_offscreen_pad_atom(4, "icons/turf/old_room.dmi"),
+            make_tile_atom(6, 2, 1, "icons/obj/black_mega.dmi", Some("blk_anim")),
+        ]);
+        let (wo, _, rgba_over) = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &v_overflow,
+            10,
+            &mut cam,
+            &assets,
+            &settings,
+            32.0,
+            0.0,
+        );
+        assert!(comp.mega_atlas.evictions() >= 1);
+        assert!(
+            !comp.has_stale_packed_instance(),
+            "no stale instance referencing an evicted atlas generation may reach GPU submission"
+        );
+        // Zero pure-black `(0, 0, 0, 255)` foreign texels may appear inside `grass` or `stone` tiles!
+        for y in 32..64u32 {
+            for x in 0..64u32 {
+                let off = ((y * wo + x) * 4) as usize;
+                let px = [
+                    rgba_over[off],
+                    rgba_over[off + 1],
+                    rgba_over[off + 2],
+                    rgba_over[off + 3],
+                ];
+                assert_ne!(
+                    px,
+                    [0, 0, 0, 255],
+                    "foreign black sprite texel leaked onto floor tile at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalidate_assets_purges_mega_atlas_entries_for_hot_reload() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 96, 96);
+        let assets = AssetManager::new(16);
+        let red = [220u8, 30, 30, 255];
+        let cyan = [20u8, 210, 230, 255];
+        assets.insert_sheet(make_solid_sheet("icons/turf/hot.dmi", 32, 32, red));
+
+        let mut cam = CameraFollow::new(false);
+        let settings = RenderSettings {
+            preset: GraphicsPreset::Ultra,
+            anti_aliasing: false,
+            fog_of_war: false,
+            smooth_camera: false,
+            ..Default::default()
+        };
+        let view = make_3x3_view(vec![make_tile_atom(1, 1, 1, "icons/turf/hot.dmi", None)]);
+
+        let (w, _, rgba1) =
+            render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 0.0, 0.0);
+        assert_tile_rect_rgba(&rgba1, w, 32, 32, 32, 32, red, "Initial hot-reload tile");
+
+        // Replace asset bytes under the SAME path & invoke `invalidate_assets()`.
+        assets.insert_sheet(make_solid_sheet("icons/turf/hot.dmi", 32, 32, cyan));
+        comp.invalidate_assets();
+        let (w2, _, rgba2) =
+            render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 16.0, 0.2);
+        assert_tile_rect_rgba(&rgba2, w2, 32, 32, 32, 32, cyan, "Post-reload tile must show new cyan pixels");
     }
 }

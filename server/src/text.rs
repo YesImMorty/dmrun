@@ -252,6 +252,10 @@ impl TextHeap {
                     self.string(name);
                     self.string(reference);
                 }
+                Arg::NamedDatum(name, reference) => {
+                    self.pending.push(name.clone());
+                    self.string(reference);
+                }
                 Arg::Num(_) => {}
             }
         }
@@ -337,6 +341,9 @@ pub enum Arg {
     Atom(Box<AtomSnap>),
     /// A non-atom object: shown as its type path, `\ref` gives its id.
     Datum(Rc<str>, Rc<str>),
+    /// A non-atom `/datum` with a text `name` var: behaves like text for
+    /// interpolation and explicit articles, while `\ref` gives its datum id.
+    NamedDatum(Text, Rc<str>),
 }
 
 /// What an embedded atom looked like when the string was built (BYOND also
@@ -576,6 +583,7 @@ impl Text {
             match item {
                 Arg::Atom(s) => out.push_str(&article_name(s, None, false)),
                 Arg::Text(t) => out.push_str(t.as_str()),
+                Arg::NamedDatum(t, _) => t.append_interpolated(&mut out),
                 Arg::Num(n) => out.push_str(&fmt_num(*n)),
                 Arg::Datum(r, _) => out.push_str(r),
             }
@@ -1121,7 +1129,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                     pending = None;
                     out.push_str(&match &args[*a] {
                         Arg::Atom(s) => crate::interp::ref_string(s.id),
-                        Arg::Datum(_, r) => r.to_string(),
+                        Arg::Datum(_, r) | Arg::NamedDatum(_, r) => r.to_string(),
                         Arg::Text(t) => crate::interp::text_ref_string(t.as_str()),
                         Arg::Num(n) => crate::interp::num_ref_string(*n),
                     });
@@ -1133,7 +1141,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                         out.push_str(shown);
                     }
                     Arg::Atom(s) => out.push_str(&article_name(s, pending.take(), at_start)),
-                    Arg::Text(t) => match pending.take() {
+                    Arg::Text(t) | Arg::NamedDatum(t, _) => match pending.take() {
                         Some(art @ (Macro::The { .. } | Macro::A { .. })) => {
                             out.push_str(&article_text(t.as_str(), art));
                         }
@@ -1282,7 +1290,7 @@ fn fill_translation(tr: &str, args: &[Arg], cat: &Catalog) -> String {
 
 fn render_arg(a: &Arg, cat: &Catalog) -> String {
     match a {
-        Arg::Text(t) => t.render(Some(cat)),
+        Arg::Text(t) | Arg::NamedDatum(t, _) => t.render(Some(cat)),
         Arg::Num(n) => fmt_num(*n),
         Arg::Datum(r, _) => r.to_string(),
         Arg::Atom(s) => cat.atom_name(s),

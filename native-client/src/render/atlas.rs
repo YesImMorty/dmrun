@@ -135,6 +135,9 @@ struct AtlasPage {
     next_y: u32,
     used_pixels: u64,
     last_used_frame: u64,
+    /// Monotonic generation incremented every time this page is cleared/reused so callers
+    /// can detect stale `AtlasRegion` references in O(1) without hashing keys.
+    generation: u64,
     keys: Vec<String>,
     pinned: bool,
     /// Dedicated ephemeral page reserved exclusively for `__mt__:` maptext entries so
@@ -149,6 +152,7 @@ impl AtlasPage {
             next_y: 0,
             used_pixels: 0,
             last_used_frame: frame_id,
+            generation: 1,
             keys: Vec::new(),
             pinned,
             ephemeral_only: false,
@@ -161,6 +165,7 @@ impl AtlasPage {
             next_y: 0,
             used_pixels: 0,
             last_used_frame: frame_id,
+            generation: 1,
             keys: Vec::new(),
             pinned: false,
             ephemeral_only: true,
@@ -172,6 +177,7 @@ impl AtlasPage {
         self.next_y = 0;
         self.used_pixels = 0;
         self.last_used_frame = frame_id;
+        self.generation = self.generation.wrapping_add(1).max(1);
         std::mem::take(&mut self.keys)
     }
 
@@ -234,6 +240,7 @@ pub struct ShelfAtlasAllocator {
     pages: Vec<AtlasPage>,
     entries: HashMap<String, AtlasRegion>,
     evictions: u64,
+    ephemeral_evictions: u64,
     uploads: u64,
 }
 
@@ -247,6 +254,7 @@ impl ShelfAtlasAllocator {
             pages: vec![AtlasPage::new(0, false)],
             entries: HashMap::new(),
             evictions: 0,
+            ephemeral_evictions: 0,
             uploads: 0,
         }
     }
@@ -294,6 +302,52 @@ impl ShelfAtlasAllocator {
     #[inline]
     pub fn evictions(&self) -> u64 {
         self.evictions
+    }
+
+    #[inline]
+    pub fn ephemeral_evictions(&self) -> u64 {
+        self.ephemeral_evictions
+    }
+
+    /// Monotonic generation counter for `layer` (incremented whenever that page is evicted/cleared).
+    #[inline]
+    pub fn layer_generation(&self, layer: u32) -> u64 {
+        self.pages.get(layer as usize).map_or(0, |p| p.generation)
+    }
+
+    /// Clear all uploaded entries except the reserved layer-0 fallback placeholder tile so
+    /// hot-reloaded assets re-upload fresh pixels without recreating the GPU texture array.
+    pub fn clear_non_fallback(&mut self) {
+        let fallback = self.entries.get(FALLBACK_KEY).copied();
+        self.entries.clear();
+        for (idx, page) in self.pages.iter_mut().enumerate() {
+            let _ = page.clear_for_reuse(0);
+            if idx > 0 {
+                page.ephemeral_only = false;
+            }
+        }
+        if let Some(fb) = fallback {
+            if fb.layer == 0
+                && fb.x == ATLAS_GUTTER_PX
+                && fb.y == ATLAS_GUTTER_PX
+                && !self.pages.is_empty()
+            {
+                let pad_w = fb.width + ATLAS_GUTTER_PX * 2;
+                let pad_h = fb.height + ATLAS_GUTTER_PX * 2;
+                let page0 = &mut self.pages[0];
+                page0.shelves.push(Shelf {
+                    y: 0,
+                    height: pad_h,
+                    cursor_x: pad_w,
+                });
+                page0.next_y = pad_h;
+                page0.used_pixels = u64::from(pad_w) * u64::from(pad_h);
+                page0.keys.push(FALLBACK_KEY.to_string());
+                self.entries.insert(FALLBACK_KEY.to_string(), fb);
+            }
+        }
+        self.evictions = self.evictions.wrapping_add(1);
+        self.ephemeral_evictions = self.ephemeral_evictions.wrapping_add(1);
     }
 
     /// Maximum single sprite width/height supported inside one page (excluding 1px gutter on each side).
@@ -381,6 +435,7 @@ impl ShelfAtlasAllocator {
                 for k in evicted_keys {
                     self.entries.remove(&k);
                 }
+                self.ephemeral_evictions = self.ephemeral_evictions.wrapping_add(1);
                 let (px, py) =
                     self.pages[victim_idx].try_place(self.page_size, padded_w, padded_h)?;
                 let region = self.commit_region(victim_idx as u32, key, px, py, w, h, frame_id);
@@ -424,14 +479,33 @@ impl ShelfAtlasAllocator {
             });
         }
 
-        // 3. All layers full -> LRU evict the least-recently-used page (prefer unpinned non-ephemeral).
+        // 3. All layers full -> LRU evict the least-recently-used page.
+        //    Strictly prefer pages NOT used during the active `frame_id` (`last_used_frame < frame_id`)
+        //    so sprites already prepared for the current frame are never overwritten mid-frame
+        //    unless the single frame's unique working set itself exceeds `max_layers`.
         let victim_idx = self
             .pages
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.pinned && !p.ephemeral_only)
+            .filter(|(_, p)| !p.pinned && !p.ephemeral_only && p.last_used_frame < frame_id)
             .min_by_key(|(_, p)| p.last_used_frame)
             .map(|(i, _)| i)
+            .or_else(|| {
+                self.pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !p.pinned && p.last_used_frame < frame_id)
+                    .min_by_key(|(_, p)| p.last_used_frame)
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                self.pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !p.pinned && !p.ephemeral_only)
+                    .min_by_key(|(_, p)| p.last_used_frame)
+                    .map(|(i, _)| i)
+            })
             .or_else(|| {
                 self.pages
                     .iter()
@@ -448,12 +522,16 @@ impl ShelfAtlasAllocator {
                     .map(|(i, _)| i)
             })?;
 
+        let was_ephemeral = self.pages[victim_idx].ephemeral_only;
         let evicted_keys = self.pages[victim_idx].clear_for_reuse(frame_id);
         self.pages[victim_idx].ephemeral_only = false;
         for k in evicted_keys {
             self.entries.remove(&k);
         }
-        self.evictions += 1;
+        self.evictions = self.evictions.wrapping_add(1);
+        if was_ephemeral {
+            self.ephemeral_evictions = self.ephemeral_evictions.wrapping_add(1);
+        }
 
         let (px, py) = self.pages[victim_idx].try_place(self.page_size, padded_w, padded_h)?;
         let region = self.commit_region(victim_idx as u32, key, px, py, w, h, frame_id);
@@ -698,6 +776,24 @@ impl GpuMegaAtlas {
     #[inline]
     pub fn evictions(&self) -> u64 {
         self.allocator.evictions()
+    }
+
+    /// Total number of ephemeral maptext page recycles since startup.
+    #[inline]
+    pub fn ephemeral_evictions(&self) -> u64 {
+        self.allocator.ephemeral_evictions()
+    }
+
+    /// Monotonic generation counter for `layer` (bumped whenever `layer` is evicted or cleared).
+    #[inline]
+    pub fn layer_generation(&self, layer: u32) -> u64 {
+        self.allocator.layer_generation(layer)
+    }
+
+    /// Invalidate all uploaded sprite & maptext entries while preserving the layer-0 fallback tile.
+    pub fn invalidate_all(&mut self) {
+        self.allocator.clear_non_fallback();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Currently allocated GPU `Texture2DArray` layer count (`4 -> 8 -> 16 -> 32 -> 64`).
@@ -1162,6 +1258,84 @@ mod tests {
         assert!(
             alloc.peek("icons/mob/human.dmi").is_some(),
             "durable DMI sprite sheet must remain resident"
+        );
+    }
+
+    #[test]
+    fn shelf_allocator_prefers_previous_frame_pages_and_tracks_generations() {
+        let mut alloc = ShelfAtlasAllocator::new(256, 3);
+        alloc.pin_layer(0, true);
+        let fb = alloc
+            .allocate(FALLBACK_KEY, 2, 2, 0)
+            .expect("fallback on pinned layer 0");
+        assert_eq!(fb.region.layer, 0);
+
+        // Fill layers 1 and 2 with full-page 254x254 sheets (padded 256x256 -> cannot share
+        // pinned layer 0 which already holds the 4x4 padded fallback tile at y=0..4).
+        let r_floor = alloc
+            .allocate("icons/turf/floors.dmi", 254, 254, 1)
+            .expect("floor fits on layer 1");
+        let r_old = alloc
+            .allocate("icons/turf/old_room.dmi", 254, 254, 2)
+            .expect("old_room fits on layer 2");
+        assert_eq!(r_floor.region.layer, 1);
+        assert_eq!(r_old.region.layer, 2);
+        let gen1_before = alloc.layer_generation(1);
+        let gen2_before = alloc.layer_generation(2);
+
+        // Touch `floors.dmi` on frame 3 so layer 1 is active this frame while layer 2 is stale.
+        assert_eq!(alloc.get("icons/turf/floors.dmi", 3), Some(r_floor.region));
+
+        // New upload on frame 3 must evict stale layer 2 (last_used_frame=2 < 3), NOT layer 1!
+        let r_new = alloc
+            .allocate("icons/obj/new_prop.dmi", 254, 254, 3)
+            .expect("new_prop evicts stale layer 2");
+        assert_eq!(r_new.evicted_layer, Some(2));
+        assert_eq!(r_new.region.layer, 2);
+        assert_eq!(alloc.evictions(), 1);
+        assert_eq!(alloc.layer_generation(1), gen1_before);
+        assert_ne!(alloc.layer_generation(2), gen2_before);
+        assert_eq!(
+            alloc.peek("icons/turf/floors.dmi"),
+            Some(r_floor.region),
+            "active current-frame layer must be preserved"
+        );
+        assert!(
+            alloc.peek("icons/turf/old_room.dmi").is_none(),
+            "stale previous-frame layer must be evicted"
+        );
+
+        // `clear_non_fallback` preserves layer-0 fallback tile while clearing all other entries
+        // and bumping page generations + eviction counters.
+        let evictions_before_clear = alloc.evictions();
+        let gen1_pre_clear = alloc.layer_generation(1);
+        alloc.clear_non_fallback();
+        assert_eq!(alloc.peek(FALLBACK_KEY), Some(fb.region));
+        assert!(alloc.peek("icons/turf/floors.dmi").is_none());
+        assert!(alloc.peek("icons/obj/new_prop.dmi").is_none());
+        assert!(alloc.evictions() > evictions_before_clear);
+        assert_ne!(alloc.layer_generation(1), gen1_pre_clear);
+
+        // Ephemeral maptext recycling increments `ephemeral_evictions()` without touching durable `evictions()`.
+        let mut eph_alloc = ShelfAtlasAllocator::new(256, 4);
+        eph_alloc.pin_layer(0, true);
+        let _ = eph_alloc.allocate(FALLBACK_KEY, 2, 2, 0).expect("fb");
+        let _ = eph_alloc
+            .allocate("icons/turf/floors.dmi", 200, 200, 1)
+            .expect("durable");
+        // Allocate enough 120x120 ephemeral entries to fill both ephemeral pages and force a recycle.
+        for i in 0..12u64 {
+            let key = format!("{EPHEMERAL_MAPTEXT_PREFIX}mt_{i}");
+            let _ = eph_alloc.allocate(&key, 120, 120, i + 2).expect("ephemeral");
+        }
+        assert!(
+            eph_alloc.ephemeral_evictions() >= 1,
+            "ephemeral page recycle must bump ephemeral_evictions"
+        );
+        assert_eq!(
+            eph_alloc.evictions(),
+            0,
+            "ephemeral page recycle must not evict durable sheets"
         );
     }
 }

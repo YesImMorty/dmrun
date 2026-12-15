@@ -201,6 +201,103 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Strip safe Windows verbatim extended-length prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\host\share\...` -> `\\host\share\...`) so paths passed to child processes,
+/// DM compilers, and environment variables (`TEMP`/`TMP`) do not break Windows APIs.
+///
+/// Keeps verbatim prefixes intact when stripping would exceed legacy `MAX_PATH` safety
+/// margins (> 248 chars) or involve trailing-dot/space/DOS-reserved path segments.
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        if rest.is_empty() {
+            return path;
+        }
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || (bytes[2] != b'\\' && bytes[2] != b'/')
+        {
+            return path;
+        }
+        rest.to_owned()
+    } else {
+        return path;
+    };
+
+    if stripped.len() > 248 {
+        return path;
+    }
+
+    let tail: Vec<&str> = if let Some(unc) = stripped.strip_prefix(r"\\") {
+        let mut parts = unc.split(['\\', '/']);
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty() || share.is_empty() {
+            return path;
+        }
+        parts.collect()
+    } else {
+        stripped[3..].split(['\\', '/']).collect()
+    };
+
+    for seg in tail {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.ends_with(' ') || seg.ends_with('.') {
+            return path;
+        }
+        let stem = seg.split('.').next().unwrap_or(seg);
+        if is_windows_reserved_device_name(stem) {
+            return path;
+        }
+    }
+
+    PathBuf::from(stripped)
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Canonicalize `path` when possible and strip safe Windows `\\?\` verbatim prefixes.
+pub(crate) fn canonicalize_clean(path: &Path) -> PathBuf {
+    strip_windows_verbatim_prefix(
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    )
+}
+
 /// Check if a path exists and is an executable regular file.
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -220,23 +317,45 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn resolve_explicit_executable(path: &Path) -> Option<PathBuf> {
+    if is_executable_file(path) {
+        return Some(canonicalize_clean(path));
+    }
+    #[cfg(windows)]
+    {
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            let mut with_exe = path.as_os_str().to_os_string();
+            with_exe.push(".exe");
+            let exe_path = PathBuf::from(with_exe);
+            if is_executable_file(&exe_path) {
+                return Some(canonicalize_clean(&exe_path));
+            }
+        }
+    }
+    None
+}
+
 /// Search `PATH` for an executable binary.
 pub(crate) fn find_on_path(cmd: &str) -> Option<PathBuf> {
     let p = Path::new(cmd);
-    if cmd.contains(std::path::MAIN_SEPARATOR) || cmd.contains('/') {
-        return is_executable_file(p).then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    if cmd.contains(std::path::MAIN_SEPARATOR) || cmd.contains('/') || cmd.contains('\\') {
+        return resolve_explicit_executable(p);
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(cmd);
         if is_executable_file(&cand) {
-            return Some(cand);
+            return Some(canonicalize_clean(&cand));
         }
         #[cfg(windows)]
         {
             let exe = dir.join(format!("{cmd}.exe"));
             if is_executable_file(&exe) {
-                return Some(exe);
+                return Some(canonicalize_clean(&exe));
             }
         }
     }
@@ -269,24 +388,39 @@ pub(crate) fn platform_bin_name(name: &str) -> String {
 pub fn detect_dmrun_bin(explicit: Option<&Path>, workspace_root: &Path) -> Option<PathBuf> {
     let bin_name = platform_bin_name("dmrun");
     if let Some(p) = explicit {
-        if is_executable_file(p) {
-            return Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        if let Some(found) = resolve_explicit_executable(p) {
+            return Some(found);
+        }
+        if p.is_dir() {
+            for cand in [p.join(&bin_name), p.join("bin").join(&bin_name)] {
+                if is_executable_file(&cand) {
+                    return Some(canonicalize_clean(&cand));
+                }
+            }
         }
         let rel = workspace_root.join(p);
-        if is_executable_file(&rel) {
-            return Some(std::fs::canonicalize(&rel).unwrap_or(rel));
+        if let Some(found) = resolve_explicit_executable(&rel) {
+            return Some(found);
         }
     }
     for var in ["DMRUN", "DMRUN_BIN"] {
         if let Ok(v) = std::env::var(var) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
+                let env_path = Path::new(trimmed);
+                if env_path.is_dir() {
+                    for cand in [env_path.join(&bin_name), env_path.join("bin").join(&bin_name)] {
+                        if is_executable_file(&cand) {
+                            return Some(canonicalize_clean(&cand));
+                        }
+                    }
+                }
                 if let Some(found) = find_on_path(trimmed) {
                     return Some(found);
                 }
                 let rel = workspace_root.join(trimmed);
-                if is_executable_file(&rel) {
-                    return Some(std::fs::canonicalize(&rel).unwrap_or(rel));
+                if let Some(found) = resolve_explicit_executable(&rel) {
+                    return Some(found);
                 }
             }
         }
@@ -297,12 +431,12 @@ pub fn detect_dmrun_bin(explicit: Option<&Path>, workspace_root: &Path) -> Optio
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if stem.eq_ignore_ascii_case("dmrun") && is_executable_file(&exe) {
-            return Some(exe);
+            return Some(canonicalize_clean(&exe));
         }
         if let Some(dir) = exe.parent() {
             for cand in [dir.join(&bin_name), dir.join("bin").join(&bin_name)] {
                 if is_executable_file(&cand) {
-                    return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
+                    return Some(canonicalize_clean(&cand));
                 }
             }
         }
@@ -311,7 +445,7 @@ pub fn detect_dmrun_bin(explicit: Option<&Path>, workspace_root: &Path) -> Optio
         let base = PathBuf::from(client_home.trim());
         for cand in [base.join(&bin_name), base.join("bin").join(&bin_name)] {
             if is_executable_file(&cand) {
-                return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
+                return Some(canonicalize_clean(&cand));
             }
         }
     }
@@ -337,7 +471,7 @@ pub fn detect_dmrun_bin(explicit: Option<&Path>, workspace_root: &Path) -> Optio
         }
     }
     if let Some((_, p)) = best {
-        return Some(std::fs::canonicalize(&p).unwrap_or(p));
+        return Some(canonicalize_clean(&p));
     }
     find_on_path(&bin_name).or_else(|| find_on_path("dmrun"))
 }
@@ -346,24 +480,24 @@ pub fn detect_dmrun_bin(explicit: Option<&Path>, workspace_root: &Path) -> Optio
 /// `DMRUN_CLIENT_HOME`, and executable directory.
 pub fn resolve_web_dir(configured: &Path, workspace_root: &Path) -> PathBuf {
     if configured.is_dir() {
-        return std::fs::canonicalize(configured).unwrap_or_else(|_| configured.to_path_buf());
+        return canonicalize_clean(configured);
     }
     for var in ["DMRUN_STUDIO_WEB_DIR", "DMRUN_STUDIO_WEB"] {
         if let Ok(v) = std::env::var(var) {
             let p = PathBuf::from(v.trim());
             if p.is_dir() {
-                return std::fs::canonicalize(&p).unwrap_or(p);
+                return canonicalize_clean(&p);
             }
         }
     }
     let rel = workspace_root.join(configured);
     if rel.is_dir() {
-        return std::fs::canonicalize(&rel).unwrap_or(rel);
+        return canonicalize_clean(&rel);
     }
     if let Ok(client_home) = std::env::var("DMRUN_CLIENT_HOME") {
         let cand = PathBuf::from(client_home.trim()).join("studio/dist");
         if cand.is_dir() {
-            return std::fs::canonicalize(&cand).unwrap_or(cand);
+            return canonicalize_clean(&cand);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -371,10 +505,64 @@ pub fn resolve_web_dir(configured: &Path, workspace_root: &Path) -> PathBuf {
             for ancestor in [dir, dir.parent().unwrap_or(dir), dir.parent().and_then(Path::parent).unwrap_or(dir)] {
                 let cand = ancestor.join("studio/dist");
                 if cand.is_dir() {
-                    return std::fs::canonicalize(&cand).unwrap_or(cand);
+                    return canonicalize_clean(&cand);
                 }
             }
         }
     }
     configured.to_path_buf()
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn strips_safe_windows_verbatim_prefixes_and_preserves_edge_cases() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\C:\Users\Alice\AppData\Local\DMRunClient\dmrun.exe"
+            )),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\DMRunClient\dmrun.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\C:\Users\测试用户\DMRun Client\dmrun.exe"
+            )),
+            PathBuf::from(r"C:\Users\测试用户\DMRun Client\dmrun.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\UNC\fileserver\share\dmrun\dmrun.exe"
+            )),
+            PathBuf::from(r"\\fileserver\share\dmrun\dmrun.exe")
+        );
+        // Preserves non-verbatim Unix and Windows paths.
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/usr/local/bin/dmrun")),
+            PathBuf::from("/usr/local/bin/dmrun")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\DMRun\dmrun.exe")),
+            PathBuf::from(r"C:\DMRun\dmrun.exe")
+        );
+        // Preserves verbatim prefix when length exceeds MAX_PATH safety margin or uses reserved/trailing-dot names.
+        let long_path = format!(r"\\?\C:\{}\dmrun.exe", "a".repeat(250));
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(&long_path)),
+            PathBuf::from(&long_path)
+        );
+        let reserved = PathBuf::from(r"\\?\C:\temp\NUL.txt");
+        assert_eq!(strip_windows_verbatim_prefix(reserved.clone()), reserved);
+        let trailing_dot = PathBuf::from(r"\\?\C:\temp\dir.\dmrun.exe");
+        assert_eq!(
+            strip_windows_verbatim_prefix(trailing_dot.clone()),
+            trailing_dot
+        );
+        let volume_guid = PathBuf::from(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\dmrun.exe");
+        assert_eq!(
+            strip_windows_verbatim_prefix(volume_guid.clone()),
+            volume_guid
+        );
+    }
 }

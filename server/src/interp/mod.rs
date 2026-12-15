@@ -97,6 +97,7 @@ pub mod tflags {
     pub const ICON: u16 = 1 << 10;
     pub const EXCEPTION: u16 = 1 << 11;
     pub const MUTABLE_APPEARANCE: u16 = 1 << 12;
+    pub const DATUM: u16 = 1 << 13;
 }
 
 #[derive(Clone, Default)]
@@ -1276,6 +1277,7 @@ pub struct Vm {
     pub tree: &'static ObjectTree,
     /// Interned variable, proc, and global symbol table.
     pub(crate) syms: SymTable,
+    pub(crate) sym_anchored: Sym,
     /// Precomputed bitflags (`tflags`) indexed by `NodeIndex::index()`.
     pub(crate) type_flags: Vec<u16>,
     pub(crate) ty_image: Option<NodeIndex>,

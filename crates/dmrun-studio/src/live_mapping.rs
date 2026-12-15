@@ -411,6 +411,7 @@ impl LiveMappingManager {
             &bin,
             &dme_abs,
             dme_parent,
+            workspace_root,
             port,
             start_paused,
             &all_defines,
@@ -886,10 +887,12 @@ fn find_bundled_starter_dme(
     }
 
     for root in candidate_roots {
-        let cand = root.join(STARTER_REL);
-        if cand.is_file() {
-            let canon = fs::canonicalize(&cand).unwrap_or(cand);
-            return Some((STARTER_REL.to_string(), canon));
+        for rel in [STARTER_REL, "station-starter/station.dme"] {
+            let cand = root.join(rel);
+            if cand.is_file() {
+                let canon = crate::canonicalize_clean(&cand);
+                return Some((STARTER_REL.to_string(), canon));
+            }
         }
     }
     None
@@ -1094,20 +1097,52 @@ fn allocate_loopback_port() -> anyhow::Result<u16> {
     Ok(port)
 }
 
+fn detect_live_web_client_dir(dmrun_bin: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    if std::env::var_os("DMRUN_CLIENT_DIR")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        return None;
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let resolved_bin = crate::canonicalize_clean(dmrun_bin);
+    for ancestor in resolved_bin.ancestors().skip(1).take(4) {
+        roots.push(ancestor.to_path_buf());
+    }
+    if let Ok(client_home) = std::env::var("DMRUN_CLIENT_HOME") {
+        let trimmed = client_home.trim();
+        if !trimmed.is_empty() {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    roots.push(workspace_root.to_path_buf());
+    for root in roots {
+        let cand = root.join("client");
+        if cand.join("index.html").is_file() {
+            return Some(crate::canonicalize_clean(&cand));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_managed_dmrun(
     dmrun_bin: &Path,
     dme_abs: &Path,
     dme_parent: &Path,
+    workspace_root: &Path,
     port: u16,
     start_paused: bool,
     defines: &[String],
     admin_token: &str,
     boot_logs: Arc<BootLogs>,
 ) -> anyhow::Result<ManagedChild> {
-    let mut cmd = Command::new(dmrun_bin);
+    let clean_bin = crate::strip_windows_verbatim_prefix(dmrun_bin.to_path_buf());
+    let clean_dme = crate::strip_windows_verbatim_prefix(dme_abs.to_path_buf());
+    let clean_parent = crate::strip_windows_verbatim_prefix(dme_parent.to_path_buf());
+
+    let mut cmd = Command::new(&clean_bin);
     cmd.arg("run")
-        .arg(dme_abs)
+        .arg(&clean_dme)
         .arg("--lenient")
         .arg("--bind")
         .arg("127.0.0.1")
@@ -1121,11 +1156,14 @@ fn spawn_managed_dmrun(
     for def in defines {
         cmd.arg("-D").arg(def);
     }
-    cmd.current_dir(dme_parent)
+    cmd.current_dir(&clean_parent)
         .env("DMRUN_ADMIN_TOKEN", admin_token)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(client_dir) = detect_live_web_client_dir(&clean_bin, workspace_root) {
+        cmd.env("DMRUN_CLIENT_DIR", client_dir);
+    }
 
     #[cfg(unix)]
     {
@@ -2112,6 +2150,18 @@ mod tests {
 
         let (fb_rel, fb_abs) = resolve_dme_file(empty.path(), None, Some(&fake_bin)).unwrap();
         assert_eq!(fb_rel, "examples/station-starter/station.dme");
-        assert_eq!(fb_abs, fs::canonicalize(&starter).unwrap());
+        assert_eq!(fb_abs, crate::canonicalize_clean(&starter));
+
+        // 4. Live web client directory auto-discovery resolves sibling `client/index.html`.
+        let client_dir = bundle.path().join("client");
+        fs::create_dir_all(&client_dir).unwrap();
+        fs::write(client_dir.join("index.html"), "<!doctype html>").unwrap();
+        if std::env::var_os("DMRUN_CLIENT_DIR").is_none() {
+            let detected_client = detect_live_web_client_dir(&fake_bin, empty.path());
+            assert_eq!(
+                detected_client,
+                Some(crate::canonicalize_clean(&client_dir))
+            );
+        }
     }
 }

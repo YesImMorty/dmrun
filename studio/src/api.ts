@@ -31,9 +31,11 @@ export function buildAtelierImageUrl(path: string, token = "") {
 }
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
-    super(message);
+  detail?: string;
+  constructor(status: number, message: string, detail?: string) {
+    super(detail ? `${message}: ${detail}` : message);
     this.status = status;
+    this.detail = detail;
   }
 }
 export interface Options {
@@ -90,10 +92,11 @@ export const api = {
         throw new HttpError(response.status, response.ok ? t("error") : "HTTP " + response.status);
       }
       if (!response.ok || (payload?.ok === false && !options.allowFailure)) {
-        throw new HttpError(
-          response.status,
-          String(payload?.error ?? payload?.message ?? "HTTP " + response.status),
-        );
+        const errCode = String(payload?.error ?? payload?.message ?? "HTTP " + response.status);
+        const detail = typeof payload?.detail === "string" && payload.detail.trim()
+          ? payload.detail.trim()
+          : undefined;
+        throw new HttpError(response.status, errCode, detail);
       }
     }
     const data = payload?.data ?? payload;

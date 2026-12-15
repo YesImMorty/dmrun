@@ -31,7 +31,7 @@ impl Vm {
         if x != 0.0 || y != 0.0 {
             let (_, _, bx, by, bw, bh) = self.atom_bounds_i32(atom);
             let (width, height) = (i32::from(self.icon_size.0), i32::from(self.icon_size.1));
-            if atom.vars.get(&self.syms, "anchored").is_some_and(Value::truthy)
+            if atom.vars.get_sym(self.sym_anchored).is_some_and(Value::truthy)
                 || bx < 0 || by < 0 || bx.saturating_add(bw) > width || by.saturating_add(bh) > height {
                 return false;
             }
