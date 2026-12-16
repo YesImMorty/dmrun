@@ -1664,12 +1664,10 @@ fn bug2_skin_macros_runtime_install_and_continuous_held_movement() {
     assert!(ws.skin_tree.has_any_macro());
 
     let mut actions = Vec::new();
-    ws.on_authoritative_view(&make_simple_view(5, 5, Some(1), vec![]), 0.);
+    ws.set_server_tl(make_simple_view(5, 5, Some(1), vec![]).tl);
     // Press W -> KeyDown W ...; repeat press while held is ignored; release W -> KeyUp W ...
     assert!(ws.handle_key_down("W", false, false, false, 100.0, &mut actions));
     assert!(ws.handle_key_down("W", false, false, false, 150.0, &mut actions));
-    assert_eq!(ws.prediction.pending_inputs().len(), 1);
-    assert_eq!(ws.prediction.predicted_tile(), (5, 6));
     assert_eq!(actions.len(), 1);
     match &actions[0] {
         WorkspaceAction::SendPacket(ClientPacket::Command { text }) => {
@@ -2318,18 +2316,21 @@ fn bug2_sight_turf_opaque_wire_and_smoke_prediction_walkability() {
 #[test]
 fn wired_sequences_pixel_steps_density_and_glide() {
     use dmrun_client::{
+        protocol::PredictionEngine,
         scene::CameraFollow,
         ui::{WorkspaceAction, WorkspaceState},
     };
-    let mut w = WorkspaceState::new();
-    w.prediction.set_rtt_ms(1000.);
-    assert_eq!(w.prediction.ack_timeout_ms(), 1500.);
+    let mut pred = PredictionEngine::new();
+    pred.set_rtt_ms(1000.);
+    assert_eq!(pred.ack_timeout_ms(), 1500.);
     let mut apps = ViewAppearances::new();
     let mut view=apps.decode_view_json(&json!({"t":"view","cx":10,"cy":10,"rx":2,"ry":2,"eyeId":1,"mobId":1,"eyeStepFrac":[0,0],"screen":[],
         "atoms":[[2,9,10,1,"custom",{"density":1}],[3,11,10,1,"airlock",{"density":0,"l":3}],[1,10,10,2,"eye",{}]]})).unwrap();
-    w.on_authoritative_view(&view, 0.);
-    assert!(w.prediction.walkability().is_blocked(9, 10));
-    assert!(!w.prediction.walkability().is_blocked(11, 10));
+    pred.on_authoritative_view(&view, 0.);
+    assert!(pred.walkability().is_blocked(9, 10));
+    assert!(!pred.walkability().is_blocked(11, 10));
+
+    let mut w = WorkspaceState::new();
     let mut acts = Vec::new();
     w.handle_key_down("A", false, false, false, 1., &mut acts);
     w.handle_key_up("A", &mut acts);
@@ -2342,33 +2343,20 @@ fn wired_sequences_pixel_steps_density_and_glide() {
         let packet = serde_json::to_value(p).unwrap();
         assert_eq!(packet["seq"], i + 1);
     }
-    view.ack_seq = Some(1);
-    w.on_authoritative_view(&view, 1000.);
-    assert_eq!(w.prediction.pending_inputs().len(), 1);
-    view.ack_seq = Some(2);
+
+    // Authoritative fractional pixel steps glide smoothly on CameraFollow with zero speculative offset.
     view.eye_step_frac = Some([3.5, 0.]);
-    w.on_authoritative_view(&view, 1100.);
-    assert_eq!(w.prediction.pending_inputs().len(), 0);
     let mut cam = CameraFollow::new(true);
     cam.on_view(&view, 1100.);
-    w.handle_key_down("D", false, false, false, 1110., &mut acts);
-    w.prediction.tick_smoothing(0.05);
-    let px = w.prediction_offset_px();
-    assert!(px[0] > 0. && px[0] < 3.5);
-    cam.prediction_px = px;
-    assert_eq!(cam.eye_movement_offset(1111.).raw(), [3.5 + px[0], 0.]);
-    assert_eq!(cam.atom_offset(1, 1111.), px);
-    view.ack_seq = Some(3);
+    assert_eq!(cam.eye_movement_offset(1111.).raw(), [3.5, 0.]);
+    assert_eq!(cam.atom_offset(1, 1111.), [0., 0.]);
     view.eye_step_frac = Some([7., 0.]);
     cam.on_view(&view, 1200.);
     let g = cam.eye_glide.unwrap();
     assert_eq!(
         cam.eye_movement_offset(1200.).raw()[0],
-        g.sample(1200.)[0] + 7. + px[0]
+        g.sample(1200.)[0] + 7.
     );
-    w.on_authoritative_view(&view, 1200.);
-    w.prediction.tick_smoothing(0.05);
-    assert!(w.prediction_offset_px()[0] < px[0]);
     let ParsedAddress::Dmrun(ep) = parse_address("localhost:8080").unwrap() else {
         panic!()
     };

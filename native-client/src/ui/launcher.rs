@@ -2712,12 +2712,6 @@ impl LauncherState {
                 l.tr("DMRB 二进制视野", "DMRB binary view"),
             )
             .changed();
-        changed |= ui
-            .checkbox(
-                &mut config.movement_prediction,
-                l.tr("客户端移动预测", "Movement prediction"),
-            )
-            .changed();
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui

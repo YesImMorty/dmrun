@@ -3,7 +3,7 @@ use crate::replay::{Playback, Update, recorder};
 use serde_json::{Value, json};
 
 impl DmrunApp {
-    fn replay_reply(&mut self, mut reply: Value) {
+    pub(super) fn replay_reply(&mut self, mut reply: Value) {
         reply["t"] = json!("replay_state");
         reply["enabled"] = json!(self.replay.recording());
         self.launcher.replays.enabled = self.replay.recording();
@@ -72,6 +72,17 @@ impl DmrunApp {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
+                    // When invoked from the standalone Launcher window (which intentionally skips
+                    // eager GPU/compositor initialization on Linux GTK and keeps an opaque window),
+                    // spawn a dedicated replay Game Window so GPU rendering, transparent shell
+                    // composition, and VSync frame pacing are all active immediately.
+                    if !self.launch_opts.is_game_window_mode()
+                        && !self.is_automated_run()
+                        && self.ui_bridge.is_some()
+                    {
+                        self.spawn_replay_window(path, assets.as_deref());
+                        return;
+                    }
                     self.replay.playback = Some(Playback::open(path.to_owned(), assets));
                     reply["message"] = json!("Opening replay…");
                 } else {
@@ -80,7 +91,12 @@ impl DmrunApp {
             }
             "replay_control" => {
                 if p["action"] == "close" {
-                    self.disconnect();
+                    if self.launch_opts.initial_replay.is_some() && self.ui_bridge.is_some() {
+                        self.disconnect_inner(false);
+                        self.pending_quit = true;
+                    } else {
+                        self.disconnect();
+                    }
                     reply["player"] = Value::Null;
                 } else if let Some(player) = &self.replay.playback {
                     if matches!(p["action"].as_str(), Some("seek" | "step" | "pause")) {
@@ -125,7 +141,9 @@ impl DmrunApp {
                     self.replay.playback = player;
                     self.workspace.reset_for_connection(title.clone());
                     self.camera = CameraFollow::new(self.config.render.smooth_camera);
+                    let mut remote_base = None;
                     if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&base) {
+                        remote_base = Some(ep.http_base.clone());
                         self.assets.attach_endpoint(self.rt.handle(), ep.clone());
                         self.audio.attach_endpoint(self.rt.handle(), ep);
                     } else {
@@ -134,7 +152,11 @@ impl DmrunApp {
                     self.screen = AppScreen::Workspace;
                     self.workspace.connection_status = "Replay".into();
                     self.workspace.connected = true;
+                    self.pending_viewport_config = Some(self.effective_viewport_config());
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
                     if let Some(bridge) = &self.ui_bridge {
+                        bridge.set_remote_server(remote_base);
                         bridge.send_init(
                             &base,
                             &title,

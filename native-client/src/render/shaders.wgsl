@@ -1062,7 +1062,7 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
         let weight = -0.18 * strength * gain;
         c = vec4<f32>(clamp((c.rgb+weight*(n+s+e+w).rgb)/(1.0+4.0*weight),lo,hi),c.a);
     }
-    return c;
+    return vec4<f32>(c.rgb, 1.0);
 }
 
 fn fog_ign_world(world_px: vec2<f32>) -> f32 {

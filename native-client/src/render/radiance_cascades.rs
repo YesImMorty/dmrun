@@ -145,12 +145,44 @@ impl SceneGridScratch {
         let mut accum = self.accum.as_mut_slice();
         let mut light_count = 0usize;
 
+        let mut active_movers: Vec<([f32; 2], [f32; 2], bool)> = Vec::new();
         // 1. Extract walls and (for bare worlds without authored lighting planes) emissive fixtures.
         if let Some(v) = view {
             let logical = camera.logical_view_size();
             let lw = logical.x.get().max(1.0);
             let lh = logical.y.get().max(1.0);
             let tile = TILE_LOGICAL.get();
+
+            // Collect currently gliding movable atoms once so carried/moving `visible_lights`
+            // (flashlights, glowing mobs, bots) inherit sub-pixel glide motion in O(movers).
+            if v.visible_lights.as_ref().is_some_and(|ls| !ls.is_empty())
+                && camera.has_active_glides(now_ms)
+            {
+                let eye_id = v.eye_id.or(v.mob_id);
+                for atom in &v.atoms {
+                    if atom.rank == 0 || atom.loc.is_some() {
+                        continue;
+                    }
+                    let off = camera.atom_offset(atom.id, now_ms);
+                    if off[0].abs() <= 1e-3 && off[1].abs() <= 1e-3 {
+                        continue;
+                    }
+                    let step = if eye_id == Some(atom.id) {
+                        v.eye_step_frac.or(atom.app.step)
+                    } else {
+                        atom.app.step
+                    }
+                    .unwrap_or([0.0, 0.0]);
+                    active_movers.push((
+                        [
+                            (atom.x - 1) as f32 * tile + 16.0 + step[0],
+                            (atom.y - 1) as f32 * tile + 16.0 + step[1],
+                        ],
+                        off,
+                        eye_id == Some(atom.id),
+                    ));
+                }
+            }
 
             // Detect whether this world has an authored SS13 lighting / emissive plane pipeline
             // (tg, NovaSector, Goonstation). When true, real GPU lighting & emissive planes supply
@@ -199,7 +231,11 @@ impl SceneGridScratch {
             // 1b. Scan visible atoms for solid walls & real particle emitters (plus heuristic fixtures
             //     ONLY on bare worlds without an authored lighting pipeline).
             let mut live_lights_found = 0usize;
+            let skip_wall_scan = v.sight_solid_opaque.is_some();
             for atom in &v.atoms {
+                if skip_wall_scan && has_authored_lighting && atom.app.particles.is_none() {
+                    continue;
+                }
                 let [gx, gy] = camera.atom_offset(atom.id, now_ms);
                 let px = ((atom.x - (camera.cx - camera.rx)) as f32) * tile + gx - cam[0];
                 let py = ((atom.y - (camera.cy - camera.ry)) as f32) * tile + gy - cam[1];
@@ -210,43 +246,45 @@ impl SceneGridScratch {
                 let uc = (u0 + u1) * 0.5;
                 let vc = (v0 + v1) * 0.5;
 
-                let is_wall_atom = (atom.rank == 0 || atom.app.p == Some(-105))
-                    && (contains_ascii_ci(&atom.name, "wall")
-                        || contains_ascii_ci(&atom.name, "bulkhead")
-                        || atom.name.contains('墙')
-                        || atom
-                            .app
-                            .i
-                            .as_deref()
-                            .is_some_and(|i| contains_ascii_ci(i, "wall")));
-                let movable = atom.rank == 1
-                    && atom.loc.is_none()
-                    && atom.app.density != Some(false)
-                    && atom.app.opacity.unwrap_or_else(|| {
-                        let state = atom.app.s.as_deref().unwrap_or_default();
-                        !["open", "broken", "glass", "transparent"].iter().any(|k| {
-                            contains_ascii_ci(state, k) || contains_ascii_ci(&atom.name, k)
-                        }) && [
-                            "airlock",
-                            "firelock",
-                            "blast door",
-                            "shutter",
-                            "pillar",
-                            "bulkhead",
-                            "气闸",
-                            "防火门",
-                            "卷帘门",
-                            "柱",
-                        ]
-                        .iter()
-                        .any(|k| {
-                            contains_ascii_ci(&atom.name, k)
-                                || contains_ascii_ci(atom.app.i.as_deref().unwrap_or_default(), k)
-                        })
-                    });
-                if v.sight_solid_opaque.is_none() && (is_wall_atom || movable) {
-                    paint_occluder_rect(&mut accum, w, h, u0, v0, u1, v1);
-                    continue;
+                if !skip_wall_scan {
+                    let is_wall_atom = (atom.rank == 0 || atom.app.p == Some(-105))
+                        && (contains_ascii_ci(&atom.name, "wall")
+                            || contains_ascii_ci(&atom.name, "bulkhead")
+                            || atom.name.contains('墙')
+                            || atom
+                                .app
+                                .i
+                                .as_deref()
+                                .is_some_and(|i| contains_ascii_ci(i, "wall")));
+                    let movable = atom.rank == 1
+                        && atom.loc.is_none()
+                        && atom.app.density != Some(false)
+                        && atom.app.opacity.unwrap_or_else(|| {
+                            let state = atom.app.s.as_deref().unwrap_or_default();
+                            !["open", "broken", "glass", "transparent"].iter().any(|k| {
+                                contains_ascii_ci(state, k) || contains_ascii_ci(&atom.name, k)
+                            }) && [
+                                "airlock",
+                                "firelock",
+                                "blast door",
+                                "shutter",
+                                "pillar",
+                                "bulkhead",
+                                "气闸",
+                                "防火门",
+                                "卷帘门",
+                                "柱",
+                            ]
+                            .iter()
+                            .any(|k| {
+                                contains_ascii_ci(&atom.name, k)
+                                    || contains_ascii_ci(atom.app.i.as_deref().unwrap_or_default(), k)
+                            })
+                        });
+                    if is_wall_atom || movable {
+                        paint_occluder_rect(&mut accum, w, h, u0, v0, u1, v1);
+                        continue;
+                    }
                 }
 
                 if atom.app.particles.is_some() {
@@ -359,8 +397,9 @@ impl SceneGridScratch {
                     if min == *l.rgb.iter().max().unwrap() {
                         continue;
                     }
-                    let x = l.x_px - (camera.cx - camera.rx - 1) as f32 * tile - cam[0];
-                    let y = l.y_px - (camera.cy - camera.ry - 1) as f32 * tile - cam[1];
+                    let [lgx, lgy] = match_moving_light_glide(l, &active_movers);
+                    let x = l.x_px + lgx - (camera.cx - camera.rx - 1) as f32 * tile - cam[0];
+                    let y = l.y_px + lgy - (camera.cy - camera.ry - 1) as f32 * tile - cam[1];
                     paint_point_light(
                         &mut accum,
                         w,
@@ -423,16 +462,19 @@ impl SceneGridScratch {
             rgba,
             light_count,
             occluder_cells,
-            lights: view
-                .and_then(|v| v.visible_lights.clone())
-                .map(|mut lights| {
+            lights: view.and_then(|v| {
+                v.visible_lights.clone().map(|mut lights| {
                     // EXT2 positions are absolute pixels, with tile (1,1) centered at (16,16).
+                    // Add the live glide offset of any moving atom carrying this light so
+                    // handheld flashlights and glowing mobs glide smoothly instead of snapping.
                     for l in &mut lights {
-                        l.x_px -= (camera.cx - camera.rx - 1) as f32 * 32. + cam[0];
-                        l.y_px -= (camera.cy - camera.ry - 1) as f32 * 32. + cam[1];
+                        let [lgx, lgy] = match_moving_light_glide(l, &active_movers);
+                        l.x_px += lgx - (camera.cx - camera.rx - 1) as f32 * 32. - cam[0];
+                        l.y_px += lgy - (camera.cy - camera.ry - 1) as f32 * 32. - cam[1];
                     }
                     lights
-                }),
+                })
+            }),
             time_ms: now_ms,
             volumetric_beams: false,
             dust_density: 1.,
@@ -444,6 +486,27 @@ impl SceneGridScratch {
             z: camera.cz,
         }
     }
+}
+
+fn match_moving_light_glide(
+    light: &crate::protocol::VisibleLight,
+    movers: &[([f32; 2], [f32; 2], bool)],
+) -> [f32; 2] {
+    if movers.is_empty() {
+        return [0.0, 0.0];
+    }
+    let mut best: Option<(f32, [f32; 2])> = None;
+    for &(center, off, is_eye) in movers {
+        let dx = (light.x_px - center[0]).abs();
+        let dy = (light.y_px - center[1]).abs();
+        if dx <= 16.0 && dy <= 16.0 {
+            let d2 = dx * dx + dy * dy - if is_eye { 4.0 } else { 0.0 };
+            if best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((d2, off));
+            }
+        }
+    }
+    best.map_or([0.0, 0.0], |(_, off)| off)
 }
 
 fn tile_interval(level: u32) -> (f32, f32) {
@@ -1354,37 +1417,41 @@ impl RadianceCascadesPass {
         let legacy = gi_intensity > 0.
             && grid.lights.is_none()
             && (lighting_view.is_some() || emissive_view.is_some());
-        let mut data = [[0f32; 4]; 1 + 3 * 64];
         let lights = grid.lights.as_deref().unwrap_or_default();
-        data[0] = [
-            logical_size[0],
-            logical_size[1],
-            if legacy {
-                64.
-            } else {
-                lights.len().min(64) as f32
-            },
-            if legacy { 1. } else { 0. },
-        ];
-        for (i, l) in lights.iter().take(64).enumerate() {
-            data[1 + i * 3] = [l.x_px, l.y_px, l.radius_px, l.bulb_r];
-            data[2 + i * 3] = [
-                l.rgb[0] as f32 / 255.,
-                l.rgb[1] as f32 / 255.,
-                l.rgb[2] as f32 / 255.,
-                1.,
+        let has_active_beams = grid.volumetric_beams
+            && lights.iter().take(64).any(|l| (1..180).contains(&l.cone_half_deg));
+        if legacy || has_active_beams {
+            let mut data = [[0f32; 4]; 1 + 3 * 64];
+            data[0] = [
+                logical_size[0],
+                logical_size[1],
+                if legacy {
+                    64.
+                } else {
+                    lights.len().min(64) as f32
+                },
+                if legacy { 1. } else { 0. },
             ];
-            let angle = (l.dir_deg as f32).to_radians();
-            if (1..180).contains(&l.cone_half_deg) {
-                data[3 + i * 3] = [
-                    angle.cos(),
-                    angle.sin(),
-                    (l.cone_half_deg as f32).to_radians().cos(),
+            for (i, l) in lights.iter().take(64).enumerate() {
+                data[1 + i * 3] = [l.x_px, l.y_px, l.radius_px, l.bulb_r];
+                data[2 + i * 3] = [
+                    l.rgb[0] as f32 / 255.,
+                    l.rgb[1] as f32 / 255.,
+                    l.rgb[2] as f32 / 255.,
                     1.,
                 ];
+                let angle = (l.dir_deg as f32).to_radians();
+                if (1..180).contains(&l.cone_half_deg) {
+                    data[3 + i * 3] = [
+                        angle.cos(),
+                        angle.sin(),
+                        (l.cone_half_deg as f32).to_radians().cos(),
+                        1.,
+                    ];
+                }
             }
+            queue.write_buffer(&self.sources, 0, bytemuck::cast_slice(&data));
         }
-        queue.write_buffer(&self.sources, 0, bytemuck::cast_slice(&data));
         let ext_u = RadianceExtractUniform {
             reproj,
             has_lighting: u32::from(lighting_view.is_some()),
@@ -1511,9 +1578,11 @@ impl RadianceCascadesPass {
                 cpass.set_bind_group(0, peaks_bg, &[]);
                 cpass.dispatch_workgroups(1, 1, 1);
             }
-            cpass.set_pipeline(&self.shadow_pipeline);
-            cpass.set_bind_group(0, &self.shadow_bg, &[]);
-            cpass.dispatch_workgroups(groups, groups, 1);
+            if has_active_beams {
+                cpass.set_pipeline(&self.shadow_pipeline);
+                cpass.set_bind_group(0, &self.shadow_bg, &[]);
+                cpass.dispatch_workgroups(groups, groups, 1);
+            }
         }
 
         // 3. Compute passes: top-down Radiance Cascades raymarching + bilinear merge (3 -> 2 -> 1 -> 0).
@@ -1558,6 +1627,11 @@ impl RadianceCascadesPass {
         gi_intensity: f32,
     ) {
         // 4. Final Radiance Resolve & GI Composite onto destination world plate.
+        let has_active_beams = grid.volumetric_beams
+            && grid
+                .lights
+                .as_deref()
+                .is_some_and(|ls| ls.iter().take(64).any(|l| (1..180).contains(&l.cone_half_deg)));
         let comp_u = RadianceCompositeUniform {
             logical_size,
             atlas_size: RC_CASCADE_ATLAS_SIZE as f32,
@@ -1566,7 +1640,7 @@ impl RadianceCascadesPass {
             dust_density: grid.dust_density.clamp(0., 1.),
             camera_px: grid.camera_px,
             time_s: (grid.time_ms * 0.001) as f32,
-            beams: u32::from(grid.volumetric_beams),
+            beams: u32::from(has_active_beams),
             _pad: [0.0; 2],
         };
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
@@ -1815,4 +1889,29 @@ fn full_viewport_jump_flood_gpu_time() {
         us(64),
         us(121)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn carried_visible_light_inherits_gliding_mob_offset() {
+    let light = crate::protocol::VisibleLight {
+        x_px: 10.0 * 32.0 + 16.0,
+        y_px: 10.0 * 32.0 + 16.0,
+        radius_px: 96.0,
+        bulb_r: 2.0,
+        rgb: [255, 220, 160],
+        dir_deg: 0,
+        cone_half_deg: 35,
+    };
+    let movers = vec![
+        ([10.0 * 32.0 + 16.0, 10.0 * 32.0 + 16.0], [-12.5, 4.0], true),
+        ([14.0 * 32.0 + 16.0, 10.0 * 32.0 + 16.0], [8.0, 0.0], false),
+    ];
+    assert_eq!(match_moving_light_glide(&light, &movers), [-12.5, 4.0]);
+
+    let distant = crate::protocol::VisibleLight {
+        x_px: 5.0 * 32.0 + 16.0,
+        ..light
+    };
+    assert_eq!(match_moving_light_glide(&distant, &movers), [0.0, 0.0]);
 }

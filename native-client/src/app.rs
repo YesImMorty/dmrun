@@ -276,6 +276,45 @@ pub(crate) fn build_game_window_args(
     args
 }
 
+pub(crate) fn build_replay_window_args(
+    path: &str,
+    asset_base_url: Option<&str>,
+    launch_opts: &LaunchOptions,
+) -> Vec<String> {
+    let mut args = vec![
+        "--game-window".to_string(),
+        "--replay".to_string(),
+        path.to_string(),
+    ];
+    if let Some(base) = asset_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--replay-assets".to_string());
+        args.push(base.to_string());
+    }
+    if let Some(theme) = launch_opts.theme {
+        match theme {
+            ThemeMode::Dark => {
+                args.push("--theme".to_string());
+                args.push("dark".to_string());
+            }
+            ThemeMode::Light => {
+                args.push("--theme".to_string());
+                args.push("light".to_string());
+            }
+            ThemeMode::System => {}
+        }
+    }
+    if launch_opts.radiance_cascades {
+        args.push("--radiance-cascades".to_string());
+    }
+    if launch_opts.require_discrete_gpu {
+        args.push("--require-discrete-gpu".to_string());
+    }
+    if launch_opts.legacy_winit {
+        args.push("--legacy-winit".to_string());
+    }
+    args
+}
+
 fn fetch_auth_config_fast(ep: &ServerEndpoint, timeout: Duration) -> (Option<AuthConfig>, bool) {
     let url = ep.api_url("/auth/config");
     let is_loopback = url::Url::parse(&url)
@@ -1544,7 +1583,6 @@ impl DmrunApp {
 
         let mut workspace = WorkspaceState::new();
         workspace.locale = UiLocale::from_code(&config.locale);
-        workspace.prediction.enabled = config.movement_prediction;
         workspace.developer_mode = config.developer_mode;
         let (pending_font_tx, pending_font_rx) = std::sync::mpsc::channel();
         let initial_screen = if launch_opts.is_game_window_mode() {
@@ -1727,6 +1765,16 @@ impl DmrunApp {
             if let Some(frames) = launch_opts.benchmark_frames {
                 app.bench = Some(BenchmarkDriver::new(frames, None));
             }
+        } else if let Some(replay_path) = launch_opts.initial_replay.clone() {
+            app.workspace.server_title = "Replay".to_string();
+            let assets = launch_opts.initial_replay_assets.clone().unwrap_or_default();
+            app.replay_action(
+                "open_replay_file",
+                &serde_json::json!({
+                    "path": replay_path,
+                    "asset_base_url": assets,
+                }),
+            );
         } else if let Some(frames) = launch_opts.benchmark_frames.or(
             (launch_opts.headless_gpu && launch_opts.agent_api_port.is_none()).then_some(60),
         ) {
@@ -3937,7 +3985,6 @@ impl DmrunApp {
                 }
             }
         }
-        self.camera.prediction_px = self.workspace.prediction_offset_px();
         let mut events = self.poll_replay();
         if let Some(ws) = self.ws.as_mut() {
             ws.capture_pov(self.replay.recording());
@@ -4070,11 +4117,6 @@ impl DmrunApp {
                     self.camera
                         .on_view_with_edge_forget(&view, now_ms, &next_edge_forget);
                     self.workspace.set_server_tl(view.tl);
-                    if self.config.movement_prediction && self.replay.status.is_null() {
-                        self.workspace.on_authoritative_view(&view, now_ms);
-                        let handoff = self.workspace.prediction.take_confirmed_visual_handoff();
-                        self.camera.absorb_prediction_into_glide(handoff, now_ms);
-                    }
                     self.audio.update_acoustic_grid(&view);
                     self.settings_drawer
                         .set_acoustic_telemetry(self.audio.acoustic_telemetry());
@@ -4591,6 +4633,19 @@ impl DmrunApp {
                     self.push_window_state();
                     self.push_settings_state();
                     self.push_updater_state();
+                    if !self.replay.status.is_null() {
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_init(
+                                "",
+                                &self.workspace.server_title,
+                                "Replay",
+                                &self.config.locale,
+                                env!("CARGO_PKG_VERSION"),
+                            );
+                        }
+                        let status = self.replay.status.clone();
+                        self.replay_reply(serde_json::json!({ "player": status }));
+                    }
                     if matches!(self.screen, AppScreen::Launcher) {
                         self.init_web_launcher_if_needed();
                         self.push_launcher_state();
@@ -4757,7 +4812,6 @@ impl DmrunApp {
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::topic(href)));
                 }
                 UiBridgeEvent::Command { text } => {
-                    self.workspace.predict_macro(&text, "", now_ms);
                     ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::command(text)));
                 }
                 UiBridgeEvent::WinsetSync { control, params } => {
@@ -4931,7 +4985,6 @@ impl DmrunApp {
                         if !self.is_automated_run() {
                             self.config.refresh_shared_from_default();
                             self.workspace.locale = UiLocale::from_code(&self.config.locale);
-                            self.workspace.prediction.enabled = self.config.movement_prediction;
                             self.camera.smooth_camera = self.config.render.smooth_camera;
                             self.audio.update_mixer(&self.config.audio);
                         }
@@ -5923,11 +5976,6 @@ impl DmrunApp {
                 self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
                 return;
             }
-            if let Some(rtt) = self.workspace.rtt_ms {
-                self.workspace.prediction.set_rtt_ms(rtt);
-            }
-            self.workspace.prediction.tick_smoothing(sim_dt);
-            self.camera.prediction_px = self.workspace.prediction_offset_px();
             let mut freshly_created_compositor = false;
             let comp = state.compositor.get_or_insert_with(|| {
                 freshly_created_compositor = true;
@@ -6245,7 +6293,6 @@ impl DmrunApp {
                 &mut self.config.render,
                 &mut self.config.audio,
                 &mut self.config.prefer_binary_view,
-                &mut self.config.movement_prediction,
                 &mut self.config.developer_mode,
                 &mut self.config.theme_mode,
                 &mut self.config.ui_scale,
@@ -6356,7 +6403,6 @@ impl DmrunApp {
                     matches!(self.config.render.preset, GraphicsPreset::Performance);
             }
             self.camera.smooth_camera = self.config.render.smooth_camera;
-            self.workspace.prediction.enabled = self.config.movement_prediction;
             self.workspace.developer_mode = self.config.developer_mode;
             self.audio.update_mixer(&self.config.audio);
             let desired_mode = select_present_mode(
@@ -6376,7 +6422,6 @@ impl DmrunApp {
             let render_copy = self.config.render.clone();
             let audio_copy = self.config.audio.clone();
             let prefer_bin = self.config.prefer_binary_view;
-            let move_pred = self.config.movement_prediction;
             let dev_mode = self.config.developer_mode;
             let theme_mode = self.config.theme_mode;
             let ui_scale = self.config.ui_scale;
@@ -6385,7 +6430,6 @@ impl DmrunApp {
                 cfg.render = render_copy;
                 cfg.audio = audio_copy;
                 cfg.prefer_binary_view = prefer_bin;
-                cfg.movement_prediction = move_pred;
                 cfg.developer_mode = dev_mode;
                 cfg.theme_mode = theme_mode;
                 cfg.ui_scale = ui_scale;
@@ -7567,7 +7611,23 @@ impl ApplicationHandler for DmrunApp {
             if let Some(state) = self.gpu_state.as_ref() {
                 state.window.request_redraw();
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(8)));
+            let wakeup = if matches!(self.screen, AppScreen::Workspace) && self.current_view.is_some() {
+                let effective_vsync =
+                    effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
+                let low_vram = self.cached_gpu_info.is_low_vram();
+                match compute_target_frame_interval(
+                    self.config.render.max_fps,
+                    effective_vsync,
+                    low_vram,
+                    self.window_focused,
+                ) {
+                    Some(interval) => (interval / 2).clamp(Duration::from_millis(1), Duration::from_millis(8)),
+                    None => Duration::from_millis(2),
+                }
+            } else {
+                Duration::from_millis(8)
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + wakeup));
         } else {
             event_loop.set_control_flow(ControlFlow::WaitUntil(due));
         }
@@ -8506,7 +8566,6 @@ impl HeadlessAgentRuntime {
                 &mut self.app.config.render,
                 &mut self.app.config.audio,
                 &mut self.app.config.prefer_binary_view,
-                &mut self.app.config.movement_prediction,
                 &mut self.app.config.developer_mode,
                 &mut self.app.config.theme_mode,
                 &mut self.app.config.ui_scale,
@@ -10003,8 +10062,6 @@ mod tests {
         let mut app = DmrunApp::new(opts).expect("init app");
         app.config = AppConfig::default();
         assert!(app.config.prefer_binary_view);
-        assert!(!app.config.movement_prediction);
-        assert!(!app.workspace.prediction.enabled);
         assert!(app.config.render.smooth_camera);
         assert!(!app.config.developer_mode);
         app.config.render.vsync = false;
@@ -10054,8 +10111,6 @@ mod tests {
         assert_eq!(app.config.locale, "en");
         assert_eq!(app.config.player_name, "Captain");
         assert!(!app.config.prefer_binary_view);
-        assert!(app.config.movement_prediction);
-        assert!(app.workspace.prediction.enabled);
         assert!(app.config.developer_mode);
         assert_eq!(app.config.render.preset, GraphicsPreset::Ultra);
         assert!(!app.config.render.volumetric_beams);
@@ -11015,11 +11070,10 @@ mod tests {
         ));
         let (view, _) = build_synthetic_station_scene(&app.assets, 500, 0);
         app.camera.on_view(&view, 0.);
-        app.workspace.on_authoritative_view(&view, 0.);
+        app.workspace.set_server_tl(view.tl);
         app.workspace
             .handle_key_down("W", false, false, false, 1., &mut Vec::new());
         app.current_view = Some(view);
-        app.camera.prediction_px = [5., 6.];
         app.stage_pointer.hover_id = 99;
         app.pending_animates.push(serde_json::json!({"id":1}));
         let count = app.assets.loaded_count();
@@ -11031,8 +11085,6 @@ mod tests {
             jitter_ms: 250,
         });
         assert!(app.current_view.is_none() && app.pending_animates.is_empty());
-        assert_eq!(app.camera.prediction_px, [0., 0.]);
-        assert!(app.workspace.prediction.pending_inputs().is_empty());
         let mut actions = Vec::new();
         app.workspace.tick_held_movement(2000., &mut actions);
         assert!(actions.is_empty());
@@ -11579,5 +11631,43 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|a| a == "--session-stdin"));
+
+        let replay_args = build_replay_window_args(
+            "/tmp/clip-1.dmrec",
+            Some("https://spacestation14cn.com/play/"),
+            &LaunchOptions::default(),
+        );
+        assert_eq!(
+            replay_args,
+            vec![
+                "--game-window",
+                "--replay",
+                "/tmp/clip-1.dmrec",
+                "--replay-assets",
+                "https://spacestation14cn.com/play/",
+            ]
+        );
+        let CliCommand::Run(parsed) =
+            LaunchOptions::parse_args(&replay_args).expect("parse replay args")
+        else {
+            panic!("expected Run");
+        };
+        assert!(parsed.is_game_window_mode());
+        assert_eq!(parsed.initial_replay.as_deref(), Some("/tmp/clip-1.dmrec"));
+        assert_eq!(
+            parsed.initial_replay_assets.as_deref(),
+            Some("https://spacestation14cn.com/play/")
+        );
+
+        let CliCommand::Run(positional) =
+            LaunchOptions::parse_args(["/tmp/local-clip.dmrec"]).expect("parse positional dmrec")
+        else {
+            panic!("expected Run");
+        };
+        assert!(positional.is_game_window_mode());
+        assert_eq!(
+            positional.initial_replay.as_deref(),
+            Some("/tmp/local-clip.dmrec")
+        );
     }
 }

@@ -135,7 +135,7 @@ impl Runtime {
         if self.recording() {
             return;
         }
-        let (tx, rx) = mpsc::sync_channel(12);
+        let (tx, rx) = mpsc::sync_channel(128);
         self.capture = Some(tx);
         let reply = self.reply.clone();
         std::thread::spawn(move || {

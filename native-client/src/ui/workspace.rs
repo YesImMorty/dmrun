@@ -1,4 +1,4 @@
-use crate::protocol::{ClientPacket, DecodedView, PredictionEngine, PromptMsg, StatPanel};
+use crate::protocol::{ClientPacket, DecodedView, PromptMsg, StatPanel};
 use crate::render::{GpuBackendInfo, RenderTelemetry};
 use crate::scene::{
     AssetManager, CameraFollow, LogicalVec2,
@@ -76,8 +76,9 @@ pub struct WorkspaceState {
     pub pending_prompt: Option<PromptMsg>,
     pub prompt_text_input: String,
 
-    // Movement tracking, skin macros & 3A client-side prediction
+    // Movement tracking & skin macros
     pub server_tl: f64,
+    move_seq: u32,
     held_macros: HashMap<String, Option<(String, String)>>,
     held_move_keys: HashMap<String, u8>,
     direct_walk_alt: bool,
@@ -90,7 +91,6 @@ pub struct WorkspaceState {
     pub tgui_chat_ready: bool,
     recent_chat_dedup: VecDeque<(bool, String)>,
     pub last_viewport_logical: Vec2,
-    pub prediction: PredictionEngine,
     pub skin_tree: ClientSkinTree,
     pub user_dock_width: Option<f32>,
     active_drag: Option<ActiveDrag>,
@@ -137,6 +137,7 @@ impl WorkspaceState {
             pending_prompt: None,
             prompt_text_input: String::new(),
             server_tl: 1.0,
+            move_seq: 0,
             held_macros: HashMap::new(),
             held_move_keys: HashMap::new(),
             direct_walk_alt: false,
@@ -149,7 +150,6 @@ impl WorkspaceState {
             tgui_chat_ready: false,
             recent_chat_dedup: VecDeque::with_capacity(MAX_CHAT_DEDUP),
             last_viewport_logical: Vec2::new(800.0, 600.0),
-            prediction: PredictionEngine::new(),
             skin_tree: ClientSkinTree::new(),
             active_drag: None,
             user_dock_width: None,
@@ -196,17 +196,13 @@ impl WorkspaceState {
         self.pending_webview_winsets.clear();
         self.tgui_chat_ready = false;
         self.recent_chat_dedup.clear();
-        self.prediction.reset();
+        self.move_seq = 0;
         self.skin_tree = ClientSkinTree::new();
     }
 
-    /// Reconcile client-side movement prediction against a newly arrived authoritative view.
-    pub fn on_authoritative_view(&mut self, view: &DecodedView, now_ms: f64) {
-        self.set_server_tl(view.tl);
-        if let Some(rtt) = self.rtt_ms {
-            self.prediction.set_rtt_ms(rtt);
-        }
-        self.prediction.on_authoritative_view(view, now_ms);
+    fn next_move_seq(&mut self) -> u32 {
+        self.move_seq = self.move_seq.wrapping_add(1).max(1);
+        self.move_seq
     }
 
     /// Update the server tick lag (`world.tick_lag`) without running full walkability reconciliation.
@@ -288,9 +284,6 @@ impl WorkspaceState {
             self.held_macros
                 .insert(token, up.map(|cmd| (cmd, byond_key.to_string())));
             if let Some(cmd) = down {
-                if !ctrl && !alt {
-                    self.predict_macro(&cmd, byond_key, now_ms);
-                }
                 self.run_macro_command(&cmd, byond_key, actions);
             }
             return true;
@@ -307,7 +300,7 @@ impl WorkspaceState {
                 self.held_move_keys.insert(token, bit);
                 let dir = self.held_move_dir();
                 if dir != 0 {
-                    let seq = self.prediction.issue_move(dir, now_ms);
+                    let seq = self.next_move_seq();
                     actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir, seq }));
                     self.next_move_repeat_ms = Some(now_ms + self.move_repeat_period_ms());
                 }
@@ -342,7 +335,7 @@ impl WorkspaceState {
         if now_ms >= due {
             let dir = self.held_move_dir();
             if dir != 0 {
-                let seq = self.prediction.issue_move(dir, now_ms);
+                let seq = self.next_move_seq();
                 actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir, seq }));
             }
             let late = (now_ms - due).max(0.0);
@@ -366,29 +359,6 @@ impl WorkspaceState {
                 if let Some((cmd, orig_key)) = up {
                     self.run_macro_command(&cmd, &orig_key, actions);
                 }
-            }
-        }
-    }
-
-    pub fn predict_macro(&mut self, cmd: &str, key: &str, now_ms: f64) {
-        for line in split_skin_command_lines(cmd) {
-            let command = line.replace("[[*]]", key);
-            let mut words = command.trim().trim_start_matches('.').split_whitespace();
-            let verb = words.next().unwrap_or_default().to_ascii_lowercase();
-            let name = match verb.as_str() {
-                "keydown" | "move" | "walk" => strip_outer_quotes(words.next().unwrap_or_default()),
-                _ => verb.as_str(),
-            };
-            let dir = match name.to_ascii_uppercase().as_str() {
-                "NORTHEAST" => Some(5),
-                "NORTHWEST" => Some(9),
-                "SOUTHEAST" => Some(6),
-                "SOUTHWEST" => Some(10),
-                _ => byond_key_to_move_dir(name),
-            };
-            if let Some(dir) = dir {
-                self.prediction.predict_move(dir, now_ms);
-                break;
             }
         }
     }
@@ -434,11 +404,6 @@ impl WorkspaceState {
                 }));
             }
         }
-    }
-
-    /// Visual displacement (in logical pixels) from authoritative server tile to predicted position.
-    pub fn prediction_offset_px(&self) -> [f32; 2] {
-        self.prediction.visual_delta_from_auth_px()
     }
 
     /// Evaluate a BYOND client `.winset` command string including conditional `? ... : ...`
@@ -877,11 +842,6 @@ impl WorkspaceState {
         let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
         let mut actions = Vec::new();
         let mut animating = false;
-
-        if let Some(rtt) = self.rtt_ms {
-            self.prediction.set_rtt_ms(rtt);
-        }
-        self.prediction.tick_smoothing(dt);
 
         if webview.is_docked_browser_ready("browseroutput") {
             self.tgui_chat_ready = true;
@@ -1751,8 +1711,7 @@ impl WorkspaceState {
         } else {
             1.0
         };
-        let pred = self.prediction.stats();
-        let rect = Rect::from_min_size(avail.min + egui::vec2(14., 14.), egui::vec2(234., 156.));
+        let rect = Rect::from_min_size(avail.min + egui::vec2(14., 14.), egui::vec2(234., 138.));
         let p = ui.painter_at(avail);
         p.rect_filled(rect, 12., colors.bg_elevated.gamma_multiply(0.96));
         p.rect_stroke(
@@ -1798,15 +1757,6 @@ impl WorkspaceState {
             (
                 self.locale.tr("压缩率", "Compression"),
                 format!("{ratio:.2}× · {} KB", self.total_wire_bytes / 1024),
-            ),
-            (
-                self.locale.tr("预测误差", "Prediction"),
-                format!(
-                    "{} {} · {:.1} px",
-                    pred.pending_inputs,
-                    self.locale.tr("待确认", "pending"),
-                    pred.reconcile_error_px
-                ),
             ),
         ]
         .iter()

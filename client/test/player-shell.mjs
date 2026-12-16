@@ -1088,7 +1088,7 @@ async function gameShellPage(t, fixture) {
   return { window, shell, get: id => window.document.getElementById(id) };
 }
 
-test('Web in-game settings open the shared drawer and persist prediction and graphics changes', async t => {
+test('Web in-game settings open the shared drawer and persist gameplay and graphics changes', async t => {
   const {window, shell, get} = await gameShellPage(t,'shared-game-drawer');
   get('player-settings').querySelector('summary').click();
   const overlay = get('dm-settings-overlay');
@@ -1096,13 +1096,13 @@ test('Web in-game settings open the shared drawer and persist prediction and gra
   assert.ok(overlay.contains(get('renderer-pref')));
   assert.equal(get('dm-opt-gpu-pref'), null);
   assert.equal(get('dm-opt-reverb'), null);
+  assert.equal(get('dm-opt-prediction'), null);
   assert.ok(overlay.contains(get('game-diagnostics')));
-  overlay.querySelector('[data-settings-tab="input"]').click();
-  const prediction = get('dm-opt-prediction');
-  assert.equal(prediction.closest('section').hidden, false);
-  assert.equal(prediction.checked, false);
-  prediction.click();
-  assert.equal(shell.playerSettings().gameplay.movementPrediction, true);
+  overlay.querySelector('[data-settings-tab="gameplay"]').click();
+  const binary = get('dm-opt-binary-view');
+  assert.equal(binary.closest('section').hidden, false);
+  binary.click();
+  assert.equal(shell.playerSettings().display.preferBinaryView, false);
   overlay.querySelector('[data-settings-tab="display"]').click();
   overlay.querySelector('[data-preset-option="ultra"]').click();
   assert.equal(shell.playerSettings().quality.preset, 'ultra');

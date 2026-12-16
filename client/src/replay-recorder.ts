@@ -6,6 +6,68 @@ const utf8 = new TextEncoder(), decoder = new TextDecoder();
 const PERIOD = 50;
 /** Store resolved snapshots so eviction never leaves a reference to an old
  * appearance slot or a missing DMRB base. Events share the same time axis. */
+export function isRawTguiIpcPayload(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  const lower = t.toLowerCase();
+  if (lower.startsWith('%7b%22type%22%3a') || lower.startsWith('%7b%22t%22%3a') || lower.startsWith('%7b%22payload%22%3a')) {
+    return true;
+  }
+  if (t.startsWith('{') && t.endsWith('}')) {
+    return lower.includes('"type":"update_stat"')
+      || lower.includes('"type":"ping/reply"')
+      || lower.includes('"type":"update_split_admin_tabs"')
+      || lower.includes('"type":"update_client_data"')
+      || lower.includes('"type":"asset/')
+      || lower.includes('"type":"stat/');
+  }
+  return false;
+}
+
+export function extractReplayChatMessages(control: string | undefined, text: string): string[] {
+  const ctrl = (control ?? '').trim();
+  if (ctrl) {
+    const colon = ctrl.indexOf(':');
+    if (colon >= 0) {
+      const target = ctrl.slice(0, colon).trim().toLowerCase();
+      const leaf = target.split('.').pop() ?? target;
+      if (leaf === 'browseroutput') {
+        try {
+          const decoded = decodeURIComponent(text.replace(/\+/g, ' '));
+          const parsed = JSON.parse(decoded);
+          const list = Array.isArray(parsed) ? parsed : [parsed];
+          const out: string[] = [];
+          for (const item of list) {
+            const payload = item?.payload ?? item;
+            if (typeof payload?.html === 'string' && !isRawTguiIpcPayload(payload.html)) out.push(payload.html);
+            else if (typeof payload?.text === 'string' && !isRawTguiIpcPayload(payload.text)) out.push(payload.text);
+          }
+          return out;
+        } catch {
+          return [];
+        }
+      }
+      return [];
+    }
+    const lower = ctrl.toLowerCase();
+    const leaf = lower.split('.').pop() ?? lower;
+    if (
+      leaf === 'browseroutput' || leaf === 'statbrowser' || leaf === 'asset_cache_browser' ||
+      leaf === 'tooltip' || leaf === 'tgui_say' || leaf === 'commandbar_spy' ||
+      leaf === 'escape_menu' || leaf === 'nova_title_browser' || leaf.startsWith('tgui-window-')
+    ) {
+      return [];
+    }
+    if (lower !== 'output' && lower !== 'outputwindow.output' && lower !== 'output_legacy.output' && lower !== 'chat' && lower !== 'mapwindow.output') {
+      return [];
+    }
+  }
+  if (isRawTguiIpcPayload(text) || text.includes('reload_tguipanel') || text.includes('Failed to load fancy chat')) {
+    return [];
+  }
+  return [text];
+}
+
 export class PovRecorder {
   private entries:{at:number;bytes:Uint8Array;view:boolean;size:number}[]=[];
   private used=0;
@@ -15,6 +77,21 @@ export class PovRecorder {
   clear() {this.entries=[];this.used=0;this.latest=undefined;}
   record(m:ServerMsg, at=performance.now()) {
     if (m.t!=='view' && m.t!=='output' && m.t!=='msg' && m.t!=='sound' && m.t!=='flick') return;
+    if (m.t==='output' || m.t==='msg') {
+      const chat = extractReplayChatMessages(m.t==='output' ? m.control : undefined, m.text);
+      if (!chat.length) return;
+      if (!this.latest) return;
+      for (const text of chat) {
+        const raw = utf8.encode(JSON.stringify({ t: 'msg', text }));
+        const bytes = deflateSync(raw,{level:1});
+        this.entries.push({at,bytes,view:false,size:raw.length});
+        this.used+=bytes.length;
+      }
+      while (this.entries.length && (this.used>this.capacity || at-this.entries[0].at>this.duration || !this.entries[0].view)) {
+        this.used-=this.entries.shift()!.bytes.length;
+      }
+      return;
+    }
     if (m.t==='view') this.latest={tl:m.tl ?? .5,cx:m.cx,cy:m.cy,cz:m.cz ?? 1};
     if (!this.latest) return;
     const raw = utf8.encode(JSON.stringify(m));

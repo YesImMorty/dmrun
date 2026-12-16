@@ -151,6 +151,8 @@ impl WgpuCompositor {
             &self.cached_plane_masters,
             &self.scratch_plane_items,
         );
+        let specular_plane_id =
+            find_specular_plane(&mp, &self.cached_plane_masters, lighting_plane_id);
         if gi_enabled || settings.post_enabled() {
             for pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
                 if Some(pid) != active_game_plate {
@@ -410,6 +412,7 @@ impl WgpuCompositor {
             active_game_plate,
             lighting_plane_id,
             emissive_plane_id,
+            specular_plane_id,
             scratch_base,
             depth_cap,
             logical_size,
@@ -624,6 +627,7 @@ impl WgpuCompositor {
                     None,
                     None,
                     None,
+                    None,
                     scratch_base,
                     depth_cap,
                     logical_size,
@@ -670,6 +674,7 @@ impl WgpuCompositor {
         active_game_plate: Option<i32>,
         lighting_plane_id: Option<i32>,
         emissive_plane_id: Option<i32>,
+        specular_plane_id: Option<i32>,
         scratch_base: usize,
         depth_cap: usize,
         logical_size: [f32; 2],
@@ -696,7 +701,8 @@ impl WgpuCompositor {
             let is_simple = |p: i32| -> bool {
                 if active_game_plate == Some(p)
                     || mp.referenced_targets.contains(&p)
-                    || (settings.smooth_lighting && lighting_plane_id == Some(p))
+                    || (settings.smooth_lighting
+                        && (lighting_plane_id == Some(p) || specular_plane_id == Some(p)))
                 {
                     return false;
                 }
@@ -862,6 +868,7 @@ impl WgpuCompositor {
                     && pm_alpha >= 0.999
                     && !(lighting_plane_id == Some(pid)
                         && (settings.smooth_lighting || gi_enabled))
+                    && !(specular_plane_id == Some(pid) && settings.smooth_lighting)
                     && !has_post
                     && !(is_active_game_plate
                         && (gi_enabled || has_fog || settings.post_enabled()));
@@ -900,8 +907,11 @@ impl WgpuCompositor {
                 }
 
                 let mut plane_cur = initial_slot;
-                if lighting_plane_id == Some(pid) && (settings.smooth_lighting || gi_enabled) {
-                    let raw = scratch_base + 2 + (depth_cap + 1) * 3;
+                let is_lighting_plane =
+                    lighting_plane_id == Some(pid) && (settings.smooth_lighting || gi_enabled);
+                let is_smooth_specular =
+                    specular_plane_id == Some(pid) && settings.smooth_lighting;
+                if is_lighting_plane || is_smooth_specular {
                     let src = BgTexKey::PlaneTarget(initial_slot);
                     let mut u = PostUniformRaw {
                         logical_size,
@@ -912,7 +922,8 @@ impl WgpuCompositor {
                     };
                     // Legacy GPU peak extraction needs the original unsmoothed
                     // light field. Explicit EXT2 emitters still use it for GI.
-                    if gi_enabled {
+                    if is_lighting_plane && gi_enabled {
+                        let raw = scratch_base + 2 + (depth_cap + 1) * 3;
                         let pipe = self.composite_pipeline.clone();
                         self.draw_fx(
                             device,

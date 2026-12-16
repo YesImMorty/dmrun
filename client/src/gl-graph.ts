@@ -401,13 +401,15 @@ export class GLPlaneGraph {
   private packedLights = new Set<GPUSurface>();
   private lightInputs = new Map<number, GPUSurface>();
   private emissivePlanes = new Set<number>();
+  private specularMaskPlanes = new Set<number>();
   private padded = new Map<number, MapSize>();
 
   private wallGrid(id?: number) {
     const walls = this.walls, size = id === undefined ? undefined : this.padded.get(id);
     if (!walls || !size) return walls;
     const transform = [size.width, size.height, (size.width-this.width)/2, (size.height-this.height)/2] as const;
-    return { ...walls, transform };
+    const baseVersion = walls.version.split('|t=')[0];
+    return { ...walls, transform, version: `${baseVersion}|t=${transform.join(',')}` };
   }
 
   private worldPass(input: GPUSurface, light?: GPUSurface, worldRevision?: string, id?: number): GPUSurface {
@@ -812,6 +814,11 @@ export class GLPlaneGraph {
             if (owned) this.release(output);
             output = smooth; owned = true;
           }
+        } else if (planeId !== undefined && !inverse && this.quality.smoothLighting &&
+            this.specularMaskPlanes.has(filter.source)) {
+          const smooth = this.lightPass(output, planeId);
+          if (owned) this.release(output);
+          output = smooth; owned = true;
         }
         const draw = (target: GPUSurface, damage?: SurfaceBounds) =>
           this.gpu.mask(target, mask, output, x, y, inverse, swap, damage);
@@ -1110,9 +1117,11 @@ export class GLPlaneGraph {
     const byId = new Map<number, GPUPlane>();
     this.planeVersions.clear();
     this.emissivePlanes.clear();
+    this.specularMaskPlanes.clear();
     this.padded.clear();
     for (const plane of planes) {
       if (plane.target?.includes('RENDER_PLANE_EMISSIVE')) this.emissivePlanes.add(plane.id);
+      if (plane.target?.includes('RENDER_PLANE_SPECULAR_MASK')) this.specularMaskPlanes.add(plane.id);
       if (plane.width && plane.height) this.padded.set(plane.id, {width:plane.width, height:plane.height});
       if ((this.quality.gi2d || this.quality.volumetric) && plane.revision !== undefined) this.planeVersions.set(plane.id, plane.revision);
       if (byId.has(plane.id)) throw new Error('Duplicate plane');

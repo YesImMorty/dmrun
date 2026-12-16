@@ -47,7 +47,6 @@ impl DmrunApp {
             "locale": self.config.locale,
             "playerName": self.config.player_name,
             "preferBinaryView": self.config.prefer_binary_view,
-            "movementPrediction": self.config.movement_prediction,
             "developerMode": self.config.developer_mode,
             "render": {
                 "preset": self.config.render.preset,
@@ -171,14 +170,6 @@ impl DmrunApp {
             if bin != prev_prefer_binary {
                 binary_view_toggled = true;
             }
-        }
-        if let Some(pred) = payload
-            .get("movementPrediction")
-            .or_else(|| payload.get("movement_prediction"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            self.config.movement_prediction = pred;
-            self.workspace.prediction.enabled = pred;
         }
         if let Some(dev) = payload
             .get("developerMode")
@@ -470,7 +461,6 @@ impl DmrunApp {
         }
 
         self.workspace.locale = UiLocale::from_code(&self.config.locale);
-        self.workspace.prediction.enabled = self.config.movement_prediction;
         self.workspace.developer_mode = self.config.developer_mode;
         self.camera.smooth_camera = self.config.render.smooth_camera;
         if self.config.render.vsync != prev_vsync

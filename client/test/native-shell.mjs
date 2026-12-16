@@ -369,7 +369,6 @@ test('native_init, native_status, native_mode, stage_rect, header actions and si
     locale: 'zh-Hans',
     playerName: 'Tester',
     preferBinaryView: true,
-    movementPrediction: true,
     developerMode: true,
     render: { preset: 'crisp_pixel', resolutionScale: 1.0, smoothCamera: true, antiAliasing: false, fogOfWar: true, radianceCascades: false, giIntensity: 1.0, vsync: true, maxFps: 60 },
     audio: { muted: false, master: 0.85, music: 0.7, sfx: 0.9, ambience: 0.65, spatialAcoustics: true, occlusionStrength: 1.0, reverbAmount: 0.35 },
@@ -1307,7 +1306,6 @@ test('frameless titlebar, resize strips, window_state, WebView SettingsOverlay t
     locale: 'zh-Hans',
     playerName: 'Pilot',
     preferBinaryView: true,
-    movementPrediction: true,
     developerMode: false,
     render: {
       preset: 'ultra',

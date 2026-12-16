@@ -99,7 +99,6 @@ export interface NativeSettingsStateMsg {
   locale: 'zh-Hans' | 'en' | string;
   playerName: string;
   preferBinaryView: boolean;
-  movementPrediction: boolean;
   developerMode?: boolean;
   render: NativeRenderSettings;
   audio: NativeAudioSettings;

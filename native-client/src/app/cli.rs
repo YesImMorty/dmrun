@@ -10,6 +10,10 @@ pub enum CliCommand {
 pub struct LaunchOptions {
     pub theme: Option<ThemeMode>,
     pub initial_address: Option<String>,
+    /// Launch directly into a dedicated replay player Game Window for a `.dmrec` file or URL.
+    pub initial_replay: Option<String>,
+    /// Optional asset server base URL override paired with `--replay`.
+    pub initial_replay_assets: Option<String>,
     /// Optional Studio persona requested via `dmrun://studio?tool=...` or `dmrun://studio/<tool>`.
     pub initial_studio_persona: Option<String>,
     pub initial_player: Option<String>,
@@ -119,7 +123,10 @@ impl LaunchOptions {
     /// Returns true when this process should boot directly into a dedicated Game Window
     /// rather than the standalone Launcher window.
     pub fn is_game_window_mode(&self) -> bool {
-        self.game_window || self.initial_address.is_some() || self.synthetic_scene
+        self.game_window
+            || self.initial_address.is_some()
+            || self.initial_replay.is_some()
+            || self.synthetic_scene
     }
 
     pub fn parse_args<I, S>(args: I) -> Result<CliCommand, String>
@@ -146,6 +153,18 @@ impl LaunchOptions {
                 }
                 "--game-window" => {
                     opts.game_window = true;
+                }
+                "--replay" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "Missing value for --replay".to_string())?;
+                    opts.initial_replay = Some(val);
+                }
+                "--replay-assets" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| "Missing value for --replay-assets".to_string())?;
+                    opts.initial_replay_assets = Some(val);
                 }
                 "--title" => {
                     let val = iter
@@ -291,10 +310,13 @@ impl LaunchOptions {
                 other
                     if !other.starts_with('-')
                         && opts.initial_address.is_none()
+                        && opts.initial_replay.is_none()
                         && opts.initial_studio_persona.is_none() =>
                 {
                     if let Some(persona) = parse_studio_deep_link(other) {
                         opts.initial_studio_persona = Some(persona);
+                    } else if other.to_ascii_lowercase().ends_with(".dmrec") {
+                        opts.initial_replay = Some(other.to_string());
                     } else {
                         opts.initial_address = Some(other.to_string());
                     }

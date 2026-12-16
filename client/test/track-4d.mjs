@@ -4,6 +4,9 @@ import { JSDOM } from 'jsdom';
 import { AcousticHud, acousticSector } from '../dist/acoustic-hud.js';
 import { qualityPreset, normalizeQuality, saveQuality, loadQuality } from '../dist/graphics-quality.js';
 import { warmRejoinPlan, watchWarmRound, Recovery } from '../dist/shell.js';
+import { PovRecorder, isRawTguiIpcPayload, extractReplayChatMessages } from '../dist/replay-recorder.js';
+import { ReplayPlayer } from '../dist/replay-player.js';
+import { decodeReplay } from '../dist/replay-format.js';
 
 test('x east and z north quantize to eight clockwise sectors', () => {
   const offsets = [[0,3],[3,3],[3,0],[3,-3],[0,-3],[-3,-3],[-3,0],[-3,3]];
@@ -87,4 +90,21 @@ test('warm jitter spans 40–290ms, a stalled probe returns to cold 3000ms recov
   t.mock.timers.tick(1);
   assert.equal(attempts,1);
   cold.cancel();
+});
+
+test('POV recorder and replay player filter statbrowser TGUI JSON while preserving player chat', async () => {
+  assert.equal(isRawTguiIpcPayload('%7b%22type%22%3a%22update_stat%22%2c%22payload%22%3a%7b%7d%7d'), true);
+  assert.deepEqual(extractReplayChatMessages('statbrowser:update', '%7b%22type%22%3a%22update_stat%22%7d'), []);
+  assert.deepEqual(extractReplayChatMessages('', 'Hello station'), ['Hello station']);
+  const rec = new PovRecorder();
+  rec.record({ t: 'view', cx: 10, cy: 10, cz: 1, rx: 7, ry: 7, wt: 10, tl: 0.5, atoms: [], screen: [] }, 0);
+  rec.record({ t: 'output', control: 'statbrowser:update', text: '%7b%22type%22%3a%22update_stat%22%7d' }, 50);
+  rec.record({ t: 'output', control: '', text: 'Real chat line' }, 60);
+  const bytes = await rec.save(100);
+  const archive = await decodeReplay(bytes);
+  const emitted = [];
+  const player = new ReplayPlayer(archive, (m) => emitted.push(m));
+  await player.seek(player.state.last);
+  assert.deepEqual(player.state.chat.map((c) => c.text), ['Real chat line']);
+  assert.ok(emitted.some((m) => m.t === 'view'));
 });

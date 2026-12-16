@@ -738,6 +738,46 @@ impl DmrunApp {
         }
     }
 
+    pub(super) fn spawn_replay_window(&mut self, path: &str, asset_base_url: Option<&str>) {
+        let locale = UiLocale::from_code(&self.config.locale);
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.emit_toast(
+                    format!("Failed to locate client binary: {err}"),
+                    ToastSeverity::Error,
+                    5.0,
+                );
+                return;
+            }
+        };
+        let args = build_replay_window_args(path, asset_base_url, &self.launch_opts);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(_) => {
+                self.emit_toast(
+                    locale.tr("已在独立回放窗口中打开回放。", "Opened replay in dedicated window."),
+                    ToastSeverity::Success,
+                    3.0,
+                );
+            }
+            Err(err) => {
+                self.emit_toast(
+                    format!(
+                        "{} {err}",
+                        locale.tr("无法启动回放窗口：", "Failed to launch replay window:")
+                    ),
+                    ToastSeverity::Error,
+                    5.0,
+                );
+            }
+        }
+    }
+
     pub(super) fn spawn_launcher_window(&mut self) {
         let locale = UiLocale::from_code(&self.config.locale);
         if !self.is_automated_run() {

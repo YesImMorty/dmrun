@@ -101,7 +101,11 @@ export class UltraWorld {
       this.scatter(output, entry.surface, entry.shadows, quality);
       return output;
     };
-    const key = [worldRevision, quality.gi2d, beams, world.width, world.height, !!light, quality.giQuality, quality.giIntensity, this.walls?.version, JSON.stringify(this.lighting), this.packedLight].join('|');
+    const l = this.lighting;
+    const lightingKey = l
+      ? `${l.origin[0]},${l.origin[1]}|${l.z ?? ''}|${l.solid ?? ''}|${l.transform[0]},${l.transform[1]},${l.transform[2]},${l.transform[3]}|${l.lightsKey ?? (l.lights?.length ? l.lights.map(e => e.join(',')).join(';') : '')}`
+      : '';
+    const key = [worldRevision, quality.gi2d, beams, world.width, world.height, !!light, quality.giQuality, quality.giIntensity, this.walls?.version, lightingKey, this.packedLight].join('|');
     const hit = this.shaded.find(entry => entry.key === key);
     if (hit) {
       hit.frame = this.frame;

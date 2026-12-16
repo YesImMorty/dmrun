@@ -3372,11 +3372,11 @@ export interface DisplaySettings {
   pixelMovement: boolean; cameraSmoothing: boolean; clickRipples: boolean; interfaceMotion: boolean; performanceHud: boolean;
   developerMode: boolean;
 }
-export interface GameplaySettings { movementPrediction: boolean; spatialAcoustics: boolean; occlusionStrength: number }
+export interface GameplaySettings { spatialAcoustics: boolean; occlusionStrength: number }
 function gameplaySettings(): GameplaySettings {
   let saved: Partial<GameplaySettings> | undefined;
   try { saved = JSON.parse(localStorage.getItem('dmrun-settings.gameplay') ?? '{}'); } catch { /* storage unavailable */ }
-  return { movementPrediction: saved?.movementPrediction === true, spatialAcoustics: saved?.spatialAcoustics !== false,
+  return { spatialAcoustics: saved?.spatialAcoustics !== false,
     occlusionStrength: Number.isFinite(saved?.occlusionStrength) ? Math.max(0, Math.min(1, saved!.occlusionStrength!)) : 1 };
 }
 
@@ -4582,8 +4582,7 @@ function setupPlayerControls() {
       add('display', 'renderer-pref', 'renderer-note', 'apply-renderer', 'quality-resolutionScale', 'quality-giQuality');
       add('general', 'settings-session');
       add('audio', 'air-absorption', 'smooth-gain');
-      add('input', 'pixel-movement', 'click-ripples');
-      add('gameplay', 'interface-motion');
+      add('gameplay', 'pixel-movement', 'click-ripples', 'interface-motion');
       add('telemetry', 'performance-hud-pref', 'gpu-diagnostics');
       diagnostics = document.createElement('p');
       diagnostics.id = 'game-diagnostics';
@@ -4609,13 +4608,11 @@ function setupPlayerControls() {
             const audio = p.audio;
             const r = p.render;
             const gameplay = { ...currentSettings.gameplay };
-            if (p.movementPrediction !== undefined) gameplay.movementPrediction = p.movementPrediction;
             if (audio?.spatialAcoustics !== undefined) gameplay.spatialAcoustics = audio.spatialAcoustics;
             if (audio?.occlusionStrength !== undefined) gameplay.occlusionStrength = audio.occlusionStrength;
-            if (audio || p.movementPrediction !== undefined) {
+            if (audio) {
               try { localStorage.setItem('dmrun-settings.gameplay', JSON.stringify(gameplay)); } catch { /* storage unavailable */ }
               currentSettings = { ...currentSettings, gameplay };
-              if (!audio) notifySettings();
             }
             if (audio) {
               const next = { ...currentSettings.audio };
@@ -4654,7 +4651,7 @@ function setupPlayerControls() {
     const { display: d, audio, gameplay, quality: q } = currentSettings;
     gameOverlay.applySettingsState({
       locale, themeMode: activeShellThemeMode, uiScale: d.uiScale / 100, developerMode: d.developerMode,
-      movementPrediction: gameplay.movementPrediction, preferBinaryView: d.preferBinaryView,
+      preferBinaryView: d.preferBinaryView,
       render: { ...q, resolutionScale: parseFloat(q.resolutionScale) / 100 || 1, smoothCamera: d.cameraSmoothing,
         fogOfWar: d.sightShade, radianceCascades: q.gi2d, vsync: q.fpsLimit === 'vsync', maxFps: Number(q.fpsLimit) || 0 },
       audio: { ...audio, backgroundAudio: audio.background, spatialAcoustics: gameplay.spatialAcoustics,

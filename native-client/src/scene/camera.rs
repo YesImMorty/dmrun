@@ -191,7 +191,6 @@ pub struct CameraFollow {
     /// Static `client.pixel_x + pixel_w`, `client.pixel_y + pixel_z` camera offset (peering / camera shake).
     pub eye_pixel: [f32; 2],
     pub eye_glide: Option<StepGlide>,
-    pub prediction_px: [f32; 2],
     mount: Option<u64>,
     pub smooth_camera: bool,
     initialized: bool,
@@ -204,8 +203,13 @@ pub struct CameraFollow {
     anchor_now_ms: f64,
     /// Tracked per-atom position `(x, y, step, vis_px, vis_py, has_anim)`.
     atom_positions: HashMap<u64, (i32, i32, [f32; 2], f32, f32, bool)>,
-    has_steps: bool,
+    /// Sparse map of atoms currently having non-zero `(step_x, step_y)` (typically 0..2 entries).
+    atom_steps: HashMap<u64, [f32; 2]>,
+    /// O(1) register fast-path when exactly one atom has a non-zero `step` (solo walking).
+    single_step: Option<(u64, [f32; 2])>,
     atom_glides: HashMap<u64, StepGlide>,
+    /// O(1) register fast-path when exactly one atom has an active/recent glide.
+    single_glide: Option<(u64, StepGlide)>,
     atom_moved_until_ms: HashMap<u64, f64>,
     prev_atoms: Vec<AtomRow>,
     departing_atoms: Vec<AtomRow>,
@@ -228,7 +232,6 @@ impl CameraFollow {
             eye_step: [0.0, 0.0],
             eye_pixel: [0.0, 0.0],
             eye_glide: None,
-            prediction_px: [0.; 2],
             mount: None,
             smooth_camera,
             initialized: false,
@@ -239,8 +242,10 @@ impl CameraFollow {
             anchor_wt: None,
             anchor_now_ms: 0.0,
             atom_positions: HashMap::new(),
-            has_steps: false,
+            atom_steps: HashMap::new(),
+            single_step: None,
             atom_glides: HashMap::new(),
+            single_glide: None,
             atom_moved_until_ms: HashMap::new(),
             prev_atoms: Vec::new(),
             departing_atoms: Vec::new(),
@@ -316,7 +321,10 @@ impl CameraFollow {
         if snap {
             self.eye_glide = None;
             self.atom_glides.clear();
+            self.single_glide = None;
             self.atom_positions.clear();
+            self.atom_steps.clear();
+            self.single_step = None;
             self.atom_moved_until_ms.clear();
             self.departing_atoms.clear();
         }
@@ -331,7 +339,7 @@ impl CameraFollow {
         self.mount = mount_id;
         let mut next_positions = HashMap::with_capacity(view.atoms.len());
         let mut eye_atom_present = false;
-        self.has_steps = false;
+        self.atom_steps.clear();
         for atom in &view.atoms {
             // Skip image-attached rows (their position follows their `loc` target).
             if atom.loc.is_some() {
@@ -346,7 +354,9 @@ impl CameraFollow {
                 atom.app.step
             }
             .unwrap_or_default();
-            self.has_steps |= step != [0.0; 2];
+            if step != [0.0; 2] {
+                self.atom_steps.insert(atom.id, step);
+            }
             // `app.x` / `app.y` already include `step`; subtract `step` to isolate pure visual pixel offset.
             let vis_px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0) - step[0];
             let vis_py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0) - step[1];
@@ -569,6 +579,16 @@ impl CameraFollow {
         self.atom_glides.retain(|id, g| {
             self.atom_positions.contains_key(id) && now_ms - g.t0_ms <= g.duration_ms + cadence_keep_ms
         });
+        self.single_glide = if self.atom_glides.len() == 1 {
+            self.atom_glides.iter().next().map(|(&id, &g)| (id, g))
+        } else {
+            None
+        };
+        self.single_step = if self.atom_steps.len() == 1 {
+            self.atom_steps.iter().next().map(|(&id, &s)| (id, s))
+        } else {
+            None
+        };
         self.atom_moved_until_ms
             .retain(|id, until| self.atom_positions.contains_key(id) && *until > now_ms);
         self.prev_atoms = view.atoms.clone();
@@ -683,62 +703,11 @@ impl CameraFollow {
     /// Eye movement glide + `eye_step` offset (excluding `client.pixel_x`/`pixel_y` peering shift).
     #[inline]
     pub fn eye_movement_offset(&self, now_ms: f64) -> LogicalVec2 {
-        let [gx,gy]=self.eye_glide.filter(|_|self.smooth_camera).map_or([0.;2],|g|g.sample(now_ms));
-        LogicalVec2::new(gx+self.eye_step[0]+self.prediction_px[0],gy+self.eye_step[1]+self.prediction_px[1])
-    }
-
-    /// Absorb forward visual displacement that client-side prediction already covered before
-    /// the server confirmed this step, trimming the newly created `eye_glide` (and eye atom
-    /// glide) so the camera continues smoothly forward without rubber-banding backward.
-    pub fn absorb_prediction_into_glide(&mut self, absorbed: [f32; 2], now_ms: f64) {
-        if absorbed[0].abs() < 1e-3 && absorbed[1].abs() < 1e-3 {
-            return;
-        }
-        let trim = |g: &mut StepGlide| {
-            let [cur_x, cur_y] = g.sample(now_ms);
-            let old_len = cur_x.hypot(cur_y);
-            if old_len < 1e-3 {
-                return;
-            }
-            let clamp_axis = |cur: f32, take: f32| {
-                // `cur` points backward from new tile toward old tile (opposite `take`).
-                if cur * take < 0. {
-                    let next = cur + take;
-                    if next * cur <= 0. { 0. } else { next }
-                } else {
-                    cur
-                }
-            };
-            let nx = clamp_axis(cur_x, absorbed[0]);
-            let ny = clamp_axis(cur_y, absorbed[1]);
-            let new_len = nx.hypot(ny);
-            let rem_ms = (g.duration_ms - (now_ms - g.t0_ms)).max(0.0);
-            g.ox = nx;
-            g.oy = ny;
-            g.t0_ms = now_ms;
-            g.curved = false;
-            g.mx = 0.;
-            g.my = 0.;
-            g.duration_ms = if new_len < 1e-3 {
-                0.0
-            } else {
-                (rem_ms * f64::from(new_len / old_len)).max(1.0)
-            };
-        };
-        if let Some(g) = self.eye_glide.as_mut() {
-            trim(g);
-            if g.duration_ms <= 0.0 {
-                self.eye_glide = None;
-            }
-        }
-        if let Some(eid) = self.eye_id {
-            if let Some(g) = self.atom_glides.get_mut(&eid) {
-                trim(g);
-                if g.duration_ms <= 0.0 {
-                    self.atom_glides.remove(&eid);
-                }
-            }
-        }
+        let [gx, gy] = self
+            .eye_glide
+            .filter(|_| self.smooth_camera)
+            .map_or([0.; 2], |g| g.sample(now_ms));
+        LogicalVec2::new(gx + self.eye_step[0], gy + self.eye_step[1])
     }
 
     /// Effective world camera offset in logical pixels at `(now_ms, time_ds)`:
@@ -754,29 +723,40 @@ impl CameraFollow {
         self.camera_offset_at(now_ms, self.estimated_world_time(now_ms))
     }
 
+    /// Fast check whether any atom has per-atom glide or pixel-step motion on this frame.
+    #[inline]
+    pub(crate) fn has_dynamic_atom_motion(&self) -> bool {
+        (self.smooth_camera && !self.atom_glides.is_empty()) || !self.atom_steps.is_empty()
+    }
+
     /// Step pixels are already in the draw op. Include them in the relative
     /// motion before raster rounding, then remove them to avoid counting twice.
     #[inline]
     pub(crate) fn atom_step(&self, id: u64) -> [f32; 2] {
-        if !self.has_steps {
+        if let Some((sid, step)) = self.single_step {
+            return if id == sid { step } else { [0.0; 2] };
+        }
+        if self.atom_steps.is_empty() {
             return [0.0; 2];
         }
-        self.atom_positions.get(&id).map_or([0.0; 2], |pos| pos.2)
+        self.atom_steps.get(&id).copied().unwrap_or([0.0; 2])
     }
 
     /// Current glide pixel offset for a given atom ID.
     #[inline]
     pub fn atom_offset(&self, id: u64, now_ms: f64) -> [f32; 2] {
-        let delta = self
-            .atom_glides
-            .get(&id)
-            .filter(|_| self.smooth_camera)
-            .map_or([0.; 2], |g| g.sample(now_ms));
-        if self.eye_id.or(self.mob_id) == Some(id) || self.mount == Some(id) {
-            std::array::from_fn(|i| delta[i] + self.prediction_px[i])
-        } else {
-            delta
+        if !self.smooth_camera {
+            return [0.0, 0.0];
         }
+        if let Some((gid, g)) = self.single_glide {
+            return if id == gid { g.sample(now_ms) } else { [0.0, 0.0] };
+        }
+        if self.atom_glides.is_empty() {
+            return [0.0, 0.0];
+        }
+        self.atom_glides
+            .get(&id)
+            .map_or([0.0, 0.0], |g| g.sample(now_ms))
     }
 
     /// Returns `true` if `atom_glides` holds a vertical glide for `id`, meaning its

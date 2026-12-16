@@ -4,7 +4,6 @@ import { decodeReplay, streamReplay, FLAG_POV_SINGLE_VIEW } from './replay-forma
 import { ReplayPlayer } from './replay-player.js';
 import { replayHUD } from './replay-ui.js';
 import { PovRecorder } from './replay-recorder.js';
-import { MovementPrediction, predictionTimeout } from './prediction.js';
 import type { MovementFrameDecision } from './movement-telemetry.js';
 import { reloadGamePage } from './exit-confirmation.js';
 import { installCustomSelectObserver } from './custom-select.js';
@@ -237,7 +236,7 @@ class Game extends InGameShellController {
   private painted = false;
   private priorPick?: {
     ops: DrawOp[]; masters: Map<number, App>; planeHitModes: Map<number, PlaneHitMode>; groups: Map<number, DrawOp>; view: ViewMsg;
-    glides: Map<number, StepGlide>; predicted: [number,number]; camera: [number, number]; phase: [number, number]; now: number;
+    glides: Map<number, StepGlide>; camera: [number, number]; phase: [number, number]; now: number;
   };
   private pickGroups = new Map<number, DrawOp>();
   private planeHitModes = new Map<number, PlaneHitMode>();
@@ -289,8 +288,7 @@ class Game extends InGameShellController {
   maptextLayer = new MaptextLayer($<HTMLDivElement>('maptext'), (html) => this.sanitizeOutput(html));
   /** Atoms sliding to their new tile, by atom id, and the eye's own slide. */
   glides = new Map<number, StepGlide>();
-  private prediction = new MovementPrediction(600);
-  private predicted: [number, number] = [0,0];
+  private moveSeq = 0;
   private rasterScale: [number, number] = [1,1];
   private snapPixel(value: number, axis: number) {
     const scale = this.rasterScale[axis];
@@ -298,31 +296,19 @@ class Game extends InGameShellController {
   }
 
   private pose(id: number, now: number, scene?: Game['priorPick']): [number,number] {
-    const [x,y] = glideAt((scene?.glides ?? this.glides).get(id), now);
-    const view = scene?.view ?? this.view;
-    if (!view || id !== (view.eyeId ?? view.mobId)) return [x,y];
-    const [px,py] = scene?.predicted ?? this.predicted;
-    return [x + px, y + py];
+    return glideAt((scene?.glides ?? this.glides).get(id), now);
   }
 
-  private updateListener(v: ViewMsg | undefined, now: number) {
+  private updateListener(v: ViewMsg | undefined, _now: number) {
     const options = this.settings.gameplay;
-    this.prediction.reconcile(options.movementPrediction && v?.mobId !== undefined &&
-      (v.eyeId === undefined || v.eyeId === v.mobId) && v.eyeMount === undefined && !this.replayMode ? v : undefined, now, v?.ackSeq);
     this.sounds.setView(options.spatialAcoustics ? v : undefined, options.occlusionStrength);
   }
 
-  private samplePrediction(now: number) {
-    const id = this.view?.mobId;
-    const offset = this.prediction.sample(now, id === undefined ? undefined : this.glides.get(id));
-    this.predicted = offset ? [offset[0] * TILE, offset[1] * TILE] : [0,0];
-  }
-
-  private predictInput(dir: number, macro=false) {
+  private nextMoveSeq() {
     this.lastWalkingStep = performance.now();
-    const seq = this.prediction.allocateSeq();
-    this.prediction.predict(dir, this.lastWalkingStep, undefined, undefined, seq, macro);
-    return seq;
+    this.moveSeq = (this.moveSeq + 1) >>> 0;
+    if (this.moveSeq === 0) this.moveSeq = 1;
+    return this.moveSeq;
   }
 
   /** Non-zero SIDE_MAP glide row deltas baked into the current `this.ops` layout. */
@@ -330,6 +316,61 @@ class Game extends InGameShellController {
   // Resolved views are immutable. Reuse the previous step's position index
   // rather than rebuilding both sides of every adjacent movement.
   private readonly glideRows = new WeakMap<ViewMsg, { synthesizeEye: boolean; rows: ReadonlyMap<number, Atom> }>();
+  private readonly lightsKeyCache = new WeakMap<ViewMsg, string>();
+
+  private viewLightsBaseKey(v: ViewMsg | undefined): string {
+    if (!v?.lights?.length) return '';
+    let key = this.lightsKeyCache.get(v);
+    if (key !== undefined) return key;
+    const parts: string[] = [];
+    for (const l of v.lights) parts.push(l.join(','));
+    key = parts.join(';');
+    this.lightsKeyCache.set(v, key);
+    return key;
+  }
+
+  private resolveFrameLights(v: ViewMsg | undefined, now: number): { lights?: import('./protocol.js').VisibleLight[]; key: string } {
+    if (!v?.lights?.length) return { lights: v?.lights, key: '' };
+    const baseKey = this.viewLightsBaseKey(v);
+    if (!this.glides.size) return { lights: v.lights, key: baseKey };
+    const eyeId = v.eyeId ?? v.mobId;
+    const movers: { cx: number; cy: number; gx: number; gy: number; isEye: boolean }[] = [];
+    for (const row of v.atoms) {
+      if (row[3] === 0 || row[7] !== undefined) continue;
+      const g = this.glides.get(row[0]);
+      if (!g) continue;
+      const [gx, gy] = glideAt(g, now);
+      if (Math.abs(gx) <= 1e-3 && Math.abs(gy) <= 1e-3) continue;
+      const step = (eyeId === row[0] ? v.eyeStep : undefined) ?? row[5].step;
+      movers.push({
+        cx: (row[1] - 1) * TILE + 16 + (step?.[0] ?? 0),
+        cy: (row[2] - 1) * TILE + 16 + (step?.[1] ?? 0),
+        gx, gy, isEye: eyeId === row[0],
+      });
+    }
+    if (!movers.length) return { lights: v.lights, key: baseKey };
+    let shifted: import('./protocol.js').VisibleLight[] | undefined;
+    const deltaParts: string[] = [];
+    for (let i = 0; i < v.lights.length; i++) {
+      const l = v.lights[i];
+      let best: { d2: number; gx: number; gy: number } | undefined;
+      for (const m of movers) {
+        const dx = Math.abs(l[0] - m.cx), dy = Math.abs(l[1] - m.cy);
+        if (dx <= 16 && dy <= 16) {
+          const d2 = dx * dx + dy * dy - (m.isEye ? 4 : 0);
+          if (!best || d2 < best.d2) best = { d2, gx: m.gx, gy: m.gy };
+        }
+      }
+      if (best) {
+        shifted ??= v.lights.slice();
+        const nx = Math.round((l[0] + best.gx) * 4) / 4;
+        const ny = Math.round((l[1] + best.gy) * 4) / 4;
+        shifted[i] = [nx, ny, l[2], l[3], l[4], l[5], l[6], l[7], l[8]];
+        deltaParts.push(`${i}:${nx},${ny}`);
+      }
+    }
+    return shifted ? { lights: shifted, key: `${baseKey}@${deltaParts.join(';')}` } : { lights: v.lights, key: baseKey };
+  }
   private camera = new CameraFollow();
   private followCameraOffset: [number, number] = [0, 0];
   private cameraOffset: [number, number] = [0, 0];
@@ -361,6 +402,7 @@ class Game extends InGameShellController {
   private hovered = 0;
   private hoverPoint?: Pick<MouseEvent, 'clientX' | 'clientY' | 'shiftKey' | 'ctrlKey' | 'altKey'>;
   private hoverGeometryChanged = false;
+  private lastAutoHoverAt = -Infinity;
   lastPipelineAssets = -1;
   private frameIndices = new Int32Array(0);
   /** Unsupported sprite-filter types already reported to the console. */
@@ -894,9 +936,9 @@ class Game extends InGameShellController {
     this.pending = null;
     this.bridge = false;
     this.popupMenusEnabled = true;
-    this.prediction = new MovementPrediction(600);
-    this.predicted = [0,0];
+    this.moveSeq = 0;
     this.lastWalkingStep = -Infinity;
+    this.lastAutoHoverAt = -Infinity;
     this.camera = new CameraFollow();
     this.cameraPhase = [0,0];
     this.cameraOffset = [0,0];
@@ -1016,7 +1058,7 @@ class Game extends InGameShellController {
         }
         if (this.painted && this.view && !this.priorPick) {
           this.priorPick = { ops: this.mouseOps, masters: this.masters, planeHitModes: this.planeHitModes, groups: this.pickGroups,
-            view: this.view, glides: new Map(this.glides), predicted: this.predicted, camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow };
+            view: this.view, glides: new Map(this.glides), camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow };
         }
         // Discount ordered decoding time without retargeting behind the last
         // displayed pose or replaying a suspended tab's entire backlog.
@@ -1057,7 +1099,6 @@ class Game extends InGameShellController {
           this.lastPongAt = receivedAt ?? performance.now();
           const rtt = Math.max(0, this.lastPongAt - m.ts);
           this.devtools.setNetworkRtt(rtt);
-          this.prediction.timeout = predictionTimeout(rtt);
           if (this.viewRescue) this.viewRescue.rtt = rtt;
           for (const id of this.pendingPings.keys()) if (id <= m.id) this.pendingPings.delete(id);
         }
@@ -1617,7 +1658,7 @@ class Game extends InGameShellController {
     const [x, y] = eyeId === undefined ? ZERO_OFFSET : this.pose(eyeId, now);
     const [sx, sy] = this.view?.eyeStep ?? [0, 0];
     const [cpx, cpy] = this.clientCameraPixel(now);
-    const follow = this.camera.sample(now, -sx - x, -sy - y, this.settings.display.cameraSmoothing, !!eye || this.predicted.some(Boolean));
+    const follow = this.camera.sample(now, -sx - x, -sy - y, this.settings.display.cameraSmoothing, !!eye);
     this.followCameraOffset = follow;
     this.cameraOffset = [follow[0] - cpx, follow[1] - cpy];
   }
@@ -2520,7 +2561,7 @@ class Game extends InGameShellController {
     this.input = new GameInput({
       onWalk: active => walk.setAttribute('aria-pressed', String(active)),
       stage: $('stage'), macros: this.macros,
-      move: dir => this.send({ t: 'move', dir, seq: this.predictInput(dir) }), tickLag: () => this.view?.tl,
+      move: dir => this.send({ t: 'move', dir, seq: this.nextMoveSeq() }), tickLag: () => this.view?.tl,
       tickPhase: () => this.clock?.at,
       runMacro: (command, key) => {
         if (key === 'Escape' && this.macros.has('ESCAPE') && $('game').dataset.panel !== 'map' && innerWidth <= 900) {
@@ -2944,7 +2985,6 @@ class Game extends InGameShellController {
     this.priorPick = undefined;
     this.painted = true;
     this.frameNow = now;
-    this.samplePrediction(now);
     this.sampleCamera(now);
     const flicksChanged = this.updateFlicks(now);
     const maxLive = this.particleMaxLive(v);
@@ -2996,7 +3036,7 @@ class Game extends InGameShellController {
     // reconstructed world planes. Detached observers can reuse the relay.
     this.rasterScale = this.physicalCamera && !this.phaseRelay && this.gpu && v.pipeline && this.gpuMode !== 'canvas'
       ? [Math.max(1,this.presentationSize.width / this.canvas.width), Math.max(1,this.presentationSize.height / this.canvas.height)] : [1,1];
-    const moved = this.frameMotion.sample(v, this.cameraOffset, this.glides, now, this.cameraPhase, this.rasterScale, this.predicted);
+    const moved = this.frameMotion.sample(v, this.cameraOffset, this.glides, now, this.cameraPhase, this.rasterScale);
     const cameraAt = movement && !document.hidden ? performance.now() : undefined;
     if (movement && cameraAt !== undefined) {
       const detailGlide = movement.samplingViewDetail && v.eyeId !== undefined ? this.glides.get(v.eyeId) : undefined;
@@ -3034,8 +3074,13 @@ class Game extends InGameShellController {
       timing.assetsMs = at - stageAt;
       stageAt = at;
     }
-    // Re-pick with the geometry sampled for this frame. The press retains its own hit.
-    if (spritesChanged || this.hoverGeometryChanged) this.updateHover();
+    // Re-pick with the geometry sampled for this frame. Explicit pointer/geometry updates
+    // stay immediate; passive camera-glide re-picks run at ~20Hz (server tick cadence) to
+    // keep high-refresh (120-240Hz) walking frames free of per-frame hit-test stalls.
+    if (this.hoverGeometryChanged || (spritesChanged && (!moved || Math.abs(now - this.lastAutoHoverAt) >= 48))) {
+      this.updateHover();
+      this.lastAutoHoverAt = now;
+    }
     this.hoverGeometryChanged = false;
     if (timing) timing.hoverMs = performance.now() - stageAt;
     const driftingDust = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality,v.lights);
@@ -4030,22 +4075,33 @@ class Game extends InGameShellController {
         }
       }
     }
+    const frameLights = this.resolveFrameLights(curView ?? undefined, now);
     if (quality.smoothLighting || quality.gi2d || quality.volumetric) {
-      const wallKey = (curView?.sightSolidOpaque ?? curView?.sightTurfOpaque ?? '') + JSON.stringify(curView?.lights ?? []);
+      const wallKey = (curView?.sightSolidOpaque ?? curView?.sightTurfOpaque ?? '') + frameLights.key;
       const cameraKey = this.snapPixel(this.cameraOffset[0],0) + ',' + this.snapPixel(this.cameraOffset[1],1);
-      // Only the relay consuming the graded world moves with the dust.
-      // Mask and lighting inputs can themselves be classified as overlays.
+      // Only relays consuming the graded world or specular/lighting planes depend on walls & cameraKey.
+      // Pure HUD/UI overlay planes stay GPU-cached across camera glides instead of re-rasterizing every frame.
       const dustRelays = new Set<number>();
-      if (quality.dustDensity > 0 && hasBeams(quality,curView?.lights)) {
-        for (const op of checks) {
+      const worldOverlays = new Set<number>();
+      const beamsActive = quality.dustDensity > 0 && hasBeams(quality, frameLights.lights);
+      for (const op of checks) {
+        if (!op.source) continue;
+        const srcPlane = planes.get(targets.get(op.source)!);
+        const dstPlane = planes.get(op.plane);
+        if (!srcPlane || !dstPlane) continue;
+        if (dstPlane.overlay && (srcPlane.world || srcPlane.lighting)) {
+          worldOverlays.add(op.plane);
           const key = `plane:${op.plane}`;
-          if (op.source && planes.get(targets.get(op.source)!)?.world && planes.get(op.plane)?.overlay &&
-              !dataInputs.has(key) && !gameColorInputs.has(key) &&
-              (!visibleGameRelay || mastersWithGameRelay.has(op.plane))) dustRelays.add(op.plane);
+          if (beamsActive && srcPlane.world && !dataInputs.has(key) && !gameColorInputs.has(key) &&
+              (!visibleGameRelay || mastersWithGameRelay.has(op.plane))) {
+            dustRelays.add(op.plane);
+          }
         }
       }
       for (const [id, plane] of planes) {
-        if (!plane.lighting && !plane.overlay) continue;
+        const isSpecular = this.masters.get(id)?.filters?.some(f =>
+          f.type === 'alpha' && f.render_source?.includes('RENDER_PLANE_SPECULAR_MASK'));
+        if (!plane.lighting && !isSpecular && !worldOverlays.has(id) && !mastersWithGameRelay.has(id)) continue;
         const node = nodes.get(`plane:${id}`);
         if (node && dustRelays.has(id)) node.local += `|dust=${now}`;
         if (node) node.local += `|walls=${wallKey}/${overscanPlanes.has(id) ? 'os' : cameraKey}`;
@@ -4785,7 +4841,7 @@ class Game extends InGameShellController {
       gpu.beginFrame?.(this.devtools?.isTelemetryOpen);
       this.gpuGraph!.walls = undefined;
       this.gpuGraph!.lighting = curView ? {
-        lights: curView.lights, origin: [(curView.cx-curView.rx-1)*TILE, (curView.cy-curView.ry-1)*TILE],
+        lights: frameLights.lights, lightsKey: frameLights.key, origin: [(curView.cx-curView.rx-1)*TILE, (curView.cy-curView.ry-1)*TILE],
         z: curView.cz, solid: curView.sightSolidOpaque ?? curView.sightTurfOpaque,
         transform: [w,h,this.snapPixel(this.cameraOffset[0],0),this.snapPixel(this.cameraOffset[1],1)]
       } : undefined;
@@ -4807,7 +4863,7 @@ class Game extends InGameShellController {
         }
         if ((curView.sightSolidOpaque || curView.sightTurfOpaque) && this.fogGridKey === nextFogKey) {
           const transform = [w,h,this.snapPixel(this.cameraOffset[0],0),this.snapPixel(this.cameraOffset[1],1)] as const;
-          this.gpuGraph!.walls = {grid:this.fogGridSurface, transform, version: nextFogKey + transform.join()};
+          this.gpuGraph!.walls = {grid:this.fogGridSurface, transform, version: `${nextFogKey}|t=${transform.join(',')}`};
         }
       }
       try {

@@ -156,6 +156,7 @@ export interface WallGrid { grid: GPUSurface; transform: WallTransform; version:
 
 export interface LightingFrame {
   lights?: import('./protocol.js').VisibleLight[];
+  lightsKey?: string;
   origin: [number,number];
   z?: number;
   solid?: string;

@@ -4008,10 +4008,10 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
   await t.test('warm round replaces only the socket after 40ms, rejecting late old-round traffic',async st=>{
     st.mock.timers.enable({apis:['setTimeout','Date']});
     st.mock.method(Math,'random',()=>0);
-    const old=ws, previous=game.prediction, gpu=game.gpu;
+    const old=ws, gpu=game.gpu;
     old.receive({t:'reboot',warm:true,previous_boot:7,retry_after_ms:40,jitter_ms:250});
     assert.equal(game.view,null);
-    assert.notEqual(game.prediction,previous);
+    assert.equal(game.moveSeq,0);
     st.mock.timers.tick(39);
     assert.equal(game.ws,old);
     st.mock.timers.tick(1);

@@ -208,13 +208,6 @@ impl DmrunApp {
                     time_ds,
                 );
                 app.poll_audio();
-                if app.current_view.is_some() {
-                    if let Some(rtt) = app.workspace.rtt_ms {
-                        app.workspace.prediction.set_rtt_ms(rtt);
-                    }
-                    app.workspace.prediction.tick_smoothing(dt);
-                    app.camera.prediction_px=app.workspace.prediction_offset_px();
-                }
                 if let Some((_, compositor)) = gpu_and_comp.as_mut() {
                     app.flush_pending_animations(compositor, dt as f64, now_s);
                     app.flush_compositor_updates(compositor, now_s, time_ds);

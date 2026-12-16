@@ -2,6 +2,7 @@ import { DmrbDecoder, type ViewMsg, type ServerMsg, type Atom } from './protocol
 import { inflateFrame } from './socket.js';
 import { applyRows, applyPoses, ViewAppearances } from './view-delta.js';
 import { FLAG_POV_SINGLE_VIEW, type ReplayArchive, type ReplayTick, type ReplayMob, type ReplayMarker } from './replay-format.js';
+import { isRawTguiIpcPayload } from './replay-recorder.js';
 
 export const speeds = [.25,.5,1,2,4,8];
 export type ReplayAction = 'play'|'pause'|'seek'|'step'|'speed'|'pan'|'z'|'follow'|'close';
@@ -122,6 +123,7 @@ export class ReplayPlayer {
           dirty=true;
           for (const m of t.chat ?? []) if (visible(m)) {
             const text = String(typeof m==='string'?m:m.text ?? '');
+            if (isRawTguiIpcPayload(text)) continue;
             chat.push({text,tick:t.tick});
             if (!rebuild || t.tick===tick) events.push({t:'output',control:'',text});
           }

@@ -92,7 +92,6 @@ impl SettingsDrawerState {
         render_settings: &mut RenderSettings,
         audio_mixer: &mut AudioMixerConfig,
         prefer_binary_view: &mut bool,
-        movement_prediction: &mut bool,
         developer_mode: &mut bool,
         theme_mode: &mut crate::config::ThemeMode,
         ui_scale: &mut f32,
@@ -501,15 +500,6 @@ impl SettingsDrawerState {
                                             locale.tr(
                                                 "使用紧凑的 DMRB v1 二进制协议（?view=bin）传输视野数据，降低带宽与解析开销；不支持时自动回退至 JSON 增量视野。",
                                                 "Use the compact DMRB v1 binary view protocol (?view=bin) for lower bandwidth and faster decoding, with automatic JSON delta fallback.",
-                                            ),
-                                        );
-                                        changed |= settings_checkbox(
-                                            ui,
-                                            movement_prediction,
-                                            locale.tr("移动预测", "Movement Prediction"),
-                                            locale.tr(
-                                                "在本地先行预测角色移动并与服务器权威状态平滑校正，降低高延迟下的操作滞后感。",
-                                                "Predict player movement locally with walkability checks and smoothly reconcile with server updates.",
                                             ),
                                         );
                                     },
@@ -997,7 +987,6 @@ mod tests {
         let mut graphics = RenderSettings::default();
         let mut audio = AudioMixerConfig::default();
         let mut binary = true;
-        let mut prediction = true;
         let mut dev_mode = false;
         let mut theme = crate::config::ThemeMode::Dark;
         let mut scale = 1.0;
@@ -1021,7 +1010,6 @@ mod tests {
                         &mut graphics,
                         &mut audio,
                         &mut binary,
-                        &mut prediction,
                         &mut dev_mode,
                         &mut theme,
                         &mut scale,
@@ -1063,7 +1051,6 @@ mod tests {
         let mut graphics = RenderSettings::default();
         let mut audio = AudioMixerConfig::default();
         let mut binary = true;
-        let mut prediction = true;
         let mut dev_mode = true;
         let mut theme = crate::config::ThemeMode::Light;
         let mut scale = 1.;
@@ -1086,7 +1073,6 @@ mod tests {
                         &mut graphics,
                         &mut audio,
                         &mut binary,
-                        &mut prediction,
                         &mut dev_mode,
                         &mut theme,
                         &mut scale,

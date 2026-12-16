@@ -103,20 +103,85 @@ pub struct Recorder {
     ring: VecDeque<Record>,
     bytes: usize,
 }
+/// Detect raw URL-encoded or JSON TGUI/statbrowser IPC messages so they never
+/// pollute replay chat (neither when recording nor when replaying older archives).
+pub(crate) fn is_raw_tgui_ipc_payload(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("%7b%22type%22%3a")
+        || lower.starts_with("%7b%22t%22%3a")
+        || lower.starts_with("%7b%22payload%22%3a")
+    {
+        return true;
+    }
+    if t.starts_with('{') && t.ends_with('}') {
+        if lower.contains("\"type\":\"update_stat\"")
+            || lower.contains("\"type\":\"ping/reply\"")
+            || lower.contains("\"type\":\"update_split_admin_tabs\"")
+            || lower.contains("\"type\":\"update_client_data\"")
+            || lower.contains("\"type\":\"asset/")
+            || lower.contains("\"type\":\"stat/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Filter and decode `SessionEvent::ChatOutput` into player-visible chat lines for replay storage.
+/// Drops `statbrowser`, `tooltip`, `tgui_say`, `asset_cache_browser`, and other non-chat IPC.
+pub(crate) fn extract_replay_chat_messages(control: Option<&str>, text: &str) -> Vec<String> {
+    if let Some(ctrl) = control.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((target, _func)) = ctrl.split_once(':') {
+            let target_lower = target.trim().to_ascii_lowercase();
+            let leaf = target_lower.rsplit('.').next().unwrap_or(&target_lower);
+            if leaf == "browseroutput" {
+                return crate::ui::workspace::decode_tgui_chat_messages(text)
+                    .into_iter()
+                    .filter(|m| !is_raw_tgui_ipc_payload(m))
+                    .collect();
+            }
+            return Vec::new();
+        }
+        let ctrl_lower = ctrl.to_ascii_lowercase();
+        let leaf = ctrl_lower.rsplit('.').next().unwrap_or(&ctrl_lower);
+        if matches!(
+            leaf,
+            "browseroutput"
+                | "statbrowser"
+                | "asset_cache_browser"
+                | "tooltip"
+                | "tgui_say"
+                | "commandbar_spy"
+                | "escape_menu"
+                | "nova_title_browser"
+        ) || leaf.starts_with("tgui-window-")
+        {
+            return Vec::new();
+        }
+        if !matches!(
+            ctrl_lower.as_str(),
+            "output" | "outputwindow.output" | "output_legacy.output" | "chat" | "mapwindow.output"
+        ) {
+            return Vec::new();
+        }
+    }
+    let trimmed = text.trim();
+    if is_raw_tgui_ipc_payload(trimmed)
+        || trimmed.contains("reload_tguipanel")
+        || trimmed.contains("Failed to load fancy chat")
+    {
+        return Vec::new();
+    }
+    vec![text.to_owned()]
+}
+
 impl Recorder {
-    pub fn push(&mut self, ms: u64, event: &SessionEvent) -> Result<()> {
-        let (kind, value) = match event {
-            SessionEvent::PovKeyframe(packet) => (
-                "pov_dmrb_b64",
-                Value::String(crate::webview_ipc::encode_base64(packet)),
-            ),
-            SessionEvent::View(v) => ("pov_view", snapshot(v)),
-            SessionEvent::Sound(s) => ("sounds", json!(s)),
-            SessionEvent::Flick(f) => ("flicks", json!(f)),
-            SessionEvent::ChatOutput { text, .. } => ("chat", json!({"text":text})),
-            _ => return Ok(()),
-        };
-        let raw = serde_json::to_vec(&value)?;
+    fn push_value(&mut self, ms: u64, kind: &'static str, value: &Value) -> Result<()> {
+        let raw = serde_json::to_vec(value)?;
         if raw.len() > 48 << 20 {
             return Err("POV frame too large".into());
         }
@@ -129,6 +194,25 @@ impl Recorder {
         self.ring.push_back(item);
         self.trim(ms);
         Ok(())
+    }
+    pub fn push(&mut self, ms: u64, event: &SessionEvent) -> Result<()> {
+        if let SessionEvent::ChatOutput { control, text } = event {
+            for msg in extract_replay_chat_messages(control.as_deref(), text) {
+                self.push_value(ms, "chat", &json!({"text": msg}))?;
+            }
+            return Ok(());
+        }
+        let (kind, value) = match event {
+            SessionEvent::PovKeyframe(packet) => (
+                "pov_dmrb_b64",
+                Value::String(crate::webview_ipc::encode_base64(packet)),
+            ),
+            SessionEvent::View(v) => ("pov_view", snapshot(v)),
+            SessionEvent::Sound(s) => ("sounds", json!(s)),
+            SessionEvent::Flick(f) => ("flicks", json!(f)),
+            _ => return Ok(()),
+        };
+        self.push_value(ms, kind, &value)
     }
     fn trim(&mut self, now: u64) {
         while self.ring.front().is_some_and(|f| {
@@ -210,5 +294,41 @@ impl Recorder {
         f.write_all(&data)?;
         f.sync_all()?;
         Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_statbrowser_and_tgui_ipc_from_replay_chat() {
+        assert!(extract_replay_chat_messages(
+            Some("statbrowser:update"),
+            "%7b%22type%22%3a%22update_stat%22%2c%22payload%22%3a%7b%7d%7d"
+        )
+        .is_empty());
+        assert!(extract_replay_chat_messages(
+            None,
+            "%7b%22type%22%3a%22update_split_admin_tabs%22%2c%22payload%22%3a0%7d"
+        )
+        .is_empty());
+        assert!(extract_replay_chat_messages(
+            Some("tooltip:show"),
+            "{\"type\":\"ping/reply\"}"
+        )
+        .is_empty());
+        assert!(is_raw_tgui_ipc_payload(
+            "%7b%22type%22%3a%22update_stat%22%2c%22payload%22%3a%7b%7d%7d"
+        ));
+        assert!(!is_raw_tgui_ipc_payload("Lyra Q says, \"Hello!\""));
+        assert_eq!(
+            extract_replay_chat_messages(None, "Round start"),
+            vec!["Round start".to_string()]
+        );
+        assert_eq!(
+            extract_replay_chat_messages(Some("outputwindow.output"), "<b>Welcome</b>"),
+            vec!["<b>Welcome</b>".to_string()]
+        );
     }
 }

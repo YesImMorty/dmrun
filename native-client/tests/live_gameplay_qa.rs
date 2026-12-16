@@ -180,7 +180,7 @@ fn drain_events(
                 }
                 ctx.server_tl = view.tl;
                 ctx.camera.on_view(&view, now_ms);
-                ctx.workspace.on_authoritative_view(&view, now_ms);
+                ctx.workspace.set_server_tl(view.tl);
                 ctx.audio.update_acoustic_grid(&view);
                 ctx.current_view = Some(*view);
                 ctx.view_rev = ctx.view_rev.wrapping_add(1);

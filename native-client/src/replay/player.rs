@@ -130,10 +130,12 @@ impl Player {
                     .or_else(|| msg["text"].as_str())
                     .or_else(|| msg["html"].as_str())
                 {
-                    events.push(SessionEvent::ChatOutput {
-                        control: None,
-                        text: text.into(),
-                    });
+                    if !super::recorder::is_raw_tgui_ipc_payload(text) {
+                        events.push(SessionEvent::ChatOutput {
+                            control: None,
+                            text: text.into(),
+                        });
+                    }
                 }
             }
             for v in items(&t["sounds"]) {

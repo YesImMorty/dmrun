@@ -36,7 +36,7 @@ export function isSettingsShortcut(e: KeyboardEvent): boolean {
     (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'Comma';
 }
 
-export type SettingsSectionFilter = 'all' | 'general' | 'display' | 'audio' | 'input' | 'gameplay' | 'telemetry' | 'network' | 'update';
+export type SettingsSectionFilter = 'all' | 'general' | 'display' | 'audio' | 'gameplay' | 'telemetry' | 'network' | 'update';
 export type MapScalingMode = GraphicsQuality['scalingMode'];
 export type BackgroundAudioMode = 'duck' | 'mute' | 'off';
 
@@ -102,7 +102,6 @@ export interface SettingsOverlayState {
   locale: Locale;
   playerName: string;
   preferBinaryView: boolean;
-  movementPrediction: boolean;
   developerMode: boolean;
   render: OverlayRenderSettings;
   audio: OverlayAudioSettings;
@@ -1214,7 +1213,6 @@ export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverla
     locale,
     playerName: 'Spaceman',
     preferBinaryView: true,
-    movementPrediction: false,
     developerMode: false,
     render: {
       preset: 'original',
@@ -1648,9 +1646,6 @@ export class SettingsOverlay {
       preferBinaryView: typeof (msg.preferBinaryView ?? msg.prefer_binary_view) === 'boolean'
         ? Boolean(msg.preferBinaryView ?? msg.prefer_binary_view)
         : this.state.preferBinaryView,
-      movementPrediction: typeof (msg.movementPrediction ?? msg.movement_prediction) === 'boolean'
-        ? Boolean(msg.movementPrediction ?? msg.movement_prediction)
-        : this.state.movementPrediction,
       developerMode: typeof (msg.developerMode ?? msg.developer_mode) === 'boolean'
         ? Boolean(msg.developerMode ?? msg.developer_mode)
         : this.state.developerMode,
@@ -1909,9 +1904,9 @@ export class SettingsOverlay {
           ['network', 'tabNetwork'],
         ];
     if (this.webGame) tabs.splice(2, 1, ['display', 'tabDisplay'], ['audio', 'tabAudio'], ['telemetry', 'tabTelemetry']);
-    if (this.webGame || this.isNative) tabs.splice(4, 0, ['input', 'movementPrediction'], ['gameplay', 'systemGeneral']);
+    if (this.webGame || this.isNative) tabs.splice(4, 0, ['gameplay', 'systemGeneral']);
     for (const [id, key] of tabs) {
-      const name = id === 'input' || id === 'gameplay' ? this.gameTab(id) : this.t(key);
+      const name = id === 'gameplay' ? this.gameTab('gameplay') : this.t(key);
       const btn = this.el('button', '', name);
       btn.type = 'button';
       btn.dataset.settingsTab = id;
@@ -1944,38 +1939,32 @@ export class SettingsOverlay {
     } else this.updaterCardEl = null;
     if (this.isNative || this.webGame) {
       this.bodyEl.append(this.buildRendererCard(), this.buildAudioCard());
-      for (const id of ['input', 'gameplay'] as const) {
-        const card = this.el('section', 'dm-settings-card');
-        card.dataset.section = id;
-        card.hidden = !this.showSection(id);
-        card.append(this.el('h3', 'dm-settings-card-title', this.gameTab(id)));
-        const input = id === 'input';
-        const field = input ? 'movementPrediction' : 'preferBinaryView';
-        card.append(this.buildCheckboxRow(
-          input ? 'dm-opt-prediction' : 'dm-opt-binary-view',
-          this.t(input ? 'movementPrediction' : 'binaryView'), this.state[field],
-          checked => {
-            this.state = { ...this.state, [field]: checked };
-            this.emitPatch({ [field]: checked });
-          },
-          this.t(input ? 'tipMovementPrediction' : 'tipBinaryView'),
-        ));
-        if (!input) {
-          const zh=this.state.locale.startsWith('zh');
-          const fire=(action:string,enabled?:boolean)=>this.doc.dispatchEvent(new CustomEvent('dmrun-pov',{detail:{action,enabled}}));
-          let enabled=false;
-          try { enabled=this.win.localStorage.getItem('dmrun-pov')==='1'; } catch {}
-          card.append(this.buildCheckboxRow('dm-opt-pov',zh?'本地视角录制':'Record local POV',enabled,value=>{
-            try {this.win.localStorage.setItem('dmrun-pov',value?'1':'0');} catch {}
-            fire('toggle_pov_recorder',value);
-          },zh?'保留最近 3 分钟，最多 32 MiB':'Keep up to 3 minutes or 32 MiB on this device.'));
-          const save=this.el('button','shell-btn',zh?'保存回放 (.dmrec) · Alt+F9':'Save Clip (.dmrec) · Alt+F9');
-          save.id='dm-save-pov';
-          save.onclick=()=>fire('save_pov_clip');
-          card.append(save);
-        }
-        this.bodyEl.append(card);
-      }
+      const card = this.el('section', 'dm-settings-card');
+      card.dataset.section = 'gameplay';
+      card.hidden = !this.showSection('gameplay');
+      card.append(this.el('h3', 'dm-settings-card-title', this.gameTab('gameplay')));
+      card.append(this.buildCheckboxRow(
+        'dm-opt-binary-view',
+        this.t('binaryView'), this.state.preferBinaryView,
+        checked => {
+          this.state = { ...this.state, preferBinaryView: checked };
+          this.emitPatch({ preferBinaryView: checked });
+        },
+        this.t('tipBinaryView'),
+      ));
+      const zh = this.state.locale.startsWith('zh');
+      const fire = (action: string, enabled?: boolean) => this.doc.dispatchEvent(new CustomEvent('dmrun-pov', { detail: { action, enabled } }));
+      let enabled = false;
+      try { enabled = this.win.localStorage.getItem('dmrun-pov') === '1'; } catch {}
+      card.append(this.buildCheckboxRow('dm-opt-pov', zh ? '本地视角录制' : 'Record local POV', enabled, value => {
+        try { this.win.localStorage.setItem('dmrun-pov', value ? '1' : '0'); } catch {}
+        fire('toggle_pov_recorder', value);
+      }, zh ? '保留最近 3 分钟，最多 32 MiB' : 'Keep up to 3 minutes or 32 MiB on this device.'));
+      const save = this.el('button', 'shell-btn', zh ? '保存回放 (.dmrec) · Alt+F9' : 'Save Clip (.dmrec) · Alt+F9');
+      save.id = 'dm-save-pov';
+      save.onclick = () => fire('save_pov_clip');
+      card.append(save);
+      this.bodyEl.append(card);
       if (this.isNative) this.bodyEl.append(this.buildTelemetryCard());
       if (this.webGame) {
         const diagnostics = this.el('section', 'dm-settings-card');
