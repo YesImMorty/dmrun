@@ -297,7 +297,7 @@ jobs:
           name: windows-release-assets
           path: release-win/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   package-linux:
     name: Build & package Linux x86_64
@@ -445,7 +445,7 @@ jobs:
           name: linux-release-assets
           path: release-linux/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   publish-release:
     permissions:
@@ -500,7 +500,7 @@ jobs:
         with:
           name: combined-release-${{ needs.prepare.outputs.tag }}
           path: release-out/*
-          retention-days: 14
+          retention-days: 3
 
       - name: Publish assets to GitHub Release
         if: needs.prepare.outputs.publish_release == 'true'
