@@ -1,30 +1,36 @@
 import type { LauncherHostAdapter } from './launcher-core.js';
+import type { Locale } from './i18n-locales.js';
+import { detectDocumentLocale, formatReplayBytes, formatReplayDuration, replayText } from './replay-i18n.js';
 
 export interface ReplayListing {
   id?:string; round_id?:string | number; path?:string; name?:string; map_name?:string;
-  world_name?:string; duration_ms?:number; mobs?:number; players?:number; player_count?:number;
+  world_name?:string; duration_ms?:number; byte_len?:number; size_bytes?:number;
+  mobs?:number; players?:number; player_count?:number;
   markers?:unknown[] | number; marker_count?:number;
 }
-export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, records:ReplayListing[]) {
+export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, records:ReplayListing[], explicitLocale?:Locale) {
   const doc=root.ownerDocument;
+  const locale=detectDocumentLocale(doc, explicitLocale);
+  const tr=(key:Parameters<typeof replayText>[1], vars?:Record<string, string | number>)=>replayText(locale, key, vars);
   root.replaceChildren();
-  if (!records.length) root.textContent='No recordings available.';
+  if (!records.length) root.textContent=tr('noRecordings');
   for (const r of records) {
     const b=doc.createElement('button');
     b.className='dm-replay-row';
     if (r.path) b.dataset.path=r.path;
     const id=String(r.id ?? r.round_id ?? '');
     const title=doc.createElement('strong'), meta=doc.createElement('span');
-    title.textContent=[r.name || r.world_name || 'Round '+id,r.map_name].filter(Boolean).join(' · ');
+    title.textContent=[r.name || r.world_name || tr('roundFallback',{id}),r.map_name].filter(Boolean).join(' · ');
     const describe=()=>{
-      const count=(n:number,unit:string)=>n+' '+unit+(n===1?'':'s');
       const players=r.player_count ?? r.players;
       const markers=Array.isArray(r.markers)?r.markers.length:r.marker_count ?? r.markers;
+      const bytes=r.size_bytes ?? r.byte_len;
       meta.textContent=[
-        r.duration_ms!=null && Math.round(r.duration_ms/1000)+' s',
-        players!=null ? count(players,'player') : r.mobs!=null && count(r.mobs,'mob'),
-        markers!=null && count(markers,'marker'),
-      ].filter(Boolean).join('   /   ') || 'Open  ↗';
+        r.duration_ms!=null && formatReplayDuration(r.duration_ms, locale),
+        bytes!=null && formatReplayBytes(bytes),
+        players!=null ? tr('players',{n:players}) : r.mobs!=null && tr('mobs',{n:r.mobs}),
+        markers!=null && tr('markers',{n:markers}),
+      ].filter(Boolean).join('   ·   ') || tr('openArrow');
     };
     describe();
     // The index can be large. Load it only for the focused recording.
@@ -42,26 +48,28 @@ export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, r
     root.append(b);
   }
 }
-export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter) {
+export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, explicitLocale?:Locale) {
   const doc=root.ownerDocument;
+  const locale=detectDocumentLocale(doc, explicitLocale);
+  const tr=(key:Parameters<typeof replayText>[1], vars?:Record<string, string | number>)=>replayText(locale, key, vars);
   const title=doc.createElement('h2'), drop=doc.createElement('button'), file=doc.createElement('input');
   const list=doc.createElement('div'), reload=doc.createElement('button');
-  title.textContent='Round replays';
+  title.textContent=tr('browserTitle');
   file.type='file';file.accept='.dmrec';file.hidden=true;
   drop.className='dm-replay-drop';
-  drop.textContent='Open a local .dmrec file   ·   Drop a recording here';
+  drop.textContent=tr('dropHint');
   const address=doc.createElement('input');
-  address.placeholder='Server address, replay URL or local .dmrec path';
+  address.placeholder=tr('addressPlaceholder');
   address.setAttribute('aria-label',address.placeholder);
   address.className='dm-replay-row';
   const assets=doc.createElement('input');
   assets.id='dm-replay-assets';
   assets.className='dm-replay-row';
-  assets.placeholder='Optional sprite and audio server URL';
+  assets.placeholder=tr('assetsPlaceholder');
   assets.setAttribute('aria-label',assets.placeholder);
   const open=doc.createElement('button');
   open.className='dm-replay-refresh';
-  open.textContent='Open path or URL';
+  open.textContent=tr('openPathBtn');
   open.onclick=()=>{if(address.value.trim())adapter.openReplay?.(address.value.trim(),assets.value.trim());};
   drop.onclick=()=>file.click();
   const select=(f?:File)=>{
@@ -73,7 +81,7 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter) {
       if (matches.length===1) matches[0].click();
       else {
         address.value=f.name;address.select();
-        drop.textContent='Enter the full path to '+f.name+' below, then choose Open path or URL.';
+        drop.textContent=tr('enterFullPathHint',{name:f.name});
       }
     } else adapter.openReplay?.(f,assets.value.trim());
     file.value='';
@@ -83,16 +91,16 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter) {
   drop.ondrop=e=>{e.preventDefault();select(e.dataTransfer?.files[0]);};
   list.id='dm-replay-list';
   reload.className='dm-replay-refresh';
-  reload.textContent='Refresh server archives';
+  reload.textContent=tr('refreshArchives');
   root.append(title,file,drop);
   if (adapter.mode==='native') root.append(address,assets,open);
   root.append(reload,list);
   const load=async ()=>{
-    list.textContent='Loading recordings…';
+    list.textContent=tr('loadingRecordings');
     try {
       const records=await adapter.listReplays?.(address.value.trim());
-      if (records) showArchiveList(list,adapter,records);
-    } catch { list.textContent='Server archives unavailable. Local recordings can still be opened.'; }
+      if (records) showArchiveList(list,adapter,records,locale);
+    } catch { list.textContent=tr('archivesUnavailable'); }
   };
   reload.onclick=load;
   void load();

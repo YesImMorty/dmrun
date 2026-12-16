@@ -1,6 +1,6 @@
 //! Administrative HTTP requests use the socket peer, never the player address.
-use super::{admission, auth_response, http_asset, query_param, NetEvent};
-use crate::hot_reload::{Action, Admin};
+use super::{admission, auth_response, http_asset, query_param, replays, NetEvent};
+use crate::hot_reload::{Action, Admin, HotReloadConfigPatch};
 use crate::profiler::{self, ExportFormat, ProfileConfig};
 use crate::world::mapping_mode::{LiveTilePatch, LiveVar, MappingCmd};
 use serde_json::json;
@@ -205,6 +205,103 @@ pub(super) fn serve(
             };
         }
         "/admin/replay/status" if req.method()==&Method::Get=>return auth_response(req,200,crate::replay_visual::status()),
+        "/admin/replay/config" => {
+            if req.method() == &Method::Get {
+                return auth_response(req, 200, crate::replay_visual::status());
+            }
+            if req.method() != &Method::Post {
+                return auth_response(req, 405, json!({"error":"GET or POST required"}));
+            }
+            let Ok(body) = read_limited_body(&mut req, 16 * 1024) else {
+                return auth_response(req, 413, json!({"error":"invalid request size"}));
+            };
+            let patch: crate::replay_visual::ConfigPatch = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return auth_response(req, 400, json!({"error":e.to_string()})),
+            };
+            return match crate::replay_visual::update_config(patch) {
+                Ok(_) => auth_response(req, 200, crate::replay_visual::status()),
+                Err(e) => auth_response(req, 400, json!({"error":e.to_string()})),
+            };
+        }
+        "/admin/replay/archives" => {
+            if req.method() != &Method::Get {
+                return auth_response(req, 405, json!({"error":"GET required"}));
+            }
+            let cfg = crate::replay_visual::current_config();
+            return auth_response(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "items": crate::replay_visual::list_archives(true),
+                    "storage": cfg.as_ref().map(crate::replay_visual::storage_stats),
+                    "config": cfg,
+                }),
+            );
+        }
+        p if p.starts_with("/admin/replay/archives/") => {
+            if req.method() != &Method::Get {
+                return auth_response(req, 405, json!({"error":"GET required"}));
+            }
+            let rest = &p["/admin/replay/archives/".len()..];
+            let Some((id, action)) = rest.split_once('/') else {
+                return auth_response(req, 404, json!({"error":"not found"}));
+            };
+            let Some(reader) = replays::open_admin_archive(id) else {
+                return auth_response(req, 404, json!({"error":"archive not found"}));
+            };
+            if action == "index" {
+                return auth_response(
+                    req,
+                    200,
+                    json!({"header":reader.header,"index":reader.index,"flags":reader.flags}),
+                );
+            }
+            if action == "file" {
+                replays::serve_file_with_reader(req, reader);
+                return;
+            }
+            return auth_response(req, 404, json!({"error":"not found"}));
+        }
+        "/admin/replay/delete" => {
+            if req.method() != &Method::Post && req.method() != &Method::Delete {
+                return auth_response(req, 405, json!({"error":"POST or DELETE required"}));
+            }
+            let Ok(body) = read_limited_body(&mut req, 8192) else {
+                return auth_response(req, 413, json!({"error":"invalid request size"}));
+            };
+            let id = if !body.is_empty() {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["id"].as_str().map(str::to_owned))
+            } else {
+                None
+            }
+            .or_else(|| {
+                let q = query_param(&query, "id");
+                (!q.is_empty()).then_some(q)
+            });
+            let Some(id) = id else {
+                return auth_response(req, 400, json!({"error":"missing archive id"}));
+            };
+            return match crate::replay_visual::delete_archive(&id) {
+                Ok(deleted) => {
+                    let cfg = crate::replay_visual::current_config();
+                    auth_response(
+                        req,
+                        if deleted { 200 } else { 404 },
+                        json!({
+                            "ok": deleted,
+                            "deleted": deleted,
+                            "id": id,
+                            "storage": cfg.as_ref().map(crate::replay_visual::storage_stats),
+                        }),
+                    )
+                }
+                Err(e) => auth_response(req, 400, json!({"error":e.to_string()})),
+            };
+        }
         "/admin/replay/recover" => {
             if req.method() != &Method::Post {
                 return auth_response(req, 405, json!({"error":"POST required"}));
@@ -323,6 +420,39 @@ pub(super) fn serve(
             };
             let payload = profiler::stop_and_export(format);
             text_response(req, 200, format.content_type(), payload);
+            return;
+        }
+        "/admin/hot-reload/config" => {
+            if req.method() == &Method::Get {
+                match admin {
+                    Some(admin) => auth_response(req, 200, admin.hot_reload_status()),
+                    None => auth_response(req, 404, json!({"ok":false,"error":"hot reload unavailable"})),
+                }
+                return;
+            }
+            if req.method() != &Method::Post {
+                auth_response(req, 405, json!({"ok":false,"error":"GET or POST required"}));
+                return;
+            }
+            let Some(admin) = admin else {
+                auth_response(req, 404, json!({"ok":false,"error":"hot reload unavailable"}));
+                return;
+            };
+            let Ok(body) = read_limited_body(&mut req, 16 * 1024) else {
+                auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
+                return;
+            };
+            let patch: HotReloadConfigPatch = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    auth_response(req, 400, json!({"ok":false,"error":e.to_string()}));
+                    return;
+                }
+            };
+            match admin.configure(patch) {
+                Ok(status) => auth_response(req, 200, status),
+                Err(e) => auth_response(req, 500, json!({"ok":false,"error":e.to_string()})),
+            }
             return;
         }
         "/admin/hot-reload/status" => {

@@ -6275,8 +6275,10 @@ impl DmrunApp {
                         time_ds,
                     );
                     workspace_actions = acts;
+                    let overlay_locale = UiLocale::from_code(&self.config.locale);
                     self.launcher.replays.overlay(
                         ctx,
+                        overlay_locale,
                         self.workspace.last_map_rect(),
                         &self.replay,
                         &mut launcher_actions,

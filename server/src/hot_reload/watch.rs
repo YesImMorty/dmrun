@@ -1,6 +1,6 @@
 //! All filesystem traversal and frontend work runs off the world thread.
 use super::sources::{ParseError, Sources};
-use super::{now_epoch_ms, Action, Admin, Batch, Command, Diagnostic};
+use super::{now_epoch_ms, Action, Admin, Batch, Command, Diagnostic, HotReloadConfig};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -133,7 +133,7 @@ impl Watch {
             && p.extension().is_some_and(|e| e == "json")
     }
 
-    fn scan(&mut self, explicit: Option<Vec<String>>, automatic: bool) -> Batch {
+    fn scan(&mut self, explicit: Option<Vec<String>>, automatic: bool, watch_client: bool) -> Batch {
         let had_active_errors = !self.active_errors.is_empty();
         let mut batch = Batch {
             started_at: Some(Instant::now()),
@@ -189,7 +189,7 @@ impl Watch {
             }
         } else {
             self.discover(&self.root.clone(), false, &mut paths);
-            if automatic {
+            if automatic && watch_client {
                 self.discover(&self.client.join("dist"), true, &mut paths);
                 paths.insert(self.client.join("index.html"), Kind::Client);
             }
@@ -197,7 +197,7 @@ impl Watch {
             for p in self.entries.keys() {
                 if !paths.contains_key(p) {
                     let kind = if p.starts_with(&self.client) {
-                        if !automatic {
+                        if !automatic || !watch_client {
                             continue;
                         }
                         Kind::Client
@@ -422,13 +422,14 @@ impl Watch {
 
     pub fn run(
         mut self,
-        interval: Option<Duration>,
+        mut cfg: HotReloadConfig,
         commands: Receiver<Command>,
         world: SyncSender<(Batch, Option<super::Reply>)>,
     ) {
         // Establish the initial baseline before the first interval elapses.
         let mut next = Instant::now();
         loop {
+            let interval = cfg.watch.then(|| Duration::from_millis(cfg.interval_ms.clamp(250, 10_000)));
             let cmd = if interval.is_some() && Instant::now() >= next {
                 None
             } else if interval.is_some() {
@@ -446,7 +447,23 @@ impl Watch {
             let timer = cmd.is_none();
             let (action, reply) = cmd.unwrap_or((Action::Scan(None), None));
             let batch = match action {
-                Action::Scan(paths) => self.scan(paths, timer),
+                Action::Scan(paths) => self.scan(paths, timer, cfg.watch_client),
+                Action::Configure(next_cfg) => {
+                    let turning_on = !cfg.watch && next_cfg.watch;
+                    cfg = next_cfg;
+                    if turning_on {
+                        next = Instant::now();
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(serde_json::json!({
+                            "ok": true,
+                            "watch": cfg.watch,
+                            "interval_ms": cfg.interval_ms,
+                            "watch_client": cfg.watch_client,
+                        }));
+                    }
+                    continue;
+                }
                 Action::Client => Batch {
                     refresh_clients: true,
                     ..Batch::default()
@@ -503,13 +520,13 @@ mod tests {
         retime(&body, 30);
         retime(&dme, 30);
         let mut warm = load_world();
-        assert!(warm.scan(None, true).changed_files.is_empty());
+        assert!(warm.scan(None, true, true).changed_files.is_empty());
         let delayed = load_world();
         std::fs::write(&body, "/world/name = \"next\"\n").unwrap();
         retime(&body, 60);
         retime(&dme, 60);
         for mut watch in [warm, delayed] {
-            let changed = watch.scan(None, true).changed_files;
+            let changed = watch.scan(None, true, true).changed_files;
             assert!(changed.contains("body.dm") && changed.contains("game.dme"), "{changed:?}");
         }
     }
@@ -526,18 +543,18 @@ mod tests {
             crate::compiled_cache::BootHistory::Ready(Default::default()));
         let mut watch = Watch::new(&dme, &files, vec![], sources, serde_json::Value::Null, SystemTime::UNIX_EPOCH);
         watch.client = root.join("no-client");
-        watch.scan(None, true);
+        watch.scan(None, true, true);
         for sub in ["data/spritesheets", "tmp", "icons/data"] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
         for path in ["data/spritesheets/ui.png", "data/spritesheets/atlas.dmi", "tmp/render.dmi", "icons/data/real.dmi"] {
             std::fs::write(root.join(path), [1]).unwrap();
         }
-        let auto = watch.scan(None, true);
+        let auto = watch.scan(None, true, true);
         assert_eq!(auto.assets.into_iter().collect::<Vec<_>>(), ["icons/data/real.dmi"]);
         let path = "data/spritesheets/ui.png";
-        assert!(watch.scan(Some(vec![path.into()]), false).assets.contains(path));
+        assert!(watch.scan(Some(vec![path.into()]), false, true).assets.contains(path));
         std::fs::write(root.join(path), [1, 2]).unwrap();
-        assert!(watch.scan(None, true).assets.is_empty());
+        assert!(watch.scan(None, true, true).assets.is_empty());
     }
 }

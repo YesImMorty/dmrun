@@ -114,10 +114,10 @@ export function configuration(
         : n,
     );
   }
-  function flag(key: keyof Instance) {
+  function flag(key: keyof Instance, labelKey?: string, defaultVal = false) {
     const check = toggle(
-      key === "auto_restart" ? key : "--" + key.replaceAll("_", "-"),
-      Boolean(i[key]),
+      labelKey ?? (key === "auto_restart" ? key : "flag_" + key),
+      Boolean(i[key] ?? defaultVal),
     );
     getters[key] = () => check.querySelector("input")!.checked;
     return check;
@@ -133,7 +133,12 @@ export function configuration(
     );
   }
   const auth = select(["legacy", "pubkey", "email", "email-verify", "sso"], i.auth_mode),
+    hotInterval = select(
+      [250, 500, 1000, 2000, 5000].map((n) => [String(n), n + " ms"] as const),
+      String(i.hot_reload_interval_ms ?? 500),
+    ),
     extra = area(i.extra_args.join("\n"));
+  getters.hot_reload_interval_ms = () => Number(hotInterval.value) || 500;
   const env = stack();
   function envRow(k = "", v = "") {
     const a = input(k), b = input(v);
@@ -169,10 +174,20 @@ export function configuration(
           "hot_reload_watch",
           "no_cache",
           "auto_restart",
-        ] as const).map(flag),
+        ] as const).map((k) => flag(k)),
+      ),
+      row(
+        flag("replay_enabled", "replayEnabled", true),
+        flag("replay_publish", "replayPublish", true),
+        flag("replay_include_chat", "replayIncludeChat", true),
+        flag("replay_include_statpanel", "replayIncludeStatpanel", true),
       ),
       tagField("defines"),
-      grid(field("auth_mode", auth), field("extra_args", extra)),
+      grid(
+        field("auth_mode", auth),
+        field("hotWatchInterval", hotInterval),
+        field("extra_args", extra),
+      ),
       el("h4", "", t("extra_env")),
       env,
       btn("add", () => envRow()),

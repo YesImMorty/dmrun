@@ -4,6 +4,8 @@ import { decodeReplay, streamReplay, FLAG_POV_SINGLE_VIEW } from './replay-forma
 import { ReplayPlayer } from './replay-player.js';
 import { replayHUD } from './replay-ui.js';
 import { PovRecorder } from './replay-recorder.js';
+import { detectDocumentLocale, replayText } from './replay-i18n.js';
+import { normalizeLocale } from './i18n-locales.js';
 import type { MovementFrameDecision } from './movement-telemetry.js';
 import { reloadGamePage } from './exit-confirmation.js';
 import { installCustomSelectObserver } from './custom-select.js';
@@ -64,7 +66,7 @@ import {
   autologin, computerId, connection, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
   onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
   replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel, saveNameToken, serverRebooting, setGameInputMode,
-  setLocale, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, trackWorldEntry,
+  setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, trackWorldEntry,
   whenWorldOpens, type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
 import { $ } from './dom.js';
@@ -896,7 +898,7 @@ class Game extends InGameShellController {
       if (saving) return;
       saving=true;
       try {
-        if (!this.recorder) throw Error('Enable Record local POV in Gameplay settings first.');
+        if (!this.recorder) throw Error(replayText(detectDocumentLocale(document), 'enablePovFirst'));
         const url=URL.createObjectURL(new Blob([await this.recorder.save(performance.now(),assets?.collect)],{type:'application/octet-stream'}));
         const link=document.createElement('a');
         link.href=url;link.download='dmrun-'+Date.now()+'.dmrec';
@@ -1093,6 +1095,7 @@ class Game extends InGameShellController {
         break;
       case 'statpanels':
         this.renderStatPanels(m.panels, m.active);
+        if (this.replayMode) showInitialStatusPanel();
         break;
       case 'pong':
         if (typeof m.ts === 'number' && this.pendingPings.get(m.id) === m.ts) {
@@ -5914,19 +5917,23 @@ let autoCmdSent = false;
 
 installCustomSelectObserver(document);
 
-async function openPlayback(source:File|string) {
-  const close=()=>window.parent.postMessage('replay-close',location.origin);
+async function openPlayback(source:File|string, explicitLocale?:string | null) {
+  const locale = normalizeLocale(explicitLocale || qs.get('locale') || document.documentElement.lang || navigator.language, 'zh-Hans');
+  const close=()=>{
+    if (window.parent !== window) window.parent.postMessage('replay-close',location.origin);
+    else location.href = location.pathname;
+  };
   const fail=(error:unknown)=>{
     const notice=document.createElement('button');
-    notice.style.cssText='position:fixed;inset:30%;z-index:2147483647;background:#17202c;color:white';
-    notice.textContent=String(error)+' · Return to launcher';
+    notice.style.cssText='position:fixed;inset:30%;z-index:2147483647;background:#17202c;color:white;border-radius:12px;border:1px solid #eab77852;padding:16px;cursor:pointer';
+    notice.textContent=String(error)+' · '+replayText(locale, 'returnToLauncher');
     notice.onclick=close;
     document.body.append(notice);
   };
   try {
     const archive=typeof source==='string' ? await streamReplay(source) : await decodeReplay(new Uint8Array(await source.arrayBuffer()));
-    autologin(navigator.language.startsWith('zh')?'zh-Hans':'en');
-    const game=new Game('Replay','en',undefined,true);
+    autologin(locale);
+    const game=new Game(replayText(locale, 'replayTitle'),locale,undefined,true);
     if (archive.flags & FLAG_POV_SINGLE_VIEW) {
       const {assets}=await archive.segment(0);
       if (assets) await restoreClip(assets,game.replayAudio);
@@ -5934,7 +5941,7 @@ async function openPlayback(source:File|string) {
     const hud=replayHUD(document,command=>{
       if (command.action==='close') {hud.dispose();close();}
       void player.control(command).catch(fail);
-    });
+    }, locale);
     const player=new ReplayPlayer(archive,m=>game.onMessage(m),state=>{
       game.replayRate=state.playing ? state.speed : 0;
       hud.update(state);
@@ -5950,16 +5957,19 @@ async function openPlayback(source:File|string) {
   } catch (error) { fail(error); }
 }
 
-if (qs.get('replay')==='1' && window.parent!==window) {
+const replayParam = qs.get('replay');
+if (replayParam==='1' && window.parent!==window) {
   const receive=(e:MessageEvent)=>{
     if (e.origin!==location.origin || e.source!==window.parent) return;
     const source=e.data?.source;
     if (!(source instanceof File) && !(typeof source==='string' && /^\/api\/replays\/[^/]+\/file$/.test(source))) return;
     window.removeEventListener('message',receive);
-    void openPlayback(source);
+    void openPlayback(source, typeof e.data?.locale === 'string' ? e.data.locale : undefined);
   };
   window.addEventListener('message',receive);
   window.parent.postMessage('replay-ready',location.origin);
+} else if (replayParam && /^[A-Za-z0-9._-]+$/.test(replayParam) && replayParam !== '1') {
+  void openPlayback(serverPath(`/api/replays/${encodeURIComponent(replayParam)}/file`));
 } else await startAuth(() => {
   const rejoin = pendingRejoin();
   if (rejoin) {

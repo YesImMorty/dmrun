@@ -130,15 +130,12 @@ impl Vm {
         if matches!(msg, Value::Null) {
             return;
         }
-        let origin=crate::replay_visual::origin(target);
-        let public=target.as_ref()==Some(self.world) || origin.is_some();
-        if crate::replay_visual::recording() && !is_ui_directive && matches!(msg,Value::Text(_)){
-            let text=text::strip_markers(&self.flat(msg)).to_string();
-            let mut item=serde_json::json!({"text":text,"vis":if public{"public"}else{"admin"}});
-            if let Some((x,y,z))=origin.or_else(||target.as_ref().and_then(|id|self.coords(id))){
-                item["x"]=x.into();item["y"]=y.into();item["z"]=z.into();
-            }
-            crate::replay_visual::event("chat",item);
+        let origin = crate::replay_visual::origin(target);
+        let public = target.as_ref() == Some(self.world) || origin.is_some();
+        if crate::replay_visual::recording() && !is_ui_directive && matches!(msg, Value::Text(_)) {
+            let text = text::strip_markers(&self.flat(msg)).to_string();
+            let pos = origin.or_else(|| target.as_ref().and_then(|id| self.coords(id)));
+            crate::replay_visual::record_chat(&text, public, pos);
         }
         let mut clients = Vec::new();
         self.collect_recipients(target, &mut clients, 0);
@@ -341,6 +338,10 @@ impl Vm {
                     }
                     self.emit_preload(&clients, &entries);
                     return;
+                }
+                if kind != "browse" && kind != "link" && crate::replay_visual::recording() {
+                    let pos = origin.or_else(|| target.as_ref().and_then(|id| self.coords(id)));
+                    crate::replay_visual::record_output_directive(arg1, body, public, pos);
                 }
                 for c in clients {
                     let m = match kind {

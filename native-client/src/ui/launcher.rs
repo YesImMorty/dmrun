@@ -1175,7 +1175,7 @@ impl LauncherState {
                     NavSection::Settings => {
                         self.controls(ui, config, gpu_info, locale, &mut actions)
                     }
-                    NavSection::Replays => self.replays.browse(ui, &mut actions),
+                    NavSection::Replays => self.replays.browse(ui, locale, &mut actions),
                     NavSection::Discover => {}
                 },
             );

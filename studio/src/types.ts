@@ -1,3 +1,32 @@
+export interface ReplayConfig {
+  enabled: boolean;
+  dir?: string;
+  mode?: string;
+  record_hz: number;
+  keyframe_secs: number;
+  max_disk_mib: number;
+  max_rounds: number;
+  publish_after_round_end: boolean;
+  include_admin_track?: boolean;
+  include_chat: boolean;
+  include_statpanel: boolean;
+}
+export interface ReplayStorage {
+  dir?: string;
+  archive_count: number;
+  archive_bytes: number;
+  deterministic_count: number;
+  deterministic_bytes: number;
+  pending_count: number;
+  pending_bytes: number;
+  recovered_count: number;
+  recovered_bytes: number;
+  total_bytes: number;
+  max_disk_mib: number;
+  max_rounds: number;
+  disk_total_bytes?: number | null;
+  disk_available_bytes?: number | null;
+}
 export interface ReplayArchive {
   id?: string;
   path?: string;
@@ -14,6 +43,8 @@ export interface ReplayArchive {
   size_bytes?: number;
   download_url?: string;
   watch_url?: string;
+  admin_track?: boolean;
+  published?: boolean;
 }
 export interface LocalReplay extends ReplayArchive {
   path: string;
@@ -69,6 +100,11 @@ export interface Recording {
   bytes?: number;
   size_bytes?: number;
   bytes_written?: number;
+  duration_ms?: number;
+  chat_count?: number;
+  stat_snapshots?: number;
+  config?: ReplayConfig;
+  storage?: ReplayStorage;
 }
 export type Standby = boolean | string | { state?: string; status?: string; ready?: boolean };
 export interface RoundStatus {
@@ -159,6 +195,15 @@ export interface Instance {
   no_cache: boolean;
   hot_reload: boolean;
   hot_reload_watch: boolean;
+  hot_reload_interval_ms?: number;
+  replay_enabled?: boolean;
+  replay_publish?: boolean;
+  replay_include_chat?: boolean;
+  replay_include_statpanel?: boolean;
+  replay_record_hz?: number;
+  replay_keyframe_secs?: number;
+  replay_max_disk_mib?: number;
+  replay_max_rounds?: number;
   defines: string[];
   auth_mode: "legacy" | "pubkey" | "email" | "email-verify" | "sso";
   server_name: string;
@@ -295,10 +340,13 @@ export interface Hit {
 export interface Hot {
   enabled: boolean;
   watch: boolean;
+  watch_client?: boolean;
+  interval_ms?: number | null;
+  configured_interval_ms?: number;
   watched_files: number | string[];
   reload_count: number;
   failed_reload_count: number;
-  last_reload_ms: number;
+  last_reload_ms: number | null;
   last_changed_files: string[];
   recompiled_procs: string[];
   total_procs_reloaded: number;

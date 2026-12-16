@@ -1,7 +1,31 @@
 use super::archive::{Archive, POV_SINGLE_VIEW, Result};
-use crate::protocol::{DecodedView, SessionEvent, ViewAppearances, decode_dmrb_frame};
+use crate::protocol::{DecodedView, SessionEvent, StatPanel, ViewAppearances, decode_dmrb_frame};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+
+fn parse_statpanels(v: &Value) -> Option<(Option<String>, Vec<StatPanel>)> {
+    let arr = v.get("panels")?.as_array()?;
+    let active = v.get("active").and_then(Value::as_str).map(str::to_owned);
+    let mut panels = Vec::new();
+    for p in arr {
+        let name = p
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Status")
+            .to_owned();
+        let mut lines = Vec::new();
+        for row in p.get("lines").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(a) = row.as_array() {
+                let k = a.first().and_then(Value::as_str).unwrap_or("").to_owned();
+                let val = a.get(1).and_then(Value::as_str).unwrap_or("").to_owned();
+                let id = a.get(2).and_then(Value::as_u64);
+                lines.push((k, val, id));
+            }
+        }
+        panels.push(StatPanel { name, lines });
+    }
+    (!panels.is_empty()).then_some((active, panels))
+}
 
 pub const SPEEDS: [f64; 6] = [0.25, 0.5, 1., 2., 4., 8.];
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -23,6 +47,7 @@ struct World {
     chunks: HashMap<(i32, i32, i32), Vec<Value>>,
     mobs: Vec<Value>,
     pov: Option<DecodedView>,
+    statpanels: Option<(Option<String>, Vec<StatPanel>)>,
     wt: f64,
 }
 pub struct Player {
@@ -121,6 +146,15 @@ impl Player {
             }
             if t["mobs"].is_array() {
                 w.mobs = items(&t["mobs"]).cloned().collect();
+            }
+        }
+        if let Some(parsed) = t.get("statpanels").and_then(parse_statpanels) {
+            w.statpanels = Some(parsed.clone());
+            if emit {
+                events.push(SessionEvent::StatPanels {
+                    active: parsed.0,
+                    panels: parsed.1,
+                });
             }
         }
         if emit {
@@ -249,6 +283,11 @@ impl Player {
             },
         );
         out.insert(1, SessionEvent::View(Box::new(v)));
+        if seek {
+            if let Some((active, panels)) = self.world.statpanels.clone() {
+                out.push(SessionEvent::StatPanels { active, panels });
+            }
+        }
         Ok(out)
     }
     pub fn seek(&mut self, t: u32) -> Result<Vec<SessionEvent>> {

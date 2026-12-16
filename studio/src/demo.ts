@@ -137,6 +137,9 @@ function entries(raw: string, json: boolean): ConfigEntry[] {
 const hotDefault: Hot = {
   enabled: true,
   watch: true,
+  watch_client: true,
+  interval_ms: 500,
+  configured_interval_ms: 500,
   watched_files: 148,
   rsc_rev: 12,
   skin_rev: 3,
@@ -259,6 +262,25 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
       skipped: 0, errors: [] };
   }
   if (op === "replays") return [archive];
+  if (/^replay\/(archives|config|delete)$/.test(op)) {
+    const c = (i as unknown as { _rc?: Record<string, unknown> })._rc ??= {
+      enabled: true, record_hz: 5, keyframe_secs: 15, max_disk_mib: 4096, max_rounds: 50,
+      publish_after_round_end: true, include_chat: true, include_statpanel: true,
+    };
+    if (op === "replay/config" && method === "POST") Object.assign(c, b);
+    const storage = { archive_count: 1, archive_bytes: archive.size_bytes, pending_count: 0, pending_bytes: 0,
+      total_bytes: archive.size_bytes, max_disk_mib: c.max_disk_mib, max_rounds: c.max_rounds, disk_available_bytes: 336e9 };
+    return op === "replay/archives" ? { items: [{ ...archive, published: c.publish_after_round_end }], storage, config: c }
+      : op === "replay/delete" ? { deleted: true, id: b.id, storage }
+      : { recording: recording.has(id), ticks: 0, bytes: 0, config: c, storage };
+  }
+  if (op.startsWith("hot-reload/")) {
+    const s = sessions.get(id) ?? (sessions.set(id, { hot: structuredClone(hotDefault), active: false }), sessions.get(id)!);
+    if (op === "hot-reload/config" && method === "POST") Object.assign(s.hot, b);
+    else if (op === "hot-reload/trigger") s.hot.reload_count++;
+    else if (op === "hot-reload/reload-client") s.hot.client_rev++;
+    return { ...s.hot, enabled: i.hot_reload };
+  }
   if (op === "prewarm-next-round") standby.add(id);
   if (op === "replay/start") recording.set(id, Date.now());
   if (op === "replay/stop") recording.delete(id);

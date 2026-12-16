@@ -83,7 +83,7 @@ impl Vm {
         }
         let mut archive = archive.into_inner()?;
         // Hash the immutable archive once. A warm world keeps the same Arc.
-        let asset_hash = if crate::replay_visual::CONFIG.get().is_some_and(|c| c.enabled) {
+        let asset_hash = if crate::replay_visual::is_enabled() {
             use sha2::Digest;
             use std::io::Seek;
             archive.rewind()?;

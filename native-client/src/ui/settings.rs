@@ -1132,9 +1132,15 @@ fn visual_controls(ui: &mut egui::Ui, locale: UiLocale, render: &mut RenderSetti
         &mut render.anti_aliasing,
         [
             (AntiAliasing::Off, off),
-            (AntiAliasing::SharpBilinear, "Sharp bilinear"),
-            (AntiAliasing::XbrLite, "xBR-lite"),
-            (AntiAliasing::Smaa, "SMAA-lite"),
+            (
+                AntiAliasing::SharpBilinear,
+                locale.tr("锐利双线性", "Sharp bilinear"),
+            ),
+            (
+                AntiAliasing::XbrLite,
+                locale.tr("xBR-Lite 像素平滑", "xBR-Lite"),
+            ),
+            (AntiAliasing::Smaa, locale.tr("SMAA 抗锯齿", "SMAA")),
         ],
     );
     ui.collapsing(locale.tr("高级图像设置", "Advanced graphics"), |ui| {
@@ -1151,7 +1157,7 @@ fn visual_controls(ui: &mut egui::Ui, locale: UiLocale, render: &mut RenderSetti
         );
         changed |= choices(
             ui,
-            locale.tr("辉光", "Bloom"),
+            locale.tr("HDR 泛光", "Bloom"),
             &mut render.bloom,
             [
                 (Bloom::Off, off),
@@ -1161,9 +1167,12 @@ fn visual_controls(ui: &mut egui::Ui, locale: UiLocale, render: &mut RenderSetti
         );
         changed |= choices(
             ui,
-            locale.tr("色调映射", "Tone mapping"),
+            locale.tr("电影色调映射", "Tone mapping"),
             &mut render.tonemap,
-            [(Tonemap::Off, off), (Tonemap::Aces, "ACES")],
+            [
+                (Tonemap::Off, off),
+                (Tonemap::Aces, locale.tr("ACES 电影曲线", "ACES Filmic")),
+            ],
         );
         changed |= ui
             .checkbox(
@@ -1172,10 +1181,16 @@ fn visual_controls(ui: &mut egui::Ui, locale: UiLocale, render: &mut RenderSetti
             )
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut render.sharpening, 0.0..=1.0).text("CAS"))
+            .add(
+                egui::Slider::new(&mut render.sharpening, 0.0..=1.0)
+                    .text(locale.tr("CAS 锐化", "CAS Sharpening")),
+            )
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut render.gi_intensity, 0.0..=1.5).text("GI"))
+            .add(
+                egui::Slider::new(&mut render.gi_intensity, 0.0..=1.5)
+                    .text(locale.tr("全局光照强度", "GI Intensity")),
+            )
             .changed();
     });
     if changed {

@@ -356,4 +356,14 @@ browse|浏览…|Browse…|瀏覽…|参照…|찾아보기…|Обзор…|Exa
 pickerUnavailable|本地选择器不可用|Local picker unavailable|本機選取器不可用|選択不可|선택 불가|Недоступно|No disponible
 browseLocalDmm|浏览本地 .dmm…|Browse local .dmm…|瀏覽本機 .dmm…
 switchWorkspace|选择项目文件夹…|Switch project folder…|選擇專案資料夾…
-workspaceSwitched|已切换工作区：{path}|Workspace switched: {path}|已切換工作區：{path}`;
+workspaceSwitched|已切换工作区：{path}|Workspace switched: {path}|已切換工作區：{path}
+flag_lenient|宽松模式|Lenient mode
+flag_fast_init|快速启动|Fast init
+flag_hot_reload|启用热更新|Enable hot reload
+flag_hot_reload_watch|自动监听代码|Auto-watch files
+flag_no_cache|禁用预编译缓存|Disable parse cache
+replayEnabled|自动录制整局|Auto-record rounds
+replayPublish|回合结束公开|Publish to players
+replayIncludeChat|采集聊天|Record chat
+replayIncludeStatpanel|采集状态栏|Record status panel
+hotWatchInterval|轮询间隔|Poll interval`;

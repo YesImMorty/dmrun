@@ -925,8 +925,12 @@ pub fn build_run_command(
     }
     if config.hot_reload_watch {
         cmd.arg("--watch");
+        cmd.arg("--hot-reload-interval")
+            .arg(config.hot_reload_interval_ms.clamp(250, 10_000).to_string());
     } else if config.hot_reload {
         cmd.arg("--hot-reload");
+        cmd.arg("--hot-reload-interval")
+            .arg(config.hot_reload_interval_ms.clamp(250, 10_000).to_string());
     }
     for def in &config.defines {
         let trimmed = def.trim();
@@ -985,6 +989,14 @@ pub fn build_run_command(
     if !config.bind_addr.trim().is_empty() {
         cmd.env("DMRUN_BIND", config.bind_addr.trim());
     }
+    cmd.env("DMRUN_REPLAY_ENABLED", if config.replay_enabled { "1" } else { "0" });
+    cmd.env("DMRUN_REPLAY_PUBLISH", if config.replay_publish { "1" } else { "0" });
+    cmd.env("DMRUN_REPLAY_CHAT", if config.replay_include_chat { "1" } else { "0" });
+    cmd.env("DMRUN_REPLAY_STATPANEL", if config.replay_include_statpanel { "1" } else { "0" });
+    cmd.env("DMRUN_REPLAY_HZ", config.replay_record_hz.clamp(1, 100).to_string());
+    cmd.env("DMRUN_REPLAY_KEYFRAME_SECS", config.replay_keyframe_secs.max(1).to_string());
+    cmd.env("DMRUN_REPLAY_MAX_DISK_MIB", config.replay_max_disk_mib.to_string());
+    cmd.env("DMRUN_REPLAY_MAX_ROUNDS", config.replay_max_rounds.to_string());
     for (k, v) in &config.extra_env {
         if !k.trim().is_empty() {
             cmd.env(k.trim(), v);
@@ -1449,6 +1461,15 @@ mod tests {
             no_cache: true,
             hot_reload: true,
             hot_reload_watch: true,
+            hot_reload_interval_ms: 1000,
+            replay_enabled: true,
+            replay_publish: true,
+            replay_include_chat: true,
+            replay_include_statpanel: true,
+            replay_record_hz: 5,
+            replay_keyframe_secs: 15,
+            replay_max_disk_mib: 4096,
+            replay_max_rounds: 50,
             defines: vec!["CBT".into(), "UNIT_TESTS=0".into()],
             auth_mode: "pubkey".into(),
             server_name: "Nova HRP".into(),

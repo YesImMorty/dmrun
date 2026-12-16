@@ -65,6 +65,9 @@ impl Vm {
         self.stat_for = None;
         let Some((_, panels)) = self.stat_collect.take() else { return };
         let active = self.obj(client).and_then(|o| o.vars.get_sym(crate::interp::sym::STATPANEL)).map(|v| self.flat(v).to_string());
+        if crate::replay_visual::recording() && crate::replay_visual::include_statpanel_enabled() && !panels.is_empty() {
+            crate::replay_visual::record_stat_panels(active.as_deref(), panels.clone());
+        }
         if self.clients.get(&client).is_some_and(|c| c.native.is_some()) {
             let tabs: Vec<String> = panels.iter().map(|(n, _)| n.clone()).collect();
             let active_idx = active

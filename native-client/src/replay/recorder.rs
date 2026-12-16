@@ -102,6 +102,7 @@ impl Record {
 pub struct Recorder {
     ring: VecDeque<Record>,
     bytes: usize,
+    last_stat_key: String,
 }
 /// Detect raw URL-encoded or JSON TGUI/statbrowser IPC messages so they never
 /// pollute replay chat (neither when recording nor when replaying older archives).
@@ -179,6 +180,51 @@ pub(crate) fn extract_replay_chat_messages(control: Option<&str>, text: &str) ->
     vec![text.to_owned()]
 }
 
+pub(crate) fn extract_replay_stat_snapshot(control: Option<&str>, text: &str) -> Option<Value> {
+    let ctrl = control?.trim();
+    let (target, _func) = ctrl.split_once(':')?;
+    let target_lower = target.trim().to_ascii_lowercase();
+    let leaf = target_lower.rsplit('.').next().unwrap_or(&target_lower);
+    if leaf != "statbrowser" {
+        return None;
+    }
+    let decoded = crate::ui::workspace::decode_callback_json(text);
+    let val: Value = serde_json::from_str(&decoded).ok()?;
+    let list = if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else {
+        std::slice::from_ref(&val)
+    };
+    let mut lines: Vec<(String, String, Option<u64>)> = Vec::new();
+    for item in list {
+        if item.get("type").and_then(Value::as_str) != Some("update_stat") {
+            continue;
+        }
+        let Some(payload) = item.get("payload") else {
+            continue;
+        };
+        for field in ["global_data", "other_str"] {
+            if let Some(arr) = payload.get(field).and_then(Value::as_array) {
+                crate::ui::workspace::append_statbrowser_entries(arr, &mut lines);
+            }
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let wire_lines: Vec<Value> = lines
+        .into_iter()
+        .map(|(k, v, id)| match id {
+            Some(i) => json!([k, v, i]),
+            None => json!([k, v]),
+        })
+        .collect();
+    Some(json!({
+        "active": "Status",
+        "panels": [{"name": "Status", "lines": wire_lines}]
+    }))
+}
+
 impl Recorder {
     fn push_value(&mut self, ms: u64, kind: &'static str, value: &Value) -> Result<()> {
         let raw = serde_json::to_vec(value)?;
@@ -195,12 +241,43 @@ impl Recorder {
         self.trim(ms);
         Ok(())
     }
+    fn push_statpanels(&mut self, ms: u64, snap: Value) -> Result<()> {
+        let key = snap.to_string();
+        if key == self.last_stat_key {
+            return Ok(());
+        }
+        self.last_stat_key = key;
+        self.push_value(ms, "statpanels", &snap)
+    }
     pub fn push(&mut self, ms: u64, event: &SessionEvent) -> Result<()> {
         if let SessionEvent::ChatOutput { control, text } = event {
+            if let Some(stat) = extract_replay_stat_snapshot(control.as_deref(), text) {
+                return self.push_statpanels(ms, stat);
+            }
             for msg in extract_replay_chat_messages(control.as_deref(), text) {
                 self.push_value(ms, "chat", &json!({"text": msg}))?;
             }
             return Ok(());
+        }
+        if let SessionEvent::StatPanels { active, panels } = event {
+            if panels.is_empty() {
+                return Ok(());
+            }
+            let wire_panels: Vec<Value> = panels
+                .iter()
+                .map(|p| {
+                    let lines: Vec<Value> = p
+                        .lines
+                        .iter()
+                        .map(|(k, v, id)| match id {
+                            Some(i) => json!([k, v, i]),
+                            None => json!([k, v]),
+                        })
+                        .collect();
+                    json!({"name": p.name, "lines": lines})
+                })
+                .collect();
+            return self.push_statpanels(ms, json!({"active": active, "panels": wire_panels}));
         }
         let (kind, value) = match event {
             SessionEvent::PovKeyframe(packet) => (
@@ -246,6 +323,7 @@ impl Recorder {
         // entire ring as JSON can take gigabytes in a sprite-heavy world.
         let mut entries = self.ring.iter().peekable();
         let mut wt = 0.;
+        let mut latest_stat: Option<Value> = None;
         let groups = std::iter::from_fn(move || {
             let n = (entries.peek()?.ms - start) / 50;
             Some((|| -> Result<Value> {
@@ -271,11 +349,20 @@ impl Recorder {
                         .unwrap_or(n as f64 * 0.5);
                         t["wt"] = json!(wt);
                         t[item.kind] = value;
+                    } else if item.kind == "statpanels" {
+                        latest_stat = Some(value.clone());
+                        t["statpanels"] = value;
                     } else {
                         t[item.kind].as_array_mut().unwrap().push(value);
                     }
                 }
-                let mut body = json!({"keyframe":!t["pov_view"].is_null()||!t["pov_dmrb_b64"].is_null(),"world_time_start":t["wt"]});
+                let is_key = !t["pov_view"].is_null() || !t["pov_dmrb_b64"].is_null();
+                if is_key && t.get("statpanels").is_none() {
+                    if let Some(stat) = latest_stat.as_ref() {
+                        t["statpanels"] = stat.clone();
+                    }
+                }
+                let mut body = json!({"keyframe":is_key,"world_time_start":t["wt"]});
                 body["ticks"] = Value::Array(vec![t]);
                 Ok(body)
             })())

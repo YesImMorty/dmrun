@@ -46,6 +46,26 @@ fn default_stopped() -> String {
     "stopped".to_string()
 }
 
+fn default_hot_reload_interval_ms() -> u64 {
+    1000
+}
+
+fn default_replay_hz() -> u32 {
+    5
+}
+
+fn default_replay_keyframe_secs() -> u32 {
+    15
+}
+
+fn default_replay_max_disk_mib() -> u64 {
+    4096
+}
+
+fn default_replay_max_rounds() -> u32 {
+    50
+}
+
 fn default_pending() -> String {
     "pending".to_string()
 }
@@ -83,10 +103,28 @@ pub struct InstanceConfig {
     pub fast_init: bool,
     #[serde(default)]
     pub no_cache: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub hot_reload: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub hot_reload_watch: bool,
+    #[serde(default = "default_hot_reload_interval_ms")]
+    pub hot_reload_interval_ms: u64,
+    #[serde(default = "default_true")]
+    pub replay_enabled: bool,
+    #[serde(default = "default_true")]
+    pub replay_publish: bool,
+    #[serde(default = "default_true")]
+    pub replay_include_chat: bool,
+    #[serde(default = "default_true")]
+    pub replay_include_statpanel: bool,
+    #[serde(default = "default_replay_hz")]
+    pub replay_record_hz: u32,
+    #[serde(default = "default_replay_keyframe_secs")]
+    pub replay_keyframe_secs: u32,
+    #[serde(default = "default_replay_max_disk_mib")]
+    pub replay_max_disk_mib: u64,
+    #[serde(default = "default_replay_max_rounds")]
+    pub replay_max_rounds: u32,
     #[serde(default)]
     pub defines: Vec<String>,
     #[serde(default = "default_auth_mode")]
@@ -315,6 +353,24 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub hot_reload_watch: Option<bool>,
     #[serde(default)]
+    pub hot_reload_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub replay_enabled: Option<bool>,
+    #[serde(default)]
+    pub replay_publish: Option<bool>,
+    #[serde(default)]
+    pub replay_include_chat: Option<bool>,
+    #[serde(default)]
+    pub replay_include_statpanel: Option<bool>,
+    #[serde(default)]
+    pub replay_record_hz: Option<u32>,
+    #[serde(default)]
+    pub replay_keyframe_secs: Option<u32>,
+    #[serde(default)]
+    pub replay_max_disk_mib: Option<u64>,
+    #[serde(default)]
+    pub replay_max_rounds: Option<u32>,
+    #[serde(default)]
     pub defines: Option<Vec<String>>,
     #[serde(default)]
     pub auth_mode: Option<String>,
@@ -364,6 +420,15 @@ pub struct UpdateInstanceRequest {
     pub no_cache: Option<bool>,
     pub hot_reload: Option<bool>,
     pub hot_reload_watch: Option<bool>,
+    pub hot_reload_interval_ms: Option<u64>,
+    pub replay_enabled: Option<bool>,
+    pub replay_publish: Option<bool>,
+    pub replay_include_chat: Option<bool>,
+    pub replay_include_statpanel: Option<bool>,
+    pub replay_record_hz: Option<u32>,
+    pub replay_keyframe_secs: Option<u32>,
+    pub replay_max_disk_mib: Option<u64>,
+    pub replay_max_rounds: Option<u32>,
     pub defines: Option<Vec<String>>,
     pub auth_mode: Option<String>,
     pub server_name: Option<String>,
@@ -716,8 +781,30 @@ impl Store {
             lenient: req.lenient.unwrap_or(true),
             fast_init: req.fast_init.unwrap_or(true),
             no_cache: req.no_cache.unwrap_or(false),
-            hot_reload: req.hot_reload.unwrap_or(false),
-            hot_reload_watch: req.hot_reload_watch.unwrap_or(false),
+            hot_reload: req.hot_reload.unwrap_or(true),
+            hot_reload_watch: req.hot_reload_watch.unwrap_or(true),
+            hot_reload_interval_ms: req
+                .hot_reload_interval_ms
+                .unwrap_or_else(default_hot_reload_interval_ms)
+                .clamp(250, 10_000),
+            replay_enabled: req.replay_enabled.unwrap_or(true),
+            replay_publish: req.replay_publish.unwrap_or(true),
+            replay_include_chat: req.replay_include_chat.unwrap_or(true),
+            replay_include_statpanel: req.replay_include_statpanel.unwrap_or(true),
+            replay_record_hz: req
+                .replay_record_hz
+                .unwrap_or_else(default_replay_hz)
+                .clamp(1, 100),
+            replay_keyframe_secs: req
+                .replay_keyframe_secs
+                .unwrap_or_else(default_replay_keyframe_secs)
+                .max(1),
+            replay_max_disk_mib: req
+                .replay_max_disk_mib
+                .unwrap_or_else(default_replay_max_disk_mib),
+            replay_max_rounds: req
+                .replay_max_rounds
+                .unwrap_or_else(default_replay_max_rounds),
             defines: req.defines.unwrap_or_default(),
             auth_mode,
             server_name: req.server_name.unwrap_or_default(),
@@ -850,6 +937,33 @@ impl Store {
         }
         if let Some(v) = patch.hot_reload_watch {
             rec.config.hot_reload_watch = v;
+        }
+        if let Some(v) = patch.hot_reload_interval_ms {
+            rec.config.hot_reload_interval_ms = v.clamp(250, 10_000);
+        }
+        if let Some(v) = patch.replay_enabled {
+            rec.config.replay_enabled = v;
+        }
+        if let Some(v) = patch.replay_publish {
+            rec.config.replay_publish = v;
+        }
+        if let Some(v) = patch.replay_include_chat {
+            rec.config.replay_include_chat = v;
+        }
+        if let Some(v) = patch.replay_include_statpanel {
+            rec.config.replay_include_statpanel = v;
+        }
+        if let Some(v) = patch.replay_record_hz {
+            rec.config.replay_record_hz = v.clamp(1, 100);
+        }
+        if let Some(v) = patch.replay_keyframe_secs {
+            rec.config.replay_keyframe_secs = v.max(1);
+        }
+        if let Some(v) = patch.replay_max_disk_mib {
+            rec.config.replay_max_disk_mib = v;
+        }
+        if let Some(v) = patch.replay_max_rounds {
+            rec.config.replay_max_rounds = v;
         }
         if let Some(defines) = patch.defines {
             rec.config.defines = defines;

@@ -1,5 +1,5 @@
 import type { ServerMsg, ViewMsg } from './protocol.js';
-import { encodeReplay, FLAG_POV_SINGLE_VIEW, type ReplayAssets, type ReplaySegmentBody, type ReplayTick } from './replay-format.js';
+import { encodeReplay, FLAG_POV_SINGLE_VIEW, type ReplayAssets, type ReplaySegmentBody, type ReplayStatSnapshot, type ReplayTick } from './replay-format.js';
 import { deflateSync, inflateSync } from 'fflate';
 
 const utf8 = new TextEncoder(), decoder = new TextDecoder();
@@ -22,6 +22,60 @@ export function isRawTguiIpcPayload(text: string): boolean {
       || lower.includes('"type":"stat/');
   }
   return false;
+}
+
+function appendStatbrowserEntries(arr: unknown[], lines: [string, string, number?][]) {
+  for (const item of arr) {
+    if (typeof item === 'string') {
+      const idx = item.indexOf(':');
+      if (idx > 0 && idx < 48) {
+        lines.push([item.slice(0, idx + 1).trim(), item.slice(idx + 1).trim()]);
+      } else if (item.trim()) {
+        lines.push(['', item.trim()]);
+      }
+    } else if (Array.isArray(item)) {
+      if (item[0] === 'same_line' && typeof item[1] === 'string' && lines.length) {
+        lines[lines.length - 1][1] = `${lines[lines.length - 1][1]} ${item[1]}`.trim();
+      } else if (item.length >= 2) {
+        const label = String(item[0] ?? '').trim();
+        const val = String(item[1] ?? '').trim();
+        if (label || val) lines.push([label, val]);
+      } else if (item.length === 1 && item[0] != null) {
+        const s = String(item[0]).trim();
+        if (s) lines.push(['', s]);
+      }
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>;
+      const label = String(obj.name ?? obj.label ?? '').trim();
+      const val = String(obj.value ?? obj.text ?? '').trim();
+      if (label || val) lines.push([label, val]);
+    }
+  }
+}
+
+export function extractReplayStatSnapshot(control: string | undefined, text: string): ReplayStatSnapshot | null {
+  const ctrl = (control ?? '').trim();
+  const colon = ctrl.indexOf(':');
+  if (colon < 0) return null;
+  const target = ctrl.slice(0, colon).trim().toLowerCase();
+  const leaf = target.split('.').pop() ?? target;
+  if (leaf !== 'statbrowser') return null;
+  try {
+    const decoded = decodeURIComponent(text.replace(/\+/g, ' '));
+    const parsed = JSON.parse(decoded);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    const lines: [string, string, number?][] = [];
+    for (const item of list) {
+      if (item?.type !== 'update_stat' || !item.payload || typeof item.payload !== 'object') continue;
+      const payload = item.payload as Record<string, unknown>;
+      if (Array.isArray(payload.global_data)) appendStatbrowserEntries(payload.global_data, lines);
+      if (Array.isArray(payload.other_str)) appendStatbrowserEntries(payload.other_str, lines);
+    }
+    if (!lines.length) return null;
+    return { active: 'Status', panels: [{ name: 'Status', lines }] };
+  } catch {
+    return null;
+  }
 }
 
 export function extractReplayChatMessages(control: string | undefined, text: string): string[] {
@@ -72,35 +126,54 @@ export class PovRecorder {
   private entries:{at:number;bytes:Uint8Array;view:boolean;size:number}[]=[];
   private used=0;
   private latest?:{tl:number;cx:number;cy:number;cz:number};
+  private lastStatKey='';
   constructor(readonly capacity=32<<20, readonly duration=180_000) {}
   get byteLength() { return this.used; }
-  clear() {this.entries=[];this.used=0;this.latest=undefined;}
+  clear() {this.entries=[];this.used=0;this.latest=undefined;this.lastStatKey='';}
+  private pushEntry(at:number, payload:unknown, view:boolean) {
+    const raw = utf8.encode(JSON.stringify(payload));
+    const bytes = deflateSync(raw,{level:1});
+    this.entries.push({at,bytes,view,size:raw.length});
+    this.used+=bytes.length;
+    while (this.entries.length && (this.used>this.capacity || at-this.entries[0].at>this.duration || !this.entries[0].view)) {
+      this.used-=this.entries.shift()!.bytes.length;
+    }
+  }
   record(m:ServerMsg, at=performance.now()) {
-    if (m.t!=='view' && m.t!=='output' && m.t!=='msg' && m.t!=='sound' && m.t!=='flick') return;
+    if (m.t!=='view' && m.t!=='output' && m.t!=='msg' && m.t!=='sound' && m.t!=='flick' && m.t!=='statpanels') return;
+    if (m.t==='statpanels') {
+      if (!this.latest) return;
+      const snap: ReplayStatSnapshot = { active: m.active, panels: m.panels };
+      const key = JSON.stringify(snap);
+      if (key === this.lastStatKey) return;
+      this.lastStatKey = key;
+      this.pushEntry(at, { t: 'statpanels', active: m.active, panels: m.panels }, false);
+      return;
+    }
     if (m.t==='output' || m.t==='msg') {
+      if (m.t==='output') {
+        const stat = extractReplayStatSnapshot(m.control, m.text);
+        if (stat) {
+          if (!this.latest) return;
+          const key = JSON.stringify(stat);
+          if (key !== this.lastStatKey) {
+            this.lastStatKey = key;
+            this.pushEntry(at, { t: 'statpanels', active: stat.active ?? null, panels: stat.panels }, false);
+          }
+          return;
+        }
+      }
       const chat = extractReplayChatMessages(m.t==='output' ? m.control : undefined, m.text);
       if (!chat.length) return;
       if (!this.latest) return;
       for (const text of chat) {
-        const raw = utf8.encode(JSON.stringify({ t: 'msg', text }));
-        const bytes = deflateSync(raw,{level:1});
-        this.entries.push({at,bytes,view:false,size:raw.length});
-        this.used+=bytes.length;
-      }
-      while (this.entries.length && (this.used>this.capacity || at-this.entries[0].at>this.duration || !this.entries[0].view)) {
-        this.used-=this.entries.shift()!.bytes.length;
+        this.pushEntry(at, { t: 'msg', text }, false);
       }
       return;
     }
     if (m.t==='view') this.latest={tl:m.tl ?? .5,cx:m.cx,cy:m.cy,cz:m.cz ?? 1};
     if (!this.latest) return;
-    const raw = utf8.encode(JSON.stringify(m));
-    const bytes = deflateSync(raw,{level:1});
-    this.entries.push({at,bytes,view:m.t==='view',size:raw.length});
-    this.used+=bytes.length;
-    while (this.entries.length && (this.used>this.capacity || at-this.entries[0].at>this.duration || !this.entries[0].view)) {
-      this.used-=this.entries.shift()!.bytes.length;
-    }
+    this.pushEntry(at, m, m.t==='view');
   }
   async save(now=performance.now(), collect?:(icons:Set<string>, sounds:Set<string>)=>ReplayAssets) {
     const entries=this.entries.filter(e=>now-e.at<=this.duration);
@@ -122,6 +195,7 @@ export class PovRecorder {
     }
     async function* segments():AsyncGenerator<ReplaySegmentBody> {
       let body:ReplaySegmentBody | undefined, current:ReplayTick | undefined, size=0;
+      let latestStat: ReplayStatSnapshot | undefined;
       for (const e of entries.slice(first)) {
         const tick=Math.round((e.at-entries[first].at)/PERIOD);
         const m=JSON.parse(decoder.decode(inflateSync(e.bytes))) as ServerMsg;
@@ -133,6 +207,7 @@ export class PovRecorder {
               await new Promise(resolve=>setTimeout(resolve,0));
             }
             body={keyframe:true,world_time_start:current.wt,ticks:[],assets:body?undefined:collect?.(paths,sounds)};
+            if (latestStat) current.statpanels = latestStat;
             size=0;
           }
           body.ticks.push(current);
@@ -143,6 +218,10 @@ export class PovRecorder {
           current.wt=m.wt ?? current.wt;
           if (body!.ticks.length===1) body!.world_time_start=current.wt;
         } else if (m.t==='msg'||m.t==='output') (current.chat??=[]).push({text:m.text});
+        else if (m.t==='statpanels') {
+          latestStat = { active: m.active, panels: m.panels };
+          current.statpanels = latestStat;
+        }
         else if (m.t==='sound') (current.sounds??=[]).push(m);
         else if (m.t==='flick') (current.flicks??=[]).push(m);
       }

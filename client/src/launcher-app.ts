@@ -473,6 +473,9 @@ export class LauncherApp {
           address: data.address.trim(),
           title: typeof data.title === 'string' ? data.title : undefined,
         });
+      } else if (data.type === 'dmrun-studio-open-replay' && typeof data.url === 'string' && data.url.trim()) {
+        const assetBase = typeof data.assetBase === 'string' && data.assetBase.trim() ? data.assetBase.trim() : undefined;
+        this.adapter.openReplay?.(data.url.trim(), assetBase);
       } else if (data.type === 'dmrun:open-native-game') {
         if (this.adapter.mode !== 'native') return;
         if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;
@@ -2270,7 +2273,7 @@ export class LauncherApp {
 
     const wrap = this.doc.createElement('div');
     wrap.className = 'dm-lwrap';
-    if (this.tab === 'replays') replayBrowser(wrap,this.adapter);
+    if (this.tab === 'replays') replayBrowser(wrap, this.adapter, this.locale);
     else if (this.adapter.mode === 'web') {
       if (this.tab === 'download') this.renderWebDownloadTab(wrap);
       else this.renderWebFeaturesTab(wrap);

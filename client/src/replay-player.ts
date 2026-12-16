@@ -1,7 +1,7 @@
 import { DmrbDecoder, type ViewMsg, type ServerMsg, type Atom } from './protocol.js';
 import { inflateFrame } from './socket.js';
 import { applyRows, applyPoses, ViewAppearances } from './view-delta.js';
-import { FLAG_POV_SINGLE_VIEW, type ReplayArchive, type ReplayTick, type ReplayMob, type ReplayMarker } from './replay-format.js';
+import { FLAG_POV_SINGLE_VIEW, type ReplayArchive, type ReplayTick, type ReplayMob, type ReplayMarker, type ReplayStatSnapshot } from './replay-format.js';
 import { isRawTguiIpcPayload } from './replay-recorder.js';
 
 export const speeds = [.25,.5,1,2,4,8];
@@ -10,6 +10,7 @@ export type ReplayCommand = {action:ReplayAction; tick?:number; delta?:number; s
 export interface ReplayState {
   tick:number; first:number; last:number; playing:boolean; speed:number; z:number; max_z:number;
   mobs:ReplayMob[]; follow?:number; pov:boolean; markers:ReplayMarker[]; chat:{tick:number;text:string}[];
+  statpanels?:ReplayStatSnapshot;
 }
 function visible(value:unknown) {
   const v = value as {vis?:string | number; admin?:boolean};
@@ -106,6 +107,8 @@ export class ReplayPlayer {
     let dirty=rebuild;
     let world = rebuild ? new ReplayWorld(s.pov) : this.world;
     const chat = rebuild ? [] : [...s.chat];
+    let statpanels = rebuild ? undefined : s.statpanels;
+    let statDirty = false;
     const events:ServerMsg[]=[];
     this.busy=true;
     try {
@@ -121,6 +124,10 @@ export class ReplayPlayer {
           if (!rebuild && t.tick<=s.tick) continue;
           world.apply(t);
           dirty=true;
+          if (t.statpanels?.panels?.length) {
+            statpanels = t.statpanels;
+            statDirty = true;
+          }
           for (const m of t.chat ?? []) if (visible(m)) {
             const text = String(typeof m==='string'?m:m.text ?? '');
             if (isRawTguiIpcPayload(text)) continue;
@@ -137,10 +144,14 @@ export class ReplayPlayer {
       this.cursor=cursor;
       this.world=world;
       s.chat=chat.slice(-500);
+      s.statpanels=statpanels;
       s.tick=tick;
       if (tick===s.last) s.playing=false;
       if (dirty) this.draw();
       else this.changed(s);
+      if (statDirty && statpanels) {
+        events.unshift({t:'statpanels',active:statpanels.active ?? null,panels:statpanels.panels});
+      }
       for (const event of events) this.emit(event);
     } finally { if (generation===this.generation) this.busy=false; }
   }

@@ -822,6 +822,7 @@ export class NativeShell extends InGameShellController {
     this.locale = normalized;
     setLocale(normalized);
     this.doc.documentElement.lang = normalized;
+    this.replay?.setLocale(normalized);
     const dict = resolveLocaleDict(NATIVE_STRINGS, normalized);
     for (const node of this.doc.querySelectorAll<HTMLElement>('[data-native-i18n]')) {
       const key = node.dataset.nativeI18n as NativeTextKey | undefined;
@@ -891,7 +892,7 @@ export class NativeShell extends InGameShellController {
       case 'server_replays': {
         this.recordings[msg.t]=msg.replays;
         const list=this.maybeEl('dm-replay-list');
-        if (list && this.launcher) showArchiveList(list,this.launcher.adapter,[...this.recordings.local_replays,...this.recordings.server_replays]);
+        if (list && this.launcher) showArchiveList(list,this.launcher.adapter,[...this.recordings.local_replays,...this.recordings.server_replays],this.locale);
         return;
       }
       case 'replay_state': {
@@ -916,13 +917,14 @@ export class NativeShell extends InGameShellController {
         const z=data.z ?? ('camera' in data ? data.camera?.[2] : undefined) ?? 1;
         this.playback={
           first:0,last:0,tick:0,playing:false,speed:1,pov:false,mobs:[],markers:[],
-          chat:this.playback?.chat ?? [], ...data,z,max_z:data.max_z ?? Math.max(2,z+1)
+          chat:this.playback?.chat ?? [], statpanels:this.playback?.statpanels,
+          ...data,z,max_z:data.max_z ?? Math.max(2,z+1)
         };
         this.replay ??= replayHUD(this.doc,c=>{
           const payload=c.action==='pan' ? {...c,action:'camera'} : c.action==='follow' ? {action:'follow',id:c.mob_id} : c;
           this.send({t:'native_action',action:'replay_control',payload});
           if (c.action==='close') {this.replay?.dispose();this.replay=this.playback=undefined;}
-        });
+        }, this.locale);
         this.replay.update(this.playback);
         return;
       }
@@ -1042,6 +1044,10 @@ export class NativeShell extends InGameShellController {
       }
       case 'statpanels':
         this.renderStatPanels(msg.panels, msg.active);
+        if (this.playback) {
+          this.playback.statpanels = { active: msg.active, panels: msg.panels };
+          this.replay?.update(this.playback);
+        }
         return;
       case 'verbs':
         this.renderVerbs(msg.list);

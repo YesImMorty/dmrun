@@ -22,6 +22,7 @@ impl DmrunApp {
         }
     }
     pub(super) fn replay_action(&mut self, a: &str, p: &Value) {
+        let locale = crate::ui::i18n::UiLocale::from_code(&self.config.locale);
         let mut reply = json!({});
         match a {
             "list_local_replays" => reply["files"] = json!(recorder::list()),
@@ -38,7 +39,10 @@ impl DmrunApp {
                 if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(base) {
                     self.replay.fetch(ep.http_base);
                 } else {
-                    reply["message"] = json!("Enter a DMRun server address");
+                    reply["message"] = json!(locale.tr(
+                        "请输入有效的 DMRun 服务器地址",
+                        "Enter a DMRun server address",
+                    ));
                 }
             }
             "toggle_pov_recorder" => self
@@ -50,7 +54,10 @@ impl DmrunApp {
                     now,
                     self.active_endpoint.as_ref().map(|ep| ep.http_base.clone()),
                 ) {
-                    reply["message"] = json!("POV recording is off or busy");
+                    reply["message"] = json!(locale.tr(
+                        "本地视角录制未开启或正在保存中",
+                        "POV recording is off or busy",
+                    ));
                 }
             }
             "open_replay_file" => {
@@ -84,9 +91,12 @@ impl DmrunApp {
                         return;
                     }
                     self.replay.playback = Some(Playback::open(path.to_owned(), assets));
-                    reply["message"] = json!("Opening replay…");
+                    reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
                 } else {
-                    reply["message"] = json!("Choose a .dmrec file or replay URL");
+                    reply["message"] = json!(locale.tr(
+                        "请选择 .dmrec 回放文件或有效回放链接",
+                        "Choose a .dmrec file or replay URL",
+                    ));
                 }
             }
             "replay_control" => {
@@ -142,15 +152,20 @@ impl DmrunApp {
                     self.workspace.reset_for_connection(title.clone());
                     self.camera = CameraFollow::new(self.config.render.smooth_camera);
                     let mut remote_base = None;
+                    let locale = crate::ui::i18n::UiLocale::from_code(&self.config.locale);
+                    let replay_label = locale.tr("回放", "Replay");
                     if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(&base) {
                         remote_base = Some(ep.http_base.clone());
                         self.assets.attach_endpoint(self.rt.handle(), ep.clone());
                         self.audio.attach_endpoint(self.rt.handle(), ep);
                     } else {
-                        self.replay_reply(json!({"message":"No asset server in archive. Reopen with the original server address to load sprites and audio."}));
+                        self.replay_reply(json!({"message": locale.tr(
+                            "回放存档中未包含资源服务器地址，请附带原服务器地址重新打开以加载贴图与音频。",
+                            "No asset server in archive. Reopen with the original server address to load sprites and audio.",
+                        )}));
                     }
                     self.screen = AppScreen::Workspace;
-                    self.workspace.connection_status = "Replay".into();
+                    self.workspace.connection_status = replay_label.into();
                     self.workspace.connected = true;
                     self.pending_viewport_config = Some(self.effective_viewport_config());
                     self.swapchain_dirty = true;
@@ -160,7 +175,7 @@ impl DmrunApp {
                         bridge.send_init(
                             &base,
                             &title,
-                            "Replay",
+                            replay_label,
                             &self.config.locale,
                             env!("CARGO_PKG_VERSION"),
                         );

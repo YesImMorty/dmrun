@@ -176,6 +176,7 @@ impl Runtime {
                 SessionEvent::View(_)
                     | SessionEvent::Sound(_)
                     | SessionEvent::ChatOutput { .. }
+                    | SessionEvent::StatPanels { .. }
                     | SessionEvent::Flick(_)
             ) {
                 if tx.try_send(Capture::Event(ms, e.clone())).is_err() {

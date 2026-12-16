@@ -721,8 +721,60 @@ fn dispatch_instance_api(
         (Method::Get, ["replay", "status"]) => {
             state.operator.proxy_round(id, "GET", "/admin/replay/status", None)
         }
+        (Method::Get, ["replay", "config"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/replay/config", None)
+        }
+        (Method::Get, ["replay", "archives"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/replay/archives", None)
+        }
+        (Method::Get, ["replay", "archives", rid, action @ ("file" | "index")]) => {
+            if rid.is_empty()
+                || rid.len() > 160
+                || !rid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || rid.contains("..")
+            {
+                return StudioResponse::error(400, "invalid archive ID");
+            }
+            state.operator.proxy_round(
+                id,
+                "GET",
+                &format!("/admin/replay/archives/{rid}/{action}"),
+                None,
+            )
+        }
+        (Method::Delete, ["replay", "archives", rid]) => {
+            if rid.is_empty()
+                || rid.len() > 160
+                || !rid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || rid.contains("..")
+            {
+                return StudioResponse::error(400, "invalid archive ID");
+            }
+            let body = json!({"id": rid});
+            state.operator.proxy_round(id, "POST", "/admin/replay/delete", Some(&body))
+        }
         (Method::Get, ["replays"]) => {
             state.operator.proxy_round(id, "GET", "/api/replays", None)
+        }
+        (Method::Get, ["hot-reload", "status"] | ["hot-reload", "config"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/hot-reload/status", None)
+        }
+        (Method::Post, ["hot-reload", "config"]) => {
+            let body: Option<serde_json::Value> = match parse_optional_json_body(req, 16 * 1024) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            state.operator.proxy_round(id, "POST", "/admin/hot-reload/config", body.as_ref())
+        }
+        (Method::Post, ["hot-reload", "trigger"] | ["hot-reload", "reload"]) => {
+            let body: Option<serde_json::Value> = match parse_optional_json_body(req, 16 * 1024) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            state.operator.proxy_round(id, "POST", "/admin/reload", body.as_ref())
+        }
+        (Method::Post, ["hot-reload", "reload-client"]) => {
+            state.operator.proxy_round(id, "POST", "/admin/reload-client", None)
         }
         (Method::Get, ["incidents"]) => {
             state.operator.proxy_round(id, "GET", "/admin/incidents", None)
@@ -736,13 +788,15 @@ fn dispatch_instance_api(
             }
             state.operator.proxy_round(id, "GET", &format!("/admin/incidents/{incident}"), None)
         }
-        (Method::Post, ["replay", "start" | "stop" | "bookmark" | "recover"]
+        (Method::Post, ["replay", "start" | "stop" | "bookmark" | "recover" | "config" | "delete"]
             | ["incidents", "capture"] | ["prewarm-next-round"]) => {
             let endpoint = match sub {
                 ["replay", "start"] => "/admin/replay/start",
                 ["replay", "stop"] => "/admin/replay/stop",
                 ["replay", "bookmark"] => "/admin/replay/bookmark",
                 ["replay", "recover"] => "/admin/replay/recover",
+                ["replay", "config"] => "/admin/replay/config",
+                ["replay", "delete"] => "/admin/replay/delete",
                 ["incidents", "capture"] => "/admin/incidents/capture",
                 _ => "/admin/prewarm-next-round",
             };
@@ -752,7 +806,9 @@ fn dispatch_instance_api(
             };
             state.operator.proxy_round(id, "POST", endpoint, body.as_ref())
         }
-        (_, ["replay", "status" | "start" | "stop" | "bookmark" | "recover"]
+        (_, ["replay", "status" | "start" | "stop" | "bookmark" | "recover" | "config" | "delete" | "archives"]
+            | ["replay", "archives", ..]
+            | ["hot-reload", ..]
             | ["incidents"] | ["incidents", _] | ["prewarm-next-round"] | ["replays"]) => {
             StudioResponse::error(405, "method not allowed")
         }

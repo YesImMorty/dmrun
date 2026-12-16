@@ -199,9 +199,43 @@ const COPY = {
     scaleFit: '适应窗口',
     scaleInteger: '整数像素',
     scalePixel: '原始像素',
-    tipMapScaling: '控制游戏视口缩放方式：适应窗口按比例铺满，整数像素锁定整数倍清晰点阵，原始像素按 1:1 逻辑像素显示。',
+    scaleStretch: '拉伸填满',
+    tipMapScaling: '控制游戏视口缩放方式：适应窗口按比例铺满，整数像素锁定整数倍清晰点阵，原始像素按 1:1 逻辑像素显示，拉伸填满忽略比例铺满画布。',
     antiAliasing: '像素抗锯齿',
-    tipAntiAliasing: '对地图与精灵纹理启用线性滤波平滑边缘；关闭时保持锐利的邻近像素采样。',
+    aaOff: '关闭',
+    aaSmaa: 'SMAA 抗锯齿',
+    aaSharpBilinear: '锐利双线性',
+    aaXbrLite: 'xBR-Lite 像素平滑',
+    tipAntiAliasing: '选择像素放大与抗锯齿算法：关闭保持锐利点阵，SMAA 平滑边缘，锐利双线性兼顾清晰度，xBR-Lite 平滑像素阶梯。',
+    bloom: 'HDR 泛光',
+    bloomOff: '关闭',
+    bloomSubtle: '轻微',
+    bloomMedium: '中等',
+    tipBloom: '为高亮光源与发光面板叠加柔和的 HDR 泛光效果。',
+    tonemap: '电影色调映射',
+    tonemapOff: '关闭',
+    tonemapAces: 'ACES 电影曲线',
+    tipTonemap: '使用 ACES 色调映射压缩高光过曝，让强光与暗部过渡更自然。',
+    dustDensity: '尘埃密度',
+    tipDustDensity: '控制体积手电光束与强光束中的漂浮微尘粒子密度（0%–100%）。',
+    volumetricBeams: '体积手电光束',
+    tipVolumetricBeams: '为手电筒和定向光源开启体积光束散射效果。',
+    smoothLighting: '平滑光照',
+    tipSmoothLighting: '对空间站光照图层启用平滑插值，柔化格子间的光照过渡边界。',
+    hidpiMaptext: '高清地图文字',
+    tipHidpiMaptext: '在高分辨率屏幕上以原生清晰度渲染地图浮动文字与标识。',
+    atmosphere: '暗角与色带抖动',
+    tipAtmosphere: '叠加轻微边缘暗角与抖动处理，减少暗部灰阶色带断层。',
+    sharpening: 'CAS 锐化',
+    tipSharpening: '启用自适应对比度锐化（CAS），增强缩放后像素精灵的边缘清晰度。',
+    directionalSoundHud: '声音方向提示',
+    acousticOff: '关闭',
+    acousticMinimal: '精简',
+    acousticAccessibility: '无障碍',
+    tipDirectionalSoundHud: '在画面边缘显示附近重要声源的方位视觉指示器。',
+    povRecord: '本地视角录制',
+    tipPovRecord: '在本地内存中保留最近 3 分钟（最多 32 MiB）的游戏画面、聊天与状态栏，随时可按快捷键保存回放。',
+    savePovClip: '保存回放 (.dmrec) · Alt+F9',
     smoothCamera: '平滑移动插值',
     tipSmoothCamera: '对角色移动与镜头跟随进行逐帧平滑线性插值，消除按格步进的顿挫感。',
     fogOfWar: '柔和射线光影',
@@ -351,9 +385,43 @@ const COPY = {
     scaleFit: 'Fit Window',
     scaleInteger: 'Integer Pixel',
     scalePixel: 'Native 1:1',
-    tipMapScaling: 'Choose how the map scales to the viewport: Fit Window fills proportionally, Integer Pixel snaps to whole multiples, and Native 1:1 renders exact logical pixels.',
+    scaleStretch: 'Stretch',
+    tipMapScaling: 'Choose how the map scales to the viewport: Fit Window fills proportionally, Integer Pixel snaps to whole multiples, Native 1:1 renders exact logical pixels, or Stretch fills the canvas.',
     antiAliasing: 'Anti-Aliasing',
-    tipAntiAliasing: 'Apply linear texture filtering to soften sprite and map edges; disable for crisp nearest-neighbor pixels.',
+    aaOff: 'Off',
+    aaSmaa: 'SMAA',
+    aaSharpBilinear: 'Sharp Bilinear',
+    aaXbrLite: 'xBR-Lite',
+    tipAntiAliasing: 'Choose pixel upscaling and anti-aliasing: Off keeps crisp nearest pixels, SMAA smooths edges, Sharp Bilinear balances clarity, and xBR-Lite smooths pixel stair-stepping.',
+    bloom: 'HDR Bloom',
+    bloomOff: 'Off',
+    bloomSubtle: 'Subtle',
+    bloomMedium: 'Medium',
+    tipBloom: 'Add soft HDR glow around bright lights and emissive panels.',
+    tonemap: 'Tone Mapping',
+    tonemapOff: 'Off',
+    tonemapAces: 'ACES Filmic',
+    tipTonemap: 'Apply ACES filmic tone mapping to prevent highlight clipping and preserve contrast.',
+    dustDensity: 'Dust Density',
+    tipDustDensity: 'Adjust floating dust particle density inside volumetric light beams (0%–100%).',
+    volumetricBeams: 'Volumetric Flashlight Beams',
+    tipVolumetricBeams: 'Render volumetric scattering cones for flashlights and directional lamps.',
+    smoothLighting: 'Smooth Lighting',
+    tipSmoothLighting: 'Apply smooth interpolation across station lighting tiles to soften harsh grid boundaries.',
+    hidpiMaptext: 'HiDPI Map Text',
+    tipHidpiMaptext: 'Rasterize floating map text at native display DPI for sharp readability.',
+    atmosphere: 'Vignette & Dithering',
+    tipAtmosphere: 'Apply subtle edge vignette and dithering to reduce dark color banding.',
+    sharpening: 'CAS Sharpening',
+    tipSharpening: 'Apply Contrast Adaptive Sharpening (CAS) to restore crisp sprite edge detail.',
+    directionalSoundHud: 'Directional Sound HUD',
+    acousticOff: 'Off',
+    acousticMinimal: 'Minimal',
+    acousticAccessibility: 'Accessibility',
+    tipDirectionalSoundHud: 'Display visual direction indicators around the viewport for nearby sound cues.',
+    povRecord: 'Record Local POV',
+    tipPovRecord: 'Keep the last 3 minutes (up to 32 MiB) of gameplay, chat, and status panel on this device for instant clip saving.',
+    savePovClip: 'Save Clip (.dmrec) · Alt+F9',
     smoothCamera: 'Smooth Movement',
     tipSmoothCamera: 'Smoothly interpolate camera and movement transitions between tile steps for fluid high-FPS motion.',
     fogOfWar: 'Soft Ray Shadows',
@@ -503,9 +571,43 @@ const COPY = {
     scaleFit: '適應視窗',
     scaleInteger: '整數像素',
     scalePixel: '原始像素',
-    tipMapScaling: '控制遊戲視埠縮放方式：適應視窗按比例鋪滿，整數像素鎖定整數倍清晰點陣，原始像素按 1:1 邏輯像素顯示。',
+    scaleStretch: '拉伸填滿',
+    tipMapScaling: '控制遊戲視埠縮放方式：適應視窗按比例鋪滿，整數像素鎖定整數倍清晰點陣，原始像素按 1:1 邏輯像素顯示，拉伸填滿忽略比例鋪滿畫布。',
     antiAliasing: '像素反鋸齒',
-    tipAntiAliasing: '對地圖與精靈紋理啟用線性濾波平滑邊緣；關閉時保持銳利的鄰近像素取樣。',
+    aaOff: '關閉',
+    aaSmaa: 'SMAA 反鋸齒',
+    aaSharpBilinear: '銳利雙線性',
+    aaXbrLite: 'xBR-Lite 像素平滑',
+    tipAntiAliasing: '選擇像素放大與反鋸齒演算法：關閉保持銳利點陣，SMAA 平滑邊緣，銳利雙線性兼顧清晰度，xBR-Lite 平滑像素階梯。',
+    bloom: 'HDR 泛光',
+    bloomOff: '關閉',
+    bloomSubtle: '輕微',
+    bloomMedium: '中等',
+    tipBloom: '為高亮光源與發光面板疊加柔和的 HDR 泛光效果。',
+    tonemap: '電影色調對應',
+    tonemapOff: '關閉',
+    tonemapAces: 'ACES 電影曲線',
+    tipTonemap: '使用 ACES 色調對應壓縮高光過曝，讓強光與暗部過渡更自然。',
+    dustDensity: '塵埃密度',
+    tipDustDensity: '控制體積手電光束中的漂浮微塵粒子密度（0%–100%）。',
+    volumetricBeams: '體積手電光束',
+    tipVolumetricBeams: '為手電筒與定向光源開啟體積光束散射效果。',
+    smoothLighting: '平滑光照',
+    tipSmoothLighting: '對太空站光照圖層啟用平滑插值，柔化格子間的光照過渡邊界。',
+    hidpiMaptext: '高畫質地圖文字',
+    tipHidpiMaptext: '在高解析度螢幕上以原生清晰度算繪地圖浮動文字。',
+    atmosphere: '暗角與色帶抖動',
+    tipAtmosphere: '疊加輕微邊緣暗角與抖動處理，減少暗部灰階斷層。',
+    sharpening: 'CAS 銳化',
+    tipSharpening: '啟用自適應對比度銳化（CAS），增強縮放後像素精靈的邊緣清晰度。',
+    directionalSoundHud: '聲音方向提示',
+    acousticOff: '關閉',
+    acousticMinimal: '精簡',
+    acousticAccessibility: '無障礙',
+    tipDirectionalSoundHud: '在畫面邊緣顯示附近重要聲源的方位視覺指示器。',
+    povRecord: '本機視角錄製',
+    tipPovRecord: '在本機記憶體中保留最近 3 分鐘（最多 32 MiB）的畫面、聊天與狀態欄，隨時可按快捷鍵儲存重播。',
+    savePovClip: '儲存重播 (.dmrec) · Alt+F9',
     smoothCamera: '平滑移動插值',
     tipSmoothCamera: '對角色移動與鏡頭跟隨進行逐影格平滑線性插值，消除按格步進的頓挫感。',
     fogOfWar: '柔和射線光影',
@@ -655,9 +757,43 @@ const COPY = {
     scaleFit: 'ウィンドウに合わせる',
     scaleInteger: '整数倍ピクセル',
     scalePixel: '等倍 1:1',
-    tipMapScaling: 'マップの表示スケーリング方式を選択します：ウィンドウ合わせ・整数倍ドット・等倍 1:1。',
+    scaleStretch: '引き伸ばす',
+    tipMapScaling: 'マップの表示スケーリング方式を選択します：ウィンドウ合わせ・整数倍ドット・等倍 1:1・引き伸ばし。',
     antiAliasing: 'アンチエイリアス',
-    tipAntiAliasing: 'マップとスプライトに線形フィルタを適用して輪郭を滑らかにします。オフにすると最近傍ドット表示になります。',
+    aaOff: 'オフ',
+    aaSmaa: 'SMAA',
+    aaSharpBilinear: 'シャープバイリニア',
+    aaXbrLite: 'xBR-Lite',
+    tipAntiAliasing: '拡大補間とアンチエイリアス方式を選択します。',
+    bloom: 'HDR ブルーム',
+    bloomOff: 'オフ',
+    bloomSubtle: '弱',
+    bloomMedium: '中',
+    tipBloom: '明るい光源の周囲に柔らかな HDR 光彩を追加します。',
+    tonemap: 'トーンマッピング',
+    tonemapOff: 'オフ',
+    tonemapAces: 'ACES フィルミック',
+    tipTonemap: 'ACES トーンマッピングで白飛びを抑え自然なコントラストにします。',
+    dustDensity: '浮遊塵の密度',
+    tipDustDensity: 'ボリューム光線内の塵パーティクル密度を調整します（0%–100%）。',
+    volumetricBeams: 'ボリューム懐中電灯光線',
+    tipVolumetricBeams: '懐中電灯や指向性ライトにボリューム光線エフェクトを表示します。',
+    smoothLighting: '滑らかな照明',
+    tipSmoothLighting: '照明レイヤーを滑らかに補間し、タイル境界の段差を和らげます。',
+    hidpiMaptext: '高精細マップ文字',
+    tipHidpiMaptext: '高 DPI 画面でマップ上のテキストをネイティブ解像度でくっきり描画します。',
+    atmosphere: 'ビネット＆ディザリング',
+    tipAtmosphere: '軽い周辺減光とディザリングで暗部の色帯を抑えます。',
+    sharpening: 'CAS シャープ化',
+    tipSharpening: 'コントラスト適応シャープ化（CAS）で輪郭を引き締めます。',
+    directionalSoundHud: '音の方向インジケーター',
+    acousticOff: 'オフ',
+    acousticMinimal: 'シンプル',
+    acousticAccessibility: 'アクセシビリティ',
+    tipDirectionalSoundHud: '周囲の重要な音源の方向を画面端に表示します。',
+    povRecord: 'ローカル視点録画',
+    tipPovRecord: '直近 3 分間（最大 32 MiB）の映像・チャット・ステータスを端末内に保持します。',
+    savePovClip: 'クリップを保存 (.dmrec) · Alt+F9',
     smoothCamera: '滑らかな移動補間',
     tipSmoothCamera: 'キャラクター移動とカメラ追従をフレーム補間し、高リフレッシュレートでも滑らかに動かします。',
     fogOfWar: 'ソフトレイ影',
@@ -807,9 +943,43 @@ const COPY = {
     scaleFit: '창에 맞춤',
     scaleInteger: '정수 배율',
     scalePixel: '원본 1:1',
-    tipMapScaling: '맵 뷰포트 배율 방식을 선택합니다: 창에 맞춤, 선명한 정수 배율, 또는 1:1 논리 픽셀.',
+    scaleStretch: '늘이기',
+    tipMapScaling: '맵 뷰포트 배율 방식을 선택합니다: 창에 맞춤, 정수 배율, 원본 1:1, 또는 화면 늘이기.',
     antiAliasing: '안티앨리어싱',
-    tipAntiAliasing: '맵과 스프라이트에 선형 필터를 적용해 경계를 부드럽게 합니다. 끄면 최근접 픽셀 샘플링을 유지합니다.',
+    aaOff: '끄기',
+    aaSmaa: 'SMAA',
+    aaSharpBilinear: '선명한 쌍선형',
+    aaXbrLite: 'xBR-Lite',
+    tipAntiAliasing: '픽셀 업스케일링 및 안티앨리어싱 방식을 선택합니다.',
+    bloom: 'HDR 블룸',
+    bloomOff: '끄기',
+    bloomSubtle: '약하게',
+    bloomMedium: '중간',
+    tipBloom: '밝은 광원 주위에 부드러운 HDR 빛 번짐 효과를 추가합니다.',
+    tonemap: '톤 매핑',
+    tonemapOff: '끄기',
+    tonemapAces: 'ACES 필름',
+    tipTonemap: 'ACES 톤 매핑으로 하이라이트 뭉개짐을 줄이고 명암을 자연스럽게 유지합니다.',
+    dustDensity: '먼지 입자 밀도',
+    tipDustDensity: '볼류메트릭 광선 안의 부유 먼지 입자 밀도를 조절합니다 (0%–100%).',
+    volumetricBeams: '볼류메트릭 손전등 광선',
+    tipVolumetricBeams: '손전등과 방향성 조명에 입체 광선 산란 효과를 적용합니다.',
+    smoothLighting: '부드러운 조명',
+    tipSmoothLighting: '조명 레이어를 부드럽게 보간하여 타일 경계를 자연스럽게 완화합니다.',
+    hidpiMaptext: '고해상도 맵 텍스트',
+    tipHidpiMaptext: '고해상도 디스플레이에서 맵 위 텍스트를 선명하게 렌더링합니다.',
+    atmosphere: '비네트 및 디더링',
+    tipAtmosphere: '미세한 가장자리 비네트와 디더링으로 어두운 영역의 계단 현상을 줄입니다.',
+    sharpening: 'CAS 선명화',
+    tipSharpening: '대비 적응 선명화(CAS)로 스프라이트 윤곽을 또렷하게 보정합니다.',
+    directionalSoundHud: '소리 방향 표시',
+    acousticOff: '끄기',
+    acousticMinimal: '간략히',
+    acousticAccessibility: '접근성',
+    tipDirectionalSoundHud: '주변 주요 소리의 방향을 화면 가장자리에 시각적으로 표시합니다.',
+    povRecord: '로컬 POV 녹화',
+    tipPovRecord: '최근 3분(최대 32 MiB)의 화면, 채팅, 상태 패널을 이 기기에 임시 보관합니다.',
+    savePovClip: '클립 저장 (.dmrec) · Alt+F9',
     smoothCamera: '부드러운 이동 보간',
     tipSmoothCamera: '타일 간 캐릭터 이동과 카메라 전환을 프레임 단위로 부드럽게 보간합니다.',
     fogOfWar: '부드러운 광선 그림자',
@@ -959,9 +1129,43 @@ const COPY = {
     scaleFit: 'По окну',
     scaleInteger: 'Целочисленный',
     scalePixel: 'Пиксель 1:1',
-    tipMapScaling: 'Способ масштабирования карты: заполнение окна с сохранением пропорций, чёткий целочисленный шаг или масштаб 1:1.',
+    scaleStretch: 'Растянуть',
+    tipMapScaling: 'Способ масштабирования карты: по окну, целочисленный шаг, масштаб 1:1 или растягивание.',
     antiAliasing: 'Сглаживание',
-    tipAntiAliasing: 'Применять линейную фильтрацию текстур для смягчения краёв спрайтов; выкл. — чёткие ближайшие пиксели.',
+    aaOff: 'Выкл.',
+    aaSmaa: 'SMAA',
+    aaSharpBilinear: 'Чёткий билинейный',
+    aaXbrLite: 'xBR-Lite',
+    tipAntiAliasing: 'Выберите алгоритм масштабирования и сглаживания пикселей.',
+    bloom: 'HDR-свечение',
+    bloomOff: 'Выкл.',
+    bloomSubtle: 'Слабое',
+    bloomMedium: 'Среднее',
+    tipBloom: 'Мягкое HDR-свечение вокруг ярких источников света.',
+    tonemap: 'Тональная коррекция',
+    tonemapOff: 'Выкл.',
+    tonemapAces: 'ACES (кино)',
+    tipTonemap: 'Применяет кривую ACES для естественной передачи ярких и тёмных участков.',
+    dustDensity: 'Плотность пыли',
+    tipDustDensity: 'Плотность частиц пыли в объёмных лучах света (0%–100%).',
+    volumetricBeams: 'Объёмные лучи фонаря',
+    tipVolumetricBeams: 'Отображать объёмное рассеяние света от фонарей и прожекторов.',
+    smoothLighting: 'Плавное освещение',
+    tipSmoothLighting: 'Сглаживать переходы освещения между тайлами станции.',
+    hidpiMaptext: 'Чёткий текст на карте',
+    tipHidpiMaptext: 'Отрисовывать всплывающий текст на карте в нативном HiDPI-разрешении.',
+    atmosphere: 'Виньетка и дизеринг',
+    tipAtmosphere: 'Лёгкое затемнение краёв и дизеринг для устранения полос в тенях.',
+    sharpening: 'Резкость CAS',
+    tipSharpening: 'Адаптивное повышение резкости (CAS) для чётких контуров спрайтов.',
+    directionalSoundHud: 'Индикатор направления звука',
+    acousticOff: 'Выкл.',
+    acousticMinimal: 'Минимальный',
+    acousticAccessibility: 'Спец. возможности',
+    tipDirectionalSoundHud: 'Показывать визуальные метки направления ближайших источников звука.',
+    povRecord: 'Локальная запись POV',
+    tipPovRecord: 'Хранить последние 3 минуты (до 32 МиБ) видео, чата и панели статуса на устройстве.',
+    savePovClip: 'Сохранить клип (.dmrec) · Alt+F9',
     smoothCamera: 'Плавное движение',
     tipSmoothCamera: 'Плавная покадровая интерполяция шагов и камеры для высокого FPS без рывков по тайлам.',
     fogOfWar: 'Мягкие тени лучами',
@@ -1111,9 +1315,43 @@ const COPY = {
     scaleFit: 'Ajustar a ventana',
     scaleInteger: 'Píxel entero',
     scalePixel: 'Nativo 1:1',
-    tipMapScaling: 'Elige cómo escalar el mapa: ajustar proporcionalmente a la ventana, múltiplos enteros nítidos o píxeles lógicos 1:1.',
+    scaleStretch: 'Estirar',
+    tipMapScaling: 'Elige cómo escalar el mapa: ajustar a la ventana, múltiplos enteros, píxeles 1:1 o estirar.',
     antiAliasing: 'Antialiasing',
-    tipAntiAliasing: 'Aplica filtrado lineal para suavizar bordes de sprites y mapa; desactívalo para píxeles nítidos.',
+    aaOff: 'Desactivado',
+    aaSmaa: 'SMAA',
+    aaSharpBilinear: 'Bilineal nítido',
+    aaXbrLite: 'xBR-Lite',
+    tipAntiAliasing: 'Elige el método de escalado y suavizado de bordes de sprites.',
+    bloom: 'Resplandor HDR',
+    bloomOff: 'Desactivado',
+    bloomSubtle: 'Leve',
+    bloomMedium: 'Medio',
+    tipBloom: 'Añade un resplandor HDR suave alrededor de fuentes de luz brillantes.',
+    tonemap: 'Mapeo de tonos',
+    tonemapOff: 'Desactivado',
+    tonemapAces: 'ACES fílmico',
+    tipTonemap: 'Aplica mapeo de tonos ACES para evitar saturación en zonas muy iluminadas.',
+    dustDensity: 'Densidad de polvo',
+    tipDustDensity: 'Ajusta la densidad de motas de polvo en haces volumétricos (0%–100%).',
+    volumetricBeams: 'Haces volumétricos de linterna',
+    tipVolumetricBeams: 'Muestra conos de luz volumétrica en linternas y focos direccionales.',
+    smoothLighting: 'Iluminación suave',
+    tipSmoothLighting: 'Suaviza la transición de luz entre casillas para reducir bordes bruscos.',
+    hidpiMaptext: 'Texto de mapa HiDPI',
+    tipHidpiMaptext: 'Renderiza el texto flotante del mapa a resolución nativa en pantallas HiDPI.',
+    atmosphere: 'Viñeta y tramado',
+    tipAtmosphere: 'Aplica una viñeta sutil y tramado para reducir bandas en sombras oscuras.',
+    sharpening: 'Nitidez CAS',
+    tipSharpening: 'Aplica nitidez adaptativa de contraste (CAS) para realzar bordes de píxeles.',
+    directionalSoundHud: 'HUD de dirección de sonido',
+    acousticOff: 'Desactivado',
+    acousticMinimal: 'Mínimo',
+    acousticAccessibility: 'Accesibilidad',
+    tipDirectionalSoundHud: 'Muestra indicadores visuales direccionales para sonidos cercanos.',
+    povRecord: 'Grabar POV local',
+    tipPovRecord: 'Guarda los últimos 3 minutos (hasta 32 MiB) de partida, chat y estado en este dispositivo.',
+    savePovClip: 'Guardar clip (.dmrec) · Alt+F9',
     smoothCamera: 'Movimiento suave',
     tipSmoothCamera: 'Interpola suavemente el movimiento y la cámara entre casillas para gran fluidez a altos FPS.',
     fogOfWar: 'Sombras suaves por rayos',
@@ -1952,15 +2190,14 @@ export class SettingsOverlay {
         },
         this.t('tipBinaryView'),
       ));
-      const zh = this.state.locale.startsWith('zh');
       const fire = (action: string, enabled?: boolean) => this.doc.dispatchEvent(new CustomEvent('dmrun-pov', { detail: { action, enabled } }));
       let enabled = false;
       try { enabled = this.win.localStorage.getItem('dmrun-pov') === '1'; } catch {}
-      card.append(this.buildCheckboxRow('dm-opt-pov', zh ? '本地视角录制' : 'Record local POV', enabled, value => {
+      card.append(this.buildCheckboxRow('dm-opt-pov', this.t('povRecord'), enabled, value => {
         try { this.win.localStorage.setItem('dmrun-pov', value ? '1' : '0'); } catch {}
         fire('toggle_pov_recorder', value);
-      }, zh ? '保留最近 3 分钟，最多 32 MiB' : 'Keep up to 3 minutes or 32 MiB on this device.'));
-      const save = this.el('button', 'shell-btn', zh ? '保存回放 (.dmrec) · Alt+F9' : 'Save Clip (.dmrec) · Alt+F9');
+      }, this.t('tipPovRecord')));
+      const save = this.el('button', 'shell-btn', this.t('savePovClip'));
       save.id = 'dm-save-pov';
       save.onclick = () => fire('save_pov_clip');
       card.append(save);
@@ -2322,7 +2559,7 @@ export class SettingsOverlay {
     });
     scalingRow.append(scalingSel);
 
-    const stretch = this.el('option', '', this.state.locale.startsWith('zh') ? '拉伸' : 'Stretch');
+    const stretch = this.el('option', '', this.t('scaleStretch'));
     stretch.value = 'stretch';
     stretch.selected = currentScaling === 'stretch';
     scalingSel.append(stretch);
@@ -2352,12 +2589,33 @@ export class SettingsOverlay {
     gpuRow.append(gpuSel);
 
     card.append(giToggleRow, giIntensityRow);
+    const choiceLabel = (field: 'antiAliasing' | 'bloom' | 'tonemap', value: string): string => {
+      if (field === 'antiAliasing') {
+        if (value === 'off') return this.t('aaOff');
+        if (value === 'smaa') return this.t('aaSmaa');
+        if (value === 'sharp-bilinear') return this.t('aaSharpBilinear');
+        if (value === 'xbr-lite') return this.t('aaXbrLite');
+      } else if (field === 'bloom') {
+        if (value === 'off') return this.t('bloomOff');
+        if (value === 'subtle') return this.t('bloomSubtle');
+        if (value === 'medium') return this.t('bloomMedium');
+      } else if (field === 'tonemap') {
+        if (value === 'off') return this.t('tonemapOff');
+        if (value === 'aces') return this.t('tonemapAces');
+      }
+      return value;
+    };
+    const fieldMeta: Record<'antiAliasing' | 'bloom' | 'tonemap', { label: CopyKey; tip: CopyKey }> = {
+      antiAliasing: { label: 'antiAliasing', tip: 'tipAntiAliasing' },
+      bloom: { label: 'bloom', tip: 'tipBloom' },
+      tonemap: { label: 'tonemap', tip: 'tipTonemap' },
+    };
     for (const field of ['antiAliasing', 'bloom', 'tonemap'] as const) {
-      const row = this.el('label', 'dm-setting-row');
+      const row = this.attachTooltip(this.el('label', 'dm-setting-row'), this.t(fieldMeta[field].tip));
       const select = this.el('select', 'dm-setting-select');
       select.id = 'dm-opt-' + (field === 'antiAliasing' ? 'aa' : field);
       for (const value of choices[field]) {
-        const opt = this.el('option', '', value === 'smaa' || value === 'aces' ? value.toUpperCase() : value);
+        const opt = this.el('option', '', choiceLabel(field, value));
         opt.value = value;
         opt.selected = this.state.render[field] === value;
         select.append(opt);
@@ -2366,28 +2624,30 @@ export class SettingsOverlay {
         this.state.render = { ...this.state.render, [field]: select.value };
         this.emitPatch({ render: { [field]: select.value } });
       };
-      row.append(this.el('span', '', field === 'antiAliasing' ? this.t(field) : field === 'bloom' ? 'Bloom' : 'Tonemap'), select);
+      row.append(this.el('span', '', this.t(fieldMeta[field].label)), select);
       card.append(row);
     }
-    const zh = this.state.locale.startsWith('zh');
-    card.append(this.buildSliderRow('dm-opt-dust', zh ? '尘埃密度' : 'Dust density', this.state.render.dustDensity ?? .35,
+    card.append(this.buildSliderRow('dm-opt-dust', this.t('dustDensity'), this.state.render.dustDensity ?? .35,
       0, 1, .05, v => Math.round(v * 100) + '%', dustDensity => {
         this.state.render.dustDensity = dustDensity;
         this.emitPatch({render:{dustDensity}});
-      }));
-    for (const [field, label] of [['volumetricBeams', zh ? '体积手电光束' : 'Volumetric flashlight beams'],
-      ['smoothLighting', zh ? '平滑光照' : 'Smooth lighting'],
-      ['hidpiMaptext', zh ? '高清地图文字' : 'HiDPI map text'], ['atmosphere', zh ? '大气效果' : 'Atmosphere']] as const) {
-      card.append(this.buildCheckboxRow('dm-opt-' + field, label, !!this.state.render[field], checked => {
+      }, undefined, this.t('tipDustDensity')));
+    for (const [field, labelKey, tipKey] of [
+      ['volumetricBeams', 'volumetricBeams', 'tipVolumetricBeams'],
+      ['smoothLighting', 'smoothLighting', 'tipSmoothLighting'],
+      ['hidpiMaptext', 'hidpiMaptext', 'tipHidpiMaptext'],
+      ['atmosphere', 'atmosphere', 'tipAtmosphere'],
+    ] as const) {
+      card.append(this.buildCheckboxRow('dm-opt-' + field, this.t(labelKey), !!this.state.render[field], checked => {
         this.state.render = { ...this.state.render, [field]: checked };
         this.emitPatch({ render: { [field]: checked } });
-      }));
+      }, this.t(tipKey)));
     }
-    card.append(this.buildSliderRow('dm-opt-sharpening', zh ? '锐化' : 'Sharpening', this.state.render.sharpening ?? 0,
+    card.append(this.buildSliderRow('dm-opt-sharpening', this.t('sharpening'), this.state.render.sharpening ?? 0,
       0, 1, 0.05, v => Math.round(v * 100) + '%', v => {
         this.state.render.sharpening = v;
         this.emitPatch({ render: { sharpening: v } });
-      }));
+      }, undefined, this.t('tipSharpening')));
     card.append(
       renderToggle('dm-opt-smooth-cam', 'smoothCamera', 'smoothCamera', 'tipSmoothCamera'),
       renderToggle('dm-opt-fog', 'fogOfWar', 'fogOfWar', 'tipFogOfWar'),
@@ -2416,18 +2676,21 @@ export class SettingsOverlay {
       this.t('tipMuteAll'),
     ));
 
-    const acousticRow = this.el('label','dm-setting-row');
+    const acousticRow = this.attachTooltip(this.el('label','dm-setting-row'), this.t('tipDirectionalSoundHud'));
     const acoustic = this.el('select','dm-setting-select');
     acoustic.id = 'dm-opt-acoustic-hud';
-    const zh = this.state.locale.startsWith('zh');
-    for (const [value,label] of [['off',zh?'关闭':'Off'],['minimal',zh?'精简':'Minimal'],['accessibility',zh?'无障碍':'Accessibility']]) {
-      const option = this.el('option','',label);
+    for (const [value, labelKey] of [
+      ['off', 'acousticOff'],
+      ['minimal', 'acousticMinimal'],
+      ['accessibility', 'acousticAccessibility'],
+    ] as const) {
+      const option = this.el('option', '', this.t(labelKey));
       option.value = value;
       acoustic.append(option);
     }
     acoustic.value = hudSettings(this.doc).acoustic;
     acoustic.onchange = () => updateHud(this.doc,{acoustic:acoustic.value as AcousticMode});
-    acousticRow.append(this.el('span','',zh?'声音方向提示':'Directional sound HUD'),acoustic);
+    acousticRow.append(this.el('span','',this.t('directionalSoundHud')),acoustic);
     card.append(acousticRow);
 
     const buses: [string, keyof NativeAudioSettings, CopyKey, CopyKey, string][] = [

@@ -47,8 +47,55 @@ fn range(value: &str, size: u64) -> Option<(u64, u64)> {
     };
     (start <= end).then_some((start, end))
 }
+pub(super) fn serve_file_with_reader(req: Request, reader: ReplayArchiveReader<File>) {
+    let size = reader.size;
+    let mut file = reader.into_inner();
+    let mut headers = vec![
+        header("Accept-Ranges", "bytes"),
+        header("Content-Type", "application/octet-stream"),
+        header("X-Content-Type-Options", "nosniff"),
+    ];
+    let (status, start, len) = if let Some(h) = req.headers().iter().find(|h| h.field.equiv("Range")) {
+        let Some((a, b)) = range(h.value.as_str(), size) else {
+            let _ = req.respond(Response::empty(416).with_header(header("Content-Range", &format!("bytes */{size}"))));
+            return;
+        };
+        headers.push(header("Content-Range", &format!("bytes {a}-{b}/{size}")));
+        (206, a, b + 1 - a)
+    } else {
+        (200, 0, size)
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return auth_response(req, 500, json!({}));
+    }
+    let _ = req.respond(Response::new(
+        status.into(),
+        headers,
+        file.take(len),
+        len.try_into().ok(),
+        None,
+    ));
+}
+
+pub(super) fn open_admin_archive(id: &str) -> Option<ReplayArchiveReader<File>> {
+    if !crate::replay_visual::valid_archive_id(id) {
+        return None;
+    }
+    let cfg = crate::replay_visual::current_config()?;
+    let path = if id.ends_with(".recovered") {
+        cfg.dir.join(".recovered").join(format!("{id}.dmrec"))
+    } else {
+        cfg.dir.join(format!("{id}.dmrec"))
+    };
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let (file, _) = super::open_regular(&path).ok()??;
+    ReplayArchiveReader::new(file).ok()
+}
+
 pub(super) fn serve(req: Request) {
-    let Some(cfg) = crate::replay_visual::CONFIG.get().filter(|c| c.publish_after_round_end) else {
+    let Some(cfg) = crate::replay_visual::current_config().filter(|c| c.publish_after_round_end) else {
         return auth_response(req, 404, json!({}));
     };
     if req.method() != &Method::Get {
@@ -89,33 +136,7 @@ pub(super) fn serve(req: Request) {
     if action != "file" {
         return auth_response(req, 404, json!({}));
     }
-    let size = reader.size;
-    let mut file = reader.into_inner();
-    let mut headers = vec![
-        header("Accept-Ranges", "bytes"),
-        header("Content-Type", "application/octet-stream"),
-        header("X-Content-Type-Options", "nosniff"),
-    ];
-    let (status, start, len) = if let Some(h) = req.headers().iter().find(|h| h.field.equiv("Range")) {
-        let Some((a, b)) = range(h.value.as_str(), size) else {
-            let _ = req.respond(Response::empty(416).with_header(header("Content-Range", &format!("bytes */{size}"))));
-            return;
-        };
-        headers.push(header("Content-Range", &format!("bytes {a}-{b}/{size}")));
-        (206, a, b + 1 - a)
-    } else {
-        (200, 0, size)
-    };
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return auth_response(req, 500, json!({}));
-    }
-    let _ = req.respond(Response::new(
-        status.into(),
-        headers,
-        file.take(len),
-        len.try_into().ok(),
-        None,
-    ));
+    serve_file_with_reader(req, reader);
 }
 #[test]
 fn suffix_and_unsatisfiable_ranges() {

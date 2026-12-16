@@ -1,11 +1,114 @@
 import {
-  api, badge, btn, copy, el, HttpError, input, mono, muted, panel, row, run, stack, t, toast,
+  action, api, badge, btn, buildApiUrl, confirmModal, copy, el, grid, HttpError, input, mono,
+  muted, panel, row, run, select, stack, t, toast, toggle, withBridgeToken,
 } from "../tools-host";
 import { byteSize, replayLinks, replaySummary, standbyKey } from "../replays";
-import type { Recording, ReplayArchive, Telemetry } from "../types";
+import type { Hot, Instance, Recording, ReplayArchive, ReplayConfig, ReplayStorage, Telemetry } from "../types";
 import { blackbox, roundError } from "./blackbox";
 
-export function roundControls(path: string, game: string, signal: AbortSignal) {
+const RT_COPY: Record<string, [string, string]> = {
+  replaySettings: ["整局回放配置", "Full-round replay settings"],
+  replayHz: ["采样频率", "Sample rate"],
+  replayKeyframeSecs: ["关键帧间隔", "Keyframe interval"],
+  replayMaxDisk: ["磁盘配额", "Disk quota"],
+  replayMaxRounds: ["最大保留回合数", "Max archived rounds"],
+  saveReplayConfig: ["保存并实时生效", "Save & apply live"],
+  replayConfigSaved: ["回放配置已保存并实时生效", "Replay settings saved & applied"],
+  replayStorage: ["回放存储占用", "Replay storage usage"],
+  storageSummary: [
+    "已用 {used} / 配额 {quota} · {archives} 局归档 · 录制中 {pending} · 磁盘可用 {free}",
+    "Used {used} / {quota} · {archives} rounds · active {pending} · disk free {free}",
+  ],
+  storageSummaryNoQuota: [
+    "已用 {used}（不限配额） · {archives} 局归档 · 录制中 {pending} · 磁盘可用 {free}",
+    "Used {used} (unlimited) · {archives} rounds · active {pending} · disk free {free}",
+  ],
+  chatMessages: ["{n} 条聊天", "{n} chat"],
+  statSnapshots: ["{n} 次状态栏", "{n} stats"],
+  deleteReplay: ["删除回放", "Delete replay"],
+  confirmDeleteReplay: ["确定永久删除回放存档 {id} 吗？", "Permanently delete replay archive {id}?"],
+  replayDeleted: ["已删除回放 {id}", "Deleted replay {id}"],
+  unpublishedBadge: ["未公开", "Private"],
+  adminTrackBadge: ["管理轨", "Admin"],
+  unlimited: ["不限制", "Unlimited"],
+  hotReloadConfig: ["热更新配置（服主台）", "Hot-reload configuration"],
+  hotWatchAuto: ["自动监听文件变更", "Auto-watch source files"],
+  hotWatchClient: ["监听网页前端资源", "Watch web client assets"],
+  saveHotReload: ["保存热更新配置", "Save & apply hot-reload"],
+  hotReloadSaved: ["热更新配置已保存并实时生效", "Hot-reload configuration updated"],
+  reloadClientNow: ["热刷新网页客户端", "Reload web client"],
+  hotReloadDisabledHint: [
+    "实例启动未开启热更新；请勾选「启用热更新」并重启实例后热生效。",
+    "Hot reload was disabled at boot; enable it and restart to activate live reload.",
+  ],
+};
+
+function rt(key: string, params?: Record<string, string | number>) {
+  const pair = RT_COPY[key];
+  if (!pair) return t(key, params);
+  const zh = (document.documentElement.lang || "").toLowerCase().startsWith("zh");
+  const raw = zh ? pair[0] : pair[1];
+  return params
+    ? raw.replace(/\{(\w+)\}/g, (m, k) => String(params[k] ?? m))
+    : raw;
+}
+
+function rField(key: string, control: HTMLElement) {
+  return el("label", "field", el("span", "", rt(key)), control);
+}
+
+function rToggle(key: string, value: boolean, onChange?: (checked: boolean) => void) {
+  const n = input("", "checkbox");
+  n.checked = value;
+  n.onchange = () => onChange?.(n.checked);
+  return el("label", "check", n, rt(key));
+}
+
+function rBtn(key: string, cb: () => unknown, cls = "") {
+  return action(rt(key), cb, cls);
+}
+
+export interface RoundControlsOptions {
+  instance?: Instance;
+  embedded?: boolean;
+  onInstanceUpdated?: () => Promise<void>;
+}
+
+function ensureOption(sel: HTMLSelectElement, val: string, label: string) {
+  if (![...sel.options].some(o => o.value === val)) {
+    sel.add(new Option(label, val));
+  }
+  sel.value = val;
+  sel.dispatchEvent(new Event("change", { bubbles: false }));
+}
+
+function setCheckbox(wrap: HTMLElement, checked: boolean) {
+  const box = wrap.querySelector("input");
+  if (box) box.checked = checked;
+}
+
+function getCheckbox(wrap: HTMLElement): boolean {
+  return Boolean(wrap.querySelector("input")?.checked);
+}
+
+function formatDuration(ms?: number) {
+  if (!ms || ms < 1000) return "";
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`
+    : `${m}:${String(sec).padStart(2, "0")}`;
+}
+
+export function roundControls(
+  path: string,
+  game: string,
+  signal: AbortSignal,
+  opts: RoundControlsOptions = {},
+) {
+  const inst = opts.instance;
   const warm = badge(""), recording = badge(t("waiting")), stats = mono(""), label = input();
   label.placeholder = t("bookmarkName");
   label.setAttribute("aria-label", label.placeholder);
@@ -13,35 +116,388 @@ export function roundControls(path: string, game: string, signal: AbortSignal) {
   const archives = el("div", "replay-list", muted(t("loading")));
   const recovered = el("div", "replay-list");
   recovered.hidden = true;
+
+  // --- Storage Usage Meter ---
+  const storageFill = el("div", "storage-fill");
+  storageFill.style.width = "0%";
+  const storageSummary = muted(t("waiting"));
+  const storageDir = mono("");
+  const storageMeter = el(
+    "div",
+    "storage-meter",
+    row(el("strong", "", rt("replayStorage")), storageDir),
+    el("div", "storage-bar", storageFill),
+    storageSummary,
+  );
+  storageMeter.hidden = true;
+
+  function renderStorage(st?: ReplayStorage | null) {
+    if (!st) {
+      storageMeter.hidden = true;
+      return;
+    }
+    storageMeter.hidden = false;
+    storageDir.textContent = st.dir || "data/replays";
+    const quotaBytes = st.max_disk_mib > 0 ? st.max_disk_mib * 1024 * 1024 : 0;
+    const pct = quotaBytes > 0 ? Math.min(100, Math.round((st.total_bytes / quotaBytes) * 100)) : 0;
+    storageFill.style.width = (quotaBytes > 0 ? Math.max(pct, st.total_bytes > 0 ? 2 : 0) : 0) + "%";
+    storageFill.className = "storage-fill" + (pct >= 90 ? " full" : pct >= 70 ? " warn" : "");
+    const free = st.disk_available_bytes != null ? byteSize(st.disk_available_bytes) : "—";
+    const pending = st.pending_bytes > 0 ? byteSize(st.pending_bytes) : "0 B";
+    storageSummary.textContent = quotaBytes > 0
+      ? rt("storageSummary", {
+        used: byteSize(st.total_bytes),
+        quota: byteSize(quotaBytes),
+        archives: st.archive_count,
+        pending,
+        free,
+      })
+      : rt("storageSummaryNoQuota", {
+        used: byteSize(st.total_bytes),
+        archives: st.archive_count,
+        pending,
+        free,
+      });
+    recoverBtn.hidden = st.pending_count === 0;
+  }
+
+  // --- Full-Round Replay Configuration Controls ---
+  let replayDirty = false;
+  const markReplayDirty = () => { replayDirty = true; };
+  const cfgEnabled = toggle("replayEnabled", inst?.replay_enabled ?? true, markReplayDirty);
+  const cfgPublish = toggle("replayPublish", inst?.replay_publish ?? true, markReplayDirty);
+  const cfgChat = toggle("replayIncludeChat", inst?.replay_include_chat ?? true, markReplayDirty);
+  const cfgStat = toggle("replayIncludeStatpanel", inst?.replay_include_statpanel ?? true, markReplayDirty);
+  const cfgHz = select(
+    [["2", "2 Hz"], ["5", "5 Hz"], ["10", "10 Hz"]],
+    String(inst?.replay_record_hz ?? 5),
+  );
+  const cfgKf = select(
+    [["10", "10 s"], ["15", "15 s"], ["30", "30 s"], ["60", "60 s"]],
+    String(inst?.replay_keyframe_secs ?? 15),
+  );
+  const cfgDisk = select(
+    [
+      ["1024", "1 GiB"],
+      ["2048", "2 GiB"],
+      ["4096", "4 GiB"],
+      ["8192", "8 GiB"],
+      ["16384", "16 GiB"],
+      ["0", rt("unlimited")],
+    ],
+    String(inst?.replay_max_disk_mib ?? 4096),
+  );
+  const cfgRounds = select(
+    [
+      ["10", "10"],
+      ["30", "30"],
+      ["50", "50"],
+      ["100", "100"],
+      ["0", rt("unlimited")],
+    ],
+    String(inst?.replay_max_rounds ?? 50),
+  );
+  for (const s of [cfgHz, cfgKf, cfgDisk, cfgRounds]) {
+    s.addEventListener("change", markReplayDirty);
+  }
+  function syncReplayConfigFromServer(cfg?: ReplayConfig | null) {
+    if (!cfg || replayDirty) return;
+    setCheckbox(cfgEnabled, cfg.enabled);
+    setCheckbox(cfgPublish, cfg.publish_after_round_end);
+    setCheckbox(cfgChat, cfg.include_chat);
+    setCheckbox(cfgStat, cfg.include_statpanel);
+    ensureOption(cfgHz, String(cfg.record_hz), cfg.record_hz + " Hz");
+    ensureOption(cfgKf, String(cfg.keyframe_secs), cfg.keyframe_secs + " s");
+    ensureOption(
+      cfgDisk,
+      String(cfg.max_disk_mib),
+      cfg.max_disk_mib === 0 ? rt("unlimited") : byteSize(cfg.max_disk_mib * 1024 * 1024),
+    );
+    ensureOption(
+      cfgRounds,
+      String(cfg.max_rounds),
+      cfg.max_rounds === 0 ? rt("unlimited") : String(cfg.max_rounds),
+    );
+    replayDirty = false;
+  }
+
+  const saveReplayBtn = rBtn("saveReplayConfig", async () => {
+    const enabled = getCheckbox(cfgEnabled);
+    const publish = getCheckbox(cfgPublish);
+    const includeChat = getCheckbox(cfgChat);
+    const includeStat = getCheckbox(cfgStat);
+    const hz = Number(cfgHz.value) || 5;
+    const kf = Number(cfgKf.value) || 15;
+    const diskMib = Number(cfgDisk.value) || 0;
+    const rounds = Number(cfgRounds.value) || 0;
+    await api.request(path, {
+      method: "PUT",
+      signal,
+      body: {
+        replay_enabled: enabled,
+        replay_publish: publish,
+        replay_include_chat: includeChat,
+        replay_include_statpanel: includeStat,
+        replay_record_hz: hz,
+        replay_keyframe_secs: kf,
+        replay_max_disk_mib: diskMib,
+        replay_max_rounds: rounds,
+      },
+    });
+    try {
+      await api.request(path + "/replay/config", {
+        method: "POST",
+        signal,
+        body: {
+          enabled,
+          publish_after_round_end: publish,
+          include_chat: includeChat,
+          include_statpanel: includeStat,
+          record_hz: hz,
+          keyframe_secs: kf,
+          max_disk_mib: diskMib,
+          max_rounds: rounds,
+          apply_now: true,
+        },
+      });
+    } catch (e) {
+      // Instance may be stopped; persisted config will apply on next start.
+      if (!(e instanceof HttpError) || ![404, 409, 502, 503].includes(e.status)) throw e;
+    }
+    replayDirty = false;
+    await opts.onInstanceUpdated?.();
+    toast(rt("replayConfigSaved"));
+    await Promise.allSettled([status(), list()]);
+  }, "primary");
+
+  const replaySettingsBox = stack(
+    el("h4", "", rt("replaySettings")),
+    el("div", "toggle-row", cfgEnabled, cfgPublish, cfgChat, cfgStat),
+    grid(
+      rField("replayHz", cfgHz),
+      rField("replayKeyframeSecs", cfgKf),
+      rField("replayMaxDisk", cfgDisk),
+      rField("replayMaxRounds", cfgRounds),
+    ),
+    row(saveReplayBtn),
+  );
+
+  // --- Hot-Reload Configuration Panel (in Operator Console) ---
+  let hotDirty = false;
+  let hotLastPoll = 0;
+  let hotPolling = false;
+  let hotEnabledLive = Boolean(inst?.hot_reload ?? true);
+  const markHotDirty = () => { hotDirty = true; };
+  const hotBadge = badge(t("waiting"));
+  const hotMetrics = mono("");
+  const hotHint = muted(rt("hotReloadDisabledHint"));
+  hotHint.hidden = true;
+  const hotDiag = el("pre", "diagnostic");
+  hotDiag.hidden = true;
+  const hrBootEnabled = toggle("flag_hot_reload", inst?.hot_reload ?? true, markHotDirty);
+  const hrWatch = rToggle("hotWatchAuto", inst?.hot_reload_watch ?? true, markHotDirty);
+  const hrWatchClient = rToggle("hotWatchClient", true, markHotDirty);
+  const hrInterval = select(
+    [
+      ["250", "250 ms"],
+      ["500", "500 ms"],
+      ["1000", "1000 ms"],
+      ["2000", "2000 ms"],
+      ["5000", "5000 ms"],
+    ],
+    String(inst?.hot_reload_interval_ms ?? 500),
+  );
+  hrInterval.addEventListener("change", markHotDirty);
+
+  async function refreshHot() {
+    if (hotPolling || signal.aborted) return;
+    hotPolling = true;
+    hotLastPoll = Date.now();
+    try {
+      const h = await api.request<Hot>(path + "/hot-reload/status", { signal });
+      if (signal.aborted) return;
+      hotEnabledLive = Boolean(h.enabled);
+      hotBadge.className = "badge " + (h.enabled ? (h.watch ? "ok" : "amber") : "");
+      hotBadge.textContent = h.enabled
+        ? t("enabled") + " · " + t("watch") + " " + t(h.watch ? "enabled" : "disabled")
+        : t("disabled");
+      hotHint.hidden = h.enabled;
+      const watched = Array.isArray(h.watched_files) ? h.watched_files.length : h.watched_files ?? 0;
+      hotMetrics.textContent = [
+        t("watched_files") + " " + watched,
+        t("reload_count") + " " + (h.reload_count ?? 0),
+        h.failed_reload_count ? t("failed_reload_count") + " " + h.failed_reload_count : "",
+        h.last_reload_ms != null ? t("last_reload_ms") + " " + h.last_reload_ms + " ms" : "",
+        "rsc#" + (h.rsc_rev ?? 0) + " · client#" + (h.client_rev ?? 0),
+      ].filter(Boolean).join(" · ");
+      if (!hotDirty && h.enabled) {
+        setCheckbox(hrWatch, Boolean(h.watch));
+        if (typeof h.watch_client === "boolean") setCheckbox(hrWatchClient, h.watch_client);
+        const ms = h.configured_interval_ms ?? h.interval_ms;
+        if (typeof ms === "number" && ms > 0) {
+          ensureOption(hrInterval, String(ms), ms + " ms");
+        }
+        hotDirty = false;
+      }
+      const errs = (h.errors ?? []).map(v => typeof v === "string" ? v : JSON.stringify(v)).filter(Boolean);
+      hotDiag.hidden = !errs.length;
+      hotDiag.textContent = errs.join("\n");
+      reloadNowBtn.hidden = reloadClientBtn.hidden = !h.enabled;
+    } catch {
+      if (signal.aborted) return;
+      hotBadge.className = "badge";
+      hotBadge.textContent = t("stopped");
+      hotMetrics.textContent = "";
+      hotDiag.hidden = true;
+      reloadNowBtn.hidden = reloadClientBtn.hidden = true;
+    } finally {
+      hotPolling = false;
+    }
+  }
+
+  const saveHotBtn = rBtn("saveHotReload", async () => {
+    const bootEnabled = getCheckbox(hrBootEnabled);
+    const watch = getCheckbox(hrWatch);
+    const watchClient = getCheckbox(hrWatchClient);
+    const intervalMs = Number(hrInterval.value) || 500;
+    await api.request(path, {
+      method: "PUT",
+      signal,
+      body: {
+        hot_reload: bootEnabled,
+        hot_reload_watch: watch,
+        hot_reload_interval_ms: intervalMs,
+      },
+    });
+    if (hotEnabledLive) {
+      try {
+        await api.request(path + "/hot-reload/config", {
+          method: "POST",
+          signal,
+          body: { watch, watch_client: watchClient, interval_ms: intervalMs },
+        });
+      } catch (e) {
+        if (!(e instanceof HttpError) || ![404, 409, 502, 503].includes(e.status)) throw e;
+      }
+    }
+    hotDirty = false;
+    await opts.onInstanceUpdated?.();
+    toast(rt("hotReloadSaved"));
+    await refreshHot();
+  }, "primary");
+
+  const reloadNowBtn = btn("reload", async () => {
+    await api.request(path + "/hot-reload/trigger", { method: "POST", signal, body: {} });
+    toast(t("reload") + " · " + t("done"));
+    await refreshHot();
+  });
+  const reloadClientBtn = rBtn("reloadClientNow", async () => {
+    await api.request(path + "/hot-reload/reload-client", { method: "POST", signal });
+    toast(rt("reloadClientNow") + " · " + t("done"));
+    await refreshHot();
+  });
+  reloadNowBtn.hidden = reloadClientBtn.hidden = true;
+
+  const hotReloadPanel = el(
+    "section",
+    "panel stack",
+    el("h3", "", rt("hotReloadConfig")),
+    row(hotBadge, hotMetrics),
+    hotHint,
+    el("div", "toggle-row", hrBootEnabled, hrWatch, hrWatchClient),
+    grid(rField("hotWatchInterval", hrInterval)),
+    row(saveHotBtn, reloadNowBtn, reloadClientBtn),
+    hotDiag,
+  );
+
   function message(e: unknown) {
     if (e instanceof Error && e.message === "warm standby disabled") return t("standbyDisabled");
     return roundError(e);
   }
   let version = 0, listing = 0, busy = false, polling = false, lastList = 0;
   let roundTick: number | undefined;
+
   async function list() {
     const request = ++listing;
     lastList = Date.now();
     try {
-      const response = await api.request<ReplayArchive[] | { items: ReplayArchive[] }>(
-        path + "/replays", { signal, wrap: "replays" },
-      );
-      if (request !== listing) return;
-      const items = Array.isArray(response) ? response : response.items;
+      let items: ReplayArchive[] | undefined;
+      try {
+        const adminResp = await api.request<{
+          items?: ReplayArchive[];
+          storage?: ReplayStorage;
+          config?: ReplayConfig;
+        }>(path + "/replay/archives", { signal });
+        if (request !== listing) return;
+        items = adminResp.items;
+        if (adminResp.storage) renderStorage(adminResp.storage);
+        if (adminResp.config) syncReplayConfigFromServer(adminResp.config);
+      } catch (err) {
+        if (!(err instanceof HttpError) || ![404, 405].includes(err.status)) throw err;
+        const response = await api.request<ReplayArchive[] | { items: ReplayArchive[] }>(
+          path + "/replays", { signal, wrap: "replays" },
+        );
+        if (request !== listing) return;
+        items = Array.isArray(response) ? response : response.items;
+      }
       if (!Array.isArray(items)) throw Error(t("missing"));
       archives.replaceChildren(...items.map(item => {
+        const archiveId = String(item.id ?? item.round_id ?? item.filename ?? "").replace(/\.dmrec$/, "");
         const links = replayLinks(game, item);
+        const published = item.published !== false;
+        const adminFileUrl = withBridgeToken(
+          buildApiUrl(path + "/replay/archives/" + encodeURIComponent(archiveId) + "/file"),
+        );
+        const downloadHref = published ? links.download : adminFileUrl;
         const download = el("a", "button", t("downloadReplay"));
-        download.href = links.download;
-        download.download = item.filename || (item.id ?? item.round_id) + ".dmrec";
+        download.href = downloadHref;
+        download.download = item.filename || archiveId + ".dmrec";
         const watch = el("a", "button", t("watchReplay"));
-        watch.href = links.watch;
-        for (const a of [download, watch]) {
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
+        watch.href = published ? links.watch : adminFileUrl;
+        if (opts.embedded && parent !== window) {
+          watch.onclick = e => {
+            e.preventDefault();
+            const fileUrl = published ? links.download : new URL(adminFileUrl, location.href).href;
+            parent.postMessage({
+              type: "dmrun-studio-open-replay",
+              url: fileUrl,
+              assetBase: game,
+              title: item.map_name || archiveId,
+            }, location.origin);
+          };
+        } else {
+          watch.target = "_blank";
+          watch.rel = "noopener noreferrer";
+          if (!published) watch.hidden = true;
         }
-        return row(mono(item.round_id ?? item.id ?? item.filename),
-          muted(replaySummary(item)), download, watch, btn("copyReplay", () => copy(download.href), "text-btn"));
+        download.target = "_blank";
+        download.rel = "noopener noreferrer";
+        const delBtn = btn("remove", async () => {
+          const confirmed = await confirmModal(rt("confirmDeleteReplay", { id: archiveId }), {
+            title: "remove",
+            danger: true,
+            signal,
+          });
+          if (!confirmed) return;
+          const res = await api.request<{ storage?: ReplayStorage }>(path + "/replay/delete", {
+            method: "POST",
+            signal,
+            body: { id: archiveId },
+          });
+          if (res.storage) renderStorage(res.storage);
+          toast(rt("replayDeleted", { id: archiveId }));
+          await list();
+        }, "danger");
+        return row(
+          mono(item.round_id ?? item.id ?? item.filename),
+          !published && badge(rt("unpublishedBadge"), "amber"),
+          item.admin_track && badge(rt("adminTrackBadge"), ""),
+          muted(replaySummary(item)),
+          watch,
+          download,
+          published && btn("copyReplay", () => copy(links.watch), "text-btn"),
+          delBtn,
+        );
       }));
       if (!items.length) archives.append(muted(t("none")));
     } catch (e) {
@@ -66,14 +522,20 @@ export function roundControls(path: string, game: string, signal: AbortSignal) {
       recording.textContent = t(on ? "recording" : "idle");
       const ticks = data.ticks ?? data.total_ticks;
       const bytes = data.bytes ?? data.bytes_written ?? data.size_bytes;
+      const dur = formatDuration(data.duration_ms);
       stats.textContent = [
         ticks != null ? ticks + " ticks" : roundTick != null ? t("roundTick", { n: roundTick }) : "— ticks",
+        dur,
         bytes == null ? "— B" : byteSize(bytes),
+        data.chat_count ? rt("chatMessages", { n: data.chat_count }) : "",
+        data.stat_snapshots ? rt("statSnapshots", { n: data.stat_snapshots }) : "",
         data.dropped && t("replayDropped", { n: data.dropped }),
       ].filter(Boolean).join(" · ");
       toggleRecord.hidden = false;
       toggleRecord.textContent = t(on ? "stopReplay" : "startReplay");
       bookmarks.hidden = !on;
+      if (data.config) syncReplayConfigFromServer(data.config);
+      if (data.storage) renderStorage(data.storage);
     } catch (e) {
       if (request !== version || signal.aborted) return;
       recovered.hidden = true;
@@ -93,7 +555,7 @@ export function roundControls(path: string, game: string, signal: AbortSignal) {
       const result = await api.request<{ message?: string }>(path + "/" + action,
         { method: "POST", signal, body });
       if (body) label.value = "";
-      if (action === "replay/stop") run(list);
+      if (action === "replay/stop" || action === "replay/recover") run(list);
       toast(result.message || t("roundQueued"));
       // The server queues recording commands for the next simulation tick.
       if (action === "replay/start" || action === "replay/stop") {
@@ -107,6 +569,8 @@ export function roundControls(path: string, game: string, signal: AbortSignal) {
     }
   }
   const toggleRecord = btn("startReplay", () => send(bookmarks.hidden ? "replay/start" : "replay/stop"));
+  const recoverBtn = btn("recoverPartial", () => send("replay/recover"));
+  recoverBtn.hidden = true;
   const add = btn("addBookmark", () => {
     if (label.value.trim()) return send("replay/bookmark", { label: label.value.trim() });
     label.focus();
@@ -119,11 +583,21 @@ export function roundControls(path: string, game: string, signal: AbortSignal) {
   toggleRecord.hidden = bookmarks.hidden = true;
   const controls = stack(
     row(muted(t("standby")), warm, btn("warmNext", () => send("prewarm-next-round"), "primary")),
-    row(muted(t("liveReplay")), recording, stats, toggleRecord, bookmarks),
+    row(muted(t("liveReplay")), recording, stats, toggleRecord, recoverBtn, bookmarks),
   );
-  const card = stack(panel("roundControls", controls,
-    row(el("h4", "", t("archives")), btn("refresh", list, "text-btn")), recovered, archives),
-    blackbox(path, signal));
+  const card = stack(
+    panel(
+      "roundControls",
+      controls,
+      storageMeter,
+      replaySettingsBox,
+      row(el("h4", "", t("archives")), btn("refresh", list, "text-btn")),
+      recovered,
+      archives,
+    ),
+    hotReloadPanel,
+    blackbox(path, signal),
+  );
   function update(sample?: Telemetry) {
     const bytes = sample?.raw_status?.warm_standby_bytes;
     roundTick = sample?.tick;
@@ -132,6 +606,7 @@ export function roundControls(path: string, game: string, signal: AbortSignal) {
     warm.className = "badge " + (state === "warming" ? "amber" : /ready/i.test(state) ? "ok" : "");
     if (!busy && !polling) run(status);
     if (Date.now() - lastList > 30000) run(list);
+    if (Date.now() - hotLastPoll > 5000) run(refreshHot);
   }
   return { card, update };
 }

@@ -185,3 +185,35 @@
   padding: 4px 0;
   border-bottom: 1px solid var(--bd);
 }
+.storage-meter {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--s2);
+  border: 1px solid var(--bd);
+}
+.storage-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--bd);
+  overflow: hidden;
+}
+.storage-fill {
+  height: 100%;
+  background: var(--tl);
+  transition: width .2s ease;
+}
+.storage-fill.warn {
+  background: var(--ac);
+}
+.storage-fill.full {
+  background: var(--red);
+}
+.toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  align-items: center;
+}

@@ -12,6 +12,7 @@ import { normalizeLocale, resolveLocaleDict } from './i18n-locales.js';
 import { admissionPhase } from './launcher-stations.js';
 import { type LauncherApp } from './launcher-app.js';
 import { LAUNCHER_COPY, type CopyKey } from './launcher-copy.js';
+import { detectDocumentLocale, replayText } from './replay-i18n.js';
 import {
   type StudioPersona,
   type LauncherPickPathOpts,
@@ -235,30 +236,33 @@ export function normalizePassportReturnUrl(raw: string | null | undefined): stri
 export class WebLauncherAdapter implements LauncherHostAdapter {
   readonly mode = 'web' as const;
   async listReplays() {
+    const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
     const res = await this.fetchImpl('/api/replays',{cache:'no-store'});
-    if (!res.ok) throw Error('Replay listing unavailable');
+    if (!res.ok) throw Error(replayText(locale, 'listingUnavailable'));
     const items = await res.json();
     const list = Array.isArray(items) ? items : items.replays ?? items.items ?? [];
     return list.map((row:import('./replay-browser.js').ReplayListing & {header?:object})=>({...row.header,...row}));
   }
   async replayDetails(id:string) {
+    const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
     const res=await this.fetchImpl('/api/replays/'+encodeURIComponent(id)+'/index');
-    if (!res.ok) throw Error('Replay index unavailable');
+    if (!res.ok) throw Error(replayText(locale, 'indexUnavailable'));
     const {index}=await res.json();
     return {markers:index.markers?.length, mobs:index.mobs?.length, player_count:index.player_count};
   }
   openReplay(source?:File|string) {
     if (!source) return;
+    const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
     const frame=document.createElement('iframe');
-    frame.title='Round replay';
+    frame.title=replayText(locale, 'replayTitle');
     frame.style.cssText='position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:#101219';
     const onMessage=(e:MessageEvent)=>{
       if (e.origin!==location.origin || e.source!==frame.contentWindow) return;
-      if (e.data==='replay-ready') frame.contentWindow?.postMessage({source},location.origin);
+      if (e.data==='replay-ready') frame.contentWindow?.postMessage({source, locale},location.origin);
       if (e.data==='replay-close') {frame.remove();window.removeEventListener('message',onMessage);}
     };
     window.addEventListener('message',onMessage);
-    frame.src='./replay.html?replay=1';
+    frame.src=`./replay.html?replay=1&locale=${encodeURIComponent(locale)}`;
     document.body.append(frame);
   }
   private app: LauncherApp | null = null;

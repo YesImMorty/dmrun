@@ -4,9 +4,11 @@ import { JSDOM } from 'jsdom';
 import { AcousticHud, acousticSector } from '../dist/acoustic-hud.js';
 import { qualityPreset, normalizeQuality, saveQuality, loadQuality } from '../dist/graphics-quality.js';
 import { warmRejoinPlan, watchWarmRound, Recovery } from '../dist/shell.js';
-import { PovRecorder, isRawTguiIpcPayload, extractReplayChatMessages } from '../dist/replay-recorder.js';
+import { PovRecorder, isRawTguiIpcPayload, extractReplayChatMessages, extractReplayStatSnapshot } from '../dist/replay-recorder.js';
 import { ReplayPlayer } from '../dist/replay-player.js';
 import { decodeReplay } from '../dist/replay-format.js';
+import { replayHUD } from '../dist/replay-ui.js';
+import { SettingsOverlay } from '../dist/settings-overlay.js';
 
 test('x east and z north quantize to eight clockwise sectors', () => {
   const offsets = [[0,3],[3,3],[3,0],[3,-3],[0,-3],[-3,-3],[-3,0],[-3,3]];
@@ -107,4 +109,112 @@ test('POV recorder and replay player filter statbrowser TGUI JSON while preservi
   await player.seek(player.state.last);
   assert.deepEqual(player.state.chat.map((c) => c.text), ['Real chat line']);
   assert.ok(emitted.some((m) => m.t === 'view'));
+});
+
+test('POV recorder and replay player round-trip statbrowser status panels cleanly', async () => {
+  const payload = encodeURIComponent(JSON.stringify({
+    type: 'update_stat',
+    payload: {
+      global_data: ['地图: MetaStation', 'Round Time: 05:12', 'Connected: 12'],
+    },
+  }));
+  const parsed = extractReplayStatSnapshot('statbrowser:update', payload);
+  assert.ok(parsed);
+  assert.equal(parsed.panels[0].lines.length, 3);
+  const rec = new PovRecorder();
+  rec.record({ t: 'view', cx: 10, cy: 10, cz: 1, rx: 7, ry: 7, wt: 10, tl: 0.5, atoms: [], screen: [] }, 0);
+  rec.record({ t: 'output', control: 'statbrowser:update', text: payload }, 50);
+  rec.record({ t: 'output', control: '', text: 'Station chat' }, 60);
+  const bytes = await rec.save(100);
+  const archive = await decodeReplay(bytes);
+  const emitted = [];
+  const player = new ReplayPlayer(archive, (m) => emitted.push(m));
+  await player.seek(player.state.last);
+  assert.ok(player.state.statpanels);
+  assert.equal(player.state.statpanels.panels[0].lines[0][1], 'MetaStation');
+  assert.ok(emitted.some((m) => m.t === 'statpanels'));
+  assert.deepEqual(player.state.chat.map((c) => c.text), ['Station chat']);
+});
+
+test('replayHUD supports Chinese localization, status panel drawer, collapse/hide (button & H), and drag reset', (t) => {
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="stage"></div></body></html>', {
+    pretendToBeVisual: true,
+    url: 'http://localhost/',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const savedAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+  t.after(() => {
+    if (savedAbort) Object.defineProperty(globalThis, 'AbortController', savedAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+  const cmds = [];
+  const hud = replayHUD(document, (c) => cmds.push(c), 'zh-Hans');
+  const root = document.getElementById('replay-hud');
+  assert.ok(root);
+  hud.update({
+    tick: 12, first: 1, last: 188, playing: false, speed: 1, z: 1, max_z: 3,
+    pov: false, mobs: [{ id: 7, name: '船长' }], markers: [], chat: [{ tick: 12, text: '你好' }],
+    statpanels: { active: '状态', panels: [{ name: '状态', lines: [['地图', 'MetaStation']] }] },
+  });
+  const text = root.textContent || '';
+  assert.ok(text.includes('播放') && text.includes('状态栏') && text.includes('隐藏'));
+  // Drawer defaults to closed so it does not obstruct the map.
+  const statDrawer = root.querySelector('.stat-panel');
+  assert.equal(statDrawer.hidden, true);
+  const statBtn = [...root.querySelectorAll('button')].find((b) => b.textContent === '状态栏');
+  statBtn.click();
+  assert.equal(statDrawer.hidden, false);
+  assert.ok(statDrawer.textContent.includes('MetaStation'));
+  // Collapse via H key and expand via mini button.
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyH', bubbles: true }));
+  assert.equal(root.classList.contains('collapsed'), true);
+  assert.equal(statDrawer.hidden, true);
+  const showBtn = [...root.querySelectorAll('button')].find((b) => b.textContent.includes('控制条'));
+  showBtn.click();
+  assert.equal(root.classList.contains('collapsed'), false);
+  // Dragging updates left/top and double-clicking the grip resets position.
+  const grip = root.querySelector('.grip');
+  assert.ok(grip);
+  root.dispatchEvent(new window.MouseEvent('pointerdown', { button: 0, clientX: 100, clientY: 500, bubbles: true }));
+  root.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 220, clientY: 120, bubbles: true }));
+  root.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true }));
+  assert.notEqual(root.style.left, '');
+  assert.notEqual(root.style.top, '');
+  grip.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  assert.equal(root.style.left, '');
+  assert.equal(root.style.top, '');
+  hud.dispose();
+});
+
+test('SettingsOverlay localizes all graphics and POV options in zh-Hans without hardcoded English', (t) => {
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="mount"></div></body></html>', { url: 'http://localhost/' });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const { document } = window;
+  const savedGlobals = {};
+  for (const k of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'Event', 'localStorage']) {
+    savedGlobals[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: window[k] });
+  }
+  t.after(() => {
+    for (const [k, desc] of Object.entries(savedGlobals)) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  });
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('mount'),
+    isNative: true,
+    locale: 'zh-Hans',
+    callbacks: { onUpdateSettings: () => {}, onSetTelemetryStream: () => {} },
+  });
+  overlay.open('display');
+  const txt = document.body.textContent || '';
+  assert.ok(txt.includes('HDR 泛光') && txt.includes('电影色调映射') && txt.includes('锐利双线性') && txt.includes('xBR-Lite 像素平滑'));
+  assert.ok(!txt.includes('Sharp bilinear') && !txt.includes('Tonemap') && !txt.includes('Volumetric beams'));
+  overlay.dispose();
 });

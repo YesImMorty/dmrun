@@ -20,10 +20,19 @@ export interface ReplayArchiveHeader {
 export interface ReplayMob { id:number; name:string; key?:string; x:number; y:number; z:number }
 export interface ReplayMarker { tick:number; kind:string; label?:string; admin?:boolean }
 export interface ReplayChunk { z:number; cx:number; cy:number; rows:Atom[] }
+export interface ReplayStatPanel {
+  name: string;
+  lines: [string, string, number?][];
+}
+export interface ReplayStatSnapshot {
+  active?: string | null;
+  panels: ReplayStatPanel[];
+}
 export interface ReplayTick {
   tick:number; wt:number; chunks?:ReplayChunk[]; mobs?:ReplayMob[];
   pov_view?:ViewMsg | ViewDelta; pov_dmrb_b64?:string;
   chat?:{text:string; control?:string; admin?:boolean; tick?:number}[];
+  statpanels?:ReplayStatSnapshot;
   sounds?:Extract<ServerMsg,{t:'sound'}>[];
   flicks?:Extract<ServerMsg,{t:'flick'}>[];
   markers?:ReplayMarker[];

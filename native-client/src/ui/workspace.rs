@@ -2789,7 +2789,7 @@ fn extract_html_from_chat_payload(payload: &serde_json::Value) -> Option<String>
     None
 }
 
-fn append_statbrowser_entries(
+pub(crate) fn append_statbrowser_entries(
     arr: &[serde_json::Value],
     lines: &mut Vec<(String, String, Option<u64>)>,
 ) {
@@ -2855,7 +2855,7 @@ fn normalize_chat_dedup_key(html: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn decode_callback_json(raw: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn decode_callback_json(raw: &str) -> std::borrow::Cow<'_, str> {
     let raw = raw.trim();
     if raw.starts_with('{') {
         raw.into()

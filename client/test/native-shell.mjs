@@ -2350,6 +2350,19 @@ test('native replay bridge routes the shared HUD to Rust and keeps listing notif
   const hud=document.getElementById('replay-hud');
   assert.ok(hud);
   const sendButton=label=>[...hud.querySelectorAll('button')].find(b=>b.textContent===label).click();
+  // Default locale is zh-Hans, so HUD buttons are localized in Chinese.
+  assert.ok([...hud.querySelectorAll('button')].some(b=>b.textContent==='暂停'));
+  // Hide/show toggle collapses the floating bar cleanly.
+  const hideBtn=[...hud.querySelectorAll('button')].find(b=>b.textContent.includes('隐藏'));
+  assert.ok(hideBtn);
+  hideBtn.click();
+  assert.equal(hud.classList.contains('collapsed'),true);
+  const showBtn=[...hud.querySelectorAll('button')].find(b=>b.textContent.includes('控制条'));
+  assert.ok(showBtn);
+  showBtn.click();
+  assert.equal(hud.classList.contains('collapsed'),false);
+  // Switching locale updates replay HUD live.
+  shell.handleHostMessage({t:'locale',locale:'en'});
   sendButton('Pause');
   assert.deepEqual(sent.at(-1),{t:'native_action',action:'replay_control',payload:{action:'pause'}});
   const select=hud.querySelector('[aria-label="Follow mob"]');

@@ -46,8 +46,24 @@ struct AuditState {
     errors: Vec<Diagnostic>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HotReloadConfig {
+    pub watch: bool,
+    pub interval_ms: u64,
+    pub watch_client: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct HotReloadConfigPatch {
+    pub watch: Option<bool>,
+    pub interval_ms: Option<u64>,
+    pub watch_client: Option<bool>,
+}
+
 pub(crate) enum Action {
     Scan(Option<Vec<String>>),
+    Configure(HotReloadConfig),
     Client,
     Arm,
     Reboot,
@@ -59,7 +75,7 @@ pub(crate) struct Admin {
     commands: SyncSender<Command>,
     worker: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub skin: RwLock<String>,
-    pub interval: Option<Duration>,
+    config: RwLock<HotReloadConfig>,
     armed: AtomicBool,
     watched_files: AtomicUsize,
     rsc_rev: AtomicU64,
@@ -87,6 +103,27 @@ impl Admin {
         Ok(rx)
     }
 
+    pub fn configure(&self, patch: HotReloadConfigPatch) -> anyhow::Result<Value> {
+        let next = {
+            let mut cfg = self.config.write().unwrap();
+            if let Some(w) = patch.watch {
+                cfg.watch = w;
+            }
+            if let Some(ms) = patch.interval_ms {
+                cfg.interval_ms = ms.clamp(250, 10_000);
+            }
+            if let Some(wc) = patch.watch_client {
+                cfg.watch_client = wc;
+            }
+            *cfg
+        };
+        if next.watch || self.worker.lock().unwrap().is_none() {
+            self.start_worker()?;
+            let _ = self.commands.try_send((Action::Configure(next), None));
+        }
+        Ok(self.hot_reload_status())
+    }
+
     pub(super) fn set_watched_files(&self, count: usize) {
         self.watched_files.store(count, Ordering::Relaxed);
     }
@@ -95,10 +132,13 @@ impl Admin {
         if self.armed.load(Ordering::Relaxed) {
             status["upgrade_armed"] = true.into();
         }
+        let cfg = *self.config.read().unwrap();
         let active_errors = self.audit.read().unwrap().errors.len();
         status["hot_reload"] = json!({
-            "watch": self.interval.is_some(),
-            "interval_ms": self.interval.map(|d| d.as_millis()),
+            "watch": cfg.watch,
+            "interval_ms": if cfg.watch { Some(cfg.interval_ms) } else { None },
+            "configured_interval_ms": cfg.interval_ms,
+            "watch_client": cfg.watch_client,
             "watched_files": self.watched_files.load(Ordering::Relaxed),
             "active_errors": active_errors,
             "rsc_rev": self.rsc_rev.load(Ordering::Relaxed),
@@ -109,12 +149,15 @@ impl Admin {
     }
 
     pub fn hot_reload_status(&self) -> Value {
+        let cfg = *self.config.read().unwrap();
         let audit = self.audit.read().unwrap();
         json!({
             "ok": true,
             "enabled": true,
-            "watch": self.interval.is_some(),
-            "interval_ms": self.interval.map(|d| d.as_millis()),
+            "watch": cfg.watch,
+            "interval_ms": if cfg.watch { Some(cfg.interval_ms) } else { None },
+            "configured_interval_ms": cfg.interval_ms,
+            "watch_client": cfg.watch_client,
             "watched_files": self.watched_files.load(Ordering::Relaxed),
             "reload_count": audit.reload_count,
             "failed_reload_count": audit.failed_reload_count,
@@ -225,10 +268,15 @@ impl Runtime {
                 initial_watched += 1;
             }
         });
+        let initial_cfg = HotReloadConfig {
+            watch: interval.is_some(),
+            interval_ms: interval.map(|d| (d.as_millis() as u64).clamp(250, 10_000)).unwrap_or(1000),
+            watch_client: true,
+        };
         let admin = Arc::new(Admin {
             commands,
             worker: std::sync::Mutex::new(None),
-            interval,
+            config: RwLock::new(initial_cfg),
             skin: RwLock::new(
                 skin.cloned()
                     .unwrap_or_else(|| json!({"windows":{}}))
@@ -251,7 +299,7 @@ impl Runtime {
             );
             watch::Watch::new(&dme, &files, skins, source, fonts, boot)
                 .with_admin(worker_admin)
-                .run(interval, requests, world);
+                .run(initial_cfg, requests, world);
         };
         *admin.worker.lock().unwrap() = Some(Box::new(work));
         if interval.is_some() {

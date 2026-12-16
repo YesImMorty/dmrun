@@ -200,7 +200,11 @@ export function operator(ctx: Context) {
         try {
           const tools = await loadTools();
           if (signal.aborted) return;
-          controls = tools.roundControls(path, game.href, signal);
+          controls = tools.roundControls(path, game.href, signal, {
+            instance: i!,
+            embedded: ctx.embedded,
+            onInstanceUpdated: ctx.refresh,
+          });
           body.replaceChildren(controls.card);
           controls.update(latestFresh);
         } catch (error) {
