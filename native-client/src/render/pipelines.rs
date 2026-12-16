@@ -887,7 +887,6 @@ impl WgpuCompositor {
             is_constrained_gpu,
             max_output_dim,
             max_group_depth,
-            interaction_lens: Default::default(),
             stage_viewport: None,
             viewport_config: ViewportConfig::default(),
             last_logical_size: [480.0, 480.0],

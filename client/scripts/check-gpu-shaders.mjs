@@ -180,12 +180,12 @@ const bundle = await build({
         const flat = solid(160,160,.6), grid = gpu.create(5,5), shadow = gpu.create(160,160);
         const raw = solid(160,160,1), protectedLamp = gpu.create(160,160,true);
         const check = new UltraWorld(gpu);
-        const trace = async (dir,cone,bulb,closed,protect=false) => {
+        const trace = async (dir,cone,bulb,closed,protect=false,pos=[28,80]) => {
           gpu.upload(grid,buildFogGrid({rx:2,ry:2,sightOpaque:'0001000',sightTurfOpaque:'0000000',
             sightSolidOpaque:closed?'0001000':'0000000'}));
           check.beginFrame();
           check.walls = {grid,transform:[160,160,0,0],version:String(closed)};
-          check.lighting = {origin:[0,0], transform:[160,160,0,0],lights:[[28,80,220,bulb,255,255,255,dir,cone]]};
+          check.lighting = {origin:[0,0], transform:[160,160,0,0],lights:[[pos[0],pos[1],220,bulb,255,255,255,dir,cone]]};
           check.packedLight = protect;
           if (protect) gpu.post(protectedLamp,raw,raw,PostPass.PackLight);
           check.shade(shadow,flat,protect?protectedLamp:raw,{...qualityPreset('ultra'),volumetric:false});
@@ -194,16 +194,15 @@ const bundle = await build({
           return (x,y)=>data[4*(x+y*160)];
         };
         const clear = await trace(0,180,8,false);
-        const soft = await trace(0,180,12,true);
-        const hard = await trace(0,180,1,true);
+        const behindWall = await trace(0,180,12,true);
+        const apcInWall = await trace(0,180,8,true,false,[80,80]);
         const away = await trace(180,25,8,true);
-        const beam = await trace(0,25,8,true);
         const protectedAO = await trace(0,180,8,true,true);
-        const gain = Math.max(...Array.from({length:150},(_,i)=>hard(132,i)-soft(132,i)));
-        if (clear(132,80)<151 || soft(132,80)>100 || beam(132,80)>100 || away(132,80)<145 || gain<4)
-          throw Error(gpu.kind+' cone visibility '+[clear(132,80),soft(132,80),beam(132,80),away(132,80),gain]);
+        // Blocked lights, wall-embedded APCs, and directional cones must never carve black circles into lit rooms.
+        if (clear(132,80)<151 || behindWall(132,80)<145 || apcInWall(48,80)<145 || away(132,80)<145)
+          throw Error(gpu.kind+' black-circle regression '+[clear(132,80),behindWall(132,80),apcInWall(48,80),away(132,80)]);
         near(protectedAO(100,80),153,'emissive AO');
-        report.push(gpu.kind+' open/airlock/flashlight/away '+[clear(132,80),soft(132,80),beam(132,80),away(132,80)]+' penumbra delta '+gain+' protected '+protectedAO(100,80)+' black '+pixels[4*48]);
+        report.push(gpu.kind+' open/behindWall/apcInWall/away '+[clear(132,80),behindWall(132,80),apcInWall(48,80),away(132,80)]+' protected '+protectedAO(100,80)+' black '+pixels[4*48]);
         // Isolate scattering from the already-tested direct shadow and bounce.
         const controls = new UltraWorld(gpu);
         const sampleAir = async (closed,enabled,base=flat,seconds=0,air=check) => {

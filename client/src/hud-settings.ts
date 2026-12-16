@@ -1,6 +1,6 @@
 import type { AcousticMode } from './acoustic-hud.js';
 
-interface HudSettings { acoustic: AcousticMode; lens: boolean }
+interface HudSettings { acoustic: AcousticMode }
 const prefs = new WeakMap<Document,HudSettings>();
 const key = 'dmrun-settings.hud';
 
@@ -9,11 +9,10 @@ const key = 'dmrun-settings.hud';
 export function hudSettings(doc: Document): Readonly<HudSettings> {
   const cached = prefs.get(doc);
   if (cached) return cached;
-  const value: HudSettings = {acoustic:'off',lens:false};
+  const value: HudSettings = {acoustic:'off'};
   try {
     const saved = JSON.parse(doc.defaultView?.localStorage.getItem(key) ?? '{}');
     if (saved.acoustic === 'minimal' || saved.acoustic === 'accessibility') value.acoustic = saved.acoustic;
-    value.lens = saved.lens === true;
   } catch { /* storage unavailable */ }
   prefs.set(doc,value);
   return value;

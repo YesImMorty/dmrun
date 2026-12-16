@@ -1037,22 +1037,6 @@ fn upscale(in: QuadOut) -> vec4<f32> {
 
 @fragment
 fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
-    // Lens reads the finished scene directly, bypassing presentation filters.
-    let n = i32(post.color.z);
-    if (n > 0) {
-        let p = vec2<i32>(in.pos.xy) - vec2<i32>(post.color.xy);
-        if (all(p >= vec2<i32>(0)) && all(p < vec2<i32>(n))) {
-            let delta = p - n/2;
-            let arm = max(abs(delta.x),abs(delta.y));
-            if (any(p == vec2<i32>(0)) || any(p == vec2<i32>(n-1)) ||
-                (any(delta == vec2<i32>(0)) && arm >= 3 && arm <= 9)) {
-                return vec4<f32>(0.48,0.90,1.,1.);
-            }
-            let z = i32(post.color.w);
-            let tap = vec2<i32>(post.offset_xy) + vec2<i32>(floor(vec2<f32>(delta+z/2)/f32(z)));
-            return present_load(clamp(tap,vec2<i32>(0),vec2<i32>(textureDimensions(src_tex))-1));
-        }
-    }
     var c = upscale(in);
     let strength = post.p1.x;
     if (post.p0.z > 2.5 || strength > 0.0) {
@@ -1814,34 +1798,27 @@ fn trace_bulb(p:vec2<i32>,end:vec2<f32>,bulb_r:f32)->f32{
 fn cs_raytraced_shadows(@builtin(global_invocation_id) gid:vec3<u32>){
     let size=sources.info.xy;
     let px=(vec2<f32>(gid.xy)+0.5)*size/256.;
-    var sum=0.;
-    var total=0.;
     var beam_rgb=vec3<f32>(0.);
+    // Purely additive raytraced volumetric beams: SS13's lighting plane already
+    // owns room-level darkness and wall occlusion, so never carve subtractive black
+    // circles around wall-mounted APCs, directional lamps, or neighbor-room lights.
     for(var i=0;i<i32(sources.info.z);i++){
         var light=sources.lights[i];
         if(sources.info.w>0.){light=legacy_lights[i];}
-        if(sources.info.w>0. && distance_px(vec2<i32>(light.geometry.xy*256./size))==0.){continue;}
+        if(light.beam.w<=0.){continue;}
+        let light_cell=vec2<i32>(light.geometry.xy*256./size);
+        if(distance_px(light_cell)<0.5){continue;}
         let v=px-light.geometry.xy;
         let r=light.geometry.z;
         if(r<=0. || dot(v,v)>=r*r){continue;}
+        let cone=select(1.,smoothstep(light.beam.z-0.008,light.beam.z+0.005,dot(normalize(v),light.beam.xy)),length(v)>0.1);
+        if(cone<=0.){continue;}
         let radial=pow(1.-length(v)/r,2.);
-        let w=max(light.color.r,max(light.color.g,light.color.b))*radial;
-        var cone=1.;
-        if(light.beam.w>0. && length(v)>0.1){
-            cone=smoothstep(light.beam.z-0.008,light.beam.z+0.005,dot(normalize(v),light.beam.xy));
-        }
-        total+=w;
-        if(cone>0.){
-            let ray_vis=trace_bulb(vec2<i32>(gid.xy),light.geometry.xy*256./size,light.geometry.w*256./min(size.x,size.y));
-            sum+=w*cone*ray_vis;
-            if(light.beam.w>0.) {
-                beam_rgb+=light.color.rgb*(cone*radial*ray_vis*0.32);
-            }
-        }
+        let ray_vis=trace_bulb(vec2<i32>(gid.xy),light.geometry.xy*256./size,light.geometry.w*256./min(size.x,size.y));
+        beam_rgb+=light.color.rgb*(cone*radial*ray_vis*0.32);
     }
-    // Largest binary16 below 0.35. Preserve visibility in R for all consumers.
-    let vis=select(1.,sum/max(total,1e-8),total>0.);
-    textureStore(shadows,vec2<i32>(gid.xy),vec4<f32>(vis,min(beam_rgb,vec3<f32>(0.349853515625))));
+    // Largest binary16 below 0.35. Keep visibility neutral (1.0) so authored lighting & APCs stay intact.
+    textureStore(shadows,vec2<i32>(gid.xy),vec4<f32>(1.,min(beam_rgb,vec3<f32>(0.349853515625))));
 }
 
 fn gate(tex:texture_2d<f32>,a:vec2<f32>,b:vec2<f32>)->f32{
@@ -2029,15 +2006,13 @@ fn fs_radiance_composite(in: QuadOut) -> @location(0) vec4<f32> {
     let gi_ao = sample_cascade0_gi_ao(vec2<f32>(in.uv.x, 1.0 - in.uv.y));
     let intensity = clamp(rc_comp_u.gi_intensity, 0., 1.5);
     let ao_strength = saturate(intensity);
-    let local_ao = mix(1.0, mix(0.76, 1.0, smoothstep(0.15, 0.85, gi_ao.a)), ao_strength);
+    let local_ao = mix(1.0, mix(0.84, 1.0, smoothstep(0.15, 0.85, gi_ao.a)), ao_strength);
     let headroom = saturate(vec3<f32>(1.0) - base_lin);
     let bounce = base_lin * max(gi_ao.rgb, vec3<f32>(0.)) * intensity * (0.25 + 0.75 * headroom);
     let emissive_alpha=textureSampleLevel(emissive_tex,rc_comp_samp,in.uv,0.).a;
     let ao=mix(local_ao,1.,emissive_alpha);
     let uv = vec2<f32>(in.uv.x,1.-in.uv.y);
-    let vis=textureSampleLevel(shadow_tex,rc_comp_samp,uv,0.).r;
-    let carved=mix(base_lin*rc_comp_u.ambient_floor,base_lin,mix(saturate(vis),1.,emissive_alpha));
-    var lit=carved*ao+min(bounce,headroom)*(1.-emissive_alpha);
+    var lit=base_lin*ao+min(bounce,headroom)*(1.-emissive_alpha);
     if (rc_comp_u.beams != 0u) {
         // Nearest load prevents penumbra filtering from leaking into a blocked cell.
         let cell = vec2<i32>(uv * vec2<f32>(textureDimensions(shadow_tex)));

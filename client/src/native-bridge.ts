@@ -486,7 +486,7 @@ export interface InspectPlanesMsg {
 
 export type HostToShellMsg =
   | ({t:'acoustic_pulse'} & import('./acoustic-hud.js').AcousticPulse)
-  | {t:'hover_target' | 'interaction_lens_target'; name?: string | null }
+  | {t:'hover_target'; name?: string | null }
   | { t:'replay_state'; enabled?:boolean; files?:string[]; message?:string;
       state?:import('./replay-player.js').ReplayState | null;
       player?:(Partial<import('./replay-player.js').ReplayState> & {camera?:number[]}) | null }
@@ -556,7 +556,6 @@ export type NativeActionKind =
   | 'save_pov_clip' | 'toggle_pov_recorder'
   | 'open_launcher'
   | 'open_launcher_window'
-  | 'interaction_lens'
   | 'reconnect'
   | 'fullscreen'
   | 'toggle_settings'

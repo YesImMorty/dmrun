@@ -10,7 +10,8 @@ function dense([,,,rank, name, app]: Atom) {
   if (!rank) return !/floor|plating|space|carpet/i.test(name) &&
     (/wall|rock|mineral/i.test(name) || /walls|rwall|shuttle_wall/i.test(app.i ?? '') || /wall/i.test(state));
   return rank === 1 && (app.l ?? 0) >= 2.5 && !/open|broken|poster|sign|light/i.test(state + ' ' + name) &&
-    /airlock|blast door|firelock|grille|girder|barricade|reinforced window|fulltile window|glass wall|wall|table|locker|closet|vending/i.test(name);
+    (/airlock|blast door|firelock|grille|girder|barricade|reinforced window|fulltile window|glass wall|wall|table|locker|closet|vending|crate|canister|chair|cart|computer|console|machine|rack|tank/i.test(name) ||
+      /[箱柜桌椅门墙窗罐机台车架]|气闸/.test(name));
 }
 
 export class TileWalkability {
@@ -79,6 +80,9 @@ export class MovementPrediction {
 
   private lastAck?: number;
   private pixelStride?: number;
+  private lastGlideSize = 8;
+  private blockedBump?: { x: number; y: number; dir: number; until: number };
+  constructor(public bumpSuppressionMs = 0) {}
   private velX = 0;
   private velY = 0;
   private offsetX = 0;
@@ -97,6 +101,7 @@ export class MovementPrediction {
     this.pending.length = 0;
     this.active = false;
     this.glide = undefined;
+    this.blockedBump = undefined;
     this.velX = this.velY = this.offsetX = this.offsetY = 0;
     [this.x,this.y] = position(this.view);
   }
@@ -120,6 +125,10 @@ export class MovementPrediction {
 
     const [vx,vy] = position(v);
     let [expectedX,expectedY] = position(prev);
+    const [prevVx, prevVy] = [expectedX, expectedY];
+    if (v.eyeGlide && v.eyeGlide > 0) this.lastGlideSize = v.eyeGlide;
+    if (vx !== prevVx || vy !== prevVy) this.blockedBump = undefined;
+    const firstPending = this.pending[0];
     // Learn pixel movement even on servers which only expose step_x/y.
     // Preserve it through a step wrap back to zero at the tile boundary.
     const travel = Math.max(Math.abs(vx-expectedX),Math.abs(vy-expectedY))*32;
@@ -168,6 +177,13 @@ export class MovementPrediction {
     this.pending.length = n;
     const dx = oldX - this.x, dy = oldY - this.y;
     if (!dx && !dy) return;
+    // Server kept us on the same tile after an acknowledged move (e.g. Bump()
+    // pushing a crate or hitting a closed door): suppress repeat shake in this direction.
+    if (this.bumpSuppressionMs > 0 && ackSeq !== undefined && vx === prevVx && vy === prevVy && firstPending) {
+      const bdir = (firstPending.dx > 0 ? 4 : firstPending.dx < 0 ? 8 : 0) |
+        (firstPending.dy > 0 ? 1 : firstPending.dy < 0 ? 2 : 0);
+      if (bdir) this.blockedBump = { x: vx, y: vy, dir: bdir, until: now + this.bumpSuppressionMs };
+    }
     if (Math.hypot(dx, dy) > 3) {
       this.glide = undefined;
       this.velX = this.velY = this.offsetX = this.offsetY = 0;
@@ -181,6 +197,11 @@ export class MovementPrediction {
   predict(dir: number, now: number, glideSize = this.view?.eyeGlide ?? 0, tickMs = (this.view?.tl ?? .5) * 100, seq?: number, macro=false) {
     const v = this.view;
     if (!v || !Number.isFinite(now)) return false;
+    const [vx, vy] = position(v);
+    if (this.blockedBump && this.blockedBump.x === vx && this.blockedBump.y === vy &&
+        this.blockedBump.dir === dir && now < this.blockedBump.until) {
+      return false;
+    }
     const stride = Math.min(32, v.stepSize || this.pixelStride || ((v.eyeStepFrac ?? v.eyeStep)?.some(Boolean) && glideSize > 0 ? glideSize : 32)) / 32;
     const dx = (Number(!!(dir & 4)) - Number(!!(dir & 8))) * stride;
     const dy = (Number(!!(dir & 1)) - Number(!!(dir & 2))) * stride;
@@ -189,7 +210,8 @@ export class MovementPrediction {
     this.active = true;
     this.x += dx;
     this.y += dy;
-    this.glide = glideSize < 0 ? undefined : stepGlide(this.glide, -dx, -dy, 32 / (glideSize || 4) * tickMs, tickMs, now);
+    const effGlide = glideSize > 0 ? glideSize : this.lastGlideSize;
+    this.glide = glideSize < 0 ? undefined : stepGlide(this.glide, -dx, -dy, 32 / effGlide * tickMs, tickMs, now);
     if (this.pending.length === 64) this.pending.shift();
     this.pending.push({ macro, seq: seq ?? this.allocateSeq(), dx, dy, at: now, x: this.x, y: this.y });
     return true;

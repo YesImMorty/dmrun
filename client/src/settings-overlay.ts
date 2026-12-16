@@ -1214,7 +1214,7 @@ export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverla
     locale,
     playerName: 'Spaceman',
     preferBinaryView: true,
-    movementPrediction: true,
+    movementPrediction: false,
     developerMode: false,
     render: {
       preset: 'original',
@@ -2381,8 +2381,6 @@ export class SettingsOverlay {
       card.append(row);
     }
     const zh = this.state.locale.startsWith('zh');
-    card.append(this.buildCheckboxRow('dm-opt-lens', zh ? '3× 交互放大镜 (Alt+Z)' : '3× interaction lens (Alt+Z)',
-      hudSettings(this.doc).lens, lens => updateHud(this.doc,{lens})));
     card.append(this.buildSliderRow('dm-opt-dust', zh ? '尘埃密度' : 'Dust density', this.state.render.dustDensity ?? .35,
       0, 1, .05, v => Math.round(v * 100) + '%', dustDensity => {
         this.state.render.dustDensity = dustDensity;

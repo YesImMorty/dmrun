@@ -4,7 +4,7 @@ import { decodeReplay, streamReplay, FLAG_POV_SINGLE_VIEW } from './replay-forma
 import { ReplayPlayer } from './replay-player.js';
 import { replayHUD } from './replay-ui.js';
 import { PovRecorder } from './replay-recorder.js';
-import { MovementPrediction, movementMacro, predictionTimeout } from './prediction.js';
+import { MovementPrediction, predictionTimeout } from './prediction.js';
 import type { MovementFrameDecision } from './movement-telemetry.js';
 import { reloadGamePage } from './exit-confirmation.js';
 import { installCustomSelectObserver } from './custom-select.js';
@@ -289,7 +289,7 @@ class Game extends InGameShellController {
   maptextLayer = new MaptextLayer($<HTMLDivElement>('maptext'), (html) => this.sanitizeOutput(html));
   /** Atoms sliding to their new tile, by atom id, and the eye's own slide. */
   glides = new Map<number, StepGlide>();
-  private prediction = new MovementPrediction();
+  private prediction = new MovementPrediction(600);
   private predicted: [number, number] = [0,0];
   private rasterScale: [number, number] = [1,1];
   private snapPixel(value: number, axis: number) {
@@ -882,7 +882,6 @@ class Game extends InGameShellController {
     this.resetPlayback();
     this.sounds.setView(undefined);
     this.acousticHud.clear();
-    this.interactionLens.leave();
     this.input.resetRound();
     this.cancelMousePress();
     this.verbMenu.close();
@@ -895,7 +894,7 @@ class Game extends InGameShellController {
     this.pending = null;
     this.bridge = false;
     this.popupMenusEnabled = true;
-    this.prediction = new MovementPrediction();
+    this.prediction = new MovementPrediction(600);
     this.predicted = [0,0];
     this.lastWalkingStep = -Infinity;
     this.camera = new CameraFollow();
@@ -1273,8 +1272,9 @@ class Game extends InGameShellController {
       } else if (['.configure', '.quit'].includes(line)) {
         // These client-side commands do not apply.
       } else {
-        const dir = movementMacro(line);
-        if (dir) this.predictInput(dir,true);
+        // Do not speculatively predict DMF KeyDown/KeyUp text macros (e.g. TGStation
+        // SSmovement loops move asynchronously with variable delay/Bump(), so predicting
+        // a tile step on KeyDown caused guaranteed first-step rubber-banding).
         this.send({ t: 'command', text: line });
       }
     }
@@ -2388,12 +2388,6 @@ class Game extends InGameShellController {
     return null;
   }
 
-  private updateLensName(id: number) {
-    const v = this.view;
-    this.interactionLens.setName(id && v ? v.screen.find(row=>row[0]===id)?.[2] ??
-      v.atoms.find(row=>row[0]===id)?.[4] ?? '' : '');
-  }
-
   private updateHover() {
     const point = this.hoverPoint;
     if (!point) return;
@@ -2403,7 +2397,6 @@ class Game extends InGameShellController {
     const inside = mx >= 0 && my >= 0 && mx < this.canvas.width && my < this.canvas.height;
     const h = inside ? this.hit(point, canvasPoint) : null;
     const id = h?.id ?? 0;
-    if (this.interactionLens.active && (this.hovered !== id || this.hoverGeometryChanged)) this.updateLensName(id);
     if (id === this.hovered) return;
     const base = { ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1,
       shift: point.shiftKey, ctrl: point.ctrlKey, alt: point.altKey, sl: screenLoc(mx, my) };
@@ -2680,7 +2673,6 @@ class Game extends InGameShellController {
     this.canvas.addEventListener('mousemove', (e) => {
       const previous = this.hoverPoint;
       this.hoverPoint = e;
-      this.interactionLens.move(e.clientX,e.clientY);
       if (previous?.clientX === e.clientX && previous.clientY === e.clientY) return;
       this.updateHover();
     });
@@ -2688,7 +2680,6 @@ class Game extends InGameShellController {
       if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ix: 16, iy: 16 });
       this.hovered = 0;
       this.hoverPoint = undefined;
-      this.interactionLens.leave();
     });
     this.canvas.addEventListener('wheel', (e) => {
       if (!this.view) return;
@@ -2890,11 +2881,6 @@ class Game extends InGameShellController {
   }
 
   private recordFrame(now: number, backend: string, drawMs?: number) {
-    if (drawMs !== undefined && this.interactionLens.active && this.hoverPoint) {
-      if (this.interactionLens.dirty) this.updateLensName(this.hovered);
-      this.interactionLens.draw(backend !== 'canvas' && this.gpu ? this.gpu.canvas :
-        this.canvasPresentation?.style.display === 'block' ? this.canvasPresentation : this.canvas);
-    }
     if (drawMs !== undefined) this.reportGpuInfo(backend === 'canvas' ? canvasGpuInfo : this.gpu?.gpuInfo);
     const movement = this.devtools.movement;
     const v = this.view;
@@ -3053,7 +3039,7 @@ class Game extends InGameShellController {
     this.hoverGeometryChanged = false;
     if (timing) timing.hoverMs = performance.now() - stageAt;
     const driftingDust = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality,v.lights);
-    if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust && !this.interactionLens.dirty) {
+    if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust) {
       this.frameDecision = this.gliding(now) ? 'between-pixels' :
         this.input?.directionHeld ? 'awaiting-step' : 'stationary';
       this.recordFrame(now, activeBackend);

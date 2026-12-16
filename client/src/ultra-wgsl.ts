@@ -122,56 +122,36 @@ fn directLight(uv: vec2f, count: i32) -> vec4f {
   let start = uv * srcSize();
   let tile = max(u.f0.x,1.0);
   var beamRgb = vec3f(0.0);
-  var blocked = 0.0;
-  var total = 0.0;
+  // Purely additive raytraced volumetric cones; never carve subtractive black
+  // circles around wall-mounted APCs, lamps, or neighbor-room lights.
   for (var i = 0; i < 64; i++) {
-    var pos = vec2f(0.0);
-    var weight = 0.0;
-    var radius = 7.0 * tile;
-    var bulb = 0.16 * tile;
-    var scatter = vec3f(0.0);
-    if (count == 0) {
-      let lamp = loadAux(vec2i(i % 8,i / 8));
-      if (lamp.z < 0.035) { continue; }
-      pos = lamp.xy * srcSize();
-      weight = lamp.z;
-    } else {
-      if (i >= count) { break; }
-      let a = loadAux(vec2i(0,i)) * 255.0;
-      let b = loadAux(vec2i(1,i)) * 255.0;
-      let c = loadAux(vec2i(2,i));
-      pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / u.f1.xy;
-      radius = (b.x + b.y * 256.0) * tile / 512.0;
-      bulb = b.z * tile / 128.0;
-      let angle = b.w * (6.2831853 / 255.0);
-      if (c.a < 0.999 && dot(start-pos,vec2f(cos(angle),sin(angle))) < length(start-pos)*cos(c.a*3.14159265)) { continue; }
-      weight = peak(c.rgb);
-      if (c.a < 0.999) {
-        let edge = cos(c.a * 3.14159265);
-        let facing = dot(start-pos,vec2f(cos(angle),sin(angle))) / max(length(start-pos),0.001);
-        scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge,1.0,0.35), facing));
-      }
-    }
+    if (count == 0 || i >= count) { break; }
+    let a = loadAux(vec2i(0,i)) * 255.0;
+    let b = loadAux(vec2i(1,i)) * 255.0;
+    let c = loadAux(vec2i(2,i));
+    if (c.a >= 0.999) { continue; }
+    let pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / u.f1.xy;
+    if (sdf(pos) <= 0.0) { continue; }
+    let radius = (b.x + b.y * 256.0) * tile / 512.0;
     let dist = length(pos - start);
-    if (dist >= radius) { continue; }
-    let radial = 1.0 - smoothstep(0.45,1.0,dist / radius);
-    weight *= radial;
-    total += weight;
-    var rayVis = 1.0;
-    if (dist > 0.75) {
-      rayVis = coneTrace(start,(pos-start)/dist,dist,bulb,tile);
-      blocked += weight * (1.0 - rayVis);
-    }
+    if (radius <= 0.0 || dist >= radius) { continue; }
+    let angle = b.w * (6.2831853 / 255.0);
+    let edge = cos(c.a * 3.14159265);
+    let facing = select(1.0, dot(start - pos, vec2f(cos(angle), sin(angle))) / dist, dist > 0.1);
+    if (facing < edge) { continue; }
+    let bulb = b.z * tile / 128.0;
+    let radial = 1.0 - smoothstep(0.45, 1.0, dist / radius);
+    let rayVis = select(1.0, coneTrace(start, (pos - start) / dist, dist, bulb, tile), dist > 0.75);
+    let scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge, 1.0, 0.35), facing));
     beamRgb += scatter * (radial * rayVis);
   }
-  // 89/255 stays below 0.35 even after storage quantization.
-  return vec4f(1.0 - blocked / max(1.0,total), min(beamRgb,vec3f(89.0 / 255.0)));
+  // 89/255 stays below 0.35 even after storage quantization. Keep R = 1.0 (no black carving).
+  return vec4f(1.0, min(beamRgb, vec3f(89.0 / 255.0)));
 }
 fn carve(uv: vec2f, flags: i32) -> vec4f {
   let field = sampleSrc(uv);
-  let shadowVis = sampleAux(uv).r;
-  let localAO = mix(1.0, 0.76 + 0.24 * smoothstep(0.15,0.85,field.a), clamp(u.f0.x,0.0,1.0));
-  return vec4f(field.rgb, mix(0.18 * localAO,localAO,shadowVis));
+  let localAO = mix(1.0, 0.84 + 0.16 * smoothstep(0.15, 0.85, field.a), clamp(u.f0.x, 0.0, 1.0));
+  return vec4f(field.rgb, localAO);
 }
 fn protect(uv: vec2f, flags: i32) -> vec4f {
   return mix(sampleSrc(uv),vec4f(0.0,0.0,0.0,1.0),sampleAux(uv).a);
@@ -264,7 +244,7 @@ fn material(uv: vec2f, flags: i32) -> vec4f {
   }
   let field: vec4f = sampleAux(uv);
   let baseLin: vec3f = srgbToLinear(base.rgb);
-  let localAO = mix(1.0, 0.76 + 0.24 * smoothstep(0.15,0.85,field.a), clamp(u.f0.x,0.0,1.0));
+  let localAO = mix(1.0, 0.84 + 0.16 * smoothstep(0.15, 0.85, field.a), clamp(u.f0.x, 0.0, 1.0));
   let authored = baseLin * select(localAO,field.a,(flags & 1) != 0);
   // Redistribute the available contrast without adding energy to black or white.
   let tint = max(vec3f(0.0),vec3f(peak(field.rgb)) - field.rgb);

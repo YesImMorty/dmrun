@@ -460,6 +460,11 @@ pub struct AppConfig {
     /// user-chosen FPS caps (`{ vsync: false, max_fps: N }`).
     #[serde(default)]
     pub vsync_fps_parity_v6_migrated: bool,
+    /// One-time migration switching `movement_prediction` default to `false` so SS13 tile
+    /// bumps, pushable crates, and KeyDown macros use jitter-free authoritative glide unless
+    /// the player explicitly opts into prediction for high-latency servers.
+    #[serde(default)]
+    pub movement_prediction_default_v7_migrated: bool,
     /// Runtime-only brand overrides loaded from `launcher-presets.json`.
     #[serde(skip)]
     pub preset_brand: PresetBrand,
@@ -495,7 +500,7 @@ fn default_prefer_binary_view() -> bool {
 }
 
 fn default_movement_prediction() -> bool {
-    true
+    false
 }
 
 fn default_federated_directory() -> bool {
@@ -542,6 +547,7 @@ impl Default for AppConfig {
             fps_cap_default_v4_migrated: true,
             low_vram_auto_tuned_v5: false,
             vsync_fps_parity_v6_migrated: true,
+            movement_prediction_default_v7_migrated: true,
             preset_brand: PresetBrand::default(),
             studio_workspace: String::new(),
             studio_remote_url: String::new(),
@@ -585,6 +591,9 @@ impl AppConfig {
             dirty = true;
         }
         if cfg.migrate_vsync_fps_parity_v6() {
+            dirty = true;
+        }
+        if cfg.migrate_movement_prediction_default_v7() {
             dirty = true;
         }
         if existed && dirty {
@@ -653,7 +662,6 @@ impl AppConfig {
         self.render.smooth_camera = true;
         self.render.fog_of_war = true;
         self.prefer_binary_view = true;
-        self.movement_prediction = true;
         true
     }
 
@@ -689,6 +697,21 @@ impl AppConfig {
         self.vsync_fps_parity_v6_migrated = true;
         if self.render.vsync && self.render.max_fps > 0 {
             self.render.max_fps = 0;
+            return true;
+        }
+        false
+    }
+
+    /// One-time migration resetting legacy default-ON `movement_prediction` to `false` so SS13
+    /// players get zero-rubberband authoritative smooth glide by default while preserving any
+    /// later manual opt-in in Settings.
+    pub fn migrate_movement_prediction_default_v7(&mut self) -> bool {
+        if self.movement_prediction_default_v7_migrated {
+            return false;
+        }
+        self.movement_prediction_default_v7_migrated = true;
+        if self.movement_prediction {
+            self.movement_prediction = false;
             return true;
         }
         false
@@ -828,6 +851,8 @@ impl AppConfig {
             self.fps_cap_default_v4_migrated = disk.fps_cap_default_v4_migrated;
             self.low_vram_auto_tuned_v5 = disk.low_vram_auto_tuned_v5;
             self.vsync_fps_parity_v6_migrated = disk.vsync_fps_parity_v6_migrated;
+            self.movement_prediction_default_v7_migrated =
+                disk.movement_prediction_default_v7_migrated;
             true
         } else {
             false
@@ -1266,7 +1291,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.theme_mode, ThemeMode::Dark);
         assert!(cfg.prefer_binary_view);
-        assert!(cfg.movement_prediction);
+        assert!(!cfg.movement_prediction);
         assert!(cfg.render.smooth_camera);
         assert!(!cfg.developer_mode);
         assert!(cfg.sso_providers.is_empty());
@@ -1283,7 +1308,7 @@ mod tests {
         let legacy: AppConfig =
             serde_json::from_str(r#"{"player_name":"LegacyPlayer"}"#).expect("legacy config loads");
         assert!(legacy.prefer_binary_view);
-        assert!(legacy.movement_prediction);
+        assert!(!legacy.movement_prediction);
         assert!(legacy.render.smooth_camera);
         assert!(!legacy.developer_mode);
 
@@ -1625,7 +1650,7 @@ mod tests {
         assert!(cfg.render.smooth_camera);
         assert!(cfg.render.fog_of_war);
         assert!(cfg.prefer_binary_view);
-        assert!(cfg.movement_prediction);
+        assert!(!cfg.movement_prediction);
 
         // User later turns off fog_of_war manually: second migration call must NOT overwrite it.
         cfg.render.fog_of_war = false;

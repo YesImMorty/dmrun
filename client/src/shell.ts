@@ -3376,7 +3376,7 @@ export interface GameplaySettings { movementPrediction: boolean; spatialAcoustic
 function gameplaySettings(): GameplaySettings {
   let saved: Partial<GameplaySettings> | undefined;
   try { saved = JSON.parse(localStorage.getItem('dmrun-settings.gameplay') ?? '{}'); } catch { /* storage unavailable */ }
-  return { movementPrediction: saved?.movementPrediction !== false, spatialAcoustics: saved?.spatialAcoustics !== false,
+  return { movementPrediction: saved?.movementPrediction === true, spatialAcoustics: saved?.spatialAcoustics !== false,
     occlusionStrength: Number.isFinite(saved?.occlusionStrength) ? Math.max(0, Math.min(1, saved!.occlusionStrength!)) : 1 };
 }
 

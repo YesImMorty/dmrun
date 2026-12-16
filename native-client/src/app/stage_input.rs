@@ -29,8 +29,6 @@ pub(super) struct ActiveStageButton {
 
 #[derive(Debug, Clone)]
 pub(super) struct StagePointerState {
-    pub(super) interaction_lens: crate::render::InteractionLens,
-    pub(super) lens_key_down: bool,
     pub(super) hover_id: u64,
     pub(super) last_move_send_ms: f64,
     pub(super) last_move_sent: Option<(u64, i32, i32)>,
@@ -45,20 +43,6 @@ pub(super) struct StagePointerState {
 }
 
 impl StagePointerState {
-    /// Fallback for shells forwarding Alt+Z as map keys. Consume its release
-    /// even if Alt was released first, without swallowing a plain Z.
-    pub(super) fn lens_shortcut(&mut self, kind: &str, alt: bool, repeat: bool) -> bool {
-        if !self.lens_key_down && !(alt && kind == "down") {
-            return false;
-        }
-        if kind == "down" && !repeat && !self.lens_key_down {
-            self.interaction_lens.active ^= true;
-        }
-        self.lens_key_down = kind == "down";
-        true
-    }
-
-
     /// Decide whether a `ClientPacket::MouseMove` should be emitted for `(id, ix, iy)`.
     ///
     /// Deduplicates identical `(id, ix, iy)` samples and paces HUD screen objects at 20 Hz
@@ -263,8 +247,6 @@ impl StagePointerState {
 impl Default for StagePointerState {
     fn default() -> Self {
         Self {
-            interaction_lens: Default::default(),
-            lens_key_down: false,
             hover_id: 0,
             last_move_send_ms: f64::NEG_INFINITY,
             last_move_sent: None,
@@ -293,20 +275,4 @@ impl DmrunApp {
             player.control(serde_json::json!({"action":"camera","dx":dx,"dy":dy}));
         }
     }
-}
-
-#[test]
-fn lens_shortcut_consumes_repeats_and_preserves_pointer() {
-    let mut state = StagePointerState::default();
-    state.hover_id = 123;
-    state.interaction_lens.cursor_x = 77;
-    assert!(!state.lens_shortcut("down", false, false));
-    assert!(state.lens_shortcut("down", true, false));
-    assert!(state.lens_shortcut("down", true, true));
-    assert!(state.lens_shortcut("up", false, false));
-    assert!(state.interaction_lens.active);
-    assert!(state.lens_shortcut("down", true, false));
-    assert!(!state.interaction_lens.active);
-    assert_eq!(state.hover_id, 123);
-    assert_eq!(state.interaction_lens.cursor_x, 77);
 }

@@ -2390,7 +2390,7 @@ test('native warm reboot uses packet boot, jitter and admission, legacy waits 30
   assert.equal(calls.at(-1),3365);
 });
 
-test('native settings route beam toggle, shared acoustic arcs and GPU lens action', t=>{
+test('native settings route beam toggle and shared acoustic arcs', t=>{
   const {shell,sent,document,window}=createHarness(t);
   shell.handleHostMessage({t:'native_mode',mode:'ingame'});
   shell.handleHostMessage({t:'native_settings_state',render:{preset:'ultra',volumetric_beams:false}});
@@ -2405,15 +2405,4 @@ test('native settings route beam toggle, shared acoustic arcs and GPU lens actio
   shell.settingsOverlay.close();
   shell.handleHostMessage({t:'acoustic_pulse',sector:3,diffusion:.9,intensity:.8,category:'alarm',duration_ms:600});
   assert.ok(document.querySelector('#stage svg path[transform="rotate(135)"]'));
-  const view=document.getElementById('view');
-  const toggle=()=>view.dispatchEvent(new window.KeyboardEvent('keydown',{code:'KeyZ',key:'z',altKey:true,bubbles:true,cancelable:true}));
-  toggle();
-  view.dispatchEvent(new window.MouseEvent('pointerenter',{clientX:20,clientY:30}));
-  const lens=()=>sent.filter(m=>m.action==='interaction_lens').at(-1).payload;
-  assert.deepEqual(lens(),{active:true,cursor_x:20,cursor_y:30,zoom:3,size_px:160});
-  shell.handleHostMessage({t:'hover_target',name:'Terminal'});
-  assert.equal(document.querySelector('#interaction-lens').textContent,'Terminal');
-  assert.equal(document.querySelector('#interaction-lens canvas'),null);
-  toggle();
-  assert.equal(lens().active,false);
 });

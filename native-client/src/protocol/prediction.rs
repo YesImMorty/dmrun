@@ -133,7 +133,29 @@ fn atom_blocks_movement(atom: &AtomRow) -> bool {
                 || name_lower.contains("table")
                 || name_lower.contains("locker")
                 || name_lower.contains("closet")
-                || name_lower.contains("vending");
+                || name_lower.contains("vending")
+                || name_lower.contains("crate")
+                || name_lower.contains("canister")
+                || name_lower.contains("chair")
+                || name_lower.contains("cart")
+                || name_lower.contains("computer")
+                || name_lower.contains("console")
+                || name_lower.contains("machine")
+                || name_lower.contains("rack")
+                || name_lower.contains("tank")
+                || atom.name.contains('箱')
+                || atom.name.contains('柜')
+                || atom.name.contains('桌')
+                || atom.name.contains('椅')
+                || atom.name.contains('门')
+                || atom.name.contains("气闸")
+                || atom.name.contains('墙')
+                || atom.name.contains('窗')
+                || atom.name.contains('罐')
+                || atom.name.contains('机')
+                || atom.name.contains('台')
+                || atom.name.contains('车')
+                || atom.name.contains('架');
             is_dense_structure
         }
         // Mobs (`rank >= 2`): generally swappable / non-blocking for smooth crowd prediction.
@@ -158,6 +180,8 @@ pub struct PredictionEngine {
     visual: [f32; 2],
     eye: Option<u64>,
     walkability: TileWalkability,
+    blocked_bump: Option<((i32, i32), u8, f64)>,
+    confirmed_handoff_px: [f32; 2],
 }
 
 impl Default for PredictionEngine {
@@ -182,6 +206,8 @@ impl PredictionEngine {
             visual: [0.; 2],
             eye: None,
             walkability: TileWalkability::default(),
+            blocked_bump: None,
+            confirmed_handoff_px: [0.; 2],
         }
     }
     pub fn set_rtt_ms(&mut self, rtt_ms: f32) {
@@ -255,6 +281,15 @@ impl PredictionEngine {
         self.pixel_stride = TILE_SIZE_PX;
         self.last_step = None;
         self.walkability = TileWalkability::default();
+        self.blocked_bump = None;
+        self.confirmed_handoff_px = [0.; 2];
+    }
+
+    /// Take the forward predicted visual displacement absorbed by the most recent
+    /// confirmed authoritative step so `CameraFollow` trims its new `eye_glide`
+    /// seamlessly instead of rubber-banding backward on the first step.
+    pub fn take_confirmed_visual_handoff(&mut self) -> [f32; 2] {
+        std::mem::take(&mut self.confirmed_handoff_px)
     }
     pub fn walkability(&self) -> &TileWalkability {
         &self.walkability
@@ -301,6 +336,11 @@ impl PredictionEngine {
     }
 
     pub fn predict_move(&mut self, dir: u8, sent_at_ms: f64) -> Option<PendingMoveInput> {
+        if let Some((tile, bdir, until)) = self.blocked_bump {
+            if tile == self.authoritative_tile() && bdir == dir && sent_at_ms < until {
+                return None;
+            }
+        }
         self.simulate(self.authoritative_tile(), |engine| {
             engine.predict_move(dir, sent_at_ms)
         })
@@ -398,8 +438,12 @@ impl PredictionEngine {
                 }
             }
         }
+        let prev_step_val = self.last_step.unwrap_or_default();
+        let next_step_val = step.unwrap_or_default();
         self.last_step = step;
-        let before = self.stats().snaps_total;
+        let before_snaps = self.stats().snaps_total;
+        let before_mispred = self.stats().mispredictions_total;
+        let first_pending_dir = self.pending_inputs().front().map(|p| p.dir);
         // Retain the same timeout even when linked against a core that
         // limits its internal RTT estimator to 850 ms.
         let expiry_now = now_ms + self.engine.ack_timeout_ms() - self.timeout;
@@ -416,10 +460,41 @@ impl PredictionEngine {
         self.simulate((x, y), |engine| {
             engine.reconcile(x, y, view.cz, ack, expiry_now)
         });
-        if self.stats().snaps_total != before
+        let moved_px = [
+            (x as f64 - prev.0 as f64) as f32 * TILE_SIZE_PX + next_step_val[0] - prev_step_val[0],
+            (y as f64 - prev.1 as f64) as f32 * TILE_SIZE_PX + next_step_val[1] - prev_step_val[1],
+        ];
+        let moved = moved_px[0].abs() > 0.25 || moved_px[1].abs() > 0.25;
+        if moved {
+            self.blocked_bump = None;
+        }
+        // Transfer any forward predicted visual displacement along a confirmed step into
+        // CameraFollow's new eye_glide so the camera never reverses on the first step.
+        self.confirmed_handoff_px = [0.; 2];
+        if self.enabled && self.stats().snaps_total == before_snaps {
+            for axis in 0..2 {
+                let m = moved_px[axis];
+                let v = self.visual[axis];
+                if m.abs() > 0.5 && m * v > 0. {
+                    let take = v.abs().min(m.abs()).copysign(m);
+                    self.visual[axis] -= take;
+                    self.confirmed_handoff_px[axis] = take;
+                }
+            }
+        }
+        // Suppress repeated push/bump camera shake when the server kept us stationary
+        // (e.g. pushing a crate, bumping a closed airlock, or hitting a directional window).
+        if self.stats().mispredictions_total != before_mispred && !moved {
+            self.visual = [0.; 2];
+            if let Some(dir) = first_pending_dir {
+                self.blocked_bump = Some(((x, y), dir, now_ms + 600.0));
+            }
+        }
+        if self.stats().snaps_total != before_snaps
             && (self.pixel_stride == TILE_SIZE_PX || x.abs_diff(prev.0).max(y.abs_diff(prev.1)) > 3)
         {
             self.visual = [0.; 2];
+            self.confirmed_handoff_px = [0.; 2];
             self.pixel_stride = TILE_SIZE_PX;
         }
         if !self.enabled {

@@ -687,6 +687,60 @@ impl CameraFollow {
         LogicalVec2::new(gx+self.eye_step[0]+self.prediction_px[0],gy+self.eye_step[1]+self.prediction_px[1])
     }
 
+    /// Absorb forward visual displacement that client-side prediction already covered before
+    /// the server confirmed this step, trimming the newly created `eye_glide` (and eye atom
+    /// glide) so the camera continues smoothly forward without rubber-banding backward.
+    pub fn absorb_prediction_into_glide(&mut self, absorbed: [f32; 2], now_ms: f64) {
+        if absorbed[0].abs() < 1e-3 && absorbed[1].abs() < 1e-3 {
+            return;
+        }
+        let trim = |g: &mut StepGlide| {
+            let [cur_x, cur_y] = g.sample(now_ms);
+            let old_len = cur_x.hypot(cur_y);
+            if old_len < 1e-3 {
+                return;
+            }
+            let clamp_axis = |cur: f32, take: f32| {
+                // `cur` points backward from new tile toward old tile (opposite `take`).
+                if cur * take < 0. {
+                    let next = cur + take;
+                    if next * cur <= 0. { 0. } else { next }
+                } else {
+                    cur
+                }
+            };
+            let nx = clamp_axis(cur_x, absorbed[0]);
+            let ny = clamp_axis(cur_y, absorbed[1]);
+            let new_len = nx.hypot(ny);
+            let rem_ms = (g.duration_ms - (now_ms - g.t0_ms)).max(0.0);
+            g.ox = nx;
+            g.oy = ny;
+            g.t0_ms = now_ms;
+            g.curved = false;
+            g.mx = 0.;
+            g.my = 0.;
+            g.duration_ms = if new_len < 1e-3 {
+                0.0
+            } else {
+                (rem_ms * f64::from(new_len / old_len)).max(1.0)
+            };
+        };
+        if let Some(g) = self.eye_glide.as_mut() {
+            trim(g);
+            if g.duration_ms <= 0.0 {
+                self.eye_glide = None;
+            }
+        }
+        if let Some(eid) = self.eye_id {
+            if let Some(g) = self.atom_glides.get_mut(&eid) {
+                trim(g);
+                if g.duration_ms <= 0.0 {
+                    self.atom_glides.remove(&eid);
+                }
+            }
+        }
+    }
+
     /// Effective world camera offset in logical pixels at `(now_ms, time_ds)`:
     /// `eye_glide + eye_step + sample_client_pixel(time_ds)`. World sprites shift by `(-x, -y)`.
     pub fn camera_offset_at(&self, now_ms: f64, time_ds: f64) -> LogicalVec2 {

@@ -1187,6 +1187,7 @@ impl Vm {
             ..Default::default()
         };
         let (w, height) = (self.icon_size.0 as f32, self.icon_size.1 as f32);
+        let mut lights: Vec<(f32, VisibleLight)> = Vec::new();
         for row in rows {
             let Some(o) = self.obj(row.id) else { continue };
             let num = |k: &str| o.vars.get(&self.syms, k).and_then(Value::as_num).unwrap_or_default();
@@ -1200,6 +1201,10 @@ impl Vm {
             }
             let Some((x, y, z)) = self.coords(row.id) else { continue };
             if z != eye.z || (x - h.cx).abs() > h.rx || (y - h.cy).abs() > h.ry {
+                continue;
+            }
+            // Skip lights embedded inside opaque walls or closed airlocks.
+            if self.grid.opacity_at((x, y, z)) != 0 {
                 continue;
             }
             let color = match o.vars.get(&self.syms, "light_color") {
@@ -1217,26 +1222,33 @@ impl Vm {
                 10 => -135,
                 _ => 0,
             };
-            extra.visible_lights.push(VisibleLight {
-                x_px: (x as f32 - 0.5) * w + num("pixel_x") + num("step_x"),
-                y_px: (y as f32 - 0.5) * height + num("pixel_y") + num("step_y"),
-                radius_px: radius,
-                bulb_r: power,
-                r: (color >> 16) as u8,
-                g: (color >> 8) as u8,
-                b: color as u8,
-                flags: 0,
-                dir_deg,
-                cone_half_deg: if angle > 0. {
-                    (angle.min(360.) / 2.).round() as u16
-                } else {
-                    180
+            // Keep wall-mounted fixtures (APCs, wall tubes, alarms with pixel_x/y = ±24..32)
+            // on their open turf so they never land inside an adjacent opaque wall cell.
+            let px = num("pixel_x").clamp(-w * 0.35, w * 0.35);
+            let py = num("pixel_y").clamp(-height * 0.35, height * 0.35);
+            lights.push((
+                power * radius,
+                VisibleLight {
+                    x_px: (x as f32 - 0.5) * w + px + num("step_x"),
+                    y_px: (y as f32 - 0.5) * height + py + num("step_y"),
+                    radius_px: radius,
+                    bulb_r: power,
+                    r: (color >> 16) as u8,
+                    g: (color >> 8) as u8,
+                    b: color as u8,
+                    flags: 0,
+                    dir_deg,
+                    cone_half_deg: if angle > 0. {
+                        (angle.min(360.) / 2.).round() as u16
+                    } else {
+                        180
+                    },
                 },
-            });
-            if extra.visible_lights.len() == 64 {
-                break;
-            }
+            ));
         }
+        lights.sort_by(|a, b| b.0.total_cmp(&a.0));
+        lights.truncate(64);
+        extra.visible_lights = lights.into_iter().map(|(_, l)| l).collect();
         Some(Box::new(extra))
     }
 

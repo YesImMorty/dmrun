@@ -27,7 +27,6 @@
 //! - [`replay_player`]: DMRREC1 range reading, playback, and viewport slicing.
 //! - [`acoustics`]: Wall, vacuum, panning and reverb parameters.
 //! - [`acoustic_hud`]: Bounded directional sound cues.
-//! - [`interaction_lens`]: Cursor magnifier placement and sampling geometry.
 //! - [`scene_math`]: Color passes, affine transforms, depth ordering and fog.
 //! - [`view_delta`]: Compact order and pose updates.
 //! - [`wasm_abi`]: Zero-external-dependency C/WASM-friendly JSON and scalar bridge functions.
@@ -40,7 +39,6 @@ pub mod browse_rules;
 pub mod glide;
 pub mod graphics_quality;
 mod grid;
-pub mod interaction_lens;
 pub mod macro_rules;
 pub mod prediction;
 pub mod replay_player;
@@ -96,7 +94,6 @@ pub use graphics_quality::{
     radiative_transfer_step, soft_shoulder_tonemap, srgb_to_linear, temporal_multibounce_emit,
     VolumetricSettings, volumetric_beam_scatter, volumetric_dust_modulate,
 };
-pub use interaction_lens::{LensConfig, LensLayout, compute_lens_layout};
 pub use prediction::{
     PendingMoveInput, PendingPixelMoveInput, PixelMoveConfig, PredictionEngine, PredictionStats,
     TileWalkability, delta_to_dir, dir_to_delta,

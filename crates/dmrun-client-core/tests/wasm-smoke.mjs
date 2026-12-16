@@ -50,16 +50,6 @@ assert.deepEqual(json(w.dmrun_volumetric_scatter()), [0.35,0.35,0]);
 input([[1,0.5,0], 1, 1, 0.5, 0.24]);
 assert.deepEqual(json(w.dmrun_volumetric_scatter()), [0.12,0.06,0]);
 
-input([800, 0, 800, 600, { enabled: true }]);
-const lens = json(w.dmrun_interaction_lens_layout());
-assert.deepEqual([lens.lens_x, lens.lens_y, lens.lens_size], [616, 24, 160]);
-assert.ok(Math.abs(lens.src_size * 3 - lens.lens_size) < 1e-5);
-assert.ok(Math.abs(lens.cursor_u - 1) < 1e-6 && lens.cursor_v === 0);
-input([0, 0, 64, 64, { enabled: true }]);
-assert.equal(json(w.dmrun_interaction_lens_layout()), null);
-input([400, 300, 800, 600, { enabled: false }]);
-assert.equal(json(w.dmrun_interaction_lens_layout()), null);
-
 const grid = { cx: 10, cy: 10, rx: 1, ry: 1, sightOpaque: '820', sightTurfOpaque: '800',
   sightShade: '101', dense_atoms: [[10, 11]], vacuum: '001' };
 input(grid);

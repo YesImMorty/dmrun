@@ -4072,6 +4072,8 @@ impl DmrunApp {
                     self.workspace.set_server_tl(view.tl);
                     if self.config.movement_prediction && self.replay.status.is_null() {
                         self.workspace.on_authoritative_view(&view, now_ms);
+                        let handoff = self.workspace.prediction.take_confirmed_visual_handoff();
+                        self.camera.absorb_prediction_into_glide(handoff, now_ms);
                     }
                     self.audio.update_acoustic_grid(&view);
                     self.settings_drawer
@@ -4656,25 +4658,8 @@ impl DmrunApp {
                         });
                     }
                 }
-                UiBridgeEvent::InteractionLens {
-                    active,
-                    cursor_x,
-                    cursor_y,
-                    zoom,
-                    size_px,
-                } => {
-                    let dpr = self.stage_rect.map_or(1., |stage| stage.dpr);
-                    self.stage_pointer.interaction_lens = crate::render::InteractionLens {
-                        active,
-                        cursor_x: (cursor_x * dpr) as u32,
-                        cursor_y: (cursor_y * dpr) as u32,
-                        zoom,
-                        size_px,
-                    };
-                }
                 UiBridgeEvent::StageFocus { focused } => {
                     if !focused {
-                        self.stage_pointer.lens_key_down = false;
                         self.workspace.release_all_keys(&mut ws_actions);
                         self.stage_pointer.cancel_active_button(&mut ws_actions);
                     }
@@ -4719,11 +4704,6 @@ impl DmrunApp {
                     alt,
                     repeat,
                 } => {
-                    if (code == "KeyZ" || key.eq_ignore_ascii_case("z"))
-                        && self.stage_pointer.lens_shortcut(&kind, alt && !ctrl, repeat)
-                    {
-                        continue;
-                    }
                     let byond_key = normalize_byond_key_name(&key, Some(&code));
                     if !self.replay.status.is_null() {
                         if kind == "down" {
@@ -5075,8 +5055,6 @@ impl DmrunApp {
             compute_stage_present_rect([0, 0, stage.phys_w.max(1), stage.phys_h.max(1)], [lw, lh], &cfg);
         let phys_cursor_x = (x * stage.dpr) as f32;
         let phys_cursor_y = (y * stage.dpr) as f32;
-        self.stage_pointer.interaction_lens.cursor_x = phys_cursor_x as u32;
-        self.stage_pointer.interaction_lens.cursor_y = phys_cursor_y as u32;
         let rel_x = (phys_cursor_x - px as f32) / (pw.max(1) as f32);
         let rel_y = ((py + ph) as f32 - phys_cursor_y) / (ph.max(1) as f32);
         let inside = (0.0..=1.0).contains(&rel_x) && (0.0..=1.0).contains(&rel_y);
@@ -6000,13 +5978,6 @@ impl DmrunApp {
             let client_anim_active = self.camera.has_active_client_anim(comp.anim().world_time());
             // When the SS13 scene is completely static and both swapchain buffers already hold
             // this frame, skip swapchain acquire/submit/present completely so idle GPU 3D drops to ~0%.
-            if comp.interaction_lens != self.stage_pointer.interaction_lens {
-                if comp.interaction_lens.active || self.stage_pointer.interaction_lens.active {
-                    self.swapchain_dirty = true;
-                    self.static_present_count = 0;
-                }
-                comp.interaction_lens = self.stage_pointer.interaction_lens;
-            }
             if comp.can_skip_present(
                 &self.camera,
                 &self.assets,
@@ -10032,8 +10003,8 @@ mod tests {
         let mut app = DmrunApp::new(opts).expect("init app");
         app.config = AppConfig::default();
         assert!(app.config.prefer_binary_view);
-        assert!(app.config.movement_prediction);
-        assert!(app.workspace.prediction.enabled);
+        assert!(!app.config.movement_prediction);
+        assert!(!app.workspace.prediction.enabled);
         assert!(app.config.render.smooth_camera);
         assert!(!app.config.developer_mode);
         app.config.render.vsync = false;
@@ -10045,7 +10016,7 @@ mod tests {
                 "locale": "en",
                 "playerName": "Captain",
                 "preferBinaryView": false,
-                "movementPrediction": false,
+                "movementPrediction": true,
                 "developerMode": true,
                 "render": {
                     "preset": "ultra",
@@ -10083,8 +10054,8 @@ mod tests {
         assert_eq!(app.config.locale, "en");
         assert_eq!(app.config.player_name, "Captain");
         assert!(!app.config.prefer_binary_view);
-        assert!(!app.config.movement_prediction);
-        assert!(!app.workspace.prediction.enabled);
+        assert!(app.config.movement_prediction);
+        assert!(app.workspace.prediction.enabled);
         assert!(app.config.developer_mode);
         assert_eq!(app.config.render.preset, GraphicsPreset::Ultra);
         assert!(!app.config.render.volumetric_beams);
@@ -11050,7 +11021,6 @@ mod tests {
         app.current_view = Some(view);
         app.camera.prediction_px = [5., 6.];
         app.stage_pointer.hover_id = 99;
-        app.stage_pointer.interaction_lens.active = true;
         app.pending_animates.push(serde_json::json!({"id":1}));
         let count = app.assets.loaded_count();
         assert!(count > 0);
@@ -11066,7 +11036,6 @@ mod tests {
         let mut actions = Vec::new();
         app.workspace.tick_held_movement(2000., &mut actions);
         assert!(actions.is_empty());
-        assert!(!app.stage_pointer.interaction_lens.active);
         assert_eq!(app.stage_pointer.hover_id, 0);
         assert!(app.pending_round_reset && !app.pending_release_gpu_caches);
         assert!(app.retry_at.is_some());

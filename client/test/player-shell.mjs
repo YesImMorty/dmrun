@@ -1100,8 +1100,9 @@ test('Web in-game settings open the shared drawer and persist prediction and gra
   overlay.querySelector('[data-settings-tab="input"]').click();
   const prediction = get('dm-opt-prediction');
   assert.equal(prediction.closest('section').hidden, false);
+  assert.equal(prediction.checked, false);
   prediction.click();
-  assert.equal(shell.playerSettings().gameplay.movementPrediction, false);
+  assert.equal(shell.playerSettings().gameplay.movementPrediction, true);
   overlay.querySelector('[data-settings-tab="display"]').click();
   overlay.querySelector('[data-preset-option="ultra"]').click();
   assert.equal(shell.playerSettings().quality.preset, 'ultra');

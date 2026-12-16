@@ -885,9 +885,7 @@ export class NativeShell extends InGameShellController {
       case 'acoustic_pulse':
         if (!this.muted && !this.sessionEnded) this.acousticHud.pulse(msg);
         return;
-      case 'interaction_lens_target':
       case 'hover_target':
-        this.interactionLens.setName(msg.name ?? '');
         return;
       case 'local_replays':
       case 'server_replays': {
@@ -1157,7 +1155,6 @@ export class NativeShell extends InGameShellController {
    *  skin controls, overrides, and caches before starting a fresh session or returning to launcher. */
   resetSessionUi(): void {
     this.acousticHud.clear();
-    this.interactionLens.leave();
     this.host.inspector?.toggleInspector(false);
     this.panelKeys.reset();
     this.connected = false;
@@ -2637,8 +2634,6 @@ export class NativeShell extends InGameShellController {
     ) => {
       const [x, y] = this.stagePoint(e, kind === 'move');
       this.mouse = [Math.floor(x), Math.floor(y)];
-      if (kind === 'leave' || kind === 'cancel') this.interactionLens.leave();
-      else this.interactionLens.move(e.clientX,e.clientY,x,y);
       const deltaY = kind === 'wheel' ? (e.deltaY ?? 0) : 0;
       const deltaX = kind === 'wheel' ? (e.deltaX ?? 0) : 0;
       return {

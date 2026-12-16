@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { AcousticHud, acousticSector } from '../dist/acoustic-hud.js';
-import { InteractionLens, lensPosition } from '../dist/interaction-lens.js';
 import { qualityPreset, normalizeQuality, saveQuality, loadQuality } from '../dist/graphics-quality.js';
 import { warmRejoinPlan, watchWarmRound, Recovery } from '../dist/shell.js';
 
@@ -51,39 +50,6 @@ test('HUD merges for 100ms, diffuses behind walls, expires and stops scheduling'
   assert.equal(stage.querySelector('path').style.opacity,'0.9');
   advance(1250);
   assert.equal(frame,undefined);
-});
-
-test('lens remains in viewport without covering cursor, including narrow displays', () => {
-  for (const [width,height] of [[1280,720],[320,600],[600,260]]) {
-    for (const x of [0,5,width/2,width-1,width]) for (const y of [0,5,height/2,height-1,height]) {
-      const {left,top} = lensPosition(x,y,width,height);
-      assert.ok(left>=0 && top>=0 && left+160<=width && top+160<=height);
-      assert.ok(x<left || x>left+160 || y<top || y>top+160);
-    }
-  }
-  assert.equal(lensPosition(80,80,160,160),undefined);
-});
-
-test('web lens samples 3x nearest-neighbor from presentation with CSS/backing conversion',t=>{
-  const {window:w} = new JSDOM('<canvas width="800" height="600"></canvas>');
-  t.after(()=>w.close());
-  const source = w.document.querySelector('canvas');
-  source.getBoundingClientRect=()=>({left:50,top:40,width:400,height:300});
-  let args;
-  const ctx = {drawImage(...a){args=a;},fillRect(){},clearRect(){}};
-  w.HTMLCanvasElement.prototype.getContext=()=>ctx;
-  const lens = new InteractionLens(w.document);
-  lens.move(250,190);
-  lens.setActive(true);
-  lens.draw(source);
-  assert.equal(ctx.imageSmoothingEnabled,false);
-  assert.equal(args[0],source);
-  assert.equal(args[1]+args[3]/2,400);
-  assert.equal(args[2]+args[4]/2,300);
-  assert.equal(args[3],320/3);
-  assert.deepEqual(args.slice(5),[0,0,160,160]);
-  assert.equal(w.document.querySelector('#interaction-lens').style.pointerEvents,'none');
-  lens.dispose();
 });
 
 test('legacy and native beam settings round-trip independently of GI',()=>{

@@ -617,7 +617,6 @@ pub struct WgpuCompositor {
     is_constrained_gpu: bool,
     max_output_dim: u32,
     max_group_depth: usize,
-    pub interaction_lens: InteractionLens,
     stage_viewport: Option<StageViewport>,
     viewport_config: ViewportConfig,
     last_logical_size: [f32; 2],
@@ -984,30 +983,9 @@ impl WgpuCompositor {
         // over-sharpened/warped HiDPI output targets in `fs_present_stage`!).
         let scale_x = (pw.max(1) as f32) / (out_w as f32);
         let scale_y = (ph.max(1) as f32) / (out_h as f32);
-        let lens = self.interaction_lens;
-        let (sx, sy) = if self.gtk_target.is_some() {
-            (0, 0)
-        } else {
-            (clamped_x, clamped_y)
-        };
-        let map_rect = [px - sx, py - sy, pw, ph];
-        let mut lens_rect = [0.; 4];
-        let mut lens_center = [0.; 2];
-        if let Some([x, y, n]) = lens.placement(map_rect) {
-            lens_rect = [
-                (x + sx) as f32,
-                (y + sy) as f32,
-                n as f32,
-                lens.zoom.clamp(1, 16) as f32,
-            ];
-            lens_center = [
-                ((lens.cursor_x - map_rect[0]) as f32 + 0.5) / scale_x,
-                ((lens.cursor_y - map_rect[1]) as f32 + 0.5) / scale_y,
-            ];
-        }
         let uniform = PostUniformRaw {
             logical_size: logical,
-            offset_xy: lens_center,
+            offset_xy: [0.0, 0.0],
             p0: [
                 scale_x.max(1.0),
                 scale_y.max(1.0),
@@ -1023,7 +1001,7 @@ impl WgpuCompositor {
                 0.,
                 0.,
             ],
-            color: lens_rect,
+            color: [0.0; 4],
         };
         // Write into the dedicated last post slot so it never clobbers scene post uniforms.
         let present_slot_offset = ((MAX_POST_SLOTS - 1) * (UNIFORM_SLOT_STRIDE as usize)) as u64;

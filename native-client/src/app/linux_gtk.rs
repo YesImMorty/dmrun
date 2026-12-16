@@ -395,21 +395,7 @@ impl DmrunApp {
 
                         // Skip GPU copy, queue submit, and Cairo repaint entirely when the
                         // offscreen output was reused statically at the same size & stage rect.
-                        let mut lens = app.stage_pointer.interaction_lens;
-                        // GTK presents the already letterboxed map in its own widget.
-                        if let (Some(stage), Some(map)) = (app.stage_rect, last_stage) {
-                            lens.cursor_x = lens
-                                .cursor_x
-                                .wrapping_sub((map.phys_x - stage.phys_x.max(0)) as u32);
-                            lens.cursor_y = lens
-                                .cursor_y
-                                .wrapping_sub((map.phys_y - stage.phys_y.max(0)) as u32);
-                        }
-                        let lens_changed = lens != compositor.interaction_lens
-                            && (lens.active || compositor.interaction_lens.active);
-                        compositor.interaction_lens = lens;
-                        let need_present = lens_changed
-                            || !compositor.telemetry.frame_cache_hit
+                        let need_present = !compositor.telemetry.frame_cache_hit
                             || presented_size != Some((target_w, target_h))
                             || stage_changed_since_present;
 

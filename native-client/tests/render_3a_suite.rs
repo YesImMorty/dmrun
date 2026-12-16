@@ -3766,101 +3766,36 @@ mod lighting_readback {
     }
 
     #[test]
-    fn native_lens_replicates_exact_three_by_three_texels() {
-        use dmrun_client::render::InteractionLens;
-        let mut r = Room::new();
-        r.assets.insert_sheet(DecodedSpriteSheet {
-            path: "pattern.dmi".into(),
-            width: 32,
-            height: 32,
-            rgba: (0..1024)
-                .flat_map(|i| [((i % 32) * 7) as u8, ((i / 32) * 7) as u8, 100, 255])
-                .collect(),
-            meta: DmiMetadata {
-                width: 32,
-                height: 32,
-                ..Default::default()
-            },
-        });
-        let v = room(["pattern"; 3], ["white"; 3], None);
-        let mut s = RenderSettings::default();
-        s.fog_of_war = false;
-        let src = r.render(&v, &s);
-        assert_ne!(pixel(&src, 32, 32), pixel(&src, 33, 32));
-        assert_ne!(pixel(&src, 32, 32), pixel(&src, 32, 33));
-        let fmt = wgpu::TextureFormat::Rgba8Unorm;
-        let target = texture(
-            &r.gpu,
-            384,
-            fmt,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let lens = InteractionLens {
-            active: true,
-            cursor_x: 128,
-            cursor_y: 128,
-            ..Default::default()
-        };
-        r.comp.interaction_lens = lens;
-        let gpu = &r.gpu;
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r.comp.present_to_surface_view(
-            &gpu.device,
-            &gpu.queue,
-            &mut enc,
-            &target.create_view(&Default::default()),
-            fmt,
-            [384; 2],
-            wgpu::Color::BLACK,
-            &s,
-        );
-        gpu.queue.submit(Some(enc.finish()));
-        let out = read(gpu, &target, 4);
-        let [x, y, n] = lens.placement([0, 0, 384, 384]).unwrap();
-        assert_eq!(n, 160);
-        for dy in -25i32..=25 {
-            for dx in -25i32..=25 {
-                for j in -1..=1 {
-                    for i in -1..=1 {
-                        let (u, v) = (dx * 3 + i, dy * 3 + j);
-                        if (u == 0 || v == 0) && (3..=9).contains(&u.abs().max(v.abs())) {
-                            continue;
-                        }
-                        let index = (((y as i32 + 80 + v) * 384 + x as i32 + 80 + u) * 4) as usize;
-                        assert_eq!(
-                            out[index..index + 4],
-                            pixel(&src, (32 + dx) as usize, (32 + dy) as usize),
-                            "{dx},{dy} + {i},{j}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn raytraced_airlock_and_emissive_console() {
         let mut r = Room::new();
-        let s = ray_settings();
+        let mut s = ray_settings();
+        s.gi_intensity = 0.;
+        s.volumetric_beams = true;
+        s.dust_density = 0.;
+        // Authored-lighting room must NEVER get carved into black circles by a
+        // blocked light behind a closed airlock or a wall-mounted APC light.
         let mut v = room(["gray"; 3], ["white"; 3], None);
         v.visible_lights = Some(vec![bulb()]);
         let open = r.render(&v, &s);
         v.sight_solid_opaque = Some("290".into());
         let closed = r.render(&v, &s);
-        let a = pixel(&open, 80, 48);
-        let b = pixel(&closed, 80, 48);
-        eprintln!("door open {a:?}, closed {b:?}");
-        assert_eq!(a, [128, 128, 128, 255]);
-        assert!(b[0] < 55 && pixel(&closed, 16, 48)[0] > 110);
-        v.sight_solid_opaque = None;
-        v.atoms[8].rank = 1;
-        v.atoms[8].name = "closed airlock".into();
-        assert!(pixel(&r.render(&v, &s), 80, 48)[0] < 55);
+        assert_eq!(pixel(&open, 80, 48), [128, 128, 128, 255]);
+        assert_eq!(pixel(&closed, 80, 48), [128, 128, 128, 255]);
+        // Wall-embedded APC light inside the closed center wall cell (`x=48, y=48` viewport px)
+        // must not darken surrounding floor.
+        v.visible_lights = Some(vec![dmrun_client::protocol::VisibleLight {
+            x_px: 16.,
+            y_px: 16.,
+            ..bulb()
+        }]);
+        let apc_embedded = r.render(&v, &s);
+        assert!(pixel(&apc_embedded, 16, 48)[0] >= 120);
+        assert!(pixel(&apc_embedded, 80, 48)[0] >= 120);
+        // Emissive console remains crisp and unmasked.
         let mut console = room(["gray"; 3], ["dim"; 3], Some("white"));
         console.sight_solid_opaque = Some("290".into());
         console.visible_lights = v.visible_lights;
         let on = r.render(&console, &s);
-        eprintln!("console {:?}", pixel(&on, 48, 48));
         assert_eq!(pixel(&on, 48, 48), [128, 128, 128, 255]);
     }
     #[test]
@@ -3868,36 +3803,29 @@ mod lighting_readback {
         let mut r = Room::new();
         let mut s = ray_settings();
         s.gi_intensity = 0.;
+        s.volumetric_beams = true;
+        s.dust_density = 0.;
+        // Flashlight beam illuminates along its cone and stops behind a solid pillar,
+        // without darkening lit floors outside the cone (zero black circles).
         let mut v = room(["gray"; 3], ["white"; 3], None);
         v.sight_solid_opaque = Some("010".into());
         v.visible_lights = Some(vec![dmrun_client::protocol::VisibleLight {
-            x_px: -80.,
+            cone_half_deg: 25,
+            dir_deg: 0,
+            rgb: [255, 190, 120],
             ..bulb()
         }]);
         let p = r.render(&v, &s);
-        let ramp = |x| {
-            (0..48)
-                .filter(|&y| (55..120).contains(&pixel(&p, x, y)[0]))
-                .count()
-        };
-        eprintln!(
-            "pillar penumbra near {} far {}, {:?}",
-            ramp(65),
-            ramp(94),
-            (0..48)
-                .step_by(4)
-                .map(|y| pixel(&p, 94, y)[0])
-                .collect::<Vec<_>>()
-        );
-        assert!(pixel(&p, 65, 48)[0] < 55 && pixel(&p, 94, 48)[0] < 55);
-        assert!(ramp(94) > ramp(65));
-        assert!(p.chunks_exact(4).all(|c| c[0] <= 128));
+        // Illuminated before pillar, blocked behind pillar (returns to authored floor 128, never black!).
+        assert!(pixel(&p, 16, 48)[0] > 128);
+        assert_eq!(pixel(&p, 80, 48)[0], 128);
+        // Lit floor outside the 25° cone stays at authored brightness 128 (never carved black!).
+        assert_eq!(pixel(&p, 80, 4)[0], 128);
+        // Removing the pillar lets the volumetric beam reach the far tile cleanly.
         v.sight_solid_opaque = None;
-        v.visible_lights.as_mut().unwrap()[0].cone_half_deg = 15;
-        s.volumetric_beams = false; // Isolate legacy scalar cone visibility.
-        let beam = r.render(&v, &s);
-        assert_eq!(pixel(&beam, 80, 48)[0], 128);
-        assert!(pixel(&beam, 80, 4)[0] < 55);
+        let open_beam = r.render(&v, &s);
+        assert!(pixel(&open_beam, 80, 48)[0] > 128);
+        assert_eq!(pixel(&open_beam, 80, 4)[0], 128);
     }
     #[test]
     fn sixteen_ray_diagonal_bounce_and_solid_corridor() {

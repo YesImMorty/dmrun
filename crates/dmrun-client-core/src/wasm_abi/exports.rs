@@ -313,16 +313,6 @@ pub extern "C" fn dmrun_acoustic_hud_reset() {
     HUD.with_borrow_mut(AcousticHudState::reset)
 }
 
-/// JSON [cursor_x, cursor_y, viewport_w, viewport_h, config].
-/// Returns JSON null for a hidden lens.
-#[no_mangle]
-pub extern "C" fn dmrun_interaction_lens_layout() -> *const u8 {
-    let Some((x, y, w, h, cfg)) = read::<(f32, f32, f32, f32, crate::LensConfig)>() else {
-        return null();
-    };
-    json(&crate::compute_lens_layout(x, y, w, h, cfg))
-}
-
 #[no_mangle]
 pub extern "C" fn dmrun_apply_color_matrix_chain() -> *const u8 {
     #[derive(Deserialize)]

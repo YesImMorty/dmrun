@@ -169,9 +169,9 @@ export class UltraWorld {
       cache.shadows = undefined;
     }
     let visibility: GPUSurface | undefined;
-    if ((quality.gi2d && this.walls) || beams) {
+    if (beams) {
       const {table,count} = this.emitters(plate,transform);
-      visibility = beams && cache ? (cache.shadows ??= this.gpu.create(width,height,true)) : this.buffer('visibility',width,height);
+      visibility = cache ? (cache.shadows ??= this.gpu.create(width,height,true)) : this.buffer('visibility',width,height);
       this.gpu.post(visibility,distance,table,PostPass.Direct,count,tile,transform);
     }
     if (!quality.gi2d && beams && visibility) {
@@ -202,8 +202,8 @@ export class UltraWorld {
       this.prior = {x,y,key,frame:this.frame,field:smooth};
     } else this.prior = undefined;
     let shaded = smooth;
-    if (quality.gi2d && this.walls && visibility) {
-      this.gpu.post(field,smooth,visibility,PostPass.Carve,0,quality.giIntensity);
+    if (quality.gi2d && this.walls) {
+      this.gpu.post(field,smooth,smooth,PostPass.Carve,0,quality.giIntensity);
       shaded = field;
     }
     if (this.packedLight && light) {

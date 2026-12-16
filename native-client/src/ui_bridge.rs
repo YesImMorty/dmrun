@@ -96,13 +96,6 @@ pub enum UiBridgeEvent {
     StageFocus {
         focused: bool,
     },
-    InteractionLens {
-        active: bool,
-        cursor_x: f64,
-        cursor_y: f64,
-        zoom: u32,
-        size_px: u32,
-    },
     MapPointer {
         kind: String,
         x: f64,
@@ -3014,16 +3007,6 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         "stage_focus" => Some(UiBridgeEvent::StageFocus {
             focused: bool_at("focused"),
         }),
-        "native_action" if val["action"] == "interaction_lens" => {
-            parse_shell_event("interaction_lens", val.get("payload")?)
-        }
-        "interaction_lens" => Some(UiBridgeEvent::InteractionLens {
-            active: bool_at("active"),
-            cursor_x: f64_at("cursor_x"),
-            cursor_y: f64_at("cursor_y"),
-            zoom: val.get("zoom").map_or(3, |_| u32_at("zoom")),
-            size_px: val.get("size_px").map_or(160, |_| u32_at("size_px")),
-        }),
         "map_pointer" => Some(UiBridgeEvent::MapPointer {
             kind: str_at("kind"),
             x: f64_at("x"),
@@ -5491,20 +5474,4 @@ fn inspector_wire_roundtrip() {
         command
     );
     assert!(crate::protocol::is_ui_bridge_packet_tag("inspect_reply"));
-}
-
-#[test]
-fn lens_native_action_preserves_css_precision_and_defaults() {
-    let msg = serde_json::json!({"t":"native_action","action":"interaction_lens",
-        "payload":{"active":true,"cursor_x":32.5,"cursor_y":60.25}});
-    assert!(matches!(
-        parse_shell_event("native_action", &msg),
-        Some(UiBridgeEvent::InteractionLens {
-            active: true,
-            cursor_x: 32.5,
-            cursor_y: 60.25,
-            zoom: 3,
-            size_px: 160
-        })
-    ));
 }

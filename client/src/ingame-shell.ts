@@ -1,6 +1,5 @@
 import { AcousticHud } from './acoustic-hud.js';
-import { InteractionLens } from './interaction-lens.js';
-import { hudSettings, updateHud } from './hud-settings.js';
+import { hudSettings } from './hud-settings.js';
 import {
   browserGeometry, createReplacementFrame, extractExternalIframe, extractExternalRedirect, floatingPosition,
   hiddenBrowserGeometry, TguiDirections, prepareDocument, startIframeMoveDrag, startParentWindowDrag, windowBox,
@@ -214,7 +213,6 @@ export abstract class InGameShellController {
   readonly gameEl: HTMLElement;
   readonly stageEl: HTMLElement;
   readonly acousticHud: AcousticHud;
-  readonly interactionLens: InteractionLens;
   readonly viewEl: HTMLElement;
   readonly overlaysEl: HTMLElement;
   readonly statPaneEl: HTMLElement;
@@ -235,28 +233,15 @@ export abstract class InGameShellController {
     this.stageEl = this.el('stage');
     this.viewEl = this.el('view');
     this.acousticHud = new AcousticHud(this.stageEl);
-    this.interactionLens = new InteractionLens(this.doc, host.native
-      ? payload => this.send({t:'native_action',action:'interaction_lens',payload}) : undefined);
     const {signal} = this.listeners;
     const syncHud = () => {
       const prefs = hudSettings(this.doc);
       this.acousticHud.setMode(prefs.acoustic);
-      this.interactionLens.setActive(prefs.lens);
     };
     syncHud();
     this.doc.addEventListener('dmrun-hud-settings',syncHud,{signal});
-    this.win.addEventListener('resize',()=>this.interactionLens.refresh(),{signal});
-    this.win.addEventListener('keydown', e => {
-      if (e.code !== 'KeyZ' || !e.altKey || e.ctrlKey || e.metaKey || e.isComposing ||
-          this.doc.body.dataset.nativeMode === 'launcher' || this.doc.querySelector(BLOCKING_SELECTOR) ||
-          (e.target as Element)?.closest?.('input,textarea,[contenteditable=true]')) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      if (!e.repeat) updateHud(this.doc,{lens:!this.interactionLens.active});
-    },{capture:true,signal});
     signal.addEventListener('abort',()=>{
       this.acousticHud.clear();
-      this.interactionLens.dispose();
     },{once:true});
     this.overlaysEl = this.el('overlays');
     this.statPaneEl = this.el('stat-pane');

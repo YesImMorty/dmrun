@@ -162,56 +162,36 @@ vec4 directLight(vec2 uv, int count) {
   vec2 start = uv * srcSize();
   float tile = max(pixelScale.x,1.0);
   vec3 beamRgb = vec3(0.0);
-  float blocked = 0.0;
-  float total = 0.0;
+  // Purely additive raytraced volumetric cones; never carve subtractive black
+  // circles around wall-mounted APCs, lamps, or neighbor-room lights.
   for (int i = 0; i < 64; i++) {
-    vec2 pos = vec2(0.0);
-    float weight = 0.0;
-    float radius = 7.0 * tile;
-    float bulb = 0.16 * tile;
-    vec3 scatter = vec3(0.0);
-    if (count == 0) {
-      vec4 lamp = loadAux(ivec2(i % 8,i / 8));
-      if (lamp.z < 0.035) { continue; }
-      pos = lamp.xy * srcSize();
-      weight = lamp.z;
-    } else {
-      if (i >= count) { break; }
-      vec4 a = loadAux(ivec2(0,i)) * 255.0;
-      vec4 b = loadAux(ivec2(1,i)) * 255.0;
-      vec4 c = loadAux(ivec2(2,i));
-      pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / wallTransform.xy;
-      radius = (b.x + b.y * 256.0) * tile / 512.0;
-      bulb = b.z * tile / 128.0;
-      float angle = b.w * (6.2831853 / 255.0);
-      if (c.a < 0.999 && dot(start-pos,vec2(cos(angle),sin(angle))) < length(start-pos)*cos(c.a*3.14159265)) { continue; }
-      weight = peak(c.rgb);
-      if (c.a < 0.999) {
-        float edge = cos(c.a * 3.14159265);
-        float facing = dot(start-pos,vec2(cos(angle),sin(angle))) / max(length(start-pos),0.001);
-        scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge,1.0,0.35), facing));
-      }
-    }
+    if (count == 0 || i >= count) { break; }
+    vec4 a = loadAux(ivec2(0,i)) * 255.0;
+    vec4 b = loadAux(ivec2(1,i)) * 255.0;
+    vec4 c = loadAux(ivec2(2,i));
+    if (c.a >= 0.999) { continue; }
+    vec2 pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / wallTransform.xy;
+    if (sdf(pos) <= 0.0) { continue; }
+    float radius = (b.x + b.y * 256.0) * tile / 512.0;
     float dist = length(pos - start);
-    if (dist >= radius) { continue; }
-    float radial = 1.0 - smoothstep(0.45,1.0,dist / radius);
-    weight *= radial;
-    total += weight;
-    float rayVis = 1.0;
-    if (dist > 0.75) {
-      rayVis = coneTrace(start,(pos-start)/dist,dist,bulb,tile);
-      blocked += weight * (1.0 - rayVis);
-    }
+    if (radius <= 0.0 || dist >= radius) { continue; }
+    float angle = b.w * (6.2831853 / 255.0);
+    float edge = cos(c.a * 3.14159265);
+    float facing = dist > 0.1 ? dot(start - pos, vec2(cos(angle), sin(angle))) / dist : 1.0;
+    if (facing < edge) { continue; }
+    float bulb = b.z * tile / 128.0;
+    float radial = 1.0 - smoothstep(0.45, 1.0, dist / radius);
+    float rayVis = dist > 0.75 ? coneTrace(start, (pos - start) / dist, dist, bulb, tile) : 1.0;
+    vec3 scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge, 1.0, 0.35), facing));
     beamRgb += scatter * (radial * rayVis);
   }
-  // 89/255 stays below 0.35 even after storage quantization.
-  return vec4(1.0 - blocked / max(1.0,total), min(beamRgb,vec3(89.0 / 255.0)));
+  // 89/255 stays below 0.35 even after storage quantization. Keep R = 1.0 (no black carving).
+  return vec4(1.0, min(beamRgb, vec3(89.0 / 255.0)));
 }
 vec4 carve(vec2 uv, int flags) {
   vec4 field = sampleSrc(uv);
-  float shadowVis = sampleAux(uv).r;
-  float localAO = mix(1.0, 0.76 + 0.24 * smoothstep(0.15,0.85,field.a), clamp(pixelScale.x,0.0,1.0));
-  return vec4(field.rgb, mix(0.18 * localAO,localAO,shadowVis));
+  float localAO = mix(1.0, 0.84 + 0.16 * smoothstep(0.15, 0.85, field.a), clamp(pixelScale.x, 0.0, 1.0));
+  return vec4(field.rgb, localAO);
 }
 vec4 protect(vec2 uv, int flags) {
   return mix(sampleSrc(uv),vec4(0.0,0.0,0.0,1.0),sampleAux(uv).a);
@@ -305,7 +285,7 @@ vec4 material(vec2 uv, int flags) {
   }
   vec4 field = sampleAux(uv);
   vec3 baseLin = srgbToLinear(base.rgb);
-  float localAO = mix(1.0, 0.76 + 0.24 * smoothstep(0.15,0.85,field.a), clamp(pixelScale.x,0.0,1.0));
+  float localAO = mix(1.0, 0.84 + 0.16 * smoothstep(0.15, 0.85, field.a), clamp(pixelScale.x, 0.0, 1.0));
   vec3 authored = baseLin * ((flags & 1) != 0 ? field.a : localAO);
   // Redistribute the available contrast without adding energy to black or white.
   vec3 tint = max(vec3(0.0),vec3(peak(field.rgb)) - field.rgb);
