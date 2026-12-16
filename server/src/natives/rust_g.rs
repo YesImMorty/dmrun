@@ -2412,6 +2412,7 @@ mod tests {
         let path = root.path().join("rustg.txt");
         let path = path.to_str().unwrap();
         assert_eq!(call(&mut vm, "file_write", &["old", path]), "");
+        #[cfg(unix)]
         let old_inode = std::fs::File::open(path).unwrap();
         assert_eq!(call(&mut vm, "file_write", &["first\r\n", path]), "");
         assert_eq!(call(&mut vm, "file_append", &["second", path]), "");
@@ -2423,8 +2424,6 @@ mod tests {
             (&old_inode).read_to_string(&mut text).unwrap();
             assert_eq!(text, "old");
         }
-        #[cfg(not(unix))]
-        drop(old_inode);
         assert_eq!(call(&mut vm, "log_write", &[path, " raw", "false"]), "");
         assert_eq!(call(&mut vm, "log_write", &[path, " log\ncontinuation"]), "");
         assert_eq!(call(&mut vm, "log_close_all", &[]), "");

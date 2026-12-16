@@ -1098,7 +1098,7 @@ impl AsyncIo {
 
     fn drain_on_drop(&self) {
         let (lock, cond) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let Ok(mut st) = lock.lock() else { return; };
         st.shutdown = true;
         cond.notify_all();
         drop(st);
@@ -1243,12 +1243,16 @@ impl Savefiles {
 
     pub(crate) fn io_flush_all_on_drop(&self) {
         if let Some(io) = self.io.get() {
+            if io.worker.as_ref().is_none_or(|w| w.is_finished()) {
+                return;
+            }
             let (lock, cond) = &*io.shared;
-            let mut st = lock.lock().unwrap();
-            if !st.all_idle() {
+            let Ok(mut st) = lock.lock() else { return; };
+            if !st.shutdown && !st.all_idle() {
                 cond.notify_one();
-                while !st.all_idle() {
-                    st = cond.wait(st).unwrap();
+                while !st.shutdown && !st.all_idle() {
+                    let Ok(next) = cond.wait(st) else { return; };
+                    st = next;
                 }
             }
         }
@@ -2434,6 +2438,10 @@ impl Vm {
         if self.ext.sf.deferred_exit.is_none_or(|(owner, _)| owner != task) { return Ok(()); }
         let Some((_, reboot)) = self.ext.sf.deferred_exit.take() else { return Ok(()) };
         if reboot {
+            if !self.standby_mode {
+                self.flush_extension_audit();
+                self.flush_savefiles_at_exit()?;
+            }
             crate::standby::request_reboot()
         }
         self.flush_extension_audit();

@@ -312,13 +312,14 @@ mod tests {
                 .unwrap();
             vm.savefile_closed(id);
         }
+        let key = canonical_io_key(&path);
         let current = {
             let mut st = shared.0.lock().unwrap();
-            assert_eq!(st.save_order.pop_front(), Some(path.clone()));
+            assert_eq!(st.save_order.pop_front(), Some(key.clone()));
             assert!(st.save_order.is_empty());
-            let save = st.save_pending.remove(&path).unwrap();
+            let save = st.save_pending.remove(&key).unwrap();
             st.save_in_flight.insert(
-                path.clone(),
+                key.clone(),
                 (save.seq, save.bytes.clone(), save.guard.clone()),
             );
             save
@@ -336,7 +337,7 @@ mod tests {
             let mut st = shared.0.lock().unwrap();
             st.save_in_flight.clear();
             st.save_order.clear();
-            st.save_pending.remove(&path).unwrap()
+            st.save_pending.remove(&key).unwrap()
         };
         persist_bytes(&path, &current.bytes, false, current.guard.as_ref()).unwrap();
         persist_bytes(&path, &latest.bytes, true, latest.guard.as_ref()).unwrap();

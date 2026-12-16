@@ -643,7 +643,7 @@ export function detectUserOs(env?: {
   userAgent?: string;
   platform?: string;
 }): DetectedOs {
-  const nav = typeof navigator !== 'undefined'
+  const nav = env === undefined && typeof navigator !== 'undefined'
     ? (navigator as Navigator & { userAgentData?: { platform?: string } })
     : undefined;
   const uad = String(env?.userAgentDataPlatform ?? nav?.userAgentData?.platform ?? '').toLowerCase();

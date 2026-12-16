@@ -17,26 +17,10 @@ pub(super) fn dispatch<'a>(
     mapping: &mut world::mapping_mode::MappingState,
     mut mapping_context: impl FnMut(bool) -> world::mapping_mode::MappingContext<'a>,
 ) {
-    let mut batch = smallvec::SmallVec::<[net::NetEvent; 8]>::new();
     while !shutdown::requested() {
-        if batch.is_empty() {
-            let mut pending = queue.lock().unwrap();
-            let now = Instant::now();
-            while batch.len() < 8 {
-                let Some(ev) = pending.pop(slice, now) else {
-                    break;
-                };
-                // Control events can change lane ownership. Process them
-                // before selecting more events, especially NativeReady.
-                let input = matches!(ev, net::NetEvent::Input { .. });
-                batch.push(ev);
-                if !input {
-                    break;
-                }
-            }
-            batch.reverse();
-        }
-        let Some(ev) = batch.pop() else { break };
+        let Some(ev) = queue.lock().unwrap().pop(slice, Instant::now()) else {
+            break;
+        };
         match ev {
             net::NetEvent::Connect {
                 conn,

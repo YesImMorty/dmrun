@@ -152,6 +152,10 @@ impl Vm {
             }
             ("/world", "Reboot") => {
                 if self.defer_savefile_exit(true) { return Ok(Some(Value::Null)); }
+                if !self.standby_mode {
+                    self.flush_extension_audit();
+                    self.flush_savefiles_at_exit()?;
+                }
                 crate::standby::request_reboot()
             }
             ("/world", "IsBanned") => self.check_world_ban(args)?,

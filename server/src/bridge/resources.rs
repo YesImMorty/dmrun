@@ -1034,7 +1034,9 @@ impl ResourceSession {
             paths.len(),
             requested.len()
         );
-        fs::rename(stage.path(), self.dir.path().join(folder))?;
+        let dest = self.dir.path().join(folder);
+        ensure!(!dest.exists(), "resource destination already exists: {}", dest.display());
+        fs::rename(stage.path(), &dest)?;
         Ok(paths)
     }
 }

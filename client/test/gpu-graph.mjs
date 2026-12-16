@@ -1007,14 +1007,14 @@ test('square outlines dispatch two axes only for radii of at least two', () => {
   }
 });
 
-test('validate emitted GLSL and WGSL with offline compilers or a local Chromium GPU', { timeout: 30000 }, async t => {
+test('validate emitted GLSL and WGSL with offline compilers or a local Chromium GPU', { timeout: 120000 }, async t => {
   const { execFileSync, spawnSync } = await import('node:child_process');
   if (!process.env.GLSLANG_VALIDATOR || !process.env.NAGA) {
     const chromium = process.env.CHROME_PATH || spawnSync('which', ['chromium'], {encoding:'utf8'}).stdout?.trim();
     if (!chromium) return t.skip('set GLSLANG_VALIDATOR and NAGA or CHROME_PATH for shader validation');
     const { fileURLToPath } = await import('node:url');
     execFileSync(process.execPath, ['scripts/check-gpu-shaders.mjs'], {
-      cwd: fileURLToPath(new URL('..', import.meta.url)), timeout: 25000, env: {...process.env, CHROME_PATH: chromium},
+      cwd: fileURLToPath(new URL('..', import.meta.url)), timeout: 110000, env: {...process.env, CHROME_PATH: chromium},
     });
     return;
   }

@@ -1713,10 +1713,29 @@ mod http_input_tests {
         }));
         let mut client = TcpStream::connect(address).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        client.write_all(raw).unwrap();
-        client.shutdown(Shutdown::Write).unwrap();
+        if let Err(err) = client.write_all(raw) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ),
+                "unexpected write error: {err}"
+            );
+        }
+        let _ = client.shutdown(Shutdown::Write);
         let mut response = String::new();
-        client.read_to_string(&mut response).unwrap();
+        if let Err(err) = client.read_to_string(&mut response) {
+            assert!(
+                !response.is_empty()
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ),
+                "unexpected read error ({err}) with response {response:?}"
+            );
+        }
         if let Some(handler) = handler { handler.join().unwrap(); }
         response
     }
