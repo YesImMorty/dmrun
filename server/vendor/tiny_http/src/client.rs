@@ -194,37 +194,57 @@ impl Iterator for ClientConnection {
         loop {
             let mut rq = match self.read() {
                 Err(ReadError::WrongRequestLine) => {
-                    let writer = self.sink.next().unwrap();
+                    let mut writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(400));
                     response
-                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
+                        .raw_print(&mut writer, HTTPVersion(1, 1), &[], false, None)
                         .ok();
+                    let _ = std::io::Write::flush(&mut writer);
+                    drop(writer);
+                    if let Some(tcp) = self.tcp.take() {
+                        let _ = tcp.shutdown(std::net::Shutdown::Write);
+                    }
                     return None; // we don't know where the next request would start,
                                  // se we have to close
                 }
 
                 Err(ReadError::WrongHeader(ver)) => {
-                    let writer = self.sink.next().unwrap();
+                    let mut writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(400));
-                    response.raw_print(writer, ver, &[], false, None).ok();
+                    response.raw_print(&mut writer, ver, &[], false, None).ok();
+                    let _ = std::io::Write::flush(&mut writer);
+                    drop(writer);
+                    if let Some(tcp) = self.tcp.take() {
+                        let _ = tcp.shutdown(std::net::Shutdown::Write);
+                    }
                     return None; // we don't know where the next request would start,
                                  // se we have to close
                 }
 
                 Err(ReadError::ReadIoError(ref err)) if err.kind() == ErrorKind::TimedOut => {
                     // request timeout
-                    let writer = self.sink.next().unwrap();
+                    let mut writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(408));
                     response
-                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
+                        .raw_print(&mut writer, HTTPVersion(1, 1), &[], false, None)
                         .ok();
+                    let _ = std::io::Write::flush(&mut writer);
+                    drop(writer);
+                    if let Some(tcp) = self.tcp.take() {
+                        let _ = tcp.shutdown(std::net::Shutdown::Write);
+                    }
                     return None; // closing the connection
                 }
 
                 Err(ReadError::BodyTooLarge(ver)) => {
-                    let writer = self.sink.next().unwrap();
+                    let mut writer = self.sink.next().unwrap();
                     let response = Response::new_empty(StatusCode(413));
-                    response.raw_print(writer, ver, &[], false, None).ok();
+                    response.raw_print(&mut writer, ver, &[], false, None).ok();
+                    let _ = std::io::Write::flush(&mut writer);
+                    drop(writer);
+                    if let Some(tcp) = self.tcp.take() {
+                        let _ = tcp.shutdown(std::net::Shutdown::Write);
+                    }
                     return None;
                 }
 

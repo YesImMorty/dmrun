@@ -1713,29 +1713,43 @@ mod http_input_tests {
         }));
         let mut client = TcpStream::connect(address).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        if let Err(err) = client.write_all(raw) {
-            assert!(
-                matches!(
-                    err.kind(),
-                    io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                ),
-                "unexpected write error: {err}"
-            );
+        for chunk in raw.chunks(2048) {
+            if let Err(err) = client.write_all(chunk) {
+                assert!(
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ),
+                    "unexpected write error: {err}"
+                );
+                break;
+            }
         }
         let _ = client.shutdown(Shutdown::Write);
-        let mut response = String::new();
-        if let Err(err) = client.read_to_string(&mut response) {
-            assert!(
-                !response.is_empty()
-                    && matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
-                    ),
-                "unexpected read error ({err}) with response {response:?}"
-            );
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if !buf.is_empty()
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                        ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!(
+                    "unexpected read error ({err}) with response {:?}",
+                    String::from_utf8_lossy(&buf)
+                ),
+            }
         }
+        let response = String::from_utf8(buf).unwrap();
         if let Some(handler) = handler { handler.join().unwrap(); }
         response
     }
