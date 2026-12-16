@@ -15,7 +15,7 @@ use dmrun_protocol::replay_archive::*;
 use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Seek, Write},
     path::{Path, PathBuf},
@@ -25,6 +25,7 @@ use std::{
         Arc, Mutex, RwLock,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 fn default_true() -> bool {
@@ -36,7 +37,7 @@ fn default_max_rounds() -> u32 {
 }
 
 fn default_keyframe_secs() -> u32 {
-    15
+    60
 }
 
 fn default_max_disk_mib() -> u64 {
@@ -70,7 +71,7 @@ impl Default for Config {
             enabled: false,
             mode: "visual".into(),
             dir: "data/replays".into(),
-            record_hz: 5,
+            record_hz: 2,
             keyframe_secs: default_keyframe_secs(),
             max_disk_mib: default_max_disk_mib(),
             max_rounds: default_max_rounds(),
@@ -503,6 +504,7 @@ struct Chunk {
 
 struct Sample {
     key: bool,
+    prune_empty: bool,
     tick: u64,
     wt: f32,
     chunks: Vec<Chunk>,
@@ -519,6 +521,8 @@ struct Capture {
     terminal: SyncSender<Sample>,
     io: Worker,
     revisions: HashMap<(i32, i32, i32), u64>,
+    active_z: BTreeSet<i32>,
+    scan_cursor: usize,
     dead: HashSet<u32>,
     next: f32,
     key: f32,
@@ -1204,78 +1208,123 @@ fn start(vm: &mut Vm) -> Result<()> {
     let io = thread::Builder::new()
         .name("dmrun-replay-io".into())
         .spawn(move || {
-            fs::create_dir_all(&dir)?;
-            let mut tracks = vec![track(&dir, &name, header.clone(), false)?];
-            if include_admin {
-                tracks.push(track(&dir, &name, header, true)?);
-            }
-            // Retain wire rows, not a second JSON object tree. Periodic keyframes
-            // can be built entirely here without revisiting clean tiles in the VM.
-            let mut latest = std::collections::BTreeMap::new();
-            for sample in rx.into_iter().chain(tail) {
-                pending.fetch_sub(1, Relaxed);
-                let mut changed = Vec::with_capacity(sample.chunks.len());
-                for Chunk { i, rows } in sample.chunks {
-                    latest.insert(i, rows);
-                    changed.push(i);
+            let result: Result<Vec<Pending>> = (|| {
+                fs::create_dir_all(&dir)?;
+                let mut tracks = vec![track(&dir, &name, header.clone(), false)?];
+                if include_admin {
+                    tracks.push(track(&dir, &name, header, true)?);
                 }
-                if sample.key {
-                    changed.clear();
-                    changed.extend(latest.keys().copied());
-                }
-                let mut chunks = Vec::with_capacity(changed.len());
-                for (z, cx, cy) in changed {
-                    let rows = latest[&(z, cx, cy)]
-                        .iter()
-                        .map(|s| serde_json::from_str::<Json>(s))
-                        .collect::<serde_json::Result<Vec<_>>>()?;
-                    let mut chunk = json!({"z":z,"cx":cx,"cy":cy});
-                    chunk["rows"] = Json::Array(rows);
-                    chunks.push(chunk);
-                }
-                let mut frame = json!({"tick":sample.tick,"wt":sample.wt});
-                frame["chunks"] = Json::Array(chunks);
-                frame["mobs"] = Json::Array(sample.mobs);
-                if let Some(stat) = sample.statpanels {
-                    frame["statpanels"] = stat;
-                }
-                let mut written_bytes = 0u64;
-                let track_count = tracks.len();
-                for (n, (_, writer)) in tracks.iter_mut().enumerate() {
-                    let mut track_frame = if n == 0 && track_count == 1 {
-                        std::mem::take(&mut frame)
-                    } else {
-                        frame.clone()
-                    };
-                    for (k, v) in &sample.events {
-                        if (v["vis"] == "admin") != (n == 1) {
-                            continue;
+                // Retain wire rows directly as pre-serialized JSON strings so keyframes
+                // never allocate a multi-gigabyte serde_json::Value DOM tree.
+                let mut latest: BTreeMap<(i32, i32, i32), Vec<String>> = BTreeMap::new();
+                let mut raw_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                for sample in rx.into_iter().chain(tail) {
+                    pending.fetch_sub(1, Relaxed);
+                    let mut changed = Vec::with_capacity(sample.chunks.len());
+                    for Chunk { i, rows } in sample.chunks {
+                        if sample.prune_empty && rows.is_empty() {
+                            if latest.remove(&i).is_some() {
+                                changed.push(i);
+                            }
+                        } else {
+                            latest.insert(i, rows);
+                            changed.push(i);
                         }
-                        if track_frame[*k].is_null() {
-                            track_frame[*k] = json!([]);
+                    }
+                    if sample.key {
+                        changed.clear();
+                        changed.extend(latest.keys().copied());
+                    }
+                    let mut written_bytes = 0u64;
+                    let tick_u32 = u32::try_from(sample.tick).unwrap_or(u32::MAX);
+                    for (n, (_, writer)) in tracks.iter_mut().enumerate() {
+                        let mut grouped: BTreeMap<&'static str, Vec<&Json>> = BTreeMap::new();
+                        let mut track_markers: Vec<Json> = Vec::new();
+                        for (k, v) in &sample.events {
+                            if (v["vis"] == "admin") != (n == 1) {
+                                continue;
+                            }
+                            if *k == "markers" {
+                                track_markers.push(v.clone());
+                            }
+                            grouped.entry(*k).or_default().push(v);
                         }
-                        track_frame[*k].as_array_mut().unwrap().push(v.clone());
+                        raw_buf.clear();
+                        write!(
+                            raw_buf,
+                            "{{\"keyframe\":{},\"world_time_start\":{},\"ticks\":[{{\"tick\":{},\"wt\":{},\"chunks\":[",
+                            if sample.key { "true" } else { "false" },
+                            sample.wt,
+                            sample.tick,
+                            sample.wt,
+                        )?;
+                        let mut first_chunk = true;
+                        for (z, cx, cy) in &changed {
+                            let rows = latest.get(&(*z, *cx, *cy));
+                            if sample.prune_empty && sample.key && rows.is_none_or(Vec::is_empty) {
+                                continue;
+                            }
+                            if !first_chunk {
+                                raw_buf.push(b',');
+                            }
+                            first_chunk = false;
+                            write!(raw_buf, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy},\"rows\":[")?;
+                            if let Some(rows) = rows {
+                                for (ri, row) in rows.iter().enumerate() {
+                                    if ri > 0 {
+                                        raw_buf.push(b',');
+                                    }
+                                    raw_buf.extend_from_slice(row.as_bytes());
+                                }
+                            }
+                            raw_buf.extend_from_slice(b"]}");
+                        }
+                        raw_buf.extend_from_slice(b"],\"mobs\":");
+                        serde_json::to_writer(&mut raw_buf, &sample.mobs)?;
+                        if let Some(stat) = sample.statpanels.as_ref() {
+                            raw_buf.extend_from_slice(b",\"statpanels\":");
+                            serde_json::to_writer(&mut raw_buf, stat)?;
+                        }
+                        for (k, list) in &grouped {
+                            write!(raw_buf, ",\"{k}\":")?;
+                            serde_json::to_writer(&mut raw_buf, list)?;
+                        }
+                        raw_buf.extend_from_slice(b"}]}");
+
+                        writer.write_segment_raw_json(
+                            sample.key,
+                            tick_u32,
+                            tick_u32,
+                            sample.wt,
+                            sample.wt,
+                            &track_markers,
+                            &sample.mobs,
+                            &raw_buf,
+                        )?;
+                        if sample.key {
+                            writer.output().sync_data()?;
+                        }
+                        if let Ok(pos) = writer.output().stream_position() {
+                            written_bytes = written_bytes.saturating_add(pos);
+                        }
                     }
-                    let mut body =
-                        json!({"keyframe":sample.key,"world_time_start":sample.wt,"ticks":[]});
-                    body["ticks"] = Json::Array(vec![track_frame]);
-                    writer.write_segment(&body)?;
-                    writer.output().sync_data()?;
-                    if let Ok(pos) = writer.output().stream_position() {
-                        written_bytes = written_bytes.saturating_add(pos);
-                    }
+                    CURRENT_TICKS.store(sample.tick, Relaxed);
+                    CURRENT_BYTES.store(written_bytes, Relaxed);
+                    progress.fetch_add(1, Release);
                 }
-                CURRENT_TICKS.store(sample.tick, Relaxed);
-                CURRENT_BYTES.store(written_bytes, Relaxed);
-                progress.fetch_add(1, Release);
+                tracks
+                    .into_iter()
+                    .map(|(pending, writer)| {
+                        writer.finish(now())?.sync_all()?;
+                        Ok(pending)
+                    })
+                    .collect()
+            })();
+            if let Err(ref e) = result {
+                eprintln!("[replay] worker error: {e:#}");
+                ACTIVE.store(false, Release);
             }
-            tracks
-                .into_iter()
-                .map(|(pending, writer)| {
-                    writer.finish(now())?.sync_all()?;
-                    Ok(pending)
-                })
-                .collect()
+            result
         })?;
     CAP.set(Some(Capture {
         name: round,
@@ -1285,6 +1334,8 @@ fn start(vm: &mut Vm) -> Result<()> {
         terminal,
         io,
         revisions: HashMap::new(),
+        active_z: BTreeSet::new(),
+        scan_cursor: 0,
         dead: HashSet::new(),
         next: f32::NEG_INFINITY,
         key: f32::NEG_INFINITY,
@@ -1292,6 +1343,41 @@ fn start(vm: &mut Vm) -> Result<()> {
     ACTIVE.store(true, Release);
     marker("round_start", "Round start");
     Ok(())
+}
+
+fn detect_primary_station_z(vm: &Vm) -> i32 {
+    if vm.maxz <= 1 {
+        return 1;
+    }
+    let step_x = (vm.maxx / 32).max(1);
+    let step_y = (vm.maxy / 32).max(1);
+    let mut best_z = 1;
+    let mut best_score = 0usize;
+    for z in 1..=vm.maxz {
+        let mut score = 0usize;
+        let mut y = 1;
+        while y <= vm.maxy {
+            let mut x = 1;
+            while x <= vm.maxx {
+                if let Some(&t) = vm.grid.get(&(x, y, z)) {
+                    if let Some(o) = vm.obj(t) {
+                        if !vm.type_path(o.ty).starts_with("/turf/open/space") {
+                            score += 1 + o.contents.len();
+                        } else if !o.contents.is_empty() {
+                            score += o.contents.len();
+                        }
+                    }
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if score > best_score {
+            best_score = score;
+            best_z = z;
+        }
+    }
+    best_z
 }
 
 pub fn begin(vm: &mut Vm) -> Result<()> {
@@ -1351,6 +1437,7 @@ fn fallback_status_panel(vm: &mut Vm, mob_count: usize) -> Json {
 }
 
 fn sample(vm: &mut Vm, finishing: bool) {
+    let mut worker_dead = false;
     CAP.with_borrow_mut(|slot| {
         let Some(c) = slot else { return };
         if vm.time < c.next && !finishing {
@@ -1364,24 +1451,87 @@ fn sample(vm: &mut Vm, finishing: bool) {
             return;
         }
         let key = vm.time >= c.key;
-        let mut updates = Vec::new();
-        let mut chunks = Vec::new();
-        for z in 1..=vm.maxz {
-            for cy in 0..(vm.maxy + 15) / 16 {
-                for cx in 0..(vm.maxx + 15) / 16 {
-                    let i = (z, cx, cy);
-                    let rev = vm.grid.chunk_rev(z, cx, cy);
-                    if c.revisions.get(&i) == Some(&rev) {
-                        continue;
+        let chunks_x = ((vm.maxx + 15) / 16).max(0);
+        let chunks_y = ((vm.maxy + 15) / 16).max(0);
+        let total_chunks = (vm.maxz.max(0) as usize)
+            .saturating_mul(chunks_x as usize)
+            .saturating_mul(chunks_y as usize);
+        let large_map = total_chunks > 256;
+
+        if large_map {
+            // Automatically record every Z-level visited by a connected player;
+            // seed with the primary station Z-level when no players have joined yet.
+            for &client_id in vm.clients.keys() {
+                if let Some(co) = vm.obj(client_id) {
+                    let target = co
+                        .vars
+                        .get_sym(sym::EYE)
+                        .and_then(Value::as_ref)
+                        .or_else(|| co.vars.get_sym(sym::MOB).and_then(Value::as_ref));
+                    if let Some(mob) = target {
+                        if let Some((_, _, z)) = vm.coords(mob) {
+                            if (1..=vm.maxz).contains(&z) {
+                                c.active_z.insert(z);
+                            }
+                        }
                     }
-                    chunks.push(Chunk {
-                        i,
-                        rows: world::view::replay_rows(vm, z, cx, cy),
-                    });
-                    updates.push((i, rev));
                 }
             }
+            if c.active_z.is_empty() && vm.maxz >= 1 {
+                c.active_z.insert(detect_primary_station_z(vm));
+            }
+            c.active_z.retain(|&z| (1..=vm.maxz).contains(&z));
         }
+
+        let z_list: Vec<i32> = if large_map {
+            c.active_z.iter().copied().collect()
+        } else {
+            (1..=vm.maxz).collect()
+        };
+        let total_active_chunks = z_list
+            .len()
+            .saturating_mul(chunks_x as usize)
+            .saturating_mul(chunks_y as usize);
+        let per_z = (chunks_x as usize).saturating_mul(chunks_y as usize);
+
+        let mut updates = Vec::new();
+        let mut chunks = Vec::new();
+        let sample_start = Instant::now();
+        const MAX_SAMPLE_BUDGET: Duration = Duration::from_millis(4);
+
+        if total_active_chunks > 0 && per_z > 0 && chunks_x > 0 {
+            let start_idx = if large_map {
+                c.scan_cursor % total_active_chunks
+            } else {
+                0
+            };
+            let mut visited = 0usize;
+            while visited < total_active_chunks {
+                let idx = (start_idx + visited) % total_active_chunks;
+                visited += 1;
+                let z = z_list[idx / per_z];
+                let rem = idx % per_z;
+                let cy = (rem / chunks_x as usize) as i32;
+                let cx = (rem % chunks_x as usize) as i32;
+                let i = (z, cx, cy);
+                let rev = vm.grid.chunk_rev(z, cx, cy);
+                if c.revisions.get(&i) == Some(&rev) {
+                    continue;
+                }
+                let rows = world::view::replay_rows(vm, z, cx, cy, large_map);
+                if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
+                    chunks.push(Chunk { i, rows });
+                }
+                updates.push((i, rev));
+                if large_map && !finishing && sample_start.elapsed() >= MAX_SAMPLE_BUDGET {
+                    break;
+                }
+            }
+            if large_map {
+                c.scan_cursor = (start_idx + visited) % total_active_chunks;
+            }
+        }
+
         // Explicit empty replacements clear tiles lost when DM shrinks a map.
         let removed: Vec<_> = c
             .revisions
@@ -1395,6 +1545,9 @@ fn sample(vm: &mut Vm, finishing: bool) {
             let (Some(o), Some((x, y, z))) = (vm.obj(id), vm.coords(id)) else {
                 continue;
             };
+            if large_map && !c.active_z.contains(&z) {
+                continue;
+            }
             let name = o
                 .vars
                 .get_sym(sym::NAME)
@@ -1434,6 +1587,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
         CHAT_DEDUP.with_borrow_mut(|s| s.clear());
         let frame = Sample {
             key,
+            prune_empty: large_map,
             tick: vm.tick_count,
             wt: vm.time,
             chunks,
@@ -1443,26 +1597,37 @@ fn sample(vm: &mut Vm, finishing: bool) {
         };
         c.queued.fetch_add(1, Relaxed);
         let dest = if finishing { &c.terminal } else { &c.tx };
-        let failed = dest.try_send(frame).err().map(|e| match e {
-            mpsc::TrySendError::Full(f) | mpsc::TrySendError::Disconnected(f) => f,
-        });
-        if let Some(f) = failed {
-            c.queued.fetch_sub(1, Relaxed);
-            DROPPED.fetch_add(1, Relaxed);
-            EVENTS.set(f.events);
-            if let Some(s) = f.statpanels {
-                PENDING_STAT.set(Some(s));
+        match dest.try_send(frame) {
+            Ok(()) => {
+                c.revisions.extend(updates);
+                for i in removed {
+                    c.revisions.remove(&i);
+                }
+                if key {
+                    c.key = vm.time + 10. * cfg.keyframe_secs as f32;
+                }
             }
-            return;
+            Err(mpsc::TrySendError::Full(f)) => {
+                c.queued.fetch_sub(1, Relaxed);
+                DROPPED.fetch_add(1, Relaxed);
+                EVENTS.set(f.events);
+                if let Some(s) = f.statpanels {
+                    PENDING_STAT.set(Some(s));
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                c.queued.fetch_sub(1, Relaxed);
+                DROPPED.fetch_add(1, Relaxed);
+                worker_dead = true;
+            }
         }
-        c.revisions.extend(updates);
-        for i in removed {
-            c.revisions.remove(&i);
+    });
+    if worker_dead {
+        if let Some(c) = CAP.take() {
+            FINISHING.with_borrow_mut(|v| v.push(c.io));
         }
-        if key {
-            c.key = vm.time + 10. * cfg.keyframe_secs as f32;
-        }
-    })
+        ACTIVE.store(false, Release);
+    }
 }
 
 fn stop(vm: &mut Vm) {

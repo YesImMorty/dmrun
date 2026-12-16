@@ -5161,7 +5161,15 @@ pub(crate) fn reset_round() {
 
 /// Capture world rows with the same appearance serializer as a full browser view.
 /// No client screen, private images, or locale overrides participate.
-pub(crate) fn replay_rows(vm: &mut Vm, z: i32, cx: i32, cy: i32) -> Vec<String> {
+/// When `skip_bare_space` is true (large multi-Z maps), bare `/turf/open/space*`
+/// tiles with no contents or overlays are omitted to keep full-round replays compact.
+pub(crate) fn replay_rows(
+    vm: &mut Vm,
+    z: i32,
+    cx: i32,
+    cy: i32,
+    skip_bare_space: bool,
+) -> Vec<String> {
     let mut builder = rows::Builder::default();
     let budget = Rc::new(Budget::default());
     let mut rows = Vec::new();
@@ -5170,9 +5178,22 @@ pub(crate) fn replay_rows(vm: &mut Vm, z: i32, cx: i32, cy: i32) -> Vec<String> 
         for x in 1 + cx * 16..=vm.maxx.min(16 + cx * 16) {
             let Some(&t) = vm.grid.get(&(x, y, z)) else { continue };
             atoms.clear();
-            atoms.push(t);
+            let mut include_turf = true;
             if let Some(o) = vm.obj(t) {
+                if skip_bare_space
+                    && o.contents.is_empty()
+                    && vm.type_path(o.ty).starts_with("/turf/open/space")
+                    && o.vars.get_sym(sym::OVERLAYS).is_none()
+                    && o.vars.get_sym(sym::UNDERLAYS).is_none()
+                {
+                    include_turf = false;
+                }
+                if include_turf {
+                    atoms.push(t);
+                }
                 atoms.extend(o.contents.iter());
+            } else {
+                atoms.push(t);
             }
             for &id in &atoms {
                 let Some(o) = vm.obj(id) else { continue };

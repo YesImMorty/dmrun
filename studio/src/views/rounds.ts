@@ -169,12 +169,12 @@ export function roundControls(
   const cfgChat = toggle("replayIncludeChat", inst?.replay_include_chat ?? true, markReplayDirty);
   const cfgStat = toggle("replayIncludeStatpanel", inst?.replay_include_statpanel ?? true, markReplayDirty);
   const cfgHz = select(
-    [["2", "2 Hz"], ["5", "5 Hz"], ["10", "10 Hz"]],
-    String(inst?.replay_record_hz ?? 5),
+    [["1", "1 Hz"], ["2", "2 Hz"], ["5", "5 Hz"], ["10", "10 Hz"]],
+    String(inst?.replay_record_hz ?? 2),
   );
   const cfgKf = select(
-    [["10", "10 s"], ["15", "15 s"], ["30", "30 s"], ["60", "60 s"]],
-    String(inst?.replay_keyframe_secs ?? 15),
+    [["15", "15 s"], ["30", "30 s"], ["60", "60 s"], ["120", "120 s"]],
+    String(inst?.replay_keyframe_secs ?? 60),
   );
   const cfgDisk = select(
     [

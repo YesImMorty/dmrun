@@ -51,11 +51,11 @@ fn default_hot_reload_interval_ms() -> u64 {
 }
 
 fn default_replay_hz() -> u32 {
-    5
+    2
 }
 
 fn default_replay_keyframe_secs() -> u32 {
-    15
+    60
 }
 
 fn default_replay_max_disk_mib() -> u64 {

@@ -560,7 +560,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 vm.ext.rsc_cache = cache.clone();
                 *status.lock().unwrap() = vm.server_status().to_string();
             }
-            replay_visual::begin(vm)?;
+            if headless || !awaiting_startup {
+                replay_visual::begin(vm)?;
+            }
             if let Some(recorder) = &mut flight {
                 recorder.reset();
             }
@@ -866,6 +868,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                         net::admission::set_initializing(false);
                         net::probe().set_ready(0, ticks, f64::from(vm.tick_lag()) * 100.0);
                         eprintln!("[boot] gameplay ready after {:.2?} ({ticks} ticks)", t0.elapsed());
+                        if let Err(e) = replay_visual::begin(vm) {
+                            eprintln!("[replay] {e:#}");
+                        }
                     }
                     let queue_empty = || input.as_ref().is_none_or(|q| q.lock().unwrap().ready.is_empty());
                     if let Some(channel) = &deployment {

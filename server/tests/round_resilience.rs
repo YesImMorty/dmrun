@@ -86,7 +86,12 @@ fn rounds(mode: &str) {
     )
     .unwrap();
     let server = launch(d, mode, &["--headless", "--replay-dir", "record"]);
-    let log = wait(d, |s| s.matches("[standby] promoted").count() >= 2);
+    let log = wait(d, |s| {
+        s.lines()
+            .filter(|l| l.contains("[standby] promoted") && l.contains("round="))
+            .count()
+            >= 2
+    });
     drop(server);
     let mut last = 0;
     for line in log.lines().filter(|s| s.contains("promoted")) {

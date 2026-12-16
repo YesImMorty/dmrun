@@ -2345,12 +2345,13 @@ test('native in-game settings normalize core fields, emit wire AA and restore ke
 test('native replay bridge routes the shared HUD to Rust and keeps listing notifications separate', t=>{
   const {shell,document,sent,window}=createHarness(t);
   assert.equal(shell.replayInstalled,true);
+  shell.handleHostMessage({t:'locale',locale:'zh-Hans'});
   shell.handleHostMessage({t:'replay_state',player:{tick:2,first:1,last:20,playing:true,speed:1,
     camera:[16,8,2],mobs:[{id:1,name:'Alice'}],follow:null,pov:false}});
   const hud=document.getElementById('replay-hud');
   assert.ok(hud);
   const sendButton=label=>[...hud.querySelectorAll('button')].find(b=>b.textContent===label).click();
-  // Default locale is zh-Hans, so HUD buttons are localized in Chinese.
+  // Explicitly verified in zh-Hans regardless of host runner OS locale.
   assert.ok([...hud.querySelectorAll('button')].some(b=>b.textContent==='暂停'));
   // Hide/show toggle collapses the floating bar cleanly.
   const hideBtn=[...hud.querySelectorAll('button')].find(b=>b.textContent.includes('隐藏'));

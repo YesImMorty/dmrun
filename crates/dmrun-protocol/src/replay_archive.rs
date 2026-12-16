@@ -93,6 +93,67 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         self.append(body, start, end, 1, raw.len(), &bytes)
     }
 
+    /// Write a pre-serialized segment JSON buffer directly without constructing
+    /// a `serde_json::Value` DOM tree for hundreds of thousands of chunk rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_segment_raw_json(
+        &mut self,
+        keyframe: bool,
+        start_tick: u32,
+        end_tick: u32,
+        start_wt: f32,
+        end_wt: f32,
+        markers: &[Value],
+        mobs: &[Value],
+        raw: &[u8],
+    ) -> Result<()> {
+        let id = u32::try_from(self.segments.len())?;
+        ensure!(id != 0 || keyframe, "first segment must be a keyframe");
+        ensure!(id == 0 || start_tick >= self.last, "unordered ticks");
+        ensure!(end_tick >= start_tick, "unordered ticks");
+        ensure!(raw.len() <= MAX_BODY, "segment too large");
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw)?;
+        let bytes = enc.finish()?;
+        ensure!(bytes.len() <= MAX_BODY, "payload too large");
+        let offset = self.out.stream_position()?;
+        for n in [
+            id,
+            1u32,
+            start_tick,
+            end_tick,
+            raw.len() as u32,
+            bytes.len() as u32,
+        ] {
+            self.out.write_all(&n.to_le_bytes())?;
+        }
+        self.out.write_all(&bytes)?;
+        self.out.flush()?;
+        self.last = end_tick;
+        self.segments.push(json!({
+            "id": id,
+            "start_tick": start_tick,
+            "end_tick": end_tick,
+            "start_wt": start_wt,
+            "end_wt": end_wt,
+            "offset": offset,
+            "byte_len": 24 + bytes.len(),
+            "keyframe": keyframe,
+        }));
+        for m in markers.iter().filter(|m| m.is_object()) {
+            let mut marker = m.clone();
+            marker["tick"] = end_tick.into();
+            marker["wt"] = end_wt.into();
+            self.markers.push(marker);
+        }
+        for m in mobs {
+            if let Some(mid) = m["id"].as_u64() {
+                self.mobs.insert(mid, m.clone());
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self, body: &Value) -> Result<(u32, u32)> {
         let ticks = body["ticks"].as_array().context("missing ticks")?;
         let first = ticks.first().context("empty segment")?;
