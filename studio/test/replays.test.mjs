@@ -14,6 +14,17 @@ test("public archive links stay on the game origin and never inherit Studio cred
   assert.equal(links.watch, game + "?replay=42%20%2F%20%E9%9B%AA%3F");
   assert.deepEqual(replayLinks(game, { download_url: "/archive/file.dmrec", watch_url: "/?replay=42" }),
     { download: game + "archive/file.dmrec", watch: game + "?replay=42" });
+
+  // Subpath-mounted public_url (e.g. https://host/play/) must preserve /play/ on watch & download links.
+  const sub = "https://spacestation14cn.com/play";
+  assert.deepEqual(replayLinks(sub, { id: "round-99", path: "/api/replays/round-99/file", watch_url: "/?replay=round-99" }), {
+    download: "https://spacestation14cn.com/play/api/replays/round-99/file",
+    watch: "https://spacestation14cn.com/play/?replay=round-99",
+  });
+  assert.deepEqual(replayLinks(sub + "/", { id: "round-99" }), {
+    download: "https://spacestation14cn.com/play/api/replays/round-99/file",
+    watch: "https://spacestation14cn.com/play/?replay=round-99",
+  });
 });
 
 test("archive metadata handles partial recordings and long rounds", () => {

@@ -55,20 +55,32 @@ export function replaySummary(item: ReplayArchive) {
 // These are public game links. Never append Studio or native bridge credentials.
 export function replayLinks(base: string, archive: ReplayArchive) {
   const id = encodeURIComponent(archive.id ?? archive.round_id ?? archive.filename ?? "");
-  const origin = new URL(base).origin;
+  const baseUrl = new URL(base);
+  if (!baseUrl.pathname.endsWith("/")) baseUrl.pathname += "/";
+  const baseHref = baseUrl.href;
+  const origin = baseUrl.origin;
   function local(value: string | undefined, fallback: string) {
     if (value) {
       try {
-        const url = new URL(value, base);
+        // Backend-supplied root-relative paths ("/?replay=...", "/api/replays/...") must stay
+        // under reverse-proxy subpaths (e.g. "https://host/play/") instead of escaping to "/".
+        const candidate =
+          value.startsWith("/") &&
+          !value.startsWith("//") &&
+          baseUrl.pathname !== "/" &&
+          !value.startsWith(baseUrl.pathname)
+            ? value.slice(1)
+            : value;
+        const url = new URL(candidate, baseHref);
         if (url.origin === origin && !url.username && !url.password &&
           /^https?:$/.test(url.protocol)) return url.href;
       } catch { /* use the instance route */ }
     }
-    return new URL(fallback, base).href;
+    return new URL(fallback, baseHref).href;
   }
   return {
     download: local(archive.download_url || (archive.path?.startsWith("/api/replays/") ?
-      archive.path : undefined), "/api/replays/" + id + "/file"),
-    watch: local(archive.watch_url, "/?replay=" + id),
+      archive.path : undefined), "api/replays/" + id + "/file"),
+    watch: local(archive.watch_url, "?replay=" + id),
   };
 }
