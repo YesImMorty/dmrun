@@ -2008,6 +2008,31 @@ export class LiveMappingController {
     let pulling = false;
     let pullAbort: AbortController | null = null;
 
+    const mapBanner = el("div", "wb-pull-banner");
+    const mapTitle = this.liveCurrentMap?.name
+      ? liveText(
+        `当前实机地图：${this.liveCurrentMap.name}（${this.liveMaxX}×${this.liveMaxY}，共 ${this.liveMaxZ} 个 Z 层）`,
+        `Live Map: ${this.liveCurrentMap.name} (${this.liveMaxX}×${this.liveMaxY}, ${this.liveMaxZ} Z-levels)`,
+      )
+      : liveText(
+        `当前实机：${this.instanceName || this.instanceId || "Live"}（${this.liveMaxX}×${this.liveMaxY}，共 ${this.liveMaxZ} 个 Z 层）`,
+        `Live Server: ${this.instanceName || this.instanceId || "Live"} (${this.liveMaxX}×${this.liveMaxY}, ${this.liveMaxZ} Z-levels)`,
+      );
+    mapBanner.append(
+      el("span", "wb-pull-banner-title", mapTitle),
+      this.liveCurrentMap?.map_path
+        ? el("span", "mono muted wb-pull-banner-path", this.liveCurrentMap.map_path)
+        : null,
+    );
+
+    const previewCanvas = document.createElement("canvas");
+    previewCanvas.className = "wb-pull-preview-canvas";
+    previewCanvas.width = 256;
+    previewCanvas.height = 256;
+    const previewCaption = el("div", "wb-pull-preview-caption mono muted", liveText("点击预览中的色块可直接选中对应遗迹或区域", "Click any box on the Z-level preview to select an area/ruin"));
+    const previewWrap = el("div", "wb-pull-preview-wrap", previewCanvas, previewCaption);
+    let hoveredArea: LiveAreaInfo | null = null;
+
     const zSel = select(
       zLevels.map((zl): [string, string] => {
         const traitStr = zl.traits?.length ? ` [${zl.traits.slice(0, 3).join(", ")}]` : "";
@@ -2186,6 +2211,175 @@ export class LiveMappingController {
       };
     };
 
+    const drawPreview = () => {
+      const ctx = previewCanvas.getContext("2d");
+      if (!ctx) return;
+      const cw = previewCanvas.width;
+      const ch = previewCanvas.height;
+      const maxX = Math.max(1, this.liveMaxX);
+      const maxY = Math.max(1, this.liveMaxY);
+      const toCx = (tx: number) => ((tx - 1) / maxX) * cw;
+      const toCy = (ty: number) => ((maxY - ty) / maxY) * ch;
+
+      ctx.fillStyle = "#0b111b";
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Subtle 32-tile grid
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
+      ctx.lineWidth = 1;
+      for (let gx = 32; gx < maxX; gx += 32) {
+        const x = Math.round(toCx(gx)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, ch);
+        ctx.stroke();
+      }
+      for (let gy = 32; gy < maxY; gy += 32) {
+        const y = Math.round(toCy(gy)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(cw, y);
+        ctx.stroke();
+      }
+
+      // Draw area / ruin bounding boxes
+      const nonSpace = areasList.filter((a) => !a.is_default_space);
+      for (const a of nonSpace) {
+        const rx = toCx(a.min_x);
+        const ry = toCy(a.max_y);
+        const rw = Math.max(2, ((a.max_x - a.min_x + 1) / maxX) * cw);
+        const rh = Math.max(2, ((a.max_y - a.min_y + 1) / maxY) * ch);
+        const isSel = selectedArea?.area_id === a.area_id;
+        const isHov = hoveredArea?.area_id === a.area_id;
+        if (isSel) {
+          ctx.fillStyle = "rgba(56, 189, 248, 0.42)";
+          ctx.strokeStyle = "#7dd3fc";
+          ctx.lineWidth = 1.5;
+        } else if (isHov) {
+          ctx.fillStyle = a.is_ruin ? "rgba(251, 191, 36, 0.45)" : "rgba(56, 189, 248, 0.34)";
+          ctx.strokeStyle = a.is_ruin ? "#fde68a" : "#bae6fd";
+          ctx.lineWidth = 1.25;
+        } else if (a.is_ruin) {
+          ctx.fillStyle = "rgba(245, 158, 11, 0.28)";
+          ctx.strokeStyle = "rgba(251, 191, 36, 0.72)";
+          ctx.lineWidth = 1;
+        } else {
+          ctx.fillStyle = "rgba(45, 212, 191, 0.2)";
+          ctx.strokeStyle = "rgba(45, 212, 191, 0.55)";
+          ctx.lineWidth = 1;
+        }
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx + 0.5, ry + 0.5, Math.max(1, rw - 1), Math.max(1, rh - 1));
+      }
+
+      // Draw online players on this Z-level
+      for (const c of this.liveClients) {
+        if (c.z !== selectedZ || typeof c.x !== "number" || typeof c.y !== "number") continue;
+        const px = toCx(c.x + 0.5);
+        const py = toCy(c.y - 0.5);
+        ctx.fillStyle = "#22c55e";
+        ctx.beginPath();
+        ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#052e16";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Draw effective pull rectangle
+      const rect = getEffectiveRect();
+      if (rect && rect.z === selectedZ) {
+        const rx = toCx(rect.x);
+        const ry = toCy(rect.y + rect.height - 1);
+        const rw = Math.max(3, (rect.width / maxX) * cw);
+        const rh = Math.max(3, (rect.height / maxY) * ch);
+        ctx.save();
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(rx + 1, ry + 1, Math.max(2, rw - 2), Math.max(2, rh - 2));
+        ctx.restore();
+      }
+
+      // Corner orientation badge
+      ctx.fillStyle = "rgba(226, 232, 240, 0.75)";
+      ctx.font = "10px ui-monospace, SFMono-Regular, monospace";
+      const zInfo = zLevels.find((z) => z.z === selectedZ);
+      ctx.fillText(`Z${selectedZ}${zInfo && zInfo.name !== `Z${selectedZ}` ? ` · ${zInfo.name}` : ""}`, 6, 13);
+      if (areasLoading) {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+        ctx.fillRect(0, ch / 2 - 14, cw, 28);
+        ctx.fillStyle = "#cbd5e1";
+        ctx.textAlign = "center";
+        ctx.fillText(liveText("正在扫描 Z 层区域分布…", "Scanning Z-level areas…"), cw / 2, ch / 2 + 4);
+        ctx.textAlign = "start";
+      } else if (nonSpace.length === 0 && !areasError) {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
+        ctx.textAlign = "center";
+        ctx.fillText(liveText("该层无命名区域（可拉整层）", "No named areas (pull full Z)"), cw / 2, ch / 2 + 4);
+        ctx.textAlign = "start";
+      }
+    };
+
+    const pickAreaAtCanvasEvent = (ev: MouseEvent): LiveAreaInfo | null => {
+      const bounds = previewCanvas.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return null;
+      const nx = (ev.clientX - bounds.left) / bounds.width;
+      const ny = (ev.clientY - bounds.top) / bounds.height;
+      const tx = 1 + nx * this.liveMaxX;
+      const ty = this.liveMaxY - ny * this.liveMaxY;
+      // Prefer smallest matching non-space area so nested ruins win over outer zones
+      let best: LiveAreaInfo | null = null;
+      let bestSpan = Infinity;
+      for (const a of areasList) {
+        if (a.is_default_space) continue;
+        if (tx >= a.min_x - 2 && tx <= a.max_x + 2 && ty >= a.min_y - 2 && ty <= a.max_y + 2) {
+          const span = a.width * a.height;
+          if (span < bestSpan) {
+            best = a;
+            bestSpan = span;
+          }
+        }
+      }
+      return best;
+    };
+
+    previewCanvas.onmousemove = (ev) => {
+      const hit = pickAreaAtCanvasEvent(ev);
+      if (hit?.area_id !== hoveredArea?.area_id) {
+        hoveredArea = hit;
+        drawPreview();
+      }
+      if (hit) {
+        previewCanvas.style.cursor = "pointer";
+        previewCaption.textContent = `${hit.is_ruin ? "[遗迹] " : ""}${hit.name} (${hit.min_x}..${hit.max_x}, ${hit.min_y}..${hit.max_y})`;
+      } else {
+        previewCanvas.style.cursor = "default";
+        previewCaption.textContent = liveText(
+          "点击预览中的色块可直接选中对应遗迹或区域",
+          "Click any box on the Z-level preview to select an area/ruin",
+        );
+      }
+    };
+    previewCanvas.onmouseleave = () => {
+      if (hoveredArea) {
+        hoveredArea = null;
+        drawPreview();
+      }
+    };
+    previewCanvas.onclick = (ev) => {
+      const hit = pickAreaAtCanvasEvent(ev);
+      if (!hit) return;
+      selectedArea = hit;
+      if (pullMode !== "ruin_area") {
+        pullMode = "ruin_area";
+        modeSel.value = "ruin_area";
+        updateModeVisibility();
+      }
+      renderRuinList();
+      updateSummary();
+    };
+
     const renderRuinList = () => {
       ruinListEl.replaceChildren();
       if (areasLoading) {
@@ -2193,7 +2387,24 @@ export class LiveMappingController {
         return;
       }
       if (areasError) {
-        ruinListEl.append(el("div", "wb-pull-area-err muted", areasError));
+        const quickFullBtn = el("button", "wb-mini-btn", liveText("改用「整层快照」拉回", "Switch to Full Z-Level"));
+        quickFullBtn.type = "button";
+        quickFullBtn.onclick = () => {
+          pullMode = "full_z";
+          modeSel.value = "full_z";
+          updateModeVisibility();
+        };
+        const quickPlayerBtn = el("button", "wb-mini-btn", liveText("改用「以玩家为中心」", "Switch to Around Player"));
+        quickPlayerBtn.type = "button";
+        quickPlayerBtn.onclick = () => {
+          pullMode = "around_player";
+          modeSel.value = "around_player";
+          updateModeVisibility();
+        };
+        ruinListEl.append(
+          el("div", "wb-pull-area-err muted", areasError),
+          row(quickFullBtn, quickPlayerBtn),
+        );
         return;
       }
       const q = areaFilter.trim().toLowerCase();
@@ -2257,12 +2468,14 @@ export class LiveMappingController {
       } catch (err) {
         if (this.signal.aborted) return;
         const st = (err as { status?: number }).status;
-        areasError = st === 404
+        const msg = (err as Error).message || "";
+        const isLegacyServer = st === 404 || st === 405 || /POST required/i.test(msg);
+        areasError = isLegacyServer
           ? liveText(
-            "当前运行中的游戏服务端尚未重启加载 /admin/map/areas 接口。你可以先使用「整层快照」或「以在线玩家为中心」拉回，服务端重启后这里会自动列出拉瓦兰与所有太空遗迹！",
-            "Running server binary does not expose /admin/map/areas yet (requires next server restart). Use Full Z-Level or Around Player in the meantime.",
+            "当前运行中的游戏服务端尚未重启加载 /admin/map/areas 接口（本局结束或重启后会自动列出所有 Z 层名称与拉瓦兰/太空遗迹）。现在可点击下方按钮直接使用「整层快照」或「以玩家为中心」拉回：",
+            "Running game server binary does not expose /admin/map/areas yet (restart/next round enables Z-level names & ruin listing). Use Full Z-Level or Around Player below:",
           )
-          : (err as Error).message || tr("error");
+          : msg || tr("error");
       } finally {
         areasLoading = false;
         renderRuinList();
@@ -2294,6 +2507,7 @@ export class LiveMappingController {
       if (!rect) {
         summaryEl.textContent = liveText("请先选择要拉回的目标区域或在线玩家。", "Select a target area or online player first.");
         pullBtn.disabled = true;
+        drawPreview();
         return;
       }
       const chunksX = Math.ceil(rect.width / MAX_CAPTURE_DIM);
@@ -2314,20 +2528,17 @@ export class LiveMappingController {
         `Target: X ${rect.x}..${rect.x + rect.width - 1}, Y ${rect.y}..${rect.y + rect.height - 1}, Z=${rect.z} (${rect.width}×${rect.height}, ${totalChunks} chunk${totalChunks > 1 ? "s" : ""})`,
       );
       pullBtn.disabled = pulling;
+      drawPreview();
     };
 
     zSel.onchange = () => {
       selectedZ = Number(zSel.value) || 1;
-      if (pullMode === "ruin_area") {
-        void loadAreasForZ(selectedZ);
-      } else {
-        updateSummary();
-      }
+      void loadAreasForZ(selectedZ);
     };
     modeSel.onchange = () => {
       pullMode = modeSel.value as typeof pullMode;
       updateModeVisibility();
-      if (pullMode === "ruin_area" && areasList.length === 0 && !areasLoading) {
+      if (areasList.length === 0 && !areasLoading && !areasError) {
         void loadAreasForZ(selectedZ);
       }
     };
@@ -2342,12 +2553,17 @@ export class LiveMappingController {
       el(
         "div",
         "wb-pull-modal stack",
+        mapBanner,
         row(
           field(liveText("目标实机 Z 层", "Target Live Z-Level"), zSel),
           field(liveText("拉回方式", "Pull Scope"), modeSel),
         ),
-        ruinBox,
-        playerBox,
+        el(
+          "div",
+          "wb-pull-body",
+          el("div", "wb-pull-controls stack", ruinBox, playerBox),
+          previewWrap,
+        ),
         row(
           field(liveText("实体过滤", "Capture Filter"), filterSel),
           field(liveText("打开方式", "Destination"), destSel),

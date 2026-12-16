@@ -222,6 +222,8 @@ pub struct DrawOp {
     pub py: f32,
     /// Physical ground Y in pixels (`ty * 32 + step_y + pixel_y`, excluding `pixel_z`) under BYOND `SIDE_MAP`.
     pub side_y: Option<f32>,
+    /// Physical Y interval origin (`side_map_step_row(ty, step_y) * 32 + pixel_y + round(glide_y)`) under BYOND `SIDE_MAP`.
+    pub side_phys_y: Option<f32>,
     /// Physical tile row under BYOND `SIDE_MAP` (symmetric half-tile `pixel_y` and `step_y` threshold).
     pub side_row: Option<i32>,
     pub alpha: f32,
@@ -422,8 +424,11 @@ pub fn flatten_atom_with_side_map_glide(
         py: f32,
         side_y: Option<f32>,
         base_step_row: i32,
+        step_row_raw: i32,
+        glide_y_round: f32,
         pixel_accum: f32,
         side_row: Option<i32>,
+        side_phys_y: Option<f32>,
         locked_side_y: bool,
         alpha: f32,
         colors: &[WireColor],
@@ -536,27 +541,45 @@ pub fn flatten_atom_with_side_map_glide(
             .unwrap_or(0.0);
         let x = px + eff_x + eff_w;
         let y = py + eff_y + eff_z;
-        let (sy, sr, next_base_step_row, next_pixel_accum) = if let Some(base) = side_y {
-            if top {
-                let step_y = app.step.map_or(0.0, |s| s[1]);
-                let pixel_y = eff_y - step_y;
-                let bsr = side_map_step_row(ty, step_y) + (base_step_row - ty);
-                let acc = pixel_accum + pixel_y;
-                (Some(base + eff_y), Some(side_map_offset_row(bsr, acc)), bsr, acc)
-            } else if locked_side_y {
-                (Some(base), side_row, base_step_row, pixel_accum)
+        let (sy, sr, sp, next_base_step_row, next_step_row_raw, next_pixel_accum) =
+            if let Some(base) = side_y {
+                if top {
+                    let step_y = app.step.map_or(0.0, |s| s[1]);
+                    let pixel_y = eff_y - step_y;
+                    let srr = side_map_step_row(ty, step_y);
+                    let bsr = srr + (base_step_row - ty);
+                    let acc = pixel_accum + pixel_y;
+                    (
+                        Some(base + eff_y),
+                        Some(side_map_offset_row(bsr, acc)),
+                        Some((srr as f32) * 32.0 + acc + glide_y_round),
+                        bsr,
+                        srr,
+                        acc,
+                    )
+                } else if locked_side_y {
+                    (
+                        Some(base),
+                        side_row,
+                        side_phys_y,
+                        base_step_row,
+                        step_row_raw,
+                        pixel_accum,
+                    )
+                } else {
+                    let acc = pixel_accum + eff_y;
+                    (
+                        Some(base + eff_y),
+                        Some(side_map_offset_row(base_step_row, acc)),
+                        Some((step_row_raw as f32) * 32.0 + acc + glide_y_round),
+                        base_step_row,
+                        step_row_raw,
+                        acc,
+                    )
+                }
             } else {
-                let acc = pixel_accum + eff_y;
-                (
-                    Some(base + eff_y),
-                    Some(side_map_offset_row(base_step_row, acc)),
-                    base_step_row,
-                    acc,
-                )
-            }
-        } else {
-            (None, None, base_step_row, pixel_accum)
-        };
+                (None, None, None, base_step_row, step_row_raw, pixel_accum)
+            };
         let flags = app.f.unwrap_or(0);
         let eff_alpha = sampled
             .as_ref()
@@ -666,6 +689,7 @@ pub fn flatten_atom_with_side_map_glide(
                 px: x,
                 py: y,
                 side_y: sy,
+                side_phys_y: sp,
                 side_row: sr,
                 alpha: if keep_together { a } else { 1.0 },
                 colors: if keep_together { c.clone() } else { Vec::new() },
@@ -771,8 +795,11 @@ pub fn flatten_atom_with_side_map_glide(
                 y,
                 sy,
                 next_base_step_row,
+                next_step_row_raw,
+                glide_y_round,
                 next_pixel_accum,
                 sr,
+                sp,
                 child_locked_side_y,
                 if detached { a } else { member_alpha },
                 if detached { &c } else { member_colors },
@@ -865,6 +892,7 @@ pub fn flatten_atom_with_side_map_glide(
                 px: x,
                 py: y,
                 side_y: sy,
+                side_phys_y: sp,
                 side_row: sr,
                 alpha: member_alpha,
                 colors: member_colors.to_vec(),
@@ -928,8 +956,11 @@ pub fn flatten_atom_with_side_map_glide(
         anchor_y,
         root_side_y,
         ty + glide_row_delta,
+        ty,
+        rgy,
         anchor_y,
         None,
+        root_side_y,
         false,
         1.0,
         &[],
@@ -1698,6 +1729,7 @@ impl DragGhostState {
                 px: 0.0,
                 py: 0.0,
                 side_y: None,
+                side_phys_y: None,
                 side_row: None,
                 alpha: self.alpha,
                 colors: Vec::new(),

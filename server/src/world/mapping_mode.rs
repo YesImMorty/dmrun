@@ -1647,7 +1647,29 @@ fn handle_vv_spawn(
     };
 
     let target_id = if kind == Kind::Turf {
-        vm.replace_turf(turf_id, fresh);
+        let old_ty = vm.obj(turf_id).map(|o| o.ty);
+        let used_change_turf = !skip_new
+            && old_ty.is_some_and(|ot| vm.find_proc(ot, "ChangeTurf").is_some())
+            && {
+                let res = vm.run_task(move |vm| {
+                    vm.try_depth += 1;
+                    let r = vm.call_proc(
+                        Value::Ref(turf_id),
+                        "ChangeTurf",
+                        vec![(None, Value::Path(ty))],
+                        Value::Null,
+                    );
+                    vm.try_depth -= 1;
+                    r
+                });
+                matches!(res, Some(Ok(_))) && vm.obj(turf_id).is_some_and(|o| o.ty == ty)
+            };
+        if used_change_turf {
+            // Release the unused pre-instantiated turf object.
+            let _ = vm.delete(fresh);
+        } else {
+            replace_turf_preserving_runtime(vm, turf_id, fresh, &[]);
+        }
         turf_id
     } else {
         vm.relocate(fresh, Some(turf_id));
@@ -1663,18 +1685,30 @@ fn handle_vv_spawn(
     }
 
     if !skip_new {
-        let new_args = if kind == Kind::Turf {
-            Vec::new()
-        } else {
-            vec![(None, Value::Ref(turf_id))]
-        };
-        if let Some(Err(err)) = vm.run_task(move |vm| {
-            vm.try_depth += 1;
-            let res = vm.call_proc(Value::Ref(target_id), "New", new_args, Value::Null);
-            vm.try_depth -= 1;
-            res
-        }) {
-            warnings.push(format!("New() runtime error: {}", err.msg));
+        // If ChangeTurf already ran and initialized the turf, skip calling New() a second time.
+        let already_initialized_turf = kind == Kind::Turf
+            && vm.obj(target_id).is_some_and(|o| {
+                o.vars.own.iter().any(|(&s, _)| {
+                    matches!(
+                        vm.sym_str(s),
+                        "lighting_object" | "lighting_corners_initialised" | "air"
+                    )
+                })
+            });
+        if !already_initialized_turf {
+            let new_args = if kind == Kind::Turf {
+                Vec::new()
+            } else {
+                vec![(None, Value::Ref(turf_id))]
+            };
+            if let Some(Err(err)) = vm.run_task(move |vm| {
+                vm.try_depth += 1;
+                let res = vm.call_proc(Value::Ref(target_id), "New", new_args, Value::Null);
+                vm.try_depth -= 1;
+                res
+            }) {
+                warnings.push(format!("New() runtime error: {}", err.msg));
+            }
         }
         // Re-apply explicit vars if the atom survived New() so user overrides win.
         if vm.obj(target_id).is_some() {
@@ -1866,6 +1900,129 @@ fn resolve_patch_area(
     }
 }
 
+/// Runtime subsystem fields on a live turf that must survive direct `replace_turf`
+/// when `ChangeTurf` is unavailable (non-TG worlds or minimal fixtures).
+const PRESERVED_TURF_RUNTIME_VARS: &[&str] = &[
+    "lighting_object",
+    "lighting_corner_NE",
+    "lighting_corner_NW",
+    "lighting_corner_SE",
+    "lighting_corner_SW",
+    "lighting_corners_initialised",
+    "air",
+    "atmos_adjacent_turfs",
+    "baseturfs",
+    "luminosity",
+];
+
+fn is_lighting_system_movable(vm: &Vm, id: ObjId, turf_id: ObjId) -> bool {
+    let Some(obj) = vm.obj(id) else {
+        return false;
+    };
+    let path = vm.type_path(obj.ty);
+    if path == "/atom/movable/lighting_object"
+        || path.starts_with("/atom/movable/lighting_object/")
+        || path == "/atom/movable/lighting_mask"
+        || path.starts_with("/atom/movable/lighting_mask/")
+    {
+        return true;
+    }
+    // Also protect any movable referenced directly by the turf's `lighting_object` var.
+    vm.sym_opt("lighting_object").is_some_and(|lo_sym| {
+        vm.obj(turf_id)
+            .and_then(|t| t.vars.get_sym(lo_sym))
+            .and_then(Value::as_ref)
+            == Some(id)
+    })
+}
+
+/// Replace `turf_id` with `fresh` while preserving runtime lighting/atmos state
+/// and lighting `vis_contents` entries so live patching never creates black or
+/// vacuum tiles on codebases without `/turf/proc/ChangeTurf`.
+fn replace_turf_preserving_runtime(
+    vm: &mut Vm,
+    turf_id: ObjId,
+    fresh: ObjId,
+    explicit_vars: &[LiveVar],
+) {
+    let mut saved_vars: Vec<(String, Value)> = Vec::new();
+    let mut saved_vis_lights: Vec<ObjId> = Vec::new();
+
+    if let Some(old_turf) = vm.obj(turf_id) {
+        for &key in PRESERVED_TURF_RUNTIME_VARS {
+            if explicit_vars.iter().any(|lv| lv.key.trim() == key) {
+                continue;
+            }
+            if let Some(s) = vm.sym_opt(key) {
+                if let Some((_, val)) = old_turf.vars.own.iter().find(|(&k, _)| k == s) {
+                    saved_vars.push((key.to_owned(), val.clone()));
+                }
+            }
+        }
+    }
+    if let Some(vc) = vm.vis_contents_lists.get(&turf_id) {
+        for item in &vc.borrow().items {
+            if let Some(cid) = item.as_ref() {
+                if is_lighting_system_movable(vm, cid, turf_id) {
+                    saved_vis_lights.push(cid);
+                }
+            }
+        }
+    }
+
+    vm.replace_turf(turf_id, fresh);
+
+    for (key, val) in saved_vars {
+        let _ = vm.set_var(&Value::Ref(turf_id), &key, val);
+    }
+    for lid in saved_vis_lights {
+        if vm.obj(lid).is_some() {
+            vm.vis_link_at(turf_id, &Value::Ref(lid), None);
+        }
+    }
+}
+
+fn movable_matches_prefab(
+    vm: &Vm,
+    id: ObjId,
+    ty: dm::objtree::NodeIndex,
+    vars: &[LiveVar],
+) -> bool {
+    let Some(obj) = vm.obj(id) else {
+        return false;
+    };
+    if obj.ty != ty {
+        return false;
+    }
+    let current = collect_own_override_vars(vm, obj, true);
+    let mut want: Vec<LiveVar> = vars
+        .iter()
+        .filter_map(|lv| {
+            let key = lv.key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            let parsed = literal_value(vm, &lv.value)?;
+            if let Some(s) = vm.sym_opt(key) {
+                if obj
+                    .vars
+                    .defaults
+                    .get(s)
+                    .is_some_and(|def| same_literal_value(&parsed, def))
+                {
+                    return None;
+                }
+            }
+            Some(LiveVar {
+                key: key.to_owned(),
+                value: format_dm_literal(vm, &parsed)?,
+            })
+        })
+        .collect();
+    want.sort_by(|a, b| a.key.cmp(&b.key));
+    current == want
+}
+
 fn handle_patch_tiles(vm: &mut Vm, edits: Vec<LiveTilePatch>) -> MappingReply {
     if edits.len() > MAX_PATCH_TILES {
         return (
@@ -1917,21 +2074,69 @@ fn handle_patch_tiles(vm: &mut Vm, edits: Vec<LiveTilePatch>) -> MappingReply {
             }
         }
 
-        // 1. Replace turf in-place (preserves ObjId, xyz, loc, contents) and apply vars.
+        // 1. Update turf safely:
+        //    - If the turf type did NOT change, keep the live turf intact so runtime
+        //      `air`, `atmos_adjacent_turfs`, `lighting_object`, `lighting_corner_*`,
+        //      and `vis_contents` are never wiped when editing objects on top of it.
+        //    - If the turf type DID change, prefer TGStation's `/turf/proc/ChangeTurf`
+        //      so lighting + atmospherics + smoothing re-initialize natively; otherwise
+        //      fall back to `replace_turf_preserving_runtime`.
         if let Some((turf_ty, prefab)) = turf_prefab {
-            match vm.instantiate(turf_ty) {
-                Ok(fresh) => {
-                    vm.replace_turf(turf_id, fresh);
+            let current_ty = vm.obj(turf_id).map(|o| o.ty);
+            if current_ty == Some(turf_ty) {
+                apply_prefab_vars(vm, turf_id, &prefab.vars, &mut warnings);
+                vm.atom_app_cache.remove(&turf_id);
+                if let Some(t) = vm.obj_mut(turf_id) {
+                    t.vars.bump_rev();
+                }
+            } else {
+                let changed_via_proc = current_ty
+                    .is_some_and(|ot| vm.find_proc(ot, "ChangeTurf").is_some())
+                    && {
+                        match vm.run_task(move |vm| {
+                            vm.try_depth += 1;
+                            let r = vm.call_proc(
+                                Value::Ref(turf_id),
+                                "ChangeTurf",
+                                vec![(None, Value::Path(turf_ty))],
+                                Value::Null,
+                            );
+                            vm.try_depth -= 1;
+                            r
+                        }) {
+                            Some(Ok(_)) => vm.obj(turf_id).is_some_and(|o| o.ty == turf_ty),
+                            Some(Err(err)) => {
+                                warnings.push(format!(
+                                    "ChangeTurf({}) at ({}, {}, {}) failed, using fallback: {}",
+                                    prefab.path, edit.x, edit.y, edit.z, err.msg
+                                ));
+                                false
+                            }
+                            None => false,
+                        }
+                    };
+                if changed_via_proc {
                     apply_prefab_vars(vm, turf_id, &prefab.vars, &mut warnings);
                     vm.atom_app_cache.remove(&turf_id);
                     if let Some(t) = vm.obj_mut(turf_id) {
                         t.vars.bump_rev();
                     }
+                } else {
+                    match vm.instantiate(turf_ty) {
+                        Ok(fresh) => {
+                            replace_turf_preserving_runtime(vm, turf_id, fresh, &prefab.vars);
+                            apply_prefab_vars(vm, turf_id, &prefab.vars, &mut warnings);
+                            vm.atom_app_cache.remove(&turf_id);
+                            if let Some(t) = vm.obj_mut(turf_id) {
+                                t.vars.bump_rev();
+                            }
+                        }
+                        Err(err) => warnings.push(format!(
+                            "instantiate turf {} at ({}, {}, {}): {}",
+                            prefab.path, edit.x, edit.y, edit.z, err.msg
+                        )),
+                    }
                 }
-                Err(err) => warnings.push(format!(
-                    "instantiate turf {} at ({}, {}, {}): {}",
-                    prefab.path, edit.x, edit.y, edit.z, err.msg
-                )),
             }
         }
 
@@ -1950,28 +2155,45 @@ fn handle_patch_tiles(vm: &mut Vm, edits: Vec<LiveTilePatch>) -> MappingReply {
             }
         }
 
-        // 3. Remove existing non-client movables anchored on this tile.
+        // 3. Reconcile existing movables anchored on this tile:
+        //    - Never remove connected client mobs or lighting system movables.
+        //    - Preserve existing movables that already match an entry in `movable_prefabs`
+        //      (keeps live pipe/power networks, smoothing, and contents intact).
         let existing: Vec<ObjId> = vm
             .obj(turf_id)
             .map(|t| t.contents.to_vec())
             .unwrap_or_default();
+        let mut matched_prefab = vec![false; movable_prefabs.len()];
         for cid in existing {
-            let should_remove = vm
+            let is_anchored_movable = vm
                 .obj(cid)
-                .is_some_and(|o| o.kind.is_movable() && o.loc == Some(turf_id))
-                && !is_connected_client_mob(vm, cid);
-            if should_remove {
-                if let Some(Err(err)) = vm.run_task(move |vm| vm.delete(cid).map(|()| Value::Null)) {
-                    warnings.push(format!("delete #{} during patch: {}", cid.0, err.msg));
-                }
-                if vm.obj(cid).is_some() {
-                    vm.relocate(cid, None);
-                }
+                .is_some_and(|o| o.kind.is_movable() && o.loc == Some(turf_id));
+            if !is_anchored_movable
+                || is_connected_client_mob(vm, cid)
+                || is_lighting_system_movable(vm, cid, turf_id)
+            {
+                continue;
+            }
+            if let Some(idx) = movable_prefabs.iter().enumerate().find_map(|(i, &(ty, prefab))| {
+                (!matched_prefab[i] && movable_matches_prefab(vm, cid, ty, &prefab.vars))
+                    .then_some(i)
+            }) {
+                matched_prefab[idx] = true;
+                continue;
+            }
+            if let Some(Err(err)) = vm.run_task(move |vm| vm.delete(cid).map(|()| Value::Null)) {
+                warnings.push(format!("delete #{} during patch: {}", cid.0, err.msg));
+            }
+            if vm.obj(cid).is_some() {
+                vm.relocate(cid, None);
             }
         }
 
-        // 4. Spawn new movables from the tile stack with their var overrides.
-        for (ty, prefab) in movable_prefabs {
+        // 4. Spawn newly added movables from the tile stack with their var overrides.
+        for (idx, (ty, prefab)) in movable_prefabs.into_iter().enumerate() {
+            if matched_prefab[idx] {
+                continue;
+            }
             match vm.instantiate(ty) {
                 Ok(id) => {
                     apply_prefab_vars(vm, id, &prefab.vars, &mut warnings);
@@ -4796,5 +5018,155 @@ var/global/datum/controller/subsystem/mapping/SSmapping
         assert!(!clean_paths.contains(&"/obj/effect/decal/cleanable/blood".to_owned()), "{clean_paths:?}");
         assert!(!clean_paths.contains(&"/obj/projectile/laser".to_owned()), "{clean_paths:?}");
         assert!(!clean_paths.contains(&"/mob/living/simple_animal/corgi".to_owned()), "{clean_paths:?}");
+    }
+
+    #[test]
+    fn patch_tiles_preserves_turf_lighting_atmos_and_invokes_change_turf() {
+        let src = r#"
+/world
+	maxx = 4
+	maxy = 4
+	maxz = 1
+	turf = /turf/open/floor/wood
+/datum/gas_mixture
+	var/oxygen = 21.8
+/atom/movable/lighting_object
+	var/affected_turf
+	plane = 10
+/turf
+	var/datum/gas_mixture/air
+	var/atom/movable/lighting_object/lighting_object
+	var/lighting_corners_initialised = 0
+	var/change_turf_called = 0
+/turf/proc/ChangeTurf(path)
+	var/old_lo = lighting_object
+	var/old_air = air
+	var/turf/T = new path(src)
+	T.lighting_object = old_lo
+	T.air = old_air
+	T.lighting_corners_initialised = 1
+	T.change_turf_called = 1
+	if(old_lo)
+		T.vis_contents += old_lo
+	return T
+/turf/open/floor/wood
+	name = "wood floor"
+/turf/open/floor/plating
+	name = "plating"
+/obj/structure/table
+	name = "table"
+/obj/machinery/coffeemaker
+	name = "coffeemaker"
+/world/New()
+	..()
+	var/turf/T = locate(2, 2, 1)
+	T.air = new /datum/gas_mixture()
+	T.lighting_object = new /atom/movable/lighting_object()
+	T.lighting_object.affected_turf = T
+	T.lighting_corners_initialised = 1
+	T.vis_contents += T.lighting_object
+	new /obj/structure/table(T)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("patch_preserve.dme");
+        std::fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+        let mut mapping = MappingState::default();
+        let mut conns = HashMap::default();
+        let mctx = MappingContext {
+            dme_path: &dme,
+            dme_dir: dir.path(),
+            maps: &[],
+            defines: &[],
+            world_fingerprint: [0u8; 32],
+        };
+
+        let turf_id = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let orig_air = vm
+            .get_var(&Value::Ref(turf_id), "air")
+            .unwrap()
+            .as_ref()
+            .expect("initial air");
+        let orig_lo = vm
+            .get_var(&Value::Ref(turf_id), "lighting_object")
+            .unwrap()
+            .as_ref()
+            .expect("initial lighting_object");
+        let orig_table = vm.obj(turf_id).unwrap().contents.iter().next().unwrap();
+
+        // 1. Same-turf patch adding a coffeemaker on top of existing table:
+        //    must keep air, lighting_object, vis_contents, AND the existing table ObjId!
+        let (st, resp) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::PatchTiles {
+                edits: vec![LiveTilePatch {
+                    x: 2,
+                    y: 2,
+                    z: 1,
+                    stack: vec![
+                        LivePrefab { kind: "obj".into(), path: "/obj/structure/table".into(), vars: vec![] },
+                        LivePrefab { kind: "obj".into(), path: "/obj/machinery/coffeemaker".into(), vars: vec![] },
+                        LivePrefab { kind: "turf".into(), path: "/turf/open/floor/wood".into(), vars: vec![] },
+                    ],
+                }],
+            },
+        );
+        assert_eq!(st, 200, "{resp}");
+        assert_eq!(vm.get_var(&Value::Ref(turf_id), "air").unwrap().as_ref(), Some(orig_air));
+        assert_eq!(
+            vm.get_var(&Value::Ref(turf_id), "lighting_object").unwrap().as_ref(),
+            Some(orig_lo)
+        );
+        assert!(
+            vm.vis_contents_lists
+                .get(&turf_id)
+                .is_some_and(|l| l.borrow().items.iter().any(|v| v.as_ref() == Some(orig_lo))),
+            "lighting_object must remain linked in turf.vis_contents"
+        );
+        assert!(
+            vm.obj(turf_id).unwrap().contents.iter().any(|c| c == orig_table),
+            "unchanged table on same tile should be preserved without re-instantiation"
+        );
+        assert_eq!(vm.obj(turf_id).unwrap().contents.len(), 2);
+
+        // 2. Different-turf patch changing /wood -> /plating:
+        //    must invoke ChangeTurf so air, lighting_object, and vis_contents survive!
+        let (st2, resp2) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::PatchTiles {
+                edits: vec![LiveTilePatch {
+                    x: 2,
+                    y: 2,
+                    z: 1,
+                    stack: vec![
+                        LivePrefab { kind: "obj".into(), path: "/obj/structure/table".into(), vars: vec![] },
+                        LivePrefab { kind: "turf".into(), path: "/turf/open/floor/plating".into(), vars: vec![] },
+                    ],
+                }],
+            },
+        );
+        assert_eq!(st2, 200, "{resp2}");
+        assert_eq!(vm.type_path(vm.obj(turf_id).unwrap().ty), "/turf/open/floor/plating");
+        assert_eq!(vm.get_var(&Value::Ref(turf_id), "change_turf_called").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(turf_id), "air").unwrap().as_ref(), Some(orig_air));
+        assert_eq!(
+            vm.get_var(&Value::Ref(turf_id), "lighting_object").unwrap().as_ref(),
+            Some(orig_lo)
+        );
+        assert!(
+            vm.vis_contents_lists
+                .get(&turf_id)
+                .is_some_and(|l| l.borrow().items.iter().any(|v| v.as_ref() == Some(orig_lo))),
+            "lighting_object must remain in turf.vis_contents after ChangeTurf"
+        );
     }
 }

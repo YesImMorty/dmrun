@@ -140,17 +140,18 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
 }
 
 {
-  // 2b) Northern mob at the south edge of tile ty=11 (free movement step_y=-16, breathing pixel_y=-2,
-  //     pixel_shift south max pixel_y=-16, 48x48 stepped south, scaled KEEP_TOGETHER transform,
-  //     and BYOND pixel movement ty=10 step_y=+16) must ALL draw BEHIND southern closed airlock & table at ty=10.
+  // 2b) Northern mob at the south edge of tile ty=11 (free movement step_y=-16, visual pixel_z=-2,
+  //     pixel_shift / 64x64 sprite pixel_z=-16, 48x48 stepped south with pixel_z=-8, scaled KEEP_TOGETHER
+  //     transform with tail pixel_y=-16, and BYOND pixel movement ty=10 step_y=+16) must ALL draw
+  //     BEHIND southern closed airlock & table at ty=10.
   const airlock = [601, 10, 10, 1, 'Airlock', { i: 'door.dmi', s: 'closed_door', p: -4, l: 3.1 }];
   const table = [602, 10, 10, 1, 'Table', { i: 'table.dmi', s: 'wood_table', p: -4, l: 2.8 }];
   const cases = [
     ['free-move south edge (step_y=-16)', [701, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16, step: [0, -16] }]],
-    ['free-move south edge + breathing (step_y=-16, pixel_y=-2)', [702, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -18, step: [0, -16] }]],
+    ['free-move south edge + visual shift (step_y=-16, pixel_z=-2)', [702, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16, z: -2, step: [0, -16] }]],
     ['BYOND pixel-move halfway north (ty=10, step_y=+16)', [703, 10, 10, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: 16, step: [0, 16] }]],
-    ['pixel_shift / 64x64 sprite (ty=11, pixel_y=-16)', [704, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16 }]],
-    ['48x48 sprite stepped south (ty=11, step_y=-8, pixel_y=-8)', [705, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -16, step: [0, -8] }]],
+    ['pixel_shift / 64x64 sprite (ty=11, pixel_z=-16)', [704, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, z: -16 }]],
+    ['48x48 sprite stepped south (ty=11, step_y=-8, pixel_z=-8)', [705, 10, 11, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, y: -8, z: -8, step: [0, -8] }]],
     ['scaled KEEP_TOGETHER mob (ty=11, pixel_z=-8, body_size=1.2)', [706, 10, 11, 2, 'Mob', {
       i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32, z: -8, tr: [1.2, 0, 0, 0, 1.2, 3.2],
       o: [{ i: 'tail.dmi', s: 'shark_tail', l: -170, y: -16 }],
@@ -167,6 +168,50 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
       `${label}: mob must sort behind wood_table and closed_door, got ${JSON.stringify(orderedStates)}`,
     );
   }
+}
+
+{
+  // 2c) Vertically stacked tables: items near the south edge of the northern table
+  //     (bottle pixel_y=-12, large beaker pixel_y=-14, OBJ_LAYER=3.0) physically overlap
+  //     the southern table (TABLE_LAYER=2.8) and must draw ON TOP of both tables, while
+  //     still drawing BEHIND a southern closed airlock (3.1) or mob (4.0), and a dropped
+  //     item with negative pixel_y must still draw BEHIND a mob standing on the same tile.
+  const tableN = [901, 33, 186, 1, 'TableN', { i: 't.dmi', s: 'table_n', p: -4, l: 2.8 }];
+  const tableS = [902, 33, 185, 1, 'TableS', { i: 't.dmi', s: 'table_s', p: -4, l: 2.8 }];
+  const bottle = [903, 33, 186, 1, 'Bottle', { i: 'i.dmi', s: 'bottle', p: -4, l: 3.0, x: -7, y: -12 }];
+  const beaker = [904, 33, 186, 1, 'Beaker', { i: 'i.dmi', s: 'beaker', p: -4, l: 3.0, x: 6, y: -14 }];
+  const ops = [];
+  const seq = { n: 1 };
+  for (const row of [beaker, tableS, bottle, tableN]) flatten(row, ops, seq, undefined, undefined, false, true);
+  const states = orderGroupedDrawOps(ops).map(op => op.state);
+  assert.deepEqual(states, ['table_n', 'table_s', 'bottle', 'beaker'],
+    'northern table items overhanging south must draw on top of both northern and southern tables');
+
+  // Still behind southern closed airlock (3.1) and southern mob (4.0).
+  const airlockS = [905, 33, 185, 1, 'AirlockS', { i: 'd.dmi', s: 'airlock_s', p: -4, l: 3.1 }];
+  const mobS = [906, 33, 185, 2, 'MobS', { i: 'h.dmi', s: 'mob_s', p: -4, l: 4.0, f: 32 }];
+  const ops2 = [];
+  const seq2 = { n: 1 };
+  for (const row of [mobS, bottle, airlockS, tableS, tableN]) flatten(row, ops2, seq2, undefined, undefined, false, true);
+  const states2 = orderGroupedDrawOps(ops2).filter(o => !o.groupAnchor).map(o => o.state);
+  assert.deepEqual(states2, ['table_n', 'table_s', 'bottle', 'airlock_s', 'mob_s']);
+
+  // Dropped item (pixel_y=-6, layer=3.0) must draw BEHIND mob standing on the same tile (layer=4.0).
+  const dropped = [907, 10, 10, 1, 'Item', { i: 'i.dmi', s: 'dropped', p: -4, l: 3.0, y: -6 }];
+  const mobSame = [908, 10, 10, 2, 'Mob', { i: 'h.dmi', s: 'mob', p: -4, l: 4.0, f: 32 }];
+  const ops3 = [];
+  const seq3 = { n: 1 };
+  for (const row of [mobSame, dropped]) flatten(row, ops3, seq3, undefined, undefined, false, true);
+  const states3 = orderGroupedDrawOps(ops3).filter(o => !o.groupAnchor).map(o => o.state);
+  assert.deepEqual(states3, ['dropped', 'mob'], 'negative pixel_y dropped item must stay behind same-tile mob');
+
+  // 3-cycle case (TableN + Bottle(py=-12) + Mob on TableN + TableS) breaks deterministically by lowest layer.
+  const mobN = [909, 33, 186, 2, 'MobN', { i: 'h.dmi', s: 'mob_n', p: -4, l: 4.0, f: 32 }];
+  const ops4 = [];
+  const seq4 = { n: 1 };
+  for (const row of [mobN, bottle, tableS, tableN]) flatten(row, ops4, seq4, undefined, undefined, false, true);
+  const states4 = orderGroupedDrawOps(ops4).filter(o => !o.groupAnchor).map(o => o.state);
+  assert.deepEqual(states4, ['table_n', 'table_s', 'bottle', 'mob_n']);
 }
 
 {

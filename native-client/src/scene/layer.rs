@@ -4,8 +4,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 pub use dmrun_client_core::scene_math::{
-    BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, TOPDOWN_LAYER, compare_layers,
-    side_map_glide_row_delta, side_map_offset_row, side_map_row, side_map_step_row,
+    BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, SideMapOverlapKey, TOPDOWN_LAYER, compare_layers,
+    resolve_side_map_overlaps, side_map_glide_row_delta, side_map_offset_row, side_map_row,
+    side_map_step_row,
 };
 
 pub fn infer_side_map(view: &DecodedView) -> bool {
@@ -76,8 +77,24 @@ fn compare_group_members(a: &DrawOp, b: &DrawOp) -> Ordering {
     )
 }
 
+#[inline]
+fn overlap_key(op: &DrawOp) -> SideMapOverlapKey {
+    SideMapOverlapKey {
+        plane: op.plane,
+        layer: op.layer,
+        screen: op.screen,
+        side_y: op.side_y,
+        side_phys_y: op.side_phys_y,
+        vis_x: (op.tx as f32) * 32.0 + op.px,
+        vis_y: (op.ty as f32) * 32.0 + op.py,
+    }
+}
+
 pub fn sort_draw_ops(ops: &mut [DrawOp]) {
     ops.sort_by(compare_draw_ops);
+    if ops.iter().any(|op| op.side_y.is_some()) {
+        resolve_side_map_overlaps(ops, overlap_key);
+    }
 }
 
 /// Order `DrawOp`s while keeping `KEEP_TOGETHER` / filtered groups contiguous AND
@@ -218,6 +235,9 @@ pub fn order_grouped_ops(mut ops: Vec<DrawOp>) -> Vec<DrawOp> {
     }
 
     root_units.sort_by(|a, b| compare_draw_ops(a.key(), b.key()));
+    if root_units.iter().any(|u| u.key().side_y.is_some()) {
+        resolve_side_map_overlaps(&mut root_units, |u| overlap_key(u.key()));
+    }
 
     let mut result = Vec::new();
     for unit in root_units {
@@ -315,10 +335,10 @@ mod tests {
                 }),
             ),
             (
-                "free-move south edge + breathing (step_y=-16, pixel_y=-2)",
+                "free-move south edge + visual shift (step_y=-16, pixel_z=-2)",
                 mk_atom(702, 10, 11, 2, App {
                     i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
-                    f: Some(32), y: Some(-18.0), step: Some([0.0, -16.0]), ..Default::default()
+                    f: Some(32), y: Some(-16.0), z: Some(-2.0), step: Some([0.0, -16.0]), ..Default::default()
                 }),
             ),
             (
@@ -329,17 +349,17 @@ mod tests {
                 }),
             ),
             (
-                "pixel_shift / 64x64 sprite (ty=11, pixel_y=-16)",
+                "pixel_shift / 64x64 sprite (ty=11, pixel_z=-16)",
                 mk_atom(704, 10, 11, 2, App {
                     i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
-                    f: Some(32), y: Some(-16.0), ..Default::default()
+                    f: Some(32), z: Some(-16.0), ..Default::default()
                 }),
             ),
             (
-                "48x48 sprite stepped south (ty=11, step_y=-8, pixel_y=-8)",
+                "48x48 sprite stepped south (ty=11, step_y=-8, pixel_z=-8)",
                 mk_atom(705, 10, 11, 2, App {
                     i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
-                    f: Some(32), y: Some(-16.0), step: Some([0.0, -8.0]), ..Default::default()
+                    f: Some(32), y: Some(-8.0), z: Some(-8.0), step: Some([0.0, -8.0]), ..Default::default()
                 }),
             ),
             (
@@ -792,5 +812,81 @@ mod tests {
                 "south glide gy={gy} must sort south_mob above door_open"
             );
         }
+    }
+
+    #[test]
+    fn side_map_stacked_tables_items_draw_above_southern_table_and_below_same_tile_mob() {
+        let table_n = mk_atom(901, 33, 186, 1, App {
+            i: Some("t.dmi".into()), s: Some("table_n".into()), p: Some(-4), l: Some(2.8),
+            ..Default::default()
+        });
+        let table_s = mk_atom(902, 33, 185, 1, App {
+            i: Some("t.dmi".into()), s: Some("table_s".into()), p: Some(-4), l: Some(2.8),
+            ..Default::default()
+        });
+        let bottle = mk_atom(903, 33, 186, 1, App {
+            i: Some("i.dmi".into()), s: Some("bottle".into()), p: Some(-4), l: Some(3.0),
+            x: Some(-7.0), y: Some(-12.0), ..Default::default()
+        });
+        let beaker = mk_atom(904, 33, 186, 1, App {
+            i: Some("i.dmi".into()), s: Some("beaker".into()), p: Some(-4), l: Some(3.0),
+            x: Some(6.0), y: Some(-14.0), ..Default::default()
+        });
+        let mut ops = Vec::new();
+        let mut mt = Vec::new();
+        let mut seq = 1u64;
+        for a in [&beaker, &table_s, &bottle, &table_n] {
+            flatten_atom_with_side_map(a, &mut ops, &mut mt, &mut seq, None, None, true);
+        }
+        let ordered = order_grouped_ops(ops);
+        let states: Vec<&str> = ordered.iter().map(|o| o.state.as_str()).collect();
+        assert_eq!(states, vec!["table_n", "table_s", "bottle", "beaker"]);
+
+        let airlock_s = mk_atom(905, 33, 185, 1, App {
+            i: Some("d.dmi".into()), s: Some("airlock_s".into()), p: Some(-4), l: Some(3.1),
+            ..Default::default()
+        });
+        let mob_s = mk_atom(906, 33, 185, 2, App {
+            i: Some("h.dmi".into()), s: Some("mob_s".into()), p: Some(-4), l: Some(4.0),
+            f: Some(32), ..Default::default()
+        });
+        let mut ops2 = Vec::new();
+        let mut seq2 = 1u64;
+        for a in [&mob_s, &bottle, &airlock_s, &table_s, &table_n] {
+            flatten_atom_with_side_map(a, &mut ops2, &mut mt, &mut seq2, None, None, true);
+        }
+        let ordered2 = order_grouped_ops(ops2);
+        let states2: Vec<&str> = ordered2.iter().filter(|o| !o.group_anchor).map(|o| o.state.as_str()).collect();
+        assert_eq!(states2, vec!["table_n", "table_s", "bottle", "airlock_s", "mob_s"]);
+
+        let dropped = mk_atom(907, 10, 10, 1, App {
+            i: Some("i.dmi".into()), s: Some("dropped".into()), p: Some(-4), l: Some(3.0),
+            y: Some(-6.0), ..Default::default()
+        });
+        let mob_same = mk_atom(908, 10, 10, 2, App {
+            i: Some("h.dmi".into()), s: Some("mob".into()), p: Some(-4), l: Some(4.0),
+            f: Some(32), ..Default::default()
+        });
+        let mut ops3 = Vec::new();
+        let mut seq3 = 1u64;
+        for a in [&mob_same, &dropped] {
+            flatten_atom_with_side_map(a, &mut ops3, &mut mt, &mut seq3, None, None, true);
+        }
+        let ordered3 = order_grouped_ops(ops3);
+        let states3: Vec<&str> = ordered3.iter().filter(|o| !o.group_anchor).map(|o| o.state.as_str()).collect();
+        assert_eq!(states3, vec!["dropped", "mob"]);
+
+        let mob_n = mk_atom(909, 33, 186, 2, App {
+            i: Some("h.dmi".into()), s: Some("mob_n".into()), p: Some(-4), l: Some(4.0),
+            f: Some(32), ..Default::default()
+        });
+        let mut ops4 = Vec::new();
+        let mut seq4 = 1u64;
+        for a in [&mob_n, &bottle, &table_s, &table_n] {
+            flatten_atom_with_side_map(a, &mut ops4, &mut mt, &mut seq4, None, None, true);
+        }
+        let ordered4 = order_grouped_ops(ops4);
+        let states4: Vec<&str> = ordered4.iter().filter(|o| !o.group_anchor).map(|o| o.state.as_str()).collect();
+        assert_eq!(states4, vec!["table_n", "table_s", "bottle", "mob_n"]);
     }
 }

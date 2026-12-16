@@ -3270,6 +3270,81 @@ impl Vm {
                     }
                 }
             }
+            // Keep wall-mounted objects (signs, menus, posters, paintings, clocks, etc.)
+            // whose logical `loc` is 1 tile outside `[left..=right, bottom..=top]` but
+            // whose `pixel_x/w` or `pixel_y/z` projects their sprite back onto a visible
+            // tile inside the viewport (e.g. a south-shifted `pixel_y = -32` sign on
+            // `y = top + 1` mounted on the visible wall at `y = top`).
+            let iw = (icon_size.0.max(1)) as f32;
+            let ih = (icon_size.1.max(1)) as f32;
+            let half_w = iw * 0.5;
+            let half_h = ih * 0.5;
+            let mut expanded_los: Option<(i32, i32, i32, i32, Rc<[bool]>)> = None;
+            let mut collect_perimeter = |px: i32, py: i32| {
+                let Some(&turf) = self.grid.get(&(px, py, z)) else { return };
+                let Some(tile) = pass.tiles.at_turf(self, turf, (px, py, z)) else { return };
+                let tile_pass = tile.pass();
+                for a in &mut tile.atoms {
+                    if a.kind != Kind::Obj {
+                        continue;
+                    }
+                    if !(a.invisibility <= 0.0 || a.invisibility <= see) {
+                        continue;
+                    }
+                    let Some(obj) = self.obj(a.id) else { continue };
+                    let num = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
+                    let ox = num(sym::PIXEL_X) + num(sym::PIXEL_W);
+                    let oy = num(sym::PIXEL_Y) + num(sym::PIXEL_Z);
+                    if ox.abs() < half_w && oy.abs() < half_h {
+                        continue;
+                    }
+                    let vx = px + (ox / iw).round() as i32;
+                    let vy = py + (oy / ih).round() as i32;
+                    if !(left..=right).contains(&vx) || !(bottom..=top).contains(&vy) {
+                        continue;
+                    }
+                    if !sight.tile_fully_visible(vx, vy) && !sight.sees_atom(a.id, Kind::Obj, vx, vy) {
+                        continue;
+                    }
+                    let loc_visible = match sight {
+                        EyeSight::All => true,
+                        EyeSight::None => false,
+                        EyeSight::Remote { blind: true, flags, .. } => (*flags & SEE_OBJS) != 0,
+                        EyeSight::Remote { flags, .. } if (*flags & (SEE_THRU | SEE_OBJS)) != 0 => true,
+                        EyeSight::Remote { los: None, .. } => true,
+                        EyeSight::Remote { x: sx, y: sy, rx: srx, ry: sry, los: Some(_), .. } => {
+                            let (erx, ery) = (*srx + 1, *sry + 1);
+                            let (dx, dy) = (px - *sx, py - *sy);
+                            if dx.abs() > erx || dy.abs() > ery {
+                                false
+                            } else {
+                                let (_, _, lrx, lry, los_buf) = expanded_los.get_or_insert_with(|| {
+                                    (*sx, *sy, erx, ery, self.visual_line_of_sight_seen(*sx, *sy, z, erx, ery))
+                                });
+                                let idx = ((dy + *lry) * (2 * *lrx + 1) + dx + *lrx) as usize;
+                                los_buf.get(idx).copied().unwrap_or(false)
+                            }
+                        }
+                    };
+                    if !loc_visible {
+                        continue;
+                    }
+                    if a.multi && !s.multi.insert(a.id) {
+                        continue;
+                    }
+                    if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
+                        incoming.push(row);
+                    }
+                }
+            };
+            for px in left - 1..=right + 1 {
+                collect_perimeter(px, top + 1);
+                collect_perimeter(px, bottom - 1);
+            }
+            for py in bottom..=top {
+                collect_perimeter(left - 1, py);
+                collect_perimeter(right + 1, py);
+            }
         }
         incoming.image_positions(&snap.atoms, &mut s.targets);
         for &(loc, parent) in &s.vis_candidates {
@@ -5219,4 +5294,100 @@ fn decimation_preserves_full_half_and_quarter_rates() {
     for (n, count) in [(0, 16), (1, 16), (2, 8), (3, 8), (4, 4), (6, 4)] {
         assert_eq!((0..16).filter(|&t| paced(n, t)).count(), count);
     }
+}
+
+#[test]
+fn perimeter_wallmount_shifted_onto_edge_tile_stays_visible() {
+    let src = r#"
+/world
+	maxx = 25
+	maxy = 25
+	maxz = 1
+	view = 3
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/menu_sign
+	icon = 't.dmi'
+	icon_state = "menu"
+	pixel_y = -32
+/obj/north_sign
+	icon = 't.dmi'
+	icon_state = "north"
+	pixel_y = 32
+/obj/plain_crate
+	icon = 't.dmi'
+	icon_state = "crate"
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "mob"
+/mob/outside_mob
+	icon = 't.dmi'
+	icon_state = "outside_mob"
+	pixel_y = -32
+/world/New()
+	..()
+	new /obj/menu_sign(locate(10, 14, 1))
+	new /obj/north_sign(locate(10, 14, 1))
+	new /obj/plain_crate(locate(10, 14, 1))
+	new /mob/outside_mob(locate(10, 14, 1))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("edge_wallmount.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let login = crate::net::Login {
+        key: "EdgeTester".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: false,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+    let mob = vm.client_mob(client).expect("mob");
+    let center_turf = *vm.grid.get(&(10, 10, 1)).unwrap();
+    vm.relocate(mob, Some(center_turf));
+    vm.send_views();
+
+    // Collect last view packet sent to client (view=3 -> top=13, so (10,14) is top+1).
+    let mut states: Vec<String> = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) else { continue };
+        if v.get("t").and_then(|t| t.as_str()) == Some("view") {
+            states.clear();
+            if let Some(atoms) = v.get("atoms").and_then(|a| a.as_array()) {
+                for row in atoms {
+                    if let Some(s) = row.get(5).and_then(|a| a.get("s")).and_then(|s| s.as_str()) {
+                        states.push(s.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        states.iter().any(|s| s == "menu"),
+        "south-shifted wallmount at top+1 projecting onto top edge must remain visible, got {states:?}"
+    );
+    assert!(
+        !states.iter().any(|s| s == "north"),
+        "north-shifted object at top+1 projecting outside viewport must NOT be included"
+    );
+    assert!(
+        !states.iter().any(|s| s == "crate"),
+        "unshifted object at top+1 must NOT be included"
+    );
+    assert!(
+        !states.iter().any(|s| s == "outside_mob"),
+        "shifted mob at top+1 must NOT be leaked through perimeter wallmount pass, got {states:?}"
+    );
+    assert!(
+        states.iter().any(|s| s == "mob"),
+        "viewer mob on center tile should remain visible, got {states:?}"
+    );
 }

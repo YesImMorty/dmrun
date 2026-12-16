@@ -64,6 +64,7 @@ export interface DepthSortable {
   sub: number;
   screen: boolean;
   sideY?: number;
+  sidePhysY?: number;
   sideRow?: number;
 }
 
@@ -99,11 +100,233 @@ export function compareDrawOps(a: DrawOp, b: DrawOp, sequence = ownSequence, ign
   return compareDepth(a, b, ignoreSide) || sequence(a) - sequence(b);
 }
 
+/** Resolve BYOND 516 SIDE_MAP physical-Y interval overlaps within each contiguous
+ * `(plane, band <= 0, !screen, !background)` run after baseline sorting.
+ *
+ * Per Lummox's BYOND SIDE_MAP specification (TG VISUALS.md):
+ * 1. Icons that do not visually overlap impose no constraint.
+ * 2. Icons whose physical Y intervals `[physY, physY + 32)` do not overlap
+ *    (`|physY_a - physY_b| >= 32`) sort back-to-front (larger `physY` first).
+ * 3. Icons whose physical Y intervals DO overlap (`|physY_a - physY_b| < 32`,
+ *    e.g. a bottle with `pixel_y = -12` on a northern table overlapping the
+ *    southern table) sort by `layer` first, then descending `physY`, then
+ *    descending `sideY`, then baseline order.
+ *
+ * Uses column-bucketed neighbor checks (O(M) edge build) + Kahn's topological
+ * sort with a min-heap over baseline indices so independent sprites retain
+ * exact baseline order and rare 3-cycles break deterministically by lowest layer. */
+export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; ty?: number; px?: number; py?: number }>(ops: T[]): T[] {
+  const n = ops.length;
+  if (n <= 1) return ops;
+
+  const isSideEligible = (op: T) =>
+    !op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0 && op.sideY !== undefined;
+
+  let start = 0;
+  while (start < n) {
+    if (!isSideEligible(ops[start])) {
+      start++;
+      continue;
+    }
+    const runPlane = ops[start].plane;
+    const runBand = Math.floor(ops[start].layer / EFFECTS_LAYER);
+    let end = start + 1;
+    while (
+      end < n &&
+      isSideEligible(ops[end]) &&
+      ops[end].plane === runPlane &&
+      Math.floor(ops[end].layer / EFFECTS_LAYER) === runBand
+    ) {
+      end++;
+    }
+    const m = end - start;
+    if (m > 1) {
+      const firstLayer = ops[start].layer;
+      let hasMultiLayer = false;
+      let hasFractional = false;
+      const physY = new Float64Array(m);
+      for (let k = 0; k < m; k++) {
+        const op = ops[start + k];
+        const py = op.sidePhysY ?? op.sideY!;
+        physY[k] = py;
+        if (!hasMultiLayer && op.layer !== firstLayer) hasMultiLayer = true;
+        if (!hasFractional) {
+          const rem = Math.abs(py % 32);
+          if (rem > 1e-4 && Math.abs(rem - 32) > 1e-4) hasFractional = true;
+        }
+      }
+      if (hasMultiLayer && hasFractional) {
+        const hasCoords = ops[start].tx !== undefined && ops[start].ty !== undefined;
+        const visX = hasCoords ? new Float64Array(m) : null;
+        const visY = hasCoords ? new Float64Array(m) : null;
+        const cols = hasCoords ? new Map<number, number[]>() : null;
+        if (hasCoords && visX && visY && cols) {
+          for (let k = 0; k < m; k++) {
+            const op = ops[start + k];
+            const vx = (op.tx ?? 0) * 32 + (op.px ?? 0);
+            const vy = (op.ty ?? 0) * 32 + (op.py ?? 0);
+            visX[k] = vx;
+            visY[k] = vy;
+            const col = Math.floor(vx / 32);
+            let bucket = cols.get(col);
+            if (!bucket) {
+              bucket = [];
+              cols.set(col, bucket);
+            }
+            bucket.push(k);
+          }
+        }
+
+        const adj: number[][] = Array.from({ length: m }, () => []);
+        const inDeg = new Int32Array(m);
+
+        const addEdge = (i: number, j: number) => {
+          const pi = physY[i];
+          const pj = physY[j];
+          const dp = pi - pj;
+          let iBeforeJ: boolean;
+          if (Math.abs(dp) >= 32) {
+            iBeforeJ = dp > 0;
+          } else {
+            const ai = ops[start + i];
+            const aj = ops[start + j];
+            if (ai.layer !== aj.layer) {
+              iBeforeJ = ai.layer < aj.layer;
+            } else if (pi !== pj) {
+              iBeforeJ = pi > pj;
+            } else if (ai.sideY !== aj.sideY) {
+              iBeforeJ = ai.sideY! > aj.sideY!;
+            } else {
+              iBeforeJ = true; // i < j already follows baseline sub -> seq order
+            }
+          }
+          if (iBeforeJ) {
+            adj[i].push(j);
+            inDeg[j]++;
+          } else {
+            adj[j].push(i);
+            inDeg[i]++;
+          }
+        };
+
+        if (hasCoords && visX && visY && cols) {
+          for (let i = 0; i < m; i++) {
+            const vxi = visX[i];
+            const vyi = visY[i];
+            const pi = physY[i];
+            const col = Math.floor(vxi / 32);
+            for (let dc = -1; dc <= 1; dc++) {
+              const bucket = cols.get(col + dc);
+              if (!bucket) continue;
+              for (let bi = 0; bi < bucket.length; bi++) {
+                const j = bucket[bi];
+                if (j <= i) continue;
+                if (Math.abs(vxi - visX[j]) >= 32) continue;
+                if (Math.abs(vyi - visY[j]) >= 64 && Math.abs(pi - physY[j]) >= 64) continue;
+                addEdge(i, j);
+              }
+            }
+          }
+        } else {
+          for (let i = 0; i < m; i++) {
+            const pi = physY[i];
+            for (let j = i + 1; j < m; j++) {
+              if (Math.abs(pi - physY[j]) >= 64) continue;
+              addEdge(i, j);
+            }
+          }
+        }
+
+        // Binary min-heap over baseline index 0..m
+        const heap: number[] = [];
+        const heapPush = (v: number) => {
+          let idx = heap.length;
+          heap.push(v);
+          while (idx > 0) {
+            const parent = (idx - 1) >> 1;
+            if (heap[parent] <= heap[idx]) break;
+            const tmp = heap[parent];
+            heap[parent] = heap[idx];
+            heap[idx] = tmp;
+            idx = parent;
+          }
+        };
+        const heapPop = (): number => {
+          const top = heap[0];
+          const last = heap.pop()!;
+          if (heap.length > 0) {
+            heap[0] = last;
+            let idx = 0;
+            const len = heap.length;
+            while (true) {
+              const l = (idx << 1) + 1;
+              const r = l + 1;
+              let smallest = idx;
+              if (l < len && heap[l] < heap[smallest]) smallest = l;
+              if (r < len && heap[r] < heap[smallest]) smallest = r;
+              if (smallest === idx) break;
+              const tmp = heap[idx];
+              heap[idx] = heap[smallest];
+              heap[smallest] = tmp;
+              idx = smallest;
+            }
+          }
+          return top;
+        };
+
+        for (let k = 0; k < m; k++) {
+          if (inDeg[k] === 0) heapPush(k);
+        }
+
+        const placed = new Uint8Array(m);
+        const out = new Array<T>(m);
+        let outLen = 0;
+        while (outLen < m) {
+          let u: number;
+          if (heap.length > 0) {
+            u = heapPop();
+            if (placed[u]) continue;
+          } else {
+            // Deterministic cycle breaker: lowest layer, then furthest north physY, then baseline index.
+            u = -1;
+            for (let k = 0; k < m; k++) {
+              if (placed[k]) continue;
+              if (
+                u === -1 ||
+                ops[start + k].layer < ops[start + u].layer ||
+                (ops[start + k].layer === ops[start + u].layer && physY[k] > physY[u])
+              ) {
+                u = k;
+              }
+            }
+          }
+          placed[u] = 1;
+          out[outLen++] = ops[start + u];
+          const nbrs = adj[u];
+          for (let ni = 0; ni < nbrs.length; ni++) {
+            const v = nbrs[ni];
+            if (!placed[v]) {
+              inDeg[v]--;
+              if (inDeg[v] === 0) heapPush(v);
+            }
+          }
+        }
+        for (let k = 0; k < m; k++) ops[start + k] = out[k];
+      }
+    }
+    start = end;
+  }
+  return ops;
+}
+
 /** A wide map has thousands of sprites sharing a few depths. Group equal depths
  * before sorting. The flatten pass already emits most such groups in sequence. */
 export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
-  if (ops.length < 256 || ops.some(op => op.sideY !== undefined)) {
-    return ops.sort((a, b) => compareDrawOps(a, b, sequence));
+  const hasSide = ops.some(op => op.sideY !== undefined);
+  if (ops.length < 256 || hasSide) {
+    ops.sort((a, b) => compareDrawOps(a, b, sequence));
+    if (hasSide) resolveSideMapOverlaps(ops);
+    return ops;
   }
   type Bucket = { items: DrawOp[]; needsSort: boolean };
   type Layers = Map<number, Map<number, Bucket>>;

@@ -6,7 +6,8 @@ use crate::{
     AFFINE_IDENTITY, TILE_SIZE_PX,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
 
 pub const COLOR_IDENTITY: [f32; 20] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
@@ -124,6 +125,203 @@ pub fn compare_depth(a: &Depth, b: &Depth, ignore_side: bool) -> Ordering {
     order
         .then_with(|| a.sub.total_cmp(&b.sub))
         .then_with(|| a.seq.cmp(&b.seq))
+}
+
+/// Minimal metadata required by [`resolve_side_map_overlaps`] to enforce BYOND 516's
+/// physical-Y interval overlap rules after baseline `compare_depth` sorting.
+#[derive(Debug, Clone, Copy)]
+pub struct SideMapOverlapKey {
+    pub plane: i32,
+    pub layer: f32,
+    pub screen: bool,
+    pub side_y: Option<f32>,
+    pub side_phys_y: Option<f32>,
+    pub vis_x: f32,
+    pub vis_y: f32,
+}
+
+impl SideMapOverlapKey {
+    #[inline]
+    fn eligible(&self) -> bool {
+        !self.screen
+            && self.layer < BACKGROUND_LAYER
+            && (self.layer / EFFECTS_LAYER).floor() as i64 <= 0
+            && self.side_y.is_some()
+    }
+}
+
+/// Resolve BYOND 516 `SIDE_MAP` physical-Y interval overlaps within each contiguous
+/// `(plane, band <= 0, !screen, !background)` run of an already baseline-sorted slice.
+///
+/// Matches `client/src/layer.ts::resolveSideMapOverlaps` bit-for-bit.
+pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> SideMapOverlapKey) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+
+    let keys: Vec<SideMapOverlapKey> = items.iter().map(&key_fn).collect();
+    let mut start = 0usize;
+    while start < n {
+        if !keys[start].eligible() {
+            start += 1;
+            continue;
+        }
+        let run_plane = keys[start].plane;
+        let run_band = (keys[start].layer / EFFECTS_LAYER).floor() as i64;
+        let mut end = start + 1;
+        while end < n
+            && keys[end].eligible()
+            && keys[end].plane == run_plane
+            && (keys[end].layer / EFFECTS_LAYER).floor() as i64 == run_band
+        {
+            end += 1;
+        }
+        let m = end - start;
+        if m > 1 {
+            let first_layer = keys[start].layer;
+            let mut has_multi_layer = false;
+            let mut has_fractional = false;
+            let mut phys_y = Vec::with_capacity(m);
+            for k in 0..m {
+                let key = keys[start + k];
+                let py = key.side_phys_y.or(key.side_y).unwrap_or(0.0);
+                phys_y.push(py);
+                if !has_multi_layer && key.layer != first_layer {
+                    has_multi_layer = true;
+                }
+                if !has_fractional {
+                    let rem = (py % TILE_SIZE_PX).abs();
+                    if rem > 1e-4 && (rem - TILE_SIZE_PX).abs() > 1e-4 {
+                        has_fractional = true;
+                    }
+                }
+            }
+            if has_multi_layer && has_fractional {
+                let mut cols: HashMap<i32, Vec<usize>> = HashMap::new();
+                for k in 0..m {
+                    let col = (keys[start + k].vis_x / TILE_SIZE_PX).floor() as i32;
+                    cols.entry(col).or_default().push(k);
+                }
+
+                let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+                let mut in_deg: Vec<i32> = vec![0; m];
+
+                for i in 0..m {
+                    let ki = keys[start + i];
+                    let pi = phys_y[i];
+                    let col = (ki.vis_x / TILE_SIZE_PX).floor() as i32;
+                    for dc in -1..=1 {
+                        let Some(bucket) = cols.get(&(col + dc)) else {
+                            continue;
+                        };
+                        for &j in bucket {
+                            if j <= i {
+                                continue;
+                            }
+                            let kj = keys[start + j];
+                            if (ki.vis_x - kj.vis_x).abs() >= TILE_SIZE_PX {
+                                continue;
+                            }
+                            let pj = phys_y[j];
+                            if (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX * 2.0
+                                && (pi - pj).abs() >= TILE_SIZE_PX * 2.0
+                            {
+                                continue;
+                            }
+                            let dp = pi - pj;
+                            let i_before_j = if dp.abs() >= TILE_SIZE_PX {
+                                dp > 0.0
+                            } else if ki.layer != kj.layer {
+                                ki.layer < kj.layer
+                            } else if pi != pj {
+                                pi > pj
+                            } else {
+                                let syi = ki.side_y.unwrap_or(0.0);
+                                let syj = kj.side_y.unwrap_or(0.0);
+                                if syi != syj {
+                                    syi > syj
+                                } else {
+                                    true
+                                }
+                            };
+                            if i_before_j {
+                                adj[i].push(j);
+                                in_deg[j] += 1;
+                            } else {
+                                adj[j].push(i);
+                                in_deg[i] += 1;
+                            }
+                        }
+                    }
+                }
+
+                let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+                for (k, &deg) in in_deg.iter().enumerate() {
+                    if deg == 0 {
+                        heap.push(Reverse(k));
+                    }
+                }
+
+                let mut placed = vec![false; m];
+                let mut order = Vec::with_capacity(m);
+                while order.len() < m {
+                    let u = loop {
+                        if let Some(Reverse(cand)) = heap.pop() {
+                            if !placed[cand] {
+                                break cand;
+                            }
+                        } else {
+                            let mut best: Option<usize> = None;
+                            for k in 0..m {
+                                if placed[k] {
+                                    continue;
+                                }
+                                let pick = match best {
+                                    None => true,
+                                    Some(b) => {
+                                        let lk = keys[start + k].layer;
+                                        let lb = keys[start + b].layer;
+                                        lk < lb || (lk == lb && phys_y[k] > phys_y[b])
+                                    }
+                                };
+                                if pick {
+                                    best = Some(k);
+                                }
+                            }
+                            break best.unwrap();
+                        }
+                    };
+                    placed[u] = true;
+                    order.push(u);
+                    for &v in &adj[u] {
+                        if !placed[v] {
+                            in_deg[v] -= 1;
+                            if in_deg[v] == 0 {
+                                heap.push(Reverse(v));
+                            }
+                        }
+                    }
+                }
+
+                // Reorder `items[start..end]` in-place by applying permutation `order`.
+                let mut pos_of: Vec<usize> = (0..m).collect();
+                let mut elem_at: Vec<usize> = (0..m).collect();
+                for dest in 0..m {
+                    let want = order[dest];
+                    let src = pos_of[want];
+                    if src != dest {
+                        items.swap(start + dest, start + src);
+                        let moved = elem_at[dest];
+                        elem_at.swap(dest, src);
+                        pos_of[want] = dest;
+                        pos_of[moved] = src;
+                    }
+                }
+            }
+        }
+        start = end;
+    }
 }
 
 /// BYOND's [a,b,c,d,e,f] in upward-Y sprite coordinates.
