@@ -54,6 +54,16 @@ let
     pkgs.gtk3
     pkgs.gsettings-desktop-schemas
   ];
+  gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" (
+    with pkgs.gst_all_1;
+    [
+      gstreamer
+      gst-plugins-base
+      gst-plugins-good
+      gst-plugins-bad
+      gst-libav
+    ]
+  );
 in
 assert lib.assertMsg (pkgs.stdenv.hostPlatform.system == "x86_64-linux") "Expected x86_64-linux";
 assert lib.assertMsg (
@@ -96,6 +106,7 @@ pkgs.runCommand "dmrun-client-portable-${version}"
       --prefix PATH : "${tools}" \
       --prefix XDG_DATA_DIRS : "${schemas}" \
       --prefix GIO_EXTRA_MODULES : "${pkgs.glib-networking}/lib/gio/modules" \
+      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
       --set DMRUN_CLIENT_HOME "$root" \
       --set DMRUN_STUDIO_WEB_DIR "$root/studio/dist" \
       --set DMRUN_BIN "$root/bin/dmrun"

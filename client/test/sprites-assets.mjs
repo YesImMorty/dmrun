@@ -348,3 +348,39 @@ test('first pointer probe reads only the hit cell and reuses it on hover', async
   assert.deepEqual(crops, [[img, 3200, 960, 32, 32, 0, 0, 32, 32]]);
   assert.deepEqual(reads, [[32, 32]]);
 });
+
+test('SceneAtlasPrefetch prioritizes HUD, followed eye, and inner viewport ahead of outer tiles', async t => {
+  const fetchedOrder = [];
+  mockBrowser(t, url => {
+    const paths = url.searchParams.getAll('path');
+    if (url.pathname.endsWith('/meta-batch')) {
+      fetchedOrder.push(...paths);
+      return Response.json(Object.fromEntries(paths.map(path => [path, metadata])));
+    }
+    if (url.pathname.endsWith('/rsc-batch')) return atlasResponse(paths.map(() => [1]));
+    return new Response(null, { status: 404 });
+  });
+  const { SceneAtlasPrefetch } = await import('../dist/sprites.js?priority-order');
+  const scene = new SceneAtlasPrefetch();
+  const view = {
+    cx: 10, cy: 10, rx: 10, ry: 10, eyeId: 50,
+    atoms: [
+      [1, 1, 1, 0, '', { i: 'icons/a_outer.dmi' }],
+      [2, 10, 15, 0, '', { i: 'icons/b_mid.dmi' }],
+      [3, 11, 11, 0, '', { i: 'icons/c_inner.dmi' }],
+      [50, 10, 10, 2, '', { i: 'icons/d_eye.dmi' }],
+    ],
+    screen: [
+      [99, '1,1', '', { i: 'icons/z_hud.dmi' }],
+    ],
+  };
+  scene.update(view, 0, false);
+  await setImmediate();
+  assert.deepEqual(fetchedOrder, [
+    'icons/d_eye.dmi',
+    'icons/z_hud.dmi',
+    'icons/c_inner.dmi',
+    'icons/b_mid.dmi',
+    'icons/a_outer.dmi',
+  ]);
+});

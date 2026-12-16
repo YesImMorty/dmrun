@@ -12,6 +12,9 @@ export interface GLRawPixels { width: number; height: number; data: Uint8Array }
 export type GLTextureRegion = GPUTextureRegion;
 
 const UPLOAD_PIXEL_BUDGET = 512 * 512;
+const BURST_PIXEL_BUDGET = 8 * UPLOAD_PIXEL_BUDGET;
+const UPLOAD_TIME_BUDGET_MS = 3.5;
+const BURST_TIME_BUDGET_MS = 8.0;
 
 interface TextureEntry {
   key: string;
@@ -44,10 +47,10 @@ export class GLTextures {
   private surfaceTiles = new WeakMap<GPUSurface, Map<number, number>>();
   // A single cold atlas must also fit the budget on the CPU upload fallback.
   static wholeAtlasPixels = UPLOAD_PIXEL_BUDGET;
-  private alphaCanvas?: HTMLCanvasElement;
   private uploadedPixels = 0;
   private uploads = 0;
   private burstUploads = false;
+  private frameStartMs = 0;
   private readonly deferred = new Set<string>();
   /** Planes whose contents did not change skip their sprites, so the atlases a
    * view needs are not all touched in every frame. The limit must hold the
@@ -64,6 +67,7 @@ export class GLTextures {
     this.epoch++;
     this.uploadedPixels = 0;
     this.uploads = 0;
+    this.frameStartMs = performance.now();
   }
   endFrame(): void {
     // Incomplete planes and their dependent relays must be retried even if the
@@ -236,7 +240,11 @@ export class GLTextures {
     let atlas = this.get(key);
     if (!atlas) {
       const pixels = aw * ah;
-      if (!this.burstUploads && this.uploads > 0 && (this.uploadedPixels + pixels > UPLOAD_PIXEL_BUDGET || this.uploads >= 32)) {
+      const elapsedMs = this.uploads > 0 ? performance.now() - this.frameStartMs : 0;
+      const exceeded = this.burstUploads
+        ? this.uploads > 0 && (this.uploadedPixels + pixels > BURST_PIXEL_BUDGET || elapsedMs >= BURST_TIME_BUDGET_MS)
+        : this.uploads > 0 && (this.uploadedPixels + pixels > UPLOAD_PIXEL_BUDGET || this.uploads >= 32 || elapsedMs >= UPLOAD_TIME_BUDGET_MS);
+      if (exceeded) {
         this.deferred.add(path);
         return null;
       }
@@ -261,27 +269,6 @@ export class GLTextures {
           }
           this.gpu.uploadImage(atlas, crop);
         } else this.gpu.uploadImage(atlas, image);
-        // Only inspect an ordinary decoded atlas if it could bypass a plane.
-        // Read its source image once, independently of the GPU render target.
-        if (!raw && pixels <= UPLOAD_PIXEL_BUDGET) Object.defineProperty(atlas, 'binaryAlpha', {
-          configurable: true,
-          get: () => {
-            let binary = false;
-            try {
-              const canvas = this.alphaCanvas ??= document.createElement('canvas');
-              canvas.width = aw; canvas.height = ah;
-              const ctx = canvas.getContext('2d', { willReadFrequently: true });
-              if (ctx) {
-                const crop = region && bandCanvas(image, ax, ay, aw, ah);
-                if (crop) ctx.drawImage(crop, 0, 0);
-                else ctx.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
-                binary = binaryAlpha(ctx.getImageData(0, 0, aw, ah).data);
-              }
-            } catch { /* Pixel inspection can be unavailable for external images. */ }
-            Object.defineProperty(atlas, 'binaryAlpha', { value: binary });
-            return binary;
-          },
-        });
       } catch (error) { this.gpu.destroy(atlas); throw error; }
       this.put(key, atlas);
     }

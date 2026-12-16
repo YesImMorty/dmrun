@@ -168,7 +168,15 @@ impl WsOut {
             OutSink::Browser(out) => match message_type(&msg).as_deref() {
                 Some("view") => self.send_view_msg(false, msg),
                 Some("view_delta" | "vdelta") => self.send_view_msg(true, msg),
-                Some("clock"|"stats"|"server_stats")=>out.send(Kind::Telemetry,msg),
+                Some("clock" | "stats" | "server_stats") => out.send(Kind::Telemetry, msg),
+                Some("statpanels") => out.send(Kind::Bulk(outbound::BulkKind::StatPanels), msg),
+                Some("verbs") => out.send(Kind::Bulk(outbound::BulkKind::Verbs), msg),
+                Some("browse" | "output" | "msg" | "font_resource" | "preload") => {
+                    out.send(Kind::Bulk(outbound::BulkKind::Ui), msg)
+                }
+                Some("winset" | "winclone") => out
+                    .send_event_ordered(Kind::Event, outbound::Payload::Text(msg), true)
+                    .map_err(|p| std::sync::mpsc::SendError(p.into_text())),
                 _ => out.send(Kind::Event, msg),
             },
             #[cfg(test)]
@@ -182,7 +190,17 @@ impl WsOut {
 
     pub(crate) fn broadcast_event(&self, msg: &Arc<str>) {
         if let OutSink::Browser(out) = &self.sink {
-            let _ = out.send_event(if matches!(message_type(msg).as_deref(),Some("clock"|"stats"|"server_stats")) {Kind::Telemetry} else {Kind::Event},outbound::Payload::Shared(msg.clone()));
+            let (kind, follow_ui) = match message_type(msg).as_deref() {
+                Some("clock" | "stats" | "server_stats") => (Kind::Telemetry, false),
+                Some("statpanels") => (Kind::Bulk(outbound::BulkKind::StatPanels), false),
+                Some("verbs") => (Kind::Bulk(outbound::BulkKind::Verbs), false),
+                Some("browse" | "output" | "msg" | "font_resource" | "preload") => {
+                    (Kind::Bulk(outbound::BulkKind::Ui), false)
+                }
+                Some("winset" | "winclone") => (Kind::Event, true),
+                _ => (Kind::Event, false),
+            };
+            let _ = out.send_event_ordered(kind, outbound::Payload::Shared(msg.clone()), follow_ui);
         } else {
             let _ = self.send(msg.to_string());
         }

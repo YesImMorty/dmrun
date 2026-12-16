@@ -11,11 +11,30 @@ pub(super) const MAX_PENDING_VIEW_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_VIEWS: usize = 6;
 pub(super) const MAX_PENDING_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_EVENTS: usize = 1024;
+/// Maximum bulk UI payload bytes flushed in a single batch so views and
+/// interactive inputs are never head-of-line blocked behind join/TGUI bursts.
+const BULK_BATCH_BYTES: usize = 32 * 1024;
+/// Anti-starvation cap: flush one budgeted bulk batch after this many
+/// consecutive primary batches while bulk UI frames are waiting.
+const MAX_PRIMARY_STREAK: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BulkKind {
+    /// Coalesceable full status panel snapshots (newest supersedes older queued copy).
+    StatPanels,
+    /// Coalesceable verb list snapshots (newest supersedes older queued copy).
+    Verbs,
+    /// Ordered low-priority UI payloads (`browse`, `output`, `msg`, `font_resource`, `preload`,
+    /// and trailing `winset`/`winclone` while UI frames are queued) that keep strict relative
+    /// order with each other without blocking viewport/movement updates.
+    Ui,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Telemetry,
     Event,
+    Bulk(BulkKind),
     Full,
     Delta,
 }
@@ -131,6 +150,9 @@ pub(super) struct Message {
 #[derive(Default)]
 struct Pending {
     messages: VecDeque<(Kind, Message)>,
+    bulk: VecDeque<(BulkKind, Message)>,
+    bulk_ui: usize,
+    primary_streak: u8,
     capture: u32,
     origin: Option<Instant>,
     view_seq: u32,
@@ -141,6 +163,18 @@ struct Pending {
     in_flight_bytes: usize,
     // Consuming the notification does not repair the missing delta baseline.
     waiting_for_full: bool,
+}
+
+impl Pending {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty() && self.bulk.is_empty()
+    }
+
+    #[inline]
+    fn pending_events(&self) -> usize {
+        (self.messages.len() - self.views) + self.bulk.len()
+    }
 }
 
 pub(super) enum Next {
@@ -226,34 +260,95 @@ impl BrowserOut {
         Some(ViewStart { capture: queue.capture, origin: queue.origin?, generated: Instant::now() })
     }
 
-    pub(super) fn send_event(&self, kind:Kind, payload: Payload) -> Result<(), Payload> {
+    pub(super) fn send_event(&self, kind: Kind, payload: Payload) -> Result<(), Payload> {
+        self.send_event_ordered(kind, payload, false)
+    }
+
+    /// Enqueue a non-view event. When `follow_ui` is true (e.g. `winset`/`winclone`),
+    /// the frame stays in the primary lane when the bulk UI lane is empty, or joins
+    /// the tail of the bulk UI lane while `browse`/`output` frames are queued so
+    /// relative `browse -> winset -> output` ordering is strictly preserved.
+    pub(super) fn send_event_ordered(
+        &self,
+        kind: Kind,
+        payload: Payload,
+        follow_ui: bool,
+    ) -> Result<(), Payload> {
         let mut queue = self.pending.lock().unwrap();
-        if queue.state != State::Open { return Err(payload); }
-        if queue.messages.len() - queue.views >= MAX_PENDING_EVENTS
-            || payload.capacity() > MAX_PENDING_EVENT_BYTES - queue.event_bytes {
+        if queue.state != State::Open {
+            return Err(payload);
+        }
+        let effective_kind = if follow_ui && queue.bulk_ui > 0 {
+            Kind::Bulk(BulkKind::Ui)
+        } else {
+            kind
+        };
+        let wake = queue.is_empty();
+        if let Kind::Bulk(bulk_kind) = effective_kind {
+            if matches!(bulk_kind, BulkKind::StatPanels | BulkKind::Verbs) {
+                if let Some(idx) = queue.bulk.iter().rposition(|(k, _)| *k == bulk_kind) {
+                    let old_bytes = queue.bulk[idx].1.payload.capacity();
+                    let new_bytes = payload.capacity();
+                    if new_bytes > MAX_PENDING_EVENT_BYTES - (queue.event_bytes - old_bytes) {
+                        queue.state = State::Overloaded;
+                        drop(queue);
+                        self.thread.unpark();
+                        return Err(payload);
+                    }
+                    queue.event_bytes = queue.event_bytes - old_bytes + new_bytes;
+                    queue.bulk[idx].1 = Message { payload, view: None, moving: false };
+                    self.update_bytes(&queue);
+                    drop(queue);
+                    return Ok(());
+                }
+            }
+            if queue.pending_events() >= MAX_PENDING_EVENTS
+                || payload.capacity() > MAX_PENDING_EVENT_BYTES - queue.event_bytes
+            {
+                queue.state = State::Overloaded;
+                drop(queue);
+                self.thread.unpark();
+                return Err(payload);
+            }
+            queue.event_bytes += payload.capacity();
+            if bulk_kind == BulkKind::Ui {
+                queue.bulk_ui += 1;
+            }
+            queue.bulk.push_back((bulk_kind, Message { payload, view: None, moving: false }));
+            self.update_bytes(&queue);
+            drop(queue);
+            if wake {
+                self.thread.unpark();
+            }
+            return Ok(());
+        }
+        if queue.pending_events() >= MAX_PENDING_EVENTS
+            || payload.capacity() > MAX_PENDING_EVENT_BYTES - queue.event_bytes
+        {
             queue.state = State::Overloaded;
             drop(queue);
             self.thread.unpark();
             return Err(payload);
         }
-        let wake = queue.messages.is_empty();
         queue.event_bytes += payload.capacity();
-        queue.messages.push_back((kind, Message { payload, view: None, moving: false }));
+        queue.messages.push_back((effective_kind, Message { payload, view: None, moving: false }));
         self.update_bytes(&queue);
         drop(queue);
-        if wake { self.thread.unpark(); }
+        if wake {
+            self.thread.unpark();
+        }
         Ok(())
     }
 
     pub(super) fn send_view(&self, kind: Kind, mut text: String, start: Option<ViewStart>, moving: bool) -> Result<(), SendError<String>> {
-        if matches!(kind,Kind::Event|Kind::Telemetry) && text != CLOSE {
-            return self.send_event(kind,Payload::Text(text)).map_err(|p| SendError(p.into_text()));
+        if matches!(kind, Kind::Event | Kind::Telemetry | Kind::Bulk(_)) && text != CLOSE {
+            return self.send_event(kind, Payload::Text(text)).map_err(|p| SendError(p.into_text()));
         }
         let mut queue = self.pending.lock().unwrap();
         if queue.state != State::Open {
             return Err(SendError(text));
         }
-        let wake = queue.messages.is_empty();
+        let wake = queue.is_empty();
         if text == CLOSE {
             queue.state = State::Closing;
         } else {
@@ -280,7 +375,7 @@ impl BrowserOut {
         if queue.state != State::Open {
             return Err(SendError(bytes));
         }
-        let wake = queue.messages.is_empty();
+        let wake = queue.is_empty();
         let view = start.filter(|s| s.capture==queue.capture).and_then(|start| {
             let seq = u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?);
             Some(Box::new(ViewStamp { seq, start, enqueued: Instant::now() }))
@@ -351,27 +446,65 @@ impl BrowserOut {
     pub(super) fn next_batch(&self, batch: &mut Vec<Message>, limit: usize) -> Next {
         let mut queue = self.pending.lock().unwrap();
         debug_assert!(batch.is_empty() && limit > 0 && queue.in_flight_bytes == 0);
-        if queue.messages.is_empty() {
+        if queue.is_empty() {
             return match queue.state {
                 State::Open => Next::Idle,
                 state => Next::Close { overloaded: state == State::Overloaded },
             };
         }
-        // Keep a single large frame on its own. All selected messages remain
-        // in flight for telemetry and resync until the socket flush completes.
-        while batch.len() < limit {
-            let Some((_, next)) = queue.messages.front() else { break };
-            if !batch.is_empty() && queue.in_flight_bytes + next.payload.capacity() > 128 * 1024 { break; }
-            let (kind, message) = queue.messages.pop_front().unwrap();
-            let bytes = message.payload.capacity();
-            if matches!(kind,Kind::Event|Kind::Telemetry) {
-                queue.event_bytes -= bytes;
+        // Serve primary views and urgent/ordered gameplay events ahead of bulk UI
+        // bursts (`browse`/`output`/`statpanels`/`verbs`), while guaranteeing forward
+        // progress for bulk UI after `MAX_PRIMARY_STREAK` consecutive primary batches.
+        let prefer_bulk = queue.messages.is_empty()
+            || (!queue.bulk.is_empty() && queue.primary_streak >= MAX_PRIMARY_STREAK);
+        if prefer_bulk {
+            queue.primary_streak = 0;
+            let byte_cap = if queue.messages.is_empty() {
+                128 * 1024
             } else {
-                queue.view_bytes -= bytes;
-                queue.views -= 1;
+                BULK_BATCH_BYTES
+            };
+            while batch.len() < limit {
+                let Some((_, next)) = queue.bulk.front() else { break };
+                if !batch.is_empty() && queue.in_flight_bytes + next.payload.capacity() > byte_cap {
+                    break;
+                }
+                let (bulk_kind, message) = queue.bulk.pop_front().unwrap();
+                if bulk_kind == BulkKind::Ui {
+                    queue.bulk_ui -= 1;
+                }
+                let bytes = message.payload.capacity();
+                queue.event_bytes -= bytes;
+                queue.in_flight_bytes += bytes;
+                batch.push(message);
+                // When primary views/events are waiting, slice bulk traffic tightly
+                // so movement frames can overtake large HTML/UI bursts immediately.
+                if !queue.messages.is_empty() && queue.in_flight_bytes >= BULK_BATCH_BYTES {
+                    break;
+                }
             }
-            queue.in_flight_bytes += bytes;
-            batch.push(message);
+        } else {
+            if !queue.bulk.is_empty() {
+                queue.primary_streak = queue.primary_streak.saturating_add(1);
+            } else {
+                queue.primary_streak = 0;
+            }
+            // Keep a single large frame on its own. All selected messages remain
+            // in flight for telemetry and resync until the socket flush completes.
+            while batch.len() < limit {
+                let Some((_, next)) = queue.messages.front() else { break };
+                if !batch.is_empty() && queue.in_flight_bytes + next.payload.capacity() > 128 * 1024 { break; }
+                let (kind, message) = queue.messages.pop_front().unwrap();
+                let bytes = message.payload.capacity();
+                if matches!(kind, Kind::Event | Kind::Telemetry | Kind::Bulk(_)) {
+                    queue.event_bytes -= bytes;
+                } else {
+                    queue.view_bytes -= bytes;
+                    queue.views -= 1;
+                }
+                queue.in_flight_bytes += bytes;
+                batch.push(message);
+            }
         }
         self.update_bytes(&queue);
         Next::Ready

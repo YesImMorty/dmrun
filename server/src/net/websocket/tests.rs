@@ -477,3 +477,70 @@ fn telemetry_does_not_pin_views_or_starve_recovery() {
     assert_eq!(drain_one(&writer), r#"{"t":"server_stats"}"#);
     assert_eq!(drain_one(&writer), "baseline");
 }
+
+#[test]
+fn views_overtake_bulk_ui_flood_and_coalesce_statpanels_verbs() {
+    let (writer, out) = paused_out();
+    let browse = r#"{"t":"browse","options":"window=tgui","html":"<b>hello</b>"}"#;
+    let winset_after = r#"{"t":"winset","control":"tgui","params":"is-visible=true"}"#;
+    let output_after = r#"{"t":"output","control":"tgui:update","text":"{}"}"#;
+    let stat_old = r#"{"t":"statpanels","active":"Status","panels":[{"name":"old"}]}"#;
+    let stat_new = r#"{"t":"statpanels","active":"Status","panels":[{"name":"new"}]}"#;
+    let verbs_old = r#"{"t":"verbs","list":["a"]}"#;
+    let verbs_new = r#"{"t":"verbs","list":["b","c"]}"#;
+    let view = r#"{"t":"view","frame":1}"#;
+    let delta = r#"{"t":"vdelta","frame":2}"#;
+
+    // Enqueue a join-time UI flood first, then viewport updates.
+    out.send(browse.into()).unwrap();
+    out.send(winset_after.into()).unwrap();
+    out.send(output_after.into()).unwrap();
+    out.send(stat_old.into()).unwrap();
+    out.send(verbs_old.into()).unwrap();
+    out.send(stat_new.into()).unwrap();
+    out.send(verbs_new.into()).unwrap();
+    out.send(view.into()).unwrap();
+    out.send(delta.into()).unwrap();
+
+    // Primary lane (views) overtakes bulk UI immediately.
+    assert_eq!(drain_one(&writer), view);
+    assert_eq!(drain_one(&writer), delta);
+
+    // Bulk lane preserves browse -> winset -> output order and coalesces statpanels/verbs.
+    assert_eq!(drain_one(&writer), browse);
+    assert_eq!(drain_one(&writer), winset_after);
+    assert_eq!(drain_one(&writer), output_after);
+    assert_eq!(drain_one(&writer), stat_new);
+    assert_eq!(drain_one(&writer), verbs_new);
+    assert!(matches!(writer.next_batch(&mut Vec::new(), 1), Next::Idle));
+    assert_eq!(out.telemetry().queued_bytes, 0);
+}
+
+#[test]
+fn bulk_ui_lane_makes_progress_under_sustained_views_and_slices_batches() {
+    let (writer, out) = paused_out();
+    let big_a = format!(r#"{{"t":"browse","html":"{}"}}"#, "a".repeat(20 * 1024));
+    let big_b = format!(r#"{{"t":"browse","html":"{}"}}"#, "b".repeat(20 * 1024));
+    out.send(big_a.clone()).unwrap();
+    out.send(big_b.clone()).unwrap();
+
+    // Two primary batches run first, then anti-starvation yields one <= 32 KiB bulk slice.
+    out.send(r#"{"t":"view","frame":1}"#.into()).unwrap();
+    assert_eq!(drain_one(&writer), r#"{"t":"view","frame":1}"#);
+    out.send(r#"{"t":"view","frame":2}"#.into()).unwrap();
+    assert_eq!(drain_one(&writer), r#"{"t":"view","frame":2}"#);
+    out.send(r#"{"t":"view","frame":3}"#.into()).unwrap();
+
+    let mut batch = Vec::new();
+    assert!(matches!(writer.next_batch(&mut batch, 16), Next::Ready));
+    // Only the first 20 KiB browse fits in the 32 KiB bulk slice while view #3 is waiting.
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].payload.as_text(), big_a);
+    batch.clear();
+    writer.finish_write();
+
+    // View #3 immediately runs next, before the second 20 KiB browse.
+    assert_eq!(drain_one(&writer), r#"{"t":"view","frame":3}"#);
+    assert_eq!(drain_one(&writer), big_b);
+    assert!(matches!(writer.next_batch(&mut Vec::new(), 1), Next::Idle));
+}

@@ -11,7 +11,8 @@ import { reloadGamePage } from './exit-confirmation.js';
 import { installCustomSelectObserver } from './custom-select.js';
 import { startAuth } from './auth.js';
 import {
-  backingSize, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, type MapSize,
+  backingSize, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, reconstructsWorldPixels,
+  type MapSize,
 } from './graphics-quality.js';
 import { serverPath } from './server-path.js';
 import { binaryFallback, inflateFrame, rawInflater, socketUrl, SocketDecoder } from './socket.js';
@@ -405,6 +406,11 @@ class Game extends InGameShellController {
   private hoverPoint?: Pick<MouseEvent, 'clientX' | 'clientY' | 'shiftKey' | 'ctrlKey' | 'altKey'>;
   private hoverGeometryChanged = false;
   private lastAutoHoverAt = -Infinity;
+  private performanceMeterActive = false;
+  private lastDustTick = -1;
+  private webglSlowStreak = 0;
+  private webglFastStreak = 0;
+  private webglAdaptiveFast = false;
   lastPipelineAssets = -1;
   private frameIndices = new Int32Array(0);
   /** Unsupported sprite-filter types already reported to the console. */
@@ -2935,9 +2941,31 @@ class Game extends InGameShellController {
         v.cy * TILE - this.snapPixel(this.cameraOffset[1],1) - this.cameraPhase[1]);
     }
     this.devtools.recordFrame(now, drawMs ?? 0, drawMs !== undefined, backend, this.ops.length, this.emitters.size, this.maptexts.length);
-    if ((this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden) {
+    if (drawMs !== undefined && backend === 'webgl') {
+      if (drawMs > 28) {
+        this.webglSlowStreak++;
+        this.webglFastStreak = 0;
+        if (this.webglSlowStreak >= 8) this.webglAdaptiveFast = true;
+      } else if (drawMs < 14) {
+        this.webglSlowStreak = 0;
+        if (this.webglAdaptiveFast && ++this.webglFastStreak >= 30) {
+          this.webglAdaptiveFast = false;
+          this.webglFastStreak = 0;
+        }
+      } else {
+        this.webglSlowStreak = Math.max(0, this.webglSlowStreak - 1);
+      }
+    }
+    const wantMeter = (this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden;
+    if (wantMeter) {
+      if (!this.performanceMeterActive) {
+        this.performanceMeter.reset(now);
+        this.performanceMeterActive = true;
+      }
       const sample = this.performanceMeter.frame(now, drawMs);
       if (sample) setPerformanceSample(sample);
+    } else {
+      this.performanceMeterActive = false;
     }
   }
 
@@ -3035,10 +3063,19 @@ class Game extends InGameShellController {
       (!this.canvas.dataset.renderer || this.canvas.dataset.renderer === this.gpu.kind)
       ? this.physicalCameraRelay() : undefined;
     this.cameraPhase = this.phaseRelay ? this.sampleCameraPhase() : [0, 0];
-    // A visible eye must be rasterized separately from the camera, even on
-    // reconstructed world planes. Detached observers can reuse the relay.
-    this.rasterScale = this.physicalCamera && !this.phaseRelay && this.gpu && v.pipeline && this.gpuMode !== 'canvas'
-      ? [Math.max(1,this.presentationSize.width / this.canvas.width), Math.max(1,this.presentationSize.height / this.canvas.height)] : [1,1];
+    // A visible eye must be rasterized separately from the camera on discrete/WebGPU
+    // devices. Skip supersampled physical world planes on Performance preset, pixel
+    // reconstruction upscalers (sharp-bilinear/xbr-lite need native texels), and
+    // non-discrete WebGL2 adapters (e.g. Intel UHD iGPUs) where 10x FBO fillrate
+    // collapses frame rate.
+    const q = this.settings.quality;
+    const allowPhysicalRaster = this.physicalCamera && !this.phaseRelay && !!this.gpu && v.pipeline && this.gpuMode !== 'canvas'
+      && q.preset !== 'performance' && !q.reducePlaneFilters && !reconstructsWorldPixels(q)
+      && (this.gpu.kind !== 'webgl' || (this.gpu.gpuInfo?.tier === 'discrete' && !this.webglAdaptiveFast));
+    this.rasterScale = allowPhysicalRaster
+      ? [Math.min(2, Math.max(1, this.presentationSize.width / this.canvas.width)),
+        Math.min(2, Math.max(1, this.presentationSize.height / this.canvas.height))]
+      : [1, 1];
     const moved = this.frameMotion.sample(v, this.cameraOffset, this.glides, now, this.cameraPhase, this.rasterScale);
     const cameraAt = movement && !document.hidden ? performance.now() : undefined;
     if (movement && cameraAt !== undefined) {
@@ -3086,13 +3123,19 @@ class Game extends InGameShellController {
     }
     this.hoverGeometryChanged = false;
     if (timing) timing.hoverMs = performance.now() - stageAt;
-    const driftingDust = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality,v.lights);
+    const hasDustBeams = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality, v.lights);
+    // When stationary, pace drifting dust motes to ~15 Hz (and skip under WebGL2 slow-frame guard)
+    // instead of forcing full-screen post-processing at 60-144 Hz while standing still.
+    const dustTick = hasDustBeams ? Math.floor(now / 66) : -1;
+    const driftingDust = !!(hasDustBeams && !(this.gpu?.kind === 'webgl' && this.webglAdaptiveFast)
+      && (spritesChanged || maptextChanged || dustTick !== this.lastDustTick));
     if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust) {
       this.frameDecision = this.gliding(now) ? 'between-pixels' :
         this.input?.directionHeld ? 'awaiting-step' : 'stationary';
       this.recordFrame(now, activeBackend);
       return;
     }
+    if (driftingDust) this.lastDustTick = dustTick;
     this.frameDecision = moved ? 'motion' : 'scene';
     this.frameMotion.submitted();
     this.lastPipelineOps = this.ops;
@@ -4255,7 +4298,7 @@ class Game extends InGameShellController {
               color = { matrix: matrices.length === 1 ? matrices[0] : undefined, needsRaw: op.colors.some(Array.isArray) };
               this.leafColors.set(op.colors, color);
             }
-            if (color.needsRaw) requestRawPixels(ic.img);
+            if (color.needsRaw && !this.atlasPrefetch.hasPending()) requestRawPixels(ic.img);
             spriteMatrix = color.matrix;
           }
           const frameRegion = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, spriteMatrix ? NO_COLORS : op.colors, op.icon);
@@ -4833,7 +4876,7 @@ class Game extends InGameShellController {
         }
         const ic = icon(op.icon), state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
         if (!ic || !state) { spriteImages.set(name, null); return null; }
-        if (op.colors.some(Array.isArray)) requestRawPixels(ic.img);
+        if (op.colors.some(Array.isArray) && !this.atlasPrefetch.hasPending()) requestRawPixels(ic.img);
         const { w: sw, h: sh, cols } = ic.meta, frame = opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
         const region = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, op.colors, op.icon);
         if (!region) return null;
@@ -4849,6 +4892,7 @@ class Game extends InGameShellController {
         transform: [w,h,this.snapPixel(this.cameraOffset[0],0),this.snapPixel(this.cameraOffset[1],1)]
       } : undefined;
       this.gpuGraph!.physicalMotion = this.rasterScale.some(s => s > 1);
+      this.gpuGraph!.setAdaptiveFast(gpu.kind === 'webgl' && this.webglAdaptiveFast);
       if ((gpuFogActive || quality.smoothLighting || quality.gi2d || quality.volumetric) && curView) {
         const cols = 2 * curView.rx + 1, rows = 2 * curView.ry + 1;
         const nextFogKey = `${cols}x${rows}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}`;

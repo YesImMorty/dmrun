@@ -11,6 +11,7 @@
   glib,
   glib-networking,
   gsettings-desktop-schemas,
+  gst_all_1,
   cairo,
   gdk-pixbuf,
   pango,
@@ -58,6 +59,16 @@ let
     bubblewrap
     xdg-dbus-proxy
   ];
+
+  gstPlugins = lib.optionals enableWebview [
+    gst_all_1.gstreamer
+    gst_all_1.gst-plugins-base
+    gst_all_1.gst-plugins-good
+    gst_all_1.gst-plugins-bad
+    gst_all_1.gst-libav
+  ];
+
+  gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins;
 in
 rustPlatform.buildRustPackage {
   pname = "dmrun-client";
@@ -113,6 +124,7 @@ rustPlatform.buildRustPackage {
       pango
       atk
     ]
+    ++ gstPlugins
     ++ lib.optional enableAudio alsa-lib;
 
   postInstall = ''
@@ -184,7 +196,10 @@ rustPlatform.buildRustPackage {
       --set-default DMRUN_STUDIO_WEB_DIR "$out/share/dmrun-client/studio/dist"
     )
     ${lib.optionalString enableWebview ''
-      wrapperArgs+=("''${gappsWrapperArgs[@]}")
+      wrapperArgs+=(
+        "''${gappsWrapperArgs[@]}"
+        --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}"
+      )
     ''}
     ${lib.optionalString (dmrunEngine != null) ''
       wrapperArgs+=(--set-default DMRUN_BIN "${lib.getExe dmrunEngine}")

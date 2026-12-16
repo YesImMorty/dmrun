@@ -398,6 +398,9 @@ export class GLPlaneGraph {
   lighting?: import('./gpu-types.js').LightingFrame;
   physicalMotion = false;
   walls?: import('./gpu-types.js').WallGrid;
+  setAdaptiveFast(enabled: boolean): void {
+    this.ultra.adaptiveFast = enabled;
+  }
   private packedLights = new Set<GPUSurface>();
   private lightInputs = new Map<number, GPUSurface>();
   private emissivePlanes = new Set<number>();
@@ -1132,18 +1135,29 @@ export class GLPlaneGraph {
     const scaled = this.quality.resolutionScale !== 'auto-integer' && !!display;
     const outputSize = worldBackingSize({ width: this.width, height: this.height }, display, this.quality.resolutionScale);
     const physical = { width: Math.max(this.width, display?.width ?? 0), height: Math.max(this.height, display?.height ?? 0) };
-    const worldSize = this.physicalMotion && this.quality.resolutionScale==='auto-integer' ? physical : outputSize;
+    const motionDensity = {
+      width: Math.min(physical.width, this.width * 2),
+      height: Math.min(physical.height, this.height * 2),
+    };
+    const worldSize = this.physicalMotion && this.quality.resolutionScale==='auto-integer' ? motionDensity : outputSize;
     const planeSize: PlaneSize = id => ({ width: byId.get(id)?.width ?? this.width, height: byId.get(id)?.height ?? this.height });
     const backing = (id: number): MapSize => {
       const { width, height } = planeSize(id);
       const plane = byId.get(id);
+      // Lighting, mask, emissive, and specular data planes never benefit from
+      // supersampling to display resolution and run heavy spatial passes.
+      const dataPlane = !!plane?.lighting || this.emissivePlanes.has(id) || this.specularMaskPlanes.has(id)
+        || /mask|light|emissive|shadow|ambient|specular/i.test(plane?.target ?? '');
       // Synthetic sprite and displacement inputs retain their authored texel size.
       let density: MapSize | undefined;
-      if (plane?.hiDpi || plane?.displayBacking || (this.physicalMotion && (this.quality.resolutionScale==='auto-integer' || reconstruct || this.quality.resolutionScale==='100%') &&
-          (plane?.width === undefined || (this.padded.has(id) && width >= this.width && height >= this.height)))) density = physical;
-      else if (scaled && plane?.width === undefined && plane?.height === undefined) {
+      if (plane?.hiDpi || plane?.displayBacking) density = physical;
+      else if (this.physicalMotion && !dataPlane && !reconstruct
+        && (this.quality.resolutionScale === 'auto-integer' || this.quality.resolutionScale === '100%')
+        && (plane?.width === undefined || (this.padded.has(id) && width >= this.width && height >= this.height))) {
+        density = motionDensity;
+      } else if (scaled && plane?.width === undefined && plane?.height === undefined) {
         if (plane?.overlay) density = display;
-        else if (!reconstruct) density = worldSize;
+        else if (!reconstruct && !dataPlane) density = worldSize;
       }
       return density ? {
         width: Math.max(1, Math.round(width * density.width / this.width)),
@@ -1184,8 +1198,9 @@ export class GLPlaneGraph {
       if (!output) { output = this.takeFor(pw, ph); this.gpu.clear(output); owned = true; }
       const filters: GPUPlaneFilter[] = plane.color ? [{ type: 'color', matrix: plane.color }, ...(plane.filters ?? [])] : [...(plane.filters ?? [])];
       if (filters.length) {
+        const logicalPlane = !plane.hiDpi && ((plane.width === undefined && plane.height === undefined) || this.padded.has(id));
         const filtered = this.applyFilters(output, owned, filters, true, renderPlane, filterIcon, planeSize, sx, sy,
-          !plane.hiDpi && plane.width === undefined && plane.height === undefined, !plane.overlay, id);
+          logicalPlane, !plane.overlay, id);
         output = filtered.surface; owned = filtered.owned;
       }
       if (plane.transform) {

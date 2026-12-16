@@ -22,8 +22,8 @@ use webkit2gtk::{
     ContextMenuAction, ContextMenuExt, ContextMenuItemExt, HardwareAccelerationPolicy,
     HitTestResultExt, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt,
     PolicyDecisionExt, PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt,
-    SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebView, WebViewExt,
-    WebsiteDataManager,
+    SettingsExt, URIRequestExt, URIResponseExt, WebContext, WebProcessTerminationReason, WebView,
+    WebViewExt, WebsiteDataManager,
 };
 
 use super::{
@@ -126,6 +126,67 @@ pub(crate) fn resolve_webkit_hw_accel_policy(
     }
 }
 
+/// Check whether GStreamer audio sink plugins (`autoaudiosink` / `pulseaudio` / `alsa` /
+/// `pipewire`) are discoverable by WebKitGTK on this host.
+///
+/// WebKitGTK 2.54+ calls `abort()` (`SIGABRT`) inside
+/// `WebCore::MediaPlayerPrivateGStreamer::createAudioSink()` whenever an `<audio>` / `<video>`
+/// element loads without any GStreamer audio sink plugin in `GST_PLUGIN_SYSTEM_PATH_1_0` or
+/// standard system library directories. When none are installed (e.g. minimal Linux distros
+/// or unwrapped binaries), disabling WebKit's native `<audio>`/`<video>` backend prevents the
+/// entire `WebKitWebProcess` from crashing on TGUI click sounds (e.g. `escape_menu`).
+pub(crate) fn has_gstreamer_audio_sink() -> bool {
+    const AUDIO_SINK_LIBS: &[&str] = &[
+        "libgstautodetect.so",
+        "libgstpulseaudio.so",
+        "libgstalsa.so",
+        "libgstpipewire.so",
+    ];
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for key in [
+        "GST_PLUGIN_SYSTEM_PATH_1_0",
+        "GST_PLUGIN_PATH_1_0",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_PATH",
+    ] {
+        if let Some(raw) = std::env::var_os(key) {
+            dirs.extend(std::env::split_paths(&raw));
+        }
+    }
+    for std_dir in [
+        "/usr/lib/gstreamer-1.0",
+        "/usr/lib64/gstreamer-1.0",
+        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+        "/run/current-system/sw/lib/gstreamer-1.0",
+    ] {
+        dirs.push(std::path::PathBuf::from(std_dir));
+    }
+    dirs.into_iter().any(|dir| {
+        AUDIO_SINK_LIBS
+            .iter()
+            .any(|lib| dir.join(lib).is_file())
+    })
+}
+
+/// Apply safe media settings to a WebKitGTK `WebView`, preventing `SIGABRT` inside
+/// `MediaPlayerPrivateGStreamer::createAudioSink()` when GStreamer audio sinks are absent.
+pub(crate) fn apply_webkit_safe_media_settings(webview: &WebView) {
+    let force_enable = std::env::var("DMRUN_WEBKIT_ENABLE_MEDIA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !force_enable && !has_gstreamer_audio_sink() {
+        if let Some(settings) = WebViewExt::settings(webview) {
+            settings.set_enable_media(false);
+            tracing::warn!(
+                "No GStreamer audio sink plugins found; disabled WebKitGTK HTMLMediaElement \
+                 to prevent SIGABRT in MediaPlayerPrivateGStreamer::createAudioSink \
+                 (set DMRUN_WEBKIT_ENABLE_MEDIA=1 to override)"
+            );
+        }
+    }
+}
+
 /// Apply the resolved WebKitGTK `HardwareAccelerationPolicy` and WebGL/WebGL2 setting
 /// to a `WebView`, respecting any `DMRUN_WEBKIT_HW_ACCEL` environment override.
 pub fn apply_webkit_hw_accel_settings(webview: &WebView, transparent: bool) {
@@ -137,6 +198,7 @@ pub fn apply_webkit_hw_accel_settings(webview: &WebView, transparent: bool) {
         settings.set_enable_webgl(hw_policy != HardwareAccelerationPolicy::Never);
         settings.set_hardware_acceleration_policy(hw_policy);
     }
+    apply_webkit_safe_media_settings(webview);
 }
 
 fn copy_bgra_rows(w: u32, h: u32, padded: u32, src: &[u8], stride: usize, dst: &mut [u8]) {
@@ -916,6 +978,59 @@ impl LinuxGtkOverlayHost {
             false
         });
 
+        // Auto-recover if WebKitWebProcess crashes (e.g. driver / GStreamer / OOM) so the
+        // game window never stays permanently frozen on a dead UI overlay.
+        let inner_term = Rc::clone(&inner);
+        let recovery_url = config.initial_url.clone();
+        let crash_times: Rc<RefCell<VecDeque<Instant>>> = Rc::new(RefCell::new(VecDeque::new()));
+        webview.connect_web_process_terminated(move |wv, reason| {
+            let label = match reason {
+                WebProcessTerminationReason::Crashed => "crashed",
+                WebProcessTerminationReason::ExceededMemoryLimit => "exceeded_memory_limit",
+                WebProcessTerminationReason::TerminatedByApi => "terminated_by_api",
+                _ => "unknown",
+            };
+            tracing::error!("WebKitGTK WebProcess terminated (reason={label})");
+            inner_term
+                .borrow_mut()
+                .events
+                .push_back(NativeWebViewEvent::Error(format!(
+                    "WebKitWebProcess terminated ({label}); reloading UI overlay"
+                )));
+            if matches!(reason, WebProcessTerminationReason::TerminatedByApi) {
+                return;
+            }
+            let now = Instant::now();
+            let mut times = crash_times.borrow_mut();
+            while times
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(60))
+            {
+                times.pop_front();
+            }
+            if times.len() >= 6 {
+                tracing::error!(
+                    "WebKitGTK WebProcess crashed {} times within 60s; pausing auto-reload",
+                    times.len()
+                );
+                return;
+            }
+            times.push_back(now);
+            let delay_ms = (250u64 * times.len() as u64).min(1500);
+            drop(times);
+
+            let wv_clone = wv.clone();
+            let url_clone = recovery_url.clone().or_else(|| wv.uri().map(|u| u.to_string()));
+            gtk::glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                if let Some(url) = url_clone {
+                    tracing::warn!("Auto-reloading WebKitGTK overlay UI after crash: {url}");
+                    wv_clone.load_uri(&url);
+                } else {
+                    wv_clone.reload();
+                }
+            });
+        });
+
         let inner_btn = Rc::clone(&inner);
         webview.connect_button_press_event(move |_wv, ev| {
             if matches!(ev.button(), 8 | 9) {
@@ -1145,6 +1260,7 @@ pub fn harden_webkit_webview(webview: &WebView, enable_devtools: bool) {
         settings.set_enable_page_cache(false);
         settings.set_enable_hyperlink_auditing(false);
     }
+    apply_webkit_safe_media_settings(webview);
 
     // Allowlist editing context menu items only on editable fields or active text selections
     // (plus InspectElement when DevTools is enabled); suppress everywhere else.

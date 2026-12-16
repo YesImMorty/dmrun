@@ -147,14 +147,14 @@ float coneTrace(vec2 start, vec2 dir, float dist, float bulb, float tile) {
     if (dot(normal, dir) <= 0.0) { return 0.0; }
     t = 1.5;
   }
-  for (int j = 0; j < 64; j++) {
+  for (int j = 0; j < 36; j++) {
     if (t >= dist - 0.5) { break; }
     vec2 p = start + t * dir;
     if (any(lessThan(p,vec2(0.0))) || any(greaterThanEqual(p,srcSize()))) { break; }
     float d = sdf(p);
     if (d <= 0.0) { return 0.0; }
     vis = min(vis, clamp(dist * d / (t * max(0.05,bulb)), 0.0, 1.0));
-    t += clamp(d,0.45,tile * 0.75);
+    t += clamp(d, 0.5, tile * 0.85);
   }
   return vis;
 }
@@ -210,34 +210,43 @@ vec4 transport(vec2 uv, int flags) {
   vec2 dims = srcSize();
   vec2 origin = uv * dims;
   if ((flags & 1) == 0 || sampleSrc(uv).a > 0.35) { return vec4(0.0,0.0,0.0,1.0); }
+  bool fast = (flags & 4) != 0;
+  int rayCount = fast ? 8 : 16;
+  int maxSteps = fast ? 16 : 24;
+  float rayWeight = fast ? 0.125 : 0.0625;
+  float rotC = fast ? 0.70710678 : 0.92387953;
+  float rotS = fast ? 0.70710678 : 0.38268343;
   float tile = max(pixelScale.x, 1.0);
+  float maxRange = (fast ? 8.0 : 9.0) * tile;
   vec3 flux = vec3(0.0);
   float contact = 0.0;
-  float angle = noise(floor(uv * wallTransform.xy + wallTransform.zw)) * 0.39269908;
+  float angle = noise(floor(uv * wallTransform.xy + wallTransform.zw)) * (fast ? 0.78539816 : 0.39269908);
   vec2 dir = vec2(cos(angle),sin(angle));
   for (int ray = 0; ray < 16; ray++) {
+    if (ray >= rayCount) { break; }
     float travel = 0.75;
     float transmittance = 1.0;
-    for (int j = 0; j < 32; j++) {
+    for (int j = 0; j < 24; j++) {
+      if (j >= maxSteps) { break; }
       vec2 pos = origin + dir * travel;
-      if (travel > 9.0 * tile || pos.x < 0.0 || pos.y < 0.0 || pos.x >= dims.x || pos.y >= dims.y) { break; }
+      if (travel > maxRange || pos.x < 0.0 || pos.y < 0.0 || pos.x >= dims.x || pos.y >= dims.y) { break; }
       vec2 site = unpackSeed(loadAux(ivec2(pos)));
       float distanceToWall = tile;
       if (site.x >= 0.0) { distanceToWall = length(pos - site - 0.5) - 0.707107; }
       vec4 tap = loadSrc(ivec2(pos));
       if (distanceToWall <= 0.0 || tap.a > 0.35) {
-        contact += (1.0 - smoothstep(0.0, 1.35, travel / tile)) * 0.0625;
+        contact += (1.0 - smoothstep(0.0, 1.35, travel / tile)) * rayWeight;
         break;
       }
-      float stride = min(clamp(distanceToWall, 0.5, tile * 0.5), 9.0 * tile - travel);
+      float stride = min(clamp(distanceToWall, 0.55, tile * (fast ? 0.65 : 0.5)), maxRange - travel);
       float alpha = 1.0 - exp(-peak(tap.rgb) * (stride / tile) * 4.0);
       float t = travel / tile;
-      flux += tap.rgb * (transmittance * alpha * 0.0625 / (1.0 + t * 0.28 + t * t * 0.06));
+      flux += tap.rgb * (transmittance * alpha * rayWeight / (1.0 + t * 0.28 + t * t * 0.06));
       transmittance *= (1.0 - alpha);
-      if (stride <= 0.0) { break; }
+      if (stride <= 0.0 || transmittance < 0.03) { break; }
       travel += stride;
     }
-    dir = dir * 0.92387953 + vec2(-dir.y,dir.x) * 0.38268343;
+    dir = dir * rotC + vec2(-dir.y,dir.x) * rotS;
   }
   return vec4(flux, 1.0 - contact);
 }

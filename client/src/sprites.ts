@@ -885,8 +885,17 @@ export class SceneAtlasPrefetch {
       this.readyRevision = revision;
       this.ready = new WeakSet();
     }
-    const missing = new Set<string>();
-    const collect = (app: App) => {
+    // Fetch icons in visual priority order: HUD + player/eye + inner 7x7 first,
+    // mid 13x13 second, outer viewport last so the player sees their immediate
+    // surroundings and controls first during initial join.
+    const tiers: [Set<string>, Set<string>, Set<string>, Set<string>] = [
+      new Set(),
+      new Set(),
+      new Set(),
+      new Set(),
+    ];
+    const seen = new Set<string>();
+    const collect = (app: App, tier: number) => {
       if (this.ready.has(app)) return;
       let paths = this.paths.get(app);
       if (!paths) {
@@ -896,14 +905,35 @@ export class SceneAtlasPrefetch {
       let ready = true;
       for (const path of paths) {
         if (!waitingForIcon(path)) continue;
-        missing.add(path);
         ready = false;
+        if (seen.has(path)) continue;
+        seen.add(path);
+        tiers[tier].add(path);
       }
       if (ready) this.ready.add(app);
     };
-    for (const row of view.atoms) collect(row[5]);
-    for (const row of view.screen) collect(row[3]);
-    return [...missing];
+    const eyeId = view.eyeId ?? view.mobId;
+    for (const row of view.screen) collect(row[3], 0);
+    const cx = view.cx ?? 0, cy = view.cy ?? 0;
+    for (const row of view.atoms) {
+      if (eyeId !== undefined && row[0] === eyeId) {
+        collect(row[5], 0);
+        continue;
+      }
+      const dist = Math.max(Math.abs((row[1] ?? cx) - cx), Math.abs((row[2] ?? cy) - cy));
+      collect(row[5], dist <= 3 ? 1 : dist <= 6 ? 2 : 3);
+    }
+    const ordered: string[] = [];
+    for (const bucket of tiers) {
+      const sorted = [...bucket].sort();
+      for (const path of sorted) ordered.push(path);
+    }
+    return ordered;
+  }
+
+  hasPending(): boolean {
+    for (const path of this.pending) if (!waitingForIcon(path)) this.pending.delete(path);
+    return this.pending.size > 0;
   }
 
   update(view: ViewMsg, now: number, walking: boolean, warped = false) {
@@ -923,7 +953,7 @@ export class SceneAtlasPrefetch {
       return;
     }
     if (missing.length) this.pending = new Set(missing);
-    for (const path of missing.sort()) icon(path);
+    for (const path of missing) icon(path);
   }
 
   burstUploads(now: number, walking: boolean): boolean {

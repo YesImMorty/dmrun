@@ -1329,3 +1329,70 @@ test('dust reuses the direct shadow texture and never retraces cached lighting',
   assert.deepEqual(passes[0].transform,[160,160,312,624]);
   ultra.dispose();
 });
+
+test('WebGL2 Ultra fast mode caps GI field resolution, skips 3rd bilateral pass, and honors fast flag in GLSL', async () => {
+  const { UltraWorld } = await import('../dist/ultra-pipeline.js');
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const { postFragmentGLSL } = await import('../dist/ultra-glsl.js');
+  const glsl = postFragmentGLSL('transport');
+  assert.ok(glsl.includes('bool fast = (flags & 4) != 0;'), 'transport GLSL must honor fast bit');
+
+  const gpu = backend();
+  gpu.kind = 'webgl';
+  const passes = [];
+  gpu.post = (target, src, aux, pass, flags) => passes.push({ target, pass, flags });
+  const ultra = new UltraWorld(gpu);
+  const world = surface(1600, 1600), light = surface(544, 544);
+  const quality = qualityPreset('ultra');
+
+  ultra.beginFrame();
+  ultra.shade(surface(1600, 1600), world, light, quality);
+  assert.ok(passes[0].target.width <= 256 && passes[0].target.height <= 256, `expected <=256 fast WebGL2 field, got ${passes[0].target.width}x${passes[0].target.height}`);
+  assert.deepEqual(passes.filter(p => p.pass === PostPass.Bilateral).map(p => p.flags), [1, 2]);
+
+  passes.length = 0;
+  ultra.adaptiveFast = true;
+  ultra.beginFrame();
+  ultra.shade(surface(1600, 1600), world, light, quality);
+  assert.ok(passes[0].target.width <= 192 && passes[0].target.height <= 192, `expected <=192 adaptiveFast WebGL2 field, got ${passes[0].target.width}x${passes[0].target.height}`);
+  assert.deepEqual(passes.filter(p => p.pass === PostPass.Bilateral).map(p => p.flags), [1]);
+  ultra.dispose();
+});
+
+test('physicalMotion keeps lighting/mask data planes logical and caps world backing at 2x', async () => {
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  gpu.color = () => {};
+  const graph = new GLPlaneGraph(gpu, 480, 480, undefined, undefined, qualityPreset('original'));
+  graph.physicalMotion = true;
+  const planes = [
+    { id: 0, revision: 1, world: true, target: 'world', operations: [] },
+    { id: 1, revision: 2, lighting: true, target: 'lighting_plane', operations: [] },
+    { id: 2, revision: 3, target: 'RENDER_PLANE_EMISSIVE', operations: [] },
+    { id: 3, revision: 4, overlay: true, hiDpi: true, operations: [] },
+  ];
+  const res = graph.tryRender(planes, undefined, { width: 1920, height: 1920 });
+  assert.ok(res.ok);
+  assert.deepEqual([graph.cache.get(0).surface.width, graph.cache.get(0).surface.height], [960, 960]);
+  assert.deepEqual([graph.cache.get(1).surface.width, graph.cache.get(1).surface.height], [480, 480]);
+  assert.deepEqual([graph.cache.get(2).surface.width, graph.cache.get(2).surface.height], [480, 480]);
+  assert.deepEqual([graph.cache.get(3).surface.width, graph.cache.get(3).surface.height], [1920, 1920]);
+  graph.dispose();
+});
+
+test('GLTextures burst uploads enforce pixel cap to prevent cold-join frame freezes', t => {
+  class Atlas { naturalWidth = 512; naturalHeight = 512; }
+  const previous = globalThis.HTMLImageElement;
+  globalThis.HTMLImageElement = Atlas;
+  t.after(() => { globalThis.HTMLImageElement = previous; });
+  const gpu = backend(), textures = new GLTextures(gpu);
+  textures.beginFrame(true);
+  let uploaded = 0;
+  for (let i = 0; i < 20; i++) {
+    if (textures.frame(new Atlas(), null, 0, 0, 32, 32, [], `cold-${i}.dmi`)) uploaded++;
+  }
+  textures.endFrame();
+  assert.ok(uploaded >= 1 && uploaded <= 8, `expected bounded burst upload count in 1..8, got ${uploaded}`);
+  textures.dispose();
+});
