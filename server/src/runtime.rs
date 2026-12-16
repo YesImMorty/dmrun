@@ -848,14 +848,14 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                         && has_async_jobs
                         && !continuing
                         && tick_work < FAST_INIT_IDLE_WORK_THRESHOLD;
-                    let busy = loading_maps
+                    let player_busy = loading_maps
                         || mapping.paused
                         || !conns.is_empty()
                         || !pending.is_empty()
                         || !vm.clients.is_empty()
-                        || fast_init.is_active()
-                        || continuing
-                        || has_async_jobs;
+                        || fast_init.is_active();
+                    let work_in_flight = continuing || has_async_jobs;
+                    let busy = player_busy || work_in_flight;
                     // Latch once at a tick boundary. A later controller restart or
                     // stage change must never eject players or close an active round.
                     if awaiting_startup
@@ -891,7 +891,8 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     }
                     idle_reboot.poll(
                         &mut vm,
-                        busy || awaiting_startup,
+                        player_busy || awaiting_startup,
+                        work_in_flight,
                         staged_bin_pending,
                         dm_needs_reboot,
                         auto_reboot_idle_secs,
