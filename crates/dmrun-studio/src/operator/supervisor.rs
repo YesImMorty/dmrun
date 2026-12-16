@@ -1470,7 +1470,11 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.contains(&"run".into()));
-        assert!(args.contains(&"/srv/nova/tgstation.dme".into()));
+        let expected_dme = Path::new("/srv/nova")
+            .join("tgstation.dme")
+            .to_string_lossy()
+            .into_owned();
+        assert!(args.contains(&expected_dme), "missing {expected_dme} in {args:?}");
         assert!(args.contains(&"--http".into()));
         assert!(args.contains(&"8390".into()));
         assert!(args.contains(&"--byond-native".into()));

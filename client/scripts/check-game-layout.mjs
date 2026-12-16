@@ -145,7 +145,10 @@ try {
         await capture(page, 'history-' + label);
         await jump.click();
         await jump.waitFor({ state: 'hidden' });
-        assert.ok(await log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 4));
+        await page.waitForFunction(() => {
+          const el = document.getElementById('out');
+          return el.scrollHeight - el.clientHeight - el.scrollTop < 4;
+        });
         assert.equal(await page.locator('#side-head').evaluate((el) => el.scrollWidth - el.clientWidth), 0);
         assert.equal(await page.locator('#cmdbar').evaluate((el) => el.scrollWidth - el.clientWidth), 0);
         assert.equal(await page.evaluate(() => document.activeElement.id), 'cmd');

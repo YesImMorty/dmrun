@@ -53,12 +53,13 @@ jobs:
         with:
           key: ci-workspace
           shared-key: ci-workspace-dev-fast
+          cache-on-failure: true
       - run: npm ci --prefix client
       - name: Run full local gate including cargo test --workspace --locked
         env:
           DMRUN_PROFILE: dev-fast
-        # The nested client runner derives its worker count from CPU affinity.
-        run: taskset -c 0,1 bash tests/check.sh --json="$RUNNER_TEMP/check.json"
+          DMRUN_TEST_CONCURRENCY: '2'
+        run: bash tests/check.sh --json="$RUNNER_TEMP/check.json"
       - name: Record untested stock comparisons
         if: always()
         run: |
@@ -85,6 +86,7 @@ jobs:
         with:
           key: ci-isolated
           shared-key: ci-workspace-dev-fast
+          cache-on-failure: true
       - run: npm ci --prefix client
       - name: Build engine and equipment test binary before entering isolated loopback namespace
         env:
@@ -111,36 +113,104 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-native-client
+          cache-on-failure: true
           workspaces: |
             .
             native-client
       - run: bash tools/release-check.sh native
 
-  windows-rust:
-    name: Windows MSVC runtime, Studio and native client
+  windows-server:
+    name: Windows MSVC server, Studio and tools
     runs-on: windows-latest
     env:
-      CARGO_BUILD_JOBS: '2'
-      RUST_TEST_THREADS: '2'
+      CARGO_BUILD_JOBS: '4'
+      RUST_TEST_THREADS: '4'
+      CARGO_PROFILE_DEV_FAST_DEBUG: '0'
     defaults:
       run:
         shell: bash
     steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Use lld-link when available
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-windows-dev-fast
-          workspaces: |
-            .
-            native-client
+          key: ci-windows-server-dev-fast
+          shared-key: ci-windows-dev-fast
+          cache-on-failure: true
       - name: Test DM parser and streaming packer
         run: cargo test --locked --profile dev-fast -p dmrun-lang -p dmrun-pack
       - name: Test server and Studio libraries, managed reboot, snapshots and playtest
         run: |
           cargo test --locked --profile dev-fast -p dmrun -p dmrun-core -p dmrun-studio --lib
           cargo test --locked --profile dev-fast -p dmrun --test studio_reboot --test world_snapshot --test atelier_preview -- --test-threads=1
+
+  windows-native:
+    name: Windows MSVC native client, WGSL and delta
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: '4'
+      RUST_TEST_THREADS: '4'
+      CARGO_PROFILE_DEV_FAST_DEBUG: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Exclude build directories from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE '.cargo'), $env:RUNNER_TEMP -ErrorAction Stop
+          } catch {
+            Write-Output "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Use lld-link when available
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-native-dev-fast
+          shared-key: ci-windows-dev-fast
+          cache-on-failure: true
+          workspaces: |
+            .
+            native-client
       - name: Test native library, prediction and live views against the Windows server
         env:
           DMRUN_BIN: ${{ github.workspace }}/target/dev-fast/dmrun.exe
@@ -166,6 +236,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-jit
+          cache-on-failure: true
       - run: bash tools/release-check.sh jit
 
   web-and-services:
@@ -184,8 +255,10 @@ jobs:
           bash tests/release-gates.sh
           python3 -B tests/client-release.py Manifest Metadata Publication VerifyRun
       - name: Reproduce committed assets and test services and browser layouts
+        env:
+          DMRUN_TEST_CONCURRENCY: '2'
         run: |
-          taskset -c 0,1 bash tools/release-check.sh web
+          bash tools/release-check.sh web
           git diff --exit-code HEAD -- client/dist/launcher-web client/dist/native-shell studio/dist
           find client/dist/launcher-web client/dist/native-shell studio/dist -type f -print0 |
             xargs -0 git ls-files --error-unmatch --

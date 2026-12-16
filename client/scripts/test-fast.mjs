@@ -22,6 +22,7 @@ const bridgeEntryTest = resolve(repoDir, 'tests/native/bridge-entry.mjs');
 
 // Longest-running suites scheduled first (LPT) so worker pools stay balanced.
 const HEAVY_SUITE_PRIORITY = new Map([
+  ['client/test/gpu-graph.mjs', 0],
   ['client/test/movement-telemetry.mjs', 1],
   ['client/test/sprites-assets.mjs', 2],
   ['client/test/maptext.mjs', 3],
@@ -310,6 +311,7 @@ export async function runSuites(files, concurrency) {
 }
 
 function parseCliArgs(argv) {
+  const envConcurrency = Number(process.env.DMRUN_TEST_CONCURRENCY);
   const opts = {
     mode: 'all',
     noBuild: false,
@@ -317,7 +319,10 @@ function parseCliArgs(argv) {
     json: false,
     list: false,
     base: 'HEAD',
-    concurrency: Math.max(2, availableParallelism()),
+    concurrency:
+      Number.isInteger(envConcurrency) && envConcurrency > 0
+        ? envConcurrency
+        : Math.max(2, availableParallelism()),
     explicitChanged: null,
     explicitSuites: [],
   };

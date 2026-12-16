@@ -16,9 +16,10 @@ combined SHA-256 manifest before publication.
 | Native client | Test the headless library, protocol, prediction and live views against the local server. Validate WGSL and round-trip both delta codecs. | Release builds enable audio and WebView. Discrete GPU qualification runs on the trusted Linux host. |
 
 CI and release builds set `NODE_OPTIONS=--max-old-space-size=2048` per Node
-process. Windows limits client and Studio tests to two workers. On hosted
-Linux the full and Web gates use two CPUs so nested runners that derive
-concurrency from CPU affinity stay bounded.
+process and `DMRUN_TEST_CONCURRENCY=2` so client and Studio tests stay bounded
+while Cargo uses all available runner cores. Windows CI splits server/Studio and
+native-client checks across parallel 4-core runners with Windows Defender
+exclusions and `lld-link` when available.
 
 ## Local and pull request checks
 
@@ -206,10 +207,11 @@ before upload and publication. Protect tags and limit release editing to
 trusted maintainers. Separate API calls cannot prevent an external editor
 from changing a tag or release between checks.
 
-The Windows packaging job runs the managed Studio reboot and world
-snapshot suites on the Windows runner. The native Windows workflow is the
-place to confirm MSVC, OS process and file lock behavior. Cross-compiling a
-GNU executable and exercising it under Wine is additional coverage.
+The Windows CI jobs run the managed Studio reboot, world snapshot, Atelier
+playtest, and native client suites on Windows runners (and gate publication).
+The native Windows workflow is the place to confirm MSVC, OS process and file
+lock behavior. Cross-compiling a GNU executable and exercising it under Wine is
+additional coverage.
 
 The final job requires the two portable archives and four installer or
 package files. It verifies the file list and SHA-256 manifest. On every

@@ -186,6 +186,18 @@ jobs:
         with:
           arch: x64
 
+      - name: Use lld-link when available
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin\lld-link.exe')
+          $cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $candidates = @($cmd.Source) + $candidates }
+          $lld = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if ($lld) {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld"
+            Write-Output "Using fast linker: $lld"
+          }
+
       - name: Cache Cargo builds
         uses: Swatinem/rust-cache@v2
         with:
@@ -258,14 +270,6 @@ jobs:
             }
           }
           & .\tools\package-client-windows.ps1 @pkgArgs
-
-      - name: Verify managed reboot, world restores, and Atelier playtest on Windows
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo test --locked --profile release -p dmrun --test studio_reboot --test world_snapshot --test atelier_preview -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --profile release -p dmrun-studio --lib -- preview:: path_tests::
 
       - name: Inspect built Windows binaries and stage release assets
         shell: pwsh
