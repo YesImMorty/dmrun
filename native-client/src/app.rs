@@ -8,8 +8,8 @@ use crate::config::{
 use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
     WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind, WindowResizeEdge,
-    apply_frameless_chrome, default_user_data_dir, hit_test_resize_edge,
-    scroll_delta_to_wheel_units, system_cursor_id_to_winit,
+    apply_frameless_chrome, apply_fullscreen_chrome, default_user_data_dir, hit_test_resize_edge,
+    prepare_window_for_fullscreen, scroll_delta_to_wheel_units, system_cursor_id_to_winit,
 };
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
@@ -1445,6 +1445,7 @@ pub struct DmrunApp {
     last_rendered_at: Option<Instant>,
     window_maximized: bool,
     window_fullscreen: bool,
+    was_maximized_before_fullscreen: bool,
     window_focused: bool,
     window_occluded: bool,
     frameless_active: bool,
@@ -1684,6 +1685,7 @@ impl DmrunApp {
             last_rendered_at: None,
             window_maximized: false,
             window_fullscreen: false,
+            was_maximized_before_fullscreen: false,
             window_focused: true,
             window_occluded: false,
             frameless_active: use_unified_shell,
@@ -5617,21 +5619,78 @@ impl DmrunApp {
             self.pending_window_minimize = false;
             state.window.set_minimized(true);
         }
+        let mut sync_win_fullscreen_bounds = false;
         if self.pending_window_toggle_maximize {
             self.pending_window_toggle_maximize = false;
-            let next = !state.window.is_maximized();
-            state.window.set_maximized(next);
-            self.window_maximized = next;
+            if state.window.fullscreen().is_some() {
+                // Never set WS_MAXIMIZE on top of borderless fullscreen; exit fullscreen cleanly.
+                self.was_maximized_before_fullscreen = false;
+                state.window.set_fullscreen(None);
+                apply_fullscreen_chrome(&state.window, false);
+                self.window_fullscreen = false;
+                self.window_maximized = state.window.is_maximized();
+                sync_win_fullscreen_bounds = true;
+                self.swapchain_dirty = true;
+            } else {
+                let next = !state.window.is_maximized();
+                state.window.set_maximized(next);
+                self.window_maximized = next;
+            }
             self.push_window_state();
         }
         if self.pending_fullscreen_toggle {
             self.pending_fullscreen_toggle = false;
             let next_fs = state.window.fullscreen().is_none();
-            state.window.set_fullscreen(
-                next_fs.then_some(winit::window::Fullscreen::Borderless(None)),
-            );
-            self.window_fullscreen = next_fs;
+            if next_fs {
+                self.was_maximized_before_fullscreen = state.window.is_maximized();
+                if self.was_maximized_before_fullscreen {
+                    state.window.set_maximized(false);
+                }
+                prepare_window_for_fullscreen(&state.window);
+                state
+                    .window
+                    .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                apply_fullscreen_chrome(&state.window, true);
+                self.window_maximized = false;
+                self.window_fullscreen = true;
+            } else {
+                state.window.set_fullscreen(None);
+                apply_fullscreen_chrome(&state.window, false);
+                self.window_fullscreen = false;
+                if self.was_maximized_before_fullscreen {
+                    self.was_maximized_before_fullscreen = false;
+                    state.window.set_maximized(true);
+                    self.window_maximized = true;
+                } else {
+                    self.window_maximized = state.window.is_maximized();
+                }
+            }
+            sync_win_fullscreen_bounds = true;
+            self.swapchain_dirty = true;
             self.push_window_state();
+        }
+        if sync_win_fullscreen_bounds {
+            // Synchronously resize swapchain & WebView2 to the real client rect (covers taskbar cleanly).
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            if let Some((w, h)) =
+                crate::native_webview::windows_dcomp::client_rect_physical_size_for_window(
+                    &state.window,
+                )
+            {
+                if w > 0 && h > 0 {
+                    state.surface_config.width = w;
+                    state.surface_config.height = h;
+                    state
+                        .surface
+                        .configure(&state.gpu.device, &state.surface_config);
+                    if let Some(host) = state.native_webview.as_mut() {
+                        let _ = host.resize(w, h, state.window.scale_factor());
+                        host.commit();
+                    }
+                }
+            }
+            #[cfg(not(all(target_os = "windows", feature = "webview")))]
+            let _ = sync_win_fullscreen_bounds;
         }
         if self.pending_open_launcher {
             self.pending_open_launcher = false;
@@ -7454,14 +7513,9 @@ impl ApplicationHandler for DmrunApp {
                         self.workspace.has_explicit_macro("F11", false, false, false),
                     ) {
                         Some("fullscreen") => {
+                            self.pending_fullscreen_toggle = true;
                             if let Some(state) = &self.gpu_state {
-                                state.window.set_fullscreen(
-                                    state
-                                        .window
-                                        .fullscreen()
-                                        .is_none()
-                                        .then_some(winit::window::Fullscreen::Borderless(None)),
-                                );
+                                state.window.request_redraw();
                             }
                         }
                         Some("toggle_gi") => {

@@ -374,6 +374,24 @@ pub fn apply_frameless_chrome(window: &winit::window::Window) {
     let _ = window;
 }
 
+/// Clear platform maximized state before entering borderless fullscreen so the OS non-client
+/// calculation (`WM_NCCALCSIZE` on Windows) never clamps the client rect to `rcWork` above the
+/// taskbar while the outer window covers the full monitor.
+pub fn prepare_window_for_fullscreen(window: &winit::window::Window) {
+    #[cfg(all(target_os = "windows", feature = "webview"))]
+    windows_dcomp::clear_maximized_before_fullscreen(window);
+    #[cfg(not(all(target_os = "windows", feature = "webview")))]
+    let _ = window;
+}
+
+/// Synchronize platform DWM chrome & full-monitor client bounds when toggling fullscreen.
+pub fn apply_fullscreen_chrome(window: &winit::window::Window, fullscreen: bool) {
+    #[cfg(all(target_os = "windows", feature = "webview"))]
+    windows_dcomp::sync_fullscreen_dwm_chrome(window, fullscreen);
+    #[cfg(not(all(target_os = "windows", feature = "webview")))]
+    let _ = (window, fullscreen);
+}
+
 /// Asynchronous lifecycle & UI feedback events emitted by the native WebView host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeWebViewEvent {

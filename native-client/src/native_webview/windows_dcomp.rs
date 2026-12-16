@@ -42,7 +42,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::MARGINS;
@@ -54,7 +54,9 @@ use windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
 #[cfg(target_pointer_width = "32")]
 use windows::Win32::UI::WindowsAndMessaging::SetClassLongW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GCLP_HBRBACKGROUND, GetClientRect, GetForegroundWindow, SW_HIDE, ShowWindow,
+    GCLP_HBRBACKGROUND, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongW, HWND_TOP,
+    IsZoomed, SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, ShowWindow, WS_MAXIMIZE,
 };
 use windows_core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
@@ -178,6 +180,95 @@ pub fn apply_frameless_dwm_chrome(window: &winit::window::Window) {
             cyBottomHeight: 1,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+/// Clear `WS_MAXIMIZE` before entering borderless fullscreen on a frameless (`with_decorations(false)`)
+/// `winit` window. Without this, `winit`'s `WM_NCCALCSIZE` still sees `IsZoomed(hwnd) == true` and
+/// clamps the client rect to `rcWork` (screen minus taskbar) while the outer HWND covers `rcMonitor`
+/// above the taskbar — making the taskbar visible through a transparent strip yet unclickable.
+pub fn clear_maximized_before_fullscreen(window: &winit::window::Window) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(h.hwnd.get() as *mut c_void);
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let max_bit = WS_MAXIMIZE.0 as i32;
+        if (style & max_bit) != 0 {
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !max_bit);
+        }
+    }
+}
+
+/// Synchronize Windows 11 DWM rounded corners, frame extension margins, and full-monitor client
+/// bounds when entering or leaving borderless fullscreen on a frameless DirectComposition HWND.
+pub fn sync_fullscreen_dwm_chrome(window: &winit::window::Window, fullscreen: bool) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(h.hwnd.get() as *mut c_void);
+    unsafe {
+        let corner = if fullscreen {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: if fullscreen { 0 } else { 1 },
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        if fullscreen {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let max_bit = WS_MAXIMIZE.0 as i32;
+            if (style & max_bit) != 0 {
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !max_bit);
+            }
+            if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                let pos = monitor.position();
+                let size = monitor.size();
+                if size.width > 0 && size.height > 0 {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        pos.x,
+                        pos.y,
+                        size.width as i32,
+                        size.height as i32,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 }
 
