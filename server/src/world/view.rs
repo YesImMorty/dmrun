@@ -1203,8 +1203,9 @@ impl Vm {
             if z != eye.z || (x - h.cx).abs() > h.rx || (y - h.cy).abs() > h.ry {
                 continue;
             }
-            // Skip lights embedded inside opaque walls or closed airlocks.
-            if self.grid.opacity_at((x, y, z)) != 0 {
+            // Skip lights embedded inside solid opaque wall turfs (keep open-floor lamps even if
+            // the lamp object itself carries opacity=1).
+            if self.grid.opacity_at((x, y, z)) & super::grid::OPACITY_TURF_BIT != 0 {
                 continue;
             }
             let color = match o.vars.get(&self.syms, "light_color") {
