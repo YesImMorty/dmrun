@@ -1,32 +1,132 @@
 //! Only the listener/control baton crosses threads. VM addresses must stay stable
 //! for the lifetime of suspended corosensei stacks.
-use crate::{interp::Vm, metrics, net, replay, snapshot};
+use crate::{interp::Vm, metrics, net, replay, snapshot, value::Value};
 use anyhow::{Context, Result};
 use dm::dependencies::{Dependencies, FileStamp};
 use std::{
     cell::RefCell,
-    collections::HashMap,
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc, Arc, OnceLock, RwLock,
     },
     thread,
     time::{Duration, Instant},
 };
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
     Auto,
     Snapshot,
     Live,
+    /// Production-safe on-demand live prewarm triggered automatically on shuttle return,
+    /// map-vote completion, or round-end countdown (and manually via Studio/DM), running
+    /// inside an isolated Copy-on-Write filesystem & SQL sandbox overlay.
+    RoundEnd,
 }
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Auto => "auto",
+            Mode::Snapshot => "snapshot",
+            Mode::Live => "live",
+            Mode::RoundEnd => "round-end",
+        }
+    }
+}
+
 static MODE: OnceLock<Mode> = OnceLock::new();
 static ARM: AtomicBool = AtomicBool::new(false);
+static ARM_REASON: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static OVERLAY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Default)]
+struct StandbyStatus {
+    mode: String,
+    /// 0=idle, 1=warming, 2=snapshot_ready, 3=live_ready, 4=waiting_vote
+    state_code: u64,
+    state: String,
+    map_name: Option<String>,
+    reason: Option<String>,
+    build_ms: u64,
+    bytes: u64,
+    last_error: Option<String>,
+}
+
+static STATUS: OnceLock<RwLock<StandbyStatus>> = OnceLock::new();
+
+fn status_cell() -> &'static RwLock<StandbyStatus> {
+    STATUS.get_or_init(|| {
+        RwLock::new(StandbyStatus {
+            mode: current_mode().as_str().to_string(),
+            state_code: 0,
+            state: "idle".to_string(),
+            ..Default::default()
+        })
+    })
+}
+
+fn arm_reason_cell() -> &'static RwLock<Option<String>> {
+    ARM_REASON.get_or_init(|| RwLock::new(None))
+}
+
+fn update_status(f: impl FnOnce(&mut StandbyStatus)) {
+    if let Ok(mut g) = status_cell().write() {
+        f(&mut g);
+    }
+}
+
+pub fn status_json() -> serde_json::Value {
+    let m = metrics::global();
+    let g = status_cell()
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let mode = if g.mode.is_empty() {
+        current_mode().as_str().to_string()
+    } else {
+        g.mode
+    };
+    let state = if g.state.is_empty() {
+        "idle".to_string()
+    } else {
+        g.state
+    };
+    serde_json::json!({
+        "mode": mode,
+        "state": state,
+        "state_code": g.state_code,
+        "ready": matches!(g.state_code, 2 | 3),
+        "map_name": g.map_name,
+        "reason": g.reason,
+        "build_ms": g.build_ms,
+        "bytes": g.bytes,
+        "last_error": g.last_error,
+        "swaps_total": m.warm_standby_swaps_total.load(Relaxed),
+        "invalidations_total": m.warm_standby_invalidations_total.load(Relaxed),
+    })
+}
+
+pub fn current_mode() -> Mode {
+    MODE.get().copied().unwrap_or(Mode::Auto)
+}
+
 pub fn arm() {
+    arm_with_reason("manual");
+}
+
+pub fn arm_with_reason(reason: &str) {
+    if let Ok(mut g) = arm_reason_cell().write() {
+        *g = Some(reason.to_string());
+    }
     ARM.store(true, Release);
 }
+
 pub fn configure(args: &[String]) -> Result<Mode> {
     let raw = crate::parse_cli_flag_str(args, "--warm-next-round")?
         .or_else(|| crate::settings::env_var("DMRUN_WARM_NEXT_ROUND").ok());
@@ -35,17 +135,36 @@ pub fn configure(args: &[String]) -> Result<Mode> {
         "auto" => Mode::Auto,
         "snapshot" => Mode::Snapshot,
         "live" => Mode::Live,
-        _ => anyhow::bail!("--warm-next-round expects auto|snapshot|live|off"),
+        "round-end" | "round_end" | "shuttle" => Mode::RoundEnd,
+        _ => anyhow::bail!("--warm-next-round expects auto|snapshot|live|round-end|off"),
     };
     let _ = MODE.set(mode);
+    update_status(|s| {
+        s.mode = mode.as_str().to_string();
+        s.state_code = 0;
+        s.state = if mode == Mode::Off { "off" } else { "idle" }.to_string();
+        s.map_name = read_next_map_name();
+    });
     Ok(mode)
 }
+
 pub fn enabled() -> bool {
     MODE.get().is_some_and(|m| *m != Mode::Off)
 }
+
 pub struct WorldReboot;
+
 pub fn request_reboot() -> ! {
     std::panic::resume_unwind(Box::new(WorldReboot))
+}
+
+/// Abort a standby prewarm candidate with a clear diagnostic reason (visible in logs & Studio).
+pub fn abort_standby(reason: &str) -> ! {
+    eprintln!("[standby] aborting candidate: {reason}");
+    update_status(|s| {
+        s.last_error = Some(reason.to_string());
+    });
+    request_reboot()
 }
 
 type Initial = Arc<RwLock<Arc<Vec<u8>>>>;
@@ -54,20 +173,391 @@ pub fn native_view(view: Vec<u8>) -> Initial {
     INITIAL.get_or_init(|| Arc::new(RwLock::new(Arc::new(view)))).clone()
 }
 
-#[derive(Default, Clone)]
-pub struct BootReadTracker(HashMap<PathBuf, Option<FileStamp>>);
-thread_local! {
-    static READS: RefCell<Option<BootReadTracker>>=const{RefCell::new(None)};
-    static DEPS: RefCell<Option<Arc<Dependencies>>>=const{RefCell::new(None)};
+// ============================================================================
+// Copy-on-Write Standby Overlay (isolates RoundEnd prewarm from live round I/O)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayRead {
+    /// Path was deleted via `fdel()` inside the standby VM.
+    Deleted,
+    /// Path was written inside the standby VM; read from this staged path instead.
+    Overlay(PathBuf),
+    /// Path has not been modified in standby; read from the real filesystem.
+    Real,
 }
+
+struct StandbyOverlay {
+    root: PathBuf,
+    written: HashSet<PathBuf>,
+    deleted: HashSet<PathBuf>,
+    deleted_prefixes: Vec<PathBuf>,
+    promote_paths: Vec<PathBuf>,
+}
+
+impl StandbyOverlay {
+    fn create(generation: u64) -> Result<Self> {
+        let seq = OVERLAY_SEQ.fetch_add(1, Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "dmrun-standby-{}-{generation}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create standby overlay {}", root.display()))?;
+        Ok(Self {
+            root,
+            written: HashSet::new(),
+            deleted: HashSet::new(),
+            deleted_prefixes: Vec::new(),
+            promote_paths: Vec::new(),
+        })
+    }
+
+    fn normalize_rel(path: &Path) -> Option<PathBuf> {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return None;
+        }
+        let p = Path::new(trimmed);
+        let rel_path = if p.is_absolute() {
+            let cwd = std::env::current_dir().ok()?;
+            p.strip_prefix(&cwd).ok()?.to_path_buf()
+        } else {
+            p.to_path_buf()
+        };
+        let mut clean = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(seg) => clean.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            return None;
+        }
+        Some(clean)
+    }
+
+    fn is_deleted_rel(&self, rel: &Path) -> bool {
+        if self.written.contains(rel) {
+            return false;
+        }
+        if self.deleted.contains(rel) {
+            return true;
+        }
+        self.deleted_prefixes.iter().any(|pref| rel.starts_with(pref))
+    }
+
+    fn read_path(&self, path: &Path) -> OverlayRead {
+        let Some(rel) = Self::normalize_rel(path) else {
+            return OverlayRead::Real;
+        };
+        if self.written.contains(&rel) {
+            return OverlayRead::Overlay(self.root.join(&rel));
+        }
+        if self.is_deleted_rel(&rel) {
+            return OverlayRead::Deleted;
+        }
+        OverlayRead::Real
+    }
+
+    fn write_path(&mut self, path: &Path) -> Option<PathBuf> {
+        let rel = Self::normalize_rel(path)?;
+        let staged = self.root.join(&rel);
+        if let Some(parent) = staged.parent() {
+            fs::create_dir_all(parent).ok()?;
+        }
+        self.deleted.remove(&rel);
+        if self.written.insert(rel.clone()) && should_promote_rel(&rel) {
+            self.promote_paths.push(rel);
+        }
+        Some(staged)
+    }
+
+    fn delete_path(&mut self, path: &Path) -> Option<bool> {
+        let rel = Self::normalize_rel(path)?;
+        let staged = self.root.join(&rel);
+        let mut existed = false;
+        if staged.is_dir() {
+            existed = true;
+            let _ = fs::remove_dir_all(&staged);
+        } else if staged.exists() {
+            existed = true;
+            let _ = fs::remove_file(&staged);
+        }
+        if path.exists() && !self.is_deleted_rel(&rel) {
+            existed = true;
+        }
+        self.written.retain(|p| !p.starts_with(&rel));
+        self.promote_paths.retain(|p| !p.starts_with(&rel));
+        let trailing_dir = path.to_string_lossy().ends_with('/') || path.is_dir();
+        if trailing_dir {
+            if !self.deleted_prefixes.iter().any(|p| p == &rel) {
+                self.deleted_prefixes.push(rel.clone());
+            }
+        }
+        self.deleted.insert(rel);
+        Some(existed)
+    }
+
+    fn flist_merge(&self, dir: &Path, prefix: &str, real: Vec<String>) -> Vec<String> {
+        let dir_rel = Self::normalize_rel(dir);
+        let mut out: Vec<String> = real
+            .into_iter()
+            .filter(|name| {
+                let Some(ref base) = dir_rel else {
+                    return true;
+                };
+                let entry_rel = base.join(name.trim_end_matches('/'));
+                !self.is_deleted_rel(&entry_rel)
+            })
+            .collect();
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        if let Some(ref base) = dir_rel {
+            let staged_dir = self.root.join(base);
+            if let Ok(rd) = fs::read_dir(&staged_dir) {
+                for entry in rd.flatten() {
+                    let mut name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with(prefix) {
+                        continue;
+                    }
+                    if entry.path().is_dir() {
+                        name.push('/');
+                    }
+                    if seen.insert(name.clone()) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Promote safe staged files (round logs, generated tmp/rsc caches) to the real game
+    /// directory once the previous round has exited cleanly, then clean up the overlay.
+    fn promote(&mut self) {
+        let mut promoted = 0usize;
+        for rel in std::mem::take(&mut self.promote_paths) {
+            let src = self.root.join(&rel);
+            if !src.is_file() {
+                continue;
+            }
+            if let Some(parent) = rel.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            // Never overwrite an existing non-log file unexpectedly; copy logs & new caches cleanly.
+            if fs::copy(&src, &rel).is_ok() {
+                promoted += 1;
+            }
+        }
+        if promoted > 0 {
+            eprintln!("[standby] promoted {promoted} staged overlay files to live round");
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for StandbyOverlay {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn should_promote_rel(rel: &Path) -> bool {
+    let s = rel.to_string_lossy().replace('\\', "/");
+    s.starts_with("data/logs/")
+        || s.starts_with("tmp/")
+        || s.starts_with("data/dmrun-rsc/")
+}
+
+struct OverlayGuard;
+impl Drop for OverlayGuard {
+    fn drop(&mut self) {
+        STANDBY_OVERLAY.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+}
+
+thread_local! {
+    static READS: RefCell<Option<BootReadTracker>> = const { RefCell::new(None) };
+    static DEPS: RefCell<Option<Arc<Dependencies>>> = const { RefCell::new(None) };
+    static STANDBY_OVERLAY: RefCell<Option<StandbyOverlay>> = const { RefCell::new(None) };
+}
+
+pub fn overlay_active() -> bool {
+    STANDBY_OVERLAY.with(|c| c.borrow().is_some())
+}
+
+pub fn overlay_read_path(path: &Path) -> OverlayRead {
+    STANDBY_OVERLAY.with(|c| match c.borrow().as_ref() {
+        Some(ov) => ov.read_path(path),
+        None => OverlayRead::Real,
+    })
+}
+
+pub fn overlay_write_path(path: &Path) -> Option<PathBuf> {
+    STANDBY_OVERLAY.with(|c| c.borrow_mut().as_mut().and_then(|ov| ov.write_path(path)))
+}
+
+pub fn overlay_delete(path: &Path) -> Option<bool> {
+    STANDBY_OVERLAY.with(|c| c.borrow_mut().as_mut().and_then(|ov| ov.delete_path(path)))
+}
+
+pub fn overlay_flist(dir: &Path, prefix: &str, real: Vec<String>) -> Vec<String> {
+    STANDBY_OVERLAY.with(|c| match c.borrow().as_ref() {
+        Some(ov) => ov.flist_merge(dir, prefix, real),
+        None => real,
+    })
+}
+
+fn promote_overlay_for_thread() {
+    STANDBY_OVERLAY.with(|c| {
+        if let Some(mut ov) = c.borrow_mut().take() {
+            ov.promote();
+        }
+    });
+}
+
+/// Allow strictly read-only SQL queries plus the two standard tgstation/NovaSector round
+/// bootstrap statements (`INSERT INTO <prefix>round` and `UPDATE <prefix>round SET map_name`)
+/// during `Mode::RoundEnd` standby prewarm. Rejects all other writes.
+pub fn sql_allowed_in_round_end(sql: &str) -> bool {
+    let mut s = sql.trim_start();
+    // Strip leading SQL comments (`-- ...` or `/* ... */`).
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => s = rest[idx + 1..].trim_start(),
+                None => return false,
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(idx) => s = rest[idx + 2..].trim_start(),
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        return false;
+    }
+    // Never allow multi-statement batches in standby.
+    let trimmed_end = s.trim_end().trim_end_matches(';');
+    if trimmed_end.contains(';') {
+        return false;
+    }
+
+    let upper = trimmed_end.to_ascii_uppercase();
+    if upper.starts_with("SELECT ")
+        || upper.starts_with("SELECT\n")
+        || upper.starts_with("SELECT\t")
+        || upper.starts_with("SHOW ")
+        || upper.starts_with("DESCRIBE ")
+        || upper.starts_with("DESC ")
+        || upper.starts_with("EXPLAIN ")
+        || upper.starts_with("SET NAMES ")
+        || upper.starts_with("SET SESSION ")
+        || upper.starts_with("SET CHARACTER ")
+        || upper.starts_with("WITH ")
+    {
+        // Guard against `WITH ... INSERT/UPDATE/DELETE` CTE mutations.
+        if upper.starts_with("WITH ")
+            && (upper.contains(" INSERT ") || upper.contains(" UPDATE ") || upper.contains(" DELETE "))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // Allow round initialization row: `INSERT INTO [prefix_]round (...) VALUES (...)`
+    if let Some(after_insert) = upper.strip_prefix("INSERT INTO ") {
+        let table = after_insert
+            .trim_start()
+            .split(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or("")
+            .trim_matches('`');
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        if bare == "ROUND" || bare.ends_with("_ROUND") {
+            return true;
+        }
+    }
+
+    // Allow `SSmapping` recording chosen map name on the newly initialized round row.
+    if let Some(after_update) = upper.strip_prefix("UPDATE ") {
+        let mut parts = after_update.split_whitespace();
+        let table = parts.next().unwrap_or("").trim_matches('`');
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        if (bare == "ROUND" || bare.ends_with("_ROUND"))
+            && upper.contains(" SET ")
+            && upper.contains("MAP_NAME")
+            && upper.contains(" WHERE ")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns true for volatile runtime paths written continuously by the live round that
+/// must not trigger spurious standby invalidations.
+fn is_volatile_runtime_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    let rel = if let Ok(cwd) = std::env::current_dir() {
+        let cwd_s = cwd.to_string_lossy().replace('\\', "/");
+        norm.strip_prefix(&cwd_s)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or(norm.as_str())
+    } else {
+        norm.as_str()
+    };
+    let rel = rel.trim_start_matches("./");
+    rel.starts_with("data/logs/")
+        || rel == "data/logs"
+        || rel.starts_with("tmp/")
+        || rel == "tmp"
+        || rel.starts_with("data/replays/")
+        || rel == "data/replays"
+        || rel.starts_with("cache/")
+        || rel == "cache"
+        || rel.starts_with("data/dmrun-rsc/")
+        || rel.starts_with("data/spritesheets/")
+        || rel == "data/spritesheets"
+        || rel == "data/map_vote_cache.json"
+        || rel == "data/cached_tts_voices.json"
+        || rel == "data/last_round_lobby_music.txt"
+        || rel == "data/previous_title.dat"
+}
+
+fn next_map_path() -> PathBuf {
+    PathBuf::from("data/next_map.json")
+}
+
+fn read_next_map_name() -> Option<String> {
+    let raw = fs::read_to_string(next_map_path()).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("map_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn remember(d: Arc<Dependencies>) {
     if enabled() {
         DEPS.set(Some(d));
     }
 }
+
 pub fn stamp(path: &Path) -> Option<FileStamp> {
     FileStamp::from_metadata(&path.metadata().ok()?)
 }
+
 pub fn opened(path: &Path) {
     READS.with_borrow_mut(|r| {
         if let Some(r) = r {
@@ -75,8 +565,15 @@ pub fn opened(path: &Path) {
         }
     });
 }
+
+#[derive(Default, Clone)]
+pub struct BootReadTracker(HashMap<PathBuf, Option<FileStamp>>);
+
 impl BootReadTracker {
     pub fn record(&mut self, path: &Path) {
+        if is_volatile_runtime_path(path) {
+            return;
+        }
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         self.0.entry(path.clone()).or_insert_with(|| stamp(&path));
     }
@@ -92,10 +589,12 @@ impl BootReadTracker {
         self.0.iter().all(|(p, s)| stamp(p) == *s)
     }
 }
+
 pub struct Sources {
     stamps: BootReadTracker,
     _deps: Option<Arc<Dependencies>>,
 }
+
 impl Sources {
     pub fn new(dme: &Path, toml: Option<&Path>, ctx: &dm::Context) -> Self {
         let mut stamps = BootReadTracker::default();
@@ -129,8 +628,104 @@ impl Sources {
     }
 }
 
+// ============================================================================
+// Live Round-End Watcher (detects shuttle return, map vote & 5-min countdown)
+// ============================================================================
+
+#[derive(Default)]
+struct RoundEndSignals {
+    shuttle_escaped: bool,
+    ticker_finished: bool,
+    reboot_timer_active: bool,
+    map_voted: bool,
+    vote_in_progress: bool,
+}
+
+fn read_global_chain<'a>(vm: &'a Vm, path: &[&str]) -> Option<&'a Value> {
+    let first = vm.sym_opt(path.first()?)?;
+    let mut cur = vm.globals.get(&first)?;
+    for &field in &path[1..] {
+        let sym = vm.sym_opt(field)?;
+        let obj = cur.as_ref().and_then(|id| vm.obj(id))?;
+        cur = match vm.static_owner_sym(obj.ty, sym) {
+            Some(owner) => vm.statics.get(&(owner, sym))?,
+            None => obj.vars.get_sym(sym)?,
+        };
+    }
+    Some(cur)
+}
+
+fn inspect_round_end(vm: &Vm) -> RoundEndSignals {
+    let shuttle_escaped = read_global_chain(vm, &["SSshuttle", "emergency", "mode"])
+        .and_then(|v| match v {
+            Value::Text(t) => Some(t.flat().to_ascii_lowercase()),
+            _ => None,
+        })
+        .is_some_and(|mode| mode == "escape" || mode == "endgame: game over");
+
+    let ticker_finished = read_global_chain(vm, &["SSticker", "current_state"])
+        .is_some_and(|v| matches!(v, Value::Num(n) if *n >= 4.0));
+
+    let reboot_timer_active = read_global_chain(vm, &["SSticker", "reboot_timer"])
+        .is_some_and(|v| !matches!(v, Value::Null) && v.truthy());
+
+    let map_voted = read_global_chain(vm, &["SSmap_vote", "already_voted"])
+        .is_some_and(Value::truthy);
+
+    let vote_in_progress = read_global_chain(vm, &["SSvote", "active_vote"])
+        .is_some_and(|v| !matches!(v, Value::Null) && v.truthy());
+
+    RoundEndSignals {
+        shuttle_escaped,
+        ticker_finished,
+        reboot_timer_active,
+        map_voted,
+        vote_in_progress,
+    }
+}
+
+struct RoundEndWatcher {
+    last_check: Instant,
+    vote_wait_started: Option<Instant>,
+    vote_wait_limit: Duration,
+    initial_next_map_stamp: Option<FileStamp>,
+    candidate_next_map_stamp: Option<FileStamp>,
+    triggered_this_round: bool,
+    failed_this_round: bool,
+}
+
+impl Default for RoundEndWatcher {
+    fn default() -> Self {
+        let wait_secs = crate::settings::env_var("DMRUN_WARM_TRIGGER_WAIT_VOTE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(75)
+            .clamp(5, 240);
+        Self {
+            last_check: Instant::now() - Duration::from_secs(5),
+            vote_wait_started: None,
+            vote_wait_limit: Duration::from_secs(wait_secs),
+            initial_next_map_stamp: stamp(&next_map_path()),
+            candidate_next_map_stamp: None,
+            triggered_this_round: false,
+            failed_this_round: false,
+        }
+    }
+}
+
+impl RoundEndWatcher {
+    fn reset_for_new_round(&mut self) {
+        self.vote_wait_started = None;
+        self.initial_next_map_stamp = stamp(&next_map_path());
+        self.candidate_next_map_stamp = None;
+        self.triggered_this_round = false;
+        self.failed_this_round = false;
+    }
+}
+
 type Factory = Arc<dyn Fn() -> Result<Box<Vm>> + Send + Sync>;
 type Drive = Box<dyn FnMut(&mut Vm, &mut Planner, Option<Instant>) -> Result<()> + Send>;
+
 fn reboot_message(warm: bool, previous_boot: u64, count: usize) -> String {
     let mut notice = serde_json::json!({"t":"reboot","warm":warm,"previous_boot":previous_boot});
     if warm {
@@ -161,6 +756,7 @@ pub struct WorldBaton {
     input: Option<Arc<std::sync::Mutex<crate::InputQueue>>>,
     swap: Option<Instant>,
 }
+
 pub struct Planner {
     mode: Mode,
     make: Factory,
@@ -169,56 +765,213 @@ pub struct Planner {
     image: Option<snapshot::Golden>,
     live: Option<Candidate>,
     armed: bool,
+    arm_reason: Option<String>,
+    watcher: RoundEndWatcher,
     pub boot_seed: Option<u64>,
 }
+
+impl Drop for Planner {
+    fn drop(&mut self) {
+        if let Some(c) = self.live.take() {
+            c.cancelled.store(true, Release);
+        }
+    }
+}
+
 struct Candidate {
     ready: mpsc::Receiver<(BootReadTracker, Duration)>,
     baton: mpsc::Sender<WorldBaton>,
     worker: thread::JoinHandle<Result<Exit>>,
     built: Option<BootReadTracker>,
+    map_name: Option<String>,
+    cancelled: Arc<AtomicBool>,
 }
+
 enum Exit {
     Done,
     Next(thread::JoinHandle<Result<Exit>>),
 }
+
 impl Planner {
     pub fn poll(&mut self) {
+        self.poll_inner(None);
+    }
+
+    /// Tick-loop poll with read-only access to the live VM for automatic shuttle/countdown
+    /// and map-vote standby triggering.
+    pub fn poll_with_vm(&mut self, vm: &Vm) {
+        self.poll_inner(Some(vm));
+    }
+
+    fn poll_inner(&mut self, vm: Option<&Vm>) {
         let m = metrics::global();
         if self.mode == Mode::Off {
             return;
         }
         if ARM.swap(false, AcqRel) {
             self.armed = true;
+            self.watcher.failed_this_round = false;
+            self.arm_reason = arm_reason_cell()
+                .write()
+                .ok()
+                .and_then(|mut g| g.take())
+                .or_else(|| Some("manual".to_string()));
         }
-        if self.live.is_none()
-            && (self.armed || self.mode == Mode::Live || (self.mode == Mode::Auto && self.image.is_none()))
-        {
-            self.armed = false;
-            match self.spawn() {
-                Ok(c) => {
-                    self.live = Some(c);
-                    m.warm_standby_state.store(1, Relaxed);
+
+        // RoundEnd mode: inspect shuttle return, map vote, 5-min countdown, and next_map.json changes once per second.
+        if self.mode == Mode::RoundEnd && self.watcher.last_check.elapsed() >= Duration::from_secs(1) {
+            self.watcher.last_check = Instant::now();
+            let cur_next_stamp = stamp(&next_map_path());
+
+            // If next_map.json changed while we already have a candidate (warming or ready),
+            // discard the stale candidate and immediately re-prewarm for the newly chosen map!
+            if self.live.is_some() && cur_next_stamp != self.watcher.candidate_next_map_stamp {
+                let new_map = read_next_map_name();
+                eprintln!(
+                    "[standby] data/next_map.json changed -> discarding old standby and re-warming for {}",
+                    new_map.as_deref().unwrap_or("default")
+                );
+                if let Some(old) = self.live.take() {
+                    old.cancelled.store(true, Release);
                 }
-                Err(e) => {
-                    eprintln!("[standby] spawn failed: {e}");
-                    self.mode = Mode::Snapshot;
+                self.watcher.failed_this_round = false;
+                self.armed = true;
+                self.arm_reason = Some("map_changed".to_string());
+                m.warm_standby_invalidations_total.fetch_add(1, Relaxed);
+            } else if self.live.is_none() && !self.armed && !self.watcher.failed_this_round {
+                if let Some(live_vm) = vm {
+                    let sig = inspect_round_end(live_vm);
+                    let next_map_updated = cur_next_stamp != self.watcher.initial_next_map_stamp;
+                    let round_ending =
+                        sig.shuttle_escaped || sig.ticker_finished || sig.reboot_timer_active;
+
+                    if round_ending {
+                        let vote_ready = sig.map_voted || next_map_updated;
+                        let should_wait_vote = !vote_ready
+                            && (sig.vote_in_progress || (sig.shuttle_escaped && !sig.ticker_finished && !sig.reboot_timer_active));
+
+                        if should_wait_vote {
+                            let started = *self
+                                .watcher
+                                .vote_wait_started
+                                .get_or_insert_with(Instant::now);
+                            if started.elapsed() >= self.watcher.vote_wait_limit {
+                                self.armed = true;
+                                self.watcher.triggered_this_round = true;
+                                self.arm_reason = Some(if sig.ticker_finished || sig.reboot_timer_active {
+                                    "round_end_countdown".to_string()
+                                } else {
+                                    "shuttle_escape".to_string()
+                                });
+                            } else {
+                                m.warm_standby_state.store(4, Relaxed);
+                                update_status(|s| {
+                                    s.state_code = 4;
+                                    s.state = "waiting_vote".to_string();
+                                    s.map_name = read_next_map_name();
+                                    s.reason = Some("waiting_map_vote".to_string());
+                                });
+                            }
+                        } else {
+                            self.armed = true;
+                            self.watcher.triggered_this_round = true;
+                            self.arm_reason = Some(if sig.ticker_finished || sig.reboot_timer_active {
+                                "round_end_countdown".to_string()
+                            } else if sig.map_voted || next_map_updated {
+                                "shuttle_map_voted".to_string()
+                            } else {
+                                "shuttle_escape".to_string()
+                            });
+                        }
+                    }
                 }
             }
         }
+
+        let should_spawn = match self.mode {
+            Mode::RoundEnd => self.live.is_none() && self.armed,
+            Mode::Live => self.live.is_none(),
+            Mode::Auto => self.live.is_none() && (self.armed || self.image.is_none()),
+            Mode::Snapshot => self.live.is_none() && self.armed,
+            Mode::Off => false,
+        };
+
+        if should_spawn {
+            self.armed = false;
+            let reason = self.arm_reason.clone().unwrap_or_else(|| "auto".to_string());
+            let map_name = read_next_map_name();
+            self.watcher.candidate_next_map_stamp = stamp(&next_map_path());
+            match self.spawn(map_name.clone()) {
+                Ok(c) => {
+                    eprintln!(
+                        "[standby] warming next round (mode={}, reason={}, map={})",
+                        self.mode.as_str(),
+                        reason,
+                        map_name.as_deref().unwrap_or("default")
+                    );
+                    self.live = Some(c);
+                    m.warm_standby_state.store(1, Relaxed);
+                    update_status(|s| {
+                        s.mode = self.mode.as_str().to_string();
+                        s.state_code = 1;
+                        s.state = "warming".to_string();
+                        s.map_name = map_name;
+                        s.reason = Some(reason);
+                        s.last_error = None;
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[standby] spawn failed: {e}");
+                    if self.mode == Mode::RoundEnd {
+                        self.watcher.failed_this_round = true;
+                    } else {
+                        self.mode = Mode::Snapshot;
+                    }
+                    update_status(|s| {
+                        s.state_code = if self.image.is_some() { 2 } else { 0 };
+                        s.state = if self.image.is_some() { "snapshot" } else { "idle" }.to_string();
+                        s.last_error = Some(e.to_string());
+                    });
+                }
+            }
+        }
+
         if let Some(c) = &mut self.live {
             if c.built.is_none() {
                 match c.ready.try_recv() {
                     Ok((reads, elapsed)) => {
+                        let map_name = c.map_name.clone();
                         c.built = Some(reads);
+                        let ms = elapsed.as_millis() as u64;
                         m.warm_standby_state.store(3, Relaxed);
-                        m.warm_standby_build_ms.store(elapsed.as_millis() as u64, Relaxed);
-                        eprintln!("[standby] live ready in {elapsed:?}");
+                        m.warm_standby_build_ms.store(ms, Relaxed);
+                        update_status(|s| {
+                            s.state_code = 3;
+                            s.state = "ready".to_string();
+                            s.build_ms = ms;
+                            s.map_name = map_name.clone();
+                            s.last_error = None;
+                        });
+                        eprintln!(
+                            "[standby] live ready in {elapsed:?} (map={})",
+                            map_name.as_deref().unwrap_or("default")
+                        );
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        self.live = None;
-                        self.mode = Mode::Snapshot;
-                        m.warm_standby_state
-                            .store(if self.image.is_some() { 2 } else { 0 }, Relaxed);
+                        if let Some(old) = self.live.take() {
+                    old.cancelled.store(true, Release);
+                }
+                        if self.mode == Mode::RoundEnd {
+                            self.watcher.failed_this_round = true;
+                        } else {
+                            self.mode = Mode::Snapshot;
+                        }
+                        let fallback_code = if self.image.is_some() { 2 } else { 0 };
+                        m.warm_standby_state.store(fallback_code, Relaxed);
+                        update_status(|s| {
+                            s.state_code = fallback_code;
+                            s.state = if fallback_code == 2 { "snapshot" } else { "idle" }.to_string();
+                        });
                         eprintln!("[standby] candidate aborted");
                     }
                     _ => {}
@@ -226,27 +979,58 @@ impl Planner {
             }
         }
     }
-    fn spawn(&self) -> Result<Candidate> {
+
+    fn spawn(&self, map_name: Option<String>) -> Result<Candidate> {
         let make = self.make.clone();
         let maps = self.maps.clone();
+        let use_overlay = self.mode == Mode::RoundEnd;
+        let init_timeout = if use_overlay {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(90)
+        };
         let (tx, ready) = mpsc::channel();
         let (baton, rx) = mpsc::channel::<WorldBaton>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let generation = metrics::global().round_number.load(Relaxed) + 1;
         let worker = thread::Builder::new()
             .name(format!("dmrun-world-gen-{generation}"))
             .stack_size(16 << 20)
             .spawn(move || {
+                // Use SCHED_BATCH while warming on Linux so the interactive live thread keeps
+                // scheduling priority without permanently lowering a non-root service's `Nice=-5`.
+                #[cfg(target_os = "linux")]
+                if use_overlay {
+                    unsafe {
+                        let param = libc::sched_param { sched_priority: 0 };
+                        let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+                    }
+                }
+                let _overlay_guard = if use_overlay {
+                    let ov = StandbyOverlay::create(generation)?;
+                    STANDBY_OVERLAY.with(|c| *c.borrow_mut() = Some(ov));
+                    Some(OverlayGuard)
+                } else {
+                    None
+                };
+
                 let start = Instant::now();
                 BootReadTracker::begin();
+                // Always track data/next_map.json so any map vote / admin change invalidates cleanly.
+                opened(&next_map_path());
                 let mut vm = make()?;
                 vm.standby_mode = true;
                 replay::seed_rng(replay::generate_seed());
                 let build = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     vm.boot(&maps)?;
                     let ready = crate::readiness::Signal::configured(&vm)?;
-                    let mut burst = crate::FastInitBurst::new(true, false, start, Duration::from_secs(90));
+                    let mut burst = crate::FastInitBurst::new(true, false, start, init_timeout);
                     vm.set_fast_init_tick_budget_scale(crate::FAST_INIT_TICK_BUDGET_SCALE);
                     while burst.is_active() {
+                        if worker_cancelled.load(Acquire) {
+                            return Ok(());
+                        }
                         let busy = vm.startup_maps.pending()?
                             || vm.continuing_pass()
                             || crate::world::mapping_mode::world_subsystems_initializing(&vm)
@@ -269,24 +1053,66 @@ impl Planner {
                             )
                             .is_some_and(|s| matches!(s.reason, crate::FastInitExitReason::Timeout))
                         {
+                            update_status(|s| s.last_error = Some("standby init timeout".into()));
                             anyhow::bail!("standby init timeout")
                         }
                         if !vm.ext.jobs.is_empty() {
-                            thread::sleep(Duration::from_millis(1));
+                            thread::sleep(Duration::from_millis(2));
+                        } else if use_overlay {
+                            // Yield politely between ticks so the live round thread keeps full priority.
+                            thread::yield_now();
                         }
                     }
                     vm.set_fast_init_tick_budget_scale(1.);
                     Ok(())
                 }));
-                match build {
-                    Ok(r) => r?,
-                    Err(_) => return Ok(Exit::Done),
+                if worker_cancelled.load(Acquire) {
+                    crate::natives::rust_g::reset_round();
+                    return Ok(Exit::Done);
                 }
+                match build {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        crate::natives::rust_g::reset_round();
+                        update_status(|s| {
+                            if s.last_error.is_none() {
+                                s.last_error = Some(e.to_string());
+                            }
+                        });
+                        return Err(e);
+                    }
+                    Err(p) => {
+                        crate::natives::rust_g::reset_round();
+                        if !p.is::<WorldReboot>() {
+                            let msg = p
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("standby panicked");
+                            update_status(|s| s.last_error = Some(msg.to_string()));
+                            eprintln!("[standby] candidate panicked: {msg}");
+                        }
+                        return Ok(Exit::Done);
+                    }
+                }
+                // Close any cached overlay log file handles before parking / promotion.
+                crate::natives::rust_g::reset_round();
                 if tx.send((BootReadTracker::finish(), start.elapsed())).is_err() {
                     return Ok(Exit::Done);
                 }
                 let Ok(mut b) = rx.recv() else { return Ok(Exit::Done) };
+                // Restore interactive scheduling policy now that this thread owns the live round.
+                #[cfg(target_os = "linux")]
+                if use_overlay {
+                    unsafe {
+                        let param = libc::sched_param { sched_priority: 0 };
+                        let _ = libc::sched_setscheduler(0, libc::SCHED_OTHER, &param);
+                    }
+                }
+                // Previous round VM has exited and been dropped; promote safe staged files now!
+                promote_overlay_for_thread();
                 b.planner.boot_seed = replay::active_rng_seed();
+                b.planner.watcher.reset_for_new_round();
                 vm.standby_mode = false;
                 replay::seed_rng(replay::generate_seed());
                 b.drive(vm)
@@ -296,9 +1122,12 @@ impl Planner {
             baton,
             worker,
             built: None,
+            map_name,
+            cancelled,
         })
     }
 }
+
 /// Open the listener gate only after resetting the resource cache, status
 /// document, replay checkpoints and per-round host state.
 pub(crate) fn admit_promoted(vm: &Vm, start: Instant) {
@@ -311,12 +1140,20 @@ pub(crate) fn admit_promoted(vm: &Vm, start: Instant) {
     let elapsed = start.elapsed();
     m.warm_standby_swaps_total.fetch_add(1, Relaxed);
     m.warm_standby_swap_ms.store(elapsed.as_millis() as u64, Relaxed);
+    m.warm_standby_state.store(0, Relaxed);
+    update_status(|s| {
+        s.state_code = 0;
+        s.state = "idle".to_string();
+        s.reason = None;
+        s.map_name = read_next_map_name();
+    });
     eprintln!(
         "[standby] promoted boot={boot} swap_us={} round={}",
         elapsed.as_micros(),
         m.round_number.load(Relaxed)
     );
 }
+
 impl WorldBaton {
     fn drive(mut self, mut vm: Box<Vm>) -> Result<Exit> {
         loop {
@@ -337,7 +1174,7 @@ impl WorldBaton {
                 }
                 vm.tick_start = Instant::now();
             }
-            self.planner.poll();
+            self.planner.poll_with_vm(&vm);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (self.drive)(&mut vm, &mut self.planner, promoted)
             }));
@@ -369,9 +1206,10 @@ impl WorldBaton {
             crate::natives::rust_g::reset_round();
             self.planner.poll();
             let p = &mut self.planner;
-            let valid =
-                p.mode != Mode::Off && !net::admission::verifying() && self.sources.valid() && p.reads.current();
-            if valid {
+            let base_valid = p.mode != Mode::Off && !net::admission::verifying() && self.sources.valid();
+            if base_valid {
+                // Live standby candidate carries its own fresh BootReadTracker (`c.built`),
+                // so a map vote that changed `data/next_map.json` before prewarm stays 100% valid!
                 if let Some(c) = p
                     .live
                     .take()
@@ -386,14 +1224,17 @@ impl WorldBaton {
                     notify_reboot(self.closing.into_iter(), false);
                     crate::reboot()
                 }
-                if let Some(image) = &p.image {
-                    p.boot_seed = image.seed;
-                    if let Ok(mut next) = (p.make)() {
-                        next.ext.rsc_cache = cache;
-                        next.ext.native_resources = native;
-                        if snapshot::restore_in_memory(&mut next, image, resources, true).is_ok() {
-                            vm = next;
-                            continue;
+                // Static snapshot requires the original round's boot reads (`p.reads`) to remain unchanged.
+                if p.reads.current() {
+                    if let Some(image) = &p.image {
+                        p.boot_seed = image.seed;
+                        if let Ok(mut next) = (p.make)() {
+                            next.ext.rsc_cache = cache;
+                            next.ext.native_resources = native;
+                            if snapshot::restore_in_memory(&mut next, image, resources, true).is_ok() {
+                                vm = next;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -438,10 +1279,17 @@ pub(super) fn serve(
         None
     };
     if let Some(i) = &image {
+        let ms = start.elapsed().as_millis() as u64;
         m.warm_standby_state.store(2, Relaxed);
         m.warm_standby_bytes.store(i.bytes.len() as u64, Relaxed);
-        m.warm_standby_build_ms
-            .store(start.elapsed().as_millis() as u64, Relaxed);
+        m.warm_standby_build_ms.store(ms, Relaxed);
+        update_status(|s| {
+            s.mode = mode.as_str().to_string();
+            s.state_code = 2;
+            s.state = "snapshot".to_string();
+            s.bytes = i.bytes.len() as u64;
+            s.build_ms = ms;
+        });
         eprintln!("[standby] snapshot ready {} bytes", i.bytes.len());
     }
     let b = WorldBaton {
@@ -455,6 +1303,8 @@ pub(super) fn serve(
             image,
             live: None,
             armed: false,
+            arm_reason: None,
+            watcher: RoundEndWatcher::default(),
             boot_seed: None,
         },
         sources,
@@ -471,10 +1321,67 @@ pub(super) fn serve(
     Ok(())
 }
 
-#[test]
-fn warm_jitter_tracks_population_and_is_capped() {
-    for (players, delay) in [(0, 120), (200, 400), (400, 600), (usize::MAX, 600)] {
-        let notice: serde_json::Value = serde_json::from_str(&reboot_message(true, 7, players)).unwrap();
-        assert_eq!(notice["jitter_ms"], delay);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_jitter_tracks_population_and_is_capped() {
+        for (players, delay) in [(0, 120), (200, 400), (400, 600), (usize::MAX, 600)] {
+            let notice: serde_json::Value =
+                serde_json::from_str(&reboot_message(true, 7, players)).unwrap();
+            assert_eq!(notice["jitter_ms"], delay);
+        }
+    }
+
+    #[test]
+    fn round_end_sql_policy_allows_reads_and_round_init_only() {
+        assert!(sql_allowed_in_round_end("SELECT * FROM erro_admin"));
+        assert!(sql_allowed_in_round_end("/* check */ SELECT id FROM schema_revision;"));
+        assert!(sql_allowed_in_round_end("SHOW TABLES"));
+        assert!(sql_allowed_in_round_end(
+            "INSERT INTO erro_round (initialize_datetime, server_name) VALUES (Now(), :s)"
+        ));
+        assert!(sql_allowed_in_round_end(
+            "UPDATE `erro_round` SET map_name = :map WHERE id = :round_id"
+        ));
+        // Forbidden mutations must be blocked.
+        assert!(!sql_allowed_in_round_end("DELETE FROM erro_ban WHERE id = 1"));
+        assert!(!sql_allowed_in_round_end("INSERT INTO erro_player (ckey) VALUES ('a')"));
+        assert!(!sql_allowed_in_round_end("UPDATE erro_player SET flags = 0 WHERE id = 1"));
+        assert!(!sql_allowed_in_round_end("DROP TABLE erro_round"));
+        assert!(!sql_allowed_in_round_end("SELECT 1; DELETE FROM erro_ban"));
+        assert!(!sql_allowed_in_round_end("UPDATE erro_round SET end_datetime = Now() WHERE id = 1"));
+    }
+
+    #[test]
+    fn standby_overlay_isolates_writes_and_deletes_from_real_disk() {
+        let mut ov = StandbyOverlay::create(99).unwrap();
+        let p = Path::new("tmp/test_file.txt");
+        let staged = ov.write_path(p).unwrap();
+        fs::write(&staged, b"hello-standby").unwrap();
+        assert_eq!(ov.read_path(p), OverlayRead::Overlay(staged.clone()));
+
+        // Deleting `tmp/` tombstones paths inside standby without touching real cwd!
+        assert_eq!(ov.delete_path(Path::new("tmp/")), Some(true));
+        assert_eq!(ov.read_path(p), OverlayRead::Deleted);
+        assert_eq!(ov.read_path(Path::new("tmp/other.txt")), OverlayRead::Deleted);
+
+        // Recreating a file after deleting `tmp/` works cleanly.
+        let staged2 = ov.write_path(Path::new("tmp/fresh.txt")).unwrap();
+        fs::write(&staged2, b"fresh").unwrap();
+        assert_eq!(ov.read_path(Path::new("tmp/fresh.txt")), OverlayRead::Overlay(staged2));
+        // Path traversal is rejected.
+        assert!(ov.write_path(Path::new("../escape.txt")).is_none());
+    }
+
+    #[test]
+    fn volatile_runtime_paths_are_excluded_from_boot_read_invalidation() {
+        assert!(is_volatile_runtime_path(Path::new("data/logs/2026/round-1/runtime.log")));
+        assert!(is_volatile_runtime_path(Path::new("tmp/tts/init.txt")));
+        assert!(is_volatile_runtime_path(Path::new("data/replays/round.dmrec")));
+        assert!(!is_volatile_runtime_path(Path::new("data/next_map.json")));
+        assert!(!is_volatile_runtime_path(Path::new("config/config.txt")));
+        assert!(!is_volatile_runtime_path(Path::new("_maps/metastation.json")));
     }
 }

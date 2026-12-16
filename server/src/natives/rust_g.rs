@@ -89,10 +89,47 @@ impl Vm {
             // Only the built-in implementation is isolated. Never enter an
             // external library or run an export that writes shared state.
             let external = crate::settings::env_var_os("DMRUN_RUSTG_EXTERNAL").as_deref() == Some("1".as_ref());
-            let writes = ["http_", "sql_", "redis_", "log_", "iconforge_"].iter().any(|p|func.starts_with(p))
-                || matches!(func, "file_write" | "file_append" | "create_qr_code_png"
-                    | "dmi_create_png" | "dmi_resize_png" | "dmi_inject_metadata" | "dmi_strip_metadata");
-            if !rustg || external || (execute && writes) { crate::standby::request_reboot() }
+            if !rustg || external {
+                crate::standby::abort_standby(&format!("rust_g:external:{library}:{func}"));
+            }
+            if execute {
+                if crate::standby::overlay_active() {
+                    if func.starts_with("redis_")
+                        || matches!(
+                            func,
+                            "create_qr_code_png"
+                                | "dmi_create_png"
+                                | "dmi_resize_png"
+                                | "dmi_inject_metadata"
+                                | "dmi_strip_metadata"
+                        )
+                    {
+                        crate::standby::abort_standby(&format!("rust_g:{func}"));
+                    }
+                    if matches!(func, "sql_query_blocking" | "sql_query_async") {
+                        let sql_text = self.flat(&arg(args, 1));
+                        if !crate::standby::sql_allowed_in_round_end(&sql_text) {
+                            let preview: String = sql_text.chars().take(80).collect();
+                            crate::standby::abort_standby(&format!("rust_g:sql_write:{preview}"));
+                        }
+                    }
+                } else {
+                    let writes = ["http_", "sql_", "redis_", "log_", "iconforge_"].iter().any(|p| func.starts_with(p))
+                        || matches!(
+                            func,
+                            "file_write"
+                                | "file_append"
+                                | "create_qr_code_png"
+                                | "dmi_create_png"
+                                | "dmi_resize_png"
+                                | "dmi_inject_metadata"
+                                | "dmi_strip_metadata"
+                        );
+                    if writes {
+                        crate::standby::abort_standby(&format!("rust_g:{func}"));
+                    }
+                }
+            }
         }
         if execute && matches!(func, "file_read" | "file_exists" | "file_get_line_count" | "file_seek_line"
                 | "hash_file" | "toml_file_to_json" | "dmi_icon_states" | "dmi_read_metadata") {
@@ -148,6 +185,17 @@ impl Vm {
             "uuid_v7" => Value::str(&uuid::Uuid::now_v7().to_string()),
             "get_version" => Value::str("dmrun-rustg-subset"),
             "http_request_async" | "http_request_blocking" | "http_request_fire_and_forget" => {
+                if self.standby_mode && crate::standby::overlay_active() {
+                    if func == "http_request_fire_and_forget" {
+                        return Ok(Some(Value::str("ok")));
+                    }
+                    let msg = "standby: outbound http deferred".to_string();
+                    return Ok(Some(if func == "http_request_async" {
+                        self.start_rustg_job(move || msg)
+                    } else {
+                        Value::str(&msg)
+                    }));
+                }
                 let req = match super::http::RustgRequest::prepare(&s(self, 0), &s(self, 1), s(self, 2), &s(self, 3), &s(self, 4)) {
                     Ok(req) => req,
                     Err(e) => return Ok(Some(Value::str(&e.to_string()))),
@@ -199,6 +247,18 @@ impl Vm {
             },
             "file_read" => {
                 let p = s(self, 0);
+                if self.standby_mode && crate::standby::overlay_active() {
+                    let text = match crate::standby::overlay_read_path(Path::new(&p)) {
+                        crate::standby::OverlayRead::Deleted => String::new(),
+                        crate::standby::OverlayRead::Overlay(staged) => {
+                            std::fs::read_to_string(&staged).map(|t| t.replace('\r', "")).unwrap_or_default()
+                        }
+                        crate::standby::OverlayRead::Real => {
+                            std::fs::read_to_string(&p).map(|t| t.replace('\r', "")).unwrap_or_default()
+                        }
+                    };
+                    return Ok(Some(Value::str(&text)));
+                }
                 self.ext.sf.io_flush_path(Path::new(&p));
                 Value::str(&std::fs::read_to_string(&p)
                     .map(|text| text.replace('\r', "")).unwrap_or_default())
@@ -206,10 +266,35 @@ impl Vm {
             "file_exists" => {
                 let p = s(self, 0);
                 let path = Path::new(&p);
+                if self.standby_mode && crate::standby::overlay_active() {
+                    let exists = match crate::standby::overlay_read_path(path) {
+                        crate::standby::OverlayRead::Deleted => false,
+                        crate::standby::OverlayRead::Overlay(staged) => staged.exists(),
+                        crate::standby::OverlayRead::Real => path.exists(),
+                    };
+                    return Ok(Some(truthy(exists)));
+                }
                 truthy(self.ext.sf.io_path_pending_exists(path) || path.exists())
             },
             "file_write" | "file_append" | "log_write" => {
                 let (data, path) = if func == "log_write" { (s(self, 1), s(self, 0)) } else { (s(self, 0), s(self, 1)) };
+                if self.standby_mode && crate::standby::overlay_active() {
+                    let staged = crate::standby::overlay_write_path(Path::new(&path))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("rust_g:{func}:outside:{path}")));
+                    let result = match func {
+                        "file_write" => write_rustg_file(&staged, &data),
+                        "file_append" => std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&staged)
+                            .and_then(|mut f| std::io::Write::write_all(&mut f, data.as_bytes())),
+                        _ => write_rustg_log(&staged, &data, s(self, 2) != "false"),
+                    };
+                    return Ok(Some(match result {
+                        Ok(()) => Value::str(""),
+                        Err(error) => Value::str(&error.to_string()),
+                    }));
+                }
                 self.snapshot_file_icons(&path);
                 let target = Path::new(&path);
                 let result = match func {
@@ -379,8 +464,16 @@ impl Vm {
                 }
             },
             "iconforge_generate_headless" => {
-                let (path, sprites, flatten) = (s(self, 0), s(self, 1), s(self, 2));
-                self.snapshot_file_icons(&path);
+                let (raw_path, sprites, flatten) = (s(self, 0), s(self, 1), s(self, 2));
+                let path = if self.standby_mode && crate::standby::overlay_active() {
+                    crate::standby::overlay_write_path(Path::new(&raw_path))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("iconforge_generate_headless:{raw_path}")))
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    self.snapshot_file_icons(&raw_path);
+                    raw_path.clone()
+                };
                 use iconforge::core::spritesheet::{spritesheet_from_universal_icons_str, SpritesheetResult};
                 let result = catch_iconforge_panic(|| gags::with_cache(|| {
                     spritesheet_from_universal_icons_str(&path, &sprites, &flatten)
@@ -390,7 +483,9 @@ impl Vm {
                     height: None,
                     error: Some(error),
                 });
-                crate::icons::invalidate(&path);
+                if !self.standby_mode {
+                    crate::icons::invalidate(&raw_path);
+                }
                 Value::str(&serde_json::to_string(&result).unwrap_or_else(|_| {
                     r#"{"error":"Serde serialization error"}"#.into()
                 }))
@@ -429,16 +524,26 @@ impl Vm {
                 self.check_rustg_job(&s(self, 0))
             },
             "iconforge_gags" | "iconforge_gags_async" => {
-                let (cfg, colors, out) = (s(self, 0), s(self, 1), s(self, 2));
-                self.snapshot_file_icons(&out);
+                let (cfg, colors, raw_out) = (s(self, 0), s(self, 1), s(self, 2));
+                let out = if self.standby_mode && crate::standby::overlay_active() {
+                    crate::standby::overlay_write_path(Path::new(&raw_out))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("iconforge_gags:{raw_out}")))
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    self.snapshot_file_icons(&raw_out);
+                    raw_out.clone()
+                };
                 let output = out.clone();
                 let gags = self.ext.gags.clone();
                 let run = move || iconforge_call(|| gags.render_to_dmi(&cfg, &colors, &output));
                 if func.ends_with("_async") {
-                    self.start_rustg_job_with_output(Some(out), run)
+                    self.start_rustg_job_with_output((!self.standby_mode).then_some(raw_out), run)
                 } else {
                     let result = run();
-                    crate::icons::invalidate(&out);
+                    if !self.standby_mode {
+                        crate::icons::invalidate(&raw_out);
+                    }
                     Value::str(&result)
                 }
             },

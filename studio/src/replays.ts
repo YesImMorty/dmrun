@@ -27,7 +27,12 @@ export function standbyKey(status?: RoundStatus) {
   const state = typeof value === "object" && value ?
     value.state ?? value.status ?? value.ready : value;
   // Prometheus dmrun_warm_standby_state distinguishes a snapshot from a parked world.
-  if (typeof state === "number") return ["idle", "warming", "snapshotReady", "liveReady"][state] ?? "missing";
+  if (typeof state === "number") {
+    return ["idle", "warming", "snapshotReady", "liveReady", "waitingVote"][state] ?? "missing";
+  }
+  if (state === "waiting_vote") return "waitingVote";
+  if (state === "snapshot") return "snapshotReady";
+  if (state === "ready") return "liveReady";
   return state === true ? "ready" : state === false ? "idle" : state || "missing";
 }
 

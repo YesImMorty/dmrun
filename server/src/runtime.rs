@@ -617,7 +617,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 standby::admit_promoted(vm, start);
             }
             while !shutdown::requested() {
-                planner.poll();
+                planner.poll_with_vm(vm);
                 replay_visual::tick(vm);
                 loop_iters += 1;
                 let start = Instant::now();

@@ -162,7 +162,19 @@ export interface Recording {
   config?: ReplayConfig;
   storage?: ReplayStorage;
 }
-export type Standby = boolean | string | { state?: string; status?: string; ready?: boolean };
+export type Standby = boolean | string | {
+  mode?: string;
+  state?: string;
+  state_code?: number;
+  status?: string;
+  ready?: boolean;
+  map_name?: string | null;
+  reason?: string | null;
+  build_ms?: number;
+  bytes?: number;
+  last_error?: string | null;
+  swaps_total?: number;
+};
 export interface RoundStatus {
   warm_standby_state?: number | string;
   warm_standby_bytes?: number;

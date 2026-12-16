@@ -317,6 +317,7 @@ impl Vm {
             "name": crate::text::strip_markers(&name),
             "players": self.clients.len(),
             "boot": crate::BOOT_TIME.load(std::sync::atomic::Ordering::Acquire),
+            "warm_standby": crate::standby::status_json(),
         })
     }
 

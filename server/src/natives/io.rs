@@ -23,6 +23,15 @@ impl Vm {
                 let p = path_of(self, other);
                 let path = std::path::Path::new(&p);
                 crate::standby::opened(path);
+                if self.standby_mode && crate::standby::overlay_active() {
+                    match crate::standby::overlay_read_path(path) {
+                        crate::standby::OverlayRead::Deleted => {
+                            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "deleted in standby"));
+                        }
+                        crate::standby::OverlayRead::Overlay(staged) => return std::fs::read(staged),
+                        crate::standby::OverlayRead::Real => {}
+                    }
+                }
                 if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
                     return Ok(bytes.to_vec());
                 }
@@ -33,7 +42,9 @@ impl Vm {
     }
 
     pub(crate) fn ext_io(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        if self.standby_mode && matches!(name,"fdel"|"fcopy"|"text2file"){crate::standby::request_reboot()}
+        if self.standby_mode && matches!(name, "fdel" | "fcopy" | "text2file") && !crate::standby::overlay_active() {
+            crate::standby::abort_standby(&format!("io:{name}"));
+        }
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
             "file" => match arg(a, 0) {
@@ -46,12 +57,26 @@ impl Vm {
                     let p = path_of(self, value);
                     let path = std::path::Path::new(&p);
                     crate::standby::opened(path);
-                    Value::bool(self.ext.sf.io_path_pending_exists(path) || path.exists())
+                    if self.standby_mode && crate::standby::overlay_active() {
+                        let exists = match crate::standby::overlay_read_path(path) {
+                            crate::standby::OverlayRead::Deleted => false,
+                            crate::standby::OverlayRead::Overlay(staged) => staged.exists(),
+                            crate::standby::OverlayRead::Real => path.exists(),
+                        };
+                        Value::bool(exists)
+                    } else {
+                        Value::bool(self.ext.sf.io_path_pending_exists(path) || path.exists())
+                    }
                 }
                 _ => Value::Null,
             },
             "fdel" => {
                 let p = path_of(self, &arg(a, 0));
+                if self.standby_mode && crate::standby::overlay_active() {
+                    let removed = crate::standby::overlay_delete(std::path::Path::new(&p))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("fdel outside sandbox: {p}")));
+                    return Ok(Some(Value::bool(removed)));
+                }
                 // A trailing slash makes symlink_metadata follow directory links.
                 let trimmed = std::path::Path::new(p.trim_end_matches('/'));
                 let path = if p.ends_with('/') && trimmed.is_symlink() {
@@ -67,6 +92,26 @@ impl Vm {
             "fcopy" => {
                 let source = self.icon_var_value(arg(a, 0));
                 let (from, to) = (path_of(self, &source), path_of(self, &arg(a, 1)));
+                if self.standby_mode && crate::standby::overlay_active() {
+                    let staged = crate::standby::overlay_write_path(std::path::Path::new(&to))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("fcopy outside sandbox: {to}")));
+                    let result = match &source {
+                        Value::Resource(file @ ResourceFile::Cached(_)) => {
+                            self.read_resource(file).and_then(|bytes| std::fs::write(&staged, bytes))
+                        }
+                        _ => match crate::standby::overlay_read_path(std::path::Path::new(&from)) {
+                            crate::standby::OverlayRead::Deleted => {
+                                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "deleted"))
+                            }
+                            crate::standby::OverlayRead::Overlay(src) => std::fs::copy(&src, &staged).map(|_| ()),
+                            crate::standby::OverlayRead::Real => std::fs::copy(&from, &staged).map(|_| ()),
+                        },
+                    };
+                    if result.is_err() {
+                        let _ = std::fs::File::create(&staged);
+                    }
+                    return Ok(Some(Value::bool(result.is_ok())));
+                }
                 if !matches!(&source, Value::Resource(ResourceFile::Cached(_))) {
                     self.ext.sf.io_flush_path(std::path::Path::new(&from));
                 }
@@ -101,7 +146,7 @@ impl Vm {
                 crate::standby::opened(std::path::Path::new(dir));
                 self.ext.sf.io_flush_dir(std::path::Path::new(dir));
                 // BYOND returns the native directory enumeration in that order.
-                let names = std::fs::read_dir(dir).into_iter().flatten().flatten()
+                let mut raw_names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
                     .filter_map(|entry| {
                         let mut name = entry.file_name().to_string_lossy().into_owned();
                         if !name.starts_with(prefix) {
@@ -110,9 +155,13 @@ impl Vm {
                         if entry.path().is_dir() {
                             name.push('/');
                         }
-                        Some(Value::str(&name))
+                        Some(name)
                     })
                     .collect();
+                if self.standby_mode && crate::standby::overlay_active() {
+                    raw_names = crate::standby::overlay_flist(std::path::Path::new(dir), prefix, raw_names);
+                }
+                let names = raw_names.into_iter().map(|n| Value::str(&n)).collect();
                 Value::list(names)
             }
             "file2text" => match self.read_input_file(&arg(a, 0)) {
@@ -122,6 +171,18 @@ impl Vm {
             "text2file" => {
                 let p = path_of(self, &arg(a, 1));
                 let text = s(self, 0);
+                if self.standby_mode && crate::standby::overlay_active() {
+                    let staged = crate::standby::overlay_write_path(std::path::Path::new(&p))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("text2file outside sandbox: {p}")));
+                    use std::io::Write;
+                    let ok = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&staged)
+                        .and_then(|mut f| writeln!(f, "{text}"))
+                        .is_ok();
+                    return Ok(Some(Value::bool(ok)));
+                }
                 let mut line = Vec::with_capacity(text.len() + 1);
                 line.extend_from_slice(text.as_bytes());
                 line.push(b'\n');
@@ -162,7 +223,16 @@ impl Vm {
                         let digest = hash("md5", &bytes).unwrap_or_default();
                         let base = std::path::Path::new(&from).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         let to = format!("{RSC_COPY_DIR}/{digest}-{base}");
-                        if self.standby_mode && !std::path::Path::new(&to).exists() { crate::standby::request_reboot() }
+                        if self.standby_mode && !std::path::Path::new(&to).exists() {
+                            if crate::standby::overlay_active() {
+                                if let Some(staged) = crate::standby::overlay_write_path(std::path::Path::new(&to)) {
+                                    if std::fs::write(&staged, &bytes).is_ok() {
+                                        return Value::cached_resource(to);
+                                    }
+                                }
+                            }
+                            crate::standby::abort_standby(&format!("copy_resource:{to}"));
+                        }
                         if std::path::Path::new(&to).exists() || std::fs::write(&to, &bytes).is_ok() {
                             Value::cached_resource(to)
                         } else {

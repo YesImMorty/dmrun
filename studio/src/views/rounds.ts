@@ -41,6 +41,13 @@ const RT_COPY: Record<string, [string, string]> = {
     "实例启动未开启热更新；请勾选「启用热更新」并重启实例后热生效。",
     "Hot reload was disabled at boot; enable it and restart to activate live reload.",
   ],
+  waitingVote: ["等待地图投票…", "Waiting for map vote…"],
+  standbyRoundEndHint: ["穿梭机返航 / 回合结束自动预热", "Auto-prewarms on shuttle / round-end"],
+  standbyReasonShuttle: ["穿梭机返航触发", "Shuttle departure"],
+  standbyReasonVoted: ["投票选图完成触发", "Map vote finalized"],
+  standbyReasonCountdown: ["回合结束倒计时触发", "Round-end countdown"],
+  standbyReasonChanged: ["地图变更自动重预热", "Re-warming after map change"],
+  standbyReasonManual: ["手动触发", "Manual"],
 };
 
 function rt(key: string, params?: Record<string, string | number>) {
@@ -115,7 +122,7 @@ export function roundControls(
   const canOpReplay = can("operate_replays");
   const canManageReplay = can("manage_replays");
   const canHot = can("manage_hot_reload");
-  const warm = badge(""), recording = badge(t("waiting")), stats = mono(""), label = input();
+  const warm = badge(""), warmMeta = muted(""), recording = badge(t("waiting")), stats = mono(""), label = input();
   label.placeholder = t("bookmarkName");
   label.setAttribute("aria-label", label.placeholder);
   label.maxLength = 120;
@@ -593,7 +600,7 @@ export function roundControls(
   replaySettingsBox.hidden = !canManageReplay;
   hotReloadPanel.hidden = !canHot;
   const controls = stack(
-    row(muted(t("standby")), warm, canOperate && btn("warmNext", () => send("prewarm-next-round"), "primary")),
+    row(muted(t("standby")), warm, warmMeta, canOperate && btn("warmNext", () => send("prewarm-next-round"), "primary")),
     row(muted(t("liveReplay")), recording, stats, toggleRecord, canManageReplay && recoverBtn, bookmarks),
   );
   const card = stack(
@@ -610,11 +617,28 @@ export function roundControls(
     blackbox(path, signal),
   );
   function update(sample?: Telemetry) {
-    const bytes = sample?.raw_status?.warm_standby_bytes;
+    const raw = sample?.raw_status;
+    const obj = typeof raw?.warm_standby === "object" && raw.warm_standby ? raw.warm_standby : undefined;
+    const bytes = raw?.warm_standby_bytes ?? obj?.bytes;
     roundTick = sample?.tick;
-    const state = standbyKey(sample?.raw_status);
-    warm.textContent = t(state) + (bytes ? " · " + byteSize(bytes) : "");
-    warm.className = "badge " + (state === "warming" ? "amber" : /ready/i.test(state) ? "ok" : "");
+    const state = standbyKey(raw);
+    warm.textContent = rt(state) + (bytes ? " · " + byteSize(bytes) : "");
+    warm.className = "badge " + (state === "warming" || state === "waitingVote" ? "amber" : /ready/i.test(state) ? "ok" : "");
+    const reasonMap: Record<string, string> = {
+      shuttle_escape: rt("standbyReasonShuttle"),
+      shuttle_map_voted: rt("standbyReasonVoted"),
+      round_end_countdown: rt("standbyReasonCountdown"),
+      map_changed: rt("standbyReasonChanged"),
+      manual: rt("standbyReasonManual"),
+    };
+    const metaParts = [
+      obj?.map_name ? `🗺 ${obj.map_name}` : "",
+      obj?.reason ? (reasonMap[obj.reason] ?? obj.reason) : (obj?.mode === "round-end" && state === "idle" ? rt("standbyRoundEndHint") : ""),
+      obj?.build_ms && /ready/i.test(state) ? `${(obj.build_ms / 1000).toFixed(1)}s` : "",
+      obj?.swaps_total ? `×${obj.swaps_total}` : "",
+      obj?.last_error ? `⚠ ${obj.last_error}` : "",
+    ].filter(Boolean);
+    warmMeta.textContent = metaParts.join(" · ");
     if (!busy && !polling) run(status);
     if (Date.now() - lastList > 30000) run(list);
     if (Date.now() - hotLastPoll > 5000) run(refreshHot);

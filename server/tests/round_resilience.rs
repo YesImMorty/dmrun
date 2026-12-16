@@ -863,3 +863,170 @@ fn headless_flight_override_and_injected_vm_work() {
         assert!(manifest["spike_ms"].as_f64().unwrap() > 1.);
     }
 }
+
+#[test]
+fn round_end_shuttle_map_vote_reprewarm_and_overlay_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("data")).unwrap();
+    fs::create_dir_all(d.join("tmp")).unwrap();
+    fs::write(d.join("tmp/live_audio.ogg"), b"LIVE_ROUND_SOUND").unwrap();
+    fs::write(d.join("data/next_map.json"), r#"{"map_name":"MetaStation"}"#).unwrap();
+
+    // Mimics TianGuan13/NovaSector round-end shuttle escape, map vote, fdel("tmp/"),
+    // boot log writing, fresh RNG away-mission roll, and world.Reboot().
+    fs::write(
+        d.join("game.dme"),
+        r#"
+/datum/shuttle_port
+    var/mode = "idle"
+/datum/shuttle_sys
+    var/datum/shuttle_port/emergency
+/datum/ticker_sys
+    var/current_state = 3
+    var/reboot_timer = null
+/datum/map_vote_sys
+    var/already_voted = 0
+
+var/datum/shuttle_sys/SSshuttle
+var/datum/ticker_sys/SSticker
+var/datum/map_vote_sys/SSmap_vote
+var/boot_map = ""
+var/boot_rng = 0
+
+/world/New()
+    SSshuttle = new
+    SSshuttle.emergency = new
+    SSticker = new
+    SSmap_vote = new
+    // Simulate SSserver_maint wiping tmp/ on boot (must NOT delete live round's tmp/live_audio.ogg!).
+    fdel("tmp/")
+    text2file("standby_tmp_marker", "tmp/marker.txt")
+    var/raw = file2text("data/next_map.json")
+    boot_map = raw ? raw : "none"
+    boot_rng = rand(1, 10000000)
+    text2file("boot_map=[boot_map] rng=[boot_rng]", "data/logs/boot.log")
+    name = "Map:[boot_map]|RNG:[boot_rng]"
+    spawn(0)
+        loop()
+
+/world/proc/loop()
+    // Wait until a control file asks us to advance round-end phases.
+    while(1)
+        sleep(2)
+        var/cmd = file2text("data/phase.txt")
+        if(cmd == "shuttle_escape")
+            SSshuttle.emergency.mode = "escape"
+        else if(cmd == "vote_done")
+            SSshuttle.emergency.mode = "escape"
+            SSmap_vote.already_voted = 1
+        else if(cmd == "reboot")
+            fdel("data/phase.txt")
+            world.Reboot()
+"#,
+    )
+    .unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _server = launch(d, "round-end", &["--http", &port.to_string()]);
+
+    let get_status = || -> Value {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        let body = buf.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    };
+
+    // Wait until initial round is online & confirm standby stays IDLE during normal play!
+    let t0 = Instant::now();
+    let first_status = loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if buf.contains("200 OK") {
+                let st = get_status();
+                if st["warm_standby"]["mode"] == "round-end" {
+                    break st;
+                }
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "{}", fs::read_to_string(d.join("stderr")).unwrap_or_default());
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(first_status["warm_standby"]["state"], "idle");
+    let first_name = first_status["name"].as_str().unwrap().to_string();
+    assert!(first_name.contains("MetaStation"), "{first_name}");
+
+    // Restore live tmp/live_audio.ogg (initial boot wiped tmp/ normally as live round!).
+    fs::create_dir_all(d.join("tmp")).unwrap();
+    fs::write(d.join("tmp/live_audio.ogg"), b"LIVE_ROUND_SOUND").unwrap();
+
+    // 1. Shuttle enters SHUTTLE_ESCAPE before map vote finishes -> transitions to waiting_vote!
+    fs::write(d.join("data/phase.txt"), "shuttle_escape").unwrap();
+    let t1 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["state"] == "waiting_vote" {
+            break;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(10), "status={st}");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // 2. Map vote finishes -> writes BoxStation into data/next_map.json & sets already_voted=1 -> auto-prewarms BoxStation!
+    fs::write(d.join("data/next_map.json"), r#"{"map_name":"BoxStation"}"#).unwrap();
+    fs::write(d.join("data/phase.txt"), "vote_done").unwrap();
+    let t2 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["state"] == "ready" && st["warm_standby"]["map_name"] == "BoxStation" {
+            break;
+        }
+        assert!(t2.elapsed() < Duration::from_secs(15), "status={st}\nlog={}", fs::read_to_string(d.join("stderr")).unwrap_or_default());
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Live round's tmp/live_audio.ogg MUST STILL BE INTACT despite standby calling fdel("tmp/")!
+    assert_eq!(fs::read(d.join("tmp/live_audio.ogg")).unwrap(), b"LIVE_ROUND_SOUND");
+
+    // 3. Admin changes map to DeltaStation after prewarm finished -> engine auto-invalidates & re-prewarms DeltaStation!
+    thread::sleep(Duration::from_millis(30));
+    fs::write(d.join("data/next_map.json"), r#"{"map_name":"DeltaStation"}"#).unwrap();
+    let t3 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["state"] == "ready" && st["warm_standby"]["map_name"] == "DeltaStation" {
+            break;
+        }
+        assert!(t3.elapsed() < Duration::from_secs(15), "status={st}\nlog={}", fs::read_to_string(d.join("stderr")).unwrap_or_default());
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::read(d.join("tmp/live_audio.ogg")).unwrap(), b"LIVE_ROUND_SOUND");
+
+    // 4. Trigger world.Reboot() -> instant warm swap into prewarmed DeltaStation with fresh RNG!
+    fs::write(d.join("data/phase.txt"), "reboot").unwrap();
+    let log = wait(d, |l| l.contains("[standby] promoted"));
+    assert!(log.contains("[standby] promoted"), "{log}");
+
+    let t4 = Instant::now();
+    let second_status = loop {
+        let st = get_status();
+        let name = st["name"].as_str().unwrap_or("");
+        if name.contains("DeltaStation") && st["warm_standby"]["swaps_total"].as_u64() == Some(1) {
+            break st;
+        }
+        assert!(t4.elapsed() < Duration::from_secs(10), "status={st}\nlog={log}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let second_name = second_status["name"].as_str().unwrap().to_string();
+    assert!(second_name.contains("DeltaStation"), "{second_name}");
+    assert_ne!(first_name, second_name, "fresh RNG + new map expected");
+    assert_eq!(second_status["warm_standby"]["state"], "idle");
+    // Promoted overlay boot log should exist on real disk with DeltaStation!
+    let boot_log = fs::read_to_string(d.join("data/logs/boot.log")).unwrap();
+    assert!(boot_log.contains("DeltaStation"), "{boot_log}");
+}

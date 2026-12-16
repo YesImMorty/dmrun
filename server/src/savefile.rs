@@ -2337,7 +2337,44 @@ impl Vm {
 
     /// new /savefile(filename, timeout)
     pub fn savefile_open(&mut self, id: ObjId, args: &[Value]) -> RtResult<()> {
-        if self.standby_mode && !matches!(args.first(),None|Some(Value::Null)){crate::standby::request_reboot()}
+        if self.standby_mode && !matches!(args.first(), None | Some(Value::Null)) {
+            if !crate::standby::overlay_active() {
+                crate::standby::abort_standby("savefile_open");
+            }
+            // In RoundEnd standby, load the savefile into an in-memory copy (`disk: None`) so
+            // boot reads work cleanly without ever mutating the live round's savefiles on disk.
+            let name = self.flat(&args[0]).to_string();
+            let norm = name.replace('\\', "/");
+            let path = PathBuf::from(&norm);
+            crate::standby::opened(&path);
+            let mut data = Data::default();
+            let read_target = match crate::standby::overlay_read_path(&path) {
+                crate::standby::OverlayRead::Deleted => None,
+                crate::standby::OverlayRead::Overlay(p) => Some(p),
+                crate::standby::OverlayRead::Real => Some(path),
+            };
+            if let Some(target) = read_target {
+                if let Ok((bytes, _)) = generation::read(&target) {
+                    if !bytes.is_empty() {
+                        let _ = data.load(&bytes);
+                    }
+                }
+            }
+            let d = Rc::new(RefCell::new(data));
+            let pending_version = Cell::new(d.borrow().binary_version);
+            self.ext.sf.handles.insert(
+                id,
+                Handle {
+                    data: d,
+                    name,
+                    version: Cell::default(),
+                    pending_version,
+                    cursor: Stream { cd: Vec::new(), pos: 0, fresh: true },
+                    callbacks: HashMap::default(),
+                },
+            );
+            return Ok(());
+        }
         // Reopening the same path may return the very same Rc.
         if let Some(h) = self.ext.sf.handles.get(&id) {
             if self.ext.sf.graphs.keys().any(|&(_, handle)| handle == id) {
