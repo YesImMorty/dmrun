@@ -231,6 +231,90 @@ impl AuthGuard {
             has_xff,
         )
     }
+
+    /// Authenticate a raw candidate token against the master root token or scoped RBAC tokens.
+    pub fn authenticate_token_value(
+        &self,
+        candidate: &str,
+        access: &crate::rbac::AccessStore,
+        client_ip: Option<&str>,
+    ) -> Option<crate::rbac::Principal> {
+        if self.no_auth {
+            return Some(crate::rbac::Principal::no_auth_owner());
+        }
+        if let Some(expected) = self.token.as_deref() {
+            if constant_time_token_eq(expected, candidate) {
+                return Some(crate::rbac::Principal::root_owner());
+            }
+        }
+        access.authenticate(candidate, client_ip)
+    }
+
+    /// Authenticate a `tiny_http::Request` and resolve its RBAC [`crate::rbac::Principal`].
+    pub fn authenticate_request(
+        &self,
+        req: &tiny_http::Request,
+        access: &crate::rbac::AccessStore,
+    ) -> Option<crate::rbac::Principal> {
+        let header = |key: &str| {
+            req.headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(key))
+                .map(|h| h.value.as_str())
+        };
+        let query = req.url().split_once('?').map(|(_, q)| q).unwrap_or("");
+        let peer_ip = req.remote_addr().map(|a| a.ip());
+        let has_xff = header("X-Forwarded-For").is_some() || header("Forwarded").is_some();
+
+        if self.no_auth {
+            return self
+                .authorize_parts(peer_ip, header("Host"), None, query, header("Origin"), has_xff)
+                .then(crate::rbac::Principal::no_auth_owner);
+        }
+
+        let audit_ip = client_ip_for_audit(req);
+        if let Some(bearer) = header("Authorization").and_then(|v| {
+            let v = v.trim();
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                .map(str::trim)
+        }) {
+            if let Some(p) = self.authenticate_token_value(bearer, access, Some(&audit_ip)) {
+                return Some(p);
+            }
+        }
+        if let Some(qtok) = query_param(query, "token") {
+            if let Some(p) = self.authenticate_token_value(&qtok, access, Some(&audit_ip)) {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+/// Best-effort client IP string for audit logging and token usage metadata.
+/// Only trusts `X-Real-IP` / `X-Forwarded-For` when the direct socket peer is loopback.
+pub fn client_ip_for_audit(req: &tiny_http::Request) -> String {
+    let header = |key: &str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(key))
+            .map(|h| h.value.as_str().trim())
+            .filter(|v| !v.is_empty())
+    };
+    let peer = req.remote_addr().map(|a| a.ip().to_canonical());
+    if peer.is_some_and(|ip| ip.is_loopback()) {
+        if let Some(real) = header("X-Real-IP") {
+            return real.to_string();
+        }
+        if let Some(xff) = header("X-Forwarded-For") {
+            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return first.to_string();
+            }
+        }
+    }
+    peer.map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Extract a URL-decoded query parameter by exact key.

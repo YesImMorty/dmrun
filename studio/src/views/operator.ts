@@ -47,7 +47,7 @@ export function operator(ctx: Context) {
   const rail = el(
     "aside",
     "rail stack",
-    row(el("h2", "", t("fleet")), btn("newInstance", () => createWithBrowse(ctx), "text-btn")),
+    row(el("h2", "", t("fleet")), ctx.can("manage_instances") && btn("newInstance", () => createWithBrowse(ctx), "text-btn")),
   );
   const fleet = stack();
   rail.append(fleet);
@@ -69,9 +69,11 @@ export function operator(ctx: Context) {
   }
   const path = "instances/" + encodeURIComponent(i.id);
   const state = badge("");
-  const title = row(el("h1", "", i.name), state);
+  const extBadge = i.external_managed ? badge(t("externalManaged")) : "";
+  if (extBadge && i.systemd_unit) extBadge.title = i.systemd_unit;
+  const title = row(el("h1", "", i.name), state, extBadge);
   const game = el("a", "button", t("game") + (ctx.embedded ? "" : " ↗"));
-  game.href = "http://127.0.0.1:" + i.http_port + "/";
+  game.href = i.public_url?.trim() || ("http://127.0.0.1:" + i.http_port + "/");
   if (ctx.embedded && parent !== window) {
     game.onclick = (e) => {
       e.preventDefault();
@@ -164,14 +166,17 @@ export function operator(ctx: Context) {
       fleet.replaceChildren();
       return;
     }
-    start.hidden = running || switching;
+    const isExt = Boolean(current.external_managed);
+    const canOp = ctx.can("operate_instance");
+    const canGit = ctx.can("manage_git");
+    start.hidden = isExt || !canOp || running || switching;
     start.textContent = t(review ? "reviewStart" : prepared ? "activateOffline" : "start");
-    stop.hidden = restart.hidden = !running || review || switching;
-    deploy.hidden = !running || review || switching || rt.pending_deploy;
-    prepare.hidden = running || switching || prepared || review || !current.repo_url;
-    cancel.hidden = review || switching || !(prepared || rt.pending_deploy && rt.deployment?.phase === "waiting");
-    prewarm.hidden = rollback.hidden = review || switching || prepared;
-    prewarm.hidden ||= current.no_cache === true;
+    stop.hidden = restart.hidden = isExt || !canOp || !running || review || switching;
+    deploy.hidden = isExt || !canOp || !running || review || switching || rt.pending_deploy;
+    prepare.hidden = isExt || !canOp || running || switching || prepared || review || !current.repo_url;
+    cancel.hidden = isExt || !canOp || review || switching || !(prepared || rt.pending_deploy && rt.deployment?.phase === "waiting");
+    prewarm.hidden = isExt || !canOp || review || switching || prepared || current.no_cache === true;
+    rollback.hidden = !canGit || review || switching || prepared;
     game.hidden = !fresh?.ready;
     drawRelease(telemetry, current);
   }
@@ -184,13 +189,22 @@ export function operator(ctx: Context) {
   showStatus(i);
   poll(ctx.signal, 3500, refreshStatus);
   let zone = scoped(ctx.signal);
+  const availTabs = [
+    ...(ctx.can("manage_git") || ctx.can("operate_instance") ? ["git"] : []),
+    "roundControls",
+    "liveOps",
+    ...(ctx.can("read_configs") || ctx.can("manage_git") ? ["engine"] : []),
+    "console",
+  ];
+  if (!availTabs.includes(active)) active = availTabs[0];
   function show(key: string) {
+    if (!availTabs.includes(key)) key = availTabs[0];
     zone.abort();
     zone = scoped(ctx.signal);
     controls = undefined;
     active = key;
     body.inert = suspended || (review || switching || prepared) && key !== "console";
-    tabs.replaceChildren(segment(["git", "roundControls", "engine", "console"], key, show));
+    tabs.replaceChildren(segment(availTabs, key, show));
     body.replaceChildren();
     if (key === "git") git(ctx, i!, path, body, command);
     else if (key === "roundControls") {
@@ -203,10 +217,23 @@ export function operator(ctx: Context) {
           controls = tools.roundControls(path, game.href, signal, {
             instance: i!,
             embedded: ctx.embedded,
+            can: ctx.can,
             onInstanceUpdated: ctx.refresh,
           });
           body.replaceChildren(controls.card);
           controls.update(latestFresh);
+        } catch (error) {
+          if (!signal.aborted) body.replaceChildren(muted(String(error)));
+        }
+      });
+    } else if (key === "liveOps") {
+      const signal = zone.signal;
+      body.replaceChildren(muted(t("loading")));
+      run(async () => {
+        try {
+          const tools = await loadTools();
+          if (signal.aborted) return;
+          body.replaceChildren(tools.liveOps(ctx, i!, path, signal));
         } catch (error) {
           if (!signal.aborted) body.replaceChildren(muted(String(error)));
         }
@@ -256,26 +283,29 @@ function git(
           "webhook",
           row(hookInput, btn("copy", () => copy(hook))),
         ),
-        field(
-          "secret",
-          row(
-            secret,
-            btn("reveal", () => {
-              secret.type = secret.type === "password" ? "text" : "password";
-            }),
-            btn("copy", () => copy(secret.value)),
-          ),
-        ),
+        ...(ctx.can("manage_instances")
+          ? [field(
+            "secret",
+            row(
+              secret,
+              btn("reveal", () => {
+                secret.type = secret.type === "password" ? "text" : "password";
+              }),
+              btn("copy", () => copy(secret.value)),
+            ),
+          )]
+          : []),
       ], async () => {
+        const body: Record<string, unknown> = {
+          repo_url: studioPath(repo.value),
+          branch: branch.value,
+          auto_pull_interval_mins: Number(interval.value),
+          auto_deploy_mode: mode.value,
+        };
+        if (ctx.can("manage_instances")) body.webhook_secret = secret.value;
         await api.request(path, {
           method: "PUT",
-          body: {
-            repo_url: studioPath(repo.value),
-            branch: branch.value,
-            auto_pull_interval_mins: Number(interval.value),
-            auto_deploy_mode: mode.value,
-            webhook_secret: secret.value,
-          },
+          body,
         });
         await ctx.refresh();
         toast(t("saved"));
@@ -348,15 +378,17 @@ function git(
       ...(last?.changed_files ?? []).map(mono),
     ),
   );
-  root.append(btn("remove", () => {
-    const d = modal(
-      "remove",
-      el("p", "", t("confirmDelete", { name: i.name })),
-      btn("confirm", async () => {
-        await api.request(path, { method: "DELETE" });
-        d.close();
-        await ctx.refresh();
-      }, "danger"),
-    );
-  }, "danger"));
+  if (ctx.can("manage_instances")) {
+    root.append(btn("remove", () => {
+      const d = modal(
+        "remove",
+        el("p", "", t("confirmDelete", { name: i.name })),
+        btn("confirm", async () => {
+          await api.request(path, { method: "DELETE" });
+          d.close();
+          await ctx.refresh();
+        }, "danger"),
+      );
+    }, "danger"));
+  }
 }

@@ -71,6 +71,7 @@ function rBtn(key: string, cb: () => unknown, cls = "") {
 export interface RoundControlsOptions {
   instance?: Instance;
   embedded?: boolean;
+  can?: (perm: string) => boolean;
   onInstanceUpdated?: () => Promise<void>;
 }
 
@@ -109,6 +110,11 @@ export function roundControls(
   opts: RoundControlsOptions = {},
 ) {
   const inst = opts.instance;
+  const can = opts.can ?? (() => true);
+  const canOperate = can("operate_instance");
+  const canOpReplay = can("operate_replays");
+  const canManageReplay = can("manage_replays");
+  const canHot = can("manage_hot_reload");
   const warm = badge(""), recording = badge(t("waiting")), stats = mono(""), label = input();
   label.placeholder = t("bookmarkName");
   label.setAttribute("aria-label", label.placeholder);
@@ -446,7 +452,10 @@ export function roundControls(
         const links = replayLinks(game, item);
         const published = item.published !== false;
         const adminFileUrl = withBridgeToken(
-          buildApiUrl(path + "/replay/archives/" + encodeURIComponent(archiveId) + "/file"),
+          buildApiUrl(
+            path + "/replay/archives/" + encodeURIComponent(archiveId) + "/file",
+            api.token ? { token: api.token } : undefined,
+          ),
         );
         const downloadHref = published ? links.download : adminFileUrl;
         const download = el("a", "button", t("downloadReplay"));
@@ -472,7 +481,7 @@ export function roundControls(
         }
         download.target = "_blank";
         download.rel = "noopener noreferrer";
-        const delBtn = btn("remove", async () => {
+        const delBtn = canManageReplay ? btn("remove", async () => {
           const confirmed = await confirmModal(rt("confirmDeleteReplay", { id: archiveId }), {
             title: "remove",
             danger: true,
@@ -487,7 +496,7 @@ export function roundControls(
           if (res.storage) renderStorage(res.storage);
           toast(rt("replayDeleted", { id: archiveId }));
           await list();
-        }, "danger");
+        }, "danger") : "";
         return row(
           mono(item.round_id ?? item.id ?? item.filename),
           !published && badge(rt("unpublishedBadge"), "amber"),
@@ -531,9 +540,9 @@ export function roundControls(
         data.stat_snapshots ? rt("statSnapshots", { n: data.stat_snapshots }) : "",
         data.dropped && t("replayDropped", { n: data.dropped }),
       ].filter(Boolean).join(" · ");
-      toggleRecord.hidden = false;
+      toggleRecord.hidden = !canOpReplay;
       toggleRecord.textContent = t(on ? "stopReplay" : "startReplay");
-      bookmarks.hidden = !on;
+      bookmarks.hidden = !on || !canOpReplay;
       if (data.config) syncReplayConfigFromServer(data.config);
       if (data.storage) renderStorage(data.storage);
     } catch (e) {
@@ -581,9 +590,11 @@ export function roundControls(
   const bookmarks = row(label, add);
   bookmarks.classList.add("bookmark");
   toggleRecord.hidden = bookmarks.hidden = true;
+  replaySettingsBox.hidden = !canManageReplay;
+  hotReloadPanel.hidden = !canHot;
   const controls = stack(
-    row(muted(t("standby")), warm, btn("warmNext", () => send("prewarm-next-round"), "primary")),
-    row(muted(t("liveReplay")), recording, stats, toggleRecord, recoverBtn, bookmarks),
+    row(muted(t("standby")), warm, canOperate && btn("warmNext", () => send("prewarm-next-round"), "primary")),
+    row(muted(t("liveReplay")), recording, stats, toggleRecord, canManageReplay && recoverBtn, bookmarks),
   );
   const card = stack(
     panel(

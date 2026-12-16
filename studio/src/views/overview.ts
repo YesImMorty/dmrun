@@ -61,7 +61,7 @@ export function overview(ctx: Context) {
       health,
       el("h1", "", t("hero")),
       el("p", "", t("deck")),
-      action("＋ " + t("newServer"), () => ctx.create(), "primary"),
+      ctx.can("manage_instances") && action("＋ " + t("newServer"), () => ctx.create(), "primary"),
       el(
         "div",
         "hero-stats",
@@ -71,10 +71,13 @@ export function overview(ctx: Context) {
       ),
     ),
   );
+  const allowedPersonas = personas.filter((k) =>
+    k === "developer" ? ctx.can("use_developer") : k === "atelier" ? ctx.can("use_atelier") : true
+  );
   const cards = el(
     "div",
     "persona-grid",
-    ...personas.map((key) => {
+    ...allowedPersonas.map((key) => {
       const b = action("", () => ctx.navigate(key), "persona");
       const img = el("img");
       img.src = withBridgeToken("./assets/persona-" + key + ".svg");
@@ -119,7 +122,7 @@ export function overview(ctx: Context) {
       "div",
       "overview-bottom",
       fleet,
-      el("section", "overview-panel", el("h2", "", t("templates")), imports(ctx)),
+      ctx.can("manage_instances") && el("section", "overview-panel", el("h2", "", t("templates")), imports(ctx)),
     ),
   );
 }

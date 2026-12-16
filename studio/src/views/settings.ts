@@ -208,6 +208,11 @@ export function configuration(
     ),
   ], async () => {
     const body = values();
+    if (!ctx.can("manage_instances")) {
+      for (const s of ["admin_token", "webhook_secret", "extra_env", "extra_args", "worktree_dir"]) {
+        delete body[s];
+      }
+    }
     // Narrow patches allow a stopped legacy instance to repair a port conflict
     // and avoid sending unchanged settings from a stale page.
     for (const key of Object.keys(body)) if (JSON.stringify(body[key]) === JSON.stringify(initial[key])) delete body[key];
@@ -215,6 +220,7 @@ export function configuration(
     await ctx.refresh();
     toast(t("saved"));
   });
+  if (!ctx.can("manage_git")) settings.hidden = true;
   function values(){
     const body = Object.fromEntries(Object.entries(getters).map(([k, get]) => [k, get()]));
     body.auth_mode = auth.value;
@@ -227,9 +233,9 @@ export function configuration(
   }
   const initial = values();
   root.append(settings);
-  run(() => configFiles(path, root, signal));
+  if (ctx.can("read_configs")) run(() => configFiles(ctx, path, root, signal));
 }
-async function configFiles(path: string, root: HTMLElement, signal: AbortSignal) {
+async function configFiles(ctx: Context, path: string, root: HTMLElement, signal: AbortSignal) {
   const files = await api.request<{ path: string; exists?: boolean }[]>(path + "/configs", {
     signal,
     wrap: "files",
@@ -307,7 +313,7 @@ async function configFiles(path: string, root: HTMLElement, signal: AbortSignal)
     body.replaceChildren(
       tabs,
       editor,
-      btn("previewDiff", () => {
+      ctx.can("edit_configs") && btn("previewDiff", () => {
         for (const control of editor.querySelectorAll("input")) {
           if (!control.reportValidity()) return;
         }

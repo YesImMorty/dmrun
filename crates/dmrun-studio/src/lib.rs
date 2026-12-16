@@ -17,6 +17,7 @@ pub mod fs_picker;
 pub mod live_mapping;
 pub mod operator;
 mod preview;
+pub mod rbac;
 pub mod server;
 #[cfg(target_os = "linux")]
 pub use dmrun_core::xdg_portal;

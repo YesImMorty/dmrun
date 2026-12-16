@@ -1,3 +1,59 @@
+export type StudioRole = "owner" | "operator" | "moderator" | "developer" | "viewer";
+export interface Principal {
+  token_id: string;
+  label: string;
+  role: StudioRole;
+  allowed_instances: string[];
+  is_root: boolean;
+  permissions: string[];
+}
+export interface TokenSummary {
+  id: string;
+  label: string;
+  role: StudioRole;
+  token_prefix: string;
+  allowed_instances: string[];
+  created_at_ms: number;
+  created_by: string;
+  expires_at_ms?: number | null;
+  revoked: boolean;
+  revoked_at_ms?: number | null;
+  last_used_at_ms?: number | null;
+  last_used_ip?: string | null;
+  use_count: number;
+  status: "active" | "revoked" | "expired";
+}
+export interface AuditEntry {
+  seq: number;
+  ts_ms: number;
+  actor_id: string;
+  actor_label: string;
+  role: string;
+  ip: string;
+  method: string;
+  path: string;
+  instance_id?: string;
+  action: string;
+  status: number;
+  detail?: string;
+}
+export interface ConfigBackup {
+  name: string;
+  target_path?: string | null;
+  size_bytes: number;
+  modified_ms: number;
+}
+export interface OnlinePlayer {
+  ckey?: string;
+  key?: string;
+  mob_id?: number;
+  mob_name?: string;
+  mob_type?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  [k: string]: unknown;
+}
 export interface ReplayConfig {
   enabled: boolean;
   dir?: string;
@@ -215,6 +271,8 @@ export interface Instance {
   hub_public_key: string;
   admin_token: string;
   auto_restart: boolean;
+  external_managed?: boolean;
+  systemd_unit?: string | null;
   extra_args: string[];
   extra_env: Record<string, string>;
   test_merges: Merge[];
@@ -230,6 +288,7 @@ export interface Info {
   instances_count?: number;
   running_count?: number;
   mode?: string;
+  principal?: Principal;
 }
 export interface FileEntry {
   path: string;

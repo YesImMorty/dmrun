@@ -59,6 +59,8 @@ pub struct ConfigSaveResult {
 #[derive(Clone, Debug, Serialize)]
 pub struct BackupSummary {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
     pub size_bytes: u64,
     pub modified_ms: u64,
 }
@@ -543,6 +545,69 @@ pub fn save_config_file(
     })
 }
 
+/// Infer the relative config path (e.g. `config/config.txt`) from a backup filename.
+pub fn infer_backup_target_path(backup_name: &str) -> Option<String> {
+    let stem = backup_name.strip_suffix(".bak")?;
+    let (safe_name, _ts) = stem.rsplit_once('.')?;
+    if safe_name.is_empty() {
+        return None;
+    }
+    Some(safe_name.replace("__", "/"))
+}
+
+fn resolve_backup_file(data_dir: &Path, instance_id: &str, backup_name: &str) -> anyhow::Result<PathBuf> {
+    let name = backup_name.trim();
+    if name.is_empty()
+        || !name.ends_with(".bak")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        bail!("invalid backup filename '{backup_name}'");
+    }
+    let dir = data_dir.join("backups").join(instance_id);
+    let canon_dir = fs::canonicalize(&dir)
+        .with_context(|| format!("backup directory not found for '{instance_id}'"))?;
+    let full = fs::canonicalize(canon_dir.join(name))
+        .with_context(|| format!("backup '{name}' not found"))?;
+    if !full.starts_with(&canon_dir) || !full.is_file() {
+        bail!("backup '{name}' is outside instance backup directory");
+    }
+    Ok(full)
+}
+
+/// Read a backup file's raw contents and inferred target path for preview.
+pub fn read_backup(
+    data_dir: &Path,
+    instance_id: &str,
+    backup_name: &str,
+) -> anyhow::Result<(String, String)> {
+    let full = resolve_backup_file(data_dir, instance_id, backup_name)?;
+    let target = infer_backup_target_path(backup_name)
+        .with_context(|| format!("cannot infer config path for backup '{backup_name}'"))?;
+    let raw = fs::read_to_string(&full)
+        .with_context(|| format!("read backup {}", full.display()))?;
+    Ok((target, raw))
+}
+
+/// Atomically restore a previously created config backup into `game_root` (creating a fresh
+/// pre-restore backup first so the restore itself is always reversible).
+pub fn restore_backup(
+    game_root: &Path,
+    data_dir: &Path,
+    instance_id: &str,
+    backup_name: &str,
+    target_override: Option<&str>,
+) -> anyhow::Result<ConfigSaveResult> {
+    let (inferred, raw) = read_backup(data_dir, instance_id, backup_name)?;
+    let target = target_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&inferred);
+    save_config_file(game_root, data_dir, instance_id, target, Some(&raw), None)
+}
+
 /// List backups created for `instance_id`, newest first.
 pub fn list_backups(data_dir: &Path, instance_id: &str) -> Vec<BackupSummary> {
     let dir = data_dir.join("backups").join(instance_id);
@@ -557,8 +622,10 @@ pub fn list_backups(data_dir: &Path, instance_id: &str) -> Vec<BackupSummary> {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let (_, size_bytes, modified_ms) = file_stats(&path);
+        let target_path = infer_backup_target_path(&name);
         items.push(BackupSummary {
             name,
+            target_path,
             size_bytes,
             modified_ms,
         });

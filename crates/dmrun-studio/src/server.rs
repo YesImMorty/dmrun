@@ -14,12 +14,15 @@ use serde::Deserialize;
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::auth::{query_param, verify_github_webhook_signature, AuthGuard};
+use crate::auth::{client_ip_for_audit, query_param, verify_github_webhook_signature, AuthGuard};
 use crate::developer::{self, ReproRequest};
 use crate::fs_picker::{self, PickKind, PickPathResponse, PickRequest, PickResult};
 use crate::operator::config_files::{self, ConfigEntry};
 use crate::operator::store::{CreateInstanceRequest, UpdateInstanceRequest};
 use crate::operator::OperatorManager;
+use crate::rbac::{
+    AccessStore, AuditFilter, CreateTokenRequest, Permission, Principal, Role, UpdateTokenRequest,
+};
 use crate::{detect_dmrun_bin, resolve_web_dir, AtelierHandler, StudioConfig, StudioResponse};
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
@@ -47,6 +50,7 @@ struct SharedState {
     started_at: Instant,
     bind: IpAddr,
     auth: AuthGuard,
+    access: Arc<AccessStore>,
     operator: Arc<OperatorManager>,
     workspace_root: RwLock<PathBuf>,
     web_dir: PathBuf,
@@ -118,6 +122,7 @@ pub(crate) fn start_server(
     let dmrun_bin = detect_dmrun_bin(config.dmrun_bin.as_deref(), &workspace_root);
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let access = Arc::new(AccessStore::open(&config.data_dir)?);
     let operator = OperatorManager::new(
         config.data_dir.clone(),
         dmrun_bin.clone(),
@@ -139,6 +144,7 @@ pub(crate) fn start_server(
         started_at: Instant::now(),
         bind: config.bind,
         auth,
+        access,
         operator: Arc::clone(&operator),
         workspace_root: RwLock::new(workspace_root),
         web_dir,
@@ -345,19 +351,22 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             respond_studio(req, StudioResponse::error(405, "POST or GET required"));
             return;
         }
-        let mut authed = state.auth.authorize_request(&req);
-        if !authed && method == Method::Post && !state.auth.is_no_auth() {
+        let client_ip = client_ip_for_audit(&req);
+        let mut principal = state.auth.authenticate_request(&req, &state.access);
+        if principal.is_none() && method == Method::Post && !state.auth.is_no_auth() {
             #[derive(Default, Deserialize)]
             struct TokenBody {
                 token: Option<String>,
             }
             if let Ok(parsed) = parse_optional_json_body::<TokenBody>(&mut req, 4096) {
                 if let Some(tok) = parsed.token.as_deref() {
-                    authed = state.auth.verify_token_value(tok);
+                    principal = state
+                        .auth
+                        .authenticate_token_value(tok, &state.access, Some(&client_ip));
                 }
             }
         }
-        if authed {
+        if let Some(p) = principal {
             respond_studio(
                 req,
                 StudioResponse::json(
@@ -366,6 +375,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         "ok": true,
                         "authenticated": true,
                         "no_auth": state.auth.is_no_auth(),
+                        "principal": p,
                     }),
                 ),
             );
@@ -448,14 +458,71 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         return;
     }
 
-    // 5. All remaining `/api/*` endpoints require Studio authentication.
-    if !state.auth.authorize_request(&req) {
+    // 5. All remaining `/api/*` endpoints require Studio authentication (root or scoped RBAC token).
+    let client_ip = client_ip_for_audit(&req);
+    let Some(principal) = state.auth.authenticate_request(&req, &state.access) else {
         respond_studio(req, StudioResponse::error(401, "unauthorized"));
+        return;
+    };
+
+    // 5a. Authenticated identity & Studio metadata endpoints.
+    if path == "/api/v1/auth/me" {
+        if method != Method::Get {
+            respond_studio(req, StudioResponse::error(405, "GET required"));
+            return;
+        }
+        respond_studio(
+            req,
+            StudioResponse::json(200, json!({ "ok": true, "principal": principal })),
+        );
+        return;
+    }
+    if path == "/api/v1/studio/info" {
+        if method != Method::Get {
+            respond_studio(req, StudioResponse::error(405, "GET required"));
+            return;
+        }
+        let uptime_secs = (state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let local_picker = is_loopback_request(&req, state.bind) && principal.has(Permission::UseSystem);
+        let visible: Vec<_> = state
+            .operator
+            .store
+            .list()
+            .into_iter()
+            .filter(|i| principal.can_access_instance(&i.config.id))
+            .collect();
+        let running_count = visible.iter().filter(|i| i.runtime.state == "running").count();
+        let ws = state.workspace_root();
+        respond_studio(
+            req,
+            StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "info": {
+                        "service": "dmrun-studio",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "auth_required": state.auth.auth_required(),
+                        "no_auth": state.auth.is_no_auth(),
+                        "local_picker": local_picker,
+                        "uptime_secs": uptime_secs,
+                        "workspace_root": fs_picker::display_clean_path(&ws),
+                        "instances_count": visible.len(),
+                        "running_count": running_count,
+                        "principal": principal,
+                    },
+                }),
+            ),
+        );
         return;
     }
 
     // A transient Studio playtest never passes through the operator supervisor.
     if path == "/api/v1/atelier/world" && state.atelier_handler.is_none() {
+        if let Err(resp) = require_perm(&principal, Permission::UseAtelier, &state, &client_ip, &method, &path, None) {
+            respond_studio(req, resp);
+            return;
+        }
         let resp = if method != Method::Post {
             StudioResponse::error(405, "POST required")
         } else {
@@ -477,6 +544,10 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
 
     // Live Mapping Mode session supervisor & authenticated admin proxy.
     if path == "/api/v1/atelier/live" || path.starts_with("/api/v1/atelier/live/") {
+        if let Err(resp) = require_perm(&principal, Permission::UseAtelier, &state, &client_ip, &method, &path, None) {
+            respond_studio(req, resp);
+            return;
+        }
         let max_body = if path == "/api/v1/atelier/live/patch" {
             crate::live_mapping::MAX_PATCH_BODY
         } else {
@@ -509,6 +580,10 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
     // 6. Atelier routes (`/api/v1/atelier` and `/api/v1/atelier/*`):
     //    Uses custom `config.atelier_handler` if injected, otherwise built-in `dmrun-atelier`.
     if path == "/api/v1/atelier" || path.starts_with("/api/v1/atelier/") {
+        if let Err(resp) = require_perm(&principal, Permission::UseAtelier, &state, &client_ip, &method, &path, None) {
+            respond_studio(req, resp);
+            return;
+        }
         let body = match read_body_limited(&mut req, MAX_ATELIER_BODY) {
             Ok(b) => b,
             Err(resp) => {
@@ -557,33 +632,38 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let (Some(target), Some(rel_path)) = (target, rel_path) {
-                    let reload_json = json!({ "paths": [rel_path] });
-                    let (t_url, t_id) = if target.contains("://") {
-                        (Some(target), None)
-                    } else {
-                        (None, Some(target))
-                    };
-                    let pushed = developer::proxy_admin_request(
-                        &state.operator.store,
-                        t_url,
-                        t_id,
-                        "POST",
-                        "/admin/reload",
-                        Some(&reload_json),
-                        None,
-                    );
-                    let push_result = json!({
-                        "ok": (200..300).contains(&pushed.status),
-                        "status": pushed.status,
-                        "target": target,
-                        "response": serde_json::from_slice::<serde_json::Value>(&pushed.body)
-                            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&pushed.body).to_string())),
-                    });
-                    if let Ok(mut out_json) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
-                        if let Some(obj) = out_json.as_object_mut() {
-                            obj.insert("live_push".to_string(), push_result);
-                            if let Ok(bytes) = serde_json::to_vec(&out_json) {
-                                resp.body = bytes;
+                    let can_push = principal.has(Permission::ManageHotReload)
+                        && (target.contains("://") && principal.is_owner()
+                            || !target.contains("://") && principal.can_access_instance(target));
+                    if can_push {
+                        let reload_json = json!({ "paths": [rel_path] });
+                        let (t_url, t_id) = if target.contains("://") {
+                            (Some(target), None)
+                        } else {
+                            (None, Some(target))
+                        };
+                        let pushed = developer::proxy_admin_request(
+                            &state.operator.store,
+                            t_url,
+                            t_id,
+                            "POST",
+                            "/admin/reload",
+                            Some(&reload_json),
+                            None,
+                        );
+                        let push_result = json!({
+                            "ok": (200..300).contains(&pushed.status),
+                            "status": pushed.status,
+                            "target": target,
+                            "response": serde_json::from_slice::<serde_json::Value>(&pushed.body)
+                                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&pushed.body).to_string())),
+                        });
+                        if let Ok(mut out_json) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                            if let Some(obj) = out_json.as_object_mut() {
+                                obj.insert("live_push".to_string(), push_result);
+                                if let Ok(bytes) = serde_json::to_vec(&out_json) {
+                                    resp.body = bytes;
+                                }
                             }
                         }
                     }
@@ -600,6 +680,13 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         if let Some(rest) = path.strip_prefix("/api/v1/instances/") {
             if let Some(id) = rest.strip_suffix("/logs/stream") {
                 if !id.is_empty() && !id.contains('/') {
+                    if !principal.has(Permission::ViewFleet) || !principal.can_access_instance(id) {
+                        respond_studio(
+                            req,
+                            StudioResponse::error(403, "forbidden: instance access denied"),
+                        );
+                        return;
+                    }
                     if state.operator.store.get(id).is_none() {
                         respond_studio(
                             req,
@@ -620,9 +707,202 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         }
     }
 
-    // 8. Dispatch Operator & Developer JSON APIs.
-    let resp = dispatch_api(&mut req, &method, &path, &query, &state);
+    // 8. Dispatch Operator, Access, System & Developer JSON APIs.
+    let resp = dispatch_api(&mut req, &method, &path, &query, &state, &principal, &client_ip);
+    if !matches!(method, Method::Get | Method::Head | Method::Options) && resp.status != 403 {
+        let inst_id = path
+            .strip_prefix("/api/v1/instances/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|s| !s.is_empty());
+        let action = infer_audit_action(&method, &path);
+        let detail = if resp.status >= 400 {
+            serde_json::from_slice::<serde_json::Value>(&resp.body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        state.access.record_audit(
+            Some(&principal),
+            &client_ip,
+            method_str(&method),
+            &path,
+            inst_id,
+            &action,
+            resp.status,
+            detail,
+        );
+    }
     respond_studio(req, resp);
+}
+
+fn require_perm(
+    principal: &Principal,
+    perm: Permission,
+    state: &SharedState,
+    client_ip: &str,
+    method: &Method,
+    path: &str,
+    instance_id: Option<&str>,
+) -> Result<(), StudioResponse> {
+    if principal.has(perm) {
+        return Ok(());
+    }
+    let detail = format!(
+        "denied: requires {} (role: {})",
+        perm.as_str(),
+        principal.role.as_str()
+    );
+    state.access.record_audit(
+        Some(principal),
+        client_ip,
+        method_str(method),
+        path,
+        instance_id,
+        "auth.forbidden",
+        403,
+        &detail,
+    );
+    Err(StudioResponse::error(403, format!("forbidden: {detail}")))
+}
+
+fn infer_audit_action(method: &Method, path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/api/v1/access/") {
+        let seg = rest.split('/').next().unwrap_or("access");
+        return format!("access.{}.{}", seg, method_str(method).to_ascii_lowercase());
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/instances/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            return format!("instance.{}", method_str(method).to_ascii_lowercase());
+        }
+        let sub = parts[1..].iter().take(2).copied().collect::<Vec<_>>().join(".");
+        return format!("instance.{sub}");
+    }
+    if path == "/api/v1/instances" {
+        return format!("instance.{}", method_str(method).to_ascii_lowercase());
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/dev/") {
+        return format!("dev.{}", rest.replace('/', "."));
+    }
+    format!(
+        "api.{}.{}",
+        method_str(method).to_ascii_lowercase(),
+        path.trim_start_matches("/api/v1/").replace('/', ".")
+    )
+}
+
+fn dispatch_access_api(
+    req: &mut Request,
+    method: &Method,
+    path: &str,
+    query: &str,
+    state: &SharedState,
+    principal: &Principal,
+    client_ip: &str,
+) -> StudioResponse {
+    if path == "/api/v1/access/audit" {
+        if *method != Method::Get {
+            return StudioResponse::error(405, "GET required");
+        }
+        if let Err(resp) = require_perm(principal, Permission::ViewAudit, state, client_ip, method, path, None) {
+            return resp;
+        }
+        let limit = query_param(query, "limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(150);
+        let filter = AuditFilter {
+            limit,
+            actor: query_param(query, "actor").filter(|s| !s.trim().is_empty()),
+            role: query_param(query, "role").filter(|s| !s.trim().is_empty()),
+            instance_id: query_param(query, "instance").filter(|s| !s.trim().is_empty()),
+            action: query_param(query, "action").filter(|s| !s.trim().is_empty()),
+        };
+        let entries = state.access.query_audit(&filter, principal);
+        return StudioResponse::json(200, json!({ "ok": true, "entries": entries }));
+    }
+
+    if let Err(resp) = require_perm(principal, Permission::ManageAccess, state, client_ip, method, path, None) {
+        return resp;
+    }
+
+    if path == "/api/v1/access/tokens" {
+        return match method {
+            Method::Get => {
+                let roles: Vec<_> = Role::ALL
+                    .iter()
+                    .map(|r| json!({ "role": r.as_str(), "permissions": r.permissions() }))
+                    .collect();
+                StudioResponse::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "tokens": state.access.list_tokens(),
+                        "roles": roles,
+                    }),
+                )
+            }
+            Method::Post => {
+                let body: CreateTokenRequest = match parse_json_body(req, 65536) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                match state.access.create_token(body, &principal.token_id) {
+                    Ok((token, record)) => StudioResponse::json(
+                        201,
+                        json!({
+                            "ok": true,
+                            "token": token,
+                            "record": record,
+                        }),
+                    ),
+                    Err(e) => StudioResponse::error(400, format!("{e:#}")),
+                }
+            }
+            _ => StudioResponse::error(405, "GET or POST required"),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/v1/access/tokens/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return StudioResponse::error(404, "not found");
+        }
+        let tok_id = parts[0];
+        let sub = &parts[1..];
+        return match (method, sub) {
+            (Method::Patch | Method::Put, []) => {
+                let body: UpdateTokenRequest = match parse_json_body(req, 65536) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                match state.access.update_token(tok_id, body) {
+                    Ok(record) => StudioResponse::json(200, json!({ "ok": true, "record": record })),
+                    Err(e) => StudioResponse::error(400, format!("{e:#}")),
+                }
+            }
+            (Method::Post, ["revoke"]) => match state.access.revoke_token(tok_id) {
+                Ok(record) => StudioResponse::json(200, json!({ "ok": true, "record": record })),
+                Err(e) => StudioResponse::error(404, format!("{e:#}")),
+            },
+            (Method::Post, ["rotate"]) => match state.access.rotate_token(tok_id) {
+                Ok((token, record)) => StudioResponse::json(
+                    200,
+                    json!({ "ok": true, "token": token, "record": record }),
+                ),
+                Err(e) => StudioResponse::error(404, format!("{e:#}")),
+            },
+            (Method::Delete, []) => match state.access.delete_token(tok_id) {
+                Ok(true) => StudioResponse::json(200, json!({ "ok": true, "deleted": tok_id })),
+                Ok(false) => StudioResponse::error(404, format!("token '{tok_id}' not found")),
+                Err(e) => StudioResponse::error(500, format!("{e:#}")),
+            },
+            _ => StudioResponse::error(404, "unknown access token operation"),
+        };
+    }
+
+    StudioResponse::error(404, format!("unknown access endpoint: {path}"))
 }
 
 fn dispatch_api(
@@ -631,28 +911,57 @@ fn dispatch_api(
     path: &str,
     query: &str,
     state: &SharedState,
+    principal: &Principal,
+    client_ip: &str,
 ) -> StudioResponse {
+    // --- RBAC Access & Audit routes ---
+    if path.starts_with("/api/v1/access/") {
+        return dispatch_access_api(req, method, path, query, state, principal, client_ip);
+    }
+
     // --- Local Loopback System routes (native OS picker & dynamic workspace switching) ---
     if path.starts_with("/api/v1/system/") {
+        if let Err(resp) = require_perm(principal, Permission::UseSystem, state, client_ip, method, path, None) {
+            return resp;
+        }
         return dispatch_system_api(req, method, path, state);
     }
 
     // --- Developer Studio routes ---
     if path.starts_with("/api/v1/dev/") {
-        return dispatch_dev_api(req, method, path, query, state);
+        if let Err(resp) = require_perm(principal, Permission::UseDeveloper, state, client_ip, method, path, None) {
+            return resp;
+        }
+        return dispatch_dev_api(req, method, path, query, state, principal, client_ip);
     }
 
     // --- Operator Instance Collection ---
     if path == "/api/v1/instances" {
         return match method {
-            Method::Get => StudioResponse::json(
-                200,
-                json!({
-                    "ok": true,
-                    "instances": state.operator.store.list(),
-                }),
-            ),
+            Method::Get => {
+                if let Err(resp) = require_perm(principal, Permission::ViewFleet, state, client_ip, method, path, None) {
+                    return resp;
+                }
+                let instances: Vec<_> = state
+                    .operator
+                    .store
+                    .list()
+                    .into_iter()
+                    .filter(|v| principal.can_access_instance(&v.config.id))
+                    .map(|v| v.redact_for_principal(principal))
+                    .collect();
+                StudioResponse::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "instances": instances,
+                    }),
+                )
+            }
             Method::Post => {
+                if let Err(resp) = require_perm(principal, Permission::ManageInstances, state, client_ip, method, path, None) {
+                    return resp;
+                }
                 let body: CreateInstanceRequest = match parse_json_body(req, MAX_JSON_BODY) {
                     Ok(v) => v,
                     Err(r) => return r,
@@ -680,7 +989,20 @@ fn dispatch_api(
         }
         let id = parts[0];
         let sub = &parts[1..];
-        return dispatch_instance_api(req, method, id, sub, query, state);
+        if !principal.can_access_instance(id) {
+            state.access.record_audit(
+                Some(principal),
+                client_ip,
+                method_str(method),
+                path,
+                Some(id),
+                "auth.forbidden_scope",
+                403,
+                "instance outside token scope",
+            );
+            return StudioResponse::error(403, format!("forbidden: token does not have access to instance '{id}'"));
+        }
+        return dispatch_instance_api(req, method, id, sub, query, state, principal, client_ip);
     }
 
     StudioResponse::error(404, format!("unknown API endpoint: {path}"))
@@ -693,9 +1015,50 @@ fn dispatch_instance_api(
     sub: &[&str],
     query: &str,
     state: &SharedState,
+    principal: &Principal,
+    client_ip: &str,
 ) -> StudioResponse {
-    if state.operator.store.get(id).is_none() {
+    let Some(existing_rec) = state.operator.store.get(id) else {
         return StudioResponse::error(404, format!("instance '{id}' not found"));
+    };
+
+    let full_path = if sub.is_empty() {
+        format!("/api/v1/instances/{id}")
+    } else {
+        format!("/api/v1/instances/{id}/{}", sub.join("/"))
+    };
+    let need = |perm: Permission| {
+        require_perm(principal, perm, state, client_ip, method, &full_path, Some(id))
+    };
+
+    // Route-level RBAC permission check before acquiring locks or reading bodies.
+    let required_perm = match (method, sub) {
+        (Method::Get, []) | (Method::Get, ["git"]) | (Method::Get, ["test-merges"]) | (Method::Get, ["logs"]) | (Method::Get, ["hot-reload", "status" | "config"]) => Some(Permission::ViewFleet),
+        (Method::Put | Method::Patch, []) => Some(Permission::ManageGit),
+        (Method::Delete, []) => Some(Permission::ManageInstances),
+        (Method::Post, ["start" | "stop" | "restart" | "prewarm" | "cancel-deploy" | "arm-upgrade" | "deploy" | "deploy-round-end" | "reboot" | "prewarm-next-round"])
+        | (Method::Post, ["snapshot", "save" | "restore"]) => Some(Permission::OperateInstance),
+        (Method::Post, ["git", "sync" | "rollback"] | ["sync"] | ["rollback"])
+        | (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]) => Some(Permission::ManageGit),
+        (Method::Get, ["configs"]) | (Method::Get, ["configs", "backups"]) | (Method::Get, ["configs", "backups", "read"]) | (Method::Get, ["configs", "file"] | ["config"]) => Some(Permission::ReadConfigs),
+        (Method::Put | Method::Post, ["configs", "file"] | ["config"])
+        | (Method::Post, ["configs", "backups", "restore"]) => Some(Permission::EditConfigs),
+        (Method::Get, ["replay", ..]) | (Method::Get, ["replays"]) => Some(Permission::ViewReplays),
+        (Method::Post, ["replay", "start" | "stop" | "bookmark"]) => Some(Permission::OperateReplays),
+        (Method::Post, ["replay", "config" | "recover" | "delete"]) | (Method::Delete, ["replay", "archives", _]) => Some(Permission::ManageReplays),
+        (Method::Post, ["hot-reload", "config" | "trigger" | "reload" | "reload-client"]) => Some(Permission::ManageHotReload),
+        (Method::Get, ["incidents"] | ["incidents", _]) => Some(Permission::ViewIncidents),
+        (Method::Post, ["incidents", "capture"]) => Some(Permission::CaptureIncidents),
+        (Method::Get, ["players"]) => Some(Permission::ViewPlayers),
+        (Method::Get, ["vv", "tile" | "obj"]) => Some(Permission::InspectVv),
+        (Method::Post, ["vv", "set"]) => Some(Permission::EditVv),
+        (Method::Get, ["profile", "status"]) | (Method::Post, ["profile", "start" | "stop"]) => Some(Permission::UseProfiler),
+        _ => None,
+    };
+    if let Some(perm) = required_perm {
+        if let Err(resp) = need(perm) {
+            return resp;
+        }
     }
 
     // Config and test-merge mutations must not race a drain, source switch
@@ -703,6 +1066,7 @@ fn dispatch_instance_api(
     let edits_plan = matches!((method, sub),
         (Method::Put | Method::Patch, [])
         | (Method::Put | Method::Post, ["configs", "file"] | ["config"])
+        | (Method::Post, ["configs", "backups", "restore"])
         | (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]));
     let lock = state.operator.supervisor.deployment_lock(id);
     let _guard = if edits_plan {
@@ -718,6 +1082,88 @@ fn dispatch_instance_api(
     } else { None };
 
     match (method, sub) {
+        // --- Live Players, Reboot, World Snapshots, Profiler & View Variables ---
+        (Method::Get, ["players"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/map/clients", None)
+        }
+        (Method::Post, ["reboot"]) => {
+            state.operator.proxy_round(id, "POST", "/admin/reboot", None)
+        }
+        (Method::Post, ["snapshot", action @ ("save" | "restore")]) => {
+            let body: Option<serde_json::Value> = match parse_optional_json_body(req, 16 * 1024) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            state.operator.proxy_round(
+                id,
+                "POST",
+                &format!("/admin/map/snapshot/{action}"),
+                body.as_ref(),
+            )
+        }
+        (Method::Get, ["profile", "status"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/profile/status", None)
+        }
+        (Method::Post, ["profile", "start"]) => {
+            let body: Option<serde_json::Value> = match parse_optional_json_body(req, 16 * 1024) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            state.operator.proxy_round(id, "POST", "/admin/profile/start", body.as_ref())
+        }
+        (Method::Post, ["profile", "stop"]) => {
+            #[derive(Default, Deserialize)]
+            struct StopFmt {
+                format: Option<String>,
+            }
+            let body: StopFmt = match parse_optional_json_body(req, 8192) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let format = body
+                .format
+                .or_else(|| query_param(query, "format"))
+                .unwrap_or_else(|| "json".to_string());
+            if !matches!(format.as_str(), "json" | "folded" | "chrome") {
+                return StudioResponse::error(400, "unsupported format; use json, folded, or chrome");
+            }
+            state.operator.proxy_round(
+                id,
+                "POST",
+                &format!("/admin/profile/stop?format={format}"),
+                None,
+            )
+        }
+        (Method::Get, ["vv", "tile"]) => {
+            let Some(x) = query_param(query, "x").and_then(|v| v.parse::<i32>().ok()) else {
+                return StudioResponse::error(400, "valid x query param required");
+            };
+            let Some(y) = query_param(query, "y").and_then(|v| v.parse::<i32>().ok()) else {
+                return StudioResponse::error(400, "valid y query param required");
+            };
+            let z = query_param(query, "z")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(1);
+            state.operator.proxy_round(
+                id,
+                "GET",
+                &format!("/admin/vv/tile?x={x}&y={y}&z={z}"),
+                None,
+            )
+        }
+        (Method::Get, ["vv", "obj"]) => {
+            let Some(oid) = query_param(query, "id").and_then(|v| v.parse::<u32>().ok()) else {
+                return StudioResponse::error(400, "valid id query param required");
+            };
+            state.operator.proxy_round(id, "GET", &format!("/admin/vv/obj?id={oid}"), None)
+        }
+        (Method::Post, ["vv", "set"]) => {
+            let body: serde_json::Value = match parse_json_body(req, 262_144) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            state.operator.proxy_round(id, "POST", "/admin/vv/set", Some(&body))
+        }
         (Method::Get, ["replay", "status"]) => {
             state.operator.proxy_round(id, "GET", "/admin/replay/status", None)
         }
@@ -814,7 +1260,10 @@ fn dispatch_instance_api(
         }
         // CRUD
         (Method::Get, []) => match state.operator.get_view(id) {
-            Some(view) => StudioResponse::json(200, json!({ "ok": true, "instance": view })),
+            Some(view) => StudioResponse::json(
+                200,
+                json!({ "ok": true, "instance": view.redact_for_principal(principal) }),
+            ),
             None => StudioResponse::error(404, format!("instance '{id}' not found")),
         },
         (Method::Put | Method::Patch, []) => {
@@ -827,11 +1276,23 @@ fn dispatch_instance_api(
                 Ok(v) => v,
                 Err(error) => return StudioResponse::error(400, format!("invalid configuration: {error}")),
             };
+            let touches_sensitive = patch.admin_token.is_some()
+                || patch.webhook_secret.is_some()
+                || patch.extra_env.is_some()
+                || patch.extra_args.is_some()
+                || patch.worktree_dir.is_some()
+                || patch.external_managed.is_some()
+                || patch.systemd_unit.is_some();
+            if touches_sensitive {
+                if let Err(resp) = need(Permission::ManageInstances) {
+                    return resp;
+                }
+            }
             if state.operator.supervisor.is_running(id)
                 && (patch.worktree_dir.is_some() || patch.dme_path.is_some()
                     || patch.http_port.is_some() || patch.bind_addr.is_some())
             {
-                let current = state.operator.store.get(id).unwrap().config;
+                let current = existing_rec.config.clone();
                 if patch.worktree_dir.as_ref().is_some_and(|d| d != &current.worktree_dir)
                     || patch.dme_path.as_ref().is_some_and(|p| *p != current.dme_path)
                     || patch.http_port.is_some_and(|p| p != current.http_port)
@@ -848,7 +1309,10 @@ fn dispatch_instance_api(
                 }
             }
             match state.operator.store.update(id, patch) {
-                Ok(view) => StudioResponse::json(200, json!({ "ok": true, "instance": view })),
+                Ok(view) => StudioResponse::json(
+                    200,
+                    json!({ "ok": true, "instance": view.redact_for_principal(principal) }),
+                ),
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
             }
         }
@@ -865,7 +1329,7 @@ fn dispatch_instance_api(
                 json!({
                     "ok": true,
                     "pid": pid,
-                    "instance": state.operator.get_view(id),
+                    "instance": state.operator.get_view(id).map(|v| v.redact_for_principal(principal)),
                 }),
             ),
             Err(e) => StudioResponse::error(400, format!("{e:#}")),
@@ -876,7 +1340,7 @@ fn dispatch_instance_api(
                 json!({
                     "ok": true,
                     "was_running": was_running,
-                    "instance": state.operator.get_view(id),
+                    "instance": state.operator.get_view(id).map(|v| v.redact_for_principal(principal)),
                 }),
             ),
             Err(e) => StudioResponse::error(500, format!("{e:#}")),
@@ -887,7 +1351,7 @@ fn dispatch_instance_api(
                 json!({
                     "ok": true,
                     "pid": pid,
-                    "instance": state.operator.get_view(id),
+                    "instance": state.operator.get_view(id).map(|v| v.redact_for_principal(principal)),
                 }),
             ),
             Err(e) => StudioResponse::error(400, format!("{e:#}")),
@@ -900,10 +1364,16 @@ fn dispatch_instance_api(
             Ok(()) => StudioResponse::json(200, json!({"ok": true})),
             Err(e) => StudioResponse::error(409, format!("{e:#}")),
         },
-        (Method::Post, ["arm-upgrade"]) => match state.operator.supervisor.arm_upgrade(id) {
-            Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
-            Err(e) => StudioResponse::error(500, format!("{e:#}")),
-        },
+        (Method::Post, ["arm-upgrade"]) => {
+            if existing_rec.config.external_managed {
+                state.operator.proxy_round(id, "POST", "/admin/arm-upgrade", None)
+            } else {
+                match state.operator.supervisor.arm_upgrade(id) {
+                    Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                    Err(e) => StudioResponse::error(500, format!("{e:#}")),
+                }
+            }
+        }
         (Method::Post, ["deploy"] | ["deploy-round-end"]) => {
             #[derive(Default, Deserialize)]
             struct DeployReq {
@@ -930,7 +1400,7 @@ fn dispatch_instance_api(
                 json!({
                     "ok": true,
                     "status": status,
-                    "instance": state.operator.get_view(id),
+                    "instance": state.operator.get_view(id).map(|v| v.redact_for_principal(principal)),
                 }),
             ),
             Err(e) => StudioResponse::error(500, format!("{e:#}")),
@@ -1033,23 +1503,78 @@ fn dispatch_instance_api(
 
         // Sandboxed Config File Editor
         (Method::Get, ["configs"]) => {
-            let rec = state.operator.store.get(id).unwrap();
-            let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
             match config_files::discover_config_files(&root) {
-                Ok(files) => StudioResponse::json(200, json!({ "ok": true, "files": files })),
+                Ok(mut files) => {
+                    if !principal.has(Permission::EditConfigs) {
+                        files.retain(|f| !f.path.to_ascii_lowercase().contains("dbconfig"));
+                    }
+                    StudioResponse::json(200, json!({ "ok": true, "files": files }))
+                }
                 Err(e) => StudioResponse::error(400, format!("{e:#}")),
             }
         }
         (Method::Get, ["configs", "backups"]) => {
-            let backups = config_files::list_backups(state.operator.store.data_dir(), id);
+            let mut backups = config_files::list_backups(state.operator.store.data_dir(), id);
+            if !principal.has(Permission::EditConfigs) {
+                backups.retain(|b| !b.name.to_ascii_lowercase().contains("dbconfig"));
+            }
             StudioResponse::json(200, json!({ "ok": true, "backups": backups }))
+        }
+        (Method::Get, ["configs", "backups", "read"]) => {
+            let Some(name) = query_param(query, "name") else {
+                return StudioResponse::error(400, "missing ?name= query parameter");
+            };
+            if !principal.has(Permission::EditConfigs)
+                && name.to_ascii_lowercase().contains("dbconfig")
+            {
+                return StudioResponse::error(403, "forbidden: requires edit_configs for dbconfig");
+            }
+            match config_files::read_backup(state.operator.store.data_dir(), id, &name) {
+                Ok((target_path, raw)) => StudioResponse::json(
+                    200,
+                    json!({ "ok": true, "name": name, "target_path": target_path, "raw": raw }),
+                ),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
+        }
+        (Method::Post, ["configs", "backups", "restore"]) => {
+            #[derive(Deserialize)]
+            struct RestoreReq {
+                name: String,
+                #[serde(default)]
+                path: Option<String>,
+            }
+            let body: RestoreReq = match parse_json_body(req, 65536) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
+            let _workspace = match state.operator.supervisor.live_workspace(&existing_rec.config) {
+                Ok(lock) => lock,
+                Err(error) => return StudioResponse::error(409, format!("{error:#}")),
+            };
+            match config_files::restore_backup(
+                &root,
+                state.operator.store.data_dir(),
+                id,
+                &body.name,
+                body.path.as_deref(),
+            ) {
+                Ok(res) => StudioResponse::json(200, serde_json::to_value(res).unwrap_or(json!({}))),
+                Err(e) => StudioResponse::error(400, format!("{e:#}")),
+            }
         }
         (Method::Get, ["configs", "file"] | ["config"]) => {
             let Some(rel) = query_param(query, "path") else {
                 return StudioResponse::error(400, "missing ?path= query parameter");
             };
-            let rec = state.operator.store.get(id).unwrap();
-            let root = state.operator.store.resolve_worktree_dir(&rec.config);
+            if !principal.has(Permission::EditConfigs)
+                && rel.to_ascii_lowercase().contains("dbconfig")
+            {
+                return StudioResponse::error(403, "forbidden: requires edit_configs for dbconfig");
+            }
+            let root = state.operator.store.resolve_worktree_dir(&existing_rec.config);
             match config_files::read_config_file(&root, &rel) {
                 Ok(payload) => StudioResponse::json(
                     200,
@@ -1390,6 +1915,8 @@ fn dispatch_dev_api(
     path: &str,
     query: &str,
     state: &SharedState,
+    principal: &Principal,
+    client_ip: &str,
 ) -> StudioResponse {
     match (method, path) {
         (Method::Get, "/api/v1/dev/replays") => {
@@ -1419,6 +1946,13 @@ fn dispatch_dev_api(
         (Method::Get, "/api/v1/dev/hot-reload") => {
             let target = query_param(query, "target");
             let inst_id = query_param(query, "instance_id");
+            if let Some(ref id) = inst_id {
+                if !principal.can_access_instance(id) {
+                    return StudioResponse::error(403, "forbidden: instance outside token scope");
+                }
+            } else if target.is_some() && !principal.is_owner() {
+                return StudioResponse::error(403, "forbidden: direct target URL requires owner role");
+            }
             let token = query_param(query, "admin_token");
             developer::proxy_admin_request(
                 &state.operator.store,
@@ -1447,11 +1981,39 @@ fn dispatch_dev_api(
             let inst_id = body
                 .instance_id
                 .or_else(|| query_param(query, "instance_id"));
-            let admin_path = match body.action.as_deref().unwrap_or("reload") {
-                "reload" | "hot-reload" => "/admin/reload",
-                "reload-client" => "/admin/reload-client",
-                "arm-upgrade" => "/admin/arm-upgrade",
-                "reboot" => "/admin/reboot",
+            if let Some(ref id) = inst_id {
+                if !principal.can_access_instance(id) {
+                    return StudioResponse::error(403, "forbidden: instance outside token scope");
+                }
+            } else if target.is_some() && !principal.is_owner() {
+                return StudioResponse::error(403, "forbidden: direct target URL requires owner role");
+            }
+            let action = body.action.as_deref().unwrap_or("reload");
+            let admin_path = match action {
+                "reload" | "hot-reload" => {
+                    if let Err(resp) = require_perm(principal, Permission::ManageHotReload, state, client_ip, method, path, inst_id.as_deref()) {
+                        return resp;
+                    }
+                    "/admin/reload"
+                }
+                "reload-client" => {
+                    if let Err(resp) = require_perm(principal, Permission::ManageHotReload, state, client_ip, method, path, inst_id.as_deref()) {
+                        return resp;
+                    }
+                    "/admin/reload-client"
+                }
+                "arm-upgrade" => {
+                    if let Err(resp) = require_perm(principal, Permission::OperateInstance, state, client_ip, method, path, inst_id.as_deref()) {
+                        return resp;
+                    }
+                    "/admin/arm-upgrade"
+                }
+                "reboot" => {
+                    if let Err(resp) = require_perm(principal, Permission::OperateInstance, state, client_ip, method, path, inst_id.as_deref()) {
+                        return resp;
+                    }
+                    "/admin/reboot"
+                }
                 other => {
                     return StudioResponse::error(
                         400,
@@ -1473,6 +2035,13 @@ fn dispatch_dev_api(
         (Method::Get, "/api/v1/dev/profile/status") => {
             let target = query_param(query, "target");
             let inst_id = query_param(query, "instance_id");
+            if let Some(ref id) = inst_id {
+                if !principal.can_access_instance(id) {
+                    return StudioResponse::error(403, "forbidden: instance outside token scope");
+                }
+            } else if target.is_some() && !principal.is_owner() {
+                return StudioResponse::error(403, "forbidden: direct target URL requires owner role");
+            }
             let token = query_param(query, "admin_token");
             developer::proxy_admin_request(
                 &state.operator.store,
@@ -1501,6 +2070,13 @@ fn dispatch_dev_api(
             let inst_id = body
                 .instance_id
                 .or_else(|| query_param(query, "instance_id"));
+            if let Some(ref id) = inst_id {
+                if !principal.can_access_instance(id) {
+                    return StudioResponse::error(403, "forbidden: instance outside token scope");
+                }
+            } else if target.is_some() && !principal.is_owner() {
+                return StudioResponse::error(403, "forbidden: direct target URL requires owner role");
+            }
             let mut payload = serde_json::Map::new();
             if let Some(t) = body.max_ticks {
                 payload.insert("max_ticks".into(), json!(t));
@@ -1535,6 +2111,13 @@ fn dispatch_dev_api(
             let inst_id = body
                 .instance_id
                 .or_else(|| query_param(query, "instance_id"));
+            if let Some(ref id) = inst_id {
+                if !principal.can_access_instance(id) {
+                    return StudioResponse::error(403, "forbidden: instance outside token scope");
+                }
+            } else if target.is_some() && !principal.is_owner() {
+                return StudioResponse::error(403, "forbidden: direct target URL requires owner role");
+            }
             let format = body
                 .format
                 .or_else(|| query_param(query, "format"))

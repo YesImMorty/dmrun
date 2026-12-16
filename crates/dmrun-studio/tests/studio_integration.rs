@@ -1458,3 +1458,286 @@ fn managed_round_proxy_routes_use_instance_auth_and_handle_legacy_servers() {
         405
     );
 }
+
+#[test]
+fn rbac_multi_token_secret_redaction_audit_and_live_ops_external_attach() {
+    let data = tempfile::tempdir().unwrap();
+    let game_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(game_dir.path().join("config")).unwrap();
+    fs::write(game_dir.path().join("config/config.txt"), "SERVERNAME Old\n").unwrap();
+    fs::write(game_dir.path().join("config/dbconfig.txt"), "PASSWORD supersecret\n").unwrap();
+
+    // Spawn a mock loopback game server handling telemetry, players, VV, profiler, reboot, arm-upgrade, snapshot.
+    let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let upstream_port = upstream.server_addr().to_ip().unwrap().port();
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let worker = thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok(Some(mut req)) = upstream.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let url = req.url().to_string();
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+
+            if url == "/healthz" {
+                let _ = req.respond(tiny_http::Response::from_string(
+                    r#"{"ok":true,"uptime_secs":42.5,"boot":7}"#,
+                ));
+                continue;
+            }
+            if url == "/readyz" {
+                let _ = req.respond(tiny_http::Response::from_string(
+                    r#"{"ready":true,"phase":"ready","players":3,"tick":120,"tick_lag_ms":4.2}"#,
+                ));
+                continue;
+            }
+            if url == "/status" {
+                let _ = req.respond(tiny_http::Response::from_string(
+                    r#"{"players":3,"world_name":"TianGuan Test"}"#,
+                ));
+                continue;
+            }
+            if url.starts_with("/admin/") {
+                assert_eq!(
+                    auth.as_deref(),
+                    Some("Bearer inst-secret-999"),
+                    "missing admin bearer on {url}"
+                );
+                let resp = match url.as_str() {
+                    "/admin/map/clients" => json!({
+                        "ok": true,
+                        "clients": [{"ckey":"alice","key":"Alice","mob_id":42,"mob_name":"Alice Tester","x":10,"y":20,"z":1}]
+                    }),
+                    "/admin/vv/obj?id=42" => json!({"ok": true, "id": 42, "type": "/mob/living", "vars": {"health": "100"}}),
+                    "/admin/vv/set" => json!({"ok": true, "updated": true, "body": body_str}),
+                    "/admin/vv/tile?x=10&y=20&z=1" => json!({"ok": true, "turf": {"id": 9, "type": "/turf/open"}}),
+                    "/admin/profile/status" => json!({"ok": true, "active": false}),
+                    "/admin/profile/start" => json!({"ok": true, "active": true}),
+                    "/admin/profile/stop?format=json" => json!({"ok": true, "ticks": {"count": 10, "mean_ms": 2.5}}),
+                    "/admin/reboot" => json!({"ok": true, "rebooting": true}),
+                    "/admin/arm-upgrade" => json!({"ok": true, "armed": true}),
+                    "/admin/map/snapshot/save" => json!({"ok": true, "saved": true}),
+                    "/admin/map/snapshot/restore" => json!({"ok": true, "restored": true}),
+                    _ => json!({"ok": false, "error": "unexpected"}),
+                };
+                let _ = req.respond(
+                    tiny_http::Response::from_string(resp.to_string()).with_status_code(200),
+                );
+                continue;
+            }
+            let _ = req.respond(tiny_http::Response::empty(404));
+        }
+    });
+
+    let studio = spawn_for_test(StudioConfig {
+        bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        http_port: 0,
+        data_dir: data.path().to_path_buf(),
+        workspace_root: game_dir.path().to_path_buf(),
+        web_dir: workspace_root_dir().join("studio/dist"),
+        token: Some("master-root-secret".into()),
+        no_auth: false,
+        dmrun_bin: None,
+        atelier_handler: None,
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", studio.base_url());
+    let root_tok = Some("master-root-secret");
+
+    // 1. Owner creates an external_managed instance + a second instance for scope testing.
+    let (st, created) = http_json(
+        "POST",
+        &format!("{api}/instances"),
+        root_tok,
+        &[],
+        Some(&json!({
+            "id": "prod1",
+            "name": "Production 1",
+            "http_port": upstream_port,
+            "worktree_dir": game_dir.path().to_string_lossy(),
+            "admin_token": "inst-secret-999",
+            "webhook_secret": "wh-secret-999",
+            "external_managed": true,
+            "systemd_unit": "dmrun-tianguan.service",
+            "extra_env": {"DMRUN_RESEND_API_KEY": "re_secret", "PUBLIC_TAG": "CN"}
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    assert_eq!(created["instance"]["external_managed"], true);
+
+    let (st, _) = http_json(
+        "POST",
+        &format!("{api}/instances"),
+        root_tok,
+        &[],
+        Some(&json!({"id": "staging2", "name": "Staging 2", "http_port": 8499})),
+    );
+    assert_eq!(st, 201);
+
+    // Verify /api/v1/studio/info returns owner principal.
+    let (st, info) = http_json("GET", &format!("{api}/studio/info"), root_tok, &[], None);
+    assert_eq!(st, 200);
+    assert_eq!(info["info"]["principal"]["role"], "owner");
+    assert_eq!(info["info"]["principal"]["is_root"], true);
+
+    // 2. External managed guards: start/stop/restart blocked, while arm-upgrade & reboot & live ops proxy cleanly!
+    let (st, err) = http_json("POST", &format!("{api}/instances/prod1/start"), root_tok, &[], None);
+    assert_eq!(st, 400);
+    assert!(err["error"].as_str().unwrap_or("").contains("externally managed"));
+
+    let (st, pl) = http_json("GET", &format!("{api}/instances/prod1/players"), root_tok, &[], None);
+    assert_eq!(st, 200, "{pl}");
+    assert_eq!(pl["clients"][0]["ckey"], "alice");
+
+    let (st, arm) = http_json("POST", &format!("{api}/instances/prod1/arm-upgrade"), root_tok, &[], None);
+    assert_eq!(st, 200, "{arm}");
+    assert_eq!(arm["armed"], true);
+
+    let (st, reb) = http_json("POST", &format!("{api}/instances/prod1/reboot"), root_tok, &[], None);
+    assert_eq!(st, 200, "{reb}");
+    assert_eq!(reb["rebooting"], true);
+
+    let (st, snap) = http_json(
+        "POST",
+        &format!("{api}/instances/prod1/snapshot/save"),
+        root_tok,
+        &[],
+        Some(&json!({"name": "pre-event"})),
+    );
+    assert_eq!(st, 200, "{snap}");
+
+    let (st, prof) = http_json("POST", &format!("{api}/instances/prod1/profile/start"), root_tok, &[], Some(&json!({"max_ticks": 10})));
+    assert_eq!(st, 200, "{prof}");
+    let (st, prof_out) = http_json("POST", &format!("{api}/instances/prod1/profile/stop"), root_tok, &[], Some(&json!({"format": "json"})));
+    assert_eq!(st, 200, "{prof_out}");
+    assert_eq!(prof_out["ticks"]["count"], 10);
+
+    // Config save creates backup -> preview & 1-click restore works!
+    let (st, saved) = http_json(
+        "PUT",
+        &format!("{api}/instances/prod1/configs/file"),
+        root_tok,
+        &[],
+        Some(&json!({"path": "config/config.txt", "raw": "SERVERNAME New\n"})),
+    );
+    assert_eq!(st, 200, "{saved}");
+    let (st, bks) = http_json("GET", &format!("{api}/instances/prod1/configs/backups"), root_tok, &[], None);
+    assert_eq!(st, 200);
+    let bk_name = bks["backups"][0]["name"].as_str().unwrap().to_string();
+    assert_eq!(bks["backups"][0]["target_path"], "config/config.txt");
+
+    let (st, preview) = http_json(
+        "GET",
+        &format!("{api}/instances/prod1/configs/backups/read?name={bk_name}"),
+        root_tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["raw"], "SERVERNAME Old\n");
+
+    let (st, restored) = http_json(
+        "POST",
+        &format!("{api}/instances/prod1/configs/backups/restore"),
+        root_tok,
+        &[],
+        Some(&json!({"name": bk_name})),
+    );
+    assert_eq!(st, 200, "{restored}");
+    assert_eq!(fs::read_to_string(game_dir.path().join("config/config.txt")).unwrap(), "SERVERNAME Old\n");
+
+    // 3. Issue scoped tokens for operator, moderator, developer, viewer.
+    let issue = |label: &str, role: &str, scope: Vec<&str>| -> (String, String) {
+        let (s, body) = http_json(
+            "POST",
+            &format!("{api}/access/tokens"),
+            root_tok,
+            &[],
+            Some(&json!({"label": label, "role": role, "allowed_instances": scope})),
+        );
+        assert_eq!(s, 201, "issue {role}: {body}");
+        (
+            body["token"].as_str().unwrap().to_string(),
+            body["record"]["id"].as_str().unwrap().to_string(),
+        )
+    };
+    let (op_tok, op_id) = issue("CoHost", "operator", vec!["prod1"]);
+    let (mod_tok, mod_id) = issue("ModTeam", "moderator", vec!["prod1"]);
+    let (dev_tok, _) = issue("DevTeam", "developer", vec!["prod1"]);
+    let (view_tok, _) = issue("Viewer", "viewer", vec!["prod1"]);
+
+    // Secret redaction & instance scoping for non-owner roles!
+    let (st, op_list) = http_json("GET", &format!("{api}/instances"), Some(&op_tok), &[], None);
+    assert_eq!(st, 200);
+    assert_eq!(op_list["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(op_list["instances"][0]["id"], "prod1");
+    assert_eq!(op_list["instances"][0]["admin_token"], "");
+    assert_eq!(op_list["instances"][0]["webhook_secret"], "");
+    assert_eq!(op_list["instances"][0]["extra_env"]["DMRUN_RESEND_API_KEY"], "<redacted>");
+    assert_eq!(op_list["instances"][0]["extra_env"]["PUBLIC_TAG"], "CN");
+
+    // Operator cannot access staging2 (out of scope), cannot manage tokens, cannot delete instance, cannot modify admin_token!
+    assert_eq!(http_json("GET", &format!("{api}/instances/staging2"), Some(&op_tok), &[], None).0, 403);
+    assert_eq!(http_json("GET", &format!("{api}/access/tokens"), Some(&op_tok), &[], None).0, 403);
+    assert_eq!(http_json("DELETE", &format!("{api}/instances/prod1"), Some(&op_tok), &[], None).0, 403);
+    assert_eq!(
+        http_json("PUT", &format!("{api}/instances/prod1"), Some(&op_tok), &[], Some(&json!({"admin_token": "hijack"}))).0,
+        403
+    );
+    // Operator CAN edit VV, reboot, and view scoped audit log.
+    assert_eq!(
+        http_json("POST", &format!("{api}/instances/prod1/vv/set"), Some(&op_tok), &[], Some(&json!({"id":42,"key":"health","value":"100"}))).0,
+        200
+    );
+    assert_eq!(http_json("GET", &format!("{api}/access/audit"), Some(&op_tok), &[], None).0, 200);
+
+    // Moderator: CAN view players & read-only VV, CANNOT edit VV, CANNOT reboot, CANNOT read configs, CANNOT delete replays!
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/players"), Some(&mod_tok), &[], None).0, 200);
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/vv/obj?id=42"), Some(&mod_tok), &[], None).0, 200);
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/vv/tile?x=10&y=20&z=1"), Some(&mod_tok), &[], None).0, 200);
+    assert_eq!(
+        http_json("POST", &format!("{api}/instances/prod1/vv/set"), Some(&mod_tok), &[], Some(&json!({"id":42,"key":"health","value":"0"}))).0,
+        403
+    );
+    assert_eq!(http_json("POST", &format!("{api}/instances/prod1/reboot"), Some(&mod_tok), &[], None).0, 403);
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/configs"), Some(&mod_tok), &[], None).0, 403);
+    assert_eq!(http_json("POST", &format!("{api}/instances/prod1/replay/delete"), Some(&mod_tok), &[], Some(&json!({"id":"r1"}))).0, 403);
+
+    // Developer: CAN use profiler & read non-secret configs, CANNOT read dbconfig.txt or reboot!
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/profile/status"), Some(&dev_tok), &[], None).0, 200);
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/configs/file?path=config/config.txt"), Some(&dev_tok), &[], None).0, 200);
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/configs/file?path=config/dbconfig.txt"), Some(&dev_tok), &[], None).0, 403);
+    assert_eq!(http_json("POST", &format!("{api}/instances/prod1/reboot"), Some(&dev_tok), &[], None).0, 403);
+
+    // Viewer: CAN view instances & players, CANNOT inspect VV, capture incidents, or mutate anything!
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/players"), Some(&view_tok), &[], None).0, 200);
+    assert_eq!(http_json("GET", &format!("{api}/instances/prod1/vv/obj?id=42"), Some(&view_tok), &[], None).0, 403);
+    assert_eq!(http_json("POST", &format!("{api}/instances/prod1/incidents/capture"), Some(&view_tok), &[], None).0, 403);
+
+    // 4. Token rotate & revoke immediately take effect!
+    let (st, rot) = http_json("POST", &format!("{api}/access/tokens/{op_id}/rotate"), root_tok, &[], None);
+    assert_eq!(st, 200);
+    let op_tok2 = rot["token"].as_str().unwrap().to_string();
+    assert_eq!(http_json("GET", &format!("{api}/auth/me"), Some(&op_tok), &[], None).0, 401);
+    assert_eq!(http_json("GET", &format!("{api}/auth/me"), Some(&op_tok2), &[], None).0, 200);
+
+    assert_eq!(http_json("POST", &format!("{api}/access/tokens/{mod_id}/revoke"), root_tok, &[], None).0, 200);
+    assert_eq!(http_json("GET", &format!("{api}/auth/me"), Some(&mod_tok), &[], None).0, 401);
+
+    // 5. Audit log captured both successful mutations and 403 denials.
+    let (st, audit) = http_json("GET", &format!("{api}/access/audit?limit=100"), root_tok, &[], None);
+    assert_eq!(st, 200);
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["status"] == 403 && e["role"] == "moderator"));
+    assert!(entries.iter().any(|e| e["action"].as_str().unwrap_or("").contains("access.tokens")));
+
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    worker.join().unwrap();
+}

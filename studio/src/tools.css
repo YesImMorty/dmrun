@@ -217,3 +217,31 @@
   gap: 10px 18px;
   align-items: center;
 }
+.access-secret-card {
+  border: 1px solid var(--ac);
+  background: color-mix(in srgb, var(--ac) 10%, var(--s2));
+}
+.access-token-row,
+.audit-row,
+.live-player-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--s2);
+  border: 1px solid var(--bd);
+}
+.vv-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 240px) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: var(--s2);
+  border: 1px solid var(--bd);
+}
+.vv-row-edit {
+  grid-template-columns: minmax(130px, 210px) minmax(0, 1fr) auto;
+}

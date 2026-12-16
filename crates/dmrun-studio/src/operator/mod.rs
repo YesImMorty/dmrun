@@ -117,7 +117,9 @@ impl OperatorManager {
             401 => StudioResponse::error(403, "dmrun rejected the instance admin token"),
             300..=399 => StudioResponse::error(502, "unexpected redirect from dmrun"),
             _ => {
-                if !response.content_type.starts_with("application/octet-stream") {
+                if !response.content_type.starts_with("application/octet-stream")
+                    && !response.content_type.starts_with("text/plain")
+                {
                     response.content_type = "application/json; charset=utf-8".into();
                 }
                 response

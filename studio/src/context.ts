@@ -1,5 +1,5 @@
 import type { Info, Instance } from "./types";
-export type View = "overview" | "operator" | "developer" | "atelier";
+export type View = "overview" | "operator" | "developer" | "atelier" | "access";
 export type AtelierTool = "world" | "dmi" | "gags" | "dmm";
 export interface Context {
   root: HTMLElement;
@@ -9,6 +9,7 @@ export interface Context {
   selected: string;
   embedded?: boolean;
   initialTool?: AtelierTool;
+  can: (perm: string) => boolean;
   navigate: (view: View, id?: string) => void;
   refresh: () => Promise<void>;
   sampleFleet: () => Promise<Instance[] | undefined>;

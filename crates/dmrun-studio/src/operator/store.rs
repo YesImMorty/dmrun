@@ -147,6 +147,12 @@ pub struct InstanceConfig {
     pub admin_token: String,
     #[serde(default)]
     pub auto_restart: bool,
+    /// True when the instance process is managed externally (e.g. systemd) and attached to Studio.
+    #[serde(default)]
+    pub external_managed: bool,
+    /// Optional external supervisor unit name (e.g. `dmrun-tianguan.service`).
+    #[serde(default)]
+    pub systemd_unit: Option<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
@@ -314,6 +320,24 @@ pub struct InstanceView {
     pub webhook_path: String,
 }
 
+impl InstanceView {
+    /// Strip sensitive credentials when returning instance metadata to non-owner tokens.
+    pub fn redact_for_principal(&self, principal: &crate::rbac::Principal) -> Self {
+        if principal.is_owner() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.config.admin_token.clear();
+        out.config.webhook_secret.clear();
+        for (k, v) in &mut out.config.extra_env {
+            if crate::rbac::is_sensitive_env_key(k) {
+                *v = "<redacted>".to_string();
+            }
+        }
+        out
+    }
+}
+
 /// Payload for `POST /api/v1/instances`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CreateInstanceRequest {
@@ -393,6 +417,10 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub auto_restart: Option<bool>,
     #[serde(default)]
+    pub external_managed: Option<bool>,
+    #[serde(default)]
+    pub systemd_unit: Option<String>,
+    #[serde(default)]
     pub extra_args: Option<Vec<String>>,
     #[serde(default)]
     pub extra_env: Option<BTreeMap<String, String>>,
@@ -440,6 +468,8 @@ pub struct UpdateInstanceRequest {
     pub hub_public_key: Option<String>,
     pub admin_token: Option<String>,
     pub auto_restart: Option<bool>,
+    pub external_managed: Option<bool>,
+    pub systemd_unit: Option<Option<String>>,
     pub extra_args: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
 }
@@ -816,6 +846,11 @@ impl Store {
             hub_public_key: req.hub_public_key.unwrap_or_default(),
             admin_token: req.admin_token.unwrap_or_default(),
             auto_restart: req.auto_restart.unwrap_or(false),
+            external_managed: req.external_managed.unwrap_or(false),
+            systemd_unit: req
+                .systemd_unit
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             extra_args: req.extra_args.unwrap_or_default(),
             extra_env: req.extra_env.unwrap_or_default(),
         };
@@ -998,6 +1033,14 @@ impl Store {
         }
         if let Some(v) = patch.auto_restart {
             rec.config.auto_restart = v;
+        }
+        if let Some(v) = patch.external_managed {
+            rec.config.external_managed = v;
+        }
+        if let Some(unit) = patch.systemd_unit {
+            rec.config.systemd_unit = unit
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
         }
         if let Some(v) = patch.extra_args {
             rec.config.extra_args = v;

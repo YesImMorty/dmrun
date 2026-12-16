@@ -8,9 +8,11 @@ import { imports } from "./views/overview";
 // Use a classic script for the optional workbench so file:// previews and
 // embedded WebViews can load it without module CORS or a second API session.
 const services = { ...ui, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, blankState, demoImage, imports };
-type ToolView = "developer" | "atelier";
+type ToolView = "developer" | "atelier" | "access";
 type Tools = Record<ToolView, (ctx: Context) => void> & {
   roundControls: typeof import("./views/rounds").roundControls;
+  liveOps: typeof import("./views/live-ops").liveOps;
+  demoTransport: typeof import("./demo").demoTransport;
 };
 export type WorkbenchScript = HTMLScriptElement & { services: typeof services; tools?: Tools };
 

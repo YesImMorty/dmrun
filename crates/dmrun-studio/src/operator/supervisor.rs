@@ -261,6 +261,16 @@ impl Supervisor {
 
     fn start_requested(self: &Arc<Self>, instance_id: &str) -> anyhow::Result<u32> {
         let rec = self.store.get(instance_id).context("missing instance")?;
+        if rec.config.external_managed {
+            bail!(
+                "instance '{instance_id}' is externally managed{}; use Reboot or your external service manager",
+                rec.config
+                    .systemd_unit
+                    .as_deref()
+                    .map(|u| format!(" ({u})"))
+                    .unwrap_or_default()
+            );
+        }
         let d = rec.runtime.deployment;
         if d.phase == "prepared_offline" {
             return self.start_prepared(instance_id);
@@ -561,6 +571,18 @@ impl Supervisor {
 
     /// Gracefully stop a managed instance (`SIGTERM`, then `SIGKILL` after grace period).
     pub fn stop(&self, instance_id: &str) -> anyhow::Result<bool> {
+        if let Some(rec) = self.store.get(instance_id) {
+            if rec.config.external_managed {
+                bail!(
+                    "instance '{instance_id}' is externally managed{}; use Reboot or your external service manager",
+                    rec.config
+                        .systemd_unit
+                        .as_deref()
+                        .map(|u| format!(" ({u})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
         let lock = self.deployment_lock(instance_id);
         let _guard = lock.lock().unwrap();
         self.cancel_pending(instance_id)?;
@@ -653,6 +675,18 @@ impl Supervisor {
     }
 
     pub fn restart(self: &Arc<Self>, instance_id: &str) -> anyhow::Result<u32> {
+        if let Some(rec) = self.store.get(instance_id) {
+            if rec.config.external_managed {
+                bail!(
+                    "instance '{instance_id}' is externally managed{}; use Reboot (/admin/reboot) instead of process restart",
+                    rec.config
+                        .systemd_unit
+                        .as_deref()
+                        .map(|u| format!(" ({u})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
         let lock = self.deployment_lock(instance_id);
         let _guard = lock.lock().unwrap();
         if self.store.get(instance_id).is_some_and(|r| r.runtime.deployment.phase == "prepared_offline") {
@@ -769,11 +803,20 @@ impl Supervisor {
     }
 
     pub fn poll_telemetry_tick(self: &Arc<Self>) {
-        let ids: Vec<_> = self.processes.lock().unwrap().keys().cloned().collect();
-        if ids.is_empty() { return; }
+        let managed_ids: Vec<_> = self.processes.lock().unwrap().keys().cloned().collect();
+        let external_ids: Vec<_> = self
+            .store
+            .list_records()
+            .into_iter()
+            .filter(|r| r.config.external_managed && !managed_ids.contains(&r.config.id))
+            .map(|r| r.config.id)
+            .collect();
+        if managed_ids.is_empty() && external_ids.is_empty() {
+            return;
+        }
         let agent = ureq::AgentBuilder::new().redirects(0)
             .timeout(Duration::from_millis(1200)).build();
-        for id in ids {
+        for id in managed_ids {
             let lock = self.deployment_lock(&id);
             let Ok(_guard) = lock.try_lock() else { continue };
             let Some(rec) = self.store.get(&id) else { continue };
@@ -800,6 +843,32 @@ impl Supervisor {
                     self.push_studio_log(&id, format!("deployment deferred: {error:#}"));
                 }
             }
+        }
+        for id in external_ids {
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(rec) = self.store.get(&id) else { continue };
+            let Some(base) = round_http_base(&rec.config) else { continue };
+            let mut current = poll_instance_telemetry(&agent, &base, None);
+            if let Some(sample) = current.as_mut() {
+                supplement_standby(&agent, &rec.config, sample);
+            }
+            let _ = self.store.mutate_record(&id, false, |r| {
+                if !r.config.external_managed {
+                    return;
+                }
+                match current.as_ref() {
+                    Some(sample) => {
+                        r.runtime.state = if sample.ready { "running" } else { "starting" }.into();
+                        r.runtime.telemetry = Some(sample.clone());
+                    }
+                    None => {
+                        r.runtime.state = "stopped".into();
+                        r.runtime.telemetry = None;
+                    }
+                }
+            });
         }
     }
 
@@ -1481,6 +1550,8 @@ mod tests {
             hub_public_key: "abc123".into(),
             admin_token: "adm-secret".into(),
             auto_restart: true,
+            external_managed: false,
+            systemd_unit: None,
             extra_args: vec!["--behind-proxy".into()],
             extra_env: BTreeMap::from([("CUSTOM_VAR".into(), "42".into())]),
         };

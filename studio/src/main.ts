@@ -1,6 +1,5 @@
 import { studioPath } from "./paths.ts";
 import { api, HttpError, withBridgeToken } from "./api";
-import { demoTransport } from "./demo";
 import type { Info, Instance } from "./types";
 import { type AtelierTool, type Context, presets, type View } from "./context";
 import { LOCALE_NAMES, LOCALES, language, normalizeLanguage, setLanguage, t, type Locale } from "./i18n";
@@ -27,7 +26,7 @@ import {
 } from "./ui";
 import { overview } from "./views/overview";
 import { operator } from "./views/operator";
-import { toolView } from "./load-tools";
+import { loadTools, toolView } from "./load-tools";
 
 function preference(key: string, value?: string) {
   try {
@@ -46,7 +45,13 @@ api.bridgeToken =
   q.get("dmrun_tok")?.trim() ||
   decodeURIComponent((location.port && readCookie("dmrun_tok_" + location.port)) || readCookie("dmrun_tok") || "");
 api.token = q.get("token") ?? preference("token") ?? "";
-const views = { overview, operator, developer: toolView("developer"), atelier: toolView("atelier") };
+const views = {
+  overview,
+  operator,
+  developer: toolView("developer"),
+  atelier: toolView("atelier"),
+  access: toolView("access"),
+};
 const parseTool = (r?: string | null) =>
   /^(?:atelier-)?(world|dmi|gags|dmm)$/i.exec(r?.trim() ?? "")?.[1].toLowerCase() as AtelierTool | undefined;
 const parseView = (r?: string | null): View | undefined => {
@@ -108,6 +113,16 @@ toasts.id = "toasts";
 toasts.setAttribute("aria-live", "polite");
 document.querySelector("#studio")!.append(header, banner, main, toasts);
 installCustomSelectObserver(document);
+const can = (perm: string) =>
+  !info.principal || info.principal.permissions.includes(perm);
+const canView = (v: View) =>
+  v === "access"
+    ? can("manage_access") || can("view_audit")
+    : v === "developer"
+    ? can("use_developer")
+    : v === "atelier"
+    ? can("use_atelier")
+    : true;
 function shell() {
   rootEl.lang = language;
   header.hidden = embedded;
@@ -119,7 +134,7 @@ function shell() {
     brand.append(mark, t("brand"));
     const nav = el("nav", "tabs");
     nav.setAttribute("aria-label", t("nav"));
-    for (const v of Object.keys(views) as View[]) {
+    for (const v of (Object.keys(views) as View[]).filter(canView)) {
       const tab = btn(v, () => navigate(v), v === view ? "active" : "");
       if (v === view) tab.setAttribute("aria-current", "page");
       nav.append(tab);
@@ -147,6 +162,9 @@ function shell() {
     );
     const lock = btn(api.token ? "unlocked" : "lock", unlock, "utility");
     lock.prepend(lockIcon());
+    const roleChip = info.principal
+      ? badge(t("role_" + info.principal.role), info.principal.role === "owner" || info.principal.role === "operator" ? "ok" : "amber")
+      : "";
     header.replaceChildren(
       brand,
       nav,
@@ -154,6 +172,7 @@ function shell() {
         "div",
         "utilities",
         badge(t(status), status === "online" ? "ok" : "amber"),
+        roleChip,
         lock,
         langSel,
         theme,
@@ -263,6 +282,7 @@ function render() {
     );
     return;
   }
+  if (!canView(view)) view = "overview";
   const root = el("div", "view " + view);
   main.append(root);
   const ctx: Context = {
@@ -273,6 +293,7 @@ function render() {
     selected,
     embedded,
     initialTool: activeAtelierTool,
+    can,
     navigate,
     refresh,
     sampleFleet: () => list(ctx.signal),
@@ -431,10 +452,13 @@ async function boot(demo = location.protocol === "file:") {
   const session = ++api.session;
   listVersion++;
   status = "connecting";
-  api.demo = demo ? demoTransport : undefined;
+  api.demo = undefined;
   render();
   try {
     if (demo) {
+      const tools = await loadTools();
+      if (api.session !== session) return;
+      api.demo = tools.demoTransport;
       info = { mode: "demo" };
     } else {
       for (const path of ["studio/info", "health"]) {

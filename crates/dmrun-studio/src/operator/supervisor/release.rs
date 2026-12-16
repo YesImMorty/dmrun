@@ -130,6 +130,9 @@ impl Supervisor {
             }
         } else {
             let rec = self.store.get(id).context("instance missing")?;
+            if rec.config.external_managed {
+                return Ok(());
+            }
             self.check_unmanaged(&rec.config)?;
             if rec.runtime.deployment.phase == "interrupted"
                 || rec.runtime.deployment.blocked.as_deref() == Some("rollback_blocked") {

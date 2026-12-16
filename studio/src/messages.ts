@@ -366,4 +366,12 @@ replayEnabled|自动录制整局|Auto-record rounds
 replayPublish|回合结束公开|Publish to players
 replayIncludeChat|采集聊天|Record chat
 replayIncludeStatpanel|采集状态栏|Record status panel
-hotWatchInterval|轮询间隔|Poll interval`;
+hotWatchInterval|轮询间隔|Poll interval
+access|权限与令牌|Access & Tokens
+liveOps|实时运维|Live Ops
+externalManaged|外部托管|External
+role_owner|服主|Owner
+role_operator|运维|Operator
+role_moderator|管理|Moderator
+role_developer|开发|Developer
+role_viewer|只读|Viewer`;
