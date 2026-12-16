@@ -2090,14 +2090,23 @@ mod tests {
         assert_eq!(sj["dme"], "station.dme");
         assert_eq!(sj["status"], "booting");
 
-        // Poll status until the short-lived script exits and logs are captured.
+        // Poll status until the short-lived script exits and both stdout/stderr log lines arrive.
         let mut final_st = Value::Null;
-        for _ in 0..40 {
+        for _ in 0..80 {
             let r = mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
             let j = resp_json(&r);
-            if j["status"] == "exited" && !j["boot_logs"].as_array().unwrap().is_empty() {
+            if j["status"] == "exited" {
+                let joined = j["boot_logs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 final_st = j;
-                break;
+                if joined.contains("--lenient") && joined.contains("TOK_LEN:48") {
+                    break;
+                }
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -2152,10 +2161,10 @@ mod tests {
         );
         assert_eq!(start_unpaused.status, 200);
         let mut unpaused_logs = String::new();
-        for _ in 0..40 {
+        for _ in 0..80 {
             let r = mgr.dispatch_http("GET", "/api/v1/atelier/live/status", "", b"", ws.path(), None);
             let j = resp_json(&r);
-            if j["status"] == "exited" && !j["boot_logs"].as_array().unwrap().is_empty() {
+            if j["status"] == "exited" {
                 unpaused_logs = j["boot_logs"]
                     .as_array()
                     .unwrap()
@@ -2163,7 +2172,9 @@ mod tests {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join("\n");
-                break;
+                if unpaused_logs.contains("--lenient") && unpaused_logs.contains("TOK_LEN:48") {
+                    break;
+                }
             }
             thread::sleep(Duration::from_millis(25));
         }
