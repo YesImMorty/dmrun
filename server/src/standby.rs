@@ -304,6 +304,7 @@ impl Planner {
 pub(crate) fn admit_promoted(vm: &Vm, start: Instant) {
     let m = metrics::global();
     let boot = crate::BOOT_TIME.load(Acquire);
+    vm.ext.sf.io_flush_all();
     net::probe().set_ready(0, 0, f64::from(vm.tick_lag()) * 100.);
     net::admission::set_initializing(false);
     net::admission::finish_round_swap();

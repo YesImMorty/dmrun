@@ -1241,7 +1241,7 @@ impl Savefiles {
         }
     }
 
-    pub(crate) fn io_flush_all_on_drop(&self) {
+    pub(crate) fn io_flush_all(&self) {
         if let Some(io) = self.io.get() {
             if io.worker.as_ref().is_none_or(|w| w.is_finished()) {
                 return;
@@ -1256,6 +1256,10 @@ impl Savefiles {
                 }
             }
         }
+    }
+
+    pub(crate) fn io_flush_all_on_drop(&self) {
+        self.io_flush_all();
     }
 }
 

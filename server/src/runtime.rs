@@ -474,6 +474,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 game_ready.is_some()
             );
         } else {
+            vm.ext.sf.io_flush_all();
             net::probe().set_ready(0, 0, f64::from(vm.tick_lag()) * 100.0);
         }
         if !awaiting_startup && !hub_heartbeat_cfgs.is_empty() && !net::admission::verifying() {
@@ -861,6 +862,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                         && game_ready.as_ref().is_none_or(|condition| condition.satisfied(&vm))
                     {
                         awaiting_startup = false;
+                        vm.ext.sf.io_flush_all();
                         net::admission::set_initializing(false);
                         net::probe().set_ready(0, ticks, f64::from(vm.tick_lag()) * 100.0);
                         eprintln!("[boot] gameplay ready after {:.2?} ({ticks} ticks)", t0.elapsed());

@@ -103,8 +103,9 @@ fn rounds(mode: &str) {
         let boot = val("boot=");
         assert!(boot > last);
         last = boot;
+        let swap_us = val("swap_us=");
         println!("{mode} {line}");
-        assert!(val("swap_us=") < 100_000);
+        assert!(swap_us < 1_000_000, "unexpectedly slow standby swap: {swap_us} us");
     }
     assert!(log.contains(&format!("{mode} ready")));
     let mut seeds = std::collections::HashSet::new();
