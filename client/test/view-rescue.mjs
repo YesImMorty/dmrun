@@ -117,6 +117,30 @@ try {
   assert.equal(pRescue.quicStatus().state, 'primary');
   assert.equal(closed, false);
   pRescue.close();
+
+  // Binary DMRB full-frame resync: recover cleanly if a server resets binary_seq to 1
+  // (e.g. admin spawn / leave body on older servers) or skips dropped frames before a full resync.
+  const makeDmrb = (seq, flags) => {
+    const buf = new Uint8Array(40);
+    buf.set([0x44, 0x4d, 0x52, 0x42, 1, flags], 0);
+    new DataView(buf.buffer).setUint32(6, seq, true);
+    return buf;
+  };
+  const bRescue = new ViewRescue(endpoint, () => 0, () => offers++);
+  bRescue.capable = true;
+  assert.equal(bRescue.primaryBinary(makeDmrb(1, 1), 10), true); // FULL seq=1
+  assert.equal(bRescue.primaryBinary(makeDmrb(2, 2), 20), true); // DELTA seq=2
+  assert.equal(bRescue.primaryBinary(makeDmrb(3, 2), 30), true); // DELTA seq=3
+  // Server resets binary_seq to 1 on mob transfer -> FULL seq=1 must resync instead of freezing!
+  assert.equal(bRescue.primaryBinary(makeDmrb(1, 1), 40), true);
+  assert.equal(bRescue.primaryBinary(makeDmrb(2, 2), 50), true);
+  // Server skips dropped stale frames before sending FULL resync -> FULL seq=9 must resync!
+  assert.equal(bRescue.primaryBinary(makeDmrb(9, 1), 60), true);
+  assert.equal(bRescue.primaryBinary(makeDmrb(10, 2), 70), true);
+  // Delta frames still enforce strict sequence rules: duplicate dropped, gap throws.
+  assert.equal(bRescue.primaryBinary(makeDmrb(10, 2), 80), false);
+  assert.throws(() => bRescue.primaryBinary(makeDmrb(12, 2), 90), /Invalid primary view sequence/);
+  bRescue.close();
 } finally {
   rescue.close();
   globalThis.WebSocket = OriginalSocket;

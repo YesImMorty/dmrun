@@ -161,7 +161,6 @@ pub struct ViewSnapshot {
     last_cursor: Option<Option<String>>,
     known_appearances: Vec<dictionary::Tag>,
     known_layers: Vec<dictionary::Tag>,
-    binary_seq: u32,
     hud_valid: std::cell::RefCell<Option<HudWatch>>,
     ext2: Option<Box<dmrun_protocol::binary_view::ViewExtras>>,
     screen_fast_icon_size: (u16, u16),
@@ -2475,12 +2474,12 @@ impl Vm {
                     });
                     snap.known_appearances = job.known_appearances;
                     snap.known_layers = job.known_layers;
-                    snap.binary_seq = job.binary_seq;
                     snap.edge_guard = job.edge_guard;
                     snap.eye = Some(job.eye_state);
                     snap.client_anim = job.client_anim;
                     snap.header = job.header;
                     let c = self.clients.get_mut(&client).unwrap();
+                    c.binary_seq = job.binary_seq;
                     match job.output.take() {
                         Some(parallel::Phase2Output::Text(is_delta, packet)) => {
                             let _ = c.out.send_view_traced(is_delta, packet, commit.transport, commit.moving);
@@ -3664,10 +3663,11 @@ impl Vm {
         let layer_cache = out.layer_cache();
         let c = self.clients.get_mut(&client).unwrap();
         let delta_enabled = c.delta_enabled;
-        let (cursor, resync_seq) = if std::mem::take(&mut c.force_full) || c.out.take_needs_full_resync() {
-            c.last_snapshot.take().map_or((None, 0), |s| (s.last_cursor, s.binary_seq))
+        let binary_seq = c.binary_seq;
+        let cursor = if std::mem::take(&mut c.force_full) || c.out.take_needs_full_resync() {
+            c.last_snapshot.take().and_then(|s| s.last_cursor)
         } else {
-            (None, 0)
+            None
         };
         let previous = c.last_snapshot.take();
         let moving = previous.as_ref().is_none_or(|snapshot| {
@@ -3686,9 +3686,6 @@ impl Vm {
         let mut snap = previous.or_else(|| c.spare_snapshot.take()).unwrap_or_default();
         if cursor.is_some() {
             snap.last_cursor = cursor;
-        }
-        if resync_seq != 0 {
-            snap.binary_seq = resync_seq;
         }
         let pipeline = crate::appearance::render_pipeline();
         let prev_eye_delta = snap.eye
@@ -3798,7 +3795,6 @@ impl Vm {
         };
         let known_appearances = std::mem::take(&mut snap.known_appearances);
         let known_layers = std::mem::take(&mut snap.known_layers);
-        let binary_seq = snap.binary_seq;
         let edge_guard_owned = std::mem::take(&mut snap.edge_guard);
         let old_eye = snap.eye;
 
@@ -3886,10 +3882,10 @@ impl Vm {
         let mount = self.eye_mount(eye_state, syms);
         let mob_sight_flags = self.sight_flags(mob);
         let c = self.clients.get_mut(&client).unwrap();
-        let (cursor, resync_seq) = if std::mem::take(&mut c.force_full) || c.out.take_needs_full_resync() {
-            c.last_snapshot.take().map_or((None, 0), |s| (s.last_cursor, s.binary_seq))
+        let cursor = if std::mem::take(&mut c.force_full) || c.out.take_needs_full_resync() {
+            c.last_snapshot.take().and_then(|s| s.last_cursor)
         } else {
-            (None, 0)
+            None
         };
         let previous = c.last_snapshot.take();
         let moving = previous.as_ref().is_none_or(|snapshot| {
@@ -3910,9 +3906,6 @@ impl Vm {
         let mut snap = previous.or_else(|| c.spare_snapshot.take()).unwrap_or_default();
         if cursor.is_some() {
             snap.last_cursor = cursor;
-        }
-        if resync_seq != 0 {
-            snap.binary_seq = resync_seq;
         }
         // A mount relationship is private per eye even when terrain rows can
         // be shared. When it changes without a map change, still send a view.
@@ -4053,7 +4046,7 @@ impl Vm {
             if view_binary {
                 let is_delta = changes.is_some();
                 let mut bin_state = binary_wire::BinaryClientState {
-                    seq: snap.binary_seq,
+                    seq: c.binary_seq,
                     known_appearances: std::mem::take(&mut snap.known_appearances),
                     known_layers: std::mem::take(&mut snap.known_layers),
                 };
@@ -4089,7 +4082,7 @@ impl Vm {
                     &mut bin_state,
                     opts,
                 );
-                snap.binary_seq = bin_state.seq;
+                c.binary_seq = bin_state.seq;
                 snap.known_appearances = bin_state.known_appearances;
                 snap.known_layers = bin_state.known_layers;
                 let _ = c.out.send_view_binary(is_delta, packet, transport, moving);

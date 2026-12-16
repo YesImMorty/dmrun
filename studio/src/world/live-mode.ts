@@ -150,6 +150,7 @@ export interface LiveMappingCallbacks {
   onDocMutated: () => void;
   onStateChanged: () => void;
   onRequestVvFocus: () => void;
+  onJumpToTile?: (x: number, y: number, z: number) => void;
 }
 
 function safeHttpUrl(raw: string | null | undefined): string {
@@ -352,6 +353,13 @@ export class LiveMappingController {
   private busyAction = false;
   private stopping = false;
   private checkedInitialStatus = false;
+
+  // Connected live clients & explicit target selector (prevents accidental hijacking of other players)
+  private liveClients: LiveClientInfo[] = [];
+  private selectedClientCkey = "";
+  private actorToolsOpen = false;
+  private clientsFetchInFlight = false;
+  private lastClientsFetchMs = 0;
 
   // Attach form persisted inputs
   private attachUrlValue = "http://127.0.0.1:8380";
@@ -623,6 +631,9 @@ export class LiveMappingController {
       }
       if (this.phase === "booting" || this.phase === "ready") {
         void this.fetchStatus(false);
+        if (this.phase === "ready" && Date.now() - this.lastClientsFetchMs >= 3000) {
+          void this.refreshLiveClients(false);
+        }
       } else {
         this.stopPolling();
       }
@@ -829,9 +840,16 @@ export class LiveMappingController {
       this.syncIframeUrl();
     }
 
+    if (this.phase === "idle" || this.phase === "error") {
+      this.liveClients = [];
+      this.selectedClientCkey = "";
+      this.actorToolsOpen = false;
+    }
+
     if (prevPhase !== "ready" && this.phase === "ready") {
       const sel = this.cb.getSelectedTile();
       if (sel) void this.inspectLiveTile(sel.x, sel.y, this.cb.getDoc().z);
+      void this.refreshLiveClients(true);
     }
 
     const nextInstancesKey = this.studioInstances.map((i) => `${i.id}:${i.name}`).join("|");
@@ -1259,9 +1277,115 @@ export class LiveMappingController {
     return status === 409 && msg.includes("no_connected_client");
   }
 
+  private isTargetClientRequiredError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const status = (err as { status?: number }).status;
+    const msg = err instanceof Error ? err.message : String(err);
+    return status === 400 && msg.includes("target_client_required");
+  }
+
+  private getSelectedClientInfo(): LiveClientInfo | null {
+    if (!this.selectedClientCkey) return null;
+    return this.liveClients.find((c) => c.ckey === this.selectedClientCkey) ?? null;
+  }
+
+  private resolveSafeControlCkey(): { ok: true; ckey?: string } | { ok: false } {
+    if (this.selectedClientCkey) {
+      return { ok: true, ckey: this.selectedClientCkey };
+    }
+    if (this.sessionMode === "managed" && this.liveClients.length <= 1) {
+      return { ok: true, ckey: this.liveClients[0]?.ckey };
+    }
+    this.actorToolsOpen = true;
+    void this.refreshLiveClients(true);
+    this.renderBar(true);
+    toast(
+      liveText(
+        "请先在「角色工具」中明确选择目标玩家，避免误操作影响其他在线玩家。",
+        "Select a target player in Actor Tools first so other online players are not affected.",
+      ),
+      true,
+    );
+    return { ok: false };
+  }
+
+  async refreshLiveClients(force = false): Promise<void> {
+    if (this.phase !== "ready" || api.demo || this.signal.aborted) return;
+    if (this.clientsFetchInFlight && !force) return;
+    this.clientsFetchInFlight = true;
+    this.lastClientsFetchMs = Date.now();
+    try {
+      const resp = await api.request<LiveClientsResponse>("atelier/live/clients", {
+        signal: this.signal,
+      });
+      if (this.signal.aborted || this.phase !== "ready") return;
+      const nextClients = Array.isArray(resp?.clients) ? resp.clients : [];
+      const prevSig = this.liveClients
+        .map((c) => `${c.ckey}:${c.mob_id ?? ""}:${c.x ?? ""},${c.y ?? ""},${c.z ?? ""}`)
+        .join("|");
+      const nextSig = nextClients
+        .map((c) => `${c.ckey}:${c.mob_id ?? ""}:${c.x ?? ""},${c.y ?? ""},${c.z ?? ""}`)
+        .join("|");
+      this.liveClients = nextClients;
+
+      // Clear target selection if that client disconnected; only auto-select in solo managed sandbox.
+      const stillPresent = this.selectedClientCkey &&
+        nextClients.some((c) => c.ckey === this.selectedClientCkey);
+      if (!stillPresent) {
+        this.selectedClientCkey =
+          this.sessionMode === "managed" && nextClients.length === 1
+            ? nextClients[0].ckey
+            : "";
+      }
+
+      if (prevSig !== nextSig || this.actorToolsOpen) {
+        this.renderBar(false);
+        this.renderVvPanel();
+      }
+    } catch {
+      // Ignore transient poll failures.
+    } finally {
+      this.clientsFetchInFlight = false;
+    }
+  }
+
+  locateSelectedClientOnMap(): void {
+    const target = this.getSelectedClientInfo();
+    if (!target) {
+      toast(
+        liveText("请先选择要定位的玩家。", "Select a player to locate first."),
+        true,
+      );
+      return;
+    }
+    if (typeof target.x !== "number" || typeof target.y !== "number" || typeof target.z !== "number") {
+      toast(
+        liveText(
+          `${target.key || target.ckey} 当前不在地图格上（可能在容器或大厅中）。`,
+          `${target.key || target.ckey} is not currently on a map tile.`,
+        ),
+        true,
+      );
+      return;
+    }
+    const doc = this.cb.getDoc();
+    const editorZ = Math.max(1, Math.min(doc.zCount, this.resolveEditorZ(target.z, doc.z)));
+    const ex = Math.max(1, Math.min(doc.width, Math.round(target.x)));
+    const ey = Math.max(1, Math.min(doc.height, Math.round(target.y)));
+    this.cb.onJumpToTile?.(ex, ey, editorZ);
+    void this.inspectLiveTile(ex, ey, editorZ);
+    toast(
+      liveText(
+        `已定位到 ${target.key || target.ckey} (${ex}, ${ey}, Z${target.z})`,
+        `Located ${target.key || target.ckey} at (${ex}, ${ey}, Z${target.z})`,
+      ),
+    );
+  }
+
   private async invokeLiveControl(
     payload: {
       action: "human" | "ghost" | "possess" | "teleport";
+      ckey?: string;
       x?: number;
       y?: number;
       z?: number;
@@ -1276,6 +1400,12 @@ export class LiveMappingController {
     },
   ): Promise<void> {
     if (this.busyAction || this.signal.aborted || this.phase !== "ready") return;
+    const resolved = payload.ckey
+      ? { ok: true as const, ckey: payload.ckey }
+      : this.resolveSafeControlCkey();
+    if (!resolved.ok) return;
+    const reqPayload = resolved.ckey ? { ...payload, ckey: resolved.ckey } : payload;
+
     if (opts.ensureSplitVisibleIfLoaded && this.iframeLoadedUrl && !this.splitOpen && this.httpUrl) {
       this.setSplitOpen(true);
     }
@@ -1291,6 +1421,7 @@ export class LiveMappingController {
       if (this.vvTile) {
         void this.inspectLiveTile(this.vvTile.x, this.vvTile.y, this.vvTile.z);
       }
+      void this.refreshLiveClients(true);
     };
 
     this.busyAction = true;
@@ -1299,14 +1430,26 @@ export class LiveMappingController {
     try {
       const resp = await api.request<LiveControlResponse>("atelier/live/control", {
         method: "POST",
-        body: payload,
+        body: reqPayload,
         signal: this.signal,
       });
       if (this.signal.aborted) return;
       applySuccess(resp ?? {});
     } catch (err) {
       if (this.signal.aborted) return;
-      if (this.isNoConnectedClientError(err)) {
+      if (this.isTargetClientRequiredError(err)) {
+        this.actorToolsOpen = true;
+        void this.refreshLiveClients(true);
+        toast(
+          liveText(
+            "当前有多个在线玩家，请先在「角色工具」中指定目标玩家后再操作。",
+            "Multiple players are online — choose an explicit target player in Actor Tools first.",
+          ),
+          true,
+        );
+        return;
+      }
+      if (this.isNoConnectedClientError(err) && this.sessionMode === "managed") {
         const useNativeWindow = isEmbeddedInNativeApp() && Boolean(this.httpUrl);
         if (useNativeWindow) {
           this.openNativeGameWindow();
@@ -1329,7 +1472,7 @@ export class LiveMappingController {
           try {
             const retryResp = await api.request<LiveControlResponse>("atelier/live/control", {
               method: "POST",
-              body: payload,
+              body: reqPayload,
               signal: this.signal,
             });
             if (this.signal.aborted) return;
@@ -1768,8 +1911,8 @@ export class LiveMappingController {
         const activeInst = this.studioInstances.find((i) => i.id === this.selectedStudioInstanceId)
           ?? this.studioInstances[0];
         const linkLabel = this.studioInstances.length === 1 && activeInst?.name
-          ? `⚡ ${tr("liveLinkStudioBtn")}: ${activeInst.name}`
-          : `⚡ ${tr("liveLinkStudioBtn")}`;
+          ? `${tr("liveLinkStudioBtn")}: ${activeInst.name}`
+          : tr("liveLinkStudioBtn");
         const linkBtn = el("button", "wb-live-btn primary", linkLabel);
         linkBtn.type = "button";
         linkBtn.title = tr("liveLinkStudioTip");
@@ -1778,7 +1921,7 @@ export class LiveMappingController {
         linkedControls.push(linkBtn, el("span", "wb2-sep"));
       }
 
-      const startBtn = el("button", `wb-live-btn ${hasLinked ? "" : "primary"}`, "▶ " + tr("liveLaunchManaged"));
+      const startBtn = el("button", `wb-live-btn ${hasLinked ? "" : "primary"}`, tr("liveLaunchManaged"));
       startBtn.type = "button";
       startBtn.disabled = this.busyAction;
       startBtn.onclick = () => void this.startManaged();
@@ -1937,7 +2080,7 @@ export class LiveMappingController {
     const playPauseBtn = el(
       "button",
       `wb-live-btn ${this.paused ? "primary" : ""}`,
-      this.paused ? "▶ " + tr("liveResume") : "⏸ " + tr("livePause"),
+      this.paused ? tr("liveResume") : tr("livePause"),
     );
     playPauseBtn.type = "button";
     playPauseBtn.disabled = this.busyAction;
@@ -1985,15 +2128,15 @@ export class LiveMappingController {
       };
     }
 
-    const rewindBtn = el("button", "wb-live-btn wb-live-rewind", "⏪ " + tr("liveRewind"));
+    const rewindBtn = el("button", "wb-live-btn wb-live-rewind", tr("liveRewind"));
     rewindBtn.type = "button";
     rewindBtn.disabled = this.busyAction || this.snapshots.length === 0;
     rewindBtn.onclick = () => void this.rewindCheckpoint();
 
-    // Two-Way Map Sync controls
+    // Two-Way Map Sync controls (primary workflow)
     const dirtyCount = this.cb.getDoc().totalChangedTiles;
     const pushLabel = dirtyCount > 0 ? `${tr("livePushMap")} (${dirtyCount})` : tr("livePushMap");
-    const pushBtn = el("button", "wb-live-btn", "↑ " + pushLabel);
+    const pushBtn = el("button", `wb-live-btn ${dirtyCount > 0 ? "primary" : ""}`, "↑ " + pushLabel);
     pushBtn.type = "button";
     pushBtn.title = tr("livePushTip");
     pushBtn.disabled = this.busyAction;
@@ -2006,59 +2149,30 @@ export class LiveMappingController {
     captureBtn.disabled = this.busyAction;
     captureBtn.onclick = () => void this.captureFromLive();
 
-    // SS14-Style Character & Camera Control group
-    const controlHumanBtn = el(
+    // Actor Tools toggle (replaces the old emoji buttons; requires explicit target client)
+    const actorCountSuffix = this.liveClients.length > 0 ? ` (${this.liveClients.length})` : "";
+    const actorToolsBtn = el(
       "button",
-      "wb-live-btn wb-live-ctrl-human",
-      "👤 " + liveText("操控角色", "Control Character"),
+      "wb-live-btn",
+      liveText(`角色工具${actorCountSuffix}`, `Actor Tools${actorCountSuffix}`) + (this.actorToolsOpen ? " ▴" : " ▾"),
     );
-    controlHumanBtn.type = "button";
-    controlHumanBtn.disabled = this.busyAction || !this.httpUrl;
-    controlHumanBtn.onclick = () => void this.controlHumanAtTarget();
-
-    const controlGhostBtn = el(
-      "button",
-      "wb-live-btn wb-live-ctrl-ghost",
-      "👻 " + liveText("自由视角", "Free Ghost"),
+    actorToolsBtn.type = "button";
+    actorToolsBtn.setAttribute("aria-pressed", String(this.actorToolsOpen));
+    actorToolsBtn.title = liveText(
+      "按指定玩家执行定位、传送、观察者切换或生成测试角色（不会误操作其他在线玩家）",
+      "Locate, teleport, switch ghost, or spawn a test character for an explicitly selected player",
     );
-    controlGhostBtn.type = "button";
-    controlGhostBtn.disabled = this.busyAction || !this.httpUrl;
-    controlGhostBtn.onclick = () => void this.controlGhostAtTarget();
-
-    const teleportBtn = el(
-      "button",
-      "wb-live-btn wb-live-ctrl-tp",
-      "📍 " + liveText("传送到此格", "Teleport Here"),
-    );
-    teleportBtn.type = "button";
-    teleportBtn.disabled = this.busyAction || !this.httpUrl;
-    teleportBtn.onclick = () => void this.teleportToSelectedTile();
-
-    const updateCtrlTitles = () => {
-      const tc = this.resolveControlTargetCoords();
-      const lz = this.resolveLiveZ(tc.z);
-      controlHumanBtn.title = liveText(
-        `在 (${tc.x}, ${tc.y}, Z${lz}) 生成/切换可操控角色并启用 WASD 移动`,
-        `Control Character (WASD) at (${tc.x}, ${tc.y}, Z${lz})`,
-      );
-      controlGhostBtn.title = liveText(
-        `切换到穿墙自由观察者视角 @ (${tc.x}, ${tc.y}, Z${lz})`,
-        `Free Ghost noclip camera @ (${tc.x}, ${tc.y}, Z${lz})`,
-      );
-      teleportBtn.title = liveText(
-        `将当前实时角色传送到 (${tc.x}, ${tc.y}, Z${lz})`,
-        `Teleport active live character to (${tc.x}, ${tc.y}, Z${lz})`,
-      );
+    actorToolsBtn.onclick = () => {
+      this.actorToolsOpen = !this.actorToolsOpen;
+      if (this.actorToolsOpen) {
+        void this.refreshLiveClients(true);
+      }
+      this.renderBar(true);
+      this.cb.onStateChanged();
     };
-    updateCtrlTitles();
-    controlHumanBtn.onmouseenter = controlGhostBtn.onmouseenter = teleportBtn.onmouseenter = updateCtrlTitles;
 
     const nativeBtn = isEmbeddedInNativeApp()
-      ? el(
-        "button",
-        "wb-live-btn wb-live-ctrl-native",
-        "🖥️ " + liveText("原生窗口", "Native Window"),
-      )
+      ? el("button", "wb-live-btn wb-live-ctrl-native", liveText("原生窗口", "Native Window"))
       : null;
     if (nativeBtn) {
       nativeBtn.type = "button";
@@ -2116,30 +2230,119 @@ export class LiveMappingController {
       ? el("span", "wb-live-dme-hint mono", this.instanceName)
       : null;
 
-    const ctrlGroupChildren: (Node | null)[] = [
-      controlHumanBtn,
-      controlGhostBtn,
-      teleportBtn,
-      nativeBtn,
-    ];
+    const mainRow = el(
+      "div",
+      "wb-live-bar-row",
+      statusPill,
+      instanceChip,
+      el("div", "wb-live-grp", pushBtn, captureBtn),
+      el("span", "wb2-sep"),
+      el("div", "wb-live-grp", splitBtn, openTabBtn, nativeBtn, vvFocusBtn),
+      el("span", "wb2-sep"),
+      el("div", "wb-live-grp", playPauseBtn, step1Btn, step10Btn),
+      el("span", "wb2-sep"),
+      el("div", "wb-live-grp", ckInp, saveCkBtn, snapSel, rewindBtn),
+      el("span", "wb2-sep"),
+      el("div", "wb-live-grp", actorToolsBtn, stopBtn),
+    );
 
-    this.barEl.replaceChildren(
-      el(
-        "div",
-        "wb-live-bar-row",
-        statusPill,
-        instanceChip,
-        el("div", "wb-live-grp", playPauseBtn, step1Btn, step10Btn),
-        el("span", "wb2-sep"),
-        el("div", "wb-live-grp wb-live-ctrl-grp", ...ctrlGroupChildren),
-        el("span", "wb2-sep"),
-        el("div", "wb-live-grp", ckInp, saveCkBtn, snapSel, rewindBtn),
-        el("span", "wb2-sep"),
-        el("div", "wb-live-grp", pushBtn, captureBtn),
-        el("span", "wb2-sep"),
-        el("div", "wb-live-grp", splitBtn, openTabBtn, vvFocusBtn, stopBtn),
+    if (!this.actorToolsOpen) {
+      this.barEl.replaceChildren(mainRow);
+      return;
+    }
+
+    // Secondary explicit-target Actor Tools drawer
+    const clientSel = el("select", "wb-live-snap-sel wb-live-client-sel mono");
+    clientSel.add(
+      new Option(
+        this.liveClients.length === 0
+          ? liveText("暂无在线客户端", "No connected clients")
+          : liveText("— 请选择目标玩家 —", "— Select target player —"),
+        "",
       ),
     );
+    for (const c of this.liveClients) {
+      const locText = typeof c.x === "number" && typeof c.y === "number" && typeof c.z === "number"
+        ? ` (${c.x},${c.y},Z${c.z})`
+        : "";
+      const roleText = c.mob_name ? ` · ${c.mob_name}` : "";
+      clientSel.add(new Option(`${c.key || c.ckey}${roleText}${locText}`, c.ckey));
+    }
+    clientSel.value = this.selectedClientCkey;
+    clientSel.onchange = () => {
+      this.selectedClientCkey = clientSel.value;
+      this.renderBar(true);
+      this.renderVvPanel();
+    };
+
+    const refreshClientsBtn = el("button", "wb-live-btn", "↻");
+    refreshClientsBtn.type = "button";
+    refreshClientsBtn.title = liveText("刷新在线玩家列表", "Refresh connected clients");
+    refreshClientsBtn.onclick = () => void this.refreshLiveClients(true);
+
+    const selectedInfo = this.getSelectedClientInfo();
+    const canActOnTarget = !this.busyAction && Boolean(this.httpUrl) &&
+      (Boolean(this.selectedClientCkey) || (this.sessionMode === "managed" && this.liveClients.length <= 1));
+
+    const locateBtn = el("button", "wb-live-btn", liveText("定位到地图", "Locate on Map"));
+    locateBtn.type = "button";
+    locateBtn.disabled = !selectedInfo;
+    locateBtn.title = selectedInfo
+      ? liveText(`将 2D 地图视角跳转到 ${selectedInfo.key || selectedInfo.ckey} 当前位置（只读）`, `Pan map editor to ${selectedInfo.key || selectedInfo.ckey} (read-only)`)
+      : liveText("先选择一名在线玩家", "Select an online player first");
+    locateBtn.onclick = () => this.locateSelectedClientOnMap();
+
+    const teleportBtn = el("button", "wb-live-btn wb-live-ctrl-tp", liveText("传送目标至此格", "Teleport Here"));
+    teleportBtn.type = "button";
+    teleportBtn.disabled = !canActOnTarget;
+    teleportBtn.onclick = () => void this.teleportToSelectedTile();
+
+    const controlGhostBtn = el("button", "wb-live-btn wb-live-ctrl-ghost", liveText("切为自由视角", "Free Ghost"));
+    controlGhostBtn.type = "button";
+    controlGhostBtn.disabled = !canActOnTarget;
+    controlGhostBtn.onclick = () => void this.controlGhostAtTarget();
+
+    const controlHumanBtn = el("button", "wb-live-btn wb-live-ctrl-human", liveText("生成并操控角色", "Spawn Human"));
+    controlHumanBtn.type = "button";
+    controlHumanBtn.disabled = !canActOnTarget;
+    controlHumanBtn.onclick = () => void this.controlHumanAtTarget();
+
+    const updateCtrlTitles = () => {
+      const tc = this.resolveControlTargetCoords();
+      const lz = this.resolveLiveZ(tc.z);
+      const who = selectedInfo ? (selectedInfo.key || selectedInfo.ckey) : liveText("当前目标玩家", "selected player");
+      const pickFirst = liveText("请先在左侧选择目标玩家", "Select a target player on the left first");
+      teleportBtn.title = canActOnTarget
+        ? liveText(`将 ${who} 传送到 (${tc.x}, ${tc.y}, Z${lz})`, `Teleport ${who} to (${tc.x}, ${tc.y}, Z${lz})`)
+        : pickFirst;
+      controlGhostBtn.title = canActOnTarget
+        ? liveText(`将 ${who} 切换为自由观察者视角 @ (${tc.x}, ${tc.y}, Z${lz})`, `Switch ${who} to Free Ghost camera @ (${tc.x}, ${tc.y}, Z${lz})`)
+        : pickFirst;
+      controlHumanBtn.title = canActOnTarget
+        ? liveText(`在 (${tc.x}, ${tc.y}, Z${lz}) 为 ${who} 生成可操控角色（将脱离其原身体）`, `Spawn & control a new human for ${who} at (${tc.x}, ${tc.y}, Z${lz})`)
+        : pickFirst;
+    };
+    updateCtrlTitles();
+    controlHumanBtn.onmouseenter = controlGhostBtn.onmouseenter = teleportBtn.onmouseenter = updateCtrlTitles;
+
+    const actorRow = el(
+      "div",
+      "wb-live-bar-row wb-live-actor-row",
+      el("span", "wb-live-lbl", liveText("目标玩家:", "Target:")),
+      clientSel,
+      refreshClientsBtn,
+      el("span", "wb2-sep"),
+      el("div", "wb-live-grp", locateBtn, teleportBtn, controlGhostBtn, controlHumanBtn),
+      !selectedInfo && this.liveClients.length > 0
+        ? el(
+          "span",
+          "wb-live-dme-hint",
+          liveText("需显式选择目标玩家才可执行角色操作", "Select a target player before running actor actions"),
+        )
+        : null,
+    );
+
+    this.barEl.replaceChildren(mainRow, actorRow);
   }
 
   private renderVvPanel(): void {
@@ -2307,16 +2510,25 @@ export class LiveMappingController {
     ];
     if (obj?.path) vvVarChildren.push(el("div", "wb-var-target mono", obj.path));
     if (obj && (obj.path.startsWith("/mob") || obj.kind === "mob")) {
+      const targetInfo = this.getSelectedClientInfo();
+      const possessLabel = targetInfo
+        ? liveText(`附身控制（${targetInfo.key || targetInfo.ckey}）`, `Possess (${targetInfo.key || targetInfo.ckey})`)
+        : liveText("附身控制（需先选目标玩家）", "Possess (select target first)");
       const possessBtn = el(
         "button",
         "wb-live-btn wb-live-possess-btn",
-        "🎮 " + liveText("附身控制", "Possess"),
+        possessLabel,
       );
       possessBtn.type = "button";
-      possessBtn.title = liveText(
-        `切换实时客户端操控此生物 #${obj.id} (${obj.path})`,
-        `Possess and control #${obj.id} (${obj.path})`,
-      );
+      possessBtn.title = targetInfo
+        ? liveText(
+          `将 ${targetInfo.key || targetInfo.ckey} 切换到此生物 #${obj.id} (${obj.path})`,
+          `Switch ${targetInfo.key || targetInfo.ckey} to possess #${obj.id} (${obj.path})`,
+        )
+        : liveText(
+          `点击前请先在「角色工具」中选择目标玩家，避免影响其他在线玩家`,
+          `Choose a target player in Actor Tools first so other online players are not affected`,
+        );
       possessBtn.disabled = this.busyAction || !Number.isFinite(Number(obj.id));
       possessBtn.onclick = () => void this.possessLiveMob(obj.id);
       vvVarChildren.push(el("div", "wb-live-vv-actions", possessBtn));

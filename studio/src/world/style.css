@@ -1930,6 +1930,17 @@ body:has(.wb-focus) {
   color: var(--ac);
 }
 
+.wb-live-actor-row {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed color-mix(in srgb, var(--bd) 85%, transparent);
+}
+
+.wb-live-client-sel {
+  min-width: 190px;
+  max-width: 280px;
+}
+
 .wb-live-ctrl-grp {
   padding: 2px 4px;
   border-radius: 6px;

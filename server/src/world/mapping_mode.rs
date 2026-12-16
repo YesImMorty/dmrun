@@ -1947,13 +1947,27 @@ fn resolve_target_client(vm: &Vm, ckey: Option<&str>) -> Result<ObjId, MappingRe
             }),
         ));
     }
-    let Some(raw) = ckey.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(ids[0]);
+    let want = ckey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(super::ckey)
+        .filter(|s| !s.is_empty());
+    let Some(want) = want else {
+        if ids.len() == 1 {
+            return Ok(ids[0]);
+        }
+        return Err((
+            400,
+            json!({
+                "ok": false,
+                "error": "target_client_required",
+                "message": format!(
+                    "{} live clients are connected; specify an explicit target ckey to avoid affecting another player.",
+                    ids.len()
+                ),
+            }),
+        ));
     };
-    let want = super::ckey(raw);
-    if want.is_empty() {
-        return Ok(ids[0]);
-    }
     for cid in ids {
         let (_, ck) = client_key_and_ckey(vm, cid);
         if ck.eq_ignore_ascii_case(&want) {
@@ -4073,5 +4087,118 @@ var/global/datum/ss_atoms/SSatoms
         assert_eq!(vm.get_var(&Value::Ref(mid2), "hud_created").unwrap().as_num(), Some(1.0));
         let hud2 = vm.get_var(&Value::Ref(mid2), "hud_used").unwrap();
         assert_eq!(vm.get_var(&hud2, "shown_version").unwrap().as_num(), Some(1.0));
+    }
+
+    #[test]
+    fn map_control_requires_explicit_ckey_when_multiple_clients_connected() {
+        const MULTI_DM: &str = r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+    turf = /turf/open/floor
+    mob = /mob/living/carbon/human
+
+/turf/open/floor
+    name = "floor"
+
+/mob/living/carbon/human
+    name = "Crew"
+
+/mob/dead/observer
+    name = "ghost"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("multi_client.dme");
+        std::fs::write(&dme, MULTI_DM).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let fp = crate::replay::compute_world_fingerprint(&dme, ctx, tree, &[], &[]);
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let mut mapping = MappingState::default();
+        let mut conns = HashMap::default();
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let cid1 = vm.connect(
+            &Login {
+                key: "AlicePlayer".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "1".into(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            WsOut::from_channel(tx1),
+        );
+        let cid2 = vm.connect(
+            &Login {
+                key: "AdminMapper".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "2".into(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            WsOut::from_channel(tx2),
+        );
+        conns.insert(1, cid1);
+        conns.insert(2, cid2);
+
+        let alice_mob_before = vm.client_mob(cid1).unwrap();
+        let mctx = MappingContext {
+            dme_path: &dme,
+            dme_dir: dir.path(),
+            maps: &[],
+            defines: &[],
+            world_fingerprint: fp,
+        };
+
+        // Omitting ckey with 2 connected clients must be rejected with 400 and leave Alice untouched.
+        let (st, resp) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "ghost".into(),
+                ckey: None,
+                x: Some(5),
+                y: Some(5),
+                z: Some(1),
+                relative_z: false,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st, 400, "{resp}");
+        assert_eq!(resp["error"], "target_client_required");
+        assert_eq!(vm.client_mob(cid1), Some(alice_mob_before));
+
+        // Passing explicit ckey targets only AdminMapper and never touches AlicePlayer.
+        let (st2, resp2) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::MapControl {
+                action: "ghost".into(),
+                ckey: Some("AdminMapper".into()),
+                x: Some(6),
+                y: Some(7),
+                z: Some(1),
+                relative_z: false,
+                type_path: None,
+                mob_id: None,
+                resume: false,
+            },
+        );
+        assert_eq!(st2, 200, "{resp2}");
+        assert_eq!(resp2["ckey"], "adminmapper");
+        assert_eq!(vm.client_mob(cid1), Some(alice_mob_before));
+        let admin_mob = vm.client_mob(cid2).unwrap();
+        assert_eq!(vm.coords(admin_mob), Some((6, 7, 1)));
     }
 }

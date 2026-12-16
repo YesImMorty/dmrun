@@ -301,7 +301,7 @@ struct HitCtx {
 /// `KEEP_TOGETHER` group uses `BLEND_INSET_OVERLAY` (`blend_mode == 5`). Such children
 /// require an isolated transparent group surface so `DstAlpha` masks strictly to the
 /// parent atom's own rendered silhouette instead of the floor tile underneath.
-fn has_inset_overlay_child(app: &App, parent_plane: i32) -> bool {
+fn has_non_default_blend_child(app: &App, parent_plane: i32) -> bool {
     fn visit(children: Option<&Vec<App>>, parent_plane: i32) -> bool {
         let Some(list) = children else {
             return false;
@@ -314,7 +314,7 @@ fn has_inset_overlay_child(app: &App, parent_plane: i32) -> bool {
             if child.p.is_some_and(|cp| cp > FLOAT_PLANE && cp != parent_plane) {
                 continue;
             }
-            if child.b == Some(5) {
+            if child.b.is_some_and(|b| b > 1) {
                 return true;
             }
             if (flags & KEEP_TOGETHER) != 0 {
@@ -634,7 +634,7 @@ pub fn flatten_atom_with_side_map_glide(
             })
         });
 
-        let has_inset_child = keep_together && has_inset_overlay_child(app, pl);
+        let has_blend_child = keep_together && has_non_default_blend_child(app, pl);
         let open_group = filters.is_some()
             || (keep_together
                 && has_children
@@ -642,7 +642,7 @@ pub fn flatten_atom_with_side_map_glide(
                     || has_tr_anim
                     || a < 0.999
                     || b > 1
-                    || has_inset_child
+                    || has_blend_child
                     || app.rt.is_some()));
 
         let mut next_groups = Vec::new();

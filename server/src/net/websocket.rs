@@ -335,14 +335,22 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
                                 queue_text(&mut ws, &mut codec, text)
                             }
                         }
-                        outbound::Payload::Binary(bytes) => {
+                        outbound::Payload::Binary(mut bytes) => {
+                            let mut view_stamp = message.view;
+                            if view_binary && bytes.len() >= 10 && &bytes[0..4] == b"DMRB" && bytes[4] == 1 {
+                                rescue_seq = rescue_seq.checked_add(1).ok_or(WsError::ConnectionClosed)?;
+                                bytes[6..10].copy_from_slice(&rescue_seq.to_le_bytes());
+                                if let Some(view) = view_stamp.as_mut() {
+                                    view.seq = rescue_seq;
+                                }
+                            }
                             if keep {
                                 if let Some(record)=view_rescue::binary(&bytes,start,message.moving){replay.push(record);}
                             }
                             let write_start=Instant::now();
                             let mut encoded=write_start;
                             queue_binary_marked(&mut ws, &mut codec, bytes, Some(&mut encoded))?;
-                            if let Some(view)=message.view {measured.push((view,write_start,encoded));}
+                            if let Some(view)=view_stamp {measured.push((view,write_start,encoded));}
                             Ok(())
                         }
                     }

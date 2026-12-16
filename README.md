@@ -24,6 +24,7 @@ DMRun runs unmodified DreamMaker (`.dme`) worlds — including full-scale Space 
 
 - **Fast 64-Bit Server (`server/`)** — Runs DM code ~9× faster than BYOND 516, with no 32-bit memory ceiling. Built to host **hundreds of players on one server**, with built-in `rust-g` and optional Cranelift JIT.
 - **Live DM Code & Asset Hot Reload** — Patch DM procs, `.dmi` sprites/media, `.dmf` skins, and translations **while a round is live** (`--hot-reload`, `POST /admin/reload`, or `SIGUSR1`) without rebooting or kicking players. Changes compile off-thread and swap cleanly between ticks: in-flight coroutines finish on their existing frames while new calls immediately execute the updated DM code.
+- **Live Server Map Editing & Real-Time Push (DMRun Studio Atelier)** — Edit `.dmm` station maps visually in the World Builder and **push tile changes live into a running server** with zero restart or player disconnect, pull live world state back for lossless `.dmm` saving, inspect and edit runtime atoms/vars with **Live VV**, snapshot & rewind world state, and preview changes side-by-side in an embedded **Split WebGPU Viewport**.
 - **In-Memory Snapshot Boot & Few-Second Round Restarts** — Combines persistent `.dmrunc` compile caches (**0.15 s** warm parse), automatic `--fast-init` subsystem boot acceleration, and structured `.dmsnap` world-heap snapshots (`--save-snapshot` / `--load-snapshot`) that restore the pre-initialized world straight into memory — skipping `world/New()` and turning round changes into **just a few seconds**.
 - **Ultra-Compact Deterministic Round Replays** — Records entire rounds into zlib-compressed `.dmreplay` binary archives (`--record-replay` / `--replay`) using the deterministic RNG seed, compact player input/session events, and periodic SHA-256 state checkpoints. A full round takes **very little disk space** compared to video or frame dumps, adds zero overhead when disabled, and enables exact playback and bug reproduction.
 - **Zero-Install Web Client (`client/`)** — Play straight in a modern browser with hardware-accelerated graphics, optional soft shadows and lighting effects, full TGUI windows, dark mode, and audio.
@@ -59,7 +60,7 @@ Join any DMRun server right from your browser with smooth lighting, soft ray-cas
 
 ### Unified Launcher & DMRun Studio
 
-Browse servers, join via desktop or browser in one click, and manage servers or edit `.dmi` sprites, GAGS assets, and `.dmm` maps with live hot reload:
+Browse servers, join via desktop or browser in one click, manage fleets, and edit `.dmi` sprites, GAGS assets, and `.dmm` maps — including **live map editing pushed directly into a running server** with side-by-side Split WebGPU preview and Live VV inspection:
 
 ![DMRun Unified Launcher and DMRun Studio side-by-side](docs/showcase-ecosystem.png)
 

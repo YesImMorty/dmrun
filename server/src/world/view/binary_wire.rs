@@ -1422,4 +1422,54 @@ mod tests {
         assert_eq!(bad_resolved.atoms.len(), 1);
         assert_eq!(bad_resolved.atoms[0].id, 777);
     }
+
+    #[test]
+    fn binary_seq_stays_monotonic_across_client_mob_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("transfer_seq.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "tile"
+/mob/observer
+    icon = 'mob.dmi'
+    icon_state = "ghost"
+/mob/human
+    icon = 'mob.dmi'
+    icon_state = "human"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    turf = /turf/floor
+    mob = /mob/observer
+/client/proc/respawn()
+    mob = new /mob/human(locate(3, 3, 1))
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let out = crate::net::WsOut::from_channel(tx);
+        let login = crate::net::Login {
+            key: "Spawner".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1".into(),
+            address: "127.0.0.1".into(),
+            view_delta: true,
+        };
+        let client = vm.connect(&login, out);
+        vm.send_views();
+        // Simulate binary_seq advancing to 42 on the connection before mob transfer (admin spawn / leave body).
+        vm.clients.get_mut(&client).unwrap().binary_seq = 42;
+        vm.call_proc(Value::Ref(client), "respawn", Vec::new(), Value::Null).unwrap();
+        // transfer_client clears last_snapshot for a clean full resync, but must NEVER reset binary_seq!
+        assert!(vm.clients[&client].last_snapshot.is_none());
+        assert_eq!(vm.clients[&client].binary_seq, 42);
+    }
 }

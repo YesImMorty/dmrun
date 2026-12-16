@@ -229,7 +229,25 @@ export class ViewRescue {
   // Accept in wire order, before appearance caches or game side effects see
   // the packet. The caller still decodes every primary compressed envelope.
   primaryBinary(data: Uint8Array, now: number) {
-    return !this.capable || !!this.primary(binaryPacket(data), now);
+    if (!this.capable) return true;
+    const wrapped = binaryPacket(data);
+    // A primary FULL DMRB frame (FLAG_FULL=1, FLAG_DELTA=0) is self-contained
+    // and resets client appearance/order state. If the server reset its binary
+    // sequence (e.g. after mob transfer / admin spawn on older servers -> seq=1)
+    // or skipped dropped stale views before a full resync (seq > next), resync
+    // our sequence cursor instead of freezing or dropping the connection.
+    const flags = data[5];
+    const isFull = (flags & 1) !== 0 && (flags & 2) === 0;
+    if (isFull && safeSequence(wrapped.seq) &&
+        (wrapped.seq > this.next || (wrapped.seq === 1 && this.stats.primary > 0 && this.next > 1))) {
+      if (this.lease) this.cancel();
+      this.waiting.clear();
+      this.next = wrapped.seq + 1;
+      this.lastPrimary = now;
+      this.stats.primary++;
+      return true;
+    }
+    return !!this.primary(wrapped, now);
   }
 
   primary(message: WrappedView, now: number): ServerMsg | BinaryView | undefined {

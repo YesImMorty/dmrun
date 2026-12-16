@@ -637,6 +637,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         }
         switchRightTab("live_vv");
       },
+      onJumpToTile: (x, y, z) => {
+        void jumpToCoord(x, y, z);
+      },
     },
     signal,
   );

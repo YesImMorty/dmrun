@@ -21,8 +21,8 @@ export const tileAtlases = new WeakMap<HTMLImageElement, TileAtlas>();
 // bands can also supply a GPU crop without decoding the complete image.
 export class TileAtlas {
   private readonly id = ++nextId;
-  private constructor(private png: Uint8Array<ArrayBuffer>, readonly width: number,
-      readonly height: number, private rows: number, private spans: Uint8Array[]) {}
+  private constructor(readonly wireBytes: Uint8Array<ArrayBuffer>, private png: Uint8Array<ArrayBuffer>,
+      readonly width: number, readonly height: number, private rows: number, private spans: Uint8Array[]) {}
 
   static parse(bytes: Uint8Array<ArrayBuffer>): TileAtlas {
     if (bytes.byteLength < 64) throw new Error('Short DMI band index');
@@ -42,7 +42,7 @@ export class TileAtlas {
       if (chunkCrc(bytes, at + 4, at + 8 + size) !== view.getUint32(at + 8 + size)) throw new Error('Invalid DMI band CRC');
       if (tag === IEND) {
         if (size || at + 12 !== bytes.length || spans.length !== Math.ceil(height / rows)) break;
-        return new TileAtlas(bytes.subarray(8), width, height, rows, spans);
+        return new TileAtlas(bytes, bytes.subarray(8), width, height, rows, spans);
       }
       if (tag !== IDAT || spans.length >= Math.ceil(height / rows)) break;
       const start = at + 8 + (spans.length === 0 ? 2 : 0);

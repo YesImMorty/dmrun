@@ -384,3 +384,108 @@ test('SceneAtlasPrefetch prioritizes HUD, followed eye, and inner viewport ahead
     'icons/a_outer.dmi',
   ]);
 });
+
+test('flatten isolates KEEP_TOGETHER starlight with BLEND_MULTIPLY diagonal wall mask', async () => {
+  const { flatten } = await import('../dist/sprites.js?diag-keep-together');
+  // Reproduces TG /proc/generate_space_underlay(): diagonal wall turf on WALL_PLANE (-5)
+  // with space underlay containing KEEP_TOGETHER starlight (BLEND_ADD=2, LIGHTING_PLANE=10)
+  // and child mask (BLEND_MULTIPLY=4, FLOAT_PLANE=-32767) that must stay isolated in light's group.
+  const wallAtom = [101, 5, 5, 0, 'wall', {
+    i: 'icons/turf/walls/shuttle_wall.dmi',
+    s: 'shuttle_wall-10-diagonal',
+    p: -5,
+    l: 2.058,
+    rt: '[0x101]',
+    u: [{
+      i: 'icons/turf/space.dmi',
+      s: 'space',
+      p: -21,
+      l: 2.02,
+      o: [{
+        i: 'icons/effects/alphacolors.dmi',
+        s: 'white',
+        p: 10,
+        l: 15,
+        b: 2,
+        f: 32, // KEEP_TOGETHER
+        c: '#222026',
+        o: [{
+          i: 'icons/turf/walls/shuttle_wall.dmi',
+          s: 'shuttle_wall-10-diagonal',
+          p: -32767,
+          l: -1,
+          b: 4, // BLEND_MULTIPLY
+          c: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,255, 0,0,0,0],
+        }],
+      }],
+    }],
+  }];
+  const ops = [];
+  flatten(wallAtom, ops, { n: 1 });
+  const lightAnchor = ops.find(op => op.plane === 10 && op.groupAnchor);
+  assert.ok(lightAnchor, 'KEEP_TOGETHER starlight must open an isolated group anchor');
+  assert.equal(lightAnchor.blend, 2, 'group anchor carries BLEND_ADD onto LIGHTING_PLANE');
+  assert.deepEqual(lightAnchor.colors, ['#222026']);
+  const lightBody = ops.find(op => op.plane === 10 && !op.groupAnchor && op.icon === 'icons/effects/alphacolors.dmi');
+  const maskOp = ops.find(op => op.plane === 10 && !op.groupAnchor && op.blend === 4);
+  assert.ok(lightBody && maskOp, 'both starlight base and BLEND_MULTIPLY mask must be emitted');
+  assert.equal(lightBody.group, lightAnchor.group);
+  assert.equal(maskOp.group, lightAnchor.group, 'BLEND_MULTIPLY mask must stay inside starlight KEEP_TOGETHER group');
+  assert.equal(lightBody.blend, 0);
+});
+
+test('persists sprite metadata and atlases in CacheStorage across simulated page reloads and evicts on invalidateSprites', async t => {
+  const store = new Map();
+  const cachesBefore = globalThis.caches;
+  const mockCache = {
+    async keys() { return [...store.keys()].map(url => ({ url })); },
+    async match(key) {
+      const url = typeof key === 'string' ? key : key.url;
+      const entry = store.get(url);
+      return entry ? entry.clone() : undefined;
+    },
+    async put(key, res) {
+      const url = typeof key === 'string' ? key : key.url;
+      store.set(url, res.clone());
+    },
+    async delete(key) {
+      const url = typeof key === 'string' ? key : key.url;
+      return store.delete(url);
+    },
+  };
+  globalThis.caches = { open: async () => mockCache };
+  t.after(() => { globalThis.caches = cachesBefore; });
+
+  const path = 'icons/turf/floors.dmi';
+  const { requests } = mockBrowser(t, url => {
+    if (url.pathname === '/ss13/meta-batch') return Response.json({ [path]: metadata });
+    if (url.pathname === '/ss13/rsc-batch') return atlasResponse([[1, 2, 3, 4]]);
+    if (url.pathname.startsWith('/ss13/meta/')) return Response.json(metadata);
+    return new Response(new Uint8Array([5, 6, 7]), { headers: { 'Content-Type': 'image/png' } });
+  });
+  const cacheMod = await import('../dist/asset-cache.js');
+  cacheMod.resetPersistentCacheForTest();
+  const sprites = await import('../dist/sprites.js?persist-test');
+
+  // First load populates CacheStorage over the network.
+  sprites.icon(path);
+  await setImmediate();
+  await delay(10);
+  assert.equal(requests.length, 2);
+  assert.ok(sprites.icon(path));
+  assert.equal(store.size, 2, 'both meta and atlas entries should be persisted in CacheStorage');
+
+  // Simulated F5 reload: clear in-memory icons map and re-open cache; zero network requests should occur!
+  sprites.icons.clear();
+  cacheMod.resetPersistentCacheForTest();
+  sprites.icon(path);
+  await setImmediate();
+  await delay(10);
+  assert.equal(requests.length, 2, 'warm reload must serve floor sprites from CacheStorage without network fetches');
+  assert.ok(sprites.icon(path));
+
+  // Hot-reload invalidation must actively evict stale entries from CacheStorage.
+  sprites.invalidateSprites([path], 1);
+  await setImmediate();
+  assert.equal(store.size, 0, 'invalidateSprites must evict stale CacheStorage entries');
+});

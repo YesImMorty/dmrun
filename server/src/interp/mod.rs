@@ -1051,6 +1051,7 @@ pub struct ClientConn {
     /// Visible IDs for native sessions. Browser sessions use their row indexes.
     pub view_ids: crate::fast::HashSet<ObjId>,
     pub delta_enabled: bool,
+    pub(crate) binary_seq: u32,
     pub last_snapshot: Option<crate::world::view::ViewSnapshot>,
     pub spare_snapshot: Option<crate::world::view::ViewSnapshot>,
     pub(crate) early_observer_view_tick: Option<u64>,

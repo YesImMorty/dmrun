@@ -1,6 +1,17 @@
 import { cacheKey } from './render-cache.js';
 import { TileAtlas } from './tile-atlas.js';
 import { readAtlasBatch, TILE_BATCH_TYPE, TILE_SINGLE } from './atlas-batch.js';
+import {
+  ensurePersistentCache,
+  evictCachedAssets,
+  hasCachedAtlas,
+  hasCachedMeta,
+  isPersistentCacheReady,
+  readCachedAtlas,
+  readCachedMeta,
+  writeCachedAtlas,
+  writeCachedMeta,
+} from './asset-cache.js';
 import { resourceKey, serverPath } from './server-path.js';
 import { applyAppearanceColors, type Color } from './color.js';
 import { compose, type Transform } from './transform.js';
@@ -135,14 +146,14 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const BAND = 200;
   type Ctx = { layer: number; sub: number; scale: number };
   type Hit = { id?: number; opacity: number; x: number; y: number; icon: string; transform?: Transform; group?: number };
-  const hasInsetOverlayChild = (parent: App, parentPlane: number): boolean => {
+  const hasNonDefaultBlendChild = (parent: App, parentPlane: number): boolean => {
     const visit = (children: readonly App[] | undefined): boolean => {
       if (!children) return false;
       for (const child of children) {
         const flags = child.f ?? 0;
         if (flags & 64) continue;
         if (child.p !== undefined && child.p > FLOAT_PLANE && child.p !== parentPlane) continue;
-        if (child.b === 5) return true;
+        if ((child.b ?? 0) > 1) return true;
         if (flags & 32) continue;
         if (visit(child.u) || visit(child.o)) return true;
       }
@@ -204,8 +215,10 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     // nest so an inner filtered composite precedes the outer group's filters.
     const keepTogether = ((app.f ?? 0) & 32) !== 0;
     const hasChildren = (app.o?.length ?? 0) > 0 || (app.u?.length ?? 0) > 0 || !!app.mt || !!app.particles;
-    const hasInsetChild = keepTogether && hasChildren && hasInsetOverlayChild(app, pl);
-    const openGroup = !!filters || (keepTogether && hasChildren && (!!tr || hasTransformTrack(app.an) || hasInsetChild));
+    const hasBlendChild = keepTogether && hasChildren && hasNonDefaultBlendChild(app, pl);
+    const openGroup = !!filters || (keepTogether && hasChildren && (
+      !!tr || hasTransformTrack(app.an) || a < 0.999 || b > 1 || !!app.rt || hasBlendChild
+    ));
     const groupStack: readonly number[] = openGroup ? [seq.n++, ...groups] : groups;
     const groupId = groupStack[0];
     if (openGroup) {
@@ -627,12 +640,21 @@ function retrySingleResource<T>(load: () => Promise<T>): Promise<T> {
 }
 
 async function loadIconMeta(path: string, enc: string, batch: boolean, retry: boolean): Promise<IconMeta> {
+  if (!retry && hasCachedMeta(path, enc)) {
+    const cached = await readCachedMeta<IconMeta>(path, enc);
+    if (cached) return cached;
+  }
   const meta = batch ? await batchMeta(path) : undefined;
-  if (meta) return meta;
+  if (meta) {
+    writeCachedMeta(path, enc, meta);
+    return meta;
+  }
   const single = async () => {
     const response = await fetch(serverPath(`/meta/${enc}`));
     if (!response.ok) throw new AssetRequestError('icon metadata', response);
-    return response.json() as Promise<IconMeta>;
+    const data = await response.json() as IconMeta;
+    writeCachedMeta(path, enc, data);
+    return data;
   };
   return retry ? retrySingleResource(single) : single();
 }
@@ -654,21 +676,48 @@ async function decodeAtlasBlob(blob: Blob): Promise<HTMLImageElement> {
 }
 
 async function loadAtlas(path: string, enc: string, batch: boolean, cdn: boolean, retry: boolean): Promise<HTMLImageElement> {
+  if (!retry && !cdn && hasCachedAtlas(path, enc)) {
+    const cached = await readCachedAtlas(path, enc);
+    if (cached?.kind === 'tile-atlas') {
+      try { return await TileAtlas.parse(cached.bytes).image(); } catch { /* re-fetch */ }
+    } else if (cached?.kind === 'blob') {
+      try { return await decodeAtlasBlob(cached.blob); } catch { /* re-fetch */ }
+    }
+  }
   const blob = batch ? await batchAtlas(path) : undefined;
   if (blob instanceof TileAtlas) {
-    try { return await blob.image(); } catch { /* use the original URL */ }
+    try {
+      const img = await blob.image();
+      writeCachedAtlas(path, enc, { kind: 'tile-atlas', bytes: blob.wireBytes });
+      return img;
+    } catch { /* use the original URL */ }
   } else if (blob === TILE_SINGLE) {
     const response = await fetch(serverPath(`/rsc/${enc}`), { headers: { Accept: `${TILE_BATCH_TYPE}, image/webp` } });
     if (!response.ok) throw new AssetRequestError('icon atlas', response);
     if (response.headers.get('Content-Type') === TILE_BATCH_TYPE) {
       let atlas: TileAtlas | undefined;
       try { await readAtlasBatch(response, 1, (_, value) => { if (value instanceof TileAtlas) atlas = value; }); } catch { /* invalid private representation */ }
-      if (atlas) { try { return await atlas.image(); } catch { /* use the original URL */ } }
+      if (atlas) {
+        try {
+          const img = await atlas.image();
+          writeCachedAtlas(path, enc, { kind: 'tile-atlas', bytes: atlas.wireBytes });
+          return img;
+        } catch { /* use the original URL */ }
+      }
     } else {
-      try { return await decodeAtlasBlob(await response.blob()); } catch { /* use native URL fallback */ }
+      try {
+        const b = await response.blob();
+        const img = await decodeAtlasBlob(b);
+        writeCachedAtlas(path, enc, { kind: 'blob', blob: b });
+        return img;
+      } catch { /* use native URL fallback */ }
     }
   } else if (blob) {
-    try { return await decodeAtlasBlob(blob); }
+    try {
+      const img = await decodeAtlasBlob(blob);
+      writeCachedAtlas(path, enc, { kind: 'blob', blob });
+      return img;
+    }
     catch { /* A malformed member or blocked blob URL can use the original URL. */ }
   }
   const url = serverPath(`/rsc/${enc}`);
@@ -679,7 +728,11 @@ async function loadAtlas(path: string, enc: string, batch: boolean, cdn: boolean
     const response = await fetch(url, { headers: { Accept: 'image/webp, image/png, */*;q=0.8' } });
     if (!response.ok) throw new AssetRequestError('icon atlas', response);
     const image = await response.blob();
-    try { return await decodeAtlasBlob(image); }
+    try {
+      const img = await decodeAtlasBlob(image);
+      writeCachedAtlas(path, enc, { kind: 'blob', blob: image });
+      return img;
+    }
     catch { return loadImage(url, cdn); }
   });
 }
@@ -702,6 +755,7 @@ export function invalidateSprites(paths: readonly string[], rev: number) {
   }
   if (!changed.size) return;
   ++atlasReloadRevision;
+  evictCachedAssets(paths.map(encodeAtlasPath));
   for (const path of icons.keys()) {
     if (!changed.has(resourceKey(path))) continue;
     const img = icons.get(path)?.img;
@@ -774,6 +828,10 @@ function retryAtlases() {
 }
 
 async function loadIcon(path: string, retry?: AtlasRetry) {
+  if (!isPersistentCacheReady()) {
+    const init = ensurePersistentCache();
+    if (init) await init;
+  }
   const query = resourceQuery(path);
   const enc = encodeAtlasPath(path) + query;
   const batch = !query && /\.(?:dmi|png)$/i.test(path);
