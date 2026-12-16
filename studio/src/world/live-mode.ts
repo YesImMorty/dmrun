@@ -1,8 +1,8 @@
-import { api, el, input, mono, muted, toast } from "../tools-host";
+import { api, el, field, input, modal, mono, muted, row, select, toast } from "../tools-host";
 import {
   clonePrefab,
   inferAtomKind,
-  type MapDocument,
+  MapDocument,
   type SaveTileEdit,
 } from "./map-doc";
 import type { PrefabDto, ProjectIndexV2, VarEntry } from "./project-types";
@@ -28,13 +28,32 @@ function isEmbeddedInNativeApp(): boolean {
   }
 }
 
+function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+}
+
+function isRemoteStudioOrigin(): boolean {
+  if (typeof window === "undefined" || !window.location?.hostname) return false;
+  return !isLoopbackHost(window.location.hostname);
+}
+
+function isUnreachableRemoteLoopback(rawUrl: string): boolean {
+  if (!rawUrl || !isRemoteStudioOrigin()) return false;
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function buildLiveClientUrl(rawUrl: string): string {
   if (!rawUrl) return "";
   try {
     const parsed = new URL(rawUrl, window.location.origin);
-    const host = parsed.hostname.toLowerCase();
-    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
-    if (isLoopback) {
+    if (isLoopbackHost(parsed.hostname)) {
+      if (isRemoteStudioOrigin()) return "";
       parsed.searchParams.set("autoconnect", "1");
       parsed.searchParams.set("player", "Mapper");
     }
@@ -88,6 +107,35 @@ export interface StudioLiveInstanceInfo {
   external_managed?: boolean;
 }
 
+export interface LiveCurrentMapInfo {
+  name: string;
+  map_path?: string | null;
+  map_files?: string[];
+  config_filename?: string | null;
+}
+
+export interface LiveZLevelInfo {
+  z: number;
+  name: string;
+  traits?: string[];
+  is_station?: boolean;
+}
+
+export interface LiveAreaInfo {
+  area_id: number;
+  path: string;
+  name: string;
+  min_x: number;
+  min_y: number;
+  max_x: number;
+  max_y: number;
+  width: number;
+  height: number;
+  tile_count: number;
+  is_ruin?: boolean;
+  is_default_space?: boolean;
+}
+
 export interface LiveStatusResponse {
   active?: boolean;
   state?: string;
@@ -114,10 +162,15 @@ export interface LiveStatusResponse {
   snapshots?: string[];
   checkpoints?: string[];
   error?: string | null;
+  maxx?: number;
+  maxy?: number;
+  maxz?: number;
   world_maxx?: number;
   world_maxy?: number;
   world_maxz?: number;
   station_z_levels?: number[];
+  current_map?: LiveCurrentMapInfo | null;
+  z_levels?: LiveZLevelInfo[];
 }
 
 export interface LiveVvAtomSummary {
@@ -151,6 +204,9 @@ export interface LiveMappingCallbacks {
   onStateChanged: () => void;
   onRequestVvFocus: () => void;
   onJumpToTile?: (x: number, y: number, z: number) => void;
+  onOpenWorkspaceMap?: (relPath: string) => Promise<void>;
+  onAdoptVirtualDoc?: (doc: MapDocument) => Promise<void> | void;
+  isWorkspaceReadonly?: () => boolean;
 }
 
 function safeHttpUrl(raw: string | null | undefined): string {
@@ -348,6 +404,11 @@ export class LiveMappingController {
   private bootLogs: string[] = [];
   private snapshots: string[] = [];
   private stationZLevels: number[] = [];
+  private liveMaxX = 255;
+  private liveMaxY = 255;
+  private liveMaxZ = 1;
+  private liveCurrentMap: LiveCurrentMapInfo | null = null;
+  private liveZLevels: LiveZLevelInfo[] = [];
   private selectedSnapshot = "";
   private checkpointSeq = 1;
   private busyAction = false;
@@ -377,6 +438,7 @@ export class LiveMappingController {
 
   // Split-pane iframe element (kept alive across bar re-renders!)
   private iframeEl: HTMLIFrameElement;
+  private splitNoticeEl: HTMLElement;
   private iframeLoadedUrl = "";
   private splitUrlBadge: HTMLElement;
   private splitOpenTabLink: HTMLAnchorElement;
@@ -451,6 +513,9 @@ export class LiveMappingController {
     this.iframeEl.setAttribute("title", tr("liveWebGpuView"));
     this.iframeEl.setAttribute("allow", "fullscreen; pointer-lock");
 
+    this.splitNoticeEl = el("div", "wb-live-split-notice");
+    this.splitNoticeEl.hidden = true;
+
     const splitHead = el(
       "div",
       "wb-live-split-head",
@@ -459,7 +524,7 @@ export class LiveMappingController {
       el("div", "wb-live-split-acts", reloadBtn, this.splitOpenTabLink, closeSplitBtn),
     );
 
-    this.splitPaneEl = el("section", "wb-live-split", splitHead, this.iframeEl);
+    this.splitPaneEl = el("section", "wb-live-split", splitHead, this.splitNoticeEl, this.iframeEl);
     this.splitPaneEl.hidden = true;
 
     this.splitResizerEl = el("div", "wb2-resizer wb-live-split-resizer");
@@ -568,8 +633,9 @@ export class LiveMappingController {
     this.vvError = "";
     this.renderVvPanel();
     try {
+      const liveCoords = this.resolveLiveTileCoords(x, y, z);
       const resp = await api.request<unknown>("atelier/live/vv/tile", {
-        query: { x, y, z: this.resolveLiveZ(z) },
+        query: { x: liveCoords.x, y: liveCoords.y, z: liveCoords.z },
         signal: this.signal,
       });
       if (this.signal.aborted) return;
@@ -705,6 +771,8 @@ export class LiveMappingController {
   private applyStatus(resp: LiveStatusResponse): void {
     const rawState = (resp.state ?? resp.status ?? "").toLowerCase();
     const prevPhase = this.phase;
+    const prevHttpUrl = this.httpUrl;
+    const prevMapKey = `${this.liveCurrentMap?.name ?? ""}|${this.liveZLevels.length}|${this.liveMaxZ}`;
     const prevInstancesKey = this.studioInstances.map((i) => `${i.id}:${i.name}`).join("|");
 
     if (Array.isArray(resp.studio_instances)) {
@@ -811,7 +879,20 @@ export class LiveMappingController {
       this.tick = nextTick;
     }
 
-    const nextUrl = safeHttpUrl(resp.public_url ?? resp.http_url ?? resp.target_url ?? resp.url);
+    const matchedInst = this.studioInstances.find(
+      (i) =>
+        (this.instanceId && i.id === this.instanceId) ||
+        (resp.http_url &&
+          i.base_url &&
+          i.base_url.replace(/\/+$/, "").toLowerCase() ===
+            resp.http_url.replace(/\/+$/, "").toLowerCase()),
+    );
+    const nextUrl =
+      safeHttpUrl(resp.public_url) ||
+      safeHttpUrl(matchedInst?.public_url) ||
+      safeHttpUrl(resp.http_url) ||
+      safeHttpUrl(resp.target_url) ||
+      safeHttpUrl(resp.url);
     if (nextUrl) {
       this.httpUrl = nextUrl;
     } else if (this.phase === "idle") {
@@ -836,6 +917,36 @@ export class LiveMappingController {
       this.stationZLevels = [];
     }
 
+    const nextMaxX = resp.maxx ?? resp.world_maxx;
+    const nextMaxY = resp.maxy ?? resp.world_maxy;
+    const nextMaxZ = resp.maxz ?? resp.world_maxz;
+    if (typeof nextMaxX === "number" && Number.isFinite(nextMaxX) && nextMaxX >= 1) {
+      this.liveMaxX = Math.floor(nextMaxX);
+    }
+    if (typeof nextMaxY === "number" && Number.isFinite(nextMaxY) && nextMaxY >= 1) {
+      this.liveMaxY = Math.floor(nextMaxY);
+    }
+    if (typeof nextMaxZ === "number" && Number.isFinite(nextMaxZ) && nextMaxZ >= 1) {
+      this.liveMaxZ = Math.floor(nextMaxZ);
+    }
+    if (resp.current_map && typeof resp.current_map === "object") {
+      this.liveCurrentMap = resp.current_map;
+    } else if (this.phase === "idle") {
+      this.liveCurrentMap = null;
+    }
+    if (Array.isArray(resp.z_levels) && resp.z_levels.length > 0) {
+      this.liveZLevels = resp.z_levels
+        .filter((z) => z && typeof z.z === "number" && Number.isFinite(z.z) && z.z >= 1)
+        .map((z) => ({
+          z: Math.floor(z.z),
+          name: String(z.name || `Z${z.z}`),
+          traits: Array.isArray(z.traits) ? z.traits.map(String) : [],
+          is_station: Boolean(z.is_station),
+        }));
+    } else if (this.phase === "idle") {
+      this.liveZLevels = [];
+    }
+
     if (this.splitOpen && this.phase === "ready" && this.httpUrl) {
       this.syncIframeUrl();
     }
@@ -853,7 +964,13 @@ export class LiveMappingController {
     }
 
     const nextInstancesKey = this.studioInstances.map((i) => `${i.id}:${i.name}`).join("|");
-    this.renderBar(prevPhase !== this.phase || prevInstancesKey !== nextInstancesKey);
+    const nextMapKey = `${this.liveCurrentMap?.name ?? ""}|${this.liveZLevels.length}|${this.liveMaxZ}`;
+    this.renderBar(
+      prevPhase !== this.phase ||
+        prevInstancesKey !== nextInstancesKey ||
+        prevHttpUrl !== this.httpUrl ||
+        prevMapKey !== nextMapKey,
+    );
     if (prevPhase !== this.phase) {
       this.renderVvPanel();
       this.cb.onStateChanged();
@@ -862,6 +979,37 @@ export class LiveMappingController {
 
   private syncIframeUrl(): void {
     if (!this.httpUrl) return;
+    if (isUnreachableRemoteLoopback(this.httpUrl)) {
+      this.splitUrlBadge.textContent = this.httpUrl;
+      this.splitOpenTabLink.hidden = true;
+      this.splitOpenTabLink.removeAttribute("href");
+      this.iframeLoadedUrl = "";
+      this.iframeEl.src = "about:blank";
+      this.iframeEl.hidden = true;
+      this.splitNoticeEl.hidden = false;
+      this.splitNoticeEl.replaceChildren(
+        el(
+          "strong",
+          "",
+          liveText(
+            "无法在远程浏览器中打开回环地址 " + this.httpUrl,
+            "Cannot open loopback address " + this.httpUrl + " from a remote browser",
+          ),
+        ),
+        el(
+          "p",
+          "muted",
+          liveText(
+            "当前 Studio 部署在远程服务器，但该实机没有配置公开访问地址（public_url）。请在「服主台 → 实例设置」中填写该服务器的公开 URL（如 https://spacestation14cn.com/play/），或通过「连接服主台实例」重新附加。",
+            "Studio is hosted remotely, but this live target has no public_url configured. Set public_url in Operator → Instance Settings (e.g. https://your-domain/play/) and re-attach via the Operator instance button.",
+          ),
+        ),
+      );
+      return;
+    }
+    this.splitNoticeEl.hidden = true;
+    this.iframeEl.hidden = false;
+    this.splitOpenTabLink.hidden = false;
     const clientUrl = buildLiveClientUrl(this.httpUrl);
     this.splitUrlBadge.textContent = this.httpUrl;
     this.splitOpenTabLink.href = clientUrl;
@@ -1113,6 +1261,8 @@ export class LiveMappingController {
       this.iframeEl.src = "about:blank";
       this.bootLogs = [];
       this.stationZLevels = [];
+      this.liveCurrentMap = null;
+      this.liveZLevels = [];
       this.errorMsg = "";
       this.splitOpen = false;
       this.splitPaneEl.hidden = true;
@@ -1180,11 +1330,42 @@ export class LiveMappingController {
   // --- SS14-Style Character & Camera Control ---
 
   private resolveLiveZ(editorZ: number): number {
+    const doc = this.cb.getDoc();
+    if (doc.isLiveSnapshot && typeof doc.liveZ === "number" && doc.liveZ >= 1) {
+      return doc.liveZ;
+    }
     if (this.stationZLevels.length > 0) {
       const idx = Math.max(0, Math.min(this.stationZLevels.length - 1, Math.round(editorZ) - 1));
       return this.stationZLevels[idx];
     }
     return editorZ;
+  }
+
+  private resolveLiveTileCoords(x: number, y: number, editorZ: number): { x: number; y: number; z: number } {
+    const doc = this.cb.getDoc();
+    const ox = doc.isLiveSnapshot ? Math.max(1, doc.liveOriginX || 1) : 1;
+    const oy = doc.isLiveSnapshot ? Math.max(1, doc.liveOriginY || 1) : 1;
+    return {
+      x: Math.max(1, Math.round(x) + ox - 1),
+      y: Math.max(1, Math.round(y) + oy - 1),
+      z: this.resolveLiveZ(editorZ),
+    };
+  }
+
+  private getEffectiveLiveZLevels(): LiveZLevelInfo[] {
+    if (this.liveZLevels.length > 0) return this.liveZLevels;
+    const count = Math.max(1, this.liveMaxZ);
+    const out: LiveZLevelInfo[] = [];
+    for (let z = 1; z <= count; z++) {
+      const isStation = this.stationZLevels.includes(z);
+      out.push({
+        z,
+        name: isStation ? liveText(`主站 Z${z}`, `Station Z${z}`) : `Z${z}`,
+        traits: isStation ? ["Station"] : [],
+        is_station: isStation,
+      });
+    }
+    return out;
   }
 
   private resolveEditorZ(liveZ: number, fallbackEditorZ: number): number {
@@ -1369,9 +1550,10 @@ export class LiveMappingController {
       return;
     }
     const doc = this.cb.getDoc();
-    const editorZ = Math.max(1, Math.min(doc.zCount, this.resolveEditorZ(target.z, doc.z)));
-    const ex = Math.max(1, Math.min(doc.width, Math.round(target.x)));
-    const ey = Math.max(1, Math.min(doc.height, Math.round(target.y)));
+    const maxEditorZ = doc.zLevels.length > 0 ? Math.max(...doc.zLevels) : 1;
+    const editorZ = Math.max(1, Math.min(maxEditorZ, this.resolveEditorZ(target.z, doc.z)));
+    const ex = Math.max(1, Math.min(doc.width, Math.round(target.x) - (doc.isLiveSnapshot ? (doc.liveOriginX || 1) - 1 : 0)));
+    const ey = Math.max(1, Math.min(doc.height, Math.round(target.y) - (doc.isLiveSnapshot ? (doc.liveOriginY || 1) - 1 : 0)));
     this.cb.onJumpToTile?.(ex, ey, editorZ);
     void this.inspectLiveTile(ex, ey, editorZ);
     toast(
@@ -1669,17 +1851,23 @@ export class LiveMappingController {
       return;
     }
 
-    const liveEdits = edits.map((edit) => ({
-      ...edit,
-      z: this.resolveLiveZ(edit.z),
-      ...(edit.repeat
-        ? {
-          repeat: edit.repeat.map(
-            ([rx, ry, rz]): [number, number, number] => [rx, ry, this.resolveLiveZ(rz)],
-          ),
-        }
-        : {}),
-    }));
+    const liveEdits = edits.map((edit) => {
+      const mapped = this.resolveLiveTileCoords(edit.x, edit.y, edit.z);
+      return {
+        ...edit,
+        x: mapped.x,
+        y: mapped.y,
+        z: mapped.z,
+        ...(edit.repeat
+          ? {
+            repeat: edit.repeat.map(([rx, ry, rz]): [number, number, number] => {
+              const rm = this.resolveLiveTileCoords(rx, ry, rz);
+              return [rm.x, rm.y, rm.z];
+            }),
+          }
+          : {}),
+      };
+    });
 
     const r = await this.runLivePost(
       "atelier/live/patch",
@@ -1691,45 +1879,590 @@ export class LiveMappingController {
     }
   }
 
-  async captureFromLive(): Promise<void> {
-    if (this.busyAction || this.signal.aborted) return;
-    const doc = this.cb.getDoc();
-    const bounds = this.cb.getViewportCaptureBounds();
-    const x = Math.max(1, Math.min(doc.width, Math.round(bounds.x)));
-    const y = Math.max(1, Math.min(doc.height, Math.round(bounds.y)));
-    const z = bounds.z || doc.z;
-    const liveZ = this.resolveLiveZ(z);
-    const width = Math.max(1, Math.min(MAX_CAPTURE_DIM, doc.width - x + 1, Math.round(bounds.width)));
-    const height = Math.max(1, Math.min(MAX_CAPTURE_DIM, doc.height - y + 1, Math.round(bounds.height)));
-
-    this.busyAction = true;
-    this.renderBar();
-    try {
-      const resp = await api.request<Record<string, unknown>>("atelier/live/capture", {
-        method: "POST",
-        body: { x, y, z: liveZ, width, height },
-        signal: this.signal,
-      });
-      if (this.signal.aborted) return;
-
-      const applied = this.applyCaptureResponse(doc, resp, x, y, z, width, height);
-      if (applied > 0) {
-        this.cb.onDocMutated();
-      }
+  private async openLiveServerMap(): Promise<void> {
+    const files = this.liveCurrentMap?.map_files?.filter((f) => Boolean(f && f.trim())) ?? [];
+    if (files.length === 0 || !this.cb.onOpenWorkspaceMap) {
       toast(
-        tr("liveCapturedToast")
-          .replace("{n}", String(applied))
-          .replace("{w}", String(width))
-          .replace("{h}", String(height)),
+        liveText(
+          "当前实机未上报源码 .dmm 路径，可直接用「↓ 从实机拉回」拉取整层快照。",
+          "Live server did not report a source .dmm file path; use Pull from Live to capture a snapshot.",
+        ),
+        true,
       );
+      return;
+    }
+    try {
+      await this.cb.onOpenWorkspaceMap(files[0]);
     } catch (err) {
       if (!this.signal.aborted) {
         toast((err as Error).message || tr("error"), true);
       }
-    } finally {
-      this.busyAction = false;
-      this.renderBar();
     }
+  }
+
+  private async captureRectChunked(opts: {
+    x: number;
+    y: number;
+    z: number;
+    width: number;
+    height: number;
+    stripRuntimeNoise: boolean;
+    onProgress?: (done: number, total: number) => void;
+    cancelSignal?: AbortSignal;
+  }): Promise<{ tiles: (PrefabDto[] | null)[]; capturedCount: number }> {
+    const maxX = Math.max(1, this.liveMaxX);
+    const maxY = Math.max(1, this.liveMaxY);
+    const x0 = Math.max(1, Math.min(maxX, Math.round(opts.x)));
+    const y0 = Math.max(1, Math.min(maxY, Math.round(opts.y)));
+    const w = Math.max(1, Math.min(maxX - x0 + 1, Math.round(opts.width)));
+    const h = Math.max(1, Math.min(maxY - y0 + 1, Math.round(opts.height)));
+    const grid = new Array<PrefabDto[] | null>(w * h).fill(null);
+
+    const chunks: { cx: number; cy: number; cw: number; ch: number }[] = [];
+    for (let dy = 0; dy < h; dy += MAX_CAPTURE_DIM) {
+      for (let dx = 0; dx < w; dx += MAX_CAPTURE_DIM) {
+        chunks.push({
+          cx: x0 + dx,
+          cy: y0 + dy,
+          cw: Math.min(MAX_CAPTURE_DIM, w - dx),
+          ch: Math.min(MAX_CAPTURE_DIM, h - dy),
+        });
+      }
+    }
+
+    let capturedCount = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      if (this.signal.aborted || opts.cancelSignal?.aborted) {
+        throw new Error(liveText("已取消拉回", "Live capture cancelled"));
+      }
+      const ch = chunks[i];
+      opts.onProgress?.(i, chunks.length);
+      const body: Record<string, unknown> = {
+        x: ch.cx,
+        y: ch.cy,
+        z: opts.z,
+        width: ch.cw,
+        height: ch.ch,
+      };
+      if (opts.stripRuntimeNoise) {
+        body.strip_runtime_noise = true;
+      }
+      const resp = await api.request<Record<string, unknown>>("atelier/live/capture", {
+        method: "POST",
+        body,
+        signal: opts.cancelSignal ?? this.signal,
+      });
+      const tileList = Array.isArray(resp?.tiles)
+        ? resp.tiles
+        : Array.isArray(resp?.edits)
+        ? resp.edits
+        : [];
+      for (let t = 0; t < tileList.length; t++) {
+        const item = tileList[t];
+        if (!item || Array.isArray(item) || typeof item !== "object" || !("stack" in item)) continue;
+        const rec = item as Record<string, unknown>;
+        const tx = Number(rec.x);
+        const ty = Number(rec.y);
+        if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+        const lx = Math.round(tx) - x0;
+        const ly = Math.round(ty) - y0;
+        if (lx < 0 || lx >= w || ly < 0 || ly >= h) continue;
+        const rawStack = Array.isArray(rec.stack) ? rec.stack : [];
+        const stack = rawStack.map(normalizePrefab).filter((p): p is PrefabDto => p !== null);
+        if (stack.length > 0) {
+          grid[ly * w + lx] = stack;
+          capturedCount++;
+        }
+      }
+      opts.onProgress?.(i + 1, chunks.length);
+    }
+
+    return { tiles: grid, capturedCount };
+  }
+
+  openLivePullDialog(): void {
+    if (this.busyAction || this.signal.aborted || this.phase !== "ready") return;
+    void this.refreshLiveClients(false);
+
+    const doc = this.cb.getDoc();
+    const zLevels = this.getEffectiveLiveZLevels();
+    const defaultLiveZ = this.resolveLiveZ(doc.z);
+    const vpBounds = this.cb.getViewportCaptureBounds();
+    const vpLiveOrigin = this.resolveLiveTileCoords(vpBounds.x, vpBounds.y, vpBounds.z || doc.z);
+    const vpW = Math.max(1, Math.min(this.liveMaxX - vpLiveOrigin.x + 1, Math.round(vpBounds.width)));
+    const vpH = Math.max(1, Math.min(this.liveMaxY - vpLiveOrigin.y + 1, Math.round(vpBounds.height)));
+
+    let selectedZ = zLevels.some((z) => z.z === defaultLiveZ)
+      ? defaultLiveZ
+      : (zLevels[0]?.z ?? 1);
+    let pullMode: "full_z" | "ruin_area" | "around_player" | "viewport" = "ruin_area";
+    let destMode: "virtual" | "current" = "virtual";
+    let stripNoise = false;
+    let playerRadius = 64;
+    let ruinPad = 2;
+    let selectedArea: LiveAreaInfo | null = null;
+    let areaFilter = "";
+    let areasLoading = false;
+    let areasError = "";
+    let areasList: LiveAreaInfo[] = [];
+    let pulling = false;
+    let pullAbort: AbortController | null = null;
+
+    const zSel = select(
+      zLevels.map((zl): [string, string] => {
+        const traitStr = zl.traits?.length ? ` [${zl.traits.slice(0, 3).join(", ")}]` : "";
+        return [String(zl.z), `Z${zl.z} · ${zl.name}${traitStr}`];
+      }),
+      String(selectedZ),
+    );
+    zSel.className = "mono";
+
+    const modeSel = select(
+      [
+        ["ruin_area", liveText("按遗迹 / 区域拉回（适合拉瓦兰、太空遗迹）", "By Ruin / Area (Lavaland & Space Ruins)")],
+        ["full_z", liveText(`整层快照 (${this.liveMaxX}×${this.liveMaxY})`, `Full Z-Level Snapshot (${this.liveMaxX}×${this.liveMaxY})`)],
+        ["around_player", liveText("以在线玩家为中心拉回", "Around Online Player")],
+        ["viewport", liveText(`当前选区 / 视口 (${vpLiveOrigin.x}..${vpLiveOrigin.x + vpW - 1}, ${vpLiveOrigin.y}..${vpLiveOrigin.y + vpH - 1})`, `Current Selection / Viewport (${vpLiveOrigin.x}..${vpLiveOrigin.x + vpW - 1}, ${vpLiveOrigin.y}..${vpLiveOrigin.y + vpH - 1})`)],
+      ],
+      pullMode,
+    );
+
+    const filterSel = select(
+      [
+        ["debug", liveText("调试模式：原样拉回（保留生物、物品、血迹用于复现问题）", "Debug: Full Live State (keep mobs, items, blood)")],
+        ["mapping", liveText("制图模式：过滤运行期噪点（排除生物、血迹、子弹、特效）", "Mapping: Clean Runtime Noise (strip mobs, blood, effects)")],
+      ],
+      "debug",
+    );
+    filterSel.onchange = () => {
+      stripNoise = filterSel.value === "mapping";
+    };
+
+    const destSel = select(
+      [
+        ["virtual", liveText("打开为独立虚拟快照（仅导出，绝不覆盖原图）", "Open as Virtual Snapshot (Export-Only, safe)")],
+        ["current", liveText("合并到当前画布对应坐标（便于看修改差异）", "Apply onto Current Canvas (same coords, shows diff)")],
+      ],
+      destMode,
+    );
+    destSel.onchange = () => {
+      destMode = destSel.value === "current" ? "current" : "virtual";
+      updateSummary();
+    };
+
+    // Per-mode dynamic options containers
+    const ruinBox = el("div", "wb-pull-section");
+    const ruinSearch = input("", "search");
+    ruinSearch.placeholder = liveText("筛选遗迹或区域名、路径…", "Filter ruin or area name / path…");
+    const ruinPadSel = select(
+      [
+        ["0", liveText("边距 0 格", "Padding 0")],
+        ["2", liveText("边距 +2 格", "Padding +2")],
+        ["4", liveText("边距 +4 格", "Padding +4")],
+      ],
+      "2",
+    );
+    ruinPadSel.onchange = () => {
+      ruinPad = Number(ruinPadSel.value) || 0;
+      updateSummary();
+    };
+    const ruinRefreshBtn = el("button", "", "↻");
+    ruinRefreshBtn.type = "button";
+    const ruinListEl = el("div", "wb-pull-area-list");
+    ruinBox.append(row(ruinSearch, ruinPadSel, ruinRefreshBtn), ruinListEl);
+
+    const playerBox = el("div", "wb-pull-section");
+    const playerSel = el("select", "mono");
+    const playerSizeSel = select(
+      [
+        ["32", "32×32"],
+        ["64", "64×64"],
+        ["96", "96×96"],
+      ],
+      "64",
+    );
+    playerSizeSel.onchange = () => {
+      playerRadius = Number(playerSizeSel.value) || 64;
+      updateSummary();
+    };
+    playerBox.append(
+      row(
+        field(liveText("选择在线玩家", "Online Player"), playerSel),
+        field(liveText("拉取尺寸", "Region Size"), playerSizeSel),
+      ),
+    );
+
+    const summaryEl = el("div", "wb-pull-summary mono");
+    const progressEl = el("div", "wb-pull-progress");
+    progressEl.hidden = true;
+    const progressBarFill = el("div", "wb-pull-progress-fill");
+    const progressText = el("span", "mono");
+    progressEl.append(el("div", "wb-pull-progress-track", progressBarFill), progressText);
+
+    const pullBtn = el("button", "primary", liveText("开始拉回", "Pull from Live"));
+    pullBtn.type = "button";
+    const cancelBtn = el("button", "", tr("cancel"));
+    cancelBtn.type = "button";
+
+    const rebuildPlayerOptions = () => {
+      const prev = playerSel.value || this.selectedClientCkey;
+      playerSel.replaceChildren();
+      if (this.liveClients.length === 0) {
+        playerSel.add(new Option(liveText("暂无在线玩家", "No online players"), ""));
+      } else {
+        for (const c of this.liveClients) {
+          const loc = typeof c.x === "number" && typeof c.y === "number" && typeof c.z === "number"
+            ? ` (${c.x}, ${c.y}, Z${c.z})`
+            : "";
+          playerSel.add(new Option(`${c.key || c.ckey}${c.mob_name ? ` · ${c.mob_name}` : ""}${loc}`, c.ckey));
+        }
+        playerSel.value = this.liveClients.some((c) => c.ckey === prev) ? prev : this.liveClients[0].ckey;
+      }
+    };
+    rebuildPlayerOptions();
+    playerSel.onchange = () => {
+      const found = this.liveClients.find((c) => c.ckey === playerSel.value);
+      if (found && typeof found.z === "number" && found.z >= 1) {
+        selectedZ = found.z;
+        zSel.value = String(selectedZ);
+      }
+      updateSummary();
+    };
+
+    const getEffectiveRect = (): { x: number; y: number; z: number; width: number; height: number; label: string } | null => {
+      const zInfo = zLevels.find((z) => z.z === selectedZ);
+      const zName = zInfo ? zInfo.name : `Z${selectedZ}`;
+      if (pullMode === "full_z") {
+        return {
+          x: 1,
+          y: 1,
+          z: selectedZ,
+          width: this.liveMaxX,
+          height: this.liveMaxY,
+          label: `Live-Z${selectedZ}-${zName}`,
+        };
+      }
+      if (pullMode === "ruin_area") {
+        if (!selectedArea) return null;
+        const x1 = Math.max(1, selectedArea.min_x - ruinPad);
+        const y1 = Math.max(1, selectedArea.min_y - ruinPad);
+        const x2 = Math.min(this.liveMaxX, selectedArea.max_x + ruinPad);
+        const y2 = Math.min(this.liveMaxY, selectedArea.max_y + ruinPad);
+        return {
+          x: x1,
+          y: y1,
+          z: selectedZ,
+          width: Math.max(1, x2 - x1 + 1),
+          height: Math.max(1, y2 - y1 + 1),
+          label: `Live-Z${selectedZ}-${selectedArea.name}`,
+        };
+      }
+      if (pullMode === "around_player") {
+        const c = this.liveClients.find((x) => x.ckey === playerSel.value);
+        if (!c || typeof c.x !== "number" || typeof c.y !== "number" || typeof c.z !== "number") {
+          return null;
+        }
+        const half = Math.floor(playerRadius / 2);
+        const x1 = Math.max(1, Math.min(this.liveMaxX - playerRadius + 1, Math.round(c.x) - half));
+        const y1 = Math.max(1, Math.min(this.liveMaxY - playerRadius + 1, Math.round(c.y) - half));
+        const w = Math.min(playerRadius, this.liveMaxX - x1 + 1);
+        const h = Math.min(playerRadius, this.liveMaxY - y1 + 1);
+        return {
+          x: x1,
+          y: y1,
+          z: c.z,
+          width: Math.max(1, w),
+          height: Math.max(1, h),
+          label: `Live-Z${c.z}-${c.key || c.ckey}`,
+        };
+      }
+      return {
+        x: vpLiveOrigin.x,
+        y: vpLiveOrigin.y,
+        z: selectedZ,
+        width: vpW,
+        height: vpH,
+        label: `Live-Z${selectedZ}-Region`,
+      };
+    };
+
+    const renderRuinList = () => {
+      ruinListEl.replaceChildren();
+      if (areasLoading) {
+        ruinListEl.append(muted(liveText("正在扫描该 Z 层的所有遗迹与区域…", "Scanning areas & ruins on this Z-level…")));
+        return;
+      }
+      if (areasError) {
+        ruinListEl.append(el("div", "wb-pull-area-err muted", areasError));
+        return;
+      }
+      const q = areaFilter.trim().toLowerCase();
+      const filtered = areasList.filter((a) => {
+        if (!q) return !a.is_default_space;
+        return a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q);
+      });
+      if (filtered.length === 0) {
+        ruinListEl.append(
+          muted(
+            q
+              ? liveText("未找到匹配的区域。", "No matching areas found.")
+              : liveText("该 Z 层没有检测到特殊遗迹/命名区域，可切换「整层快照」直接拉满整层。", "No named areas/ruins found on this Z-level; switch to Full Z-Level Snapshot."),
+          ),
+        );
+        return;
+      }
+      for (const area of filtered.slice(0, 160)) {
+        const isSel = selectedArea?.area_id === area.area_id;
+        const item = el(
+          "button",
+          `wb-pull-area-item ${isSel ? "is-selected" : ""}`,
+          el(
+            "div",
+            "wb-pull-area-top",
+            area.is_ruin ? el("span", "wb-pull-ruin-tag", liveText("遗迹", "RUIN")) : null,
+            el("strong", "", area.name),
+            el("span", "wb-pull-area-dim mono", `${area.width}×${area.height} · ${area.tile_count}格`),
+          ),
+          el(
+            "div",
+            "wb-pull-area-sub mono muted",
+            `${area.path}  (${area.min_x}..${area.max_x}, ${area.min_y}..${area.max_y})`,
+          ),
+        );
+        item.type = "button";
+        item.onclick = () => {
+          selectedArea = area;
+          renderRuinList();
+          updateSummary();
+        };
+        ruinListEl.append(item);
+      }
+    };
+
+    const loadAreasForZ = async (z: number) => {
+      areasLoading = true;
+      areasError = "";
+      areasList = [];
+      selectedArea = null;
+      renderRuinList();
+      updateSummary();
+      try {
+        const resp = await api.request<{ areas?: LiveAreaInfo[] }>("atelier/live/areas", {
+          query: { z },
+          signal: this.signal,
+        });
+        if (this.signal.aborted) return;
+        areasList = Array.isArray(resp?.areas) ? resp.areas : [];
+        selectedArea = areasList.find((a) => !a.is_default_space) ?? areasList[0] ?? null;
+      } catch (err) {
+        if (this.signal.aborted) return;
+        const st = (err as { status?: number }).status;
+        areasError = st === 404
+          ? liveText(
+            "当前运行中的游戏服务端尚未重启加载 /admin/map/areas 接口。你可以先使用「整层快照」或「以在线玩家为中心」拉回，服务端重启后这里会自动列出拉瓦兰与所有太空遗迹！",
+            "Running server binary does not expose /admin/map/areas yet (requires next server restart). Use Full Z-Level or Around Player in the meantime.",
+          )
+          : (err as Error).message || tr("error");
+      } finally {
+        areasLoading = false;
+        renderRuinList();
+        updateSummary();
+      }
+    };
+
+    const updateModeVisibility = () => {
+      ruinBox.hidden = pullMode !== "ruin_area";
+      playerBox.hidden = pullMode !== "around_player";
+      zSel.disabled = pullMode === "around_player";
+      if (pullMode === "full_z" || pullMode === "ruin_area") {
+        destMode = "virtual";
+        destSel.value = "virtual";
+      }
+      if (pullMode === "around_player") {
+        rebuildPlayerOptions();
+        const c = this.liveClients.find((x) => x.ckey === playerSel.value);
+        if (c && typeof c.z === "number" && c.z >= 1) {
+          selectedZ = c.z;
+          zSel.value = String(selectedZ);
+        }
+      }
+      updateSummary();
+    };
+
+    const updateSummary = () => {
+      const rect = getEffectiveRect();
+      if (!rect) {
+        summaryEl.textContent = liveText("请先选择要拉回的目标区域或在线玩家。", "Select a target area or online player first.");
+        pullBtn.disabled = true;
+        return;
+      }
+      const chunksX = Math.ceil(rect.width / MAX_CAPTURE_DIM);
+      const chunksY = Math.ceil(rect.height / MAX_CAPTURE_DIM);
+      const totalChunks = chunksX * chunksY;
+      const canMergeCurrent =
+        !doc.isLiveSnapshot &&
+        rect.x + rect.width - 1 <= doc.width &&
+        rect.y + rect.height - 1 <= doc.height;
+      const currentOpt = destSel.querySelector('option[value="current"]') as HTMLOptionElement | null;
+      if (currentOpt) currentOpt.disabled = !canMergeCurrent;
+      if (!canMergeCurrent && destMode === "current") {
+        destMode = "virtual";
+        destSel.value = "virtual";
+      }
+      summaryEl.textContent = liveText(
+        `拉取坐标：X ${rect.x}..${rect.x + rect.width - 1}, Y ${rect.y}..${rect.y + rect.height - 1}, Z=${rect.z} (${rect.width}×${rect.height}，分 ${totalChunks} 块无卡顿拉取)`,
+        `Target: X ${rect.x}..${rect.x + rect.width - 1}, Y ${rect.y}..${rect.y + rect.height - 1}, Z=${rect.z} (${rect.width}×${rect.height}, ${totalChunks} chunk${totalChunks > 1 ? "s" : ""})`,
+      );
+      pullBtn.disabled = pulling;
+    };
+
+    zSel.onchange = () => {
+      selectedZ = Number(zSel.value) || 1;
+      if (pullMode === "ruin_area") {
+        void loadAreasForZ(selectedZ);
+      } else {
+        updateSummary();
+      }
+    };
+    modeSel.onchange = () => {
+      pullMode = modeSel.value as typeof pullMode;
+      updateModeVisibility();
+      if (pullMode === "ruin_area" && areasList.length === 0 && !areasLoading) {
+        void loadAreasForZ(selectedZ);
+      }
+    };
+    ruinSearch.oninput = () => {
+      areaFilter = ruinSearch.value;
+      renderRuinList();
+    };
+    ruinRefreshBtn.onclick = () => void loadAreasForZ(selectedZ);
+
+    const d = modal(
+      liveText("从实机世界拉回地图", "Pull Map from Live Server"),
+      el(
+        "div",
+        "wb-pull-modal stack",
+        row(
+          field(liveText("目标实机 Z 层", "Target Live Z-Level"), zSel),
+          field(liveText("拉回方式", "Pull Scope"), modeSel),
+        ),
+        ruinBox,
+        playerBox,
+        row(
+          field(liveText("实体过滤", "Capture Filter"), filterSel),
+          field(liveText("打开方式", "Destination"), destSel),
+        ),
+        summaryEl,
+        progressEl,
+        row(cancelBtn, pullBtn),
+      ),
+    );
+    d.classList.add("wb-dialog", "wb-pull-dialog");
+
+    cancelBtn.onclick = () => {
+      pullAbort?.abort();
+      d.close();
+    };
+    d.addEventListener("close", () => {
+      pullAbort?.abort();
+    });
+
+    pullBtn.onclick = async () => {
+      const rect = getEffectiveRect();
+      if (!rect || pulling) return;
+      pulling = true;
+      this.busyAction = true;
+      pullAbort = new AbortController();
+      pullBtn.disabled = true;
+      progressEl.hidden = false;
+      progressBarFill.style.width = "0%";
+      progressText.textContent = liveText("准备拉取…", "Starting capture…");
+      this.renderBar();
+
+      try {
+        const { tiles, capturedCount } = await this.captureRectChunked({
+          x: rect.x,
+          y: rect.y,
+          z: rect.z,
+          width: rect.width,
+          height: rect.height,
+          stripRuntimeNoise: stripNoise,
+          cancelSignal: pullAbort.signal,
+          onProgress: (done, total) => {
+            const pct = total > 0 ? Math.round((done / total) * 100) : 100;
+            progressBarFill.style.width = `${pct}%`;
+            progressText.textContent = liveText(
+              `正在拉回区块 ${done} / ${total} (${pct}%)…`,
+              `Capturing chunk ${done} / ${total} (${pct}%)…`,
+            );
+          },
+        });
+        if (this.signal.aborted || pullAbort.signal.aborted) return;
+
+        if (destMode === "virtual" && this.cb.onAdoptVirtualDoc) {
+          const zInfo = zLevels.find((z) => z.z === rect.z);
+          const vdoc = MapDocument.createLiveSnapshot({
+            width: rect.width,
+            height: rect.height,
+            liveZ: rect.z,
+            liveOriginX: rect.x,
+            liveOriginY: rect.y,
+            title: `${rect.label} (${rect.x},${rect.y} Z${rect.z})`,
+            zLabel: zInfo ? `Z${rect.z} · ${zInfo.name}` : `Live Z${rect.z}`,
+            tiles,
+          });
+          await this.cb.onAdoptVirtualDoc(vdoc);
+          toast(
+            liveText(
+              `已将实机 Z${rect.z} (${rect.width}×${rect.height}，${capturedCount} 格) 打开为只读导出快照`,
+              `Opened live Z${rect.z} (${rect.width}×${rect.height}, ${capturedCount} tiles) as export-only snapshot`,
+            ),
+          );
+        } else {
+          const targetZ = this.resolveEditorZ(rect.z, doc.z);
+          let applied = 0;
+          doc.beginBatch("live_capture");
+          try {
+            for (let dy = 0; dy < rect.height; dy++) {
+              for (let dx = 0; dx < rect.width; dx++) {
+                const stack = tiles[dy * rect.width + dx];
+                if (stack && doc.hasZLoaded(targetZ)) {
+                  if (doc.setTileStack(rect.x + dx, rect.y + dy, stack, targetZ)) applied++;
+                }
+              }
+            }
+          } finally {
+            doc.commitBatch();
+          }
+          if (applied > 0) this.cb.onDocMutated();
+          toast(
+            liveText(
+              `已拉回 ${applied} 格到当前画布 (X ${rect.x}..${rect.x + rect.width - 1}, Y ${rect.y}..${rect.y + rect.height - 1}, Z${rect.z})`,
+              `Pulled ${applied} tiles into canvas (X ${rect.x}..${rect.x + rect.width - 1}, Y ${rect.y}..${rect.y + rect.height - 1}, Z${rect.z})`,
+            ),
+          );
+        }
+        d.close();
+      } catch (err) {
+        if (!this.signal.aborted && !pullAbort.signal.aborted) {
+          toast((err as Error).message || tr("error"), true);
+        }
+      } finally {
+        pulling = false;
+        this.busyAction = false;
+        pullAbort = null;
+        progressEl.hidden = true;
+        pullBtn.disabled = false;
+        this.renderBar();
+      }
+    };
+
+    updateModeVisibility();
+    void loadAreasForZ(selectedZ);
+  }
+
+  async captureFromLive(): Promise<void> {
+    this.openLivePullDialog();
   }
 
   private applyCaptureResponse(
@@ -1812,13 +2545,14 @@ export class LiveMappingController {
     if (!this.vvTile) return;
     const brush = this.cb.getActiveBrush();
     try {
+      const liveCoords = this.resolveLiveTileCoords(this.vvTile.x, this.vvTile.y, this.vvTile.z);
       await api.request("atelier/live/vv/spawn", {
         method: "POST",
         body: {
           path: brush.path,
-          x: this.vvTile.x,
-          y: this.vvTile.y,
-          z: this.resolveLiveZ(this.vvTile.z),
+          x: liveCoords.x,
+          y: liveCoords.y,
+          z: liveCoords.z,
           ...(brush.vars.length ? { vars: brush.vars } : {}),
         },
         signal: this.signal,
@@ -2191,8 +2925,9 @@ export class LiveMappingController {
     splitBtn.disabled = !this.httpUrl;
     splitBtn.onclick = () => this.setSplitOpen(!this.splitOpen);
 
+    const unreachableLoopback = isUnreachableRemoteLoopback(this.httpUrl);
     const openTabBtn = el("a", "wb-live-btn wb-live-link", "↗ " + tr("liveOpenTab"));
-    if (this.httpUrl) {
+    if (this.httpUrl && !unreachableLoopback) {
       openTabBtn.href = buildLiveClientUrl(this.httpUrl);
       openTabBtn.target = "_blank";
       openTabBtn.rel = "noopener noreferrer";
@@ -2207,6 +2942,12 @@ export class LiveMappingController {
       };
     } else {
       openTabBtn.setAttribute("aria-disabled", "true");
+      if (unreachableLoopback) {
+        openTabBtn.title = liveText(
+          "当前实例仅绑定回环地址 127.0.0.1，未配置公开 URL（请在服主台设置 public_url）",
+          "Target is bound to loopback without a public_url (configure public_url in Operator)",
+        );
+      }
     }
 
     const vvFocusBtn = el("button", "wb-live-btn", tr("liveVvBtn"));
@@ -2230,11 +2971,41 @@ export class LiveMappingController {
       ? el("span", "wb-live-dme-hint mono", this.instanceName)
       : null;
 
+    const liveMapFiles = this.liveCurrentMap?.map_files?.filter((f) => Boolean(f && f.trim())) ?? [];
+    const openLiveMapBtn = liveMapFiles.length > 0 && this.cb.onOpenWorkspaceMap
+      ? (() => {
+        const label = this.liveCurrentMap?.name || liveMapFiles[0].split("/").at(-1) || liveMapFiles[0];
+        const b = el(
+          "button",
+          "wb-live-btn",
+          liveText(`打开实机图: ${label}`, `Open Live Map: ${label}`),
+        );
+        b.type = "button";
+        b.disabled = this.busyAction;
+        b.title = liveText(
+          `打开实机当前加载的源码地图：${liveMapFiles[0]}`,
+          `Open the active live station source map: ${liveMapFiles[0]}`,
+        );
+        b.onclick = () => void this.openLiveServerMap();
+        return b;
+      })()
+      : null;
+
+    const zSummaryChip = this.liveMaxZ > 1
+      ? el(
+        "span",
+        "wb-live-dme-hint mono",
+        liveText(`${this.liveMaxZ} 层 Z`, `${this.liveMaxZ} Z-lvls`),
+      )
+      : null;
+
     const mainRow = el(
       "div",
       "wb-live-bar-row",
       statusPill,
       instanceChip,
+      zSummaryChip,
+      openLiveMapBtn,
       el("div", "wb-live-grp", pushBtn, captureBtn),
       el("span", "wb2-sep"),
       el("div", "wb-live-grp", splitBtn, openTabBtn, nativeBtn, vvFocusBtn),

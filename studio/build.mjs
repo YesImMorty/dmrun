@@ -1,5 +1,6 @@
-import { access, cp, mkdir, readdir, readFile } from "node:fs/promises";
+import { access, cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
@@ -12,14 +13,8 @@ try {
   binary = "esbuild";
 }
 await mkdir("dist", { recursive: true });
-for (
-  const [entry, out, flags] of [
-    ["src/main.ts", "app.js", ["--format=iife", "--target=es2022"]],
-    ["src/tools.ts", "tools.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]],
-    ["src/world/editor.ts", "world.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]],
-    ["src/styles.css", "app.css", ["--external:./assets/*"]],
-  ]
-) {
+
+function bundle(entry, out, flags) {
   execFileSync(binary, [
     entry,
     "--bundle",
@@ -29,7 +24,39 @@ for (
     "--outfile=dist/" + out,
   ], { stdio: "inherit" });
 }
-await cp("index.html", "dist/index.html");
+
+async function shortHash(path) {
+  const bytes = await readFile(path);
+  return createHash("sha256").update(bytes).digest("hex").slice(0, 10);
+}
+
+// Build bottom-up so each loader embeds the deterministic content hash of its child bundle.
+bundle("src/world/editor.ts", "world.js", ["--format=iife", "--target=es2022", "--loader:.css=text"]);
+const worldHash = await shortHash("dist/world.js");
+
+bundle("src/tools.ts", "tools.js", [
+  "--format=iife",
+  "--target=es2022",
+  "--loader:.css=text",
+  `--define:__WORLD_ASSET_VER__=${JSON.stringify(worldHash)}`,
+]);
+const toolsHash = await shortHash("dist/tools.js");
+
+bundle("src/main.ts", "app.js", [
+  "--format=iife",
+  "--target=es2022",
+  `--define:__TOOLS_ASSET_VER__=${JSON.stringify(toolsHash)}`,
+]);
+const appHash = await shortHash("dist/app.js");
+
+bundle("src/styles.css", "app.css", ["--external:./assets/*"]);
+const cssHash = await shortHash("dist/app.css");
+
+const rawHtml = await readFile("index.html", "utf8");
+const stampedHtml = rawHtml
+  .replace('href="./app.css"', `href="./app.css?v=${cssHash}"`)
+  .replace('src="./app.js"', `src="./app.js?v=${appHash}"`);
+await writeFile("dist/index.html", stampedHtml, "utf8");
 await cp("assets", "dist/assets", { recursive: true });
 console.log("Artifact                             Raw bytes   Gzip bytes");
 for (

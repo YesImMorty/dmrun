@@ -4,12 +4,15 @@ import type { Crop } from "./world/model";
 type Mount = (root: HTMLElement, signal: AbortSignal, crop?: Crop) => void;
 export type WorldScript = HTMLScriptElement & { services: typeof host.services; mount?: Mount };
 
+declare const __WORLD_ASSET_VER__: string | undefined;
+
 let pending: Promise<Mount> | undefined;
 export async function world(root: HTMLElement, signal: AbortSignal, crop?: Crop) {
   pending ??= new Promise<Mount>((resolve, reject) => {
     const s = document.createElement("script") as WorldScript;
     s.services = host.services;
-    s.src = host.services.withBridgeToken("./world.js");
+    const ver = typeof __WORLD_ASSET_VER__ === "string" && __WORLD_ASSET_VER__ ? `?v=${__WORLD_ASSET_VER__}` : "";
+    s.src = host.services.withBridgeToken(`./world.js${ver}`);
     s.onload = s.onerror = () => {
       s.remove();
       if (s.mount) resolve(s.mount);

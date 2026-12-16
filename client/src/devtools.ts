@@ -667,7 +667,12 @@ export class DevTools {
     }
     const r = this.inspected;
     if (r.error) {
-      body.append(el('div', 'insp-card muted', `${text('inspNotVisible')} (#${r.id})`));
+      const msgKey = r.error === 'forbidden'
+        ? 'inspForbidden'
+        : r.error === 'not_found'
+          ? 'inspNotFound'
+          : 'inspNotVisible';
+      body.append(el('div', 'insp-card muted', `${text(msgKey)} (#${r.id})`));
       return;
     }
     const card = el('div', 'insp-card');

@@ -642,6 +642,8 @@ pub(super) fn serve(
                 width: i32,
                 #[serde(default = "default_one_i32")]
                 height: i32,
+                #[serde(default)]
+                strip_runtime_noise: bool,
             }
             let Ok(body) = read_limited_body(&mut req, 65536) else {
                 auth_response(req, 413, json!({"ok":false,"error":"invalid request size"}));
@@ -663,9 +665,30 @@ pub(super) fn serve(
                     z: parsed.z,
                     width: parsed.width,
                     height: parsed.height,
+                    strip_runtime_noise: parsed.strip_runtime_noise,
                 },
                 MAPPING_TIMEOUT,
             );
+            return;
+        }
+        "/admin/map/areas" => {
+            if req.method() != &Method::Get {
+                auth_response(req, 405, json!({"ok":false,"error":"GET required"}));
+                return;
+            }
+            let raw_z = query_param(&query, "z");
+            let z = if raw_z.is_empty() {
+                1
+            } else {
+                match raw_z.parse::<i32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        auth_response(req, 400, json!({"ok":false,"error":"invalid z query param"}));
+                        return;
+                    }
+                }
+            };
+            dispatch_mapping(req, mapping_tx, MappingCmd::MapAreas { z }, MAPPING_TIMEOUT);
             return;
         }
         "/admin/map/clients" => {
@@ -1111,8 +1134,19 @@ mod tests {
                     MappingCmd::SnapshotSave { name } => (200, json!({"ok": true, "cmd": "snap_save", "name": name})),
                     MappingCmd::SnapshotRestore { name } => (200, json!({"ok": true, "cmd": "snap_restore", "name": name})),
                     MappingCmd::PatchTiles { edits } => (200, json!({"ok": true, "cmd": "patch", "count": edits.len()})),
-                    MappingCmd::CaptureTiles { x, y, z, width, height } => {
-                        (200, json!({"ok": true, "cmd": "capture", "rect": [x, y, z, width, height]}))
+                    MappingCmd::CaptureTiles {
+                        x,
+                        y,
+                        z,
+                        width,
+                        height,
+                        strip_runtime_noise,
+                    } => (
+                        200,
+                        json!({"ok": true, "cmd": "capture", "rect": [x, y, z, width, height], "strip_runtime_noise": strip_runtime_noise}),
+                    ),
+                    MappingCmd::MapAreas { z } => {
+                        (200, json!({"ok": true, "cmd": "map_areas", "z": z, "areas": []}))
                     }
                     MappingCmd::VvTile { x, y, z } => (200, json!({"ok": true, "cmd": "vv_tile", "xyz": [x, y, z]})),
                     MappingCmd::VvObj { id } => (200, json!({"ok": true, "cmd": "vv_obj", "id": id})),
@@ -1153,10 +1187,10 @@ mod tests {
             }
         });
 
-        // Serve 22 requests: first 21 with mapping_tx=Some, last 1 with mapping_tx=None (503).
+        // Serve 24 requests: first 23 with mapping_tx=Some, last 1 with mapping_tx=None (503).
         let worker = thread::spawn(move || {
-            for (idx, req) in listener.incoming_requests().take(22).enumerate() {
-                let m = if idx < 21 { Some(tx_clone.clone()) } else { None };
+            for (idx, req) in listener.incoming_requests().take(24).enumerate() {
+                let m = if idx < 23 { Some(tx_clone.clone()) } else { None };
                 serve(req, None, m);
             }
         });
@@ -1229,11 +1263,20 @@ mod tests {
         let (st, v) = call_json(
             "POST",
             "/admin/map/capture",
-            Some(r#"{"x":1,"y":2,"z":1,"width":4,"height":3}"#),
+            Some(r#"{"x":1,"y":2,"z":1,"width":4,"height":3,"strip_runtime_noise":true}"#),
             None,
             true,
         );
-        assert_eq!((st, v["rect"].clone()), (200, json!([1, 2, 1, 4, 3])));
+        assert_eq!(
+            (st, v["rect"].clone(), v["strip_runtime_noise"].as_bool()),
+            (200, json!([1, 2, 1, 4, 3]), Some(true))
+        );
+
+        let (st, v) = call_json("GET", "/admin/map/areas?z=3", None, None, true);
+        assert_eq!((st, v["cmd"].as_str(), v["z"].as_i64()), (200, Some("map_areas"), Some(3)));
+
+        let (st, _) = call_json("POST", "/admin/map/areas?z=3", None, None, true);
+        assert_eq!(st, 405);
 
         let (st, v) = call_json("GET", "/admin/vv/tile?x=3&y=4&z=2", None, None, true);
         assert_eq!((st, v["xyz"].clone()), (200, json!([3, 4, 2])));

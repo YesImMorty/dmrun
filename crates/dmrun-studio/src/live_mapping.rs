@@ -349,6 +349,9 @@ impl LiveMappingManager {
             ("POST", "capture") => {
                 self.proxy("POST", "/admin/map/capture", query, body, PATCH_CAPTURE_TIMEOUT)
             }
+            ("GET", "areas") => {
+                self.proxy("GET", "/admin/map/areas", query, &[], DEFAULT_PROXY_TIMEOUT)
+            }
             ("GET", "clients") => {
                 self.proxy("GET", "/admin/map/clients", query, &[], DEFAULT_PROXY_TIMEOUT)
             }
@@ -386,7 +389,7 @@ impl LiveMappingManager {
                 | "vv/spawn"
                 | "vv/delete",
             ) => StudioResponse::error(405, "POST required"),
-            (_, "status" | "clients" | "vv/tile" | "vv/obj") => {
+            (_, "status" | "areas" | "clients" | "vv/tile" | "vv/obj") => {
                 StudioResponse::error(405, "GET required")
             }
             _ => StudioResponse::error(404, format!("unknown live mapping endpoint: {path}")),
@@ -720,6 +723,18 @@ impl LiveMappingManager {
             }
         };
 
+        let resolved_public_url = snap.public_url.clone().or_else(|| {
+            studio_targets
+                .iter()
+                .find(|t| {
+                    snap.instance_id.as_deref() == Some(t.id.as_str())
+                        || t.base_url
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(snap.base_url.trim_end_matches('/'))
+                })
+                .and_then(|t| t.public_url.clone())
+        });
+
         let elapsed_ms = snap.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
         if let Some(exit_code) = snap.exited {
@@ -742,7 +757,7 @@ impl LiveMappingManager {
                 obj.insert("map_path".into(), json!(mp));
             }
             obj.insert("http_url".into(), json!(snap.http_url));
-            if let Some(pu) = snap.public_url {
+            if let Some(pu) = resolved_public_url.as_ref() {
                 obj.insert("public_url".into(), json!(pu));
             }
             obj.insert("status".into(), json!("exited"));
@@ -779,7 +794,7 @@ impl LiveMappingManager {
             obj.insert("map_path".into(), json!(mp));
         }
         obj.insert("http_url".into(), json!(snap.http_url));
-        if let Some(pu) = snap.public_url {
+        if let Some(pu) = resolved_public_url.as_ref() {
             obj.insert("public_url".into(), json!(pu));
         }
         obj.insert("studio_instances".into(), studio_targets_json(studio_targets));
@@ -860,6 +875,12 @@ impl LiveMappingManager {
         }
         if let Some(v) = map_json.and_then(|m| m.get("station_z_levels")) {
             obj.insert("station_z_levels".into(), v.clone());
+        }
+        if let Some(v) = map_json.and_then(|m| m.get("current_map")) {
+            obj.insert("current_map".into(), v.clone());
+        }
+        if let Some(v) = map_json.and_then(|m| m.get("z_levels")) {
+            obj.insert("z_levels".into(), v.clone());
         }
         if let Some(v) = first_field(map_json, pub_json, &["ticks", "tick", "tick_count"]) {
             obj.insert("ticks".into(), v.clone());

@@ -236,8 +236,8 @@ test("distribution is self-contained, preserves artwork, and meets the 110 KiB a
   const [html, js, css] = await Promise.all(
     ["index.html", "app.js", "app.css"].map((p) => read("dist/" + p)),
   );
-  assert.match(html.toString(), /src="\.\/app\.js"/);
-  assert.match(html.toString(), /href="\.\/app\.css"/);
+  assert.match(html.toString(), /src="\.\/app\.js(\?v=[0-9a-f]+)?"/);
+  assert.match(html.toString(), /href="\.\/app\.css(\?v=[0-9a-f]+)?"/);
   assert.match(css.toString(), /url\(\.\/assets\/hero-orbital-blueprint\.png\)/);
   assert.ok(js.length && css.length);
   assert.ok(js.length + css.length <= 110 * 1024);

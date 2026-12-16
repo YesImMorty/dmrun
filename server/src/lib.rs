@@ -1955,6 +1955,10 @@ pub fn cli_main() -> anyhow::Result<()> {
                 .and_then(|v| v.parse::<u16>().ok())
                 .unwrap_or(8400);
             let workspace_root = PathBuf::from(arg_value("--workspace").unwrap_or_else(|| ".".into()));
+            let workspace_readonly = has_flag("--workspace-readonly")
+                || crate::settings::env_var("DMRUN_STUDIO_WORKSPACE_READONLY")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
             let data_dir = PathBuf::from(arg_value("--data").unwrap_or_else(|| "data/dmrun-studio".into()));
             let web_dir = PathBuf::from(arg_value("--web").unwrap_or_else(|| "studio/dist".into()));
             let token = arg_value("--token").or_else(|| {
@@ -2000,6 +2004,7 @@ pub fn cli_main() -> anyhow::Result<()> {
                 http_port,
                 data_dir,
                 workspace_root,
+                workspace_readonly,
                 web_dir,
                 token,
                 no_auth,
@@ -2048,7 +2053,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--workspace-readonly] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }

@@ -375,6 +375,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   let lintIssues: LintIssue[] = [];
   let lintLoading = false;
   let saving = false;
+  let workspaceReadonly = false;
+  const zhUi = () => Boolean(document.documentElement.lang?.toLowerCase().startsWith("zh"));
 
   // Smart Pipe / Cable / Disposal Auto-Connect state
   let smartPresets: Record<SmartNetworkKind, SmartConnectConfig[]> = detectSmartPresets(projectIndex);
@@ -640,6 +642,19 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       onJumpToTile: (x, y, z) => {
         void jumpToCoord(x, y, z);
       },
+      onOpenWorkspaceMap: async (relPath) => {
+        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (signal.aborted) return;
+        await openWorkspaceMap(relPath, 1);
+        fitCamera();
+      },
+      onAdoptVirtualDoc: async (vdoc) => {
+        if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
+        if (signal.aborted) return;
+        adoptDocument(vdoc);
+        fitCamera();
+      },
+      isWorkspaceReadonly: () => workspaceReadonly,
     },
     signal,
   );
@@ -676,6 +691,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   dmeBadge.title = tr("reindexDme");
   dmeBadge.onclick = () => void fetchProjectIndex(true);
 
+  const roBadge = el("span", "wb2-ro-badge mono");
+  roBadge.hidden = true;
+
   const workspaceBtn = el("button", "wb2-icon-btn", svgIcon("folder", 15));
   workspaceBtn.type = "button";
   workspaceBtn.dataset.action = "switchWorkspace";
@@ -684,7 +702,8 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   workspaceBtn.hidden = Boolean(api.demo);
   workspaceBtn.onclick = () => void pickAndSwitchWorkspace();
 
-  const saveBtn = el("button", "wb2-cmd primary", svgIcon("save", 15), el("span", "", tr("saveMap")));
+  const saveBtnLabel = el("span", "", tr("saveMap"));
+  const saveBtn = el("button", "wb2-cmd primary", svgIcon("save", 15), saveBtnLabel);
   saveBtn.type = "button";
   saveBtn.dataset.action = "save";
   saveBtn.title = `${tr("saveMap")} (Ctrl+S)`;
@@ -745,7 +764,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
   const topbar = el(
     "header",
     "wb2-topbar",
-    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, multiZBtn, dmeBadge, workspaceBtn),
+    el("div", "wb2-top-left", toggleLeftBtn, titleEl, dimsBadge, zSelect, multiZBtn, dmeBadge, roBadge, workspaceBtn),
     el("div", "wb2-top-right", openBtn, newBtn, saveBtn, exportBtn, liveBtn, focusBtn, toggleRightBtn),
   );
 
@@ -1907,7 +1926,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
 
   async function saveCurrentMap(): Promise<void> {
     if (saving) return;
-    if (!doc.path || !doc.sha256 || doc.isMerged || api.demo) {
+    if (workspaceReadonly || doc.isLiveSnapshot || !doc.path || !doc.sha256 || doc.isMerged || api.demo) {
       openExportDialog();
       return;
     }
@@ -2485,7 +2504,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           grid(field(tr("width"), wInp), field(tr("height"), hInp)),
           field(tr("zLevelsCount"), zInp),
           grid(field(tr("turfDefault"), turfInp), field(tr("areaDefault"), areaInp)),
-          !api.demo && field(tr("saveToWorkspace"), row(pathInp, browseSaveBtn)),
+          !api.demo && !workspaceReadonly && field(tr("saveToWorkspace"), row(pathInp, browseSaveBtn)),
         ],
         async () => {
           if (doc.dirty && !(await confirmModal(tr("discard"), { danger: true, signal }))) return;
@@ -2495,9 +2514,9 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
           const zl = Math.max(1, Math.min(16, Math.floor(zInp.valueAsNumber || 1)));
           const turf = turfInp.value.trim() || "/turf/open/space";
           const areaPath = areaInp.value.trim() || "/area/space";
-          const savePath = studioPath(pathInp.value);
+          const savePath = workspaceReadonly ? "" : studioPath(pathInp.value);
 
-          if (savePath && !api.demo) {
+          if (savePath && !api.demo && !workspaceReadonly) {
             await api.request("atelier/dmm/create", {
               method: "POST",
               body: {
@@ -2543,7 +2562,20 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     };
 
     let saveWsBlock: HTMLElement | null = null;
-    if (!api.demo && (!doc.path || !doc.sha256 || doc.isMerged)) {
+    const roNotice = workspaceReadonly || doc.isLiveSnapshot
+      ? el(
+        "div",
+        "wb-ro-export-note",
+        doc.isLiveSnapshot
+          ? (zhUi()
+            ? "当前为实机拉回的虚拟快照，仅支持导出 .dmm 或通过「推送到实机」写入运行内存，不会覆盖服务器原图。"
+            : "This is a virtual live snapshot. Export as .dmm or push edits to live VM memory; workspace files on disk are never overwritten.")
+          : (zhUi()
+            ? "当前服务器工作区已开启「生产服只读保护」，禁止直接写盘覆盖仓库地图。请点击下方「导出 .dmm」下载本地，或使用「推送到实机」修改运行内存。"
+            : "Production Read-Only Workspace protection is enabled. Direct disk saves are disabled to keep the server git repo clean; export .dmm locally or Push to Live."),
+      )
+      : null;
+    if (!api.demo && !workspaceReadonly && !doc.isLiveSnapshot && (!doc.path || !doc.sha256 || doc.isMerged)) {
       const savePathInp = input(doc.suggestedSavePath || `_maps/${mapBasename(doc)}.dmm`);
       savePathInp.className = "mono";
       savePathInp.placeholder = "_maps/merged_station.dmm";
@@ -2638,6 +2670,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     const d = modal(
       tr("export"),
       warningMsg ? el("div", "wb-feedback", warningMsg) : null,
+      roNotice,
       saveWsBlock,
       el("label", "check", sanChk, tr("sanitizeOnSave")),
       el("label", "check", pruneChk, tr("pruneKeysOnSave")),
@@ -3769,6 +3802,29 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     pasteModeBtn.hidden = !clipboard;
     pasteModeBtn.textContent = pasteMergeMode === "replace" ? tr("pasteModeReplace") : tr("pasteModeOverlay");
 
+    const exportOnly = workspaceReadonly || doc.isLiveSnapshot;
+    if (doc.isLiveSnapshot) {
+      roBadge.hidden = false;
+      roBadge.classList.add("is-snapshot");
+      roBadge.textContent = zhUi() ? "实机快照 · 仅导出" : "LIVE SNAPSHOT · EXPORT ONLY";
+      roBadge.title = zhUi()
+        ? `来源：实机 Z${doc.liveZ ?? 1} 起点 (${doc.liveOriginX}, ${doc.liveOriginY})，不会污染服务器磁盘`
+        : `Virtual snapshot from live Z${doc.liveZ ?? 1} origin (${doc.liveOriginX}, ${doc.liveOriginY}); export-only`;
+    } else if (workspaceReadonly) {
+      roBadge.hidden = false;
+      roBadge.classList.remove("is-snapshot");
+      roBadge.textContent = zhUi() ? "只读保护 · 仅导出" : "READ-ONLY · EXPORT ONLY";
+      roBadge.title = zhUi()
+        ? "生产服工作区只读保护已启用：禁止覆盖服务器磁盘地图，仅支持导出 .dmm 与实时推送"
+        : "Workspace read-only guard active: disk writes blocked, export .dmm or push live edits";
+    } else {
+      roBadge.hidden = true;
+    }
+    saveBtnLabel.textContent = exportOnly ? tr("exportDmm") : tr("saveMap");
+    saveBtn.title = exportOnly
+      ? `${tr("exportDmm")} (Ctrl+S)`
+      : `${tr("saveMap")} (Ctrl+S)`;
+    workspaceBtn.hidden = Boolean(api.demo) || workspaceReadonly;
     saveBtn.classList.toggle("is-dirty", dirty);
     liveBtn.setAttribute("aria-pressed", String(liveMode.isOpen || liveMode.isActive));
     liveBtn.classList.toggle("is-live-ready", liveMode.isReady);
@@ -3841,8 +3897,23 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     }
   }
 
-  // Kick off automatic .dme indexing in background
+  // Kick off automatic .dme indexing and Studio readonly capability check in background
   void fetchProjectIndex(false);
+  if (!api.demo) {
+    void api
+      .request<{ info?: { workspace_readonly?: boolean } }>("studio/info", { signal })
+      .then((resp) => {
+        if (signal.aborted) return;
+        const ro = Boolean(resp?.info?.workspace_readonly);
+        if (ro !== workspaceReadonly) {
+          workspaceReadonly = ro;
+          updateUI();
+        }
+      })
+      .catch(() => {
+        // ignore studio/info probe failure
+      });
+  }
 
   // If opened from Atelier DMM inspector with a Crop, load the full Z-level and center camera on crop!
   if (crop && !api.demo) {

@@ -54,6 +54,7 @@ struct SharedState {
     access: Arc<AccessStore>,
     operator: Arc<OperatorManager>,
     workspace_root: RwLock<PathBuf>,
+    workspace_readonly: bool,
     web_dir: PathBuf,
     dmrun_bin: Option<PathBuf>,
     atelier_handler: Option<AtelierHandler>,
@@ -167,6 +168,7 @@ pub(crate) fn start_server(
         access,
         operator: Arc::clone(&operator),
         workspace_root: RwLock::new(workspace_root),
+        workspace_readonly: config.workspace_readonly,
         web_dir,
         dmrun_bin,
         atelier_handler: config.atelier_handler,
@@ -555,6 +557,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         "local_picker": local_picker,
                         "uptime_secs": uptime_secs,
                         "workspace_root": fs_picker::display_clean_path(&ws),
+                        "workspace_readonly": state.workspace_readonly,
                         "instances_count": visible.len(),
                         "running_count": running_count,
                         "principal": principal,
@@ -725,6 +728,20 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                 return;
             }
         };
+        if state.workspace_readonly && is_atelier_workspace_write(&method, &path, &body) {
+            respond_studio(
+                req,
+                StudioResponse::json(
+                    403,
+                    json!({
+                        "ok": false,
+                        "code": "workspace_readonly",
+                        "error": "workspace is read-only; export files or push edits to live VM memory instead of writing to server disk",
+                    }),
+                ),
+            );
+            return;
+        }
         let ws = state.workspace_root();
         let mut resp = if let Some(ref handler) = state.atelier_handler {
             handler(
@@ -2532,9 +2549,55 @@ fn static_content_type(path: &Path) -> &'static str {
     }
 }
 
+/// Returns `true` when an `/api/v1/atelier/*` request would mutate files inside the
+/// Studio workspace directory on disk (blocked under `--workspace-readonly`).
+fn is_atelier_workspace_write(method: &Method, path: &str, body: &[u8]) -> bool {
+    if !matches!(method, Method::Post | Method::Put | Method::Patch | Method::Delete) {
+        return false;
+    }
+    match path {
+        "/api/v1/atelier/dmm/save"
+        | "/api/v1/atelier/dmm/create"
+        | "/api/v1/atelier/dmm/save-merged"
+        | "/api/v1/atelier/dmi/save"
+        | "/api/v1/atelier/dmi/create"
+        | "/api/v1/atelier/prefabs/save"
+        | "/api/v1/atelier/prefabs/delete" => true,
+        "/api/v1/atelier/dmm/merge" => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("save_as").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atelier_workspace_write_guard_covers_all_disk_mutations_only() {
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmm/save", b"{}"));
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmm/create", b"{}"));
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmm/save-merged", b"{}"));
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmi/save", b"{}"));
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmi/create", b"{}"));
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/prefabs/save", b"{}"));
+        assert!(is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/prefabs/delete", b"{}"));
+        assert!(is_atelier_workspace_write(
+            &Method::Post,
+            "/api/v1/atelier/dmm/merge",
+            br#"{"files":["a.dmm"],"save_as":"out.dmm"}"#,
+        ));
+        assert!(!is_atelier_workspace_write(
+            &Method::Post,
+            "/api/v1/atelier/dmm/merge",
+            br#"{"files":["a.dmm"]}"#,
+        ));
+        assert!(!is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmm/export-full", b"{}"));
+        assert!(!is_atelier_workspace_write(&Method::Post, "/api/v1/atelier/dmm/map", b"{}"));
+        assert!(!is_atelier_workspace_write(&Method::Get, "/api/v1/atelier/dmm/list", b""));
+    }
 
     #[test]
     fn resolve_workspace_target_handles_dirs_dme_and_nested_dmm() {

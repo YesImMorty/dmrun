@@ -157,6 +157,10 @@ pub(crate) enum MappingCmd {
         z: i32,
         width: i32,
         height: i32,
+        strip_runtime_noise: bool,
+    },
+    MapAreas {
+        z: i32,
     },
     MapClients,
     MapControl {
@@ -276,7 +280,9 @@ pub(crate) fn handle_mapping_cmd(
             z,
             width,
             height,
-        } => handle_capture_tiles(vm, x, y, z, width, height),
+            strip_runtime_noise,
+        } => handle_capture_tiles(vm, x, y, z, width, height, strip_runtime_noise),
+        MappingCmd::MapAreas { z } => handle_map_areas(vm, z),
         MappingCmd::MapClients => handle_map_clients(vm, mapping),
         MappingCmd::MapControl {
             action,
@@ -429,10 +435,236 @@ fn resolve_control_z(vm: &Vm, z: Option<i32>, relative_z: bool) -> Option<i32> {
     Some(station_zs[idx])
 }
 
+fn value_as_clean_string(val: &Value) -> Option<String> {
+    match val {
+        Value::Text(t) => {
+            let flat = crate::text::strip_markers(&t.flat());
+            let trimmed = flat.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Resource(r) => {
+            let norm = r.as_ref().replace('\\', "/");
+            let trimmed = norm.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn resolve_live_map_rel_path(dme_dir: &Path, map_path: Option<&str>, file_entry: &str) -> String {
+    let raw_file = file_entry.trim().replace('\\', "/");
+    let raw_file = raw_file.trim_start_matches("./").trim_start_matches('/');
+    let raw_dir = map_path
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_owned();
+
+    let joined = if raw_dir.is_empty()
+        || raw_file.starts_with(&format!("{raw_dir}/"))
+        || raw_file.starts_with("_maps/")
+    {
+        raw_file.to_owned()
+    } else {
+        format!("{raw_dir}/{raw_file}")
+    };
+
+    let mut candidates = Vec::with_capacity(3);
+    if !joined.is_empty() {
+        candidates.push(joined.clone());
+        if !joined.starts_with("_maps/") {
+            candidates.push(format!("_maps/{joined}"));
+        }
+    }
+    if !raw_file.is_empty() && raw_file != joined {
+        candidates.push(raw_file.to_owned());
+    }
+
+    for cand in &candidates {
+        if dme_dir.join(cand).is_file() {
+            return cand.clone();
+        }
+    }
+
+    if !joined.is_empty() && !joined.starts_with("_maps/") && raw_dir.starts_with("map_files") {
+        format!("_maps/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Purely read-only inspection of the currently loaded map metadata from
+/// `SSmapping.current_map` (TG-style codebases), falling back to `ctx.maps`
+/// for non-TG worlds. Never invokes DM procs.
+pub(crate) fn live_current_map(vm: &Vm, ctx: &MappingContext<'_>) -> Option<JsonValue> {
+    if let Some(ss_sym) = vm.sym_opt("SSmapping") {
+        if let Some(ss_id) = vm.globals.get(&ss_sym).and_then(Value::as_ref) {
+            if let Some(cm_id) = read_obj_var_readonly(vm, ss_id, "current_map").and_then(Value::as_ref) {
+                let map_name = read_obj_var_readonly(vm, cm_id, "map_name")
+                    .and_then(value_as_clean_string)
+                    .or_else(|| {
+                        read_obj_var_readonly(vm, cm_id, "name").and_then(value_as_clean_string)
+                    });
+                let map_path = read_obj_var_readonly(vm, cm_id, "map_path")
+                    .and_then(value_as_clean_string);
+                let config_filename = read_obj_var_readonly(vm, cm_id, "config_filename")
+                    .and_then(value_as_clean_string);
+
+                let mut map_files = Vec::new();
+                if let Some(mf_val) = read_obj_var_readonly(vm, cm_id, "map_file") {
+                    match mf_val {
+                        Value::List(list_ref) => {
+                            if let Ok(list) = list_ref.try_borrow() {
+                                for item in &list.items {
+                                    if let Some(s) = value_as_clean_string(item) {
+                                        let rel = resolve_live_map_rel_path(ctx.dme_dir, map_path.as_deref(), &s);
+                                        if !rel.is_empty() && !map_files.contains(&rel) {
+                                            map_files.push(rel);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            if let Some(s) = value_as_clean_string(other) {
+                                let rel = resolve_live_map_rel_path(ctx.dme_dir, map_path.as_deref(), &s);
+                                if !rel.is_empty() {
+                                    map_files.push(rel);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if map_name.is_some() || !map_files.is_empty() {
+                    return Some(json!({
+                        "name": map_name.unwrap_or_else(|| {
+                            map_files
+                                .first()
+                                .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+                                .unwrap_or("Station")
+                                .to_owned()
+                        }),
+                        "map_path": map_path,
+                        "map_files": map_files,
+                        "config_filename": config_filename,
+                    }));
+                }
+            }
+        }
+    }
+
+    if !ctx.maps.is_empty() {
+        let map_files: Vec<String> = ctx
+            .maps
+            .iter()
+            .filter_map(|p| {
+                let rel = p.strip_prefix(ctx.dme_dir).unwrap_or(p);
+                let s = rel.to_string_lossy().replace('\\', "/");
+                (!s.is_empty()).then_some(s)
+            })
+            .collect();
+        if !map_files.is_empty() {
+            let name = Path::new(&map_files[0])
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Map")
+                .to_owned();
+            return Some(json!({
+                "name": name,
+                "map_path": Path::new(&map_files[0])
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty()),
+                "map_files": map_files,
+                "config_filename": JsonValue::Null,
+            }));
+        }
+    }
+
+    None
+}
+
+/// Purely read-only inspection of every loaded Z-level (`1..=vm.maxz`),
+/// enriched with `SSmapping.z_list` names and traits when available.
+pub(crate) fn live_z_levels(vm: &Vm, station_zs: &[i32]) -> Vec<JsonValue> {
+    if vm.maxz < 1 {
+        return Vec::new();
+    }
+    let mut by_z: BTreeMap<i32, (String, Vec<String>)> = BTreeMap::new();
+
+    if let Some(ss_sym) = vm.sym_opt("SSmapping") {
+        if let Some(ss_id) = vm.globals.get(&ss_sym).and_then(Value::as_ref) {
+            if let Some(Value::List(zlist_ref)) = read_obj_var_readonly(vm, ss_id, "z_list") {
+                if let Ok(zlist) = zlist_ref.try_borrow() {
+                    for (idx, item) in zlist.items.iter().enumerate() {
+                        let Some(lvl_id) = item.as_ref() else {
+                            continue;
+                        };
+                        let z = read_obj_var_readonly(vm, lvl_id, "z_value")
+                            .and_then(Value::as_num)
+                            .filter(|n| n.is_finite() && n.fract() == 0.0)
+                            .map(|n| n as i32)
+                            .unwrap_or((idx + 1) as i32);
+                        if z < 1 || z > vm.maxz {
+                            continue;
+                        }
+                        let name = read_obj_var_readonly(vm, lvl_id, "name")
+                            .and_then(value_as_clean_string)
+                            .unwrap_or_else(|| format!("Z{z}"));
+                        let mut traits = Vec::new();
+                        if let Some(Value::List(tref)) = read_obj_var_readonly(vm, lvl_id, "traits") {
+                            if let Ok(tlist) = tref.try_borrow() {
+                                for t_item in &tlist.items {
+                                    let Some(t_name) = value_as_clean_string(t_item) else {
+                                        continue;
+                                    };
+                                    let active = match tlist.assoc.get(&t_item.key()) {
+                                        None => true,
+                                        Some(Value::Null) => false,
+                                        Some(Value::Num(n)) => *n != 0.0,
+                                        Some(_) => true,
+                                    };
+                                    if active && !traits.contains(&t_name) {
+                                        traits.push(t_name);
+                                    }
+                                }
+                            }
+                        }
+                        by_z.insert(z, (name, traits));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(vm.maxz as usize);
+    for z in 1..=vm.maxz {
+        let (name, mut traits) = by_z
+            .remove(&z)
+            .unwrap_or_else(|| (format!("Z{z}"), Vec::new()));
+        let is_station = station_zs.contains(&z)
+            || traits.iter().any(|t| t.eq_ignore_ascii_case("Station"));
+        if is_station && !traits.iter().any(|t| t.eq_ignore_ascii_case("Station")) {
+            traits.push("Station".to_owned());
+        }
+        out.push(json!({
+            "z": z,
+            "name": name,
+            "traits": traits,
+            "is_station": is_station,
+        }));
+    }
+    out
+}
+
 fn handle_status(vm: &Vm, mapping: &MappingState, ctx: &MappingContext<'_>) -> MappingReply {
     let snapshots = list_snapshot_names(mapping, ctx.dme_dir);
     let initializing = mapping.initializing || world_subsystems_initializing(vm);
     let station_zs = station_z_levels(vm);
+    let current_map = live_current_map(vm, ctx);
+    let z_levels = live_z_levels(vm, &station_zs);
     (
         200,
         json!({
@@ -448,6 +680,8 @@ fn handle_status(vm: &Vm, mapping: &MappingState, ctx: &MappingContext<'_>) -> M
             "maxy": vm.maxy,
             "maxz": vm.maxz,
             "station_z_levels": station_zs,
+            "current_map": current_map,
+            "z_levels": z_levels,
             "live_objs": live_obj_count(vm),
             "players": vm.clients.len(),
             "clients": vm.clients.len(),
@@ -763,21 +997,45 @@ fn is_connected_client_mob(vm: &Vm, id: ObjId) -> bool {
     })
 }
 
-fn is_excluded_from_capture(vm: &Vm, id: ObjId) -> bool {
+fn is_excluded_from_capture(vm: &Vm, id: ObjId, strip_runtime_noise: bool) -> bool {
     if is_connected_client_mob(vm, id) {
         return true;
     }
     let Some(obj) = vm.obj(id) else {
         return true;
     };
-    if obj.kind != Kind::Mob {
+    if obj.kind == Kind::Mob {
+        if strip_runtime_noise {
+            return true;
+        }
+        return vm
+            .find_type("/mob/dead/observer")
+            .is_some_and(|ty| vm.is_subtype(obj.ty, ty))
+            || vm
+                .find_type("/mob/new_player")
+                .is_some_and(|ty| vm.is_subtype(obj.ty, ty));
+    }
+    if !strip_runtime_noise {
         return false;
     }
-    vm.find_type("/mob/dead/observer")
-        .is_some_and(|ty| vm.is_subtype(obj.ty, ty))
-        || vm
-            .find_type("/mob/new_player")
-            .is_some_and(|ty| vm.is_subtype(obj.ty, ty))
+    const NOISE_PREFIXES: &[&str] = &[
+        "/obj/projectile",
+        "/obj/effect/decal/cleanable",
+        "/obj/effect/temp_visual",
+        "/obj/effect/particle_effect",
+        "/obj/effect/overlay",
+        "/obj/effect/abstract",
+        "/obj/effect/hotspot",
+        "/obj/effect/lighting",
+        "/obj/effect/client_image_holder",
+        "/atom/movable/lighting_object",
+        "/atom/movable/light",
+    ];
+    let path = vm.type_path(obj.ty);
+    NOISE_PREFIXES.iter().any(|prefix| {
+        path == *prefix
+            || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    })
 }
 
 fn mark_tile_dirty(vm: &mut Vm, xyz: Option<(i32, i32, i32)>, bump_opacity: bool) {
@@ -1757,7 +2015,15 @@ fn capture_prefab(vm: &Vm, id: ObjId) -> Option<LivePrefab> {
     })
 }
 
-fn handle_capture_tiles(vm: &Vm, x: i32, y: i32, z: i32, width: i32, height: i32) -> MappingReply {
+fn handle_capture_tiles(
+    vm: &Vm,
+    x: i32,
+    y: i32,
+    z: i32,
+    width: i32,
+    height: i32,
+    strip_runtime_noise: bool,
+) -> MappingReply {
     if !(1..=MAX_CAPTURE_DIM).contains(&width) || !(1..=MAX_CAPTURE_DIM).contains(&height) {
         return (
             400,
@@ -1789,7 +2055,7 @@ fn handle_capture_tiles(vm: &Vm, x: i32, y: i32, z: i32, width: i32, height: i32
                     if !obj.kind.is_movable() || obj.loc != Some(turf_id) {
                         continue;
                     }
-                    if is_excluded_from_capture(vm, cid) {
+                    if is_excluded_from_capture(vm, cid, strip_runtime_noise) {
                         continue;
                     }
                     if let Some(prefab) = capture_prefab(vm, cid) {
@@ -1827,7 +2093,157 @@ fn handle_capture_tiles(vm: &Vm, x: i32, y: i32, z: i32, width: i32, height: i32
             "z": z,
             "width": actual_w,
             "height": actual_h,
+            "strip_runtime_noise": strip_runtime_noise,
             "tiles": tiles,
+        }),
+    )
+}
+
+const MAX_MAP_AREAS_RETURNED: usize = 512;
+
+fn handle_map_areas(vm: &Vm, z: i32) -> MappingReply {
+    if vm.maxz < 1 || z < 1 || z > vm.maxz {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "error": format!("z={z} out of bounds (1..={})", vm.maxz.max(0)),
+            }),
+        );
+    }
+
+    struct AreaBounds {
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        tile_count: usize,
+    }
+
+    let mut by_area: HashMap<ObjId, AreaBounds> = HashMap::default();
+    for y in 1..=vm.maxy {
+        for x in 1..=vm.maxx {
+            let Some(&turf_id) = vm.grid.get(&(x, y, z)) else {
+                continue;
+            };
+            let Some(area_id) = vm
+                .obj(turf_id)
+                .and_then(|t| t.loc)
+                .filter(|&aid| vm.obj(aid).is_some_and(|o| o.kind == Kind::Area))
+            else {
+                continue;
+            };
+            by_area
+                .entry(area_id)
+                .and_modify(|b| {
+                    b.min_x = b.min_x.min(x);
+                    b.min_y = b.min_y.min(y);
+                    b.max_x = b.max_x.max(x);
+                    b.max_y = b.max_y.max(y);
+                    b.tile_count += 1;
+                })
+                .or_insert(AreaBounds {
+                    min_x: x,
+                    min_y: y,
+                    max_x: x,
+                    max_y: y,
+                    tile_count: 1,
+                });
+        }
+    }
+
+    struct AreaRow {
+        area_id: u32,
+        path: String,
+        name: String,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        width: i32,
+        height: i32,
+        tile_count: usize,
+        is_ruin: bool,
+        is_default_space: bool,
+    }
+
+    let mut rows: Vec<AreaRow> = by_area
+        .into_iter()
+        .filter_map(|(aid, b)| {
+            let obj = vm.obj(aid)?;
+            let path = vm.type_path(obj.ty).to_owned();
+            let lower = path.to_ascii_lowercase();
+            let name = obj
+                .vars
+                .get_sym(sym::NAME)
+                .and_then(value_as_clean_string)
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_owned());
+            let is_default_space = matches!(
+                lower.as_str(),
+                "/area" | "/area/space" | "/area/template_noop" | "/area/space/nearstation"
+            );
+            let is_ruin = lower.contains("/ruin")
+                || lower.contains("/away")
+                || lower.contains("/lavaland/surface/outdoors/explor")
+                || lower.contains("/lavaland/surface/interior")
+                || lower.contains("/shuttle");
+            Some(AreaRow {
+                area_id: aid.0,
+                path,
+                name,
+                min_x: b.min_x,
+                min_y: b.min_y,
+                max_x: b.max_x,
+                max_y: b.max_y,
+                width: (b.max_x - b.min_x + 1).max(1),
+                height: (b.max_y - b.min_y + 1).max(1),
+                tile_count: b.tile_count,
+                is_ruin,
+                is_default_space,
+            })
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        a.is_default_space
+            .cmp(&b.is_default_space)
+            .then_with(|| b.is_ruin.cmp(&a.is_ruin))
+            .then_with(|| b.tile_count.cmp(&a.tile_count))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.area_id.cmp(&b.area_id))
+    });
+    let total_areas = rows.len();
+    rows.truncate(MAX_MAP_AREAS_RETURNED);
+
+    let areas_json: Vec<JsonValue> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "area_id": r.area_id,
+                "path": r.path,
+                "name": r.name,
+                "min_x": r.min_x,
+                "min_y": r.min_y,
+                "max_x": r.max_x,
+                "max_y": r.max_y,
+                "width": r.width,
+                "height": r.height,
+                "tile_count": r.tile_count,
+                "is_ruin": r.is_ruin,
+                "is_default_space": r.is_default_space,
+            })
+        })
+        .collect();
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "z": z,
+            "maxx": vm.maxx,
+            "maxy": vm.maxy,
+            "total_areas": total_areas,
+            "areas": areas_json,
         }),
     )
 }
@@ -3047,6 +3463,7 @@ mod tests {
             z: 1,
             width: 2,
             height: 2,
+            strip_runtime_noise: false,
         });
         assert_eq!(st, 200, "{cap}");
         let tiles: Vec<LiveTilePatch> = serde_json::from_value(cap["tiles"].clone()).unwrap();
@@ -3091,6 +3508,7 @@ mod tests {
             z: 1,
             width: 1,
             height: 1,
+            strip_runtime_noise: false,
         });
         assert_eq!(st, 200);
         let t44: Vec<LiveTilePatch> = serde_json::from_value(cap44["tiles"].clone()).unwrap();
@@ -4200,5 +4618,183 @@ var/global/datum/ss_atoms/SSatoms
         assert_eq!(vm.client_mob(cid1), Some(alice_mob_before));
         let admin_mob = vm.client_mob(cid2).unwrap();
         assert_eq!(vm.coords(admin_mob), Some((6, 7, 1)));
+    }
+
+    #[test]
+    fn status_reports_current_map_z_levels_areas_and_capture_noise_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let map_dir = dir.path().join("_maps/map_files/Delta");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::write(map_dir.join("DeltaStation2.dmm"), "\"a\" = (/turf/floor,/area/space)\n(1,1,1) = {\"\na\n\"}\n").unwrap();
+
+        let dme = dir.path().join("world.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/datum/map_config
+    var/map_name = "DeltaStation"
+    var/map_path = "map_files/Delta"
+    var/map_file = "DeltaStation2.dmm"
+    var/config_filename = "_maps/deltastation.json"
+
+/datum/space_level
+    var/name = "Space"
+    var/z_value = 1
+    var/list/traits
+
+/datum/controller/subsystem/mapping
+    var/datum/map_config/current_map
+    var/list/z_list
+    var/list/z_trait_levels
+
+var/global/datum/controller/subsystem/mapping/SSmapping
+
+/turf/floor
+/area/space
+    name = "Space"
+/area/ruin/space/comms_buoy
+    name = "NT Comms Buoy"
+/obj/structure/table
+/obj/effect/decal/cleanable/blood
+/obj/projectile/laser
+/mob/living/simple_animal/corgi
+
+/world
+    maxx = 6
+    maxy = 6
+    maxz = 3
+    turf = /turf/floor
+    area = /area/space
+    New()
+        ..()
+        SSmapping = new /datum/controller/subsystem/mapping()
+        SSmapping.current_map = new /datum/map_config()
+        SSmapping.z_trait_levels = list("Station" = list(2))
+        var/datum/space_level/l1 = new()
+        l1.name = "CentCom"
+        l1.z_value = 1
+        l1.traits = list("Admin Level" = 1)
+        var/datum/space_level/l2 = new()
+        l2.name = "Delta Station"
+        l2.z_value = 2
+        l2.traits = list("Station" = 1)
+        var/datum/space_level/l3 = new()
+        l3.name = "Lavaland"
+        l3.z_value = 3
+        l3.traits = list("Mining" = 1, "Badmin" = 0)
+        SSmapping.z_list = list(l1, l2, l3)
+        var/area/ruin/space/comms_buoy/ruin_area = new()
+        for(var/x in 2 to 4)
+            for(var/y in 3 to 5)
+                var/turf/T = locate(x, y, 3)
+                ruin_area.contents += T
+        new /obj/structure/table(locate(3, 4, 3))
+        new /obj/effect/decal/cleanable/blood(locate(3, 4, 3))
+        new /obj/projectile/laser(locate(3, 4, 3))
+        new /mob/living/simple_animal/corgi(locate(3, 4, 3))
+"#,
+        )
+        .unwrap();
+
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let fp = crate::replay::compute_world_fingerprint(&dme, ctx, tree, &[], &[]);
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+        let mut mapping = MappingState::default();
+        let mut conns: HashMap<u64, ObjId> = HashMap::default();
+        let mctx = MappingContext {
+            dme_path: &dme,
+            dme_dir: dir.path(),
+            maps: &[],
+            defines: &[],
+            world_fingerprint: fp,
+        };
+
+        // 1. Status exposes current_map and all 3 Z-levels with traits.
+        let (st, status) = handle_mapping_cmd(&mut vm, &mut mapping, &mut conns, &mctx, MappingCmd::Status);
+        assert_eq!(st, 200, "{status}");
+        assert_eq!(status["current_map"]["name"], "DeltaStation");
+        assert_eq!(
+            status["current_map"]["map_files"],
+            json!(["_maps/map_files/Delta/DeltaStation2.dmm"])
+        );
+        let z_levels = status["z_levels"].as_array().unwrap();
+        assert_eq!(z_levels.len(), 3);
+        assert_eq!(z_levels[0]["name"], "CentCom");
+        assert_eq!(z_levels[1]["name"], "Delta Station");
+        assert_eq!(z_levels[1]["is_station"], true);
+        assert_eq!(z_levels[2]["name"], "Lavaland");
+        assert_eq!(z_levels[2]["traits"], json!(["Mining"]));
+
+        // 2. MapAreas returns the ruin area bounding box ahead of default /area/space.
+        let (st, areas_resp) =
+            handle_mapping_cmd(&mut vm, &mut mapping, &mut conns, &mctx, MappingCmd::MapAreas { z: 3 });
+        assert_eq!(st, 200, "{areas_resp}");
+        let areas = areas_resp["areas"].as_array().unwrap();
+        assert!(!areas.is_empty());
+        assert_eq!(areas[0]["path"], "/area/ruin/space/comms_buoy");
+        assert_eq!(areas[0]["name"], "NT Comms Buoy");
+        assert_eq!(areas[0]["min_x"], 2);
+        assert_eq!(areas[0]["min_y"], 3);
+        assert_eq!(areas[0]["max_x"], 4);
+        assert_eq!(areas[0]["max_y"], 5);
+        assert_eq!(areas[0]["tile_count"], 9);
+        assert_eq!(areas[0]["is_ruin"], true);
+        assert_eq!(areas[0]["is_default_space"], false);
+
+        // 3. CaptureTiles with strip_runtime_noise=false keeps blood, laser, and corgi;
+        //    with strip_runtime_noise=true keeps only the table, turf, and area.
+        let (st_dbg, cap_dbg) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::CaptureTiles {
+                x: 3,
+                y: 4,
+                z: 3,
+                width: 1,
+                height: 1,
+                strip_runtime_noise: false,
+            },
+        );
+        assert_eq!(st_dbg, 200, "{cap_dbg}");
+        let dbg_paths: Vec<String> = cap_dbg["tiles"][0]["stack"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["path"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(dbg_paths.contains(&"/obj/structure/table".to_owned()), "{dbg_paths:?}");
+        assert!(dbg_paths.contains(&"/obj/effect/decal/cleanable/blood".to_owned()), "{dbg_paths:?}");
+        assert!(dbg_paths.contains(&"/obj/projectile/laser".to_owned()), "{dbg_paths:?}");
+        assert!(dbg_paths.contains(&"/mob/living/simple_animal/corgi".to_owned()), "{dbg_paths:?}");
+
+        let (st_clean, cap_clean) = handle_mapping_cmd(
+            &mut vm,
+            &mut mapping,
+            &mut conns,
+            &mctx,
+            MappingCmd::CaptureTiles {
+                x: 3,
+                y: 4,
+                z: 3,
+                width: 1,
+                height: 1,
+                strip_runtime_noise: true,
+            },
+        );
+        assert_eq!(st_clean, 200, "{cap_clean}");
+        let clean_paths: Vec<String> = cap_clean["tiles"][0]["stack"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["path"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(clean_paths.contains(&"/obj/structure/table".to_owned()), "{clean_paths:?}");
+        assert!(!clean_paths.contains(&"/obj/effect/decal/cleanable/blood".to_owned()), "{clean_paths:?}");
+        assert!(!clean_paths.contains(&"/obj/projectile/laser".to_owned()), "{clean_paths:?}");
+        assert!(!clean_paths.contains(&"/mob/living/simple_animal/corgi".to_owned()), "{clean_paths:?}");
     }
 }

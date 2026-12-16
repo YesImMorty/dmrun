@@ -387,3 +387,39 @@ test("atlas evicts by decoded pixels and avoids reloading victims until the view
   atlas.dispose();
   assert.deepEqual(evicted.map(x => x.path), ["one.dmi", "two.dmi"]);
 });
+
+test("MapDocument.createLiveSnapshot creates an export-only virtual doc with live Z/origin metadata", () => {
+  const tiles = [
+    [{ kind: "turf", path: "/turf/open/floor/plating", vars: [] }, { kind: "area", path: "/area/ruin/space/buoy", vars: [] }],
+    [{ kind: "turf", path: "/turf/open/space", vars: [] }, { kind: "area", path: "/area/space", vars: [] }],
+    [{ kind: "turf", path: "/turf/closed/wall", vars: [] }, { kind: "area", path: "/area/ruin/space/buoy", vars: [] }],
+    null,
+  ];
+  const snap = MapDocument.createLiveSnapshot({
+    width: 2,
+    height: 2,
+    liveZ: 5,
+    liveOriginX: 40,
+    liveOriginY: 120,
+    title: "Live-Z5-Lavaland",
+    zLabel: "Z5 · Lavaland",
+    tiles,
+  });
+  assert.equal(snap.isLiveSnapshot, true);
+  assert.equal(snap.path, null);
+  assert.equal(snap.sha256, null);
+  assert.equal(snap.liveZ, 5);
+  assert.equal(snap.liveOriginX, 40);
+  assert.equal(snap.liveOriginY, 120);
+  assert.equal(snap.dirty, false);
+  assert.equal(snap.getStack(1, 1)[0].path, "/turf/open/floor/plating");
+  // Null tile falls back safely to space turf + area
+  assert.equal(snap.getStack(2, 2)[0].path, "/turf/open/space");
+  // Mutating a tile marks it dirty and serializes cleanly as TGM
+  snap.setTileStack(1, 1, [{ kind: "turf", path: "/turf/open/floor/iron", vars: [] }, { kind: "area", path: "/area/ruin/space/buoy", vars: [] }]);
+  assert.equal(snap.dirty, true);
+  assert.equal(snap.totalChangedTiles, 1);
+  const tgm = snap.serializeTgm();
+  assert.match(tgm, /\/turf\/open\/floor\/iron/);
+  assert.match(tgm, /\/area\/ruin\/space\/buoy/);
+});

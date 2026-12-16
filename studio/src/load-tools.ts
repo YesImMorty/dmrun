@@ -16,12 +16,15 @@ type Tools = Record<ToolView, (ctx: Context) => void> & {
 };
 export type WorkbenchScript = HTMLScriptElement & { services: typeof services; tools?: Tools };
 
+declare const __TOOLS_ASSET_VER__: string | undefined;
+
 let pending: Promise<Tools> | undefined;
 export function loadTools() {
   return pending ??= new Promise<Tools>((resolve, reject) => {
     const s = document.createElement("script") as WorkbenchScript;
     s.services = services;
-    s.src = withBridgeToken("./tools.js");
+    const ver = typeof __TOOLS_ASSET_VER__ === "string" && __TOOLS_ASSET_VER__ ? `?v=${__TOOLS_ASSET_VER__}` : "";
+    s.src = withBridgeToken(`./tools.js${ver}`);
     s.onload = s.onerror = () => {
       s.remove();
       if (s.tools) resolve(s.tools);

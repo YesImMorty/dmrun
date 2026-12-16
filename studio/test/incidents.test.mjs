@@ -22,7 +22,7 @@ async function studio(ctx, view, respond) {
   document.head.append = node => {
     append(node);
     if (node.tagName === "SCRIPT") {
-      assert.equal(node.src, "http://localhost/tools.js");
+      assert.match(node.src, /^http:\/\/localhost\/tools\.js(\?v=[0-9a-f]+)?$/);
       Object.defineProperty(document, "currentScript", { configurable: true, value: node });
       window.eval(tools);
       delete document.currentScript;

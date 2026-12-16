@@ -1842,3 +1842,61 @@ fn studio_self_update_detects_staged_binary_idle_and_owner_restart() {
     assert_eq!(resp["restarting"], true);
     assert!(studio2.restart_requested());
 }
+
+#[test]
+fn workspace_readonly_blocks_atelier_disk_writes_and_reports_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let web_dir = tmp.path().join("web");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(web_dir.join("index.html"), "<!doctype html>").unwrap();
+    let map_path = ws.join("station.dmm");
+    let orig = "\"a\" = (/turf/open/space,/area/space)\n(1,1,1) = {\"\na\n\"}\n";
+    fs::write(&map_path, orig).unwrap();
+
+    let studio = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("data"),
+        workspace_root: ws.clone(),
+        workspace_readonly: true,
+        web_dir,
+        token: Some("ro-secret".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", studio.base_url());
+    let tok = Some("ro-secret");
+
+    // 1. /studio/info advertises workspace_readonly = true.
+    let (st, info) = http_json("GET", &format!("{api}/studio/info"), tok, &[], None);
+    assert_eq!(st, 200, "{info}");
+    assert_eq!(info["info"]["workspace_readonly"], true);
+
+    // 2. Read-only DMM list/map still works.
+    let (st, list) = http_json("GET", &format!("{api}/atelier/dmm/list"), tok, &[], None);
+    assert_eq!(st, 200, "{list}");
+
+    // 3. Disk-writing routes are blocked with 403 + workspace_readonly code.
+    let (st, save_resp) = http_json(
+        "POST",
+        &format!("{api}/atelier/dmm/save"),
+        tok,
+        &[],
+        Some(&json!({ "path": "station.dmm", "sha256": "00", "edits": [] })),
+    );
+    assert_eq!(st, 403, "{save_resp}");
+    assert_eq!(save_resp["code"], "workspace_readonly");
+
+    let (st, create_resp) = http_json(
+        "POST",
+        &format!("{api}/atelier/dmm/create"),
+        tok,
+        &[],
+        Some(&json!({ "path": "new.dmm", "width": 4, "height": 4 })),
+    );
+    assert_eq!(st, 403, "{create_resp}");
+    assert_eq!(create_resp["code"], "workspace_readonly");
+    assert!(!ws.join("new.dmm").exists());
+    assert_eq!(fs::read_to_string(&map_path).unwrap(), orig);
+}

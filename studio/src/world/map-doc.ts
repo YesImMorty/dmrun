@@ -520,6 +520,13 @@ export class MapDocument implements MapRenderSource {
   zNames?: Map<number, string>;
   displayTitle?: string;
   suggestedSavePath?: string;
+  /** True when created from a live-server capture (export-only, never overwrites workspace disk). */
+  isLiveSnapshot = false;
+  /** Actual 1-based live server Z-level captured by this virtual snapshot. */
+  liveZ?: number;
+  /** 1-based live server X/Y origin corresponding to local tile (1, 1) of this snapshot. */
+  liveOriginX = 1;
+  liveOriginY = 1;
   revision = 1;
   savedRevision = 1;
 
@@ -570,6 +577,46 @@ export class MapDocument implements MapRenderSource {
       doc.originals.set(zl, tiles);
       doc.diffByZ.set(zl, new Set<number>());
     }
+    doc.diffTiles = doc.diffByZ.get(1)!;
+    doc.dirtyAll = true;
+    return doc;
+  }
+
+  static createLiveSnapshot(opts: {
+    width: number;
+    height: number;
+    liveZ: number;
+    liveOriginX?: number;
+    liveOriginY?: number;
+    title: string;
+    zLabel?: string;
+    tiles: (PrefabDto[] | null)[];
+  }): MapDocument {
+    const w = Math.max(1, Math.floor(opts.width));
+    const h = Math.max(1, Math.floor(opts.height));
+    checkMapSize(w, h, 1);
+    const doc = new MapDocument(w, h, 1, [1]);
+    doc.path = null;
+    doc.sha256 = null;
+    doc.isLiveSnapshot = true;
+    doc.liveZ = Math.max(1, Math.floor(opts.liveZ));
+    doc.liveOriginX = Math.max(1, Math.floor(opts.liveOriginX ?? 1));
+    doc.liveOriginY = Math.max(1, Math.floor(opts.liveOriginY ?? 1));
+    doc.displayTitle = opts.title;
+    doc.zNames = new Map([[1, opts.zLabel || `Live Z${doc.liveZ}`]]);
+    const size = w * h;
+    const spaceTile: PrefabDto[] = [makePrefab("/turf/open/space"), makePrefab("/area/space")];
+    const current = new Array<PrefabDto[] | null>(size);
+    const baseline = new Array<PrefabDto[] | null>(size);
+    for (let i = 0; i < size; i++) {
+      const stack = opts.tiles[i];
+      const safe = stack && stack.length > 0 ? stack.map(clonePrefab) : spaceTile;
+      current[i] = safe;
+      baseline[i] = safe;
+    }
+    doc.layers.set(1, current);
+    doc.originals.set(1, baseline);
+    doc.diffByZ.set(1, new Set<number>());
     doc.diffTiles = doc.diffByZ.get(1)!;
     doc.dirtyAll = true;
     return doc;

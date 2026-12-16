@@ -97,6 +97,7 @@ pub struct StudioConfig {
     pub http_port: u16,
     pub data_dir: PathBuf,
     pub workspace_root: PathBuf,
+    pub workspace_readonly: bool,
     pub web_dir: PathBuf,
     pub token: Option<String>,
     pub no_auth: bool,
@@ -112,6 +113,7 @@ impl Default for StudioConfig {
             http_port: 8400,
             data_dir: PathBuf::from("data/dmrun-studio"),
             workspace_root: PathBuf::from("."),
+            workspace_readonly: false,
             web_dir: PathBuf::from("studio/dist"),
             token: None,
             no_auth: false,
@@ -129,6 +131,7 @@ impl fmt::Debug for StudioConfig {
             .field("http_port", &self.http_port)
             .field("data_dir", &self.data_dir)
             .field("workspace_root", &self.workspace_root)
+            .field("workspace_readonly", &self.workspace_readonly)
             .field("web_dir", &self.web_dir)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("no_auth", &self.no_auth)
