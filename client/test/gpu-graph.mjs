@@ -518,8 +518,10 @@ test('cold atlas uploads are budgeted across frames and warm atlases stay availa
 test('large atlas cells reuse regions until eviction and distinguish raw replacements and cell sizes', t => {
   class Atlas { naturalWidth = 1024; naturalHeight = 512; }
   const previous = globalThis.HTMLImageElement;
+  const previousNow = performance.now;
   globalThis.HTMLImageElement = Atlas;
-  t.after(() => { globalThis.HTMLImageElement = previous; });
+  performance.now = () => 1000;
+  t.after(() => { globalThis.HTMLImageElement = previous; performance.now = previousNow; });
   const gpu = backend(), textures = new GLTextures(gpu, 2 * 32 * 32 * 4);
   const image = new Atlas();
   const raw = { width:1024, height:512, data:new Uint8Array(1024 * 512 * 4) };
@@ -544,8 +546,10 @@ test('large atlas cells reuse regions until eviction and distinguish raw replace
 test('stationary entry and warp upload a cold scene in one frame while walking stays bounded', t => {
   class Atlas { naturalWidth = 32; naturalHeight = 32; }
   const previous = globalThis.HTMLImageElement;
+  const previousNow = performance.now;
   globalThis.HTMLImageElement = Atlas;
-  t.after(() => { globalThis.HTMLImageElement = previous; });
+  performance.now = () => 1000;
+  t.after(() => { globalThis.HTMLImageElement = previous; performance.now = previousNow; });
   const gpu = backend(), textures = new GLTextures(gpu);
   const prefetch = new SceneAtlasPrefetch();
   const metadata = { w: 32, h: 32, cols: 1, states: {} };

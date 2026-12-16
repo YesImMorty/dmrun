@@ -103,6 +103,7 @@ try {
   await banner.waitFor();
   await page.locator('.fleet-card').first().waitFor();
   if (output) await page.screenshot({ path: resolve(output, 'studio-demo.png') });
+  assert.equal(loads, 1);
   state = 'legacy';
   await banner.locator('button').click();
   await page.locator('.topbar .badge.ok').waitFor();
@@ -129,6 +130,7 @@ try {
   assert.equal(await banner.isVisible(), false);
   assert.equal(await page.locator('.fleet-card').count(), 0);
   state = 'online';
+  loads = 0;
   await page.setViewportSize({ width: 1366, height: 874 });
   await page.goto(origin + '/?lang=zh-Hans#operator');
   await page.locator('.window').first().waitFor();

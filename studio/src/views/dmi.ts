@@ -1,11 +1,10 @@
 import { studioPath } from "../paths.ts";
+import { blankState, demoImage } from "../demo-atelier";
 import {
   action,
   api,
-  blankState,
   btn,
   buildAtelierImageUrl,
-  demoImage,
   el,
   field,
   form,
