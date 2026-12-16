@@ -4,10 +4,14 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const ROLLING_MAX_BYTES: usize = 32 << 20;
+const ROLLING_MAX_MS: u64 = 180_000;
+const FULL_SESSION_MAX_BYTES: usize = 256 << 20;
 
 pub fn directory() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()
@@ -27,6 +31,43 @@ pub fn list() -> Vec<String> {
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     files
+}
+
+/// Safely delete a local `.dmrec` archive inside `dir` (rejects path traversal and non-`.dmrec` files).
+pub fn delete_in_dir(dir: &Path, raw_path: &str) -> Result<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty replay path".into());
+    }
+    let canon_dir = std::fs::canonicalize(dir)?;
+    let candidate = Path::new(trimmed);
+    let target = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canon_dir.join(candidate)
+    };
+    let canon_target = std::fs::canonicalize(&target)?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err("Replay path is outside the local replays directory".into());
+    }
+    if !canon_target.is_file() {
+        return Err("Replay path is not a regular file".into());
+    }
+    let is_dmrec = canon_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dmrec"));
+    if !is_dmrec {
+        return Err("Only .dmrec replay files can be deleted".into());
+    }
+    std::fs::remove_file(&canon_target)?;
+    Ok(canon_target)
+}
+
+/// Safely delete a local `.dmrec` replay inside [`directory()`].
+pub fn delete(raw_path: &str) -> Result<PathBuf> {
+    let dir = directory()?;
+    delete_in_dir(&dir, raw_path)
 }
 
 // Record self-contained snapshots after dictionary expansion. A ring eviction
@@ -103,6 +144,7 @@ pub struct Recorder {
     ring: VecDeque<Record>,
     bytes: usize,
     last_stat_key: String,
+    full_session: bool,
 }
 /// Detect raw URL-encoded or JSON TGUI/statbrowser IPC messages so they never
 /// pollute replay chat (neither when recording nor when replaying older archives).
@@ -226,6 +268,21 @@ pub(crate) fn extract_replay_stat_snapshot(control: Option<&str>, text: &str) ->
 }
 
 impl Recorder {
+    pub fn new_full_session() -> Self {
+        Self {
+            full_session: true,
+            ..Self::default()
+        }
+    }
+    pub fn set_full_session(&mut self, full: bool) {
+        self.full_session = full;
+    }
+    pub fn is_full_session(&self) -> bool {
+        self.full_session
+    }
+    pub fn has_recorded_view(&self) -> bool {
+        self.ring.iter().any(|r| r.kind.starts_with("pov_"))
+    }
     fn push_value(&mut self, ms: u64, kind: &'static str, value: &Value) -> Result<()> {
         let raw = serde_json::to_vec(value)?;
         if raw.len() > 48 << 20 {
@@ -292,9 +349,14 @@ impl Recorder {
         self.push_value(ms, kind, &value)
     }
     fn trim(&mut self, now: u64) {
+        let max_bytes = if self.full_session {
+            FULL_SESSION_MAX_BYTES
+        } else {
+            ROLLING_MAX_BYTES
+        };
         while self.ring.front().is_some_and(|f| {
-            self.bytes > 32 << 20
-                || now.saturating_sub(f.ms) > 180000
+            self.bytes > max_bytes
+                || (!self.full_session && now.saturating_sub(f.ms) > ROLLING_MAX_MS)
                 || !f.kind.starts_with("pov_")
         }) {
             self.bytes -= self.ring.pop_front().unwrap().cost();
@@ -369,18 +431,28 @@ impl Recorder {
         });
         archive::encode_stream(&header, archive::POV_SINGLE_VIEW, groups)
     }
-    pub fn save(&mut self, now: u64, base: Option<String>) -> Result<String> {
+    pub fn save_with_prefix(
+        &mut self,
+        now: u64,
+        base: Option<String>,
+        prefix: &str,
+    ) -> Result<String> {
         let data = self.encode(now, base)?;
         let dir = directory()?;
         std::fs::create_dir_all(&dir)?;
+        let clean_prefix = if prefix.is_empty() { "clip" } else { prefix };
         let path = dir.join(format!(
-            "clip-{}.dmrec",
+            "{clean_prefix}-{}.dmrec",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
         ));
         let mut f = std::fs::File::create_new(&path)?;
         f.write_all(&data)?;
         f.sync_all()?;
         Ok(path.to_string_lossy().into_owned())
+    }
+    pub fn save(&mut self, now: u64, base: Option<String>) -> Result<String> {
+        let prefix = if self.full_session { "session" } else { "clip" };
+        self.save_with_prefix(now, base, prefix)
     }
 }
 
@@ -417,5 +489,59 @@ mod tests {
             extract_replay_chat_messages(Some("outputwindow.output"), "<b>Welcome</b>"),
             vec!["<b>Welcome</b>".to_string()]
         );
+    }
+
+    #[test]
+    fn delete_in_dir_allows_only_dmrec_inside_replays_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "dmrun-replay-del-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let replays_dir = base.join("replays");
+        std::fs::create_dir_all(&replays_dir).unwrap();
+        let valid = replays_dir.join("session-123.dmrec");
+        let non_dmrec = replays_dir.join("notes.txt");
+        let outside = base.join("outside.dmrec");
+        std::fs::write(&valid, b"ok").unwrap();
+        std::fs::write(&non_dmrec, b"nope").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+
+        assert!(delete_in_dir(&replays_dir, non_dmrec.to_str().unwrap()).is_err());
+        assert!(delete_in_dir(&replays_dir, outside.to_str().unwrap()).is_err());
+        assert!(delete_in_dir(&replays_dir, "../outside.dmrec").is_err());
+        assert!(outside.exists());
+        assert!(non_dmrec.exists());
+
+        let deleted = delete_in_dir(&replays_dir, valid.to_str().unwrap()).unwrap();
+        assert_eq!(deleted.file_name().unwrap(), "session-123.dmrec");
+        assert!(!valid.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn full_session_recorder_retains_frames_beyond_rolling_three_minute_window() {
+        use crate::protocol::ViewAppearances;
+        let v1 = ViewAppearances::new()
+            .decode_view_json(&json!({"t":"view","atoms":[],"screen":[],"wt":1.0,"cx":10,"cy":10}))
+            .unwrap();
+        let v2 = ViewAppearances::new()
+            .decode_view_json(&json!({"t":"view","atoms":[],"screen":[],"wt":500.0,"cx":12,"cy":10}))
+            .unwrap();
+
+        let mut rolling = Recorder::default();
+        rolling.push(0, &SessionEvent::View(Box::new(v1.clone()))).unwrap();
+        rolling.push(300_000, &SessionEvent::View(Box::new(v2.clone()))).unwrap();
+        assert_eq!(rolling.ring.len(), 1, "rolling clip should evict frames >180s old");
+
+        let mut full = Recorder::new_full_session();
+        full.push(0, &SessionEvent::View(Box::new(v1))).unwrap();
+        full.push(300_000, &SessionEvent::View(Box::new(v2))).unwrap();
+        assert_eq!(full.ring.len(), 2, "full-session recorder should keep full round beyond 180s");
+        assert!(full.has_recorded_view());
     }
 }

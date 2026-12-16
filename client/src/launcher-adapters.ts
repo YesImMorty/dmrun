@@ -45,12 +45,20 @@ export class NativeLauncherAdapter implements LauncherHostAdapter {
 
   async listReplays(address='') {
     this.act('list_local_replays');
-    this.act('fetch_server_replays',{address});
+    const trimmed = address.trim();
+    if (trimmed) this.act('fetch_server_replays',{address:trimmed});
   }
   openReplay(source?:File|string, assetBase?:string) {
-    const path = typeof source==='string' ? source : (source as (File & {path?:string}) | undefined)?.path;
-    const payload=/^https?:/.test(path ?? '') ? {url:path} : {path};
-    this.act('open_replay_file',path ? {...payload,...(assetBase && {asset_base_url:assetBase})} : undefined);
+    const raw = typeof source==='string' ? source.trim() : (source as (File & {path?:string}) | undefined)?.path?.trim();
+    const payload=/^https?:/.test(raw ?? '') ? {url:raw} : {path:raw};
+    this.act('open_replay_file',raw ? {...payload,...(assetBase && {asset_base_url:assetBase})} : (assetBase ? {asset_base_url:assetBase} : undefined));
+  }
+  deleteReplay(path:string) {
+    const trimmed = path.trim();
+    if (trimmed) this.act('delete_local_replay', { path: trimmed });
+  }
+  openReplayDir() {
+    this.act('open_replays_dir');
   }
 
   private act(action: NativeActionKind, payload?: Record<string, unknown>): void {

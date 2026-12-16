@@ -1199,7 +1199,10 @@ impl LinuxGtkOverlayHost {
 
         let handle_timer = self.handle.clone();
         let driver_timer = Rc::clone(&driver);
-        gtk::glib::timeout_add_local_full(poll_interval, gtk::glib::Priority::LOW, move || {
+        gtk::glib::timeout_add_local_full(
+            poll_interval,
+            gtk::glib::Priority::DEFAULT_IDLE,
+            move || {
             if handle_timer.is_quit_requested() {
                 if let Ok(mut d) = driver_timer.try_borrow_mut() {
                     d.stopped = true;

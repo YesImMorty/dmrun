@@ -3521,7 +3521,7 @@ function refreshInputMode() {
   const active = document.activeElement;
   const mapOnlyPopup = !!active?.closest?.('.win[data-map-only="1"]') &&
     !active.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), iframe');
-  const inputMode: InputMode = document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open') ? 'window'
+  const inputMode: InputMode = document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused') ? 'window'
     : active?.closest('#cmd, #chat-pane iframe') ? 'chat'
     : !mapOnlyPopup && active?.closest('iframe, .win, .modal, [data-shell-control]') ? 'window' : mapInputMode;
   const pill = $('input-mode');
@@ -4546,7 +4546,7 @@ function setupPlayerControls() {
   document.addEventListener('keydown', e => {
     if (e.key !== 'Tab' || !banner?.action || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
         e.defaultPrevented || isCompositionKey(e) || (e.target !== $('view') && e.target !== document.body) ||
-        document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open')) return;
+        document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) return;
     e.preventDefault();
     $('toast-action').focus();
   });
@@ -4588,7 +4588,7 @@ function setupPlayerControls() {
       diagnostics.id = 'game-diagnostics';
       sections.telemetry!.push(diagnostics);
       gameOverlay = new SettingsOverlay({
-        mount: document.body, isNative: false, locale,
+        mount: document.body, isNative: false, allowFloating: true, locale,
         webGame(section, card) {
           const rows = sections[section];
           if (!rows || !rows.length || rows[0].parentElement === card) return;

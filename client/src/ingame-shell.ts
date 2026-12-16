@@ -103,7 +103,7 @@ function encodeWinsetParams(params: Record<string, string>): string {
     .join(';');
 }
 
-const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
+const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
 export interface InGameHostAdapter {
   readonly doc: Document;
   readonly native: boolean;

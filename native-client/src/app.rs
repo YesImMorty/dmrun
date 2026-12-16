@@ -951,6 +951,42 @@ pub fn compute_optimal_output_dims(
     (out_w, out_h)
 }
 
+/// Skip GPU rendering on Linux GTK when the compositor's frame clock has previously ticked
+/// (`saw_vsync`) and has now paused (`!from_vsync`) while the window is unfocused (e.g. on an
+/// inactive Wayland workspace, occluded, or minimized). Network, chat, audio, and replay capture
+/// still run on the fallback timer with 0% GPU usage until the compositor resumes frame callbacks.
+#[cfg_attr(not(all(target_os = "linux", feature = "webview")), allow(dead_code))]
+pub(crate) fn should_skip_occluded_linux_gtk_render(
+    saw_vsync: bool,
+    from_vsync: bool,
+    window_focused: bool,
+) -> bool {
+    saw_vsync && !from_vsync && !window_focused
+}
+
+/// Choose the GPU->CPU readback resolution for Linux GTK Cairo presentation.
+///
+/// When pixel-art AA, CAS sharpening, and blur zoom are all off, `fs_present_stage` is a pure
+/// nearest-neighbor copy; reading back at the logical/offscreen `target_dims` (e.g. `480x480`)
+/// and letting Cairo scale with `Filter::Nearest` produces identical pixels with ~10x less GPU
+/// fillrate, PCIe/RAM readback, and CPU memcpy bandwidth on high-DPI / 165 Hz displays.
+#[cfg_attr(not(all(target_os = "linux", feature = "webview")), allow(dead_code))]
+pub(crate) fn compute_linux_gtk_present_size(
+    stage_phys: Option<[u32; 2]>,
+    target_dims: [u32; 2],
+    settings: &crate::render::RenderSettings,
+    zoom_mode: crate::scene::ZoomMode,
+) -> [u32; 2] {
+    let needs_display_res = settings.anti_aliasing.enabled()
+        || settings.sharpening > 0.0
+        || zoom_mode == crate::scene::ZoomMode::Blur;
+    if needs_display_res {
+        stage_phys.unwrap_or(target_dims)
+    } else {
+        target_dims
+    }
+}
+
 /// Phase-locked frame pacing decision for the Linux GTK3 + WebKitGTK overlay host.
 ///
 /// Prevents the 8 ms software timer vs 16.67 ms (`max_fps = 60`) beat-frequency judder
@@ -1796,6 +1832,10 @@ impl DmrunApp {
     }
 
     pub fn run(launch_opts: LaunchOptions) -> Result<(), String> {
+        // Prepare discrete Vulkan ICD visibility on Linux hybrid-GPU hosts BEFORE spawning
+        // any background threads or loading libvulkan.
+        let initial_gpu_pref = AppConfig::load_default().render.gpu_preference;
+        GpuContext::ensure_linux_discrete_vulkan_icd(gpu_name(initial_gpu_pref));
         cleanup_stale_update_artifacts_async();
         if launch_opts.register_protocol {
             let exe = std::env::current_exe()
@@ -3030,6 +3070,13 @@ impl DmrunApp {
         }
         self.active_endpoint = Some(endpoint);
         self.ws = Some(handle);
+        if self.config.auto_save_replay_on_exit
+            && self.replay.playback.is_none()
+            && !self.is_automated_run()
+        {
+            self.replay.record_with_mode(true, true);
+            self.replay_reply(serde_json::json!({}));
+        }
         self.screen = AppScreen::Workspace;
         self.swapchain_dirty = true;
         self.static_present_count = 0;
@@ -3702,9 +3749,11 @@ impl DmrunApp {
     }
 
     fn reset_round_state(&mut self) {
+        self.auto_save_session_replay_if_enabled();
         if self.replay.recording() {
+            let full = self.config.auto_save_replay_on_exit || self.replay.is_full_session();
             self.replay.record(false);
-            self.replay.record(true);
+            self.replay.record_with_mode(true, full);
         }
         self.pending_round_reset = true;
         self.pending_reconnect = false;
@@ -3750,6 +3799,7 @@ impl DmrunApp {
     }
 
     fn disconnect_inner(&mut self, send_launcher_mode: bool) {
+        self.auto_save_session_replay_if_enabled();
         self.replay.playback = None;
         self.replay.status = serde_json::Value::Null;
         self.retry_at = None;
@@ -4883,6 +4933,8 @@ impl DmrunApp {
                 UiBridgeEvent::NativeAction { action, payload } => match action.as_str() {
                     "list_local_replays"
                     | "open_replay_file"
+                    | "open_replays_dir"
+                    | "delete_local_replay"
                     | "fetch_server_replays"
                     | "replay_control"
                     | "save_pov_clip"
@@ -11009,6 +11061,65 @@ mod tests {
             t0,
             &mut next_v
         ));
+    }
+
+    #[test]
+    fn linux_gtk_skips_occluded_background_renders_and_avoids_redundant_upscaled_readback() {
+        // Inactive Wayland workspace (frame clock previously ticked, now paused, unfocused) -> skip GPU render.
+        assert!(should_skip_occluded_linux_gtk_render(true, false, false));
+        // Visible on active workspace (frame clock ticking) -> render even if unfocused.
+        assert!(!should_skip_occluded_linux_gtk_render(true, true, false));
+        assert!(!should_skip_occluded_linux_gtk_render(true, true, true));
+        // Focused fallback or never-saw-vsync (e.g. headless/Xvfb) -> keep rendering.
+        assert!(!should_skip_occluded_linux_gtk_render(true, false, true));
+        assert!(!should_skip_occluded_linux_gtk_render(false, false, false));
+
+        // Pixel-sharp / no-AA / no-CAS / non-blur -> read back at native offscreen dims (e.g. 480x480),
+        // letting Cairo Nearest scale to physical stage rect without 12x GPU->CPU bandwidth waste.
+        let mut settings = crate::render::RenderSettings::default();
+        settings.anti_aliasing = crate::render::AntiAliasing::Off;
+        settings.sharpening = 0.0;
+        assert_eq!(
+            compute_linux_gtk_present_size(
+                Some([1800, 1500]),
+                [480, 480],
+                &settings,
+                crate::scene::ZoomMode::Normal,
+            ),
+            [480, 480]
+        );
+        // When AA, CAS sharpening, or Blur zoom is active, present at display stage dims.
+        settings.sharpening = 0.35;
+        assert_eq!(
+            compute_linux_gtk_present_size(
+                Some([1800, 1500]),
+                [480, 480],
+                &settings,
+                crate::scene::ZoomMode::Normal,
+            ),
+            [1800, 1500]
+        );
+        settings.sharpening = 0.0;
+        settings.anti_aliasing = crate::render::AntiAliasing::Smaa;
+        assert_eq!(
+            compute_linux_gtk_present_size(
+                Some([1800, 1500]),
+                [480, 480],
+                &settings,
+                crate::scene::ZoomMode::Normal,
+            ),
+            [1800, 1500]
+        );
+        settings.anti_aliasing = crate::render::AntiAliasing::Off;
+        assert_eq!(
+            compute_linux_gtk_present_size(
+                Some([1800, 1500]),
+                [480, 480],
+                &settings,
+                crate::scene::ZoomMode::Blur,
+            ),
+            [1800, 1500]
+        );
     }
 
     #[test]

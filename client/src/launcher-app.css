@@ -3057,6 +3057,18 @@ button.dm-lbar-ver:hover {
   border-radius:12px; background:var(--panel); cursor:pointer; font:inherit;
 }
 .dm-replay-drop {justify-content:center; min-height:132px; border-style:dashed; color:var(--accent)}
-.dm-replay-refresh {width:auto; margin:20px 0; padding:9px 14px}
+.dm-replay-actions {display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:14px 0 18px}
+.dm-replay-refresh {width:auto; margin:0; padding:9px 14px}
+.dm-replay-item {display:flex; align-items:stretch; gap:8px; margin:8px 0}
+.dm-replay-item .dm-replay-row {flex:1 1 auto; width:auto; margin:0; min-width:0}
+.dm-replay-del {
+  flex:none; padding:0 14px; border:1px solid var(--line-2); border-radius:12px;
+  background:var(--panel); color:var(--muted); cursor:pointer; font:inherit; font-size:12.5px;
+  white-space:nowrap; transition:border-color .14s ease, color .14s ease, background .14s ease;
+}
+.dm-replay-del:hover {border-color:var(--bad, #ef4444); color:var(--bad, #ef4444)}
+.dm-replay-del.confirming {
+  border-color:var(--bad, #ef4444); background:rgb(239 68 68 / .14); color:var(--bad, #ef4444); font-weight:650;
+}
 .dm-replay-row span {color:var(--muted);font-variant-numeric:tabular-nums}
 :is(.dm-replay-drop,.dm-replay-row,.dm-replay-refresh):hover {border-color:var(--accent)}

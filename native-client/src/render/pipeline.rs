@@ -492,6 +492,114 @@ impl GpuContext {
         )
     }
 
+    /// Merge discrete GPU Vulkan ICD manifest(s) ahead of an iGPU-only `VK_DRIVER_FILES` /
+    /// `VK_ICD_FILENAMES` list while preserving all existing entries as fallback.
+    ///
+    /// Returns `Some(updated_list)` only when an explicit ICD list was present, did not already
+    /// reference a discrete ICD, `gpu_preference` is not `"low_power"`, `keep_env` is `false`,
+    /// and at least one candidate discrete ICD path exists.
+    pub fn merge_linux_discrete_vulkan_icd(
+        current: Option<&str>,
+        existing_discrete_icds: &[&str],
+        gpu_preference: &str,
+        keep_env: bool,
+    ) -> Option<String> {
+        if keep_env || gpu_preference.trim().eq_ignore_ascii_case("low_power") {
+            return None;
+        }
+        let raw = current?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let entries: Vec<&str> = raw.split(':').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if entries.is_empty() {
+            return None;
+        }
+        let has_discrete_icd = entries.iter().any(|entry| {
+            let lower = entry.to_ascii_lowercase();
+            lower.contains("nvidia_icd") || lower.contains("amd_icd")
+        });
+        if has_discrete_icd {
+            return None;
+        }
+        let mut prefix: Vec<&str> = Vec::new();
+        for cand in existing_discrete_icds {
+            let c = cand.trim();
+            if !c.is_empty() && !entries.contains(&c) && !prefix.contains(&c) {
+                prefix.push(c);
+            }
+        }
+        if prefix.is_empty() {
+            return None;
+        }
+        prefix.extend(entries);
+        Some(prefix.join(":"))
+    }
+
+    /// On Linux hybrid-GPU desktops (e.g. NixOS Wayland PRIME offload where the session exports
+    /// `VK_DRIVER_FILES=.../intel_icd.x86_64.json` to keep desktop apps on the iGPU), prepend
+    /// the host's discrete NVIDIA Vulkan ICD before `wgpu::Instance::new()` loads `libvulkan`
+    /// while leaving `__EGL_VENDOR_LIBRARY_FILENAMES` untouched for GTK3/WebKitGTK stability.
+    ///
+    /// Set `DMRUN_KEEP_VK_DRIVER_FILES=1` or choose `gpu_preference = "low_power"` to opt out.
+    #[cfg(target_os = "linux")]
+    pub fn ensure_linux_discrete_vulkan_icd(gpu_preference: &str) {
+        let keep_env = std::env::var("DMRUN_KEEP_VK_DRIVER_FILES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        if keep_env || gpu_preference.trim().eq_ignore_ascii_case("low_power") {
+            return;
+        }
+        for key in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
+            let Ok(current) = std::env::var(key) else {
+                continue;
+            };
+            if current.trim().is_empty() {
+                continue;
+            }
+            let mut candidate_paths: Vec<String> = Vec::new();
+            for entry in current.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(parent) = std::path::Path::new(entry).parent() {
+                    for name in ["nvidia_icd.json", "nvidia_icd.x86_64.json"] {
+                        let p = parent.join(name);
+                        if p.is_file() {
+                            candidate_paths.push(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            for std_path in [
+                "/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json",
+                "/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+                "/usr/share/vulkan/icd.d/nvidia_icd.json",
+                "/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+                "/etc/vulkan/icd.d/nvidia_icd.json",
+            ] {
+                if std::path::Path::new(std_path).is_file() {
+                    candidate_paths.push(std_path.to_string());
+                }
+            }
+            let cand_refs: Vec<&str> = candidate_paths.iter().map(String::as_str).collect();
+            if let Some(updated) = Self::merge_linux_discrete_vulkan_icd(
+                Some(&current),
+                &cand_refs,
+                gpu_preference,
+                keep_env,
+            ) {
+                tracing::info!(
+                    "Hybrid-GPU Linux detected: prepending discrete Vulkan ICD to {key} so wgpu can select dGPU ({updated})"
+                );
+                // SAFETY: Called at startup before spawning worker threads (and before libvulkan loads).
+                unsafe {
+                    std::env::set_var(key, &updated);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn ensure_linux_discrete_vulkan_icd(_gpu_preference: &str) {}
+
     /// Create a `wgpu::Instance` restricted to the specified backend mask.
     pub fn create_instance_for_backends(backends: wgpu::Backends) -> wgpu::Instance {
         wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -844,6 +952,7 @@ impl GpuContext {
     where
         W: Into<wgpu::SurfaceTarget<'static>> + Clone,
     {
+        Self::ensure_linux_discrete_vulkan_icd(gpu_preference);
         let configured = Self::configured_backends();
         let primary = configured & wgpu::Backends::PRIMARY;
         let gl = configured & wgpu::Backends::GL;
@@ -928,6 +1037,7 @@ impl GpuContext {
 
     /// Headless initializer honoring `gpu_preference` (`"auto"`, `"discrete"`, `"integrated"`).
     pub fn initialize_headless_with_preference(gpu_preference: &str) -> Result<Self, String> {
+        Self::ensure_linux_discrete_vulkan_icd(gpu_preference);
         let configured = Self::configured_backends();
         let primary = configured & wgpu::Backends::PRIMARY;
         let gl = configured & wgpu::Backends::GL;
@@ -1161,5 +1271,49 @@ mod tests {
         );
         let low_tiers = adapter_fallback_tiers_for_preference(wgpu::Backends::DX12, "low_power");
         assert_eq!(low_tiers[0], AdapterSelectionTier::PrimaryLowPower);
+    }
+
+    #[test]
+    fn linux_discrete_vulkan_icd_prepends_nvidia_while_preserving_intel_fallback() {
+        let intel = "/run/opengl-driver/share/vulkan/icd.d/intel_icd.x86_64.json";
+        let nvidia = "/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json";
+
+        // Default auto / high_performance prepends NVIDIA ahead of Intel fallback.
+        assert_eq!(
+            GpuContext::merge_linux_discrete_vulkan_icd(Some(intel), &[nvidia], "auto", false),
+            Some(format!("{nvidia}:{intel}"))
+        );
+        assert_eq!(
+            GpuContext::merge_linux_discrete_vulkan_icd(
+                Some(intel),
+                &[nvidia, nvidia],
+                "high_performance",
+                false
+            ),
+            Some(format!("{nvidia}:{intel}"))
+        );
+
+        // Explicit low_power, DMRUN_KEEP_VK_DRIVER_FILES=1, unset env, or already-present NVIDIA all no-op.
+        assert_eq!(
+            GpuContext::merge_linux_discrete_vulkan_icd(Some(intel), &[nvidia], "low_power", false),
+            None
+        );
+        assert_eq!(
+            GpuContext::merge_linux_discrete_vulkan_icd(Some(intel), &[nvidia], "auto", true),
+            None
+        );
+        assert_eq!(
+            GpuContext::merge_linux_discrete_vulkan_icd(None, &[nvidia], "auto", false),
+            None
+        );
+        assert_eq!(
+            GpuContext::merge_linux_discrete_vulkan_icd(
+                Some(&format!("{nvidia}:{intel}")),
+                &[nvidia],
+                "auto",
+                false
+            ),
+            None
+        );
     }
 }

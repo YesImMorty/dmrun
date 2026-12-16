@@ -102,6 +102,7 @@ export interface SettingsOverlayState {
   locale: Locale;
   playerName: string;
   preferBinaryView: boolean;
+  autoSaveReplayOnExit: boolean;
   developerMode: boolean;
   render: OverlayRenderSettings;
   audio: OverlayAudioSettings;
@@ -127,6 +128,8 @@ export interface SettingsOverlayOptions {
   doc?: Document;
   mount: HTMLElement;
   isNative: boolean;
+  /** Allow floating play-through mode (draggable panel, click-through backdrop) while in-game. */
+  allowFloating?: boolean;
   /** Game-specific controls stay in the owning host. Absent on the standalone web launcher. */
   webGame?: (section: SettingsSectionFilter, card: HTMLElement) => void;
   locale?: Locale;
@@ -235,7 +238,13 @@ const COPY = {
     tipDirectionalSoundHud: '在画面边缘显示附近重要声源的方位视觉指示器。',
     povRecord: '本地视角录制',
     tipPovRecord: '在本地内存中保留最近 3 分钟（最多 32 MiB）的游戏画面、聊天与状态栏，随时可按快捷键保存回放。',
+    autoSaveReplayOnExit: '退出时自动保存整局录像',
+    tipAutoSaveReplayOnExit: '进入游戏后自动录制完整会话（不限 3 分钟，最多 256 MiB），在回合结束、断开连接或退出时自动保存 .dmrec 录像。',
     savePovClip: '保存回放 (.dmrec) · Alt+F9',
+    floatMode: '悬浮调参',
+    dockMode: '停靠侧栏',
+    tipFloatMode: '切换悬浮调参模式：可拖动设置窗口且不阻挡画面，点击地图即可边玩边调参数。',
+    dragTitleHint: '按住拖动设置窗口（双击复位）',
     smoothCamera: '平滑移动插值',
     tipSmoothCamera: '对角色移动与镜头跟随进行逐帧平滑线性插值，消除按格步进的顿挫感。',
     fogOfWar: '柔和射线光影',
@@ -421,7 +430,13 @@ const COPY = {
     tipDirectionalSoundHud: 'Display visual direction indicators around the viewport for nearby sound cues.',
     povRecord: 'Record Local POV',
     tipPovRecord: 'Keep the last 3 minutes (up to 32 MiB) of gameplay, chat, and status panel on this device for instant clip saving.',
+    autoSaveReplayOnExit: 'Auto-save full replay on exit',
+    tipAutoSaveReplayOnExit: 'Automatically record the full session (no 3-minute trim, up to 256 MiB) and save a .dmrec replay when the round ends or you exit.',
     savePovClip: 'Save Clip (.dmrec) · Alt+F9',
+    floatMode: 'Float & Play',
+    dockMode: 'Dock Panel',
+    tipFloatMode: 'Toggle floating play-through mode: drag the settings window anywhere and click the game map to play while tweaking settings.',
+    dragTitleHint: 'Drag to move settings (double-click to reset)',
     smoothCamera: 'Smooth Movement',
     tipSmoothCamera: 'Smoothly interpolate camera and movement transitions between tile steps for fluid high-FPS motion.',
     fogOfWar: 'Soft Ray Shadows',
@@ -607,7 +622,13 @@ const COPY = {
     tipDirectionalSoundHud: '在畫面邊緣顯示附近重要聲源的方位視覺指示器。',
     povRecord: '本機視角錄製',
     tipPovRecord: '在本機記憶體中保留最近 3 分鐘（最多 32 MiB）的畫面、聊天與狀態欄，隨時可按快捷鍵儲存重播。',
+    autoSaveReplayOnExit: '離開時自動儲存整局錄影',
+    tipAutoSaveReplayOnExit: '連線後自動錄製完整階段（不限 3 分鐘，最多 256 MiB），在回合結束、中斷連線或離開時自動儲存 .dmrec 重播。',
     savePovClip: '儲存重播 (.dmrec) · Alt+F9',
+    floatMode: '懸浮調參',
+    dockMode: '停靠側欄',
+    tipFloatMode: '切換懸浮調參模式：可拖曳設定視窗且不遮擋操作，點擊地圖即可邊玩邊調參數。',
+    dragTitleHint: '按住拖曳設定視窗（雙擊重設位置）',
     smoothCamera: '平滑移動插值',
     tipSmoothCamera: '對角色移動與鏡頭跟隨進行逐影格平滑線性插值，消除按格步進的頓挫感。',
     fogOfWar: '柔和射線光影',
@@ -793,7 +814,13 @@ const COPY = {
     tipDirectionalSoundHud: '周囲の重要な音源の方向を画面端に表示します。',
     povRecord: 'ローカル視点録画',
     tipPovRecord: '直近 3 分間（最大 32 MiB）の映像・チャット・ステータスを端末内に保持します。',
+    autoSaveReplayOnExit: '終了時にセッション全体を自動保存',
+    tipAutoSaveReplayOnExit: '接続中ずっと録画を継続（3 分制限なし・最大 256 MiB）し、ラウンド終了・切断・終了時に .dmrec を自動保存します。',
     savePovClip: 'クリップを保存 (.dmrec) · Alt+F9',
+    floatMode: 'フローティング',
+    dockMode: 'サイド固定',
+    tipFloatMode: 'フローティング表示：設定パネルを移動でき、マップをクリックするとプレイしながら設定を調整できます。',
+    dragTitleHint: 'ドラッグして移動（ダブルクリックで位置を戻す）',
     smoothCamera: '滑らかな移動補間',
     tipSmoothCamera: 'キャラクター移動とカメラ追従をフレーム補間し、高リフレッシュレートでも滑らかに動かします。',
     fogOfWar: 'ソフトレイ影',
@@ -979,7 +1006,13 @@ const COPY = {
     tipDirectionalSoundHud: '주변 주요 소리의 방향을 화면 가장자리에 시각적으로 표시합니다.',
     povRecord: '로컬 POV 녹화',
     tipPovRecord: '최근 3분(최대 32 MiB)의 화면, 채팅, 상태 패널을 이 기기에 임시 보관합니다.',
+    autoSaveReplayOnExit: '종료 시 전체 리플레이 자동 저장',
+    tipAutoSaveReplayOnExit: '접속 중 전체 세션을 자동 녹화(3분 제한 없음, 최대 256 MiB)하고 라운드 종료/연결 해제/종료 시 .dmrec 파일로 저장합니다.',
     savePovClip: '클립 저장 (.dmrec) · Alt+F9',
+    floatMode: '플로팅',
+    dockMode: '사이드 고정',
+    tipFloatMode: '플로팅 모드: 설정 창을 자유롭게 이동하고 게임 화면을 클릭해 플레이하면서 실시간으로 설정을 조정할 수 있습니다.',
+    dragTitleHint: '드래그하여 이동 (더블클릭으로 위치 초기화)',
     smoothCamera: '부드러운 이동 보간',
     tipSmoothCamera: '타일 간 캐릭터 이동과 카메라 전환을 프레임 단위로 부드럽게 보간합니다.',
     fogOfWar: '부드러운 광선 그림자',
@@ -1165,7 +1198,13 @@ const COPY = {
     tipDirectionalSoundHud: 'Показывать визуальные метки направления ближайших источников звука.',
     povRecord: 'Локальная запись POV',
     tipPovRecord: 'Хранить последние 3 минуты (до 32 МиБ) видео, чата и панели статуса на устройстве.',
+    autoSaveReplayOnExit: 'Автосохранение полной записи при выходе',
+    tipAutoSaveReplayOnExit: 'Автоматически записывать всю сессию (без лимита 3 мин, до 256 МиБ) и сохранять .dmrec при завершении раунда или выходе.',
     savePovClip: 'Сохранить клип (.dmrec) · Alt+F9',
+    floatMode: 'Плавающее окно',
+    dockMode: 'Закрепить',
+    tipFloatMode: 'Плавающий режим: перемещайте окно настроек и кликайте по карте, чтобы играть во время настройки.',
+    dragTitleHint: 'Перетащите заголовок (двойной клик — сброс позиции)',
     smoothCamera: 'Плавное движение',
     tipSmoothCamera: 'Плавная покадровая интерполяция шагов и камеры для высокого FPS без рывков по тайлам.',
     fogOfWar: 'Мягкие тени лучами',
@@ -1351,7 +1390,13 @@ const COPY = {
     tipDirectionalSoundHud: 'Muestra indicadores visuales direccionales para sonidos cercanos.',
     povRecord: 'Grabar POV local',
     tipPovRecord: 'Guarda los últimos 3 minutos (hasta 32 MiB) de partida, chat y estado en este dispositivo.',
+    autoSaveReplayOnExit: 'Autoguardar grabación completa al salir',
+    tipAutoSaveReplayOnExit: 'Graba automáticamente toda la sesión (sin límite de 3 min, hasta 256 MiB) y guarda el archivo .dmrec al terminar la ronda o salir.',
     savePovClip: 'Guardar clip (.dmrec) · Alt+F9',
+    floatMode: 'Flotante',
+    dockMode: 'Acoplar',
+    tipFloatMode: 'Modo flotante: arrastra la ventana de ajustes y haz clic en el mapa para jugar mientras ajustas las opciones.',
+    dragTitleHint: 'Arrastra para mover ajustes (doble clic para restablecer)',
     smoothCamera: 'Movimiento suave',
     tipSmoothCamera: 'Interpola suavemente el movimiento y la cámara entre casillas para gran fluidez a altos FPS.',
     fogOfWar: 'Sombras suaves por rayos',
@@ -1451,6 +1496,7 @@ export function defaultSettingsState(locale: Locale = 'zh-Hans'): SettingsOverla
     locale,
     playerName: 'Spaceman',
     preferBinaryView: true,
+    autoSaveReplayOnExit: false,
     developerMode: false,
     render: {
       preset: 'original',
@@ -1615,6 +1661,9 @@ export class SettingsOverlay {
   private addingSso = false;
   private restoringFocus = false;
   private returnFocus: HTMLElement | null = null;
+  private allowFloating = false;
+  private preferFloating = true;
+  private floatingPos: { left: number; top: number } | null = null;
 
   // Live DOM references updated without full re-render on 4 Hz telemetry ticks.
   private sparkCanvas: HTMLCanvasElement | null = null;
@@ -1638,6 +1687,18 @@ export class SettingsOverlay {
     installCustomSelectObserver(this.doc);
     this.isNative = options.isNative;
     this.webGame = options.webGame;
+    this.allowFloating = options.allowFloating ?? Boolean(options.webGame);
+    try {
+      const savedFloat = this.win.localStorage?.getItem('dmrun-settings-floating');
+      if (savedFloat === '0') this.preferFloating = false;
+      const rawPos = this.win.localStorage?.getItem('dmrun-settings-pos');
+      if (rawPos) {
+        const parsed = JSON.parse(rawPos) as { left?: unknown; top?: unknown };
+        if (typeof parsed.left === 'number' && Number.isFinite(parsed.left) && typeof parsed.top === 'number' && Number.isFinite(parsed.top)) {
+          this.floatingPos = { left: parsed.left, top: parsed.top };
+        }
+      }
+    } catch { /* ignore storage errors */ }
     this.callbacks = options.callbacks;
     const AbortCtor = (this.win as unknown as { AbortController?: typeof AbortController }).AbortController ?? AbortController;
     this.listeners = new AbortCtor();
@@ -1678,11 +1739,29 @@ export class SettingsOverlay {
     options.mount.append(this.root);
 
     this.root.addEventListener('pointerdown', (e) => {
-      if (e.target === this.root) {
+      if (e.target === this.root && !this.isFloatingActive()) {
         e.preventDefault(); // Do not blur the restored trigger on pointerdown.
         this.close();
       }
     }, { signal: this.listeners.signal });
+
+    this.drawer.addEventListener('focusin', () => {
+      this.syncDrawerFocus();
+    }, { signal: this.listeners.signal });
+    this.drawer.addEventListener('focusout', () => {
+      this.win.setTimeout(() => this.syncDrawerFocus(), 0);
+    }, { signal: this.listeners.signal });
+    this.doc.addEventListener('pointerdown', (e) => {
+      if (this.openState && this.isFloatingActive() && !this.drawer.contains(e.target as Node)) {
+        this.root.classList.remove('dm-settings-focused');
+      }
+    }, { capture: true, signal: this.listeners.signal });
+    this.doc.addEventListener('focusin', () => {
+      if (this.openState) this.syncDrawerFocus();
+    }, { capture: true, signal: this.listeners.signal });
+    this.win.addEventListener('resize', () => {
+      if (this.openState && this.isFloatingActive()) this.applyFloatingGeometry();
+    }, { passive: true, signal: this.listeners.signal });
 
     this.drawer.addEventListener('mouseover', (e) => {
       const target = (e.target as Element | null)?.closest?.<HTMLElement>('[data-tooltip]') ?? null;
@@ -1721,6 +1800,8 @@ export class SettingsOverlay {
     this.root.addEventListener('focusout', () => { composing = false; }, { signal: this.listeners.signal });
     this.win.addEventListener('keydown', (e) => {
       if (!this.openState || composing || e.isComposing || e.keyCode === 229) return;
+      // In floating play-through mode, keys when focus is on the game map belong to the game.
+      if (this.isFloatingActive() && !this.drawer.contains(this.doc.activeElement)) return;
       // A host-requested exit confirmation can open above this drawer.
       if (this.doc.activeElement?.closest('dialog[open]')) return;
       if (e.key === 'Tab') {
@@ -1749,7 +1830,73 @@ export class SettingsOverlay {
       }
     }, this.listeners.signal);
 
+    this.syncFloatingClasses();
     this.render();
+  }
+
+  private isFloatingActive(): boolean {
+    return this.allowFloating && this.preferFloating;
+  }
+
+  private syncDrawerFocus(): void {
+    const inside = this.openState && this.drawer.contains(this.doc.activeElement);
+    this.root.classList.toggle('dm-settings-focused', inside);
+  }
+
+  private clampFloatingPosition(left: number, top: number): { left: number; top: number } {
+    const vw = Math.max(320, this.win.innerWidth || 1280);
+    const vh = Math.max(240, this.win.innerHeight || 720);
+    const rect = this.drawer.getBoundingClientRect();
+    const w = rect.width > 60 ? rect.width : Math.min(408, vw - 24);
+    const maxLeft = Math.max(8, vw - w - 8);
+    const maxTop = Math.max(8, vh - 68);
+    return {
+      left: Math.round(Math.max(8, Math.min(maxLeft, left))),
+      top: Math.round(Math.max(8, Math.min(maxTop, top))),
+    };
+  }
+
+  private applyFloatingGeometry(): void {
+    if (!this.isFloatingActive()) {
+      this.drawer.style.left = '';
+      this.drawer.style.top = '';
+      this.drawer.style.right = '';
+      return;
+    }
+    if (this.floatingPos) {
+      const clamped = this.clampFloatingPosition(this.floatingPos.left, this.floatingPos.top);
+      this.floatingPos = clamped;
+      this.drawer.style.left = `${clamped.left}px`;
+      this.drawer.style.top = `${clamped.top}px`;
+      this.drawer.style.right = 'auto';
+    } else {
+      this.drawer.style.left = '';
+      this.drawer.style.top = '';
+      this.drawer.style.right = '';
+    }
+  }
+
+  private syncFloatingClasses(): void {
+    const floating = this.isFloatingActive();
+    this.root.classList.toggle('dm-settings-floating', floating);
+    this.drawer.setAttribute('aria-modal', floating ? 'false' : 'true');
+    this.applyFloatingGeometry();
+  }
+
+  /** Enable or disable floating play-through mode (e.g. true in-game, false in standalone Launcher). */
+  setAllowFloating(allow: boolean): void {
+    if (this.allowFloating === allow) return;
+    this.allowFloating = allow;
+    this.syncFloatingClasses();
+    if (this.openState) this.render();
+  }
+
+  /** Toggle user preference between floating play-through panel and docked modal drawer. */
+  setFloating(floating: boolean): void {
+    this.preferFloating = floating;
+    try { this.win.localStorage?.setItem('dmrun-settings-floating', floating ? '1' : '0'); } catch { /* ignore */ }
+    this.syncFloatingClasses();
+    if (this.openState) this.render();
   }
 
   private t(key: CopyKey): string {
@@ -1772,10 +1919,13 @@ export class SettingsOverlay {
     const wasOpen = this.openState;
     if (!wasOpen) this.returnFocus = this.doc.activeElement as HTMLElement | null;
     this.openState = true;
+    this.syncFloatingClasses();
     this.root.classList.add('open');
     this.root.setAttribute('aria-hidden', 'false');
     this.render({ resetScroll: !wasOpen || (section !== undefined && this.filter !== prevFilter) });
     if (!wasOpen) this.drawer.querySelector<HTMLButtonElement>('#dm-settings-close')?.focus({ preventScroll: true });
+    this.syncDrawerFocus();
+    if (this.isFloatingActive()) this.applyFloatingGeometry();
     if (!wasOpen && this.isNative) {
       this.callbacks.onSetTelemetryStream(true);
     }
@@ -1793,7 +1943,7 @@ export class SettingsOverlay {
     const trigger = previous?.isConnected ? previous : previous?.id ? this.doc.getElementById(previous.id) : null;
     trigger?.focus({ preventScroll: true });
     if (this.root.contains(this.doc.activeElement)) (this.doc.activeElement as HTMLElement)?.blur();
-    this.root.classList.remove('open');
+    this.root.classList.remove('open', 'dm-settings-focused');
     this.root.setAttribute('aria-hidden', 'true');
     if (this.isNative) {
       this.callbacks.onSetTelemetryStream(false);
@@ -1884,6 +2034,9 @@ export class SettingsOverlay {
       preferBinaryView: typeof (msg.preferBinaryView ?? msg.prefer_binary_view) === 'boolean'
         ? Boolean(msg.preferBinaryView ?? msg.prefer_binary_view)
         : this.state.preferBinaryView,
+      autoSaveReplayOnExit: typeof (msg.autoSaveReplayOnExit ?? msg.auto_save_replay_on_exit) === 'boolean'
+        ? Boolean(msg.autoSaveReplayOnExit ?? msg.auto_save_replay_on_exit)
+        : this.state.autoSaveReplayOnExit,
       developerMode: typeof (msg.developerMode ?? msg.developer_mode) === 'boolean'
         ? Boolean(msg.developerMode ?? msg.developer_mode)
         : this.state.developerMode,
@@ -2109,11 +2262,68 @@ export class SettingsOverlay {
 
     // Header
     const head = this.el('header', 'dm-settings-head');
+    const floatingActive = this.isFloatingActive();
+    if (floatingActive) {
+      head.classList.add('draggable');
+      head.title = this.t('dragTitleHint');
+      let dragging = false;
+      let startX = 0;
+      let startY = 0;
+      let startLeft = 0;
+      let startTop = 0;
+      head.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || (e.target as Element | null)?.closest?.('button')) return;
+        const rect = this.drawer.getBoundingClientRect();
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startLeft = rect.left;
+        startTop = rect.top;
+        head.classList.add('dragging');
+        try { head.setPointerCapture(e.pointerId); } catch { /* jsdom */ }
+        e.preventDefault();
+      });
+      head.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const next = this.clampFloatingPosition(startLeft + (e.clientX - startX), startTop + (e.clientY - startY));
+        this.floatingPos = next;
+        this.drawer.style.left = `${next.left}px`;
+        this.drawer.style.top = `${next.top}px`;
+        this.drawer.style.right = 'auto';
+      });
+      const endDrag = (e: PointerEvent) => {
+        if (!dragging) return;
+        dragging = false;
+        head.classList.remove('dragging');
+        try { head.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+        if (this.floatingPos) {
+          try { this.win.localStorage?.setItem('dmrun-settings-pos', JSON.stringify(this.floatingPos)); } catch { /* ignore */ }
+        }
+      };
+      head.addEventListener('pointerup', endDrag);
+      head.addEventListener('pointercancel', endDrag);
+      head.addEventListener('dblclick', (e) => {
+        if ((e.target as Element | null)?.closest?.('button')) return;
+        this.floatingPos = null;
+        try { this.win.localStorage?.removeItem('dmrun-settings-pos'); } catch { /* ignore */ }
+        this.applyFloatingGeometry();
+      });
+    }
     const titleWrap = this.el('div', 'dm-settings-title-wrap');
     titleWrap.append(
       this.el('h2', 'dm-settings-title', this.t(headerTitleKey)),
       this.el('span', 'dm-settings-sub', this.t(this.isNative || this.webGame ? 'subtitleNative' : 'subtitleWeb')),
     );
+    const headActions = this.el('div', 'dm-settings-head-actions');
+    if (this.allowFloating) {
+      const floatBtn = this.el('button', 'dm-settings-float-btn', floatingActive ? this.t('dockMode') : this.t('floatMode'));
+      floatBtn.id = 'dm-settings-float-toggle';
+      floatBtn.type = 'button';
+      floatBtn.dataset.tooltip = this.t('tipFloatMode');
+      floatBtn.setAttribute('aria-pressed', String(floatingActive));
+      floatBtn.addEventListener('click', () => this.setFloating(!this.preferFloating));
+      headActions.append(floatBtn);
+    }
     const closeBtn = this.el('button', 'icon-btn icon-btn-bordered');
     closeBtn.id = 'dm-settings-close';
     closeBtn.type = 'button';
@@ -2121,7 +2331,8 @@ export class SettingsOverlay {
     closeBtn.setAttribute('aria-label', this.t('close'));
     closeBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>';
     closeBtn.addEventListener('click', () => this.close());
-    head.append(titleWrap, closeBtn);
+    headActions.append(closeBtn);
+    head.append(titleWrap, headActions);
     this.drawer.append(head);
 
     // Quick section filter tabs
@@ -2192,11 +2403,29 @@ export class SettingsOverlay {
       ));
       const fire = (action: string, enabled?: boolean) => this.doc.dispatchEvent(new CustomEvent('dmrun-pov', { detail: { action, enabled } }));
       let enabled = false;
-      try { enabled = this.win.localStorage.getItem('dmrun-pov') === '1'; } catch {}
-      card.append(this.buildCheckboxRow('dm-opt-pov', this.t('povRecord'), enabled, value => {
+      let webAutoSave = false;
+      try {
+        enabled = this.win.localStorage.getItem('dmrun-pov') === '1';
+        webAutoSave = this.win.localStorage.getItem('dmrun-pov-autosave') === '1';
+      } catch {}
+      const autoSaveChecked = this.isNative ? this.state.autoSaveReplayOnExit : webAutoSave;
+      card.append(this.buildCheckboxRow('dm-opt-pov', this.t('povRecord'), enabled || autoSaveChecked, value => {
         try { this.win.localStorage.setItem('dmrun-pov', value ? '1' : '0'); } catch {}
         fire('toggle_pov_recorder', value);
       }, this.t('tipPovRecord')));
+      card.append(this.buildCheckboxRow('dm-opt-pov-autosave', this.t('autoSaveReplayOnExit'), autoSaveChecked, value => {
+        try { this.win.localStorage.setItem('dmrun-pov-autosave', value ? '1' : '0'); } catch {}
+        if (this.isNative) {
+          this.state = { ...this.state, autoSaveReplayOnExit: value };
+          this.emitPatch({ autoSaveReplayOnExit: value });
+        } else {
+          fire('toggle_auto_save_replay', value);
+        }
+        if (value) {
+          const povCb = this.drawer.querySelector<HTMLInputElement>('#dm-opt-pov');
+          if (povCb) povCb.checked = true;
+        }
+      }, this.t('tipAutoSaveReplayOnExit')));
       const save = this.el('button', 'shell-btn', this.t('savePovClip'));
       save.id = 'dm-save-pov';
       save.onclick = () => fire('save_pov_clip');

@@ -697,13 +697,15 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             }
         };
         let ws = state.workspace_root();
-        let resp = state.live_mapping.dispatch_http(
+        let studio_targets = state.operator.live_mapping_targets(&principal);
+        let resp = state.live_mapping.dispatch_http_with_targets(
             method_str(&method),
             &path,
             &query,
             &body,
             &ws,
             state.dmrun_bin.as_deref(),
+            &studio_targets,
         );
         respond_studio(req, resp);
         return;

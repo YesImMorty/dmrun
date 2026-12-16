@@ -537,7 +537,7 @@ const PREVENT_DEFAULT_MAP_CODES = new Set([
 
 const CONTROL_FOCUS_SELECTOR = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
 const CHAT_FOCUS_SELECTOR = '#cmd, #cmd-send, #out, #jump-latest, #chat-pane iframe';
-const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
+const BLOCKING_SELECTOR = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused, .dm-modal-back.open, #gtb-locale-menu:not([hidden]), .dm-cselect-menu';
 
 export interface NativeShellOptions {
   doc?: Document;
@@ -680,6 +680,7 @@ export class NativeShell extends InGameShellController {
       doc: this.doc,
       mount: settingsMount,
       isNative: true,
+      allowFloating: this.mode === 'ingame',
       locale: initialLocale,
       callbacks: {
         onUpdateSettings: (patch) => {
@@ -1628,6 +1629,7 @@ export class NativeShell extends InGameShellController {
     this.mode = m.mode === 'launcher' ? 'launcher' : 'ingame';
     if (this.mode === 'launcher') this.host.inspector?.toggleInspector(false);
     this.doc.body.dataset.nativeMode = this.mode;
+    this.settingsOverlay.setAllowFloating(this.mode === 'ingame');
     this.refreshSendButton();
     if (this.mode === 'launcher') {
       this.cancelRecovery();
@@ -2668,20 +2670,29 @@ export class NativeShell extends InGameShellController {
     };
     let pendingMove: PendingMoveRaw | null = null;
     let moveRaf: number | undefined;
-    const flushPendingMove = () => {
+    let moveTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelMoveSchedulers = () => {
       if (moveRaf !== undefined) {
         if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveRaf);
         moveRaf = undefined;
       }
-      if (pendingMove) {
+      if (moveTimer !== undefined) {
+        clearTimeout(moveTimer);
+        moveTimer = undefined;
+      }
+    };
+    const flushPendingMove = () => {
+      cancelMoveSchedulers();
+      if (pendingMove && !signal.aborted) {
         const next = pendingMove;
         pendingMove = null;
         this.send(buildPointerMsg('move', next));
+      } else {
+        pendingMove = null;
       }
     };
     signal.addEventListener('abort', () => {
-      if (moveRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveRaf);
-      moveRaf = undefined;
+      cancelMoveSchedulers();
       pendingMove = null;
     }, { once: true });
 
@@ -2696,16 +2707,18 @@ export class NativeShell extends InGameShellController {
           ctrlKey: !!e.ctrlKey,
           altKey: !!e.altKey,
         };
-        if (moveRaf === undefined) {
+        if (moveRaf === undefined && moveTimer === undefined) {
           if (typeof requestAnimationFrame === 'function') {
+            // Race rAF against an 8 ms timer so rapid same-tick pointermove events still
+            // coalesce into one IPC frame while stalled WebKitGTK rAF can never lag the cursor.
             moveRaf = requestAnimationFrame(() => {
               moveRaf = undefined;
-              if (pendingMove && !signal.aborted) {
-                const next = pendingMove;
-                pendingMove = null;
-                this.send(buildPointerMsg('move', next));
-              }
+              flushPendingMove();
             });
+            moveTimer = setTimeout(() => {
+              moveTimer = undefined;
+              flushPendingMove();
+            }, 8);
           } else {
             flushPendingMove();
           }
@@ -2717,8 +2730,7 @@ export class NativeShell extends InGameShellController {
       }
       const msg = buildPointerMsg(kind, e);
       if (kind === 'cancel') {
-        if (moveRaf !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveRaf);
-        moveRaf = undefined;
+        cancelMoveSchedulers();
         pendingMove = null;
       } else if (kind === 'down' || kind === 'up' || kind === 'wheel' || kind === 'leave') {
         flushPendingMove();

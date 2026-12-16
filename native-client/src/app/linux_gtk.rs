@@ -116,6 +116,7 @@ impl DmrunApp {
         let mut last_stage: Option<StageViewportRect> = None;
         let mut stage_changed_since_present = true;
         let mut presented_size: Option<(u32, u32)> = None;
+        let mut saw_vsync = false;
         let mut last_render = Instant::now() - Duration::from_millis(20);
         let mut last_fps_sample = Instant::now();
         let mut next_present_at: Option<Instant> = None;
@@ -125,6 +126,9 @@ impl DmrunApp {
             Duration::from_millis(16),
             move |gtk_handle, timing| {
                 let from_vsync = timing.is_some();
+                if from_vsync {
+                    saw_vsync = true;
+                }
                 let now = Instant::now();
                 let dt = (now - app.last_frame).as_secs_f32().clamp(0.0005, 0.1);
                 app.last_frame = now;
@@ -297,9 +301,18 @@ impl DmrunApp {
                         app.window_focused,
                     );
                     // GDK owns the cadence even with an explicit cap. Timer callbacks
-                    // only reach here when the frame clock has stopped.
+                    // only reach here when the frame clock has stopped. When Wayland/X11
+                    // pauses the frame clock for an unfocused/inactive-workspace window,
+                    // skip GPU rendering completely (0% GPU) while still pumping network,
+                    // chat, audio, and replay capture above.
+                    let skip_occluded = should_skip_occluded_linux_gtk_render(
+                        saw_vsync,
+                        from_vsync,
+                        app.window_focused,
+                    );
                     let edge = timing.map_or(now, |tick| tick.edge);
-                    let should_draw = app.current_view.is_some()
+                    let should_draw = !skip_occluded
+                        && app.current_view.is_some()
                         && compositor.has_idle_readback_slot()
                         && should_render_linux_gtk_frame(
                             edge,
@@ -388,26 +401,29 @@ impl DmrunApp {
 
                         // Skip GPU copy, queue submit, and Cairo repaint entirely when the
                         // offscreen output was reused statically at the same size & stage rect.
+                        let present_size = compute_linux_gtk_present_size(
+                            last_stage.map(|s| [s.phys_w, s.phys_h]),
+                            [target_w, target_h],
+                            &app.config.render,
+                            cfg.zoom_mode,
+                        );
                         let need_present = !compositor.telemetry.frame_cache_hit
-                            || presented_size != Some((target_w, target_h))
+                            || presented_size != Some((present_size[0], present_size[1]))
                             || stage_changed_since_present;
 
                         if need_present {
-                            let size = last_stage
-                                .map(|s| [s.phys_w, s.phys_h])
-                                .unwrap_or([target_w, target_h]);
                             compositor.present_gtk(
                                 gpu,
                                 &mut encoder,
                                 &app.config.render,
-                                size,
+                                present_size,
                                 bgra,
                             );
                             let slot = compositor.encode_async_readback(&gpu.device, &mut encoder);
                             gpu.queue.submit(Some(encoder.finish()));
                             if let Some(slot_idx) = slot {
                                 compositor.begin_async_readback_map(slot_idx);
-                                presented_size = Some((target_w, target_h));
+                                presented_size = Some((present_size[0], present_size[1]));
                                 stage_changed_since_present = false;
                                 // Never overwrite the surface queued at tick entry with a
                                 // faster same-tick map. Poll once before the next submission.

@@ -407,6 +407,9 @@ pub struct AppConfig {
     /// Compact binary `DMRB` v1 view protocol (`?view=bin`, auto-falls back to JSON delta).
     #[serde(default = "default_prefer_binary_view", alias = "preferBinaryView")]
     pub prefer_binary_view: bool,
+    /// Automatically record full-session POV replays and save a `.dmrec` archive on round end / exit.
+    #[serde(default, alias = "autoSaveReplayOnExit")]
+    pub auto_save_replay_on_exit: bool,
     /// Opt-in developer diagnostics mode (default OFF for normal players).
     /// Controls visibility of live acoustic DSP telemetry, audio/TGUI backend info,
     /// GPU/Mega-Atlas telemetry cards, and developer HUD metrics.
@@ -521,6 +524,7 @@ impl Default for AppConfig {
             window_size: default_window_size(),
             side_pane_width: default_side_pane_width(),
             prefer_binary_view: default_prefer_binary_view(),
+            auto_save_replay_on_exit: false,
             developer_mode: false,
             directory_mirrors: default_directory_mirrors(),
             federated_hubs: Vec::new(),
@@ -798,6 +802,7 @@ impl AppConfig {
             self.player_name = disk.player_name;
             self.developer_mode = disk.developer_mode;
             self.prefer_binary_view = disk.prefer_binary_view;
+            self.auto_save_replay_on_exit = disk.auto_save_replay_on_exit;
             self.directory_mirrors = disk.directory_mirrors;
             self.federated_hubs = disk.federated_hubs;
             self.federated_directory = disk.federated_directory;

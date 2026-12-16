@@ -86,6 +86,36 @@ pub struct OperatorManager {
 }
 
 impl OperatorManager {
+    pub(crate) fn live_mapping_targets(
+        &self,
+        principal: &crate::rbac::Principal,
+    ) -> Vec<crate::live_mapping::StudioLiveTarget> {
+        use crate::rbac::Permission;
+        if !principal.has(Permission::OperateInstance) || !principal.has(Permission::EditVv) {
+            return Vec::new();
+        }
+        self.store
+            .list()
+            .into_iter()
+            .filter(|rec| principal.can_access_instance(&rec.config.id))
+            .filter_map(|rec| {
+                let base_url = supervisor::round_http_base(&rec.config)?;
+                let public_url = (!rec.config.public_url.trim().is_empty())
+                    .then(|| rec.config.public_url.trim().to_string());
+                let admin_token = (!rec.config.admin_token.trim().is_empty())
+                    .then(|| rec.config.admin_token.trim().to_string());
+                Some(crate::live_mapping::StudioLiveTarget {
+                    id: rec.config.id,
+                    name: rec.config.name,
+                    base_url,
+                    public_url,
+                    admin_token,
+                    external_managed: rec.config.external_managed,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn proxy_round(
         &self,
         id: &str,

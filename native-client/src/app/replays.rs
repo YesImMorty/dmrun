@@ -1,8 +1,92 @@
 use super::*;
 use crate::replay::{Playback, Update, recorder};
 use serde_json::{Value, json};
+use std::path::Path;
+
+fn is_direct_replay_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_query = lower.split(['?', '#']).next().unwrap_or(&lower);
+    without_query.ends_with(".dmrec")
+        || (without_query.contains("/api/replays/") && without_query.ends_with("/file"))
+}
+
+fn open_local_directory(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create directory '{}': {e}", dir.display()))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("xdg-open failed: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {e}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("explorer failed: {e}"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(format!("Unsupported OS for opening directory '{}'", dir.display()))
+    }
+}
 
 impl DmrunApp {
+    pub(super) fn auto_save_session_replay_if_enabled(&mut self) {
+        if !self.config.auto_save_replay_on_exit
+            || self.replay.playback.is_some()
+            || self.is_automated_run()
+            || !self.replay.has_recorded_view()
+        {
+            return;
+        }
+        let now = self.start_instant.elapsed().as_millis() as u64;
+        let base = self.active_endpoint.as_ref().map(|ep| ep.http_base.clone());
+        let locale = crate::ui::i18n::UiLocale::from_code(&self.config.locale);
+        if let Some(res) = self.replay.save_sync(now, base, Duration::from_secs(8)) {
+            match res {
+                Ok(path) => {
+                    tracing::info!("Auto-saved full-session replay on exit/round-end: {path}");
+                    let name = Path::new(&path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&path);
+                    let msg = if locale.is_zh() {
+                        format!("已自动保存整局录像：{name}")
+                    } else {
+                        format!("Auto-saved session replay: {name}")
+                    };
+                    self.replay_reply(json!({"message": msg, "files": recorder::list()}));
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to auto-save session replay: {e}");
+                }
+            }
+        }
+    }
     pub(super) fn replay_reply(&mut self, mut reply: Value) {
         reply["t"] = json!("replay_state");
         reply["enabled"] = json!(self.replay.recording());
@@ -45,9 +129,57 @@ impl DmrunApp {
                     ));
                 }
             }
-            "toggle_pov_recorder" => self
-                .replay
-                .record(p["enabled"].as_bool().unwrap_or(!self.replay.recording())),
+            "toggle_pov_recorder" => {
+                let on = p["enabled"].as_bool().unwrap_or(!self.replay.recording());
+                self.replay
+                    .record_with_mode(on, self.config.auto_save_replay_on_exit);
+            }
+            "open_replays_dir" => match recorder::directory() {
+                Ok(dir) => match open_local_directory(&dir) {
+                    Ok(()) => {
+                        reply["message"] = json!(if locale.is_zh() {
+                            format!("已打开录像目录：{}", dir.display())
+                        } else {
+                            format!("Opened replays folder: {}", dir.display())
+                        });
+                    }
+                    Err(e) => {
+                        reply["message"] = json!(if locale.is_zh() {
+                            format!("无法打开录像目录：{e}")
+                        } else {
+                            format!("Failed to open replays folder: {e}")
+                        });
+                    }
+                },
+                Err(e) => {
+                    reply["message"] = json!(e.to_string());
+                }
+            },
+            "delete_local_replay" => {
+                let path = p["path"].as_str().unwrap_or("").trim();
+                match recorder::delete(path) {
+                    Ok(deleted) => {
+                        let name = deleted
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(path);
+                        reply["files"] = json!(recorder::list());
+                        reply["message"] = json!(if locale.is_zh() {
+                            format!("已删除录像：{name}")
+                        } else {
+                            format!("Deleted replay: {name}")
+                        });
+                    }
+                    Err(e) => {
+                        reply["files"] = json!(recorder::list());
+                        reply["message"] = json!(if locale.is_zh() {
+                            format!("删除录像失败：{e}")
+                        } else {
+                            format!("Failed to delete replay: {e}")
+                        });
+                    }
+                }
+            }
             "save_pov_clip" => {
                 let now = self.start_instant.elapsed().as_millis() as u64;
                 if !self.replay.save(
@@ -70,32 +202,91 @@ impl DmrunApp {
                     self.replay.choose_file(p["asset_base_url"].clone());
                     return;
                 }
-                if path.to_ascii_lowercase().ends_with(".dmrec")
-                    || path.starts_with("http://")
-                    || path.starts_with("https://")
-                {
-                    let assets = p["asset_base_url"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    // When invoked from the standalone Launcher window (which intentionally skips
-                    // eager GPU/compositor initialization on Linux GTK and keeps an opaque window),
-                    // spawn a dedicated replay Game Window so GPU rendering, transparent shell
-                    // composition, and VSync frame pacing are all active immediately.
-                    if !self.launch_opts.is_game_window_mode()
-                        && !self.is_automated_run()
-                        && self.ui_bridge.is_some()
-                    {
-                        self.spawn_replay_window(path, assets.as_deref());
-                        return;
+                let local_path = Path::new(path);
+                if local_path.is_dir() {
+                    match open_local_directory(local_path) {
+                        Ok(()) => {
+                            reply["message"] = json!(if locale.is_zh() {
+                                format!("已打开目录：{}", local_path.display())
+                            } else {
+                                format!("Opened folder: {}", local_path.display())
+                            });
+                        }
+                        Err(e) => {
+                            reply["message"] = json!(if locale.is_zh() {
+                                format!("无法打开目录：{e}")
+                            } else {
+                                format!("Failed to open folder: {e}")
+                            });
+                        }
                     }
-                    self.replay.playback = Some(Playback::open(path.to_owned(), assets));
-                    reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
+                } else if path.starts_with("http://") || path.starts_with("https://") {
+                    if is_direct_replay_url(path) {
+                        let assets = p["asset_base_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if !self.launch_opts.is_game_window_mode()
+                            && !self.is_automated_run()
+                            && !cfg!(test)
+                            && self.ui_bridge.is_some()
+                        {
+                            self.spawn_replay_window(path, assets.as_deref());
+                            return;
+                        }
+                        self.replay.playback = Some(Playback::open(path.to_owned(), assets));
+                        reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
+                    } else if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(path) {
+                        self.replay.fetch(ep.http_base);
+                        reply["message"] = json!(locale.tr(
+                            "正在拉取该服务器的回放列表…",
+                            "Fetching replay archives from server…",
+                        ));
+                    } else {
+                        reply["message"] = json!(locale.tr(
+                            "请输入有效的 .dmrec 回放链接或服务器地址",
+                            "Enter a valid .dmrec replay URL or server address",
+                        ));
+                    }
+                } else if path.to_ascii_lowercase().ends_with(".dmrec") {
+                    if !local_path.is_file() {
+                        reply["message"] = json!(if locale.is_zh() {
+                            format!("未找到回放文件：{path}")
+                        } else {
+                            format!("Replay file not found: {path}")
+                        });
+                    } else {
+                        let assets = p["asset_base_url"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        // When invoked from the standalone Launcher window (which intentionally skips
+                        // eager GPU/compositor initialization on Linux GTK and keeps an opaque window),
+                        // spawn a dedicated replay Game Window so GPU rendering, transparent shell
+                        // composition, and VSync frame pacing are all active immediately.
+                        if !self.launch_opts.is_game_window_mode()
+                            && !self.is_automated_run()
+                            && !cfg!(test)
+                            && self.ui_bridge.is_some()
+                        {
+                            self.spawn_replay_window(path, assets.as_deref());
+                            return;
+                        }
+                        self.replay.playback = Some(Playback::open(path.to_owned(), assets));
+                        reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
+                    }
+                } else if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(path) {
+                    self.replay.fetch(ep.http_base);
+                    reply["message"] = json!(locale.tr(
+                        "正在拉取该服务器的回放列表…",
+                        "Fetching replay archives from server…",
+                    ));
                 } else {
                     reply["message"] = json!(locale.tr(
-                        "请选择 .dmrec 回放文件或有效回放链接",
-                        "Choose a .dmrec file or replay URL",
+                        "请选择 .dmrec 回放文件、录像目录或服务器地址",
+                        "Choose a .dmrec file, replay folder, or server address",
                     ));
                 }
             }

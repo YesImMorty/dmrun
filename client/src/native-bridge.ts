@@ -99,6 +99,7 @@ export interface NativeSettingsStateMsg {
   locale: 'zh-Hans' | 'en' | string;
   playerName: string;
   preferBinaryView: boolean;
+  autoSaveReplayOnExit?: boolean;
   developerMode?: boolean;
   render: NativeRenderSettings;
   audio: NativeAudioSettings;
@@ -551,7 +552,7 @@ export interface MapKeyMsg {
 }
 
 export type NativeActionKind =
-  | 'open_replay_file' | 'replay_control' | 'list_local_replays' | 'fetch_server_replays'
+  | 'open_replay_file' | 'open_replays_dir' | 'delete_local_replay' | 'replay_control' | 'list_local_replays' | 'fetch_server_replays'
   | 'save_pov_clip' | 'toggle_pov_recorder'
   | 'open_launcher'
   | 'open_launcher_window'

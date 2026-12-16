@@ -45,7 +45,41 @@ export function showArchiveList(root:HTMLElement, adapter:LauncherHostAdapter, r
     }
     b.append(title,meta);
     b.onclick=()=>adapter.openReplay?.(r.path || '/api/replays/'+encodeURIComponent(id)+'/file',doc.querySelector<HTMLInputElement>('#dm-replay-assets')?.value.trim());
-    root.append(b);
+    const localPath = r.path && !/^https?:/.test(r.path) ? r.path : '';
+    if (localPath && adapter.deleteReplay) {
+      const wrap = doc.createElement('div');
+      wrap.className = 'dm-replay-item';
+      const del = doc.createElement('button');
+      del.type = 'button';
+      del.className = 'dm-replay-del';
+      del.textContent = tr('deleteBtn');
+      del.title = tr('deleteReplayTitle');
+      del.setAttribute('aria-label', tr('deleteReplayTitle'));
+      let armed = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const reset = () => {
+        armed = false;
+        del.classList.remove('confirming');
+        del.textContent = tr('deleteBtn');
+      };
+      del.onclick = (e) => {
+        e.stopPropagation();
+        if (!armed) {
+          armed = true;
+          del.classList.add('confirming');
+          del.textContent = tr('confirmDeleteBtn');
+          clearTimeout(timer);
+          timer = setTimeout(reset, 4000);
+          return;
+        }
+        clearTimeout(timer);
+        adapter.deleteReplay?.(localPath);
+      };
+      wrap.append(b, del);
+      root.append(wrap);
+    } else {
+      root.append(b);
+    }
   }
 }
 export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, explicitLocale?:Locale) {
@@ -68,9 +102,21 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, exp
   assets.placeholder=tr('assetsPlaceholder');
   assets.setAttribute('aria-label',assets.placeholder);
   const open=doc.createElement('button');
+  open.type='button';
   open.className='dm-replay-refresh';
   open.textContent=tr('openPathBtn');
-  open.onclick=()=>{if(address.value.trim())adapter.openReplay?.(address.value.trim(),assets.value.trim());};
+  open.onclick=()=>adapter.openReplay?.(address.value.trim(),assets.value.trim());
+  address.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      open.click();
+    }
+  });
+  const openDir=doc.createElement('button');
+  openDir.type='button';
+  openDir.className='dm-replay-refresh';
+  openDir.textContent=tr('openDirBtn');
+  openDir.onclick=()=>adapter.openReplayDir?.();
   drop.onclick=()=>file.click();
   const select=(f?:File)=>{
     if (!f || !/\.dmrec$/i.test(f.name)) return;
@@ -90,11 +136,19 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, exp
   drop.ondragover=e=>e.preventDefault();
   drop.ondrop=e=>{e.preventDefault();select(e.dataTransfer?.files[0]);};
   list.id='dm-replay-list';
+  reload.type='button';
   reload.className='dm-replay-refresh';
   reload.textContent=tr('refreshArchives');
   root.append(title,file,drop);
-  if (adapter.mode==='native') root.append(address,assets,open);
-  root.append(reload,list);
+  const actions=doc.createElement('div');
+  actions.className='dm-replay-actions';
+  if (adapter.mode==='native') {
+    root.append(address,assets);
+    actions.append(open);
+    if (adapter.openReplayDir) actions.append(openDir);
+  }
+  actions.append(reload);
+  root.append(actions,list);
   const load=async ()=>{
     list.textContent=tr('loadingRecordings');
     try {

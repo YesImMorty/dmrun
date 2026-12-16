@@ -129,13 +129,14 @@ export class PovRecorder {
   private lastStatKey='';
   constructor(readonly capacity=32<<20, readonly duration=180_000) {}
   get byteLength() { return this.used; }
+  get hasView() { return this.entries.some(e => e.view); }
   clear() {this.entries=[];this.used=0;this.latest=undefined;this.lastStatKey='';}
   private pushEntry(at:number, payload:unknown, view:boolean) {
     const raw = utf8.encode(JSON.stringify(payload));
     const bytes = deflateSync(raw,{level:1});
     this.entries.push({at,bytes,view,size:raw.length});
     this.used+=bytes.length;
-    while (this.entries.length && (this.used>this.capacity || at-this.entries[0].at>this.duration || !this.entries[0].view)) {
+    while (this.entries.length && (this.used>this.capacity || (Number.isFinite(this.duration) && at-this.entries[0].at>this.duration) || !this.entries[0].view)) {
       this.used-=this.entries.shift()!.bytes.length;
     }
   }
@@ -176,7 +177,7 @@ export class PovRecorder {
     this.pushEntry(at, m, m.t==='view');
   }
   async save(now=performance.now(), collect?:(icons:Set<string>, sounds:Set<string>)=>ReplayAssets) {
-    const entries=this.entries.filter(e=>now-e.at<=this.duration);
+    const entries=Number.isFinite(this.duration) ? this.entries.filter(e=>now-e.at<=this.duration) : this.entries.slice();
     const first=entries.findIndex(e=>e.view);
     const v=this.latest;
     if (first<0 || !v) throw Error('No recent view recorded');

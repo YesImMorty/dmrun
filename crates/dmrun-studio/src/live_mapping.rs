@@ -42,6 +42,16 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PROXY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_PATCH_BODY: usize = 4 << 20;
 
+#[derive(Clone, Debug)]
+pub struct StudioLiveTarget {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub public_url: Option<String>,
+    pub admin_token: Option<String>,
+    pub external_managed: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LiveStartRequest {
     #[serde(default)]
@@ -52,6 +62,8 @@ pub struct LiveStartRequest {
     pub start_paused: Option<bool>,
     #[serde(default)]
     pub defines: Option<Vec<String>>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
     #[serde(default)]
     pub target_url: Option<String>,
     #[serde(default)]
@@ -167,10 +179,16 @@ struct LiveSession {
     mode: LiveMode,
     dme: Option<String>,
     map_path: Option<String>,
+    /// Linked Studio Operator instance ID (when attached via Studio auth linkage).
+    instance_id: Option<String>,
+    /// Linked Studio Operator instance display name.
+    instance_name: Option<String>,
     /// Canonical base URL without trailing slash (e.g. `http://127.0.0.1:8380`).
     base_url: String,
     /// Display HTTP URL with trailing slash (e.g. `http://127.0.0.1:8380/`).
     http_url: String,
+    /// Optional public player URL (e.g. `https://spacestation14cn.com/play/`) for browser views.
+    public_url: Option<String>,
     /// Server-side admin token injected as `Authorization: Bearer <token>`, never exposed.
     admin_token: Option<String>,
     /// Managed child process (`None` in attach mode).
@@ -179,6 +197,47 @@ struct LiveSession {
     boot_logs: Arc<BootLogs>,
     /// Timestamp when this session started.
     started_at: Instant,
+}
+
+fn studio_targets_json(targets: &[StudioLiveTarget]) -> Value {
+    Value::Array(
+        targets
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "base_url": t.base_url,
+                    "public_url": t.public_url,
+                    "has_admin_token": t.admin_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    "external_managed": t.external_managed,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn find_matching_studio_target<'a>(
+    targets: &'a [StudioLiveTarget],
+    raw_target: &str,
+) -> Option<&'a StudioLiveTarget> {
+    let trimmed = raw_target.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok((canon_base, _)) = validate_loopback_target_url(trimmed) {
+        if let Some(found) = targets
+            .iter()
+            .find(|t| t.base_url.trim_end_matches('/').eq_ignore_ascii_case(&canon_base))
+        {
+            return Some(found);
+        }
+    }
+    targets.iter().find(|t| {
+        t.public_url
+            .as_deref()
+            .is_some_and(|pu| pu.trim().trim_end_matches('/').eq_ignore_ascii_case(trimmed))
+    })
 }
 
 /// Manages at most one active Live Mapping Mode session per Studio instance.
@@ -217,7 +276,7 @@ impl LiveMappingManager {
         }
     }
 
-    /// Dispatch any `/api/v1/atelier/live/*` HTTP request.
+    /// Dispatch any `/api/v1/atelier/live/*` HTTP request (without linked Operator targets).
     pub fn dispatch_http(
         &self,
         method: &str,
@@ -226,6 +285,20 @@ impl LiveMappingManager {
         body: &[u8],
         workspace_root: &Path,
         dmrun_bin: Option<&Path>,
+    ) -> StudioResponse {
+        self.dispatch_http_with_targets(method, path, query, body, workspace_root, dmrun_bin, &[])
+    }
+
+    /// Dispatch any `/api/v1/atelier/live/*` HTTP request with authenticated Studio Operator targets.
+    pub fn dispatch_http_with_targets(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &[u8],
+        workspace_root: &Path,
+        dmrun_bin: Option<&Path>,
+        studio_targets: &[StudioLiveTarget],
     ) -> StudioResponse {
         let clean = path.trim_end_matches('/');
         let Some(sub) = clean.strip_prefix("/api/v1/atelier/live/") else {
@@ -244,9 +317,9 @@ impl LiveMappingManager {
                         }
                     }
                 };
-                self.start(&req, workspace_root, dmrun_bin)
+                self.start_with_targets(&req, workspace_root, dmrun_bin, studio_targets)
             }
-            ("GET", "status") => self.status(),
+            ("GET", "status") => self.status_with_targets(studio_targets),
             ("POST", "stop") => {
                 self.stop();
                 StudioResponse::json(200, json!({ "ok": true, "stopped": true }))
@@ -327,6 +400,19 @@ impl LiveMappingManager {
         workspace_root: &Path,
         dmrun_bin: Option<&Path>,
     ) -> StudioResponse {
+        self.start_with_targets(req, workspace_root, dmrun_bin, &[])
+    }
+
+    /// Start a managed live mapping session, attach by URL, or attach directly to an authenticated
+    /// Studio Operator instance (`instance_id`, or matching `target_url`) inheriting its server-side
+    /// `admin_token` and `public_url`.
+    pub fn start_with_targets(
+        &self,
+        req: &LiveStartRequest,
+        workspace_root: &Path,
+        dmrun_bin: Option<&Path>,
+        studio_targets: &[StudioLiveTarget],
+    ) -> StudioResponse {
         let map_path = req
             .map_path
             .as_deref()
@@ -334,27 +420,32 @@ impl LiveMappingManager {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        // Attach mode when `target_url` is provided.
-        if let Some(raw_target) = req
-            .target_url
+        // 1. Direct authenticated Studio Operator instance linkage (`instance_id`).
+        if let Some(inst_id) = req
+            .instance_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (base_url, http_url) = match validate_loopback_target_url(raw_target) {
+            let Some(target) = studio_targets.iter().find(|t| t.id == inst_id) else {
+                return StudioResponse::error(
+                    404,
+                    format!("studio instance '{inst_id}' not found or not authorized for live mapping"),
+                );
+            };
+            let (base_url, http_url) = match validate_loopback_target_url(&target.base_url) {
                 Ok(urls) => urls,
                 Err(e) => return StudioResponse::error(400, e.to_string()),
             };
-            let admin_token = match validate_optional_admin_token(req.admin_token.as_deref()) {
+            let explicit_tok = match validate_optional_admin_token(req.admin_token.as_deref()) {
                 Ok(tok) => tok,
                 Err(e) => return StudioResponse::error(400, e.to_string()),
             };
-
+            let admin_token = explicit_tok.or_else(|| target.admin_token.clone());
             let initial_status = match probe_server_readiness(&base_url, admin_token.as_deref()) {
                 true => "ready",
                 false => "booting",
             };
-
             let session_id = generate_hex_token(16);
             let dme_opt = req
                 .dme
@@ -368,8 +459,88 @@ impl LiveMappingManager {
                 mode: LiveMode::Attached,
                 dme: dme_opt.clone(),
                 map_path,
+                instance_id: Some(target.id.clone()),
+                instance_name: Some(target.name.clone()),
                 base_url,
                 http_url: http_url.clone(),
+                public_url: target.public_url.clone(),
+                admin_token,
+                child: None,
+                boot_logs: Arc::new(BootLogs::new()),
+                started_at: Instant::now(),
+            };
+            let old = {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.replace(new_session)
+            };
+            drop(old);
+
+            let mut out = serde_json::Map::new();
+            out.insert("ok".into(), json!(true));
+            out.insert("session_id".into(), json!(session_id));
+            out.insert("mode".into(), json!(LiveMode::Attached.as_str()));
+            out.insert("instance_id".into(), json!(target.id));
+            out.insert("instance_name".into(), json!(target.name));
+            if let Some(d) = dme_opt {
+                out.insert("dme".into(), json!(d));
+            }
+            out.insert("http_url".into(), json!(http_url));
+            if let Some(pu) = target.public_url.as_ref() {
+                out.insert("public_url".into(), json!(pu));
+            }
+            out.insert("status".into(), json!(initial_status));
+            out.insert("studio_instances".into(), studio_targets_json(studio_targets));
+            return StudioResponse::json(200, Value::Object(out));
+        }
+
+        // 2. Attach mode when `target_url` is provided (auto-links matching Studio Operator instance).
+        if let Some(raw_target) = req
+            .target_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let matched_target = find_matching_studio_target(studio_targets, raw_target);
+            let effective_loopback = matched_target
+                .map(|t| t.base_url.as_str())
+                .unwrap_or(raw_target);
+            let (base_url, http_url) = match validate_loopback_target_url(effective_loopback) {
+                Ok(urls) => urls,
+                Err(e) => return StudioResponse::error(400, e.to_string()),
+            };
+            let explicit_tok = match validate_optional_admin_token(req.admin_token.as_deref()) {
+                Ok(tok) => tok,
+                Err(e) => return StudioResponse::error(400, e.to_string()),
+            };
+            let admin_token = explicit_tok
+                .or_else(|| matched_target.and_then(|t| t.admin_token.clone()));
+
+            let initial_status = match probe_server_readiness(&base_url, admin_token.as_deref()) {
+                true => "ready",
+                false => "booting",
+            };
+
+            let session_id = generate_hex_token(16);
+            let dme_opt = req
+                .dme
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let public_url = matched_target.and_then(|t| t.public_url.clone());
+            let instance_id = matched_target.map(|t| t.id.clone());
+            let instance_name = matched_target.map(|t| t.name.clone());
+
+            let new_session = LiveSession {
+                session_id: session_id.clone(),
+                mode: LiveMode::Attached,
+                dme: dme_opt.clone(),
+                map_path,
+                instance_id: instance_id.clone(),
+                instance_name: instance_name.clone(),
+                base_url,
+                http_url: http_url.clone(),
+                public_url: public_url.clone(),
                 admin_token,
                 child: None,
                 boot_logs: Arc::new(BootLogs::new()),
@@ -387,11 +558,21 @@ impl LiveMappingManager {
             out.insert("ok".into(), json!(true));
             out.insert("session_id".into(), json!(session_id));
             out.insert("mode".into(), json!(LiveMode::Attached.as_str()));
+            if let Some(id) = instance_id {
+                out.insert("instance_id".into(), json!(id));
+            }
+            if let Some(name) = instance_name {
+                out.insert("instance_name".into(), json!(name));
+            }
             if let Some(d) = dme_opt {
                 out.insert("dme".into(), json!(d));
             }
             out.insert("http_url".into(), json!(http_url));
+            if let Some(pu) = public_url {
+                out.insert("public_url".into(), json!(pu));
+            }
             out.insert("status".into(), json!(initial_status));
+            out.insert("studio_instances".into(), studio_targets_json(studio_targets));
             return StudioResponse::json(200, Value::Object(out));
         }
 
@@ -452,8 +633,11 @@ impl LiveMappingManager {
             mode: LiveMode::Managed,
             dme: Some(dme_rel.clone()),
             map_path,
+            instance_id: None,
+            instance_name: None,
             base_url,
             http_url: http_url.clone(),
+            public_url: None,
             admin_token: Some(admin_token),
             child: Some(managed_child),
             boot_logs,
@@ -483,13 +667,21 @@ impl LiveMappingManager {
     /// Return current Live Mapping session state, live probes (`/admin/map/status` + `/status`),
     /// and captured boot logs.
     pub fn status(&self) -> StudioResponse {
+        self.status_with_targets(&[])
+    }
+
+    /// Return current Live Mapping session state enriched with authorized Studio Operator targets.
+    pub fn status_with_targets(&self, studio_targets: &[StudioLiveTarget]) -> StudioResponse {
         struct StatusSnapshot {
             session_id: String,
             mode: LiveMode,
             dme: Option<String>,
             map_path: Option<String>,
+            instance_id: Option<String>,
+            instance_name: Option<String>,
             base_url: String,
             http_url: String,
+            public_url: Option<String>,
             admin_token: Option<String>,
             boot_logs: Arc<BootLogs>,
             started_at: Instant,
@@ -506,6 +698,7 @@ impl LiveMappingManager {
                         "active": false,
                         "status": "idle",
                         "boot_logs": [],
+                        "studio_instances": studio_targets_json(studio_targets),
                     }),
                 );
             };
@@ -515,8 +708,11 @@ impl LiveMappingManager {
                 mode: session.mode,
                 dme: session.dme.clone(),
                 map_path: session.map_path.clone(),
+                instance_id: session.instance_id.clone(),
+                instance_name: session.instance_name.clone(),
                 base_url: session.base_url.clone(),
                 http_url: session.http_url.clone(),
+                public_url: session.public_url.clone(),
                 admin_token: session.admin_token.clone(),
                 boot_logs: Arc::clone(&session.boot_logs),
                 started_at: session.started_at,
@@ -533,6 +729,12 @@ impl LiveMappingManager {
             obj.insert("active".into(), json!(false));
             obj.insert("session_id".into(), json!(snap.session_id));
             obj.insert("mode".into(), json!(snap.mode.as_str()));
+            if let Some(id) = snap.instance_id {
+                obj.insert("instance_id".into(), json!(id));
+            }
+            if let Some(name) = snap.instance_name {
+                obj.insert("instance_name".into(), json!(name));
+            }
             if let Some(dme) = snap.dme {
                 obj.insert("dme".into(), json!(dme));
             }
@@ -540,6 +742,9 @@ impl LiveMappingManager {
                 obj.insert("map_path".into(), json!(mp));
             }
             obj.insert("http_url".into(), json!(snap.http_url));
+            if let Some(pu) = snap.public_url {
+                obj.insert("public_url".into(), json!(pu));
+            }
             obj.insert("status".into(), json!("exited"));
             obj.insert("elapsed_ms".into(), json!(elapsed_ms));
             if let Some(code) = exit_code {
@@ -547,6 +752,7 @@ impl LiveMappingManager {
             }
             obj.insert("error".into(), json!(format_exit_error(exit_code, &logs)));
             obj.insert("boot_logs".into(), json!(logs));
+            obj.insert("studio_instances".into(), studio_targets_json(studio_targets));
             return StudioResponse::json(200, Value::Object(obj));
         }
 
@@ -560,6 +766,12 @@ impl LiveMappingManager {
         obj.insert("ok".into(), json!(true));
         obj.insert("session_id".into(), json!(snap.session_id));
         obj.insert("mode".into(), json!(snap.mode.as_str()));
+        if let Some(id) = snap.instance_id {
+            obj.insert("instance_id".into(), json!(id));
+        }
+        if let Some(name) = snap.instance_name {
+            obj.insert("instance_name".into(), json!(name));
+        }
         if let Some(dme) = snap.dme {
             obj.insert("dme".into(), json!(dme));
         }
@@ -567,6 +779,10 @@ impl LiveMappingManager {
             obj.insert("map_path".into(), json!(mp));
         }
         obj.insert("http_url".into(), json!(snap.http_url));
+        if let Some(pu) = snap.public_url {
+            obj.insert("public_url".into(), json!(pu));
+        }
+        obj.insert("studio_instances".into(), studio_targets_json(studio_targets));
         obj.insert(
             "elapsed_ms".into(),
             json!(snap.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
@@ -2647,5 +2863,106 @@ mod tests {
             "expected --map <dmm> in classic launch args, got: {logs2}"
         );
         assert!(!logs2.contains("FORCE_MAP"), "classic workspace must not pass FORCE_MAP: {logs2}");
+    }
+
+    #[test]
+    fn studio_operator_linkage_attaches_with_server_side_token_without_leaking_secret() {
+        let secret = "super-secret-operator-admin-token-987654";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let expected_auth = format!("Bearer {secret}");
+
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(mut req)) = server.recv_timeout(Duration::from_secs(3)) else {
+                    break;
+                };
+                let url = req.url().to_string();
+                let auth_ok = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("Authorization") && h.value.as_str() == expected_auth);
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let (code, payload) = if url.starts_with("/status") {
+                    (200, json!({"ok": true, "players": 2}))
+                } else if !auth_ok {
+                    (401, json!({"ok": false, "error": "unauthorized"}))
+                } else if url.starts_with("/admin/map/status") {
+                    (200, json!({"ok": true, "paused": false, "ticks": 42, "station_z_levels": [2]}))
+                } else if url.starts_with("/admin/map/patch") {
+                    (200, json!({"ok": true, "applied": 1}))
+                } else {
+                    (404, json!({"ok": false}))
+                };
+                let resp = tiny_http::Response::from_string(payload.to_string()).with_status_code(code);
+                let _ = req.respond(resp);
+            }
+        });
+
+        let targets = vec![StudioLiveTarget {
+            id: "tianguan13-splurt".into(),
+            name: "[CN][MRP] TianGuan13-SPLURT".into(),
+            base_url: base_url.clone(),
+            public_url: Some("https://spacestation14cn.com/play/".into()),
+            admin_token: Some(secret.into()),
+            external_managed: true,
+        }];
+        let ws = tempfile::tempdir().unwrap();
+        let mgr = LiveMappingManager::new();
+
+        // 1. Idle status lists authorized Studio instances and NEVER leaks admin_token.
+        let idle = mgr.dispatch_http_with_targets(
+            "GET",
+            "/api/v1/atelier/live/status",
+            "",
+            &[],
+            ws.path(),
+            None,
+            &targets,
+        );
+        assert_eq!(idle.status, 200);
+        let idle_text = String::from_utf8(idle.body).unwrap();
+        assert!(!idle_text.contains(secret), "admin_token must NEVER appear in status response");
+        let idle_json: Value = serde_json::from_str(&idle_text).unwrap();
+        assert_eq!(idle_json["studio_instances"][0]["id"], "tianguan13-splurt");
+        assert_eq!(idle_json["studio_instances"][0]["has_admin_token"], true);
+
+        // 2. Attach via instance_id injects admin_token server-side and exposes public_url.
+        let start_body = serde_json::to_vec(&json!({ "instance_id": "tianguan13-splurt" })).unwrap();
+        let started = mgr.dispatch_http_with_targets(
+            "POST",
+            "/api/v1/atelier/live/start",
+            "",
+            &start_body,
+            ws.path(),
+            None,
+            &targets,
+        );
+        assert_eq!(started.status, 200);
+        let start_text = String::from_utf8(started.body).unwrap();
+        assert!(!start_text.contains(secret), "admin_token must NEVER appear in start response");
+        let start_json: Value = serde_json::from_str(&start_text).unwrap();
+        assert_eq!(start_json["status"], "ready");
+        assert_eq!(start_json["instance_id"], "tianguan13-splurt");
+        assert_eq!(start_json["public_url"], "https://spacestation14cn.com/play/");
+
+        // 3. Patch proxy authenticates with the linked Operator instance's admin_token!
+        let patch_body = serde_json::to_vec(&json!({ "edits": [{"x": 10, "y": 10, "z": 2, "stack": []}] })).unwrap();
+        let patched = mgr.dispatch_http_with_targets(
+            "POST",
+            "/api/v1/atelier/live/patch",
+            "",
+            &patch_body,
+            ws.path(),
+            None,
+            &targets,
+        );
+        assert_eq!(patched.status, 200);
+        let patch_json: Value = serde_json::from_slice(&patched.body).unwrap();
+        assert_eq!(patch_json["applied"], 1);
+
+        let _ = srv.join();
     }
 }

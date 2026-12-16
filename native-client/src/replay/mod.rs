@@ -99,12 +99,16 @@ impl Playback {
 
 enum Capture {
     Event(u64, SessionEvent),
+    SetFullSession(bool),
     Save(u64, Option<String>),
+    SaveSync(u64, Option<String>, SyncSender<archive::Result<String>>),
 }
 pub struct Runtime {
     pub playback: Option<Playback>,
     pub status: Value,
     capture: Option<SyncSender<Capture>>,
+    full_session: bool,
+    has_view: bool,
     captured_full: bool,
     pub replies: Receiver<Value>,
     reply: SyncSender<Value>,
@@ -116,6 +120,8 @@ impl Default for Runtime {
             playback: None,
             status: Value::Null,
             capture: None,
+            full_session: false,
+            has_view: false,
             captured_full: false,
             replies,
             reply,
@@ -126,26 +132,50 @@ impl Runtime {
     pub fn recording(&self) -> bool {
         self.capture.is_some()
     }
+    pub fn is_full_session(&self) -> bool {
+        self.full_session
+    }
+    pub fn has_recorded_view(&self) -> bool {
+        self.has_view && self.capture.is_some()
+    }
     pub fn record(&mut self, on: bool) {
+        self.record_with_mode(on, false);
+    }
+    pub fn record_with_mode(&mut self, on: bool, full_session: bool) {
         if !on {
             self.capture = None;
+            self.full_session = false;
+            self.has_view = false;
             self.captured_full = false;
             return;
         }
-        if self.recording() {
+        if let Some(tx) = &self.capture {
+            if self.full_session != full_session {
+                self.full_session = full_session;
+                let _ = tx.try_send(Capture::SetFullSession(full_session));
+            }
             return;
         }
-        let (tx, rx) = mpsc::sync_channel(128);
+        self.full_session = full_session;
+        self.has_view = false;
+        let (tx, rx) = mpsc::sync_channel(256);
         self.capture = Some(tx);
         let reply = self.reply.clone();
         std::thread::spawn(move || {
-            let mut recorder = recorder::Recorder::default();
+            let mut recorder = if full_session {
+                recorder::Recorder::new_full_session()
+            } else {
+                recorder::Recorder::default()
+            };
             while let Ok(msg) = rx.recv() {
                 match msg {
                     Capture::Event(ms, ev) => {
                         if let Err(e) = recorder.push(ms, &ev) {
                             tracing::warn!("POV: {e}");
                         }
+                    }
+                    Capture::SetFullSession(full) => {
+                        recorder.set_full_session(full);
                     }
                     Capture::Save(ms, base) => {
                         let mut clip = recorder.clone();
@@ -158,6 +188,14 @@ impl Runtime {
                             let _ = tx.send(json!({"message":msg,"files":recorder::list()}));
                         });
                     }
+                    Capture::SaveSync(ms, base, done) => {
+                        let result = if recorder.has_recorded_view() {
+                            recorder.save_with_prefix(ms, base, "session")
+                        } else {
+                            Err("No recorded view yet".into())
+                        };
+                        let _ = done.send(result);
+                    }
                 }
             }
         });
@@ -165,7 +203,11 @@ impl Runtime {
     pub fn tap(&mut self, ms: u64, e: &SessionEvent) {
         if let Some(tx) = &self.capture {
             if matches!(e, SessionEvent::PovKeyframe(_)) {
-                self.captured_full = tx.try_send(Capture::Event(ms, e.clone())).is_ok();
+                let sent = tx.try_send(Capture::Event(ms, e.clone())).is_ok();
+                self.captured_full = sent;
+                if sent {
+                    self.has_view = true;
+                }
                 return;
             }
             if matches!(e, SessionEvent::View(_)) && std::mem::take(&mut self.captured_full) {
@@ -181,6 +223,8 @@ impl Runtime {
             ) {
                 if tx.try_send(Capture::Event(ms, e.clone())).is_err() {
                     tracing::warn!("POV recording skipped an event under load");
+                } else if matches!(e, SessionEvent::View(_)) {
+                    self.has_view = true;
                 }
             }
         }
@@ -189,6 +233,28 @@ impl Runtime {
         self.capture
             .as_ref()
             .is_some_and(|tx| tx.try_send(Capture::Save(ms, base)).is_ok())
+    }
+    /// Synchronously flush and write the current recorded session to disk (bounded by `timeout`),
+    /// returning `None` when recording is inactive or no view frame has been captured yet.
+    pub fn save_sync(
+        &mut self,
+        ms: u64,
+        base: Option<String>,
+        timeout: Duration,
+    ) -> Option<archive::Result<String>> {
+        if !self.has_view {
+            return None;
+        }
+        let tx = self.capture.as_ref()?;
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if tx.send(Capture::SaveSync(ms, base, done_tx)).is_err() {
+            return None;
+        }
+        self.has_view = false;
+        match done_rx.recv_timeout(timeout) {
+            Ok(res) => Some(res),
+            Err(e) => Some(Err(format!("Replay save timed out: {e}").into())),
+        }
     }
     pub fn choose_file(&self, assets: Value) {
         let tx = self.reply.clone();

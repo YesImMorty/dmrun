@@ -3140,6 +3140,8 @@ fn parse_shell_event(tag: &str, val: &Value) -> Option<UiBridgeEvent> {
         }),
         "list_local_replays"
         | "open_replay_file"
+        | "open_replays_dir"
+        | "delete_local_replay"
         | "fetch_server_replays"
         | "replay_control"
         | "save_pov_clip"

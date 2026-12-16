@@ -47,6 +47,7 @@ impl DmrunApp {
             "locale": self.config.locale,
             "playerName": self.config.player_name,
             "preferBinaryView": self.config.prefer_binary_view,
+            "autoSaveReplayOnExit": self.config.auto_save_replay_on_exit,
             "developerMode": self.config.developer_mode,
             "render": {
                 "preset": self.config.render.preset,
@@ -169,6 +170,19 @@ impl DmrunApp {
             }
             if bin != prev_prefer_binary {
                 binary_view_toggled = true;
+            }
+        }
+        if let Some(auto_save) = payload
+            .get("autoSaveReplayOnExit")
+            .or_else(|| payload.get("auto_save_replay_on_exit"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.config.auto_save_replay_on_exit = auto_save;
+            if auto_save && self.ws.is_some() && self.replay.playback.is_none() {
+                self.replay.record_with_mode(true, true);
+                self.replay_reply(serde_json::json!({}));
+            } else if !auto_save && self.replay.recording() && self.replay.is_full_session() {
+                self.replay.record_with_mode(true, false);
             }
         }
         if let Some(dev) = payload

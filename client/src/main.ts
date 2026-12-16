@@ -890,45 +890,74 @@ class Game extends InGameShellController {
     return cacheKey(a) === cacheKey(b);
   }
 
+  private autoSaveReplay?: () => Promise<void>;
+
   private installRecorder() {
     let assets:ClipAssets | undefined;
     let saving=false;
-    const configure=(enabled:boolean)=>{
-      // Split the 32 MiB ring between resolved frames and encoded audio.
-      assets=enabled ? new ClipAssets(4<<20) : undefined;
-      this.sounds.onResource=assets?.receive;
-      this.recorder=enabled ? new PovRecorder(28<<20) : undefined;
+    let fullSession=false;
+    const isAutoSave = () => {
+      try { return localStorage.getItem('dmrun-pov-autosave') === '1'; } catch { return false; }
     };
-    try { if (localStorage.getItem('dmrun-pov')==='1') configure(true); } catch {}
-    const save=async ()=>{
+    const configure=(enabled:boolean, full=isAutoSave())=>{
+      fullSession = full;
+      // Full-session auto-save gets a 128 MiB budget with no 3-minute trim; rolling clips stay compact (32 MiB / 3 min).
+      assets=enabled ? new ClipAssets(full ? 8<<20 : 4<<20) : undefined;
+      this.sounds.onResource=assets?.receive;
+      this.recorder=enabled
+        ? new PovRecorder(full ? 120<<20 : 28<<20, full ? Number.POSITIVE_INFINITY : 180_000)
+        : undefined;
+    };
+    try {
+      const auto = isAutoSave();
+      if (auto || localStorage.getItem('dmrun-pov')==='1') configure(true, auto);
+    } catch {}
+    const saveRecorder=async (rec: PovRecorder | undefined, recAssets: ClipAssets | undefined, prefix='dmrun', silentIfEmpty=false)=>{
       if (saving) return;
+      if (silentIfEmpty && !rec?.hasView) return;
       saving=true;
       try {
-        if (!this.recorder) throw Error(replayText(detectDocumentLocale(document), 'enablePovFirst'));
-        const url=URL.createObjectURL(new Blob([await this.recorder.save(performance.now(),assets?.collect)],{type:'application/octet-stream'}));
+        if (!rec) throw Error(replayText(detectDocumentLocale(document), 'enablePovFirst'));
+        const url=URL.createObjectURL(new Blob([await rec.save(performance.now(),recAssets?.collect)],{type:'application/octet-stream'}));
         const link=document.createElement('a');
-        link.href=url;link.download='dmrun-'+Date.now()+'.dmrec';
+        link.href=url;link.download=`${prefix}-${Date.now()}.dmrec`;
         link.click();
         setTimeout(()=>URL.revokeObjectURL(url),30000);
-      } catch (error) { this.print(String(error)); }
+      } catch (error) { if (!silentIfEmpty) this.print(String(error)); }
       finally { saving=false; }
+    };
+    this.autoSaveReplay = async () => {
+      const prevRec = this.recorder;
+      const prevAssets = assets;
+      const auto = isAutoSave();
+      const povOn = (() => { try { return localStorage.getItem('dmrun-pov') === '1'; } catch { return false; } })();
+      configure(auto || povOn, auto);
+      if (!auto || !prevRec?.hasView) return;
+      await saveRecorder(prevRec, prevAssets, 'session', true);
     };
     document.addEventListener('dmrun-pov',event=>{
       const {action,enabled}=(event as CustomEvent).detail;
-      if (action==='save_pov_clip') void save();
+      if (action==='save_pov_clip') void saveRecorder(this.recorder, assets, fullSession ? 'session' : 'dmrun');
+      else if (action==='auto_save_session_replay') void this.autoSaveReplay?.();
       else if (action==='toggle_pov_recorder') {
-        configure(enabled);
+        configure(Boolean(enabled), isAutoSave());
+        if (this.view) this.recorder?.record(this.view);
+      } else if (action==='toggle_auto_save_replay') {
+        const auto = Boolean(enabled);
+        const povOn = (() => { try { return localStorage.getItem('dmrun-pov') === '1'; } catch { return false; } })();
+        configure(auto || povOn, auto);
         if (this.view) this.recorder?.record(this.view);
       }
     });
     document.addEventListener('keydown',e=>{
-      if (e.altKey && e.code==='F9' && !e.repeat) {e.preventDefault();void save();}
+      if (e.altKey && e.code==='F9' && !e.repeat) {e.preventDefault();void saveRecorder(this.recorder, assets, fullSession ? 'session' : 'dmrun');}
     },true);
   }
 
   /** Keep the device, texture atlas and decoded resources. No old IDs, deltas
    * or movement intents may survive a round boundary. */
   private discardRound() {
+    void this.autoSaveReplay?.();
     this.resetPlayback();
     this.sounds.setView(undefined);
     this.acousticHud.clear();
@@ -2791,7 +2820,7 @@ class Game extends InGameShellController {
       }
       if (e.data?.generation !== undefined && e.data.generation !== state?.gen) return;
       if (e.data.dmrunEscape === true && state && e.data.generation === state.gen && from.overlay && this.shown(from) &&
-          !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open')) {
+          !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) {
         const macro = this.macros.get('ESCAPE');
         if (macro) {
           this.cancelMousePress();
@@ -2799,7 +2828,7 @@ class Game extends InGameShellController {
         }
       }
       if (isIframeHotkeyPayload(e.data.dmrunHotkey) && state && e.data.generation === state.gen &&
-          !document.hidden && !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open')) {
+          !document.hidden && !document.querySelector('.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused')) {
         const hk = e.data.dmrunHotkey;
         const synth = {
           code: hk.code,

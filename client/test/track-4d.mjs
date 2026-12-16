@@ -218,3 +218,89 @@ test('SettingsOverlay localizes all graphics and POV options in zh-Hans without 
   assert.ok(!txt.includes('Sharp bilinear') && !txt.includes('Tonemap') && !txt.includes('Volumetric beams'));
   overlay.dispose();
 });
+
+test('SettingsOverlay supports floating play-through mode, outside click unfocus, and autoSaveReplayOnExit', (t) => {
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="view" tabindex="0"></div><div id="mount"></div></body></html>', { url: 'http://localhost/' });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const { document } = window;
+  const savedGlobals = {};
+  for (const k of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'Event', 'CustomEvent', 'localStorage']) {
+    savedGlobals[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: window[k] });
+  }
+  t.after(() => {
+    for (const [k, desc] of Object.entries(savedGlobals)) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  });
+  const patches = [];
+  const overlay = new SettingsOverlay({
+    doc: document,
+    mount: document.getElementById('mount'),
+    isNative: true,
+    allowFloating: true,
+    locale: 'zh-Hans',
+    callbacks: {
+      onUpdateSettings: (p) => patches.push(p),
+      onSetTelemetryStream: () => {},
+      onSaveSsoProviders: () => {},
+      onSaveDirectoryMirrors: () => {},
+    },
+  });
+  overlay.open('gameplay');
+  assert.equal(overlay.root.classList.contains('dm-settings-floating'), true);
+  assert.equal(overlay.root.classList.contains('dm-settings-focused'), true);
+  // Clicking outside drawer clears focused class so gameplay keys work immediately while Settings stays open.
+  document.getElementById('view').dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+  assert.equal(overlay.root.classList.contains('dm-settings-focused'), false);
+  assert.equal(overlay.isOpen, true);
+  // Toggling auto-save full replay on exit emits patch.
+  const autoSaveCb = document.getElementById('dm-opt-pov-autosave');
+  assert.ok(autoSaveCb);
+  autoSaveCb.checked = true;
+  autoSaveCb.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.deepEqual(patches.at(-1), { autoSaveReplayOnExit: true });
+  // Toggling dock mode removes floating class.
+  const floatToggle = document.getElementById('dm-settings-float-toggle');
+  assert.ok(floatToggle);
+  floatToggle.click();
+  assert.equal(overlay.root.classList.contains('dm-settings-floating'), false);
+  overlay.dispose();
+});
+
+test('replayBrowser opens file picker on empty path, opens replay dir, and confirms local replay deletion', async (t) => {
+  const { replayBrowser, showArchiveList } = await import('../dist/replay-browser.js');
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
+  t.after(() => dom.window.close());
+  const { document } = dom.window;
+  const opened = [];
+  let openedDir = 0;
+  const deleted = [];
+  const adapter = {
+    mode: 'native',
+    async listReplays() { return [{ path: '/home/u/.local/share/dmrun/replays/session-1.dmrec', name: 'session-1.dmrec' }]; },
+    openReplay(src) { opened.push(src); },
+    openReplayDir() { openedDir++; },
+    deleteReplay(p) { deleted.push(p); },
+  };
+  replayBrowser(document.getElementById('root'), adapter, 'zh-Hans');
+  await new Promise((r) => setTimeout(r, 10));
+  const buttons = [...document.querySelectorAll('button')];
+  const openBtn = buttons.find((b) => b.textContent === '打开路径或链接');
+  const dirBtn = buttons.find((b) => b.textContent === '打开录像目录');
+  assert.ok(openBtn && dirBtn);
+  openBtn.click();
+  assert.deepEqual(opened, ['']);
+  dirBtn.click();
+  assert.equal(openedDir, 1);
+  // Two-click delete confirmation on local replay row
+  const delBtn = document.querySelector('.dm-replay-del');
+  assert.ok(delBtn);
+  delBtn.click();
+  assert.equal(deleted.length, 0);
+  assert.equal(delBtn.classList.contains('confirming'), true);
+  delBtn.click();
+  assert.deepEqual(deleted, ['/home/u/.local/share/dmrun/replays/session-1.dmrec']);
+});

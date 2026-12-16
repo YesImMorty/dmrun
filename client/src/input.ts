@@ -203,7 +203,7 @@ export function macroCommand(
 const chatFocus = '#cmd, #chat-pane iframe';
 const editableFocus = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 const windowFocus = 'iframe, .win, .modal, [data-shell-control], input, textarea, select, button, summary, [contenteditable]:not([contenteditable="false"])';
-const blockingWindow = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open';
+const blockingWindow = '.modal, dialog[open], #player-settings[open], #dm-settings-overlay.open:not(.dm-settings-floating), #dm-settings-overlay.open.dm-settings-focused';
 
 function isMapOnlyPopup(el: Element | null): boolean {
   return !!el?.closest?.('.win[data-map-only="1"]') && !el.closest(editableFocus) && !el.closest('iframe');

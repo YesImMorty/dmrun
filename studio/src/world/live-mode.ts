@@ -32,8 +32,12 @@ function buildLiveClientUrl(rawUrl: string): string {
   if (!rawUrl) return "";
   try {
     const parsed = new URL(rawUrl, window.location.origin);
-    parsed.searchParams.set("autoconnect", "1");
-    parsed.searchParams.set("player", "Mapper");
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+    if (isLoopback) {
+      parsed.searchParams.set("autoconnect", "1");
+      parsed.searchParams.set("player", "Mapper");
+    }
     return parsed.href;
   } catch {
     return rawUrl;
@@ -75,6 +79,15 @@ export interface LiveControlResponse {
 
 export type LiveSessionPhase = "idle" | "booting" | "ready" | "error";
 
+export interface StudioLiveInstanceInfo {
+  id: string;
+  name: string;
+  base_url: string;
+  public_url?: string | null;
+  has_admin_token?: boolean;
+  external_managed?: boolean;
+}
+
 export interface LiveStatusResponse {
   active?: boolean;
   state?: string;
@@ -87,8 +100,12 @@ export interface LiveStatusResponse {
   exit_code?: number | null;
   elapsed_ms?: number;
   http_url?: string | null;
+  public_url?: string | null;
   target_url?: string | null;
   url?: string | null;
+  instance_id?: string | null;
+  instance_name?: string | null;
+  studio_instances?: StudioLiveInstanceInfo[];
   dme?: string | null;
   map_path?: string | null;
   mode?: string | null;
@@ -318,9 +335,14 @@ export class LiveMappingController {
   private splitOpen = false;
   private logsExpanded = false;
   private phase: LiveSessionPhase = "idle";
+  private sessionMode: "managed" | "attached" | "" = "";
   private paused = true;
   private tick = 0;
   private httpUrl = "";
+  private instanceId = "";
+  private instanceName = "";
+  private studioInstances: StudioLiveInstanceInfo[] = [];
+  private selectedStudioInstanceId = "";
   private errorMsg = "";
   private bootLogs: string[] = [];
   private snapshots: string[] = [];
@@ -476,7 +498,7 @@ export class LiveMappingController {
   toggleBar(): void {
     this.barOpen = !this.barOpen;
     this.barEl.hidden = !this.barOpen;
-    if (this.barOpen && !this.checkedInitialStatus && !api.demo) {
+    if (this.barOpen && (!this.checkedInitialStatus || this.phase === "idle") && !api.demo) {
       this.checkedInitialStatus = true;
       void this.fetchStatus(true);
     }
@@ -488,7 +510,7 @@ export class LiveMappingController {
     if (!this.barOpen) {
       this.barOpen = true;
       this.barEl.hidden = false;
-      if (!this.checkedInitialStatus && !api.demo) {
+      if ((!this.checkedInitialStatus || this.phase === "idle") && !api.demo) {
         this.checkedInitialStatus = true;
         void this.fetchStatus(true);
       }
@@ -672,6 +694,29 @@ export class LiveMappingController {
   private applyStatus(resp: LiveStatusResponse): void {
     const rawState = (resp.state ?? resp.status ?? "").toLowerCase();
     const prevPhase = this.phase;
+    const prevInstancesKey = this.studioInstances.map((i) => `${i.id}:${i.name}`).join("|");
+
+    if (Array.isArray(resp.studio_instances)) {
+      this.studioInstances = resp.studio_instances.filter((i) => Boolean(i && i.id));
+      if (
+        this.studioInstances.length > 0 &&
+        !this.studioInstances.some((i) => i.id === this.selectedStudioInstanceId)
+      ) {
+        this.selectedStudioInstanceId = this.studioInstances[0].id;
+      }
+      if (this.studioInstances.length > 0 && this.attachUrlValue === "http://127.0.0.1:8380") {
+        this.attachUrlValue = this.studioInstances[0].base_url || this.attachUrlValue;
+      }
+    }
+    if (resp.mode === "attached" || resp.mode === "managed") {
+      this.sessionMode = resp.mode;
+    } else if (rawState === "idle" || resp.active === false) {
+      this.sessionMode = "";
+    }
+    if (typeof resp.instance_id === "string") this.instanceId = resp.instance_id;
+    else if (rawState === "idle" || resp.active === false) this.instanceId = "";
+    if (typeof resp.instance_name === "string") this.instanceName = resp.instance_name;
+    else if (rawState === "idle" || resp.active === false) this.instanceName = "";
 
     const logs = resp.boot_logs ?? resp.logs;
     if (Array.isArray(logs)) {
@@ -755,7 +800,7 @@ export class LiveMappingController {
       this.tick = nextTick;
     }
 
-    const nextUrl = safeHttpUrl(resp.http_url ?? resp.target_url ?? resp.url);
+    const nextUrl = safeHttpUrl(resp.public_url ?? resp.http_url ?? resp.target_url ?? resp.url);
     if (nextUrl) {
       this.httpUrl = nextUrl;
     } else if (this.phase === "idle") {
@@ -789,7 +834,8 @@ export class LiveMappingController {
       if (sel) void this.inspectLiveTile(sel.x, sel.y, this.cb.getDoc().z);
     }
 
-    this.renderBar(prevPhase !== this.phase);
+    const nextInstancesKey = this.studioInstances.map((i) => `${i.id}:${i.name}`).join("|");
+    this.renderBar(prevPhase !== this.phase || prevInstancesKey !== nextInstancesKey);
     if (prevPhase !== this.phase) {
       this.renderVvPanel();
       this.cb.onStateChanged();
@@ -873,6 +919,65 @@ export class LiveMappingController {
       this.phase = "error";
       this.errorMsg = timed.isTimedOut()
         ? `Live start request timed out after ${Math.round(START_REQUEST_TIMEOUT_MS / 1000)}s — check Studio logs or workspace .dme and retry.`
+        : (err as Error).message || tr("liveStartError");
+      this.stopPolling();
+      this.stopBootTimer();
+      toast(this.errorMsg, true);
+    } finally {
+      timed.cleanup();
+      if (this.startAbortCtrl === timed.controller) {
+        this.startAbortCtrl = null;
+      }
+      if (opSeq === this.sessionOpSeq) {
+        this.busyAction = false;
+        this.renderBar();
+        this.renderVvPanel();
+        this.cb.onStateChanged();
+      }
+    }
+  }
+
+  async attachStudioInstance(instanceId?: string): Promise<void> {
+    if (this.busyAction || this.stopping) return;
+    if (api.demo) {
+      toast(tr("liveDemoUnavailable"), true);
+      return;
+    }
+    const targetId = (instanceId ?? this.selectedStudioInstanceId ?? this.studioInstances[0]?.id ?? "").trim();
+    if (!targetId) {
+      toast(tr("liveAttachUrlHint"), true);
+      return;
+    }
+    const opSeq = ++this.sessionOpSeq;
+    const timed = this.createTimedSignal(START_REQUEST_TIMEOUT_MS);
+    this.startAbortCtrl = timed.controller;
+
+    this.busyAction = true;
+    this.errorMsg = "";
+    this.bootLogs = [];
+    this.bootStartedAtMs = Date.now();
+    this.elapsedMs = 0;
+    this.phase = "booting";
+    this.startBootTimer();
+    this.renderBar();
+    this.cb.onStateChanged();
+    try {
+      const resp = await api.request<LiveStatusResponse>("atelier/live/start", {
+        method: "POST",
+        body: { instance_id: targetId },
+        signal: timed.controller.signal,
+      });
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
+      this.applyStatus(resp ?? { state: "ready" });
+      if (this.phase === "booting" || this.phase === "ready") {
+        this.startPolling();
+        toast(tr("liveAttachedToast"));
+      }
+    } catch (err) {
+      if (this.signal.aborted || opSeq !== this.sessionOpSeq) return;
+      this.phase = "error";
+      this.errorMsg = timed.isTimedOut()
+        ? `Live attach request timed out after ${Math.round(START_REQUEST_TIMEOUT_MS / 1000)}s.`
         : (err as Error).message || tr("liveStartError");
       this.stopPolling();
       this.stopBootTimer();
@@ -1646,7 +1751,34 @@ export class LiveMappingController {
     this.barEl.dataset.phase = this.phase;
 
     if (this.phase === "idle") {
-      const startBtn = el("button", "wb-live-btn primary", "▶ " + tr("liveLaunchManaged"));
+      const hasLinked = this.studioInstances.length > 0;
+      const linkedControls: (Node | null)[] = [];
+      if (hasLinked) {
+        if (this.studioInstances.length > 1) {
+          const instSel = el("select", "wb-live-snap-sel mono");
+          for (const inst of this.studioInstances) {
+            instSel.add(new Option(inst.name || inst.id, inst.id));
+          }
+          instSel.value = this.selectedStudioInstanceId || this.studioInstances[0].id;
+          instSel.onchange = () => {
+            this.selectedStudioInstanceId = instSel.value;
+          };
+          linkedControls.push(instSel);
+        }
+        const activeInst = this.studioInstances.find((i) => i.id === this.selectedStudioInstanceId)
+          ?? this.studioInstances[0];
+        const linkLabel = this.studioInstances.length === 1 && activeInst?.name
+          ? `⚡ ${tr("liveLinkStudioBtn")}: ${activeInst.name}`
+          : `⚡ ${tr("liveLinkStudioBtn")}`;
+        const linkBtn = el("button", "wb-live-btn primary", linkLabel);
+        linkBtn.type = "button";
+        linkBtn.title = tr("liveLinkStudioTip");
+        linkBtn.disabled = this.busyAction;
+        linkBtn.onclick = () => void this.attachStudioInstance(activeInst?.id);
+        linkedControls.push(linkBtn, el("span", "wb2-sep"));
+      }
+
+      const startBtn = el("button", `wb-live-btn ${hasLinked ? "" : "primary"}`, "▶ " + tr("liveLaunchManaged"));
       startBtn.type = "button";
       startBtn.disabled = this.busyAction;
       startBtn.onclick = () => void this.startManaged();
@@ -1696,6 +1828,7 @@ export class LiveMappingController {
           "div",
           "wb-live-bar-row",
           el("span", "wb-live-pill is-idle", tr("liveMode")),
+          ...linkedControls,
           startBtn,
           hintChip,
           el("span", "wb2-sep"),
@@ -1970,10 +2103,18 @@ export class LiveMappingController {
       if (sel) void this.inspectLiveTile(sel.x, sel.y, this.cb.getDoc().z);
     };
 
-    const stopBtn = el("button", "wb-live-btn danger", tr("liveStop"));
+    const stopBtn = el(
+      "button",
+      "wb-live-btn danger",
+      this.sessionMode === "attached" ? tr("liveDetach") : tr("liveStop"),
+    );
     stopBtn.type = "button";
     stopBtn.disabled = this.busyAction;
     stopBtn.onclick = () => void this.stop();
+
+    const instanceChip = this.instanceName
+      ? el("span", "wb-live-dme-hint mono", this.instanceName)
+      : null;
 
     const ctrlGroupChildren: (Node | null)[] = [
       controlHumanBtn,
@@ -1987,6 +2128,7 @@ export class LiveMappingController {
         "div",
         "wb-live-bar-row",
         statusPill,
+        instanceChip,
         el("div", "wb-live-grp", playPauseBtn, step1Btn, step10Btn),
         el("span", "wb2-sep"),
         el("div", "wb-live-grp wb-live-ctrl-grp", ...ctrlGroupChildren),
