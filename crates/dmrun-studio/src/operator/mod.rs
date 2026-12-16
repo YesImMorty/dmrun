@@ -165,6 +165,32 @@ impl OperatorManager {
         }
     }
 
+    pub fn managed_child_count(&self) -> usize {
+        self.supervisor.managed_child_count()
+    }
+
+    pub fn has_active_deployment_job(&self) -> bool {
+        self.supervisor.has_active_deployment_lock()
+    }
+
+    /// Return `(instance_id, boot_epoch_ms)` for every instance with live `/status` telemetry.
+    pub fn instance_boot_epochs(&self) -> Vec<(String, u64)> {
+        self.store
+            .list_records()
+            .into_iter()
+            .filter_map(|rec| {
+                let boot = rec
+                    .runtime
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.raw_status.as_ref())
+                    .and_then(|raw| raw.get("boot"))
+                    .and_then(|v| v.as_u64())?;
+                Some((rec.config.id, boot))
+            })
+            .collect()
+    }
+
     /// Background loop:
     /// - Polls live telemetry every ~3 seconds for running instances
     /// - Checks due auto-pull schedules every ~30 seconds

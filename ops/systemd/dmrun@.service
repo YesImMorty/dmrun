@@ -7,9 +7,28 @@
 #
 # Per-instance overrides live in /etc/dmrun/<instance>.env, for example:
 #   DMRUN_DME=/srv/dmrun/tgstation/tgstation.dme
-#   DMRUN_ARGS="--lenient -D CBT --http 8380 --byond-native 8382 --byond-topic 8382 --behind-proxy --max-players 120 --max-conns-per-ip 32"
+#   DMRUN_ARGS="--lenient -D CBT --http 8380 --byond-native 8382 --byond-topic 8382 --behind-proxy --warm-next-round round-end --auto-reboot-idle 180 --max-players 120 --max-conns-per-ip 32"
 #   DMRUN_METRICS_TOKEN=replace-with-random-token
 #   DMRUN_ADMIN_TOKEN=replace-with-random-token
+#
+# Optional: hand process-level reboots (staged binary / --auto-reboot-idle) back to systemd
+# so updated ExecStart flags and .env files take effect automatically on restart:
+#   DMRUN_REBOOT_EXIT_CODE=75
+#
+# Optional: tgstation / NovaSector / SPLURT declarative round-end warm-standby rules
+# (can also be placed in <game_dir>/dmrun.toml under [warm_standby]; see ops/dmrun.example.toml):
+#   DMRUN_READY_WHEN=Master.init_stage_completed=4
+#   DMRUN_WARM_NEXT_ROUND=round-end
+#   DMRUN_WARM_TRIGGER_WHEN=shuttle_escape@SSshuttle.emergency.mode=escape;shuttle_endgame@SSshuttle.emergency.mode=endgame: game over;round_end_countdown@SSticker.current_state>=4;reboot_timer@SSticker.reboot_timer
+#   DMRUN_WARM_WAIT_WHEN=SSvote.active_vote;SSshuttle.emergency.mode=escape
+#   DMRUN_WARM_WAIT_UNTIL=SSmap_vote.already_voted;SSticker.current_state>=4;SSticker.reboot_timer
+#   DMRUN_WARM_WAIT_LIMIT_SECS=75
+#   DMRUN_WARM_WATCH_FILE=data/next_map.json
+#   DMRUN_WARM_SQL_ALLOW_TABLES=round
+#   DMRUN_WARM_VOLATILE_PATHS=data/spritesheets,data/map_vote_cache.json,data/cached_tts_voices.json,data/last_round_lobby_music.txt,data/previous_title.dat
+#
+# For Ratwood / Roguetown / non-shuttle games, omit SSshuttle & DMRUN_WARM_WATCH_FILE
+# or trigger directly from DM via `world.SetConfig("dmrun", "prewarm_next_round", "1")`.
 
 [Unit]
 Description=DMRun Game Server (%i)

@@ -873,6 +873,33 @@ fn round_end_shuttle_map_vote_reprewarm_and_overlay_isolation() {
     fs::write(d.join("tmp/live_audio.ogg"), b"LIVE_ROUND_SOUND").unwrap();
     fs::write(d.join("data/next_map.json"), r#"{"map_name":"MetaStation"}"#).unwrap();
 
+    // Configure tgstation-family rules declaratively via dmrun.toml (zero engine hardcoding!).
+    fs::write(
+        d.join("dmrun.toml"),
+        r#"
+[warm_standby]
+mode = "round-end"
+trigger_when = [
+  "shuttle_escape@SSshuttle.emergency.mode=escape",
+  "round_end_countdown@SSticker.current_state>=4",
+  "reboot_timer@SSticker.reboot_timer",
+]
+wait_when = [
+  "SSvote.active_vote",
+  "SSshuttle.emergency.mode=escape",
+]
+wait_until = [
+  "SSmap_vote.already_voted",
+  "SSticker.current_state>=4",
+  "SSticker.reboot_timer",
+]
+wait_limit_secs = 75
+watch_file = "data/next_map.json"
+sql_allow_tables = ["round"]
+"#,
+    )
+    .unwrap();
+
     // Mimics TianGuan13/NovaSector round-end shuttle escape, map vote, fdel("tmp/"),
     // boot log writing, fresh RNG away-mission roll, and world.Reboot().
     fs::write(
@@ -1029,4 +1056,125 @@ var/boot_rng = 0
     // Promoted overlay boot log should exist on real disk with DeltaStation!
     let boot_log = fs::read_to_string(d.join("data/logs/boot.log")).unwrap();
     assert!(boot_log.contains("DeltaStation"), "{boot_log}");
+}
+
+#[test]
+fn round_end_generic_game_via_dm_hook_without_shuttle_or_map_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("data")).unwrap();
+
+    // Completely generic DM game (e.g. Ratwood / custom world) with NO SSshuttle, NO SSticker,
+    // and NO next_map.json — uses the universal DM hook `world.SetConfig("dmrun", "prewarm_next_round", "1")`.
+    fs::write(
+        d.join("game.dme"),
+        r#"
+var/round_seed = 0
+
+/world/New()
+    round_seed = rand(1, 10000000)
+    name = "KingdomSeed:[round_seed]"
+    spawn(0)
+        loop()
+
+/world/proc/loop()
+    while(1)
+        sleep(2)
+        var/cmd = file2text("data/cmd.txt")
+        if(cmd == "arm")
+            fdel("data/cmd.txt")
+            world.SetConfig("dmrun", "prewarm_next_round", "1")
+        else if(cmd == "cancel")
+            fdel("data/cmd.txt")
+            world.SetConfig("dmrun", "prewarm_next_round", "0")
+        else if(cmd == "reboot")
+            fdel("data/cmd.txt")
+            world.Reboot()
+"#,
+    )
+    .unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let _server = launch(d, "round-end", &["--http", &port.to_string()]);
+
+    let get_status = || -> Value {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        let body = buf.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    };
+
+    let t0 = Instant::now();
+    let first = loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if buf.contains("200 OK") {
+                let st = get_status();
+                if st["warm_standby"]["mode"] == "round-end" {
+                    break st;
+                }
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "{}", fs::read_to_string(d.join("stderr")).unwrap_or_default());
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(first["warm_standby"]["state"], "idle");
+    assert!(first["warm_standby"]["map_name"].is_null());
+    let first_name = first["name"].as_str().unwrap().to_string();
+
+    // 1. Trigger prewarm via DM hook -> reaches ready with reason "dm_hook".
+    fs::write(d.join("data/cmd.txt"), "arm").unwrap();
+    let t1 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["state"] == "ready" && st["warm_standby"]["reason"] == "dm_hook" {
+            break;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(15), "status={st}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2. Cancel via DM hook -> returns to idle.
+    fs::write(d.join("data/cmd.txt"), "cancel").unwrap();
+    let t2 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["state"] == "idle" && st["warm_standby"]["reason"] == "cancelled" {
+            break;
+        }
+        assert!(t2.elapsed() < Duration::from_secs(10), "status={st}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3. Re-arm and swap instantly with fresh seed.
+    fs::write(d.join("data/cmd.txt"), "arm").unwrap();
+    let t3 = Instant::now();
+    loop {
+        let st = get_status();
+        if st["warm_standby"]["state"] == "ready" {
+            break;
+        }
+        assert!(t3.elapsed() < Duration::from_secs(15), "status={st}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(d.join("data/cmd.txt"), "reboot").unwrap();
+    let log = wait(d, |l| l.contains("[standby] promoted"));
+    assert!(log.contains("[standby] promoted"), "{log}");
+
+    let t4 = Instant::now();
+    let second = loop {
+        let st = get_status();
+        if st["warm_standby"]["swaps_total"].as_u64() == Some(1) {
+            break st;
+        }
+        assert!(t4.elapsed() < Duration::from_secs(10), "status={st}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_ne!(first_name, second["name"].as_str().unwrap_or(""));
 }

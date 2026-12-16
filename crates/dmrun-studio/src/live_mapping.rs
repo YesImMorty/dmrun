@@ -196,6 +196,10 @@ impl LiveMappingManager {
         Self::default()
     }
 
+    pub fn is_active(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     /// Cleanly stop any active session (kills+waits managed child, or detaches if attached).
     /// Returns `true` if a session was active.
     pub fn stop(&self) -> bool {

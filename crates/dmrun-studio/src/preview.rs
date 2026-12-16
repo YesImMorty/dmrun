@@ -401,6 +401,10 @@ impl Worlds {
         });
     }
 
+    pub(crate) fn active_count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
     pub(crate) fn request(&self, binary: Option<&Path>, body: &[u8]) -> Response {
         let Ok(Value::Object(mut request)) = serde_json::from_slice(body) else {
             return Response::error(400, "invalid_request");

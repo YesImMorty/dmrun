@@ -824,6 +824,7 @@ fn local_ipv4_address() -> Option<std::net::Ipv4Addr> {
 pub struct DmrunTomlConfig {
     pub flight_recorder: flight_recorder::Config,
     pub replay:replay_visual::Config,
+    pub warm_standby: standby::TomlConfig,
     pub server: ServerTomlSection,
     pub hub: HubTomlSection,
     pub sso: SsoTomlSection,
@@ -1508,6 +1509,63 @@ heartbeat_secs = 45
 # label_en = "Community SSO"
 # url = "http://127.0.0.1:8791/feedback/api/auth/me"
 # secret = ""
+
+[warm_standby]
+# On-demand next-round warm standby (zero game hardcoding in the engine).
+# Any DM game can trigger prewarm directly from DM code with zero config via:
+#   world.SetConfig("dmrun", "prewarm_next_round", "1")
+#   world.SetConfig("dmrun", "prewarm_next_round", "0")   // cancel
+#
+# mode = "auto"   # off | auto | snapshot | live | round-end
+#
+# ---------------------------------------------------------------------------
+# Preset A: tgstation / NovaSector / SPLURT / /tg/-based SS13 servers
+# (Uncomment to prewarm automatically during emergency shuttle escape /
+#  map vote completion / 5-minute round-end countdown, while isolating tmp/
+#  and logs in a CoW overlay and restricting SQL to read-only + round init.)
+# ---------------------------------------------------------------------------
+# mode = "round-end"
+# trigger_when = [
+#   "shuttle_escape@SSshuttle.emergency.mode=escape",
+#   "shuttle_endgame@SSshuttle.emergency.mode=endgame: game over",
+#   "round_end_countdown@SSticker.current_state>=4",
+#   "reboot_timer@SSticker.reboot_timer",
+# ]
+# wait_when = [
+#   "SSvote.active_vote",
+#   "SSshuttle.emergency.mode=escape",
+# ]
+# wait_until = [
+#   "SSmap_vote.already_voted",
+#   "SSticker.current_state>=4",
+#   "SSticker.reboot_timer",
+# ]
+# wait_limit_secs = 75
+# watch_file = "data/next_map.json"
+# sql_allow_tables = ["round"]
+# volatile_paths = [
+#   "data/spritesheets",
+#   "data/map_vote_cache.json",
+#   "data/cached_tts_voices.json",
+#   "data/last_round_lobby_music.txt",
+#   "data/previous_title.dat",
+# ]
+#
+# ---------------------------------------------------------------------------
+# Preset B: Ratwood / Roguetown / non-shuttle round-based DM servers
+# (No SSshuttle or next_map.json required; triggers on round-end countdown,
+#  or simply call world.SetConfig("dmrun", "prewarm_next_round", "1") in DM.)
+# ---------------------------------------------------------------------------
+# mode = "round-end"
+# trigger_when = [
+#   "round_end_countdown@SSticker.current_state>=4",
+#   "reboot_timer@SSticker.reboot_timer",
+# ]
+#
+# Optional: exit with a non-zero status code (1..=125) on process reboot so an
+# external supervisor (e.g. systemd Restart=always / Restart=on-failure) spawns
+# a fresh process with the latest ExecStart flags, EnvironmentFile, and binary.
+# reboot_exit_code = 75
 "#,
         default_hub = net::DEFAULT_HUB_URL,
         default_token_file = net::DEFAULT_HUB_TOKEN_FILE,
@@ -1764,6 +1822,10 @@ pub fn reboot() -> ! {
                 std::process::exit(REBOOT_REQUESTED);
             }
         }
+        if let Some(code) = standby::configured_reboot_exit_code() {
+            eprintln!("[dmrun] exiting with code {code} for supervisor restart (DMRUN_REBOOT_EXIT_CODE)");
+            std::process::exit(code);
+        }
         if let Err(err) = restart_process() {
             eprintln!("[dmrun] restart failed: {err:#}");
             std::process::exit(1);
@@ -1901,6 +1963,38 @@ pub fn cli_main() -> anyhow::Result<()> {
                     .filter(|s| !s.is_empty())
             });
             let no_auth = has_flag("--no-auth");
+            let reboot_exe = arg_value("--reboot-exe")
+                .or_else(|| {
+                    crate::settings::env_var("DMRUN_STUDIO_REBOOT_EXE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(PathBuf::from);
+            let auto_restart_idle_secs = arg_value("--auto-restart-idle")
+                .or_else(|| crate::settings::env_var("DMRUN_STUDIO_AUTO_RESTART_IDLE").ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let auto_restart_on_round_swap = has_flag("--auto-restart-on-round-swap")
+                || crate::settings::env_var("DMRUN_STUDIO_AUTO_RESTART_ON_ROUND_SWAP")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+            let reboot_exit_code = match arg_value("--reboot-exit-code")
+                .or_else(|| crate::settings::env_var("DMRUN_STUDIO_REBOOT_EXIT_CODE").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    let code = raw
+                        .parse::<i32>()
+                        .with_context(|| format!("invalid --reboot-exit-code '{raw}'"))?;
+                    anyhow::ensure!(
+                        (1..=125).contains(&code),
+                        "--reboot-exit-code must be between 1 and 125 (got {code})"
+                    );
+                    Some(code)
+                }
+                None => None,
+            };
             dmrun_studio::run(dmrun_studio::StudioConfig {
                 bind,
                 http_port,
@@ -1911,6 +2005,12 @@ pub fn cli_main() -> anyhow::Result<()> {
                 no_auth,
                 dmrun_bin: std::env::current_exe().ok(),
                 atelier_handler: None,
+                self_update: dmrun_studio::self_update::SelfUpdateConfig {
+                    reboot_exe,
+                    auto_restart_idle_secs,
+                    auto_restart_on_round_swap,
+                    reboot_exit_code,
+                },
             })
         }
         (Some("hub"), _) => {
@@ -1948,7 +2048,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }

@@ -301,6 +301,16 @@ export interface Info {
   running_count?: number;
   mode?: string;
   principal?: Principal;
+  self_update?: {
+    staged_binary_pending?: boolean;
+    auto_restart_idle_secs?: number;
+    auto_restart_on_round_swap?: boolean;
+    idle_secs?: number;
+    busy_reasons?: string[];
+    restart_requested?: boolean;
+    restart_reason?: string | null;
+    mode?: string;
+  };
 }
 export interface FileEntry {
   path: string;

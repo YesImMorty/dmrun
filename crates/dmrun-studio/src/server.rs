@@ -23,6 +23,7 @@ use crate::operator::OperatorManager;
 use crate::rbac::{
     AccessStore, AuditFilter, CreateTokenRequest, Permission, Principal, Role, UpdateTokenRequest,
 };
+use crate::self_update::SelfUpdater;
 use crate::{detect_dmrun_bin, resolve_web_dir, AtelierHandler, StudioConfig, StudioResponse};
 
 const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
@@ -58,6 +59,7 @@ struct SharedState {
     atelier_handler: Option<AtelierHandler>,
     worlds: crate::preview::Worlds,
     live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
+    self_updater: Arc<SelfUpdater>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -77,6 +79,7 @@ pub(crate) struct RunningServer {
     server: Arc<Server>,
     operator: Arc<OperatorManager>,
     live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
+    self_updater: Arc<SelfUpdater>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -92,6 +95,22 @@ impl RunningServer {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.self_updater.restart_requested()
+    }
+
+    pub fn restart_reason(&self) -> Option<String> {
+        self.self_updater.restart_reason()
+    }
+
+    pub fn reboot_exit_code(&self) -> Option<i32> {
+        self.self_updater.reboot_exit_code()
+    }
+
+    pub fn target_exe(&self) -> Option<&Path> {
+        self.self_updater.target_exe()
     }
 
     pub fn stop(&mut self) {
@@ -140,6 +159,7 @@ pub(crate) fn start_server(
 
     let token_copy = auth.token().map(str::to_string);
     let live_mapping = Arc::new(crate::live_mapping::LiveMappingManager::new());
+    let self_updater = Arc::new(SelfUpdater::new(config.self_update));
     let shared = Arc::new(SharedState {
         started_at: Instant::now(),
         bind: config.bind,
@@ -152,6 +172,7 @@ pub(crate) fn start_server(
         atelier_handler: config.atelier_handler,
         worlds: crate::preview::Worlds::default(),
         live_mapping: Arc::clone(&live_mapping),
+        self_updater: Arc::clone(&self_updater),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -173,6 +194,11 @@ pub(crate) fn start_server(
         .spawn(move || {
             while !shutdown_loop.load(Ordering::Relaxed) {
                 shared_loop.worlds.reap();
+                shared_loop.self_updater.poll_tick(
+                    &shared_loop.operator,
+                    &shared_loop.live_mapping,
+                    &shared_loop.worlds,
+                );
                 match server_loop.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(req)) => {
                         let prev = active_reqs.fetch_add(1, Ordering::AcqRel);
@@ -204,6 +230,7 @@ pub(crate) fn start_server(
         server,
         operator,
         live_mapping,
+        self_updater,
         shutdown,
         accept_thread: Some(accept_thread),
     })
@@ -327,6 +354,11 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         }
         let uptime_secs = (state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let local_picker = is_loopback_request(&req, state.bind);
+        let self_update = state.self_updater.status_json(
+            &state.operator,
+            &state.live_mapping,
+            &state.worlds,
+        );
         respond_studio(
             req,
             StudioResponse::json(
@@ -339,6 +371,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                     "no_auth": state.auth.is_no_auth(),
                     "local_picker": local_picker,
                     "uptime_secs": uptime_secs,
+                    "self_update": self_update,
                 }),
             ),
         );
@@ -465,6 +498,16 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         return;
     };
 
+    // Track interactive activity (mutations, developer/atelier/fs tools) without letting
+    // passive dashboard polling (GET /api/v1/studio/info, GET /api/v1/instances) prevent
+    // idle self-replacement.
+    let is_interactive = method != Method::Get
+        && method != Method::Head
+        || path.starts_with("/api/v1/atelier/")
+        || path.starts_with("/api/v1/developer/")
+        || path.starts_with("/api/v1/fs/");
+    let _interactive_guard = is_interactive.then(|| state.self_updater.begin_interactive_request());
+
     // 5a. Authenticated identity & Studio metadata endpoints.
     if path == "/api/v1/auth/me" {
         if method != Method::Get {
@@ -493,6 +536,11 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             .collect();
         let running_count = visible.iter().filter(|i| i.runtime.state == "running").count();
         let ws = state.workspace_root();
+        let self_update = state.self_updater.status_json(
+            &state.operator,
+            &state.live_mapping,
+            &state.worlds,
+        );
         respond_studio(
             req,
             StudioResponse::json(
@@ -510,10 +558,94 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         "instances_count": visible.len(),
                         "running_count": running_count,
                         "principal": principal,
+                        "self_update": self_update,
                     },
                 }),
             ),
         );
+        return;
+    }
+
+    if path == "/api/v1/studio/restart" {
+        if method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "POST required"));
+            return;
+        }
+        if let Err(resp) = require_perm(
+            &principal,
+            Permission::ManageAccess,
+            &state,
+            &client_ip,
+            &method,
+            &path,
+            None,
+        ) {
+            respond_studio(req, resp);
+            return;
+        }
+        #[derive(Default, Deserialize)]
+        struct RestartBody {
+            #[serde(default)]
+            force: bool,
+        }
+        let body: RestartBody = parse_optional_json_body(&mut req, 4096).unwrap_or_default();
+        match state.self_updater.request_manual_restart(
+            body.force,
+            &state.operator,
+            &state.live_mapping,
+            &state.worlds,
+        ) {
+            Ok(()) => {
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.restart",
+                    202,
+                    if body.force {
+                        "manual restart requested (force=true)".to_string()
+                    } else {
+                        "manual restart requested".to_string()
+                    },
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(
+                        202,
+                        json!({
+                            "ok": true,
+                            "restarting": true,
+                            "mode": if state.self_updater.reboot_exit_code().is_some() { "supervisor_exit" } else { "exec" },
+                        }),
+                    ),
+                );
+            }
+            Err(busy) => {
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.restart",
+                    409,
+                    format!("deferred: {}", busy.join(",")),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(
+                        409,
+                        json!({
+                            "ok": false,
+                            "error": format!("Studio is busy ({}); pass force=true to override", busy.join(", ")),
+                            "busy_reasons": busy,
+                        }),
+                    ),
+                );
+            }
+        }
         return;
     }
 

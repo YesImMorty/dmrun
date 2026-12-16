@@ -1,0 +1,134 @@
+# =============================================================================
+# DMRun 服务器配置示例 (dmrun.toml)
+# 优先级：CLI 命令行参数 > 环境变量 > dmrun.toml > 引擎默认值
+# 启动方式：在游戏根目录放置 dmrun.toml 后执行 `dmrun run`
+# =============================================================================
+
+[server]
+# 入口 .dme 文件（相对于本配置文件）
+dme = "tgstation.dme"
+# 统一 HTTP + WebSocket 监听端口
+http = 8380
+# 可选：BYOND 516 原生客户端端口与 world.Topic 端口
+# byond_native = 8382
+# byond_topic = 8382
+# tgstation / NovaSector / SPLURT 系列建议开启宽松模式并定义 CBT
+lenient = true
+defines = ["CBT"]
+
+# 对外展示信息（/status 与 Hub 目录）
+id = "my-ss13-station"
+name = "[CN] My DMRun Station"
+# public_url = "https://play.example.com/"
+# web_url = "https://play.example.com/"
+tagline = "Powered by DMRun"
+codebase = "tgstation"
+language = "zh-CN"
+tags = ["SS13", "tgstation", "DMRun"]
+max_players = 200
+auth_mode = "legacy"   # legacy | email | email-verify | pubkey
+behind_proxy = true
+
+[hub]
+enabled = false
+url = "https://hub.dmrun.org"
+heartbeat_secs = 45
+
+[replay]
+# 自动录制整局回放（用于服主台复盘与玩家回合后观看）
+enabled = false
+dir = "data/replays"
+publish_post_round = true
+include_chat = true
+include_statpanel = true
+
+[flight_recorder]
+# 卡顿/异常自动抓取诊断快照
+enabled = true
+absolute_spike_ms = 250.0
+
+# =============================================================================
+# [warm_standby] 下一回合内存热备（完全声明式、零游戏硬编码）
+#
+# DMRun 引擎本身不绑定任何特定 SS13 代码库。任何 DM 游戏都可通过以下三种方式之一触发预热：
+#   1. 在 DM 代码中调用通用引擎钩子（零配置、任何游戏适用）：
+#        world.SetConfig("dmrun", "prewarm_next_round", "1")   // 开始预热
+#        world.SetConfig("dmrun", "prewarm_next_round", "0")   // 取消预热
+#   2. 通过 Studio / Admin API 手动触发：POST /admin/prewarm-next-round
+#   3. 在下方配置声明式只读状态规则（trigger_when / wait_when / wait_until），
+#      无需改动游戏代码即可在回合尾声自动预热，正常游玩期间保持 0 额外内存占用。
+# =============================================================================
+[warm_standby]
+# 可选模式：
+#   off       - 关闭热备
+#   auto      - 默认：启动快照或按需热备
+#   snapshot  - 静态快照（适合无随机地图/无数据库的小型世界）
+#   live      - 常驻后台预热
+#   round-end - 生产推荐：正常游玩期间空闲，仅在回合结束/触发条件满足时进入 CoW 沙箱隔离预热
+mode = "round-end"
+
+# -----------------------------------------------------------------------------
+# 示例一：tgstation / NovaSector / SPLURT / /tg/ 系 SS13 服务器（推荐配置）
+#
+# 工作流程：
+#   1. 正常游玩期间保持 idle（0 额外内存与 CPU）。
+#   2. 紧急穿梭机不可逆返航（SSshuttle.emergency.mode == "escape"）时自动进入等待状态，
+#      等待玩家选图投票结束（SSmap_vote.already_voted 为真或 data/next_map.json 更新，
+#      最长等待 wait_limit_secs=75 秒），随后按最终选定地图后台低优先级（SCHED_BATCH）预热。
+#   3. 若管理员跳过穿梭机直接结束回合，进入 5 分钟回合结束倒计时
+#      （SSticker.current_state >= 4 或 SSticker.reboot_timer 非空）时立即触发预热。
+#   4. 若预热途中或就绪后 data/next_map.json 再次变化，自动取消旧预热并按新地图重预热。
+#   5. 预热全程使用写时复制隔离层（StandbyOverlay），fdel("tmp/")、日志写入、iconforge
+#      与 .sav 绝不触碰当前对局；SQL 默认只读，仅放行 sql_allow_tables=["round"] 的单条初始化语句。
+#   6. 每次预热生成全新随机种子，Away Missions / Space Ruins / Lavaland 遗迹都会重新真实生成。
+# -----------------------------------------------------------------------------
+trigger_when = [
+  "shuttle_escape@SSshuttle.emergency.mode=escape",
+  "shuttle_endgame@SSshuttle.emergency.mode=endgame: game over",
+  "round_end_countdown@SSticker.current_state>=4",
+  "reboot_timer@SSticker.reboot_timer",
+]
+wait_when = [
+  "SSvote.active_vote",
+  "SSshuttle.emergency.mode=escape",
+]
+wait_until = [
+  "SSmap_vote.already_voted",
+  "SSticker.current_state>=4",
+  "SSticker.reboot_timer",
+]
+wait_limit_secs = 75
+watch_file = "data/next_map.json"
+sql_allow_tables = ["round"]
+volatile_paths = [
+  "data/spritesheets",
+  "data/map_vote_cache.json",
+  "data/cached_tts_voices.json",
+  "data/last_round_lobby_music.txt",
+  "data/previous_title.dat",
+]
+
+# -----------------------------------------------------------------------------
+# 示例二：Ratwood / Roguetown / 无穿梭机回合制 DM 服务器
+# （无 SSshuttle 与 next_map.json 时，仅保留回合结束倒计时规则即可，或直接用 DM 钩子）
+# -----------------------------------------------------------------------------
+# mode = "round-end"
+# trigger_when = [
+#   "round_end_countdown@SSticker.current_state>=4",
+#   "reboot_timer@SSticker.reboot_timer",
+# ]
+# sql_allow_tables = ["round"]
+
+# -----------------------------------------------------------------------------
+# 示例三：完全自定义 DM 游戏（无 SSticker / 无 SSshuttle）
+# 只需设置 mode = "round-end"，并在游戏 DM 代码的回合结束倒计时处调用：
+#   world.SetConfig("dmrun", "prewarm_next_round", "1")
+# 或填写自己游戏里的全局变量表达式：
+#   trigger_when = ["ending@my_game_controller.round_ending=1"]
+# -----------------------------------------------------------------------------
+
+# 进程级重启退出码（可选，范围 1..=125，0 表示关闭并沿用原地 exec）：
+# 设为 75 且配合 systemd 的 Restart=always / Restart=on-failure 时，
+# 换局升级新版二进制或 --auto-reboot-idle 无人自动升级会优雅退出交由 systemd 重新拉起，
+# 从而一次性生效最新的二进制文件、ExecStart 命令行参数与 EnvironmentFile！
+# reboot_exit_code = 75

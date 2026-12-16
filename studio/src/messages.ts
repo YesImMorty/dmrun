@@ -374,4 +374,7 @@ role_owner|服主|Owner
 role_operator|运维|Operator
 role_moderator|管理|Moderator
 role_developer|开发|Developer
-role_viewer|只读|Viewer`;
+role_viewer|只读|Viewer
+studioUpdateReady|检测到新版 Studio 已就绪（空闲/换局后自动切换）|New Studio binary ready (auto-replaces on idle / round swap)|偵測到新版 Studio 已就緒（空閒/換局後自動切換）
+studioRestartNow|立即重启 Studio|Restart Studio now|立即重啟 Studio
+studioRestarting|正在重启 Studio，稍后自动重连…|Restarting Studio, reconnecting shortly…|正在重啟 Studio，稍後自動重連…`;

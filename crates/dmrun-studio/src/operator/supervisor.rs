@@ -240,6 +240,18 @@ impl Supervisor {
         self.processes.lock().unwrap().contains_key(instance_id)
     }
 
+    /// Number of direct child game processes owned by this Studio process.
+    /// External-managed instances (e.g. systemd services) are not counted here.
+    pub fn managed_child_count(&self) -> usize {
+        self.processes.lock().unwrap().len()
+    }
+
+    /// True if any instance currently has an active git-sync, prewarm, or deployment job.
+    pub fn has_active_deployment_lock(&self) -> bool {
+        let locks: Vec<Arc<Mutex<()>>> = self.deployments.lock().unwrap().values().cloned().collect();
+        locks.iter().any(|m| m.try_lock().is_err())
+    }
+
     pub(crate) fn live_workspace(&self, config: &InstanceConfig) -> anyhow::Result<Arc<WorkspaceLock>> {
         let path = self.store.resolve_worktree_dir(config);
         let child = self.processes.lock().unwrap().get(&config.id).cloned();

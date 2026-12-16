@@ -111,9 +111,16 @@ impl Vm {
                 }
             }
             ("/world", "SetConfig") => {
-                if self.flat(&arg(args,0)).as_ref()=="dmrun" && self.flat(&arg(args,1)).as_ref()=="prewarm_next_round" && self.flat(&arg(args,2)).as_ref()=="1" {
-                    if !self.standby_mode {crate::standby::arm();}
-                    return Ok(Some(Value::Num(1.)));
+                if self.flat(&arg(args,0)).as_ref()=="dmrun" && self.flat(&arg(args,1)).as_ref()=="prewarm_next_round" {
+                    let val = self.flat(&arg(args,2));
+                    let v = val.as_ref().trim();
+                    if matches!(v, "1" | "true" | "TRUE" | "yes" | "on") {
+                        if !self.standby_mode {crate::standby::arm_with_reason("dm_hook");}
+                        return Ok(Some(Value::Num(1.)));
+                    } else if matches!(v, "0" | "false" | "FALSE" | "no" | "off" | "cancel") {
+                        if !self.standby_mode {crate::standby::cancel();}
+                        return Ok(Some(Value::Num(1.)));
+                    }
                 }
                 let raw_set = self.flat(&arg(args, 0)).to_string();
                 if self.standby_mode {crate::standby::request_reboot()}

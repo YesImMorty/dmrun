@@ -1,0 +1,62 @@
+# Hardened systemd unit for DMRun Studio & Control Plane with automatic self-replacement.
+#
+# Install:
+#   sudo install -m 0644 ops/systemd/dmrun-studio.service /etc/systemd/system/dmrun-studio.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dmrun-studio.service
+#
+# Environment overrides live in /etc/dmrun-studio.env, for example:
+#   DMRUN_STUDIO_TOKEN=replace-with-long-random-owner-token
+#   # Optional: override auto-replace idle window (seconds, default 300 = 5 minutes)
+#   DMRUN_STUDIO_AUTO_RESTART_IDLE=300
+#   # Optional: also self-replace immediately when any monitored game server swaps rounds
+#   DMRUN_STUDIO_AUTO_RESTART_ON_ROUND_SWAP=1
+#   # Exit with code 75 on self-replacement so systemd Restart=always picks up fresh CLI/env/binary
+#   DMRUN_STUDIO_REBOOT_EXIT_CODE=75
+#   DMRUN_STUDIO_REBOOT_EXE=/opt/dmrun/studio-active/dmrun
+
+[Unit]
+Description=DMRun Studio & Control Plane
+Documentation=https://github.com/sernseek/dmrun
+After=network-online.target local-fs.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=dmrun
+Group=dmrun
+WorkingDirectory=/var/lib/dmrun-studio
+Environment=DMRUN_STUDIO_REBOOT_EXE=/opt/dmrun/studio-active/dmrun
+Environment=DMRUN_STUDIO_AUTO_RESTART_IDLE=300
+Environment=DMRUN_STUDIO_AUTO_RESTART_ON_ROUND_SWAP=1
+Environment=DMRUN_STUDIO_REBOOT_EXIT_CODE=75
+EnvironmentFile=-/etc/dmrun-studio.env
+
+ExecStart=/opt/dmrun/studio-active/dmrun studio \
+  --bind 127.0.0.1 \
+  --port 8400 \
+  --workspace /var/lib/dmrun-studio \
+  --data /var/lib/dmrun-studio/data \
+  --web /opt/dmrun/studio-active/web \
+  --reboot-exe /opt/dmrun/studio-active/dmrun \
+  --auto-restart-idle 300 \
+  --auto-restart-on-round-swap \
+  --reboot-exit-code 75
+
+# Restart cleanly when Studio self-replaces (exit code 75) or on unexpected failure.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=1s
+
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dmrun-studio
+
+[Install]
+WantedBy=multi-user.target

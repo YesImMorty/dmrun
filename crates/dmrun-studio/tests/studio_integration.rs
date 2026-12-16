@@ -1546,6 +1546,7 @@ fn rbac_multi_token_secret_redaction_audit_and_live_ops_external_attach() {
         no_auth: false,
         dmrun_bin: None,
         atelier_handler: None,
+        ..Default::default()
     })
     .unwrap();
     let api = format!("{}/api/v1", studio.base_url());
@@ -1740,4 +1741,104 @@ fn rbac_multi_token_secret_redaction_audit_and_live_ops_external_attach() {
 
     stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     worker.join().unwrap();
+}
+
+#[test]
+fn studio_self_update_detects_staged_binary_idle_and_owner_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let web_dir = tmp.path().join("web");
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(web_dir.join("index.html"), "<html>ok</html>").unwrap();
+
+    let fake_bin = tmp.path().join("dmrun-studio-bin");
+    fs::write(&fake_bin, b"studio-v1").unwrap();
+
+    // 1. Test idle auto-restart with staged binary replacement.
+    let studio = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("data-idle"),
+        workspace_root: tmp.path().to_path_buf(),
+        web_dir: web_dir.clone(),
+        token: Some("owner-secret".into()),
+        self_update: dmrun_studio::self_update::SelfUpdateConfig {
+            reboot_exe: Some(fake_bin.clone()),
+            auto_restart_idle_secs: 1,
+            auto_restart_on_round_swap: true,
+            reboot_exit_code: Some(75),
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let api = format!("{}/api/v1", studio.base_url());
+    let root_tok = Some("owner-secret");
+
+    let (st, health) = http_json("GET", &format!("{api}/health"), None, &[], None);
+    assert_eq!(st, 200, "{health}");
+    assert_eq!(health["self_update"]["staged_binary_pending"], false);
+    assert_eq!(health["self_update"]["mode"], "supervisor_exit");
+    assert_eq!(health["self_update"]["reboot_exit_code"], 75);
+    assert!(!studio.restart_requested());
+
+    // Issue an operator token and confirm non-owner cannot trigger POST /api/v1/studio/restart.
+    let (st, op) = http_json(
+        "POST",
+        &format!("{api}/access/tokens"),
+        root_tok,
+        &[],
+        Some(&json!({"label": "Op", "role": "operator"})),
+    );
+    assert_eq!(st, 201, "{op}");
+    let op_tok = op["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        http_json("POST", &format!("{api}/studio/restart"), Some(&op_tok), &[], Some(&json!({}))).0,
+        403
+    );
+
+    // Atomically replace fake_bin -> health reports staged_binary_pending = true and idle loop arms restart!
+    let staged = tmp.path().join("dmrun-studio-bin.new");
+    fs::write(&staged, b"studio-v2-updated-binary").unwrap();
+    fs::rename(&staged, &fake_bin).unwrap();
+
+    let (st, health2) = http_json("GET", &format!("{api}/health"), None, &[], None);
+    assert_eq!(st, 200, "{health2}");
+    assert_eq!(health2["self_update"]["staged_binary_pending"], true);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !studio.restart_requested() {
+        assert!(std::time::Instant::now() < deadline, "expected idle auto-restart to arm after staged binary replace");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (st, info) = http_json("GET", &format!("{api}/studio/info"), root_tok, &[], None);
+    assert_eq!(st, 200, "{info}");
+    assert_eq!(info["info"]["self_update"]["restart_requested"], true);
+    assert_eq!(info["info"]["self_update"]["restart_reason"], "idle");
+    drop(studio);
+
+    // 2. Test manual owner restart when auto-restart is disabled.
+    let studio2 = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("data-manual"),
+        workspace_root: tmp.path().to_path_buf(),
+        web_dir,
+        token: Some("owner-secret".into()),
+        self_update: dmrun_studio::self_update::SelfUpdateConfig {
+            reboot_exe: Some(fake_bin),
+            auto_restart_idle_secs: 0,
+            auto_restart_on_round_swap: false,
+            reboot_exit_code: None,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let api2 = format!("{}/api/v1", studio2.base_url());
+    let (st, resp) = http_json(
+        "POST",
+        &format!("{api2}/studio/restart"),
+        root_tok,
+        &[],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 202, "{resp}");
+    assert_eq!(resp["restarting"], true);
+    assert!(studio2.restart_requested());
 }

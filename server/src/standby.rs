@@ -40,8 +40,161 @@ impl Mode {
     }
 }
 
+/// Declarative `[warm_standby]` configuration from `dmrun.toml` / `config.toml`.
+/// Environment variables (`DMRUN_WARM_*` / `DMRUN_REBOOT_EXIT_CODE`) override TOML values,
+/// and CLI flags (`--warm-next-round`) take highest precedence.
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct TomlConfig {
+    /// Standby mode: `off` | `auto` | `snapshot` | `live` | `round-end`
+    pub mode: Option<String>,
+    /// Declarative read-only VM global/member rules that trigger prewarm in `round-end` mode.
+    /// Syntax per rule: `[label@]GLOBAL[.member...][(=|!=|>=|<=|>|<)VALUE]`
+    pub trigger_when: Vec<String>,
+    /// Optional rules that pause prewarm (state `waiting_vote`) while e.g. a map vote is active.
+    pub wait_when: Vec<String>,
+    /// Optional rules that end `wait_when` immediately (e.g. map vote finished).
+    pub wait_until: Vec<String>,
+    /// Maximum seconds to wait under `wait_when` before starting prewarm anyway (default 75).
+    pub wait_limit_secs: Option<u64>,
+    /// Optional round-selector / next-map file to watch for invalidation and re-prewarm
+    /// (e.g. `data/next_map.json` for tgstation-family games).
+    pub watch_file: Option<String>,
+    /// Optional SQL table names/suffixes permitted for single-statement `INSERT`/`UPDATE`
+    /// during `round-end` prewarm (empty = strictly read-only SQL).
+    pub sql_allow_tables: Vec<String>,
+    /// Optional extra volatile runtime paths/prefixes excluded from boot-read invalidation.
+    pub volatile_paths: Vec<String>,
+    /// Optional non-zero exit code (`1..=125`) used on process reboot so an external supervisor
+    /// (such as systemd `Restart=always` / `Restart=on-failure`) restarts with fresh CLI/env.
+    pub reboot_exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum WarmCmp {
+    Truthy,
+    Eq(String),
+    Ne(String),
+    Ge(f64),
+    Le(f64),
+    Gt(f64),
+    Lt(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WarmExpr {
+    label: String,
+    path: Vec<String>,
+    cmp: WarmCmp,
+}
+
+impl WarmExpr {
+    fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "empty warm trigger expression");
+        let (explicit_label, body) = match trimmed.split_once('@') {
+            Some((lbl, rest)) if !lbl.trim().is_empty() && !rest.trim().is_empty() => {
+                (Some(lbl.trim().to_string()), rest.trim())
+            }
+            _ => (None, trimmed),
+        };
+        let (lhs, cmp) = if let Some((l, r)) = body.split_once(">=") {
+            let v = r.trim().parse::<f64>().with_context(|| format!("invalid number in '{trimmed}'"))?;
+            (l.trim(), WarmCmp::Ge(v))
+        } else if let Some((l, r)) = body.split_once("<=") {
+            let v = r.trim().parse::<f64>().with_context(|| format!("invalid number in '{trimmed}'"))?;
+            (l.trim(), WarmCmp::Le(v))
+        } else if let Some((l, r)) = body.split_once("!=") {
+            (l.trim(), WarmCmp::Ne(r.trim().to_string()))
+        } else if let Some((l, r)) = body.split_once('=') {
+            (l.trim(), WarmCmp::Eq(r.trim().to_string()))
+        } else if let Some((l, r)) = body.split_once('>') {
+            let v = r.trim().parse::<f64>().with_context(|| format!("invalid number in '{trimmed}'"))?;
+            (l.trim(), WarmCmp::Gt(v))
+        } else if let Some((l, r)) = body.split_once('<') {
+            let v = r.trim().parse::<f64>().with_context(|| format!("invalid number in '{trimmed}'"))?;
+            (l.trim(), WarmCmp::Lt(v))
+        } else {
+            (body, WarmCmp::Truthy)
+        };
+        let path: Vec<String> = lhs
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        anyhow::ensure!(
+            !path.is_empty()
+                && path.iter().all(|seg| {
+                    let mut bytes = seg.bytes();
+                    matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+                        && bytes.all(|c| c == b'_' || c.is_ascii_alphanumeric())
+                }),
+            "invalid global/member path in warm standby rule '{trimmed}'"
+        );
+        let label = explicit_label.unwrap_or_else(|| body.to_string());
+        Ok(Self { label, path, cmp })
+    }
+
+    fn eval(&self, vm: &Vm) -> bool {
+        let val = read_global_chain_owned(vm, &self.path);
+        match &self.cmp {
+            WarmCmp::Truthy => val.is_some_and(|v| !matches!(v, Value::Null) && v.truthy()),
+            WarmCmp::Eq(rhs) => val.is_some_and(|v| value_matches_eq(v, rhs)),
+            WarmCmp::Ne(rhs) => val.is_some_and(|v| !value_matches_eq(v, rhs)),
+            WarmCmp::Ge(rhs) => matches!(val, Some(Value::Num(n)) if f64::from(*n) >= *rhs),
+            WarmCmp::Le(rhs) => matches!(val, Some(Value::Num(n)) if f64::from(*n) <= *rhs),
+            WarmCmp::Gt(rhs) => matches!(val, Some(Value::Num(n)) if f64::from(*n) > *rhs),
+            WarmCmp::Lt(rhs) => matches!(val, Some(Value::Num(n)) if f64::from(*n) < *rhs),
+        }
+    }
+}
+
+fn value_matches_eq(v: &Value, rhs: &str) -> bool {
+    if rhs.eq_ignore_ascii_case("null") {
+        return matches!(v, Value::Null);
+    }
+    match v {
+        Value::Num(n) => rhs
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|r| (f64::from(*n) - r).abs() < 1e-6),
+        Value::Text(t) => t.flat().eq_ignore_ascii_case(rhs),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Policy {
+    trigger_when: Vec<WarmExpr>,
+    wait_when: Vec<WarmExpr>,
+    wait_until: Vec<WarmExpr>,
+    wait_limit: Duration,
+    watch_file: Option<PathBuf>,
+    sql_allow_tables: Vec<String>,
+    volatile_paths: Vec<String>,
+    reboot_exit_code: Option<i32>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            trigger_when: Vec::new(),
+            wait_when: Vec::new(),
+            wait_until: Vec::new(),
+            wait_limit: Duration::from_secs(75),
+            watch_file: None,
+            sql_allow_tables: Vec::new(),
+            volatile_paths: Vec::new(),
+            reboot_exit_code: None,
+        }
+    }
+}
+
 static MODE: OnceLock<Mode> = OnceLock::new();
+static POLICY: OnceLock<Policy> = OnceLock::new();
 static ARM: AtomicBool = AtomicBool::new(false);
+static CANCEL: AtomicBool = AtomicBool::new(false);
 static ARM_REASON: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static OVERLAY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -121,15 +274,69 @@ pub fn arm() {
 }
 
 pub fn arm_with_reason(reason: &str) {
+    CANCEL.store(false, Release);
     if let Ok(mut g) = arm_reason_cell().write() {
         *g = Some(reason.to_string());
     }
     ARM.store(true, Release);
 }
 
-pub fn configure(args: &[String]) -> Result<Mode> {
+/// Cancel any armed or in-progress standby candidate (used by DM hooks or admin overrides).
+pub fn cancel() {
+    ARM.store(false, Release);
+    CANCEL.store(true, Release);
+}
+
+pub fn configured_reboot_exit_code() -> Option<i32> {
+    POLICY
+        .get()
+        .and_then(|p| p.reboot_exit_code)
+        .or_else(|| parse_reboot_exit_code_env().ok().flatten())
+}
+
+fn parse_reboot_exit_code_env() -> Result<Option<i32>> {
+    let Some(raw) = crate::settings::env_var("DMRUN_REBOOT_EXIT_CODE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let code = raw
+        .parse::<i32>()
+        .with_context(|| format!("invalid DMRUN_REBOOT_EXIT_CODE='{raw}'"))?;
+    anyhow::ensure!(
+        (1..=125).contains(&code),
+        "DMRUN_REBOOT_EXIT_CODE must be between 1 and 125 (got {code})"
+    );
+    Ok(Some(code))
+}
+
+fn split_rule_list(raw: &str) -> Vec<String> {
+    raw.split([';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn split_item_list(raw: &str) -> Vec<String> {
+    raw.split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn policy() -> &'static Policy {
+    static DEFAULT: OnceLock<Policy> = OnceLock::new();
+    POLICY.get().unwrap_or_else(|| DEFAULT.get_or_init(Policy::default))
+}
+
+pub fn configure(args: &[String], toml: &TomlConfig) -> Result<Mode> {
     let raw = crate::parse_cli_flag_str(args, "--warm-next-round")?
-        .or_else(|| crate::settings::env_var("DMRUN_WARM_NEXT_ROUND").ok());
+        .or_else(|| crate::settings::env_var("DMRUN_WARM_NEXT_ROUND").ok())
+        .or_else(|| toml.mode.clone());
     let mode = match raw.as_deref().unwrap_or("auto") {
         "off" => Mode::Off,
         "auto" => Mode::Auto,
@@ -138,12 +345,92 @@ pub fn configure(args: &[String]) -> Result<Mode> {
         "round-end" | "round_end" | "shuttle" => Mode::RoundEnd,
         _ => anyhow::bail!("--warm-next-round expects auto|snapshot|live|round-end|off"),
     };
+
+    let trigger_raw = match crate::settings::env_var("DMRUN_WARM_TRIGGER_WHEN") {
+        Ok(v) => split_rule_list(&v),
+        Err(_) => toml.trigger_when.clone(),
+    };
+    let wait_raw = match crate::settings::env_var("DMRUN_WARM_WAIT_WHEN") {
+        Ok(v) => split_rule_list(&v),
+        Err(_) => toml.wait_when.clone(),
+    };
+    let until_raw = match crate::settings::env_var("DMRUN_WARM_WAIT_UNTIL") {
+        Ok(v) => split_rule_list(&v),
+        Err(_) => toml.wait_until.clone(),
+    };
+
+    let trigger_when = trigger_raw
+        .iter()
+        .map(|s| WarmExpr::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+    let wait_when = wait_raw
+        .iter()
+        .map(|s| WarmExpr::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+    let wait_until = until_raw
+        .iter()
+        .map(|s| WarmExpr::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+
+    let wait_secs = crate::settings::env_var("DMRUN_WARM_WAIT_LIMIT_SECS")
+        .or_else(|_| crate::settings::env_var("DMRUN_WARM_TRIGGER_WAIT_VOTE_SECS"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(toml.wait_limit_secs)
+        .unwrap_or(75)
+        .clamp(5, 300);
+
+    let watch_file = crate::settings::env_var("DMRUN_WARM_WATCH_FILE")
+        .or_else(|_| crate::settings::env_var("DMRUN_WARM_MAP_FILE"))
+        .ok()
+        .or_else(|| toml.watch_file.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let sql_allow_tables = match crate::settings::env_var("DMRUN_WARM_SQL_ALLOW_TABLES") {
+        Ok(v) => split_item_list(&v),
+        Err(_) => toml.sql_allow_tables.clone(),
+    }
+    .into_iter()
+    .map(|t| t.trim().trim_matches('`').to_ascii_uppercase())
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>();
+
+    let volatile_paths = match crate::settings::env_var("DMRUN_WARM_VOLATILE_PATHS") {
+        Ok(v) => split_item_list(&v),
+        Err(_) => toml.volatile_paths.clone(),
+    }
+    .into_iter()
+    .map(|p| p.replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string())
+    .filter(|p| !p.is_empty())
+    .collect::<Vec<_>>();
+
+    let reboot_exit_code = match parse_reboot_exit_code_env()? {
+        Some(c) => Some(c),
+        None => match toml.reboot_exit_code {
+            Some(0) | None => None,
+            Some(c) if (1..=125).contains(&c) => Some(c),
+            Some(c) => anyhow::bail!("[warm_standby].reboot_exit_code must be 0 or 1..=125 (got {c})"),
+        },
+    };
+
+    let _ = POLICY.set(Policy {
+        trigger_when,
+        wait_when,
+        wait_until,
+        wait_limit: Duration::from_secs(wait_secs),
+        watch_file,
+        sql_allow_tables,
+        volatile_paths,
+        reboot_exit_code,
+    });
     let _ = MODE.set(mode);
     update_status(|s| {
         s.mode = mode.as_str().to_string();
         s.state_code = 0;
         s.state = if mode == Mode::Off { "off" } else { "idle" }.to_string();
-        s.map_name = read_next_map_name();
+        s.map_name = read_watched_selector_name();
     });
     Ok(mode)
 }
@@ -421,10 +708,24 @@ fn promote_overlay_for_thread() {
     });
 }
 
-/// Allow strictly read-only SQL queries plus the two standard tgstation/NovaSector round
-/// bootstrap statements (`INSERT INTO <prefix>round` and `UPDATE <prefix>round SET map_name`)
-/// during `Mode::RoundEnd` standby prewarm. Rejects all other writes.
+/// Allow strictly read-only SQL queries during `Mode::RoundEnd` standby prewarm, plus
+/// optional single-statement `INSERT`/`UPDATE ... WHERE` on tables explicitly listed in
+/// `[warm_standby].sql_allow_tables` / `DMRUN_WARM_SQL_ALLOW_TABLES`.
 pub fn sql_allowed_in_round_end(sql: &str) -> bool {
+    sql_allowed_in_round_end_with(sql, &policy().sql_allow_tables)
+}
+
+fn table_matches_allowlist(bare_upper: &str, allow_tables: &[String]) -> bool {
+    allow_tables.iter().any(|allowed| {
+        !allowed.is_empty()
+            && (bare_upper == allowed.as_str()
+                || bare_upper
+                    .strip_suffix(allowed.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('_')))
+    })
+}
+
+fn sql_allowed_in_round_end_with(sql: &str, allow_tables: &[String]) -> bool {
     let mut s = sql.trim_start();
     // Strip leading SQL comments (`-- ...` or `/* ... */`).
     loop {
@@ -473,7 +774,11 @@ pub fn sql_allowed_in_round_end(sql: &str) -> bool {
         return true;
     }
 
-    // Allow round initialization row: `INSERT INTO [prefix_]round (...) VALUES (...)`
+    if allow_tables.is_empty() {
+        return false;
+    }
+
+    // Allow `INSERT INTO [prefix_]<allowed_table> (...) VALUES (...)`
     if let Some(after_insert) = upper.strip_prefix("INSERT INTO ") {
         let table = after_insert
             .trim_start()
@@ -482,19 +787,18 @@ pub fn sql_allowed_in_round_end(sql: &str) -> bool {
             .unwrap_or("")
             .trim_matches('`');
         let bare = table.rsplit('.').next().unwrap_or(table);
-        if bare == "ROUND" || bare.ends_with("_ROUND") {
+        if table_matches_allowlist(bare, allow_tables) {
             return true;
         }
     }
 
-    // Allow `SSmapping` recording chosen map name on the newly initialized round row.
+    // Allow targeted `UPDATE [prefix_]<allowed_table> SET ... WHERE ...`
     if let Some(after_update) = upper.strip_prefix("UPDATE ") {
         let mut parts = after_update.split_whitespace();
         let table = parts.next().unwrap_or("").trim_matches('`');
         let bare = table.rsplit('.').next().unwrap_or(table);
-        if (bare == "ROUND" || bare.ends_with("_ROUND"))
+        if table_matches_allowlist(bare, allow_tables)
             && upper.contains(" SET ")
-            && upper.contains("MAP_NAME")
             && upper.contains(" WHERE ")
         {
             return true;
@@ -507,6 +811,10 @@ pub fn sql_allowed_in_round_end(sql: &str) -> bool {
 /// Returns true for volatile runtime paths written continuously by the live round that
 /// must not trigger spurious standby invalidations.
 fn is_volatile_runtime_path(path: &Path) -> bool {
+    is_volatile_runtime_path_with(path, &policy().volatile_paths)
+}
+
+fn is_volatile_runtime_path_with(path: &Path, extra_volatile: &[String]) -> bool {
     let norm = path.to_string_lossy().replace('\\', "/");
     let rel = if let Ok(cwd) = std::env::current_dir() {
         let cwd_s = cwd.to_string_lossy().replace('\\', "/");
@@ -517,7 +825,8 @@ fn is_volatile_runtime_path(path: &Path) -> bool {
         norm.as_str()
     };
     let rel = rel.trim_start_matches("./");
-    rel.starts_with("data/logs/")
+    // Generic engine-owned volatile runtime directories only.
+    if rel.starts_with("data/logs/")
         || rel == "data/logs"
         || rel.starts_with("tmp/")
         || rel == "tmp"
@@ -526,26 +835,45 @@ fn is_volatile_runtime_path(path: &Path) -> bool {
         || rel.starts_with("cache/")
         || rel == "cache"
         || rel.starts_with("data/dmrun-rsc/")
-        || rel.starts_with("data/spritesheets/")
-        || rel == "data/spritesheets"
-        || rel == "data/map_vote_cache.json"
-        || rel == "data/cached_tts_voices.json"
-        || rel == "data/last_round_lobby_music.txt"
-        || rel == "data/previous_title.dat"
+        || rel == "data/dmrun-rsc"
+    {
+        return true;
+    }
+    extra_volatile.iter().any(|entry| {
+        rel == entry.as_str()
+            || rel
+                .strip_prefix(entry.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
-fn next_map_path() -> PathBuf {
-    PathBuf::from("data/next_map.json")
+fn watched_selector_path() -> Option<&'static Path> {
+    policy().watch_file.as_deref()
 }
 
-fn read_next_map_name() -> Option<String> {
-    let raw = fs::read_to_string(next_map_path()).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("map_name")
-        .and_then(|v| v.as_str())
+fn watched_selector_stamp() -> Option<FileStamp> {
+    watched_selector_path().and_then(stamp)
+}
+
+fn read_watched_selector_name() -> Option<String> {
+    let path = watched_selector_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        for key in ["map_name", "map", "name", "next_map"] {
+            if let Some(s) = val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    raw.lines()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|s| s.chars().take(64).collect())
 }
 
 pub fn remember(d: Arc<Dependencies>) {
@@ -629,23 +957,14 @@ impl Sources {
 }
 
 // ============================================================================
-// Live Round-End Watcher (detects shuttle return, map vote & 5-min countdown)
+// Declarative Round-End Watcher (pure read-only global/member rules + watch_file)
 // ============================================================================
 
-#[derive(Default)]
-struct RoundEndSignals {
-    shuttle_escaped: bool,
-    ticker_finished: bool,
-    reboot_timer_active: bool,
-    map_voted: bool,
-    vote_in_progress: bool,
-}
-
-fn read_global_chain<'a>(vm: &'a Vm, path: &[&str]) -> Option<&'a Value> {
-    let first = vm.sym_opt(path.first()?)?;
+fn read_global_chain_owned<'a>(vm: &'a Vm, path: &[String]) -> Option<&'a Value> {
+    let first = vm.sym_opt(path.first()?.as_str())?;
     let mut cur = vm.globals.get(&first)?;
-    for &field in &path[1..] {
-        let sym = vm.sym_opt(field)?;
+    for field in &path[1..] {
+        let sym = vm.sym_opt(field.as_str())?;
         let obj = cur.as_ref().and_then(|id| vm.obj(id))?;
         cur = match vm.static_owner_sym(obj.ty, sym) {
             Some(owner) => vm.statics.get(&(owner, sym))?,
@@ -655,59 +974,23 @@ fn read_global_chain<'a>(vm: &'a Vm, path: &[&str]) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn inspect_round_end(vm: &Vm) -> RoundEndSignals {
-    let shuttle_escaped = read_global_chain(vm, &["SSshuttle", "emergency", "mode"])
-        .and_then(|v| match v {
-            Value::Text(t) => Some(t.flat().to_ascii_lowercase()),
-            _ => None,
-        })
-        .is_some_and(|mode| mode == "escape" || mode == "endgame: game over");
-
-    let ticker_finished = read_global_chain(vm, &["SSticker", "current_state"])
-        .is_some_and(|v| matches!(v, Value::Num(n) if *n >= 4.0));
-
-    let reboot_timer_active = read_global_chain(vm, &["SSticker", "reboot_timer"])
-        .is_some_and(|v| !matches!(v, Value::Null) && v.truthy());
-
-    let map_voted = read_global_chain(vm, &["SSmap_vote", "already_voted"])
-        .is_some_and(Value::truthy);
-
-    let vote_in_progress = read_global_chain(vm, &["SSvote", "active_vote"])
-        .is_some_and(|v| !matches!(v, Value::Null) && v.truthy());
-
-    RoundEndSignals {
-        shuttle_escaped,
-        ticker_finished,
-        reboot_timer_active,
-        map_voted,
-        vote_in_progress,
-    }
-}
-
 struct RoundEndWatcher {
     last_check: Instant,
-    vote_wait_started: Option<Instant>,
-    vote_wait_limit: Duration,
-    initial_next_map_stamp: Option<FileStamp>,
-    candidate_next_map_stamp: Option<FileStamp>,
-    triggered_this_round: bool,
+    wait_started: Option<Instant>,
+    wait_limit: Duration,
+    initial_watch_stamp: Option<FileStamp>,
+    candidate_watch_stamp: Option<FileStamp>,
     failed_this_round: bool,
 }
 
 impl Default for RoundEndWatcher {
     fn default() -> Self {
-        let wait_secs = crate::settings::env_var("DMRUN_WARM_TRIGGER_WAIT_VOTE_SECS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(75)
-            .clamp(5, 240);
         Self {
             last_check: Instant::now() - Duration::from_secs(5),
-            vote_wait_started: None,
-            vote_wait_limit: Duration::from_secs(wait_secs),
-            initial_next_map_stamp: stamp(&next_map_path()),
-            candidate_next_map_stamp: None,
-            triggered_this_round: false,
+            wait_started: None,
+            wait_limit: policy().wait_limit,
+            initial_watch_stamp: watched_selector_stamp(),
+            candidate_watch_stamp: None,
             failed_this_round: false,
         }
     }
@@ -715,10 +998,10 @@ impl Default for RoundEndWatcher {
 
 impl RoundEndWatcher {
     fn reset_for_new_round(&mut self) {
-        self.vote_wait_started = None;
-        self.initial_next_map_stamp = stamp(&next_map_path());
-        self.candidate_next_map_stamp = None;
-        self.triggered_this_round = false;
+        self.wait_started = None;
+        self.wait_limit = policy().wait_limit;
+        self.initial_watch_stamp = watched_selector_stamp();
+        self.candidate_watch_stamp = None;
         self.failed_this_round = false;
     }
 }
@@ -808,6 +1091,22 @@ impl Planner {
         if self.mode == Mode::Off {
             return;
         }
+        if CANCEL.swap(false, AcqRel) {
+            self.armed = false;
+            self.arm_reason = None;
+            if let Some(old) = self.live.take() {
+                old.cancelled.store(true, Release);
+                m.warm_standby_invalidations_total.fetch_add(1, Relaxed);
+            }
+            let fallback_code = if self.image.is_some() { 2 } else { 0 };
+            m.warm_standby_state.store(fallback_code, Relaxed);
+            update_status(|s| {
+                s.state_code = fallback_code;
+                s.state = if fallback_code == 2 { "snapshot" } else { "idle" }.to_string();
+                s.reason = Some("cancelled".to_string());
+            });
+            return;
+        }
         if ARM.swap(false, AcqRel) {
             self.armed = true;
             self.watcher.failed_this_round = false;
@@ -818,17 +1117,25 @@ impl Planner {
                 .or_else(|| Some("manual".to_string()));
         }
 
-        // RoundEnd mode: inspect shuttle return, map vote, 5-min countdown, and next_map.json changes once per second.
+        // RoundEnd mode: evaluate declarative trigger_when / wait_when / wait_until rules and optional watch_file once per second.
         if self.mode == Mode::RoundEnd && self.watcher.last_check.elapsed() >= Duration::from_secs(1) {
             self.watcher.last_check = Instant::now();
-            let cur_next_stamp = stamp(&next_map_path());
+            let pol = policy();
+            let cur_watch_stamp = watched_selector_stamp();
 
-            // If next_map.json changed while we already have a candidate (warming or ready),
-            // discard the stale candidate and immediately re-prewarm for the newly chosen map!
-            if self.live.is_some() && cur_next_stamp != self.watcher.candidate_next_map_stamp {
-                let new_map = read_next_map_name();
+            // If the configured watch_file changed while a candidate is warming or ready,
+            // cancel the stale candidate and immediately re-prewarm for the updated selection.
+            if self.live.is_some()
+                && pol.watch_file.is_some()
+                && cur_watch_stamp != self.watcher.candidate_watch_stamp
+            {
+                let new_map = read_watched_selector_name();
                 eprintln!(
-                    "[standby] data/next_map.json changed -> discarding old standby and re-warming for {}",
+                    "[standby] {} changed -> discarding old standby and re-warming for {}",
+                    pol.watch_file
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "watch_file".to_string()),
                     new_map.as_deref().unwrap_or("default")
                 );
                 if let Some(old) = self.live.take() {
@@ -838,50 +1145,40 @@ impl Planner {
                 self.armed = true;
                 self.arm_reason = Some("map_changed".to_string());
                 m.warm_standby_invalidations_total.fetch_add(1, Relaxed);
-            } else if self.live.is_none() && !self.armed && !self.watcher.failed_this_round {
+            } else if self.live.is_none()
+                && !self.armed
+                && !self.watcher.failed_this_round
+                && !pol.trigger_when.is_empty()
+            {
                 if let Some(live_vm) = vm {
-                    let sig = inspect_round_end(live_vm);
-                    let next_map_updated = cur_next_stamp != self.watcher.initial_next_map_stamp;
-                    let round_ending =
-                        sig.shuttle_escaped || sig.ticker_finished || sig.reboot_timer_active;
+                    if let Some(matched) = pol.trigger_when.iter().find(|rule| rule.eval(live_vm)) {
+                        let watch_updated = pol.watch_file.is_some()
+                            && cur_watch_stamp != self.watcher.initial_watch_stamp;
+                        let wait_satisfied = watch_updated
+                            || pol.wait_until.iter().any(|rule| rule.eval(live_vm));
+                        let should_wait = !wait_satisfied
+                            && pol.wait_when.iter().any(|rule| rule.eval(live_vm));
 
-                    if round_ending {
-                        let vote_ready = sig.map_voted || next_map_updated;
-                        let should_wait_vote = !vote_ready
-                            && (sig.vote_in_progress || (sig.shuttle_escaped && !sig.ticker_finished && !sig.reboot_timer_active));
-
-                        if should_wait_vote {
+                        if should_wait {
                             let started = *self
                                 .watcher
-                                .vote_wait_started
+                                .wait_started
                                 .get_or_insert_with(Instant::now);
-                            if started.elapsed() >= self.watcher.vote_wait_limit {
+                            if started.elapsed() >= self.watcher.wait_limit {
                                 self.armed = true;
-                                self.watcher.triggered_this_round = true;
-                                self.arm_reason = Some(if sig.ticker_finished || sig.reboot_timer_active {
-                                    "round_end_countdown".to_string()
-                                } else {
-                                    "shuttle_escape".to_string()
-                                });
+                                self.arm_reason = Some(matched.label.clone());
                             } else {
                                 m.warm_standby_state.store(4, Relaxed);
                                 update_status(|s| {
                                     s.state_code = 4;
                                     s.state = "waiting_vote".to_string();
-                                    s.map_name = read_next_map_name();
+                                    s.map_name = read_watched_selector_name();
                                     s.reason = Some("waiting_map_vote".to_string());
                                 });
                             }
                         } else {
                             self.armed = true;
-                            self.watcher.triggered_this_round = true;
-                            self.arm_reason = Some(if sig.ticker_finished || sig.reboot_timer_active {
-                                "round_end_countdown".to_string()
-                            } else if sig.map_voted || next_map_updated {
-                                "shuttle_map_voted".to_string()
-                            } else {
-                                "shuttle_escape".to_string()
-                            });
+                            self.arm_reason = Some(matched.label.clone());
                         }
                     }
                 }
@@ -899,8 +1196,8 @@ impl Planner {
         if should_spawn {
             self.armed = false;
             let reason = self.arm_reason.clone().unwrap_or_else(|| "auto".to_string());
-            let map_name = read_next_map_name();
-            self.watcher.candidate_next_map_stamp = stamp(&next_map_path());
+            let map_name = read_watched_selector_name();
+            self.watcher.candidate_watch_stamp = watched_selector_stamp();
             match self.spawn(map_name.clone()) {
                 Ok(c) => {
                     eprintln!(
@@ -1017,8 +1314,10 @@ impl Planner {
 
                 let start = Instant::now();
                 BootReadTracker::begin();
-                // Always track data/next_map.json so any map vote / admin change invalidates cleanly.
-                opened(&next_map_path());
+                // Track configured watch_file (if any) so map/round selector changes invalidate cleanly.
+                if let Some(watch_file) = watched_selector_path() {
+                    opened(watch_file);
+                }
                 let mut vm = make()?;
                 vm.standby_mode = true;
                 replay::seed_rng(replay::generate_seed());
@@ -1145,7 +1444,7 @@ pub(crate) fn admit_promoted(vm: &Vm, start: Instant) {
         s.state_code = 0;
         s.state = "idle".to_string();
         s.reason = None;
-        s.map_name = read_next_map_name();
+        s.map_name = read_watched_selector_name();
     });
     eprintln!(
         "[standby] promoted boot={boot} swap_us={} round={}",
@@ -1335,23 +1634,57 @@ mod tests {
     }
 
     #[test]
-    fn round_end_sql_policy_allows_reads_and_round_init_only() {
-        assert!(sql_allowed_in_round_end("SELECT * FROM erro_admin"));
-        assert!(sql_allowed_in_round_end("/* check */ SELECT id FROM schema_revision;"));
-        assert!(sql_allowed_in_round_end("SHOW TABLES"));
-        assert!(sql_allowed_in_round_end(
-            "INSERT INTO erro_round (initialize_datetime, server_name) VALUES (Now(), :s)"
+    fn warm_expr_parses_all_operators_and_labels() {
+        let e1 = WarmExpr::parse("shuttle_escape@SSshuttle.emergency.mode=escape").unwrap();
+        assert_eq!(e1.label, "shuttle_escape");
+        assert_eq!(e1.path, vec!["SSshuttle", "emergency", "mode"]);
+        assert_eq!(e1.cmp, WarmCmp::Eq("escape".into()));
+
+        let e2 = WarmExpr::parse("SSticker.current_state>=4").unwrap();
+        assert_eq!(e2.label, "SSticker.current_state>=4");
+        assert_eq!(e2.cmp, WarmCmp::Ge(4.0));
+
+        let e3 = WarmExpr::parse("SSticker.reboot_timer").unwrap();
+        assert_eq!(e3.cmp, WarmCmp::Truthy);
+
+        let e4 = WarmExpr::parse("round_state!=0").unwrap();
+        assert_eq!(e4.cmp, WarmCmp::Ne("0".into()));
+
+        assert!(WarmExpr::parse("").is_err());
+        assert!(WarmExpr::parse("123bad=1").is_err());
+        assert!(WarmExpr::parse("SSticker.state>=notanumber").is_err());
+    }
+
+    #[test]
+    fn round_end_sql_policy_defaults_to_read_only_and_respects_allowlist() {
+        // Default (no allowlist): read-only queries allowed, all writes blocked.
+        let none: Vec<String> = Vec::new();
+        assert!(sql_allowed_in_round_end_with("SELECT * FROM erro_admin", &none));
+        assert!(sql_allowed_in_round_end_with("/* check */ SELECT id FROM schema_revision;", &none));
+        assert!(sql_allowed_in_round_end_with("SHOW TABLES", &none));
+        assert!(!sql_allowed_in_round_end_with(
+            "INSERT INTO erro_round (initialize_datetime) VALUES (Now())",
+            &none
         ));
-        assert!(sql_allowed_in_round_end(
-            "UPDATE `erro_round` SET map_name = :map WHERE id = :round_id"
+
+        // Explicit table allowlist (e.g. `sql_allow_tables = ["round"]`): permits single-statement
+        // INSERT and targeted UPDATE ... WHERE on matching exact or `<prefix>_round` tables only.
+        let allow_round = vec!["ROUND".to_string()];
+        assert!(sql_allowed_in_round_end_with(
+            "INSERT INTO erro_round (initialize_datetime, server_name) VALUES (Now(), :s)",
+            &allow_round
         ));
-        // Forbidden mutations must be blocked.
-        assert!(!sql_allowed_in_round_end("DELETE FROM erro_ban WHERE id = 1"));
-        assert!(!sql_allowed_in_round_end("INSERT INTO erro_player (ckey) VALUES ('a')"));
-        assert!(!sql_allowed_in_round_end("UPDATE erro_player SET flags = 0 WHERE id = 1"));
-        assert!(!sql_allowed_in_round_end("DROP TABLE erro_round"));
-        assert!(!sql_allowed_in_round_end("SELECT 1; DELETE FROM erro_ban"));
-        assert!(!sql_allowed_in_round_end("UPDATE erro_round SET end_datetime = Now() WHERE id = 1"));
+        assert!(sql_allowed_in_round_end_with(
+            "UPDATE `erro_round` SET map_name = :map WHERE id = :round_id",
+            &allow_round
+        ));
+        // Forbidden mutations must still be blocked.
+        assert!(!sql_allowed_in_round_end_with("DELETE FROM erro_ban WHERE id = 1", &allow_round));
+        assert!(!sql_allowed_in_round_end_with("INSERT INTO erro_player (ckey) VALUES ('a')", &allow_round));
+        assert!(!sql_allowed_in_round_end_with("UPDATE erro_player SET flags = 0 WHERE id = 1", &allow_round));
+        assert!(!sql_allowed_in_round_end_with("UPDATE erro_round SET map_name = 'x'", &allow_round));
+        assert!(!sql_allowed_in_round_end_with("DROP TABLE erro_round", &allow_round));
+        assert!(!sql_allowed_in_round_end_with("SELECT 1; DELETE FROM erro_ban", &allow_round));
     }
 
     #[test]
@@ -1377,11 +1710,30 @@ mod tests {
 
     #[test]
     fn volatile_runtime_paths_are_excluded_from_boot_read_invalidation() {
-        assert!(is_volatile_runtime_path(Path::new("data/logs/2026/round-1/runtime.log")));
-        assert!(is_volatile_runtime_path(Path::new("tmp/tts/init.txt")));
-        assert!(is_volatile_runtime_path(Path::new("data/replays/round.dmrec")));
-        assert!(!is_volatile_runtime_path(Path::new("data/next_map.json")));
-        assert!(!is_volatile_runtime_path(Path::new("config/config.txt")));
-        assert!(!is_volatile_runtime_path(Path::new("_maps/metastation.json")));
+        let none: Vec<String> = Vec::new();
+        assert!(is_volatile_runtime_path_with(
+            Path::new("data/logs/2026/round-1/runtime.log"),
+            &none
+        ));
+        assert!(is_volatile_runtime_path_with(Path::new("tmp/tts/init.txt"), &none));
+        assert!(is_volatile_runtime_path_with(Path::new("data/replays/round.dmrec"), &none));
+        assert!(!is_volatile_runtime_path_with(Path::new("data/next_map.json"), &none));
+        assert!(!is_volatile_runtime_path_with(Path::new("config/config.txt"), &none));
+        assert!(!is_volatile_runtime_path_with(Path::new("data/spritesheets/foo.png"), &none));
+
+        // Game-specific volatile paths are configured declaratively rather than hardcoded.
+        let extra = vec![
+            "data/spritesheets".to_string(),
+            "data/map_vote_cache.json".to_string(),
+        ];
+        assert!(is_volatile_runtime_path_with(
+            Path::new("data/spritesheets/foo.png"),
+            &extra
+        ));
+        assert!(is_volatile_runtime_path_with(
+            Path::new("data/map_vote_cache.json"),
+            &extra
+        ));
+        assert!(!is_volatile_runtime_path_with(Path::new("data/next_map.json"), &extra));
     }
 }

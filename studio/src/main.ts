@@ -179,9 +179,31 @@ function shell() {
       ),
     );
   }
-  // Embedded Studio has no header, so keep the sample-data warning visible.
-  banner.hidden = !api.demo;
-  banner.replaceChildren(t("banner"), location.protocol !== "file:" ? action(t("refresh") + " API", boot) : "");
+  // Embedded Studio has no header, so keep the sample-data warning visible; otherwise show staged Studio update notice.
+  const su = !api.demo ? info.self_update : undefined;
+  if (api.demo) {
+    banner.hidden = false;
+    banner.replaceChildren(t("banner"), location.protocol !== "file:" ? action(t("refresh") + " API", boot) : "");
+  } else if (su?.staged_binary_pending) {
+    banner.hidden = false;
+    const triggerRestart = async () => {
+      try {
+        await api.request("studio/restart", { method: "POST", body: {} });
+        toast(t("studioRestarting"), "ok");
+        setTimeout(() => void boot(), 2200);
+      } catch (e) {
+        toast(String((e as Error)?.message ?? e), "err");
+      }
+    };
+    const isOwner = !info.principal || info.principal.permissions.includes("manage_access");
+    banner.replaceChildren(
+      t("studioUpdateReady"),
+      isOwner ? action(t("studioRestartNow"), () => void triggerRestart()) : "",
+    );
+  } else {
+    banner.hidden = true;
+    banner.replaceChildren();
+  }
 }
 function lockIcon() {
   return svg("svg", { viewBox: "0 0 16 16", width: "14", "aria-hidden": "true" },

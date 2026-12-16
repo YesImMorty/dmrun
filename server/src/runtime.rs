@@ -25,7 +25,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
     let _world_lease = rollout::acquire_world_lease()?;
     use metrics::{RoundPhase, RoundTick, Startup};
     let args: Vec<_> = std::env::args().collect();
-    let warm_mode = standby::configure(&args)?;
+    let warm_mode = standby::configure(&args, &settings.toml.config.warm_standby)?;
     let dme = settings.dme.as_path();
     let http_port = settings.http_port;
     let byond_native_port = settings.byond_native_port;
