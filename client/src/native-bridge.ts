@@ -487,7 +487,8 @@ export interface InspectPlanesMsg {
 export type HostToShellMsg =
   | ({t:'acoustic_pulse'} & import('./acoustic-hud.js').AcousticPulse)
   | {t:'hover_target'; name?: string | null }
-  | { t:'replay_state'; enabled?:boolean; files?:string[]; message?:string;
+  | { t:'replay_state'; enabled?:boolean; source?:'local' | 'server'; files?:string[];
+      replays?:import('./replay-browser.js').ReplayListing[]; message?:string;
       state?:import('./replay-player.js').ReplayState | null;
       player?:(Partial<import('./replay-player.js').ReplayState> & {camera?:number[]}) | null }
   | {t:'local_replays' | 'server_replays'; replays:import('./replay-browser.js').ReplayListing[]}

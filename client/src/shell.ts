@@ -45,6 +45,7 @@ const BASE_STRINGS = {
     brandDescription: '直接运行原版 DM 源码',
     offline: '暂时无法连接服务器',
     connected: '已连接',
+    replay: '回放模式',
     disconnected: '已断开',
     cmdLabel: '命令栏',
     cmdPlaceholder: '输入命令，例如 say 你好 · Enter 发送',
@@ -439,6 +440,7 @@ const BASE_STRINGS = {
     brandDescription: 'Runs unmodified DM source',
     offline: 'The server is not reachable right now',
     connected: 'Connected',
+    replay: 'Replay',
     disconnected: 'Disconnected',
     cmdLabel: 'Command bar',
     cmdPlaceholder: 'Type a command, e.g. say hello · Enter to send',
@@ -833,6 +835,7 @@ const BASE_STRINGS = {
     brandDescription: '直接執行原版 DM 原始碼',
     offline: '暫時無法連線伺服器',
     connected: '已連線',
+    replay: '回放模式',
     disconnected: '已中斷連線',
     cmdLabel: '命令列',
     cmdPlaceholder: '輸入命令，例如 say 你好 · Enter 傳送',
@@ -1227,6 +1230,7 @@ const BASE_STRINGS = {
     brandDescription: '未改変の DM ソースをそのまま実行',
     offline: 'サーバーに接続できません',
     connected: '接続済み',
+    replay: 'リプレイ',
     disconnected: '切断されました',
     cmdLabel: 'コマンド欄',
     cmdPlaceholder: 'コマンドを入力（例: say こんにちは）· Enter で送信',
@@ -1586,6 +1590,7 @@ const BASE_STRINGS = {
     brandDescription: '원본 DM 소스를 수정 없이 실행',
     offline: '현재 서버에 연결할 수 없습니다',
     connected: '연결됨',
+    replay: '리플레이',
     disconnected: '연결 끊김',
     cmdLabel: '명령어 입력줄',
     cmdPlaceholder: '명령어 입력 (예: say 안녕) · Enter 로 전송',
@@ -1945,6 +1950,7 @@ const BASE_STRINGS = {
     brandDescription: 'Запуск исходного кода DM без изменений',
     offline: 'Сервер сейчас недоступен',
     connected: 'Подключено',
+    replay: 'Повтор',
     disconnected: 'Отключено',
     cmdLabel: 'Командная строка',
     cmdPlaceholder: 'Введите команду, например say привет · Enter для отправки',
@@ -2304,6 +2310,7 @@ const BASE_STRINGS = {
     brandDescription: 'Ejecuta código fuente DM sin modificar',
     offline: 'El servidor no está disponible ahora mismo',
     connected: 'Conectado',
+    replay: 'Repetición',
     disconnected: 'Desconectado',
     cmdLabel: 'Barra de comandos',
     cmdPlaceholder: 'Escribe un comando, p. ej. say hola · Enter para enviar',
@@ -3058,7 +3065,7 @@ export class Recovery {
   }
 }
 
-export type ConnectionState = 'connecting_http' | 'connecting_ws' | 'entering_world' | 'connected'
+export type ConnectionState = 'connecting_http' | 'connecting_ws' | 'entering_world' | 'connected' | 'replay'
   | 'disconnected' | 'reconnecting' | 'rebooting' | 'hub_certificate_failed' | 'rejected' | 'replaced';
 
 export function refusalMessage(reason: string): { state: ConnectionState; key: TextKey } {
@@ -3130,7 +3137,7 @@ export function showLastFrame(doc: Document, visible: boolean) {
 function renderConnection() {
   $('who').textContent = player;
   const bad = state === 'disconnected' || state === 'rejected' || state === 'replaced' || state === 'hub_certificate_failed';
-  $('conn').className = state === 'connected' ? 'dot ok' : bad ? 'dot bad' : 'dot';
+  $('conn').className = state === 'connected' || state === 'replay' ? 'dot ok' : bad ? 'dot bad' : 'dot';
   const connectionLabel = $('conn-text');
   if (connectionLabel.textContent !== text(state)) connectionLabel.textContent = text(state);
   connectionLabel.title = text(state);
@@ -4383,6 +4390,15 @@ export function autologin(next: Locale) {
   setLocale(next);
   $('login').remove();
   enterGame();
+}
+
+/** Switch the game shell into offline/archive replay playback without showing WebSocket connecting banners. */
+export function enterReplay(name: string) {
+  player = name;
+  clearTimeout(entryNotice);
+  cancelRecovery();
+  banner = undefined;
+  updateConnection('replay');
 }
 
 /** Switch from the login screen to the game layout. */

@@ -902,10 +902,18 @@ export class NativeShell extends InGameShellController {
           if (toggle) toggle.checked=msg.enabled;
           try {this.doc.defaultView?.localStorage.setItem('dmrun-pov',msg.enabled?'1':'0');} catch {}
         }
-        if (msg.message) this.launcher?.showToast(msg.message);
-        if (msg.files) {
-          const remote=msg.files.some(path=>/^https?:/.test(path));
-          const listings=msg.files.map(path=>({path,name:remote ? path : path.split(/[\\/]/).at(-1)}));
+        if (msg.message) {
+          this.launcher?.showToast(msg.message);
+          if (this.mode === 'ingame') {
+            this.showToast(msg.message, { severity: msg.player === null ? 'error' : 'info', dismissible: true, autoDismissMs: msg.player === null ? 8000 : 4000 });
+          }
+        }
+        if (Array.isArray(msg.replays)) {
+          const target = msg.source === 'server' ? 'server_replays' : 'local_replays';
+          this.dispatchHostMessage({t: target, replays: msg.replays});
+        } else if (msg.files) {
+          const remote = msg.source === 'server' || (msg.source !== 'local' && msg.files.some(path=>/^https?:/.test(path)));
+          const listings=msg.files.map(path=>({path,name:remote ? path.split('/').slice(-2, -1)[0] || path : path.split(/[\\/]/).at(-1)}));
           this.dispatchHostMessage({t:remote?'server_replays':'local_replays',replays:listings});
         }
         const data=msg.player===undefined?msg.state:msg.player;

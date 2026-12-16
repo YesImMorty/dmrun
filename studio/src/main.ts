@@ -148,7 +148,7 @@ function shell() {
     langSel.onchange = () => {
       setLanguage(langSel.value as Locale);
       preference("lang", language);
-      render();
+      handleLanguageChanged();
     };
     const theme = iconButton(
       themeMode === "system" ? "◐" : rootEl.dataset.theme === "dark" ? "☀" : "☾",
@@ -189,10 +189,10 @@ function shell() {
     const triggerRestart = async () => {
       try {
         await api.request("studio/restart", { method: "POST", body: {} });
-        toast(t("studioRestarting"), "ok");
+        toast(t("studioRestarting"), false);
         setTimeout(() => void boot(), 2200);
       } catch (e) {
-        toast(String((e as Error)?.message ?? e), "err");
+        toast(String((e as Error)?.message ?? e), true);
       }
     };
     const isOwner = !info.principal || info.principal.permissions.includes("manage_access");
@@ -268,18 +268,30 @@ if (embedded) {
   window.addEventListener("message", (ev) => {
     if (ev.source !== parent || ev.origin !== location.origin || ev.data?.type !== "dmrun-studio-sync") return;
     const m = ev.data;
-    let redraw = false;
+    let langChanged = false;
+    let navChanged = false;
     const ntTheme = parseTheme(m.theme);
     if (ntTheme) {
       themeMode = ntTheme;
       applyTheme();
     }
     const nl = parseLang(m.lang), nt = parseTool(m.tool), nv = parseView(m.view);
-    if (nl && nl !== language) { setLanguage(nl); redraw = true; }
-    if (nt && nt !== activeAtelierTool) { activeAtelierTool = nt; redraw = true; }
-    if (nv && nv !== view) { view = nv; redraw = true; }
-    if (redraw) render();
+    if (nl && nl !== language) { setLanguage(nl); langChanged = true; }
+    if (nt && nt !== activeAtelierTool) { activeAtelierTool = nt; navChanged = true; }
+    if (nv && nv !== view) { view = nv; navChanged = true; }
+    if (navChanged) render();
+    else if (langChanged) handleLanguageChanged();
   });
+}
+function handleLanguageChanged() {
+  // Preserve mounted World Builder state (loaded map, WebGL textures, camera, Live Mode)
+  // when changing UI language instead of tearing down and reloading the map.
+  if (view === "atelier" && status !== "connecting" && status !== "locked" && status !== "offline" && main.querySelector(".wb2")) {
+    shell();
+    window.dispatchEvent(new CustomEvent("dmrun-studio-lang-changed", { detail: { language } }));
+    return;
+  }
+  render();
 }
 function render() {
   life.abort();

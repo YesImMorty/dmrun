@@ -3262,7 +3262,7 @@ mod tests {
         .expect("should hit mob under TOPDOWN_MAP");
         assert_eq!(hit_top.id, 701);
 
-        // A northern mob stepped to the south edge of tile (10, 11) with step_y = -16 (plus breathing pixel_y = -2)
+        // A northern mob stepped to the south edge of tile (10, 11) with step_y = -16 (plus breathing pixel_z = -2)
         // must also stay behind the southern airlock at (10, 10) under SIDE_MAP.
         let mut stepped_view = empty_view(10, 10, 2, 2);
         stepped_view.atoms.push(AtomRow {
@@ -3276,7 +3276,8 @@ mod tests {
                 p: Some(0),
                 l: Some(4.0),
                 f: Some(32),
-                y: Some(-18.0),
+                y: Some(-16.0),
+                z: Some(-2.0),
                 step: Some([0.0, -16.0]),
                 ..Default::default()
             }),

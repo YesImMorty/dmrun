@@ -912,23 +912,35 @@ pub fn probe_studio_instances(
     base_url: &str,
     token: &str,
 ) -> Result<Vec<StudioInstanceSummary>, String> {
-    let base = normalize_http_base(base_url)?;
+    let (base, effective_token) = normalize_studio_url_and_token(base_url, token)?;
     let url = format!("{base}/api/v1/instances");
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(2))
-        .timeout(Duration::from_secs(4))
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
         .build();
 
     let mut req = agent.get(&url);
-    let trimmed_tok = token.trim();
-    if !trimmed_tok.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {trimmed_tok}"));
+    if !effective_token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {effective_token}"));
     }
 
     let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(401, _)) => {
-            return Err("Studio authentication required (HTTP 401 — check token)".to_string());
+            return Err(
+                "Studio authentication required (HTTP 401): please enter a valid Studio Token from Access & Tokens"
+                    .to_string(),
+            );
+        }
+        Err(ureq::Error::Status(403, _)) => {
+            return Err(
+                "Studio token lacks permission to list instances (HTTP 403)".to_string(),
+            );
+        }
+        Err(ureq::Error::Status(404, _)) => {
+            return Err(format!(
+                "Not a DMRun Studio endpoint (HTTP 404 at {url}) — enter the Studio URL (e.g. https://studio.example.org), not the game server URL"
+            ));
         }
         Err(ureq::Error::Status(code, _)) => {
             return Err(format!("Studio API returned HTTP {code}"));
@@ -938,9 +950,20 @@ pub fn probe_studio_instances(
         }
     };
 
-    let body: Value = resp
-        .into_json()
-        .map_err(|e| format!("Invalid JSON from {url}: {e}"))?;
+    let content_type = resp
+        .header("Content-Type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("text/html") {
+        return Err(format!(
+            "{base} returned an HTML page instead of Studio API JSON — verify you entered the DMRun Studio URL (not the game server URL)"
+        ));
+    }
+    let body: Value = resp.into_json().map_err(|e| {
+        format!(
+            "Invalid JSON from {url} ({e}) — verify you entered the DMRun Studio URL (not the game server URL)"
+        )
+    })?;
     parse_studio_instances_json(&base, &body)
 }
 
@@ -2338,24 +2361,94 @@ fn normalize_workspace_path(workspace: &str) -> PathBuf {
     canonicalize_clean(&raw)
 }
 
-fn normalize_http_base(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+fn is_local_or_private_host(raw_without_scheme: &str) -> bool {
+    let host_part = raw_without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host = if let Some(rest) = host_part.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_part.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("172.16.")
+        || host.starts_with("172.17.")
+        || host.starts_with("172.18.")
+        || host.starts_with("172.19.")
+        || host.starts_with("172.2")
+        || host.starts_with("172.30.")
+        || host.starts_with("172.31.")
+}
+
+/// Normalize a user-supplied DMRun Studio URL (stripping `#atelier`/`#operator` hashes,
+/// `?query` parameters, `/index.html`, and trailing slashes; inferring `https://` for
+/// public domains and `http://` for loopback/LAN hosts) and extract an embedded `?token=`
+/// if `raw_token` is blank.
+pub fn normalize_studio_url_and_token(
+    raw_url: &str,
+    raw_token: &str,
+) -> Result<(String, String), String> {
+    let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err("Studio URL cannot be empty".to_string());
     }
     let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
-    } else {
+    } else if is_local_or_private_host(trimmed) {
         format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
     };
-    let parsed = url::Url::parse(&with_scheme)
-        .map_err(|e| format!("Invalid Studio URL '{raw}': {e}"))?;
+    let mut parsed =
+        url::Url::parse(&with_scheme).map_err(|e| format!("Invalid Studio URL '{raw_url}': {e}"))?;
     match parsed.scheme() {
-        "http" | "https" => Ok(parsed.as_str().trim_end_matches('/').to_string()),
-        scheme => Err(format!(
-            "Unsupported Studio URL scheme '{scheme}' (expected http or https)"
-        )),
+        "http" | "https" => {}
+        scheme => {
+            return Err(format!(
+                "Unsupported Studio URL scheme '{scheme}' (expected http or https)"
+            ));
+        }
     }
+    if parsed.host_str().is_none() {
+        return Err(format!("Invalid Studio URL '{raw_url}': missing host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Studio URL must not contain embedded credentials (use the Token field instead)".to_string());
+    }
+    let mut effective_token = raw_token.trim().to_string();
+    if effective_token.is_empty() {
+        if let Some((_, val)) = parsed.query_pairs().find(|(k, _)| k == "token") {
+            let trimmed_tok = val.trim();
+            if !trimmed_tok.is_empty() {
+                effective_token = trimmed_tok.to_string();
+            }
+        }
+    }
+    if effective_token
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("Studio token contains invalid control characters".to_string());
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let cleaned_path = parsed
+        .path()
+        .strip_suffix("/index.html")
+        .unwrap_or_else(|| parsed.path())
+        .trim_end_matches('/')
+        .to_string();
+    parsed.set_path(&cleaned_path);
+    Ok((
+        parsed.as_str().trim_end_matches('/').to_string(),
+        effective_token,
+    ))
 }
 
 fn extract_studio_host(base_url: &str) -> Option<String> {
@@ -2616,6 +2709,33 @@ mod tests {
         assert!(counts.dme_files >= 1);
         assert!(counts.dmi_files > 0);
         assert!(counts.dmm_files > 0);
+    }
+
+    #[test]
+    fn normalize_studio_url_and_token_strips_hash_extracts_token_and_infers_scheme() {
+        assert_eq!(
+            normalize_studio_url_and_token("https://studio.spacestation14cn.com/#atelier", "")
+                .unwrap(),
+            ("https://studio.spacestation14cn.com".into(), "".into())
+        );
+        assert_eq!(
+            normalize_studio_url_and_token(
+                "https://studio.spacestation14cn.com/?token=tok_abc123#operator",
+                ""
+            )
+            .unwrap(),
+            ("https://studio.spacestation14cn.com".into(), "tok_abc123".into())
+        );
+        assert_eq!(
+            normalize_studio_url_and_token("studio.spacestation14cn.com/#operator", "explicit_tok")
+                .unwrap(),
+            ("https://studio.spacestation14cn.com".into(), "explicit_tok".into())
+        );
+        assert_eq!(
+            normalize_studio_url_and_token("127.0.0.1:8400/#atelier", "").unwrap(),
+            ("http://127.0.0.1:8400".into(), "".into())
+        );
+        assert!(normalize_studio_url_and_token("javascript:alert(1)", "").is_err());
     }
 
     #[test]

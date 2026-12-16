@@ -40,8 +40,8 @@ use crate::studio_bridge::{
     DetectedWorkspace, StudioBridge, StudioInstanceSummary, WorkspaceAssetCounts,
     build_studio_view_url, default_studio_workspace_dir, detect_local_workspaces,
     discover_dmrun_binary, discover_starter_workspace, discover_vscode_extension_path,
-    pick_native_path, probe_studio_availability, probe_studio_instances, scan_workspace_assets,
-    studio_window_title,
+    normalize_studio_url_and_token, pick_native_path, probe_studio_availability,
+    probe_studio_instances, scan_workspace_assets, studio_window_title,
 };
 use crate::ui::launcher::NavSection;
 use crate::ui::{
@@ -3244,16 +3244,13 @@ impl DmrunApp {
         let tx = self.web_launcher.bg_tx.clone();
         self.rt.spawn_blocking(move || {
             let resolved = if !remote_url.trim().is_empty() {
-                let trimmed = remote_url.trim().to_string();
-                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                    Ok((trimmed, remote_token.trim().to_string()))
-                } else {
-                    Err(if is_zh {
-                        format!("远程工坊地址必须以 http:// 或 https:// 开头：{trimmed}")
+                normalize_studio_url_and_token(&remote_url, &remote_token).map_err(|err| {
+                    if is_zh {
+                        format!("远程 Studio 地址无效：{err}")
                     } else {
-                        format!("Remote Studio URL must start with http:// or https://: {trimmed}")
-                    })
-                }
+                        err
+                    }
+                })
             } else {
                 bridge_arc
                     .lock()

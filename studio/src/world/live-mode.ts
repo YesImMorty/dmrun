@@ -1345,10 +1345,13 @@ export class LiveMappingController {
     const doc = this.cb.getDoc();
     const ox = doc.isLiveSnapshot ? Math.max(1, doc.liveOriginX || 1) : 1;
     const oy = doc.isLiveSnapshot ? Math.max(1, doc.liveOriginY || 1) : 1;
+    const maxX = this.liveMaxX > 0 ? this.liveMaxX : 1024;
+    const maxY = this.liveMaxY > 0 ? this.liveMaxY : 1024;
+    const maxZ = this.liveMaxZ > 0 ? this.liveMaxZ : 256;
     return {
-      x: Math.max(1, Math.round(x) + ox - 1),
-      y: Math.max(1, Math.round(y) + oy - 1),
-      z: this.resolveLiveZ(editorZ),
+      x: Math.max(1, Math.min(maxX, Math.round(x) + ox - 1)),
+      y: Math.max(1, Math.min(maxY, Math.round(y) + oy - 1)),
+      z: Math.max(1, Math.min(maxZ, this.resolveLiveZ(editorZ))),
     };
   }
 
@@ -1550,16 +1553,37 @@ export class LiveMappingController {
       return;
     }
     const doc = this.cb.getDoc();
+    if (doc.isLiveSnapshot) {
+      const ox = Math.max(1, doc.liveOriginX || 1);
+      const oy = Math.max(1, doc.liveOriginY || 1);
+      const liveZ = doc.liveZ ?? 1;
+      const inBounds =
+        target.z === liveZ &&
+        target.x >= ox &&
+        target.x < ox + doc.width &&
+        target.y >= oy &&
+        target.y < oy + doc.height;
+      if (!inBounds) {
+        toast(
+          liveText(
+            `${target.key || target.ckey} 当前位于 (${target.x}, ${target.y}, Z${target.z})，不在当前拉取快照范围内（${ox}..${ox + doc.width - 1}, ${oy}..${oy + doc.height - 1}, Z${liveZ}）。`,
+            `${target.key || target.ckey} is at (${target.x}, ${target.y}, Z${target.z}), outside this snapshot (${ox}..${ox + doc.width - 1}, ${oy}..${oy + doc.height - 1}, Z${liveZ}).`,
+          ),
+          true,
+        );
+        return;
+      }
+    }
     const maxEditorZ = doc.zLevels.length > 0 ? Math.max(...doc.zLevels) : 1;
-    const editorZ = Math.max(1, Math.min(maxEditorZ, this.resolveEditorZ(target.z, doc.z)));
+    const editorZ = doc.isLiveSnapshot ? 1 : Math.max(1, Math.min(maxEditorZ, this.resolveEditorZ(target.z, doc.z)));
     const ex = Math.max(1, Math.min(doc.width, Math.round(target.x) - (doc.isLiveSnapshot ? (doc.liveOriginX || 1) - 1 : 0)));
     const ey = Math.max(1, Math.min(doc.height, Math.round(target.y) - (doc.isLiveSnapshot ? (doc.liveOriginY || 1) - 1 : 0)));
     this.cb.onJumpToTile?.(ex, ey, editorZ);
     void this.inspectLiveTile(ex, ey, editorZ);
     toast(
       liveText(
-        `已定位到 ${target.key || target.ckey} (${ex}, ${ey}, Z${target.z})`,
-        `Located ${target.key || target.ckey} at (${ex}, ${ey}, Z${target.z})`,
+        `已定位到 ${target.key || target.ckey} (${target.x}, ${target.y}, Z${target.z})`,
+        `Located ${target.key || target.ckey} at (${target.x}, ${target.y}, Z${target.z})`,
       ),
     );
   }
@@ -1685,54 +1709,57 @@ export class LiveMappingController {
   }
 
   async controlHumanAtTarget(): Promise<void> {
+    const doc = this.cb.getDoc();
     const pos = this.resolveControlTargetCoords();
-    const liveZ = this.resolveLiveZ(pos.z);
-    const relativeZ = this.stationZLevels.length === 0;
+    const mapped = this.resolveLiveTileCoords(pos.x, pos.y, pos.z);
+    const relativeZ = !doc.isLiveSnapshot && this.stationZLevels.length === 0;
     await this.invokeLiveControl(
-      { action: "human", x: pos.x, y: pos.y, z: liveZ, ...(relativeZ ? { relative_z: true } : {}), resume: true },
+      { action: "human", x: mapped.x, y: mapped.y, z: mapped.z, ...(relativeZ ? { relative_z: true } : {}), resume: true },
       {
         retryLabel: liveText("操控角色", "Control Character"),
         ensureSplitVisibleIfLoaded: true,
         formatSuccess: (r) =>
           liveText(
-            `已切换操控角色 ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ}) — 可直接使用 WASD 移动`,
-            `Controlling ${r.mob_path || "/mob"} @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ}) — use WASD to move`,
+            `已切换操控角色 ${r.mob_path || "/mob"} @ (${r.x ?? mapped.x}, ${r.y ?? mapped.y}, Z${r.z ?? mapped.z}) — 可直接使用 WASD 移动`,
+            `Controlling ${r.mob_path || "/mob"} @ (${r.x ?? mapped.x}, ${r.y ?? mapped.y}, Z${r.z ?? mapped.z}) — use WASD to move`,
           ),
       },
     );
   }
 
   async controlGhostAtTarget(): Promise<void> {
+    const doc = this.cb.getDoc();
     const pos = this.resolveControlTargetCoords();
-    const liveZ = this.resolveLiveZ(pos.z);
-    const relativeZ = this.stationZLevels.length === 0;
+    const mapped = this.resolveLiveTileCoords(pos.x, pos.y, pos.z);
+    const relativeZ = !doc.isLiveSnapshot && this.stationZLevels.length === 0;
     await this.invokeLiveControl(
-      { action: "ghost", x: pos.x, y: pos.y, z: liveZ, ...(relativeZ ? { relative_z: true } : {}), resume: true },
+      { action: "ghost", x: mapped.x, y: mapped.y, z: mapped.z, ...(relativeZ ? { relative_z: true } : {}), resume: true },
       {
         retryLabel: liveText("自由视角", "Free Ghost"),
         ensureSplitVisibleIfLoaded: true,
         formatSuccess: (r) =>
           liveText(
-            `已切换自由观察视角 @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
-            `Free Ghost camera active @ (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
+            `已切换自由观察视角 @ (${r.x ?? mapped.x}, ${r.y ?? mapped.y}, Z${r.z ?? mapped.z})`,
+            `Free Ghost camera active @ (${r.x ?? mapped.x}, ${r.y ?? mapped.y}, Z${r.z ?? mapped.z})`,
           ),
       },
     );
   }
 
   async teleportToSelectedTile(): Promise<void> {
+    const doc = this.cb.getDoc();
     const pos = this.resolveControlTargetCoords();
-    const liveZ = this.resolveLiveZ(pos.z);
-    const relativeZ = this.stationZLevels.length === 0;
+    const mapped = this.resolveLiveTileCoords(pos.x, pos.y, pos.z);
+    const relativeZ = !doc.isLiveSnapshot && this.stationZLevels.length === 0;
     await this.invokeLiveControl(
-      { action: "teleport", x: pos.x, y: pos.y, z: liveZ, ...(relativeZ ? { relative_z: true } : {}), resume: false },
+      { action: "teleport", x: mapped.x, y: mapped.y, z: mapped.z, ...(relativeZ ? { relative_z: true } : {}), resume: false },
       {
         retryLabel: liveText("传送到此格", "Teleport Here"),
         ensureSplitVisibleIfLoaded: true,
         formatSuccess: (r) =>
           liveText(
-            `已传送到 (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
-            `Teleported to (${r.x ?? pos.x}, ${r.y ?? pos.y}, Z${r.z ?? liveZ})`,
+            `已传送到 (${r.x ?? mapped.x}, ${r.y ?? mapped.y}, Z${r.z ?? mapped.z})`,
+            `Teleported to (${r.x ?? mapped.x}, ${r.y ?? mapped.y}, Z${r.z ?? mapped.z})`,
           ),
       },
     );
@@ -2020,9 +2047,9 @@ export class LiveMappingController {
       );
     mapBanner.append(
       el("span", "wb-pull-banner-title", mapTitle),
-      this.liveCurrentMap?.map_path
-        ? el("span", "mono muted wb-pull-banner-path", this.liveCurrentMap.map_path)
-        : null,
+      ...(this.liveCurrentMap?.map_path
+        ? [el("span", "mono muted wb-pull-banner-path", this.liveCurrentMap.map_path)]
+        : []),
     );
 
     const previewCanvas = document.createElement("canvas");
@@ -3296,17 +3323,17 @@ export class LiveMappingController {
 
     const updateCtrlTitles = () => {
       const tc = this.resolveControlTargetCoords();
-      const lz = this.resolveLiveZ(tc.z);
+      const mapped = this.resolveLiveTileCoords(tc.x, tc.y, tc.z);
       const who = selectedInfo ? (selectedInfo.key || selectedInfo.ckey) : liveText("当前目标玩家", "selected player");
       const pickFirst = liveText("请先在左侧选择目标玩家", "Select a target player on the left first");
       teleportBtn.title = canActOnTarget
-        ? liveText(`将 ${who} 传送到 (${tc.x}, ${tc.y}, Z${lz})`, `Teleport ${who} to (${tc.x}, ${tc.y}, Z${lz})`)
+        ? liveText(`将 ${who} 传送到 (${mapped.x}, ${mapped.y}, Z${mapped.z})`, `Teleport ${who} to (${mapped.x}, ${mapped.y}, Z${mapped.z})`)
         : pickFirst;
       controlGhostBtn.title = canActOnTarget
-        ? liveText(`将 ${who} 切换为自由观察者视角 @ (${tc.x}, ${tc.y}, Z${lz})`, `Switch ${who} to Free Ghost camera @ (${tc.x}, ${tc.y}, Z${lz})`)
+        ? liveText(`将 ${who} 切换为自由观察者视角 @ (${mapped.x}, ${mapped.y}, Z${mapped.z})`, `Switch ${who} to Free Ghost camera @ (${mapped.x}, ${mapped.y}, Z${mapped.z})`)
         : pickFirst;
       controlHumanBtn.title = canActOnTarget
-        ? liveText(`在 (${tc.x}, ${tc.y}, Z${lz}) 为 ${who} 生成可操控角色（将脱离其原身体）`, `Spawn & control a new human for ${who} at (${tc.x}, ${tc.y}, Z${lz})`)
+        ? liveText(`在 (${mapped.x}, ${mapped.y}, Z${mapped.z}) 为 ${who} 生成可操控角色（将脱离其原身体）`, `Spawn & control a new human for ${who} at (${mapped.x}, ${mapped.y}, Z${mapped.z})`)
         : pickFirst;
     };
     updateCtrlTitles();
@@ -3330,6 +3357,11 @@ export class LiveMappingController {
     );
 
     this.barEl.replaceChildren(mainRow, actorRow);
+  }
+
+  refreshLocale(): void {
+    this.renderBar(true);
+    this.renderVvPanel();
   }
 
   private renderVvPanel(): void {
@@ -3362,16 +3394,18 @@ export class LiveMappingController {
     spawnBtn.disabled = !tile;
     spawnBtn.onclick = () => void this.spawnActiveBrushLive();
 
-    const liveTileZ = tile ? this.resolveLiveZ(tile.z) : null;
+    const liveTile = tile ? this.resolveLiveTileCoords(tile.x, tile.y, tile.z) : null;
     this.vvHeadEl.replaceChildren(
       el(
         "div",
         "wb-insp-head-top",
         el("strong", "", tr("liveVvTitle")),
-        tile
+        tile && liveTile
           ? mono(
-            liveTileZ !== null && liveTileZ !== tile.z
-              ? `(${tile.x}, ${tile.y}, Z${tile.z}→${liveTileZ})`
+            liveTile.x !== tile.x || liveTile.y !== tile.y
+              ? `(${liveTile.x}, ${liveTile.y}, Z${liveTile.z})`
+              : liveTile.z !== tile.z
+              ? `(${tile.x}, ${tile.y}, Z${tile.z}→${liveTile.z})`
               : `(${tile.x}, ${tile.y}, Z${tile.z})`,
           )
           : muted(tr("selectTileHint")),

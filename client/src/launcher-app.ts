@@ -4117,12 +4117,36 @@ export class LauncherApp {
       if (this.adapter.mode === 'native') {
         this.showToast(this.t('studioLaunching'), 'info');
       }
+      const isRemoteOp = this.adapter.mode === 'web' || this.hostFleetRemote;
+      let cleanUrl = this.remoteStudioUrl.trim();
+      let cleanTok = this.remoteStudioToken.trim();
+      if (isRemoteOp && cleanUrl) {
+        try {
+          const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(cleanUrl)
+            ? cleanUrl
+            : (/^(localhost|127\.0\.0\.1|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(cleanUrl)
+              ? `http://${cleanUrl}` : `https://${cleanUrl}`);
+          const parsed = new URL(candidate);
+          if (!cleanTok) {
+            const qTok = parsed.searchParams.get('token')?.trim();
+            if (qTok) {
+              cleanTok = qTok;
+              this.remoteStudioToken = qTok;
+            }
+          }
+          const normalized = normalizeHttpBase(candidate);
+          if (normalized) {
+            cleanUrl = normalized;
+            this.remoteStudioUrl = normalized;
+          }
+        } catch { /* let host surface error */ }
+      }
       this.adapter.openStudio({
         persona: 'operator',
         workspace: this.workspaceInput || this.state.studio.workspace,
-        remote: this.adapter.mode === 'web' || this.hostFleetRemote,
-        remoteUrl: this.remoteStudioUrl,
-        remoteToken: this.remoteStudioToken || undefined,
+        remote: isRemoteOp,
+        remoteUrl: cleanUrl,
+        remoteToken: cleanTok || undefined,
       });
     });
     fHead.append(fHeadText, openOpBtn);
@@ -4155,34 +4179,74 @@ export class LauncherApp {
     }
 
     if (isRemote) {
+      const triggerRemoteRefresh = () => {
+        const rawUrl = this.remoteStudioUrl.trim();
+        let cleanUrl = rawUrl;
+        let cleanToken = this.remoteStudioToken.trim();
+        if (rawUrl) {
+          try {
+            const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl)
+              ? rawUrl
+              : (/^(localhost|127\.0\.0\.1|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(rawUrl)
+                ? `http://${rawUrl}` : `https://${rawUrl}`);
+            const parsed = new URL(candidate);
+            if (!cleanToken) {
+              const qTok = parsed.searchParams.get('token')?.trim();
+              if (qTok) {
+                cleanToken = qTok;
+                this.remoteStudioToken = qTok;
+                tokIn.value = qTok;
+              }
+            }
+            const normalized = normalizeHttpBase(candidate);
+            if (normalized) {
+              cleanUrl = normalized;
+              this.remoteStudioUrl = normalized;
+              urlIn.value = normalized;
+            }
+          } catch { /* let host surface parse error */ }
+        }
+        this.adapter.refreshStudio({
+          remote: true,
+          remoteUrl: cleanUrl,
+          remoteToken: cleanToken || undefined,
+        });
+      };
       const rRow = this.doc.createElement('div');
       rRow.style.display = 'flex';
       rRow.style.gap = '6px';
       rRow.style.flexWrap = 'wrap';
       const urlIn = this.doc.createElement('input');
       urlIn.className = 'dm-input';
-      urlIn.style.flex = '1 1 180px';
+      urlIn.style.flex = '1 1 220px';
       urlIn.placeholder = this.t('remoteUrlPh');
       urlIn.value = this.remoteStudioUrl;
       urlIn.addEventListener('input', () => { this.remoteStudioUrl = urlIn.value; });
+      urlIn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); triggerRemoteRefresh(); }
+      });
       const tokIn = this.doc.createElement('input');
       tokIn.type = 'password';
       tokIn.className = 'dm-input';
-      tokIn.style.flex = '1 1 130px';
+      tokIn.style.flex = '1 1 160px';
       tokIn.placeholder = this.t('remoteTokenPh');
       tokIn.value = this.remoteStudioToken;
       tokIn.addEventListener('input', () => { this.remoteStudioToken = tokIn.value; });
+      tokIn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); triggerRemoteRefresh(); }
+      });
       const refB = this.doc.createElement('button');
       refB.type = 'button';
       refB.className = 'dm-btn dm-btn-sm';
       refB.textContent = this.t('refresh');
-      refB.addEventListener('click', () => this.adapter.refreshStudio({
-        remote: true,
-        remoteUrl: this.remoteStudioUrl,
-        remoteToken: this.remoteStudioToken || undefined,
-      }));
+      refB.addEventListener('click', triggerRemoteRefresh);
       rRow.append(urlIn, tokIn, refB);
-      fleetCard.append(rRow);
+      const hintEl = this.doc.createElement('div');
+      hintEl.className = 'muted';
+      hintEl.style.fontSize = '12px';
+      hintEl.style.lineHeight = '1.45';
+      hintEl.textContent = this.t('remoteStudioHint');
+      fleetCard.append(rRow, hintEl);
     }
 
     if (this.state.studio.fleet.error) {

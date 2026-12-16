@@ -7,7 +7,7 @@ import { MovementPrediction, movementMacro, predictionTimeout } from '../dist/pr
 import { ViewRescue,requestTimeout } from '../dist/view-rescue.js';
 import { WINDOW,datagramTTL } from '../dist/view-rescue-datagram.js';
 import { decodeReplay,encodeReplay,streamReplay } from '../dist/replay-format.js';
-import { ReplayPlayer } from '../dist/replay-player.js';
+import { ReplayPlayer, synthesizeReplayPlaneMasters } from '../dist/replay-player.js';
 import { PovRecorder } from '../dist/replay-recorder.js';
 import { buildFogGrid } from '../dist/sight-shade.js';
 
@@ -224,4 +224,33 @@ test('LAN clip hashes match Web Crypto for single and double padding blocks',asy
     if (crypto) Object.defineProperty(globalThis,'crypto',crypto);
     else delete globalThis.crypto;
   }
+});
+
+test('full-world replay synthesizes multiply lighting and hidden emissive plane masters when screen is absent', async()=>{
+  const litTile=[101,17,8,0,'floor',{
+    i:'icons/turf/floors.dmi',s:'plating',p:-6,
+    o:[
+      {i:'icons/effects/lighting_object.dmi',p:10,l:0.02,c:[0.5,0.5,1,0,0.5,0.5,1,0,0.5,0.5,1,0,0.5,0.5,1,0,0,0,0,1]},
+      {i:'icons/turf/floors/lava_mask.dmi',s:'lava-255',p:-46,c:'#000000'},
+    ],
+  }];
+  const masters=synthesizeReplayPlaneMasters([litTile]);
+  const lightMaster=masters.find(m=>m[3].p===10);
+  const maskMaster=masters.find(m=>m[3].p===-46);
+  assert.ok(lightMaster, 'expected synthetic lighting plane master for plane 10');
+  assert.equal(lightMaster[3].f, 128);
+  assert.equal(lightMaster[3].b, 4);
+  assert.ok(maskMaster, 'expected synthetic offscreen mask master for plane -46');
+  assert.equal(maskMaster[3].f, 128);
+  assert.ok(maskMaster[3].rt?.startsWith('*'));
+
+  const litBodies=[{keyframe:true,world_time_start:0,ticks:[{tick:0,wt:0,chunks:[{z:1,cx:1,cy:0,rows:[litTile]}]}]}];
+  const arc=await decodeReplay(await encodeReplay(header,1,litBodies,false));
+  const views=[];
+  const player=new ReplayPlayer(arc,m=>{ if (m.t==='view') views.push(m); });
+  await player.seek(0);
+  assert.equal(views.length,1);
+  assert.equal(views[0].pipeline,true);
+  assert.ok(views[0].screen.some(s=>s[3].p===10 && s[3].b===4 && ((s[3].f ?? 0) & 128)));
+  assert.ok(views[0].screen.some(s=>s[3].p===-46 && s[3].rt?.startsWith('*')));
 });

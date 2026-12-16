@@ -117,7 +117,13 @@ export function replayBrowser(root:HTMLElement, adapter:LauncherHostAdapter, exp
   openDir.className='dm-replay-refresh';
   openDir.textContent=tr('openDirBtn');
   openDir.onclick=()=>adapter.openReplayDir?.();
-  drop.onclick=()=>file.click();
+  drop.onclick=()=>{
+    if (adapter.mode==='native') {
+      adapter.openReplay?.('',assets.value.trim());
+    } else {
+      file.click();
+    }
+  };
   const select=(f?:File)=>{
     if (!f || !/\.dmrec$/i.test(f.name)) return;
     if (adapter.mode==='native' && !('path' in f)) {

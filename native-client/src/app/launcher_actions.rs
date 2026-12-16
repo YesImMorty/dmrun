@@ -1558,12 +1558,31 @@ impl DmrunApp {
                 {
                     self.config.studio_workspace = ws.to_string();
                 }
+                let mut dirty_remote = false;
                 if let Some(url) = payload
                     .get("remoteUrl")
                     .or_else(|| payload.get("remote_url"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    self.config.studio_remote_url = url.trim().to_string();
+                    let trimmed_url = url.trim();
+                    let raw_tok = payload
+                        .get("remoteToken")
+                        .or_else(|| payload.get("remote_token"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(self.config.studio_remote_token.as_str());
+                    if trimmed_url.is_empty() {
+                        self.config.studio_remote_url.clear();
+                    } else if let Ok((norm_url, norm_tok)) =
+                        normalize_studio_url_and_token(trimmed_url, raw_tok)
+                    {
+                        self.config.studio_remote_url = norm_url;
+                        if !norm_tok.is_empty() {
+                            self.config.studio_remote_token = norm_tok;
+                        }
+                    } else {
+                        self.config.studio_remote_url = trimmed_url.to_string();
+                    }
+                    dirty_remote = true;
                 }
                 if let Some(tok) = payload
                     .get("remoteToken")
@@ -1571,6 +1590,15 @@ impl DmrunApp {
                     .and_then(serde_json::Value::as_str)
                 {
                     self.config.studio_remote_token = tok.trim().to_string();
+                    dirty_remote = true;
+                }
+                if dirty_remote {
+                    let url_clone = self.config.studio_remote_url.clone();
+                    let tok_clone = self.config.studio_remote_token.clone();
+                    let _ = self.mutate_config_persisted(|cfg| {
+                        cfg.studio_remote_url = url_clone;
+                        cfg.studio_remote_token = tok_clone;
+                    });
                 }
                 let remote = payload
                     .get("remote")

@@ -3,11 +3,49 @@ use crate::replay::{Playback, Update, recorder};
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn is_direct_replay_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    let without_query = lower.split(['?', '#']).next().unwrap_or(&lower);
-    without_query.ends_with(".dmrec")
-        || (without_query.contains("/api/replays/") && without_query.ends_with("/file"))
+fn is_valid_replay_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+/// Resolve a direct `.dmrec` URL, `/api/replays/<id>/file` URL, or a web replay share link
+/// (`https://host/play/?replay=<id>`) into the concrete streamable replay file URL.
+fn resolve_direct_replay_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let lower_path = parsed.path().to_ascii_lowercase();
+    if lower_path.ends_with(".dmrec")
+        || (lower_path.contains("/api/replays/") && lower_path.ends_with("/file"))
+    {
+        return Some(trimmed.to_string());
+    }
+    let replay_id = parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "replay").then(|| v.trim().to_string()))?;
+    if !is_valid_replay_id(&replay_id) || replay_id == "1" {
+        return None;
+    }
+    let base_path = parsed
+        .path()
+        .strip_suffix("/index.html")
+        .unwrap_or_else(|| parsed.path())
+        .trim_end_matches('/')
+        .to_string();
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.set_path(&format!("{base_path}/api/replays/{replay_id}/file"));
+    Some(parsed.to_string())
 }
 
 fn open_local_directory(dir: &Path) -> Result<(), String> {
@@ -79,7 +117,7 @@ impl DmrunApp {
                     } else {
                         format!("Auto-saved session replay: {name}")
                     };
-                    self.replay_reply(json!({"message": msg, "files": recorder::list()}));
+                    self.replay_reply(json!({"message": msg, "source": "local", "files": recorder::list()}));
                 }
                 Err(e) => {
                     tracing::warn!("Failed to auto-save session replay: {e}");
@@ -109,7 +147,10 @@ impl DmrunApp {
         let locale = crate::ui::i18n::UiLocale::from_code(&self.config.locale);
         let mut reply = json!({});
         match a {
-            "list_local_replays" => reply["files"] = json!(recorder::list()),
+            "list_local_replays" => {
+                reply["source"] = json!("local");
+                reply["files"] = json!(recorder::list());
+            }
             "fetch_server_replays" => {
                 let base = p["address"]
                     .as_str()
@@ -163,6 +204,7 @@ impl DmrunApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(path);
+                        reply["source"] = json!("local");
                         reply["files"] = json!(recorder::list());
                         reply["message"] = json!(if locale.is_zh() {
                             format!("已删除录像：{name}")
@@ -171,6 +213,7 @@ impl DmrunApp {
                         });
                     }
                     Err(e) => {
+                        reply["source"] = json!("local");
                         reply["files"] = json!(recorder::list());
                         reply["message"] = json!(if locale.is_zh() {
                             format!("删除录像失败：{e}")
@@ -221,7 +264,7 @@ impl DmrunApp {
                         }
                     }
                 } else if path.starts_with("http://") || path.starts_with("https://") {
-                    if is_direct_replay_url(path) {
+                    if let Some(direct_url) = resolve_direct_replay_url(path) {
                         let assets = p["asset_base_url"]
                             .as_str()
                             .map(str::trim)
@@ -232,10 +275,10 @@ impl DmrunApp {
                             && !cfg!(test)
                             && self.ui_bridge.is_some()
                         {
-                            self.spawn_replay_window(path, assets.as_deref());
+                            self.spawn_replay_window(&direct_url, assets.as_deref());
                             return;
                         }
-                        self.replay.playback = Some(Playback::open(path.to_owned(), assets));
+                        self.replay.playback = Some(Playback::open(direct_url, assets));
                         reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
                     } else if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(path) {
                         self.replay.fetch(ep.http_base);
@@ -333,6 +376,7 @@ impl DmrunApp {
                     if !self.replay.status.is_null() {
                         self.disconnect();
                     }
+                    self.emit_toast(e.clone(), ToastSeverity::Error, 8.0);
                     self.replay_reply(json!({"message":e,"player":null}));
                     break;
                 }
@@ -371,6 +415,7 @@ impl DmrunApp {
                             env!("CARGO_PKG_VERSION"),
                         );
                         bridge.send_mode(NativeMode::InGame);
+                        bridge.send_json(&json!({"t": "native_session_connected"}));
                     }
                     self.sync_native_webview_visibility();
                 }
@@ -425,4 +470,40 @@ fn playback_worker_routes_view_chat_clock_and_close_without_ws() {
     app.replay_action("replay_control", &json!({"action":"close"}));
     assert!(app.current_view.is_none() && app.replay.playback.is_none());
     std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_direct_replay_url_handles_share_links_and_rejects_traversal() {
+    assert_eq!(
+        resolve_direct_replay_url(
+            "https://spacestation14cn.com/play/?replay=1797406230551-20261216T073030551Z"
+        )
+        .as_deref(),
+        Some(
+            "https://spacestation14cn.com/play/api/replays/1797406230551-20261216T073030551Z/file"
+        )
+    );
+    assert_eq!(
+        resolve_direct_replay_url("https://spacestation14cn.com/?replay=round_1.recovered")
+            .as_deref(),
+        Some("https://spacestation14cn.com/api/replays/round_1.recovered/file")
+    );
+    assert_eq!(
+        resolve_direct_replay_url("https://spacestation14cn.com/play/api/replays/abc/file")
+            .as_deref(),
+        Some("https://spacestation14cn.com/play/api/replays/abc/file")
+    );
+    assert_eq!(
+        resolve_direct_replay_url("https://spacestation14cn.com/play/?replay=../etc/passwd"),
+        None
+    );
+    assert_eq!(
+        resolve_direct_replay_url("https://spacestation14cn.com/play/?replay=1"),
+        None
+    );
+    assert_eq!(
+        resolve_direct_replay_url("https://spacestation14cn.com/play/"),
+        None
+    );
 }

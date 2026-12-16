@@ -1,5 +1,5 @@
 import { deflateSync, inflateSync } from 'fflate';
-import type { Atom, ServerMsg, ViewDelta, ViewMsg } from './protocol.js';
+import type { Atom, ScreenObj, ServerMsg, ViewDelta, ViewMsg } from './protocol.js';
 
 export const FLAG_FULL_WORLD = 1, FLAG_POV_SINGLE_VIEW = 2, FLAG_HAS_ADMIN_TRACK = 4;
 export interface ReplayArchiveHeader {
@@ -30,6 +30,7 @@ export interface ReplayStatSnapshot {
 }
 export interface ReplayTick {
   tick:number; wt:number; chunks?:ReplayChunk[]; mobs?:ReplayMob[];
+  screen_masters?:ScreenObj[];
   pov_view?:ViewMsg | ViewDelta; pov_dmrb_b64?:string;
   chat?:{text:string; control?:string; admin?:boolean; tick?:number}[];
   statpanels?:ReplayStatSnapshot;

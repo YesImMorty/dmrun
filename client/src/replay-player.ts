@@ -1,4 +1,4 @@
-import { DmrbDecoder, type ViewMsg, type ServerMsg, type Atom } from './protocol.js';
+import { DmrbDecoder, type App, type ViewMsg, type ServerMsg, type Atom, type ScreenObj } from './protocol.js';
 import { inflateFrame } from './socket.js';
 import { applyRows, applyPoses, ViewAppearances } from './view-delta.js';
 import { FLAG_POV_SINGLE_VIEW, type ReplayArchive, type ReplayTick, type ReplayMob, type ReplayMarker, type ReplayStatSnapshot } from './replay-format.js';
@@ -17,17 +17,105 @@ function visible(value:unknown) {
   return !v.admin && (v.vis == null || v.vis === 0 || String(v.vis).toLowerCase()==='public');
 }
 const chunk = (v:number)=>Math.floor((v-1)/16);
+const PLANE_MASTER_FLAG = 128;
+const BLEND_MULTIPLY = 4;
+
+function isLightingOverlayIcon(iconPath: string | undefined): boolean {
+  if (!iconPath) return false;
+  const lower = iconPath.toLowerCase();
+  return lower.includes('lighting_object') || lower.includes('lighting_overlay');
+}
+
+function isAuxiliaryLightingIcon(iconPath: string | undefined): boolean {
+  if (!iconPath) return false;
+  const lower = iconPath.toLowerCase();
+  return lower.includes('alphacolors') || lower.includes('lava_mask') || lower.includes('starlight');
+}
+
+function scanAppearancePlanes(
+  app: App | undefined,
+  lightingPlanes: Set<number>,
+  maskPlanes: Set<number>,
+  depth = 0,
+): void {
+  if (!app || typeof app !== 'object' || depth > 8) return;
+  const plane = typeof app.p === 'number' && Number.isFinite(app.p) ? Math.trunc(app.p) : undefined;
+  if (plane !== undefined && plane !== -32767) {
+    if (
+      isLightingOverlayIcon(app.i)
+      || (plane > 0 && app.b === 2 && isAuxiliaryLightingIcon(app.i))
+    ) {
+      if (lightingPlanes.size < 32) lightingPlanes.add(plane);
+    } else if (plane <= -40) {
+      // Negative emissive / blocker mask planes (e.g. TGStation EMISSIVE_PLANE = -46)
+      // are normally rendered to an offscreen `*render_target` plane master and must not
+      // draw raw black silhouettes onto the visible scene when screen masters are absent.
+      if (maskPlanes.size < 32) maskPlanes.add(plane);
+    }
+  }
+  if (Array.isArray(app.o)) {
+    for (const child of app.o) scanAppearancePlanes(child, lightingPlanes, maskPlanes, depth + 1);
+  }
+  if (Array.isArray(app.u)) {
+    for (const child of app.u) scanAppearancePlanes(child, lightingPlanes, maskPlanes, depth + 1);
+  }
+}
+
+/** Synthesize minimal PLANE_MASTER screen entries for full-world replays that lack recorded
+ * screen plane masters, so lighting planes composite with BLEND_MULTIPLY instead of opaque
+ * source-over and offscreen emissive/blocker planes stay hidden offscreen. */
+export function synthesizeReplayPlaneMasters(
+  atoms: readonly Atom[],
+  knownLightingPlanes?: ReadonlySet<number>,
+  knownMaskPlanes?: ReadonlySet<number>,
+): ScreenObj[] {
+  const lightingPlanes = new Set<number>(knownLightingPlanes ?? []);
+  const maskPlanes = new Set<number>(knownMaskPlanes ?? []);
+  for (const row of atoms) {
+    const app = row[5];
+    if (app && typeof app === 'object') {
+      scanAppearancePlanes(app, lightingPlanes, maskPlanes);
+    }
+  }
+  const screen: ScreenObj[] = [];
+  let seq = 0;
+  for (const plane of [...lightingPlanes].sort((a, b) => a - b)) {
+    screen.push([
+      -90000 - (++seq),
+      'CENTER,CENTER',
+      'replay_lighting_master',
+      { p: plane, f: PLANE_MASTER_FLAG, b: BLEND_MULTIPLY, m: 0, l: 0 },
+    ]);
+  }
+  for (const plane of [...maskPlanes].sort((a, b) => a - b)) {
+    if (lightingPlanes.has(plane)) continue;
+    screen.push([
+      -91000 - (++seq),
+      'CENTER,CENTER',
+      'replay_mask_master',
+      { p: plane, f: PLANE_MASTER_FLAG, m: 0, l: 0, rt: `*replay_hidden_${plane}` },
+    ]);
+  }
+  return screen;
+}
+
 export class ReplayWorld {
   private chunks = new Map<string,Atom[]>();
   private binary = new DmrbDecoder();
   private appearances = new ViewAppearances();
   private pov?:ViewMsg;
+  private screenMasters: ScreenObj[] = [];
+  private lightingPlanes = new Set<number>();
+  private maskPlanes = new Set<number>();
   mobs:ReplayMob[] = [];
   wt = 0;
   constructor(private locked=false) {}
   apply(t:ReplayTick) {
     this.wt = t.wt;
     if (t.mobs) this.mobs = t.mobs.filter(visible);
+    if (Array.isArray(t.screen_masters) && t.screen_masters.length) {
+      this.screenMasters = t.screen_masters;
+    }
     if (this.locked) {
       const v = t.pov_dmrb_b64 ? this.binary.decode(Uint8Array.from(atob(t.pov_dmrb_b64),c=>c.charCodeAt(0)),inflateFrame)
         : t.pov_view && structuredClone(t.pov_view);
@@ -44,8 +132,17 @@ export class ReplayWorld {
     }
     for (const c of t.chunks ?? []) {
       const key = [c.z,c.cx,c.cy].join('/');
-      if (c.rows.length) this.chunks.set(key,c.rows);
-      else this.chunks.delete(key);
+      if (c.rows.length) {
+        this.chunks.set(key,c.rows);
+        if (!this.screenMasters.length) {
+          for (const row of c.rows) {
+            const app = row[5];
+            if (app && typeof app === 'object') {
+              scanAppearancePlanes(app, this.lightingPlanes, this.maskPlanes);
+            }
+          }
+        }
+      } else this.chunks.delete(key);
     }
   }
   slice(cx:number,cy:number,cz:number,rx=8,ry=7,follow?:number):ViewMsg | undefined {
@@ -59,7 +156,10 @@ export class ReplayWorld {
         if (Math.abs(row[1]-cx)<=rx && Math.abs(row[2]-cy)<=ry && visible(row)) atoms.push(row);
       }
     }
-    return {t:'view',wt:this.wt,eyeId:mob?.id,cx,cy,cz,rx,ry,atoms,screen:[],pipeline:true};
+    const screen = this.screenMasters.length
+      ? this.screenMasters
+      : synthesizeReplayPlaneMasters(atoms, this.lightingPlanes, this.maskPlanes);
+    return {t:'view',wt:this.wt,eyeId:mob?.id,cx,cy,cz,rx,ry,atoms,screen,pipeline:true};
   }
 }
 

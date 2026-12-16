@@ -275,7 +275,7 @@ impl Runtime {
     pub fn fetch(&self, base: String) {
         let tx = self.reply.clone();
         std::thread::spawn(move || {
-            let fetch = || -> archive::Result<Vec<String>> {
+            let fetch = || -> archive::Result<(Vec<String>, Vec<Value>)> {
                 use std::io::Read;
                 let base = base.trim_end_matches('/');
                 let resp = ureq::get(&format!("{base}/api/replays"))
@@ -287,27 +287,63 @@ impl Runtime {
                     .or_else(|| v["replays"].as_array())
                     .or_else(|| v["items"].as_array())
                     .ok_or("Missing replay list")?;
-                Ok(rows
-                    .iter()
-                    .filter_map(|r| {
-                        let id = r.get("id").or_else(|| r.get("round_id"))?;
-                        let id = id
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| id.as_u64().map(|n| n.to_string()))?;
-                        if id.is_empty()
-                            || !id
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-                        {
-                            return None;
-                        }
-                        Some(format!("{base}/api/replays/{id}/file"))
-                    })
-                    .collect())
+                let mut files = Vec::new();
+                let mut replays = Vec::new();
+                for r in rows {
+                    let Some(id_val) = r.get("id").or_else(|| r.get("round_id")) else {
+                        continue;
+                    };
+                    let Some(id) = id_val
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| id_val.as_u64().map(|n| n.to_string()))
+                    else {
+                        continue;
+                    };
+                    if id.is_empty()
+                        || id.starts_with('.')
+                        || id.contains("..")
+                        || !id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                    {
+                        continue;
+                    }
+                    let url = format!("{base}/api/replays/{id}/file");
+                    files.push(url.clone());
+                    let header = r.get("header");
+                    let world_name = header
+                        .and_then(|h| h.get("world_name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| r.get("world_name").and_then(Value::as_str));
+                    let map_name = header
+                        .and_then(|h| h.get("map_name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| r.get("map_name").and_then(Value::as_str));
+                    let mut entry = json!({
+                        "id": id,
+                        "path": url,
+                        "name": world_name.unwrap_or(&id),
+                    });
+                    if let Some(m) = map_name.filter(|s| !s.is_empty()) {
+                        entry["map_name"] = json!(m);
+                    }
+                    if let Some(d) = r.get("duration_ms").and_then(Value::as_u64) {
+                        entry["duration_ms"] = json!(d);
+                    }
+                    if let Some(b) = r
+                        .get("byte_len")
+                        .or_else(|| r.get("size_bytes"))
+                        .and_then(Value::as_u64)
+                    {
+                        entry["byte_len"] = json!(b);
+                    }
+                    replays.push(entry);
+                }
+                Ok((files, replays))
             };
             let _ = tx.send(match fetch() {
-                Ok(files) => json!({"files":files}),
+                Ok((files, replays)) => json!({"source":"server","files":files,"replays":replays}),
                 Err(e) => json!({"message":e.to_string()}),
             });
         });

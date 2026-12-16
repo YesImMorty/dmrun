@@ -1,7 +1,97 @@
 use super::archive::{Archive, POV_SINGLE_VIEW, Result};
 use crate::protocol::{DecodedView, SessionEvent, StatPanel, ViewAppearances, decode_dmrb_frame};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+const PLANE_MASTER_FLAG: u32 = 128;
+const BLEND_MULTIPLY: u8 = 4;
+
+fn is_lighting_overlay_icon(icon: &str) -> bool {
+    let lower = icon.to_ascii_lowercase();
+    lower.contains("lighting_object") || lower.contains("lighting_overlay")
+}
+
+fn is_aux_lighting_icon(icon: &str) -> bool {
+    let lower = icon.to_ascii_lowercase();
+    lower.contains("alphacolors") || lower.contains("lava_mask") || lower.contains("starlight")
+}
+
+fn scan_app_planes(
+    app: &Value,
+    lighting: &mut BTreeSet<i32>,
+    masks: &mut BTreeSet<i32>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(obj) = app.as_object() else {
+        return;
+    };
+    if let Some(p) = obj
+        .get("p")
+        .and_then(|v| v.as_f64().filter(|n| n.is_finite()).map(|n| n.trunc() as i32))
+    {
+        if p != -32767 {
+            let icon = obj.get("i").and_then(Value::as_str).unwrap_or("");
+            let blend = obj.get("b").and_then(Value::as_f64).map(|n| n as i32);
+            if is_lighting_overlay_icon(icon)
+                || (p > 0 && blend == Some(2) && is_aux_lighting_icon(icon))
+            {
+                if lighting.len() < 32 {
+                    lighting.insert(p);
+                }
+            } else if p <= -40 && masks.len() < 32 {
+                masks.insert(p);
+            }
+        }
+    }
+    for key in ["o", "u"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for child in arr {
+                scan_app_planes(child, lighting, masks, depth + 1);
+            }
+        }
+    }
+}
+
+fn synthesize_replay_plane_masters(
+    atoms: &[Value],
+    known_lighting: &BTreeSet<i32>,
+    known_masks: &BTreeSet<i32>,
+) -> Vec<Value> {
+    let mut lighting = known_lighting.clone();
+    let mut masks = known_masks.clone();
+    for row in atoms {
+        if let Some(app) = row.get(5) {
+            scan_app_planes(app, &mut lighting, &mut masks, 0);
+        }
+    }
+    let mut screen = Vec::new();
+    let mut seq = 0i64;
+    for plane in &lighting {
+        seq += 1;
+        screen.push(json!([
+            -90000 - seq,
+            "CENTER,CENTER",
+            "replay_lighting_master",
+            {"p": plane, "f": PLANE_MASTER_FLAG, "b": BLEND_MULTIPLY, "m": 0, "l": 0}
+        ]));
+    }
+    for plane in &masks {
+        if lighting.contains(plane) {
+            continue;
+        }
+        seq += 1;
+        screen.push(json!([
+            -91000 - seq,
+            "CENTER,CENTER",
+            "replay_mask_master",
+            {"p": plane, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": format!("*replay_hidden_{plane}")}
+        ]));
+    }
+    screen
+}
 
 fn parse_statpanels(v: &Value) -> Option<(Option<String>, Vec<StatPanel>)> {
     let arr = v.get("panels")?.as_array()?;
@@ -46,6 +136,9 @@ fn coord(v: &Value) -> Result<i32> {
 struct World {
     chunks: HashMap<(i32, i32, i32), Vec<Value>>,
     mobs: Vec<Value>,
+    screen_masters: Vec<Value>,
+    lighting_planes: BTreeSet<i32>,
+    mask_planes: BTreeSet<i32>,
     pov: Option<DecodedView>,
     statpanels: Option<(Option<String>, Vec<StatPanel>)>,
     wt: f64,
@@ -135,12 +228,29 @@ impl Player {
                 w.pov = Some(self.apps.decode_view_json(&v)?);
             }
         } else {
+            if let Some(masters) = t.get("screen_masters").and_then(Value::as_array) {
+                if !masters.is_empty() {
+                    w.screen_masters = masters.clone();
+                }
+            }
             for c in items(&t["chunks"]) {
                 let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
                 let rows: Vec<_> = items(&c["rows"]).cloned().collect();
                 if rows.is_empty() {
                     w.chunks.remove(&key);
                 } else {
+                    if w.screen_masters.is_empty() {
+                        for row in &rows {
+                            if let Some(app) = row.get(5) {
+                                scan_app_planes(
+                                    app,
+                                    &mut w.lighting_planes,
+                                    &mut w.mask_planes,
+                                    0,
+                                );
+                            }
+                        }
+                    }
                     w.chunks.insert(key, rows);
                 }
             }
@@ -209,7 +319,16 @@ impl Player {
                 }
             }
         }
-        let v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":[]});
+        let screen = if !self.world.screen_masters.is_empty() {
+            self.world.screen_masters.clone()
+        } else {
+            synthesize_replay_plane_masters(
+                &atoms,
+                &self.world.lighting_planes,
+                &self.world.mask_planes,
+            )
+        };
+        let v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":screen,"pipeline":true});
         Ok(self.apps.decode_view_json(&v)?)
     }
     fn advance_to(&mut self, target: u32, seek: bool) -> Result<Vec<SessionEvent>> {

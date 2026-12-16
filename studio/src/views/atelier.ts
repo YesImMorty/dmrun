@@ -24,9 +24,14 @@ const last: Record<string, string> = {};
 export function atelier(ctx: Context) {
   if (ctx.initialTool) current = ctx.initialTool;
   const tabs = el("div", ctx.embedded ? "embed-subtabs" : ""), work = el("div", "atelier-layout");
-  const top = el("div","atelier-top row", !ctx.embedded && el("h1", "", t("atelier")), tabs);
+  const heading = !ctx.embedded ? el("h1", "", t("atelier")) : null;
+  const top = el("div","atelier-top row", heading, tabs);
   ctx.root.append(top, work);
   let section = scoped(ctx.signal);
+  window.addEventListener("dmrun-studio-lang-changed", () => {
+    if (heading) heading.textContent = t("atelier");
+    tabs.replaceChildren(segment(["world", "dmm", "dmi", "gags"], current, show));
+  }, { signal: ctx.signal });
   function show(key: string, crop?: Crop) {
     section.abort();
     section = scoped(ctx.signal);

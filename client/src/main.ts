@@ -64,7 +64,7 @@ import {
 } from './particles.js';
 import { parseParticleCommand } from './particle-command.js';
 import {
-  autologin, computerId, connection, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
+  autologin, computerId, connection, enterReplay, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
   onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
   replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel, saveNameToken, serverRebooting, setGameInputMode,
   setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, trackWorldEntry,
@@ -6005,8 +6005,10 @@ async function openPlayback(source:File|string, explicitLocale?:string | null) {
   };
   try {
     const archive=typeof source==='string' ? await streamReplay(source) : await decodeReplay(new Uint8Array(await source.arrayBuffer()));
+    const replayTitle=replayText(locale, 'replayTitle');
     autologin(locale);
-    const game=new Game(replayText(locale, 'replayTitle'),locale,undefined,true);
+    enterReplay(replayTitle);
+    const game=new Game(replayTitle,locale,undefined,true);
     if (archive.flags & FLAG_POV_SINGLE_VIEW) {
       const {assets}=await archive.segment(0);
       if (assets) await restoreClip(assets,game.replayAudio);
@@ -6030,18 +6032,21 @@ async function openPlayback(source:File|string, explicitLocale?:string | null) {
   } catch (error) { fail(error); }
 }
 
+const isSafeReplayId = (id: string) =>
+  id.length > 0 && id.length <= 128 && !id.startsWith('.') && !id.includes('..') && /^[A-Za-z0-9._-]+$/.test(id);
 const replayParam = qs.get('replay');
 if (replayParam==='1' && window.parent!==window) {
   const receive=(e:MessageEvent)=>{
     if (e.origin!==location.origin || e.source!==window.parent) return;
     const source=e.data?.source;
-    if (!(source instanceof File) && !(typeof source==='string' && /^\/api\/replays\/[^/]+\/file$/.test(source))) return;
+    const validPath = typeof source==='string' && /^\/api\/replays\/([A-Za-z0-9._-]+)\/file$/.exec(source);
+    if (!(source instanceof File) && !(validPath && isSafeReplayId(validPath[1]))) return;
     window.removeEventListener('message',receive);
     void openPlayback(source, typeof e.data?.locale === 'string' ? e.data.locale : undefined);
   };
   window.addEventListener('message',receive);
   window.parent.postMessage('replay-ready',location.origin);
-} else if (replayParam && /^[A-Za-z0-9._-]+$/.test(replayParam) && replayParam !== '1') {
+} else if (replayParam && isSafeReplayId(replayParam) && replayParam !== '1') {
   void openPlayback(serverPath(`/api/replays/${encodeURIComponent(replayParam)}/file`));
 } else await startAuth(() => {
   const rejoin = pendingRejoin();

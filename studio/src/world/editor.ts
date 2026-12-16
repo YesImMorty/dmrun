@@ -250,9 +250,10 @@ function runLocalLint(doc: MapDocument, index?: ProjectIndexV2): LintIssue[] {
   return issues;
 }
 
-// Persist in-memory document across Atelier tab switches (World <-> DMI <-> GAGS)
+// Persist in-memory document, DME index, and camera across Atelier tab switches (World <-> DMI <-> GAGS)
 let sessionDoc: MapDocument | undefined;
 let sessionIndex: ProjectIndexV2 | undefined;
+let sessionCamera: MapCamera | undefined;
 let noDmeBannerDismissed = false;
 
 api.worldDraft = {
@@ -341,6 +342,7 @@ async function pickOsPath(opts: OsPickRequest, signal?: AbortSignal): Promise<Os
 }
 
 function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
+  const hadSessionDoc = Boolean(sessionDoc);
   let doc: MapDocument = sessionDoc ?? MapDocument.createStarterStation();
   sessionDoc = doc;
 
@@ -394,11 +396,13 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     };
   }
 
-  const camera: MapCamera = {
-    x: doc.width / 2 + 0.5,
-    y: doc.height / 2 + 0.5,
-    zoom: 32,
-  };
+  const camera: MapCamera = hadSessionDoc && sessionCamera
+    ? { ...sessionCamera }
+    : {
+      x: doc.width / 2 + 0.5,
+      y: doc.height / 2 + 0.5,
+      zoom: 32,
+    };
 
   let renderRaf = 0;
   let autosaveTimer = 0;
@@ -1564,6 +1568,21 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     if (api.demo) {
       noDmeBanner.hidden = true;
       dmeBadge.textContent = tr("dmeFallback");
+      syncTreeAndHotbar();
+      return;
+    }
+    if (!forceRefresh && sessionIndex && sessionIndex.types && typeof sessionIndex.types === "object") {
+      const idx = sessionIndex;
+      projectIndex = idx;
+      noDmeBanner.hidden = true;
+      atlas.setIndex(idx);
+      dmeBadge.textContent = tr("dmeReady")
+        .replace("{n}", String(idx.type_count ?? Object.keys(idx.types).length))
+        .replace("{ms}", String(idx.parse_ms ?? 0));
+      dmeBadge.title = `${idx.dme || ".dme"} · ${tr("reindexDme")}`;
+      dmeBadge.classList.add("is-ready");
+      smartPresets = detectSmartPresets(idx);
+      renderConnectBar();
       syncTreeAndHotbar();
       return;
     }
@@ -3847,7 +3866,60 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
     attributeFilter: ["data-theme"],
   });
 
+  const refreshLocale = () => {
+    const setBtnLabel = (button: HTMLElement, text: string) => {
+      const span = button.querySelector("span");
+      if (span) span.textContent = text;
+    };
+    setBtnLabel(multiZBtn, tr("multiZPreview"));
+    multiZBtn.title = tr("multiZPreviewTip");
+    workspaceBtn.title = tr("switchWorkspace");
+    workspaceBtn.setAttribute("aria-label", tr("switchWorkspace"));
+    setBtnLabel(openBtn, tr("openMap"));
+    openBtn.title = `${tr("openMap")} (Ctrl+O)`;
+    setBtnLabel(newBtn, tr("new"));
+    setBtnLabel(exportBtn, tr("exportDmm"));
+    setBtnLabel(liveBtn, tr("liveMode"));
+    focusBtn.title = tr("expand");
+    toggleLeftBtn.title = tr("toggleLeft");
+    toggleRightBtn.title = tr("toggleRight");
+    setBtnLabel(smartBtn, tr("smartReplace"));
+    smartBtn.title = tr("smartReplaceTip");
+    setBtnLabel(gridBtn, tr("grid"));
+    gridBtn.title = `${tr("grid")} (G)`;
+    setBtnLabel(areaTintBtn, tr("areaTint"));
+    setBtnLabel(layersBtn, tr("layerFilter"));
+    setBtnLabel(searchBtn, tr("globalSearch"));
+    searchBtn.title = `${tr("globalSearch")} (Ctrl+F)`;
+    setBtnLabel(lintBtn, tr("lintMap"));
+    undoBtn.title = `${tr("undo")} (Ctrl+Z)`;
+    redoBtn.title = `${tr("redo")} (Ctrl+Y)`;
+    rotateBtn.title = `${tr("rotate")} (Q / R)`;
+    mirrorHBtn.title = `${tr("mirrorH")} (H)`;
+    mirrorVBtn.title = `${tr("mirrorV")} (J)`;
+    fitBtn.title = `${tr("fit")} (0)`;
+    tabTypesBtn.textContent = tr("tabTypes");
+    tabPrefabsBtn.textContent = tr("tabPrefabs");
+    tabLintBtn.replaceChildren(tr("tabLint"), lintBadgeEl);
+    tabInspBtn.textContent = tr("tabInspector");
+    tabLiveVvBtn.replaceChildren(tr("tabLiveVv"), vvTabDot);
+    if (projectIndex) {
+      dmeBadge.textContent = tr("dmeReady")
+        .replace("{n}", String(projectIndex.type_count ?? Object.keys(projectIndex.types).length))
+        .replace("{ms}", String(projectIndex.parse_ms ?? 0));
+      dmeBadge.title = `${projectIndex.dme || ".dme"} · ${tr("reindexDme")}`;
+    } else if (api.demo) {
+      dmeBadge.textContent = tr("dmeFallback");
+    }
+    renderConnectBar();
+    if (leftTab === "lint") renderLintPane();
+    liveMode.refreshLocale();
+    updateUI();
+  };
+  window.addEventListener("dmrun-studio-lang-changed", refreshLocale, { signal });
+
   signal.addEventListener("abort", () => {
+    sessionCamera = { ...camera };
     clearTimeout(autosaveTimer);
     cancelAnimationFrame(renderRaf);
     resizeObserver.disconnect();
@@ -3924,8 +3996,10 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
         zoom: 32,
       })
     );
-  } else {
+  } else if (!hadSessionDoc || !sessionCamera) {
     requestAnimationFrame(() => fitCamera());
+  } else {
+    requestAnimationFrame(() => scheduleRender(true));
   }
 }
 

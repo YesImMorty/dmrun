@@ -313,7 +313,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
     body.replaceChildren(
       tabs,
       editor,
-      ctx.can("edit_configs") && btn("previewDiff", () => {
+      ...(ctx.can("edit_configs") ? [btn("previewDiff", () => {
         for (const control of editor.querySelectorAll("input")) {
           if (!control.reportValidity()) return;
         }
@@ -347,7 +347,7 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
             await load();
           }, "primary"),
         );
-      }),
+      })] : []),
     );
     draw(mode);
   }
