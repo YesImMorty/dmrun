@@ -357,20 +357,20 @@ vec4 finishPixel(vec2 uv, int flags) {
   if ((flags & 4) != 0 && sampleAux(uv).a > 0.001) { return c; }
   vec3 rgb = c.rgb;
   if ((flags & 1) != 0) {
-    // FidelityFX CAS, no-scaling five-tap path. Convert display RGB to linear
-    // for the adaptive negative lobe, then limit the result to local extrema.
+    // FidelityFX CAS, no-scaling five-tap path. Fast gamma-2.0 (c*c / sqrt) matches
+    // AMD's reference CAS while avoiding 24 pow() calls per display pixel on iGPUs.
     vec3 a = loadSrc(p+ivec2(0,1)).rgb;
     vec3 b = loadSrc(p+ivec2(-1,0)).rgb;
     vec3 d = loadSrc(p+ivec2(1,0)).rgb;
     vec3 e = loadSrc(p+ivec2(0,-1)).rgb;
     vec3 lo = min(rgb, min(min(a,b),min(d,e)));
     vec3 hi = max(rgb, max(max(a,b),max(d,e)));
-    float low = srgbToLinear(lo).g;
-    float high = srgbToLinear(hi).g;
+    float low = lo.g * lo.g;
+    float high = hi.g * hi.g;
     float amplitude = sqrt(clamp(min(low, 1.0-high)/max(high,0.00001), 0.0, 1.0));
     float w = -amplitude / (8.0 - (2.25 / 255.0) * float(flags >> 3));
-    vec3 linear = (srgbToLinear(rgb) + (srgbToLinear(a) + srgbToLinear(b) + srgbToLinear(d) + srgbToLinear(e))*w) / (1.0 + 4.0*w);
-    rgb = clamp(linearToSrgb(max(linear,vec3(0.0))),lo,hi);
+    vec3 linear = (rgb * rgb + (a * a + b * b + d * d + e * e) * w) / (1.0 + 4.0 * w);
+    rgb = clamp(sqrt(max(linear, vec3(0.0))), lo, hi);
   }
   if ((flags & 2) != 0) {
     vec2 r = uv * 2.0 - 1.0;

@@ -11,7 +11,7 @@ import { reloadGamePage } from './exit-confirmation.js';
 import { installCustomSelectObserver } from './custom-select.js';
 import { startAuth } from './auth.js';
 import {
-  backingSize, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, reconstructsWorldPixels,
+  backingSize, resolutionFactor, worldBackingSize, worldEffects, protectPresentation, hasNativeWorldSurfaces, reconstructsWorldPixels,
   type MapSize,
 } from './graphics-quality.js';
 import { serverPath } from './server-path.js';
@@ -1537,7 +1537,12 @@ class Game extends InGameShellController {
     const { width, height } = mapDisplaySize(this.canvas.width, this.canvas.height,
       stage.clientWidth, stage.clientHeight, mode, window.devicePixelRatio || 1);
     this.presentationDpr = window.devicePixelRatio || 1;
-    const capIntegratedBacking = this.gpu?.gpuInfo?.tier === 'integrated' && this.settings.quality.preset !== 'custom';
+    // Cap integrated GPU backing unless the user explicitly chose supersampling (>100%).
+    // Changing unrelated options (e.g. fpsLimit or volumetric) sets preset='custom' and must not
+    // silently push integrated GPUs to 3M+ physical pixels on HiDPI screens.
+    const capIntegratedBacking = this.gpu?.gpuInfo?.tier === 'integrated'
+      && (this.settings.quality.resolutionScale === 'auto-integer'
+        || resolutionFactor(this.settings.quality.resolutionScale) <= 1);
     const physical = capIntegratedBacking
       ? backingSize(width, height, this.presentationDpr, 1920 * 1080, 1920)
       : backingSize(width, height, this.presentationDpr);
@@ -3029,7 +3034,8 @@ class Game extends InGameShellController {
     if (drawMs !== undefined && backend === 'webgl') {
       const fpsLimit = this.settings.quality.fpsLimit;
       const pacingLow = fpsLimit !== 'vsync' && fpsLimit !== 'uncapped' && Number(fpsLimit) < 50;
-      const dt = this.lastFrameRendered && this.lastWebglFrameAt > -Infinity ? now - this.lastWebglFrameAt : NaN;
+      const dt = (this.lastFrameRendered || this.frameDecision === 'backpressure') && this.lastWebglFrameAt > -Infinity
+        ? now - this.lastWebglFrameAt : NaN;
       const activeFrameMs = !pacingLow && dt > 0 && dt < 250 ? dt : undefined;
       this.lastWebglFrameAt = now;
       const gpuMs = this.gpu?.kind === 'webgl' ? this.gpu.lastGpuMs : undefined;
@@ -3051,7 +3057,7 @@ class Game extends InGameShellController {
     } else if (backend !== 'webgl') {
       this.lastWebglFrameAt = -Infinity;
     }
-    this.lastFrameRendered = drawMs !== undefined;
+    this.lastFrameRendered = drawMs !== undefined || this.frameDecision === 'backpressure';
     const wantMeter = (this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden;
     if (wantMeter) {
       if (!this.performanceMeterActive) {
@@ -4082,6 +4088,12 @@ class Game extends InGameShellController {
         if ((f.type === 'displace' || f.type === 'alpha' || f.type === 'layer') && f.render_source && synthFor(f.render_source) === undefined) {
           continue;
         }
+        // Like Canvas and alpha/layer icon masks, trigger fetch and skip a pending sprite
+        // displace icon while its runtime DMI downloads instead of falling back the whole
+        // WebGL2 frame to software 2D Canvas (400-1500ms stalls when flying past new mobs).
+        if (f.type === 'displace' && !f.render_source && f.icon && !icon(f.icon)) {
+          continue;
+        }
         const clone: AppearanceFilter = { ...f };
         for (const k of ['x', 'y', 'size', 'offset', 'radius', 'falloff', 'repeat', 'density', 'threshold', 'factor'] as const) {
           const val = (clone as Record<string, unknown>)[k];
@@ -4768,6 +4780,21 @@ class Game extends InGameShellController {
           } else {
             appendLeafSprites(innerOps, op, fx, fy, os, allowStable);
           }
+          let filterCacheKey: string | undefined;
+          const singleBatch = innerOps.length === 1 ? innerOps[0] : undefined;
+          const singleSprite = singleBatch?.type === 'sprites' && singleBatch.sprites.length === 1 ? singleBatch.sprites[0] : undefined;
+          if (gpuFilters?.length && singleSprite && !op.source && !op.grid && !op.pCorners && !op.clip
+              && !singleSprite.corners && !singleSprite.pivot && !singleSprite.clip
+              && gpuFilters.every(f => !('source' in f))) {
+            const frame = this.leafIcon(op, false);
+            const iconRevs = gpuFilters.map(f => f.type === 'displace' && f.icon ? assetRevision(f.icon) : 0);
+            filterCacheKey = cacheKey([
+              'op-filter', op.icon, assetRevision(op.icon),
+              frame && opFrameIndex(frame.state, op, now, true, !!frame.state.movement && !op.screen && this.isAtomMoving(op.id, now)),
+              fw, fh, singleSprite.x, singleSprite.y, singleSprite.width, singleSprite.height,
+              singleSprite.alpha, singleSprite.blend, singleSprite.transform, op.colors, gpuFilters, iconRevs,
+            ]);
+          }
           out.push({
             type: 'group',
             x: fx - ox,
@@ -4776,6 +4803,7 @@ class Game extends InGameShellController {
             height: fh,
             operations: innerOps,
             filters: gpuFilters,
+            cacheKey: filterCacheKey,
             clip: shiftSurfaceClip(this.clipRect(op, os ? OVERSCAN : undefined), ox, oy),
             alpha: 1,
             blend: op.blend,
@@ -4954,22 +4982,38 @@ class Game extends InGameShellController {
         }
         const [fx, fy, fw, fh] = this.transformedBoundsYUp(anchor.transform, cx, cy, cw, ch, pad, originX, originY);
 
-        // A filtered icon can keep its local pixels as it glides across a
-        // plane. Apply its filters inside the padded surface in one draw,
+        // A filtered icon or small static KEEP_TOGETHER group can keep its local pixels
+        // as it glides across a plane. Apply its filters inside the padded surface once,
         // then position the cached result at the current frame's origin.
         const leaf = members.length === 1 ? members[0] : undefined;
         const batch = innerOps.length === 1 ? innerOps[0] : undefined;
         const sprite = batch?.type === 'sprites' && batch.sprites.length === 1 ? batch.sprites[0] : undefined;
+        const staticLeafBatch = batch?.type === 'sprites' && batch.sprites.length === members.length
+          && members.length > 0 && members.length <= 16
+          && !this.maptexts.some(text => text.group === anchor.group)
+          && members.every(m => !m.groupAnchor && !m.target && !m.source && !m.clip && !m.filters?.length && !m.grid && !m.pCorners)
+          && batch.sprites.every(s => !s.corners && !s.pivot && !s.clip);
+        const leafBatchKey = () => members.map((m, idx) => {
+          const sp = (batch as Extract<GPUPlaneOperation, { type: 'sprites' }>).sprites[idx];
+          const fr = this.leafIcon(m, false);
+          return [
+            m.icon, assetRevision(m.icon),
+            fr && opFrameIndex(fr.state, m, now, true, !!fr.state.movement && !m.screen && this.isAtomMoving(m.id, now)),
+            sp.x, sp.y, sp.width, sp.height, sp.alpha, sp.blend, sp.transform, m.colors,
+          ];
+        });
+        const filterIconRevs = (fs: readonly GPUPlaneFilter[]) =>
+          fs.map(f => f.type === 'displace' && f.icon ? assetRevision(f.icon) : 0);
         if (anchorFilters.length && !anchor.transform && !contentFilters.length &&
             leaf && sprite && !leaf.groupAnchor && !leaf.target && !leaf.source && !leaf.clip &&
             !leaf.filters?.length && !sprite.corners && !sprite.pivot && !sprite.clip &&
             !this.maptexts.some(text => text.group === anchor.group) &&
-            anchorFilters.every(filter => !('source' in filter) && !('icon' in filter))) {
+            anchorFilters.every(filter => !('source' in filter))) {
           const x = sprite.x + cx - fx, y = sprite.y + cy - fy;
           const frame = this.leafIcon(leaf, false);
           const key = cacheKey([leaf.icon, assetRevision(leaf.icon),
             frame && opFrameIndex(frame.state, leaf, now, true, !!frame.state.movement && !leaf.screen && this.isAtomMoving(leaf.id, now)), fw, fh, x, y, sprite.width, sprite.height,
-            sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters]);
+            sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters, filterIconRevs(anchorFilters)]);
           return {
             type: 'group', x: fx - ox, y: fy - oy, width: fw, height: fh,
             operations: [{ type: 'sprites', sprites: [{ ...sprite, x, y }] }],
@@ -4980,6 +5024,9 @@ class Game extends InGameShellController {
         }
 
         if (!anchorFilters.length) {
+          const contentCacheKey = contentFilters.length && !anchor.transform && staticLeafBatch
+            ? cacheKey(['group-content', cw, ch, contentFilters, leafBatchKey()])
+            : undefined;
           return {
             type: 'group',
             x: cx - ox,
@@ -4988,6 +5035,7 @@ class Game extends InGameShellController {
             height: ch,
             operations: innerOps,
             filters: contentFilters,
+            cacheKey: contentCacheKey,
             clip: shiftSurfaceClip(this.clipRect(anchor, os ? OVERSCAN : undefined), ox, oy),
             alpha: 1,
             blend: anchor.blend,
@@ -5009,6 +5057,11 @@ class Game extends InGameShellController {
           transform: anchor.transform,
           pivot: anchor.transform ? [originX - fx, originY - fy] : undefined,
         };
+        const outerCacheKey = staticLeafBatch && anchorFilters.every(filter => !('source' in filter))
+          ? cacheKey(['group-filtered', fw, fh, cw, ch, cx - fx, cy - fy, anchor.transform,
+              anchor.transform ? [originX - fx, originY - fy] : null,
+              contentFilters, anchorFilters, filterIconRevs(anchorFilters), leafBatchKey()])
+          : undefined;
         return {
           type: 'group',
           x: fx - ox,
@@ -5017,6 +5070,7 @@ class Game extends InGameShellController {
           height: fh,
           operations: [transformedInner],
           filters: anchorFilters,
+          cacheKey: outerCacheKey,
           clip: shiftSurfaceClip(this.clipRect(anchor, os ? OVERSCAN : undefined), ox, oy),
           alpha: 1,
           blend: anchor.blend,

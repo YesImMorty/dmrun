@@ -64,15 +64,21 @@ export class UltraWorld {
   constructor(private gpu: GPUBackend) {}
 
   private buffer(name: string, width: number, height: number): GPUSurface {
-    let value = this.buffers.get(name);
-    if (value && (value.width !== width || value.height !== height)) {
-      this.gpu.destroy(value);
-      value = undefined;
+    const key = `${name}:${width}x${height}`;
+    let value = this.buffers.get(key);
+    if (value) {
+      this.buffers.delete(key);
+      this.buffers.set(key, value);
+      return value;
     }
-    if (!value) {
-      value = this.gpu.create(width, height, true);
-      this.buffers.set(name, value);
+    while (this.buffers.size >= 48) {
+      const oldest = this.buffers.entries().next().value;
+      if (!oldest) break;
+      this.buffers.delete(oldest[0]);
+      this.gpu.destroy(oldest[1]);
     }
+    value = this.gpu.create(width, height, true);
+    this.buffers.set(key, value);
     return value;
   }
 
@@ -245,9 +251,13 @@ export class UltraWorld {
       this.gpu.present(frame, size, false, PostPass.Upscale, scale | guard, mask);
       return;
     }
+    const flags = Number(quality.sharpening > 0) | (Math.round(quality.sharpening * 255) << 3) | (Number(quality.atmosphere) << 1) | guard;
+    if (frame.width === size.width && frame.height === size.height) {
+      this.gpu.present(frame, size, false, PostPass.Finish, flags, mask);
+      return;
+    }
     const physical = this.buffer('physical', size.width, size.height);
     this.gpu.post(physical, frame, mask ?? frame, PostPass.Upscale, scale | guard);
-    const flags = Number(quality.sharpening > 0) | (Math.round(quality.sharpening * 255) << 3) | (Number(quality.atmosphere) << 1) | guard;
     this.gpu.present(physical, size, false, PostPass.Finish, flags, mask);
   }
 

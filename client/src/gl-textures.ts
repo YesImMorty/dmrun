@@ -451,7 +451,22 @@ export class GLTextures {
         } else {
           crop = cropCanvas(aw, ah);
           // A GPU-backed temporary would synchronously drain the render queue.
-          crop.getContext('2d', { willReadFrequently: true })!.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
+          const cropCtx = crop.getContext('2d', { willReadFrequently: true })!;
+          cropCtx.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
+          // Upload cropped small frames as flipped CPU RGBA bytes rather than passing
+          // HTMLCanvasElement to texSubImage2D on a busy 2048x2048 dynamic atlas, which
+          // triggers 10-27ms ANGLE/Mesa cross-context sync stalls on Intel iGPUs.
+          const imgData = typeof cropCtx.getImageData === 'function' ? cropCtx.getImageData(0, 0, aw, ah) : null;
+          if (imgData && imgData.data.length === aw * ah * 4) {
+            flipped = new Uint8Array(aw * ah * 4);
+            const row = aw * 4;
+            for (let y = 0; y < ah; y++) {
+              const from = y * row;
+              flipped.set(imgData.data.subarray(from, from + row), (ah - y - 1) * row);
+            }
+            isBinary = binaryAlpha(flipped);
+            crop = undefined;
+          }
         }
       }
       const packed = useDynamicAtlas ? this.allocateAtlasSlot(aw, ah, isBinary) : null;

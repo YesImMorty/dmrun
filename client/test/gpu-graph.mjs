@@ -1594,3 +1594,232 @@ test('GLPlaneGraph crops overscanned world relay via viewport UV before upscalin
   assert.equal(destroyed.length, destroyedBefore, 'updating lighting/world planes reuses pooled surfaces without destroying 800x608 FBOs');
   graph.dispose();
 });
+
+test('GLCompositor canPresentFrame enforces WebGL2 fenceSync backpressure, timeout eviction, and dispose cleanup', t => {
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const fences = [];
+  const deleted = [];
+  let flushes = 0;
+  const gl = {
+    SYNC_GPU_COMMANDS_COMPLETE: 1,
+    SYNC_STATUS: 2,
+    SIGNALED: 3,
+    UNSIGNALED: 4,
+    isContextLost: () => false,
+    fenceSync: () => { const s = { signaled: false }; fences.push(s); return s; },
+    getSyncParameter: (sync) => sync.signaled ? 3 : 4,
+    deleteSync: (sync) => { deleted.push(sync); },
+    flush: () => { flushes++; },
+    deleteQuery() {}, deleteProgram() {}, deleteShader() {}, deleteSampler() {},
+    deleteVertexArray() {}, deleteBuffer() {}, deleteTexture() {}, getExtension: () => null,
+  };
+  const makeGpu = (tier) => Object.assign(Object.create(GLCompositor.prototype), {
+    gl,
+    gpuInfo: { tier, backend: 'webgl', renderer: 'Test' },
+    canvas: { width: 16, height: 16 },
+    presentFences: [],
+    trackPresentations: false,
+    scratchPool: [],
+    ultraPrograms: new Map(),
+    programs: new Map(),
+    drawPost() {},
+    endFrame() {},
+  });
+  const src = surface(16, 16);
+  const igpu = makeGpu('integrated');
+  assert.equal(igpu.canPresentFrame(), true);
+  igpu.present(src);
+  assert.equal(igpu.canPresentFrame(), true);
+  igpu.present(src);
+  assert.equal(igpu.canPresentFrame(), false, 'integrated tier pauses at 2 in-flight WebGL2 frames');
+  assert.equal(flushes, 2);
+  fences[0].signaled = true;
+  assert.equal(igpu.canPresentFrame(), true, 'signaled fence re-opens integrated sliding window');
+  assert.equal(deleted.length, 1);
+  igpu.present(src);
+  assert.equal(igpu.canPresentFrame(), false);
+  now += 300;
+  assert.equal(igpu.canPresentFrame(), true, '250ms timeout evicts stuck unsignaled fences');
+  assert.equal(deleted.length, 3);
+
+  const dgpu = makeGpu('discrete');
+  assert.equal(dgpu.canPresentFrame(), true);
+  dgpu.present(src);
+  dgpu.present(src);
+  assert.equal(dgpu.canPresentFrame(), true, 'discrete tier allows 2 in-flight and accepts a 3rd');
+  dgpu.present(src);
+  assert.equal(dgpu.canPresentFrame(), false, 'discrete tier pauses at 3 in-flight frames');
+  const beforeDispose = deleted.length;
+  dgpu.dispose();
+  assert.equal(deleted.length - beforeDispose, 3, 'dispose cleans up all pending fences');
+});
+
+test('GLCompositor bloom and shadow use half-res scratch on large planes (>=480x360) and full-res on small planes', () => {
+  const sampler = {};
+  const makeCtx = () => {
+    const draws = [];
+    const pool = [];
+    const ctx = {
+      useComposite(kind) { assert.equal(kind, 1); },
+      uniforms: {},
+      linearSampler: sampler,
+      gl: {
+        uniform1f() {}, uniform1i() {}, uniform2f() {}, uniform4f() {},
+        bindSampler() {},
+      },
+      takeScratch: (w, h) => ({ width: w, height: h, premultiplied: false }),
+      releaseScratch: (s) => { pool.push(s); },
+      draw(out, src, aux, op, mode, _space, flags) {
+        draws.push({ out: [out.width, out.height], src: [src.width, src.height], op, mode, flags });
+      },
+    };
+    return { ctx, draws, pool };
+  };
+
+  for (const fieldOnly of [false, true]) {
+    const { ctx, draws, pool } = makeCtx();
+    const big = surface(800, 608);
+    GLCompositor.prototype.bloom.call(ctx, surface(800, 608), big, surface(800, 608), surface(800, 608), [0, 0, 0], 2, 1, 255, fieldOnly);
+    assert.deepEqual(draws.map(d => [d.op, d.mode, d.flags, d.out]), [
+      [8, 2, undefined, [400, 304]],
+      [9, 0, 3, [400, 304]],
+      [9, 1, 3, [400, 304]],
+      [10, Number(fieldOnly), undefined, [800, 608]],
+    ]);
+    assert.equal(pool.length, 2, 'half-res bloom releases both scratch surfaces');
+  }
+
+  {
+    const { ctx, draws } = makeCtx();
+    const small = surface(64, 64);
+    GLCompositor.prototype.bloom.call(ctx, surface(64, 64), small, surface(64, 64), surface(64, 64), [0, 0, 0], 2, 1, 255, false);
+    assert.deepEqual(draws[0].out, [64, 64]);
+    assert.equal(draws[0].mode, 1, 'small surface bloom stays full-res');
+  }
+
+  {
+    const { ctx, draws, pool } = makeCtx();
+    const big = surface(800, 608);
+    GLCompositor.prototype.shadow.call(ctx, surface(800, 608), surface(800, 608), big, 4, 2, -2, [0, 0, 0, 0.5], 0, undefined, false);
+    assert.deepEqual(draws.map(d => [d.op, d.mode, d.out]), [
+      [11, 1, [400, 304]],
+      [5, 0, [400, 304]],
+      [6, 1, [400, 304]],
+      [6, 2, [800, 608]],
+    ]);
+    assert.equal(pool.length, 2, 'half-res shadow releases both scratch surfaces');
+  }
+});
+
+test('GLPlaneGraph keeps internal * non-world planes logical, defers SMAA past overscan crop, avoids Coverage on single HUD, and skips 1:1 Upscale', async () => {
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  const postCalls = [];
+  const blendOpaqueCalls = [];
+  const blendCalls = [];
+  const presentCalls = [];
+  gpu.post = (target, src, aux, pass, flags) => {
+    postCalls.push({ tw: target.width, th: target.height, sw: src.width, sh: src.height, pass, flags });
+  };
+  gpu.color = () => {};
+  gpu.mask = () => {};
+  gpu.blendOpaque = (target, src, mode) => { blendOpaqueCalls.push({ tw: target.width, th: target.height, mode }); };
+  gpu.blend = (...args) => { blendCalls.push(args); };
+  gpu.present = (src, size, sharp, pass, flags) => { presentCalls.push({ sw: src.width, sh: src.height, size, pass, flags }); };
+
+  const ultra = qualityPreset('ultra');
+  const graph = new GLPlaneGraph(gpu, 672, 480, undefined, undefined, ultra);
+  const display = { width: 1704, height: 1217 };
+  const hudSprite = { image: surface(32, 32), x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 };
+  const planes = [
+    { id: 1, target: '*Space Parallax', revision: 1, operations: [{ type: 'sprites', sprites: [hudSprite] }] },
+    { id: 2, width: 800, height: 608, world: true, target: '*game', revision: 1, operations: [{ type: 'relay', source: 1, x: 0, y: 0, width: 672, height: 480 }] },
+    {
+      id: 100, overlay: true, gameRelay: true, revision: 1,
+      operations: [
+        { type: 'relay', source: 2, enhance: true, width: 672, height: 480, x: 0, y: 0,
+          uv: [64 / 800, 64 / 608, (64 + 672) / 800, (64 + 480) / 608] },
+        { type: 'sprites', sprites: [hudSprite] },
+      ],
+    },
+  ];
+  const res = graph.tryRender(planes, undefined, display);
+  assert.ok(res.ok);
+  assert.deepEqual([graph.cache.get(1).surface.width, graph.cache.get(1).surface.height], [672, 480],
+    'non-world * internal plane stays logical instead of supersampling to 1704x1217');
+  const smaaEdges = postCalls.find(p => p.pass === PostPass.SmaaEdges);
+  assert.deepEqual([smaaEdges.tw, smaaEdges.th], [672, 480], 'SMAA runs on cropped 672x480 viewport rather than 800x608 overscan');
+  assert.equal(postCalls.some(p => p.pass === PostPass.Coverage), false, 'single HUD surface skips PostPass.Coverage');
+  assert.equal(postCalls.some(p => p.pass === PostPass.Guard), true, 'single HUD surface still feeds PostPass.Guard');
+  assert.equal(blendCalls.length, 0, 'Ultra root master composites directly onto opaque output without full-res blend FBO');
+  assert.ok(blendOpaqueCalls.length >= 2, 'world and HUD blend directly onto output');
+
+  postCalls.length = 0;
+  graph.present(res.value, display);
+  assert.equal(postCalls.some(p => p.pass === PostPass.Upscale), false, '1:1 present skips redundant PostPass.Upscale copy');
+  assert.equal(presentCalls[0].pass, PostPass.Finish);
+  graph.dispose();
+});
+
+test('UltraWorld reuses per-size scratch buffers across alternating world plate sizes without destroying FBOs', async () => {
+  const { UltraWorld } = await import('../dist/ultra-pipeline.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  gpu.kind = 'webgl';
+  gpu.post = () => {};
+  const ultra = new UltraWorld(gpu);
+  const q = qualityPreset('ultra');
+  const big = surface(800, 608), small = surface(672, 480);
+  ultra.beginFrame(0);
+  ultra.shade(surface(800, 608), big, undefined, q);
+  ultra.shade(surface(672, 480), small, undefined, q);
+  const createsAfterWarmup = gpu.calls.filter(([op]) => op === 'create').length;
+  const destroysAfterWarmup = gpu.calls.filter(([op]) => op === 'destroy').length;
+  for (let i = 1; i <= 5; i++) {
+    ultra.beginFrame(i);
+    ultra.shade(surface(800, 608), big, undefined, q);
+    ultra.shade(surface(672, 480), small, undefined, q);
+  }
+  assert.equal(gpu.calls.filter(([op]) => op === 'create').length, createsAfterWarmup, 'no new textures allocated after warmup');
+  assert.equal(gpu.calls.filter(([op]) => op === 'destroy').length, destroysAfterWarmup, 'no textures destroyed across alternating sizes');
+  ultra.dispose();
+});
+
+test('GLTextures uploads region=true DMI crops as flipped CPU RGBA bytes instead of HTMLCanvasElement', t => {
+  class BigSheet { naturalWidth = 1024; naturalHeight = 1024; }
+  const oldImg = globalThis.HTMLImageElement;
+  const oldDoc = globalThis.document;
+  globalThis.HTMLImageElement = BigSheet;
+  const rgba = new Uint8ClampedArray(32 * 32 * 4);
+  rgba[0] = 11; rgba[1] = 22; rgba[2] = 33; rgba[3] = 255; // top-left pixel
+  globalThis.document = {
+    createElement: () => ({
+      width: 0, height: 0,
+      getContext: () => ({
+        clearRect() {},
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: rgba.subarray(0, w * h * 4) }),
+      }),
+    }),
+  };
+  t.after(() => {
+    globalThis.HTMLImageElement = oldImg;
+    if (oldDoc) globalThis.document = oldDoc; else delete globalThis.document;
+  });
+  const gpu = backend();
+  const textures = new GLTextures(gpu, 64 * 1024 * 1024);
+  textures.beginFrame();
+  const region = textures.frame(new BigSheet(), null, 0, 0, 32, 32, [], 'giant-uncached.dmi');
+  textures.endFrame();
+  assert.ok(region);
+  const uploads = gpu.calls.filter(([op]) => op === 'upload');
+  const imageUploads = gpu.calls.filter(([op]) => op === 'uploadImage');
+  assert.equal(uploads.length, 1, 'cropped frame uploads via CPU Uint8Array gpu.upload');
+  assert.equal(imageUploads.length, 0, 'avoids HTMLCanvasElement texSubImage2D on busy dynamic atlas');
+  const uploadedBytes = uploads[0][2];
+  const bottomRow = 31 * 32 * 4;
+  assert.deepEqual([...uploadedBytes.subarray(bottomRow, bottomRow + 4)], [11, 22, 33, 255], 'top row is Y-flipped to bottom row for WebGL');
+  textures.dispose();
+});

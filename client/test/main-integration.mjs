@@ -9,7 +9,7 @@ import { bindAnimation } from '../dist/scene-animation.js';
 import { CameraFollow } from '../dist/game-feel.js';
 import { GLCompositor } from '../dist/gl-compositor.js';
 import { WebGPUCompositor } from '../dist/wgpu-compositor.js';
-import { flatten, flattenState, icons, opFrameIndex, rawPixels, requestRawPixels } from '../dist/sprites.js';
+import { flatten, flattenState, icons, invalidateSpriteFrame, opFrameIndex, rawPixels, requestRawPixels } from '../dist/sprites.js';
 import { computePlaneHitModes } from '../dist/view.js';
 import { setLocale, text } from '../dist/shell.js';
 
@@ -2997,6 +2997,43 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(moved.x, first.x + 32);
     draw(2, 3);
     assert.equal(blooms, 2);
+  });
+
+  await t.test('pending sprite displace icon stays on GPU without Canvas2D fallback and applies when DMI arrives', st => {
+    const spritePath = 'mob-body.dmi';
+    const dispPath = 'runtime-disp.dmi';
+    icons.set(spritePath, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.delete(dispPath);
+    const oldImage = globalThis.Image;
+    globalThis.Image = class { set src(_url) {} };
+    st.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+    st.after(() => {
+      globalThis.Image = oldImage;
+      icons.delete(spritePath);
+      icons.delete(dispPath);
+      game.disposeGpu();
+    });
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'departingAtoms', []);
+    st.mock.property(game, 'glides', new Map());
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    let displaces = 0;
+    game.attachGpu({ kind: 'webgl', canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height }), dispose() {}, destroy() {},
+      sprites() {}, clear() {}, blend() {}, color() {}, present() {}, unpremultiply() {},
+      displace() { displaces++; } });
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+    st.mock.method(game.gpuTextures, 'filterIcon', p => icons.get(p) ? { image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] } : null);
+    game.view = { cx: 1, cy: 1, rx: 1, ry: 1, pipeline: true,
+      atoms: [[1, 1, 1, 1, 'mob', { i: spritePath, p: 5, filters: [{ type: 'displace', icon: dispPath, size: 2 }] }]], screen: [] };
+    game.layout(game.view);
+    assert.equal(game.drawGPUPipeline(100), true, 'pending sprite displace icon must not fall back to 2D Canvas');
+    assert.equal(displaces, 0);
+    icons.set(dispPath, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    invalidateSpriteFrame(dispPath);
+    assert.equal(game.drawGPUPipeline(101), true);
+    assert.equal(displaces, 1, 'displace filter applies on GPU once its DMI is loaded');
   });
 
   await t.test('looping ghost updates its existing draw and hit slots while static GPU planes stay cached', st => {

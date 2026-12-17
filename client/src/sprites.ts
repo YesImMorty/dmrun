@@ -679,7 +679,16 @@ function loadImage(src: string, crossOrigin = false): Promise<HTMLImageElement> 
   return new Promise((resolve, reject) => {
     const img = new Image();
     if (crossOrigin) img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      // Decode compressed PNG/WebP bitmaps on Chromium's background worker pool
+      // before publishing the icon, avoiding 16-27ms synchronous main-thread decodes
+      // when the first cropped frame is uploaded to WebGL2.
+      if (typeof img.decode === 'function') {
+        img.decode().then(() => resolve(img), () => resolve(img));
+      } else {
+        resolve(img);
+      }
+    };
     img.onerror = reject;
     img.src = src;
   });
